@@ -99,6 +99,8 @@ export interface RecallOptions {
   exclusionPolicy?: ExclusionPolicy;
   vaultRag?: VaultRagIndex;
   connectorManager?: MemoryConnectorManager;
+  /** Optional provider returning recent clean active episodes anchored into HippoRAG-2 Passage PPR. */
+  episodeProvider?: () => readonly EpisodeRecord[];
 }
 
 export { MEMORY_STATUS_NO_VERIFIED_RECORD };
@@ -296,6 +298,7 @@ export class Recall {
   private exclusionPolicy: ExclusionPolicy | null;
   private vaultRag: VaultRagIndex | null;
   private connectorManager: MemoryConnectorManager | null;
+  private episodeProvider: (() => readonly EpisodeRecord[]) | null;
   /** Each memory's whole text as something to be found. Kept until the text changes. */
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
@@ -313,6 +316,11 @@ export class Recall {
     this.exclusionPolicy = options.exclusionPolicy ?? store.getExclusionPolicy();
     this.vaultRag = options.vaultRag ?? null;
     this.connectorManager = options.connectorManager ?? null;
+    this.episodeProvider = options.episodeProvider ?? null;
+  }
+
+  setEpisodeProvider(provider: (() => readonly EpisodeRecord[]) | null): void {
+    this.episodeProvider = provider;
   }
 
   setExclusionPolicy(policy: ExclusionPolicy | null): void {
@@ -784,8 +792,11 @@ export class Recall {
       includeQuarantined: false,
       includeOutsideTainted: false,
     });
+    const episodesForPpr =
+      options.episodes ?? (this.episodeProvider ? this.episodeProvider() : []);
     const hasEntityGraphStructure =
       activeEdgesForPpr.length > 0 ||
+      episodesForPpr.length > 0 ||
       pool.some((m) => Boolean(m.subject || m.value || m.field || m.tags.length > 0));
     let pprTopScore = 0;
     let pprContributed = false;
@@ -802,7 +813,7 @@ export class Recall {
         const w = Math.max(semW, lexW, triW);
         if (w > 0) passageSeedWeights.set(id, w);
       }
-      const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, options.episodes ?? [], {
+      const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, episodesForPpr, {
         extraSeedEntities: seedEntities,
         passageSeedWeights,
         limit: Math.max(limit * 3, 12),

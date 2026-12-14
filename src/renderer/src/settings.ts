@@ -41,6 +41,10 @@ import {
   type Phase3ControlCenterHandle,
 } from "./settings/phase3Panels.ts";
 import {
+  mountRoadmapV3Panels,
+  type RoadmapV3PanelsHandle,
+} from "./settings/roadmapV3Panel.ts";
+import {
   mountTailscaleMeshWizardById,
   type CompanionPairedDeviceSummary,
   type TailscaleMeshWizardHandle,
@@ -94,6 +98,7 @@ let liveSubtitlesChecked = false;
 let controlCenter: ControlCenterController | null = null;
 let phase1Panels: Phase1ControlCenterHandle | null = null;
 let phase3Panels: Phase3ControlCenterHandle | null = null;
+let roadmapV3Panels: RoadmapV3PanelsHandle | null = null;
 let dreamingJournalPanel: DreamingJournalPanelHandle | null = null;
 let meshWizardHandle: TailscaleMeshWizardHandle | null = null;
 
@@ -234,6 +239,7 @@ function show(view: SettingsView): void {
   showSystem(view);
   phase1Panels?.syncView(view);
   phase3Panels?.syncView(view);
+  roadmapV3Panels?.syncView(view);
   meshWizardHandle?.setTrustLedgerDevices(buildTrustLedgerDevices(view));
 
   fill(
@@ -608,6 +614,11 @@ wireSearchAndPresets(save);
 controlCenter = wireControlCenterTabs();
 phase1Panels = mountPhase1ControlCenterPanels(bridge, { onViewUpdated: show });
 phase3Panels = mountPhase3ControlCenterPanels(bridge, {
+  autoLoad: false,
+  onViewUpdated: show,
+});
+roadmapV3Panels = mountRoadmapV3Panels(bridge, {
+  save,
   autoLoad: false,
   onViewUpdated: show,
 });

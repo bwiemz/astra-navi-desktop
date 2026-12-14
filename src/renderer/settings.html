@@ -1561,6 +1561,7 @@
           <button id="dreaming-run-btn" type="button" class="quiet">Run Dreaming Check</button>
         </div>
         <div id="dreaming-journal-root" class="cc-mount-anchor" data-mount-owner="p5-dreaming-trust"></div>
+        <div id="autobiographical-memory-root" class="cc-mount-anchor" data-mount-owner="roadmap-v3-memory"></div>
         <h3>Encrypted LAN Sync (Off by default)</h3>
         <p class="note">
           End-to-end encrypted memory sync directly between devices on your local network or
@@ -1774,6 +1775,15 @@
           <span id="inf-locality-badge" class="mcp-badge mcp-badge-ok">100% Local on this PC</span>
           <span id="inf-locality-note" class="why"></span>
         </label>
+        <label class="row" id="local-engine-row">
+          <span class="what">Local inference engine</span>
+          <select id="inf-localEngine">
+            <option value="auto">Auto (promotes managed llama-server when installed, else node-llama-cpp)</option>
+            <option value="llama-server">Managed llama-server (loopback HTTP + MTP / KV compression)</option>
+            <option value="node-llama-cpp">Built-in node-llama-cpp (in-process GGUF)</option>
+          </select>
+          <span class="why">Chooses how local GGUF models execute when Inference backend is set to local.</span>
+        </label>
         <div id="inf-remote-group" class="mcp-group" hidden>
           <label class="row">
             <span class="what">Server preset</span>
@@ -1836,6 +1846,7 @@
           <select id="brain"></select>
           <span class="why">Bigger answers better and takes more of the graphics card.</span>
         </label>
+        <div id="roadmap-v3-runtime-root" class="cc-mount-anchor" data-mount-owner="roadmap-v3-runtime"></div>
         <div id="vram-budget-panel" class="mcp-group">
           <h3>VRAM Budget Profile (ResourceGovernor)</h3>
           <p class="note">

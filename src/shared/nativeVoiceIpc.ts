@@ -163,7 +163,11 @@ export interface CallHushingState {
 
 export type ExpressiveGpuTtsMode = "off" | "local-gpu" | "lan-pinned";
 
-export type ExpressiveGpuTtsEngine = "qwen3-tts" | "kokoro-gpu" | "openai-audio-wav";
+export type ExpressiveGpuTtsEngine =
+  | "qwen3-tts"
+  | "kokoro-gpu"
+  | "chatterbox-turbo"
+  | "openai-audio-wav";
 
 export type ExpressiveGpuTtsFallbackReason =
   | "none"

@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.ts";
 import { ActionLog } from "../core/actionLog.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
@@ -140,7 +139,7 @@ import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary, WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
 import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
-import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, storeFile, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
+import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
 import {
   createPlatformAdapter,
   type PlatformAdapter,
@@ -199,9 +198,9 @@ import {
   TurnHookPipeline,
 } from "../core/turnHooks.ts";
 import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
-import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
+import { tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
-import { HerStore } from "../core/store.ts";
+import type { HerStore } from "../core/store.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
@@ -232,13 +231,14 @@ import { type HeardAudioFormat } from "../core/voice/heardAudio.ts";
 import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
-import {
-  registerWorkspaceWorkflowSubsystem,
-  sealLegacyWorkflowFiles,
-  type WorkflowRunner,
-} from "../core/workflowRunner.ts";
+import { registerWorkspaceWorkflowSubsystem, type WorkflowRunner } from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
-import type { BrainEvent } from "../shared/ipc.ts";
+import type {
+  BrainEvent,
+  PeripheralCueSignal,
+  SharedAttentionGazeSignal,
+  StageEmbodimentConfig,
+} from "../shared/ipc.ts";
 import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
@@ -254,8 +254,20 @@ import {
 } from "./handlers/agencyMissionHandlers.ts";
 import {
   createAmbientContinuityController,
+  deriveSharedAttentionGazeSignal,
   type AmbientContinuityController,
 } from "./handlers/ambientContinuityHandlers.ts";
+import {
+  collectDaemonSubsystemHealth,
+  createDreamingAndSdftInterval,
+  createEvolutionSdftController,
+  mirrorPendingMissionRecoveryToInbox,
+  openHerStoreWithAbort,
+  sealLegacyKeysAndState,
+  type EvolutionSdftController,
+  type SdftOvernightTrainerExec,
+  type SdftOvernightWindowProbe,
+} from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import {
@@ -373,6 +385,9 @@ export interface DaemonUiBridge {
   onStageSuspend?: (suspended: boolean) => void;
   onMissionChanged?: (pinned: PinnedMissionView | null) => void;
   onRouteChanged?: () => void;
+  onPeripheralCue?: (cue: PeripheralCueSignal) => void;
+  onSharedAttentionGaze?: (signal: SharedAttentionGazeSignal) => void;
+  onStageEmbodimentChanged?: (cfg: StageEmbodimentConfig) => void;
   supportsPermissionPrompts?: boolean;
   onReady?: () => Promise<void> | void;
 }
@@ -438,6 +453,8 @@ export interface AstraDaemonOptions {
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
+  sdftOvernightProbe?: () => Promise<SdftOvernightWindowProbe>;
+  sdftTrainerExec?: SdftOvernightTrainerExec;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
@@ -733,6 +750,7 @@ export class AstraDaemon {
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
+  private readonly evolutionSdft: EvolutionSdftController;
 
   constructor(options: AstraDaemonOptions = {}) {
     this.options = options;
@@ -791,6 +809,9 @@ export class AstraDaemon {
       getGameWatch: () => this.gameWatch,
       getAntiCheatGuard: () => this.antiCheatGuard,
       getMcpHub: () => this.mcpHub,
+      getCompiledSkills: () => this.compiledSkills,
+      getSkillEvolutionController: () => this.evolutionSdft.getSkillEvolutionController(),
+      getSkillDistiller: () => this.evolutionSdft.getSkillDistiller(),
       getBackgroundBrowserHands: () => this.backgroundBrowserHands,
       getSemanticBridgeStack: () => this.semanticBridgeStack,
       getIdeBridgeServer: () => this.ideBridgeServer,
@@ -963,6 +984,39 @@ export class AstraDaemon {
       getIdeBridgeServer: () => this.ideBridgeServer,
       isHandsOff: () => this.config.value.handsOff === true,
       isLocked: () => this.isLocked(),
+      onBuildCompanionUpdate: (update) => {
+        const status = update.inboxTask.status;
+        this.calmFabric?.innerThoughts.observeBuildOutcome(
+          status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
+        );
+      },
+    });
+    this.evolutionSdft = createEvolutionSdftController({
+      dataPath: this.dataPath,
+      appRoot: options.appRoot ?? process.cwd(),
+      config: this.config,
+      getEncryptedStore: () => this.encryptedStore,
+      getCompiledSkills: () => this.compiledSkills,
+      getSdftEpochManager: () => this.cloudCascade.getSdftEpochManager(),
+      getEngine: () => this.engine,
+      getGameWatch: () => this.gameWatch,
+      getOsEventBus: () => this.osEventBus,
+      getPlatformAdapter: () => this.platformAdapter,
+      getResourceGovernor: () => this.resourceGovernor,
+      getTraces: () => this.traces,
+      getMemoryDreamer: () => this.memoryDreamer,
+      getCalmFabric: () => this.calmFabric,
+      getMemoryStore: () => this.memoryStore,
+      getScratchDir: () => this.transient?.scratch ?? null,
+      getSystemPrompt: () => this.brain?.instructions() ?? "",
+      isLocked: () => this.isLocked() || this.screenLocked,
+      isConversationActive: () =>
+        this.characterState.state === "thinking" ||
+        this.characterState.state === "working" ||
+        this.characterState.state === "speaking" ||
+        this.characterState.state === "listening",
+      probeOvernightWindow: this.options.sdftOvernightProbe,
+      trainerExec: this.options.sdftTrainerExec,
     });
   }
 
@@ -1119,11 +1173,17 @@ export class AstraDaemon {
   getLongBuildTracker(): AsyncLongBuildTracker {
     return this.ambientContinuity.getLongBuildTracker();
   }
+  private emitClearedGaze(handsOff: boolean, locked: boolean): void {
+    const signal = deriveSharedAttentionGazeSignal(null, { handsOff, locked });
+    this.uiBridge.onSharedAttentionGaze?.(signal);
+    this.ipcServer?.broadcastEvent("shared-attention:gaze", signal);
+  }
   setP6Locked(locked: boolean): void {
     const next = Boolean(locked);
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
     if (next) {
+      this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
       this.vaultRagIndex = null;
@@ -1133,6 +1193,7 @@ export class AstraDaemon {
   killSyncHandsOff(off: boolean): void {
     this.ambientContinuity.setHandsOff(off);
     if (off) {
+      this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
@@ -1140,6 +1201,27 @@ export class AstraDaemon {
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
     return this.calmFabric;
+  }
+  getEvolutionSdft(): EvolutionSdftController {
+    return this.evolutionSdft;
+  }
+  getActiveVerifiedSdftLoraPath(): Promise<string | null> {
+    return this.evolutionSdft.getActiveVerifiedLoraPath();
+  }
+  getStageEmbodimentConfig(): StageEmbodimentConfig {
+    return {
+      oculesicsGaze: this.config.value.stage.oculesicsGaze !== false,
+      neuralFaceGesture: this.config.value.stage.neuralFaceGesture === true,
+    };
+  }
+  getOrchestrationServices() {
+    if (!this.missions) return null;
+    return {
+      missions: this.missions,
+      agentQueue: this.agentQueue,
+      leaseGuard: this.syncConnectors.getActiveMissionLeaseManager(),
+      exclusionPolicy: this.memoryStore?.getExclusionPolicy() ?? undefined,
+    };
   }
   getMissionLeaseManager() {
     return this.syncConnectors.getMissionLeaseManager();
@@ -1817,27 +1899,6 @@ export class AstraDaemon {
   async revokePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
     return this.pluginLifecycle.revokePlugin(pluginId);
   }
-  private async sealLegacyKeysAndState(enc: EncryptedStore, fleet: Fleet): Promise<void> {
-    const steps: [string, () => Promise<void> | void][] = [
-      ["The recorded workflows", () => sealLegacyWorkflowFiles(this.dataPath, enc)],
-      ["The station's files", () => sealLegacyStationFiles(stationDir(this.dataPath), enc)],
-      ["Her SSH keys", () => fleet.sealLegacy()],
-      [
-        "The A2A replay nonces",
-        () => void readSealedNoncesSync(enc, join(this.dataPath, LEGACY_NONCES_FILE)),
-      ],
-    ];
-    for (const [what, step] of steps) {
-      try {
-        await step();
-      } catch (error) {
-        console.warn(
-          `[daemon] ${what} an older version left readable could not be sealed:`,
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-  }
 
   async pluginConnectionsView(): Promise<PluginConnectionsView> {
     return this.pluginLifecycle.pluginConnectionsView();
@@ -2245,23 +2306,14 @@ export class AstraDaemon {
       this.dreamingTimer = null;
     }
     if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
-    // Set-aside notes past their keeping time go now (say the daemon was off when they fell
-    // due), and on every tick after: each dreaming tick, or hourly while dreaming is off.
-    void this.memoryDreamer?.purgeExpiredSetAside();
-    this.episodicGraph?.pruneRetention();
-    if (!this.isDreamingEnabled()) {
-      this.dreamingTimer = setInterval(() => {
-        void this.memoryDreamer?.purgeExpiredSetAside();
-        this.episodicGraph?.pruneRetention();
-      }, 60 * 60_000);
-      this.dreamingTimer.unref();
-      return;
-    }
-    this.dreamingTimer = setInterval(() => {
-      this.episodicGraph?.pruneRetention();
-      void this.runDreamingNow().catch(() => undefined);
-    }, 10 * 60_000);
-    this.dreamingTimer.unref();
+    this.dreamingTimer = createDreamingAndSdftInterval({
+      dreamingEnabled: this.isDreamingEnabled(),
+      sdftEnabled: this.config.value.sdft.enabled,
+      purgeExpiredSetAside: () => void this.memoryDreamer?.purgeExpiredSetAside(),
+      pruneRetention: () => this.episodicGraph?.pruneRetention(),
+      runDreaming: () => void this.runDreamingNow().catch(() => undefined),
+      runOvernightSdft: () => void this.evolutionSdft.maybeRunOvernightSdft().catch(() => undefined),
+    });
   }
 
   async setDreamingEnabled(enabled: boolean): Promise<DreamingStatusSnapshot> {
@@ -2351,34 +2403,14 @@ export class AstraDaemon {
     encryptedStore: EncryptedStore,
     stopped: AbortSignal,
   ): Promise<HerStore> {
-    const notOpened = (): Error => {
-      const error = new Error(
-        "She was stopped while she was starting; her records were not opened.",
-      );
-      error.name = "AbortError";
-      return error;
-    };
-    if (stopped.aborted) throw notOpened();
-    const opening = this.options.herStoreOpen;
-    const options = {
+    return openHerStoreWithAbort({
+      dataPath: this.dataPath,
       encryptedStore,
-      ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
-    };
-    const store =
-      opening?.yielding === true
-        ? await HerStore.open(storeFile(this.dataPath), options, {
-            signal: stopped,
-            onWaiting: () => {
-              console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
-              this.showNotice(HER_STORE_WAIT_NOTICE);
-            },
-          })
-        : new HerStore(storeFile(this.dataPath), options);
-    if (stopped.aborted) {
-      store.close();
-      throw notOpened();
-    }
-    return store;
+      stopped,
+      herStoreOpen: this.options.herStoreOpen,
+      waitNotice: HER_STORE_WAIT_NOTICE,
+      onNotice: (text) => this.showNotice(text),
+    });
   }
 
   async start(): Promise<void> {
@@ -2485,6 +2517,10 @@ export class AstraDaemon {
       if (this.config.value.handsOff) {
         void this.pauseActiveQueueJobs("hands-off enabled");
       }
+      this.syncDreamingTimer();
+      const emb = this.getStageEmbodimentConfig();
+      this.uiBridge.onStageEmbodimentChanged?.(emb);
+      this.ipcServer?.broadcastEvent("stage:embodiment-config", emb);
       this.uiBridge.onPresenceChanged?.();
     };
     if (!this.config.value.firstMetAt) {
@@ -2549,6 +2585,7 @@ export class AstraDaemon {
       encryptedStore,
     });
     await this.compiledSkills.load();
+    await this.evolutionSdft.initSkillEvolution();
 
     // Her folder holds her readable files (the Deck Log, reports): made here, the user's alone.
     await mkdir(this.workspacePath, { recursive: true, mode: 0o700 });
@@ -2889,11 +2926,14 @@ export class AstraDaemon {
       resourceGovernor: this.resourceGovernor,
     });
     this.embedder = embedder;
-    this.recall = new Recall(memory, embedder, store);
+    this.recall = new Recall(memory, embedder, store, {
+      episodeProvider: () => this.episodicGraph?.listActive(48, { includeLocalOnly: false }) ?? [],
+    });
     const semanticCache = new SemanticCommandCache({ embedder });
     this.turnHooks.register(
       createSemanticCacheHook(semanticCache, () => !this.config.value.handsOff),
     );
+    this.turnHooks.register(this.evolutionSdft.createSkillTurnHook());
     this.learner = new Learner({
       memory,
       recall: this.recall,
@@ -2932,6 +2972,7 @@ export class AstraDaemon {
       episodic: this.episodicGraph,
       recall: this.recall,
       archive: this.archive,
+      sleepTimeDistiller: this.evolutionSdft.createLocalSleepTimeDistiller(),
       ...(this.openLoops ? { openLoops: this.openLoops } : {}),
     });
     this.actions = new ActionLog(actionsFile(this.dataPath), undefined, store);
@@ -3247,6 +3288,14 @@ export class AstraDaemon {
       ownPid: process.pid,
       ownApps: [this.appName, "astra-navi-desktop", "ai-chan-desktop"],
       exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      onChange: (state) => {
+        const signal = deriveSharedAttentionGazeSignal(state, {
+          handsOff: this.config.value.handsOff === true,
+          locked: this.isLocked() || this.screenLocked,
+        });
+        this.uiBridge.onSharedAttentionGaze?.(signal);
+        this.ipcServer?.broadcastEvent("shared-attention:gaze", signal);
+      },
     });
     this.proactiveTuning = new ProactiveTuningEngine({
       rulesFilePath: join(this.dataPath, "proactive-rules.json"),
@@ -3273,6 +3322,10 @@ export class AstraDaemon {
         agendaWatch: this.agendaWatch,
         routines: this.routines,
         userAddress: () => this.config.value.character.userAddress,
+        onPeripheralCue: (cue) => {
+          this.uiBridge.onPeripheralCue?.(cue);
+          this.ipcServer?.broadcastEvent("proactivity:peripheral-cue", cue);
+        },
       });
     }
 
@@ -3459,7 +3512,7 @@ export class AstraDaemon {
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
-    await this.sealLegacyKeysAndState(encryptedStore, this.fleet);
+    await sealLegacyKeysAndState(this.dataPath, encryptedStore, this.fleet);
     // The tools each MCP server was first seen with are pinned in the data folder, sealed,
     // so a server that changes them is refused after a restart too, not pinned afresh.
     this.mcpLockfileStore = new McpLockfileStore({
@@ -4405,6 +4458,7 @@ export class AstraDaemon {
           locked: this.isLocked() || this.screenLocked,
         }),
         workspaceDir: workspace,
+        skillDistiller: () => this.evolutionSdft.getSkillDistiller(),
         leaseGuard: () => this.syncConnectors.getActiveMissionLeaseManager(),
         multiPcRequireLease: () => this.config.value.wave2.lanPeers.length > 0,
         ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
@@ -4539,72 +4593,9 @@ export class AstraDaemon {
         }
       },
       tell: (mission, what) => {
-        // Mirror any pending bounded (<= 2) hybrid recovery proposal into MissionInboxStore
-        // so desktop, phone, and watch surfaces see the proposal with fail-closed pcOnly gating.
-        if (mission.state === "blocked" && this.missionInbox) {
-          const inbox = this.missionInbox;
-          for (const step of mission.steps) {
-            const pending = step.pendingRecovery;
-            if (!pending || pending.status !== "pending") continue;
-            const proposedKind = pending.proposed.kind;
-            const proposedToolName = pending.proposed.toolCall?.tool ?? proposedKind;
-            const candidate: MissionStep = {
-              ...structuredClone(step),
-              kind: pending.proposed.kind,
-              command: pending.proposed.command,
-              ...(pending.proposed.toolCall
-                ? { toolCall: structuredClone(pending.proposed.toolCall) }
-                : {}),
-              state: "waiting",
-              tried: 0,
-              approved: null,
-              finishedAt: null,
-            };
-            if (!pending.proposed.toolCall) {
-              delete candidate.toolCall;
-            }
-            const rawSummary = (pending.rationale || pending.diff || "").trim();
-            const proposedStepTitle =
-              rawSummary && rawSummary.toLowerCase() !== step.title.trim().toLowerCase()
-                ? rawSummary.slice(0, 120)
-                : `Revised: ${step.title}`.slice(0, 120);
-            void (async () => {
-              let verdictSensitive: boolean;
-              try {
-                const verdict = await this.judgeMissionBoardStep(candidate);
-                verdictSensitive =
-                  verdict.decision === "refuse" ||
-                  (verdict.decision === "ask" && verdict.sensitive === true);
-              } catch {
-                // Fail closed if judge throws: treat as sensitive / PC-only.
-                verdictSensitive = true;
-              }
-              const isSensitiveStep =
-                verdictSensitive ||
-                proposedKind === "operate" ||
-                proposedKind === "mcp" ||
-                (proposedKind === "browser" && proposedToolName.toLowerCase() !== "read");
-              const isPcOnly = !mission.pinnedToDevices || isSensitiveStep;
-              await inbox.proposeHybridRecovery({
-                proposalId: pending.id,
-                missionId: mission.id,
-                missionTitle: mission.title,
-                stepNumber: pending.stepIndex + 1,
-                totalSteps: mission.steps.length,
-                failedStepTitle: step.title,
-                failureReason: pending.failureReason,
-                proposedStepTitle,
-                proposedToolName,
-                proposedCommandPreview: pending.proposed.command,
-                recoveryAttempt: pending.attempt,
-                maxAttempts: 2,
-                sensitive: isSensitiveStep,
-                pcOnly: isPcOnly,
-                createdAt: pending.createdAt,
-              });
-            })().catch(() => undefined);
-          }
-        }
+        mirrorPendingMissionRecoveryToInbox(mission, this.missionInbox, (step) =>
+          this.judgeMissionBoardStep(step),
+        );
         const failed = failedStep(mission);
         const printed = failed ? withoutSecrets(printedBy(failed)) : "";
         void this.initiative?.raise({
@@ -4699,23 +4690,7 @@ export class AstraDaemon {
     offline: ReturnType<OfflineCoordinator["getState"]> | null;
     subsystems: Record<string, { ok: boolean; detail?: string }>;
   }> {
-    const subs: Record<string, { ok: boolean; detail?: string }> = {};
-    for (const [name, entry] of this.subsystems.entries()) {
-      if (entry.lastError) {
-        subs[name] = { ok: false, detail: entry.lastError };
-        continue;
-      }
-      if (entry.hooks.health) {
-        try {
-          subs[name] = await entry.hooks.health();
-        } catch (err) {
-          subs[name] = { ok: false, detail: err instanceof Error ? err.message : String(err) };
-        }
-      } else {
-        subs[name] = { ok: entry.started };
-      }
-    }
-
+    const subs = await collectDaemonSubsystemHealth(this.subsystems);
     return {
       ok: this.started && !this.stopping,
       pid: process.pid,
@@ -5243,6 +5218,7 @@ export class AstraDaemon {
       ...this.voiceAudio.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
+      ...this.evolutionSdft.buildRpcHandlers(),
     };
   }
 
@@ -5374,6 +5350,7 @@ export class AstraDaemon {
       }
       this.unrealBuildWatchers.clear();
       await this.ambientContinuity.stop().catch(() => undefined);
+      this.evolutionSdft.reset();
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;
       this.sharedAttention = null;
