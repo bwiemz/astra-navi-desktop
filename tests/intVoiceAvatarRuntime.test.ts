@@ -245,6 +245,31 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
   it("14.1-14.3: wires PolyphaseFirDecimator + Aec3EchoCanceller + MoonshineV2StreamingGate + SmartTurnV3 + SpeculativeReadOnlyPrefetcher into live voiceControl", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-int-voice-"));
     tempDirs.push(dir);
+
+    // 0. Default opt-in invariant: passing `speculativePrefetchExecutors` while `streamingCascade` is
+    // OFF (default) must NEVER auto-enable Moonshine v2, AEC3, prefetcher, or StreamingVoiceCascade.
+    const defaultCtrl = createVoiceController({
+      config: makeConfigStore({}),
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: () => true,
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: () => undefined,
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(),
+      speculativePrefetchExecutors: {
+        calendar_read: async () => [{ title: "Should not auto-enable" }],
+      },
+    });
+    await defaultCtrl.createVoice();
+    expect(defaultCtrl.streamingAsrGate()).toBeNull();
+    expect(defaultCtrl.aec3()).toBeNull();
+    expect(defaultCtrl.speculativePrefetcher()).toBeNull();
+    expect(defaultCtrl.streamingCascade()).toBeNull();
+    await defaultCtrl.dispose();
+
     const config = makeConfigStore(
       {
         voice: {
@@ -316,6 +341,10 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
     expect(step1?.prefetchDecision?.allowed).toBe(true);
     expect(step1?.prefetchDecision?.triggered).toBe(true);
     expect(step1?.prefetchDecision?.kind).toBe("calendar_read");
+    // No duplicate prefetch firing per partial: StreamingVoiceCascade runs its prefetcher strictly once!
+    await vi.waitFor(() => expect(prefetchQueries.length).toBeGreaterThanOrEqual(1));
+    await Promise.resolve();
+    expect(prefetchQueries).toHaveLength(1);
 
     // 2. Hesitation ("um...") + 200 ms silence -> SmartTurnV3 holds instead of cutting off
     await controller.processStreamingMicFrame(voiced48k, {
@@ -621,10 +650,33 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
     );
     expect(spoofed.guarded).toBe(true);
 
-    // Explicit barge-in / stopSpeaking synchronously cancels System-1 & revokes turn tokens!
+    // Normal completion (`status: "idle"`) releases turn cleanly with ZERO barge-in corruption!
+    ctrl32.onBrainEvent({ type: "status", state: "idle" });
+    expect(talkerReasoner.getStatus().activeTurns).toBe(0);
+    expect(talkerReasoner.getStatus().bargeInCount).toBe(0);
+    expect(talkerReasoner.talker.activeTurn).toBeNull();
+    // Subsequent Hands-Off toggle on an idle orchestrator must NOT barge-in already-finished turns!
+    talkerReasoner.setHandsOff(true);
+    talkerReasoner.setHandsOff(false);
+    expect(talkerReasoner.getStatus().bargeInCount).toBe(0);
+
+    // Start a second live turn, then explicitly barge-in -> synchronously cancels & revokes turn tokens!
+    listener.options.onUtterance("Check the failing unit test");
+    await vi.waitFor(() => expect(brainSent).toHaveLength(2));
+    expect(talkerReasoner.getStatus().activeTurns).toBe(1);
     ctrl32.stopSpeaking();
-    expect(ctrl32.talkerReasoner()?.getStatus().bargeInCount).toBe(1);
-    expect(ctrl32.talkerReasoner()?.getStatus().activeTurns).toBe(0);
+    expect(talkerReasoner.getStatus().bargeInCount).toBe(1);
+    expect(talkerReasoner.getStatus().activeTurns).toBe(0);
+
+    // Bounded ledger retention: >32 completed turns never grow `turnLedgers` or `turnAborts` unboundedly
+    for (let i = 0; i < 40; i += 1) {
+      talkerReasoner.beginTurn({ turnId: `bulk-turn-${i}` });
+      talkerReasoner.completeTurn(`bulk-turn-${i}`);
+    }
+    expect(talkerReasoner.getStatus().activeTurns).toBe(0);
+    expect(talkerReasoner.getStatus().bargeInCount).toBe(1);
+    expect(talkerReasoner.getLedger("bulk-turn-0")).toBeNull();
+    expect(talkerReasoner.getLedger("bulk-turn-39")).not.toBeNull();
 
     await ctrl32.dispose();
   });
@@ -673,6 +725,10 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
             setListening(v: boolean): void;
             setVoiceLevel(v: number | null): void;
             setHandsOff(v: boolean): void;
+            play(kind: string): void;
+            setActiveWindowDirection(
+              dir: { dx: number; dy: number; windowSeq: number } | null,
+            ): void;
             setSharedAttentionGaze(s: unknown): void;
             applyPeripheralCue(cue: unknown): boolean;
             configureNeuralFaceGesture(opts: Record<string, unknown>): {
@@ -832,14 +888,37 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
         expect(settledOcu?.recommendedRenderHz).toBe(0);
 
         // Fire one rAF tick far past LIVELY_FOR_MS -> stage settles cleanly to 0 Hz (neither rAF nor paceTimer scheduled!)
-        const pendingRaf = [...scheduledRafs.values()].at(-1);
-        scheduledRafs.clear();
-        pendingRaf?.(performance.now() + 20_000);
+        const settleToZeroHz = (offsetMs: number): void => {
+          const raf = [...scheduledRafs.values()].at(-1);
+          scheduledRafs.clear();
+          raf?.(performance.now() + offsetMs);
+        };
+        settleToZeroHz(20_000);
         const loopAtIdle = stage.getRenderLoopStatus();
         expect(loopAtIdle.idleSettled).toBe(true);
         expect(loopAtIdle.recommendedRenderHz).toBe(0);
         expect(loopAtIdle.rafScheduled).toBe(false);
         expect(loopAtIdle.paceTimerActive).toBe(false);
+
+        // Waking from 0 Hz idle settle via `stage.play("nod")` resumes rendering immediately!
+        stage.play("nod");
+        const loopAfterPlay = stage.getRenderLoopStatus();
+        expect(loopAfterPlay.rafScheduled).toBe(true);
+
+        // Settle back to 0 Hz, then wake via `setActiveWindowDirection` even when Hologram is OFF!
+        for (let i = 0; i < 180; i += 1) stage.debugSnapshot();
+        settleToZeroHz(40_000);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
+        expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
+        stage.setActiveWindowDirection({ dx: 0.45, dy: -0.15, windowSeq: 1 });
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(true);
+
+        // Clear active window direction, settle back to 0 Hz, then wake with a live `thinking` turn!
+        stage.setActiveWindowDirection(null);
+        for (let i = 0; i < 180; i += 1) stage.debugSnapshot();
+        settleToZeroHz(60_000);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
+        expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
 
         // Waking with a new thinking turn immediately resumes rendering!
         stage.setThinking(true);

@@ -3199,9 +3199,11 @@ export class Stage {
   /** Updates the purely geometric relative direction `(dx, dy)` toward the active work window. */
   setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
     if (!dir) {
+      const hadDir = this.activeWindowDir !== null;
       this.activeWindowDir = null;
       if (this.oculesicsEnabled && !this.handsOff) {
         this.procedural.setSharedAttentionGaze(null);
+        if (hadDir) this.stir();
       }
       return;
     }
@@ -3209,6 +3211,7 @@ export class Stage {
     const dy = Number.isFinite(dir.dy) ? Math.max(-1, Math.min(1, dir.dy)) : 0;
     const windowSeq = Number.isFinite(dir.windowSeq) ? Math.trunc(dir.windowSeq) : 0;
     this.activeWindowDir = { dx, dy, windowSeq };
+    let updatedOculesics = false;
     if (this.oculesicsEnabled && !this.handsOff && !this.hologramEnabled) {
       this.procedural.setSharedAttentionGaze({
         targetKind: "active_window",
@@ -3216,8 +3219,9 @@ export class Stage {
         dy,
         confidence: 0.8,
       });
+      updatedOculesics = true;
     }
-    if (this.hologramEnabled) this.stir();
+    if (this.hologramEnabled || updatedOculesics) this.stir();
   }
 
   /** Updates purely geometric desktop Window Perching telemetry (zero titles or app names). */
@@ -3926,6 +3930,7 @@ export class Stage {
   play(kind: Gesture): void {
     this.gesture = { kind, startedAt: this.clock };
     this.livelyUntil = performance.now() + GESTURES[kind] * 1000 + LIVELY_FOR_MS;
+    this.stir();
   }
 
   /** Returns the loaded rig format (`"vrm"`, `"mmd"`, `"glb"`, `"sprite2d"`, or `null`). */

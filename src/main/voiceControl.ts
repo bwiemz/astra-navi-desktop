@@ -985,8 +985,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       override?.enabled ??
       (flags.streamingCascade ||
         Boolean(deps.streamingAsrGate) ||
-        Boolean(deps.aec3Options) ||
-        Boolean(deps.speculativePrefetchExecutors));
+        Boolean(deps.aec3Options));
     return {
       enabled,
       inputSampleRate: override?.inputSampleRate ?? REF_SAMPLE_RATE,
@@ -1780,6 +1779,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // System-2 Brain ALWAYS owns tool execution, ToolSequenceGuard, and OutcomeLedger).
     const talkerState = ensureTalkerReasoner();
     if (talkerState.orchestrator && talkerState.eligibility.allowed) {
+      if (activeTalkerTurnId) {
+        talkerState.orchestrator.completeTurn(activeTalkerTurnId);
+        activeTalkerTurnId = null;
+      }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
       const started = talkerState.orchestrator.beginTurn({
@@ -2212,7 +2215,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           decodeWindow:
             deps.streamingDecodeWindow ??
             ((audio16k) => listener?.transcribeWindowIfLoaded(audio16k) ?? Promise.resolve("")),
-          onPartial: (partialEvent) => handleStreamingPartial(partialEvent),
         },
         smartTurn: {
           resourceGovernor: resolveResourceGovernor,
@@ -2478,7 +2480,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         } else {
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
-          activeTalkerTurnId = null;
+          if (activeTalkerTurnId) {
+            activeTalkerReasoner?.completeTurn(activeTalkerTurnId);
+            activeTalkerTurnId = null;
+          }
           if (speakThisReply) speaker?.end();
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;

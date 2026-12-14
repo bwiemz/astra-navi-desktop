@@ -629,6 +629,14 @@ export class System1TalkerChannel {
     return true;
   }
 
+  /** Clears `activeTurnId` on normal turn completion (distinct from barge-in interruption). */
+  finishTurn(turnId?: string): boolean {
+    if (!this.activeTurnId) return false;
+    if (turnId && this.activeTurnId !== turnId) return false;
+    this.activeTurnId = null;
+    return true;
+  }
+
   get activeTurn(): string | null {
     return this.activeTurnId;
   }
@@ -701,6 +709,8 @@ export interface TalkerReasonerOrchestratorOptions {
  *   tool, records the result in an authoritative `OutcomeLedger`, streams a verified prefill chunk
  *   to System-1, and verifies System-1's final spoken reply against `OutcomeLedger` receipts!
  */
+const MAX_TURN_LEDGERS = 32;
+
 export class TalkerReasonerOrchestrator {
   private eligibilityOptions: TalkerReasonerEligibilityOptions;
   readonly sequenceGuard: ToolSequenceGuard;
@@ -784,6 +794,7 @@ export class TalkerReasonerOrchestrator {
     if (!this.turnLedgers.has(params.turnId)) {
       this.turnLedgers.set(params.turnId, new OutcomeLedger());
     }
+    this.pruneTurnLedgers();
     const backchannel = this.talker.emitBackchannel(params.turnId, params.backchannelText);
     return { eligibility, backchannel };
   }
@@ -1058,6 +1069,19 @@ export class TalkerReasonerOrchestrator {
     return base;
   }
 
+  /**
+   * Completes a turn cleanly without treating it as a barge-in: releases `turnAborts`, clears
+   * System-1 active turn state, revokes any unused delegation tokens for the finished turn, and
+   * enforces the bounded `turnLedgers` retention window so memory never grows unboundedly.
+   */
+  completeTurn(turnId: string): boolean {
+    const existed = this.turnAborts.delete(turnId);
+    this.talker.finishTurn(turnId);
+    this.tokenAuthority.revokeTurn(turnId);
+    this.pruneTurnLedgers();
+    return existed;
+  }
+
   /** Synchronously cancels System-1 speech, aborts System-2 tool execution, and revokes turn tokens. */
   bargeIn(turnId: string): boolean {
     this.bargeInCount += 1;
@@ -1067,8 +1091,11 @@ export class TalkerReasonerOrchestrator {
     if (ctrl && !ctrl.signal.aborted) {
       ctrl.abort();
       this.turnAborts.delete(turnId);
+      this.pruneTurnLedgers();
       return true;
     }
+    this.turnAborts.delete(turnId);
+    this.pruneTurnLedgers();
     return talked;
   }
 
@@ -1108,7 +1135,26 @@ export class TalkerReasonerOrchestrator {
     if (!ledger) {
       ledger = new OutcomeLedger();
       this.turnLedgers.set(turnId, ledger);
+      this.pruneTurnLedgers();
     }
     return ledger;
+  }
+
+  private pruneTurnLedgers(): void {
+    while (this.turnLedgers.size > MAX_TURN_LEDGERS) {
+      let evicted = false;
+      for (const id of this.turnLedgers.keys()) {
+        if (!this.turnAborts.has(id)) {
+          this.turnLedgers.delete(id);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = this.turnLedgers.keys().next().value;
+        if (!oldest) break;
+        this.turnLedgers.delete(oldest);
+      }
+    }
   }
 }
