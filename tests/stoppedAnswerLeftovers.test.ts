@@ -494,8 +494,8 @@ describe("a call his edit cut off does not count for the edit's turn", () => {
     ).savedTasks;
     // Not one of the edit's calls: no job she offers to save is built from it...
     expect(journal.entries().map((entry) => entry.tool)).not.toContain(TOOLS.calculate);
-    // ...and the outside text it brought in is still known to have come in.
-    expect(journal.foreignTaintSources()).toContain("unattributed:outsideText");
+    // ...and the outside text it brought in is still known to have come in, from it.
+    expect(journal.foreignTaintSources()).toContain(TOOLS.calculate);
     await rig.brain.dispose();
   });
 });

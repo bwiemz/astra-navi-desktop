@@ -3602,19 +3602,18 @@ export class Brain {
                 try {
                   result = await origHandler(params as never);
                 } catch (error) {
-                  if (this.isBeingWritten(signal)) {
-                    this.savedTasks.record({
-                      tool: toolName,
-                      args: params,
-                      ok: false,
-                      asked: false,
-                      before: latchesBefore,
-                      after: this.currentLatchState(),
-                      notedOutside: this.outsideNotes > notesBefore,
-                    });
-                  } else {
-                    this.savedTasks.noteLatches(this.currentLatchState());
-                  }
+                  const failedCall = {
+                    tool: toolName,
+                    args: params,
+                    ok: false,
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                  };
+                  // Back after his edit cut it off: filed under no request (see below).
+                  if (this.isBeingWritten(signal)) this.savedTasks.record(failedCall);
+                  else this.savedTasks.noteUnfiled(failedCall);
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, undefined);
                   throw error;
                 } finally {
@@ -3632,8 +3631,20 @@ export class Brain {
                 }
                 // Back after his edit cut it off, it is none of the edit's calls: no job she
                 // offers to save is built from it. What it let in is still known to have come in.
+                // It wrote no trace record (see `traced`), so it is judged by how it reads.
                 if (!this.isBeingWritten(signal)) {
-                  this.savedTasks.noteLatches(this.currentLatchState());
+                  this.savedTasks.noteUnfiled({
+                    tool: toolName,
+                    args: params,
+                    ok: typeof result === "string" && !looksLikeFailedResult(result),
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                    ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
+                      ? { ownMachine: true }
+                      : {}),
+                  });
                 } else {
                   const tracedNow =
                     this.tracedCalls.length > tracedBefore
