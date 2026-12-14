@@ -622,6 +622,27 @@ describe("the desktop host over a link", () => {
     expect(link.reports).toEqual([]);
   });
 
+  it("reads the limit fresh before each try: lowered during try 3, the job stops at 3 (line 260)", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.rebuildHeals = false;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    // Hinted 25 s in, so the minute's settings read falls before try 3 and none falls between
+    // try 3 and the next limit check: only a fresh read can see the change.
+    await pass(clock, 25_000);
+    const atTry = (n: number) => (r: JournalRecord) => r.t === "attempt-start" && r.n === n;
+    host.hint("voice-error");
+    const third = await drive(clock, link.recorded(atTry(3)));
+    link.state.maxAttempts = 3;
+    const end = await drive(clock, link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "gave_up" });
+    expect(link.records.filter(isT("attempt-start"))).toHaveLength(3);
+    expect(third.at).toBeGreaterThan(START_MS + 60_000);
+  });
+
   it("never writes host-stop for a run whose host-start never landed", async () => {
     // Else the last run's open attempts would read as a clean end, and a crash would never bar.
     const clock = new FakeRepairClock(START_MS);

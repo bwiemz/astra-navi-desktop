@@ -220,9 +220,12 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
     host: "desktop",
     journal,
     clock,
-    maxAttempts: () => {
-      if (last === null) throw new Error("The daemon has not said how many attempts to make.");
-      return last.maxAttempts;
+    // Read fresh before each try, not from the minute's settings read: a limit he lowers during
+    // a job holds at the next try. Unanswered, the supervisor keeps its last good limit.
+    maxAttempts: async () => {
+      const now = await state();
+      if (now === null) throw new Error("The daemon has not said how many attempts to make.");
+      return now.maxAttempts;
     },
     gpuFree: async () => (await state())?.gpuFree === true,
     // 8B-1: voice and hearing repairs wait while her brain holds its work for his words (as this
