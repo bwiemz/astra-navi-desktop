@@ -85,6 +85,14 @@ export type SupervisorOptions = {
   onOutcome?: (job: RepairJob) => void;
 };
 
+/** A job from the journal, as far as the quiet rule reads it (`seedGiveUps`). */
+export type PastJob = {
+  target: string;
+  host: string;
+  outcome: string | null;
+  endedAt: number | null;
+};
+
 /** What may start a repair. It carries a kind and a name, never a message, argument or result. */
 export type RepairHint = {
   kind:
@@ -281,6 +289,22 @@ export class RepairSupervisor {
     if (job === undefined) return;
     this.cancelLatch.set(key, this.opts.clock.now());
     job.controller.abort();
+  }
+
+  /**
+   * Seeds the quiet rule from the journal at start (Minor 1): a give-up of this host's in the last
+   * 24 hours, from before a restart, keeps the next one for that part from being spoken again.
+   * Only the quiet rule: the give-up latch itself lifts with a restart (spec). It only ever moves
+   * a part's last give-up later, so a seed that lands late never undoes one made since.
+   */
+  seedGiveUps(jobs: readonly PastJob[]): void {
+    const now = this.opts.clock.now();
+    for (const { target, host, outcome, endedAt } of jobs) {
+      if (host !== this.opts.host || outcome !== "gave_up" || endedAt === null) continue;
+      if (now - endedAt > QUIET_WINDOW_MS) continue;
+      const before = this.lastGaveUp.get(target);
+      if (before === undefined || endedAt > before) this.lastGaveUp.set(target, endedAt);
+    }
   }
 
   state(): { jobs: RepairJob[]; givenUp: string[] } {

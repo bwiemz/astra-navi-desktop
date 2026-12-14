@@ -9,7 +9,11 @@ import { ConfigSchema } from "../src/core/config.ts";
 import { Initiative } from "../src/core/initiative.ts";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { SealedLog } from "../src/core/sealedFile.ts";
-import type { JournalRecord, RepairJob } from "../src/core/selfRepair/journal.ts";
+import {
+  RepairJournal,
+  type JournalRecord,
+  type RepairJob,
+} from "../src/core/selfRepair/journal.ts";
 import type { TargetId } from "../src/core/selfRepair/labels.ts";
 import {
   codeFixAside,
@@ -424,6 +428,38 @@ describe("where a give-up is reported", () => {
     expect(jobs.at(-1)?.quiet).toBe(true);
     expect(rig.notices).toHaveLength(2);
     expect(rig.raised).toHaveLength(1);
+  });
+
+  it("a give-up from before a restart, in the journal, keeps the next one shown, not raised (Minor 1)", async () => {
+    const rig = await notesRig();
+    // The last run gave up on Notes two hours ago, then the daemon restarted.
+    const before = new RepairJournal(join(rig.dir, "repairs.jsonl"));
+    await before.useEncryptedStore(rig.enc);
+    const at = rig.clock.now() - 2 * HOUR;
+    const signature = { target: "mcp:notes", errorClass: "exit" as const };
+    await before.append({ t: "host-start", host: "daemon", at: at - 60_000 });
+    await before.append({
+      t: "job-start",
+      jobId: "earlier",
+      target: "mcp:notes",
+      signature,
+      hintKind: "tool-failed",
+      host: "daemon",
+      at: at - 60_000,
+    });
+    await before.append({
+      t: "job-end",
+      jobId: "earlier",
+      outcome: "gave_up",
+      fixThatWorked: null,
+      at,
+    });
+    await before.append({ t: "host-stop", host: "daemon", at });
+    await before.whenSaved();
+    const job = await giveUp(rig, brokenPart(NOTES));
+    expect(job.quiet).toBe(true);
+    expect(rig.notices).toHaveLength(1);
+    expect(rig.raised).toEqual([]);
   });
 
   it("Q3: during a game the notice goes out at once, and Initiative is still raised to hold it", async () => {

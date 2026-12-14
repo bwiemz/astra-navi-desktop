@@ -14,6 +14,7 @@ import type { FailureSignature } from "../core/selfRepair/signature.ts";
 import {
   GATE_RECHECK_MS,
   RepairSupervisor,
+  type PastJob,
   type RepairJournalLike,
   type RepairTarget,
 } from "../core/selfRepair/supervisor.ts";
@@ -38,6 +39,8 @@ export interface DaemonRepairLink {
   hostState(): Promise<RepairHostState>;
   fixStats(sig: FailureSignature): Promise<FixStats>;
   barred(sig: FailureSignature): Promise<Set<string>>;
+  /** The jobs in the daemon's journal, as far as the quiet rule reads them (Minor 1). */
+  pastJobs(): Promise<PastJob[]>;
 }
 
 type RpcCall = (method: string, params: Record<string, unknown>) => Promise<unknown>;
@@ -54,6 +57,13 @@ const fixStatsSchema = z.array(
   z.tuple([z.string(), z.object({ verified: z.number(), failedInARow: z.number() })]),
 );
 const barredSchema = z.array(z.string());
+const pastJobSchema = z.object({
+  target: z.string(),
+  host: z.string(),
+  outcome: z.string().nullable(),
+  endedAt: z.number().nullable(),
+});
+const listedSchema = z.object({ jobs: z.array(z.unknown()) });
 
 function rpcLink(call: RpcCall): DaemonRepairLink {
   return {
@@ -68,6 +78,14 @@ function rpcLink(call: RpcCall): DaemonRepairLink {
       new Map(fixStatsSchema.parse(await call("repair.fixStats", { signature }))),
     barred: async (signature) =>
       new Set(barredSchema.parse(await call("repair.barred", { signature }))),
+    pastJobs: async () => {
+      const { jobs } = listedSchema.parse(await call("repair.list", {}));
+      // A job this app cannot read (a daemon of another version) is left out, not the rest.
+      return jobs.flatMap((job) => {
+        const parsed = pastJobSchema.safeParse(job);
+        return parsed.success ? [parsed.data] : [];
+      });
+    },
   };
 }
 
@@ -282,6 +300,18 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
     win?.on("session-end", onSessionEnd);
   };
 
+  /** Minor 1: a give-up from before the app restarted keeps the next one quiet for 24 hours. */
+  const seedQuietRule = async (): Promise<void> => {
+    try {
+      supervisor.seedGiveUps(await link.pastJobs());
+    } catch (error) {
+      console.warn(
+        "[self-repair] the desktop could not read past repairs, so a give-up from before it restarted may be said again:",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  };
+
   /** Starts the run, then matches targets and the poll to his settings. */
   const reconcile = async (): Promise<void> => {
     if (stopped) return;
@@ -297,6 +327,9 @@ export function createDesktopSelfRepair(deps: DesktopSelfRepairDeps): DesktopSel
         // The daemon is not answering yet: tried again on the next tick.
         return;
       }
+      // Not waited for: a give-up takes a whole ladder of tries, and a read that never answers
+      // must not hold up the run. A seed that lands late never undoes a give-up made since.
+      void seedQuietRule();
     }
     if (stopped) return;
     if (now?.enabled === true) {

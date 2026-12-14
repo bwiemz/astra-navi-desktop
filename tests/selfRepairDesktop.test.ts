@@ -18,6 +18,7 @@ import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import type { JournalRecord, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport } from "../src/core/selfRepair/report.ts";
 import type { ErrorClass, FailureSignature } from "../src/core/selfRepair/signature.ts";
+import type { PastJob } from "../src/core/selfRepair/supervisor.ts";
 import { TEST_PHRASE } from "../src/core/selfRepair/targets/voiceAndHearing.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
@@ -62,6 +63,7 @@ const ENABLED: RepairHostState = {
   held: false,
 };
 const VOICE_CHECK = "a test phrase made in memory";
+const HOUR = 3_600_000;
 const HEARD_CHECK = "it heard a test phrase";
 const UNREACHABLE = "The daemon is not running.";
 
@@ -111,6 +113,8 @@ class WatchedLink implements DaemonRepairLink {
   readonly records: JournalRecord[] = [];
   readonly refused: unknown[] = [];
   readonly reports: RepairJob[] = [];
+  /** The daemon's journal, as `pastJobs` reads it, when there is no `inner` link. */
+  past: PastJob[] = [];
   state: RepairHostState = { ...ENABLED };
   /** Every call fails, as when the daemon cannot be reached. */
   down = false;
@@ -175,6 +179,11 @@ class WatchedLink implements DaemonRepairLink {
   async barred(sig: FailureSignature): Promise<Set<string>> {
     if (this.down) throw new Error(UNREACHABLE);
     return this.inner === null ? new Set() : this.inner.barred(sig);
+  }
+
+  async pastJobs(): Promise<PastJob[]> {
+    if (this.down) throw new Error(UNREACHABLE);
+    return this.inner === null ? [...this.past] : this.inner.pastJobs();
   }
 
   /** The first record `match` accepts, already sent or still to come. */
@@ -764,6 +773,34 @@ describe("the desktop host over the daemon's own self-repair RPCs", () => {
     expect(link.refused).toEqual([]);
     expect(link.records.at(-1)).toMatchObject({ t: "host-stop", host: "desktop" });
     expect(notices).toEqual([]);
+  });
+
+  it("a give-up from before the app restarted keeps the next one quiet, read from the daemon (Minor 1)", async () => {
+    const rig = await makeRig();
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await rig.start();
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.rebuildHeals = false;
+    const invokeRpc = (method: string, params = {}): Promise<unknown> => rig.rpc(method, params);
+    const giveUpOnce = async (): Promise<JournalRecord> => {
+      const link = new WatchedLink(embeddedLink({ invokeRpc }));
+      const { host } = makeHost(voice, link, rig.clock);
+      await driveUntil(rig, started(link));
+      const ended = link.recorded(isT("job-end"));
+      host.hint("voice-error");
+      const end = await driveUntil(rig, ended);
+      // The app closes.
+      await host.stop();
+      expect(link.refused).toEqual([]);
+      return end;
+    };
+    const first = await giveUpOnce();
+    await rig.clock.advance(HOUR);
+    const second = await giveUpOnce();
+    expect(first).toMatchObject({ outcome: "gave_up" });
+    expect(first).not.toHaveProperty("quiet");
+    expect(second).toMatchObject({ outcome: "gave_up", quiet: true });
   });
 });
 

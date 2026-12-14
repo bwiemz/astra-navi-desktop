@@ -704,6 +704,56 @@ describe("give-up", () => {
   });
 });
 
+describe("the quiet rule across a restart (Minor 1)", () => {
+  const failingAt = (serverId: string): FakeTarget => {
+    const t = makeTarget({ kind: "mcp", serverId }, (x) => [recFix(x, "a")]);
+    t.verifyOk = false;
+    return t;
+  };
+
+  it("a give-up of this host's in the last 24 h, seeded from the journal, keeps the next one quiet", async () => {
+    const { sup, clock, outcomes } = setup({ maxAttempts: () => 3 });
+    const now = clock.now();
+    sup.seedGiveUps([
+      { target: "mcp:a", host: "daemon", outcome: "gave_up", endedAt: now - 2 * HOUR },
+      // Another host's give-up, an older one, one still running and one that was fixed: not.
+      { target: "mcp:b", host: "desktop", outcome: "gave_up", endedAt: now - HOUR },
+      { target: "mcp:c", host: "daemon", outcome: "gave_up", endedAt: now - 25 * HOUR },
+      { target: "mcp:d", host: "daemon", outcome: null, endedAt: null },
+      { target: "mcp:e", host: "daemon", outcome: "fixed", endedAt: now - HOUR },
+    ]);
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      sup.addTarget(failingAt(id));
+      sup.hint({ kind: "tool-failed", target: { kind: "mcp", serverId: id } });
+    }
+    await settled(clock);
+    const quiet = Object.fromEntries(outcomes.map((j) => [j.target, j.quiet === true]));
+    expect(quiet).toEqual({
+      "mcp:a": true,
+      "mcp:b": false,
+      "mcp:c": false,
+      "mcp:d": false,
+      "mcp:e": false,
+    });
+  });
+
+  it("a seed that lands late never undoes a give-up made since", async () => {
+    const { sup, clock, outcomes } = setup({ maxAttempts: () => 3 });
+    sup.addTarget(failingAt("a"));
+    sup.hint(HINT_A);
+    await settled(clock);
+    const madeAt = outcomes[0]?.endedAt ?? 0;
+    // An older give-up, read late: the newer one still decides.
+    sup.seedGiveUps([
+      { target: "mcp:a", host: "daemon", outcome: "gave_up", endedAt: madeAt - 23 * HOUR },
+    ]);
+    await clock.advance(23 * HOUR);
+    sup.hint(HINT_A);
+    await settled(clock);
+    expect(outcomes.map((j) => j.quiet)).toEqual([undefined, true]);
+  });
+});
+
 describe("removed, cancelled, state", () => {
   it("removeTarget mid-repair ends cancelled and onOutcome still hears it", async () => {
     const { sup, clock, outcomes } = setup();

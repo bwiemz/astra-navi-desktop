@@ -638,6 +638,7 @@ export function registerSelfRepairSubsystem(
       await journal.recoverOpenAttempts();
       await journal.trim(KEPT_JOBS);
       await refreshJobs();
+      supervisor.seedGiveUps(jobs);
       daemon.getBrain()?.setRepairHints(sink);
       unsubscribe.push(
         deps.voiceAudio.repair.onError((kind) => hint({ kind })),
