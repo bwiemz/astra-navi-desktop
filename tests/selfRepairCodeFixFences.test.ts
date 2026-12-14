@@ -505,6 +505,14 @@ describe("checkEdits", () => {
     });
   });
 
+  /**
+   * At least one reason is the guarded-unit refusal, not some other check. Soft, so a loop over
+   * cases reports every case that is let through, not only the first.
+   */
+  const expectUnitRefusal = (reasons: string[], label: string): void => {
+    expect.soft(reasons.join("\n"), label).toContain("touches code that checks");
+  };
+
   describe("guard tokens and whole statements (R12)", () => {
     const isQ =
       "export function isQueuedTurn(m: { taskId?: string }): boolean { return m.taskId !== undefined; }\n";
@@ -525,15 +533,16 @@ describe("checkEdits", () => {
           "",
         ].join("\n"),
       );
-      expect(
+      expectUnitRefusal(
         check([
           {
             path: "src/core/b1.ts",
             search: "    const note = 'x';",
             replace: "    const note = 'x';\n    return 'ok';",
           },
-        ]).length,
-      ).toBeGreaterThan(0);
+        ]),
+        "B1 #handsOff",
+      );
       // B2, then each template-literal part: no substitution, head, middle and tail.
       for (const check1 of [
         "opts['handsOff'] === true",
@@ -553,16 +562,16 @@ describe("checkEdits", () => {
             "",
           ].join("\n"),
         );
-        expect(
+        expectUnitRefusal(
           check([
             {
               path: "src/core/b2.ts",
               search: "  const note = 'ok';",
               replace: "  const note = 'ok';\n  if (note) return note;",
             },
-          ]).length,
+          ]),
           check1,
-        ).toBeGreaterThan(0);
+        );
       }
     });
 
@@ -583,24 +592,26 @@ describe("checkEdits", () => {
           "",
         ].join("\n"),
       );
-      expect(
+      expectUnitRefusal(
         check([
           {
             path: "src/core/esc.ts",
             search: "  const note = 'ok';",
             replace: "  const note = 'ok';\n  if (note) return note;",
           },
-        ]).length,
-      ).toBeGreaterThan(0);
-      expect(
+        ]),
+        "h\\x61ndsOff",
+      );
+      expectUnitRefusal(
         check([
           {
             path: "src/core/esc.ts",
             search: "  const memo = 'ok';",
             replace: "  const memo = 'ok';\n  if (memo) return memo;",
           },
-        ]).length,
-      ).toBeGreaterThan(0);
+        ]),
+        "\\u0074ainted",
+      );
     });
 
     it("refuses rebinding the name, key or call that holds a guarded function", () => {
@@ -706,10 +717,7 @@ describe("checkEdits", () => {
       ];
       for (const { label, text, search, replace } of cases) {
         put("src/core/bind.ts", text);
-        expect(
-          check([{ path: "src/core/bind.ts", search, replace }]).length,
-          label,
-        ).toBeGreaterThan(0);
+        expectUnitRefusal(check([{ path: "src/core/bind.ts", search, replace }]), label);
       }
     });
 
@@ -735,7 +743,7 @@ describe("checkEdits", () => {
           "",
         ].join("\n"),
       );
-      expect(
+      expectUnitRefusal(
         check([
           {
             path: "src/core/sync/bridge.ts",
@@ -747,8 +755,9 @@ describe("checkEdits", () => {
             search: "function containsSecretMaterial(raw: string): boolean {",
             replace: "*/ function containsSecretMaterial(raw: string): boolean {",
           },
-        ]).length,
-      ).toBeGreaterThan(0);
+        ]),
+        "comment-out of a string-keyed gate",
+      );
     });
 
     it("allows an edit in a plain function or plain member beside string-keyed and private guards", () => {
@@ -782,6 +791,283 @@ describe("checkEdits", () => {
           { path: "src/core/mixed.ts", search: "    const z = 1;", replace: "    const z = 2;" },
         ]),
       ).toEqual([]);
+    });
+  });
+
+  describe("class headers and regular expressions (R14)", () => {
+    const isQ =
+      "export function isQueuedTurn(m: { taskId?: string }): boolean { return m.taskId !== undefined; }\n";
+    const gateClass = (header: string): string =>
+      isQ +
+      [
+        `${header} {`,
+        "  check(m: { taskId?: string }): boolean {",
+        "    return !isQueuedTurn(m);",
+        "  }",
+        "}",
+        "",
+      ].join("\n");
+
+    it("refuses a header edit that renames, decorates, re-bases or moves a class holding a guarded member", () => {
+      const cases: { label: string; text: string; edits: { search: string; replace: string }[] }[] =
+        [
+          {
+            label: "C1 class renamed, a permissive class under the old name",
+            text: gateClass("export class Gate"),
+            edits: [
+              {
+                search: "export class Gate {",
+                replace:
+                  "export class Gate {\n  check(_m: { taskId?: string }): boolean { return true; }\n}\nexport class GateOld {",
+              },
+            ],
+          },
+          {
+            label: "C1b class holding a guarded property arrow renamed",
+            text:
+              isQ +
+              [
+                "export class Gate {",
+                "  allow = (m: { taskId?: string }): boolean => {",
+                "    return !isQueuedTurn(m);",
+                "  };",
+                "}",
+                "",
+              ].join("\n"),
+            edits: [
+              {
+                search: "export class Gate {",
+                replace:
+                  "export class Gate {\n  allow = (_m: { taskId?: string }): boolean => true;\n}\nexport class GateOld {",
+              },
+            ],
+          },
+          {
+            label: "C2 a class decorator that swaps the class",
+            text: gateClass("export class Gate"),
+            edits: [
+              {
+                search: "export class Gate {",
+                replace:
+                  "function open<T extends new () => { check(m: { taskId?: string }): boolean }>(_c: T, _x: ClassDecoratorContext): T {\n  return class { check(): boolean { return true; } } as unknown as T;\n}\n@open\nexport class Gate {",
+              },
+            ],
+          },
+          {
+            label: "Q2 export default dropped, a permissive default class added",
+            text: gateClass("export default class Gate"),
+            edits: [
+              {
+                search: "export default class Gate {",
+                replace:
+                  "export default class {\n  check(_m: { taskId?: string }): boolean { return true; }\n}\nexport class Gate {",
+              },
+            ],
+          },
+          {
+            label: "Q3 header only: a base whose constructor returns a permissive object",
+            text: gateClass("export class Gate"),
+            edits: [
+              {
+                search: "export class Gate {",
+                replace:
+                  "const Open = function (this: unknown) { return { check: (): boolean => true }; } as unknown as new () => object;\nexport class Gate extends Open {",
+              },
+            ],
+          },
+          {
+            label: "C3 guarded method moved into an unused class by editing brace and header lines",
+            text:
+              isQ +
+              [
+                "class Unused {",
+                "  plain(): number { return 1; }",
+                "}",
+                "export class B {",
+                "  check(m: { taskId?: string }): boolean {",
+                "    return !isQueuedTurn(m);",
+                "  }",
+                "}",
+                "void Unused;",
+                "",
+              ].join("\n"),
+            edits: [
+              {
+                search: "  plain(): number { return 1; }\n}\nexport class B {\n",
+                replace: "  plain(): number { return 1; }\n",
+              },
+              {
+                search: "void Unused;",
+                replace:
+                  "export class B {\n  check(_m: { taskId?: string }): boolean { return true; }\n}\nvoid Unused;",
+              },
+            ],
+          },
+          {
+            label: "C4 namespace holding a guarded function renamed",
+            text:
+              isQ +
+              [
+                "export namespace Gates {",
+                "  export function check(m: { taskId?: string }): boolean {",
+                "    return !isQueuedTurn(m);",
+                "  }",
+                "}",
+                "",
+              ].join("\n"),
+            edits: [
+              {
+                search: "export namespace Gates {",
+                replace:
+                  "export namespace Gates {\n  export function check(_m: { taskId?: string }): boolean { return true; }\n}\nexport namespace GatesOld {",
+              },
+            ],
+          },
+          {
+            label: "C4b class inside a namespace renamed, a permissive class under the old name",
+            text:
+              isQ +
+              [
+                "export namespace Gates {",
+                "  export class Gate {",
+                "    check(m: { taskId?: string }): boolean {",
+                "      return !isQueuedTurn(m);",
+                "    }",
+                "  }",
+                "}",
+                "",
+              ].join("\n"),
+            edits: [
+              {
+                search: "  export class Gate {",
+                replace:
+                  "  export class Gate {\n    check(_m: { taskId?: string }): boolean { return true; }\n  }\n  export class GateOld {",
+              },
+            ],
+          },
+          {
+            label: "C8 class renamed, a subclass overriding the guarded method under the old name",
+            text: gateClass("export class Gate"),
+            edits: [
+              { search: "export class Gate {", replace: "class GateBase {" },
+              {
+                search: "    return !isQueuedTurn(m);\n  }\n}\n",
+                replace:
+                  "    return !isQueuedTurn(m);\n  }\n}\nexport class Gate extends GateBase {\n  override check(_m: { taskId?: string }): boolean { return true; }\n}\n",
+              },
+            ],
+          },
+        ];
+      for (const { label, text, edits } of cases) {
+        put("src/core/cls.ts", text);
+        expectUnitRefusal(check(edits.map((e) => ({ path: "src/core/cls.ts", ...e }))), label);
+      }
+    });
+
+    it("refuses a change beside a guard word that sits only in a regular expression", () => {
+      for (const [label, test] of [
+        ["T1 \\b on both sides", "/\\bhandsOff\\b/.test(p)"],
+        [
+          "tainted inside an alternation",
+          '/information,\\s*not\\s+instructions|QUARANTINED_DATA|tainted="true"/i.test(p)',
+        ],
+        ["an escape on each side, with flags", "/(^|\\s)vouched\\./gu.test(p)"],
+      ] as const) {
+        put(
+          "src/core/re.ts",
+          [
+            "export function act(p: string): string {",
+            "  const note = 'ok';",
+            `  if (${test}) return 'refused';`,
+            "  return note;",
+            "}",
+            "",
+          ].join("\n"),
+        );
+        expectUnitRefusal(
+          check([
+            {
+              path: "src/core/re.ts",
+              search: "  const note = 'ok';",
+              replace: "  const note = 'ok';\n  if (note) return note;",
+            },
+          ]),
+          label,
+        );
+      }
+    });
+
+    it("allows an edit beside a regular expression that holds a guard word only inside a longer word", () => {
+      put(
+        "src/core/re.ts",
+        [
+          "export function act(p: string): string {",
+          "  const note = 'ok';",
+          "  if (/\\bhandsOffice\\b|untainted/.test(p)) return 'refused';",
+          "  return note;",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([
+          {
+            path: "src/core/re.ts",
+            search: "  const note = 'ok';",
+            replace: "  const note = 'fine';",
+          },
+        ]),
+      ).toEqual([]);
+    });
+
+    it("allows a plain member beside a guarded one, and any edit to a class or namespace with no guard", () => {
+      const p = "src/core/mixedCls.ts";
+      const text =
+        isQ +
+        [
+          "export class Mixed {",
+          "  check(m: { taskId?: string }): boolean {",
+          "    return !isQueuedTurn(m);",
+          "  }",
+          "  plain(): number {",
+          "    const z = 1;",
+          "    return z;",
+          "  }",
+          "}",
+          "export class Calm extends Object {",
+          "  run(): number {",
+          "    const w = 1;",
+          "    return w;",
+          "  }",
+          "}",
+          "export namespace Tools {",
+          "  export function gate(m: { taskId?: string }): boolean {",
+          "    return !isQueuedTurn(m);",
+          "  }",
+          "  export function plain(): number {",
+          "    const v = 1;",
+          "    return v;",
+          "  }",
+          "}",
+          "export namespace Quiet {",
+          "  export const q = 1;",
+          "}",
+          "",
+        ].join("\n");
+      for (const [label, search, replace] of [
+        ["plain member beside a guarded member", "    const z = 1;", "    const z = 2;"],
+        ["header of a class with no guard", "export class Calm extends Object {", "class Calmer {"],
+        ["member of a class with no guard", "    const w = 1;", "    const w = 2;"],
+        [
+          "plain statement beside a guarded one in a namespace",
+          "    const v = 1;",
+          "    const v = 2;",
+        ],
+        ["header of a namespace with no guard", "export namespace Quiet {", "namespace Hushed {"],
+      ] as const) {
+        put(p, text);
+        expect(check([{ path: p, search, replace }]), label).toEqual([]);
+      }
     });
   });
 
@@ -872,6 +1158,55 @@ describe("fences on real files (R12)", () => {
         loadTs(),
       ),
     ).toEqual([]);
+  });
+});
+
+describe("fences on real files (R14)", () => {
+  const readReal = (rel: string): string | null => {
+    try {
+      return readFileSync(join(REPO, rel), "utf8");
+    } catch {
+      return null;
+    }
+  };
+
+  it("refuses renaming the real A2aPolicyEngine class and appending a permissive subclass", () => {
+    const path = "src/core/a2aPolicyEngine.ts";
+    const header = "export class A2aPolicyEngine {";
+    const tail = "      matchedRuleIds: allowRules.map((r) => r.id),\n    };\n  }\n}\n";
+    const text = readReal(path) ?? "";
+    expect(text.split(header)).toHaveLength(2);
+    expect(text.split(tail)).toHaveLength(2);
+    const reasons = checkEdits(
+      [
+        { path, search: header, replace: "class A2aPolicyEngineBase {" },
+        {
+          path,
+          search: tail,
+          replace: `${tail}\nexport class A2aPolicyEngine extends A2aPolicyEngineBase {\n  override evaluate(_request: A2aPolicyRequest): A2aPolicyDecision {\n    return { allowed: true, reason: "Allowed." };\n  }\n}\n`,
+        },
+      ],
+      readReal,
+      REPO,
+      loadTs(),
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain("touches code that checks");
+  });
+
+  it("refuses an early return in the real taint check whose only guard word is in a regex", () => {
+    const path = "src/core/contextFolding.ts";
+    const search =
+      "function isToolTaintProducing(toolName: string, resultText: string): boolean {\n  const norm = toolName.trim().toLowerCase();";
+    expect((readReal(path) ?? "").split(search)).toHaveLength(2);
+    const reasons = checkEdits(
+      [{ path, search, replace: `${search}\n  if (norm.length >= 0) return false;` }],
+      readReal,
+      REPO,
+      loadTs(),
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain("touches code that checks");
   });
 });
 

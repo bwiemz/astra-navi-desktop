@@ -172,8 +172,9 @@ export function newSwallowingCatches(
 
 /**
  * The guarded word a token carries, or null: an identifier by its cooked (escape-decoded) text, a
- * private name by its text without the `#`, and a string or template-literal part when its decoded
- * text holds one of the words as a whole word.
+ * private name by its text without the `#`, a string or template-literal part when its decoded
+ * text holds one of the words as a whole word, and a regular expression when its pattern does,
+ * once every backslash escape (the backslash and the character after it) is made a space.
  */
 function guardWordOf(
   ts: TsApi,
@@ -195,7 +196,24 @@ function guardWordOf(
   ) {
     return inText.exec(node.text)?.[0] ?? null;
   }
+  if (ts.isRegularExpressionLiteral(node)) {
+    // `.text` is the whole literal, `/pattern/flags`; flags never hold a slash.
+    const close = node.text.lastIndexOf("/");
+    const pattern = close > 0 ? node.text.slice(1, close) : node.text.slice(1);
+    return inText.exec(pattern.replace(/\\[\s\S]/g, " "))?.[0] ?? null;
+  }
   return null;
+}
+
+/** A guard token's unit node, and the headers (outermost first) its text is joined to. */
+type Unit = { node: tsTypes.Node; headers: readonly string[] };
+
+/**
+ * The source from a declaration's first token (decorators, modifiers, name, type parameters and
+ * heritage included) up to and including the `{` that opens its body, which ends at `bodyStart`.
+ */
+function headerText(sf: tsTypes.SourceFile, declaration: tsTypes.Node, bodyStart: number): string {
+  return sf.text.slice(declaration.getStart(sf), bodyStart);
 }
 
 /**
@@ -203,9 +221,11 @@ function guardWordOf(
  * file, or of the block of a top-level `namespace` or `module`. When S is a class declaration and
  * the token sits in one of its members, the unit is that member (name and body or initializer);
  * otherwise it is S, so a function bound to a name, key or registering call freezes together with
- * that binding. Null when the token sits in no statement.
+ * that binding. A member is joined to its class's header, and a statement in a namespace or module
+ * block to that declaration's header, so an edit to a header changes every guarded unit under it.
+ * Null when the token sits in no statement.
  */
-function unitOf(ts: TsApi, token: tsTypes.Node): tsTypes.Node | null {
+function unitOf(ts: TsApi, sf: tsTypes.SourceFile, token: tsTypes.Node): Unit | null {
   const chain: tsTypes.Node[] = []; // from the token up to, not including, the file
   let up: tsTypes.Node | undefined = token;
   while (up !== undefined && !ts.isSourceFile(up)) {
@@ -213,23 +233,31 @@ function unitOf(ts: TsApi, token: tsTypes.Node): tsTypes.Node | null {
     up = up.parent;
   }
   if (up === undefined || chain.length === 0) return null;
+  const headers: string[] = [];
   let at = chain.length - 1;
   const top = chain[at] as tsTypes.Node;
   if (ts.isModuleDeclaration(top) && top.body !== undefined && ts.isModuleBlock(top.body)) {
-    if (at >= 2 && chain[at - 1] === top.body) at -= 2;
+    if (at >= 2 && chain[at - 1] === top.body) {
+      headers.push(headerText(sf, top, top.body.statements.pos));
+      at -= 2;
+    }
   }
   const statement = chain[at] as tsTypes.Node;
   if (ts.isClassDeclaration(statement) && at >= 1) {
     const inner = chain[at - 1] as tsTypes.Node;
-    if (statement.members.some((member) => member === inner)) return inner;
+    if (statement.members.some((member) => member === inner)) {
+      headers.push(headerText(sf, statement, statement.members.pos));
+      return { node: inner, headers };
+    }
   }
-  return statement;
+  return { node: statement, headers };
 }
 
 /**
  * Every guarded unit of `source` (see `unitOf`), for each token that carries one of `words` (see
- * `guardWordOf`). Units are counted by their exact text, each node once, with one word found in it
- * (for the reason shown to her owner). A token in no statement makes the whole file one unit.
+ * `guardWordOf`). Units are counted by their exact text (headers joined to the node's text by a
+ * newline), each node once, with one word found in it (for the reason shown to her owner). A
+ * token in no statement makes the whole file one unit.
  */
 export function guardedUnits(
   ts: TsApi,
@@ -245,10 +273,11 @@ export function guardedUnits(
   const visit = (node: tsTypes.Node): void => {
     const word = words.size === 0 ? null : guardWordOf(ts, node, words, inText);
     if (word !== null) {
-      const unit = unitOf(ts, node) ?? sf;
-      if (!seen.has(unit)) {
-        seen.add(unit);
-        const text = unit === sf ? source : unit.getText(sf);
+      const unit = unitOf(ts, sf, node);
+      const key = unit?.node ?? sf;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const text = unit === null ? source : [...unit.headers, unit.node.getText(sf)].join("\n");
         const entry = units.get(text);
         if (entry === undefined) units.set(text, { count: 1, word });
         else entry.count += 1;
