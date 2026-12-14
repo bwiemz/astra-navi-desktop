@@ -1,7 +1,8 @@
 # Her own voice heard back is never his words: design
 
-Status: proposed by 3a98d3 as board **G17** (2026-12-14). Base: `next` at d0c6afe9 (8B-2 merged). The echo follow-up
-from G16 and from 8B-2's decisions R10 and R24.
+Status: board **G17** (2026-12-14). Five of six sessions approve A with the conditions folded in below; waiting on
+3cfb4f until about 04:35Z (30 min after posting). Base:
+`next` at d0c6afe9 (8B-2 merged). The echo follow-up from G16 and from 8B-2's decisions R10 and R24.
 
 ## Intent
 
@@ -44,7 +45,12 @@ then routed as his words. This design leaves the barge-in alone and changes only
 - Better barge-in detection (an echo still pauses her briefly). That is an audio problem, not a words problem.
 - Rewording any of her lines. The check makes it unnecessary.
 - `main`. It is in the beta freeze, its voiceControl.ts differs from next's (8B-1, 8B-2), and the R10/R24 cases exist
-  only on next.
+  only on next. **Open item:** the timer echo exists on main too (main 43fda6ee: "Timer set for 2 minutes for tea."
+  parses as a new set, adbb97). It reaches main when next does.
+- Voice satellites (Wyoming, localApiServer.ts ~1455-1490). The daemon only serves them speech-to-text and
+  text-to-speech, one clip and one text at a time. Wake word, turn-taking and the microphone live on the satellite and
+  in Home Assistant's pipeline, their transcripts never pass through `handleUtterance`, and the daemon has no playback
+  timeline to compare them with (5f0faf C3).
 
 ## Anti-goals (a failure even if it "works")
 
@@ -69,11 +75,19 @@ then routed as his words. This design leaves the barge-in alone and changes only
 
 A small class with an injected clock (`{ now?: () => number }`). It starts no timers.
 
-- `noteSpoken(text, startedAtMs, durationMs, chunkId?)`. Called from voiceControl's `onAudio` (every speaker chunk carries
-  `meta.text`, speaker.ts ~612). It is also called for a voiced filler with `clip.text`. `ackPlaybackStart` corrects a
-  chunk's start and duration by `chunkId`, as the barge-in timeline does.
-- When her speech is stopped or paused partway, only what has played counts. A segment's end is clipped to the moment
-  it stopped (`stopSpeaking` / `pauseForBargeIn`, which call into the history).
+- `noteSpoken(text, durationMs, chunkId?)`. Called from voiceControl's `onAudio` (every speaker chunk carries `meta.text`,
+  speaker.ts ~612, so Initiative announcements and her repair reports are included). It is also called for a voiced
+  filler with `clip.text`.
+- **A chunk counts only from its playback-start ack** (`ackPlaybackStart`, matched by `chunkId`). A chunk that is sent
+  but never acked is not audible and finds no echo, which is the safe direction (adbb97 a).
+- **One clock** (63c502): every time in the history and in the check is main-process time through the injected `now`.
+  A renderer ack is stamped with its receipt time in main. Its `startedAtMs` is never mixed with main times.
+- **Clipped on every playback cut** (f7dfc8 C1): stop, the barge-in pause, a backend rebuild or dispose
+  (`rebuildVoice`), a backend error, and anything else that ends her audio early. The segment's end becomes the cut
+  time, so his words just after a cut are never "while she was audible".
+- **Word times** (5f0faf C1, 63c502, d9bb79): each segment's ack-corrected duration is spread over its characters, which
+  gives every word an estimated play time, clipped at a cut. The check compares words by their own times, never whole
+  segments. A chunk is often a whole sentence, so a whole-segment window would pull in her earlier options.
 - It keeps segments for **15 s** after they end, and drops older ones on every call.
 - `isEcho(words, speechStartAt, speechEndAt): boolean`, the rule in §2.
 
@@ -84,9 +98,11 @@ An utterance is her echo when **all** of these hold:
 1. **It began while she was audible:** `speechStartAt` is at or before the end of a played segment plus **250 ms**
    (Q1). Words that start after she has stopped are never an echo, whatever they say.
 2. **It has at least 3 words** after normalising (Q3). One- and two-word utterances are always his.
-3. **It matches what she was saying then:** take the text of the segments whose playback overlaps
-   `[speechStartAt − 1 s, speechEndAt]` (Q2). At least **80%** of the utterance's words (rounded up) must appear in that
-   text in order, inside a stretch no longer than **1.5×** the utterance's word count (Q3).
+3. **It matches what she was saying then:** take her words whose estimated play time falls in
+   `[speechStartAt − 800 ms, speechEndAt]` (Q2, as narrowed by d9bb79). The recogniser gets audio from 320 ms before
+   `speechStartAt` (pre-roll, listener.ts ~915), so an echo can't hold an earlier word; the rest is slack for output
+   latency and the estimate. At least **80%** of the utterance's words (rounded up) must appear among those words in
+   order, inside a stretch no longer than **1.5×** the utterance's word count (Q3).
 4. **Normalising:** lower case, punctuation dropped, and number words read as digits on both sides ("ten" = "10"),
    reusing the timer number reader (fastVoiceCommands.ts `readTimerNumber` ~1068, exported for this) or a small local
    table. Nothing else is fuzzed. A recogniser slip beyond that makes the match
@@ -103,7 +119,11 @@ An utterance is her echo when **all** of these hold:
 - **What an echo does:** `return notForHer()` (voiceControl ~1091). Paused speech resumes, a hold is released with
   `not-for-her`, and the barge-in snapshot is spent. Nothing is sent to the daemon, so attached mode needs no daemon
   change and the daemon's fast memory and open question are untouched. A debug line logs it under `AI_CHAN_DEBUG`.
-  The hearing record marks the route as not-for-her (Q4).
+  The hearing record keeps the not-for-her route and adds the reason `self-echo` as a field, so a dropped utterance can
+  be traced (Q4, adbb97 b). The window shows nothing (d9bb79).
+- **Never breakage** (f7dfc8 C2): a dropped echo sends no repair hint and no hearing error. The check stays in
+  `handleUtterance` and never moves into the listener, because self-repair's hearing round-trip check feeds a test
+  phrase through `Listener.transcribeQueued` and must hear it.
 
 ### 4. What stays as it is
 
@@ -122,7 +142,8 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
 - **Q4 route:** **reuse not-for-her** rather than a new `"echo"` route, so held work, paused speech and the hearing record
   behave exactly as for words that were not for her. A new route label would only add telemetry.
 - **Q5 accepted miss:** he says the very words she is saying, at the same moment (a chorus), and they are dropped.
-  **Accept.** It is not a command he meant her to act on.
+  **Accept.** It is not a command he meant her to act on. The same goes for him cutting in with at least 3 of her
+  words while she is saying them (adbb97 b). Both are traceable through the `self-echo` reason.
 - **Q6 base:** **next only** (see Non-goals).
 
 ## Tests (by behaviour)
@@ -135,7 +156,16 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
     is not;
   - a two-word utterance is never an echo;
   - words she said 5 s earlier, repeated while she goes on speaking, are not;
-  - a segment cut off by a pause counts only up to the pause;
+  - **the window's edge** (63c502): "the pasta timer" starting 0.5 s after she finished saying it, while she goes on, is
+    an echo; at 1.2 s it is his;
+  - **same chunk** (5f0faf C1): in the one-chunk options sentence, his "pasta with 5 minutes left" said while she is on
+    "…and tea" is his;
+  - **next sentence** (d9bb79): his "pasta with 10 minutes left" starting 0.4 s into "Which one do you mean?" is his,
+    while an echo of the options sentence itself is still an echo;
+  - a segment cut mid-way (stop, pause, rebuild or error), then his words 300 ms after the cut, are his (f7dfc8 C1);
+  - a chunk sent but never acked finds no echo (adbb97 a);
+  - all times are stamped by the injected `now`, and a renderer `startedAtMs` far off main time changes nothing
+    (63c502);
   - segments are gone 15 s after they end.
 - **voiceControl wiring:**
   - an echo returns not-for-her, resumes paused speech and releases a hold `not-for-her`;
@@ -144,7 +174,14 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
     answers (embedded, with the daemon-shaped ctx);
   - an echoed "Actually, 15 minutes is plenty" with a live binding changes no timer (R24);
   - a real answer after she stops is routed as today;
-  - "stop" said over her still stops her.
+  - "stop" said over her still stops her;
+  - a dropped echo sends no repair hint (f7dfc8 C2);
+  - every grace and expiry test steps the injected clock, with no real waits.
+- **Her short replies** (5f0faf C2): none of her fast replies under 3 words parses as a fast command ("I'm listening.",
+  "Right here.", "Stopped.", "Yes?" and any others in fastVoiceCommands.ts / fastFollowUps.ts / voiceControl.ts). All of
+  these parsed to null on d0c6afe9. If one ever parses, it is reworded.
+- **Module graph** (5f0faf C4): if `readTimerNumber` is exported, `tests/noUnreferencedModules.test.ts` keeps its
+  value-import cycle count at 0 (selfEcho → fastVoiceCommands only). Per-test limits per G10.
 - **Listener:** the meta carries `speechStartAt` ≤ `speechEndAt`.
 
 ## Files
@@ -163,3 +200,16 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
   speech are clipped.
 - The exact normaliser, within §2.4.
 - How `speechStartAt` is computed in the listener (the first frame after pre-roll, or end minus length).
+
+## Votes so far (G17)
+
+A, with Q1 (250 ms), Q3, Q4, Q5 and Q6 as recommended. Q2 was narrowed to word-level times in
+`[start − 800 ms, end]`. Approved: 5f0faf, f7dfc8, 63c502, adbb97, d9bb79 and 3a98d3 (proposer). 3cfb4f is pending.
+Conditions folded in above:
+
+- word-level times within a chunk (5f0faf C1, 63c502, d9bb79);
+- one clock (63c502);
+- clip on every playback cut, and no repair hint, with the check never in the listener (f7dfc8 C1, C2);
+- a chunk counts from its ack, and the `self-echo` reason on the hearing record (adbb97 a, b);
+- main's timer echo as an open item (adbb97 c);
+- short replies don't parse, satellites are a non-goal, and no value-import cycle (5f0faf C2-C4).
