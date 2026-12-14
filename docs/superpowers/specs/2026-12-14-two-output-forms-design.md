@@ -1,0 +1,284 @@
+# 8B-3 "two output forms": a short spoken line, the exact detail on screen — design
+
+Status: proposed by d9bb79 as board **G19** (2026-12-14). Base: `next` at a83117a3 (8B-1 and 8B-2 merged). The last part of
+8B in the agreed order 8B-1 → 8B-2 → 8B-3 (board G7). d9bb79's three early notes were adopted at G7 Q4 and G8:
+
+- the spoken line is written as a summary, not cut down from the shown text;
+- the detail uses the existing code font and a copy button;
+- the jump button shows only when the IDE bridge is connected.
+
+## Intent
+
+The roadmap (§2 B): "Say 'The compile failed in the inventory module.' Show the path, line, exact compiler text and
+jump button on screen. Let 'read me the exact error' opt into detail. This directly addresses the spoken-format failures
+in the latest evaluation."
+
+Today a spoken reply has to be one or two plain sentences, with "no code, no lists, no symbols"
+(`persona.ts` ~469-472, `FORM_SPOKEN` ~25). The exact text is therefore simply lost when he talks to her. When a model
+breaks that rule, the eval marks the reply a failure. The latest runs fail it on "how do I undo my last git commit?"
+(small: "has formatting or code") and on a Japanese spoken reply (standard: "4 sentences, wanted at most 3").
+
+Exactness matters as much as brevity. The roadmap asks for the *exact* compiler text. If a small model retypes a
+compiler error or a file path, it can garble it, and an error the app presents as exact must not be a paraphrase. So the
+words a tool read come from the tool, not from the model. The model writes only the line she speaks and the detail she
+writes herself.
+
+## What exists today (next a83117a3)
+
+- **One text stream.** The model's text passes through `MoodStream` and becomes `text` events
+  (`brain.ts` ~4891). They go to the window (`main.ts` ~1950, Markdown) and to the speaker (`voiceControl.ts` ~2190).
+  Speech is a lossy clean-up of the same text (`speechText.ts` ~29-49): fenced code is never read, URLs become "a link"
+  and paths are cut to their last part. Nothing lets the model speak one thing and show another. The only exception is a
+  dormant `<speak>/<sub>` dual-language mode that is wired to nothing.
+- **Shown but never spoken, already:** `caution` notes, activity labels, and the permission card's plain `title` /
+  exact `detail` split (`ipc.ts` ~225-229). Fenced code blocks get the `--font-code` font (`theme.css` ~62) and a Copy
+  button (`enhanceCodeBlocks`, `main.ts` ~3089), in the balloon and in the log.
+- **"Not read aloud" (8B-1)** is a flag per reply id. The `unspoken` voice event (`ipc.ts` ~319) is sent from
+  `Speaker.discardRest` and makes a `.not-read-aloud` line in the reply's log entry (`main.ts` ~1056-1075). The
+  conversation log is hidden by default (`index.html` ~13); the balloon (`#reply`) is what he sees.
+- **Exact located errors exist only as text the model reads:**
+  - build watch: `UnrealBuildError` (`unrealBuildWatch.ts` ~68, absolute path, line, column, message ≤ 500), reduced by
+    `firstErrorOf` (`buildWatchSupervisor.ts` ~1339) to a relative file "never a full path from the machine", then told
+    through a `ShipEvent` with `outsideText` (~807-818); also the `watch_build` tool's last-build sentence
+    (`shipTools.ts` ~129);
+  - IDE diagnostics: `IdeDiagnostic` (`ideBridge.ts` ~69), through the `ide_context` tool (`directHands.ts` ~321-517,
+    local-only, outside text) and `plugin:code.diagnostics` (`plugins/coding-companion/index.ts` ~833);
+  - test failures: `IdeTestFailure {name, file?, line?, message}` (`ideBridge.ts` ~122), through `plugin:code.run_tests`.
+
+  No structured location ever reaches the renderer.
+- **Opening a location already works:** `IdeBridgeServer.openLocation({file, line, column})` (`ideBridge.ts` ~3406).
+  It checks paths, requires the file to be inside `getAllowedWorkspaces()` (her workspace only, as both owners set it up:
+  `runtime.ts` ~3735, `index.ts` ~3579), and requires a session that advertises `openLocation`. It throws on a policy
+  refusal. It has no IPC channel or preload method, and the bridge emits no event when an IDE connects or disconnects.
+
+## Goals
+
+1. When he talks to her, she says a short summary. Exact text she writes herself (a command, code, a path) is shown
+   under it and not spoken.
+2. Exact text a tool read (a compiler error, an IDE error, a failed test) is shown word for word in a card under her
+   reply, with its file and line, a Copy button, and a button that opens the file at that line in his editor. The jump
+   button appears only when an editor that can open it is connected.
+3. "Read me the exact error" (or the command) reads that detail aloud, word for word, at once.
+4. When a spoken reply had something that was shown and not read, the existing "Not read aloud" mark says so.
+
+## Non-goals
+
+- The phone and station pages. They render reply text only; cards are not sent there in this version.
+- Saving cards. They last for the session, like the "Not read aloud" mark; history keeps her reply text.
+- Mission build events (`UniversalBuildWatcher`, `buildWatcher.ts`). They follow later on the same seam.
+- Rewording her short fast-command replies (8B-2) or the dormant dual-language mode.
+- `main`, which is in the beta freeze. One speech bug found in recon is a separate fix to main: a relative path
+  `src/core/brain.ts` is spoken "srcbrain.ts".
+
+## Anti-goals (a failure even if it "works")
+
+- Text shown as exact that is not: a model's paraphrase in a card, or a card whose words differ from the tool's.
+- A jump button that does nothing, opens the wrong file, or opens a file outside what he allowed.
+- A full machine path leaving this computer: the phone, a cloud route, the digest.
+- A spoken reply that goes silent because everything went into a block. She always says something.
+- Outside text treated as his words: the card, or her reading it aloud (G17's self-echo check covers the second).
+- Any loss of the immediate stop, the hold, or 8B-1's marks.
+
+## Approaches
+
+- **(A) She writes both forms.** The voice rule changes from "no code" to: say one or two plain sentences, then put any
+  exact text after them in a code block, which is shown and not read. The speaker already skips fenced code, and the
+  window already shows it with the code font and Copy. A jump button would read `path:line` out of her text.
+  *Smallest change, and it fixes the eval failures. But tool text she retypes can be garbled, and a jump built on her
+  text can point at a line she made up.*
+- **(B) The app attaches what tools read.** Tools that read located errors hand structured records to the brain. The
+  brain attaches them to the reply as a card holding the tool's own words, with an absolute path kept on this machine
+  for the jump. The voice rule stays "no code". *Exact text and real locations, in typed and spoken turns alike. But it
+  covers only the wired sources, and does nothing for detail she writes herself (the git-commit case).*
+- **(C) Both: (A) for detail she writes, (B) for detail she read (recommended).** The rule tells her both halves: her
+  own exact text goes in a block, and a tool's exact text is shown for her, so she does not repeat it. Built as two PRs
+  into next: **8B-3a** (A's rule, the eval scoring, the mark, the reader) and then **8B-3b** (cards, the jump,
+  reading a card).
+
+C is recommended because each half does what the other cannot. A fixes the measured eval failures and handles commands
+and code. B is the only way to keep "exact" true for compiler and test text, and to give the jump a real location.
+
+## Design (C)
+
+### Part 1 (8B-3a): the detail she writes
+
+**The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). In substance:
+"One or two short plain sentences, as Astra, by name, with no lists or symbols in what you say. When he needs exact text
+you write (a command, code, a file path), put it after your sentences in a code block: it is shown on screen and not
+read aloud, so say that it is there. Exact text a tool found (an error, a failed test) is shown for you: never repeat
+it." The wording is the builder's, measured (Q2).
+
+**Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line,
+"It's on screen." `voiceControl` does this at `reply-end`, so the brain is untouched.
+
+**The mark.** When the speaker skips a fenced block in a reply it is speaking, it calls `onUnspoken(reply)` once at
+`endReply`, the same callback `discardRest` uses. So the same `unspoken` event and the same "Not read aloud" line
+appear. There is no new mark and nothing beside it.
+
+**The eval scoring** (`evals/scoring.ts` `speakable`). The list, markup and sentence checks apply to the text outside
+fenced blocks, and a block after the sentences passes. `character/spoken-no-code` becomes "the command is on screen":
+it passes when nothing spoken holds code; a block is allowed and not required. Two new cases: an exact-command
+request, and an error question where a tool result supplies the error (her reply must not repeat it).
+
+**The exact reader** (`speechText.ts`, new `readExactly(text)`). It is used only by "read me the exact …".
+- It keeps every word and number in order.
+- It reads `_`, `::` and `->` as spaces.
+- It reads a leading `-`/`--` as "dash"/"dash dash", and `~` as "tilde".
+- It reads a file location as its name and line ("InventoryComponent.cpp, line 142"); the full path stays on screen.
+- Named samples, in tests: a git command, a C++ error with `::`, a TypeScript error with a code, a Python traceback
+  line, and a path with `\`.
+
+### Part 2 (8B-3b): the detail she read
+
+**The record:**
+
+```ts
+interface DetailItem {
+  source: "build" | "diagnostics" | "tests";
+  /** The file as the project names it (relative to its root), or its name. Shown. */
+  file?: string;
+  line?: number;
+  column?: number;
+  /** The tool's own words: compiler, IDE or test runner. Cleaned with withoutSecrets and
+   *  sanitizeVisualText, at most 500 characters. Never the model's words. */
+  text: string;
+  severity?: "error" | "warning";
+  /** Absolute path for the jump. Stays on this computer: never in an event the renderer, the
+   *  phone or an off-machine route gets. */
+  openPath?: string;
+}
+```
+
+**One seam.** `ToolHost.noteDetail?(items)` sits beside `noteOutsideText`. The brain collects the items for the reply
+being written and sends `{ type: "detail"; reply; items }` (a new `BrainEvent`) once, before `reply-end`. Sources in v1
+(Q3):
+- build watch: the failure tell's `ShipEvent` gains `detail?: DetailItem[]`, built from the full `UnrealBuildError`
+  before `firstErrorOf` reduces it, and the brain attaches it to the reply that retells the event; `watch_build`'s last
+  failed build likewise;
+- IDE errors (severity error only) from `ide_context` and `plugin:code.diagnostics`;
+- failed tests from `plugin:code.run_tests`.
+
+The plugin executor maps the coding-companion plugin's structured `items` / `failures` before it turns the result into
+text. At most 5 items per reply, errors first, de-duplicated by file, line and text. The rest are counted ("and 3
+more").
+
+**Transport.** The `detail` event travels like every brain event: embedded, and attached over the daemon link with no
+transport change.
+- **Desktop main** (`index.ts` fan-out, both modes) takes `openPath` out of each item. It keeps a per-session map from
+  an opaque `jumpId` to `{openPath, line, column}`, capped at the last 200 items, and sends the renderer only the
+  shown fields and the `jumpId`.
+- **Phone and station** forwarders drop `detail` (non-goal).
+- **CLI** ignores it.
+
+**The card** (renderer).
+- **Placement:** in the reply element, under her reply text and before the caution note, the "Not read aloud" mark,
+  and the time and Copy line. It is built by one function, used for the live balloon and for the log entry, because the
+  log is hidden by default.
+- **Each item:**
+  - the location in `--font-code` (`Source/Inventory/InventoryComponent.cpp:142`);
+  - the exact text in a code block;
+  - a Copy button that copies `file:line: text`, styled as `.code-copy-btn`;
+  - when it can be opened, a button named for what it does: "Open in VS Code" or "Open in Rider" (from the client's
+    `ide`), else "Open in editor".
+- **Look:** the holographic theme's tokens, with no new colours. The builder takes screenshots of a spoken and a typed
+  reply.
+
+**The jump.**
+- **Opening:** a new `ide:open-location` IPC takes a `jumpId` and never a path. Main resolves the id, calls
+  `openLocation`, and catches its throws. A refusal appears under the item for 4 s in plain words, for example "VS Code
+  didn't open it: the file is outside the folders it may open."
+- **Showing the button:** `ide:can-open` takes `jumpId[]` and answers which can be opened now. That is: the bridge is
+  running, a client advertises `openLocation`, and the file is a regular file inside the allowed workspaces and that
+  client's workspaces.
+- **Keeping it current:** `IdeBridgeServer` gains `onClientsChanged(listener)`, fired on `ide/hello` and on session
+  clean-up. Main pushes it to the window, and the renderer asks again, so the button appears or goes away as an editor
+  connects or disconnects. Both channels accept the main window only, as `ideBridgeIpc.ts` does.
+- **Unreal projects outside her workspace:** build-watch projects are approved once per project at the PC (`approvedRoots`). For
+  `openLocation` only, those roots join the allowed list (Q4). Without that, the roadmap's own example (an Unreal
+  project outside her workspace) would never show a jump button.
+
+### "Read me the exact …" (both parts)
+
+A fast command handled on the desktop in `voiceControl`, in both modes. It sends nothing to the daemon.
+- **What it can read:** voiceControl already sees every brain event. It keeps the latest reply's blocks and its `detail` items.
+  This is bound for 120 s after that reply ends (on the injected clock). A newer reply replaces it.
+- **Matching:** the whole utterance, after `ownerWordsOf`. Examples: "read me the exact error", "read it out exactly",
+  "read me the command", "what does it say exactly".
+- **What it reads:**
+  - "error/message/line/output" reads the card's first item first;
+  - "command/code" reads her first block first;
+  - otherwise it reads the card, then the block.
+
+  It reads through `readExactly`, then "There are N more on screen." when there are more.
+- **Nothing bound:** it falls through to the model, as today.
+- **How it is spoken:** with `speaker.say` (no reply id, so it is never marked).
+
+## Security
+
+- A card shows outside text. Shown is safe: the renderer escapes HTML, and the text is cleaned at creation (the build
+  parser's messages get `sanitizeVisualText`, which they lack today). It is never fed back to the model as his words,
+  never saved, and never sent off the machine (phone, cloud route).
+- `openPath` never leaves the desktop main process. The renderer can only name a `jumpId` main issued. `openLocation`
+  keeps every check it has today.
+- Reading it aloud is his explicit request. If the mic hears it back, it is dropped by G17's self-echo check (next).
+
+## Questions for the group (recommendation in bold)
+
+- **Q1 approach:** **C, as two PRs: 8B-3a (her detail) and then 8B-3b (cards and jump).**
+- **Q2 voice rule and measurement:** **change the rule and the eval scoring as in Part 1. Before 8B-3a merges, run only
+  the spoken cases, old and new, on small, standard and large with `--no-export-pairs`, announced on the board and run
+  with `nice`.** Merge only if no brain does worse than today on the old cases.
+- **Q3 card sources in v1:** **build-watch failure (tell and `watch_build`), IDE errors (severity error), failed
+  tests. At most 5 per reply. Mission build events later.**
+- **Q4 jump scope:** **build-watch `approvedRoots` join the allowed list for `openLocation` only** (never diagnostics,
+  tests or context).
+- **Q5 reading:** **a desktop fast command, matched on the whole utterance, bound to the latest reply for 120 s;
+  otherwise the model.**
+- **Q6 the mark:** **the same `unspoken` event and line, sent when a spoken reply skipped a block or carries a card.**
+- **Q7 base and scope:** **next only. Phone, station and saved history are left out of v1, and the "srcbrain" speech
+  bug goes to main separately.**
+
+## Tests (by behaviour)
+
+- **Voice rule and evals:** the scoring passes a reply with sentences plus a block and fails code in the spoken part.
+  The two new cases are added. Measured as in Q2.
+- **Speaker:** a spoken reply with a fenced block calls `onUnspoken` once at its end. A reply with only a block, when
+  spoken, says "It's on screen." A typed reply that is not spoken is never marked.
+- **`readExactly`:** the five named samples.
+- **Detail items:** each source makes the right items. The cap, the ordering and de-duplication hold. The text is the
+  tool's, cleaned. `openPath` is absolute.
+- **Brain:** items noted during a turn give one `detail` event for that reply, before `reply-end`. A turn with none sends
+  none. The build tell's reply carries its item.
+- **Main:** the renderer event has no `openPath`. An unknown `jumpId` is refused. `ide:can-open` follows `onClientsChanged`
+  (connect → true; disconnect → false; no `openLocation` capability → false). A policy throw becomes a plain refusal. An
+  approved Unreal root opens; a path outside every root does not.
+- **Renderer:** the card renders in the balloon and in the log entry. Its order is reply, card, caution, mark, meta.
+  Copy copies `file:line: text`. The button is named for the IDE and appears and disappears with the connection.
+- **Read me the exact …:** reads the card's first item word for word, then "N more on screen". "Command" picks her
+  block. Nothing bound means it goes to the model. Its line is never marked. After 120 s it goes to the model.
+- **Attached mode:** a `detail` event from the daemon reaches the card and the reader, the same as embedded.
+
+## Files and claims to watch
+
+- **8B-3a:**
+  - `persona.ts`;
+  - `evals/scoring.ts`, `evals/cases/character.ts`;
+  - `speaker.ts` (skipped-block report), `speechText.ts` (`readExactly`);
+  - `voiceControl.ts` (the "It's on screen" line, the reader, the binding; clear of 3a98d3's self-echo hunks: the top of
+    `handleUtterance`, `onAudio`, the ack, `silenceNow`, `setSpeakerPlaying`).
+- **8B-3b:**
+  - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect and emit), `ipc.ts` (`BrainEvent`, the
+    bridge methods), preload;
+  - `ideBridge.ts` (`onClientsChanged`), `ideBridgeIpc.ts` (two channels), `index.ts` (strip, jump map, push);
+  - renderer `main.ts` and `style.css` (the card; 3cfb4f's avatar is in the same files, so whoever lands second merges);
+  - `buildWatchSupervisor.ts`, `shipTools.ts`, `initiative.ts` (`ShipEvent.detail`), `directHands.ts`,
+    `plugins/coding-companion/index.ts`, `reach.ts` (drop).
+  - **No `runtime.ts` hunk is planned** (cap 5,500).
+- New test files mean `node scripts/check-doc-counts.mjs --write` on next.
+
+## Left to the builder
+
+- The exact rule wording, within Part 1, as measured.
+- The symbol table in `readExactly`, within the samples.
+- How the brain attaches a `ShipEvent`'s items to the reply that retells it.
+- The card's spacing and type sizes, within the theme's tokens, checked in screenshots.
