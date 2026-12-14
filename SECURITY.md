@@ -84,7 +84,8 @@ npm run check
 # Independent 5-tier E2E & Tier-5 adversarial security suite (needs bwrap with unprivileged user namespaces)
 npm run test:e2e
 
-# Both suites again with no network device but loopback (Linux only, needs bwrap)
+# Both suites again with no route beyond this machine (Linux only, needs bwrap); CI runs the
+# Linux suites only this way
 npm run test:offline
 ```
 
