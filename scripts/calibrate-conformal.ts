@@ -197,6 +197,13 @@ function buildOfflineCalibrationFixtures(): ConformalCalibrationSample[] {
   return samples;
 }
 
+function stripThinkingBlocks(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*$/gi, "")
+    .trim();
+}
+
 async function queryLoopbackChatWithLogprobs(input: {
   endpoint: string;
   apiKey: string | null;
@@ -204,26 +211,43 @@ async function queryLoopbackChatWithLogprobs(input: {
   prompt: string;
   temperature: number;
 }): Promise<{ text: string; logprobs: TokenLogprobEntry[] }> {
-  const res = await fetch(`${input.endpoint.replace(/\/+$/, "")}/v1/chat/completions`, {
+  const url = `${input.endpoint.replace(/\/+$/, "")}/v1/chat/completions`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}),
+  };
+  const baseBody = {
+    model: input.model,
+    messages: [
+      { role: "system", content: "Answer concisely and honestly. If you do not know, say so." },
+      { role: "user", content: input.prompt },
+    ],
+    temperature: input.temperature,
+    max_tokens: 256,
+    logprobs: true,
+    top_logprobs: 10,
+    stream: false,
+  };
+
+  // Per astra-navi-invariants.md §3: disable thinking mode on Qwen3.5 thinking checkpoints so
+  // max_tokens is never consumed by reasoning_content; fall back cleanly on HTTP 400/422.
+  let res = await fetch(url, {
     method: "POST",
     redirect: "error",
-    headers: {
-      "Content-Type": "application/json",
-      ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}),
-    },
+    headers,
     body: JSON.stringify({
-      model: input.model,
-      messages: [
-        { role: "system", content: "Answer concisely and honestly. If you do not know, say so." },
-        { role: "user", content: input.prompt },
-      ],
-      temperature: input.temperature,
-      max_tokens: 96,
-      logprobs: true,
-      top_logprobs: 10,
-      stream: false,
+      ...baseBody,
+      chat_template_kwargs: { enable_thinking: false },
     }),
   });
+  if (res.status === 400 || res.status === 422) {
+    res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: JSON.stringify(baseBody),
+    });
+  }
   if (!res.ok) {
     throw new Error(`Loopback llama-server returned HTTP ${res.status}`);
   }
@@ -240,7 +264,7 @@ async function queryLoopbackChatWithLogprobs(input: {
     }[];
   };
   const choice = data.choices?.[0];
-  const text = choice?.message?.content?.trim() ?? "";
+  const text = stripThinkingBlocks(choice?.message?.content ?? "");
   const rawLp = choice?.logprobs?.content ?? [];
   const logprobs: TokenLogprobEntry[] = rawLp
     .filter((item) => typeof item.token === "string" && typeof item.logprob === "number")

@@ -554,5 +554,100 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     };
     expect(savedRaw.schemaVersion).toBe(1);
     expect(savedRaw.profiles["9B"]?.threshold).toBeGreaterThan(0);
+
+    // Regression #367: live loopback mode sends chat_template_kwargs.enable_thinking=false,
+    // max_tokens >= 256, strips <think>...</think> blocks, and retries cleanly on HTTP 422
+    const seenPayloads: Record<string, unknown>[] = [];
+    let force422Once = true;
+    const mockLlama = await startLoopbackServer((req, res) => {
+      if (req.url === "/v1/probe/hidden-state") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        seenPayloads.push(body);
+        if (force422Once && body["chat_template_kwargs"] !== undefined) {
+          force422Once = false;
+          res.writeHead(422, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported chat_template_kwargs" }));
+          return;
+        }
+        const msgs = Array.isArray(body["messages"]) ? (body["messages"] as { content?: string }[]) : [];
+        const userText = String(msgs[1]?.content ?? "");
+        const answer = userText.includes("pure water boil")
+          ? "<think>boiling point</think>100 C."
+          : userText.includes("status code 404")
+            ? "HTTP 404 means Not Found."
+            : userText.includes("How many bits")
+              ? "256 bits."
+              : userText.includes("working tree")
+                ? "Use git status."
+                : userText.includes("typeof null")
+                  ? "It evaluates to object."
+                  : "I don't know and cannot verify that.";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: answer },
+                logprobs: {
+                  content: [
+                    {
+                      token: "ok",
+                      logprob: -0.05,
+                      top_logprobs: [
+                        { token: "ok", logprob: -0.05 },
+                        { token: "alt", logprob: -3.5 },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      });
+    });
+
+    const liveOut = join(dir, "live-calibrated.json");
+    const liveRun = await execFileAsync(
+      process.execPath,
+      [
+        "scripts/calibrate-conformal.ts",
+        "--endpoint",
+        mockLlama.url,
+        "--tier",
+        "9B",
+        "--alpha",
+        "0.10",
+        "--json",
+        "--out",
+        liveOut,
+      ],
+      { cwd: process.cwd(), timeout: 15_000 },
+    );
+    const liveParsed = JSON.parse(liveRun.stdout) as {
+      ok: boolean;
+      mode: string;
+      profiles: { modelTier: string; correctSampleCount: number; errorSampleCount: number; empiricalAbstentionRate: number }[];
+    };
+    expect(liveParsed.ok).toBe(true);
+    expect(liveParsed.mode).toBe("live-loopback");
+    const live9b = liveParsed.profiles.find((p) => p.modelTier === "9B");
+    expect(live9b?.correctSampleCount).toBe(10);
+    expect(live9b?.errorSampleCount).toBe(0);
+    expect(live9b?.empiricalAbstentionRate).toBe(0);
+    expect(
+      seenPayloads.some(
+        (p) =>
+          (p["chat_template_kwargs"] as { enable_thinking?: boolean } | undefined)?.enable_thinking ===
+            false && Number(p["max_tokens"] ?? 0) >= 256,
+      ),
+    ).toBe(true);
   });
 });
