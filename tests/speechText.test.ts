@@ -118,6 +118,21 @@ describe("readExactly", () => {
     expect(readExactly("C:\\Proj\\Source\\Inv.cpp(142)")).toBe("Inv.cpp, line 142");
   });
 
+  it("leaves slash-joined words, numbers and URLs alone", () => {
+    expect(readExactly("read and/or write")).toBe("read and/or write");
+    expect(readExactly("TCP/IP and I/O on 12/14/2026")).toBe("TCP/IP and I/O on 12/14/2026");
+    expect(readExactly("see https://example.com/a/b now")).toBe("see https://example.com/a/b now");
+  });
+
+  it("reads a location with a column, and a full MSVC line", () => {
+    expect(readExactly("src/a.ts:12:5 - error TS2345")).toBe(
+      "a.ts, line 12, column 5 - error TS2345",
+    );
+    expect(readExactly("C:\\Proj\\Source\\Inv.cpp(142): error C2065: 'Foo'")).toBe(
+      "Inv.cpp, line 142: error C2065: 'Foo'",
+    );
+  });
+
   it("says a location by name and line", () => {
     expect(spokenLocation("Source/Inventory/Inv.cpp", 142)).toBe("Inv.cpp, line 142");
     expect(spokenLocation("Inv.cpp")).toBe("Inv.cpp");

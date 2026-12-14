@@ -50,18 +50,22 @@ export function spokenLocation(file: string, line?: number): string {
   return line === undefined ? name : `${name}, line ${line}`;
 }
 
-// A path with a slash or backslash, then optionally "(N)", ":N" or ", line N".
+// A path is anchored (a drive letter, a leading slash, "./", "../" or "~/") or ends in a file name
+// with an extension. Slash-joined plain words (and/or, TCP/IP), numbers and URLs are not paths.
+// It may be followed by "(N)", ":N", ":N:M" or ", line N".
 const EXACT_PATH_RE =
-  /(?:[A-Za-z]:)?[\w.~-]*(?:[\\/][\w.-]+)+(?:\((\d+)\)|:(\d+)|,\s*line\s+(\d+))?/g;
+  /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.\w+))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
 
 /** Every word and number in order, for "read me the exact …". */
 export function readExactly(text: string): string {
   return text
-    .replace(EXACT_PATH_RE, (path, paren?: string, colon?: string, lineWord?: string) => {
-      const line = paren ?? colon ?? lineWord;
-      const file = path.replace(/(?:\(\d+\)|:\d+|,\s*line\s+\d+)$/, "");
-      return ` ${spokenLocation(file, line === undefined ? undefined : Number(line))} `;
-    })
+    .replace(
+      EXACT_PATH_RE,
+      (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
+        const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
+        return column === undefined ? where : `${where}, column ${column}`;
+      },
+    )
     .replace(/::|->|_/g, " ")
     .replace(/~/g, " tilde ")
     .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
