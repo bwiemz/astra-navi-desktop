@@ -54,6 +54,7 @@ import {
   stepDone,
   takeSaid,
   trimOldest,
+  waitingLabel,
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -229,6 +230,8 @@ let asleep = false;
 let asleepFor: string | null = null;
 let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
+/** What the status line said before a long read took it over; undefined while none is shown. */
+let labelBeforeWaiting: string | null | undefined;
 let toolStepsThisTurn = false;
 let avatarOnly = false;
 let missionHud: MissionHudController | null = null;
@@ -1839,9 +1842,11 @@ function onBrainEvent(event: BrainEvent): void {
         setReply("");
         clearSteps();
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+        labelBeforeWaiting = undefined;
         setActivity("Thinking");
       } else {
         toolStepsThisTurn = false;
+        labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
         setActivity(null);
         reply.classList.remove("is-streaming");
@@ -1921,6 +1926,18 @@ function onBrainEvent(event: BrainEvent): void {
       stepsChanged();
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
+      break;
+    case "waiting":
+      // A long read of her brain's: the status line says so, and how far she has read. It never
+      // joins the trail, and what it said before comes back once her reply begins.
+      if (event.label !== null) {
+        if (labelBeforeWaiting === undefined) labelBeforeWaiting = currentActivityLabel;
+        setActivity(waitingLabel(event.label, event.progress));
+      } else if (labelBeforeWaiting !== undefined) {
+        const before = labelBeforeWaiting;
+        labelBeforeWaiting = undefined;
+        setActivity(busy ? before : null);
+      }
       break;
     case "permission":
       permissionQueue.push(event.request);

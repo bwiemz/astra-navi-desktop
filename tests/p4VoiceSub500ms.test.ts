@@ -1188,6 +1188,63 @@ describe("P4-2 Track 2: Sub-500ms Conversational Voice & #sec-voice Control Cent
 
       await controller.dispose();
     });
+
+    it("plays one soft earcon when a spoken reply waits on a long read of her brain, none under Do Not Disturb", async () => {
+      vi.useFakeTimers();
+      let clockMs = 100_000;
+      vi.setSystemTime(clockMs);
+      const events: VoiceEvent[] = [];
+      const backend: VoiceBackend = {
+        label: "mock-waiting-tts",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async () => ({ samples: makeTonePcm(0.15, 24_000, 280), sampleRate: 24_000 }),
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      };
+      const config = makeConfigStore({
+        voice: { ...ConfigSchema.parse({}).voice, speak: "always", alwaysListening: false },
+      });
+      const controller = createVoiceController({
+        config,
+        mainWindow: () => null,
+        brain: () => null,
+        onSpokenSend: () => undefined,
+        sendToWindow: (_ch, ev) => events.push(ev as VoiceEvent),
+        interruptBrain: () => undefined,
+        rebuildTrayMenu: () => undefined,
+        createBackendOverride: () => backend,
+        now: () => new Date(clockMs),
+      });
+      await controller.createVoice();
+      const spokenTurn: BrainEvent = {
+        type: "status",
+        state: "thinking",
+        spoken: true,
+        initiated: false,
+      };
+      const longRead = async (): Promise<VoiceEvent[]> => {
+        clockMs += 60_000;
+        vi.setSystemTime(clockMs);
+        events.length = 0;
+        controller.onBrainEvent(spokenTurn);
+        for (const progress of [0.25, 0.5, 0.75, 1]) {
+          controller.onBrainEvent({ type: "waiting", label: "Still thinking", progress });
+          clockMs += 10_000;
+          vi.setSystemTime(clockMs);
+        }
+        controller.onBrainEvent({ type: "waiting", label: null, progress: null });
+        controller.onBrainEvent({ type: "status", state: "idle" });
+        await vi.advanceTimersByTimeAsync(10);
+        return events.filter(isAudioEvent).filter((e) => e.isFiller && e.voiced === false);
+      };
+
+      expect(await longRead()).toHaveLength(1);
+      await config.update({ doNotDisturb: true });
+      expect(await longRead()).toHaveLength(0);
+
+      await controller.dispose();
+    });
   });
 
   describe("5. ExpressiveGpuTts Config, supportBundle Redaction, VoiceController Wiring & #sec-voice UI", () => {
