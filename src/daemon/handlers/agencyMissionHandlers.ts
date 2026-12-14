@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
@@ -38,6 +40,18 @@ import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import type { PolicyContext } from "../../core/permissions.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
+import {
+  CoActHybridRouter,
+  verifyPostActionHealth,
+  type CoActActionCandidate,
+  type CoActExecutionTier,
+  type LocalProcessHealthProbe,
+  type LoopbackHttpHealthProbe,
+  type LoopbackTcpHealthProbe,
+  type MutatingOperationKind,
+} from "../../core/coactRouter.ts";
+import type { ControlList } from "../../core/hands.ts";
+import { executeRlmPythonRepl } from "../../core/rlmPythonRepl.ts";
 import type { BrowserStepUpRequest, LiveSemanticBridgeStack } from "../../core/semanticBridge.ts";
 import {
   CompiledSkillSchema,
@@ -51,13 +65,7 @@ import {
   SkillEvolutionAdmissionController,
 } from "../../core/skillEvolution.ts";
 import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
-import {
-  carryOnTitle,
-  oneLine,
-  type CarryOnJob,
-  type CarryOnQueue,
-  type CarryOnSettled,
-} from "../../core/turnBudget.ts";
+import type { CarryOnQueue } from "../../core/turnBudget.ts";
 import type { WindowsAgentPlatformController } from "../../core/windowsAgentPlatform/index.ts";
 import type { PermissionDecision } from "../../shared/ipc.ts";
 import {
@@ -72,6 +80,7 @@ import {
   type WindowsAgentPlatformStatus,
 } from "../../shared/windowsAgentPlatform.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+import { queueCarryOnWith } from "./carryOnQueue.ts";
 
 export interface AgencyMissionHandlerDeps {
   config: ConfigStore;
@@ -757,60 +766,8 @@ export function createAgencyMissionHandlers(
     }
   }
 
-  /**
-   * Queues the chat job "carry on" starts after a budget stop, and calls `onSettled` once it is
-   * done, has failed or was cancelled. Null when there is no queue or it refuses the job.
-   */
-  async function queueCarryOn(
-    job: CarryOnJob,
-    onSettled: (outcome: CarryOnSettled) => void,
-  ): Promise<{ id: string; title: string } | null> {
-    const queue = deps.getAgentQueue();
-    if (!queue) return null;
-    const { words, task } = job;
-    // Named from his words as the queue keeps them: it refuses what does not show.
-    const title = carryOnTitle(words);
-    // Named here so that its end is heard even when it comes before `enqueue` returns.
-    const id = `job-${randomBytes(4).toString("hex")}`;
-    /** The queue has told of this job: it holds it, and may have started it. */
-    let taken = false;
-    const unsubscribe = queue.onEvent(({ type, job: ended }) => {
-      if (ended.id !== id) return;
-      taken = true;
-      if (type !== "done" && type !== "failed" && type !== "cancelled") return;
-      unsubscribe();
-      onSettled({
-        status: type,
-        ...(typeof ended.output === "string" ? { output: ended.output } : {}),
-        ...(ended.error !== undefined ? { error: ended.error } : {}),
-        readOutsideText: ended.readOutsideText === true,
-      });
-    });
-    try {
-      const queued = await queue.enqueue({
-        id,
-        title,
-        // His words alone, on one line: what was done can hold text read from outside, and the
-        // queue keeps, shows and tells its task before the run marks the job. The turn gets it all.
-        task: oneLine(words),
-        // No task here: a restart could only run it again without what his turn gave it, so
-        // `carryOn` has it fail then (`carryOnRunAfterRestart`) instead of hang as running.
-        payload: { title, carryOn: true },
-        idempotent: false,
-        // His words ride in the brain's continuation map, not in this text of what was done.
-        run: ({ job: running, signal, noteOutsideText }) =>
-          runQueuedTask(task, signal, running.id, noteOutsideText, "not-his"),
-      });
-      return { id: queued.id, title: queued.title };
-    } catch (error) {
-      unsubscribe();
-      // Taken and started before it failed (saving it, say): she says it could not start, so
-      // it must not run on with no turn to carry it and no report.
-      if (taken) void queue.cancel(id).catch(() => undefined);
-      console.warn("[agency] could not queue the job to carry on:", error);
-      return null;
-    }
-  }
+  // The queueing behind `continueInBackground.start` (see carryOnQueue.ts).
+  const queueCarryOn = queueCarryOnWith(() => deps.getAgentQueue(), runQueuedTask);
 
   async function mcpServersToConnect(
     servers: readonly McpServerConfig[],
@@ -1042,6 +999,277 @@ export function createAgencyMissionHandlers(
         const asked = params["source"];
         const source = asked === "voice" || asked === "desktop" ? asked : "cli";
         return missionInbox.act(req, { source });
+      },
+      "mission.rlm.exec": async (params) => {
+        if (deps.config.value.handsOff) {
+          throw new Error('Refused mission.rlm.exec: "Hands off the controls" is enabled.');
+        }
+        const missionSafety = deps.getMissions()?.getEffectiveSafetyState();
+        if (missionSafety?.handsOff) {
+          throw new Error('Refused mission.rlm.exec: "Hands off the controls" is enabled.');
+        }
+        if (missionSafety?.locked) {
+          throw new Error("Refused mission.rlm.exec: vault is locked.");
+        }
+        const code = typeof params["code"] === "string" ? params["code"] : "";
+        if (!code.trim()) {
+          throw new Error('mission.rlm.exec requires non-empty "code".');
+        }
+        const baseWorkspace = resolve(deps.getWorkspaceDir() || process.cwd());
+        let workspaceDir = baseWorkspace;
+        if (typeof params["workspaceDir"] === "string" && params["workspaceDir"].trim()) {
+          const requestedRaw = params["workspaceDir"].trim();
+          const requested = resolve(baseWorkspace, requestedRaw);
+          const rel = relative(baseWorkspace, requested);
+          let escapes = rel.startsWith("..") || isAbsolute(rel);
+          if (!escapes) {
+            try {
+              const realRel = relative(realpathSync(baseWorkspace), realpathSync(requested));
+              if (realRel.startsWith("..") || isAbsolute(realRel)) escapes = true;
+            } catch {
+              // Non-existent dir fails in mount validation.
+            }
+          }
+          if (escapes) {
+            throw new Error(
+              `Refused mission.rlm.exec workspaceDir "${requestedRaw}": must stay inside daemon workspace.`,
+            );
+          }
+          workspaceDir = requested;
+        }
+        const files = Array.isArray(params["files"])
+          ? params["files"].filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+          : [];
+        return executeRlmPythonRepl({
+          code,
+          files,
+          workspaceDir,
+          policyContext: {
+            workspace: workspaceDir,
+            home: deps.getHomeDir() || homedir(),
+            privateDirs: deps.getPrivateDirs(),
+            handsOff: deps.config.value.handsOff,
+            sequenceGuard: deps.sequenceGuard,
+          },
+          handsOff: deps.config.value.handsOff,
+          // Never allow RPC callers on Linux to downgrade out of OS kernel bubblewrap confinement.
+          useBubblewrap: process.platform === "linux",
+          requireBubblewrap: process.platform === "linux",
+          ...(typeof params["timeoutMs"] === "number" && Number.isFinite(params["timeoutMs"])
+            ? { timeoutMs: Math.trunc(params["timeoutMs"]) }
+            : {}),
+          ...(typeof params["memoryMb"] === "number" && Number.isFinite(params["memoryMb"])
+            ? { memoryMb: Math.trunc(params["memoryMb"]) }
+            : {}),
+          ...(typeof params["maxOutputChars"] === "number" &&
+          Number.isFinite(params["maxOutputChars"])
+            ? { maxOutputChars: Math.trunc(params["maxOutputChars"]) }
+            : {}),
+        });
+      },
+      "mission.coact.route": async (params) => {
+        const intent = typeof params["intent"] === "string" ? params["intent"].trim() : "";
+        if (!intent) {
+          throw new Error('mission.coact.route requires non-empty "intent".');
+        }
+        const router = deps.getSemanticBridgeStack()?.coact ?? new CoActHybridRouter();
+        const isControlList = (val: unknown): val is ControlList => {
+          if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+          const obj = val as Record<string, unknown>;
+          return (
+            typeof obj["window"] === "string" &&
+            Array.isArray(obj["controls"]) &&
+            Array.isArray(obj["text"])
+          );
+        };
+        const rawSafety =
+          params["safety"] && typeof params["safety"] === "object" && !Array.isArray(params["safety"])
+            ? (params["safety"] as Record<string, unknown>)
+            : {};
+        const rawWindow =
+          params["window"] && typeof params["window"] === "object" && !Array.isArray(params["window"])
+            ? (params["window"] as Record<string, unknown>)
+            : null;
+        const parsedWindow =
+          rawWindow &&
+          typeof rawWindow["x"] === "number" &&
+          typeof rawWindow["y"] === "number" &&
+          typeof rawWindow["width"] === "number" &&
+          typeof rawWindow["height"] === "number"
+            ? {
+                x: rawWindow["x"],
+                y: rawWindow["y"],
+                width: rawWindow["width"],
+                height: rawWindow["height"],
+                ...(typeof rawWindow["clientX"] === "number"
+                  ? { clientX: rawWindow["clientX"] }
+                  : {}),
+                ...(typeof rawWindow["clientY"] === "number"
+                  ? { clientY: rawWindow["clientY"] }
+                  : {}),
+              }
+            : undefined;
+        const rawBbon =
+          params["bbon"] && typeof params["bbon"] === "object" && !Array.isArray(params["bbon"])
+            ? (params["bbon"] as Record<string, unknown>)
+            : null;
+        const bbonCandidates: CoActActionCandidate[] =
+          rawBbon && Array.isArray(rawBbon["candidates"])
+            ? rawBbon["candidates"]
+                .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+                .map((c) => {
+                  const coord =
+                    c["coordinate"] && typeof c["coordinate"] === "object"
+                      ? (c["coordinate"] as Record<string, unknown>)
+                      : null;
+                  return {
+                    tier: String(c["tier"] ?? "") as CoActExecutionTier,
+                    action: typeof c["action"] === "string" ? c["action"] : "",
+                    target: typeof c["target"] === "string" ? c["target"] : "",
+                    ...(coord && typeof coord["x"] === "number" && typeof coord["y"] === "number"
+                      ? { coordinate: { x: coord["x"], y: coord["y"] } }
+                      : {}),
+                    ...(typeof c["confidence"] === "number" ? { confidence: c["confidence"] } : {}),
+                  };
+                })
+            : [];
+        return router.routeAndExecute({
+          intent,
+          ...(typeof params["targetDescription"] === "string"
+            ? { targetDescription: params["targetDescription"] }
+            : {}),
+          ...(typeof params["action"] === "string"
+            ? {
+                action: params["action"] as
+                  | "inspect"
+                  | "press"
+                  | "click"
+                  | "fill"
+                  | "type"
+                  | "key"
+                  | "scroll"
+                  | "code",
+              }
+            : {}),
+          safety: {
+            handsOff:
+              deps.config.value.handsOff ||
+              Boolean(deps.getMissions()?.getEffectiveSafetyState().handsOff) ||
+              rawSafety["handsOff"] === true,
+            locked:
+              Boolean(deps.getMissions()?.getEffectiveSafetyState().locked) ||
+              rawSafety["locked"] === true,
+            antiCheatLocked:
+              Boolean(deps.getAntiCheatGuard()?.isVirtualHidLocked()) ||
+              rawSafety["antiCheatLocked"] === true,
+            ...(typeof rawSafety["windowTitle"] === "string"
+              ? { windowTitle: rawSafety["windowTitle"] }
+              : {}),
+            ...(typeof rawSafety["windowApp"] === "string"
+              ? { windowApp: rawSafety["windowApp"] }
+              : {}),
+          },
+          codeActionAvailable: params["codeActionAvailable"] === true,
+          semanticApiAvailable: params["semanticApiAvailable"] === true,
+          visualGroundingAvailable: params["visualGroundingAvailable"] === true,
+          supportsSemanticPress: params["supportsSemanticPress"] === true,
+          requiresVisualCanvas: params["requiresVisualCanvas"] === true,
+          wayland: params["wayland"] === true,
+          ...(isControlList(params["a11yList"]) ? { a11yList: params["a11yList"] } : {}),
+          ...(parsedWindow ? { window: parsedWindow } : {}),
+          ...(typeof params["scaleFactor"] === "number" && Number.isFinite(params["scaleFactor"])
+            ? { scaleFactor: params["scaleFactor"] }
+            : {}),
+          ...(rawBbon
+            ? {
+                bbon: {
+                  candidates: bbonCandidates,
+                  ...(typeof rawBbon["minConsensusRatio"] === "number"
+                    ? { minConsensusRatio: rawBbon["minConsensusRatio"] }
+                    : {}),
+                  ...(typeof rawBbon["coordinateTolerancePx"] === "number"
+                    ? { coordinateTolerancePx: rawBbon["coordinateTolerancePx"] }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+      },
+      "mission.health.verify": async (params) => {
+        const VALID_OPS = new Set<MutatingOperationKind>([
+          "cleanup",
+          "cache_purge",
+          "package_remove",
+          "config_edit",
+          "deploy",
+          "file_mutation",
+          "gui_action",
+        ]);
+        const rawOp = typeof params["operationKind"] === "string" ? params["operationKind"].trim() : "";
+        const operationKind: MutatingOperationKind = VALID_OPS.has(rawOp as MutatingOperationKind)
+          ? (rawOp as MutatingOperationKind)
+          : "file_mutation";
+        const httpProbes: LoopbackHttpHealthProbe[] = Array.isArray(params["httpProbes"])
+          ? params["httpProbes"]
+              .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+              .map((p) => ({
+                name: typeof p["name"] === "string" ? p["name"] : "http-probe",
+                url: typeof p["url"] === "string" ? p["url"] : "",
+                ...(typeof p["expectedStatusMin"] === "number"
+                  ? { expectedStatusMin: p["expectedStatusMin"] }
+                  : {}),
+                ...(typeof p["expectedStatusMax"] === "number"
+                  ? { expectedStatusMax: p["expectedStatusMax"] }
+                  : {}),
+                ...(typeof p["expectBodyContains"] === "string"
+                  ? { expectBodyContains: p["expectBodyContains"] }
+                  : {}),
+                ...(typeof p["timeoutMs"] === "number" ? { timeoutMs: p["timeoutMs"] } : {}),
+              }))
+          : [];
+        const tcpProbes: LoopbackTcpHealthProbe[] = Array.isArray(params["tcpProbes"])
+          ? params["tcpProbes"]
+              .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+              .map((p) => ({
+                name: typeof p["name"] === "string" ? p["name"] : "tcp-probe",
+                ...(typeof p["host"] === "string"
+                  ? { host: p["host"] as "127.0.0.1" | "::1" | "localhost" }
+                  : {}),
+                port: typeof p["port"] === "number" ? Math.trunc(p["port"]) : 0,
+                ...(typeof p["timeoutMs"] === "number" ? { timeoutMs: p["timeoutMs"] } : {}),
+              }))
+          : [];
+        const processProbes: LocalProcessHealthProbe[] = Array.isArray(params["processProbes"])
+          ? params["processProbes"]
+              .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+              .map((p) => ({
+                name: typeof p["name"] === "string" ? p["name"] : "process-probe",
+                pid: typeof p["pid"] === "number" ? Math.trunc(p["pid"]) : -1,
+              }))
+          : [];
+        const isControlList = (val: unknown): val is ControlList => {
+          if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+          const obj = val as Record<string, unknown>;
+          return (
+            typeof obj["window"] === "string" &&
+            Array.isArray(obj["controls"]) &&
+            Array.isArray(obj["text"])
+          );
+        };
+        return verifyPostActionHealth({
+          operationKind,
+          ...(typeof params["operationSummary"] === "string"
+            ? { operationSummary: params["operationSummary"] }
+            : {}),
+          httpProbes,
+          tcpProbes,
+          processProbes,
+          ...(isControlList(params["a11yBefore"]) ? { a11yBefore: params["a11yBefore"] } : {}),
+          ...(isControlList(params["a11yAfter"]) ? { a11yAfter: params["a11yAfter"] } : {}),
+          ...(typeof params["expectA11yText"] === "string"
+            ? { expectA11yText: params["expectA11yText"] }
+            : {}),
+        });
       },
       "approval.pending": () => ({
         cards: deps.getApprovalDesk()?.allCards() ?? [],

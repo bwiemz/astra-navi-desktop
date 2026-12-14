@@ -780,6 +780,7 @@ describe("which tools count as having done something", () => {
       TOOLS.ideContext,
       TOOLS.browserTab,
       TOOLS.summarizeLecture,
+      TOOLS.rlmPythonRepl,
     ]);
     for (const tool of Object.values(TOOLS)) {
       expect(ACTION_TOOLS.has(tool) || looksOnly.has(tool), tool).toBe(true);
