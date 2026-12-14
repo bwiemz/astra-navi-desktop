@@ -201,19 +201,26 @@ describe("SelfEcho", () => {
   });
 
   it("her short lines never parse", () => {
-    const sources = ["src/core/fastVoiceCommands.ts", "src/core/fastFollowUps.ts"].map((p) =>
-      readFileSync(new URL(`../${p}`, import.meta.url), "utf8"),
-    );
+    const sourceFiles = {
+      "src/core/fastVoiceCommands.ts": "I mean",
+      "src/core/fastFollowUps.ts": "No one.",
+    };
     const lines = new Set<string>();
-    for (const source of sources) {
+    for (const [path, sentinel] of Object.entries(sourceFiles)) {
+      const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+      const found = new Set<string>();
       for (const m of source.matchAll(
         /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g,
       )) {
         const literal = m[1] ?? m[2] ?? m[3] ?? "";
         if (literal.includes("${")) continue;
         if (!/^\p{Lu}/u.test(literal) || !/\p{L}/u.test(literal)) continue;
-        lines.add(literal);
+        found.add(literal);
       }
+      // A scan that silently finds nothing in one file must fail here, not pass on the fillers.
+      expect(found.size, path).toBeGreaterThanOrEqual(5);
+      expect(found.has(sentinel), `${path} holds "${sentinel}"`).toBe(true);
+      for (const literal of found) lines.add(literal);
     }
     const languages: LanguageCode[] = ["en", "ja", "zh"];
     for (const language of languages) {
