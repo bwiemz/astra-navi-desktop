@@ -194,6 +194,38 @@ describe("FastFollowUps.read", () => {
     expect(timers.listActive()[0]?.durationMs).toBe(600_000);
   });
 
+  it("never reads a hold-on idiom as a new length", async () => {
+    const { memory, timers, id } = await rig();
+    memory.bind({ ...BINDING, timerId: id });
+    for (const words of [
+      "actually, one second",
+      "actually one sec",
+      "no, a sec",
+      "no, one minute",
+      "actually, a minute",
+      "make it a second",
+      "um, no, 1 minute",
+      "no, a moment",
+    ]) {
+      expect(memory.read(words, timers), words).toBeNull();
+    }
+    const binds: readonly (readonly [string, number])[] = [
+      ["make that one minute", 60_000],
+      ["change it to a minute", 60_000],
+      ["a minute instead", 60_000],
+      ["actually, two minutes", 120_000],
+      ["no, 20", 1_200_000],
+    ];
+    for (const [words, durationMs] of binds) {
+      expect(memory.read(words, timers)?.plan, words).toEqual({
+        action: "replace",
+        timerId: id,
+        label: "pasta",
+        durationMs,
+      });
+    }
+  });
+
   it("never reads words past the parser's 180 characters", async () => {
     const { memory, timers, id } = await rig();
     memory.bind({ ...BINDING, timerId: id });

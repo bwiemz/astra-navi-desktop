@@ -1625,6 +1625,15 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
       expect(mgr.listActive()).toEqual(before);
     });
 
+    it("a hold-on idiom leaves the bound timer alone", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      expect((await say("actually, one sec")).matched).toBe(false);
+      expect(named(mgr, "pasta")?.expiresAt).toBe(pasta?.expiresAt);
+      expect(mgr.listActive()).toEqual([pasta]);
+    });
+
     it("binds at 59 s and not at 61 s", async () => {
       const { mgr, clock, say } = await editRig();
       await say("set a 10 minute timer for pasta");

@@ -127,10 +127,10 @@ export class FastFollowUps {
       }
       return extendReading(explicit, binding, timers, explicit.addMs, spokenTimeUnit(words));
     }
-    const value = editedValueOf(words);
-    if (value === null) return null;
-    const time = readTimeValue(value, referenceOf(binding));
-    if (time === null) return null;
+    const edit = editOf(words);
+    if (edit === null) return null;
+    const time = readTimeValue(edit.value, referenceOf(binding));
+    if (time === null || isHoldOn(edit, time)) return null;
     if ("unclear" in time) return clarifyReading("unclear_correction", UNCLEAR_CORRECTION_REPLY);
     if (time.more) {
       const parsed: ParsedFastVoiceCommand = {
@@ -186,21 +186,40 @@ export class FastFollowUps {
 const LEAD_FILLERS_RE = /^(?:(?:um+|uh+|er+|oh|ok(?:ay)?|so|well|hmm+|please|sorry|oops)\b[\s,]*)*/;
 /** Edit markers before the new time: "make that", "make it", "actually", "change it to", "no". */
 const LEAD_MARKERS_RE = /^(?:(?:actually|no|make (?:that|it)|change (?:it|that) to)\b[\s,:]*)+/;
+/** The markers that plainly ask for a new length; "no" and "actually" alone also open a pause. */
+const FIRM_MARKER_RE = /\b(?:make (?:that|it)|change (?:it|that) to)\b/;
 /** "… instead" after the new time, then any politeness. Always matches (at the end, if nowhere else). */
 const TAIL_RE = /(?:[\s,]+(instead))?(?:[\s,]+(?:please|thanks|thank you))?$/;
+/** "a minute", "one minute": also how a pause is said ("no, one minute"). */
+const PAUSE_MINUTE_RE = /^(?:a|an|one|1) (?:minute|min)$/;
 
 /**
  * What follows an edit marker, when the words carry one: "fifteen" from "make that fifteen",
  * "25 minutes" from "25 minutes instead". Null without a marker, so a lone number never binds.
+ * `firm`: a marker other than "no" / "actually" was said.
  */
-function editedValueOf(words: string): string | null {
+function editOf(words: string): { value: string; firm: boolean } | null {
   const text = words.toLowerCase().replace(LEAD_FILLERS_RE, "");
   const lead = LEAD_MARKERS_RE.exec(text)?.[0] ?? "";
   const rest = text.slice(lead.length);
   const tail = TAIL_RE.exec(rest);
   const instead = tail?.[1] !== undefined;
   if (lead === "" && !instead) return null;
-  return (tail ? rest.slice(0, tail.index) : rest).trim();
+  const value = (tail ? rest.slice(0, tail.index) : rest).trim();
+  return { value, firm: instead || FIRM_MARKER_RE.test(lead) };
+}
+
+/**
+ * "Actually, one sec", "no, a minute": a pause, not a new length, so it never binds. A second is
+ * never a sensible edit after any marker; a minute binds only behind a firm marker ("make that
+ * one minute", "change it to a minute", "a minute instead").
+ */
+function isHoldOn(
+  edit: { value: string; firm: boolean },
+  time: NonNullable<ReturnType<typeof readTimeValue>>,
+): boolean {
+  if ("unclear" in time) return false;
+  return time.ms === 1_000 || (!edit.firm && PAUSE_MINUTE_RE.test(edit.value));
 }
 
 /** What a bare number is read against: the amount added after an extend, else the timer's length. */
