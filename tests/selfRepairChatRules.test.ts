@@ -18,9 +18,11 @@ import {
   REPAIR_AFTER_OUTSIDE_TEXT_ASK,
   type RepairChatOutcome,
 } from "../src/core/selfRepair/chatControl.ts";
+import type { RepairJob } from "../src/core/selfRepair/journal.ts";
 import {
   CHAT_REPAIR_NOT_HIS_WORDS,
   chatRepairReply,
+  selfCheckLine,
   STOPPED_FOR_WORDS,
 } from "../src/core/selfRepair/report.ts";
 import { GIVE_UP_LIFTS_MS } from "../src/core/selfRepair/supervisor.ts";
@@ -32,6 +34,7 @@ const GITHUB = chatPart({ kind: "mcp", serverId: "gh-1" }, (id) =>
 const VOICE = chatPart({ kind: "voice", host: "daemon" });
 const HEARING = chatPart({ kind: "hearing", host: "daemon" });
 const BRAIN = chatPart({ kind: "brain" });
+type Lookup = NonNullable<PolicyContext["repairPart"]>;
 
 describe("which of his words name a part", () => {
   it("each part has its key, its title-form label from his config, and the words that name it", () => {
@@ -60,13 +63,18 @@ describe("which of his words name a part", () => {
   });
 
   it("in Japanese and Chinese too, which are written without spaces", () => {
-    expect(namedIn("声の修理をやめて", VOICE.names)).toBe(true);
+    expect(namedIn("音声の修理をやめて", VOICE.names)).toBe(true);
     expect(namedIn("マイクをもう一度直して", HEARING.names)).toBe(true);
     expect(namedIn("别再修语音了", VOICE.names)).toBe(true);
     expect(namedIn("再试一下修复大脑", BRAIN.names)).toBe(true);
     // A name in Latin letters is found beside them.
     expect(namedIn("もう一度GitHubを直してみて", GITHUB.names)).toBe(true);
-    expect(namedIn("声の修理をやめて", HEARING.names)).toBe(false);
+    expect(namedIn("音声の修理をやめて", HEARING.names)).toBe(false);
+    // One character that also means something else names nothing: 声 is any voice (his own,
+    // "大声で" loudly), 耳 any ear, 脑 any brain ("电脑" is a computer).
+    expect(namedIn("声が小さいので直して", VOICE.names)).toBe(false);
+    expect(namedIn("耳が痛い", HEARING.names)).toBe(false);
+    expect(namedIn("重启电脑", BRAIN.names)).toBe(false);
   });
 
   it('"stop talking" is about her reply, not her voice\'s repair', () => {
@@ -77,7 +85,7 @@ describe("which of his words name a part", () => {
   it("his words must ask for the action called, and a stop asks only in stop words", () => {
     expect(asksFor("stop", "Stop repairing the voice.")).toBe(true);
     expect(asksFor("stop", "cancel the GitHub repair")).toBe(true);
-    expect(asksFor("stop", "声の修理をやめて")).toBe(true);
+    expect(asksFor("stop", "音声の修理をやめて")).toBe(true);
     expect(asksFor("stop", "别再修语音了")).toBe(true);
     expect(asksFor("retry", "try fixing GitHub again")).toBe(true);
     expect(asksFor("retry", "Please restart the Files server repair.")).toBe(true);
@@ -89,6 +97,13 @@ describe("which of his words name a part", () => {
     expect(asksFor("stop", "the weekend notes")).toBe(false);
     expect(asksFor("retry", "how is GitHub doing?")).toBe(false);
     expect(asksFor("delete", "stop it")).toBe(false);
+    // "end" and "quit" ask for nothing here: "at the end of the GitHub log", "why did Notes quit".
+    expect(asksFor("stop", "what is at the end of the GitHub log?")).toBe(false);
+    expect(asksFor("stop", "why did Notes quit?")).toBe(false);
+    // Words that ask both to stop and to try again ask for no retry: "stop trying to fix GitHub".
+    expect(asksFor("retry", "stop trying to fix GitHub")).toBe(false);
+    expect(asksFor("stop", "stop trying to fix GitHub")).toBe(true);
+    expect(asksFor("retry", "不要再修复语音了")).toBe(false);
   });
 
   it("a server named like one of her parts, or like another server, is told apart by its id", () => {
@@ -110,9 +125,14 @@ describe("which of his words name a part", () => {
     ]);
     // So that server is never taken for her brain, and its question is not put for it.
     expect(isBrainPart("Brain (brainstorm)")).toBe(false);
-    // With no clash, a server keeps the name he gave it.
+    // "Brain" is always her brain's, even while her brain is not in the list (another host has
+    // it, or it is not set up): a server is never given its name.
     expect(distinctLabels([named("brainstorm", "Brain")]).map((part) => part.label)).toEqual([
-      "Brain",
+      "Brain (brainstorm)",
+    ]);
+    // With no clash, a server keeps the name he gave it.
+    expect(distinctLabels([named("notes-a", "Notes")]).map((part) => part.label)).toEqual([
+      "Notes",
     ]);
   });
 
@@ -157,7 +177,7 @@ describe("her fixed answers", () => {
 
   it("her brain's retry says her next reply tries it, since nothing checks it before then", () => {
     expect(chatRepairReply({ kind: "retrying", brain: true }, "Brain")).toBe(
-      "My replies go to my brain's server again, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes.",
+      "My replies go back to my own brain, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes.",
     );
   });
 
@@ -238,6 +258,7 @@ describe("after text from outside, every call asks first", () => {
     "visualTaint",
     "audioTaint",
     "mcpTaint",
+    "mcpSchemasOffered",
     "contextPulseTaint",
   ] as const;
 
@@ -263,15 +284,17 @@ describe("after text from outside, every call asks first", () => {
   });
 
   it("but a call the tool refuses anyway is not put to him: his yes would change nothing", async () => {
-    // The names come from the tool's own lookup; null is a part the tool does not have.
-    const lookup = (part: string | null): readonly string[] | null =>
-      part === "GitHub MCP server" ? GITHUB.names : null;
-    const verdict = (input: object, words: string, repairPartNames?: typeof lookup) =>
+    // The part comes from the tool's own lookup; null is a part the tool does not have.
+    const lookup: Lookup = (part) =>
+      part === "GitHub MCP server"
+        ? { key: GITHUB.key, names: GITHUB.names, refused: false }
+        : null;
+    const verdict = (input: object, words: string, repairPart?: Lookup) =>
       toolVerdict(TOOLS.repairPart, input, {
         workspace: "/tmp/astra-g24",
         ownTurnWords: words,
         mcpTaint: true,
-        ...(repairPartNames === undefined ? {} : { repairPartNames }),
+        ...(repairPart === undefined ? {} : { repairPart }),
       });
     const STOP_GITHUB = { action: "stop", part: "GitHub MCP server" };
     // Named, and a stop asked for: the question.
@@ -289,6 +312,52 @@ describe("after text from outside, every call asks first", () => {
     // Without the lookup, only the action word is checked: the question stays for the rest.
     expect((await verdict(STOP_GITHUB, "stop repairing it")).decision).toBe("ask");
     expect((await verdict(STOP_GITHUB, "search why GitHub keeps crashing")).decision).toBe("allow");
+    // A part her repairs refuse whatever he answers (off, safe mode, the desktop's): no question.
+    const refusing: Lookup = (part) =>
+      part === "GitHub MCP server" ? { key: GITHUB.key, names: GITHUB.names, refused: true } : null;
+    expect((await verdict(STOP_GITHUB, "stop repairing GitHub", refusing)).decision).toBe("allow");
+  });
+
+  it('a server he named "Brain" is never taken for her brain: the key from the lookup decides', async () => {
+    // Her brain is not in the list here (another host has it), so the server kept a label that
+    // reads like hers; the tool takes the part by its key, and so does the question.
+    const brainstorm = chatPart({ kind: "mcp", serverId: "brainstorm" }, (id) =>
+      id === "brainstorm" ? "Brain" : undefined,
+    );
+    const lookup: Lookup = (part) =>
+      part === "Brain" ? { key: brainstorm.key, names: brainstorm.names, refused: false } : null;
+    const verdict = await toolVerdict(
+      TOOLS.repairPart,
+      { action: "retry", part: "Brain" },
+      {
+        workspace: "/tmp/astra-g24",
+        ownTurnWords: "try fixing brainstorm again",
+        repairPart: lookup,
+      },
+    );
+    // Not the brain's question, and nothing to ask on a clean turn.
+    expect(verdict.decision).toBe("allow");
+    const tainted = await toolVerdict(
+      TOOLS.repairPart,
+      { action: "retry", part: "Brain" },
+      {
+        workspace: "/tmp/astra-g24",
+        ownTurnWords: "try fixing brainstorm again",
+        repairPart: lookup,
+        mcpTaint: true,
+      },
+    );
+    expect(tainted).toMatchObject({ decision: "ask", reason: REPAIR_AFTER_OUTSIDE_TEXT_ASK });
+    // Her brain, found by its key, keeps its own question.
+    const herBrain: Lookup = (part) =>
+      part === "Brain" ? { key: BRAIN.key, names: BRAIN.names, refused: false } : null;
+    expect(
+      await toolVerdict(
+        TOOLS.repairPart,
+        { action: "retry", part: "Brain" },
+        { workspace: "/tmp/astra-g24", ownTurnWords: "try your brain again", repairPart: herBrain },
+      ),
+    ).toMatchObject({ decision: "ask", reason: BRAIN_RETRY_ASK });
   });
 
   it("her brain's retry keeps its own question, which says more", async () => {
@@ -317,8 +386,49 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
       // From the live run: a part he had just asked her to retry, said to be fine.
       "The Notes connection isn't broken right now - it was already repaired and stopped earlier.",
       "It isn't broken anymore.",
+      // A time in the sentence is no log line unless it is the log's own form.
+      "GitHub is fixed, I checked at 10:42.",
+      "GitHub was fixed, I checked at 10:42.",
     ]) {
       expect(claimsRepairDone(said), said).toBe(true);
+    }
+  });
+
+  it("never what self_check itself says of a repair the log holds, for any fix", () => {
+    const at = (h: number, m: number): number => new Date(2026, 11, 14, h, m).getTime();
+    for (const fix of [
+      "reconnect",
+      "reconnect-later",
+      "reload",
+      "restart-llama-server",
+      "rehash",
+      "smaller-brain",
+      "use-built-in-engine",
+      "rebuild",
+      "rebuild-later",
+      "cpu-voice",
+      null,
+    ]) {
+      for (const outcome of ["fixed", "worked_around"] as const) {
+        // Today ("at 10:42") and yesterday evening ("on 2026-12-13 at 21:00").
+        for (const endedAt of [at(10, 42), at(21, 0) - 86_400_000]) {
+          const job = {
+            id: "j1",
+            target: "mcp:gh-1",
+            signature: { errorClass: "crash" },
+            hintKind: "crash",
+            host: "daemon",
+            startedAt: endedAt - 60_000,
+            endedAt,
+            attempts: [],
+            outcome,
+            fixThatWorked: fix,
+          } as unknown as RepairJob;
+          const line = selfCheckLine([job], () => "the GitHub connection", at(20, 0))?.detail;
+          expect(line, `${fix} ${outcome}`).toBeDefined();
+          expect(claimsRepairDone(`${line ?? ""}.`), line).toBe(false);
+        }
+      }
     }
   });
 
@@ -326,7 +436,7 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
     for (const said of [
       "I'm checking GitHub again now. If it's still broken, I'll start fixing it and tell you how it goes.",
       "I've stopped repairing GitHub. I won't start on it again by myself for six hours, or until I'm restarted; ask me to try fixing it again if you want me to sooner.",
-      "My replies go to my brain's server again, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes.",
+      "My replies go back to my own brain, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes.",
       // What self_check says of a repair the log holds is a true report, not a claim.
       "My voice was repaired at 10:42 (fixed).",
       "The GitHub connection was reconnected on 2026-12-13 at 09:05 (fixed).",
@@ -339,6 +449,8 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
       "My repair is working on it now.",
       "Do you want me to check if it's working again?",
       "I'm already trying to fix GitHub (try 3 of 10).",
+      // The repair is on again, which says nothing of the part working.
+      "The Notes repair is back on.",
     ]) {
       expect(claimsRepairDone(said), said).toBe(false);
     }
@@ -424,16 +536,34 @@ describe("a repair said started or stopped after he said no (follow-through)", (
     }
   });
 
+  it("only what he said no to: a no to a stop is not a no to a retry", () => {
+    expect(claimsRepairActed("Stopped the repair of your Notes connection.", ["stop"])).toBe(true);
+    expect(claimsRepairActed("Stopped the repair of your Notes connection.", ["retry"])).toBe(
+      false,
+    );
+    expect(claimsRepairActed("I'm trying to fix the Notes connection again.", ["retry"])).toBe(
+      true,
+    );
+    expect(claimsRepairActed("I'm trying to fix the Notes connection again.", ["stop"])).toBe(
+      false,
+    );
+    expect(claimsRepairActed("Stopped the repair of your Notes connection.", [])).toBe(false);
+  });
+
   it("gets the note that it needed his say-so, and only after his no", async () => {
-    const reply = (refused: boolean): FinishedReply => ({
+    const reply = (
+      refused: boolean,
+      over: Partial<FinishedReply> = {},
+      text = "Stopped the repair of your Notes connection.",
+    ): FinishedReply => ({
       message: { text: "stop repairing the Notes connection", spoken: false, event: false },
-      reply: "Stopped the repair of your Notes connection.",
+      reply: text,
       saidBeforeLastTool: 0,
       steps: 1,
       toolsDone: 0,
       actionsRun: 0,
       refused,
-      repairDeclined: refused,
+      repairDeclined: refused ? ["stop"] : [],
       hadNotes: false,
       onScreen: "",
       turnsSinceTool: 0,
@@ -443,6 +573,7 @@ describe("a repair said started or stopped after he said no (follow-through)", (
       aborted: () => false,
       userWentOn: () => false,
       secondLook: () => Promise.resolve(0),
+      ...over,
     });
     const checked = await checkReply(reply(true));
     expect(checked.falseClaim).toBe(true);
@@ -455,6 +586,15 @@ describe("a repair said started or stopped after he said no (follow-through)", (
       },
     ]);
     expect((await checkReply(reply(false))).followUps).toEqual([]);
+    // A no to the stop, and she says she is trying it again: not what he said no to.
+    expect(
+      (await checkReply(reply(true, {}, "I'm trying to fix the Notes connection again.")))
+        .followUps,
+    ).toEqual([]);
+    // A no, then a yes to the same call asked again: the stop went through, and saying so is true.
+    expect((await checkReply(reply(true, { repairAsked: true, toolsDone: 1 }))).followUps).toEqual(
+      [],
+    );
   });
 });
 

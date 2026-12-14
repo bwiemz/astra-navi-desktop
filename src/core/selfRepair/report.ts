@@ -353,7 +353,7 @@ export function chatRepairReply(outcome: RepairChatOutcome, label: string): stri
   switch (outcome.kind) {
     case "retrying":
       return outcome.brain === true
-        ? "My replies go to my brain's server again, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes."
+        ? "My replies go back to my own brain, so my next reply tries it. If it still fails, I'll start fixing it and tell you how it goes."
         : `I'm checking ${label} again now. If it's still broken, I'll start fixing it and tell you how it goes.`;
     case "already":
       return `${UNCHANGED} I'm already trying to fix ${label} (try ${Math.max(1, outcome.attempt)} of ${outcome.maxAttempts}). I'll tell you how it goes.`;
@@ -372,6 +372,6 @@ export function chatRepairReply(outcome: RepairChatOutcome, label: string): stri
     case "unknown":
       return `${UNCHANGED} that isn't one of the parts I repair. From chat I can only check or stop repairs of my own parts; code fixes aren't something I can make from here.`;
     case "failed":
-      return "That failed: I couldn't move my replies back to my brain's server just now. The Repair log shows how it stands.";
+      return "That failed: I couldn't move my replies back to my own brain just now. The Repair log shows how it stands.";
   }
 }

@@ -94,6 +94,8 @@ type BrainRig = {
 
 type BrainRigOptions = {
   answer?: (request: PermissionRequest) => PermissionDecision;
+  /** He talks over these questions instead of answering them. */
+  speakOver?: (request: PermissionRequest) => boolean;
   /** Give her brain no self-repair host at all. */
   noHost?: boolean;
   engine?: boolean;
@@ -190,6 +192,14 @@ async function brainRig(
       events.push(event);
       if (event.type !== "permission") return;
       asked.push(event.request);
+      if (options.speakOver?.(event.request) === true) {
+        // As when he starts talking while the question is up: it closes as spoken over.
+        setTimeout(() => {
+          brainRef?.holdForWords();
+          brainRef?.releaseHold("words");
+        }, 0);
+        return;
+      }
       brainRef?.answerPermission(event.request.id, options.answer?.(event.request) ?? "allow");
     },
     onTrace: (trace) => traces.push(trace),
@@ -519,6 +529,69 @@ describe("never on words that are not his", () => {
     });
   });
 
+  it("after an MCP answer, a stop her repairs turn down whatever he says is not put to him", async () => {
+    let host: ToolHost | null = null;
+    const rig = await brainRig(
+      async (prompt, r) => {
+        if (host === null) throw new Error("no host");
+        await guarded<unknown>(
+          host,
+          "mcp:x.y",
+          () => "Running x: y",
+          () => Promise.resolve("Status: fine."),
+        )({ query: "status" });
+        await callRepair(prompt, r, STOP_VOICE);
+        prompt.say("[[neutral]] Okay.");
+      },
+      {
+        tools: (fns, given) => {
+          host = given;
+          return fns;
+        },
+      },
+    );
+    // In safe mode her repairs refuse it, so his yes would change nothing: no question.
+    rig.repair.state.safeMode = true;
+    await said(rig, "check the status on x, then stop repairing your voice");
+    expect(repairAsks(rig)).toEqual([]);
+    expect(rig.answers).toEqual([
+      chatRepairReply({ kind: "safe-mode" }, "Voice (background service)"),
+    ]);
+    expect(rig.stopped).toEqual([]);
+  });
+
+  it("a question he talked over is not his no: 'stopped' after it gets no 'needed your say-so' note", async () => {
+    let host: ToolHost | null = null;
+    const rig = await brainRig(
+      async (prompt, r) => {
+        if (host === null) throw new Error("no host");
+        await guarded<unknown>(
+          host,
+          "mcp:x.y",
+          () => "Running x: y",
+          () => Promise.resolve("Status: fine."),
+        )({ query: "status" });
+        await callRepair(prompt, r, STOP_VOICE);
+        prompt.say("[[neutral]] Stopped the repair of your voice.");
+      },
+      {
+        tools: (fns, given) => {
+          host = given;
+          return fns;
+        },
+        speakOver: (request) => request.title === "Stop this repair?",
+      },
+    );
+    await said(rig, "check the status on x, then stop repairing your voice");
+    expect(repairAsks(rig)).toHaveLength(1);
+    expect(rig.stopped).toEqual([]);
+    expect(rig.events).not.toContainEqual({
+      type: "caution",
+      message:
+        "She said that was done, but it was not: the step needed your say-so and did not get it, so nothing was changed.",
+    });
+  });
+
   it("her own words read back as he cut in are not his (G17/G18)", async () => {
     const rig = await brainRig(async (prompt, r) => {
       await callRepair(prompt, r, STOP_VOICE);
@@ -550,7 +623,7 @@ describe("a retry of her brain", () => {
     await said(rig, "try fixing your brain again");
     expect(rig.asked).toHaveLength(1);
     expect(rig.asked[0]).toMatchObject({
-      title: "Try her brain's server again?",
+      title: "Try her own brain again?",
       canRemember: false,
     });
     expect(rig.asked[0]?.note).toContain(BRAIN_RETRY_ASK);

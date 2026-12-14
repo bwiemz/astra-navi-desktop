@@ -121,8 +121,11 @@ export interface FinishedReply {
   taskSaved?: boolean;
   /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
   repairAsked?: boolean;
-  /** A `repair_part` call was put to him and he said no: nothing was started or stopped (G24). */
-  repairDeclined?: boolean;
+  /**
+   * What he said no to in `repair_part` calls put to him ("retry", "stop"): that was not done (G24).
+   * A question he spoke over is not a no and is not here.
+   */
+  repairDeclined?: readonly string[];
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
@@ -274,8 +277,16 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     note("claimed", REPAIR_ASKED_NOTICE);
   }
   // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
-  // her taking his no, so this one says it plainly.
-  if (!turn.aborted() && !falseClaim && turn.repairDeclined === true && claimsRepairActed(said)) {
+  // her taking his no, so this one says it plainly. Only when no repair_part call went through:
+  // with one that did, the claim may be about that one, and the rule above covers "fixed".
+  const declined = turn.repairDeclined ?? [];
+  if (
+    !turn.aborted() &&
+    !falseClaim &&
+    turn.repairAsked !== true &&
+    declined.length > 0 &&
+    claimsRepairActed(said, declined)
+  ) {
     falseClaim = true;
     debug(`said a repair was started or stopped after a no: ${start(reply)}`);
     note("claimed", REFUSED_NOTICE);

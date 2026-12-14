@@ -231,10 +231,13 @@ export interface PolicyContext {
    */
   ownTurnWords?: string;
   /**
-   * The words that name the `repair_part` part given, from the same lookup the tool makes; null
-   * when there is no such part (the tool refuses it). Left out, unknown: then nothing is skipped.
+   * The `repair_part` part given, from the same lookup the tool makes: its key, the words that name
+   * it, and whether her repairs refuse it whatever runs (off, safe mode, the desktop's). Null when
+   * there is no such part (the tool refuses it). Left out, unknown: then only the words are checked.
    */
-  repairPartNames?: (part: string | null) => readonly string[] | null;
+  repairPart?: (
+    part: string | null,
+  ) => { key: string; names: readonly string[]; refused: boolean } | null;
   /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
@@ -1830,17 +1833,20 @@ async function evaluateRuleVerdict(
       const words = effectiveContext.ownTurnWords ?? "";
       const action = stringField(input, "action") ?? "";
       const part = stringField(input, "part");
-      // A call the tool refuses (his words name another part, or none, or ask for something else)
-      // is not put to him: his yes would change nothing. The tool checks the same words with the
-      // same lookup; when the lookup is not given, nothing is skipped.
-      const names = isBrainPart(part) ? null : effectiveContext.repairPartNames?.(part);
+      // The part as the tool will take it (one lookup for both), so a server can never be taken
+      // for her brain here and not there. Without the lookup, only "Brain" is her brain.
+      const found = effectiveContext.repairPart?.(part);
+      const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+      // A call the tool refuses (his words name another part, or none, or ask for something else;
+      // no such part; or her repairs refuse it whatever runs) is not put to him: his yes would
+      // change nothing.
       const refusedAnyway =
         !asksFor(action, words) ||
-        (isBrainPart(part)
-          ? !namesBrain(words)
-          : names === null || (names !== undefined && !namedIn(words, names)));
+        found === null ||
+        found?.refused === true ||
+        (found === undefined ? brain && !namesBrain(words) : !namedIn(words, found.names));
       if (refusedAnyway) return { decision: "allow" };
-      if (action === "retry" && isBrainPart(part)) {
+      if (action === "retry" && brain) {
         return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
       }
       // Text from outside, read this conversation, could be what named the part and the action
@@ -1851,6 +1857,7 @@ async function evaluateRuleVerdict(
         effectiveContext.visualTaint === true ||
         effectiveContext.audioTaint === true ||
         effectiveContext.mcpTaint === true ||
+        effectiveContext.mcpSchemasOffered === true ||
         effectiveContext.contextPulseTaint === true
       ) {
         return {

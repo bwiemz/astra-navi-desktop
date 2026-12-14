@@ -107,7 +107,7 @@ export function describeRequest(
         ? {
             title:
               (stringField(input, "part") ?? "").trim().toLowerCase() === "brain"
-                ? "Try her brain's server again?"
+                ? "Try her own brain again?"
                 : "Try repairing this again?",
             detail: stringField(input, "part") ?? "",
             note: null,

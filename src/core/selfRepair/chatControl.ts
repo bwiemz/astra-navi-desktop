@@ -52,6 +52,11 @@ export interface RepairChatControl {
   parts(): readonly RepairChatPart[];
   retry(key: string): Promise<RepairChatOutcome>;
   stop(key: string): RepairChatOutcome;
+  /**
+   * True when a retry or stop of `key` is refused whatever is running: self-repair off, safe mode,
+   * the desktop's parts, not hers, or the host not running. So no question is put for it first.
+   */
+  refuses(key: string): boolean;
 }
 
 /**
@@ -60,7 +65,7 @@ export interface RepairChatControl {
  * the permission rules that put it import nothing of the repair log.
  */
 export const BRAIN_RETRY_ASK =
-  "This tries her brain's server again: her replies move back to it from her built-in engine or a smaller brain, if one is standing in. If it still won't start, her repairs move them off it again.";
+  "This tries her own brain again: her replies move back to it from her built-in engine or a smaller brain, if one is standing in. If it still fails, her repairs move them off it again.";
 
 /**
  * The question any repair_part call puts once text from outside has been read in this conversation
@@ -72,11 +77,20 @@ export const REPAIR_AFTER_OUTSIDE_TEXT_ASK =
 
 /**
  * Words that name her parts, in her three languages. Japanese and Chinese are matched a character at
- * a time (see `plain`), since they are written without spaces. "talking" and "speaking" are left
- * out: "stop talking" is about her reply, not her voice's repair.
+ * a time (see `plain`), since they are written without spaces, so each name there is a whole word of
+ * two or more characters: one character alone sits inside too many others (脑 in 电脑, "computer").
+ * "talking" and "speaking" are left out: "stop talking" is about her reply, not her voice's repair.
  */
-const BRAIN_NAMES: readonly string[] = ["brain", "model", "llama", "脳", "ブレイン", "脑"];
-const VOICE_NAMES: readonly string[] = ["voice", "speech", "tts", "声", "音声", "语音"];
+const BRAIN_NAMES: readonly string[] = [
+  "brain",
+  "model",
+  "llama",
+  "頭脳",
+  "ブレイン",
+  "大脑",
+  "脑子",
+];
+const VOICE_NAMES: readonly string[] = ["voice", "speech", "tts", "音声", "语音"];
 const HEARING_NAMES: readonly string[] = [
   "hearing",
   "ears",
@@ -85,7 +99,6 @@ const HEARING_NAMES: readonly string[] = [
   "mic",
   "transcription",
   "whisper",
-  "耳",
   "聴覚",
   "マイク",
   "听力",
@@ -95,19 +108,23 @@ const HEARING_NAMES: readonly string[] = [
 /**
  * Words that ask for each action. His words must hold one for the action called, so text from
  * elsewhere that names the part cannot turn his "why does Files keep crashing" into a stop. The stop
- * list is kept narrow on purpose: a stop is the call injected text would want.
+ * list is narrow on purpose, since a stop is the call injected text would want: no "end" or "quit"
+ * ("Notes quit at the end of the day"), and in Japanese and Chinese only with the repair itself
+ * ("停止" alone is also "stopped working").
  */
 const STOP_WORDS: readonly string[] = [
   "stop",
   "cancel",
-  "quit",
-  "end",
   "halt",
   "abort",
-  "やめ",
-  "止め",
-  "中止",
-  "停止",
+  "修理をやめ",
+  "修復をやめ",
+  "直すのをやめ",
+  "修理を止め",
+  "修理を中止",
+  "停止修复",
+  "停止修理",
+  "中止修复",
   "别修",
   "别再修",
   "不要修",
@@ -125,13 +142,14 @@ const RETRY_WORDS: readonly string[] = [
   "reconnect",
   "another",
   "もう一度",
-  "直",
-  "修理",
-  "修復",
-  "再",
+  "直して",
+  "直す",
+  "修理して",
+  "修復して",
   "重试",
+  "再试",
   "修复",
-  "修",
+  "修理",
 ];
 /** Words in a server's name that name nothing in particular. */
 const GENERIC_NAME_WORDS: ReadonlySet<string> = new Set([
@@ -217,23 +235,26 @@ export function findPart(
 }
 
 /**
- * True when his own words ask for `action`: a stop word for "stop", a try-again word for "retry".
- * Like `namedIn`, `words` must be his alone.
+ * True when his own words ask for `action`: a stop word for "stop", a try-again word and no stop
+ * word for "retry". Like `namedIn`, `words` must be his alone.
  */
 export function asksFor(action: string, words: string): boolean {
   if (action === "stop") return namedIn(words, STOP_WORDS);
-  if (action === "retry") return namedIn(words, RETRY_WORDS);
+  // "Stop repairing X" holds a try-again word too ("repairing"), and a retry would lift his stop's
+  // hold: words that ask for a stop ask for no retry.
+  if (action === "retry") return namedIn(words, RETRY_WORDS) && !namedIn(words, STOP_WORDS);
   return false;
 }
 
 /**
  * Parts whose title forms are the same (an MCP server he named "Brain", or two servers with one
  * name) get the server's id after the name, so each label picks out one part and a server is never
- * taken for her brain. Her own parts keep their names.
+ * taken for her brain. Her own parts keep their names, and "Brain" is never a server's, even while
+ * her brain is not one of her parts.
  */
 export function distinctLabels(parts: readonly RepairChatPart[]): RepairChatPart[] {
   const own = parts.filter((part) => !part.key.startsWith("mcp:"));
-  const taken = new Set(own.map((part) => part.label.trim().toLowerCase()));
+  const taken = new Set(["brain", ...own.map((part) => part.label.trim().toLowerCase())]);
   const servers = parts.filter((part) => part.key.startsWith("mcp:"));
   const counts = new Map<string, number>();
   for (const part of servers) {

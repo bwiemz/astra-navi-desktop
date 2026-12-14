@@ -757,6 +757,7 @@ export function registerSelfRepairSubsystem(
         }),
       );
     },
+    refuses: (key) => chatRefusal(key) !== null,
     retry: async (key) => {
       const refused = chatRefusal(key);
       if (refused !== null) return refused;

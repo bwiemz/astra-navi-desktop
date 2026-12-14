@@ -23,6 +23,7 @@ import {
   createPluginTools,
   looksLikeFailedResult,
   noteScreenSeen,
+  SPOKE_OVER_GATE_REASON,
   type PluginToolExecutor,
   type ToolHost,
   type WebAccess,
@@ -639,6 +640,18 @@ function mayBeHerBrain(error: unknown): boolean {
     // No usable graphics card, and the app can't run her on the processor: nothing to repair.
     brainNeedsGraphicsCard(error) === "no-gpu"
   );
+}
+
+/** The `action` of a `repair_part` call, from its traced JSON input; null when it has none. */
+function repairActionOf(input: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { action } = parsed as { action?: unknown };
+    return typeof action === "string" ? action : null;
+  } catch {
+    return null;
+  }
 }
 
 /** In the task of a job "carry on" starts: what comes between his words and what was done. */
@@ -1266,8 +1279,11 @@ export class Brain {
    * through her second goes, like his words, so a "fixed" said on the next go is caught too.
    */
   private turnRepairAsked = false;
-  /** A `repair_part` call he said no to, for this request (kept like `turnRepairAsked`). */
-  private turnRepairDeclined = false;
+  /**
+   * What he said no to in `repair_part` calls for this request ("retry", "stop"), kept like
+   * `turnRepairAsked`. A question he spoke over is not a no, and is not counted.
+   */
+  private readonly turnRepairDeclined = new Set<string>();
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2843,7 +2859,7 @@ export class Brain {
     this.turnSavedTask = false;
     if (!message.correction) {
       this.turnRepairAsked = false;
-      this.turnRepairDeclined = false;
+      this.turnRepairDeclined.clear();
     }
     this.tracedCalls = [];
     this.segmentHolds = [];
@@ -4275,7 +4291,7 @@ export class Brain {
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
         repairAsked: this.turnRepairAsked,
-        repairDeclined: this.turnRepairDeclined,
+        repairDeclined: [...this.turnRepairDeclined],
         answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
@@ -6029,12 +6045,13 @@ export class Brain {
         taskId: this.activeTaskId,
         principal: this.principal,
         ownTurnWords: this.requestOwnWords,
-        repairPartNames: (part: string | null) =>
-          this.toRepairs((sink) =>
-            sink.control === undefined
-              ? null
-              : (findPart(sink.control.parts(), part)?.names ?? null),
-          ),
+        repairPart: (part: string | null) =>
+          this.toRepairs((sink) => {
+            const found =
+              sink.control === undefined ? undefined : findPart(sink.control.parts(), part);
+            if (sink.control === undefined || found === undefined) return null;
+            return { key: found.key, names: found.names, refused: sink.control.refuses(found.key) };
+          }),
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(deps.weatherAllowedPlaces
           ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
@@ -6195,9 +6212,14 @@ export class Brain {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
         if (this.isBeingWritten(turnStop)) {
-          // His no to a repair_part call: nothing was started or stopped (G24 follow-through).
-          if (call.outcome === "declined" && call.tool === TOOLS.repairPart) {
-            this.turnRepairDeclined = true;
+          // His no to a repair_part call: what it asked for was not done (G24 follow-through).
+          if (
+            call.outcome === "declined" &&
+            call.tool === TOOLS.repairPart &&
+            call.gateReason !== SPOKE_OVER_GATE_REASON
+          ) {
+            const action = repairActionOf(call.input);
+            if (action !== null) this.turnRepairDeclined.add(action);
           }
           this.tracedCalls.push({
             ...call,
