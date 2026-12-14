@@ -38,6 +38,14 @@ import {
   watchFor,
 } from "./permissions.ts";
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
+import {
+  asksFor,
+  findPart,
+  namedIn,
+  type RepairChatControl,
+  type RepairChatOutcome,
+} from "./selfRepair/chatControl.ts";
+import { CHAT_REPAIR_NOT_HIS_WORDS, chatRepairReply } from "./selfRepair/report.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   describeCheck,
@@ -78,6 +86,11 @@ export interface ShipServices {
   selfCheck?(): Promise<SelfCheckResult>;
   /** Her repairs of the last day, in self-repair's fixed words; null when there were none. */
   repairs?(): RepairsReading | null;
+  /**
+   * G24: her self-repair host's control, for `repair_part`, while it runs; null when it does not.
+   * Offered only while it has parts to name.
+   */
+  repairControl?(): RepairChatControl | null;
   /** Checks that are run again and again until something happens. */
   orders?: StandingOrders;
   /** What is on: the user's calendars, which she reads, and her own list. */
@@ -148,6 +161,9 @@ function lastBuildSentence(last: WatchResultRecord): string {
  * of the computer, keep promises about time, run long jobs in the background, and keep a log.
  */
 export function createShipTools(host: ToolHost, services: ShipServices): ChatSessionModelFunctions {
+  // Her parts as the tools are made: the tool's list follows his live config, and is read again
+  // at each call.
+  const repairParts = services.repairControl?.()?.parts() ?? [];
   return {
     [TOOLS.shipStatus]: defineChatSessionFunction({
       description:
@@ -554,6 +570,61 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                     .replace(" (only used to invent new voices)", ""),
                 );
                 return `Removed ${names.join(", ")}: ${gigabytes(freed)} freed.`;
+              },
+            ),
+          }),
+        }
+      : {}),
+
+    ...(repairParts.length > 0
+      ? {
+          [TOOLS.repairPart]: defineChatSessionFunction({
+            description:
+              'For "try fixing X again", "have another go at repairing X" or "stop repairing X", when X is one of your own parts: your brain, your voice, your hearing, or one of your tool connections (part lists them by name). retry checks that part again and repairs it if it is still broken; stop ends the repair of it running now. Only when Captain asks in their own words and names the part. Nothing else can be repaired with it, and it never changes your settings. It only starts or stops a repair: the part is not fixed until a report says so. self_check tells you how your repairs went.',
+            params: {
+              type: "object",
+              properties: {
+                action: {
+                  type: "string",
+                  enum: ["retry", "stop"],
+                  description:
+                    "retry: check it again and repair it if broken. stop: end the repair running now.",
+                },
+                part: {
+                  type: "string",
+                  enum: repairParts.map((part) => part.label),
+                  description:
+                    "Which of your parts, by its name here. A tool connection is named as Captain set it up.",
+                },
+              },
+              required: ["action", "part"],
+            },
+            handler: guarded<{ action: string; part: string }>(
+              host,
+              TOOLS.repairPart,
+              (input) =>
+                input.action === "stop"
+                  ? `Stopping the repair of ${input.part}`
+                  : `Checking ${input.part} again`,
+              async (input) => {
+                const control = services.repairControl?.() ?? null;
+                if (control === null) return chatRepairReply({ kind: "host-down" }, input.part);
+                const part = findPart(control.parts(), input.part ?? null);
+                if (part === undefined) return chatRepairReply({ kind: "unknown" }, input.part);
+                // His own words for this request must name it and ask for this action: an event, a
+                // job's carry-on text, a web page, an MCP result or her own words read back never
+                // start or stop a repair.
+                const ownWords = host.policy().ownTurnWords ?? "";
+                if (!namedIn(ownWords, part.names) || !asksFor(input.action, ownWords)) {
+                  return CHAT_REPAIR_NOT_HIS_WORDS;
+                }
+                const outcome: RepairChatOutcome =
+                  input.action === "retry"
+                    ? await control.retry(part.key)
+                    : input.action === "stop"
+                      ? control.stop(part.key)
+                      : { kind: "unknown" };
+                return chatRepairReply(outcome, part.label);
               },
             ),
           }),

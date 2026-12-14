@@ -135,6 +135,8 @@ const MAX_FILE_CHARS = 20_000;
 const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
+/** How a question he spoke over is traced: not a no, so the call may be asked again. */
+export const SPOKE_OVER_GATE_REASON = "he spoke over the question";
 /** He talked over the question: closed unanswered, which is neither a no nor a failure. */
 const SPOKE_OVER_DECLINED =
   "Not done, and not approved: Captain spoke over this question, so it was closed unanswered. No one refused it and nothing failed. If it is still wanted after you hear what they say, you may ask again.";
@@ -894,7 +896,7 @@ function gate<Input>(
         const allowed = await host.ask(question);
         if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
           // Not a no: it is not remembered as declined, so the same call may be asked again.
-          audit("declined", "ask-declined", "he spoke over the question");
+          audit("declined", "ask-declined", SPOKE_OVER_GATE_REASON);
           return adapt(SPOKE_OVER_DECLINED);
         }
         if (!allowed) {

@@ -29,6 +29,7 @@ import {
   createPluginTools,
   looksLikeFailedResult,
   noteScreenSeen,
+  SPOKE_OVER_GATE_REASON,
   type PluginToolExecutor,
   type ToolHost,
   type WebAccess,
@@ -175,6 +176,7 @@ import {
   saveOfferLine,
   shouldOfferSave,
 } from "./savedTasks.ts";
+import { findPart } from "./selfRepair/chatControl.ts";
 import { brainNeedsGraphicsCard, classifyError } from "./selfRepair/signature.ts";
 import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
@@ -648,6 +650,18 @@ function mayBeHerBrain(error: unknown): boolean {
   );
 }
 
+/** The `action` of a `repair_part` call, from its traced JSON input; null when it has none. */
+function repairActionOf(input: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { action } = parsed as { action?: unknown };
+    return typeof action === "string" ? action : null;
+  } catch {
+    return null;
+  }
+}
+
 /** In the task of a job "carry on" starts: what comes between his words and what was done. */
 const ALREADY_DONE = "\n\nAlready done:\n";
 
@@ -726,6 +740,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.open,
   TOOLS.research,
   TOOLS.tidyStorage,
+  TOOLS.repairPart,
   TOOLS.windows,
   TOOLS.sound,
   TOOLS.clipboard,
@@ -1162,6 +1177,12 @@ export class Brain {
   private saidBeforeLastTool = 0;
   /** What he has said in this conversation, oldest first, for telling his words from her reading. */
   private ownerWordsThisConversation: string[] = [];
+  /**
+   * His own words in the request being answered, kept through her second goes at it (which are
+   * `correction` turns); "" for an event or a clip of audio. What `repair_part` acts on (G24):
+   * unlike `ownerWordsThisConversation`, nothing he said earlier counts.
+   */
+  private requestOwnWords = "";
   /** Self-repair's hints in and fixed words out; null when it does not run. */
   private repairHints: RepairHintSink | null = null;
   /** The repair aside the segment being written took, until that segment ends. */
@@ -1265,6 +1286,17 @@ export class Brain {
   private outsideNotes = 0;
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
+  /**
+   * What `repair_part` calls that went through asked for in this request ("retry", "stop"), read
+   * by the follow-through check. Kept through her second goes, like his words, so a "fixed" said
+   * on the next go is caught too.
+   */
+  private readonly turnRepairActed = new Set<string>();
+  /**
+   * What he said no to in `repair_part` calls for this request, kept like `turnRepairActed`. A
+   * question he spoke over is not a no, and is not counted.
+   */
+  private readonly turnRepairDeclined = new Set<string>();
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2814,18 +2846,23 @@ export class Brain {
       !message.lookup &&
       !message.emptyRetry &&
       !message.omniAudio;
+    let ownWords = "";
     if (ownTurn) {
       // A queued background job's text counts as his only when the code that queued it says he
       // typed it, or a job "carry on" started brings his words along: kept here, never taken
       // from the message, they count even after a new conversation has forgotten them; once is enough.
       const queued = isQueuedTurn(message);
-      const ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
+      ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
       if (ownWords.length > 0 && !(queued && this.ownerWordsThisConversation.includes(ownWords))) {
         this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
           -OWNER_MESSAGES_KEPT,
         );
       }
     }
+    // Her second goes (a correction, a look done properly, an empty or cut-short reply tried
+    // again, a continuation) carry on his request, so his words for it stand; anything else
+    // starts a request of its own, which an event or a clip of audio makes without words of his.
+    if (!message.correction) this.requestOwnWords = ownWords;
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
@@ -2833,6 +2870,10 @@ export class Brain {
     this.actionsRun = 0;
     this.turnTools = [];
     this.turnSavedTask = false;
+    if (!message.correction) {
+      this.turnRepairActed.clear();
+      this.turnRepairDeclined.clear();
+    }
     this.tracedCalls = [];
     this.segmentHolds = [];
     this.untracedRuns = [];
@@ -3212,6 +3253,7 @@ export class Brain {
                   ? createShipTools(host, {
                       ...deps.ship,
                       repairs: () => this.toRepairs((sink) => sink.selfCheckLine()),
+                      repairControl: () => this.toRepairs((sink) => sink.control ?? null),
                     })
                   : {}),
                 ...(deps.directHands
@@ -4262,6 +4304,9 @@ export class Brain {
         actionsRun: this.actionsRun,
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
+        repairAsked: this.turnRepairActed.size > 0,
+        repairActed: [...this.turnRepairActed],
+        repairDeclined: [...this.turnRepairDeclined],
         answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
@@ -6015,6 +6060,14 @@ export class Brain {
         ...(buildWatch ? { buildWatchPreview: (input: unknown) => buildWatch.preview(input) } : {}),
         taskId: this.activeTaskId,
         principal: this.principal,
+        ownTurnWords: this.requestOwnWords,
+        repairPart: (part: string | null) =>
+          this.toRepairs((sink) => {
+            const found =
+              sink.control === undefined ? undefined : findPart(sink.control.parts(), part);
+            if (sink.control === undefined || found === undefined) return null;
+            return { key: found.key, names: found.names, refused: sink.control.refuses(found.key) };
+          }),
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(deps.weatherAllowedPlaces
           ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
@@ -6175,6 +6228,19 @@ export class Brain {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
         if (this.isBeingWritten(turnStop)) {
+          // What a repair_part call asked for went through, or he said no to it (G24
+          // follow-through). Not done when it refused: those answers begin "Nothing was changed".
+          if (call.tool === TOOLS.repairPart) {
+            const action = repairActionOf(call.input);
+            if (action !== null && call.outcome === "done") this.turnRepairActed.add(action);
+            if (
+              action !== null &&
+              call.outcome === "declined" &&
+              call.gateReason !== SPOKE_OVER_GATE_REASON
+            ) {
+              this.turnRepairDeclined.add(action);
+            }
+          }
           this.tracedCalls.push({
             ...call,
             endedAt: Date.now(),

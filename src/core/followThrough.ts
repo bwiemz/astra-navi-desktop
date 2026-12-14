@@ -6,6 +6,8 @@ import {
   asksForSomething,
   claimsAnAction,
   claimsFlatly,
+  claimsRepairActed,
+  claimsRepairDone,
   claimsTaskSaved,
   declinesToSay,
   onlySaysSheWill,
@@ -89,6 +91,8 @@ const GUESSED_NOTICE =
   "She said she had checked, but nothing was looked up. Treat what she reported as a guess, or ask her again.";
 const UNDONE_NOTICE =
   "She said that was done, but no action was actually carried out. Nothing was set, saved or started. Ask her again or do it another way.";
+const REPAIR_ASKED_NOTICE =
+  "She has only asked for that repair to start or stop, so nothing says yet that the part works.";
 
 /** For this many of her replies after a tool was used, what it found counts as still in front of her. */
 const TURNS_A_LOOK_STAYS_FRESH = 2;
@@ -122,6 +126,15 @@ export interface FinishedReply {
   refused: boolean;
   /** A `save_task` call worked in this reply. */
   taskSaved?: boolean;
+  /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
+  repairAsked?: boolean;
+  /** What `repair_part` calls that went through asked for in this request ("retry", "stop"). */
+  repairActed?: readonly string[];
+  /**
+   * What he said no to in `repair_part` calls put to him ("retry", "stop"): that was not done (G24).
+   * A question he spoke over is not a no and is not here.
+   */
+  repairDeclined?: readonly string[];
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
@@ -268,6 +281,25 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         again("claimed", CORRECTION, false);
       }
     }
+  }
+
+  // "It's fixed!" off a repair she only asked for (G24): a retry checks the part and starts a
+  // repair, a stop ends one, and only that repair's own report can say the part works. A note, not
+  // a second go: there is nothing more for her to do, and the report comes on its own.
+  if (!turn.aborted() && !falseClaim && turn.repairAsked === true && claimsRepairDone(said)) {
+    falseClaim = true;
+    debug(`said a repair worked that was only asked for: ${start(reply)}`);
+    note("claimed", REPAIR_ASKED_NOTICE);
+  }
+  // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
+  // her taking his no, so this one says it plainly. Only for what no call that went through asked
+  // for: after a no and then a yes to a stop asked again, "stopped" is true.
+  const acted = turn.repairActed ?? [];
+  const declined = (turn.repairDeclined ?? []).filter((action) => !acted.includes(action));
+  if (!turn.aborted() && !falseClaim && declined.length > 0 && claimsRepairActed(said, declined)) {
+    falseClaim = true;
+    debug(`said a repair was started or stopped after a no: ${start(reply)}`);
+    note("claimed", REFUSED_NOTICE);
   }
 
   // The same for looking: "AI-chan checked the notifications: one from Spotify…", said

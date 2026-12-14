@@ -29,7 +29,14 @@ import {
   type JournalRecord,
   type RepairJob,
 } from "../core/selfRepair/journal.ts";
-import type { McpNameLookup } from "../core/selfRepair/labels.ts";
+import {
+  chatPart,
+  distinctLabels,
+  type RepairChatControl,
+  type RepairChatOutcome,
+  type RepairChatPart,
+} from "../core/selfRepair/chatControl.ts";
+import type { McpNameLookup, TargetId } from "../core/selfRepair/labels.ts";
 import {
   codeFixAside,
   fixedAside,
@@ -41,6 +48,7 @@ import {
   selfCheckLine,
   spokenReport,
   targetOf,
+  totalTries,
 } from "../core/selfRepair/report.ts";
 import type { ServerFingerprint } from "../core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass, FailureSignature } from "../core/selfRepair/signature.ts";
@@ -209,6 +217,12 @@ function isDesktopPart(target: string): boolean {
   if (id === null) return false;
   if (id.kind === "tool") return true;
   return (id.kind === "voice" || id.kind === "hearing") && id.host === "desktop";
+}
+
+/** One of her own parts by key (not a tool of hers), or null. */
+function partOf(target: string): TargetId | null {
+  const id = targetOf(target);
+  return id === null || id.kind === "tool" ? null : id;
 }
 
 /** True when the newest job of any of `keys` runs, or ended broken within `STILL_BROKEN_MS`. */
@@ -694,7 +708,86 @@ export function registerSelfRepairSubsystem(
     supervisor.hint(h);
   };
 
+  /**
+   * His "try again", from the CLI, the card or her chat (G24): one body for all of them, so the
+   * brain's path cannot drift between them. His chosen brain is what a retry proves (ruling 6), on
+   * his chosen engine (G23).
+   */
+  const retryPart = async (target: string): Promise<void> => {
+    if (!enabled()) throw new Error("Self-repair is turned off in settings.");
+    if (target === "brain") {
+      await endBrainOverride();
+      await releaseEngineHold();
+      safeReconcile();
+    }
+    supervisor.retry(target);
+  };
+
+  /**
+   * A desktop app is here to repair its own voice and hearing: it hosts this daemon (a CLI daemon
+   * phones its reports instead), or one is attached to it.
+   */
+  const desktopHere = (): boolean =>
+    deps.phoneWhenNoDesktop !== true || daemon.getIpcServer()?.hasReverseRpcClient() === true;
+
+  /** Why her chat may not act on `key` now, or null when it may. */
+  const chatRefusal = (key: string): RepairChatOutcome | null => {
+    if (!started || stopped) return { kind: "host-down" };
+    if (partOf(key) === null) return { kind: "unknown" };
+    if (!enabled()) return { kind: "off" };
+    if (safeMode()) return { kind: "safe-mode" };
+    if (isDesktopPart(key)) return { kind: "desktop" };
+    if (!supervisor.targetKeys().includes(key)) return { kind: "unknown" };
+    return null;
+  };
+
+  /** G24: what her chat may do about her repairs, through `repair_part`. */
+  const control: RepairChatControl = {
+    parts: (): RepairChatPart[] => {
+      if (!started || stopped || !enabled()) return [];
+      const own = supervisor.targetKeys().filter((key) => partOf(key) !== null);
+      if (own.length === 0) return [];
+      // Named so she can say they are the desktop app's to repair, not so she can repair them.
+      const desktop = desktopHere() ? ["voice:desktop", "hearing:desktop"] : [];
+      // A server named like one of her parts, or like another server, is told apart by its id.
+      return distinctLabels(
+        [...own, ...desktop].flatMap((key) => {
+          const id = partOf(key);
+          return id === null ? [] : [chatPart(id, mcpNames)];
+        }),
+      );
+    },
+    refuses: (key) => chatRefusal(key) !== null,
+    retry: async (key) => {
+      const refused = chatRefusal(key);
+      if (refused !== null) return refused;
+      if (supervisor.isRunning(key)) {
+        const job = supervisor.state().jobs.find((j) => j.target === key && j.outcome === null);
+        const attempt = job === undefined ? 0 : totalTries(job);
+        return { kind: "already", attempt, maxAttempts: maxAttempts() };
+      }
+      try {
+        await retryPart(key);
+      } catch (error) {
+        console.warn(
+          "[self-repair] a retry asked for in chat did not go through:",
+          errorText(error),
+        );
+        return { kind: "failed" };
+      }
+      return key === "brain" ? { kind: "retrying", brain: true } : { kind: "retrying" };
+    },
+    stop: (key) => {
+      const refused = chatRefusal(key);
+      if (refused !== null) return refused;
+      if (!supervisor.isRunning(key)) return { kind: "not-running" };
+      supervisor.cancel(key);
+      return { kind: "stopped" };
+    },
+  };
+
   const sink: RepairHintSink = {
+    control,
     hint,
     takeFixedAside: () => {
       const aside = pendingAside;
@@ -922,15 +1015,7 @@ export function registerSelfRepairSubsystem(
       },
       "repair.retry": async (params) => {
         ready();
-        const target = daemonTarget(params);
-        if (!enabled()) throw new Error("Self-repair is turned off in settings.");
-        // His chosen brain is what a retry proves (ruling 6), on his chosen engine (G23).
-        if (target === "brain") {
-          await endBrainOverride();
-          await releaseEngineHold();
-          safeReconcile();
-        }
-        supervisor.retry(target);
+        await retryPart(daemonTarget(params));
         return { ok: true };
       },
       "repair.stop": (params) => {

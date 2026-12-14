@@ -9,6 +9,7 @@ import type {
   RepairPhase,
   RepairTargetKind,
 } from "../../shared/repairEvents.ts";
+import type { RepairChatControl } from "./chatControl.ts";
 import type { RepairClock } from "./clock.ts";
 import { AsyncMutex, waitUntil } from "./gates.ts";
 import {
@@ -130,12 +131,17 @@ export interface RepairHintSink {
    * kind: it starts nothing, and the supervisor never sees it.
    */
   turnOk(): void;
+  /**
+   * G24: what her chat may do about her repairs (`repair_part`), while the host runs. Left out,
+   * the tool is not offered.
+   */
+  control?: RepairChatControl;
 }
 
 /** A gate re-checks this often. */
 export const GATE_RECHECK_MS = 5_000;
 const MIN_POLL_MS = 1_000;
-const GIVE_UP_LIFTS_MS = 6 * 3_600_000;
+export const GIVE_UP_LIFTS_MS = 6 * 3_600_000;
 const QUIET_WINDOW_MS = 24 * 3_600_000;
 const FLAP_WINDOW_MS = 10 * 60_000;
 const OWN_CODE_ONCE_MS = 24 * 3_600_000;
@@ -264,6 +270,11 @@ export class RepairSupervisor {
 
   addTarget(t: RepairTarget): void {
     this.targets.set(targetKey(t.id), t);
+  }
+
+  /** The keys of the parts it watches now, in the order they were added. */
+  targetKeys(): string[] {
+    return [...this.targets.keys()];
   }
 
   /** True while a job for `key` runs: its target is not to be swapped under it. */

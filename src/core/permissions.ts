@@ -68,6 +68,14 @@ import {
 } from "./riskRules.ts";
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
+import {
+  asksFor,
+  BRAIN_RETRY_ASK,
+  isBrainPart,
+  namedIn,
+  namesBrain,
+  REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+} from "./selfRepair/chatControl.ts";
 import { gitRunsProgramIn, isReadOnlyCommand, parseSimpleCommandLine } from "./shell.ts";
 import {
   auditSecurityRules,
@@ -217,6 +225,20 @@ export interface PolicyContext {
   /** Optional custom user address so internal refusal strings avoid "Captain" when customized. */
   userAddress?: string;
   /**
+   * His own words in the request being answered (`ownerWordsOf`; for a queued job, the words he
+   * gave it), kept through her second goes at it. Empty for an event, a clip of audio, or anything
+   * else he did not type or say; left out, none. `repair_part` acts only on what these name (G24).
+   */
+  ownTurnWords?: string;
+  /**
+   * The `repair_part` part given, from the same lookup the tool makes: its key, the words that name
+   * it, and whether her repairs refuse it whatever runs (off, safe mode, the desktop's). Null when
+   * there is no such part (the tool refuses it). Left out, unknown: then only the words are checked.
+   */
+  repairPart?: (
+    part: string | null,
+  ) => { key: string; names: readonly string[]; refused: boolean } | null;
+  /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
    */
@@ -355,6 +377,7 @@ export const TOOLS = {
   research: "research",
   selfCheck: "self_check",
   tidyStorage: "tidy_storage",
+  repairPart: "repair_part",
   operate: "operate",
   listenToPc: "listen_to_pc",
   phone: "phone",
@@ -1806,6 +1829,50 @@ async function evaluateRuleVerdict(
         reason:
           "This deletes the brain models she is not using and the voice designer. All of it can be downloaded again later.",
       };
+    // G24: a retry of her brain moves her replies back to the server that was failing, so it is
+    // put to him first, and never covered by a standing grant or "for this chat". Everything else
+    // the tool refuses itself unless his own words name the part (`chatControl.ts`), so a question
+    // is put only for a call that would then go ahead.
+    case TOOLS.repairPart: {
+      const words = effectiveContext.ownTurnWords ?? "";
+      const action = stringField(input, "action") ?? "";
+      const part = stringField(input, "part");
+      // The part as the tool will take it (one lookup for both), so a server can never be taken
+      // for her brain here and not there. Without the lookup, only "Brain" is her brain.
+      const found = effectiveContext.repairPart?.(part);
+      const brain = found === undefined ? isBrainPart(part) : found?.key === "brain";
+      // A call the tool refuses (his words name another part, or none, or ask for something else;
+      // no such part; or her repairs refuse it whatever runs) is not put to him: his yes would
+      // change nothing.
+      const refusedAnyway =
+        !asksFor(action, words) ||
+        found === null ||
+        found?.refused === true ||
+        (found === undefined ? brain && !namesBrain(words) : !namedIn(words, found.names));
+      if (refusedAnyway) return { decision: "allow" };
+      if (action === "retry" && brain) {
+        return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
+      }
+      // Text from outside, read this conversation, could be what named the part and the action
+      // (his words name it too, or the tool refuses). A stop is how such text would switch off a
+      // protection, so his yes is the OK, every time.
+      if (
+        effectiveContext.readOutsideText === true ||
+        effectiveContext.visualTaint === true ||
+        effectiveContext.audioTaint === true ||
+        effectiveContext.mcpTaint === true ||
+        effectiveContext.mcpSchemasOffered === true ||
+        effectiveContext.contextPulseTaint === true
+      ) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: REPAIR_AFTER_OUTSIDE_TEXT_ASK,
+        };
+      }
+      return { decision: "allow" };
+    }
     case TOOLS.lookAtScreen:
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.
