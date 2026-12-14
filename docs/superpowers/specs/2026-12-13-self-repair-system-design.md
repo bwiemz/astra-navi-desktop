@@ -725,6 +725,12 @@ From the fix wave (after the final review):
   off, not broken, until it next speaks. It sends no hint, and a job already running stops at its next step with no
   report. The report shapes have no "can't fix here" outcome, so no job is made for it. The last failure decides: a
   later failure of another kind is broken again.
+- **A brain that needs a graphics card.** In the app, a load that would run too much of her brain on the processor is
+  refused before it begins (`BrainNeedsGraphicsCardError`, known by its name and `reason`, or by how its message
+  begins when a copy lost both). With no usable card ("no-gpu") it is never repaired, as no reload, rehash or smaller
+  brain can run: the turn sends no hint and her own words for it stand, the engine marks the brain as needing a card
+  until a load works or he picks another brain, the probe reads it as off, and a job already running stops at its
+  next step with no report. A card that is busy just now ("gpu-busy") is an out-of-memory: busy, and no job.
 - **The limit, read fresh.** The desktop host reads `maxAttempts` from the daemon before each try, so a limit he
   lowers during a job holds at the next try.
 - **The quiet rule across restarts.** Each host seeds it from the journal at start, so a give-up in the last 24 hours

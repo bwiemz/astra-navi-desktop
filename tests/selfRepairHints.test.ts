@@ -536,6 +536,32 @@ describe("hints from her turns", () => {
     expect(sink.hints).toEqual([]);
   });
 
+  it("a brain refused for want of any usable graphics card sends nothing, and her own words stand", async () => {
+    const sink = new RecordingSink();
+    const rig = await brainRig(() => undefined, { sink });
+    // PR #97's refusal, by name and reason: no reload, rehash or smaller brain can help.
+    const refusal = Object.assign(
+      new Error(
+        "Her brain can't run on the processor in this app: it would need one block of memory larger than the app can hand out (1 GB), so it was not started. It needs a graphics card.",
+      ),
+      { name: "BrainNeedsGraphicsCardError", reason: "no-gpu" },
+    );
+    rig.engine.loadError = refusal;
+    await said(rig, HIS_WORDS);
+    expect(sink.hints).toEqual([]);
+    expect(rig.events).toContainEqual({ type: "error", message: plainTurnError(refusal) });
+  });
+
+  it("a brain refused because the card is busy just now sends turn-error as oom", async () => {
+    const sink = new RecordingSink();
+    const rig = await brainRig(() => undefined, { sink });
+    rig.engine.loadError = new Error(
+      "There isn't enough free graphics memory for her brain right now, and in this app it can't move to the processor instead.",
+    );
+    await said(rig, HIS_WORDS);
+    expect(sink.hints).toEqual([{ kind: "turn-error", errorClass: "oom" }]);
+  });
+
   it("her brain failing to load sends turn-error with its fixed class", async () => {
     const sink = new RecordingSink();
     const rig = await brainRig(() => undefined, { sink });
@@ -922,6 +948,7 @@ class RepairEngine implements EngineForRepair {
   override: ResolvedModel | null = null;
   restingForGame = false;
   downloadPaused = false;
+  needsGraphicsCard = false;
   repairReload(): Promise<void> {
     this.reloads += 1;
     return Promise.resolve();

@@ -91,6 +91,7 @@ import {
   type ProviderLocality,
 } from "./providers/types.ts";
 import type { LocalLlamaBridge } from "./providers/localLlama.ts";
+import { brainNeedsGraphicsCard } from "./selfRepair/signature.ts";
 import {
   CLOSING_WRAP_UP_PROMPT,
   DEFAULT_MAX_TOOL_STEPS,
@@ -826,6 +827,8 @@ export class LocalEngine {
   private resting = false;
   /** True from the model being put away for a game until it next loads. */
   private restedForGame = false;
+  /** Set by a load refused for want of a usable card, until one loads (`needsGraphicsCard`). */
+  private refusedForCard = false;
   /** Loaded in place of the chosen brain while set; see `setRepairOverride`. */
   private repairOverride: ResolvedModel | null = null;
   private disposed = false;
@@ -1631,6 +1634,8 @@ export class LocalEngine {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
     this.options = { ...this.options, choice };
+    // Another brain may fit where this one could not.
+    this.refusedForCard = false;
     // A brain he picks now replaces a repair's work-around too.
     this.repairOverride = null;
     await this.unload();
@@ -2350,7 +2355,7 @@ export class LocalEngine {
       if (this.loaded.stale) this.instructStale(this.loaded, systemPrompt);
       return this.loaded.session;
     }
-    this.loading ??= this.load(systemPrompt, mayDownload).finally(() => {
+    this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
       this.loading = null;
     });
     const loaded = await this.loading;
@@ -3161,6 +3166,15 @@ export class LocalEngine {
   }
 
   /**
+   * True after her brain's last load was refused because, with no usable graphics card, it can't
+   * run on the processor in this app (`BrainNeedsGraphicsCardError`, "no-gpu"), until a load
+   * works or he picks another brain. Not breakage: no reload, rehash or smaller brain helps.
+   */
+  get needsGraphicsCard(): boolean {
+    return this.refusedForCard;
+  }
+
+  /**
    * True while he has paused the chosen brain's download, until he resumes it or starts another.
    * A repair never resumes it for him (an unload clears the mark, so the state counts too). A
    * download paused for another brain does not count: a repair of this one never touches it.
@@ -3183,7 +3197,7 @@ export class LocalEngine {
     while (this.unloading) await this.unloading.catch(() => undefined);
     // A turn that came in meanwhile may have loaded it already, with its own instructions.
     if (!this.loaded) {
-      this.loading ??= this.load(null, true).finally(() => {
+      this.loading ??= this.loadNoting(null, true).finally(() => {
         this.loading = null;
       });
       await this.loading;
@@ -3319,6 +3333,18 @@ export class LocalEngine {
   }
 
   /** With `systemPrompt` null (a repair's reload) it comes back with no session of its own. */
+  /** `load`, keeping `needsGraphicsCard` up to date with how it ended. */
+  private async loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded> {
+    try {
+      const loaded = await this.load(systemPrompt, mayDownload);
+      this.refusedForCard = false;
+      return loaded;
+    } catch (error) {
+      if (brainNeedsGraphicsCard(error) === "no-gpu") this.refusedForCard = true;
+      throw error;
+    }
+  }
+
   private async load(systemPrompt: string | null, mayDownload = true): Promise<Loaded> {
     const { options } = this;
     // Read before the first wait, so what is loading is known while it loads.

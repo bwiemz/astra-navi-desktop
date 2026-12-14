@@ -34,6 +34,8 @@ function isProgrammingError(error: unknown): boolean {
 
 export function classifyError(error: unknown): ErrorClass {
   if (error instanceof PinnedDigestMismatchError) return "digest";
+  // The card is busy just now (a game, his editor): like an out-of-memory, not breakage.
+  if (brainNeedsGraphicsCard(error) === "gpu-busy") return "oom";
   // node-llama-cpp's InsufficientMemoryError sets no `name`, so read the constructor.
   const ctor = (error as { constructor?: { name?: string } } | null | undefined)?.constructor?.name;
   const message = errorMessage(error);
@@ -62,6 +64,37 @@ export function classifyError(error: unknown): ErrorClass {
 export function isOfflineRefusal(error: unknown): boolean {
   const name = (error as { name?: unknown } | null | undefined)?.name;
   return name === "OfflineModeIsEnabled" || /\bOfflineModeIsEnabled\b/.test(errorMessage(error));
+}
+
+/** Why her brain's load was refused before it began; see `brainNeedsGraphicsCard`. */
+export type GraphicsCardNeed = "no-gpu" | "gpu-busy";
+
+/** How each refusal's message begins: all that is left of one that lost its name and reason. */
+const NEEDS_CARD_PREFIXES: readonly (readonly [GraphicsCardNeed, string])[] = [
+  ["no-gpu", "Her brain can't run on the processor in this app"],
+  ["gpu-busy", "There isn't enough free graphics memory for her brain right now"],
+];
+
+/**
+ * Why a load of her brain was refused before it began because, in this app, it would have run too
+ * much on the processor and crashed it (`BrainNeedsGraphicsCardError`, matched by name so nothing
+ * is imported), or null for any other error. "no-gpu": no usable card, so no reload, rehash or
+ * smaller brain can help, and it is never repaired. "gpu-busy": the card has too little free
+ * memory just now. Its own `reason` is read first; a copy that lost it (a structured clone, the
+ * daemon's socket, which keeps only the message) is known by how its message begins.
+ */
+export function brainNeedsGraphicsCard(error: unknown): GraphicsCardNeed | null {
+  if (typeof error !== "object" || error === null) return null;
+  const { name, reason, message } = error as {
+    name?: unknown;
+    reason?: unknown;
+    message?: unknown;
+  };
+  if (name === "BrainNeedsGraphicsCardError" && (reason === "no-gpu" || reason === "gpu-busy")) {
+    return reason;
+  }
+  const text = typeof message === "string" ? message : "";
+  return NEEDS_CARD_PREFIXES.find(([, prefix]) => text.startsWith(prefix))?.[0] ?? null;
 }
 
 function unescapeUrlPath(path: string): string {

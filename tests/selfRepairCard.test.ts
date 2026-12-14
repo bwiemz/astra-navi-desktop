@@ -602,6 +602,7 @@ describe("the view main builds from repair.list", () => {
 class FakeEngine implements EngineForRepair {
   restingForGame = false;
   downloadPaused = false;
+  needsGraphicsCard = false;
   reloadGate: Promise<void> | null = null;
   repairReload(): Promise<void> {
     return this.reloadGate ?? Promise.resolve();

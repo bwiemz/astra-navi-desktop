@@ -1298,6 +1298,7 @@ class FakeEngine implements EngineForRepair {
   smaller: ResolvedModel | null = null;
   restingForGame = false;
   downloadPaused = false;
+  needsGraphicsCard = false;
   /** When set, a reload is held here; `reloading` resolves as one begins. */
   reloadGate: Promise<void> | null = null;
   private reloadBegan: () => void = () => undefined;

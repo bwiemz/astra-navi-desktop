@@ -3,6 +3,7 @@ import { PinnedDigestMismatchError } from "../src/core/pinnedDigest.ts";
 import { partLabel, partPhrase, targetKey, toolPhrase } from "../src/core/selfRepair/labels.ts";
 import type { TargetId } from "../src/core/selfRepair/labels.ts";
 import {
+  brainNeedsGraphicsCard,
   classifyError,
   isOfflineRefusal,
   isPackagedRoot,
@@ -109,6 +110,74 @@ describe("isOfflineRefusal (item 7)", () => {
     expect(isOfflineRefusal(new Error("NotOfflineModeIsEnabledReally"))).toBe(false);
     expect(isOfflineRefusal(null)).toBe(false);
     expect(isOfflineRefusal(undefined)).toBe(false);
+  });
+});
+
+/** The refusal PR #97 throws before a load that would crash the app, as its class builds it. */
+class BrainNeedsGraphicsCardError extends Error {
+  override readonly name = "BrainNeedsGraphicsCardError";
+  readonly reason: "no-gpu" | "gpu-busy";
+  constructor(reason: "no-gpu" | "gpu-busy", message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+const NO_GPU =
+  "Her brain can't run on the processor in this app: it would need one block of memory larger than the app can hand out (1 GB), so it was not started. It needs a graphics card.";
+const GPU_BUSY =
+  "There isn't enough free graphics memory for her brain right now, and in this app it can't move to the processor instead: it would need one block of memory larger than the app can hand out (1 GB). Close the game or other program using the graphics card, then ask again.";
+
+describe("brainNeedsGraphicsCard (BrainNeedsGraphicsCardError, matched without importing it)", () => {
+  it("reads the error's own reason", () => {
+    expect(brainNeedsGraphicsCard(new BrainNeedsGraphicsCardError("no-gpu", NO_GPU))).toBe(
+      "no-gpu",
+    );
+    expect(brainNeedsGraphicsCard(new BrainNeedsGraphicsCardError("gpu-busy", GPU_BUSY))).toBe(
+      "gpu-busy",
+    );
+  });
+
+  it("the reason wins over the words", () => {
+    expect(brainNeedsGraphicsCard(new BrainNeedsGraphicsCardError("gpu-busy", NO_GPU))).toBe(
+      "gpu-busy",
+    );
+  });
+
+  it("with no reason, knows each by how its message begins", () => {
+    const noReason = (message: string): Error =>
+      Object.assign(new Error(message), { name: "BrainNeedsGraphicsCardError" });
+    expect(brainNeedsGraphicsCard(noReason(NO_GPU))).toBe("no-gpu");
+    expect(brainNeedsGraphicsCard(noReason(GPU_BUSY))).toBe("gpu-busy");
+  });
+
+  it("a structured clone, which keeps neither name nor reason, is known by its words", () => {
+    const noGpu: unknown = structuredClone(new BrainNeedsGraphicsCardError("no-gpu", NO_GPU));
+    const busy: unknown = structuredClone(new BrainNeedsGraphicsCardError("gpu-busy", GPU_BUSY));
+    expect((noGpu as { reason?: unknown }).reason).toBeUndefined();
+    expect(brainNeedsGraphicsCard(noGpu)).toBe("no-gpu");
+    expect(brainNeedsGraphicsCard(busy)).toBe("gpu-busy");
+    // As the daemon's socket carries it: the message alone.
+    expect(brainNeedsGraphicsCard(new Error(NO_GPU))).toBe("no-gpu");
+  });
+
+  it("is null for any other failure, or none", () => {
+    expect(brainNeedsGraphicsCard(new Error("Failed to load model"))).toBeNull();
+    expect(
+      brainNeedsGraphicsCard(
+        Object.assign(new Error("something else"), { name: "BrainNeedsGraphicsCardError" }),
+      ),
+    ).toBeNull();
+    expect(brainNeedsGraphicsCard(`${NO_GPU}`)).toBeNull();
+    expect(brainNeedsGraphicsCard(null)).toBeNull();
+    expect(brainNeedsGraphicsCard(undefined)).toBeNull();
+  });
+
+  it("classifyError: a busy card is oom (busy, no job), with or without its reason", () => {
+    expect(classifyError(new BrainNeedsGraphicsCardError("gpu-busy", GPU_BUSY))).toBe("oom");
+    expect(classifyError(new Error(GPU_BUSY))).toBe("oom");
+    // No card at all is not a busy card.
+    expect(classifyError(new BrainNeedsGraphicsCardError("no-gpu", NO_GPU))).not.toBe("oom");
   });
 });
 

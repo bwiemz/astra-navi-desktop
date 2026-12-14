@@ -18,6 +18,7 @@ export type EngineLike = Pick<
   | "smallerOnDisk"
   | "restingForGame"
   | "downloadPaused"
+  | "needsGraphicsCard"
 >;
 
 /** The managed llama-server, given only when he turned it on. */
@@ -56,6 +57,9 @@ const VERIFIED_WHAT = "it loaded and answered a short prompt";
 const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
 /** Why a job ends, untried, when he pauses the brain's download during it. */
 const DOWNLOAD_PAUSED_NOTE = "The brain's download was paused, so nothing more was tried.";
+/** Why a job ends when her brain turns out to need a graphics card this app can't find. */
+const NEEDS_CARD_NOTE =
+  "Her brain needs a graphics card in this app, and none was usable, so nothing more was tried.";
 
 export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTarget {
   const { managedServer } = deps;
@@ -98,7 +102,11 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     id: { kind: "brain" },
     probe(): Promise<ProbeResult> {
       // A download he paused is his choice, never breakage (spec §5.1): a reload would resume it.
-      if (engine.restingForGame || (inProcess && engine.downloadPaused)) {
+      // With no usable card in this app, no reload, rehash or smaller brain can run her either.
+      if (
+        engine.restingForGame ||
+        (inProcess && (engine.downloadPaused || engine.needsGraphicsCard))
+      ) {
         return Promise.resolve({ state: "off" });
       }
       const errorClass = deps.lastTurnError();
@@ -117,8 +125,13 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     // A turn may itself load, or download, her brain, and a long tool loop runs for minutes: a
     // turn is waited out as long as such a load may take, and is proof she works (NB3).
     inUseCapMs: DOWNLOAD_STEP_TIMEOUT_MS,
-    // Paused during a job: every fix here would load, so the job ends rather than fail its tries.
-    standDown: () => (inProcess && engine.downloadPaused ? DOWNLOAD_PAUSED_NOTE : null),
+    // Paused during a job, or a load refused for want of a card: every fix here would load, so
+    // the job ends rather than fail its tries.
+    standDown: () => {
+      if (!inProcess) return null;
+      if (engine.downloadPaused) return DOWNLOAD_PAUSED_NOTE;
+      return engine.needsGraphicsCard ? NEEDS_CARD_NOTE : null;
+    },
   };
 }
 

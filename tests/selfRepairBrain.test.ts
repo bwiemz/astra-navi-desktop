@@ -42,6 +42,8 @@ const llm = vi.hoisted(() => {
     /** When set, `loadModel` waits on it, after resolving `loadStarted`. */
     gate: null as Promise<void> | null,
     loadStarted: null as (() => void) | null,
+    /** When set, `loadModel` refuses with it (a refusal PR #97 makes before a load begins). */
+    loadError: null as Error | null,
     /** What every side session answers. */
     answer: "OK",
     prompts: [] as { text: string; maxTokens: number | undefined }[],
@@ -101,6 +103,7 @@ const llm = vi.hoisted(() => {
       state.loads.push({ modelPath: opts.modelPath, gpuLayers: opts.gpuLayers });
       state.loadStarted?.();
       if (state.gate) await state.gate;
+      if (state.loadError) throw state.loadError;
       if (state.vramBusy && opts.gpuLayers !== 0) {
         throw new InsufficientMemoryError(
           "Not enough VRAM to fit the model with the specified settings",
@@ -163,6 +166,7 @@ afterEach(async () => {
   llm.state.vramBusy = false;
   llm.state.gate = null;
   llm.state.loadStarted = null;
+  llm.state.loadError = null;
   llm.state.answer = "OK";
   llm.state.prompts = [];
   llm.FakeChatSession.made = [];
@@ -699,6 +703,54 @@ describe("LocalEngine.smallerOnDisk", () => {
   });
 });
 
+/** PR #97's refusal before a load that would crash the app, by name and reason, as it throws it. */
+function needsCard(reason: "no-gpu" | "gpu-busy"): Error {
+  const message =
+    reason === "no-gpu"
+      ? "Her brain can't run on the processor in this app: it would need one block of memory larger than the app can hand out (1 GB), so it was not started. It needs a graphics card."
+      : "There isn't enough free graphics memory for her brain right now, and in this app it can't move to the processor instead.";
+  return Object.assign(new Error(message), { name: "BrainNeedsGraphicsCardError", reason });
+}
+
+describe("LocalEngine.needsGraphicsCard", () => {
+  it("is set by a load refused for want of any usable card, and the brain then reads off, not broken", async () => {
+    const { engine } = await engineOnFile();
+    expect(engine.needsGraphicsCard).toBe(false);
+    llm.state.loadError = needsCard("no-gpu");
+    await expect(engine.session("Her instructions")).rejects.toMatchObject({ reason: "no-gpu" });
+    expect(engine.needsGraphicsCard).toBe(true);
+    const t = brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => false });
+    expect(await t.probe()).toEqual({ state: "off" });
+    expect(t.standDown?.()).toMatch(/needs a graphics card/);
+    // A repair's reload hits the same refusal.
+    await expect(engine.repairReload()).rejects.toMatchObject({ reason: "no-gpu" });
+    expect(engine.needsGraphicsCard).toBe(true);
+  });
+
+  it("clears once a load works, or when he picks another brain", async () => {
+    const { engine, smallerPath } = await engineOnFile();
+    llm.state.loadError = needsCard("no-gpu");
+    await expect(engine.session("Her instructions")).rejects.toThrow();
+    llm.state.loadError = null;
+    await engine.session("Her instructions");
+    expect(engine.needsGraphicsCard).toBe(false);
+
+    await engine.unload();
+    llm.state.loadError = needsCard("no-gpu");
+    await expect(engine.session("Her instructions")).rejects.toThrow();
+    expect(engine.needsGraphicsCard).toBe(true);
+    await engine.setChoice(smallerPath);
+    expect(engine.needsGraphicsCard).toBe(false);
+  });
+
+  it("a card busy just now is not marked: that is out of memory, busy and not broken", async () => {
+    const { engine } = await engineOnFile();
+    llm.state.loadError = needsCard("gpu-busy");
+    await expect(engine.session("Her instructions")).rejects.toThrow();
+    expect(engine.needsGraphicsCard).toBe(false);
+  });
+});
+
 describe("LocalEngine.restingForGame", () => {
   it("is true only after the model was put away for a game, until it loads again", async () => {
     const { engine } = await engineOnFile();
@@ -722,6 +774,7 @@ class FakeEngine implements EngineLike {
   calls: string[] = [];
   restingForGame = false;
   downloadPaused = false;
+  needsGraphicsCard = false;
   /**
    * Decides each verify from the override its reload was given. All pass unless a test says
    * otherwise.
@@ -1134,6 +1187,28 @@ describe("the brain target under a supervisor", () => {
     // The reload that verified loaded his chosen brain, not the smaller one.
     expect(engine.reloadsWith).toEqual([null, null, SMALLER, null]);
     expect(engine.override).toBeNull();
+  });
+
+  it("a reload refused for want of any usable card stops the job: no rehash, no smaller brain, no report", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    // The real engine marks itself on that refusal; this stand-in copies it.
+    engine.repairReload = () => {
+      engine.calls.push("reload");
+      engine.needsGraphicsCard = true;
+      return Promise.reject(needsCard("no-gpu"));
+    };
+    sup.addTarget(target(engine, { lastTurnError: "load" }));
+    const outcome = await settle(
+      clock,
+      sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"),
+    );
+    expect(outcome).toBe("cancelled");
+    const [job] = sup.state().jobs;
+    expect(job?.attempts.map((a) => a.fix)).toEqual(["reload"]);
+    expect(job?.detail).toMatch(/needs a graphics card/);
+    expect(engine.calls).toEqual(["override:none", "reload"]);
+    expect(sup.state().givenUp).toEqual([]);
   });
 
   it("a job waiting behind a turn longer than 5 min ends with no give-up when the turn succeeds (NB3)", async () => {

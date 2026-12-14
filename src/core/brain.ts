@@ -159,7 +159,7 @@ import {
   saveOfferLine,
   shouldOfferSave,
 } from "./savedTasks.ts";
-import { classifyError } from "./selfRepair/signature.ts";
+import { brainNeedsGraphicsCard, classifyError } from "./selfRepair/signature.ts";
 import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
@@ -624,7 +624,9 @@ function mayBeHerBrain(error: unknown): boolean {
     SERVER_CONTEXT_OVERFLOW.test(error instanceof Error ? error.message : String(error)) ||
     error instanceof DataRoutingPolicyViolationError ||
     error instanceof EscalationRefusedError ||
-    error instanceof OffMachineRefusedError
+    error instanceof OffMachineRefusedError ||
+    // No usable graphics card, and the app can't run her on the processor: nothing to repair.
+    brainNeedsGraphicsCard(error) === "no-gpu"
   );
 }
 
