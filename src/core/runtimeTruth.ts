@@ -748,9 +748,14 @@ function spokenForms(num: string): string[] {
   return n === 100 ? ["a hundred", "one hundred"] : [];
 }
 
-/** True when `sourceLower` says `num` in words, as a whole word ("three", not the "one" in "someone"). */
+/**
+ * True when `sourceLower` says `num` in words, as a whole word: "three", but not the "one" in "someone",
+ * nor the "five" or "twenty" in "twenty-five".
+ */
 function saidInWords(num: string, sourceLower: string): boolean {
-  return spokenForms(num).some((form) => new RegExp(`\\b${form}\\b`).test(sourceLower));
+  return spokenForms(num).some((form) =>
+    new RegExp(`(?<![\\w-])${form}(?![\\w-])`).test(sourceLower),
+  );
 }
 
 const MONTH_NAME =

@@ -415,6 +415,9 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(
       verifyMemoryWriteEntailment("Has 25 plugins", "twenty five plugins").missingNumbers,
     ).toEqual([]);
+    // "twenty-five" is 25, not 5 or 20.
+    expect(verifyMemoryWriteEntailment("Has 5 plugins", said).missingNumbers).toEqual(["5"]);
+    expect(verifyMemoryWriteEntailment("Has 20 plugins", said).missingNumbers).toEqual(["20"]);
   });
 
   it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
