@@ -18,7 +18,7 @@ Today a spoken reply has to be one or two plain sentences, with "no code, no lis
 breaks that rule, the eval marks the reply a failure. The latest runs fail it on "how do I undo my last git commit?"
 (small: "has formatting or code") and on a Japanese spoken reply (standard: "4 sentences, wanted at most 3").
 
-Exactness matters as much as brevity. The roadmap asks for the *exact* compiler text. If a small model retypes a
+Exactness matters as much as brevity. The roadmap asks for the _exact_ compiler text. If a small model retypes a
 compiler error or a file path, it can garble it, and an error the app presents as exact must not be a paraphrase. So the
 words a tool read come from the tool, not from the model. The model writes only the line she speaks and the detail she
 writes herself.
@@ -46,6 +46,7 @@ writes herself.
   - test failures: `IdeTestFailure {name, file?, line?, message}` (`ideBridge.ts` ~122), through `plugin:code.run_tests`.
 
   No structured location ever reaches the renderer.
+
 - **Opening a location already works:** `IdeBridgeServer.openLocation({file, line, column})` (`ideBridge.ts` ~3406).
   It checks paths, requires the file to be inside `getAllowedWorkspaces()` (her workspace only, as both owners set it up:
   `runtime.ts` ~3735, `index.ts` ~3579), and requires a session that advertises `openLocation`. It throws on a policy
@@ -84,12 +85,12 @@ writes herself.
 - **(A) She writes both forms.** The voice rule changes from "no code" to: say one or two plain sentences, then put any
   exact text after them in a code block, which is shown and not read. The speaker already skips fenced code, and the
   window already shows it with the code font and Copy. A jump button would read `path:line` out of her text.
-  *Smallest change, and it fixes the eval failures. But tool text she retypes can be garbled, and a jump built on her
-  text can point at a line she made up.*
+  _Smallest change, and it fixes the eval failures. But tool text she retypes can be garbled, and a jump built on her
+  text can point at a line she made up._
 - **(B) The app attaches what tools read.** Tools that read located errors hand structured records to the brain. The
   brain attaches them to the reply as a card holding the tool's own words, with an absolute path kept on this machine
-  for the jump. The voice rule stays "no code". *Exact text and real locations, in typed and spoken turns alike. But it
-  covers only the wired sources, and does nothing for detail she writes herself (the git-commit case).*
+  for the jump. The voice rule stays "no code". _Exact text and real locations, in typed and spoken turns alike. But it
+  covers only the wired sources, and does nothing for detail she writes herself (the git-commit case)._
 - **(C) Both: (A) for detail she writes, (B) for detail she read (recommended).** The rule tells her both halves: her
   own exact text goes in a block, and a tool's exact text is shown for her, so she does not repeat it. Built as two PRs
   into next: **8B-3a** (A's rule, the eval scoring, the mark, the reader) and then **8B-3b** (cards, the jump,
@@ -121,6 +122,7 @@ it passes when nothing spoken holds code; a block is allowed and not required. T
 request, and an error question where a tool result supplies the error (her reply must not repeat it).
 
 **The exact reader** (`speechText.ts`, new `readExactly(text)`). It is used only by "read me the exact …".
+
 - It keeps every word and number in order.
 - It reads `_`, `::` and `->` as spaces.
 - It reads a leading `-`/`--` as "dash"/"dash dash", and `~` as "tilde".
@@ -152,6 +154,7 @@ interface DetailItem {
 **One seam.** `ToolHost.noteDetail?(items)` sits beside `noteOutsideText`. The brain collects the items for the reply
 being written and sends `{ type: "detail"; reply; items }` (a new `BrainEvent`) once, before `reply-end`. Sources in v1
 (Q3):
+
 - build watch: the failure tell's `ShipEvent` gains `detail?: DetailItem[]`, built from the full `UnrealBuildError`
   before `firstErrorOf` reduces it, and the brain attaches it to the reply that retells the event; `watch_build`'s last
   failed build likewise;
@@ -164,6 +167,7 @@ more").
 
 **Transport.** The `detail` event travels like every brain event: embedded, and attached over the daemon link with no
 transport change.
+
 - **Desktop main** (`index.ts` fan-out, both modes) takes `openPath` out of each item. It keeps a per-session map from
   an opaque `jumpId` to `{openPath, line, column}`, capped at the last 200 items, and sends the renderer only the
   shown fields and the `jumpId`.
@@ -171,6 +175,7 @@ transport change.
 - **CLI** ignores it.
 
 **The card** (renderer).
+
 - **Placement:** in the reply element, under her reply text and before the caution note, the "Not read aloud" mark,
   and the time and Copy line. It is built by one function, used for the live balloon and for the log entry, because the
   log is hidden by default.
@@ -184,6 +189,7 @@ transport change.
   reply.
 
 **The jump.**
+
 - **Opening:** a new `ide:open-location` IPC takes a `jumpId` and never a path. Main resolves the id, calls
   `openLocation`, and catches its throws. A refusal appears under the item for 4 s in plain words, for example "VS Code
   didn't open it: the file is outside the folders it may open."
@@ -200,6 +206,7 @@ transport change.
 ### "Read me the exact …" (both parts)
 
 A fast command handled on the desktop in `voiceControl`, in both modes. It sends nothing to the daemon.
+
 - **What it can read:** voiceControl already sees every brain event. It keeps the latest reply's blocks and its `detail` items.
   This is bound for 120 s after that reply ends (on the injected clock). A newer reply replaces it.
 - **Matching:** the whole utterance, after `ownerWordsOf`. Examples: "read me the exact error", "read it out exactly",
@@ -210,6 +217,7 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - otherwise it reads the card, then the block.
 
   It reads through `readExactly`, then "There are N more on screen." when there are more.
+
 - **Nothing bound:** it falls through to the model, as today.
 - **How it is spoken:** with `speaker.say` (no reply id, so it is never marked).
 
