@@ -891,6 +891,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let lastVoicedFillerAtMs = Number.NEGATIVE_INFINITY;
   let activeFillerEndMs = 0;
   let hasEmittedAudioForTurn = false;
+  /** Whether this reply's long read has had its one soft earcon. */
+  let waitingEarconPlayed = false;
   let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
@@ -2325,6 +2327,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           interruptedForCurrentSpeech = false;
           noWordResumes = 0;
           hasEmittedAudioForTurn = false;
+          waitingEarconPlayed = false;
           replyOpen = true;
           // A new reply replaces whatever she was still saying. Before it is named: a discard
           // here names the reply it drops.
@@ -2404,6 +2407,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         speaker?.endReply();
         readBack.endReply();
+        break;
+      case "waiting":
+        // Her brain is still reading a long request (one on the processor alone takes a minute or
+        // more): one soft earcon per reply says she is still at it. `playMicroFiller` keeps it
+        // quiet under Do Not Disturb, a muted voice or a call, as it does the activity earcon.
+        if (speakThisReply && event.label !== null && !waitingEarconPlayed && !speakerPlaying) {
+          waitingEarconPlayed = playMicroFiller("activity");
+        }
         break;
       case "activity":
         // A tool is about to run: flush spoken prefix, and arm the `>= 650 ms` grace timer so

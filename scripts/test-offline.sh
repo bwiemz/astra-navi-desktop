@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the test suites where there is no network to reach: inside a network namespace
-# whose only device is loopback. The guard in tests/helpers/networkGuard.ts refuses what
+# with no route beyond this machine. The guard in tests/helpers/networkGuard.ts refuses what
 # Node code tries; this is the backstop for what the guard cannot see (ssh, curl, a tool
 # in a sandbox, a Node child given an environment of its own). Linux only.
 #
@@ -46,9 +46,17 @@ cd "${root}"
 # namespace with `unshare --net`, loopback is brought up, and the suites run as this user
 # again with no user namespace around them, as in an ordinary run. That needs sudo without a
 # password; nothing else changes.
+#
+# In sudo mode root also gives the namespace a stand-in network card: astra-nic0, a Linux
+# "dummy" device with one documentation address of its own (192.0.2.1/32) and no route
+# anywhere, so nothing gets out through it. With loopback alone, a test that checks a sandbox
+# hides the network card passes even when the sandbox hides nothing, since there is no card to
+# hide (tests/pluginSandboxNetwork.test.ts, "loopback only"). bubblewrap mode cannot add one:
+# there the namespace holds loopback only.
 case "${ASTRA_NAVI_OFFLINE_NETNS:-bwrap}" in
   bwrap)
     offline=(bwrap --dev-bind / / --unshare-net --die-with-parent --chdir "${root}")
+    expected_devices="lo"
     ;;
   sudo)
     if ! sudo -n true 2> /dev/null; then
@@ -61,8 +69,10 @@ case "${ASTRA_NAVI_OFFLINE_NETNS:-bwrap}" in
     env_file="$(mktemp)"
     trap 'rm -f "${env_file}"' EXIT
     env -0 > "${env_file}"
-    as_user='ip link set lo up && mapfile -d "" -t vars < "$3" && exec setpriv --reuid="$1" --regid="$2" --init-groups -- env -i "${vars[@]}" "${@:4}"'
+    card='ip link add astra-nic0 type dummy && ip addr add 192.0.2.1/32 dev astra-nic0 && ip link set astra-nic0 up'
+    as_user="ip link set lo up && ${card}"' && mapfile -d "" -t vars < "$3" && exec setpriv --reuid="$1" --regid="$2" --init-groups -- env -i "${vars[@]}" "${@:4}"'
     offline=(sudo -n unshare --net -- bash -c "${as_user}" bash "$(id -u)" "$(id -g)" "${env_file}")
+    expected_devices="astra-nic0,lo"
     ;;
   *)
     echo "test:offline: ASTRA_NAVI_OFFLINE_NETNS must be bwrap or sudo." >&2
@@ -70,22 +80,32 @@ case "${ASTRA_NAVI_OFFLINE_NETNS:-bwrap}" in
     ;;
 esac
 
-# Proof before any test runs: the only device in there is loopback. If the sandbox did not
-# take the network away, running on would give a false "passed offline".
-devices="$("${offline[@]}" node -e \
-  'process.stdout.write(Object.keys(require("node:os").networkInterfaces()).sort().join(","))')"
-if [[ "${devices}" != "lo" ]]; then
-  echo "test:offline: expected only the loopback device inside the sandbox, found: '${devices}'." >&2
+# Proof before any test runs: the devices in there are the expected ones, and a connection to an
+# address beyond this machine (198.51.100.1, a documentation address) finds no route. If the
+# sandbox did not take the network away, running on would give a false "passed offline".
+probe='const net = require("node:net");
+const devices = Object.keys(require("node:os").networkInterfaces()).sort().join(",");
+const say = (what) => { process.stdout.write(`${devices} ${what}`); process.exit(0); };
+const socket = net.connect({ host: "198.51.100.1", port: 9 });
+socket.setTimeout(5000, () => say("timeout"));
+socket.on("error", (error) => say(error.code));
+socket.on("connect", () => say("connected"));'
+# A namespace that could not be set up (say, no dummy device on this kernel) says so here too,
+# after the error the failing command printed.
+found="$("${offline[@]}" node -e "${probe}")" || found="nothing: the namespace could not be set up"
+if [[ "${found}" != "${expected_devices} ENETUNREACH" ]]; then
+  echo "test:offline: expected the devices '${expected_devices}' and no route beyond this machine (ENETUNREACH), found: '${found}'." >&2
   exit 2
 fi
+echo "== devices in the namespace: ${expected_devices}; beyond this machine: no route =="
 
 status=0
 if [[ "${suite}" == "unit" || "${suite}" == "all" ]]; then
-  echo "== unit suite, no network but loopback =="
+  echo "== unit suite, no route beyond this machine =="
   "${offline[@]}" npx vitest run "$@" || status=1
 fi
 if [[ "${suite}" == "e2e" || "${suite}" == "all" ]]; then
-  echo "== e2e suite, no network but loopback =="
+  echo "== e2e suite, no route beyond this machine =="
   "${offline[@]}" npx vitest run --config vitest.e2e.config.ts "$@" || status=1
 fi
 exit "${status}"

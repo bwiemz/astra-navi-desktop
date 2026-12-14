@@ -3068,6 +3068,24 @@ export async function runCli(
         };
 
         const runOnce = async (consentFor?: string): Promise<unknown> => {
+          // Her words go to stdout as they come. A long read of her brain's (one on the processor
+          // alone takes a minute or more) is said once, on stderr, so stdout stays her reply.
+          let toldStillThinking = false;
+          let midLine = false;
+          const showBrainEvent = (be: { type?: string; delta?: string; label?: unknown }): void => {
+            if (be.type === "text" && typeof be.delta === "string") {
+              out.write(be.delta);
+              if (be.delta.length > 0) midLine = !be.delta.endsWith("\n");
+            } else if (
+              be.type === "waiting" &&
+              typeof be.label === "string" &&
+              !toldStillThinking
+            ) {
+              toldStillThinking = true;
+              err.write(`${midLine ? "\n" : ""}Still thinking…\n`);
+              midLine = false;
+            }
+          };
           const { result } = await withClientOrStandalone(
             deps,
             standalone,
@@ -3100,10 +3118,7 @@ export async function runCli(
                 },
                 (ev) => {
                   if (!asJson && ev.event === "brain:event") {
-                    const be = ev.params as { type?: string; delta?: string };
-                    if (be.type === "text" && typeof be.delta === "string") {
-                      out.write(be.delta);
-                    }
+                    showBrainEvent(ev.params as { type?: string; delta?: string; label?: unknown });
                   }
                 },
               );
@@ -3121,10 +3136,7 @@ export async function runCli(
                 },
                 (ev, evParams) => {
                   if (!asJson && ev === "brain:event") {
-                    const be = evParams as { type?: string; delta?: string };
-                    if (be.type === "text" && typeof be.delta === "string") {
-                      out.write(be.delta);
-                    }
+                    showBrainEvent(evParams as { type?: string; delta?: string; label?: unknown });
                   }
                 },
               );

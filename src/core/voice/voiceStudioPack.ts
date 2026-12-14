@@ -125,6 +125,15 @@ export interface VoiceStudioValidationResult {
 
 const EMBEDDED_SVG_OR_SCRIPT_RE = /<(?:svg|script)\b/i;
 
+/**
+ * True when `bytes` are one base64 Ed25519 signature (64 bytes) with only whitespace around it: the
+ * rule `workshopPack.ts` reads `manifest.sig` by, so the two audits never disagree about the file.
+ */
+function isOneEd25519SignatureText(bytes: Buffer): boolean {
+  const text = bytes.toString("utf8").trim();
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(text) && Buffer.from(text, "base64").byteLength === 64;
+}
+
 function hasForbiddenBinaryMagic(buf: Buffer): string | null {
   if (buf.byteLength >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
     return "ELF executable header";
@@ -417,6 +426,14 @@ export async function validateVoiceStudioAnpack(
     }
     try {
       const bytes = await readRegularFileNoFollow(item.full);
+      if (item.rel === WORKSHOP_PACK_SIGNATURE_FILE) {
+        // Base64 text, so the program check below would refuse 1 good signature in 4,096: "MZ" is two
+        // base64 letters. Held to a signature's shape instead, which no program or script has.
+        if (!isOneEd25519SignatureText(bytes)) {
+          violations.push(`Signature file "${item.rel}" is not one base64 Ed25519 signature.`);
+        }
+        continue;
+      }
       const magicHit = hasForbiddenBinaryMagic(bytes);
       if (magicHit) {
         violations.push(`Forbidden binary payload (${magicHit}) detected in "${item.rel}".`);

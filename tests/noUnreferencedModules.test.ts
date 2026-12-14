@@ -9,6 +9,7 @@ import {
   REPO_ROOT,
   valueImportCycles,
 } from "./helpers/moduleGraph.ts";
+import { hostToolRequired } from "./helpers/hostTools.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -204,9 +205,15 @@ describe("architecture ceilings checked alongside the module graph", () => {
   );
 
   const outDir = join(REPO_ROOT, "out");
-  it.skipIf(!existsSync(join(outDir, "main")))(
+  // Skipped without a build on a developer's machine. In CI on Linux the unit suite runs after
+  // `npm run build`, so a missing out/ there means the steps run in the wrong order: it fails.
+  it.skipIf(!existsSync(join(outDir, "main")) && !hostToolRequired())(
     "build output: 0 preload chunks and 0 top-level static ML/sharp imports in out/main and out/chunks (skipped: no out/ build; run `npm run build` first)",
     () => {
+      expect(
+        existsSync(join(outDir, "main")),
+        "no out/ build: in CI on Linux, `npm run build` runs before the unit suite",
+      ).toBe(true);
       expect(existsSync(join(outDir, "preload", "chunks"))).toBe(false);
       const heavyStatic = new RegExp(
         String.raw`^(?:import\s[^;]*?\bfrom\s*|import\s*|export\s[^;]*?\bfrom\s*)["'](?:${HEAVY_RUNTIMES.map((h) => h.replace(/[/.]/g, "\\$&")).join("|")})(?:/[^"']*)?["']`,

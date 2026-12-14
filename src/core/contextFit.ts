@@ -313,7 +313,9 @@ function wireContentChars(content: WireContextMessage["content"]): number {
 
 /**
  * Conservative token estimate for wire messages plus offered tool JSON schemas
- * (code/JSON averages ~3 chars/token).
+ * (calibrated against Qwen/Gemma BPE ~3.74 chars/token on system + 42 hardened tool schemas,
+ * keeping a conservative 3.5 chars/token divisor so 16K full-tool follow-through retries do
+ * not spuriously drop Turn 0 while still triggering fit/folding before real overflows).
  */
 export function estimateWireTokens(
   messages: readonly WireContextMessage[],
@@ -332,7 +334,7 @@ export function estimateWireTokens(
   if (tools.length > 0) {
     chars += JSON.stringify(tools).length;
   }
-  return Math.ceil(chars / 3);
+  return Math.ceil(chars / 3.5);
 }
 
 /**
@@ -448,13 +450,22 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     return finishFit();
   }
 
-  // 2. Drop oldest complete non-system turn groups (never dropping the active turn).
+  // 2. Drop oldest complete non-system turn groups (never dropping the active turn, and never
+  // dropping a sole short earlier turn when doing so yields negligible savings over the
+  // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor).
+  const COMPACTION_NOTICE_FLOOR_TOKENS = 92;
   while (!fits()) {
     const curLastUser = lastUserIdx();
     if (curLastUser <= first) break;
     let groupEnd = first + 1;
     while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") {
       groupEnd += 1;
+    }
+    if (droppedTurns === 0 && groupEnd === curLastUser) {
+      const soleEarlierTokens = estimateWireTokens(wire.slice(first, groupEnd));
+      if (soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) {
+        break;
+      }
     }
     wire.splice(first, groupEnd - first);
     droppedTurns += 1;

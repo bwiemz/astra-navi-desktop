@@ -160,6 +160,7 @@ import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+import { stillThinking } from "./stillThinking.ts";
 import { HINTS, ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import {
   describeSavedTaskFailure,
@@ -4169,6 +4170,10 @@ export class Brain {
       const promptBegan = Date.now();
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
+      // A brain on the processor alone reads a long request for a minute or more before it writes
+      // anything: past a few seconds of that, the surfaces say she is still thinking (G25), until
+      // her reply begins or the prompt ends, however it ends.
+      const waiting = stillThinking((event) => deps.emit(event));
       const promptRun = session.prompt(prompt, {
         ...(bias
           ? {
@@ -4176,6 +4181,7 @@ export class Brain {
             }
           : {}),
         onResponseChunk: (chunk) => {
+          waiting.end();
           receivedResponseChunk = true;
           if (bias) {
             thinking =
@@ -4206,6 +4212,7 @@ export class Brain {
         ...({
           beforeModelStep,
           ...(budget ? { turnTimeBudget: budget } : {}),
+          onPromptProgress: waiting.progress,
           ...(message.omniAudio && !activeLocality?.leavesMachine
             ? {
                 omniAudio: message.omniAudio,
@@ -4217,6 +4224,7 @@ export class Brain {
             : {}),
         } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
+          waiting.end();
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
             console.warn(`[brain] aborted malformed parameter loop: ${check.reason}`);
@@ -4224,12 +4232,16 @@ export class Brain {
           }
         },
         onTextChunk: (chunk) => {
+          waiting.end();
           receivedTextChunk = true;
           this.openReply();
           this.moodStream.push(chunk);
         },
       });
-      const rawPromptReturn: unknown = await promptRun.finally(() => stopListener?.());
+      const rawPromptReturn: unknown = await promptRun.finally(() => {
+        stopListener?.();
+        waiting.end();
+      });
       const promptWallMs = Date.now() - promptBegan;
       // Her own brain answered: a turn error self-repair kept from before is stale now.
       if (!signal.aborted && offMachine.first === null && offMachine.call === null) {

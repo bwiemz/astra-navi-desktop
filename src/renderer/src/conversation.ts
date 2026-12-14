@@ -364,6 +364,12 @@ export interface StatusPillState {
   showStop: boolean;
 }
 
+/** How the status line words a long read of her brain's: "Still thinking (45%)". */
+export function waitingLabel(label: string, progress: number | null): string {
+  if (progress === null || !Number.isFinite(progress)) return label;
+  return `${label} (${Math.floor(Math.min(1, Math.max(0, progress)) * 100)}%)`;
+}
+
 /** Computes the always-visible avatar status pill from runtime senses, voice, and brain state. */
 export function computeStatusPill(input: {
   handsOff: boolean;
