@@ -6,7 +6,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { TurnTicket, type Brain } from "../src/core/brain.ts";
 import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
@@ -333,6 +333,169 @@ describe("what a stopped or edited answer leaves behind", () => {
     expect(rig.prompts).toHaveLength(2);
     expect(rig.traces.map((trace) => trace.kind)).toEqual(["user", "again"]);
     expect(rig.traces[0]?.checks).toContainEqual({ found: "looked", did: "again" });
+    await rig.brain.dispose();
+  });
+});
+
+/**
+ * A call his edit cut off that comes back during the edit's turn did nothing for that turn.
+ * Follow-through decides a plain "done" by itself only when nothing worked in the reply, so
+ * a late call counted there would let the edit's false "done" pass unchecked.
+ */
+describe("a call his edit cut off does not count for the edit's turn", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-cut-counts-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  /** His request, cut off by his edit while `tool` runs; it comes back in the edit's turn. */
+  async function cutByEdit(
+    rig: Awaited<ReturnType<typeof scriptedBrain>>,
+    release: { resolve(): void },
+    began: Promise<void>,
+    asked: { first: string; tool: string; input: unknown; edit: string; editReply: string },
+  ): Promise<void> {
+    let late: Promise<unknown> | null = null;
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        late = tool(prompt, asked.tool)(asked.input).catch(() => undefined);
+        await whenAborted(prompt.signal);
+        return;
+      }
+      if (turn === 2) {
+        release.resolve();
+        await late;
+        prompt.say(asked.editReply);
+        return;
+      }
+      prompt.say("[[neutral]] That has not been done, Captain.");
+    };
+    rig.brain.send(asked.first);
+    await began;
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send(asked.edit);
+    await rig.brain.whenIdle();
+  }
+
+  it("a skill that comes back late is no action of the edit's turn: its false done is put right", async () => {
+    const release = deferred();
+    const began = deferred();
+    const rig = await scriptedBrain(dir, {
+      holdTimers: fakeHoldTimers(),
+      tools: slowTools(release.promise, () => began.resolve()),
+    });
+    offerTheSkill(rig.brain);
+    await cutByEdit(rig, release, began.promise, {
+      first: "Tidy my downloads folder.",
+      tool: SKILL,
+      input: {},
+      edit: "lock the screen instead",
+      editReply: "[[happy]] Done, Captain. Screen locked and safe.",
+    });
+
+    // The edit's turn made no call, so its "done" is untrue and is sent back to her.
+    expect(rig.prompts).toHaveLength(3);
+    expect(rig.prompts[2]?.text).toContain("you did not call the tool for it");
+    await rig.brain.dispose();
+  });
+
+  it("a traced call that comes back late is not a tool that worked in the edit's turn", async () => {
+    const release = deferred();
+    const began = deferred();
+    const rig = await scriptedBrain(dir, {
+      holdTimers: fakeHoldTimers(),
+      tools: slowTools(release.promise, () => began.resolve()),
+    });
+    await cutByEdit(rig, release, began.promise, {
+      first: "Add two and two.",
+      tool: TOOLS.calculate,
+      input: SUM,
+      edit: "lock the screen instead",
+      editReply: "[[happy]] Done, Captain. Screen locked and safe.",
+    });
+
+    // Had the calculator counted as worked, the claim would go to the second look (which
+    // answers "no claim" here) and pass.
+    expect(rig.prompts).toHaveLength(3);
+    expect(rig.prompts[2]?.text).toContain("you did not call the tool for it");
+    await rig.brain.dispose();
+  });
+
+  it("a traced call that comes back late is not in what the learner hears the edit did", async () => {
+    const release = deferred();
+    const began = deferred();
+    const record = vi.fn();
+    const rig = await scriptedBrain(dir, {
+      holdTimers: fakeHoldTimers(),
+      tools: slowTools(release.promise, () => began.resolve()),
+    });
+    (rig.brain as unknown as { deps: { learner?: unknown } }).deps.learner = {
+      busy: () => undefined,
+      rest: () => undefined,
+      dispose: () => Promise.resolve(),
+      record,
+    };
+    await cutByEdit(rig, release, began.promise, {
+      first: "Add two and two.",
+      tool: TOOLS.calculate,
+      input: SUM,
+      edit: "no, use the other numbers",
+      editReply: "[[happy]] Using the other numbers, Captain.",
+    });
+
+    const said = record.mock.calls.map(([turn]) => (turn as { said: string }).said);
+    expect(said).toContain("no, use the other numbers");
+    const edit = record.mock.calls
+      .map(([turn]) => turn as { said: string; did: { tool: string }[] })
+      .find((turn) => turn.said === "no, use the other numbers");
+    expect(edit?.did).toEqual([]);
+    await rig.brain.dispose();
+  });
+
+  it("a traced call that comes back late is filed under no request of hers, but its outside text is kept", async () => {
+    const release = deferred();
+    const began = deferred();
+    // The slow calculator, made to bring in outside text as it comes back.
+    const tools = (functions: ChatSessionModelFunctions, host: ToolHost) => {
+      const slow = slowTools(release.promise, () => began.resolve())(functions, host);
+      const sum = slow[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      return {
+        ...slow,
+        [TOOLS.calculate]: {
+          ...sum,
+          handler: async (input: unknown) => {
+            const result = await sum.handler(input as never);
+            host.noteOutsideText();
+            return result;
+          },
+        },
+      } as ChatSessionModelFunctions;
+    };
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers(), tools });
+    await cutByEdit(rig, release, began.promise, {
+      first: "Add two and two.",
+      tool: TOOLS.calculate,
+      input: SUM,
+      edit: "no, use the other numbers",
+      editReply: "[[happy]] Using the other numbers, Captain.",
+    });
+
+    const journal = (
+      rig.brain as unknown as {
+        savedTasks: {
+          entries(): readonly { tool: string }[];
+          foreignTaintSources(): string[];
+        };
+      }
+    ).savedTasks;
+    // Not one of the edit's calls: no job she offers to save is built from it...
+    expect(journal.entries().map((entry) => entry.tool)).not.toContain(TOOLS.calculate);
+    // ...and the outside text it brought in is still known to have come in, from it.
+    expect(journal.foreignTaintSources()).toContain(TOOLS.calculate);
     await rig.brain.dispose();
   });
 });
