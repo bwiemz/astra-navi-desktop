@@ -193,4 +193,21 @@ describe("the exact reader through a real Speaker", () => {
     // Two waits for synthesis, which a loaded runner can take past the default 5 s.
     testLimit(20_000),
   );
+
+  it.each(["Expected one of the following: 1. foo 2. bar", "完了。1. 次へ"])(
+    "a list number after a cut in %s is synthesized",
+    async (text) => {
+      const r = rig();
+      const line = readExactly(text);
+      r.speaker.say(line);
+      // Each piece is trimmed, and CJK has no space at a cut, so spacing alone may differ.
+      const flat = (said: string): string => said.replace(/\s+/g, "");
+      await vi.waitFor(() => expect(flat(r.synthesized.join(""))).toBe(flat(line)), WAIT);
+      await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
+      expect(flat(r.synthesized.join(""))).toBe(flat(line));
+      expect(r.synthesized.join(" ")).toMatch(/(?:^|\s)1\s/);
+    },
+    // A wait for synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
 });

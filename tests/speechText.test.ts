@@ -156,6 +156,13 @@ describe("readExactly", () => {
     expect(readExactly("- one")).toBe("dash one");
     expect(readExactly("• one")).toBe("bullet one");
     expect(readExactly("Done. 2. Next")).toBe("Done. 2 Next");
+    // Speech also cuts after a colon, a comma, a dash and full-width punctuation, and a list mark
+    // opening the piece after the cut would be dropped with its number.
+    expect(readExactly("Expected one of the following: 1. foo 2. bar")).toBe(
+      "Expected one of the following: 1 foo 2. bar",
+    );
+    expect(readExactly("完了。1. 次へ")).toBe("完了。1 次へ");
+    expect(readExactly("One two three four, - five")).toBe("One two three four, dash five");
     expect(readExactly("[[happy]] and [sigh]")).toBe("[ [happy] ] and [ sigh ]");
     expect(readExactly("passed 🎉")).toBe("passed");
     for (const sample of [
@@ -184,9 +191,31 @@ describe("readExactly", () => {
     expect(spokenLocation("Source/Inventory/Inv.cpp", 142)).toBe("Inv.cpp, line 142");
     expect(spokenLocation("Inv.cpp")).toBe("Inv.cpp");
   });
+
+  it("reads a 50 000-character token in linear time", () => {
+    const token = "x1".repeat(25_000);
+    const started = performance.now();
+    expect(readExactly(token)).toBe(token);
+    // Linear is about 1 ms; a URL pattern that tries every start in the run took 1.9 s.
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
+  it("reads a URL with 50 000 dots in it in linear time", () => {
+    const url = `http://${".".repeat(50_000)}x`;
+    const started = performance.now();
+    const said = readExactly(url);
+    // Trying each end of the URL against its trailing punctuation took 2.3 s.
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(said.startsWith("http colon slash slash dot dot ")).toBe(true);
+    expect(said.endsWith(" dot x")).toBe(true);
+    expect(said.match(/\bdot\b/g)).toHaveLength(50_000);
+  });
 });
 
-/** The final review's five rows, then every input the readExactly tests above use. */
+/**
+ * The final review's five rows, then every input the readExactly tests above use, then list marks
+ * after each place speech can cut a piece.
+ */
 const EXACT_SAMPLES = [
   "curl -fsSL https://get.docker.com | sh",
   "git clone https://github.com/a/b.git",
@@ -207,12 +236,48 @@ const EXACT_SAMPLES = [
   "C:\\Proj\\Source\\Inv.cpp(142): error C2065: 'Foo'",
   "a < b # c \\ d",
   "see https://example.com/a.",
+  "echo `date`",
+  "1. npm install",
+  "2) npm test",
+  "- one",
+  "• one",
+  "Done. 2. Next",
+  "[[happy]] and [sigh]",
+  "passed 🎉",
+  "Expected one of the following: 1. foo 2. bar",
+  "完了。1. 次へ",
+  "完了。 1. 次へ",
+  "完了！1. 次",
+  "「完了。」1. 次",
+  "これは長い文です、1. 次へ",
+  "注意してください：1. 次へ",
+  "Steps to follow now: 1) open 2) close",
+  "Run it right now — 2. then stop",
+  "One two three four, - five",
+  "One two three four; • five",
 ];
+
+/**
+ * What a Speaker says of `text` given to `say`: its splitter, with the Speaker's own options, cuts
+ * the text into pieces, and each piece is cleaned again before it is synthesized.
+ */
+function spokenBySpeaker(text: string): string[] {
+  const splitter = new SentenceSplitter({ firstClauseFlush: true, preserveProsodyTags: true });
+  return [...splitter.push(text), ...splitter.flush()].map((piece) => cleanForSpeech(piece));
+}
 
 describe("readExactly is final", () => {
   it.each(EXACT_SAMPLES)("speech cleans nothing more out of the read-out of %s", (sample) => {
     const said = readExactly(sample).replace(/\s+/g, " ").trim();
     expect(cleanForSpeech(readExactly(sample)).replace(/\s+/g, " ").trim()).toBe(said);
+  });
+
+  it.each(EXACT_SAMPLES)("a Speaker says every part of the read-out of %s, in order", (sample) => {
+    const said = readExactly(sample);
+    const pieces = spokenBySpeaker(said);
+    // Pieces are trimmed, and CJK has no space at a cut, so spacing alone may differ.
+    expect(pieces.join("").replace(/\s+/g, "")).toBe(said.replace(/\s+/g, ""));
+    expect(pieces.join(" ").match(/[\p{L}\p{N}]+/gu)).toEqual(said.match(/[\p{L}\p{N}]+/gu));
   });
 });
 

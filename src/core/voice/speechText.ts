@@ -81,7 +81,19 @@ const EXACT_PATH_RE =
   /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.[A-Za-z]\w*))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
 
 // A URL with any scheme, to its first space. Punctuation at its end belongs to the sentence.
-const URL_RE = /([\w+.-]*):\/\/(\S*?)([.,;:!?'")\]]*)(?=\s|$)/g;
+// The scheme starts where its run of scheme characters starts, so a long run with no "://" is
+// tried once, not from each of its characters (which took seconds on a 50 000-character token).
+// The punctuation at its end is split off in code (`splitUrlEnd`): a pattern that tried each end
+// of the URL against it took seconds on a URL holding a long run of dots.
+const URL_RE = /(?<![\w+.-])([\w+.-]*):\/\/(\S*)/g;
+const URL_END_PUNCTUATION = new Set([...".,;:!?'\")]"]);
+
+/** A URL's text after "://", split into the URL and the sentence's punctuation at its end. */
+function splitUrlEnd(tail: string): { rest: string; after: string } {
+  let end = tail.length;
+  while (end > 0 && URL_END_PUNCTUATION.has(tail[end - 1] ?? "")) end -= 1;
+  return { rest: tail.slice(0, end), after: tail.slice(end) };
+}
 const URL_WORDS: Record<string, string> = {
   "/": "slash",
   ".": "dot",
@@ -110,11 +122,10 @@ const SYMBOL_WORDS: Record<string, string> = {
 export function readExactly(text: string): string {
   return (
     text
-      .replace(
-        URL_RE,
-        (_all, scheme: string, rest: string, after: string) =>
-          ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `,
-      )
+      .replace(URL_RE, (_all, scheme: string, tail: string) => {
+        const { rest, after } = splitUrlEnd(tail);
+        return ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `;
+      })
       .replace(
         EXACT_PATH_RE,
         (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
@@ -134,9 +145,11 @@ export function readExactly(text: string): string {
       .replace(/\p{Extended_Pictographic}/gu, " ")
       .replace(/\s+/g, " ")
       .trim()
-      // A list mark opening a sentence is dropped by speech: say the mark, or keep its number.
+      // A list mark opening a piece of speech is dropped by it: say the mark, or keep its number.
+      // Speech cuts a piece at a sentence's end, and also after a colon, comma, semicolon or dash
+      // and after full-width punctuation, which needs no space after it.
       .replace(
-        /(^|[.!?…] )(?:(\d+)[.)]|([-•])) /g,
+        /(^|[.!?…,;:] |[—–。！？、，；：」』”] ?)(?:(\d+)[.)]|([-•])) /g,
         (_all, start: string, number?: string, mark?: string) =>
           `${start}${number ?? (mark === "-" ? "dash" : "bullet")} `,
       )

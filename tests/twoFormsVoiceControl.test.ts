@@ -1,8 +1,8 @@
 /**
  * Two output forms on the desktop voice (8B-3a). Exact text in her reply is shown in a block and
  * not spoken: a spoken reply that was only a block says "Astra has written it out for you." (in her
- * language and voice) on its own speech instead. "Read me the exact command" is answered here, without the brain, by reading the
- * latest reply's block word for word.
+ * language and voice) on its own speech instead. "Read me the exact command" is answered here,
+ * without the brain, by reading the latest reply's block word for word.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
