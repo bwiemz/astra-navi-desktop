@@ -10,13 +10,18 @@ import {
   TIMER_RANGE_WORDS,
   timerInRange,
   timerName,
+  TIMERS_NAMED_IN_QUESTION,
+  timersNamed,
   UNCLEAR_CORRECTION_REPLY,
+  whichTimerQuestion,
   type ActiveVoiceTimer,
   type FastVoiceCommandResult,
   type FastVoiceTimerManager,
   type FastVoiceTimerPlan,
   type ParsedFastVoiceCommand,
   type TimerUnit,
+  type WatchAnswer,
+  type WatchCandidate,
 } from "./fastVoiceCommands.ts";
 import { ownerWordsOf } from "./memoryProvenance.ts";
 
@@ -37,9 +42,13 @@ export interface TimerBinding {
   at: number;
 }
 
+/**
+ * The command her "which one?" waits to finish. `unit`: the unit its time was said in, which the
+ * binding an answer leaves keeps for the next bare number.
+ */
 export type TimerAskCommand =
-  | { kind: "extend"; addMs: number }
-  | { kind: "replace"; durationMs: number }
+  | { kind: "extend"; addMs: number; unit: TimerUnit | null }
+  | { kind: "replace"; durationMs: number; unit: TimerUnit | null }
   | { kind: "cancel" }
   | { kind: "status" };
 
@@ -47,13 +56,15 @@ export interface TimerQuestion {
   kind: "timer";
   command: TimerAskCommand;
   candidateIds: string[]; // spoken order
+  /** `labels[i]` names `candidateIds[i]`, so a timer gone since she asked can still be named. */
+  labels: string[];
   spokenCount: number; // at most 4
   at: number;
 }
 
 export interface WatchQuestion {
   kind: "watch";
-  candidates: { id: string; name: string; type: "build" | "order" }[]; // spoken order
+  candidates: WatchCandidate[]; // spoken order
   spokenCount: number;
   at: number;
 }
@@ -68,6 +79,10 @@ export interface FollowUpReading {
   unit: TimerUnit | null;
   /** The bound timer is no longer running: the reply says so and the binding is dropped. */
   gone?: boolean;
+  /** An answer to her watch question: the watch to stop by its id, a narrower question, or none. */
+  watchTarget?: WatchAnswer;
+  /** It answers her open question, which it spends whatever comes of it, unless it asks again. */
+  answer?: boolean;
 }
 
 export class FastFollowUps {
@@ -108,12 +123,24 @@ export class FastFollowUps {
     this.held = null;
   }
 
+  /** Drops an open question and leaves a binding as it is: what he said was no answer. */
+  dropQuestion(): void {
+    if (this.held !== null && "question" in this.held) this.held = null;
+  }
+
   /**
    * Reads his words as a follow-up to the timer bound now: a pure time value after an edit marker
    * ("make that fifteen", "25 minutes instead"), or "give it 5 more minutes", which names no timer.
-   * Null when nothing is bound or the words are not one. It changes nothing, so a dry run reads too.
+   * While her "which one?" is open, reads them as its answer instead: a name, an ordinal of the
+   * list she said, "both" (for a cancel) or "neither" (see `answerReading`). Null when nothing is
+   * held or the words are not one. It changes nothing, so a dry run reads too.
    */
   read(utterance: string, timers: FastVoiceTimerManager | null): FollowUpReading | null {
+    const question = this.question();
+    if (question !== null) {
+      const reading = answerReading(question, utterance, timers);
+      return reading === null ? null : { ...reading, answer: true };
+    }
     const binding = this.binding();
     if (binding === null || timers === null) return null;
     // The PC's own additions (a pointed element, what she was saying when he cut in) are not his.
@@ -148,10 +175,12 @@ export class FastFollowUps {
   }
 
   /**
-   * Updates the memory once a matched command's outcome is known. A set of one timer, an extend
-   * or a change (bound or not) binds to that timer and renews the window. A timer status or a
-   * watch list leaves it. A bound edit she refused leaves it exactly as it was, unless its timer
-   * is gone. Anything else clears it. A dry run changes nothing.
+   * Updates the memory once a matched command's outcome is known. A "which one?" that names timers
+   * or watches to choose from is held as the open question. A set of one timer, an extend or a
+   * change (bound, answered or neither) binds to that timer and renews the window. A timer status
+   * or a watch list leaves it. A bound edit she refused leaves it exactly as it was, unless its
+   * timer is gone. An answer spends the question whatever came of it. Anything else clears it.
+   * A dry run changes nothing.
    */
   noteOutcome(
     result: FastVoiceCommandResult,
@@ -161,15 +190,22 @@ export class FastFollowUps {
   ): void {
     if (dryRun || !result.matched) return;
     const { parsed } = heard;
-    const looksOnly =
-      (parsed.kind === "timer" && parsed.subcommand === "status") ||
-      (parsed.kind === "watch" && parsed.subcommand === "list");
-    if (looksOnly) return;
-    if (reading !== null && !result.ok) {
-      if (reading.gone === true) this.clear();
+    const unit = reading !== null ? reading.unit : spokenTimeUnit(ownerWordsOf(heard.utterance));
+    const question = questionAfter(result, parsed, unit);
+    if (question !== null) {
+      this.ask(question);
       return;
     }
-    const unit = reading !== null ? reading.unit : spokenTimeUnit(ownerWordsOf(heard.utterance));
+    if (reading?.answer !== true) {
+      const looksOnly =
+        (parsed.kind === "timer" && parsed.subcommand === "status") ||
+        (parsed.kind === "watch" && parsed.subcommand === "list");
+      if (looksOnly) return;
+      if (reading !== null && !result.ok) {
+        if (reading.gone === true) this.clear();
+        return;
+      }
+    }
     const binding = bindingAfter(result, unit);
     if (binding === null) this.clear();
     else this.bind(binding);
@@ -253,9 +289,9 @@ function clarifyReading(
   };
 }
 
-/** The bound timer fired or was cancelled: say so, and try no other timer. */
-function goneReading(parsed: ParsedFastVoiceCommand, binding: TimerBinding): FollowUpReading {
-  const name = timerName(binding.label);
+/** The timer meant fired or was cancelled: say so, and try no other timer. */
+function goneReading(parsed: ParsedFastVoiceCommand, label: string): FollowUpReading {
+  const name = timerName(label);
   const reply = `${name.charAt(0).toUpperCase()}${name.slice(1)} isn't running any more.`;
   return { parsed, plan: { action: "decline", reply }, unit: null, gone: true };
 }
@@ -275,7 +311,7 @@ function replaceReading(
     labelQuery: binding.label,
   };
   const timer = boundTimer(binding, timers);
-  if (!timer) return goneReading(parsed, binding);
+  if (!timer) return goneReading(parsed, binding.label);
   return {
     parsed,
     plan: { action: "replace", timerId: timer.id, label: timer.label, durationMs },
@@ -293,7 +329,7 @@ function extendReading(
 ): FollowUpReading {
   if (!timerInRange(addMs)) return clarifyReading("out_of_range", OUT_OF_RANGE_REPLY);
   const timer = boundTimer(binding, timers);
-  if (!timer) return goneReading(parsed, binding);
+  if (!timer) return goneReading(parsed, binding.label);
   const remainingMs = timers.remainingMsOf(timer) + addMs;
   if (!timerInRange(remainingMs)) {
     return { parsed, plan: { action: "decline", reply: extendTooLongReply(timer.label) }, unit };
@@ -325,7 +361,7 @@ function amendReading(
     implicit: false,
   };
   const timer = boundTimer(binding, timers);
-  if (!timer) return goneReading(parsed, binding);
+  if (!timer) return goneReading(parsed, binding.label);
   // By the manager's own clock: what is left now, moved by where the new amount puts the expiry.
   const remainingMs =
     timers.remainingMsOf(timer) + (expiresBeforeExtendMs + addMs - Date.parse(timer.expiresAt));
@@ -367,4 +403,300 @@ function bindingAfter(
     default:
       return null;
   }
+}
+
+// ---------- Answers to "which one?" ----------
+
+/** A leading "the": "the pasta one". */
+const ANSWER_LEAD_RE = /^the\s+/;
+/** Trailing words that do not change a timer answer: "the pasta one", "the second timer please". */
+const TIMER_ANSWER_TAIL_RE = /(?:\s+(?:one|timer|please))+$/;
+/** The same for a watch, where "the Orbit build" names Orbit, as "stop watching" reads it. */
+const WATCH_ANSWER_TAIL_RE = /(?:\s+(?:one|build|project|please))+$/;
+/** "Neither", "none of them", "leave them", "leave it": keep them all as they are. */
+const NEITHER_RE = /^(?:(?:neither|none)(?: of them)?|leave (?:them|it)(?: alone| be)?)$/;
+/** "Both", "all of them": every candidate, which only a cancel takes. */
+const ALL_OF_THEM_RE = /^(?:both|all)(?: of them)?$/;
+const ORDINALS: ReadonlyMap<string, number> = new Map([
+  ["first", 1],
+  ["1st", 1],
+  ["second", 2],
+  ["2nd", 2],
+  ["third", 3],
+  ["3rd", 3],
+  ["fourth", 4],
+  ["4th", 4],
+]);
+
+const LEFT_TIMERS_REPLY = "Okay, I left them as they are.";
+const NONE_STILL_RUNNING_REPLY = "None of those timers is running any more.";
+
+/**
+ * His words as an answer: the whole utterance, lower case, without punctuation, the PC's
+ * additions, opening fillers, a leading "the" or the trailing words `tail` takes. Null when they
+ * are a command of their own, so that command runs as it always has.
+ */
+function answerWordsOf(utterance: string, tail: RegExp): string | null {
+  const words = cleanUtterance(ownerWordsOf(utterance));
+  if (!words || words.length > MAX_FOLLOW_UP_CHARS) return null;
+  if (parseFastVoiceCommand(words) !== null) return null;
+  const answer = words
+    .toLowerCase()
+    .replace(/[,;:.!?]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(LEAD_FILLERS_RE, "")
+    .replace(ANSWER_LEAD_RE, "")
+    .replace(tail, "")
+    .trim();
+  return answer === "" ? null : answer;
+}
+
+/**
+ * The place (from 1) in the list she said that an ordinal names, or 0 when she named no such
+ * place: "the third one" after two, or "the last one" after "N more", whose last named is not the
+ * last. Null when the words are no ordinal.
+ */
+function spokenPlace(words: string, spokenCount: number, total: number): number | null {
+  const place = words === "last" ? (total > spokenCount ? 0 : spokenCount) : ORDINALS.get(words);
+  if (place === undefined) return null;
+  return place <= spokenCount ? place : 0;
+}
+
+/**
+ * Reads his words as the answer to her open question, matched against the whole utterance so her
+ * own question echoed back is none. Null when they are no answer.
+ */
+function answerReading(
+  question: TimerQuestion | WatchQuestion,
+  utterance: string,
+  timers: FastVoiceTimerManager | null,
+): FollowUpReading | null {
+  if (question.kind === "watch") {
+    const words = answerWordsOf(utterance, WATCH_ANSWER_TAIL_RE);
+    return words === null ? null : watchAnswerReading(question, words);
+  }
+  const words = answerWordsOf(utterance, TIMER_ANSWER_TAIL_RE);
+  return words === null || timers === null ? null : timerAnswerReading(question, words, timers);
+}
+
+function timerAnswerReading(
+  question: TimerQuestion,
+  words: string,
+  timers: FastVoiceTimerManager,
+): FollowUpReading | null {
+  const { command } = question;
+  const candidates = question.candidateIds.map((id, i) => ({
+    id,
+    label: question.labels[i] ?? "timer",
+  }));
+  if (NEITHER_RE.test(words)) {
+    return {
+      parsed: askedParsed(command, null),
+      plan: { action: "leave", reply: LEFT_TIMERS_REPLY },
+      unit: null,
+    };
+  }
+  if (ALL_OF_THEM_RE.test(words)) {
+    return command.kind === "cancel" ? cancelEachReading(candidates, timers) : null;
+  }
+  const place = spokenPlace(words, question.spokenCount, candidates.length);
+  if (place !== null) {
+    const chosen = candidates[place - 1];
+    return chosen ? finishReading(command, chosen, timers) : null;
+  }
+  // A name, by the whole-word rule of `timersNamed`, over her candidates only.
+  const fits = timersNamed(candidates, words);
+  const [only] = fits;
+  if (!only) return null;
+  if (fits.length === 1) return finishReading(command, only, timers);
+  // Several fit (two pasta timers): ask again among those still running. When fewer than two
+  // still run, one he may have meant is gone: say so and change nothing rather than guess.
+  const active = timers.listActive();
+  const running = fits.flatMap((c) => active.filter((t) => t.id === c.id));
+  if (running.length < 2) {
+    const gone = fits.find((c) => !running.some((t) => t.id === c.id)) ?? only;
+    return goneReading(askedParsed(command, gone.label), gone.label);
+  }
+  return {
+    parsed: askedParsed(command, words),
+    plan: {
+      action: "ask",
+      reply: whichTimerQuestion(running, timers),
+      candidateIds: running.map((t) => t.id),
+    },
+    unit: askedUnit(command),
+  };
+}
+
+/** The asked command finished on one timer, by its id; a timer gone since she asked is said so. */
+function finishReading(
+  command: TimerAskCommand,
+  candidate: { id: string; label: string },
+  timers: FastVoiceTimerManager,
+): FollowUpReading {
+  const parsed = askedParsed(command, candidate.label);
+  const timer = timers.listActive().find((t) => t.id === candidate.id);
+  if (!timer) return goneReading(parsed, candidate.label);
+  const { id: timerId, label } = timer;
+  switch (command.kind) {
+    case "extend": {
+      const { addMs } = command;
+      const remainingMs = timers.remainingMsOf(timer) + addMs;
+      const plan: FastVoiceTimerPlan = timerInRange(remainingMs)
+        ? { action: "extend", timerId, label, addMs, remainingMs }
+        : { action: "decline", reply: extendTooLongReply(label) };
+      return { parsed, plan, unit: command.unit };
+    }
+    case "replace":
+      return {
+        parsed,
+        plan: { action: "replace", timerId, label, durationMs: command.durationMs },
+        unit: command.unit,
+      };
+    case "cancel":
+      return {
+        parsed,
+        plan: { action: "cancel", timerIds: [timerId], labels: [label], all: false },
+        unit: null,
+      };
+    case "status":
+      return { parsed, plan: { action: "status", labelQuery: label }, unit: null };
+  }
+}
+
+/** "Both" after a cancel: every candidate still running, and only those. */
+function cancelEachReading(
+  candidates: readonly { id: string; label: string }[],
+  timers: FastVoiceTimerManager,
+): FollowUpReading {
+  const parsed: ParsedFastVoiceCommand = {
+    kind: "timer",
+    subcommand: "cancel",
+    labelQuery: null,
+    all: false,
+  };
+  const active = timers.listActive();
+  const running = candidates.flatMap((c) => active.filter((t) => t.id === c.id));
+  if (running.length === 0) {
+    return {
+      parsed,
+      plan: { action: "decline", reply: NONE_STILL_RUNNING_REPLY },
+      unit: null,
+      gone: true,
+    };
+  }
+  return {
+    parsed,
+    plan: {
+      action: "cancel",
+      timerIds: running.map((t) => t.id),
+      labels: running.map((t) => t.label),
+      all: false,
+    },
+    unit: null,
+  };
+}
+
+function watchAnswerReading(question: WatchQuestion, words: string): FollowUpReading | null {
+  const cancel = (target: string | null): ParsedFastVoiceCommand => ({
+    kind: "watch",
+    subcommand: "cancel",
+    target,
+  });
+  const stop = (candidate: WatchCandidate): FollowUpReading => ({
+    parsed: cancel(candidate.name),
+    unit: null,
+    watchTarget: { action: "stop", candidate },
+  });
+  if (NEITHER_RE.test(words)) {
+    return { parsed: cancel(null), unit: null, watchTarget: { action: "leave" } };
+  }
+  const { candidates } = question;
+  const place = spokenPlace(words, question.spokenCount, candidates.length);
+  if (place !== null) {
+    const chosen = candidates[place - 1];
+    return chosen ? stop(chosen) : null;
+  }
+  const fits = timersNamed(
+    candidates.map((candidate) => ({ candidate, label: candidate.name })),
+    words,
+  ).map((fit) => fit.candidate);
+  const [only] = fits;
+  if (!only) return null;
+  if (fits.length === 1) return stop(only);
+  return { parsed: cancel(words), unit: null, watchTarget: { action: "ask", candidates: fits } };
+}
+
+/** The explicit command an answer stands for: the asked one, naming the timer chosen. */
+function askedParsed(command: TimerAskCommand, labelQuery: string | null): ParsedFastVoiceCommand {
+  switch (command.kind) {
+    case "extend":
+      return {
+        kind: "timer",
+        subcommand: "extend",
+        addMs: command.addMs,
+        labelQuery,
+        implicit: false,
+      };
+    case "replace":
+      return { kind: "timer", subcommand: "replace", durationMs: command.durationMs, labelQuery };
+    case "cancel":
+      return { kind: "timer", subcommand: "cancel", labelQuery, all: false };
+    case "status":
+      return { kind: "timer", subcommand: "status", labelQuery };
+  }
+}
+
+function askedUnit(command: TimerAskCommand): TimerUnit | null {
+  return command.kind === "extend" || command.kind === "replace" ? command.unit : null;
+}
+
+/** The command a timer "which one?" waits to finish, from the command that asked it. */
+function askedCommand(
+  parsed: ParsedFastVoiceCommand,
+  unit: TimerUnit | null,
+): TimerAskCommand | null {
+  if (parsed.kind !== "timer") return null;
+  switch (parsed.subcommand) {
+    case "extend":
+      return { kind: "extend", addMs: parsed.addMs, unit };
+    case "replace":
+      return { kind: "replace", durationMs: parsed.durationMs, unit };
+    case "cancel":
+      return { kind: "cancel" };
+    case "status":
+      return { kind: "status" };
+    default:
+      return null;
+  }
+}
+
+/** The question her reply asked, when it named timers or watches to choose from; else null. */
+function questionAfter(
+  result: Extract<FastVoiceCommandResult, { matched: true }>,
+  parsed: ParsedFastVoiceCommand,
+  unit: TimerUnit | null,
+): Omit<TimerQuestion, "at"> | Omit<WatchQuestion, "at"> | null {
+  const { timerPlan: plan, watchCandidates } = result;
+  if (plan?.action === "ask" && plan.candidateIds.length > 0) {
+    const command = askedCommand(parsed, unit);
+    if (command === null) return null;
+    const labelOf = new Map((result.activeTimers ?? []).map((t) => [t.id, t.label]));
+    return {
+      kind: "timer",
+      command,
+      candidateIds: [...plan.candidateIds],
+      labels: plan.candidateIds.map((id) => labelOf.get(id) ?? "timer"),
+      spokenCount: Math.min(TIMERS_NAMED_IN_QUESTION, plan.candidateIds.length),
+    };
+  }
+  if (watchCandidates !== undefined && watchCandidates.length > 0) {
+    return {
+      kind: "watch",
+      candidates: [...watchCandidates],
+      spokenCount: watchCandidates.length,
+    };
+  }
+  return null;
 }

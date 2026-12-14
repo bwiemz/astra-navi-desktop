@@ -450,8 +450,26 @@ export type FastVoiceTimerPlan =
   | { action: "status"; labelQuery: string | null }
   | { action: "ask"; reply: string; candidateIds: string[] }
   | { action: "decline"; reply: string }
+  /** "Neither" to her "which one?": say `reply` and change nothing, which is what he asked. */
+  | { action: "leave"; reply: string }
   | { action: "unavailable" }
   | { action: "fall_through" };
+
+/** A build watch or standing order her "Which one: …?" named after "stop watching". */
+export interface WatchCandidate {
+  id: string;
+  name: string;
+  type: "build" | "order";
+}
+
+/**
+ * His answer to her "Which one: …?": stop one watch by its id, ask again among the few a name
+ * fits, or leave them all as they are.
+ */
+export type WatchAnswer =
+  | { action: "stop"; candidate: WatchCandidate }
+  | { action: "ask"; candidates: WatchCandidate[] }
+  | { action: "leave" };
 
 export type FastVoiceCommandResult =
   | { matched: false }
@@ -472,6 +490,8 @@ export type FastVoiceCommandResult =
       cancelledTimers?: ActiveVoiceTimer[];
       activeTimers?: ActiveVoiceTimer[];
       timerPlan?: FastVoiceTimerPlan;
+      /** The watches her "Which one: …?" named, in the order she named them. */
+      watchCandidates?: WatchCandidate[];
       /** True when the reply is a question and nothing was changed. */
       needsClarification?: boolean;
       muted?: { muted: boolean; target: "mic" | "voice" | "all" };
@@ -616,9 +636,9 @@ function labelContainsWords(label: string, name: string): boolean {
 
 /**
  * The timers a spoken name means: an exact name first, else those whose name contains its words
- * as whole words. Status, cancel and edits all match names this one way.
+ * as whole words. Status, cancel, edits and answers to "which one?" all match names this one way.
  */
-function timersNamed(active: readonly ActiveVoiceTimer[], name: string): ActiveVoiceTimer[] {
+export function timersNamed<T extends { label: string }>(active: readonly T[], name: string): T[] {
   const needle = name.trim().toLowerCase();
   if (!needle) return [...active];
   const exact = active.filter((t) => t.label.toLowerCase() === needle);
@@ -2041,7 +2061,10 @@ function describeTimerSpecs(specs: readonly FastVoiceTimerSpec[]): string {
   );
 }
 
-function whichTimerQuestion(
+/** How many timers "which one?" names; past it she says "N more". */
+export const TIMERS_NAMED_IN_QUESTION = 4;
+
+export function whichTimerQuestion(
   candidates: readonly ActiveVoiceTimer[],
   timers: FastVoiceTimerManager,
 ): string {
@@ -2050,14 +2073,16 @@ function whichTimerQuestion(
     const key = t.label.toLowerCase();
     labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
   }
-  const shown = candidates.slice(0, 4).map((t) => {
+  const shown = candidates.slice(0, TIMERS_NAMED_IN_QUESTION).map((t) => {
     const left = formatDurationWords(timers.remainingMsOf(t));
     if (t.label === "timer") return `one with ${left} left`;
     return (labelCounts.get(t.label.toLowerCase()) ?? 0) > 1
       ? `${t.label} with ${left} left`
       : t.label;
   });
-  if (candidates.length > 4) shown.push(`${candidates.length - 4} more`);
+  if (candidates.length > TIMERS_NAMED_IN_QUESTION) {
+    shown.push(`${candidates.length - TIMERS_NAMED_IN_QUESTION} more`);
+  }
   return `${candidates.length} timers are running: ${joinSpoken(shown)}. Which one do you mean?`;
 }
 
@@ -2185,7 +2210,8 @@ function timerPlanSucceeds(plan: FastVoiceTimerPlan): boolean {
     plan.action === "replace" ||
     plan.action === "amend_extend" ||
     plan.action === "cancel" ||
-    plan.action === "status"
+    plan.action === "status" ||
+    plan.action === "leave"
   );
 }
 
@@ -2243,6 +2269,7 @@ function previewTimerPlan(plan: FastVoiceTimerPlan, timers: FastVoiceTimerManage
     case "ask":
       return `ask: ${plan.reply}`;
     case "decline":
+    case "leave":
       return `reply: ${plan.reply}`;
     case "unavailable":
       return `reply: ${TIMERS_UNAVAILABLE}`;
@@ -2574,13 +2601,15 @@ function orderNamed(
  * Answers a watch command from the supervisor and the standing orders, never the brain. With
  * `dryRun` the reply is worked out from the lists alone and nothing is cancelled. Null when
  * "stop watching" names nothing of hers, or there is nothing of hers to stop: she can also
- * keep an eye on the screen, so the brain has it.
+ * keep an eye on the screen, so the brain has it. `answer`: his answer to her "Which one: …?",
+ * carried out by the stored id. `candidates`: what her own "Which one: …?" named, in order.
  */
 async function runWatchCommand(
   parsed: Extract<ParsedFastVoiceCommand, { kind: "watch" }>,
   ctx: FastVoiceCommandContext,
   dryRun: boolean,
-): Promise<{ reply: string; ok: boolean } | null> {
+  answer?: WatchAnswer,
+): Promise<{ reply: string; ok: boolean; candidates?: WatchCandidate[] } | null> {
   const refused = (reply: string) => ({ reply, ok: false });
   const supervisor = ctx.buildWatch;
   if (!supervisor) return refused(WATCH_UNAVAILABLE_REPLY);
@@ -2604,13 +2633,35 @@ async function runWatchCommand(
     if (!dryRun) await ctx.standingOrders?.cancel(order.id);
     return { reply: `Stopped keeping watch on ${order.title}.`, ok: true };
   };
+  const whichOne = (candidates: WatchCandidate[]) => ({
+    reply: `Which one: ${orList(candidates.map((c) => c.name))}?`,
+    ok: true,
+    candidates,
+  });
+
+  if (answer !== undefined) {
+    if (answer.action === "leave") return { reply: "Okay, I'm still watching them.", ok: true };
+    if (answer.action === "ask") return whichOne(answer.candidates);
+    // Re-checked by id first: one that ended since she asked is said so, and nothing else is tried.
+    const { candidate } = answer;
+    if (candidate.type === "build") {
+      const build = builds.find((w) => w.id === candidate.id);
+      if (!build) return refused(`I'm no longer watching the ${candidate.name} build.`);
+      if (!dryRun) await supervisor.cancel(build.id);
+      return { reply: stoppedBuild(build.projectName), ok: true };
+    }
+    const order = orders.find((o) => o.id === candidate.id);
+    return order ? stopOrder(order) : refused(`I'm no longer keeping watch on ${candidate.name}.`);
+  }
 
   if (parsed.target === null) {
     const total = builds.length + orders.length;
     if (total === 0) return null;
     if (total > 1) {
-      const names = [...builds.map((w) => w.projectName), ...orders.map((o) => o.title)];
-      return { reply: `Which one: ${orList(names)}?`, ok: true };
+      return whichOne([
+        ...builds.map((w) => ({ id: w.id, name: w.projectName, type: "build" as const })),
+        ...orders.map((o) => ({ id: o.id, name: o.title, type: "order" as const })),
+      ]);
     }
     const [build] = builds;
     if (build) {
@@ -2703,6 +2754,7 @@ export async function tryHandleFastVoiceCommand(
   const explicit = parseFastVoiceCommand(utterance);
   // A bare follow-up ("make that fifteen") parses to nothing, and "give it 5 more minutes" names
   // no timer. Just after a fast timer action, the memory reads both as that timer, by its id.
+  // While her "which one?" is open, it reads his answer ("the pasta one") the same way.
   const implicitExtend =
     explicit?.kind === "timer" && explicit.subcommand === "extend" && explicit.implicit;
   const reading =
@@ -2710,12 +2762,14 @@ export async function tryHandleFastVoiceCommand(
       ? (ctx.followUps?.read(utterance, ctx.timers ?? null) ?? null)
       : null;
   const parsed = reading?.parsed ?? explicit;
-  if (!parsed) {
-    return { matched: false };
-  }
-  const result = await runFastVoiceCommand(parsed, reading, ctx, clock, eosAtMs);
-  if (result.matched) {
+  const result: FastVoiceCommandResult = parsed
+    ? await runFastVoiceCommand(parsed, reading, ctx, clock, eosAtMs)
+    : { matched: false };
+  if (result.matched && parsed) {
     ctx.followUps?.noteOutcome(result, reading, ctx.dryRun === true, { parsed, utterance });
+  } else if (ctx.dryRun !== true) {
+    // Words that are no answer drop her open question and go on as today; a binding stays.
+    ctx.followUps?.dropQuestion();
   }
   return result;
 }
@@ -2902,14 +2956,14 @@ async function runFastVoiceCommand(
       };
     }
 
-    // A question or a refusal: say it, change nothing (it needs no timer service).
-    if (plan.action === "ask" || plan.action === "decline") {
+    // A question, a refusal or "neither": say it, change nothing (it needs no timer service).
+    if (plan.action === "ask" || plan.action === "decline" || plan.action === "leave") {
       const audioFrame = emitCue("status");
       const executedAtMs = clock();
       dispatchShortPhrase(plan.reply, "status");
       return {
         matched: true,
-        ok: false,
+        ok: timerPlanSucceeds(plan),
         commandKind: "timer",
         reply: plan.reply,
         earcon: "status",
@@ -3244,7 +3298,8 @@ async function runFastVoiceCommand(
 
   // --- 5b. WHAT SHE IS WATCHING / STOP WATCHING ---
   if (parsed.kind === "watch") {
-    const outcome = await runWatchCommand(parsed, ctx, dryRun);
+    // An answer to her "Which one: …?" comes with the watch it means, by id.
+    const outcome = await runWatchCommand(parsed, ctx, dryRun, reading?.watchTarget);
     if (!outcome) return { matched: false };
     const earcon: EarconKind = outcome.ok ? "status" : "stopped";
     const audioFrame = emitCue(earcon);
@@ -3259,6 +3314,7 @@ async function runFastVoiceCommand(
       audioFrame,
       telemetry: buildTelemetry(executedAtMs),
       ...(dryRun ? { dryRun: true } : {}),
+      ...(outcome.candidates ? { watchCandidates: outcome.candidates } : {}),
     };
   }
 

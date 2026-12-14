@@ -40,6 +40,7 @@ describe("FastFollowUps", () => {
       kind: "timer",
       command: { kind: "cancel" },
       candidateIds: ["a", "b"],
+      labels: ["pasta", "tea"],
       spokenCount: 2,
     });
     expect(memory.binding()).toBeNull();
@@ -81,10 +82,25 @@ describe("FastFollowUps", () => {
       kind: "timer",
       command: { kind: "status" },
       candidateIds: ["a"],
+      labels: ["pasta"],
       spokenCount: 1,
     });
     memory.clear();
     expect(memory.question()).toBeNull();
+    expect(memory.isLive()).toBe(false);
+  });
+
+  it("dropping a question leaves a binding as it is", () => {
+    const { memory } = make();
+    memory.bind(BINDING);
+    memory.dropQuestion();
+    expect(memory.binding()?.timerId).toBe("t1");
+    memory.ask({
+      kind: "watch",
+      candidates: [{ id: "w1", name: "Orbit", type: "build" }],
+      spokenCount: 1,
+    });
+    memory.dropQuestion();
     expect(memory.isLive()).toBe(false);
   });
 
@@ -93,7 +109,13 @@ describe("FastFollowUps", () => {
     const { clock, memory } = make();
     memory.bind(BINDING);
     memory.binding();
-    memory.ask({ kind: "timer", command: { kind: "cancel" }, candidateIds: [], spokenCount: 0 });
+    memory.ask({
+      kind: "timer",
+      command: { kind: "cancel" },
+      candidateIds: [],
+      labels: [],
+      spokenCount: 0,
+    });
     memory.question();
     clock.now += 61_000;
     memory.isLive();
@@ -224,6 +246,44 @@ describe("FastFollowUps.read", () => {
         durationMs,
       });
     }
+  });
+
+  it("reads an answer to her question by id, and changes nothing", async () => {
+    const { clock, memory, timers, id } = await rig();
+    const tea = timers.setTimer(1_200_000, "tea");
+    timers.stop();
+    await timers.flush();
+    memory.ask({
+      kind: "timer",
+      command: { kind: "replace", durationMs: 900_000, unit: "m" },
+      candidateIds: [id, tea.id],
+      labels: ["pasta", "tea"],
+      spokenCount: 2,
+    });
+    const held = memory.question();
+    clock.now += 1_000;
+    for (const words of ["the tea one", "Tea.", "um, the second one please", "the last timer"]) {
+      const reading = memory.read(words, timers);
+      expect(reading?.parsed, words).toEqual({
+        kind: "timer",
+        subcommand: "replace",
+        durationMs: 900_000,
+        labelQuery: "tea",
+      });
+      expect(reading?.plan, words).toEqual({
+        action: "replace",
+        timerId: tea.id,
+        label: "tea",
+        durationMs: 900_000,
+      });
+      expect(reading?.unit, words).toBe("m");
+    }
+    // Not an answer, and nothing it reads is acted on: the question stays for the handler.
+    for (const words of ["tea please and pasta", "the third one", "both", "steak"]) {
+      expect(memory.read(words, timers), words).toBeNull();
+    }
+    expect(memory.question()).toEqual(held);
+    expect(timers.listActive().map((t) => t.durationMs)).toEqual([600_000, 1_200_000]);
   });
 
   it("never reads words past the parser's 180 characters", async () => {
