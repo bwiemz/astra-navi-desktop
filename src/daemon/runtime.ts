@@ -139,7 +139,7 @@ import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary, WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
 import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
-import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, storeFile, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
+import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
 import {
   createPlatformAdapter,
   type PlatformAdapter,
@@ -200,7 +200,7 @@ import {
 import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
 import { tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
-import { HerStore } from "../core/store.ts";
+import type { HerStore } from "../core/store.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
@@ -258,8 +258,11 @@ import {
   type AmbientContinuityController,
 } from "./handlers/ambientContinuityHandlers.ts";
 import {
+  collectDaemonSubsystemHealth,
+  createDreamingAndSdftInterval,
   createEvolutionSdftController,
   mirrorPendingMissionRecoveryToInbox,
+  openHerStoreWithAbort,
   sealLegacyKeysAndState,
   type EvolutionSdftController,
   type SdftOvernightTrainerExec,
@@ -2303,26 +2306,14 @@ export class AstraDaemon {
       this.dreamingTimer = null;
     }
     if (this.options.skipBackgroundTimers || !this.started || this.stopping) return;
-    // Set-aside notes past their keeping time go now (say the daemon was off when they fell
-    // due), and on every tick after: each dreaming tick, or hourly while dreaming is off.
-    void this.memoryDreamer?.purgeExpiredSetAside();
-    this.episodicGraph?.pruneRetention();
-    if (!this.isDreamingEnabled() && !this.config.value.sdft.enabled) {
-      this.dreamingTimer = setInterval(() => {
-        void this.memoryDreamer?.purgeExpiredSetAside();
-        this.episodicGraph?.pruneRetention();
-      }, 60 * 60_000);
-      this.dreamingTimer.unref();
-      return;
-    }
-    this.dreamingTimer = setInterval(() => {
-      this.episodicGraph?.pruneRetention();
-      if (this.isDreamingEnabled()) void this.runDreamingNow().catch(() => undefined);
-      if (this.config.value.sdft.enabled) {
-        void this.evolutionSdft.maybeRunOvernightSdft().catch(() => undefined);
-      }
-    }, 10 * 60_000);
-    this.dreamingTimer.unref();
+    this.dreamingTimer = createDreamingAndSdftInterval({
+      dreamingEnabled: this.isDreamingEnabled(),
+      sdftEnabled: this.config.value.sdft.enabled,
+      purgeExpiredSetAside: () => void this.memoryDreamer?.purgeExpiredSetAside(),
+      pruneRetention: () => this.episodicGraph?.pruneRetention(),
+      runDreaming: () => void this.runDreamingNow().catch(() => undefined),
+      runOvernightSdft: () => void this.evolutionSdft.maybeRunOvernightSdft().catch(() => undefined),
+    });
   }
 
   async setDreamingEnabled(enabled: boolean): Promise<DreamingStatusSnapshot> {
@@ -2412,34 +2403,14 @@ export class AstraDaemon {
     encryptedStore: EncryptedStore,
     stopped: AbortSignal,
   ): Promise<HerStore> {
-    const notOpened = (): Error => {
-      const error = new Error(
-        "She was stopped while she was starting; her records were not opened.",
-      );
-      error.name = "AbortError";
-      return error;
-    };
-    if (stopped.aborted) throw notOpened();
-    const opening = this.options.herStoreOpen;
-    const options = {
+    return openHerStoreWithAbort({
+      dataPath: this.dataPath,
       encryptedStore,
-      ...(opening?.waitMs !== undefined ? { openWaitMs: opening.waitMs } : {}),
-    };
-    const store =
-      opening?.yielding === true
-        ? await HerStore.open(storeFile(this.dataPath), options, {
-            signal: stopped,
-            onWaiting: () => {
-              console.info(`[daemon] ${HER_STORE_WAIT_NOTICE}`);
-              this.showNotice(HER_STORE_WAIT_NOTICE);
-            },
-          })
-        : new HerStore(storeFile(this.dataPath), options);
-    if (stopped.aborted) {
-      store.close();
-      throw notOpened();
-    }
-    return store;
+      stopped,
+      herStoreOpen: this.options.herStoreOpen,
+      waitNotice: HER_STORE_WAIT_NOTICE,
+      onNotice: (text) => this.showNotice(text),
+    });
   }
 
   async start(): Promise<void> {
@@ -4719,23 +4690,7 @@ export class AstraDaemon {
     offline: ReturnType<OfflineCoordinator["getState"]> | null;
     subsystems: Record<string, { ok: boolean; detail?: string }>;
   }> {
-    const subs: Record<string, { ok: boolean; detail?: string }> = {};
-    for (const [name, entry] of this.subsystems.entries()) {
-      if (entry.lastError) {
-        subs[name] = { ok: false, detail: entry.lastError };
-        continue;
-      }
-      if (entry.hooks.health) {
-        try {
-          subs[name] = await entry.hooks.health();
-        } catch (err) {
-          subs[name] = { ok: false, detail: err instanceof Error ? err.message : String(err) };
-        }
-      } else {
-        subs[name] = { ok: entry.started };
-      }
-    }
-
+    const subs = await collectDaemonSubsystemHealth(this.subsystems);
     return {
       ok: this.started && !this.stopping,
       pid: process.pid,

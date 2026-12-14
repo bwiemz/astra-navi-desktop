@@ -238,12 +238,11 @@ export class VigilEfsmShield {
       }
     }
 
-    if (transition.expectedWindowIncludes && observed.windowTitle) {
-      if (
-        !observed.windowTitle
-          .toLowerCase()
-          .includes(transition.expectedWindowIncludes.toLowerCase())
-      ) {
+    if (transition.expectedWindowIncludes && (observed.windowTitle || observed.activeApp)) {
+      const needle = transition.expectedWindowIncludes.toLowerCase();
+      const titleHit = observed.windowTitle?.toLowerCase().includes(needle) ?? false;
+      const appHit = observed.activeApp?.toLowerCase().includes(needle) ?? false;
+      if (!titleHit && !appHit) {
         driftedFields.push("windowTitle");
       }
     }
@@ -267,7 +266,7 @@ export class VigilEfsmShield {
         expectedState: transition.fromState,
         nextState: transition.fromState,
         stepId: candidateStep.id,
-        reason: `Vigil EFSM detected UI drift on step "${transition.stepId}" (${driftedFields.join(", ")}); MemoryRepair patch recommended before execution.`,
+        reason: `Vigil EFSM detected UI drift on step "${transition.stepId}" (${driftedFields.join(", ")}) — expected UI target not found; MemoryRepair patch recommended before execution.`,
         driftedFields,
       };
     }

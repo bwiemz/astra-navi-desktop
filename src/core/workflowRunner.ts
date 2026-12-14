@@ -4781,6 +4781,10 @@ export function createDaemonGuiStateObserver(
   daemon: AstraDaemon,
 ): NonNullable<WorkflowRunnerOptions["observeGuiState"]> {
   return async (ctx) => {
+    const hasExecutableAction = Boolean(
+      ctx.step.action?.trim() || ctx.step.tool?.trim() || ctx.step.command?.trim(),
+    );
+    if (!hasExecutableAction) return null;
     const isGuiStep =
       ctx.step.tier === "accessibility" ||
       ctx.step.tier === "screenshot" ||
@@ -4794,31 +4798,50 @@ export function createDaemonGuiStateObserver(
 
     try {
       const layout = await adapter.windowManager.layout();
-      const active = layout.windows.find((w) => w.active && !w.minimized) ?? null;
-      if (!active) return null;
+      const openWindows = layout.windows.filter((w) => !w.minimized);
+      const selObj =
+        typeof ctx.step.selector === "object" && ctx.step.selector !== null
+          ? ctx.step.selector
+          : null;
+      const wantedWin =
+        typeof selObj?.["window"] === "string" ? selObj["window"].trim().toLowerCase() : "";
+      const wantedApp =
+        typeof selObj?.["app"] === "string" ? selObj["app"].trim().toLowerCase() : "";
+      let target = openWindows.find((w) => w.active) ?? null;
+      if (wantedWin || wantedApp) {
+        target =
+          openWindows.find((w) => {
+            const app = w.app.toLowerCase();
+            const title = w.title.toLowerCase();
+            const winOk = !wantedWin || title.includes(wantedWin) || app.includes(wantedWin);
+            const appOk = !wantedApp || app.includes(wantedApp);
+            return winOk && appOk;
+          }) ?? null;
+      }
+      if (!target) return null;
 
       if (
-        isPrivateAppName(active.app) ||
-        isPrivateWindowTitle(active.title) ||
-        isBankingWindowTitle(active.title)
+        isPrivateAppName(target.app) ||
+        isPrivateWindowTitle(target.title) ||
+        isBankingWindowTitle(target.title)
       ) {
         return null;
       }
       const excl = daemon.getMemoryStore()?.getExclusionPolicy() ?? null;
-      if (excl?.isExcluded({ app: active.app, title: active.title })) {
+      if (excl?.isExcluded({ app: target.app, title: target.title })) {
         return null;
       }
 
       const observed: ObservedGuiState = {
-        activeApp: active.app,
-        windowTitle: active.title,
+        activeApp: target.app,
+        windowTitle: target.title,
       };
-      if (typeof active.pid === "number" && active.pid > 0) {
+      if (typeof target.pid === "number" && target.pid > 0) {
         try {
           const list = await adapter.accessibilityTree.controls({
-            pid: active.pid,
-            title: active.title,
-            app: active.app,
+            pid: target.pid,
+            title: target.title,
+            app: target.app,
           });
           if (list && Array.isArray(list.controls)) {
             observed.availableElements = list.controls
@@ -4829,8 +4852,8 @@ export function createDaemonGuiStateObserver(
                   role: c.kind || "control",
                   name: c.name || "",
                   ...(c.value ? { text: c.value } : {}),
-                  window: active.title,
-                  app: active.app,
+                  window: target.title,
+                  app: target.app,
                 }),
               );
           }

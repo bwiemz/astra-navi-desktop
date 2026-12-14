@@ -18,10 +18,11 @@ import { exportMemoryBundle } from "../../core/memoryExport.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { DurableMission, MissionStep, StepVerdict } from "../../core/missionPlan.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
-import { stationDir } from "../../core/paths.ts";
+import { stationDir, storeFile } from "../../core/paths.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { sealLegacyStationFiles } from "../../core/station.ts";
+import { HerStore } from "../../core/store.ts";
 import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
 import {
   buildSdftTrainArgs,
@@ -882,4 +883,101 @@ export function mirrorPendingMissionRecoveryToInbox(
       });
     })().catch(() => undefined);
   }
+}
+
+/** Opens `her.db` with cooperative waiting and abort-safe cleanup when daemon stop races startup. */
+export async function openHerStoreWithAbort(input: {
+  dataPath: string;
+  encryptedStore: EncryptedStore;
+  stopped: AbortSignal;
+  herStoreOpen?: { yielding?: boolean; waitMs?: number };
+  waitNotice: string;
+  onNotice: (text: string) => void;
+}): Promise<HerStore> {
+  const notOpened = (): Error => {
+    const error = new Error(
+      "She was stopped while she was starting; her records were not opened.",
+    );
+    error.name = "AbortError";
+    return error;
+  };
+  if (input.stopped.aborted) throw notOpened();
+  const options = {
+    encryptedStore: input.encryptedStore,
+    ...(input.herStoreOpen?.waitMs !== undefined ? { openWaitMs: input.herStoreOpen.waitMs } : {}),
+  };
+  const store =
+    input.herStoreOpen?.yielding === true
+      ? await HerStore.open(storeFile(input.dataPath), options, {
+          signal: input.stopped,
+          onWaiting: () => {
+            console.info(`[daemon] ${input.waitNotice}`);
+            input.onNotice(input.waitNotice);
+          },
+        })
+      : new HerStore(storeFile(input.dataPath), options);
+  if (input.stopped.aborted) {
+    store.close();
+    throw notOpened();
+  }
+  return store;
+}
+
+/** Collects per-subsystem health status without letting one failing probe break daemon health(). */
+export async function collectDaemonSubsystemHealth(
+  subsystems: ReadonlyMap<
+    string,
+    {
+      started: boolean;
+      lastError?: string | null;
+      hooks: { health?: () => Promise<{ ok: boolean; detail?: string }> | { ok: boolean; detail?: string } };
+    }
+  >,
+): Promise<Record<string, { ok: boolean; detail?: string }>> {
+  const subs: Record<string, { ok: boolean; detail?: string }> = {};
+  for (const [name, entry] of subsystems.entries()) {
+    if (entry.lastError) {
+      subs[name] = { ok: false, detail: entry.lastError };
+      continue;
+    }
+    if (entry.hooks.health) {
+      try {
+        subs[name] = await entry.hooks.health();
+      } catch (err) {
+        subs[name] = { ok: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+    } else {
+      subs[name] = { ok: entry.started };
+    }
+  }
+  return subs;
+}
+
+/** Schedules the daemon's background memory-dreaming, retention-pruning, and opt-in SDFT timer. */
+export function createDreamingAndSdftInterval(input: {
+  dreamingEnabled: boolean;
+  sdftEnabled: boolean;
+  purgeExpiredSetAside: () => void;
+  pruneRetention: () => void;
+  runDreaming: () => void;
+  runOvernightSdft: () => void;
+}): NodeJS.Timeout {
+  input.purgeExpiredSetAside();
+  input.pruneRetention();
+  const active = input.dreamingEnabled || input.sdftEnabled;
+  const timer = setInterval(
+    () => {
+      if (!active) {
+        input.purgeExpiredSetAside();
+        input.pruneRetention();
+        return;
+      }
+      input.pruneRetention();
+      if (input.dreamingEnabled) input.runDreaming();
+      if (input.sdftEnabled) input.runOvernightSdft();
+    },
+    active ? 10 * 60_000 : 60 * 60_000,
+  );
+  timer.unref();
+  return timer;
 }

@@ -29,6 +29,7 @@ import { formatQwenSdft } from "../src/core/trainingExport.ts";
 import { createDaemonGuiStateObserver } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 const mockWebContents = {
@@ -249,7 +250,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(rolled.ok).toBe(true);
     expect(rolled.toGeneration).toBe(1);
     expect(rolled.restoredSkill?.steps[0]?.argsTemplate["path"]).toBe("README.md");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("anchors clean active episodes into HippoRAG-2 Passage PPR automatically in Recall without caller episodes param", async () => {
     const root = await makeTempDir("astra-int-hippo-");
@@ -292,7 +293,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(result.abstained).toBe(false);
     expect(result.results.length).toBeGreaterThan(0);
     expect(result.channelsUsed).toContain("hipporag2_ppr");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("wires live read-only observeGuiState into WorkflowRunner respecting Hands-Off, private apps, and ExclusionPolicy", async () => {
     const root = await makeTempDir("astra-int-vigil-");
@@ -406,7 +407,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       stepIndex: 0,
     });
     expect(handsOffObs).toBeNull();
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("keeps SDFT read-only on cold boot, runs opt-in overnight trainer in scratch, verifies active LoRA SHA-256, and rolls back atomically", async () => {
     const root = await makeTempDir("astra-int-sdft-");
@@ -559,7 +560,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     const badPathRes = await daemon.getEvolutionSdft().maybeRunOvernightSdft();
     expect(badPathRes.ranTrainer).toBe(false);
     expect(badPathRes.detail).toMatch(/invalid/i);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("emits enum-only Level-1 InnerThoughts peripheral cues and geometry-only SharedAttention gaze signals over uiBridge", async () => {
     const root = await makeTempDir("astra-int-cues-");
@@ -660,7 +661,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     };
     expect(sdftLocked.attempted).toBe(false);
     expect(sdftLocked.gate.allowed).toBe(false);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("validates new Roadmap v3 SettingsPatch fields and exercises evolutionSettingsIpc handlers with window/lock guards", async () => {
     const parsed = SettingsPatchSchema.parse({
