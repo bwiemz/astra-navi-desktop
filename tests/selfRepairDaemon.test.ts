@@ -716,6 +716,35 @@ describe("which brain is hers to repair", () => {
     expect(managed.calls).toEqual(Array(3).fill(["stop", "start", "complete"]).flat());
   });
 
+  it("a managed server the daemon built for him on auto is the one repaired (#112, S1)", async () => {
+    const engine = new FakeEngine();
+    const managed = new FakeManaged();
+    // His settings never turned the server on: the daemon picked it, as #112's auto rule does.
+    const rig = await makeRig({ engine, managed });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    expect(rig.config.value.inference.managedLlamaServer?.enabled).not.toBe(true);
+    await rig.start();
+    const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "gave_up");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await settle(rig, ended);
+    const [job] = await rig.handle.journal.jobs();
+    expect(new Set(job?.attempts.map((a) => a.fix))).toEqual(new Set(["restart-llama-server"]));
+    expect(engine.calls.filter((c) => c === "reload")).toEqual([]);
+  });
+
+  it("with the server turned on but none built (no binary found), her in-process brain is repaired", async () => {
+    const engine = new FakeEngine();
+    const rig = await makeRig({ engine });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await setInference(rig, { managed: true });
+    await rig.start();
+    const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "gave_up");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await settle(rig, ended);
+    const [job] = await rig.handle.journal.jobs();
+    expect(job?.attempts[0]?.fix).toBe("reload");
+  });
+
   it("a change of which brain writes her replies cancels the old brain's job", async () => {
     const engine = new FakeEngine();
     let loaded: () => void = () => undefined;
@@ -724,11 +753,13 @@ describe("which brain is hers to repair", () => {
     });
     const managed = new FakeManaged();
     managed.reply = "Hi.";
-    const rig = await makeRig({ engine, managed });
+    const rig = await makeRig({ engine });
     await rig.start();
     rig.handle.hint({ kind: "turn-error", errorClass: "load" });
     await engine.reloading;
     const cancelled = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+    // As the daemon does: his settings build the server before self-repair reads them.
+    rig.state.managed = managed;
     await setInference(rig, { managed: true });
     // At once, with no time passing: the settings change is read live.
     await cancelled;
