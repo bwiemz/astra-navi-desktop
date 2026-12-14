@@ -1122,7 +1122,9 @@ describe("the desktop voice controller's repair API", () => {
     const ended = v.link.recorded(isT("job-end"));
     v.controller.speaker()?.say("Hello there.");
     await drive(v.clock, ended);
-    expect(v.sent.filter(isState).slice(before)).toEqual([{ type: "state", state: "off" }]);
+    expect(v.sent.filter(isState).slice(before)).toEqual([
+      { type: "state", state: "off", forHer: true },
+    ]);
   });
 
   it("gaze: a rebuild whose repair was stopped midway still sends one fresh state event", async () => {
@@ -1143,7 +1145,9 @@ describe("the desktop voice controller's repair API", () => {
     release();
     await v.nextSent((e) => isState(e) && v.sent.filter(isState).length > before);
     await flush();
-    expect(v.sent.filter(isState).slice(before)).toEqual([{ type: "state", state: "off" }]);
+    expect(v.sent.filter(isState).slice(before)).toEqual([
+      { type: "state", state: "off", forHer: true },
+    ]);
   });
 
   it("gaze: a voice repair while he listens brings listening back with its own fresh state events, never an early 'listening'", async () => {
