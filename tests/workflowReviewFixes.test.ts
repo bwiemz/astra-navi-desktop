@@ -22,6 +22,7 @@ import {
 } from "../src/core/workflowRunner.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon, type DaemonUiBridge } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 
 const RPC_CTX: DaemonRpcContext = { emitEvent: () => undefined, principal: "owner" };
@@ -692,19 +693,23 @@ describe("review: the agent queue can stop work", () => {
       },
       RPC_CTX,
     );
-    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true), { timeout: 5_000 });
+    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true), COMMAND_RUN);
     await rpc("queue.pause")({ id: "job-pause" }, RPC_CTX);
     await new Promise((r) => setTimeout(r, 2_000));
     // Paused inside "wait": its own write never happened, and "c" never ran.
     expect(await wordsIn(trail)).toBe("a");
 
     await rpc("queue.resume")({ id: "job-pause" }, RPC_CTX);
-    await vi.waitFor(async () => expect((await jobState(list, "job-pause"))?.state).toBe("done"), {
-      timeout: 5_000,
-    });
+    await vi.waitFor(
+      async () => expect((await jobState(list, "job-pause"))?.state).toBe("done"),
+      COMMAND_RUN,
+    );
     // "a" is not done again; "wait", stopped partway, runs again in full, then "c".
     expect(await wordsIn(trail)).toBe("abc");
-  });
+    // 3.2 s of it is fixed waiting (the 2 s pause above, then "wait" again in full), so on CI it
+    // took 3.8 to 4.5 s against Linux's 5 s default and sometimes ran past it. The limit covers
+    // the start, both COMMAND_RUN waits and the pause.
+  }, testLimit(30_000));
 
   it("fails a job that runs past its timeout and kills the step it was in", async () => {
     const { dataDir, workspaceDir } = await makeDirs();
