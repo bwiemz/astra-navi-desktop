@@ -116,7 +116,7 @@ Measured on next at 14eb4c3f.
   `trace.ts:22`) is structured. However, policy blocks (MCP scope, lockfile drift, plugin not approved) are audited
   `failed` even though nothing is broken. A tool result is therefore a hint, never proof of breakage.
 - **runtime.ts** is at 5,497 of its 5,500-line cap (`tests/noUnreferencedModules.test.ts:34`). Avatar part 1 takes 2
-  of the 3 free lines. `DaemonSubsystemContext` (`runtime.ts:305-321`) exposes engine, brain, reach and mcpHub, but
+  of the 3 free lines. (A point-in-time count, superseded, §10: R9 moved a block out to fund self-repair's lines.) `DaemonSubsystemContext` (`runtime.ts:305-321`) exposes engine, brain, reach and mcpHub, but
   not voice, Initiative, GameWatch or `showNotice`.
 - **Safe mode:** `StartupGuard` turns safe mode on after 2 or more interrupted starts (`safeMode.ts`, daemon at
   `runtime.ts:574`). `markBootHealthy()` resets it after 15 s of healthy uptime (`runtime.ts:4172`), so it can't see
@@ -277,7 +277,8 @@ through the registry), and the dormant workflow selector repair.
 - **One attempt at a time, and every verify ends.** A job runs one fix or verify at a time, and each verify has its
   own time limit. An in-process model load that times out can't be cancelled, so the job never starts a second load
   while the first still runs. Two loads at once would cause an out-of-memory, the very thing being repaired. The job
-  waits for the timed-out load to settle, treating the host as busy, before the next fix.
+  waits for the timed-out load to settle, treating the host as busy, before the next fix. (The wait is bounded,
+  superseded, §10 "Every step ends".)
 - **Not while she is using it:** a restart of the brain or voice waits for no turn in flight. If a turn is in flight,
   the part is working, so the next probe will settle it.
 - **Not during a hold (8B-1):** voice and hearing are never probed for breakage or repaired while the brain is held
@@ -286,7 +287,8 @@ through the registry), and the dormant workflow selector repair.
 - **No sound:** a voice-out verify synthesises into memory and never plays. Nothing self-repair does makes a sound,
   except the report.
 - **Flapping:** if a target breaks again within 10 minutes of a verified fix, the old job resumes with its attempt
-  count. A part that keeps falling over therefore still reaches the limit and a report.
+  count. A part that keeps falling over therefore still reaches the limit and a report. (Superseded, §10: a new job
+  carries the count forward, R-M, and its give-up reports the whole run.)
 - **Giving up** marks the target "given up". It is not tried again until he asks ("try fixing your hearing again"), the
   host restarts, or 6 hours pass. A second give-up for the same target within 24 hours is logged and shown, not
   spoken again.
@@ -505,7 +507,7 @@ repairs`, the Repair log card, and the notification's `plain`. If detail is ever
   (G10).
 - **Crash safety:** a journal with an `attempt-start` and no result, read on start:
   - after a crash StartupGuard saw, it becomes `crashed`, counts, bars that fix for the signature, and doesn't re-arm
-    the job;
+    the job (superseded, §10: R4);
   - after a clean exit, it becomes `interrupted`, which neither counts nor bars.
 
   With safe mode on, there are no fixes, only the report.
@@ -617,8 +619,8 @@ adbb97. The conditions, and where each is folded in:
   - learning stays in the journal and never goes to the MemoryStore (§5.6).
 - **adbb97:**
   - the journal is a `SealedLog` (§5.6);
-  - `crashed` counts only after a crash StartupGuard saw (§5.3);
-  - only doctor's stale-socket rule, never the `.part` age branch (§5.4);
+  - `crashed` counts only after a crash StartupGuard saw (§5.3) (superseded, §10: R4);
+  - only doctor's stale-socket rule, never the `.part` age branch (§5.4) (superseded, §10: R1);
   - GPU verifies wait during a game (§5.3);
   - one attempt at a time, with a timed-out load settled first (§5.3).
 - The aside wording and the `plain` report layout.
@@ -700,3 +702,35 @@ From the fix wave (after the final review):
   no target hosts: `hearing:desktop` is the desktop app's microphone listener, and `hearing:daemon` is the voice chat's
   transcriber, so a rebuild of either would not touch it. A fault in her own code behind any tool, one with a target
   included, is recorded as `needs_code_fix` (once per tool per 24 h), and the tool's target is probed as well.
+- **Every step ends.** A fix step has a limit: 10 min (twice the longest wait between tries), 60 min for the brain's
+  steps that may download. Past it the try counts as failed, and the step gets a minute to let go. If it still runs,
+  the job gives up with "A repair step did not finish", and the GPU lock is let go, so the lock is held at most the
+  limit plus a minute. A check past its own limit is treated the same. A rebuild that waits for its part to fall quiet
+  waits at most 5 min. A part still in use then is not cut off: the step is skipped, and a part in use at the gate for
+  that long ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card and
+  safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
+- **A download he paused.** A repair never resumes a brain download he paused. The probe reads the brain as off, and
+  a job already running stops at its next step with no report. An aborted load, or one ended with "Loading was
+  cancelled.", sends no hint.
+- **Flapping totals.** A give-up that follows fixes within 10 min of each other reports the whole run: how many times
+  it was got working, over how many minutes, and the tries in all. The card's row says so too.
+- **Offline voice.** A designed voice that Hugging Face's offline mode keeps from a file (`OfflineModeIsEnabled`) is
+  off, not broken, until it next speaks. It sends no hint, and a job already running stops at its next step with no
+  report. The report shapes have no "can't fix here" outcome, so no job is made for it. The last failure decides: a
+  later failure of another kind is broken again.
+- **The limit, read fresh.** The desktop host reads `maxAttempts` from the daemon before each try, so a limit he
+  lowers during a job holds at the next try.
+- **The quiet rule across restarts.** Each host seeds it from the journal at start, so a give-up in the last 24 hours
+  keeps the next one for that part shown, not spoken, after a restart. The give-up latch still lifts with a restart.
+- **The card's read.** The Missions snapshot waits at most 2.5 s for the repair log, then the card says "Repair log
+  unavailable right now." and the rest of the snapshot is drawn.
+- **Start is best effort.** A trim or a `host-start` that fails is said once in the log and does not turn self-repair
+  off. The `host-start` is tried again before the run's first record, and a run without one writes no `host-stop`.
+- **An unreadable log.** Once a read of the journal fails, the session treats its history as unknown, not empty.
+  `barred` refuses to answer, every GPU fix is left out (the R4 fail-safe), and the card and `astra repairs` say the
+  log could not be read and that GPU fixes are off until she restarts.
+- **Packaged builds.** No fault is classified as her own code in a packaged build (an `app.asar` root), because the
+  dependencies bundled with her share that folder. So no `needs_code_fix` is written there.
+- **Desktop notifications.** On Linux a notification goes out only once `org.freedesktop.Notifications` is known to
+  have an owner. That is checked off the main thread, one check at a time, and kept for 60 s. A show that takes more
+  than 2 s turns notifications off until the app restarts. Elsewhere nothing changes.
