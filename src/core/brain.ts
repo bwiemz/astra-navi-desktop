@@ -3602,15 +3602,19 @@ export class Brain {
                 try {
                   result = await origHandler(params as never);
                 } catch (error) {
-                  this.savedTasks.record({
-                    tool: toolName,
-                    args: params,
-                    ok: false,
-                    asked: false,
-                    before: latchesBefore,
-                    after: this.currentLatchState(),
-                    notedOutside: this.outsideNotes > notesBefore,
-                  });
+                  if (this.isBeingWritten(signal)) {
+                    this.savedTasks.record({
+                      tool: toolName,
+                      args: params,
+                      ok: false,
+                      asked: false,
+                      before: latchesBefore,
+                      after: this.currentLatchState(),
+                      notedOutside: this.outsideNotes > notesBefore,
+                    });
+                  } else {
+                    this.savedTasks.noteLatches(this.currentLatchState());
+                  }
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, undefined);
                   throw error;
                 } finally {
@@ -3626,7 +3630,11 @@ export class Brain {
                   const saved = await this.savedTaskTools();
                   if (saved.length > 0) result = savedTasksAreNotNotes(saved.slice(0, 2));
                 }
-                {
+                // Back after his edit cut it off, it is none of the edit's calls: no job she
+                // offers to save is built from it. What it let in is still known to have come in.
+                if (!this.isBeingWritten(signal)) {
+                  this.savedTasks.noteLatches(this.currentLatchState());
+                } else {
                   const tracedNow =
                     this.tracedCalls.length > tracedBefore
                       ? this.tracedCalls[this.tracedCalls.length - 1]
@@ -5817,7 +5825,8 @@ export class Brain {
   /**
    * Whether the answer begun under `turn` is still the one being written. A call that outlives
    * its answer, cut off by his edit and back during the edit's turn, belongs to neither (8B-1):
-   * it goes in no trace and counts for no turn. Its taint still stands.
+   * it goes in no trace and counts for no turn. Its taint still stands. `turn` is undefined only
+   * for a host built outside a turn, and hosts are built only inside `runTurn`.
    */
   private isBeingWritten(turn: AbortSignal | undefined): boolean {
     return turn === undefined || this.abort?.signal === turn;

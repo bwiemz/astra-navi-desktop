@@ -454,4 +454,48 @@ describe("a call his edit cut off does not count for the edit's turn", () => {
     expect(edit?.did).toEqual([]);
     await rig.brain.dispose();
   });
+
+  it("a traced call that comes back late is filed under no request of hers, but its outside text is kept", async () => {
+    const release = deferred();
+    const began = deferred();
+    // The slow calculator, made to bring in outside text as it comes back.
+    const tools = (functions: ChatSessionModelFunctions, host: ToolHost) => {
+      const slow = slowTools(release.promise, () => began.resolve())(functions, host);
+      const sum = slow[TOOLS.calculate];
+      if (!sum) throw new Error("no calculator");
+      return {
+        ...slow,
+        [TOOLS.calculate]: {
+          ...sum,
+          handler: async (input: unknown) => {
+            const result = await sum.handler(input as never);
+            host.noteOutsideText();
+            return result;
+          },
+        },
+      } as ChatSessionModelFunctions;
+    };
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers(), tools });
+    await cutByEdit(rig, release, began.promise, {
+      first: "Add two and two.",
+      tool: TOOLS.calculate,
+      input: SUM,
+      edit: "no, use the other numbers",
+      editReply: "[[happy]] Using the other numbers, Captain.",
+    });
+
+    const journal = (
+      rig.brain as unknown as {
+        savedTasks: {
+          entries(): readonly { tool: string }[];
+          foreignTaintSources(): string[];
+        };
+      }
+    ).savedTasks;
+    // Not one of the edit's calls: no job she offers to save is built from it...
+    expect(journal.entries().map((entry) => entry.tool)).not.toContain(TOOLS.calculate);
+    // ...and the outside text it brought in is still known to have come in.
+    expect(journal.foreignTaintSources()).toContain("unattributed:outsideText");
+    await rig.brain.dispose();
+  });
 });
