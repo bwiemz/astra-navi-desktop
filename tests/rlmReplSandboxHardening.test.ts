@@ -6,10 +6,10 @@ import type { ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
 import {
   buildRlmBwrapArgs,
-  buildRlmRuntimeBindArgs,
   createRlmPythonReplTools,
   executeRlmPythonRepl,
   resolveVerifiedRlmBwrapBinary,
+  resolveRlmRuntimeBinds,
   resolveVerifiedRlmPythonBinary,
   type RlmSandboxFsProbe,
 } from "../src/core/rlmPythonRepl.ts";
@@ -96,6 +96,17 @@ function triples(args: readonly string[]): string[] {
     }
   }
   return out;
+}
+
+/** The bind args for a python the resolver accepts; fails the test if it refuses. */
+function buildRlmRuntimeBindArgs(
+  python: string,
+  probe: RlmSandboxFsProbe,
+  protectedDirs: readonly string[] = ["/home/u"],
+): string[] {
+  const r = resolveRlmRuntimeBinds(python, { probe, protectedDirs });
+  if (!r.ok) throw new Error(`refused: ${r.reason}`);
+  return r.args;
 }
 
 describe("RLM Python REPL bwrap sandbox", () => {
@@ -200,10 +211,77 @@ describe("RLM Python REPL bwrap sandbox", () => {
     );
   });
 
-  it("never binds / even for a python sitting at the top of the disk", () => {
-    const args = buildRlmRuntimeBindArgs("/python3", fakeFs({}));
-    expect(triples(args)).toEqual(["--ro-bind /usr /usr"]);
+  it("refuses a python whose prefix would show a home folder, the workspace or another drive", () => {
+    const refusedFor = (python: string, protectedDirs: readonly string[] = ["/home/u"]) =>
+      resolveRlmRuntimeBinds(python, { probe: fakeFs({}), protectedDirs }).ok;
+    expect(refusedFor("/home/u/bin/python3")).toBe(false); // would bind /home/u
+    expect(refusedFor("/home/u/python3")).toBe(false); // not a <prefix>/bin layout
+    expect(refusedFor("/srv/py/python3")).toBe(false);
+    expect(refusedFor("/opt/python3")).toBe(false);
+    expect(refusedFor("/srv/bin/python3")).toBe(false); // prefix /srv
+    expect(refusedFor("/tmp/x/bin/python3")).toBe(false); // covered again inside
+    expect(refusedFor("/run/media/u/stick/bin/python3")).toBe(false);
+    expect(refusedFor("/opt/tools/bin/not-python")).toBe(false);
+    // A prefix that holds the workspace or her home would show all of it.
+    expect(refusedFor("/data/work/bin/python3", ["/home/u", "/data/work/project"])).toBe(false);
+    expect(refusedFor("/data/bin/python3", ["/data/u"])).toBe(false);
+
+    const pyenv = resolveRlmRuntimeBinds("/home/u/.pyenv/versions/3.13.1/bin/python3.13", {
+      probe: fakeFs({}),
+      protectedDirs: ["/home/u", "/home/u/project"],
+    });
+    expect(pyenv.ok).toBe(true);
+    if (pyenv.ok) {
+      expect(triples(pyenv.args)).toContain(
+        "--ro-bind /home/u/.pyenv/versions/3.13.1 /home/u/.pyenv/versions/3.13.1",
+      );
+    }
   });
+
+  it("runs python by its real path, so a link from outside the bound tree still starts", () => {
+    const probe = fakeFs({
+      links: { "/bin": "usr/bin" },
+      realpaths: { "/home/u/.local/bin/python3": "/usr/bin/python3.12" },
+    });
+    const r = resolveRlmRuntimeBinds("/home/u/.local/bin/python3", { probe });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.execPath).toBe("/usr/bin/python3.12");
+    // Nothing of the home folder is bound for it.
+    expect(triples(r.args).some((b) => b.includes("/home/"))).toBe(false);
+    const args = buildRlmBwrapArgs({
+      sandboxDir: "/tmp/rlm-sandbox-x",
+      mounts: [],
+      pythonBinary: "/home/u/.local/bin/python3",
+      fsProbe: probe,
+    });
+    expect(args).toContain("/usr/bin/python3.12");
+    expect(args).not.toContain("/home/u/.local/bin/python3");
+  });
+
+  it("never binds / even for a python sitting at the top of the disk", () => {
+    const r = resolveRlmRuntimeBinds("/python3", { probe: fakeFs({}) });
+    expect(r.ok).toBe(false);
+  });
+
+  it.runIf(process.platform === "linux" && bwrapBinary !== null)(
+    "refuses before running when the python install can't be bound safely",
+    async () => {
+      const workspaceDir = makeTempDir("rlm-harden-badpy-");
+      // An executable "python3" that is not in a <prefix>/bin/ install (and lives under /tmp).
+      const fakePython = join(workspaceDir, "python3");
+      writeFileSync(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const res = await executeRlmPythonRepl({
+        workspaceDir,
+        requireBubblewrap: true,
+        pythonBinaryPath: fakePython,
+        code: "RESULT = 1",
+      });
+      expect(res.ok).toBe(false);
+      expect(res.isolationMode).toBe("refused");
+      expect(res.error ?? "").toContain("can bind without showing more of the disk");
+    },
+  );
 
   it.runIf(process.platform === "linux" && bwrapBinary !== null && pythonBinary !== null)(
     "shows the code only the runtime: no /run, no buses, no home, no other drives",

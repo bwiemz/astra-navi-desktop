@@ -580,16 +580,62 @@ function isWithin(path: string, dir: string): boolean {
 }
 
 /**
+ * Folders a python install prefix may never be. Binding one would show the code a home folder,
+ * the buses or other drives; /tmp, /dev, /proc and /sys are also covered again inside.
+ */
+const RLM_PREFIX_FORBIDDEN_ROOTS = [
+  "/home",
+  "/root",
+  "/run",
+  "/var",
+  "/etc",
+  "/tmp",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/mnt",
+  "/media",
+  "/srv",
+  "/boot",
+] as const;
+/** Trees nothing may be bound from at all: covered again inside the sandbox, or volatile. */
+const RLM_PREFIX_NEVER_UNDER = ["/tmp", "/dev", "/proc", "/sys", "/run"] as const;
+
+/**
+ * `<prefix>` for a python at `<prefix>/bin/python3*`, or null when binding it would show the
+ * code more than a python install: a forbidden root, a home folder itself (`/home/<user>`), or
+ * any folder that holds one of `protectedDirs` (her home, the workspace).
+ */
+function pythonInstallPrefix(realPython: string, protectedDirs: readonly string[]): string | null {
+  const binDir = dirname(realPython);
+  if (basename(binDir) !== "bin" || !/^python(3(\.\d+)*)?$/.test(basename(realPython))) {
+    return null;
+  }
+  const prefix = dirname(binDir);
+  if (!isAbsolute(prefix) || prefix === "/") return null;
+  if ((RLM_PREFIX_FORBIDDEN_ROOTS as readonly string[]).includes(prefix)) return null;
+  if (dirname(prefix) === "/home") return null;
+  if (RLM_PREFIX_NEVER_UNDER.some((root) => isWithin(prefix, root))) return null;
+  if (protectedDirs.some((dir) => dir !== "" && isWithin(resolve(dir), prefix))) return null;
+  return prefix;
+}
+
+export type RlmRuntimeBinds =
+  { ok: true; args: string[]; execPath: string } | { ok: false; reason: string };
+
+/**
  * The read-only runtime the sandbox sees: /usr, the top-level loader directories as the host
  * has them, the loader's /etc files and Python's own install. Nothing else of the host's disk
  * is bound, so the kernel, not only the Python audit hook, keeps the code to the files it was
  * given. Home folders, /run (session and system buses), /var, /mnt, /media, /srv and /opt are
- * simply absent.
+ * simply absent. The sandbox runs Python by its real path, so a link outside the bound tree
+ * (`~/.local/bin/python3` into /usr) still starts.
  */
-export function buildRlmRuntimeBindArgs(
+export function resolveRlmRuntimeBinds(
   pythonBinary: string,
-  probe: RlmSandboxFsProbe = hostFsProbe,
-): string[] {
+  options: { probe?: RlmSandboxFsProbe; protectedDirs?: readonly string[] } = {},
+): RlmRuntimeBinds {
+  const probe = options.probe ?? hostFsProbe;
   const args: string[] = ["--ro-bind", "/usr", "/usr"];
   const realRootDirs: string[] = [];
   for (const dir of RLM_ROOT_RUNTIME_DIRS) {
@@ -617,13 +663,17 @@ export function buildRlmRuntimeBindArgs(
     isWithin(realPython, "/usr") || realRootDirs.some((dir) => isWithin(realPython, dir));
   if (!inBoundRuntime) {
     const wholeTree = RLM_WHOLE_TREE_PYTHON_ROOTS.find((root) => isWithin(realPython, root));
-    // `<prefix>/bin/python3` → `<prefix>`. Never the whole disk.
-    const prefix = wholeTree ?? dirname(dirname(realPython));
-    if (prefix !== "/" && prefix !== "." && prefix !== "") {
-      args.push("--ro-bind", prefix, prefix);
+    const prefix =
+      wholeTree ?? pythonInstallPrefix(realPython, options.protectedDirs ?? [homedir()]);
+    if (prefix === null) {
+      return {
+        ok: false,
+        reason: `python at ${realPython} is not inside a <prefix>/bin/ install that the sandbox can bind without showing more of the disk`,
+      };
     }
+    args.push("--ro-bind", prefix, prefix);
   }
-  return args;
+  return { ok: true, args, execPath: realPython };
 }
 
 /** Builds Linux `bwrap` arguments isolating Python with zero network and RO mounted context files. */
@@ -632,20 +682,17 @@ export function buildRlmBwrapArgs(params: {
   mounts: readonly RlmMountedFile[];
   pythonBinary: string;
   fsProbe?: RlmSandboxFsProbe;
+  /** Resolved earlier by the caller, which refuses the run when it is not ok. */
+  runtime?: RlmRuntimeBinds;
 }): string[] {
+  const runtime =
+    params.runtime ?? resolveRlmRuntimeBinds(params.pythonBinary, { probe: params.fsProbe });
+  if (!runtime.ok) throw new Error(`Refused RLM Python REPL: ${runtime.reason}.`);
   // No `--ro-bind / /`: only the runtime is bound (see buildRlmRuntimeBindArgs). /run in
   // particular holds unix path sockets (the session bus at /run/user/<uid>/bus can start
   // programs outside the sandbox) that `--unshare-net` does not cut. Bind sources are host
   // paths, so a mounted file under /run or /home still binds in at its sandbox path.
-  const args: string[] = [
-    ...buildRlmRuntimeBindArgs(params.pythonBinary, params.fsProbe),
-    "--dev",
-    "/dev",
-    "--proc",
-    "/proc",
-    "--tmpfs",
-    "/tmp",
-  ];
+  const args: string[] = [...runtime.args, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
   args.push("--ro-bind", params.sandboxDir, "/tmp/rlm-sys");
   for (const mount of params.mounts) {
     args.push("--ro-bind", mount.realPath, mount.sandboxPath);
@@ -664,7 +711,7 @@ export function buildRlmBwrapArgs(params: {
     "--new-session",
     "--chdir",
     "/tmp",
-    params.pythonBinary,
+    runtime.execPath,
     "-I",
     "-u",
     "/tmp/rlm-sys/harness.py",
@@ -1279,6 +1326,14 @@ export async function executeRlmPythonRepl(
       "Refused RLM Python REPL: bubblewrap (bwrap) was required but no verified bwrap binary was found.",
     );
   }
+  // Which of the host's disk the sandbox shows is settled before anything is written, so a
+  // python install it cannot bind safely is refused with the reason, never run more widely.
+  const runtime = bwrapBinary
+    ? resolveRlmRuntimeBinds(pythonBinary, { protectedDirs: [homedir(), request.workspaceDir] })
+    : undefined;
+  if (runtime && !runtime.ok) {
+    return refuse(`Refused RLM Python REPL: ${runtime.reason}.`);
+  }
 
   const requestedFiles = Array.isArray(request.files) ? request.files : [];
   const mountResult = validateAndResolveRlmMounts({
@@ -1350,7 +1405,7 @@ export async function executeRlmPythonRepl(
 
     const command = bwrapBinary ?? pythonBinary;
     const args = bwrapBinary
-      ? buildRlmBwrapArgs({ sandboxDir, mounts: mountResult.mounts, pythonBinary })
+      ? buildRlmBwrapArgs({ sandboxDir, mounts: mountResult.mounts, pythonBinary, runtime })
       : ["-I", "-u", harnessPath, manifestPath, codePath];
 
     const child = spawn(command, args, {
