@@ -1264,6 +1264,21 @@ describe("src/main/index.ts wiring", () => {
     expect(resize).toContain("if (perchMayMoveStage()) windowPerchController?.notifyStageSize");
   });
 
+  it("RB67: on the KDE setSize path the perch is told her corner before Electron resizes her", () => {
+    const source = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    const resize = body(source, "resizeWindow");
+    const branch = resize.indexOf("linuxDesktopEnv?.isKdeWayland && perchMayMoveStage()");
+    const call = "windowPerchController?.beforeStageResize(anchor);";
+    const anchor = resize.indexOf(call);
+    const setSize = resize.indexOf("mainWindow.setSize(size.width, size.height);");
+    expect(branch).toBeGreaterThan(-1);
+    expect(anchor).toBeGreaterThan(branch);
+    expect(setSize).toBeGreaterThan(anchor);
+    // Only there: the setBounds branches place her window themselves.
+    expect(anchor).toBeLessThan(resize.indexOf('} else if (anchor === "top") {'));
+    expect(resize.indexOf("beforeStageResize", anchor + call.length)).toBe(-1);
+  });
+
   it("I1: a paused or unsupported perch, or the setting off mid-visit, sends her home", () => {
     const source = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
     const sync = body(source, "syncWindowPerching");

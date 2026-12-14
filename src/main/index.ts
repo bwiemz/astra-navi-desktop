@@ -1212,6 +1212,10 @@ function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): voi
   }
   try {
     if (removeKwinHelper || (linuxDesktopEnv?.isKdeWayland && perchMayMoveStage())) {
+      // RB67: KWin's perch script keeps her corner when the new size lands, so it must know which
+      // corner before Electron commits that size. A commit takes at least one frame, so telling it
+      // first is in time.
+      windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
     } else if (anchor === "top") {
       heldCorner = null;
