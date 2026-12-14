@@ -11,6 +11,7 @@ import { watchSubject, type BuildWatchPreview } from "./buildWatchTargets.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { CommitmentSubject, WatchResultRecord } from "./commitments.ts";
 import { appendOwnerOnlyFile } from "./exportFiles.ts";
+import { formatDurationWords, type FastVoiceTimerManager } from "./fastVoiceCommands.ts";
 import {
   describeMission,
   planMission,
@@ -81,6 +82,16 @@ export interface ShipServices {
   games?: { describe(): string };
   /** Watches of Unreal builds that she promised to keep. */
   buildWatch?: BuildWatchService;
+  /** Voice timers, read-only: the model sees them, and changes them only by voice. */
+  timers?: Pick<FastVoiceTimerManager, "listActive" | "remainingMsOf">;
+}
+
+/** One line per running voice timer: no id, and how to change it. */
+function voiceTimerLines(timers: ShipServices["timers"]): string[] {
+  return (timers?.listActive() ?? []).map(
+    (t) =>
+      `Voice timer${t.label ? ` (${t.label})` : ""}: ${formatDurationWords(timers?.remainingMsOf(t) ?? 0)} left (change or cancel it by voice)`,
+  );
 }
 
 function clock(date: Date): string {
@@ -225,6 +236,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             ...(services.buildWatch?.list() ?? [])
               .filter((watch) => watch.status !== "ended")
               .map((watch) => `Build watch [${watch.id}] ${watch.promise}`),
+            ...voiceTimerLines(services.timers),
           ];
           return lines.length === 0 ? "No reminders or standing orders are set." : lines.join("\n");
         },

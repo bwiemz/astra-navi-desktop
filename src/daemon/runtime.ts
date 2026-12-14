@@ -3977,6 +3977,7 @@ export class AstraDaemon {
               board: this.board ?? undefined,
               deckLogFile: deckLogFile(this.environment.workspace),
               research: this.research,
+              timers: this.fastVoiceTimers ?? undefined,
               selfCheck: () =>
                 this.uiBridge.onRunSelfCheck
                   ? this.uiBridge.onRunSelfCheck()
