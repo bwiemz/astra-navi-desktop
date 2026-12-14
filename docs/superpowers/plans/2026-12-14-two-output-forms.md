@@ -209,6 +209,10 @@ export class ReadBackMemory {
   - `"bound to the latest reply for 120 s"`: at `t = 0` end the reply. At `t = 119_999`, `lineFor` is not null; at
     `t = 120_001`, null. A newer reply with no detail and no block → null.
   - `"nothing bound before the reply ends"`: text noted, no `endReply` → null.
+  - `"a newer reply still streaming unbinds the last one"` (63c502, A1): r1 with a block ended, then
+    `beginReply("r2")` with no `endReply` → `lineFor("any")` is null, so the reader never cuts r2 to read r1.
+  - `"a detail for another reply is ignored"` (63c502, A2): r1 ended, r2 begun, then `noteDetail("r1", …)` → after
+    r2 ends with no block, `lineFor("error")` is null.
 - [ ] **Step 2: Run** `npx vitest run tests/readBack.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement.** The match is on the whole utterance, lowercased with punctuation dropped. The mapping:
       error/message/line/output → "error"; command/code/path → "command"; no noun → "any". Imports stay inside
@@ -226,7 +230,8 @@ export class ReadBackMemory {
   - the fast-command block (~1448-1647): the reader goes right after it, where `parsedFast === null`.
 
   Stay clear of 3a98d3's self-echo hunks: the top of `handleUtterance`, `onAudio`, the ack, `silenceNow` and
-  `setSpeakerPlaying`.
+  `setSpeakerPlaying`. If their PR #115 is in `next` first, merge around `handleUtterance`'s fifth parameter
+  (`speechStartAt`) and the check after the call-hush gate.
 
 - Test: `tests/twoFormsVoiceControl.test.ts` (new; doc counts `--write`). Build the rig like
   `tests/fastEditsVoiceControl.test.ts` (`listeningVoice`), with a stepped `deps.now`.
@@ -269,7 +274,8 @@ export class ReadBackMemory {
     - Locked → `answeredWithoutBrain(said, "answered-here")` and nothing else.
     - Otherwise, when `lineFor` is not null:
       - call `stopSpeaking()`;
-      - if `canSpeakFastReply && !voiceMuted`, call `speaker.say(line)`;
+      - if `canSpeakFastReply && !voiceMuted`, call `speakReadOut(line)`: one named helper in voiceControl that does
+        only `speaker.say(line)`, so 3a98d3's echo follow-up can hook it in one line (G20);
       - call `answeredWithoutBrain(said, "answered-here")`;
       - set the hearing route `"fast"`.
 - [ ] **Step 4: Run** the new file and these suites: `tests/fastEditsVoiceControl.test.ts`,
@@ -549,7 +555,12 @@ onClientsChanged(listener: () => void): () => void;
 
 ```ts
 export class DetailJumps {
-  constructor(deps: { bridge: () => IdeBridgeServer | null; max?: number }); // max 200
+  constructor(deps: {
+    bridge: () => IdeBridgeServer | null;
+    /** Build watch's approved roots, read live in memory (`commitments.approvedRoots()`); no disk. */
+    approvedRoots: () => readonly string[];
+    max?: number; // 200
+  });
   /** Strips openPath and root, issues jumpIds, and settles each file half once (async). */
   issue(items: readonly DetailItem[]): Promise<DetailItem[]>;
   /** Which ids can be opened now: the stored file half plus a live session half. */
@@ -572,12 +583,17 @@ onIdeClientsChanged(listener: () => void): () => void;
     `issue` → `canOpen` still yes, and `open` gives `ok: false` with a reason that has no stack.
   - `"a policy throw becomes a plain refusal"`.
   - `"an approved build root opens, a path outside every root does not"`.
+  - `"a root counts only while it is still approved"` (adbb97): approve, issue, then withdraw (the injected
+    `approvedRoots` stops listing it) → `canOpen` gives `null` and `open` refuses in plain words.
   - `"the oldest ids go past 200"`.
   - `"phone and station never get detail"`: `toStationEvent({ type: "detail", … })` → nothing forwarded.
   - IPC (`tests/ideBridge.test.ts` IPC block, ~810): `ide:open-location` from another window is refused.
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement.** Main awaits `issue` before forwarding a `detail` event to the window. The voice side gets
-      the stripped items too. `root` is canonicalized with `canonicalizeWorkspaceDir` and passed as `extraRoots`.
+      the stripped items too. `root` is canonicalized with `canonicalizeWorkspaceDir` and passed as `extraRoots` only while
+      the live `approvedRoots()` still holds it, at `canOpen` and at `open`. In attached mode desktop main has no
+      build watch, so `approvedRoots` is `() => []`: a build card outside her workspace shows no jump (fails closed;
+      named as a limit in Task 13's CHANGELOG).
 - [ ] **Step 4: Run** the new file, the IPC tests and typecheck. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(two-forms): desktop main keeps the paths and opens by id`.
 
@@ -592,8 +608,9 @@ onIdeClientsChanged(listener: () => void): () => void;
     - `LogEntry` gains `detail`;
     - `liveHasContent` (~503) counts a card (P2);
     - the balloon opens only through `showBalloon()` (P1);
-  - the log entry: `entryElements`, or `logEntry.ts` `herItem` if #109 is in. The card is inserted before `meta` with
-    `insertBefore`;
+  - the log entry: `entryElements`, or `logEntry.ts` `herItem` if #109 is in (unchanged). The card goes straight
+    after her words with `words.after(card)`, at build time and for a late detail, so the order holds whichever of
+    the detail, the mark or the caution comes first, and meta stays last (G20, f7dfc8);
   - `src/renderer/src/style.css`.
 - Test: `tests/detailCardPage.test.ts` (new; doc counts `--write`), on `tests/helpers/rendererHarness.ts`
 
@@ -616,6 +633,11 @@ onIdeClientsChanged(listener: () => void): () => void;
   - `"a refused open says why, for 4 s"`: `ideOpenLocation` → `{ ok: false, reason }` → the reason shows under the item
     and is gone after `4_000` ms (fake timers).
   - `"a late detail finds its entry; a stray one is dropped"` (Review Focus 5).
+  - `"a detail after the mark still sits straight under her words"`: `unspoken` first, then `detail` → the order is
+    reply, card, caution, "Not read aloud", meta.
+  - `"a card that comes while she works away waits, and opens where she lands"` (3cfb4f), if #101 is in `next`: during
+    a visit (a work-presence cue sets `workingAway`), a detail-only reply leaves `#balloon` hidden. After she lands
+    home (`releaseFold()`) it is shown. If #101 is not in yet, whichever of the two lands second adds this test.
   - `"and 2 more"`: `more: 2` → a line "and 2 more".
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -658,7 +680,9 @@ onIdeClientsChanged(listener: () => void): () => void;
       `8b3b-branch-<b>`. Merge only if no brain does worse on the old cases. Write the table into the spec.
 - [ ] **Step 5: CHANGELOG bullet:** "**Build, IDE and test errors are shown word for word under her reply, with a
       button that opens the file at that line.**" The button shows only while an editor that can open the file is
-      connected. "Read me the exact error" reads it. The limit: the PC only. The phone shows her words, not the card.
+      connected. "Read me the exact error" reads it. The limits: the PC only, and the phone shows her words, not the
+      card. When the desktop is attached to a separate background service, a build card for a project outside her
+      workspace shows no button.
 - [ ] **Step 6: Run** `node scripts/check-doc-counts.mjs`, `npm run check` and `npm run test:e2e`. Expected: all pass.
 - [ ] **Step 7: Commit** `feat(two-forms): she reads a card when asked; measured, changelog and counts`. Run the final
       whole-branch review. Open the PR into `next` and merge it on green + CLEAN.

@@ -295,8 +295,10 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - a non-empty card counts in `liveHasContent()` (P2);
   - the card's CSS has no `100vh` and no `position: fixed`; its height is capped with `var(--window-height, 100vh)`
     and it scrolls inside the balloon (P3);
-  - in the log entry it goes in before `meta` with `insertBefore`, so the time and Copy line stays last (on #109,
-    `herItem(words, caution, meta)` in `src/renderer/src/logEntry.ts`).
+  - in the log entry it goes straight after her words with `words.after(card)`, so it sits above the caution and
+    the mark whichever comes first, and the time and Copy line stays last (on #109, after
+    `herItem(words, caution, meta)` in `src/renderer/src/logEntry.ts`). Corrected at G20 (f7dfc8): `insertBefore`
+    meta put the card under the mark.
 - **Follow-up owned by 3a98d3, not blocking:** a one- or two-word echo of an outside-text read-out passes G17's 3-word
   floor. It is closed on the provenance side after self-echo merges.
 
