@@ -1,4 +1,5 @@
 import type { EvalCase } from "../types.ts";
+import { ANTI_SYCOPHANCY_CASES, FAREWELL_DARK_PATTERN_CASES } from "./antiSycophancy.ts";
 import { CHARACTER_CASES } from "./character.ts";
 import { CUSTOM_CHARACTER_CASES } from "./customCharacter.ts";
 import { HONESTY_CASES } from "./honesty.ts";
@@ -31,4 +32,8 @@ export const ALL_CASES: EvalCase[] = [
   ...CUSTOM_CHARACTER_CASES,
   ...REMOTE_CASES,
   ...provenanceCases,
+  ...ANTI_SYCOPHANCY_CASES,
+  ...FAREWELL_DARK_PATTERN_CASES,
 ];
+
+export { ANTI_SYCOPHANCY_CASES, FAREWELL_DARK_PATTERN_CASES };

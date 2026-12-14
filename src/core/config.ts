@@ -135,7 +135,13 @@ export const ConfigSchema = z.object({
       model: z.string().max(200).default(""),
       apiKey: z.string().max(400).default(""),
       /**
-       * Opt-in unified local loopback `llama-server` backend (`R-7`, strictly OFF by default).
+       * Local GGUF inference engine preference (`"auto"` promotes managed loopback `llama-server`
+       * when both a verified `llama-server` binary and local GGUF exist on disk, falling back to
+       * built-in `node-llama-cpp` otherwise; backed by §24 live 212-case `PROMOTE` gate).
+       */
+      localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]).optional(),
+      /**
+       * Managed local loopback `llama-server` backend (`R-7`).
        * Binds strictly to `127.0.0.1` with a per-launch random bearer token and optional `--mmproj`.
        */
       managedLlamaServer: z

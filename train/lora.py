@@ -77,6 +77,8 @@ class Example:
     id: str
     text: str
     spans: tuple[tuple[int, int], ...]
+    teacher_text: str = ""
+    teacher_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -101,6 +103,10 @@ class Settings:
     steps: int = 0
     qlora: bool = False
     mode: str = "sft"
+    kl_beta: float = 0.1
+    sdft_temp: float = 1.0
+    sdft_ce_weight: float = 0.25
+    min_vram_gb: float = 16.0
     convert_gguf: str = ""
     embedder_data: str = ""
     embedder_out: str = ""
@@ -127,7 +133,25 @@ def read_examples(path: Path) -> list[Example]:
                     message = f"{path}:{number}: span {start}-{end} is outside the text"
                     raise ValueError(message)
                 pairs.append((start, end))
-            examples.append(Example(str(row.get("id", number)), text, tuple(pairs)))
+            teacher_text = row.get("teacher_text") or ""
+            raw_t_spans = row.get("teacher_spans") or []
+            t_pairs: list[tuple[int, int]] = []
+            if isinstance(teacher_text, str) and teacher_text and isinstance(raw_t_spans, list):
+                for span in raw_t_spans:
+                    ts, te = int(span[0]), int(span[1])
+                    if not 0 <= ts < te <= len(teacher_text):
+                        message = f"{path}:{number}: teacher span {ts}-{te} is outside teacher_text"
+                        raise ValueError(message)
+                    t_pairs.append((ts, te))
+            examples.append(
+                Example(
+                    str(row.get("id", number)),
+                    text,
+                    tuple(pairs),
+                    teacher_text if isinstance(teacher_text, str) else "",
+                    tuple(t_pairs),
+                )
+            )
     return examples
 
 
@@ -212,6 +236,64 @@ def game_on_card() -> str | None:
     return None
 
 
+def gpu_vram_gb() -> float | None:
+    """Returns primary CUDA GPU total VRAM in GiB via nvidia-smi, or None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+        first = out.splitlines()[0].strip() if out else ""
+        return float(first) / 1024.0 if first else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def compute_sdft_kl_loss(
+    student_logits: Any,
+    teacher_logits: Any,
+    base_logits: Any,
+    targets: Any,
+    *,
+    temperature: float = 1.0,
+    ce_weight: float = 0.25,
+    kl_beta: float = 0.1,
+) -> tuple[Any, float]:
+    """Computes MIT/ETH SDFT (arXiv:2601.19897) reverse-KL self-distillation + CE + base KL anchor.
+
+    Returns ``(total_loss, base_anchor_kl_float)`` so overnight epochs can track forgetting drift.
+    """
+    import torch.nn.functional as F
+
+    temp = max(0.1, float(temperature))
+    ce_w = max(0.0, min(1.0, float(ce_weight)))
+    beta = max(0.0, float(kl_beta))
+
+    s_f = student_logits.float()
+    t_f = teacher_logits.float()
+    b_f = base_logits.float()
+
+    # Reverse-KL KL(p_student || p_teacher) over temperature-scaled distributions:
+    # avoids mode-covering blur while matching the demonstration-conditioned on-policy teacher.
+    log_p_s = F.log_softmax(s_f / temp, dim=-1)
+    p_s = log_p_s.exp()
+    log_p_t = F.log_softmax(t_f / temp, dim=-1)
+    rev_kl_teacher = (p_s * (log_p_s - log_p_t)).sum(dim=-1).mean() * (temp * temp)
+
+    # Anti-forgetting KL anchor against frozen base weights (adapters disabled).
+    log_p_s_raw = F.log_softmax(s_f, dim=-1)
+    p_s_raw = log_p_s_raw.exp()
+    log_p_b_raw = F.log_softmax(b_f, dim=-1)
+    anchor_kl = (p_s_raw * (log_p_s_raw - log_p_b_raw)).sum(dim=-1).mean()
+
+    ce_loss = F.cross_entropy(s_f, targets)
+    total = (1.0 - ce_w) * rev_kl_teacher + ce_w * ce_loss + beta * anchor_kl
+    return total, float(anchor_kl.detach())
+
+
 def fingerprint(settings: Settings) -> str:
     """Names a run by what it learns from and how, so a different run is not carried on.
 
@@ -222,6 +304,11 @@ def fingerprint(settings: Settings) -> str:
     digest = hashlib.sha256(Path(settings.data).read_bytes())
     kept = (
         settings.base,
+        settings.mode,
+        settings.qlora,
+        settings.kl_beta,
+        settings.sdft_temp,
+        settings.sdft_ce_weight,
         settings.epochs,
         settings.rank,
         settings.alpha,
@@ -292,8 +379,32 @@ def parse(argv: list[str]) -> Settings:
     parser.add_argument(
         "--mode",
         default="sft",
-        choices=["sft", "preference", "embedder"],
-        help="distillation training target mode",
+        choices=["sft", "preference", "embedder", "sdft"],
+        help="distillation training target mode (sdft = on-policy self-distillation QLoRA)",
+    )
+    parser.add_argument(
+        "--kl-beta",
+        type=float,
+        default=Settings.kl_beta,
+        help="KL anchor weight against frozen base logits in --mode sdft (anti-forgetting)",
+    )
+    parser.add_argument(
+        "--sdft-temp",
+        type=float,
+        default=Settings.sdft_temp,
+        help="distillation temperature in --mode sdft",
+    )
+    parser.add_argument(
+        "--sdft-ce-weight",
+        type=float,
+        default=Settings.sdft_ce_weight,
+        help="cross-entropy anchor blend weight in --mode sdft (0..1)",
+    )
+    parser.add_argument(
+        "--min-vram-gb",
+        type=float,
+        default=Settings.min_vram_gb,
+        help="minimum GPU VRAM GiB required for --mode sdft on cuda (8–12 GB stay weight-frozen)",
     )
     parser.add_argument(
         "--convert-gguf",
@@ -421,6 +532,14 @@ def train(settings: Settings) -> int:
             Path(settings.embedder_out or Path(settings.out) / "router_adapter.json"),
         )
     if settings.device == "cuda" and not settings.force:
+        if settings.mode == "sdft":
+            detected_vram = gpu_vram_gb()
+            if detected_vram is not None and detected_vram < settings.min_vram_gb:
+                say(
+                    f"GPU VRAM ({detected_vram:.1f} GB) is below the {settings.min_vram_gb:.0f} GB "
+                    "minimum for overnight SDFT QLoRA (8–12 GB tiers stay weight-frozen)."
+                )
+                return 4
         game = game_on_card()
         if game is not None:
             say(
@@ -448,14 +567,14 @@ def train(settings: Settings) -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(settings.base)
 
-    def encode(example: Example) -> tuple[Any, Any] | None:
+    def encode_text(text: str, spans: tuple[tuple[int, int], ...]) -> tuple[Any, Any] | None:
         coded = tokenizer(
-            example.text, add_special_tokens=False, return_offsets_mapping=True
+            text, add_special_tokens=False, return_offsets_mapping=True
         )
         ids: list[int] = coded["input_ids"]
         if len(ids) > settings.max_tokens:
             return None
-        labels = labels_for(coded["offset_mapping"], ids, example.spans)
+        labels = labels_for(coded["offset_mapping"], ids, spans)
         if all(label == IGNORE for label in labels):
             return None
         device = settings.device
@@ -464,6 +583,9 @@ def train(settings: Settings) -> int:
             torch.tensor([labels], device=device),
         )
 
+    def encode(example: Example) -> tuple[Any, Any] | None:
+        return encode_text(example.text, example.spans)
+
     on_card = settings.device == "cuda"
     load_kwargs: dict[str, Any] = {
         "dtype": torch.bfloat16 if on_card else torch.float32,
@@ -471,6 +593,7 @@ def train(settings: Settings) -> int:
     }
     if settings.qlora and on_card:
         try:
+            import bitsandbytes  # noqa: F401
             from transformers import BitsAndBytesConfig
 
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -519,6 +642,14 @@ def train(settings: Settings) -> int:
             torch.load(optimiser_file, map_location=settings.device, weights_only=True)
         )
 
+    sdft_anchor_kls: list[float] = []
+
+    def forward_span_logits(ids: Any, keep_idx: Any) -> Any:
+        try:
+            return model(input_ids=ids, logits_to_keep=keep_idx).logits[0]
+        except TypeError:
+            return model(input_ids=ids).logits[0, keep_idx]
+
     def loss_of(example: Example) -> Any | None:
         coded = encode(example)
         if coded is None:
@@ -528,11 +659,43 @@ def train(settings: Settings) -> int:
         keep_idx = (shift_labels[0] != -100).nonzero(as_tuple=True)[0]
         if keep_idx.numel() == 0:
             return None
+        target = shift_labels[0, keep_idx]
+        if settings.mode == "sdft":
+            # Single-model-in-VRAM on-policy SDFT: compute demonstration-conditioned teacher and
+            # frozen base anchor with LoRA adapters disabled under torch.no_grad().
+            teacher_coded = (
+                encode_text(example.teacher_text, example.teacher_spans)
+                if example.teacher_text and example.teacher_spans
+                else None
+            )
+            with torch.no_grad(), model.disable_adapter(), torch.autocast(
+                settings.device, dtype=torch.bfloat16, enabled=on_card
+            ):
+                base_logits = forward_span_logits(ids, keep_idx)
+                teacher_logits = base_logits
+                if teacher_coded is not None:
+                    t_ids, t_labels = teacher_coded
+                    t_shift = t_labels[:, 1:]
+                    t_keep = (t_shift[0] != -100).nonzero(as_tuple=True)[0]
+                    if t_keep.numel() == keep_idx.numel():
+                        teacher_logits = forward_span_logits(t_ids, t_keep)
+            with torch.autocast(settings.device, dtype=torch.bfloat16, enabled=on_card):
+                student_logits = forward_span_logits(ids, keep_idx)
+                total_loss, anchor_kl = compute_sdft_kl_loss(
+                    student_logits,
+                    teacher_logits,
+                    base_logits,
+                    target,
+                    temperature=settings.sdft_temp,
+                    ce_weight=settings.sdft_ce_weight,
+                    kl_beta=settings.kl_beta,
+                )
+                sdft_anchor_kls.append(anchor_kl)
+                return total_loss
         with torch.autocast(settings.device, dtype=torch.bfloat16, enabled=on_card):
             try:
                 out = model(input_ids=ids, logits_to_keep=keep_idx)
                 logits = out.logits[0]
-                target = shift_labels[0, keep_idx]
                 return torch.nn.functional.cross_entropy(logits.float(), target)
             except TypeError:
                 return model(input_ids=ids, labels=labels).loss
@@ -662,6 +825,25 @@ def train(settings: Settings) -> int:
         distill_embedder_router(
             Path(settings.embedder_data),
             Path(settings.embedder_out or out / "router_adapter.json"),
+        )
+    if settings.mode == "sdft":
+        mean_kl = (
+            sum(sdft_anchor_kls) / len(sdft_anchor_kls) if sdft_anchor_kls else 0.0
+        )
+        sdft_report = {
+            "version": 1,
+            "mode": "sdft",
+            "run": run,
+            "steps": step,
+            "held_out_loss": best if math.isfinite(best) else None,
+            "mean_base_anchor_kl": round(mean_kl, 6) if math.isfinite(mean_kl) else None,
+            "kl_beta": settings.kl_beta,
+            "sdft_temp": settings.sdft_temp,
+            "sdft_ce_weight": settings.sdft_ce_weight,
+            "best_dir": str(best_dir),
+        }
+        (out / "sdft_report.json").write_text(
+            json.dumps(sdft_report, indent=2, allow_nan=False), encoding="utf-8"
         )
     say(f"Finished. The best adapter is in {best_dir} (held-out loss {best:.4f}).")
     return 0

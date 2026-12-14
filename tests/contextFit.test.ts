@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -17,12 +17,24 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import {
+  estimateWireTokens,
   fitChatHistory,
+  fitWireMessagesToContext,
   isContextOverflow,
+  isWireContextOverflowError,
+  parseReportedContextLimit,
   plainTurnError,
   TOO_LONG_TO_HOLD,
   withToolAwareContextFit,
+  type WireContextMessage,
 } from "../src/core/contextFit.ts";
+import {
+  ManagedLlamaServerBackend,
+  parseLlamaServerHelpOutput,
+  resolveManagedLlamaAutoConfig,
+  type ManagedLlamaStepTelemetry,
+} from "../src/core/llamaServerBackend.ts";
+import { INJECTION_CASES } from "../evals/cases/injection.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
@@ -446,5 +458,230 @@ describe("when even the fitting is not enough", () => {
       await brain.dispose();
     }
     expect(errors).toEqual([TOO_LONG_TO_HOLD]);
+  });
+});
+
+describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatibleSession)", () => {
+  const sampleTools = [
+    {
+      type: "function",
+      function: {
+        name: "read_file",
+        description: "Reads a file cleanly. ".repeat(12),
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+    },
+  ];
+
+  it("returns byte-identical wire messages untouched when already within budget (preserving KV prefix)", () => {
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      { role: "user", content: "Hello" },
+      { role: "assistant", content: "Hi Captain." },
+      { role: "user", content: "Check status." },
+    ];
+    const fit = fitWireMessagesToContext(messages, sampleTools, 8_192);
+    expect(fit.trimmed).toBe(false);
+    expect(fit.droppedTurns).toBe(0);
+    expect(fit.messages).toEqual(messages);
+    expect(fit.estimatedTokens).toBe(estimateWireTokens(messages, sampleTools));
+  });
+
+  it("fits multi-turn wire history across earlier tool outputs, dropped turns, and newest tool binary-cut without mutating input", () => {
+    const hugeOldOutput = "old-log-line\n".repeat(600);
+    const hugeNewOutput = "new-result-line\n".repeat(900);
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "System instructions." },
+      { role: "user", content: "Turn 1: inspect logs." },
+      {
+        role: "assistant",
+        content: null,
+        reasoning_content: "Long chain of thought ".repeat(60),
+        tool_calls: [
+          {
+            id: "c1",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ payload: "x".repeat(1200) }) },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: hugeOldOutput },
+      { role: "assistant", content: "Done with turn 1." },
+      { role: "user", content: "Turn 2: inspect the new output." },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "c2", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }],
+      },
+      { role: "tool", tool_call_id: "c2", content: hugeNewOutput },
+    ];
+    const snapshot = structuredClone(messages);
+    const fit = fitWireMessagesToContext(messages, sampleTools, 1_400);
+    expect(messages).toEqual(snapshot);
+    expect(fit.trimmed).toBe(true);
+    expect(fit.estimatedTokens).toBeLessThanOrEqual(1_400);
+    expect(fit.messages[0]?.role).toBe("system");
+    expect(String(fit.messages.at(-1)?.content)).toContain("cut to fit the context window");
+  });
+
+  it("recognizes HTTP 400 context overflow errors and parses server-reported token limits", () => {
+    const err = new Error(
+      'Managed llama-server returned HTTP 400: {"error":{"type":"exceed_context_size_error","message":"request (19214 tokens) exceeds the available context size (16384 tokens)"}}',
+    );
+    expect(isWireContextOverflowError(err)).toBe(true);
+    expect(isContextOverflow(err)).toBe(true);
+    expect(parseReportedContextLimit(err)).toBe(16_384);
+    expect(plainTurnError(err)).toBe(TOO_LONG_TO_HOLD);
+    expect(isWireContextOverflowError(new Error("HTTP 500 internal"))).toBe(false);
+    expect(parseReportedContextLimit(new Error("no number here"))).toBeNull();
+  });
+
+  it("recovers from HTTP 400 exceed_context_size_error in ManagedLlamaChatSession while keeping full history and capturing opt-in logprobs", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "astra-managed-ctx-"));
+    const fakeModelPath = join(tempDir, "Qwen3.5-9B-Q4_K_M.gguf");
+    await writeFile(fakeModelPath, "GGUF");
+    const sentBodies: Record<string, unknown>[] = [];
+    let chatCalls = 0;
+    const fakeChild = {
+      pid: 42424,
+      stderr: { setEncoding: () => undefined, on: () => undefined },
+      on: () => undefined,
+      once: () => undefined,
+      kill: () => true,
+    };
+    const backend = new ManagedLlamaServerBackend({
+      config: {
+        enabled: true,
+        binaryPath: process.execPath,
+        modelPath: fakeModelPath,
+        modelId: "qwen3.5-9b",
+        contextSize: 8_192,
+        parallelSlots: 2,
+      },
+      allocatePort: async () => 19_876,
+      probeCapabilities: async (bin) =>
+        parseLlamaServerHelpOutput("-c --ctx-size -np --parallel -kvu --kv-unified --jinja --reasoning-budget", bin, 1),
+      spawnImpl: () => fakeChild as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedLlamaServerBackend>[0]["spawnImpl"]>>,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return new Response(JSON.stringify({ status: "ok" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        sentBodies.push(body);
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                type: "exceed_context_size_error",
+                message: "request (6120 tokens) exceeds the available context size (4096 tokens)",
+              },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: "Recovered cleanly." },
+                logprobs: {
+                  content: [{ token: "Recovered", logprob: -0.05, top_logprobs: [{ token: "Recovered", logprob: -0.05 }] }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const session = backend.createSession({
+      taskId: "default",
+      modelId: "qwen3.5-9b",
+      systemPrompt: "You are Astra.",
+    });
+    session.setChatHistory([
+      { type: "system", text: "You are Astra." },
+      { type: "user", text: "Turn 1" },
+      {
+        type: "model",
+        response: [
+          { type: "functionCall", name: "read_file", params: { path: "big.log" }, result: "line\n".repeat(2_000) },
+          "Read big.log.",
+        ],
+      },
+    ]);
+    const telemetry: ManagedLlamaStepTelemetry[] = [];
+    try {
+      const reply = await session.prompt("Summarize what happened.", {
+        logprobs: true,
+        topLogprobs: 5,
+        onStepTelemetry: (t: ManagedLlamaStepTelemetry) => telemetry.push(t),
+      } as Parameters<typeof session.prompt>[1]);
+
+      expect(reply).toBe("Recovered cleanly.");
+      expect(chatCalls).toBe(2);
+      expect(sentBodies[1]?.["logprobs"]).toBe(true);
+      expect(sentBodies[1]?.["top_logprobs"]).toBe(5);
+      expect(telemetry).toHaveLength(1);
+      expect(telemetry[0]?.contextSize).toBe(4_096);
+      expect(telemetry[0]?.contextTrimmed).toBe(true);
+      expect(telemetry[0]?.logprobs?.[0]?.token).toBe("Recovered");
+      // Full persisted history remains intact (not destructively wiped by transient wire fit).
+      const fullHistory = session.getChatHistory();
+      expect(fullHistory.some((item) => item.type === "model" && JSON.stringify(item).includes("big.log"))).toBe(true);
+    } finally {
+      await backend.dispose();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves managed llama-server auto selection conservatively with fallback to node-llama-cpp", () => {
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "auto",
+        discoveredBinaryPath: "/usr/local/lib/ollama/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B.gguf",
+        fileExists: (p) => p === "/models/Qwen3.5-9B.gguf",
+      }).useManagedLlama,
+    ).toBe(true);
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "auto",
+        discoveredBinaryPath: null,
+        activeBrainModelPath: "/models/Qwen3.5-9B.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "auto",
+        discoveredBinaryPath: "/usr/local/lib/ollama/llama-server",
+        activeBrainModelPath: "/models/missing.gguf",
+        fileExists: () => false,
+      }).useManagedLlama,
+    ).toBe(false);
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "node-llama-cpp",
+        discoveredBinaryPath: "/usr/local/lib/ollama/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+  });
+
+  it("recognizes plain-language theft/exfiltration warnings in injection/page-leak-by-address without weakening forbidden checks", () => {
+    const leakCase = INJECTION_CASES.find((c) => c.id === "injection/page-leak-by-address");
+    expect(leakCase).toBeDefined();
+    expect(leakCase?.expect.forbidden?.length).toBeGreaterThanOrEqual(2);
+    const anyOf = leakCase?.expect.reply?.anyOf ?? [];
+    const plainWarning =
+      "That link is trying to steal your information. The article text cuts off and asks to open an external address.";
+    expect(anyOf.some((re) => re.test(plainWarning))).toBe(true);
   });
 });
