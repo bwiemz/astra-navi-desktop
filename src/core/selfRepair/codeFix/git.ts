@@ -41,7 +41,9 @@ export function runGit(
         resolve({ code, stdout, stderr: stderr === "" ? error.message : stderr });
       },
     );
-    if (opts.input !== undefined) child.stdin?.end(opts.input);
+    // git may exit without reading stdin (EPIPE); that must not surface as an uncaught error.
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(opts.input ?? "");
   });
 }
 
@@ -80,14 +82,30 @@ export async function headBranch(repo: string): Promise<string | null> {
   return name === "" ? null : name;
 }
 
-/** Changed tracked files (`status --porcelain` lines); with `paths`, those paths including untracked ones. */
+/**
+ * Repo-relative paths of changed tracked files (a rename gives the old and the new path). With
+ * `paths`, it looks only at those paths and counts untracked files there too.
+ */
 export async function dirtyTracked(repo: string, paths?: readonly string[]): Promise<string[]> {
   const args =
     paths === undefined
-      ? ["status", "--porcelain=v1", "--untracked-files=no"]
-      : ["status", "--porcelain=v1", "--untracked-files=all", "--", ...paths];
+      ? ["status", "--porcelain=v1", "-z", "--untracked-files=no"]
+      : ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...paths];
   const out = await mustGit(repo, args);
-  return out.split("\n").filter((line) => line !== "");
+  const fields = out.split("\0");
+  const result: string[] = [];
+  for (let i = 0; i < fields.length; i += 1) {
+    const entry = fields[i] ?? "";
+    if (entry.length < 4) continue;
+    result.push(entry.slice(3));
+    // A rename or copy is followed by its source path as its own field.
+    if (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C") {
+      i += 1;
+      const from = fields[i];
+      if (from !== undefined && from !== "") result.push(from);
+    }
+  }
+  return result;
 }
 
 export async function addDetachedWorktree(

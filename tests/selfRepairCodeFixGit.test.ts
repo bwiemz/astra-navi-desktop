@@ -140,6 +140,34 @@ describe("codeFix git layer", () => {
     ]);
   });
 
+  it("dirtyTracked gives plain paths: modified, renamed (both), with a space, untracked at a named path", async () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, "sp ace.txt"), "s\n");
+    git(repo, "add", "sp ace.txt");
+    git(repo, "commit", "-m", "space");
+    writeFileSync(join(repo, "a.txt"), "changed\n");
+    writeFileSync(join(repo, "sp ace.txt"), "changed\n");
+    expect((await dirtyTracked(repo)).sort()).toEqual(["a.txt", "sp ace.txt"]);
+    git(repo, "checkout", "a.txt", "sp ace.txt");
+    git(repo, "mv", "a.txt", "b b.txt");
+    expect((await dirtyTracked(repo)).sort()).toEqual(["a.txt", "b b.txt"]);
+    git(repo, "reset", "-q", "--hard");
+    writeFileSync(join(repo, "tests new.txt"), "x\n");
+    expect(await dirtyTracked(repo, ["tests new.txt"])).toEqual(["tests new.txt"]);
+  });
+
+  it("runGit passes input to stdin and survives git exiting without reading it", async () => {
+    const repo = makeRepo();
+    const hashed = await runGit(["hash-object", "--stdin"], { cwd: repo, input: "hello\n" });
+    expect(hashed.code).toBe(0);
+    expect(hashed.stdout.trim()).toMatch(/^[0-9a-f]{40}$/);
+    const big = "x".repeat(5_000_000);
+    const r = await runGit(["rev-parse", "--git-dir"], { cwd: repo, input: big });
+    expect(r.code).toBe(0);
+    const noInput = await runGit(["hash-object", "--stdin"], { cwd: repo });
+    expect(noInput.code).toBe(0);
+  });
+
   it("runGit does not throw on a non-zero exit", async () => {
     const repo = makeRepo();
     const r = await runGit(["rev-parse", "nope-not-a-ref"], { cwd: repo });
