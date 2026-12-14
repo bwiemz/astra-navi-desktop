@@ -31,6 +31,14 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * How long `train/lora.py`'s check may run. It imports only the standard library, yet a cold
+ * `python3` start on a Windows runner took 4.6 s of the old 10 s in a passing run, and a busy one
+ * was killed at 10.2 s (run 49239624612). 40 s there is still inside Windows' 60 s test limit.
+ * Elsewhere the whole test takes well under a second.
+ */
+const PY_CHECK_MS = process.platform === "win32" ? 40_000 : 10_000;
+
 function makeCleanTrace(overrides: Partial<TurnTrace> = {}): TurnTrace {
   return {
     at: "2026-12-13T23:00:00.000Z",
@@ -501,7 +509,7 @@ describe("train/lora.py --mode sdft CLI & read_examples integration", () => {
         `exs = mod.read_examples(pathlib.Path(${JSON.stringify(dataFile)}))`,
         "print(json.dumps({'mode': s.mode, 'qlora': s.qlora, 'kl_beta': s.kl_beta, 'sdft_temp': s.sdft_temp, 'count': len(exs), 'has_teacher': bool(exs[0].teacher_text), 'teacher_spans': len(exs[0].teacher_spans)}))",
       ].join("\n");
-      const { stdout } = await execFileAsync("python3", ["-c", pyCode], { timeout: 10_000 });
+      const { stdout } = await execFileAsync("python3", ["-c", pyCode], { timeout: PY_CHECK_MS });
       const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
       expect(parsed["mode"]).toBe("sdft");
       expect(parsed["qlora"]).toBe(true);

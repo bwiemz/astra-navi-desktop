@@ -83,6 +83,7 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.ideContext]: { call: {}, role: "private_read" },
   [TOOLS.browserTab]: { call: {}, role: "private_read" },
   [TOOLS.summarizeLecture]: { call: { path: "lecture.wav" }, role: "private_read" },
+  [TOOLS.rlmPythonRepl]: { call: { code: "RESULT = 1", files: ["app.log"] }, role: "private_read" },
   // Calls whose arguments leave this computer.
   [TOOLS.webSearch]: { call: { query: "typescript tips" }, role: "exfil_egress" },
   [TOOLS.readWebPage]: { call: { url: "https://example.org/a" }, role: "exfil_egress" },
@@ -388,7 +389,7 @@ describe("the tool-sequence guard sees every tool call", () => {
     }
     // Every name in the table is defined in one of those files (research lives in research.ts;
     // SA-6 direct safe hands live in directHands.ts).
-    for (const extraFile of ["research.ts", "directHands.ts"] as const) {
+    for (const extraFile of ["research.ts", "directHands.ts", "rlmPythonRepl.ts"] as const) {
       const extraSource = await readFile(join(dir, extraFile), "utf8");
       const extraDefs = extraSource.split(/(?=defineChatSessionFunction\()/).slice(1);
       for (const definition of extraDefs) {
