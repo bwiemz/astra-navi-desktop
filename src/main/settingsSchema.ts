@@ -131,6 +131,13 @@ export const SettingsPatchSchema = z
       })
       .partial()
       .strict(),
+    selfRepair: z
+      .object({
+        enabled: z.boolean(),
+        maxAttempts: z.number().int().min(3).max(20),
+      })
+      .partial()
+      .strict(),
     tacticalOfficer: z
       .object({
         enabled: z.boolean(),
