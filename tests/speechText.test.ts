@@ -121,6 +121,8 @@ describe("readExactly", () => {
   it("leaves slash-joined words, numbers and URLs alone", () => {
     expect(readExactly("read and/or write")).toBe("read and/or write");
     expect(readExactly("TCP/IP and I/O on 12/14/2026")).toBe("TCP/IP and I/O on 12/14/2026");
+    expect(readExactly("ratio 1.5/2.5 here")).toBe("ratio 1.5/2.5 here");
+    expect(readExactly("v1.2/3.4")).toBe("v1.2/3.4");
     expect(readExactly("see https://example.com/a/b now")).toBe("see https://example.com/a/b now");
   });
 

@@ -51,10 +51,11 @@ export function spokenLocation(file: string, line?: number): string {
 }
 
 // A path is anchored (a drive letter, a leading slash, "./", "../" or "~/") or ends in a file name
-// with an extension. Slash-joined plain words (and/or, TCP/IP), numbers and URLs are not paths.
+// with an extension that starts with a letter (so 1.5/2.5 is not a
+// path). Slash-joined plain words (and/or, TCP/IP), numbers and URLs are not paths.
 // It may be followed by "(N)", ":N", ":N:M" or ", line N".
 const EXACT_PATH_RE =
-  /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.\w+))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
+  /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.[A-Za-z]\w*))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
 
 /** Every word and number in order, for "read me the exact …". */
 export function readExactly(text: string): string {
