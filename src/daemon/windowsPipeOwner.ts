@@ -17,6 +17,7 @@
 import { spawn } from "node:child_process";
 import { win32 } from "node:path";
 import { windowsSystemProgram } from "../core/windowsPrograms.ts";
+import { diagNow, pipeDiag } from "./pipeDiag.ts";
 
 /** The C# that asks: open the pipe (attributes only), its server's process id, its token's user. */
 const OWNER_TYPE = `using System;
@@ -59,13 +60,16 @@ public static class AstraPipeOwner {
  */
 export const PIPE_OWNER_HELPER_SCRIPT = `
 $ErrorActionPreference = 'Stop'
+[Console]::Error.WriteLine('diag ps-start ' + [DateTime]::UtcNow.ToString('o')); [Console]::Error.Flush()
 Add-Type -TypeDefinition @"
 ${OWNER_TYPE}
 "@
+[Console]::Error.WriteLine('diag compiled ' + [DateTime]::UtcNow.ToString('o')); [Console]::Error.Flush()
 $utf8 = [System.Text.Encoding]::UTF8
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
+  [Console]::Error.WriteLine('diag got-line ' + [DateTime]::UtcNow.ToString('o')); [Console]::Error.Flush()
   try {
     $pipePath = $utf8.GetString([System.Convert]::FromBase64String($line.Trim()))
     [Console]::Out.WriteLine('ok ' + [AstraPipeOwner]::GetOwnerSid($pipePath))
@@ -137,6 +141,9 @@ interface Ask {
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   settled: boolean;
+  /** DIAG: when it was asked and when it was written to PowerShell. */
+  readonly askedAt: number;
+  writtenAt?: number;
 }
 
 /** Lets go of a stream's or a child's hold on the event loop, where it has one. */
@@ -160,6 +167,12 @@ export class WindowsPipeOwnerHelper {
   /** Each PowerShell let go that has not ended yet, with when it ends. */
   private readonly leaving = new Map<PipeOwnerChild, Promise<void>>();
   private spawned = 0;
+  /** DIAG: the current PowerShell's start, pid, the stderr marks seen, and stdout bytes. */
+  private diagSpawnAt = 0;
+  private diagPid: number | undefined;
+  private diagSeen: Record<string, number> = {};
+  private diagStderrBuf = "";
+  private diagStdoutBytes = 0;
   private readonly program: string;
   private readonly options: { spawnFn?: PipeOwnerSpawn; timeoutMs?: number; idleMs?: number };
 
@@ -185,8 +198,16 @@ export class WindowsPipeOwnerHelper {
         resolve,
         reject,
         settled: false,
+        askedAt: diagNow(),
         timer: setTimeout(() => this.timedOut(ask, timeoutMs), timeoutMs),
       };
+      pipeDiag("ask", {
+        pipe: pipePath,
+        waiting: this.waiting.length,
+        asking: this.asking !== null,
+        hasChild: this.child !== null,
+        spawned: this.spawned,
+      });
       this.waiting.push(ask);
       this.next();
     });
@@ -197,6 +218,7 @@ export class WindowsPipeOwnerHelper {
    * this helper let go has ended, killing any still running after `waitMs`; never rejects.
    */
   async close(waitMs = PIPE_OWNER_HELPER_CLOSE_WAIT_MS): Promise<void> {
+    pipeDiag("helper-close", { asking: this.asking !== null, waiting: this.waiting.length });
     this.clearIdle();
     // A PowerShell still working on a check may be stuck, so it is killed rather than told to end.
     const stuck = this.asking !== null;
@@ -227,6 +249,7 @@ export class WindowsPipeOwnerHelper {
     }
     this.clearIdle();
     let child: PipeOwnerChild;
+    const newChild = this.child === null;
     try {
       child = this.child ?? this.start();
     } catch (error) {
@@ -236,10 +259,18 @@ export class WindowsPipeOwnerHelper {
     }
     this.asking = ask;
     child.stdin.write(`${Buffer.from(ask.pipePath, "utf8").toString("base64")}\n`);
+    ask.writtenAt = diagNow();
+    pipeDiag("write", {
+      pipe: ask.pipePath,
+      sinceAskMs: Math.round(ask.writtenAt - ask.askedAt),
+      newChild,
+      sinceSpawnMs: Math.round(ask.writtenAt - this.diagSpawnAt),
+    });
   }
 
   private start(): PipeOwnerChild {
     const spawnFn = this.options.spawnFn ?? spawnPipeOwnerPowerShell;
+    const spawnBegin = diagNow();
     const child = spawnFn(this.program, [
       "-NoProfile",
       "-NonInteractive",
@@ -250,22 +281,57 @@ export class WindowsPipeOwnerHelper {
     this.child = child;
     this.stdoutBuf = "";
     this.stderrTail = "";
+    this.diagSpawnAt = diagNow();
+    this.diagPid = (child as unknown as { pid?: number }).pid;
+    this.diagSeen = {};
+    this.diagStderrBuf = "";
+    this.diagStdoutBytes = 0;
+    const diagPid = this.diagPid;
+    const diagSpawnAt = this.diagSpawnAt;
+    pipeDiag("spawn", { pid: diagPid, syncMs: Math.round(this.diagSpawnAt - spawnBegin), n: this.spawned });
+    (child as unknown as NodeJS.EventEmitter).on("spawn", () => {
+      pipeDiag("spawned", { pid: diagPid, sinceSpawnMs: Math.round(diagNow() - diagSpawnAt) });
+    });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      if (this.child === child) this.diagStdoutBytes += chunk.length;
       if (this.child === child) this.heard(chunk);
     });
     child.stderr.on("data", (chunk: string) => {
-      if (this.child === child) this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_KEEP);
+      if (this.child === child) {
+        this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_KEEP);
+        this.diagStderrBuf += chunk;
+        let nl = this.diagStderrBuf.indexOf("\n");
+        while (nl !== -1) {
+          const line = this.diagStderrBuf.slice(0, nl).replace(/\r$/, "");
+          this.diagStderrBuf = this.diagStderrBuf.slice(nl + 1);
+          const m = /^diag (\S+) (\S+)$/.exec(line);
+          if (m) {
+            const since = Math.round(diagNow() - this.diagSpawnAt);
+            this.diagSeen[m[1] as string] = since;
+            pipeDiag("ps", { pid: diagPid, mark: m[1], psTime: m[2], sinceSpawnMs: since });
+          }
+          nl = this.diagStderrBuf.indexOf("\n");
+        }
+      }
     });
     // Writing to a PowerShell that has just ended fails here; its exit says why.
     child.stdin.on("error", () => undefined);
     child.on("error", (error) => {
+      pipeDiag("child-error", { pid: diagPid, message: error.message, current: this.child === child });
       if (this.child === child) this.ended(`could not be started (${error.message})`);
     });
     // "close", not "exit": "exit" can come before the last of stderr is read, and stderr is
     // where PowerShell says why it ended (a type that would not compile, say).
     child.on("close", (code, signal) => {
+      pipeDiag("child-close", {
+        pid: diagPid,
+        code,
+        signal,
+        sinceSpawnMs: Math.round(diagNow() - diagSpawnAt),
+        current: this.child === child,
+      });
       if (this.child === child) {
         this.ended(signal ? `ended on ${signal}` : `ended with exit code ${String(code)}`);
       }
@@ -292,6 +358,16 @@ export class WindowsPipeOwnerHelper {
 
   private answer(line: string): void {
     const ask = this.asking;
+    if (ask) {
+      const now = diagNow();
+      pipeDiag("answer", {
+        pipe: ask.pipePath,
+        kind: line.slice(0, 3).trim(),
+        sinceAskMs: Math.round(now - ask.askedAt),
+        sinceWriteMs: ask.writtenAt === undefined ? null : Math.round(now - ask.writtenAt),
+        seen: this.diagSeen,
+      });
+    }
     if (!ask) {
       this.broken(`said something when nothing was asked: ${JSON.stringify(line.slice(0, 80))}`);
       return;
@@ -319,8 +395,24 @@ export class WindowsPipeOwnerHelper {
 
   private timedOut(ask: Ask, timeoutMs: number): void {
     if (ask.settled) return;
+    const now = diagNow();
+    const state = {
+      pipe: ask.pipePath,
+      wasAsking: this.asking === ask,
+      sinceAskMs: Math.round(now - ask.askedAt),
+      sinceWriteMs: ask.writtenAt === undefined ? null : Math.round(now - ask.writtenAt),
+      hasChild: this.child !== null,
+      pid: this.diagPid,
+      sinceSpawnMs: Math.round(now - this.diagSpawnAt),
+      seen: this.diagSeen,
+      stdoutBytes: this.diagStdoutBytes,
+      waiting: this.waiting.length,
+      spawned: this.spawned,
+      stderrTail: this.stderrTail.slice(-600),
+    };
+    pipeDiag("timeout", state);
     const error = new Error(
-      `The check of who serves ${ask.pipePath} took longer than ${String(timeoutMs / 1000)} s.`,
+      `The check of who serves ${ask.pipePath} took longer than ${String(timeoutMs / 1000)} s. [diag ${JSON.stringify(state)}]`,
     );
     if (this.asking === ask) {
       // PowerShell may be stuck; it is stopped, and the next check starts a new one.
@@ -372,6 +464,7 @@ export class WindowsPipeOwnerHelper {
 
   /** Ends PowerShell: by closing its stdin when it is idle, by killing it when it may be stuck. */
   private letGo(kill = false): void {
+    pipeDiag("let-go", { kill, hasChild: this.child !== null, pid: this.diagPid });
     const child = this.child;
     this.child = null;
     this.stdoutBuf = "";

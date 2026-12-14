@@ -29,6 +29,7 @@ import {
   windowsSystemRoot as checkedWindowsSystemRoot,
 } from "../core/windowsPrograms.ts";
 import { queryWindowsPipeServerOwnerSid, type PipeOwnerSpawn } from "./windowsPipeOwner.ts";
+import { diagNow, pipeDiag } from "./pipeDiag.ts";
 
 /**
  * The SystemRoot the account behind her pipe is read under: a local drive path, never a
@@ -857,6 +858,22 @@ export class DaemonIpcServer {
   }
 
   async start(): Promise<void> {
+    const began = diagNow();
+    try {
+      await this.startInner();
+      pipeDiag("server-start", { socket: this.socketPath, ms: Math.round(diagNow() - began), ok: true });
+    } catch (error) {
+      pipeDiag("server-start", {
+        socket: this.socketPath,
+        ms: Math.round(diagNow() - began),
+        ok: false,
+        error: String(error).slice(0, 200),
+      });
+      throw error;
+    }
+  }
+
+  private async startInner(): Promise<void> {
     if (this.server) return;
 
     if (process.platform !== "win32") {
@@ -898,7 +915,9 @@ export class DaemonIpcServer {
         await unlink(this.socketPath).catch(() => undefined);
       }
     } else {
+      const probeBegan = diagNow();
       const alive = await probeSocketActive(this.socketPath);
+      pipeDiag("server-probe", { socket: this.socketPath, ms: Math.round(diagNow() - probeBegan), alive });
       if (alive) {
         throw new DaemonAlreadyActiveError(this.socketPath, "pipe");
       }
@@ -1305,6 +1324,15 @@ export class DaemonIpcServer {
   }
 
   async stop(): Promise<void> {
+    const began = diagNow();
+    try {
+      await this.stopInner();
+    } finally {
+      pipeDiag("server-stop", { socket: this.socketPath, ms: Math.round(diagNow() - began) });
+    }
+  }
+
+  private async stopInner(): Promise<void> {
     if (this.binaryAudioPlane) {
       const plane = this.binaryAudioPlane;
       this.binaryAudioPlane = null;
@@ -1520,10 +1548,36 @@ export class DaemonIpcClient {
     }
     // The account first (Windows' own whoami.exe, once a process): without it no pipe is
     // trusted, so none is connected to either.
-    const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
-    const sock = await this.openEndpoint();
-    const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
-    await this.finishConnecting(sock, () => verifier(this.socketPath, expectedSid));
+    const t0 = diagNow();
+    const phases: Record<string, number> = {};
+    try {
+      const expectedSid = this.expectedWinSid ?? resolveCurrentWindowsUserSid();
+      phases["sidMs"] = Math.round(diagNow() - t0);
+      const t1 = diagNow();
+      const sock = await this.openEndpoint();
+      phases["openMs"] = Math.round(diagNow() - t1);
+      const verifier = this.verifyWindowsPipeOwnerFn ?? verifyWindowsPipeServerOwner;
+      const real = this.verifyWindowsPipeOwnerFn === undefined;
+      await this.finishConnecting(sock, async () => {
+        const t2 = diagNow();
+        try {
+          await verifier(this.socketPath, expectedSid);
+        } finally {
+          phases["ownerMs"] = Math.round(diagNow() - t2);
+          phases["realOwnerCheck"] = real ? 1 : 0;
+        }
+      });
+      pipeDiag("connect", { socket: this.socketPath, ok: true, totalMs: Math.round(diagNow() - t0), ...phases });
+    } catch (error) {
+      pipeDiag("connect", {
+        socket: this.socketPath,
+        ok: false,
+        totalMs: Math.round(diagNow() - t0),
+        ...phases,
+        error: String(error).slice(0, 300),
+      });
+      throw error;
+    }
   }
 
   /**

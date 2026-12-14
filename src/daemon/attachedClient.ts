@@ -32,6 +32,7 @@ import {
   type DaemonIpcEvent,
   type ReverseRpcHandler,
 } from "./ipcServer.ts";
+import { pipeDiag } from "./pipeDiag.ts";
 
 export interface AttachedDaemonHealth {
   ok: boolean;
@@ -160,7 +161,10 @@ export interface AttachOrStartDaemonOptions<
   versionMismatchRetryDelayMs?: number;
 }
 
-const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const pause = (ms: number): Promise<void> => {
+  pipeDiag("attach-pause", { ms });
+  return new Promise((resolve) => setTimeout(resolve, ms));
+};
 
 /** How long attaching waits, by default, for a daemon that answers but has not finished starting. */
 const DEFAULT_NOT_READY_WAIT_MS = 5_000;

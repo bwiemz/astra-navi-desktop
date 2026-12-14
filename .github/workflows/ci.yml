@@ -11,6 +11,7 @@ jobs:
   # src/core/pluginSigning.ts. Changed source that was not rebuilt fails the first step;
   # a changed built file, manifest or signature fails the second.
   verify-plugins:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +26,7 @@ jobs:
         run: npm run verify:plugins
 
   verify-linux:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -154,6 +156,7 @@ jobs:
       - run: npm run package:dry
 
   verify-windows:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -201,9 +204,27 @@ jobs:
       - name: Build the Rust WASM host the unit tests run
         run: cargo build --offline --features wasi-p3 --manifest-path hands/astra-wasm-host/Cargo.toml --target-dir hands/astra-wasm-host/target/vitest
       - name: Run unit tests, part ${{ matrix.shard }} of 3
+        env:
+          ASTRA_PIPE_DIAG_DIR: ${{ runner.temp }}\pipe-diag
         run: npx vitest run --shard=${{ matrix.shard }}/3
+      - name: "DIAG: count the pipe timing logs"
+        if: always()
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "${{ runner.temp }}\pipe-diag" -Filter *.jsonl -ErrorAction SilentlyContinue
+          $lines = ($files | Get-Content | Measure-Object -Line).Lines
+          Write-Output "pipe-diag: $($files.Count) files, $lines lines"
+      - name: "DIAG: upload the pipe timing logs"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipe-diag-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}\pipe-diag
+          if-no-files-found: warn
+          retention-days: 3
 
   win-hands-native:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -313,6 +334,7 @@ jobs:
   # URLProtocol stub answering from Tests/AstraStationCoreTests/Fixtures, the same file that
   # tests/iosOutboxProtocol.test.ts plays against a real Station in verify-linux.
   verify-ios-core:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: macos-latest
     defaults:
       run:
@@ -327,6 +349,7 @@ jobs:
   # Builds and tests ANHF binary framing, constant-time session auth, AXSecureTextField
   # fail-closed guards, CoreAudio mic/Process Tap availability, and DYLD_* side-load rejection.
   verify-darwin-hands:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: macos-latest
     defaults:
       run:
@@ -353,6 +376,7 @@ jobs:
   # Mac leaves it out (`#if os(iOS)`). This hard CI gate builds `AstraStation` unsigned for the
   # iOS Simulator so any iOS compilation regression fails CI immediately.
   verify-ios-app-build:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: macos-latest
     defaults:
       run:
@@ -375,6 +399,7 @@ jobs:
   # 16 KB ELF page alignment `zipalign -c -P 16`, `apksigner verify`), and runs the Android
   # companion security, manifest, and release-hardening Vitest suites.
   verify-android:
+    if: false # DIAG branch (never merged): only the Windows unit shards run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -404,7 +429,7 @@ jobs:
           tests/releaseHardening.test.ts
 
   verify-model-sizes:
-    if: github.event_name == 'push'
+    if: false # DIAG branch (never merged)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

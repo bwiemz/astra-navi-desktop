@@ -8,6 +8,14 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { env as hfEnv } from "@huggingface/transformers";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import {
+  diagNow,
+  flushPipeDiag,
+  pipeDiag,
+  pipeDiagEnabled,
+  takePipeDiagCount,
+} from "../src/daemon/pipeDiag.ts";
 
 hfEnv.allowRemoteModels = false;
 
@@ -151,6 +159,43 @@ beforeEach(() => {
   applyIsolatedDataDir();
 });
 
+// DIAG (throwaway branch, never merged): name each test for the pipe timings, and record how
+// long the event loop stalled in each test that touched a pipe.
+interface PipeDiagGlobals {
+  __pipeDiagTest?: string;
+  __pipeDiagFile?: string;
+}
+const diagLoop = pipeDiagEnabled() ? monitorEventLoopDelay({ resolution: 10 }) : null;
+diagLoop?.enable();
+let diagTestStart = 0;
+beforeAll(() => {
+  if (!pipeDiagEnabled()) return;
+  const path = expect.getState().testPath;
+  const g = globalThis as PipeDiagGlobals;
+  g.__pipeDiagFile = path ? relative(process.cwd(), path) : "";
+  g.__pipeDiagTest = "(beforeAll)";
+});
+beforeEach(() => {
+  if (!pipeDiagEnabled()) return;
+  const g = globalThis as PipeDiagGlobals;
+  g.__pipeDiagTest = expect.getState().currentTestName ?? "";
+  takePipeDiagCount();
+  diagLoop?.reset();
+  diagTestStart = diagNow();
+});
+afterEach(() => {
+  if (!pipeDiagEnabled()) return;
+  if (takePipeDiagCount() > 0 && diagLoop) {
+    pipeDiag("test-end", {
+      ms: Math.round(diagNow() - diagTestStart),
+      loopMaxMs: Math.round(diagLoop.max / 1e6),
+      loopP99Ms: Math.round(diagLoop.percentile(99) / 1e6),
+      loopMeanMs: Math.round(diagLoop.mean / 1e6),
+    });
+  }
+  (globalThis as PipeDiagGlobals).__pipeDiagTest = "(afterEach/afterAll)";
+});
+
 // The code under test may swallow the refusal, so the test that looked in the real home
 // folder fails here, naming the path, whatever the code did with the error.
 afterEach(() => {
@@ -219,6 +264,11 @@ afterAll(async () => {
     process.env["ASTRA_NAVI_PASSPHRASE"] = rawCallerPassphrase;
   }
 }, testLimit(30_000));
+
+// DIAG: written after the pipe-owner PowerShell is let go (the hook below runs first).
+afterAll(() => {
+  flushPipeDiag();
+});
 
 // Registered last, so it runs first. Connecting to the daemon on Windows keeps one PowerShell for
 // pipe-owner checks for a while after the last (src/daemon/windowsPipeOwner.ts); it is let go
