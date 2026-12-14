@@ -1001,15 +1001,20 @@ export interface ListenerOptions {
     sttMs?: number,
     speaker?: HouseholdProfile | null,
     audioStats?: ListenerUtteranceAudioStats,
-    /** `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was committed. */
-    meta?: { speechEndAt?: number },
+    /**
+     * `speechStartAt` is when the first voiced frame was detected (epoch ms); the pre-roll before it
+     * is not counted. `speechEndAt` is when his speech ended (epoch ms), not when the endpoint was
+     * committed.
+     */
+    meta?: { speechStartAt?: number; speechEndAt?: number },
   ): void;
   /**
    * Something heard ended without words: too short to count as speech (a click, a cough), or
    * the recogniser found no words in it. Not called for an utterance handled natively.
    */
   onEndedWithoutWords?: () => void;
-  onError(message: string): void;
+  /** `error` is what was thrown, so a fixed class can be read from it (never its words). */
+  onError(message: string, error?: unknown): void;
 }
 
 interface VadModel {
@@ -1046,6 +1051,8 @@ export class Listener {
   private preRoll: Float32Array[] = [];
   private utterance: Float32Array[] = [];
   private recording = false;
+  /** Epoch ms when this utterance's recording began; set at both recording starts. */
+  private speechStartedAt = 0;
   private speechMs = 0;
   private silenceMs = 0;
   private announcedStart = false;
@@ -1054,6 +1061,8 @@ export class Listener {
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
   private epoch = 0;
+  /** Clips being turned into words now; one dropped by a reset still holds the model until done. */
+  private transcribing = 0;
   /** Rolling ambient room noise floor RMS tracked on unvoiced frames for wake-room SNR gating. */
   private noiseFloorRms = 0.006;
 
@@ -1097,6 +1106,42 @@ export class Listener {
     } catch {
       return "";
     }
+  }
+
+  /** True while speech is being captured or turned into words: a rebuild now would cut it off. */
+  busy(): boolean {
+    return this.recording || this.transcribing > 0;
+  }
+
+  /**
+   * Turns a 16 kHz clip into words in turn behind the microphone audio already queued, loading
+   * the models first if need be (downloads only as `mayDownload` allows). Unlike
+   * `transcribeWindowIfLoaded`, a failure is thrown, not hidden: her self-repair checks with it.
+   */
+  transcribeQueued(audio16k: Float32Array): Promise<string> {
+    const run = this.chain.then(async () => {
+      this.transcribing += 1;
+      try {
+        const { transcribe } = await this.load();
+        const { language } = this.options;
+        const runStt = () =>
+          language === null
+            ? transcribe(audio16k)
+            : transcribe(audio16k, { language, task: "transcribe" });
+        const pool = this.resolveOnnxPool();
+        const result = pool
+          ? await pool.withLease(this.sttPoolSessionId(), runStt)
+          : await runStt();
+        return (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+      } finally {
+        this.transcribing -= 1;
+      }
+    });
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** Releases loaded VAD & STT ONNX sessions and unregisters them from `ResourceGovernor.onnxPool`. */
@@ -1156,7 +1201,7 @@ export class Listener {
         this.queued -= 1;
       })
       .catch((error: unknown) => {
-        this.options.onError(error instanceof Error ? error.message : String(error));
+        this.options.onError(error instanceof Error ? error.message : String(error), error);
       });
   }
 
@@ -1350,6 +1395,7 @@ export class Listener {
       if (bargeEvent !== null) {
         if (!this.recording) {
           this.recording = true;
+          this.speechStartedAt = Date.now();
           this.utterance = [...this.preRoll, frame];
           this.preRoll = [];
           this.speechMs = FRAME_MS;
@@ -1379,6 +1425,7 @@ export class Listener {
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
       if (speechProbability < startAt) return;
       this.recording = true;
+      this.speechStartedAt = Date.now();
       this.utterance = [...this.preRoll];
       this.preRoll = [];
       this.speechMs = FRAME_MS;
@@ -1407,6 +1454,7 @@ export class Listener {
     // The time now minus the trailing silence so far: when his speech actually ended. Taken before
     // the endpoint detector runs, so its load or inference time is not counted as silence.
     const speechEndAt = Date.now() - this.silenceMs;
+    const speechStartAt = this.speechStartedAt;
     const tooLong = this.utterance.length * FRAME_MS >= MAX_UTTERANCE_MS;
     if (!tooLong) {
       const detector = this.options.endpointDetector;
@@ -1437,6 +1485,7 @@ export class Listener {
     const frames = this.utterance;
     const wasSpeech = this.announcedStart;
     this.recording = false;
+    this.speechStartedAt = 0;
     this.utterance = [];
     this.speechMs = 0;
     this.silenceMs = 0;
@@ -1452,6 +1501,7 @@ export class Listener {
     frames.forEach((part, index) => audio.set(part, index * FRAME));
     let text = "";
     let sttMs = 0;
+    this.transcribing += 1;
     try {
       if (this.options.onUtteranceAudio && (await this.options.onUtteranceAudio(audio))) {
         this.options.streamingAsrGate?.reset();
@@ -1485,6 +1535,7 @@ export class Listener {
         }
       }
     } finally {
+      this.transcribing -= 1;
       // Whatever happened, she is listening again; the window must not stay on "working it out".
       if (epoch === this.epoch) this.options.onState("listening");
     }
@@ -1499,7 +1550,7 @@ export class Listener {
         signalRms: computeRms(audio),
         noiseFloorRms: this.noiseFloorRms,
       };
-      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechEndAt });
+      this.options.onUtterance(text, sttMs, speaker, audioStats, { speechStartAt, speechEndAt });
     } else {
       this.options.onEndedWithoutWords?.();
     }

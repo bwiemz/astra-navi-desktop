@@ -28,6 +28,22 @@ import { isPcOnlyApprovalCard } from "../../core/station.ts";
 import { ubtLogCandidates } from "../../core/ubtLog.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
+/** What the phone check reads of Reach: its Station, when there is one. */
+export type PhoneReach = {
+  readonly station: { readonly running: boolean; devices(): readonly unknown[] } | null;
+};
+
+/** The phone can be told something now: a running Station with a paired phone, and no hold. */
+export function phoneReachable(
+  initiative: { readonly holding: boolean } | null,
+  reach: PhoneReach | null,
+): boolean {
+  // Do-not-disturb sends nothing to the phone.
+  if (initiative?.holding === true) return false;
+  const station = reach?.station;
+  return station?.running === true && station.devices().length > 0;
+}
+
 export interface BuildWatchOverrides {
   graceMs?: number;
   tickMs?: number;
@@ -112,12 +128,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlerDeps): BuildWatc
       ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
       // Reach is made after the build watch starts, so it is read at each call.
       phone: {
-        reachable: () => {
-          // Do-not-disturb sends nothing to the phone.
-          if (deps.getInitiative()?.holding === true) return false;
-          const station = deps.getReach()?.station;
-          return station?.running === true && station.devices().length > 0;
-        },
+        reachable: () => phoneReachable(deps.getInitiative(), deps.getReach()),
         alert: (alert) => {
           const reach = deps.getReach();
           if (!reach) return false;

@@ -1059,16 +1059,18 @@ export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
 
 /**
  * The segments of her logs (`SealedLog`: the record of each reply, the examples set aside for
- * training), which are read around a damaged one, naming it; and the note of which plain files
- * are hers (`sealedSince.ts`), without which no plain file is taken for hers.
+ * training, the record of each repair she tried), which are read around a damaged one, naming
+ * it; and the note of which plain files are hers (`sealedSince.ts`), without which no plain
+ * file is taken for hers.
  */
 const SELF_CHECKED_SEALED_NAME =
-  /^(?:(?:traces|training-pairs|training-sft)(?:-\d{10})?|sealed-since)\.enc$/;
+  /^(?:(?:traces|training-pairs|training-sft|repairs)(?:-\d{10})?|sealed-since)\.enc$/;
 
 /**
  * Whether `name` is a sealed file whose owner copes with a damaged copy itself, so one that
  * does not open stops neither her start nor a key change: `SELF_CHECKED_SEALED_FILES`, her
- * logs' segments and the note of which plain files are hers (`SELF_CHECKED_SEALED_NAME`).
+ * logs' segments (the record of replies and of repairs among them) and the note of which plain
+ * files are hers (`SELF_CHECKED_SEALED_NAME`).
  */
 export function isSelfCheckedSealedFile(name: string): boolean {
   return SELF_CHECKED_SEALED_FILES.has(name) || SELF_CHECKED_SEALED_NAME.test(name);
