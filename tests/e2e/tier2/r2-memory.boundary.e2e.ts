@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACT_TARGETS,
   ContractNotReadyError,
@@ -1028,9 +1028,16 @@ describe("R2 Owned Memory — Tier 2 Boundary & Negative Cases", () => {
       nw.take(makeLine("Noise", "Huge", "x".repeat(210_000)));
       expect(nw.recent()).toHaveLength(0);
 
-      // Flood 25 notifications within 1 second -> capped at 20
-      for (let i = 0; i < 25; i += 1) {
-        nw.hear(makeLine("SpamApp", `Alert ${i}`, `Body ${i}`));
+      // Flood 25 notifications within 1 second -> capped at 20. The cap counts per wall-clock
+      // second, so a loop that crossed into the next one got up to 20 more (23 on a busy CI
+      // runner); the clock is held at the start of a second while the flood comes in.
+      vi.useFakeTimers({ toFake: ["Date"], now: Math.floor(Date.now() / 1000) * 1000 });
+      try {
+        for (let i = 0; i < 25; i += 1) {
+          nw.hear(makeLine("SpamApp", `Alert ${i}`, `Body ${i}`));
+        }
+      } finally {
+        vi.useRealTimers();
       }
       expect(nw.recent()).toHaveLength(20);
 

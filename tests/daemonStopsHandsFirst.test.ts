@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Her hands are let go first when she stops. Nothing acts on the desktop while the rest of her
@@ -14,11 +15,18 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const dirs: string[] = [];
 
+/**
+ * How long her stop may take to reach the slow part. The steps before it include a file write
+ * (that her boot was healthy), and on a Windows runner busy with the whole suite they took longer
+ * than vitest's default 1 s wait (run 49239980011). The wait stays inside the test's own limit.
+ */
+const REACHES_THE_SLOW_PART_MS = 20_000;
+
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-describe("stopping her", () => {
+describe("stopping her", { timeout: testLimit(30_000) }, () => {
   it("lets her hands go before anything else closes, however long the rest takes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-hands-first-"));
     dirs.push(dir);
@@ -47,14 +55,20 @@ describe("stopping her", () => {
     const letGo = vi.spyOn(hands, "dispose");
 
     const stopped = daemon.stop();
-    await vi.waitFor(() => expect(closingTheSlowPart).toBe(true));
+    try {
+      await vi.waitFor(() => expect(closingTheSlowPart).toBe(true), {
+        timeout: REACHES_THE_SLOW_PART_MS,
+      });
 
-    // The slow part is still closing, and her hands are already let go.
-    expect(letGo).toHaveBeenCalledTimes(1);
-    expect(daemon.getPlatformAdapter()).toBeNull();
-
-    release();
-    await stopped;
+      // The slow part is still closing, and her hands are already let go.
+      expect(letGo).toHaveBeenCalledTimes(1);
+      expect(daemon.getPlatformAdapter()).toBeNull();
+    } finally {
+      // Whatever failed above, the slow part lets go: the rest of her closes, so her.db is not
+      // left open and her folder can be removed.
+      release();
+      await stopped;
+    }
     expect(letGo).toHaveBeenCalledTimes(1);
   });
 

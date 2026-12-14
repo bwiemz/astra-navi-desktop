@@ -982,12 +982,15 @@ export interface OptInFaceDetectorModelPin {
 export const DEFAULT_OPT_IN_FACE_DETECTOR_ID: OptInFaceDetectorId = "ultraface-rfb-320";
 
 /**
- * Pinned opt-in ONNX face detector catalog for Renderer WebWorker head tracking (`A-6`).
+ * Pinned opt-in ONNX face detector catalog for Renderer WebWorker head tracking (`A-6` / `CLM-86`).
  * Kept separate from `HUB_MODEL_PINS` so core transformers.js helper pins remain untouched.
  *
- * NOTE: Entries currently hold placeholder revisions/SHA-256 digests (`verifiedUpstreamPin: false`)
- * and fail closed on remote download via `assertOptInFaceDetectorPinDownloadAllowed()` until
- * replaced with verified upstream commit SHAs and SHA-256 checksums.
+ * - `ultraface-rfb-320`: verified upstream MIT release artifact from
+ *   `Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB` (`dffdddda9794a50607cba8f318507a28c1c27cab`,
+ *   `models/onnx/version-RFB-320.onnx`, `1,270,727` bytes, verified SHA-256).
+ * - `blazeface-short-range`: retains `verifiedUpstreamPin: false` (fail-closed on remote download
+ *   via `assertOptInFaceDetectorPinDownloadAllowed()` until an official Apache-2.0 ONNX release
+ *   is upstream-verified; users may still supply a local BYO `.onnx` file pinned by SHA-256).
  */
 export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
   Record<OptInFaceDetectorId, OptInFaceDetectorModelPin>
@@ -997,12 +1000,12 @@ export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
     name: "UltraFace RFB-320 (ONNX)",
     architecture: "ultraface-rfb-320",
     license: "MIT",
-    repo: "onnxmodelzoo/version-RFB-320",
-    revision: "7b39f4c2f9b1c6d2c3a4b5d6e7f8091a2b3c4d5e",
-    filePath: "onnx/version-RFB-320.onnx",
+    repo: "Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB",
+    revision: "dffdddda9794a50607cba8f318507a28c1c27cab",
+    filePath: "models/onnx/version-RFB-320.onnx",
     file: {
-      size: 1272295,
-      sha256: "d649d27345256f8f545c1765f17c1762949c367c6a105c02c27a3b42a5967f12",
+      size: 1270727,
+      sha256: "34cd7e60aeff28744c657de7a3dc64e872d506741de66987f3426f2b79f88017",
     },
     inputWidth: 320,
     inputHeight: 240,
@@ -1011,7 +1014,7 @@ export const OPT_IN_FACE_DETECTOR_PINS: Readonly<
     optInOnly: true,
     rendererWorkerOnly: true,
     ramOnly: true,
-    verifiedUpstreamPin: false,
+    verifiedUpstreamPin: true,
   },
   "blazeface-short-range": {
     id: "blazeface-short-range",
