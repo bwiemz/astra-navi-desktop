@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
-import { DaemonIpcClient, DaemonIpcServer, type DaemonIpcEvent } from "../src/daemon/ipcServer.ts";
+import {
+  DaemonIpcClient,
+  DaemonIpcServer,
+  type DaemonIpcEvent,
+  type DaemonRpcHandler,
+} from "../src/daemon/ipcServer.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -30,8 +35,14 @@ const HEALTHY = {
   subsystems: {},
 };
 
-/** A daemon's IPC server on `socketPath`, which can be restarted in place. */
-async function daemonAt(dir: string): Promise<{
+/**
+ * A daemon's IPC server on `socketPath`, which can be restarted in place. `more` adds handlers,
+ * given the server running when they are called.
+ */
+async function daemonAt(
+  dir: string,
+  more?: (server: () => DaemonIpcServer) => Record<string, DaemonRpcHandler>,
+): Promise<{
   socketPath: string;
   tokenFile: string;
   server: () => DaemonIpcServer;
@@ -43,17 +54,7 @@ async function daemonAt(dir: string): Promise<{
     new DaemonIpcServer({
       socketPath,
       tokenFile,
-      handlers: {
-        health: () => HEALTHY,
-        ping: () => ({ ok: true }),
-        // A call whose work the daemon announces as it runs, as a hold or a status change is:
-        // the broadcast goes out before the answer. It also says whether, by then, the daemon
-        // could put a question to the desktop.
-        announce: () => {
-          current.broadcastEvent("status:changed", { by: "announce" });
-          return { ok: true, desktopTakesQuestions: current.hasReverseRpcClient() };
-        },
-      },
+      handlers: { health: () => HEALTHY, ping: () => ({ ok: true }), ...more?.(() => current) },
     });
   let current = make();
   await current.start();
@@ -151,7 +152,15 @@ describe("an attached desktop whose link to the daemon dropped", () => {
   it(
     "hears what the daemon announces while running the very call that reconnects it",
     async () => {
-      const daemon = await daemonAt(await tempDir());
+      // A call whose work the daemon announces as it runs, as a hold or a status change is: the
+      // broadcast goes out before the answer. It also says whether, by then, the daemon could
+      // put a question to the desktop.
+      const daemon = await daemonAt(await tempDir(), (server) => ({
+        announce: () => {
+          server().broadcastEvent("status:changed", { by: "announce" });
+          return { ok: true, desktopTakesQuestions: server().hasReverseRpcClient() };
+        },
+      }));
       let ipc: DaemonIpcClient | undefined;
       const client = new AttachedDaemonClient({
         socketPath: daemon.socketPath,
