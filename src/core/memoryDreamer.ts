@@ -31,6 +31,7 @@ import {
 import type { OpenLoopTracker } from "./openLoops.ts";
 import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
+import { verifyMemoryWriteEntailment } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
@@ -489,6 +490,7 @@ export function extractOwnerTriplesFromTurn(
     if (!field || value.length < 2 || value.length > 80) return;
     if (field === "owner_rules" || field === "owner_rule") return;
     if (withoutSecrets(value) !== value) return;
+    if (!verifyMemoryWriteEntailment(value, rawSaid).entailed) return;
     const text = textBuilder(value);
     if (detectMemoryPoisoning(text, [field, value]).poisoned) return;
     if (

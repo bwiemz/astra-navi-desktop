@@ -26,6 +26,15 @@ import {
   type GrantRevokeAllResult,
   type IssueCapabilityGrantInput,
 } from "./capabilityGrants.ts";
+import {
+  enforceOutcomeSpeechHonesty,
+  OutcomeLedger,
+  outcomePromptDirective,
+} from "./characterState.ts";
+import {
+  buildToolReceiptsFromCalls,
+  CpuSpanVerifier,
+} from "./runtimeTruth.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
@@ -950,6 +959,7 @@ export class Brain {
           VOICE_MARK,
           EARLIER_MARK,
           FORM_MARK,
+          "[Verified Outcome Ledger",
           // "[deck_log] AI-chan closed Kate." A tool's name in brackets is her writing
           // out a call she did not make.
           ...Object.values(TOOLS).map((name) => `[${name}]`),
@@ -3076,8 +3086,29 @@ export class Brain {
           }
           throw error;
         }
+        let stepSystem = effectiveSystem;
+        let injectedLedgerDirective = false;
+        if (ctx.step > 0 && ctx.kind === "prompt" && this.tracedCalls.length > 0) {
+          const ledger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+          const summary = ledger.summarize();
+          // Only mutate the system prompt when a risky outcome exists (drafted-only, failed,
+          // unverified, or cancelled); on clean succeeding tool steps keep `wire[0]` untouched
+          // so llama-server preserves its slot-0 KV prefix cache.
+          if (
+            summary.hasDraftedOnly ||
+            summary.hasFailures ||
+            summary.executedUnverified.length > 0 ||
+            summary.cancelled.length > 0
+          ) {
+            const directive = outcomePromptDirective(ledger);
+            if (directive.length > 0 && !stepSystem.includes(directive)) {
+              stepSystem = `${stepSystem}\n\n${directive}`;
+              injectedLedgerDirective = true;
+            }
+          }
+        }
         if (!targetLeavesMachine) {
-          return {};
+          return injectedLedgerDirective ? { systemPrompt: stepSystem } : {};
         }
         // Allowed and consented: this step's prompt now goes, its attempt written first (if
         // that cannot be written, nothing goes).
@@ -3105,7 +3136,7 @@ export class Brain {
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         return {
-          systemPrompt: scrub(effectiveSystem),
+          systemPrompt: scrub(stepSystem),
           scrubText: scrub,
         };
       };
@@ -3195,9 +3226,63 @@ export class Brain {
       });
       const promptWallMs = Date.now() - promptBegan;
       // What she wrote after her last tool call is still being held back, in case it
-      // was thinking that slipped out. She has finished: let it go now, so that the
-      // checks below read the whole of what she said and not only the part before it.
-      if (!signal.aborted) this.moodStream.flush();
+      // was thinking that slipped out OR an ungrounded action claim. Apply pre-flush
+      // outcome & receipt verification BEFORE releasing held text so UI/TTS never emit
+      // unverified claims first.
+      const turnReceipts =
+        !signal.aborted && this.tracedCalls.length > 0
+          ? buildToolReceiptsFromCalls(this.tracedCalls)
+          : [];
+      const preFlushVerifier = new CpuSpanVerifier();
+      let preFlushCaution: string | null = null;
+      let preFlushGuarded = false;
+      let ranPreFlushTransform = false;
+      if (!signal.aborted) {
+        if (!message.event && this.tracedCalls.length > 0) {
+          const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+          this.moodStream.flush((heldPostToolText) => {
+            ranPreFlushTransform = true;
+            const outcomeGuard = enforceOutcomeSpeechHonesty(heldPostToolText, preLedger);
+            let guarded = outcomeGuard.replyText;
+            if (outcomeGuard.guarded) {
+              preFlushGuarded = true;
+              if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
+            }
+            const spanCheck = preFlushVerifier.verifySync(guarded, turnReceipts);
+            if (!spanCheck.verified) {
+              preFlushGuarded = true;
+              if (spanCheck.guardedReply) guarded = spanCheck.guardedReply;
+              if (!preFlushCaution && spanCheck.cautionNotice) {
+                preFlushCaution = spanCheck.cautionNotice;
+              }
+            }
+            return guarded;
+          });
+        } else {
+          this.moodStream.flush();
+        }
+      }
+      // Fallback: if MoodStream released early (e.g. `</think>` or >= 600 chars) so
+      // `transformWatched` was skipped, still run `CpuSpanVerifier.verifySync` on `this.replyText`.
+      if (
+        !signal.aborted &&
+        !message.event &&
+        this.tracedCalls.length > 0 &&
+        !ranPreFlushTransform &&
+        this.replyText.trim().length > 0
+      ) {
+        const spanCheck = preFlushVerifier.verifySync(this.replyText, turnReceipts);
+        if (!spanCheck.verified) {
+          preFlushGuarded = true;
+          if (spanCheck.guardedReply) this.replyText = spanCheck.guardedReply;
+          if (!preFlushCaution && spanCheck.cautionNotice) {
+            preFlushCaution = spanCheck.cautionNotice;
+          }
+        }
+      }
+      if (preFlushCaution && !signal.aborted) {
+        deps.emit({ type: "caution", message: preFlushCaution });
+      }
       // Follow-through: what she said is read against what was done while she said it
       // (see `followThrough.ts`), and what that calls for is carried out in order.
       const { followUps, falseClaim: checkFalseClaim } = await checkReply({
@@ -3237,7 +3322,7 @@ export class Brain {
           }
         },
       });
-      let falseClaim = checkFalseClaim;
+      let falseClaim = checkFalseClaim || preFlushGuarded;
       let honestyEvaluated = false;
       if (hookCtx && hookPipeline && !signal.aborted) {
         hookCtx.usedTools = this.turnTools.map((record) => record.tool);
@@ -3254,7 +3339,7 @@ export class Brain {
             this.replyText = afterPlan.guardedReplyText;
             falseClaim = true;
           }
-          if (afterPlan.cautionNotice) {
+          if (afterPlan.cautionNotice && !preFlushCaution) {
             deps.emit({ type: "caution", message: afterPlan.cautionNotice });
           }
         }
@@ -3284,7 +3369,7 @@ export class Brain {
           this.replyText = decision.guardedReplyText;
           falseClaim = true;
         }
-        if (decision.cautionNotice) {
+        if (decision.cautionNotice && !preFlushCaution) {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }
