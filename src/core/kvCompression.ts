@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+
 /**
  * H2.2 KV-Cache Compression, TurboQuant (`tq3_0`) / Expected Attention Capability Detection,
  * `-ctk`/`-ctv` Negotiation & EAGLE-3 / MTP Speculative Decoding CLI Flag Synthesis.
@@ -253,19 +255,33 @@ export function negotiateKvCachePlan(input: KvCacheNegotiationInput): KvCacheNeg
   };
 }
 
+function isSafeDraftModelGgufPath(rawPath: string | null): rawPath is string {
+  if (!rawPath) return false;
+  if (rawPath.startsWith("-")) return false;
+  for (let i = 0; i < rawPath.length; i += 1) {
+    const code = rawPath.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  const absolute = isAbsolute(rawPath) || /^[a-zA-Z]:[\\/]/.test(rawPath);
+  if (!absolute) return false;
+  if (!/\.gguf$/i.test(rawPath)) return false;
+  return true;
+}
+
 /**
  * Synthesizes verified speculative decoding CLI flags for `llama-server`:
  * - EAGLE-3: `--spec-type draft-eagle3 --spec-draft-n-max N -md <draftModelPath>`
  * - Native MTP: `--spec-type draft-mtp --spec-draft-n-max N -np 1 --cache-type-k-draft f16 --cache-type-v-draft f16`
  * - External draft: `-md <draftModelPath> --spec-draft-n-max N`
- * Always uses current upstream `--spec-draft-n-max` (never removed `--draft-max`).
+ * Always uses current upstream `--spec-draft-n-max` (never removed `--draft-max`) and validates
+ * `draftModelPath` strictly (absolute `.gguf`, no leading `-` or control characters).
  */
 export function resolveSpeculativeDecodingArgs(
   input: SpeculativeDecodingArgsInput,
 ): SpeculativeDecodingArgsResult {
   const caps = input.capabilities ?? null;
   const nMax = Math.min(8, Math.max(1, Math.trunc(input.draftTokens ?? 3)));
-  const draftPath = input.draftModelPath?.trim() || null;
+  const rawDraftPath = input.draftModelPath?.trim() || null;
 
   if (input.mode === "none") {
     return { activeMode: "none", cliArgs: [], reason: "Speculative decoding disabled." };
@@ -279,14 +295,15 @@ export function resolveSpeculativeDecodingArgs(
         reason: "EAGLE-3 (--spec-type draft-eagle3) is not advertised by this llama-server binary.",
       };
     }
-    if (!draftPath) {
+    if (!isSafeDraftModelGgufPath(rawDraftPath)) {
       return {
         activeMode: "none",
         cliArgs: [],
-        reason: "EAGLE-3 speculative decoding requires a verified local draftModelPath.",
+        reason:
+          "EAGLE-3 speculative decoding rejected invalid draftModelPath (must be an absolute .gguf path without leading '-' or control characters).",
       };
     }
-    const args = ["--spec-type", "draft-eagle3", "-md", draftPath];
+    const args = ["--spec-type", "draft-eagle3", "-md", rawDraftPath];
     if (!caps || caps.supportsSpecDraftNMax !== false) {
       args.push("--spec-draft-n-max", String(nMax));
     }
@@ -318,14 +335,15 @@ export function resolveSpeculativeDecodingArgs(
     };
   }
 
-  if (!draftPath) {
+  if (!isSafeDraftModelGgufPath(rawDraftPath)) {
     return {
       activeMode: "none",
       cliArgs: [],
-      reason: "External draft speculative decoding requires a local draftModelPath.",
+      reason:
+        "External draft speculative decoding rejected invalid draftModelPath (must be an absolute .gguf path without leading '-' or control characters).",
     };
   }
-  const args = ["-md", draftPath];
+  const args = ["-md", rawDraftPath];
   if (!caps || caps.supportsSpecDraftNMax !== false) {
     args.push("--spec-draft-n-max", String(nMax));
   }

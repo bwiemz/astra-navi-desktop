@@ -241,6 +241,18 @@ describe("H2.2 Tier-1 Streaming n_probs Span Entropy & Tier-2 Conditional KLE", 
     expect(abstained.shouldAbstain).toBe(true);
     expect(abstained.marker).toBe(CONFIDENCE_ABSTAIN_MARKER);
     expect(abstained.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
+
+    // Regression #349.1: 100%-accurate small calibration set (8/8 clean @ alpha=0.10 or 10/10 @ 0.05)
+    // MUST preserve quantileTau instead of collapsing to threshold=0.05 (100% abstention)!
+    const perfectTen = [0.1, 0.14, 0.18, 0.22, 0.25, 0.29, 0.31, 0.34, 0.38, 0.42].map((u, i) => ({
+      id: `perf-${i}`,
+      modelTier: "9B" as const,
+      uncertaintyScore: u,
+      isError: false,
+    }));
+    const perfectProfile = calibrateConformalThreshold(perfectTen, { modelTier: "9B", alpha: 0.05 });
+    expect(perfectProfile.threshold).toBeCloseTo(0.42, 3);
+    expect(perfectProfile.empiricalAbstentionRate).toBe(0);
   });
 });
 
@@ -319,6 +331,15 @@ describe("H2.2 Custom llama.cpp Hidden-State Probe Client, Graceful Stock Fallba
     expect(stockEval.mode).toBe("stock_fallback");
     expect(stockEval.sepScore).toBeNull();
     expect(stockEval.uncertainty).toBeGreaterThan(0.5);
+
+    // Regression #349.3: oversized (>64 KiB) probe response MUST abort stream and fall back cleanly
+    const oversized = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(`{"padding":"${"x".repeat(80_000)}"}`);
+    });
+    const oversizedClient = new LlamaHiddenStateProbeClient({ baseUrl: oversized.url });
+    const oversizedTelemetry = await oversizedClient.fetchLastGenerationProbe();
+    expect(oversizedTelemetry).toBeNull();
 
     // 3. Full TurnHookPipeline integration (Strict Verified Mode abstains uncertain reply, admits confident reply)
     const calStore = new ConformalCalibrationStore();
@@ -445,6 +466,25 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
       "4",
     ]);
     expect(eagleArgs.cliArgs).not.toContain("--draft-max");
+
+    // Regression #349.2: reject CLI flag injection / relative / non-gguf draftModelPath fail-closed
+    for (const badPath of ["--host", "-m", "relative/draft.gguf", "/models/evil.sh", "/models/a\n--host.gguf"]) {
+      const badEagle = resolveSpeculativeDecodingArgs({
+        mode: "eagle3",
+        draftModelPath: badPath,
+        capabilities: caps,
+      });
+      expect(badEagle.activeMode).toBe("none");
+      expect(badEagle.cliArgs).toHaveLength(0);
+
+      const badExt = resolveSpeculativeDecodingArgs({
+        mode: "external_draft",
+        draftModelPath: badPath,
+        capabilities: caps,
+      });
+      expect(badExt.activeMode).toBe("none");
+      expect(badExt.cliArgs).toHaveLength(0);
+    }
 
     const mtpArgs = resolveSpeculativeDecodingArgs({
       mode: "mtp",

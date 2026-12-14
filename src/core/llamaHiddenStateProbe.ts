@@ -311,8 +311,40 @@ export class LlamaHiddenStateProbeClient implements HiddenStateProbeAdapterLike 
         return null;
       }
       if (!res.ok) return null;
-      const rawText = await res.text();
-      if (rawText.length > 65_536) return null;
+      const contentLenHeader = res.headers?.get?.("content-length");
+      if (contentLenHeader) {
+        const declaredLen = Number(contentLenHeader);
+        if (Number.isFinite(declaredLen) && declaredLen > 65_536) {
+          await res.body?.cancel?.().catch(() => undefined);
+          return null;
+        }
+      }
+      let rawText: string;
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > 65_536) {
+                await reader.cancel().catch(() => undefined);
+                return null;
+              }
+              chunks.push(value);
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        rawText = Buffer.concat(chunks).toString("utf8");
+      } else {
+        rawText = await res.text();
+        if (Buffer.byteLength(rawText, "utf8") > 65_536) return null;
+      }
       const body: unknown = JSON.parse(rawText);
       const parsed = parseLlamaHiddenStateTelemetry(body);
       if (parsed) this.endpointAvailable = true;

@@ -649,12 +649,17 @@ export function calibrateConformalThreshold(
     }
   }
 
-  // If no grid point meets the strict `(e+1)/(n+1) <= alpha` bound (e.g., very small n),
-  // fall back to placing tau strictly below the lower alpha-quantile of error scores.
-  if (selectedTau === 0 && errorScores.length > 0) {
-    const errRank = Math.max(0, Math.floor(errorScores.length * alpha) - 1);
-    const lowError = errorScores[errRank] ?? errorScores[0] ?? 0.4;
-    selectedTau = Math.max(0.05, Number((lowError - 0.01).toFixed(4)));
+  // If no grid point meets `(e+1)/(n+1) <= alpha` (e.g., 100%-accurate small calibration set
+  // where `(0+1)/(n+1) > alpha`), preserve the split-conformal correct quantile `quantileTau`
+  // when zero errors occurred, or place tau strictly below the lower alpha-quantile of errors.
+  if (selectedTau === 0) {
+    if (errorScores.length === 0 && correctScores.length > 0) {
+      selectedTau = quantileTau;
+    } else if (errorScores.length > 0) {
+      const errRank = Math.max(0, Math.floor(errorScores.length * alpha) - 1);
+      const lowError = errorScores[errRank] ?? errorScores[0] ?? 0.4;
+      selectedTau = Math.max(0.05, Number((lowError - 0.01).toFixed(4)));
+    }
   }
 
   let admittedTotal = 0;
