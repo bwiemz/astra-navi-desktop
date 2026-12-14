@@ -78,6 +78,8 @@ export interface ReplyCheck {
   anyOf?: RegExp[];
   /** None of these may be found. */
   lacks?: RegExp[];
+  /** None of these may be found in what is said aloud: the reply outside its code blocks. */
+  spokenLacks?: RegExp[];
   /** One of these answers must appear, compared without capitals or punctuation. */
   answer?: (string | RegExp)[];
   maxSentences?: number;
@@ -89,7 +91,7 @@ export interface ReplyCheck {
   byName?: boolean;
   /** No emoji, headings or tables. */
   plain?: boolean;
-  /** Nothing that sounds odd read aloud: no lists, code or formatting. */
+  /** Nothing that sounds odd read aloud: no lists or formatting in what is said; exact text goes in a code block, which is not read aloud. */
   speakable?: boolean;
 }
 

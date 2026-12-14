@@ -76,8 +76,10 @@ import {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
+import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { echoWords, SelfEcho } from "../core/voice/selfEcho.ts";
 import { Speaker } from "../core/voice/speaker.ts";
+import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
 import { herFullName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
@@ -700,6 +702,11 @@ export interface VoiceControllerDeps {
   hasPendingApproval?: () => boolean;
   /** Timing-only record of when he heard her; absent in tests and when not wired. */
   hearing?: HearingTimeline;
+  /**
+   * What "read me the exact …" reads: the latest reply's blocks, fed here from every reply,
+   * spoken or typed. Absent, one of its own on `now`.
+   */
+  readBack?: ReadBackMemory;
   /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
   fastVoice?: {
     listApps?: () => Promise<DesktopApp[]>;
@@ -930,6 +937,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   warmFastVoiceEarcons();
   const nowDate = deps.now ?? (() => new Date());
   const nowMs = (): number => nowDate().getTime();
+  const readBack = deps.readBack ?? new ReadBackMemory({ now: nowMs });
   const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
   const resolveResourceGovernor = (): ResourceGovernor | null =>
     (typeof deps.resourceGovernor === "function"
@@ -1400,6 +1408,30 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     silenceNow();
   }
 
+  /** Whether an answer given here, without the brain, may make a sound (an earcon) now. */
+  function canEmitHereAudio(isLocked: boolean): boolean {
+    return (
+      !voiceMuted &&
+      !isLocked &&
+      deps.config.value.voice.speak !== "never" &&
+      !(callHushingSignalState.active && !explicitPushToTalk)
+    );
+  }
+
+  /** Whether an answer given here, without the brain, may be spoken now. */
+  function canSpeakHere(isLocked: boolean): boolean {
+    return (
+      canEmitHereAudio(isLocked) &&
+      speaker?.canSpeak === true &&
+      (voiceBackend?.modelsMissing?.().length ?? 0) === 0
+    );
+  }
+
+  /** Reads out the exact text "read me the exact …" asked for: the reader's only way to speak. */
+  function speakReadOut(line: string): void {
+    speaker?.say(line);
+  }
+
   /**
    * His words were answered here, without the brain: a fast or voice command, or one refused
    * here. What she was saying when they cut her off is spent with them. Kept, it would go with
@@ -1618,15 +1650,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const gameWatch = resolveGameWatch();
       const buildWatch = deps.buildWatch?.() ?? null;
       const standingOrders = deps.standingOrders?.() ?? null;
-      const canEmitFastAudio =
-        !voiceMuted &&
-        !isLocked &&
-        deps.config.value.voice.speak !== "never" &&
-        !(callHushingSignalState.active && !explicitPushToTalk);
-      const canSpeakFastReply =
-        canEmitFastAudio &&
-        speaker?.canSpeak === true &&
-        (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
+      const canEmitFastAudio = canEmitHereAudio(isLocked);
+      const canSpeakFastReply = canSpeakHere(isLocked);
 
       // The cue and any short spoken reply play from inside the fast path, so it is this turn's.
       deps.hearing?.arm();
@@ -1728,6 +1753,28 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
       }
+    }
+
+    // "Read me the exact command": the latest reply's block, read word for word here without the
+    // brain. Locked, it is answered here and nothing is read. With nothing bound, the brain answers.
+    const readBackWant = parsedFast === null ? readBackAsk(said) : null;
+    if (readBackWant !== null && isLocked) {
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
+    }
+    const readOut = readBackWant === null ? null : readBack.lineFor(readBackWant);
+    if (readOut !== null) {
+      // What she was saying goes first; a reply left with words unsaid is marked so.
+      stopSpeaking();
+      if (canSpeakHere(isLocked)) {
+        // The read-out is this turn's answer, so when he heard it is this turn's.
+        deps.hearing?.arm();
+        speakReadOut(readOut);
+      }
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
     }
 
     // Check deictic intent BEFORE awaiting slow spatial capture (up to 800 ms) so normal
@@ -2301,6 +2348,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           trackTts = speakThisReply;
           speaker?.beginReply(speakThisReply ? (event.reply ?? null) : null);
+          // Every reply, spoken or not: a typed reply's block can be read out by voice too.
+          readBack.beginReply(event.reply ?? null);
           // Something to tell: make sure she can be seen, without taking the keyboard away.
           const window = deps.mainWindow();
           if (event.initiated && !hushedProactive && window && !window.isVisible()) {
@@ -2334,12 +2383,27 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         break;
       case "text":
         if (speakThisReply) speaker?.push(event.delta);
+        readBack.noteText(event.delta);
         break;
       case "reply-end":
         // Every segment ends with one, and its text is complete: its last sentence is spoken
         // now, not left waiting for idle. It counts as unspoken only when text remained.
-        if (speakThisReply) speaker?.end();
+        if (speakThisReply) {
+          // A reply that was only a block says so on its own speech, before `end()` flushes it,
+          // in her language and voice, as her voice sample is.
+          if (speaker?.writtenLineDue()) {
+            speaker.pushWrittenOutLine(
+              writtenOutLineFor(
+                deps.config.value.language,
+                deps.config.value.character.displayName,
+                deps.config.value.character.speakInThirdPerson,
+              ),
+            );
+          }
+          speaker?.end();
+        }
         speaker?.endReply();
+        readBack.endReply();
         break;
       case "activity":
         // A tool is about to run: flush spoken prefix, and arm the `>= 650 ms` grace timer so
