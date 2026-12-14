@@ -703,9 +703,11 @@ From the fix wave (after the final review):
   transcriber, so a rebuild of either would not touch it. A fault in her own code behind any tool, one with a target
   included, is recorded as `needs_code_fix` (once per tool per 24 h), and the tool's target is probed as well.
 - **Every step ends.** A fix step has a limit: 10 min (twice the longest wait between tries), 60 min for the brain's
-  steps that may download. Past it the try counts as failed, and the step gets a minute to let go. If it still runs,
-  the job gives up with "A repair step did not finish", and the GPU lock is let go, so the lock is held at most the
-  limit plus a minute. A check past its own limit is treated the same. A rebuild that waits for its part to fall quiet
+  steps that may download. Past it the try counts as failed, the step is asked to stop, and it gets a minute to let
+  go. If it still runs, the job gives up with "A repair step did not finish". On every path, a stop and a give-up
+  included, a step's GPU lock goes back when the step lets go or at its limit plus a minute, whichever comes first, so
+  nothing loads over a step that may still run and the lock is never held longer. A stopped job's step is asked to
+  stop as well. A check past its own limit is treated the same. A rebuild that waits for its part to fall quiet
   waits at most 5 min. A part still in use then is not cut off: the step is skipped, and a part in use at the gate for
   that long ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card and
   safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).

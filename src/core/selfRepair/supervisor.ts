@@ -617,6 +617,20 @@ export class RepairSupervisor {
   }
 
   /**
+   * The bound on a step's GPU lock, whatever becomes of the job (NB1): it goes back when `work`
+   * settles, or `limitMs + STUCK_SETTLE_MS` after the step began, whichever comes first. Until
+   * then a stopped job's step still holds it, so nothing new loads over a step still running.
+   */
+  private boundLease(lease: Lease, work: Promise<unknown>, limitMs: number): void {
+    const settled = new AbortController();
+    const free = (): void => settled.abort();
+    work.then(free, free);
+    // A stopped supervisor starts nothing new, so its stop lets the lock go as well.
+    const until = AbortSignal.any([settled.signal, this.stopCtl.signal]);
+    void this.opts.clock.sleep(limitMs + STUCK_SETTLE_MS, until).then(() => lease.release());
+  }
+
+  /**
    * True when `work` settles within `STUCK_SETTLE_MS`, false when it is still running then, null
    * when the job's signal aborts first. Never awaits `work` past that.
    */
@@ -882,27 +896,32 @@ export class RepairSupervisor {
       await end("interrupted", null);
       return "cancelled";
     }
+    // The step's own signal (NB6): aborted at its limit, when the job stops, and when the step is
+    // over, so a fix that honours it stops; the job's signal alone is never aborted by a limit.
+    const stepCtl = new AbortController();
+    const stopStep = (): void => stepCtl.abort();
+    signal.addEventListener("abort", stopStep, { once: true });
+    if (signal.aborted) stepCtl.abort();
+    const stepSignal = stepCtl.signal;
     // Read again by a fix that waited inside its own run (T11): what held at the gate may not now.
     const gates = async (): Promise<boolean> => {
-      if (signal.aborted) return false;
+      if (stepSignal.aborted) return false;
       if (target.voiceOrHearing === true && this.isHeldNow()) return false;
       if (step.fix.gpu && !(await this.opts.gpuFree())) return false;
-      return (await this.readSafeMode(signal)) === false;
+      return (await this.readSafeMode(stepSignal)) === false;
     };
     const fixTimer = new AbortController();
+    const limitMs = step.fix.timeoutMs ?? FIX_TIMEOUT_MS;
     try {
-      const runPromise = (async () => step.fix.run(signal, gates))();
-      // The GPU lock goes back when the fix itself has let go, aborted or not, or when the job
-      // stops waiting for a fix stuck past its limit.
+      const runPromise = (async () => step.fix.run(stepSignal, gates))();
+      // The GPU lock goes back when the fix itself has let go, aborted or not, or at its limit
+      // plus the settle minute, whether the job runs on, gives up or is stopped (NB1).
       lease.handedOff = true;
-      const free = (): void => lease.release();
-      runPromise.then(free, free);
+      this.boundLease(lease, runPromise, limitMs);
       const ran = await raceAbort(
         Promise.race([
           runPromise.then(() => "ran" as const),
-          clock
-            .sleep(step.fix.timeoutMs ?? FIX_TIMEOUT_MS, fixTimer.signal)
-            .then(() => "timed-out" as const),
+          clock.sleep(limitMs, fixTimer.signal).then(() => "timed-out" as const),
         ]),
         signal,
       );
@@ -911,7 +930,9 @@ export class RepairSupervisor {
         return "cancelled";
       }
       if (ran.value === "timed-out") {
-        // A hung load, synth or transcribe: the try failed at its limit (I5).
+        // A hung load, synth or transcribe: the try failed at its limit (I5), and it is asked to
+        // stop (NB6).
+        stepCtl.abort();
         await end("failed", null);
         const letGo = await this.settlesWithin(runPromise, signal);
         if (letGo === null) return "cancelled";
@@ -933,6 +954,9 @@ export class RepairSupervisor {
       return "failed";
     } finally {
       fixTimer.abort();
+      // The step is over for the job, whatever the path: a fix still running is asked to stop.
+      signal.removeEventListener("abort", stopStep);
+      stepCtl.abort();
     }
 
     const verifyLease = await this.enter(target, signal, {
@@ -963,8 +987,9 @@ export class RepairSupervisor {
       what: "verify threw",
       detail: messageOf(error),
     }));
-    // Never settles with an error, so the GPU lock always goes back.
-    void verifyPromise.then(() => verifyLease.release());
+    // Never settles with an error; the GPU lock goes back then, or at the check's limit plus the
+    // settle minute, even if the job is stopped meanwhile (NB1).
+    this.boundLease(verifyLease, verifyPromise, target.verifyTimeoutMs);
     try {
       const winner = await Promise.race([
         verifyPromise.then((value) => ({ timedOut: false as const, value })),

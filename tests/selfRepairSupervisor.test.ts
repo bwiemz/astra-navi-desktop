@@ -653,10 +653,10 @@ describe("every step ends (I5)", () => {
 
     await clock.advance(STUCK_SETTLE_MS);
     expect(await job).toBe("gave_up");
-    expect(outcomes[0]).toMatchObject({ outcome: "gave_up", detail: STUCK_NOTE });
-    expect(spokenReport(outcomes[0] as RepairJob, "my brain")).toMatch(
-      /I tried 1 fix over 11 minutes/,
-    );
+    // The lock goes back in the same instant, so the other part's job may end first.
+    const brain = outcomes.find((j) => j.target === "brain");
+    expect(brain).toMatchObject({ outcome: "gave_up", detail: STUCK_NOTE });
+    expect(spokenReport(brain as RepairJob, "my brain")).toMatch(/I tried 1 fix over 11 minutes/);
     expect(await drive(clock, other)).toBe("fixed");
     expect(otherRanAt).toBe(start + FIX_TIMEOUT_MS + STUCK_SETTLE_MS);
   });
@@ -790,6 +790,157 @@ describe("every step ends (I5)", () => {
     expect(await drive(clock, job)).toBe("cancelled");
     expect(v.rebuilds).toBe(1);
     expect(outcomes[0]?.detail).toBe("Repairs are paused in safe mode.");
+  });
+});
+
+describe("a stopped or timed-out step lets the GPU lock go, and is asked to stop (NB1, NB6)", () => {
+  const VOICE_SIG = { target: "voice:daemon", errorClass: "exit" } as const;
+
+  /** A second part on the same host whose one GPU step records when it ran. */
+  function laterGpuPart(clock: FakeRepairClock): RepairTarget & { ranAt: number | null } {
+    const part = {
+      ...makeTarget([], always),
+      id: { kind: "voice", host: "daemon" } as const,
+      ranAt: null as number | null,
+    };
+    part.fixes = () => [
+      fix("rebuild", { gpu: true }, () => {
+        part.ranAt = clock.now();
+        return Promise.resolve();
+      }),
+    ];
+    return part;
+  }
+
+  /** A GPU step that never ends and ignores its signal; `started` settles once it runs. */
+  function hungGpuFix(over: Partial<RepairFix> = {}): {
+    step: RepairFix;
+    started: Promise<AbortSignal>;
+  } {
+    let began: (signal: AbortSignal) => void = () => undefined;
+    const started = new Promise<AbortSignal>((resolve) => {
+      began = resolve;
+    });
+    const step = fix("reload", {
+      gpu: true,
+      ...over,
+      run: (signal) => {
+        began(signal);
+        return new Promise<void>(() => undefined);
+      },
+    });
+    return { step, started };
+  }
+
+  it("a stop during a hung step frees the lock at its limit plus a minute, and a later GPU job runs", async () => {
+    const { sup, clock } = setup();
+    const { step, started } = hungGpuFix();
+    sup.addTarget(makeTarget([step], always));
+    const later = laterGpuPart(clock);
+    sup.addTarget(later);
+    const start = clock.now();
+    const job = sup.runJob("brain", SIG, "h");
+    await started;
+    // He stops the stuck reload, then a repair of another part on this host wants the card.
+    sup.cancel("brain");
+    expect(await job).toBe("cancelled");
+    const other = sup.runJob("voice:daemon", VOICE_SIG, "h");
+    await clock.advance(FIX_TIMEOUT_MS + STUCK_SETTLE_MS - 1);
+    // Held while the stopped load may still run: nothing loads over it.
+    expect(later.ranAt).toBeNull();
+    await clock.advance(1);
+    expect(await drive(clock, other)).toBe("fixed");
+    expect(later.ranAt).toBe(start + FIX_TIMEOUT_MS + STUCK_SETTLE_MS);
+  });
+
+  it("a stop in the settle minute frees the lock at the same bound, not later", async () => {
+    const { sup, clock, journal } = setup();
+    const { step, started } = hungGpuFix();
+    sup.addTarget(makeTarget([step], always));
+    const later = laterGpuPart(clock);
+    sup.addTarget(later);
+    const start = clock.now();
+    const job = sup.runJob("brain", SIG, "h");
+    await started;
+    await clock.advance(FIX_TIMEOUT_MS);
+    await journal.recorded(isEnd);
+    await clock.advance(STUCK_SETTLE_MS / 2);
+    sup.cancel("brain");
+    expect(await job).toBe("cancelled");
+    const other = sup.runJob("voice:daemon", VOICE_SIG, "h");
+    expect(await drive(clock, other, 1_000)).toBe("fixed");
+    expect(later.ranAt).toBe(start + FIX_TIMEOUT_MS + STUCK_SETTLE_MS);
+  });
+
+  it("a stop during a hung GPU check frees the lock at the check's limit plus a minute", async () => {
+    const { sup, clock } = setup();
+    let checking: () => void = () => undefined;
+    const checkStarted = new Promise<void>((resolve) => {
+      checking = resolve;
+    });
+    const t = makeTarget(
+      [fix("a")],
+      () => {
+        checking();
+        return new Promise(() => undefined);
+      },
+      1_000,
+    );
+    t.verifyUsesGpu = true;
+    sup.addTarget(t);
+    const later = laterGpuPart(clock);
+    sup.addTarget(later);
+    const job = sup.runJob("brain", SIG, "h");
+    await checkStarted;
+    const checkAt = clock.now();
+    sup.cancel("brain");
+    expect(await job).toBe("cancelled");
+    const other = sup.runJob("voice:daemon", VOICE_SIG, "h");
+    await clock.advance(1_000 + STUCK_SETTLE_MS - 1);
+    expect(later.ranAt).toBeNull();
+    expect(await drive(clock, other, 1)).toBe("fixed");
+    expect(later.ranAt).toBe(checkAt + 1_000 + STUCK_SETTLE_MS);
+  });
+
+  it("the step's own signal is aborted at its limit, while the job runs on", async () => {
+    const { sup, clock, journal } = setup();
+    const { step, started } = hungGpuFix({ gpu: false, timeoutMs: 1_000 });
+    sup.addTarget(makeTarget([step], always));
+    const job = sup.runJob("brain", SIG, "h");
+    const stepSignal = await started;
+    expect(stepSignal.aborted).toBe(false);
+    await clock.advance(1_000);
+    await journal.recorded(isEnd);
+    expect(stepSignal.aborted).toBe(true);
+    await clock.advance(STUCK_SETTLE_MS);
+    // The job ran on past the step's abort to its own report.
+    expect(await job).toBe("gave_up");
+  });
+
+  it("a step that honours its signal stops at the limit, and the next step runs at once", async () => {
+    const { sup, clock, journal } = setup();
+    const t = makeTarget(
+      [
+        fix("download", {
+          gpu: true,
+          timeoutMs: 1_000,
+          run: (signal) =>
+            new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve());
+            }),
+        }),
+        fix("next", { gpu: true }),
+      ],
+      always,
+    );
+    sup.addTarget(t);
+    const start = clock.now();
+    const job = sup.runJob("brain", SIG, "h");
+    await journal.recorded((r) => r.t === "attempt-start");
+    await clock.advance(1_000);
+    expect(await job).toBe("fixed");
+    expect(fixOrder(journal)).toEqual(["download", "next"]);
+    expect(journal.records.at(-1)?.at).toBe(start + 1_000);
   });
 });
 
