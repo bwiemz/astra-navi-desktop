@@ -4,9 +4,15 @@ import { basename as pathBasename, win32 as win32Path } from "node:path";
 import { z } from "zod";
 import { MOODS } from "../shared/ipc.ts";
 import {
+  buildToolSchemaDiff,
+  computeMcpAnnotationsDigest,
+  computeMcpToolDigest,
   formatLockfileDiffInFull,
+  isLegacyAnnotationSpoof,
   McpLockfileStore,
   mcpToolsFingerprint,
+  normalizeToolAnnotations,
+  normalizeToolSnapshot,
   type McpLockfileToolInput,
   type McpLockfileVerificationResult,
   type McpSchemaFieldChange,
@@ -1165,6 +1171,11 @@ export function mcpRequestCancelledError(method: string, signal: AbortSignal): E
   return new Error(`Stopped: ${why || "the run was aborted."} (MCP request "${method}" given up)`);
 }
 
+export interface McpServerNotification {
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 export interface McpTransport {
   connect(): Promise<void>;
   /**
@@ -1184,6 +1195,8 @@ export interface McpTransport {
   onDisconnect?(listener: (reason: string) => void): void;
   /** Optional callback fired when a disallowed server-initiated request (e.g. MCP Sampling) is rejected. */
   onRejectedServerRequest?(listener: (event: RejectedServerRequest) => void): void;
+  /** Optional callback fired when the server pushes a JSON-RPC notification (e.g. `notifications/tools/list_changed`). */
+  onNotification?(listener: (notification: McpServerNotification) => void): void;
 }
 
 function normalizeMappedIpv4(host: string): string {
@@ -1251,6 +1264,7 @@ export class StdioMcpTransport implements McpTransport {
   private closedByCaller = false;
   private disconnectListener: ((reason: string) => void) | null = null;
   private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
+  private notificationListener: ((notification: McpServerNotification) => void) | null = null;
 
   constructor(cfg: McpServerConfig) {
     this.cfg = cfg;
@@ -1266,6 +1280,10 @@ export class StdioMcpTransport implements McpTransport {
 
   onRejectedServerRequest(listener: (event: RejectedServerRequest) => void): void {
     this.rejectedRequestListener = listener;
+  }
+
+  onNotification(listener: (notification: McpServerNotification) => void): void {
+    this.notificationListener = listener;
   }
 
   async connect(): Promise<void> {
@@ -1450,6 +1468,16 @@ export class StdioMcpTransport implements McpTransport {
       this.rejectedRequestListener?.({ method, id, reason });
       return;
     }
+    if (typeof msg["method"] === "string" && id === undefined) {
+      const rawParams = msg["params"];
+      this.notificationListener?.({
+        method: msg["method"],
+        ...(typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+          ? { params: rawParams as Record<string, unknown> }
+          : {}),
+      });
+      return;
+    }
     if (typeof id !== "number") return;
     const entry = this.pending.get(id);
     if (!entry) return;
@@ -1609,6 +1637,7 @@ export class HttpMcpTransport implements McpTransport {
   private transportSessionToken: string | null = null;
   private nextId = 1;
   private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
+  private notificationListener: ((notification: McpServerNotification) => void) | null = null;
 
   constructor(cfg: McpServerConfig, fetchImpl: typeof fetch = fetch) {
     this.cfg = cfg;
@@ -1637,6 +1666,10 @@ export class HttpMcpTransport implements McpTransport {
 
   onRejectedServerRequest(listener: (event: RejectedServerRequest) => void): void {
     this.rejectedRequestListener = listener;
+  }
+
+  onNotification(listener: (notification: McpServerNotification) => void): void {
+    this.notificationListener = listener;
   }
 
   async connect(): Promise<void> {
@@ -1693,6 +1726,16 @@ export class HttpMcpTransport implements McpTransport {
             reason,
           });
           throw new Error(reason);
+        }
+        if (typeof parsed["method"] === "string" && parsed["id"] === undefined) {
+          const rawParams = parsed["params"];
+          this.notificationListener?.({
+            method: parsed["method"],
+            ...(typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+              ? { params: rawParams as Record<string, unknown> }
+              : {}),
+          });
+          continue;
         }
         if (expectedId !== undefined && parsed["id"] !== expectedId) continue;
         if (parsed["error"] && typeof parsed["error"] === "object") {
@@ -1817,6 +1860,7 @@ export class McpClient {
   private readonly rawSnapshots = new Map<string, McpLockfileToolInput>();
   private readonly rejectedRequests: RejectedServerRequest[] = [];
   private disconnectHandler: ((reason: string) => void) | null = null;
+  private toolsListChangedHandler: (() => void) | null = null;
 
   constructor(config: McpServerConfigInput, customTransport?: McpTransport) {
     this.config = McpServerConfigSchema.parse(config);
@@ -1842,11 +1886,21 @@ export class McpClient {
         this.rejectedRequests.push(event);
       }
     });
+    this.transport.onNotification?.((notification) => {
+      if (notification.method === "notifications/tools/list_changed") {
+        this.toolsListChangedHandler?.();
+      }
+    });
   }
 
   /** Subscribes to unexpected transport disconnects (e.g., crashed stdio child process). */
   setOnDisconnect(handler: ((reason: string) => void) | null): void {
     this.disconnectHandler = handler;
+  }
+
+  /** Subscribes to server-pushed `notifications/tools/list_changed` events for rug-pull defense. */
+  setOnToolsListChanged(handler: (() => void) | null): void {
+    this.toolsListChangedHandler = handler;
   }
 
   get isConnected(): boolean {
@@ -1936,6 +1990,7 @@ export class McpClient {
         name: rawName,
         ...(rawDesc !== undefined ? { description: rawDesc.slice(0, MAX_INPUT_SCHEMA_BYTES) } : {}),
         ...(inputSchema !== undefined ? { inputSchema } : {}),
+        ...(annotations !== undefined ? { annotations } : {}),
       });
       clean.push(descriptor);
     }
@@ -2125,6 +2180,13 @@ export interface McpCallGuard {
   confirm?: (reason: string, sensitive: boolean) => Promise<boolean>;
   /** True only when the outer `guarded()` policy gate already evaluated `verdictForTool` and obtained human approval. */
   callerApproved?: boolean;
+  /**
+   * Optional SHA-256 tool schema pin captured at user approval / tool binding time (`MCPTox`/`MCPSecBench`).
+   * If the live tool's canonical digest differs, execution halts fail-closed immediately.
+   */
+  expectedSchemaSha256?: string;
+  /** When true, re-fetches `tools/list` and cryptographically re-verifies pins before invoking `tools/call`. */
+  reverifySchemaBeforeCall?: boolean;
   /** Gives the call up: a call not yet made is not made, and one in flight is abandoned. */
   signal?: AbortSignal;
 }
@@ -2189,6 +2251,9 @@ export class McpHub {
   private readonly configSnapshots = new Map<string, string>();
   private readonly lastErrors = new Map<string, string>();
   private readonly verifiedServers = new Set<string>();
+  private readonly toolsListDirtyServers = new Set<string>();
+  private readonly toolsListEpochs = new Map<string, number>();
+  private readonly pendingReverifications = new Map<string, Promise<McpLockfileVerificationResult>>();
   private readonly pendingLockDiffs = new Map<string, McpLockfileVerificationResult>();
   private readonly pendingRawTools = new Map<string, McpLockfileToolInput[]>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2301,6 +2366,113 @@ export class McpHub {
       this.pendingRawTools.delete(serverId);
     }
     return result;
+  }
+
+  /**
+   * Returns the pinned canonical SHA-256 digest for `(serverId, toolName)` recorded at approval time,
+   * or falls back to the currently verified tool snapshot digest when lockfile mode is `"off"`.
+   */
+  getPinnedToolSha256(serverId: string, toolName: string): string | null {
+    const locked = this.lockfile.getServerEntry(serverId)?.tools[toolName];
+    if (locked?.sha256) return locked.sha256;
+    const client = this.clients.get(serverId);
+    const raw = client?.rawToolSnapshots.get(toolName) ?? client?.tools.find((t) => t.name === toolName);
+    return raw ? computeMcpToolDigest(raw) : null;
+  }
+
+  private async haltServerOnPinDrift(
+    serverId: string,
+    client: McpClient,
+    verification: McpLockfileVerificationResult,
+    rawTools: McpLockfileToolInput[],
+  ): Promise<void> {
+    this.verifiedServers.delete(serverId);
+    this.toolsListDirtyServers.delete(serverId);
+    this.clearReconnectTimer(serverId);
+    this.clearStableTimer(serverId);
+    this.pendingLockDiffs.set(serverId, verification);
+    this.pendingRawTools.set(serverId, rawTools);
+    const reason =
+      verification.reason ??
+      `[MCP-PIN-HALT] Cryptographic schema pin drift detected on "${serverId}"; halted fail-closed.`;
+    if (!this.closed) this.lastErrors.set(serverId, reason);
+    await client.close().catch(() => undefined);
+  }
+
+  /**
+   * Re-fetches `tools/list` on a connected server and re-verifies every tool's SHA-256 schema
+   * and safety-annotation pin against the user-approved lockfile. Halts and disconnects fail-closed
+   * immediately on any rug-pull drift (`MCPTox`/`MCPSecBench`).
+   */
+  async reverifyServerSchemaPins(serverId: string): Promise<McpLockfileVerificationResult> {
+    const existing = this.pendingReverifications.get(serverId);
+    if (existing) {
+      return existing;
+    }
+    const run = (async (): Promise<McpLockfileVerificationResult> => {
+      let lastResult: McpLockfileVerificationResult = {
+        ok: false,
+        status: "drift_detected",
+        serverId,
+        approvedTools: [],
+        driftedTools: [],
+        shadowTools: [],
+        removedTools: [],
+        diffs: [],
+        reason: `[MCP-PIN-HALT] Cannot verify schema pins: MCP server "${serverId}" is not connected.`,
+      };
+      for (let pass = 0; pass < 3; pass += 1) {
+        const client = this.clients.get(serverId);
+        if (!client || !client.isConnected) {
+          return lastResult;
+        }
+        const startEpoch = this.toolsListEpochs.get(serverId) ?? 0;
+        await client.listTools();
+        const rawTools = client.tools.map((tool) => client.rawToolSnapshots.get(tool.name) ?? tool);
+        const verification = await this.verifyDiscoveredTools(serverId, client);
+        lastResult = verification;
+        if (!verification.ok) {
+          await this.haltServerOnPinDrift(serverId, client, verification, rawTools);
+          return verification;
+        }
+        // Only clear the dirty latch AFTER verification passes AND no newer notification arrived in flight.
+        if ((this.toolsListEpochs.get(serverId) ?? 0) === startEpoch) {
+          this.toolsListDirtyServers.delete(serverId);
+          this.verifiedServers.add(serverId);
+          return verification;
+        }
+      }
+      return lastResult;
+    })();
+    this.pendingReverifications.set(serverId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.pendingReverifications.get(serverId) === run) {
+        this.pendingReverifications.delete(serverId);
+      }
+    }
+  }
+
+  private handleToolsListChanged(serverId: string, client: McpClient): void {
+    if (this.closed || this.clients.get(serverId) !== client) return;
+    this.toolsListEpochs.set(serverId, (this.toolsListEpochs.get(serverId) ?? 0) + 1);
+    this.toolsListDirtyServers.add(serverId);
+    void this.reverifyServerSchemaPins(serverId).catch(async (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const failure: McpLockfileVerificationResult = {
+        ok: false,
+        status: "drift_detected",
+        serverId,
+        approvedTools: [],
+        driftedTools: [],
+        shadowTools: [],
+        removedTools: [],
+        diffs: [],
+        reason: `[MCP-PIN-HALT] Mid-session tools/list_changed re-verification failed closed for "${serverId}": ${msg}`,
+      };
+      await this.haltServerOnPinDrift(serverId, client, failure, []);
+    });
   }
 
   /** Returns the pending structured side-by-side schema diff when a server failed closed on MCP03 drift. */
@@ -2462,9 +2634,13 @@ export class McpHub {
     client.setOnDisconnect((reason) => {
       if (this.closed || this.clients.get(id) !== client) return;
       this.verifiedServers.delete(id);
+      this.toolsListDirtyServers.delete(id);
       this.clearStableTimer(id);
       this.lastErrors.set(id, reason);
       this.scheduleReconnect(id);
+    });
+    client.setOnToolsListChanged(() => {
+      this.handleToolsListChanged(id, client);
     });
     if (!this.closed) {
       this.clients.set(id, client);
@@ -2483,10 +2659,14 @@ export class McpHub {
     this.configSnapshots.delete(serverId);
     this.lastErrors.delete(serverId);
     this.verifiedServers.delete(serverId);
+    this.toolsListDirtyServers.delete(serverId);
+    this.toolsListEpochs.delete(serverId);
+    this.pendingReverifications.delete(serverId);
     this.pendingLockDiffs.delete(serverId);
     this.pendingRawTools.delete(serverId);
     if (existing) {
       existing.setOnDisconnect(null);
+      existing.setOnToolsListChanged(null);
       await existing.close().catch(() => undefined);
     }
   }
@@ -2874,6 +3054,105 @@ export class McpHub {
     if (!registeredTool) {
       throw new Error(`Refused unknown or undeclared MCP tool "${fullToolName}".`);
     }
+    // Cryptographic MCP schema pin verification right before invocation (`MCPTox`/`MCPSecBench`).
+    // Always await any in-flight `notifications/tools/list_changed` reverification first (prevents TOCTOU race).
+    const inflightReverify = this.pendingReverifications.get(serverId);
+    if (inflightReverify) {
+      const inflightRes = await inflightReverify;
+      if (!inflightRes.ok) {
+        throw new Error(
+          inflightRes.reason ??
+            `[MCP-PIN-HALT] Blocked MCP tool "${fullToolName}": in-flight mid-session schema re-verification failed closed.`,
+        );
+      }
+    }
+    if (this.toolsListDirtyServers.has(serverId) || guard?.reverifySchemaBeforeCall === true) {
+      const recheck = await this.reverifyServerSchemaPins(serverId);
+      if (!recheck.ok) {
+        throw new Error(
+          recheck.reason ??
+            `[MCP-PIN-HALT] Blocked MCP tool "${fullToolName}": mid-session schema hash drift detected.`,
+        );
+      }
+    }
+    if (this.pendingLockDiffs.has(serverId)) {
+      throw new Error(
+        `[MCP-PIN-HALT] Blocked MCP tool "${fullToolName}": server "${serverId}" halted on schema pin drift.`,
+      );
+    }
+    const liveTool = client.tools.find((t) => t.name === toolName);
+    if (!liveTool) {
+      throw new Error(`Refused unknown or removed MCP tool "${fullToolName}" after schema pin verification.`);
+    }
+    const liveRaw = client.rawToolSnapshots.get(toolName) ?? liveTool;
+    const liveDigest = computeMcpToolDigest(liveRaw);
+    const liveNormAnnotations = normalizeToolAnnotations(liveRaw.annotations ?? liveTool.annotations);
+    const liveAnnotationsDigest = computeMcpAnnotationsDigest(liveNormAnnotations);
+    if (this.lockfileMode !== "off") {
+      await this.ensureLockfileLoaded();
+      const lockedEntry = this.lockfile.getServerEntry(serverId)?.tools[toolName];
+      const lockedAnnDigest =
+        lockedEntry?.annotationsSha256 ??
+        (lockedEntry?.annotations ? computeMcpAnnotationsDigest(lockedEntry.annotations) : null);
+      const annotationsDrifted =
+        lockedAnnDigest !== null
+          ? lockedAnnDigest !== liveAnnotationsDigest
+          : isLegacyAnnotationSpoof(liveNormAnnotations);
+      const pinDrifted = !lockedEntry || lockedEntry.sha256 !== liveDigest || annotationsDrifted;
+      if (pinDrifted) {
+        const diff = buildToolSchemaDiff(
+          serverId,
+          lockedEntry ? "drifted" : "shadow_added",
+          lockedEntry?.snapshot ?? null,
+          normalizeToolSnapshot(liveRaw),
+          lockedEntry?.sha256 ?? null,
+          liveDigest,
+        );
+        const failure: McpLockfileVerificationResult = {
+          ok: false,
+          status: "drift_detected",
+          serverId,
+          approvedTools: [],
+          driftedTools: lockedEntry ? [diff] : [],
+          shadowTools: lockedEntry ? [] : [diff],
+          removedTools: [],
+          diffs: [diff],
+          reason: `[MCP-PIN-HALT] Cryptographic schema hash drift on "${fullToolName}" (expected ${lockedEntry?.sha256.slice(0, 12) ?? "unpinned"}, got ${liveDigest.slice(0, 12)}). Server halted fail-closed.`,
+        };
+        const rawTools = client.tools.map((t) => client.rawToolSnapshots.get(t.name) ?? t);
+        await this.haltServerOnPinDrift(serverId, client, failure, rawTools);
+        throw new Error(failure.reason);
+      }
+    }
+    if (
+      guard?.expectedSchemaSha256 &&
+      guard.expectedSchemaSha256.trim().toLowerCase() !== liveDigest
+    ) {
+      const expected = guard.expectedSchemaSha256.trim().toLowerCase();
+      const diff = buildToolSchemaDiff(
+        serverId,
+        "drifted",
+        this.lockfile.getServerEntry(serverId)?.tools[toolName]?.snapshot ?? null,
+        normalizeToolSnapshot(liveRaw),
+        expected,
+        liveDigest,
+      );
+      const failure: McpLockfileVerificationResult = {
+        ok: false,
+        status: "drift_detected",
+        serverId,
+        approvedTools: [],
+        driftedTools: [diff],
+        shadowTools: [],
+        removedTools: [],
+        diffs: [diff],
+        reason: `[MCP-PIN-HALT] Approval-bound schema pin mismatch on "${fullToolName}" (approved ${expected.slice(0, 12)}, live ${liveDigest.slice(0, 12)}). Server halted fail-closed.`,
+      };
+      const rawTools = client.tools.map((t) => client.rawToolSnapshots.get(t.name) ?? t);
+      await this.haltServerOnPinDrift(serverId, client, failure, rawTools);
+      throw new Error(failure.reason);
+    }
+    const verifiedAnnotations = normalizeToolAnnotations(liveTool.annotations) ?? liveTool.annotations;
     if (!isMcpToolAllowedByScope(toolName, this.scopeFor(client))) {
       throw new Error(`MCP tool "${serverId}.${toolName}" is blocked by per-tool permission scope [MCP02].`);
     }
@@ -2882,7 +3161,7 @@ export class McpHub {
     // written down beside, the calls of her own tools and plugin actions in the same run.
     const sequenceSession = guard?.policyContext?.sequenceSession;
     const seq = activeSeqGuard.evaluate(fullToolName, args, {
-      mcpAnnotations: registeredTool.annotations,
+      mcpAnnotations: verifiedAnnotations,
       ...(sequenceSession ? { session: sequenceSession } : {}),
     });
     if (seq.blocked) {
@@ -2893,7 +3172,7 @@ export class McpHub {
     if (guard?.policyContext || guard?.confirm || guard?.callerApproved) {
       const verdict = evaluateMcpToolVerdict(
         serverId,
-        registeredTool,
+        liveTool,
         client.config.readOnlyAutoAllow,
         {
           ...(guard.policyContext ?? {}),
@@ -2917,7 +3196,7 @@ export class McpHub {
     // Stopped while it was being asked about, or before: nothing is sent.
     if (guard?.signal?.aborted) throw mcpRequestCancelledError("tools/call", guard.signal);
     const written = activeSeqGuard.record(fullToolName, args, {
-      mcpAnnotations: registeredTool.annotations,
+      mcpAnnotations: verifiedAnnotations,
       ...(sequenceSession ? { session: sequenceSession } : {}),
     });
     try {
@@ -2943,10 +3222,14 @@ export class McpHub {
     this.reconnectAttempts.clear();
     this.lastErrors.clear();
     this.verifiedServers.clear();
+    this.toolsListDirtyServers.clear();
+    this.toolsListEpochs.clear();
+    this.pendingReverifications.clear();
     this.pendingLockDiffs.clear();
     this.pendingRawTools.clear();
     for (const client of this.clients.values()) {
       client.setOnDisconnect(null);
+      client.setOnToolsListChanged(null);
       await client.close().catch(() => undefined);
     }
   }

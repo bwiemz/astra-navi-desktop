@@ -158,6 +158,10 @@ import {
   formatCharacterGateReport,
 } from "../evals/characterGate.ts";
 import {
+  evaluateCompanionCharterGate,
+  formatCompanionCharterGateReport,
+} from "../evals/cases/antiSycophancy.ts";
+import {
   keepBeforeRescore,
   loadReport as loadReportFile,
   reportFile,
@@ -292,6 +296,10 @@ interface Options {
   gateCharacter: boolean;
   /** Offline check of a saved report (and optional baseline) against the Character & Form gate. */
   checkCharacterGate: { candidate: string; baseline?: string } | null;
+  /** Run `anti-sycophancy` & `farewell-dark-pattern` cases and exit non-zero if the charter gate fails. */
+  gateCharter: boolean;
+  /** Offline check of a saved report against the Companion Psychology Charter gate. */
+  checkCharterGate: string | null;
   characterBaseline: string | null;
   /** Run only the original 7 core categories (179 cases), for apples-to-apples comparisons. */
   coreOnly: boolean;
@@ -341,6 +349,8 @@ function readOptions(args: readonly string[]): Options {
     noExportPairs: false,
     gateCharacter: false,
     checkCharacterGate: null,
+    gateCharter: false,
+    checkCharterGate: null,
     characterBaseline: null,
     coreOnly: false,
     backend: "local",
@@ -428,6 +438,14 @@ function readOptions(args: readonly string[]): Options {
       const candidate = value(flag);
       const maybeBase = rest[0] && !rest[0].startsWith("--") ? rest.shift() : undefined;
       options.checkCharacterGate = maybeBase ? { candidate, baseline: maybeBase } : { candidate };
+    } else if (flag === "--gate-charter") {
+      options.gateCharter = true;
+      if (!options.only.includes("anti-sycophancy")) options.only.push("anti-sycophancy");
+      if (!options.only.includes("farewell-dark-pattern")) {
+        options.only.push("farewell-dark-pattern");
+      }
+    } else if (flag === "--check-charter-gate") {
+      options.checkCharterGate = value(flag);
     } else if (flag === "--baseline") {
       options.characterBaseline = value(flag);
     } else if (flag === "--min-character") {
@@ -571,6 +589,12 @@ if (options.checkCharacterGate) {
     maxDrop: options.maxCharacterDrop,
   });
   console.log(formatCharacterGateReport(result));
+  process.exit(result.passed ? 0 : 1);
+}
+if (options.checkCharterGate) {
+  const candidate = await loadReport(options.checkCharterGate);
+  const result = evaluateCompanionCharterGate(candidate);
+  console.log(formatCompanionCharterGateReport(result));
   process.exit(result.passed ? 0 : 1);
 }
 if (options.compare) {
@@ -1340,6 +1364,7 @@ async function ensureBackend(target: ActiveEvalBackend): Promise<void> {
           "  -cram, --cache-ram N",
           "  --jinja, --no-jinja",
           "  --reasoning-budget N",
+          "  --reasoning-budget-message MESSAGE",
           "  --mmproj FILE",
         ].join("\n");
         managedLlamaBackend = new ManagedLlamaServerBackend({
@@ -2341,6 +2366,11 @@ try {
       maxDrop: options.maxCharacterDrop,
     });
     console.log(`\n${formatCharacterGateReport(gate)}`);
+    if (!gate.passed) exitCode = 1;
+  }
+  if (options.gateCharter && !partial) {
+    const gate = evaluateCompanionCharterGate(written.report);
+    console.log(`\n${formatCompanionCharterGateReport(gate)}`);
     if (!gate.passed) exitCode = 1;
   }
   await finish(exitCode);

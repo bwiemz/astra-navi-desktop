@@ -1970,6 +1970,20 @@ export function registerContinuityAndUxSubsystem(
   let focusPollingInFlight = false;
   let lastSignals: AttentionSignals | null = null;
   let started = false;
+  let unsubscribeKillSwitch: (() => void) | null = null;
+
+  const syncInnerThoughtsKillSwitch = (state?: { handsOff: boolean; locked?: boolean }): void => {
+    const fabric = daemon.getCalmProactivityFabric();
+    if (!fabric) return;
+    const isHandsOff = state?.handsOff ?? daemon.getConfigStore().value.handsOff;
+    fabric.innerThoughts.setHandsOff(isHandsOff);
+    if (state?.locked !== undefined) {
+      fabric.innerThoughts.setLocked(state.locked);
+    }
+  };
+  unsubscribeKillSwitch = daemon.getAmbientContinuity().onKillSwitch((state) => {
+    syncInnerThoughtsKillSwitch(state);
+  });
 
   const probeSignals = async (): Promise<AttentionSignals> => {
     if (deps.getSignals) {
@@ -1995,6 +2009,19 @@ export function registerContinuityAndUxSubsystem(
       if (initiative) {
         initiative.attachAttentionArbiter(attentionArbiter, probeSignals);
       }
+      // Subscribe synchronously to daemon Hands-Off & lock kill-switches so
+      // `InnerThoughtsProactivityEngine` suppresses peripheral cues & wipes RAM immediately.
+      unsubscribeKillSwitch?.();
+      unsubscribeKillSwitch = ctx.daemon.getAmbientContinuity().onKillSwitch((state) => {
+        syncInnerThoughtsKillSwitch(state);
+      });
+      syncInnerThoughtsKillSwitch({ handsOff: ctx.daemon.getConfigStore().value.handsOff });
+      // Wire opt-in ANCS (`BluezAncsManager.start()`) + cross-device `AmbientPresenceScheduler`
+      // cleanly into daemon startup with graceful non-Linux/no-BlueZ fallback and default-off silence.
+      void ctx.daemon
+        .getAmbientContinuity()
+        .startStartupServices()
+        .catch(() => undefined);
       if (deps.enableFocusPolling) {
         const intervalMs = Math.max(5000, deps.focusPollMs ?? 30_000);
         focusTimer = setInterval(() => {
@@ -2011,6 +2038,8 @@ export function registerContinuityAndUxSubsystem(
     },
     stop: async () => {
       started = false;
+      unsubscribeKillSwitch?.();
+      unsubscribeKillSwitch = null;
       if (focusTimer) {
         clearInterval(focusTimer);
         focusTimer = null;
@@ -2183,6 +2212,131 @@ export function registerContinuityAndUxSubsystem(
           return sanitizeOutboundPayload(initiative.flushAttentionDigest(lead));
         }
         return sanitizeOutboundPayload(attentionArbiter.flushDigest(lead));
+      },
+      "ambient.status": () => sanitizeOutboundPayload(daemon.getAmbientContinuity().status()),
+      "ambient.ancs.start": async () => {
+        const availability = await daemon.getAmbientContinuity().startAncs();
+        return sanitizeOutboundPayload({ ok: availability.available, availability });
+      },
+      "ambient.ancs.stop": async () => {
+        await daemon.getAmbientContinuity().stopAncs();
+        return { ok: true };
+      },
+      "ambient.presence.update": async (params) => {
+        const pcRaw = params["pc"];
+        const phoneRaw = params["phone"];
+        const watchRaw = params["watch"];
+        const result = await daemon.getAmbientContinuity().updateDevicePresence({
+          ...(pcRaw === "active" ||
+          pcRaw === "focus" ||
+          pcRaw === "idle" ||
+          pcRaw === "locked" ||
+          pcRaw === "gaming"
+            ? { pc: pcRaw }
+            : {}),
+          ...(phoneRaw === "home" || phoneRaw === "away" ? { phone: phoneRaw } : {}),
+          ...(typeof params["phoneOnLan"] === "boolean"
+            ? { phoneOnLan: params["phoneOnLan"] }
+            : {}),
+          ...(typeof params["ancsConnected"] === "boolean"
+            ? { ancsConnected: params["ancsConnected"] }
+            : {}),
+          ...(watchRaw === "connected" || watchRaw === "dnd" || watchRaw === "disconnected"
+            ? { watch: watchRaw }
+            : {}),
+        });
+        return sanitizeOutboundPayload(result);
+      },
+      "ambient.scheduler.reconcile": async (params) => {
+        const scheduler = daemon.getAmbientContinuity().getScheduler();
+        if (!scheduler) return { ok: false, result: null };
+        const result = await scheduler.reconcileNow(params["force"] === true);
+        return sanitizeOutboundPayload({ ok: true, result, presence: scheduler.snapshot() });
+      },
+      "proactivity.innerThoughts.status": (params) => {
+        syncInnerThoughtsKillSwitch();
+        const fabric = daemon.getCalmProactivityFabric();
+        const limit = typeof params["limit"] === "number" ? params["limit"] : 20;
+        return sanitizeOutboundPayload({
+          available: fabric !== null,
+          tom: fabric?.innerThoughts.getToM() ?? null,
+          pendingBreakpoints: fabric?.innerThoughts.pendingBreakpointCount() ?? 0,
+          thoughts: fabric?.listInnerThoughts(limit) ?? [],
+        });
+      },
+      "proactivity.innerThoughts.record": (params) => {
+        syncInnerThoughtsKillSwitch();
+        const fabric = daemon.getCalmProactivityFabric();
+        if (!fabric) throw new Error("CalmProactivityFabric is not initialized.");
+        const observation = typeof params["observation"] === "string" ? params["observation"] : "";
+        if (!observation.trim()) {
+          throw new Error('proactivity.innerThoughts.record requires non-empty "observation".');
+        }
+        const category = typeof params["category"] === "string" ? params["category"] : "observation";
+        const urgencyRaw = params["urgency"];
+        const urgency =
+          urgencyRaw === "critical" || urgencyRaw === "timely" || urgencyRaw === "digestible"
+            ? urgencyRaw
+            : undefined;
+        const result = fabric.recordThought({
+          category,
+          observation,
+          ...(typeof params["plain"] === "string" ? { plain: params["plain"] } : {}),
+          ...(urgency ? { urgency } : {}),
+          ...(typeof params["salience"] === "number" ? { salience: params["salience"] } : {}),
+          ...(params["outsideText"] === true ? { outsideText: true } : {}),
+          ...(params["destructiveRisk"] === true ? { destructiveRisk: true } : {}),
+          ...(params["criticalSystemFault"] === true ? { criticalSystemFault: true } : {}),
+        });
+        return sanitizeOutboundPayload(result);
+      },
+      "proactivity.innerThoughts.breakpoint": (params) => {
+        syncInnerThoughtsKillSwitch();
+        const fabric = daemon.getCalmProactivityFabric();
+        if (!fabric) throw new Error("CalmProactivityFabric is not initialized.");
+        const rawKind = params["kind"];
+        const kind =
+          rawKind === "build_finished" ||
+          rawKind === "git_commit" ||
+          rawKind === "window_switch" ||
+          rawKind === "ten_second_lull"
+            ? rawKind
+            : "ten_second_lull";
+        return sanitizeOutboundPayload({
+          kind,
+          released: fabric.notifyBreakpoint(kind),
+        });
+      },
+      "proactivity.tom.update": (params) => {
+        const fabric = daemon.getCalmProactivityFabric();
+        if (!fabric) throw new Error("CalmProactivityFabric is not initialized.");
+        const buildRaw = params["buildState"];
+        const updated = fabric.observeToM({
+          ...(typeof params["activeApp"] === "string" ? { activeApp: params["activeApp"] } : {}),
+          ...(typeof params["typingVelocityCpm"] === "number"
+            ? { typingVelocityCpm: params["typingVelocityCpm"] }
+            : {}),
+          ...(typeof params["undoErrorLoopCount"] === "number"
+            ? { undoErrorLoopCount: params["undoErrorLoopCount"] }
+            : {}),
+          ...(buildRaw === "idle" ||
+          buildRaw === "running" ||
+          buildRaw === "passing" ||
+          buildRaw === "failing"
+            ? { buildState: buildRaw }
+            : {}),
+          ...(typeof params["meetingActive"] === "boolean"
+            ? { meetingActive: params["meetingActive"] }
+            : {}),
+          ...(typeof params["gameActive"] === "boolean" ? { gameActive: params["gameActive"] } : {}),
+          ...(typeof params["idleSeconds"] === "number"
+            ? { idleSeconds: params["idleSeconds"] }
+            : {}),
+          ...(typeof params["watchConnected"] === "boolean"
+            ? { watchConnected: params["watchConnected"] }
+            : {}),
+        });
+        return sanitizeOutboundPayload({ ok: true, tom: updated });
       },
     },
   });

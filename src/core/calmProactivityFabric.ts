@@ -8,6 +8,16 @@ import {
   type CategorySuppressionState,
 } from "./attention.ts";
 import { UniversalBuildWatcher, type BuildWatcherEvent } from "./buildWatcher.ts";
+import {
+  InnerThoughtsProactivityEngine,
+  type BreakpointKind,
+  type BreakpointTapNotice,
+  type InnerThought,
+  type InnerThoughtCandidate,
+  type InnerThoughtDecision,
+  type PeripheralCueSignal,
+  type StructuredToMSlots,
+} from "./innerThoughts.ts";
 import type { Initiative } from "./initiative.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
 import {
@@ -299,6 +309,8 @@ export interface CalmProactivityFabricDeps {
   maxInterruptionsPerHour?: number;
   onRouteMobile?: (item: AttentionItem) => void;
   onOverlayNotice?: (item: AttentionItem) => void;
+  onPeripheralCue?: (cue: PeripheralCueSignal) => void;
+  onWatchOrPhoneTap?: (tap: BreakpointTapNotice) => void;
   onBuildEvent?: (event: BuildWatcherEvent) => void;
   userAddress?: () => string;
   now?: () => Date;
@@ -307,12 +319,17 @@ export interface CalmProactivityFabricDeps {
 export interface CalmProactivityFabricHandle {
   readonly arbiter: AttentionArbiter;
   readonly buildWatcher: UniversalBuildWatcher;
+  readonly innerThoughts: InnerThoughtsProactivityEngine;
   quietCategory(category: string, options?: { durationMs?: number }): CategorySuppressionState;
   unquietCategory(category: string): CategorySuppressionState;
   applySpeechTuning(
     utterance: string,
     options?: ProactiveSpeechTuningOptions,
   ): ProactiveSpeechTuningResult;
+  observeToM(patch: Partial<StructuredToMSlots>): StructuredToMSlots;
+  recordThought(candidate: InnerThoughtCandidate): InnerThoughtDecision;
+  notifyBreakpoint(kind: Exclude<BreakpointKind, "none">): InnerThoughtDecision[];
+  listInnerThoughts(limit?: number): InnerThought[];
   offerDueRoutines(now?: Date): Promise<RoutineWorkflowOffer[]>;
   dispose(): void;
 }
@@ -346,6 +363,51 @@ export function attachCalmProactivityFabric(
     ...(deps.onOverlayNotice ? { onOverlayNotice: deps.onOverlayNotice } : {}),
   });
 
+  const nowMs = (): number => (deps.now ? deps.now().getTime() : Date.now());
+
+  const innerThoughts = new InnerThoughtsProactivityEngine({
+    nowMs,
+    onPeripheralCue: (cue) => {
+      deps.onPeripheralCue?.(cue);
+    },
+    onWatchOrPhoneTap: (tap) => {
+      deps.onWatchOrPhoneTap?.(tap);
+      if (deps.onRouteMobile) {
+        deps.onRouteMobile({
+          id: tap.thoughtId,
+          kind: "alert",
+          category: tap.category,
+          urgency: tap.urgency,
+          text: tap.summary,
+          plain: tap.summary,
+          at: new Date(tap.atMs).toISOString(),
+        });
+      }
+    },
+    onBreakpointWhisper: (thought) => {
+      deps.initiative.raise({
+        kind: thought.kind,
+        requested: false,
+        outsideText: thought.outsideText,
+        text: thought.observation,
+        plain: thought.plain,
+        urgency: thought.urgency,
+        proactiveCategory: thought.category,
+      });
+    },
+    onUrgentSpoken: (thought) => {
+      deps.initiative.raise({
+        kind: thought.kind,
+        requested: true,
+        outsideText: thought.outsideText,
+        text: thought.observation,
+        plain: thought.plain,
+        urgency: "critical",
+        proactiveCategory: thought.category,
+      });
+    },
+  });
+
   const cleanups: (() => void)[] = [];
   if (deps.osEventBus) {
     cleanups.push(
@@ -353,20 +415,19 @@ export function attachCalmProactivityFabric(
         ...(deps.deepFocusApps ? { deepFocusApps: deps.deepFocusApps } : {}),
       }),
     );
-    if (deps.proactiveTuning) {
-      const tuning = deps.proactiveTuning;
-      const initial = deps.osEventBus.lastKnown();
-      if (initial) {
-        tuning.syncFromAttentionSignals(signalsFromOsContext(initial, deps.deepFocusApps));
-      }
-      cleanups.push(
-        deps.osEventBus.subscribe((change) => {
-          tuning.syncFromAttentionSignals(
-            signalsFromOsContext(change.snapshot, deps.deepFocusApps),
-          );
-        }),
-      );
+    const initialSnap = deps.osEventBus.lastKnown();
+    if (initialSnap) {
+      const initialSignals = signalsFromOsContext(initialSnap, deps.deepFocusApps);
+      innerThoughts.syncFromAttentionSignals(initialSignals);
+      deps.proactiveTuning?.syncFromAttentionSignals(initialSignals);
     }
+    cleanups.push(
+      deps.osEventBus.subscribe((change) => {
+        const signals = signalsFromOsContext(change.snapshot, deps.deepFocusApps);
+        innerThoughts.syncFromAttentionSignals(signals);
+        deps.proactiveTuning?.syncFromAttentionSignals(signals);
+      }),
+    );
   }
 
   const buildWatcher =
@@ -376,12 +437,20 @@ export function attachCalmProactivityFabric(
       proactiveEngine: deps.proactiveTuning ?? null,
       allowedWorkspaces: deps.allowedBuildWorkspaces,
       ...(deps.now ? { now: deps.now } : {}),
-      ...(deps.onBuildEvent ? { onEvent: deps.onBuildEvent } : {}),
+      onEvent: (event) => {
+        if (event.status === "red") {
+          innerThoughts.observeBuildOutcome("failing");
+        } else if (event.status === "green") {
+          innerThoughts.observeBuildOutcome("passing");
+        }
+        deps.onBuildEvent?.(event);
+      },
     });
 
   return {
     arbiter,
     buildWatcher,
+    innerThoughts,
     quietCategory(category, options) {
       const state = deps.initiative.quietCategory(category, options);
       if (
@@ -415,6 +484,18 @@ export function attachCalmProactivityFabric(
         options,
       );
     },
+    observeToM(patch) {
+      return innerThoughts.updateToM(patch);
+    },
+    recordThought(candidate) {
+      return innerThoughts.recordThought(candidate);
+    },
+    notifyBreakpoint(kind) {
+      return innerThoughts.notifyBreakpoint(kind);
+    },
+    listInnerThoughts(limit) {
+      return innerThoughts.listThoughts(limit);
+    },
     async offerDueRoutines(now) {
       if (!deps.routines) return [];
       return deps.routines.offerPendingRoutines(deps.initiative, {
@@ -423,6 +504,7 @@ export function attachCalmProactivityFabric(
       });
     },
     dispose() {
+      innerThoughts.clear();
       while (cleanups.length > 0) {
         cleanups.pop()?.();
       }
