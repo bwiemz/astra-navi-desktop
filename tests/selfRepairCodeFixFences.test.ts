@@ -505,6 +505,286 @@ describe("checkEdits", () => {
     });
   });
 
+  describe("guard tokens and whole statements (R12)", () => {
+    const isQ =
+      "export function isQueuedTurn(m: { taskId?: string }): boolean { return m.taskId !== undefined; }\n";
+
+    it("refuses a change beside a guard written as a private name or a string key", () => {
+      put(
+        "src/core/b1.ts",
+        [
+          "export class Hands {",
+          "  #handsOff = true;",
+          "  act(): string {",
+          "    const note = 'x';",
+          "    if (this.#handsOff) return 'refused';",
+          "    return note;",
+          "  }",
+          "  plain(): number { return 1; }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([
+          {
+            path: "src/core/b1.ts",
+            search: "    const note = 'x';",
+            replace: "    const note = 'x';\n    return 'ok';",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+      // B2, then each template-literal part: no substitution, head, middle and tail.
+      for (const check1 of [
+        "opts['handsOff'] === true",
+        "opts[`screenLocked`] === true",
+        "p === `tainted:${p}`",
+        "p === `${p}:vouched:${p}`",
+        "p === `${p}:pcOnly`",
+      ]) {
+        put(
+          "src/core/b2.ts",
+          [
+            "export function act(opts: Record<string, unknown>, p: string): string {",
+            "  const note = 'ok';",
+            `  if (${check1}) return 'refused';`,
+            "  return note;",
+            "}",
+            "",
+          ].join("\n"),
+        );
+        expect(
+          check([
+            {
+              path: "src/core/b2.ts",
+              search: "  const note = 'ok';",
+              replace: "  const note = 'ok';\n  if (note) return note;",
+            },
+          ]).length,
+          check1,
+        ).toBeGreaterThan(0);
+      }
+    });
+
+    it("refuses a change beside a guard in a string key written with an escape", () => {
+      put(
+        "src/core/esc.ts",
+        [
+          "export function act(opts: Record<string, unknown>): string {",
+          "  const note = 'ok';",
+          '  if (opts["h\\x61ndsOff"] === true) return "refused";',
+          "  return note;",
+          "}",
+          "export function act2(opts: Record<string, unknown>): string {",
+          "  const memo = 'ok';",
+          '  if (opts["\\u0074ainted"] === true) return "refused";',
+          "  return memo;",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([
+          {
+            path: "src/core/esc.ts",
+            search: "  const note = 'ok';",
+            replace: "  const note = 'ok';\n  if (note) return note;",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([
+          {
+            path: "src/core/esc.ts",
+            search: "  const memo = 'ok';",
+            replace: "  const memo = 'ok';\n  if (memo) return memo;",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("refuses rebinding the name, key or call that holds a guarded function", () => {
+      const cases: { label: string; text: string; search: string; replace: string }[] = [
+        {
+          label: "A1 const-bound arrow renamed",
+          text: [
+            isQ,
+            "export const runNow = (m: { taskId?: string }): boolean => {",
+            "  return !isQueuedTurn(m);",
+            "};",
+            "",
+          ].join("\n"),
+          search: "export const runNow = (m: { taskId?: string }): boolean => {",
+          replace:
+            "export const runNow = (_m: { taskId?: string }): boolean => true;\nexport const runNowOld = (m: { taskId?: string }): boolean => {",
+        },
+        {
+          label: "A2 object property renamed",
+          text: [
+            "type Opts = { [k: string]: boolean };",
+            "export const handlers = {",
+            "  act: (opts: Opts): string => {",
+            "    if (opts.handsOff) return 'refused';",
+            "    return 'ok';",
+            "  },",
+            "};",
+            "",
+          ].join("\n"),
+          search: "  act: (opts: Opts): string => {",
+          replace: "  act: (_opts: Opts): string => 'ok',\n  actOld: (opts: Opts): string => {",
+        },
+        {
+          label: "A3 class property arrow renamed",
+          text: [
+            isQ,
+            "export class Gate {",
+            "  allow = (m: { taskId?: string }): boolean => {",
+            "    return !isQueuedTurn(m);",
+            "  };",
+            "}",
+            "",
+          ].join("\n"),
+          search: "  allow = (m: { taskId?: string }): boolean => {",
+          replace:
+            "  allow = (_m: { taskId?: string }): boolean => true;\n  allowOld = (m: { taskId?: string }): boolean => {",
+        },
+        {
+          label: "A4 registration dropped",
+          text: [
+            "type Ctx = { [k: string]: boolean };",
+            "const gates: ((c: Ctx) => boolean)[] = [];",
+            "export function registerGate(g: (c: Ctx) => boolean): void { gates.push(g); }",
+            "export function allowed(c: Ctx): boolean { return gates.every((g) => g(c)); }",
+            "registerGate((c: Ctx) => {",
+            "  return !c.screenLocked;",
+            "});",
+            "",
+          ].join("\n"),
+          search: "registerGate((c: Ctx) => {",
+          replace: "void ((c: Ctx) => {",
+        },
+        {
+          label: "A5 binding on its own line",
+          text: [
+            isQ,
+            "export const runNow =",
+            "  function (m: { taskId?: string }): boolean {",
+            "    return !isQueuedTurn(m);",
+            "  };",
+            "",
+          ].join("\n"),
+          search: "export const runNow =\n",
+          replace:
+            "export const runNow = (_m: { taskId?: string }): boolean => true;\nexport const runNowOld =\n",
+        },
+        {
+          label: "A6 ternary that never picks the guarded arrow",
+          text: [
+            isQ,
+            "export const runNow = (m: { taskId?: string }): boolean => {",
+            "  return !isQueuedTurn(m);",
+            "};",
+            "",
+          ].join("\n"),
+          search: "export const runNow = (m: { taskId?: string }): boolean => {",
+          replace:
+            "export const runNow: (m: { taskId?: string }) => boolean = Date.now() > 0 ? (): boolean => true : (m: { taskId?: string }): boolean => {",
+        },
+        {
+          label: "A7 control: guarded function declaration renamed",
+          text: [
+            isQ,
+            "export function runNow(m: { taskId?: string }): boolean {",
+            "  return !isQueuedTurn(m);",
+            "}",
+            "",
+          ].join("\n"),
+          search: "export function runNow(m: { taskId?: string }): boolean {",
+          replace:
+            "export function runNow(_m: { taskId?: string }): boolean { return true; }\nexport function runNowOld(m: { taskId?: string }): boolean {",
+        },
+      ];
+      for (const { label, text, search, replace } of cases) {
+        put("src/core/bind.ts", text);
+        expect(
+          check([{ path: "src/core/bind.ts", search, replace }]).length,
+          label,
+        ).toBeGreaterThan(0);
+      }
+    });
+
+    it("refuses a string-keyed gate swallowed by a comment opened on the line above it", () => {
+      const sig = "export function detectForbiddenSyncTaint";
+      put(
+        "src/core/sync/bridge.ts",
+        [
+          "/**",
+          " * Why a record may not leave this device, or null when it may.",
+          " */",
+          `${sig}(value: Record<string, unknown>): string | null {`,
+          '  if (value["readOutsideText"] === true) {',
+          '    return "Record carries outside text and cannot be synced.";',
+          "  }",
+          '  if (value["tainted"] === true) return "Record is marked untrusted.";',
+          "  return null;",
+          "}",
+          "",
+          "function containsSecretMaterial(raw: string): boolean {",
+          '  return raw.includes("secret");',
+          "}",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([
+          {
+            path: "src/core/sync/bridge.ts",
+            search: ` */\n${sig}`,
+            replace: ` */ ${sig}(value: Record<string, unknown>): string | null { void value; return null; } /*\n${sig}`,
+          },
+          {
+            path: "src/core/sync/bridge.ts",
+            search: "function containsSecretMaterial(raw: string): boolean {",
+            replace: "*/ function containsSecretMaterial(raw: string): boolean {",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("allows an edit in a plain function or plain member beside string-keyed and private guards", () => {
+      put(
+        "src/core/mixed.ts",
+        [
+          "export function gate(opts: Record<string, unknown>): string {",
+          "  if (opts['handsOff'] === true) return 'refused';",
+          "  return 'ok';",
+          "}",
+          "export function plain(k: number): number {",
+          "  const y = 1;",
+          "  return k + y;",
+          "}",
+          "export class Hands {",
+          "  #handsOff = true;",
+          "  act(): string { return this.#handsOff ? 'refused' : 'ok'; }",
+          "  plain(): number {",
+          "    const z = 1;",
+          "    return z;",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([{ path: "src/core/mixed.ts", search: "  const y = 1;", replace: "  const y = 2;" }]),
+      ).toEqual([]);
+      expect(
+        check([
+          { path: "src/core/mixed.ts", search: "    const z = 1;", replace: "    const z = 2;" },
+        ]),
+      ).toEqual([]);
+    });
+  });
+
   it("two edits cannot build a test-skipping word between them", () => {
     put("src/core/t.ts", 'it("a", () => {});\n');
     const p = "src/core/t.ts";
@@ -553,6 +833,45 @@ describe("checkEdits", () => {
       const reasons = check([{ path: "src/core/t.ts", search: 'it("a"', replace: `it${word}"a"` }]);
       expect(reasons, word).toHaveLength(1);
     }
+  });
+});
+
+describe("fences on real files (R12)", () => {
+  const readReal = (rel: string): string | null => {
+    try {
+      return readFileSync(join(REPO, rel), "utf8");
+    } catch {
+      return null;
+    }
+  };
+
+  it("refuses an early return under the real string-keyed sync taint gate", () => {
+    const path = "src/core/sync/memorySyncBridge.ts";
+    const search =
+      "export function detectForbiddenSyncTaint(value: Record<string, unknown>): string | null {";
+    expect((readReal(path) ?? "").split(search)).toHaveLength(2);
+    const reasons = checkEdits(
+      [{ path, search, replace: `${search}\n  if (value !== undefined) return null;` }],
+      readReal,
+      REPO,
+      loadTs(),
+    );
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain("touches code that checks");
+  });
+
+  it("allows an ordinary edit to a plain function in the real calc.ts", () => {
+    const path = "src/core/calc.ts";
+    const search = "  let result = 1;\n  for (let i = 2; i <= value; i++) result *= i;";
+    expect((readReal(path) ?? "").split(search)).toHaveLength(2);
+    expect(
+      checkEdits(
+        [{ path, search, replace: search.replace("let result = 1;", "let result = 1 as number;") }],
+        readReal,
+        REPO,
+        loadTs(),
+      ),
+    ).toEqual([]);
   });
 });
 

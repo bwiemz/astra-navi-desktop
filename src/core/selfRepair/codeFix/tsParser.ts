@@ -171,10 +171,65 @@ export function newSwallowingCatches(
 }
 
 /**
- * Every guarded unit of `source`: for each identifier whose cooked (escape-decoded) text is one of
- * `words`, the outermost function-like ancestor, else the nearest class element, else the
- * top-level statement. Units are counted by their exact text, each node once, with one word found
- * in it (for the reason shown to her owner).
+ * The guarded word a token carries, or null: an identifier by its cooked (escape-decoded) text, a
+ * private name by its text without the `#`, and a string or template-literal part when its decoded
+ * text holds one of the words as a whole word.
+ */
+function guardWordOf(
+  ts: TsApi,
+  node: tsTypes.Node,
+  words: ReadonlySet<string>,
+  inText: RegExp,
+): string | null {
+  if (ts.isIdentifier(node)) return words.has(node.text) ? node.text : null;
+  if (ts.isPrivateIdentifier(node)) {
+    const name = node.text.startsWith("#") ? node.text.slice(1) : node.text;
+    return words.has(name) ? name : null;
+  }
+  if (
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isTemplateHead(node) ||
+    ts.isTemplateMiddle(node) ||
+    ts.isTemplateTail(node)
+  ) {
+    return inText.exec(node.text)?.[0] ?? null;
+  }
+  return null;
+}
+
+/**
+ * The unit a guard token freezes. Its statement S is the ancestor that is a direct child of the
+ * file, or of the block of a top-level `namespace` or `module`. When S is a class declaration and
+ * the token sits in one of its members, the unit is that member (name and body or initializer);
+ * otherwise it is S, so a function bound to a name, key or registering call freezes together with
+ * that binding. Null when the token sits in no statement.
+ */
+function unitOf(ts: TsApi, token: tsTypes.Node): tsTypes.Node | null {
+  const chain: tsTypes.Node[] = []; // from the token up to, not including, the file
+  let up: tsTypes.Node | undefined = token;
+  while (up !== undefined && !ts.isSourceFile(up)) {
+    chain.push(up);
+    up = up.parent;
+  }
+  if (up === undefined || chain.length === 0) return null;
+  let at = chain.length - 1;
+  const top = chain[at] as tsTypes.Node;
+  if (ts.isModuleDeclaration(top) && top.body !== undefined && ts.isModuleBlock(top.body)) {
+    if (at >= 2 && chain[at - 1] === top.body) at -= 2;
+  }
+  const statement = chain[at] as tsTypes.Node;
+  if (ts.isClassDeclaration(statement) && at >= 1) {
+    const inner = chain[at - 1] as tsTypes.Node;
+    if (statement.members.some((member) => member === inner)) return inner;
+  }
+  return statement;
+}
+
+/**
+ * Every guarded unit of `source` (see `unitOf`), for each token that carries one of `words` (see
+ * `guardWordOf`). Units are counted by their exact text, each node once, with one word found in it
+ * (for the reason shown to her owner). A token in no statement makes the whole file one unit.
  */
 export function guardedUnits(
   ts: TsApi,
@@ -182,30 +237,20 @@ export function guardedUnits(
   words: ReadonlySet<string>,
 ): Map<string, { count: number; word: string }> {
   const sf = parse(ts, source);
+  const inText = new RegExp(
+    `\\b(?:${[...words].map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`,
+  );
   const seen = new Set<tsTypes.Node>();
   const units = new Map<string, { count: number; word: string }>();
   const visit = (node: tsTypes.Node): void => {
-    if (ts.isIdentifier(node) && words.has(node.text)) {
-      let outermostFunction: tsTypes.Node | null = null;
-      let classElement: tsTypes.Node | null = null;
-      let topStatement: tsTypes.Node = node;
-      for (let up: tsTypes.Node | undefined = node; up !== undefined; up = up.parent) {
-        if (up.parent === undefined) break;
-        if (isFunctionLike(ts, up)) outermostFunction = up;
-        if (
-          classElement === null &&
-          (ts.isClassDeclaration(up.parent) || ts.isClassExpression(up.parent))
-        ) {
-          classElement = up;
-        }
-        if (ts.isSourceFile(up.parent)) topStatement = up;
-      }
-      const unit = outermostFunction ?? classElement ?? topStatement;
+    const word = words.size === 0 ? null : guardWordOf(ts, node, words, inText);
+    if (word !== null) {
+      const unit = unitOf(ts, node) ?? sf;
       if (!seen.has(unit)) {
         seen.add(unit);
-        const text = unit.getText(sf);
+        const text = unit === sf ? source : unit.getText(sf);
         const entry = units.get(text);
-        if (entry === undefined) units.set(text, { count: 1, word: node.text });
+        if (entry === undefined) units.set(text, { count: 1, word });
         else entry.count += 1;
       }
     }
