@@ -790,7 +790,7 @@ export function wrapAudioTurnForQuarantine(options: {
 // --- Apache-2.0 Gemma 4 E4B Opt-In Native Ear Profile & Model Policy ------
 
 export interface OmniNativeEarProfile {
-  readonly id: "gemma-4-e4b-omni";
+  readonly id: "gemma-4-e4b-omni" | "gemma-4-12b-unified-omni";
   readonly name: string;
   readonly family: "Gemma4";
   readonly license: "Apache-2.0";
@@ -800,8 +800,8 @@ export interface OmniNativeEarProfile {
   /** Strictly single-process swap-in; NEVER co-loaded alongside the 9B main brain. */
   readonly singleProcessSwapIn: true;
   readonly coLoadWith9bAllowed: false;
-  readonly minVramGb: 12;
-  readonly recommendedVramGb: 16;
+  readonly minVramGb: 12 | 16;
+  readonly recommendedVramGb: 16 | 24;
   readonly estimatedVramGb: number;
   readonly maxAudioDurationSec: typeof OMNI_AUDIO_MAX_DURATION_SEC;
   readonly supportedInputModalities: readonly ["text", "image", "audio"];
@@ -836,6 +836,34 @@ export const GEMMA4_E4B_OMNI_PROFILE: OmniNativeEarProfile = Object.freeze({
   architecture: "multimodal-text-verifiable-ear",
   notes:
     "Apache-2.0 single-process swap-in native ear for 12–16 GB VRAM hosts. Never co-loaded beside the 9B brain; all audio turns carry strict WhisperInject audioTaint.",
+});
+
+/**
+ * Approved Apache-2.0 opt-in native-ear profile (`H1.4b` / `VO-8a`):
+ * **Gemma 4 12B Unified** running as a single-process swap-in on `16–24 GB` VRAM GPUs
+ * (unloads/replaces `9B` rather than co-loading both weight sets; preserves text-verifiable
+ * GBNF tools, OWASP MCP10, OutcomeLedger, and WhisperInject audioTaint).
+ */
+export const GEMMA4_12B_UNIFIED_OMNI_PROFILE: OmniNativeEarProfile = Object.freeze({
+  id: "gemma-4-12b-unified-omni",
+  name: "Gemma 4 12B Unified (Opt-In Native Ear)",
+  family: "Gemma4",
+  license: "Apache-2.0",
+  commercialAllowed: true,
+  optInOnly: true,
+  defaultEnabled: false,
+  singleProcessSwapIn: true,
+  coLoadWith9bAllowed: false,
+  minVramGb: 16,
+  recommendedVramGb: 24,
+  estimatedVramGb: 13.2,
+  maxAudioDurationSec: OMNI_AUDIO_MAX_DURATION_SEC,
+  supportedInputModalities: ["text", "image", "audio"] as const,
+  supportedAudioFormats: ["wav", "pcm16le", "opus"] as const,
+  whisperInjectDefenseRequired: true,
+  architecture: "multimodal-text-verifiable-ear",
+  notes:
+    "Apache-2.0 single-process swap-in unified native ear for 16–24 GB VRAM hosts. Never co-loaded beside the 9B brain; keeps Talker audio-token mode banned and WhisperInject audioTaint active.",
 });
 
 export interface RejectedOmniModelEntry {
@@ -1769,26 +1797,34 @@ export function evaluateOmniAudioModelSelection(options: {
   const isGemma4E4b =
     normalized.toLowerCase() === GEMMA4_E4B_OMNI_PROFILE.id ||
     /^gemma[-_\s]*4[-_\s]*e4b(?:[-_\s]*(?:it|omni|gguf))?$/i.test(normalized);
-  if (!isGemma4E4b) {
+  const isGemma412bUnified =
+    normalized.toLowerCase() === GEMMA4_12B_UNIFIED_OMNI_PROFILE.id ||
+    /^gemma[-_\s]*4[-_\s]*12b(?:[-_\s]*(?:unified|it|omni|gguf)){0,2}$/i.test(normalized);
+
+  if (!isGemma4E4b && !isGemma412bUnified) {
     return {
       allowed: false,
       code: "unsupported-model",
       profile: null,
       requiresBrainUnload: false,
       talkerAllowed: false,
-      reason: `Unsupported omni audio model "${normalized}". Approved opt-in profiles are Apache-2.0 Gemma 4 E4B (${GEMMA4_E4B_OMNI_PROFILE.id}), Qwen3-Omni-30B-A3B-Thinker (${QWEN3_OMNI_30B_A3B_THINKER_PROFILE.id}), and BYO Enterprise vLLM-Omni (${VLLM_OMNI_ENTERPRISE_PROFILE.id}).`,
+      reason: `Unsupported omni audio model "${normalized}". Approved opt-in profiles are Apache-2.0 Gemma 4 E4B (${GEMMA4_E4B_OMNI_PROFILE.id}), Gemma 4 12B Unified (${GEMMA4_12B_UNIFIED_OMNI_PROFILE.id}), Qwen3-Omni-30B-A3B-Thinker (${QWEN3_OMNI_30B_A3B_THINKER_PROFILE.id}), and BYO Enterprise vLLM-Omni (${VLLM_OMNI_ENTERPRISE_PROFILE.id}).`,
     };
   }
+
+  const gemmaProfile = isGemma412bUnified
+    ? GEMMA4_12B_UNIFIED_OMNI_PROFILE
+    : GEMMA4_E4B_OMNI_PROFILE;
+  const gemmaLabel = isGemma412bUnified ? "Gemma 4 12B Unified" : "Gemma 4 E4B";
 
   if (options.talkerAudioTokenMode === true) {
     return {
       allowed: false,
       code: "talker-banned-consumer-tier",
-      profile: GEMMA4_E4B_OMNI_PROFILE,
+      profile: gemmaProfile,
       requiresBrainUnload: true,
       talkerAllowed: false,
-      reason:
-        "Talker audio-token mode is structurally BANNED on all <= 32 GB consumer tiers; Gemma 4 E4B operates strictly in text-verifiable native-ear mode.",
+      reason: `Talker audio-token mode is structurally BANNED on all <= 32 GB consumer tiers; ${gemmaLabel} operates strictly in text-verifiable native-ear mode.`,
     };
   }
 
@@ -1796,10 +1832,10 @@ export function evaluateOmniAudioModelSelection(options: {
     return {
       allowed: false,
       code: "opt-in-required",
-      profile: GEMMA4_E4B_OMNI_PROFILE,
+      profile: gemmaProfile,
       requiresBrainUnload: true,
       talkerAllowed: false,
-      reason: "Gemma 4 E4B Native Ear is strictly opt-in and off by default.",
+      reason: `${gemmaLabel} Native Ear is strictly opt-in and off by default.`,
     };
   }
 
@@ -1811,30 +1847,288 @@ export function evaluateOmniAudioModelSelection(options: {
     return {
       allowed: false,
       code: "co-load-forbidden",
-      profile: GEMMA4_E4B_OMNI_PROFILE,
+      profile: gemmaProfile,
       requiresBrainUnload: true,
       talkerAllowed: false,
-      reason: `Refusing to co-load Gemma 4 E4B beside active ${label} brain; Gemma 4 E4B must run as a single-process VRAM swap-in.`,
+      reason: `Refusing to co-load ${gemmaLabel} beside active ${label} brain; ${gemmaLabel} must run as a single-process VRAM swap-in.`,
     };
   }
 
-  if (!Number.isFinite(options.totalVramGb) || options.totalVramGb < GEMMA4_E4B_OMNI_PROFILE.minVramGb) {
+  if (!Number.isFinite(options.totalVramGb) || options.totalVramGb < gemmaProfile.minVramGb) {
     return {
       allowed: false,
       code: "insufficient-vram",
-      profile: GEMMA4_E4B_OMNI_PROFILE,
+      profile: gemmaProfile,
       requiresBrainUnload: true,
       talkerAllowed: false,
-      reason: `Gemma 4 E4B single-process swap-in requires >= ${GEMMA4_E4B_OMNI_PROFILE.minVramGb} GB VRAM (detected ${Number.isFinite(options.totalVramGb) ? options.totalVramGb.toFixed(1) : "0"} GB).`,
+      reason: `${gemmaLabel} single-process swap-in requires >= ${gemmaProfile.minVramGb} GB VRAM (detected ${Number.isFinite(options.totalVramGb) ? options.totalVramGb.toFixed(1) : "0"} GB).`,
     };
   }
 
   return {
     allowed: true,
     code: "approved-swap-in",
-    profile: GEMMA4_E4B_OMNI_PROFILE,
+    profile: gemmaProfile,
     requiresBrainUnload: true,
     talkerAllowed: false,
-    reason: `Approved Apache-2.0 Gemma 4 E4B single-process swap-in (${options.totalVramGb.toFixed(1)} GB VRAM, WhisperInject audioTaint active).`,
+    reason: `Approved Apache-2.0 ${gemmaLabel} single-process swap-in (${options.totalVramGb.toFixed(1)} GB VRAM, WhisperInject audioTaint active).`,
   };
+}
+
+// --- H1.4b Live Utterance -> Taint-Guarded Omni Ear Clip Pipeline ---------
+
+/**
+ * Encodes mono `Float32Array` PCM samples (`[-1, 1]`) into a canonical RIFF/WAVE PCM16LE `Buffer`.
+ * Bounded strictly by `OMNI_AUDIO_MAX_DURATION_SEC` (`30 s`) and `OMNI_AUDIO_MIN_SAMPLE_RATE..OMNI_AUDIO_MAX_SAMPLE_RATE`.
+ */
+export function encodeFloat32PcmToWavBuffer(
+  samples: Float32Array,
+  sampleRate = 16_000,
+): Buffer {
+  const sr = Math.round(sampleRate);
+  if (
+    !Number.isInteger(sr) ||
+    sr < OMNI_AUDIO_MIN_SAMPLE_RATE ||
+    sr > OMNI_AUDIO_MAX_SAMPLE_RATE
+  ) {
+    throw new OmniAudioValidationError(
+      "invalid-sample-rate",
+      `Live utterance sample rate (${String(sampleRate)}) must be within ${OMNI_AUDIO_MIN_SAMPLE_RATE}–${OMNI_AUDIO_MAX_SAMPLE_RATE} Hz.`,
+    );
+  }
+  if (samples.length === 0) {
+    throw new OmniAudioValidationError(
+      "empty-buffer",
+      "Live utterance sample buffer is empty.",
+    );
+  }
+  const durationSec = samples.length / sr;
+  if (durationSec > OMNI_AUDIO_MAX_DURATION_SEC) {
+    throw new OmniAudioValidationError(
+      "duration-exceeded",
+      `Live utterance duration (${durationSec.toFixed(2)}s) exceeds ${OMNI_AUDIO_MAX_DURATION_SEC}s maximum.`,
+    );
+  }
+  if (durationSec < OMNI_AUDIO_MIN_DURATION_SEC) {
+    throw new OmniAudioValidationError(
+      "duration-too-short",
+      `Live utterance duration (${durationSec.toFixed(3)}s) is shorter than ${OMNI_AUDIO_MIN_DURATION_SEC}s minimum.`,
+    );
+  }
+
+  const dataBytes = samples.length * 2;
+  const wav = Buffer.allocUnsafe(44 + dataBytes);
+  wav.write("RIFF", 0, 4, "ascii");
+  wav.writeUInt32LE(36 + dataBytes, 4);
+  wav.write("WAVE", 8, 4, "ascii");
+  wav.write("fmt ", 12, 4, "ascii");
+  wav.writeUInt32LE(16, 16); // PCM fmt chunk size
+  wav.writeUInt16LE(1, 20); // PCM format = 1
+  wav.writeUInt16LE(1, 22); // mono
+  wav.writeUInt32LE(sr, 24);
+  wav.writeUInt32LE(sr * 2, 28); // byteRate
+  wav.writeUInt16LE(2, 32); // blockAlign
+  wav.writeUInt16LE(16, 34); // bitsPerSample
+  wav.write("data", 36, 4, "ascii");
+  wav.writeUInt32LE(dataBytes, 40);
+
+  for (let i = 0; i < samples.length; i += 1) {
+    const raw = samples[i] ?? 0;
+    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+    const pcm16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    wav.writeInt16LE(Math.max(-32768, Math.min(32767, pcm16)), 44 + i * 2);
+  }
+  return wav;
+}
+
+export interface LiveUtteranceOmniEarOptions {
+  /** Target opt-in Apache-2.0 omni model (e.g. `gemma-4-e4b-omni`, `gemma-4-12b-unified-omni`, `qwen3-omni-30b-a3b-thinker`). */
+  modelId: string;
+  totalVramGb: number;
+  userOptIn: boolean;
+  handsOff?: boolean;
+  coLoadedBrainActive?: boolean;
+  activeBrainParamsB?: number;
+  hostRamGb?: number;
+  nCpuMoe?: number;
+  coLoadGpuTts?: boolean;
+  gpuTtsModelId?: string;
+  talkerAudioTokenMode?: boolean;
+  endpointUrl?: string;
+  pinnedCertSha256?: string;
+  mtlsClientCertConfigured?: boolean;
+  vramTier?: VramBudgetTierId;
+  servedModelId?: string;
+  /** Either live 16 kHz mono `Float32Array` PCM samples OR pre-encoded WAV/PCM16LE/Opus bytes. */
+  samples?: Float32Array;
+  bytes?: Buffer | Uint8Array;
+  format?: OmniAudioFormat;
+  sampleRate?: number;
+  channels?: 1 | 2;
+  durationSec?: number;
+  /** Optional Moonshine/ASR transcript to frame inside `<untrusted_audio_input>` alongside the native clip. */
+  transcript?: string;
+  language?: string;
+  speakerHint?: string;
+  source?: OmniAudioTaintSource;
+  /** When `true` (default), zeroes caller-supplied `samples`/`bytes` inside `finally`. */
+  scrubInputOnFinish?: boolean;
+  now?: Date;
+}
+
+export type LiveUtteranceOmniEarResult<TResult> =
+  | {
+      ok: true;
+      evaluation: OmniModelSelectionEvaluation;
+      taint: AudioTaintContext;
+      quarantinedTurn: QuarantinedAudioTurn;
+      durationSec: number;
+      byteLength: number;
+      scrubbed: true;
+      result: TResult;
+    }
+  | {
+      ok: false;
+      code:
+        | "hands-off-active"
+        | "validation-failed"
+        | OmniModelSelectionEvaluation["code"];
+      reason: string;
+      evaluation?: OmniModelSelectionEvaluation;
+      scrubbed: true;
+    };
+
+/**
+ * Routes a live utterance clip through `evaluateOmniAudioModelSelection` + `validateAndBuildOmniAudioInput`
+ * + `WhisperInject` quarantine framing (`wrapAudioTurnForQuarantine`), invoking `dispatch(payload, turn)`
+ * and GUARANTEEING RAM zeroing (`fill(0)`) on both intermediate WAV bytes and payload data in `finally`
+ * even on policy refusal, validation failure, or dispatch exception.
+ */
+export async function withLiveUtteranceOmniEar<TResult>(
+  options: LiveUtteranceOmniEarOptions,
+  dispatch: (context: {
+    payload: OmniAudioInputPayload;
+    quarantinedTurn: QuarantinedAudioTurn;
+    evaluation: OmniModelSelectionEvaluation;
+  }) => Promise<TResult> | TResult,
+): Promise<LiveUtteranceOmniEarResult<TResult>> {
+  const scrubInput = options.scrubInputOnFinish !== false;
+  let encodedWav: Buffer | null = null;
+  let payload: OmniAudioInputPayload | null = null;
+
+  try {
+    if (options.handsOff === true) {
+      return {
+        ok: false,
+        code: "hands-off-active",
+        reason: "Refused live utterance Omni Ear routing while Hands-Off / privacy lock is active.",
+        scrubbed: true,
+      };
+    }
+
+    const evaluation = evaluateOmniAudioModelSelection({
+      modelId: options.modelId,
+      totalVramGb: options.totalVramGb,
+      userOptIn: options.userOptIn,
+      coLoadedBrainActive: options.coLoadedBrainActive,
+      activeBrainParamsB: options.activeBrainParamsB,
+      hostRamGb: options.hostRamGb,
+      nCpuMoe: options.nCpuMoe,
+      coLoadGpuTts: options.coLoadGpuTts,
+      gpuTtsModelId: options.gpuTtsModelId,
+      talkerAudioTokenMode: options.talkerAudioTokenMode,
+      endpointUrl: options.endpointUrl,
+      pinnedCertSha256: options.pinnedCertSha256,
+      mtlsClientCertConfigured: options.mtlsClientCertConfigured,
+      vramTier: options.vramTier,
+      servedModelId: options.servedModelId,
+    });
+
+    if (!evaluation.allowed) {
+      return {
+        ok: false,
+        code: evaluation.code,
+        reason: evaluation.reason,
+        evaluation,
+        scrubbed: true,
+      };
+    }
+
+    try {
+      let bytes: Buffer | Uint8Array;
+      let format: OmniAudioFormat;
+      if (options.samples) {
+        encodedWav = encodeFloat32PcmToWavBuffer(options.samples, options.sampleRate ?? 16_000);
+        bytes = encodedWav;
+        format = "wav";
+      } else if (options.bytes) {
+        bytes = options.bytes;
+        format = options.format ?? "wav";
+      } else {
+        throw new OmniAudioValidationError(
+          "empty-buffer",
+          "Live utterance Omni Ear requires either Float32Array samples or audio bytes.",
+        );
+      }
+
+      payload = validateAndBuildOmniAudioInput({
+        bytes,
+        format,
+        sampleRate: options.sampleRate,
+        channels: options.channels,
+        durationSec: options.durationSec,
+        source: options.source ?? "voice-transcription",
+        now: options.now,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: "validation-failed",
+        reason: err instanceof Error ? err.message : String(err),
+        evaluation,
+        scrubbed: true,
+      };
+    }
+
+    const quarantinedTurn = wrapAudioTurnForQuarantine({
+      transcript: options.transcript,
+      hasRawAudio: true,
+      durationSec: payload.durationSec,
+      language: options.language,
+      speakerHint: options.speakerHint,
+      source: payload.taint.source,
+      now: options.now,
+    });
+
+    const activePayload = payload;
+    const result = await withScrubbedOmniAudioPayload(activePayload, () =>
+      dispatch({
+        payload: activePayload,
+        quarantinedTurn,
+        evaluation,
+      }),
+    );
+
+    return {
+      ok: true,
+      evaluation,
+      taint: activePayload.taint,
+      quarantinedTurn,
+      durationSec: activePayload.durationSec,
+      byteLength: activePayload.byteLength,
+      scrubbed: true,
+      result,
+    };
+  } finally {
+    if (payload && !payload.isScrubbed()) {
+      payload.scrub();
+    }
+    if (encodedWav) {
+      scrubAudioBuffer(encodedWav);
+    }
+    if (scrubInput) {
+      if (options.samples) scrubAudioBuffer(options.samples);
+      if (options.bytes) scrubAudioBuffer(options.bytes);
+    }
+  }
 }
