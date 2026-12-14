@@ -49,6 +49,7 @@ function build(options: {
     ...(options.transcriber ? { hearingOverrides: { transcriber: options.transcriber } } : {}),
     getBrain: () => null,
     getFastVoiceTimers: () => null,
+    getFastFollowUps: () => null,
     getMissionInbox: () => null,
     getGameWatch: () => null,
     getBuildWatch: () => null,

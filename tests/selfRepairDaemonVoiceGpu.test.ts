@@ -59,6 +59,7 @@ function controller() {
     mayDownloadHelper: () => false,
     getBrain: () => null,
     getFastVoiceTimers: () => null,
+    getFastFollowUps: () => null,
     getMissionInbox: () => null,
     getGameWatch: () => null,
     getBuildWatch: () => null,

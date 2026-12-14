@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApp } from "../src/core/apps.ts";
+import { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import {
   classifyVoiceCommandOwnership,
   clearFastVoiceTelemetry,
@@ -15,6 +16,7 @@ import {
   warmFastVoiceEarcons,
   type ActiveVoiceTimer,
   type FastVoiceAudioFrame,
+  type FastVoiceCommandContext,
   type FastVoiceCommandResult,
   type FastVoiceLatencyTelemetry,
 } from "../src/core/fastVoiceCommands.ts";
@@ -1519,6 +1521,818 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
     expect(nowActive.size).toBe(32);
     // The overdue timer was announced, not dropped in silence.
     expect(expired.map((t) => t.label)).toEqual(["short"]);
+  });
+
+  async function editRig(): Promise<{
+    mgr: FastVoiceTimerManager;
+    clock: { now: number };
+    followUps: FastFollowUps;
+    say: (words: string, extra?: FastVoiceCommandContext) => Promise<FastVoiceCommandResult>;
+  }> {
+    const { mgr, clock } = await timerRig();
+    const followUps = new FastFollowUps({ now: () => clock.now });
+    const say = (words: string, extra: FastVoiceCommandContext = {}) =>
+      tryHandleFastVoiceCommand(words, { timers: mgr, followUps, ...extra });
+    return { mgr, clock, followUps, say };
+  }
+
+  function named(mgr: FastVoiceTimerManager, label: string): ActiveVoiceTimer | undefined {
+    return mgr.listActive().find((t) => t.label === label);
+  }
+
+  function leftOn(mgr: FastVoiceTimerManager, id: string | undefined): number | null {
+    const timer = mgr.listActive().find((t) => t.id === id);
+    return timer ? mgr.remainingMsOf(timer) : null;
+  }
+
+  describe("bare edits after a fast timer", () => {
+    const UNCLEAR =
+      "I couldn't tell which time you meant, so I didn't change anything. Please say it again.";
+    const RANGE = "Timers can run from 1 second to 24 hours, so I left your timers as they were.";
+
+    it("make that fifteen changes the timer just set, by id", async () => {
+      for (const words of ["make that fifteen", "make that 15"]) {
+        const { mgr, clock, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        clock.now += 5_000;
+        const edit = expectMatched(await say(words));
+        expect(edit.ok, words).toBe(true);
+        expect(edit.reply, words).toBe("Changed the pasta timer to 15 minutes.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(Date.parse(mgr.listActive()[0]?.expiresAt ?? "")).toBe(clock.now + 15 * MINUTE);
+      }
+    });
+
+    it("every edit marker binds", async () => {
+      const { mgr, clock, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const cases: readonly (readonly [string, number])[] = [
+        ["make it 12", 12],
+        ["actually 20", 20],
+        ["change it to 8 minutes", 8],
+        ["25 minutes instead", 25],
+        ["no, 20", 20],
+      ];
+      for (const [words, minutes] of cases) {
+        clock.now += 2_000;
+        const edit = expectMatched(await say(words));
+        expect(edit.reply, words).toBe(`Changed the pasta timer to ${minutes} minutes.`);
+        expect(
+          mgr.listActive().map((t) => t.id),
+          words,
+        ).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id), words).toBe(minutes * MINUTE);
+      }
+    });
+
+    it("takes a bare number in the unit he said, not the largest that fits", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 60 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const edit = expectMatched(await say("make that 90"));
+      expect(edit.reply).toBe("Changed the pasta timer to 1 hour 30 minutes.");
+      expect(leftOn(mgr, pasta?.id)).toBe(90 * MINUTE);
+      // A mixed time ("a minute and a half") gives no unit, so a bare number after it is unclear.
+      await say("set a timer for a minute and a half for tea");
+      const tea = named(mgr, "tea");
+      expect(expectMatched(await say("make that two")).reply).toBe(UNCLEAR);
+      expect(leftOn(mgr, tea?.id)).toBe(1.5 * MINUTE);
+    });
+
+    it("a lone number never binds", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      expect((await say("fifteen")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("only a pure time binds after a marker", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      for (const words of ["actually, make it shorter", "make it three paragraphs"]) {
+        expect((await say(words)).matched, words).toBe(false);
+      }
+      // "No, cancel it" is never taken as a new length: the bound read leaves it alone, and it
+      // parses or misses exactly as it does without the memory.
+      expect(followUps.read("no, cancel it", mgr)).toBeNull();
+      const noCancel = await say("no, cancel it");
+      expect(noCancel.matched).toBe(parseFastVoiceCommand("no, cancel it") !== null);
+      expect(noCancel.matched ? noCancel.timerPlan?.action : null).not.toBe("replace");
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("a hold-on idiom leaves the bound timer alone", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      expect((await say("actually, one sec")).matched).toBe(false);
+      expect(named(mgr, "pasta")?.expiresAt).toBe(pasta?.expiresAt);
+      expect(mgr.listActive()).toEqual([pasta]);
+    });
+
+    it("binds at 59 s and not at 61 s", async () => {
+      const { mgr, clock, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      clock.now += 59_000;
+      const edit = expectMatched(await say("make that fifteen"));
+      expect(edit.reply).toBe("Changed the pasta timer to 15 minutes.");
+      expect(leftOn(mgr, pasta?.id)).toBe(15 * MINUTE);
+      // The edit renewed the window: 89 s after the set, 30 s after the edit, it still binds.
+      clock.now += 30_000;
+      expect(expectMatched(await say("make that twenty")).reply).toBe(
+        "Changed the pasta timer to 20 minutes.",
+      );
+      // 61 s after the last edit, nothing is bound any more.
+      clock.now += 61_000;
+      const before = mgr.listActive();
+      expect((await say("make that twelve")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("a timer that fired is not running any more", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for tea");
+      await say("set a 30 second timer for pasta");
+      const tea = named(mgr, "tea");
+      const pasta = named(mgr, "pasta");
+      clock.now += 31_000;
+      // Still bound to pasta, which is no longer running: the gone-id path, not a lookalike.
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+      expect(mgr.listActive().map((t) => t.id)).toEqual([tea?.id]);
+      const res = expectMatched(await say("make that 45"));
+      expect(res.ok).toBe(false);
+      expect(res.reply).toBe("The pasta timer isn't running any more.");
+      expect(mgr.listActive()).toEqual([tea]);
+      expect(followUps.binding()).toBeNull();
+    });
+
+    it("unclear and out of range change nothing", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      const bound = followUps.binding();
+      expect(bound).not.toBeNull();
+      clock.now += 10_000;
+      const unclear = expectMatched(await say("make that 900"));
+      expect(unclear.ok).toBe(false);
+      expect(unclear.reply).toBe(UNCLEAR);
+      expect(mgr.listActive()).toEqual(before);
+      // A reply that asks him to try again keeps the binding exactly as it was, not renewed.
+      expect(followUps.binding()).toEqual(bound);
+      const range = expectMatched(await say("make that 30 hours"));
+      expect(range.ok).toBe(false);
+      expect(range.reply).toBe(RANGE);
+      expect(mgr.listActive()).toEqual(before);
+      expect(followUps.binding()).toEqual(bound);
+    });
+
+    it("after an extend, a bare edit fixes the amount added", async () => {
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 20 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const extended = expectMatched(await say("add 5 minutes to the pasta timer"));
+        expect(extended.reply).toBe("Added 5 minutes to the pasta timer. 25 minutes left.");
+        const fixed = expectMatched(await say("actually, make that ten"));
+        expect(fixed.ok).toBe(true);
+        expect(fixed.reply).toBe("Added 10 minutes to the pasta timer, not 5. 30 minutes left.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id)).toBe(30 * MINUTE);
+      }
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 20 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        await say("add 5 minutes to the pasta timer");
+        const fewer = expectMatched(await say("make that two"));
+        expect(fewer.reply).toBe("Added 2 minutes to the pasta timer, not 5. 22 minutes left.");
+        expect(mgr.listActive().map((t) => t.id)).toEqual([pasta?.id]);
+        expect(leftOn(mgr, pasta?.id)).toBe(22 * MINUTE);
+      }
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        await say("add a minute to the pasta timer");
+        const seconds = expectMatched(await say("make that 90 seconds"));
+        expect(seconds.reply).toBe(
+          "Added 1 minute 30 seconds to the pasta timer, not 1 minute. 11 minutes 30 seconds left.",
+        );
+        expect(leftOn(mgr, pasta?.id)).toBe(11.5 * MINUTE);
+      }
+    });
+
+    it("N more extends the bound timer", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const more = expectMatched(await say("make that five more"));
+      expect(more.ok).toBe(true);
+      expect(more.reply).toBe("Added 5 minutes to the pasta timer. 15 minutes left.");
+      expect(leftOn(mgr, pasta?.id)).toBe(15 * MINUTE);
+    });
+
+    it("give it 5 more minutes goes to the bound timer when several run", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      const pasta = named(mgr, "pasta");
+      const tea = named(mgr, "tea");
+      // Without the memory it asks which one.
+      const asked = expectMatched(
+        await tryHandleFastVoiceCommand("give it 5 more minutes", { timers: mgr }),
+      );
+      expect(asked.needsClarification).toBe(true);
+      const res = expectMatched(await say("give it 5 more minutes"));
+      expect(res.needsClarification).toBeUndefined();
+      expect(res.reply).toBe("Added 5 minutes to the tea timer. 25 minutes left.");
+      expect(leftOn(mgr, tea?.id)).toBe(25 * MINUTE);
+      expect(leftOn(mgr, pasta?.id)).toBe(10 * MINUTE);
+    });
+
+    it("her own lines never bind", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      const lines = [
+        "Timer set for 10 minutes.",
+        "Changed the pasta timer to 15 minutes.",
+        "Added 10 minutes to the pasta timer, not 5. 30 minutes left.",
+        "The pasta timer isn't running any more.",
+        "One of the pasta timers isn't running any more, so I left them as they are.",
+        UNCLEAR,
+        RANGE,
+        "Okay, I left them as they are.",
+        "Okay, I'm still watching them.",
+      ];
+      // The read is live, so a null below is the line's doing.
+      expect(followUps.read("make that fifteen", mgr)).not.toBeNull();
+      for (const line of lines) expect(followUps.read(line, mgr), line).toBeNull();
+      followUps.ask({
+        kind: "timer",
+        command: { kind: "cancel" },
+        candidateIds: [pasta?.id ?? ""],
+        labels: ["pasta"],
+        spokenCount: 1,
+      });
+      expect(followUps.question()).not.toBeNull();
+      for (const line of lines) expect(followUps.read(line, mgr), line).toBeNull();
+    });
+
+    it("what binds and what clears", async () => {
+      const { mgr, clock, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const pasta = named(mgr, "pasta");
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+
+      expectMatched(await say("how long is left on the timer"));
+      expect(followUps.binding()?.timerId).toBe(pasta?.id);
+
+      const held = followUps.binding();
+      clock.now += 1_000;
+      const preview = expectMatched(await say("make that fifteen", { dryRun: true }));
+      expect(preview.reply).toBe("[Dry-run preview] Would change the pasta timer to 15 minutes.");
+      expect(followUps.binding()).toEqual(held);
+      expect(named(mgr, "pasta")).toEqual(pasta);
+
+      expectMatched(await say("change the pasta timer to 12 minutes"));
+      expect(followUps.binding()).toMatchObject({
+        timerId: pasta?.id,
+        action: "replace",
+        durationMs: 12 * MINUTE,
+        unit: "m",
+        at: clock.now,
+      });
+
+      expectMatched(await say("set a timer for five minutes and another for ten minutes"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for tea");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "tea")?.id);
+      expectMatched(await say("cancel the tea timer"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for rice");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "rice")?.id);
+      expectMatched(await say("undo"));
+      expect(followUps.isLive()).toBe(false);
+
+      await say("set a 10 minute timer for eggs");
+      expect(followUps.binding()?.timerId).toBe(named(mgr, "eggs")?.id);
+      expectMatched(await say("stop"));
+      expect(followUps.isLive()).toBe(false);
+    });
+
+    it("a status keeps the binding only when it was about the bound timer alone", async () => {
+      {
+        // Asked about another timer: a bare edit after it changes nothing.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        expect(followUps.binding()?.timerId).toBe(named(mgr, "pasta")?.id);
+        expect(expectMatched(await say("how long is left on the tea timer")).reply).toBe(
+          "20 minutes left on the tea timer.",
+        );
+        expect(followUps.isLive()).toBe(false);
+        const before = mgr.listActive();
+        expect((await say("make that five")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+      }
+      {
+        // A status that lists several was about no one timer.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        expect(expectMatched(await say("how long is left?")).reply).toBe(
+          "2 timers running — pasta: 10 minutes; tea: 20 minutes.",
+        );
+        expect(followUps.isLive()).toBe(false);
+        // Nor does the name of the bound timer, when another running timer has it too.
+        await say("set a 5 minute timer for pasta");
+        expect(followUps.binding()).not.toBeNull();
+        expectMatched(await say("how long is left on the pasta timer"));
+        expect(followUps.isLive()).toBe(false);
+        const before = mgr.listActive();
+        expect((await say("make that fifteen")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+      }
+      {
+        // About the bound timer alone, by its name or with no other running: the binding stays.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const held = followUps.binding();
+        expectMatched(await say("how long is left on the pasta timer"));
+        expect(followUps.binding()).toEqual(held);
+        expect(expectMatched(await say("make that five")).reply).toBe(
+          "Changed the pasta timer to 5 minutes.",
+        );
+        expect(leftOn(mgr, pasta?.id)).toBe(5 * MINUTE);
+      }
+      {
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const held = followUps.binding();
+        expect(expectMatched(await say("how long is left?")).reply).toBe(
+          "10 minutes left on the pasta timer.",
+        );
+        expect(followUps.binding()).toEqual(held);
+        expect(followUps.binding()?.timerId).toBe(named(mgr, "pasta")?.id);
+      }
+      {
+        // Her open question stays through any status (R8): it names its own candidates.
+        const { followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        await say("set a 30 minute timer for eggs");
+        expectMatched(await say("cancel the timer"));
+        const asked = followUps.question();
+        expect(asked).not.toBeNull();
+        expectMatched(await say("how long is left on the tea timer"));
+        expectMatched(await say("how long is left?"));
+        expect(followUps.question()).toEqual(asked);
+      }
+    });
+
+    it("a bound edit meets the lock screen as the explicit one does", async () => {
+      const { mgr, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      const before = mgr.listActive();
+      const locked = { isScreenLocked: () => true };
+      const bound = expectMatched(await say("make that fifteen", locked));
+      const explicit = expectMatched(await say("change the pasta timer to 15 minutes", locked));
+      expect(bound.ok).toBe(false);
+      expect(bound.reply).toBe(explicit.reply);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("decorated words still bind", async () => {
+      const decorations: readonly ((words: string) => string)[] = [
+        (words) =>
+          `${words} <pointed_element untrusted="true" x="10" y="20">Kitchen timer</pointed_element>`,
+        (words) => `[Interrupted mid-sentence at word 3; user heard: "Timer set for"]\n${words}`,
+      ];
+      for (const decorate of decorations) {
+        const { mgr, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const words = decorate("make that fifteen");
+        const edit = expectMatched(await say(words));
+        expect(edit.reply, words).toBe("Changed the pasta timer to 15 minutes.");
+        expect(leftOn(mgr, pasta?.id), words).toBe(15 * MINUTE);
+      }
+    });
+  });
+
+  describe("answers to which one", () => {
+    const WHICH_OF_THREE = "3 timers are running: pasta, tea and eggs. Which one do you mean?";
+    const WHICH_WATCH = "Which one: Orbit, Nova or disk space?";
+
+    /** Two build watches and a standing order, as "stop watching" sees them; a cancel ends one. */
+    function watchScene() {
+      const followUps = new FastFollowUps({ now: () => START });
+      const builds = [
+        { id: "w-orbit", projectName: "Orbit", status: "watching" },
+        { id: "w-nova", projectName: "Nova", status: "watching" },
+      ];
+      const orders = [{ id: "o-disk", title: "disk space" }];
+      const cancelBuild = vi.fn(async (id: string) => {
+        const build = builds.find((b) => b.id === id);
+        if (!build) return { ok: false as const, reason: "none" as const, names: [] };
+        build.status = "ended";
+        return { ok: true as const, commitment: { subject: { projectName: build.projectName } } };
+      });
+      const cancelOrder = vi.fn((id: string) => {
+        const at = orders.findIndex((o) => o.id === id);
+        if (at >= 0) orders.splice(at, 1);
+        return Promise.resolve(at >= 0);
+      });
+      const ctx: FastVoiceCommandContext = {
+        followUps,
+        buildWatch: {
+          list: () => builds,
+          describe: () => "",
+          cancel: cancelBuild,
+        } as unknown as NonNullable<FastVoiceCommandContext["buildWatch"]>,
+        standingOrders: { list: () => orders, cancel: cancelOrder } as unknown as NonNullable<
+          FastVoiceCommandContext["standingOrders"]
+        >,
+      };
+      const say = (words: string) => tryHandleFastVoiceCommand(words, ctx);
+      return { followUps, builds, cancelBuild, cancelOrder, say };
+    }
+
+    it("a label among the candidates finishes the command", async () => {
+      for (const answer of ["the pasta one", "pasta", "the pasta timer"]) {
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        await say("set a 30 minute timer for eggs");
+        const [pasta, tea, eggs] = mgr.listActive();
+        expect(expectMatched(await say("add 5 minutes to the timer")).reply).toBe(WHICH_OF_THREE);
+        expect(followUps.question()).toMatchObject({
+          kind: "timer",
+          command: { kind: "extend", addMs: 5 * MINUTE, unit: "m" },
+          candidateIds: [pasta?.id, tea?.id, eggs?.id],
+          labels: ["pasta", "tea", "eggs"],
+          spokenCount: 3,
+        });
+        const done = expectMatched(await say(answer));
+        expect(done.ok, answer).toBe(true);
+        expect(done.reply, answer).toBe("Added 5 minutes to the pasta timer. 15 minutes left.");
+        expect(leftOn(mgr, pasta?.id), answer).toBe(15 * MINUTE);
+        expect(leftOn(mgr, tea?.id), answer).toBe(20 * MINUTE);
+        expect(leftOn(mgr, eggs?.id), answer).toBe(30 * MINUTE);
+        // The question is spent, and the timer it finished on is the bound one now.
+        expect(followUps.question(), answer).toBeNull();
+        expect(followUps.binding()?.timerId, answer).toBe(pasta?.id);
+      }
+    });
+
+    it("an answer previews in a dry run, and the timer it finished on binds", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      await say("set a 30 minute timer for eggs");
+      const pasta = named(mgr, "pasta");
+      await say("add 5 minutes to the timer");
+      const held = followUps.question();
+      const preview = expectMatched(await say("the pasta one", { dryRun: true }));
+      expect(preview.reply).toBe(
+        "[Dry-run preview] Would add 5 minutes to the pasta timer (15 minutes left).",
+      );
+      expect(followUps.question()).toEqual(held);
+      expect(leftOn(mgr, pasta?.id)).toBe(10 * MINUTE);
+      await say("the pasta one");
+      // The question kept the unit of "5 minutes", so a bare "ten" fixes the amount added.
+      expect(expectMatched(await say("make that ten")).reply).toBe(
+        "Added 10 minutes to the pasta timer, not 5. 20 minutes left.",
+      );
+      expect(leftOn(mgr, pasta?.id)).toBe(20 * MINUTE);
+    });
+
+    it("same label twice asks again, then an ordinal binds", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 5 minute timer for pasta");
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      const [first, second, tea] = mgr.listActive();
+      expect(expectMatched(await say("add 5 minutes to the timer")).reply).toBe(
+        "3 timers are running: pasta with 5 minutes left, pasta with 10 minutes left and tea. Which one do you mean?",
+      );
+      const before = mgr.listActive();
+      const again = expectMatched(await say("pasta"));
+      expect(again.ok).toBe(false);
+      expect(again.needsClarification).toBe(true);
+      expect(again.reply).toBe(
+        "2 timers are running: pasta with 5 minutes left and pasta with 10 minutes left. Which one do you mean?",
+      );
+      expect(mgr.listActive()).toEqual(before);
+      expect(followUps.question()).toMatchObject({
+        kind: "timer",
+        command: { kind: "extend", addMs: 5 * MINUTE },
+        candidateIds: [first?.id, second?.id],
+        spokenCount: 2,
+      });
+      const done = expectMatched(await say("the second one"));
+      expect(done.reply).toBe("Added 5 minutes to the pasta timer. 15 minutes left.");
+      expect(leftOn(mgr, second?.id)).toBe(15 * MINUTE);
+      expect(leftOn(mgr, first?.id)).toBe(5 * MINUTE);
+      expect(leftOn(mgr, tea?.id)).toBe(20 * MINUTE);
+    });
+
+    it("ordinals count only the timers she named", async () => {
+      {
+        const { mgr, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        await say("set a 30 minute timer for eggs");
+        const [pasta, tea, eggs] = mgr.listActive();
+        expect(expectMatched(await say("add 5 minutes to the timer")).reply).toBe(WHICH_OF_THREE);
+        const done = expectMatched(await say("the second one"));
+        expect(done.reply).toBe("Added 5 minutes to the tea timer. 25 minutes left.");
+        expect(done.timer?.id).toBe(tea?.id);
+        expect(leftOn(mgr, pasta?.id)).toBe(10 * MINUTE);
+        expect(leftOn(mgr, eggs?.id)).toBe(30 * MINUTE);
+      }
+      {
+        // She named two: there is no third one, and the question is dropped.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expect(expectMatched(await say("cancel the timer")).reply).toBe(
+          "2 timers are running: pasta and tea. Which one do you mean?",
+        );
+        const before = mgr.listActive();
+        expect((await say("the third one")).matched).toBe(false);
+        expect(followUps.question()).toBeNull();
+        expect((await say("pasta")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+      }
+      {
+        // Six running: she names four and "2 more", so the last one she named is not the last.
+        const { mgr, followUps, say } = await editRig();
+        const labels = ["pasta", "tea", "eggs", "rice", "beans", "soup"];
+        for (const [i, label] of labels.entries()) {
+          await say(`set a ${i + 1} minute timer for ${label}`);
+        }
+        expect(expectMatched(await say("cancel the timer")).reply).toBe(
+          "6 timers are running: pasta, tea, eggs, rice and 2 more. Which one do you mean?",
+        );
+        expect(followUps.question()).toMatchObject({ spokenCount: 4 });
+        const before = mgr.listActive();
+        expect((await say("the last one")).matched).toBe(false);
+        expect(followUps.question()).toBeNull();
+        expect(mgr.listActive()).toEqual(before);
+        // The fourth one she named still binds.
+        await say("cancel the timer");
+        expect(expectMatched(await say("the fourth one")).reply).toBe("Cancelled the rice timer.");
+        expect(mgr.listActive().map((t) => t.label)).toEqual([
+          "pasta",
+          "tea",
+          "eggs",
+          "beans",
+          "soup",
+        ]);
+      }
+    });
+
+    it("both or all of them only for cancel", async () => {
+      {
+        // Only her candidates: tea was not one of them.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 5 minute timer for pasta");
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        const tea = named(mgr, "tea");
+        expectMatched(await say("cancel the pasta timer"));
+        expect(followUps.question()).toMatchObject({ command: { kind: "cancel" }, spokenCount: 2 });
+        const both = expectMatched(await say("both"));
+        expect(both.ok).toBe(true);
+        expect(both.reply).toBe("Cancelled 2 timers.");
+        expect(mgr.listActive()).toEqual([tea]);
+        expect(followUps.isLive()).toBe(false);
+      }
+      {
+        // Each candidate still running: eggs fired before he answered.
+        const { mgr, clock, say } = await editRig();
+        await say("set a 30 second timer for eggs");
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        const [, pasta, tea] = mgr.listActive();
+        expect(expectMatched(await say("cancel the timer")).reply).toBe(
+          "3 timers are running: eggs, pasta and tea. Which one do you mean?",
+        );
+        clock.now += 31_000;
+        const all = expectMatched(await say("all of them"));
+        expect(all.reply).toBe("Cancelled 2 timers.");
+        expect(all.cancelledTimers?.map((t) => t.id)).toEqual([pasta?.id, tea?.id]);
+        expect(mgr.listActive()).toEqual([]);
+      }
+      {
+        // Asked about adding time, "both" is no answer: nothing changes, and the question goes.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("add 5 minutes to the timer"));
+        const before = mgr.listActive();
+        expect((await say("both")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+        expect(followUps.question()).toBeNull();
+      }
+    });
+
+    it("neither leaves them", async () => {
+      const noThanks = [
+        "neither",
+        "none of them",
+        "leave them",
+        "leave it",
+        // A leading "no" or "nah" is how it is most often said.
+        "no, leave them",
+        "No, leave them.",
+        "no, neither",
+        "nah, leave them",
+      ];
+      for (const words of noThanks) {
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("cancel the timer"));
+        const before = mgr.listActive();
+        const left = expectMatched(await say(words));
+        expect(left.ok, words).toBe(true);
+        expect(left.reply, words).toBe("Okay, I left them as they are.");
+        expect(mgr.listActive(), words).toEqual(before);
+        expect(followUps.isLive(), words).toBe(false);
+      }
+      for (const words of noThanks) {
+        const { followUps, cancelBuild, cancelOrder, say } = watchScene();
+        expect(expectMatched(await say("stop watching")).reply).toBe(WHICH_WATCH);
+        const still = expectMatched(await say(words));
+        expect(still.ok, words).toBe(true);
+        expect(still.reply, words).toBe("Okay, I'm still watching them.");
+        expect(cancelBuild, words).not.toHaveBeenCalled();
+        expect(cancelOrder, words).not.toHaveBeenCalled();
+        expect(followUps.isLive(), words).toBe(false);
+      }
+    });
+
+    it("never mind stays a stop", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      expectMatched(await say("cancel the timer"));
+      expect(followUps.question()).not.toBeNull();
+      const before = mgr.listActive();
+      expect(parseFastVoiceCommand("never mind")).toEqual({ kind: "stop" });
+      expect(expectMatched(await say("never mind")).commandKind).toBe("stop");
+      expect(followUps.isLive()).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+      expect((await say("pasta")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+    });
+
+    it("a candidate that fired is not running any more", async () => {
+      for (const answer of ["the pasta one", "the first one"]) {
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer for pasta");
+        await say("set a 10 minute timer for tea");
+        await say("set a 20 minute timer for eggs");
+        expect(expectMatched(await say("add 5 minutes to the timer")).reply).toBe(WHICH_OF_THREE);
+        clock.now += 31_000;
+        const others = mgr.listActive();
+        expect(others.map((t) => t.label)).toEqual(["tea", "eggs"]);
+        const res = expectMatched(await say(answer));
+        expect(res.ok, answer).toBe(false);
+        expect(res.reply, answer).toBe("The pasta timer isn't running any more.");
+        // Nothing else is tried: tea and eggs are as they were, and the question is gone.
+        expect(mgr.listActive(), answer).toEqual(others);
+        expect(followUps.isLive(), answer).toBe(false);
+        expect((await say("tea")).matched, answer).toBe(false);
+        expect(mgr.listActive(), answer).toEqual(others);
+      }
+      {
+        // "pasta" fitted two, and one has fired: he may have meant that one, so nothing is guessed,
+        // and the other pasta timer still runs, so the reply does not say the pasta timer stopped.
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer for pasta");
+        await say("set a 10 minute timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("add 5 minutes to the timer"));
+        clock.now += 31_000;
+        const others = mgr.listActive();
+        expect(others.map((t) => t.label)).toEqual(["pasta", "tea"]);
+        const res = expectMatched(await say("pasta"));
+        expect(res.ok).toBe(false);
+        expect(res.reply).toBe(
+          "One of the pasta timers isn't running any more, so I left them as they are.",
+        );
+        expect(mgr.listActive()).toEqual(others);
+        expect(followUps.isLive()).toBe(false);
+      }
+      {
+        // Both pasta timers fired: then neither is running, and that is what she says.
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer for pasta");
+        await say("set a 40 second timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("cancel the timer"));
+        clock.now += 41_000;
+        const others = mgr.listActive();
+        const res = expectMatched(await say("pasta"));
+        expect(res.ok).toBe(false);
+        expect(res.reply).toBe("The pasta timer isn't running any more.");
+        expect(mgr.listActive()).toEqual(others);
+        expect(followUps.isLive()).toBe(false);
+      }
+      // The same for a watch that ended before he answered.
+      const { builds, cancelBuild, cancelOrder, followUps, say } = watchScene();
+      expect(expectMatched(await say("stop watching")).reply).toBe(WHICH_WATCH);
+      const orbit = builds.find((b) => b.id === "w-orbit");
+      if (orbit) orbit.status = "ended";
+      const gone = expectMatched(await say("the first one"));
+      expect(gone.ok).toBe(false);
+      expect(gone.reply).toBe("I'm no longer watching the Orbit build.");
+      expect(cancelBuild).not.toHaveBeenCalled();
+      expect(cancelOrder).not.toHaveBeenCalled();
+      expect(followUps.isLive()).toBe(false);
+    });
+
+    it("her question echoed back binds nothing", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      await say("set a 30 minute timer for eggs");
+      const asked = expectMatched(await say("add 5 minutes to the timer"));
+      expect(asked.reply).toBe(WHICH_OF_THREE);
+      const before = mgr.listActive();
+      expect(followUps.read(asked.reply, mgr)).toBeNull();
+      expect((await say(asked.reply)).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+      // Her watch question, echoed while it is open, binds nothing either.
+      const watch = watchScene();
+      const which = expectMatched(await watch.say("stop watching"));
+      expect(which.reply).toBe(WHICH_WATCH);
+      expect(watch.followUps.read(which.reply, null)).toBeNull();
+      expect((await watch.say(which.reply)).matched).toBe(false);
+      expect(watch.cancelBuild).not.toHaveBeenCalled();
+      expect(watch.cancelOrder).not.toHaveBeenCalled();
+    });
+
+    it("anything else drops the question and goes on", async () => {
+      const { mgr, followUps, say } = await editRig();
+      await say("set a 10 minute timer for pasta");
+      await say("set a 20 minute timer for tea");
+      expectMatched(await say("add 5 minutes to the timer"));
+      // A dry run changes nothing, so it does not drop the question either.
+      expect((await say("what time is it", { dryRun: true })).matched).toBe(false);
+      expect(followUps.question()).not.toBeNull();
+      expect((await say("what time is it")).matched).toBe(false);
+      expect(followUps.isLive()).toBe(false);
+      const before = mgr.listActive();
+      expect((await say("pasta")).matched).toBe(false);
+      expect(mgr.listActive()).toEqual(before);
+      // A command said in full runs as it does today, and takes the question's place.
+      expectMatched(await say("add 5 minutes to the timer"));
+      const rice = expectMatched(await say("set a 10 minute timer for rice"));
+      expect(rice.reply).toBe("Timer set for 10 minutes for rice.");
+      expect(followUps.binding()?.timerId).toBe(rice.timer?.id);
+    });
+
+    it("the watch question finishes by id", async () => {
+      const { followUps, cancelBuild, cancelOrder, say } = watchScene();
+      const asked = expectMatched(await say("stop watching"));
+      expect(asked.reply).toBe(WHICH_WATCH);
+      expect(asked.watchCandidates).toEqual([
+        { id: "w-orbit", name: "Orbit", type: "build" },
+        { id: "w-nova", name: "Nova", type: "build" },
+        { id: "o-disk", name: "disk space", type: "order" },
+      ]);
+      expect(followUps.question()).toMatchObject({ kind: "watch", spokenCount: 3 });
+      const done = expectMatched(await say("the second one"));
+      expect(done.ok).toBe(true);
+      expect(done.reply).toBe("Stopped watching the Nova build.");
+      expect(cancelBuild).toHaveBeenCalledTimes(1);
+      expect(cancelBuild).toHaveBeenCalledWith("w-nova");
+      expect(cancelOrder).not.toHaveBeenCalled();
+      expect(followUps.isLive()).toBe(false);
+      // A label finishes on a standing order by its id too.
+      expect(expectMatched(await say("stop watching")).reply).toBe(
+        "Which one: Orbit or disk space?",
+      );
+      expect(expectMatched(await say("the disk space one")).reply).toBe(
+        "Stopped keeping watch on disk space.",
+      );
+      expect(cancelOrder).toHaveBeenCalledWith("o-disk");
+      expect(cancelBuild).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
