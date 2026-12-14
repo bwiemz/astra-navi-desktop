@@ -420,6 +420,17 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(verifyMemoryWriteEntailment("Has 20 plugins", said).missingNumbers).toEqual(["20"]);
   });
 
+  it("counts a number as said only when his words hold it as a whole number", () => {
+    const said = "We met in 2024, talked about 14 things and ran 1.4 miles... 4 monitors, 16gb.";
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", said).missingNumbers).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Ran 1.4 miles", said).missingNumbers).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Has 16 GB", said).missingNumbers).toEqual([]);
+    const noFours = "We met in 2024, talked about 14 things and ran 1.4 miles.";
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", noFours).missingNumbers).toEqual(["4"]);
+    expect(verifyMemoryWriteEntailment("Ran 1 mile", noFours).missingNumbers).toEqual(["1"]);
+    expect(verifyMemoryWriteEntailment("Ran 1.5 miles", noFours).missingNumbers).toEqual(["1.5"]);
+  });
+
   it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2026, 11, 14, 15, 0));

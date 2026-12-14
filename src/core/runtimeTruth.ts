@@ -758,6 +758,15 @@ function saidInWords(num: string, sourceLower: string): boolean {
   );
 }
 
+/**
+ * True when `sourceLower` holds `num` as a whole number: "4" is in "4 monitors", but not in "2024", "14"
+ * or "1.4". A plain substring test found almost any single digit in the dates and ids tool output prints.
+ */
+function saidInDigits(num: string, sourceLower: string): boolean {
+  const escaped = num.replace(".", "\\.");
+  return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.\\d)`).test(sourceLower);
+}
+
 const MONTH_NAME =
   "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const MONTH_PREFIXES = [
@@ -840,7 +849,7 @@ export function verifyMemoryWriteEntailment(
     : candidateValue;
   const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)?\b/g) ?? [])];
   const missingNumbers = candNumbers.filter(
-    (num) => !sourceLower.includes(num) && !saidInWords(num, sourceLower),
+    (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
   );
   if (missingNumbers.length > 0) {
     return { entailed: false, overlapRatio: 0, missingNumbers };
