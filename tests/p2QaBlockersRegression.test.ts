@@ -885,11 +885,16 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
     expect(card.getState().fields.displayName).toBe("");
     await expect(card.clear({ source: "manual_owner_input" })).rejects.toThrow(/locked/i);
 
-    // MINOR-5: Placeholder ONNX face detector pins fail closed on remote download
-    for (const id of Object.keys(OPT_IN_FACE_DETECTOR_PINS) as Array<keyof typeof OPT_IN_FACE_DETECTOR_PINS>) {
-      expect(OPT_IN_FACE_DETECTOR_PINS[id].verifiedUpstreamPin).toBe(false);
-      expect(() => assertOptInFaceDetectorPinDownloadAllowed(id)).toThrow(/verifiedUpstreamPin=false/i);
-    }
+    // MINOR-5: Unverified placeholder ONNX face detector pins fail closed on remote download
+    // while verified MIT upstream ultraface-rfb-320 passes pin validation
+    expect(OPT_IN_FACE_DETECTOR_PINS["ultraface-rfb-320"].verifiedUpstreamPin).toBe(true);
+    expect(assertOptInFaceDetectorPinDownloadAllowed("ultraface-rfb-320").id).toBe(
+      "ultraface-rfb-320",
+    );
+    expect(OPT_IN_FACE_DETECTOR_PINS["blazeface-short-range"].verifiedUpstreamPin).toBe(false);
+    expect(() => assertOptInFaceDetectorPinDownloadAllowed("blazeface-short-range")).toThrow(
+      /verifiedUpstreamPin=false/i,
+    );
 
     // MINOR-6: GuidedCoachOverlayWindow.dispose() calls ipcMain.removeHandler("coach-overlay:ready")
     const removedChannels: string[] = [];

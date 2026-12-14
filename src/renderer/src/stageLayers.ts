@@ -4,6 +4,13 @@ import type { StageLightingState } from "../../shared/spatialStage.ts";
 import type { QuatTuple } from "../../shared/vrma.ts";
 import type { AvatarFramePose, ProceduralAvatarController } from "./avatarAnimator.ts";
 import type { Canvas2DAvatarRenderer } from "./canvas2dStage.ts";
+import type {
+  Audio2Face3DAdapter,
+  MappedFacialMorphTargets,
+  RetargetedUpperBodyPose,
+  StreamingCoSpeechGestureAdapter,
+} from "./neuralFaceGestureAdapters.ts";
+import type { OculesicsGazeController, OculesicsGazeFrame } from "./oculesicsGaze.ts";
 import type { StageLightingController } from "./stageLighting.ts";
 import type { VrmaStageBridge, VrmPoseTargetSink } from "./vrmaStageBridge.ts";
 
@@ -237,6 +244,98 @@ export function createCanvas2DLayer(
     },
     dispose() {
       return renderer.dispose();
+    },
+  };
+}
+
+/** Adapter mounting the 60 FPS zero-GPU-overhead `OculesicsGazeController` onto `StageLayerManager`. */
+export function createOculesicsGazeLayer(
+  controller: OculesicsGazeController,
+  options: {
+    priority?: number;
+    enabled?: boolean;
+    onFrame?: (gaze: OculesicsGazeFrame, frame: StageLayerFrameContext) => void;
+  } = {},
+): StageLayer {
+  return {
+    id: "oculesics-gaze",
+    priority: options.priority ?? 15,
+    enabled: options.enabled ?? true,
+    update(frame) {
+      if (frame.asleep) {
+        controller.setConversationState("asleep");
+      } else if (frame.thinking) {
+        controller.setConversationState("thinking");
+      } else if (frame.listening) {
+        controller.setConversationState("listening");
+      } else if ((frame.voiceLevel ?? 0) > 0.04) {
+        controller.setConversationState("speaking");
+      }
+      const gaze = controller.step(frame.dtSec);
+      if (options.onFrame) {
+        options.onFrame(gaze, frame);
+        return;
+      }
+      if (!frame.hasModel) return;
+      frame.setBoneRotation("leftEye", gaze.leftEyeQuat);
+      frame.setBoneRotation("rightEye", gaze.rightEyeQuat);
+      frame.setMorphWeight("blinkLeft", gaze.blinkLeft);
+      frame.setMorphWeight("blinkRight", gaze.blinkRight);
+      if (gaze.browLiftWeight > 0.005) {
+        frame.setMorphWeight("browInnerUp", gaze.browLiftWeight);
+      }
+    },
+  };
+}
+
+/** Adapter mounting opt-in `Audio2Face-3D` + `DiffSHEG`/`GestureLSM` onto `StageLayerManager` (0-VRAM heuristic default). */
+export function createNeuralFaceGestureLayer(
+  adapters: {
+    face?: Audio2Face3DAdapter;
+    gesture?: StreamingCoSpeechGestureAdapter;
+    morphFormat?: "vrm1" | "pmx";
+  },
+  options: {
+    priority?: number;
+    enabled?: boolean;
+    getSeatedBlend?: () => number;
+    onApplied?: (
+      data: { face: MappedFacialMorphTargets | null; gesture: RetargetedUpperBodyPose | null },
+      frame: StageLayerFrameContext,
+    ) => void;
+  } = {},
+): StageLayer {
+  const morphFormat = adapters.morphFormat ?? "vrm1";
+  return {
+    id: "neural-face-gesture",
+    priority: options.priority ?? 25,
+    enabled: options.enabled ?? true,
+    update(frame) {
+      const faceResult = adapters.face ? adapters.face.sampleMorphTargets() : null;
+      const gestureResult = adapters.gesture
+        ? adapters.gesture.step(frame.dtSec, {
+            speakingLevel: frame.voiceLevel ?? 0,
+            seatedBlend: options.getSeatedBlend?.() ?? 0,
+          })
+        : null;
+      if (options.onApplied) {
+        options.onApplied({ face: faceResult, gesture: gestureResult }, frame);
+        return;
+      }
+      if (!frame.hasModel) return;
+      if (faceResult) {
+        const table = morphFormat === "pmx" ? faceResult.pmx : faceResult.vrm1;
+        for (const [morph, weight] of Object.entries(table)) {
+          if (weight > 0.001) {
+            frame.setMorphWeight(morph, weight);
+          }
+        }
+      }
+      if (gestureResult) {
+        for (const [bone, quat] of Object.entries(gestureResult.boneRotations)) {
+          if (quat) frame.setBoneRotation(bone, quat);
+        }
+      }
     },
   };
 }
