@@ -4,9 +4,9 @@
  * anything is written, every check runs in the sandbox, and a pass gives the patch.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { z } from "zod";
 import {
   EDITS_ANSWER_SCHEMA,
@@ -25,7 +25,7 @@ import {
   type CheckName,
 } from "./checks.ts";
 import { applyEdit, checkEdits, type Edit } from "./fences.ts";
-import { addDetachedWorktree, dirtyTracked, mustGit, removeWorktree, runGit } from "./git.ts";
+import { addDetachedWorktree, removeWorktree, runGit, type GitResult } from "./git.ts";
 import type { SandboxRunner } from "./sandbox.ts";
 import { newSwallowingCatches, type TsApi } from "./tsParser.ts";
 import type { BaseStamp, CodeFault, CodeFixEnv, FixBrain, ReadyFix, TryStage } from "./types.ts";
@@ -60,6 +60,12 @@ const DIFF_FLAGS = [
   "--src-prefix=a/",
   "--dst-prefix=b/",
 ];
+/**
+ * What a sandbox run may leave in the worktree besides her test: the reports, the folders HOME
+ * and XDG point at, and the `node_modules` mountpoint. Each must be a plain folder.
+ */
+const SCRATCH_DIRS: readonly string[] = [".codefix", ".local", ".config", "node_modules"];
+const BRAIN_TIMEOUT = `The brain did not answer within ${BRAIN_MS / 60_000} minutes.`;
 
 /** Where her test for a job lives, relative to the repo. */
 export function codeFixTestPath(jobId: string): string {
@@ -85,6 +91,7 @@ type TryDeps = {
   run: SandboxRunner;
   ts: TsApi;
   signal: AbortSignal;
+  /** Measures the brain's time: only time spent inside `ask` counts against its 15 minutes. */
   now: () => number;
 };
 type Try = {
@@ -92,9 +99,13 @@ type Try = {
   deps: TryDeps;
   repo: string;
   worktree: string;
+  /** The worktree's real gitdir, read before any sandbox run; see `gitIn`. */
+  gitdir: string;
   testPath: string;
   stage: TryStage;
   made: boolean;
+  /** Milliseconds the brain has spent inside `ask` so far. */
+  brainSpent: number;
 };
 type Change = { before: string; after: string };
 
@@ -134,6 +145,29 @@ function readText(file: string): string | null {
 }
 
 /**
+ * Host git on her worktree. The sandbox can write the worktree, so git must never find its gitdir
+ * or attributes there: the gitdir is the one read before any sandbox run, and `.gitattributes`
+ * come from the base commit only. Otherwise a planted gitfile or attributes file could make host
+ * git run a filter command outside the sandbox, or hide a change.
+ */
+function gitIn(
+  t: Try,
+  args: readonly string[],
+  opts: { input?: string; worktreeAttributes?: boolean } = {},
+): Promise<GitResult> {
+  const env: NodeJS.ProcessEnv = { GIT_DIR: t.gitdir, GIT_WORK_TREE: t.worktree };
+  if (opts.worktreeAttributes !== true) env.GIT_ATTR_SOURCE = t.input.base.commit;
+  return runGit(args, { cwd: t.worktree, input: opts.input, env });
+}
+
+/** `gitIn`'s stdout; throws when git fails. */
+async function mustGitIn(t: Try, args: readonly string[]): Promise<string> {
+  const r = await gitIn(t, args);
+  if (r.code !== 0) throw new Error(`git ${args[0] ?? ""} failed: ${r.stderr.trim()}`);
+  return r.stdout;
+}
+
+/**
  * One try, which never throws, with one exception: a `jobId` that is not `[A-Za-z0-9_-]{1,64}` is
  * the caller's bug (Task 9 makes the ids) and throws before any work starts.
  */
@@ -146,9 +180,11 @@ export async function runTry(input: TryInput, deps: TryDeps): Promise<TryOutcome
     deps,
     repo: input.env.checkoutRoot,
     worktree: join(input.scratchDir, "code-fix", `${input.jobId}-${input.n}`),
+    gitdir: "",
     testPath: codeFixTestPath(input.jobId),
     stage: "isolate",
     made: false,
+    brainSpent: 0,
   };
   let outcome: TryOutcome;
   try {
@@ -185,6 +221,12 @@ async function attempt(t: Try): Promise<TryOutcome> {
   await mkdir(dirname(t.worktree), { recursive: true });
   t.made = true;
   await addDetachedWorktree(t.repo, t.worktree, input.base.commit);
+  // Read once, now, while the gitfile is still the one git wrote: no sandbox run has happened.
+  const gitdir = await runGit(["rev-parse", "--absolute-git-dir"], { cwd: t.worktree });
+  t.gitdir = gitdir.stdout.trim();
+  if (gitdir.code !== 0 || !isAbsolute(t.gitdir)) {
+    throw new Error(`the worktree's gitdir could not be read: ${gitdir.stderr.trim()}`);
+  }
 
   if (input.replay !== undefined) return replayTry(t, input.replay);
   if (brain === null) throw new Error("unreachable: no brain");
@@ -193,16 +235,14 @@ async function attempt(t: Try): Promise<TryOutcome> {
 
 async function freshTry(t: Try, brain: FixBrain): Promise<TryOutcome> {
   const { input, deps } = t;
-  // One limit for both answers together.
-  const brainSignal = AbortSignal.any([AbortSignal.timeout(BRAIN_MS), deps.signal]);
   const brief = buildBrief(input.fault, t.worktree, deps.ts);
   const lastTry =
     input.feedback === null ? "" : `## Why the last try failed\n${input.feedback}\n\n`;
 
   t.stage = "brain";
   const { test } = await askBrain(
+    t,
     brain,
-    brainSignal,
     "test",
     { system: TEST_SYSTEM, user: `${brief}${lastTry}`, schema: TEST_ANSWER_SCHEMA },
     TestAnswer,
@@ -215,8 +255,8 @@ async function freshTry(t: Try, brain: FixBrain): Promise<TryOutcome> {
     `${brief}${lastTry}## The new test (${t.testPath})\n${test}\n\n` +
     `## How it fails now\n${failure.slice(0, FAILURE_MAX)}\n`;
   const answer = await askBrain(
+    t,
     brain,
-    brainSignal,
     "edits",
     { system: EDITS_SYSTEM, user, schema: EDITS_ANSWER_SCHEMA },
     EditsAnswer,
@@ -233,9 +273,13 @@ async function freshTry(t: Try, brain: FixBrain): Promise<TryOutcome> {
 async function replayTry(t: Try, replay: ReadyFix): Promise<TryOutcome> {
   await isolate(t, replay.test, true);
   t.stage = "patch";
-  const applied = await runGit(
+  // git 2.56 `apply` crashes (SIGSEGV) with any attribute source set, so this one command reads
+  // .gitattributes from the worktree. isolate's check just proved those equal the base's: no
+  // attributes file was planted or changed outside the scratch folders, and apply touches src/.
+  const applied = await gitIn(
+    t,
     ["apply", "--whitespace=nowarn", "--exclude=tests/selfRepairCodeFix/*", "--include=src/*"],
-    { cwd: t.worktree, input: replay.patch },
+    { input: replay.patch, worktreeAttributes: true },
   );
   if (applied.code !== 0) {
     throw fail(
@@ -245,11 +289,10 @@ async function replayTry(t: Try, replay: ReadyFix): Promise<TryOutcome> {
     );
   }
   // git apply gets past every fence, so each changed file is checked as one whole-file edit (R20).
+  // The worktree held only her test and scratch before the apply (see isolate).
   const befores = new Map<string, string | null>();
-  for (const path of await dirtyTracked(t.worktree, ["src"])) {
-    const blob = await runGit(["cat-file", "blob", `${t.input.base.commit}:${path}`], {
-      cwd: t.worktree,
-    });
+  for (const { path } of await worktreeStatus(t, ["src"])) {
+    const blob = await gitIn(t, ["cat-file", "blob", `${t.input.base.commit}:${path}`]);
     befores.set(path, blob.code === 0 ? blob.stdout : null);
   }
   const edits: Edit[] = [...befores].map(([path, before]) => ({
@@ -280,30 +323,34 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/**
+ * One brain answer, parsed and shaped. The brain has 15 minutes for both answers together,
+ * counted only while it is asked (R23), so the reproduce run between the asks costs it nothing.
+ */
 async function askBrain<T>(
+  t: Try,
   brain: FixBrain,
-  signal: AbortSignal,
   what: "test" | "edits",
   req: { system: string; user: string; schema: Record<string, unknown> },
   shape: z.ZodType<T>,
 ): Promise<T> {
+  const remaining = BRAIN_MS - t.brainSpent;
+  if (remaining <= 0) throw fail("brain", BRAIN_TIMEOUT, "The brain did not answer in time.");
+  const signal = AbortSignal.any([AbortSignal.timeout(remaining), t.deps.signal]);
+  const started = t.deps.now();
   let text: string;
   try {
     text = await untilAborted(brain.ask({ ...req, maxTokens: MAX_TOKENS, signal }), signal);
   } catch (error) {
     // An abort of the try itself is sorted out in runTry; what is left here is the time limit.
-    if (signal.aborted) {
-      throw fail(
-        "brain",
-        `The brain did not answer within ${BRAIN_MS / 60_000} minutes.`,
-        "The brain did not answer in time.",
-      );
-    }
+    if (signal.aborted) throw fail("brain", BRAIN_TIMEOUT, "The brain did not answer in time.");
     throw fail(
       "brain",
       `The brain could not answer: ${messageOf(error)}`,
       "The brain could not answer.",
     );
+  } finally {
+    t.brainSpent += t.deps.now() - started;
   }
   let json: unknown;
   try {
@@ -322,9 +369,58 @@ async function askBrain<T>(
   return parsed.data;
 }
 
+/** Status entries of the worktree, ignored files included, through the pinned gitdir. */
+async function worktreeStatus(
+  t: Try,
+  paths: readonly string[] = [],
+): Promise<{ xy: string; path: string }[]> {
+  const out = await mustGitIn(t, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignored=matching",
+    "--no-renames",
+    "--",
+    ...paths,
+  ]);
+  return out
+    .split("\0")
+    .filter((entry) => entry.length > 3)
+    .map((entry) => ({ xy: entry.slice(0, 2), path: entry.slice(3) }));
+}
+
+/**
+ * The first path a sandbox run changed that it may not have, or null. Every tracked file must
+ * equal the index, and only `staged` may differ from the base there. Every untracked or ignored
+ * path must be her test or inside a scratch folder, and each scratch folder must be a plain
+ * folder. Ignored files are listed too, so a planted .gitignore hides nothing.
+ */
+async function strayChange(t: Try, staged: readonly string[]): Promise<string | null> {
+  for (const dir of SCRATCH_DIRS) {
+    let stat;
+    try {
+      stat = lstatSync(join(t.worktree, dir));
+    } catch {
+      continue; // not made by this run
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return dir;
+  }
+  for (const { xy, path } of await worktreeStatus(t)) {
+    if (xy === "??" || xy === "!!") {
+      const inScratch = SCRATCH_DIRS.some((dir) => path.startsWith(`${dir}/`));
+      if (path !== t.testPath && !inScratch) return path;
+    } else if (xy[1] !== " " || (xy[0] !== " " && !staged.includes(path))) {
+      return path;
+    }
+  }
+  return null;
+}
+
 /**
  * Writes her test, runs it before any change, and returns how it failed. A replay whose test
- * passes is gone: the bug no longer happens.
+ * passes is gone: the bug no longer happens. A replay's crash may sit at another line of the same
+ * file, since his folder moved (R22).
  */
 async function isolate(t: Try, test: string, isReplay: boolean): Promise<string> {
   const { input, deps } = t;
@@ -342,14 +438,15 @@ async function isolate(t: Try, test: string, isReplay: boolean): Promise<string>
   });
   if (deps.signal.aborted) throw new Stop({ kind: "interrupted" });
   // Her test ran with the worktree writable: what the fences read next must still be the base.
-  if ((await dirtyTracked(t.worktree)).length > 0 || readText(file) !== test) {
+  const stray = (await strayChange(t, [])) ?? (readText(file) === test ? null : t.testPath);
+  if (stray !== null) {
     const sentence = "The test changed files in the worktree when it ran.";
-    throw fail("isolate", sentence, `${sentence} A test may only read them.`);
+    throw fail("isolate", `${sentence} (${stray})`, `${sentence} A test may only read them.`);
   }
   if (isReplay && testRunProblem(json, result) === null) {
     throw new Stop({ kind: "gone", reason: GONE_NO_BUG });
   }
-  const verdict = reproduces(json, input.fault);
+  const verdict = reproduces(json, input.fault, { anyLine: isReplay });
   if (!verdict.ok) {
     throw fail(
       "isolate",
@@ -457,9 +554,9 @@ async function finish(
     const sentence = `The fix changes ${files.length} files; at most ${MAX_FILES} may change.`;
     throw fail("patch", sentence, sentence);
   }
-  await mustGit(worktree, ["add", "-A", "--", testPath, ...files]);
+  await mustGitIn(t, ["add", "-A", "--", testPath, ...files]);
   const status = (
-    await mustGit(worktree, [
+    await mustGitIn(t, [
       "diff",
       "--cached",
       "--name-status",
@@ -477,7 +574,7 @@ async function finish(
     }
   }
   let lines = 0;
-  const numstat = await mustGit(worktree, [
+  const numstat = await mustGitIn(t, [
     "diff",
     "--cached",
     "--numstat",
@@ -494,17 +591,10 @@ async function finish(
     const sentence = `The fix changes ${lines} lines; at most ${MAX_LINES} may change, added plus removed, the new test not counted.`;
     throw fail("patch", sentence, sentence);
   }
+  // Prettier judges the lines the patch touched, the new test's included (R21).
   const changedLines = new Map<string, number[]>();
-  for (const file of files) {
-    const diff = await mustGit(worktree, [
-      "diff",
-      "--cached",
-      "-U0",
-      ...DIFF_FLAGS,
-      base,
-      "--",
-      file,
-    ]);
+  for (const file of [...files, testPath]) {
+    const diff = await mustGitIn(t, ["diff", "--cached", "-U0", ...DIFF_FLAGS, base, "--", file]);
     changedLines.set(file, touchedLines(diff));
   }
   // A catch that drops the error on the crash path is not refused, only marked for his review.
@@ -537,13 +627,14 @@ async function finish(
       `The ${bad.name} check failed:\n${bad.output}`,
     );
   }
-  // The checks must have checked the fix as staged, not something a test rewrote while they ran.
-  const unchanged = await runGit(["diff", "--quiet", "--", testPath, ...files], { cwd: worktree });
-  if (unchanged.code !== 0) {
-    const sentence = "The checks changed the patched files in the worktree.";
-    throw fail("verify", sentence, `${sentence} A test may only read them.`);
+  // The checks must have checked the fix as staged: nothing a test wrote while they ran may
+  // differ from the index, and nothing new may sit outside the scratch folders.
+  const stray = await strayChange(t, [testPath, ...files]);
+  if (stray !== null) {
+    const sentence = "The checks changed files in the worktree.";
+    throw fail("verify", `${sentence} (${stray})`, `${sentence} A test may only read them.`);
   }
-  const patch = await mustGit(worktree, [
+  const patch = await mustGitIn(t, [
     "diff",
     "--cached",
     ...DIFF_FLAGS,

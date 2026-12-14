@@ -17,8 +17,9 @@ export type SandboxRunner = (
 
 /**
  * The checkout's `node_modules` and the CI Node are mounted read-only; the worktree is the only
- * writable place. Tools that want a cache (vitest, tsc) write it under /work, which is the
- * worktree and is thrown away with it; the checks pass the flags that put it there.
+ * writable place, except its `.git` gitfile, which is read-only (R21). Tools that want a cache
+ * (vitest, tsc) write it under /work, which is the worktree and is thrown away with it; the checks
+ * pass the flags that put it there.
  */
 export function createSandboxRunner(
   env: { checkoutRoot: string; nodeBinary: string },
@@ -35,6 +36,9 @@ export function createSandboxRunner(
             readOnly: true,
           },
           { hostPath: env.nodeBinary, containerPath: "/mounts/node/bin/node", readOnly: true },
+          // The gitfile names her worktree's gitdir; rewritten, it would point host git at a
+          // gitdir (config, filters) the sandbox made. No check needs to write it.
+          { hostPath: `${opts.worktree}/.git`, containerPath: "/work/.git", readOnly: true },
         ],
       }),
       "--setenv",

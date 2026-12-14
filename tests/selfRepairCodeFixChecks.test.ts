@@ -73,6 +73,12 @@ describe("createSandboxRunner", () => {
     expect(has("--ro-bind", "/repo/node_modules", "/work/node_modules")).toBe(true);
     expect(has("--ro-bind", "/opt/node24/bin/node", "/mounts/node/bin/node")).toBe(true);
     expect(has("--bind", "/tmp/wt", "/work")).toBe(true);
+    // The gitfile is read-only, bound after the worktree so it covers the writable copy (R21).
+    const at = (...seq: string[]): number =>
+      seen.findIndex((_, i) => seq.every((s, j) => seen[i + j] === s));
+    expect(at("--ro-bind", "/tmp/wt/.git", "/work/.git")).toBeGreaterThan(
+      at("--bind", "/tmp/wt", "/work"),
+    );
     expect(has("--unshare-net")).toBe(true);
     expect(has("--setenv", "PATH", "/mounts/node/bin:/usr/bin:/bin")).toBe(true);
     expect(seen.slice(-4)).toEqual(["--", "node", "a.js", "--x"]);
@@ -108,6 +114,16 @@ describe("reproduces", () => {
       ).ok,
     ).toBe(false);
     expect(reproduces(vitestJson([{ status: "passed" }]), FAULT).ok).toBe(false);
+  });
+
+  it("with anyLine, accepts the recorded file at any line, never another file (R22)", () => {
+    const moved = vitestJson([typeErrorAt("/work/src/core/calc.ts:57:7")]);
+    expect(reproduces(moved, FAULT).ok).toBe(false);
+    expect(reproduces(moved, FAULT, { anyLine: true })).toEqual({ ok: true });
+    const other = vitestJson([typeErrorAt("/work/src/core/othercalc.ts:42:7")]);
+    expect(reproduces(other, FAULT, { anyLine: true }).ok).toBe(false);
+    const noLine = vitestJson([typeErrorAt("/work/src/core/calc.ts.bak")]);
+    expect(reproduces(noLine, FAULT, { anyLine: true }).ok).toBe(false);
   });
 
   it("refuses a run whose test file failed to load", () => {
@@ -199,6 +215,59 @@ describe("runChecks", () => {
     expect(results[1]?.output).toContain("TS2322");
     expect(calls.some((c) => c.some((a) => a.includes("eslint")))).toBe(false);
     expect(calls.filter((c) => c.some((a) => a.endsWith("tsc.js")))).toHaveLength(1);
+  });
+
+  it("eslint and prettier cover the new test, the importing-tests scan does not (R21)", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    mkdirSync(path.join(wt, "tests"), { recursive: true });
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), "export const a = 1;\n");
+    writeFileSync(
+      path.join(wt, "tests", "new.test.ts"),
+      `import { a } from "../src/core/calc.ts";\n`,
+    );
+    writeFileSync(
+      path.join(wt, "tests", "a.test.ts"),
+      `import { a } from "../src/core/calc.ts";\n`,
+    );
+    const calls: string[][] = [];
+    const run: SandboxRunner = (argv) => {
+      calls.push([...argv]);
+      if (argv.some((a) => a.includes("new-test.json"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      // Prettier would reformat the new test's line 1, and nothing in calc.ts.
+      if (argv[0] === "-e") {
+        return Promise.resolve(
+          writeFormatted(
+            wt,
+            argv,
+            argv[2] === "tests/new.test.ts" ? "x\n" : "export const a = 1;\n",
+          ),
+        );
+      }
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(
+      ctxWith(run, wt, {
+        changedLines: new Map([
+          ["src/core/calc.ts", [1]],
+          ["tests/new.test.ts", [1]],
+        ]),
+      }),
+    );
+    const importing = calls.find((c) => c.some((a) => a.includes("importing.json")));
+    expect(importing).toContain("tests/a.test.ts");
+    expect(importing).not.toContain("tests/new.test.ts");
+    const eslint = calls.find((c) => c.some((a) => a.includes("eslint")));
+    expect(eslint?.slice(-2)).toEqual(["src/core/calc.ts", "tests/new.test.ts"]);
+    expect(calls.filter((c) => c[0] === "-e").map((c) => c[2])).toEqual([
+      "src/core/calc.ts",
+      "tests/new.test.ts",
+    ]);
+    const last = results[results.length - 1];
+    expect(last).toMatchObject({ name: "prettier", ok: false });
+    expect(last?.output).toContain("tests/new.test.ts: prettier would reformat line(s) 1");
   });
 
   it("fails the new-test check when any test in the file was skipped", async () => {

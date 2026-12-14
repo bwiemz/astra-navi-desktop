@@ -61,10 +61,12 @@ function escapeRegExp(s: string): string {
 /**
  * Did her new test fail the way the crash did? Only when a test failed with the recorded error
  * name and its stack names the recorded file and line (any column), not just a path ending alike.
+ * With `anyLine` (a replay on a moved base, R22), the recorded file at any line will do.
  */
 export function reproduces(
   vitestJson: unknown,
   fault: Pick<CodeFault, "errorName" | "topFrame">,
+  opts: { anyLine?: boolean } = {},
 ): { ok: true } | { ok: false; reason: string } {
   const report = readReport(vitestJson);
   if (report === null) return { ok: false, reason: "the test run left no readable report" };
@@ -86,9 +88,10 @@ export function reproduces(
       reason: `the first failure is not a ${fault.errorName}: ${message.split("\n")[0] ?? ""}`,
     };
   }
-  const frame = new RegExp(`(^|[\\s(/])${escapeRegExp(fault.topFrame)}:\\d+`);
+  const where = opts.anyLine === true ? fault.topFrame.replace(/:\d+$/, "") : fault.topFrame;
+  const frame = new RegExp(`(^|[\\s(/])${escapeRegExp(where)}:\\d+`);
   if (!frame.test(message)) {
-    return { ok: false, reason: `the failure does not come from ${fault.topFrame}` };
+    return { ok: false, reason: `the failure does not come from ${where}` };
   }
   return { ok: true };
 }
@@ -289,7 +292,9 @@ type RunContext = {
 
 /**
  * The new test passes (every test in it ran), the tests that import changed files pass, both
- * typechecks pass, eslint passes, and prettier would not reformat any line the patch touched.
+ * typechecks pass, eslint passes on the changed files and the new test, and prettier would not
+ * reformat any of their lines in `changedLines`. `changed` holds the changed files only, never the
+ * new test, so the importing-tests scan leaves the test out.
  * Stops at the first failure; each output is its last 4,000 characters.
  */
 export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
@@ -336,8 +341,8 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   }
   push("typecheck", true, "");
 
-  // 4. eslint and 5. prettier, on the changed files that still exist.
-  const files = ctx.changed.filter(
+  // 4. eslint and 5. prettier, on the changed files and the new test (R21), those that exist.
+  const files = [...ctx.changed, ctx.testPath].filter(
     (f) => CODE_FILE.test(f) && existsSync(path.join(ctx.worktree, f)),
   );
   if (files.length === 0) {

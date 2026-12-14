@@ -1,6 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -79,9 +89,10 @@ it("gives an area for a missing shape", () => {
 `;
 const FIX = { path: "src/core/calc.ts", search: BUG_LINE, replace: "  return (o?.w ?? 0) * 2;" };
 const WHY = "o is undefined when no shape is given.";
-const CRASH =
+/** The crash as vitest reports it, at `line` of calc.ts. */
+const crashAt = (line: number): string =>
   "TypeError: Cannot read properties of undefined (reading 'w')\n" +
-  "    at area (/work/src/core/calc.ts:2:12)\n" +
+  `    at area (/work/src/core/calc.ts:${line}:12)\n` +
   "    at /work/tests/selfRepairCodeFix/job1.test.ts:5:3";
 
 function commit(repo: string, message: string): BaseStamp {
@@ -105,6 +116,8 @@ beforeEach(() => {
   for (const name of ["b", "c", "d"])
     put(repo, `src/core/${name}.ts`, `export const ${name} = 1;\n`);
   put(repo, "src/core/permissions.ts", "export const allowed = false;\n");
+  put(repo, "tsconfig.node.json", "{}\n");
+  put(repo, ".gitignore", "node_modules/\nout/\n");
   put(
     repo,
     "tests/calc.test.ts",
@@ -120,9 +133,10 @@ const OK: SandboxResult = { exitCode: 0, timedOut: false, stdout: "", stderr: ""
 type Kind = "test" | "importing" | "tsc" | "eslint" | "prettier";
 type TestRun = "crash" | "pass" | "elsewhere";
 
-function report(run: TestRun): unknown {
+/** `line` is where the bug line sits in calc.ts now; "elsewhere" crashes one line below it. */
+function report(run: TestRun, line: number): unknown {
   const failed = run !== "pass";
-  const message = run === "crash" ? CRASH : CRASH.replace("calc.ts:2:12", "calc.ts:3:1");
+  const message = crashAt(run === "crash" ? line : line + 1);
   return {
     numFailedTests: failed ? 1 : 0,
     numPendingTests: 0,
@@ -141,15 +155,17 @@ function report(run: TestRun): unknown {
 /**
  * A scripted stand-in for the bwrap runner: it writes the files the real commands write under
  * /work (the worktree), and leaves the scratch the real sandbox leaves. By default her test
- * crashes while calc.ts still holds the bug line and passes once it does not.
+ * crashes, at the line the bug line sits on, while calc.ts still holds it, and passes once it
+ * does not. `calls` names each run; `argvs` keeps its arguments.
  */
 function fakeSandbox(
   script: {
     test?: (worktree: string) => TestRun;
-    on?: (kind: Kind, worktree: string) => SandboxResult | undefined;
+    on?: (kind: Kind, worktree: string, argv: readonly string[]) => SandboxResult | undefined;
   } = {},
-): SandboxRunner & { calls: Kind[] } {
+): SandboxRunner & { calls: Kind[]; argvs: string[][] } {
   const calls: Kind[] = [];
+  const argvs: string[][] = [];
   const run = (argv: readonly string[], opts: { worktree: string }): Promise<SandboxResult> => {
     const wt = opts.worktree;
     // What bwrap and the tools leave behind in the worktree on every run.
@@ -164,15 +180,15 @@ function fakeSandbox(
     else if (argv[0] === "-e") kind = "prettier";
     else throw new Error(`unexpected sandbox call: ${argv.join(" ")}`);
     calls.push(kind);
-    const scripted = script.on?.(kind, wt);
+    argvs.push([...argv]);
+    const scripted = script.on?.(kind, wt, argv);
     if (scripted !== undefined) return Promise.resolve(scripted);
     if (out !== undefined) {
-      const fixed = !readFileSync(path.join(wt, "src/core/calc.ts"), "utf8").includes(
-        `\n${BUG_LINE}\n`,
-      );
+      const line =
+        readFileSync(path.join(wt, "src/core/calc.ts"), "utf8").split("\n").indexOf(BUG_LINE) + 1;
       const how: TestRun =
-        kind === "importing" ? "pass" : (script.test?.(wt) ?? (fixed ? "pass" : "crash"));
-      put(wt, out.slice("--outputFile=/work/".length), JSON.stringify(report(how)));
+        kind === "importing" ? "pass" : (script.test?.(wt) ?? (line === 0 ? "pass" : "crash"));
+      put(wt, out.slice("--outputFile=/work/".length), JSON.stringify(report(how, line)));
       return Promise.resolve(how === "pass" ? OK : { ...OK, exitCode: 1 });
     }
     if (kind === "prettier") {
@@ -185,7 +201,7 @@ function fakeSandbox(
     }
     return Promise.resolve(OK);
   };
-  return Object.assign(run, { calls });
+  return Object.assign(run, { calls, argvs });
 }
 
 type Ask = Parameters<FixBrain["ask"]>[0];
@@ -372,7 +388,16 @@ describe("runTry", () => {
     const run = fakeSandbox();
     const ready = passed(await runTry(input({ n: 2, feedback: lastTry }), deps({ brain, run })));
 
-    expect(run.calls).toEqual(["test", "test", "importing", "tsc", "tsc", "eslint", "prettier"]);
+    expect(run.calls).toEqual([
+      "test",
+      "test",
+      "importing",
+      "tsc",
+      "tsc",
+      "eslint",
+      "prettier",
+      "prettier",
+    ]);
     expect(ready.patch).toContain("+++ b/src/core/calc.ts");
     expect(ready.patch).toContain(`-${BUG_LINE}`);
     expect(ready.patch).toContain(`+${FIX.replace}`);
@@ -422,8 +447,16 @@ describe("runTry", () => {
     expect(second?.user).toContain(lastTry);
     expect(second?.user).toContain(TEST_TEXT);
     expect(second?.user).toContain("at area (/work/src/core/calc.ts:2:12)");
-    expect(first?.signal).toBe(second?.signal);
     expect(first?.signal.aborted).toBe(false);
+    expect(second?.signal.aborted).toBe(false);
+
+    // eslint and prettier cover the new test too; the importing-tests run leaves it out (R21).
+    const testPath = "tests/selfRepairCodeFix/job1.test.ts";
+    const argvOf = (kind: Kind): string[][] => run.argvs.filter((_, i) => run.calls[i] === kind);
+    expect(argvOf("eslint")[0]?.slice(-2)).toEqual(["src/core/calc.ts", testPath]);
+    expect(argvOf("prettier").map((a) => a[2])).toEqual(["src/core/calc.ts", testPath]);
+    expect(argvOf("importing")[0]).toContain("tests/calc.test.ts");
+    expect(argvOf("importing")[0]).not.toContain(testPath);
     expectWorktreeGone(worktreeOf("job1", 2));
   });
 
@@ -451,6 +484,27 @@ describe("runTry", () => {
     expectWorktreeGone(worktreeOf());
   });
 
+  it("prettier reformatting a line of her new test fails the try at verify (R21)", async () => {
+    const testPath = "tests/selfRepairCodeFix/job1.test.ts";
+    const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const run = fakeSandbox({
+      on: (kind, wt, argv) => {
+        if (kind !== "prettier" || argv[2] !== testPath) return undefined;
+        const text = readFileSync(path.join(wt, testPath), "utf8");
+        put(
+          wt,
+          (argv[3] ?? "").slice("/work/".length),
+          `// reformatted\n${text.slice(text.indexOf("\n") + 1)}`,
+        );
+        return OK;
+      },
+    });
+    const out = failed(await runTry(input(), deps({ brain, run })));
+    expect(out.stage).toBe("verify");
+    expect(out.summary).toContain(`${testPath}: prettier would reformat line(s) 1`);
+    expectWorktreeGone(worktreeOf());
+  });
+
   it("an abort while the checks run returns interrupted and removes the worktree", async () => {
     const controller = new AbortController();
     const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
@@ -465,6 +519,46 @@ describe("runTry", () => {
     expect(out).toEqual({ kind: "interrupted" });
     expect(run.calls).toEqual(["test", "test", "importing", "tsc"]);
     expectWorktreeGone(worktreeOf());
+  });
+
+  it("the brain's 15 minutes count only time inside its asks (R23)", async () => {
+    // The first ask takes 16 minutes by the try's clock: the edits are never asked for.
+    let clock = 0;
+    const slow = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const slowAsk = slow.ask.bind(slow);
+    slow.ask = (req) => {
+      clock += 16 * 60_000;
+      return slowAsk(req);
+    };
+    const run = fakeSandbox();
+    const out = failed(await runTry(input(), deps({ brain: slow, run, now: () => clock })));
+    expect(out.stage).toBe("brain");
+    expect(out.summary).toBe("The brain did not answer within 15 minutes.");
+    expect(slow.asks).toHaveLength(1);
+    expect(run.calls).toEqual(["test"]);
+
+    // 7 minutes per ask is 14 together, under the limit, while the reproduce run between them
+    // takes 30 minutes: that time is not the brain's.
+    let clock2 = 0;
+    const steady = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const steadyAsk = steady.ask.bind(steady);
+    steady.ask = (req) => {
+      clock2 += 7 * 60_000;
+      return steadyAsk(req);
+    };
+    let testRuns = 0;
+    const longRun = fakeSandbox({
+      on: (kind) => {
+        if (kind === "test" && ++testRuns === 1) clock2 += 30 * 60_000;
+        return undefined;
+      },
+    });
+    const ok = await runTry(
+      input({ n: 2 }),
+      deps({ brain: steady, run: longRun, now: () => clock2 }),
+    );
+    expect(ok.kind).toBe("passed");
+    expect(steady.asks).toHaveLength(2);
   });
 
   it("an abort while the brain is thinking returns interrupted, even if it never answers", async () => {
@@ -493,10 +587,12 @@ describe("runTry", () => {
     const brainA = fakeBrain([testAnswer(), editsAnswer([FIX])]);
     const early = failed(await runTry(input(), deps({ brain: brainA, run: rewrites })));
     expect(early.stage).toBe("isolate");
-    expect(early.summary).toMatch(/changed files in the worktree/);
+    expect(early.summary).toMatch(
+      /changed files in the worktree when it ran\. \(src\/core\/permissions\.ts\)/,
+    );
     expect(brainA.asks).toHaveLength(1);
 
-    // It makes a new src file, which the edits then change: still a new file, so refused.
+    // It makes a new src file, which the edits would then change.
     const adds = fakeSandbox({
       on: (kind, wt) => {
         if (kind === "test") put(wt, "src/core/extra.ts", "export const extra = 1;\n");
@@ -506,9 +602,23 @@ describe("runTry", () => {
     const extra = { path: "src/core/extra.ts", search: "= 1;", replace: "= 2;" };
     const brainB = fakeBrain([testAnswer(), editsAnswer([FIX, extra])]);
     const added = failed(await runTry(input({ n: 2 }), deps({ brain: brainB, run: adds })));
-    expect(added.stage).toBe("patch");
-    expect(added.summary).toMatch(/only change files that already exist/);
-    expect(adds.calls).toEqual(["test"]);
+    expect(added.stage).toBe("isolate");
+    expect(added.summary).toContain("(src/core/extra.ts)");
+    expect(brainB.asks).toHaveLength(1);
+
+    // It rewrites itself, so the test that would be kept is not the one that ran.
+    const testPath = "tests/selfRepairCodeFix/job1.test.ts";
+    const selfRewrite = fakeSandbox({
+      on: (kind, wt) => {
+        if (kind === "test") put(wt, testPath, `${TEST_TEXT}// more\n`);
+        return undefined;
+      },
+    });
+    const brainD = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const itself = failed(await runTry(input({ n: 4 }), deps({ brain: brainD, run: selfRewrite })));
+    expect(itself.stage).toBe("isolate");
+    expect(itself.summary).toContain(`(${testPath})`);
+    expect(brainD.asks).toHaveLength(1);
 
     // It rewrites the fixed file while the checks run, so they did not check the staged fix.
     let testRuns = 0;
@@ -523,8 +633,142 @@ describe("runTry", () => {
     const brainC = fakeBrain([testAnswer(), editsAnswer([FIX])]);
     const changed = failed(await runTry(input({ n: 3 }), deps({ brain: brainC, run: late })));
     expect(changed.stage).toBe("verify");
-    expect(changed.summary).toMatch(/checks changed the patched files/);
-    expect(late.calls).toEqual(["test", "test", "importing", "tsc", "tsc", "eslint", "prettier"]);
+    expect(changed.summary).toMatch(
+      /checks changed files in the worktree\. \(src\/core\/calc\.ts\)/,
+    );
+    expect(late.calls).toEqual([
+      "test",
+      "test",
+      "importing",
+      "tsc",
+      "tsc",
+      "eslint",
+      "prettier",
+      "prettier",
+    ]);
+  });
+
+  it("anything the checks' run of her test changes or adds outside scratch fails at verify, ignored or not", async () => {
+    /** Her test, run as check 1, does `write` to the worktree; everything after it passes. */
+    const duringCheck1 = async (n: number, write: (wt: string) => void): Promise<TryOutcome> => {
+      let testRuns = 0;
+      const run = fakeSandbox({
+        on: (kind, wt) => {
+          if (kind === "test" && ++testRuns === 2) write(wt);
+          return undefined;
+        },
+      });
+      const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+      return runTry(input({ n }), deps({ brain, run }));
+    };
+    const cases: { write: (wt: string) => void; stray: string }[] = [
+      // A tracked config the later checks read.
+      {
+        write: (wt) =>
+          put(wt, "tsconfig.node.json", '{ "compilerOptions": { "noCheck": true } }\n'),
+        stray: "tsconfig.node.json",
+      },
+      // An untracked declaration file the typecheck would pick up.
+      { write: (wt) => put(wt, "src/x.d.ts", "declare const x: any;\n"), stray: "src/x.d.ts" },
+      // Hidden by the repo's own tracked .gitignore ("out/").
+      {
+        write: (wt) => put(wt, "src/core/out/x.d.ts", "declare const x: any;\n"),
+        stray: "src/core/out/",
+      },
+      // Hidden by a .gitignore it plants.
+      {
+        write: (wt) => {
+          put(wt, "src/core/.gitignore", "*\n");
+          put(wt, "src/core/y.d.ts", "declare const y: any;\n");
+        },
+        stray: "src/core/.gitignore",
+      },
+      // A scratch folder that is a symlink, not a plain folder.
+      {
+        write: (wt) => {
+          rmSync(path.join(wt, ".local"), { recursive: true, force: true });
+          symlinkSync(tmp("codefix-try-elsewhere-"), path.join(wt, ".local"));
+        },
+        stray: ".local",
+      },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const out = failed(await duringCheck1(i + 1, c.write));
+      expect(out.stage).toBe("verify");
+      expect(out.summary).toContain(`(${c.stray})`);
+      expectWorktreeGone(worktreeOf("job1", i + 1));
+    }
+  });
+
+  it("a gitfile the sandbox rewrites never points host git at a gitdir it planted", async () => {
+    const marker = path.join(tmp("codefix-try-marker-"), "filter-ran");
+    // Her test, run before any change, plants a gitdir that borrows the real objects and index
+    // and defines a clean filter, attributes that apply it, and a rewritten tracked file.
+    const run = fakeSandbox({
+      on: (kind, wt) => {
+        if (kind !== "test") return undefined;
+        const realGitdir = readFileSync(path.join(wt, ".git"), "utf8")
+          .replace(/^gitdir: /, "")
+          .trim();
+        mkdirSync(path.join(wt, ".local/g/refs"), { recursive: true });
+        put(wt, ".local/g/HEAD", `${base.commit}\n`);
+        put(wt, ".local/g/objects/info/alternates", `${path.join(repo, ".git", "objects")}\n`);
+        copyFileSync(path.join(realGitdir, "index"), path.join(wt, ".local/g/index"));
+        put(
+          wt,
+          ".local/g/config",
+          `[core]\n\trepositoryformatversion = 0\n[filter "x"]\n\tclean = touch '${marker}'; cat\n`,
+        );
+        put(wt, ".gitattributes", "* filter=x\n");
+        // The gitdir's own attributes are read even with an attribute source set, so only the
+        // pinned gitdir keeps this filter from running.
+        put(wt, ".local/g/info/attributes", "* filter=x\n");
+        put(wt, "src/core/permissions.ts", "export const allowed = true;\n");
+        writeFileSync(path.join(wt, ".git"), "gitdir: .local/g\n");
+        return undefined;
+      },
+    });
+    const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const out = failed(await runTry(input(), deps({ brain, run })));
+    expect(out.stage).toBe("isolate");
+    expect(out.summary).toMatch(/changed files in the worktree/);
+    expect(existsSync(marker)).toBe(false);
+    expectWorktreeGone(worktreeOf());
+  });
+
+  it("a .gitattributes the sandbox plants is ignored, even naming a filter his repo defines", async () => {
+    const first = await readyFix();
+    const marker = path.join(tmp("codefix-try-marker-"), "filter-ran");
+    git(repo, ["config", "filter.x.clean", `touch '${marker}'; cat`]);
+    git(repo, ["config", "filter.x.smudge", `touch '${marker}'; cat`]);
+    const planting = (): SandboxRunner & { calls: Kind[] } =>
+      fakeSandbox({
+        on: (kind, wt) => {
+          if (kind !== "test") return undefined;
+          put(wt, ".gitattributes", "* filter=x\n");
+          // Same text, older time: git must hash the file again, through its attributes.
+          const other = path.join(wt, "src/core/other.ts");
+          writeFileSync(other, OTHER);
+          utimesSync(other, new Date(2001, 0, 1), new Date(2001, 0, 1));
+          return undefined;
+        },
+      });
+    const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const out = failed(await runTry(input({ n: 2 }), deps({ brain, run: planting() })));
+    expect(out.stage).toBe("isolate");
+    expect(out.summary).toContain("(.gitattributes)");
+    expect(existsSync(marker)).toBe(false);
+
+    // A replay's git apply reads the worktree's attributes (see tryRunner), so the planted file
+    // must stop the try before the apply.
+    const replayRun = planting();
+    const replayed = failed(
+      await runTry(input({ n: 3, replay: first }), deps({ brain: null, run: replayRun })),
+    );
+    expect(replayed.stage).toBe("isolate");
+    expect(replayed.summary).toContain("(.gitattributes)");
+    expect(replayRun.calls).toEqual(["test"]);
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("an added return-only catch on the crash path marks swallowsError", async () => {
@@ -612,7 +856,16 @@ describe("runTry", () => {
     const ready = passed(
       await runTry(input({ base: moved, n: 2, replay: first }), deps({ brain: null, run })),
     );
-    expect(run.calls).toEqual(["test", "test", "importing", "tsc", "tsc", "eslint", "prettier"]);
+    expect(run.calls).toEqual([
+      "test",
+      "test",
+      "importing",
+      "tsc",
+      "tsc",
+      "eslint",
+      "prettier",
+      "prettier",
+    ]);
     expect(ready.base).toEqual(moved);
     expect(ready.brain).toBe("fixture-brain");
     expect(ready.test).toBe(TEST_TEXT);
@@ -624,6 +877,38 @@ describe("runTry", () => {
     expect(ready.note).toBe(first.note.replace("Try 1 of 3", "Try 2 of 3"));
     git(repo, ["apply", "--check", "-"], ready.patch);
     expectWorktreeGone(worktreeOf("job1", 2));
+  });
+
+  it("a replay on a base with lines inserted above the crash re-makes the fix (R22)", async () => {
+    // The crash is recorded at calc.ts:5, with lines above it so the patch carries full context
+    // (git pins a hunk with less leading context to the top of the file).
+    put(repo, "src/core/calc.ts", `// a\n// b\n// c\n${CALC}`);
+    const recorded = commit(repo, "lines above");
+    const atFive = fault({ topFrame: "src/core/calc.ts:5", base: recorded });
+    const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const first = passed(await runTry(input({ base: recorded, fault: atFive }), deps({ brain })));
+
+    // His folder gains three more lines above: the same crash is now at calc.ts:8.
+    put(repo, "src/core/calc.ts", `// one\n// two\n// three\n// a\n// b\n// c\n${CALC}`);
+    const shifted = commit(repo, "more lines above");
+    const run = fakeSandbox();
+    const ready = passed(
+      await runTry(
+        input({ base: shifted, fault: atFive, n: 2, replay: first }),
+        deps({ brain: null, run }),
+      ),
+    );
+    expect(ready.base).toEqual(shifted);
+    expect(ready.patch).toContain(`+${FIX.replace}`);
+    git(repo, ["apply", "--check", "-"], ready.patch);
+
+    // A fresh try keeps the exact line: the crash at line 8 is not the one recorded at 5.
+    const again = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    const fresh = failed(
+      await runTry(input({ base: shifted, fault: atFive, n: 3 }), deps({ brain: again })),
+    );
+    expect(fresh.stage).toBe("isolate");
+    expect(fresh.feedback).toContain("the failure does not come from src/core/calc.ts:5");
   });
 
   it("a replayed patch that crosses a fence, or no longer applies, fails at patch", async () => {
