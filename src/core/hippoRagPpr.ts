@@ -156,7 +156,15 @@ export function buildVerbatimPassageNodes(
 
   const nodes: VerbatimPassageNode[] = [];
   for (const mem of memories) {
-    if (mem.quarantined === true) continue;
+    if (
+      mem.quarantined === true ||
+      mem.validUntil != null ||
+      mem.setAside != null ||
+      mem.tainted === true ||
+      mem.trust === "untrusted"
+    ) {
+      continue;
+    }
     const prov = mem.provenanceClass ?? "owner_direct";
     if (prov === "outside_tainted" || prov === "passive_os_event") continue;
     const verbatim = memoryVerbatimPassage(mem);

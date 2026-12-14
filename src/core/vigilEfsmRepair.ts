@@ -128,6 +128,30 @@ export function extractEfsmFromWorkflow(workflow: WorkflowSpec): VigilEfsmModel 
   };
 }
 
+function normalizeAppIdentity(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|app|desktop)$/i, "");
+}
+
+/**
+ * Exact (or reverse-DNS final-segment) application identity check — strictly rejects loose
+ * bidirectional substrings such as `"EvilCodeRunner"` or `"c"` spoofing `expectedApp: "Code"`.
+ */
+export function matchesExpectedAppIdentity(expectedApp: string, activeApp: string): boolean {
+  const exp = normalizeAppIdentity(expectedApp);
+  const act = normalizeAppIdentity(activeApp);
+  if (!exp || !act) return false;
+  if (act === exp) return true;
+  const actParts = act.split(".").filter(Boolean);
+  const expParts = exp.split(".").filter(Boolean);
+  if (actParts.length > 1 && actParts[actParts.length - 1] === exp) return true;
+  if (expParts.length > 1 && expParts[expParts.length - 1] === act) return true;
+  return false;
+}
+
 /**
  * Live zero-neural-overhead Vigil EFSM shield tracking current workflow automaton state
  * and guarding every transition against unexpected app/window hijacks, out-of-order jumps,
@@ -201,9 +225,7 @@ export class VigilEfsmShield {
     const driftedFields: string[] = [];
 
     if (transition.expectedApp && observed.activeApp) {
-      const exp = transition.expectedApp.trim().toLowerCase();
-      const act = observed.activeApp.trim().toLowerCase();
-      if (exp && act && !act.includes(exp) && !exp.includes(act)) {
+      if (!matchesExpectedAppIdentity(transition.expectedApp, observed.activeApp)) {
         return {
           allowed: false,
           status: "blocked_out_of_state",

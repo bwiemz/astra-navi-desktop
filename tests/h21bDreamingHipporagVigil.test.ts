@@ -290,6 +290,50 @@ describe("H2.1b Letta Sleep-Time Dreaming 2.0 (EN/JA/ZH, SA-4 Zero-Taint, Ground
     expect(localBatch.lessons.some((l) => l.topic === "webgpu")).toBe(true);
     expect(localBatch.lessons.some((l) => l.topic === "hallucination")).toBe(false);
     expect(localBatch.lessons.some((l) => l.topic === "owner_rules")).toBe(false);
+
+    // Regression #346.1: grounding firewall MUST reject fabricated numbers ("50000" vs "50"),
+    // fabricated entities ("the blue house in Paris" vs "... in Tokyo"), ungrounded problemSummary,
+    // and mcpTaint/vaultRagTaint turns!
+    const budgetTurn: ArchivedTurn = {
+      at: "2026-12-14T01:15:00.000Z",
+      said: "My budget is 50 dollars per month and I live in the blue house in Tokyo.",
+      reply: "Understood.",
+      outside: false,
+      sourceKind: "owner_chat",
+    };
+    const mcpTaintedTurn = {
+      ...budgetTurn,
+      at: "2026-12-14T01:16:00.000Z",
+      mcpTaint: true,
+    } as ArchivedTurn;
+    const vaultRagTaintedTurn = {
+      ...budgetTurn,
+      at: "2026-12-14T01:17:00.000Z",
+      vaultRagTaint: true,
+    } as ArchivedTurn;
+    const groundingReg = await runLettaSleepTimeDistillation({
+      turns: [budgetTurn, mcpTaintedTurn, vaultRagTaintedTurn],
+      localOnlyVerified: true,
+      sleepTimeDistiller: async () => ({
+        triples: [
+          { field: "budget", value: "50000 dollars per month", kind: "fact" },
+          { field: "city", value: "the blue house in Paris", kind: "profile" },
+          { field: "budget", value: "50 dollars per month", kind: "fact" },
+        ],
+        lessons: [
+          {
+            topic: "budget",
+            problemSummary: "fabricated Mars billing crash",
+            resolutionSteps: "50 dollars per month",
+          },
+        ],
+      }),
+    });
+    expect(groundingReg.skippedTaintedTurns).toBe(2);
+    expect(groundingReg.triples.some((t) => t.value.includes("50000"))).toBe(false);
+    expect(groundingReg.triples.some((t) => t.value.includes("Paris"))).toBe(false);
+    expect(groundingReg.triples.some((t) => t.value === "50 dollars per month")).toBe(true);
+    expect(groundingReg.lessons.some((l) => l.problemSummary.includes("Mars"))).toBe(false);
   });
 
   it("gates MemoryDreamer sleep-time distillation on AC/thermal < 72C and records journaled lessons", async () => {
@@ -412,6 +456,34 @@ describe("H2.1b HippoRAG-2 Passage-Anchored Dual-Node PPR & NO_VERIFIED_RECORD F
     expect(poisonedDirect.hits).toHaveLength(0);
     expect(poisonedDirect.verifiedRecordStatus).toBe("NO_VERIFIED_RECORD");
 
+    // Regression #346.2: runHippoRagPpr MUST exclude superseded (validUntil != null), setAside,
+    // tainted, and untrusted memories even when invoked directly
+    const excludedDirect = runHippoRagPpr(
+      "project_helios",
+      [
+        { ...m1, id: "m-superseded", validUntil: "2025-01-01T00:00:00.000Z" },
+        {
+          ...m1,
+          id: "m-setaside",
+          setAside: {
+            at: "2026-01-01T00:00:00.000Z",
+            by: "review",
+            how: "superseded",
+            causeId: "cause-1",
+            episodeId: null,
+            priorUpdatedAt: "2025-12-01T00:00:00.000Z",
+            priorInvalidatedByEpisodeId: null,
+            edgeIds: [],
+          },
+        },
+        { ...m1, id: "m-tainted", tainted: true },
+        { ...m1, id: "m-untrusted", trust: "untrusted" },
+      ],
+      [],
+    );
+    expect(excludedDirect.hits).toHaveLength(0);
+    expect(excludedDirect.verifiedRecordStatus).toBe("NO_VERIFIED_RECORD");
+
     // Clean episode vs tainted episode anchoring
     episodic.recordEpisode({
       at: "2026-12-14T03:00:00.000Z",
@@ -507,6 +579,21 @@ describe("H2.1b Vigil EFSM GUI Shield, MemoryRepair, FlowFixer & Daemon Bounded 
     const capBlocked = shield.shieldStep(0, escalatedStep, { activeApp: "ReportStudio" });
     expect(capBlocked.allowed).toBe(false);
     expect(capBlocked.status).toBe("blocked_out_of_state");
+
+    // Regression #346.3: Vigil EFSM MUST reject loose bidirectional app substrings
+    // ("EvilReportStudioRunner" or "r") while allowing exact or reverse-DNS identity
+    const spoofSuper = shield.shieldStep(0, must(wf.steps[0], "step 0"), {
+      activeApp: "EvilReportStudioRunner",
+    });
+    expect(spoofSuper.allowed).toBe(false);
+    expect(spoofSuper.status).toBe("blocked_out_of_state");
+    const spoofSub = shield.shieldStep(0, must(wf.steps[0], "step 0"), { activeApp: "r" });
+    expect(spoofSub.allowed).toBe(false);
+    expect(spoofSub.status).toBe("blocked_out_of_state");
+    const legitRdns = shield.shieldStep(0, must(wf.steps[0], "step 0"), {
+      activeApp: "com.acme.ReportStudio",
+    });
+    expect(legitRdns.allowed).toBe(true);
 
     // 2. WorkflowRunner blocks wrong active app fail-closed (0 executions, 0 LLM calls, FlowFixer rootCause)
     let executedSteps = 0;

@@ -93,6 +93,8 @@ interface CleanCheckRecord {
   audioTaint?: boolean;
   contextPulseTaint?: boolean;
   visualTaint?: boolean;
+  mcpTaint?: boolean;
+  vaultRagTaint?: boolean;
   outside?: boolean;
   sourceKind?: TurnSourceKind | string;
   provenanceClass?: ProvenanceClass | string;
@@ -108,6 +110,8 @@ function isTurnZeroTaintForSleepTime(record: CleanCheckRecord): boolean {
     record.audioTaint === true ||
     record.contextPulseTaint === true ||
     record.visualTaint === true ||
+    record.mcpTaint === true ||
+    record.vaultRagTaint === true ||
     record.outside === true ||
     record.passiveOsEvent === true ||
     record.quarantined === true ||
@@ -221,16 +225,84 @@ const ZH_FIELD_MAP: Readonly<Record<string, { field: string; kind: "fact" | "pre
   时区: { field: "timezone", kind: "profile" },
 };
 
+const GROUNDING_STOPWORDS: ReadonlySet<string> = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "per",
+  "in",
+  "of",
+  "to",
+  "on",
+  "at",
+  "is",
+  "am",
+  "are",
+  "my",
+  "our",
+  "by",
+  "from",
+  "as",
+  "an",
+  "or",
+  "this",
+  "that",
+  "was",
+  "were",
+  "be",
+  "has",
+  "have",
+  "had",
+  "into",
+  "using",
+  "via",
+  "when",
+  "then",
+  "than",
+  "over",
+  "under",
+]);
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function isValueGroundedInSource(value: string, sourceText: string): boolean {
   const normVal = value.trim().toLowerCase();
   const normSrc = sourceText.trim().toLowerCase();
   if (!normVal || !normSrc) return false;
+
+  // 1. Strict numeric fidelity: EVERY numeric token in `value` MUST appear verbatim as an exact
+  //    bounded number in `sourceText` (e.g. `50000` is rejected when source only says `50`).
+  const valueNumbers = normVal.match(/\d+(?:\.\d+)?/g) ?? [];
+  for (const num of valueNumbers) {
+    const boundedNumRe = new RegExp(`(?<![\\d.])${escapeRegExp(num)}(?![\\d.])`);
+    if (!boundedNumRe.test(normSrc)) {
+      return false;
+    }
+  }
+
   if (normSrc.includes(normVal)) return true;
-  // Token-level grounding for multi-word English/CJK values
-  const tokens = normVal.match(/[\p{L}\p{N}]{2,}/gu) ?? [];
-  if (tokens.length === 0) return false;
-  const matched = tokens.filter((t) => normSrc.includes(t)).length;
-  return matched / tokens.length >= 0.6;
+
+  // 2. Strict content-token fidelity: EVERY non-stopword content token MUST appear in `sourceText`
+  //    (prevents fabricated entities like "the blue house in Paris" passing against "... in Tokyo").
+  const rawTokens = normVal.match(/[\p{L}\p{N}_-]+/gu) ?? [];
+  const contentTokens = rawTokens.filter(
+    (tok) => tok.length >= 2 && !GROUNDING_STOPWORDS.has(tok),
+  );
+  if (contentTokens.length === 0) return false;
+
+  const srcLatinWordSet = new Set(normSrc.match(/[a-z0-9_-]+/g) ?? []);
+  for (const tok of contentTokens) {
+    const isAsciiWord = /^[a-z0-9_-]+$/.test(tok);
+    if (isAsciiWord) {
+      if (!srcLatinWordSet.has(tok)) return false;
+    } else if (!normSrc.includes(tok)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -633,7 +705,12 @@ export async function runLettaSleepTimeDistillation(options: {
           ) {
             continue;
           }
-          if (!isValueGroundedInSource(resolutionSteps, corpusText)) continue;
+          if (
+            !isValueGroundedInSource(problemSummary, corpusText) ||
+            !isValueGroundedInSource(resolutionSteps, corpusText)
+          ) {
+            continue;
+          }
           const text = `Procedural lesson (${topic || "workflow"}): when encountering ${problemSummary}, resolve by ${resolutionSteps}.`;
           if (detectMemoryPoisoning(text, [topic, problemSummary, resolutionSteps]).poisoned) {
             continue;
