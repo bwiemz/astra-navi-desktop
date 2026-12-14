@@ -66,7 +66,9 @@ export function formLine(
   characterOverride?: CharacterPersonaOverride,
   promptTier: PromptProfileTier = "compact",
 ): string {
-  if (promptTier === "compact") {
+  // A spoken reply on the `large` tier gets the compact (measured) spoken line too: measured on the
+  // 27B with brain "large", the large tier's own spoken wording let it speak five to eight sentences.
+  if (promptTier === "compact" || (spoken && promptTier === "large")) {
     if (!characterOverride) return spoken ? FORM_SPOKEN : FORM_TYPED;
     const displayName = characterOverride.displayName?.trim() || "Astra";
     const shortName = displayName === "Astra Navi" ? "Astra" : displayName;
@@ -90,11 +92,12 @@ export function formLine(
     return `${FORM_MARK} ${voiceRule} One to three short sentences unless ${addressSlot} asks for more. If this needs a tool, call it before you say anything.`;
   }
 
-  // `large` (27B+/local) and `frontier` (off-machine cloud): relax 4B-crutch rigidity while keeping identity and spoken brevity.
+  // Typed `large` (27B+/local) and all of `frontier` (off-machine cloud): relax 4B-crutch rigidity while keeping identity and spoken brevity.
   const displayName = characterOverride?.displayName?.trim() || "Astra";
   const shortName = displayName === "Astra Navi" ? "Astra" : displayName;
   const speakInThirdPerson = characterOverride?.speakInThirdPerson !== false;
   if (spoken) {
+    // `frontier` only: a spoken `large` reply took the compact path above.
     const voiceRule = speakInThirdPerson
       ? `as ${shortName}, by name`
       : `in character as ${shortName}`;
@@ -466,8 +469,10 @@ export function buildSystemPrompt(
       : promptTier === "large"
         ? "Concise by default (usually two to four natural sentences for chat), expanding smoothly with structure when reasoning, trade-offs, or nuance call for it — always lead with the answer."
         : "Short. One to three sentences for chat. Longer only when the answer needs it, and lead with the answer.";
+  // The measured compact rule, on the `large` tier as well (see `formLine`). The second text is
+  // for `frontier` only, and is not measured.
   const spokenRule =
-    promptTier === "compact"
+    promptTier !== "frontier"
       ? `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Answer in one or two plain sentences: no lists, no code, no formatting, nothing that sounds odd read aloud. The one exception: when ${userRef} asks for a command, a file path or an error's exact words, say in words what it does, and put the text itself only after your sentences, in a fenced code block, which is shown and not read aloud. For example, to "how do I list hidden files?" say "That lists every file, hidden ones too." and then a fenced block holding ls -la. Never put the text in backticks inside a sentence.`
       : `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Keep your reply natural, concise, and easy to hear aloud, with no lists, formatting or symbols in what you say. When ${userRef} needs exact text (a command, a file path, an error's exact words), say in words what it does, and put the text itself only after your words in a fenced code block, which is shown and not read aloud. Never put the text in backticks inside a sentence.`;
 

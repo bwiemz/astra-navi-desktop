@@ -252,16 +252,47 @@ describe("buildSystemPrompt", () => {
     expect(formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact")).toContain(
       "Only when the user asks for a command",
     );
-    expect(spokenRuleOf("compact")).toContain("when Captain asks for a command");
-    expect(spokenRuleOf("compact", { userAddress: "Sam" })).toContain(
-      "when the user asks for a command",
-    );
-    for (const tier of ["large", "frontier"] as const) {
-      expect(spokenRuleOf(tier)).toContain("When Captain needs exact text");
+    for (const tier of ["compact", "large"] as const) {
+      expect(spokenRuleOf(tier)).toContain("when Captain asks for a command");
       expect(spokenRuleOf(tier, { userAddress: "Sam" })).toContain(
-        "When the user needs exact text",
+        "when the user asks for a command",
       );
     }
+    expect(spokenRuleOf("frontier")).toContain("When Captain needs exact text");
+    expect(spokenRuleOf("frontier", { userAddress: "Sam" })).toContain(
+      "When the user needs exact text",
+    );
+  });
+
+  it("a large-tier spoken reply is told the measured compact rule; typed and frontier keep theirs", () => {
+    // Measured on the 27B with brain "large": its own spoken wording let it speak 5-8 sentences.
+    const nova = { displayName: "Nova", speakInThirdPerson: false };
+    expect(formLine(true, undefined, "large")).toBe(FORM_SPOKEN);
+    expect(formLine(true, nova, "large")).toBe(formLine(true, nova, "compact"));
+    expect(formLine(true, { displayName: "Nova", userAddress: "Sam" }, "large")).toBe(
+      formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact"),
+    );
+    expect(spokenRuleOf("large")).toBe(spokenRuleOf("compact"));
+    expect(spokenRuleOf("large", { userAddress: "Sam" })).toBe(
+      spokenRuleOf("compact", { userAddress: "Sam" }),
+    );
+
+    expect(formLine(false, undefined, "large")).toBe(
+      `${FORM_MARK} Answer as Astra, by name, never "I". Keep it crisp and natural; expand when depth helps.`,
+    );
+    expect(formLine(false, nova, "large")).toBe(
+      `${FORM_MARK} Answer in character as Nova. Keep it crisp and natural; expand when depth helps.`,
+    );
+
+    expect(formLine(false, undefined, "frontier")).toBe(
+      `${FORM_MARK} Answer as Astra, by name, never "I".`,
+    );
+    expect(formLine(true, undefined, "frontier")).toBe(
+      `${FORM_MARK} Spoken: keep it brief, natural, and conversational as Astra, by name, with no lists or symbols in what you say. For exact text (a command, a file path, an error's exact words), say in words what it does, and put the text itself only after your words in a fenced code block, which is shown and not read aloud. Never put the text in backticks inside a sentence.`,
+    );
+    expect(spokenRuleOf("frontier")).toBe(
+      `${VOICE_MARK} was spoken aloud and your reply will be spoken back. Keep your reply natural, concise, and easy to hear aloud, with no lists, formatting or symbols in what you say. When Captain needs exact text (a command, a file path, an error's exact words), say in words what it does, and put the text itself only after your words in a fenced code block, which is shown and not read aloud. Never put the text in backticks inside a sentence.`,
+    );
   });
 
   it("keeps the rules that hold whatever she can do", () => {
