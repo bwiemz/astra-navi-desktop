@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEngine, type EngineOptions, type EngineStatus } from "../src/core/engine.ts";
+import type * as modelBundle from "../src/core/modelBundle.ts";
 import type * as models from "../src/core/models.ts";
 import { BRAIN_MODELS, resolveBrain, type ResolvedModel } from "../src/core/models.ts";
 import type * as pinnedDigest from "../src/core/pinnedDigest.ts";
@@ -48,6 +49,10 @@ const llm = vi.hoisted(() => {
     loadStarted: null as (() => void) | null,
     /** When set, `loadModel` refuses with it (a refusal PR #97 makes before a load begins). */
     loadError: null as Error | null,
+    /** The `loadSignal` each load was given. */
+    loadSignals: [] as (AbortSignal | undefined)[],
+    /** When set, a load told to stop waits on it before it stops, as a real load winds down. */
+    abortDelay: null as Promise<void> | null,
     /** What every side session answers. */
     answer: "OK",
     prompts: [] as { text: string; maxTokens: number | undefined }[],
@@ -101,12 +106,32 @@ const llm = vi.hoisted(() => {
     };
   }
 
+  /** Rejects once `signal` aborts (after `abortDelay`), as node-llama-cpp's `loadSignal` does. */
+  function whenStopped(signal: AbortSignal | undefined): Promise<never> {
+    return new Promise((_resolve, reject) => {
+      if (signal === undefined) return;
+      const stop = (): void => {
+        void (async () => {
+          if (state.abortDelay) await state.abortDelay;
+          reject(new Error("The model load was aborted."));
+        })();
+      };
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    });
+  }
+
   const fakeLlama = {
     gpu: false,
-    async loadModel(opts: { modelPath: string; gpuLayers: unknown }): Promise<unknown> {
+    async loadModel(opts: {
+      modelPath: string;
+      gpuLayers: unknown;
+      loadSignal?: AbortSignal;
+    }): Promise<unknown> {
       state.loads.push({ modelPath: opts.modelPath, gpuLayers: opts.gpuLayers });
+      state.loadSignals.push(opts.loadSignal);
       state.loadStarted?.();
-      if (state.gate) await state.gate;
+      if (state.gate) await Promise.race([state.gate, whenStopped(opts.loadSignal)]);
       if (state.loadError) throw state.loadError;
       if (state.vramBusy && opts.gpuLayers !== 0) {
         throw new InsufficientMemoryError(
@@ -128,14 +153,22 @@ vi.mock("node-llama-cpp", () => ({
 }));
 
 /** Which catalog files count as downloaded, by path, without writing gigabytes. */
-const disk = vi.hoisted(() => ({ onDisk: new Set<string>() }));
+const disk = vi.hoisted(() => ({
+  onDisk: new Set<string>(),
+  /** When set, the check waits on it, after calling `checking`: a load held before its download. */
+  gate: null as Promise<void> | null,
+  checking: null as (() => void) | null,
+}));
 
 vi.mock("../src/core/models.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof models>();
   return {
     ...actual,
-    isDownloaded: async (model: ResolvedModel): Promise<boolean> =>
-      disk.onDisk.has(model.path) || (await actual.isDownloaded(model)),
+    isDownloaded: async (model: ResolvedModel): Promise<boolean> => {
+      disk.checking?.();
+      if (disk.gate) await disk.gate;
+      return disk.onDisk.has(model.path) || (await actual.isDownloaded(model));
+    },
   };
 });
 
@@ -157,6 +190,35 @@ vi.mock("../src/core/pinnedDigest.ts", async (importOriginal) => {
   };
 });
 
+/** Holds a brain download open until it is told to stop, to stop it under a repair's load. */
+const dl = vi.hoisted(() => ({
+  hold: false,
+  started: null as (() => void) | null,
+  signals: [] as AbortSignal[],
+}));
+
+vi.mock("../src/core/modelBundle.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof modelBundle>();
+  return {
+    ...actual,
+    downloadModelResumable: (
+      opts: Parameters<typeof actual.downloadModelResumable>[0],
+    ): ReturnType<typeof actual.downloadModelResumable> => {
+      if (!dl.hold || opts.signal === undefined) return actual.downloadModelResumable(opts);
+      const { signal } = opts;
+      dl.signals.push(signal);
+      dl.started?.();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => reject(new DOMException("The download was aborted.", "AbortError")),
+          { once: true },
+        );
+      });
+    },
+  };
+});
+
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
@@ -171,10 +233,17 @@ afterEach(async () => {
   llm.state.gate = null;
   llm.state.loadStarted = null;
   llm.state.loadError = null;
+  llm.state.loadSignals = [];
+  llm.state.abortDelay = null;
+  dl.hold = false;
+  dl.started = null;
+  dl.signals = [];
   llm.state.answer = "OK";
   llm.state.prompts = [];
   llm.FakeChatSession.made = [];
   disk.onDisk.clear();
+  disk.gate = null;
+  disk.checking = null;
   hashing.gate = null;
   hashing.started = null;
   vi.restoreAllMocks();
@@ -613,6 +682,130 @@ describe("LocalEngine.repairReload and the repair override", () => {
   });
 });
 
+/** A held load: `started` resolves once it begins, and `release` lets it finish. */
+function holdLoads(): { started: Promise<void>; release: () => void } {
+  let release: () => void = () => undefined;
+  llm.state.gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    llm.state.loadStarted = resolve;
+  });
+  return { started, release };
+}
+
+describe("LocalEngine.repairReload when its time runs out", () => {
+  it("stops a load no reply is waiting on, leaves nothing loaded, and the next reply loads afresh", async () => {
+    const { engine } = await engineOnFile();
+    const { started } = holdLoads();
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await started;
+    limit.abort();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    expect(llm.state.loadSignals[0]?.aborted).toBe(true);
+    expect(loadedOf(engine)).toBeNull();
+
+    llm.state.gate = null;
+    const session = (await engine.session("Her instructions")) as unknown as InstanceType<
+      typeof llm.FakeChatSession
+    >;
+    expect(session.systemPrompt).toBe("Her instructions");
+    expect(llm.state.loads).toHaveLength(2);
+    expect(llm.state.loadSignals[1]?.aborted).toBe(false);
+  });
+
+  it("leaves a load a reply is waiting on to finish for it, and only stops waiting", async () => {
+    const { engine } = await engineOnFile();
+    const { started, release } = holdLoads();
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await started;
+    const turn = engine.session("Her real instructions");
+    limit.abort();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    expect(llm.state.loadSignals[0]?.aborted).toBe(false);
+    release();
+    const session = (await turn) as unknown as InstanceType<typeof llm.FakeChatSession>;
+    expect(session.systemPrompt).toBe("Her real instructions");
+    expect(llm.state.loads).toHaveLength(1);
+    expect(loadedOf(engine)?.stale).toBe(false);
+  });
+
+  it("asked to stop before it begins, puts nothing away and loads nothing", async () => {
+    const { engine } = await engineOnFile();
+    await engine.session("Her instructions");
+    const limit = new AbortController();
+    limit.abort();
+    await expect(engine.repairReload(limit.signal)).rejects.toThrow(/time for it ran out/);
+    expect(llm.state.modelsDisposed).toBe(0);
+    expect(llm.state.loads).toHaveLength(1);
+    expect(loadedOf(engine)).not.toBeNull();
+  });
+
+  it("a reply that comes while a stopped load winds down waits, then loads afresh", async () => {
+    const { engine } = await engineOnFile();
+    const { started } = holdLoads();
+    let windDown: () => void = () => undefined;
+    llm.state.abortDelay = new Promise<void>((resolve) => {
+      windDown = resolve;
+    });
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await started;
+    limit.abort();
+    // The load has been told to stop but has not stopped yet.
+    const turn = engine.session("Her instructions");
+    llm.state.gate = null;
+    windDown();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    const session = (await turn) as unknown as InstanceType<typeof llm.FakeChatSession>;
+    expect(session.systemPrompt).toBe("Her instructions");
+    expect(llm.state.loads).toHaveLength(2);
+    expect(loadedOf(engine)).not.toBeNull();
+  });
+
+  it("stops a download the reload began, and never takes that stop for his pause", async () => {
+    const { engine } = await makeEngine({ choice: "standard" });
+    dl.hold = true;
+    const downloading = new Promise<void>((resolve) => {
+      dl.started = resolve;
+    });
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await downloading;
+    limit.abort();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    expect(dl.signals[0]?.aborted).toBe(true);
+    expect(engine.downloadPaused).toBe(false);
+    const state = engine.downloadState();
+    expect(state.state).toBe("error");
+    expect(state.error).toMatch(/picks up where it left off/);
+    expect(llm.state.loads).toHaveLength(0);
+  });
+
+  it("told to stop before its download begins, never starts the download", async () => {
+    const { engine } = await makeEngine({ choice: "standard" });
+    dl.hold = true;
+    let release: () => void = () => undefined;
+    disk.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const checking = new Promise<void>((resolve) => {
+      disk.checking = resolve;
+    });
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await checking;
+    limit.abort();
+    release();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    expect(dl.signals).toHaveLength(0);
+    expect(engine.downloadPaused).toBe(false);
+    expect(llm.state.loads).toHaveLength(0);
+  });
+});
+
 describe("LocalEngine.endRepairOverride", () => {
   it("clears the override and puts away a work-around, so the next turn loads his chosen brain", async () => {
     const { engine, chosenPath, smallerPath } = await engineOnFile();
@@ -792,7 +985,10 @@ class FakeEngine implements EngineLike {
   hashStarted: (() => void) | null = null;
   smaller: ResolvedModel | null = SMALLER;
   override: ResolvedModel | null = null;
-  repairReload(): Promise<void> {
+  /** The time-limit signal each reload was given. */
+  reloadSignals: (AbortSignal | undefined)[] = [];
+  repairReload(signal?: AbortSignal): Promise<void> {
+    this.reloadSignals.push(signal);
     this.calls.push(this.override === null ? "reload" : `reload:${this.override.label}`);
     this.reloadsWith.push(this.override);
     if (this.reloadFails) return Promise.reject(new Error("the load failed"));
@@ -859,6 +1055,21 @@ function fixById(t: RepairTarget, id: string) {
 const signal = (): AbortSignal => new AbortController().signal;
 
 describe("brainTarget", () => {
+  it("hands every reload its step's own time limit, so a reload stops when its step's time is up", async () => {
+    const engine = new FakeEngine();
+    const t = target(engine);
+    const fixes = t.fixes();
+    const signals: AbortSignal[] = [];
+    for (const id of ["reload", "rehash", "smaller-brain"]) {
+      const fix = fixes.find((f) => f.id === id);
+      expect(fix, id).toBeDefined();
+      const limit = new AbortController();
+      signals.push(limit.signal);
+      await fix?.run(limit.signal);
+    }
+    expect(engine.reloadSignals).toEqual(signals);
+  });
+
   it("is the brain, with a GPU verify of 60 s", () => {
     const t = target(new FakeEngine());
     expect(t.id).toEqual({ kind: "brain" });

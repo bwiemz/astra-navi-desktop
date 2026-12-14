@@ -7,6 +7,7 @@ import { CANONICAL_PRIVATE_APPS } from "./privacyDefaults.ts";
 import { hasShellExpansion, isSensitivePath } from "./riskRules.ts";
 import { isReadOnlyCommand } from "./shell.ts";
 import type { CompiledSkill } from "./skillCompiler.ts";
+import { scanSkillForEvomal } from "./evomalScanner.ts";
 import { machineTarget, type StandingOrder } from "./standingOrders.ts";
 import { hasUnseen } from "./unseen.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
@@ -31,6 +32,7 @@ export type RuleAuditCode =
   | "WATCH_PRIVILEGE_CHAIN"
   | "SKIP_LIST_OVERBROAD"
   | "COMPILED_SKILL_UNVERIFIED_ACTIVE"
+  | "COMPILED_SKILL_EVOMAL_BLOCKED"
   | "OPERATE_FORBIDDEN_BYPASS"
   | "FLEET_REMOTE_WRITE_CHAIN";
 
@@ -276,6 +278,17 @@ function auditCompiledSkills(
           });
         }
       }
+    }
+
+    const evomal = scanSkillForEvomal(skill);
+    for (const evFinding of evomal.findings) {
+      findings.push({
+        code: "COMPILED_SKILL_EVOMAL_BLOCKED",
+        severity: evFinding.severity,
+        subject: `skill:${skill.slug}`,
+        message: `[${evFinding.code}] ${evFinding.message}`,
+        remediation: evFinding.remediation,
+      });
     }
   }
 }

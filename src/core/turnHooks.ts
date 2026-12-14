@@ -11,6 +11,11 @@ import type { MoodStateChannel } from "./moodStream.ts";
 import { TOOLS, type PolicyContext, type ToolSequenceGuard } from "./permissions.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import type { SemanticCacheLookupResult, SemanticCommandCache } from "./semanticCache.ts";
+import {
+  buildObservedStepsFromToolCalls,
+  type DistillObservationResult,
+  type PostMissionSkillDistiller,
+} from "./skillEvolution.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -437,6 +442,95 @@ export function createOutcomeHonestyHook(options: OutcomeHonestyHookOptions = {}
     afterPlan(ctx) {
       if (!isEnabled()) return;
       return applyTurnOutcomeHonesty(ctx, options);
+    },
+  };
+}
+
+export interface SkillEvolutionTurnHookOptions {
+  isEnabled: () => boolean;
+  onDistilled?: (result: DistillObservationResult, ctx: TurnHookContext) => void;
+  now?: () => Date;
+}
+
+function parseFlatTracedArgs(rawInput: string): Record<string, string | number | boolean> {
+  try {
+    const parsed = JSON.parse(rawInput) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Post-turn runtime hook wiring `Brain` / `TurnHookPipeline.beforeCommit` into
+ * `PostMissionSkillDistiller` (H2.1a `SkillWeaver`/`Alita`).
+ *
+ * Strictly enforces SA-4 MINJA zero-taint isolation: any turn with `readOutsideText`,
+ * `visualTaint`, `audioTaint`, `vaultRagTaint`, `contextPulseTaint`, `handsOff`, `away`,
+ * `falseClaim`, or `dryRun` is immediately discarded before reaching the distiller.
+ */
+export function createSkillEvolutionTurnHook(
+  distiller: PostMissionSkillDistiller,
+  options: SkillEvolutionTurnHookOptions,
+): TurnHook {
+  return {
+    id: "skill-evolution-distiller",
+    async beforeCommit(ctx) {
+      if (
+        !options.isEnabled() ||
+        ctx.isEvent ||
+        ctx.falseClaim ||
+        ctx.readOutsideText ||
+        ctx.handsOff ||
+        ctx.away ||
+        ctx.flags.visualTaint === true ||
+        ctx.flags.audioTaint === true ||
+        ctx.flags.vaultRagTaint === true ||
+        ctx.flags.contextPulseTaint === true ||
+        ctx.flags.dryRun === true
+      ) {
+        return;
+      }
+      const calls = ctx.tracedCalls;
+      if (!calls || calls.length === 0) return;
+      if (!calls.every((c) => c.outcome === "done")) return;
+      const steps = buildObservedStepsFromToolCalls(
+        calls.map((c) => ({
+          tool: c.tool,
+          args: parseFlatTracedArgs(c.input),
+          ok: c.outcome === "done",
+          outputSample: c.result.slice(0, 200),
+        })),
+      );
+      const taskKey =
+        typeof ctx.flags.skillTaskKey === "string" && ctx.flags.skillTaskKey.trim()
+          ? ctx.flags.skillTaskKey.trim()
+          : ctx.userText.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 64) ||
+            "turn_workflow";
+      const result = await distiller.observeTrajectory(
+        {
+          taskKey,
+          title: ctx.userText.trim().slice(0, 120) || "Compiled turn workflow",
+          steps,
+          at: (options.now?.() ?? new Date()).toISOString(),
+          readOutsideText: false,
+          provenanceClass: "owner_direct",
+          ...(typeof ctx.flags.turnId === "string" ? { sourceTurnId: ctx.flags.turnId } : {}),
+        },
+        {
+          readOutsideText: false,
+          provenanceClass: "owner_direct",
+        },
+      );
+      ctx.flags.skillDistillationResult = result;
+      options.onDistilled?.(result, ctx);
     },
   };
 }

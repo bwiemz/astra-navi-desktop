@@ -113,6 +113,23 @@ function asArgs(args: unknown): Readonly<Record<string, unknown>> {
     : {};
 }
 
+/** One tool call as the journal is told of it. */
+export interface JournalCall {
+  tool: string;
+  args: unknown;
+  ok: boolean;
+  asked: boolean;
+  before: LatchState;
+  after: LatchState;
+  /** A saved task he approved ran: it counts as one of his own machines' tools, not as foreign text. */
+  ownMachine?: boolean;
+  /**
+   * This call itself noted outside text, a picture of the screen or sound. A latch turns on
+   * only once, so after the first read the latches alone cannot tell a later call's text.
+   */
+  notedOutside?: boolean;
+}
+
 /**
  * What she did in this conversation, in full, and where any outside text came from.
  * Her per-reply record cuts inputs short and resets every reply, so it cannot be replayed;
@@ -159,34 +176,8 @@ export class SavedTaskJournal {
     this.foreign.push(`event:${kind}`);
   }
 
-  record(input: {
-    tool: string;
-    args: unknown;
-    ok: boolean;
-    asked: boolean;
-    before: LatchState;
-    after: LatchState;
-    /** A saved task he approved ran: it counts as one of his own machines' tools, not as foreign text. */
-    ownMachine?: boolean;
-    /**
-     * This call itself noted outside text, a picture of the screen or sound. A latch turns on
-     * only once, so after the first read the latches alone cannot tell a later call's text.
-     */
-    notedOutside?: boolean;
-  }): JournalEntry {
-    // Anything already on before this call began was not this call's doing.
-    this.noteLatches(input.before);
-    const turnedOn = LATCHES.filter((l) => input.after[l] && !input.before[l]);
-    for (const l of LATCHES) if (input.after[l]) this.accounted.add(l);
-    const args = asArgs(input.args);
-    const ownMachine = input.ownMachine === true || OWN_MACHINE_TOOLS.has(input.tool);
-    const isForeign =
-      !ownMachine &&
-      (FOREIGN_TEXT_TOOLS.has(input.tool) ||
-        FOREIGN_PREFIXES.some((p) => input.tool.startsWith(p)));
-    const turnedOnLatch = !ownMachine && turnedOn.length > 0;
-    const notedOutside = !ownMachine && input.notedOutside === true;
-    if ((input.ok && isForeign) || turnedOnLatch || notedOutside) this.foreign.push(input.tool);
+  record(input: JournalCall): JournalEntry {
+    const { turnedOn, args } = this.account(input);
     const entry: JournalEntry = {
       seq: ++this.seq,
       tool: input.tool,
@@ -201,6 +192,36 @@ export class SavedTaskJournal {
     this.list.push(entry);
     if (this.list.length > this.cap) this.list = this.list.slice(this.list.length - this.cap);
     return entry;
+  }
+
+  /**
+   * A call that belongs to no request (his edit cut it off and it came back once the edit's
+   * answer had begun): it is filed under none, but where its outside text came from is kept as
+   * for any call.
+   */
+  noteUnfiled(input: JournalCall): void {
+    this.account(input);
+  }
+
+  /** Where a call's outside text came from, attributed once. */
+  private account(input: JournalCall): {
+    turnedOn: TaintLatch[];
+    args: Readonly<Record<string, unknown>>;
+  } {
+    // Anything already on before this call began was not this call's doing.
+    this.noteLatches(input.before);
+    const turnedOn = LATCHES.filter((l) => input.after[l] && !input.before[l]);
+    for (const l of LATCHES) if (input.after[l]) this.accounted.add(l);
+    const args = asArgs(input.args);
+    const ownMachine = input.ownMachine === true || OWN_MACHINE_TOOLS.has(input.tool);
+    const isForeign =
+      !ownMachine &&
+      (FOREIGN_TEXT_TOOLS.has(input.tool) ||
+        FOREIGN_PREFIXES.some((p) => input.tool.startsWith(p)));
+    const turnedOnLatch = !ownMachine && turnedOn.length > 0;
+    const notedOutside = !ownMachine && input.notedOutside === true;
+    if ((input.ok && isForeign) || turnedOnLatch || notedOutside) this.foreign.push(input.tool);
+    return { turnedOn, args };
   }
 
   entries(): readonly JournalEntry[] {

@@ -39,6 +39,17 @@ import type { PolicyContext } from "../../core/permissions.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ToolSequenceGuard } from "../../core/riskRules.ts";
 import type { BrowserStepUpRequest, LiveSemanticBridgeStack } from "../../core/semanticBridge.ts";
+import {
+  CompiledSkillSchema,
+  type CompiledSkillStore,
+  type ObservedStep,
+  type ObservedTrajectory,
+} from "../../core/skillCompiler.ts";
+import {
+  PostMissionSkillDistiller,
+  scanSkillForEvomal,
+  SkillEvolutionAdmissionController,
+} from "../../core/skillEvolution.ts";
 import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
 import {
   carryOnTitle,
@@ -104,6 +115,9 @@ export interface AgencyMissionHandlerDeps {
   }) => Promise<{ reply: string }>;
   sequenceGuard: ToolSequenceGuard;
   syncingRecoveryIds: Set<string>;
+  getCompiledSkills?: () => CompiledSkillStore | null;
+  getSkillEvolutionController?: () => SkillEvolutionAdmissionController | null;
+  getSkillDistiller?: () => PostMissionSkillDistiller | null;
 }
 
 export interface AgencyMissionController {
@@ -187,6 +201,28 @@ function unlessAborted<T>(
 export function createAgencyMissionHandlers(
   deps: AgencyMissionHandlerDeps,
 ): AgencyMissionController {
+  let defaultEvolutionController: SkillEvolutionAdmissionController | null = null;
+  let defaultSkillDistiller: PostMissionSkillDistiller | null = null;
+
+  function resolveEvolutionController(): SkillEvolutionAdmissionController | null {
+    const provided = deps.getSkillEvolutionController?.() ?? null;
+    if (provided) return provided;
+    const store = deps.getCompiledSkills?.() ?? null;
+    if (!store) return null;
+    defaultEvolutionController ??= new SkillEvolutionAdmissionController({ store });
+    return defaultEvolutionController;
+  }
+
+  function resolveSkillDistiller(): PostMissionSkillDistiller | null {
+    const provided = deps.getSkillDistiller?.() ?? null;
+    if (provided) return provided;
+    const store = deps.getCompiledSkills?.() ?? null;
+    if (!store) return null;
+    const controller = resolveEvolutionController() ?? undefined;
+    defaultSkillDistiller ??= new PostMissionSkillDistiller({ store, controller });
+    return defaultSkillDistiller;
+  }
+
   function requireMcpHub(): McpHub {
     const hub = deps.getMcpHub();
     if (!hub) throw new Error("MCP is not running in this daemon.");
@@ -1063,6 +1099,111 @@ export function createAgencyMissionHandlers(
           typeof params["fingerprint"] === "string" ? params["fingerprint"] : "",
         ),
       "mcp.pins.reset": () => resetMcpPins(),
+      "skill.evolution.status": () => {
+        const controller = resolveEvolutionController();
+        const distiller = resolveSkillDistiller();
+        return {
+          ok: true,
+          enabled: deps.config.value.tier10.skillCompiler,
+          controller: controller?.status() ?? null,
+          bufferedTasks: distiller?.bufferedTaskCounts() ?? {},
+        };
+      },
+      "skill.evolution.scan": (params) => {
+        const store = deps.getCompiledSkills?.() ?? null;
+        const skillId = typeof params["skillId"] === "string" ? params["skillId"].trim() : "";
+        const rawSkill =
+          skillId && store
+            ? store.get(skillId)
+            : params["skill"] !== undefined
+              ? CompiledSkillSchema.parse(params["skill"])
+              : undefined;
+        if (!rawSkill) {
+          throw new Error(
+            skillId
+              ? `Unknown compiled skill "${skillId}".`
+              : 'skill.evolution.scan requires "skillId" or "skill".',
+          );
+        }
+        const rawSourceCode =
+          typeof params["rawSourceCode"] === "string" ? params["rawSourceCode"] : undefined;
+        const sourceOrigin =
+          params["sourceOrigin"] === "local_verified_trajectory" ||
+          params["sourceOrigin"] === "external_import" ||
+          params["sourceOrigin"] === "web_scraped" ||
+          params["sourceOrigin"] === "third_party_raw"
+            ? params["sourceOrigin"]
+            : undefined;
+        return scanSkillForEvomal(rawSkill, {
+          ...(rawSourceCode ? { rawSourceCode } : {}),
+          ...(sourceOrigin ? { sourceOrigin } : {}),
+          context: {
+            readOutsideText: deps.getBrain()?.hasReadOutsideText() === true,
+          },
+        });
+      },
+      "skill.evolution.observe": async (params) => {
+        const distiller = resolveSkillDistiller();
+        if (!distiller) {
+          throw new Error("Compiled skill distiller is not initialized in this daemon.");
+        }
+        const taskKey = typeof params["taskKey"] === "string" ? params["taskKey"].trim() : "";
+        const title = typeof params["title"] === "string" ? params["title"].trim() : taskKey;
+        const rawSteps = Array.isArray(params["steps"]) ? params["steps"] : [];
+        if (!taskKey || rawSteps.length === 0) {
+          throw new Error('skill.evolution.observe requires "taskKey" and non-empty "steps".');
+        }
+        const steps: ObservedStep[] = rawSteps
+          .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+          .map((item) => ({
+            tool: typeof item["tool"] === "string" ? item["tool"] : "",
+            args:
+              typeof item["args"] === "object" && item["args"] !== null && !Array.isArray(item["args"])
+                ? (item["args"] as Record<string, string | number | boolean>)
+                : {},
+            ok: item["ok"] === true,
+            grantedCapabilities: Array.isArray(item["grantedCapabilities"])
+              ? item["grantedCapabilities"].filter((c): c is string => typeof c === "string")
+              : [],
+            ...(typeof item["outputSample"] === "string"
+              ? { outputSample: item["outputSample"].slice(0, 240) }
+              : {}),
+          }));
+        const trajectory: ObservedTrajectory = {
+          taskKey,
+          title: title || taskKey,
+          steps,
+          at: new Date().toISOString(),
+          readOutsideText:
+            params["readOutsideText"] === true || deps.getBrain()?.hasReadOutsideText() === true,
+          ownerConfirmed: params["ownerConfirmed"] === true,
+          provenanceClass:
+            params["provenanceClass"] === "outside_tainted" ||
+            params["provenanceClass"] === "imported" ||
+            params["provenanceClass"] === "agent_inferred" ||
+            params["provenanceClass"] === "owner_direct"
+              ? params["provenanceClass"]
+              : "owner_direct",
+        };
+        return distiller.observeTrajectory(trajectory, {
+          readOutsideText: trajectory.readOutsideText === true,
+          ownerConfirmed: trajectory.ownerConfirmed === true,
+          provenanceClass: trajectory.provenanceClass,
+        });
+      },
+      "skill.evolution.rollback": async (params) => {
+        const controller = resolveEvolutionController();
+        if (!controller) {
+          throw new Error("Skill evolution admission controller is not initialized.");
+        }
+        const skillId = typeof params["skillId"] === "string" ? params["skillId"].trim() : "";
+        if (!skillId) throw new Error('skill.evolution.rollback requires "skillId".');
+        const targetGen =
+          typeof params["targetGeneration"] === "number" && Number.isInteger(params["targetGeneration"])
+            ? params["targetGeneration"]
+            : undefined;
+        return controller.rollback(skillId, targetGen);
+      },
       "tactical.status": () => deps.getTacticalOfficerStatus(),
       "tactical.configure": async (params) => {
         const cur = deps.config.value.tacticalOfficer;

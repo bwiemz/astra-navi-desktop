@@ -167,6 +167,35 @@ describe("SavedTaskJournal", () => {
     expect(j.foreignTaintSources()).toEqual(["windows"]);
   });
 
+  it("a call filed under no request still counts where its outside text came from", () => {
+    const j = new SavedTaskJournal();
+    // His own machine's read turned the latch on: not foreign, but the latch is accounted.
+    j.record({
+      tool: "read_file",
+      args: { path: "/home/b/notes.txt" },
+      ok: true,
+      asked: false,
+      before: off,
+      after: on("outsideText"),
+      notedOutside: true,
+    });
+    j.noteUserRequest();
+    // A call his edit cut off, back late: it is in no request's entries...
+    j.noteUnfiled({
+      tool: "windows",
+      args: { action: "list" },
+      ok: true,
+      asked: false,
+      before: on("outsideText"),
+      after: on("outsideText"),
+      notedOutside: true,
+    });
+    expect(j.entries().map((e) => e.tool)).toEqual(["read_file"]);
+    expect(j.sinceLastRequest()).toEqual([]);
+    // ...and the outside text it brought in is still known, by its name.
+    expect(j.foreignTaintSources()).toEqual(["windows"]);
+  });
+
   it("does not count outside text noted by his own machines' tools or a saved task (I1)", () => {
     const j = new SavedTaskJournal();
     const call = { ok: true, asked: false, before: off, after: off };

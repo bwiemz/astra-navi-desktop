@@ -493,12 +493,11 @@ export function registerSelfRepairSubsystem(
     const held = engineHolds.current() !== null || holding;
     // Held to the built-in engine (G23): her replies come from the in-process model.
     if (withHold && held) return "in-process";
-    // With the managed server set up, her replies come from it, not the in-process model. A
-    // hold takes the server away; his settings alone still have it.
-    return inference.managedLlamaServer?.enabled === true &&
-      (daemon.getManagedLlamaServer() !== null || held)
-      ? "managed"
-      : "in-process";
+    // With a managed server built, her replies come from it, not the in-process model: whether he
+    // turned it on or the daemon picked it for him (#112's auto rule), the server it built is
+    // what answers, so it is what is repaired (sync 17 S1). A hold takes the server away; without
+    // the hold it would still be there.
+    return daemon.getManagedLlamaServer() !== null || held ? "managed" : "in-process";
   };
 
   const syncBrain = (): void => {

@@ -485,6 +485,15 @@ function hasForbiddenBinaryMagic(buf: Uint8Array): string | null {
   return null;
 }
 
+/**
+ * True when `bytes` are one base64 Ed25519 signature (64 bytes) with only whitespace around it: the
+ * rule `workshopPack.ts` reads `manifest.sig` by, so the two audits never disagree about the file.
+ */
+function isOneEd25519SignatureText(bytes: Buffer): boolean {
+  const text = bytes.toString("utf8").trim();
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(text) && Buffer.from(text, "base64").byteLength === 64;
+}
+
 function assertSafeRelativePackPath(relPath: string): string {
   const normalized = relPath.trim().replace(/\\/g, "/");
   if (!normalized || normalized.length > 180 || normalized.includes("\0")) {
@@ -1362,6 +1371,14 @@ export async function validateAvatarStudioAnpack(
     try {
       const bytes = await readRegularSourceFileNoFollow(item.full, 64 * 1024 * 1024, sealedDataDir);
       fileBytesByRel.set(item.rel, bytes);
+      if (item.rel === WORKSHOP_PACK_SIGNATURE_FILE) {
+        // Base64 text, so the program check below would refuse 1 good signature in 4,096: "MZ" is two
+        // base64 letters. Held to a signature's shape instead, which no program or script has.
+        if (!isOneEd25519SignatureText(bytes)) {
+          violations.push(`Signature file "${item.rel}" is not one base64 Ed25519 signature.`);
+        }
+        continue;
+      }
       const magicHit = hasForbiddenBinaryMagic(bytes);
       if (magicHit) {
         violations.push(`Forbidden binary payload (${magicHit}) detected in "${item.rel}".`);
