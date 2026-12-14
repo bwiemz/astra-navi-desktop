@@ -5,6 +5,10 @@ coordinator, 3cfb4f, 63c502, d9bb79, 3a98d3, adbb97; Q1-Q7 as recommended). Each
 below and listed in §9. Brandon's rule while he is away: the sessions decide design calls together, and he reviews.
 Author: session f7dfc8.
 
+**Corrected after the plan (G12) and its execution:** §3 and §5.1 are updated to match plan rulings R1-R4 and R6-R7.
+Every ruling, and each execution ruling that changes behaviour against this spec, is listed in §10. Where any other
+section still reads otherwise, §10 wins.
+
 ## 1. Intent
 
 Brandon, 2026-12-12: "make astra navi self improving as it's used, and self repairing. if it runs into an error, or
@@ -72,11 +76,16 @@ Measured on next at 14eb4c3f.
 - **MCP** (`src/core/mcpClient.ts:2422`) reconnects by itself, with backoff from 1 s to 30 s. After 5 crashes in a
   row it stops and writes "auto-reconnect paused… reconnect manually in Settings". He gets no notice. Lockfile drift
   blocks reconnecting. `connectServer` without `fromAutoReconnect` resets that count (`:2553-2555`), so every outside
-  reconnect re-arms 5 more automatic restarts.
+  reconnect re-arms 5 more automatic restarts. Its transports are `stdio` and `http` (`:998`), so a server has no
+  socket to clear. The locks on these paths already clear themselves: `withExclusiveLockFile` treats a lock as stale
+  after 60 s with a dead pid, and the daemon unlinks a dead socket at start (`ipcServer.ts:894`) (R1).
 - **Brain:** it runs in-process by default. The managed llama-server is opt-in and off by default
   (`config.ts:137-143`). Loading falls back by itself from GPU to tight VRAM to CPU (`engine.ts:390`). A missing
-  brain is downloaded on first use. A corrupt brain of the right size is not detected: `isDownloaded` checks only
-  size, and `verifyModelSha256` (`models.ts:1395`) is called only in tests. The on-disk smaller-brain fallbacks fire
+  brain is downloaded on first use. Every load runs `ensureFileMatchesPin` (`engine.ts:3318`): a file that doesn't
+  match its pin is removed, and the next load downloads it again. But a `.verified` marker (size and mtime,
+  `pinnedDigest.ts:127-166`) skips the hash, so damage after that first check goes unnoticed (R2).
+  `isVramMemoryError` (`engine.ts:264`) misses node-llama-cpp's `InsufficientMemoryError`, which never sets `name`,
+  and its message "Not enough VRAM to fit the model…" (R3). The on-disk smaller-brain fallbacks fire
   only when the chosen brain isn't downloaded or a game holds the card (`engine.ts:3209-3247`, `:3403`). Nothing
   switches brains after a failed load, and nothing can override the choice without changing his settings.
 - **Helper models** run through transformers.js (Kokoro, Whisper, Moonshine, recall). Every load checks each file
@@ -110,7 +119,16 @@ Measured on next at 14eb4c3f.
   of the 3 free lines. `DaemonSubsystemContext` (`runtime.ts:305-321`) exposes engine, brain, reach and mcpHub, but
   not voice, Initiative, GameWatch or `showNotice`.
 - **Safe mode:** `StartupGuard` turns safe mode on after 2 or more interrupted starts (`safeMode.ts`, daemon at
-  `runtime.ts:574`).
+  `runtime.ts:574`). `markBootHealthy()` resets it after 15 s of healthy uptime (`runtime.ts:4172`), so it can't see
+  a crash during a repair minutes later. On Windows a shutdown, update restart or logoff sends no signal Node sees
+  (libuv maps only Ctrl+C, Ctrl+Break and a console close), and Electron's `before-quit`, `will-quit` and `quit`
+  don't fire then either. So a missing clean-stop record can't by itself mean a crash (R4).
+- **Mission Control's Missions panel** (`missions.ts:135-191`) builds `article.card` > `div.card-header`
+  (`h2.card-title`, `p.muted`), `span.badge <state>`, and `div.step-list > div.step-item > div.list-row-top`. Its
+  step output is `details > summary.muted`, built with `document.createElement` (~202-215). There is no
+  `section.card[data-panel]` markup there (R6).
+- **A chat entry** is built by `entryElements` (`src/renderer/src/main.ts:966`), with its own `p.caution` at ~1007.
+  No test of G9's mark exists on next to copy (R7).
 
 ## 4. Approaches
 
@@ -149,9 +167,10 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
    - Not broken:
      - disabled by him;
      - lockfile drift or a pending lock diff (a security block: report it, never repair it).
-   - Ladder: reconnect → clear a stale socket if doctor's stale-socket rule says so (the socket doesn't answer AND
-     its owner pid is dead), then reconnect → reconnect after a longer wait. Every supervisor reconnect passes `fromAutoReconnect: true`, so it doesn't re-arm
-     the hub's own 5 restarts. One attempt is one connect, and a 10-attempt job restarts the child at most 10 times.
+   - Ladder: reconnect → reconnect after a longer wait. There is no stale-lock step: a server has no socket of its
+     own, and the locks on these paths already clear themselves (§3, R1). Every supervisor reconnect passes
+     `fromAutoReconnect: true`, so it doesn't re-arm the hub's own 5 restarts. One attempt is one connect, and a
+     10-attempt job restarts the child at most 10 times.
    - Verify: connected, its tool list loads, and it stays up for the hub's 30 s stability window. His tools are never
      called to test.
 2. **Brain** (the local engine).
@@ -165,7 +184,10 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
    - Ladder:
      - reload in-process **[GPU]**;
      - restart the managed llama-server **[GPU]**, only when he turned it on;
-     - check the file against its pinned sha256 (`verifyModelSha256`), and re-download it if it doesn't match;
+     - re-hash the file against its pin with `fileMatchesPin`, ignoring the `.verified` marker **[GPU]** (the reload
+       after it uses the card). On a mismatch, first unload the brain, then remove the file and its marker exactly as
+       `ensureFileMatchesPin` does, and the reload downloads the pinned file. The unload comes first because
+       llama.cpp maps the model file, and on Windows a file with a mapped view can't be deleted (R2);
      - load a smaller brain already on disk **[GPU]**, through a new temporary engine override that changes no
        setting and ends on daemon restart or his "try again". This is reported as a work-around, not a fix.
    - Verify: the model loads and a few-token generation returns text. This uses the card, so it waits during a game
@@ -173,7 +195,11 @@ hearing. Each line gives: probe → fix ladder → verify. **[GPU]** marks fixes
    - **A GPU out-of-memory on load means the card is busy, not that the brain is broken.** Brandon also runs Unreal
      Editor on the same card, and GameWatch doesn't count it. So an out-of-memory is treated like a game wait (not an
      attempt, and probed again later), or the job goes straight to the smaller-brain or CPU work-around. The big load
-     is never retried 10 times against his editor.
+     is never retried 10 times against his editor. As built, a turn that failed out of memory makes the probe answer
+     "busy", so no job starts (§10, GPU gating).
+   - **Out-of-memory detection is fixed at its source (R3).** `isVramMemoryError` also matches node-llama-cpp's
+     `InsufficientMemoryError`, by constructor name and by its "Not enough VRAM to fit the model…" message. As
+     intended, the loader's own VRAM fallbacks (the 8,192-token retry, then CPU) now catch it too.
    - Host: the daemon (the brain lives there in both modes).
 3. **Voice out** (TTS). There are two targets: the desktop voice, hosted by the desktop app, and the daemon voice,
    hosted by the daemon.
@@ -265,7 +291,8 @@ through the registry), and the dormant workflow selector repair.
   host restarts, or 6 hours pass. A second give-up for the same target within 24 hours is logged and shown, not
   spoken again.
 - **A repair that crashes the process.** The brain, Kokoro and Whisper load in-process, so a native crash during a
-  reload can take down the daemon, or the whole app in embedded mode. To keep that from looping:
+  reload can take down the daemon, or the whole app in embedded mode. (Superseded by R4 in §10: the crash signal
+  comes from the journal's `host-start` and `host-stop` records, not from StartupGuard.) To keep that from looping:
   - the journal is written ahead (§5.6). Each attempt's start is on disk before its fix runs;
   - on start, the host looks for an attempt with a start and no result. **Only if `StartupGuard` saw a crash** (its
     own interrupted-start signal) is that attempt recorded as `crashed`. A crashed attempt counts as a failed attempt,
@@ -294,7 +321,8 @@ through the registry), and the dormant workflow selector repair.
   - it is reported as one;
   - his chosen brain or voice comes back when it verifies again (on daemon restart, or when he asks);
   - a fallback never changes his settings.
-- **Locks:** the only lock fix is doctor's stale-socket rule: the socket doesn't answer AND its owner pid is dead.
+- **Locks:** (superseded by R1 in §10: this part has no lock fix.) The only lock fix is doctor's stale-socket rule:
+  the socket doesn't answer AND its owner pid is dead.
   Doctor's `.part` cleanup is never used, in particular its 15-minute age branch (`doctorFix.ts:645-690`). A download
   he paused leaves an unlocked `.part` older than 15 minutes, and deleting it would throw away his resume.
 - **Never his work:** a repair never re-runs his failed tool call or saved task. The report may offer to run it again,
@@ -402,7 +430,8 @@ repairs`, the Repair log card, and the notification's `plain`. If detail is ever
   name as he set it. Internal target ids are never shown.
 - **`self_check`** gains one line, for example "Repairs: voice restarted at 14:02 (fixed)", so she can answer "did you
   fix anything?" from the journal.
-- **Mission Control: the "Repair log" card** (Q4, d9bb79's conditions):
+- **Mission Control: the "Repair log" card** (Q4, d9bb79's conditions). The markup below is superseded by R6 in §10
+  (`missions.ts`'s real markup, see §3):
   - New `src/renderer/src/mission-control/repairs.ts`: `section.card[data-panel="repairs"]`, `card-header`,
     `h2.card-title` "Repair log", and a `p.muted` summary line. It reuses the `.badge` variants and the
     `details > summary` rows from `missions.ts`. Tokens only, sentence case, no all-caps labels.
@@ -593,3 +622,69 @@ adbb97. The conditions, and where each is folded in:
   - one attempt at a time, with a timed-out load settled first (§5.3).
 - The aside wording and the `plain` report layout.
 - Which runtime.ts block moves, chosen with the board.
+
+## 10. Plan rulings
+
+The implementation plan (`docs/superpowers/plans/2026-12-13-self-repair-system.md`, put to the group as G12) and its
+execution changed the design in these places. §3 and §5.1 are corrected to match R1-R4 and R6-R7. Where any other
+section still reads otherwise, this list wins.
+
+From the plan:
+
+- **R1. No stale-lock fix.** MCP transports are `stdio` and `http`, so a server has no socket to clear, and the locks
+  on these paths clear themselves. The MCP ladder is reconnect, then reconnect after a longer wait.
+- **R2. The brain's digest step re-hashes and ignores the `.verified` marker,** because the marker skips the hash and
+  later damage would go unnoticed. On a mismatch it unloads the brain first, because Windows can't delete a mapped
+  file.
+- **R3. Out-of-memory detection is fixed at its source.** `isVramMemoryError` now matches node-llama-cpp's
+  `InsufficientMemoryError`, which it missed, so the loader's own VRAM fallbacks catch it too.
+- **R4. The crash signal comes from the journal, not StartupGuard,** which resets after 15 s of uptime. Each host
+  appends `host-start` and `host-stop`. An attempt open at an unclean end is `interrupted` the first time, and
+  `crashed` (counted, its fix barred) only if the same fix for the same signature was also open at the previous
+  unclean end. Windows shutdowns send no signal, so one missing `host-stop` never bars anything.
+- **R5. Inert by construction.** Self-repair runs only when the daemon is built with `selfRepair` (the app and the
+  CLI's serving daemon), because there is no shared daemon test helper to turn it off in.
+- **R6. The Repair log card follows `missions.ts`'s real markup,** because the spec's `section.card[data-panel]`
+  doesn't exist there. It sits in the Missions panel, fed by `mc:snapshot`.
+- **R7. The brain-broken caution is the failed entry's own `p.caution`** in `entryElements`. No G9 mark test existed
+  to copy, so the plan wrote the "once after re-render" test itself.
+- **R8. Hold predicates are injected** (`isHeld`, `isSpeakerPaused`), because 8B-1 wasn't on next yet. They are now
+  wired to 8B-1's hold (below).
+- **R9. The runtime.ts block moved to fund self-repair's lines is `sealLegacyKeysAndState`,** now in
+  `src/daemon/sealLegacyKeys.ts`, as its own pure-move commit.
+- **R10. GPU steps are serialised per host,** so a brain reload and a GPU voice rebuild never run at once.
+
+From execution:
+
+- **Flapping (R-M).** A target that breaks again within 10 min of being fixed starts a new journal job, which carries
+  the attempt count forward, so the journal keeps one job per run of fixes. The card shows two rows.
+- **Safe mode (R-O).** No fix runs. One cancelled job records "Repairs are paused in safe mode." per safe-mode period,
+  so the log says why nothing was tried without filling up.
+- **His stop (T4-I3).** `cancel` latches the target until "try again", a host restart or 6 h, with no give-up report,
+  because he chose to stop it. Lockfile drift latches the same way (R-S), because it is a security block, not a
+  breakage.
+- **GPU gating.** Only a running game holds GPU steps, because the daemon has no live "card out of memory" signal (its
+  own `gpuBusy` is game-only). The brain probe maps an out-of-memory class to busy, so no job starts.
+- **Brain targets.** The brain target exists only when her replies come from her own brain (`inference.provider`
+  local), because an outside server is not hers to repair. In managed llama-server mode its ladder is
+  `restart-llama-server` only. "Try again" on the brain, or a job ending other than worked around, calls off the
+  smaller-brain fallback, so his chosen brain comes back.
+- **Desktop parts.** The desktop app repairs its own voice and microphone. `astra repair stop|retry` refuses the
+  desktop targets with an honest message, because the daemon can't stop or retry the desktop's jobs.
+- **Card.** The game-wait reason line is descoped, because gate waits aren't journalled: waits read "Waited N seconds
+  before trying again". The "Last error" line shows only the first line, cut at about 200 characters (d9bb79's U1),
+  so a long error can't flood the card.
+- **The caution.** It attaches to failed turns while a brain job runs or within 6 h of its end. The first failed turn
+  shows its own error, and the OS notification is the report.
+- **Headless CLI daemon.** With no desktop attached, reports go to the phone behind do-not-disturb, because there is
+  no desktop to notify. There is never a chat caution, because an attaching desktop would forward it.
+- **Hints.** A managed-server context overflow is not a broken brain, because restarting a working server for it
+  would be a false "fixed".
+- **`turnOk`.** A good turn clears a stale brain error class, so a lifted latch never repairs a working brain.
+- **8B-1's hold (merged from next).** Voice and hearing repairs wait while he holds her for words or her speech is
+  paused. The daemon reads `Brain.isHeldForWords()`, which ends every hold at 45 s. The desktop treats a hold it has
+  read for longer than 45 s + 15 s as over, because a lost link can leave its flag stale. A wait is never an attempt.
+- **Stopped turns.** A tool call cut off by his stop or edit sends no repair hint, even if it fails later, because
+  his stop is not a breakage.
+- **The aside.** If he stops or edits the answer that carried "I fixed X" before any of her words went out, his next
+  own message carries it, once, so the fix is still mentioned.
