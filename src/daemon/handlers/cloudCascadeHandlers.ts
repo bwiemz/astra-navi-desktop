@@ -24,6 +24,7 @@ import {
   RECALL_MODEL_SIZE_MB,
   type EmbedderStatus,
 } from "../../core/embedder.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import { downloadHelperModel } from "../../core/helperModelDownload.ts";
@@ -54,6 +55,11 @@ import {
   resolveManagedLlamaAutoConfig,
 } from "../../core/llamaServerBackend.ts";
 import { BRAIN_MODELS } from "../../core/models.ts";
+import {
+  canRunOvernightSdft,
+  SdftEpochManager,
+  type SdftOvernightGateState,
+} from "../../core/sdftEpochManager.ts";
 import { findLlamaServerBinary } from "../../core/visionSidecar.ts";
 import type { McpHub, McpServerConfig } from "../../core/mcpClient.ts";
 import { validateLocalMlxUrl } from "../../core/mlxEngine.ts";
@@ -150,6 +156,7 @@ export interface CloudCascadeHandlerDeps {
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
   getEngine: () => LocalEngine | null;
+  getEncryptedStore?: () => EncryptedStore | null;
   getBrain: () => Brain | null;
   getModelRouter: () => ModelRouter | null;
   getDataRoutingPolicy: () => DataRoutingPolicy | null;
@@ -225,6 +232,7 @@ export interface CloudCascadeController {
     options?: { wait?: boolean },
   ): Promise<HelperModelStatus[]>;
   noteHelperModelsNeeded(what: string, keys: readonly HelperModelKey[]): void;
+  getSdftEpochManager(): SdftEpochManager;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -233,6 +241,24 @@ export function createCloudCascadeHandlers(
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
+  let sdftEpochManager: SdftEpochManager | null = null;
+  let sdftEpochStoreRef: EncryptedStore | null = null;
+  const getSdftEpochManager = (): SdftEpochManager => {
+    const enc = deps.getEncryptedStore ? deps.getEncryptedStore() : null;
+    if (deps.getEncryptedStore && !enc) {
+      throw new Error(
+        "Data vault is locked; SDFT epoch store requires an unlocked EncryptedStore.",
+      );
+    }
+    if (!sdftEpochManager || sdftEpochStoreRef !== enc) {
+      sdftEpochStoreRef = enc;
+      sdftEpochManager = new SdftEpochManager({
+        rootDir: join(deps.dataPath, "sdft-epochs"),
+        encryptedStore: enc,
+      });
+    }
+    return sdftEpochManager;
+  };
   const warnedUnusedBindingUrls = new Set<string>();
   let lastEffectiveConsentTarget = "";
   const hybridCallsOut: EffectiveInferenceLocality[] = [];
@@ -1535,6 +1561,55 @@ export function createCloudCascadeHandlers(
           target: consentTarget || null,
         });
       },
+      "sdft.status": async () => {
+        const mgr = getSdftEpochManager();
+        const [active, epochs] = await Promise.all([mgr.getActiveEpoch(), mgr.listEpochs()]);
+        return {
+          optInDefault: false,
+          activeEpochId: active?.epochId ?? null,
+          activeEpoch: active,
+          epochCount: epochs.length,
+          epochs,
+        };
+      },
+      "sdft.evaluateGate": (params) => {
+        const state: SdftOvernightGateState = {
+          enabled: params["enabled"] === true,
+          localOnly: params["localOnly"] !== false,
+          inferenceLocalityLeavesMachine:
+            params["inferenceLocalityLeavesMachine"] === true ||
+            getEffectiveInferenceLocality().leavesMachine,
+          handsOff: deps.config.value.handsOff === true || params["handsOff"] === true,
+          userAway: params["userAway"] === true,
+          gameActive:
+            params["gameActive"] === true ||
+            (deps.getGameWatch()?.current()?.game ?? null) !== null,
+          conversationActive: params["conversationActive"] === true,
+          onAcPower: params["onAcPower"] === true,
+          totalVramGb: typeof params["totalVramGb"] === "number" ? params["totalVramGb"] : 0,
+          gpuTempC: typeof params["gpuTempC"] === "number" ? params["gpuTempC"] : null,
+          gpuBusyPercent:
+            typeof params["gpuBusyPercent"] === "number" ? params["gpuBusyPercent"] : null,
+          taintCleanSampleCount:
+            typeof params["taintCleanSampleCount"] === "number"
+              ? params["taintCleanSampleCount"]
+              : 0,
+          ...(typeof params["minSamples"] === "number"
+            ? { minSamples: params["minSamples"] }
+            : {}),
+        };
+        return canRunOvernightSdft(state);
+      },
+      "sdft.rollback": async (params) => {
+        const mgr = getSdftEpochManager();
+        const target =
+          params["epochId"] === null
+            ? null
+            : typeof params["epochId"] === "string" && params["epochId"].trim()
+              ? params["epochId"].trim()
+              : undefined;
+        return mgr.rollback(target);
+      },
     };
   }
 
@@ -1581,6 +1656,7 @@ export function createCloudCascadeHandlers(
     helperModelStatus,
     allowHelperModelDownload,
     noteHelperModelsNeeded,
+    getSdftEpochManager,
     buildRpcHandlers,
   };
 }

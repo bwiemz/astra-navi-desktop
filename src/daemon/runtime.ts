@@ -813,6 +813,7 @@ export class AstraDaemon {
       offlineProbe: this.options.offlineProbe,
       networkInterfaces: this.options.networkInterfaces,
       getEngine: () => this.engine,
+      getEncryptedStore: () => this.encryptedStore,
       getBrain: () => this.brain,
       getModelRouter: () => this.modelRouter,
       getDataRoutingPolicy: () => this.dataRoutingPolicy,
