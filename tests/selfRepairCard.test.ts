@@ -12,14 +12,18 @@
 import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
+import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
+import { REPAIR_CALL_DEADLINE_MS } from "../src/core/selfRepair/deadline.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
 import { HELD_BACK_NOTE, WORKS_NOW_NOTE } from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   readRepairList,
+  attachedRepairNotice,
   readRepairLog,
   REPAIR_LOG_WAIT_MS,
+  REPAIR_NOTICE_UNREAD,
   repairLogView,
   repairNotice,
 } from "../src/main/missionControlIpc.ts";
@@ -618,6 +622,31 @@ describe("the view main builds from repair.list", () => {
     // A job that has not given up or found a bug has no report to notify.
     expect(repairNotice(answer([job({ id: "f" })]), "f")).toBeNull();
     expect(repairNotice("not a list", "g")).toBeNull();
+  });
+
+  it("attached, the notice comes from her repair log in time, or in fixed words when it cannot be read", async () => {
+    const gaveUp = job({ id: "g", outcome: "gave_up", detail: HOSTILE });
+    const clock = new FakeRepairClock(NOW);
+    await expect(
+      attachedRepairNotice(() => Promise.resolve(answer([gaveUp])), "g", clock),
+    ).resolves.toBe(plainReport(gaveUp, gaveUp.label, 5));
+    await expect(
+      attachedRepairNotice(() => Promise.resolve(answer([job({ id: "f" })])), "f", clock),
+    ).resolves.toBeNull();
+    const closed = (): Promise<unknown> =>
+      Promise.reject(new Error("Daemon IPC connection closed."));
+    await expect(attachedRepairNotice(closed, "g", clock)).resolves.toBe(REPAIR_NOTICE_UNREAD);
+
+    let shown: string | null | undefined;
+    void attachedRepairNotice(() => new Promise(() => undefined), "g", clock).then(
+      (text) => (shown = text),
+    );
+    await clock.advance(REPAIR_CALL_DEADLINE_MS - 1);
+    expect(shown).toBeUndefined();
+    await clock.advance(1);
+    expect(shown).toBe(REPAIR_NOTICE_UNREAD);
+    expect(REPAIR_NOTICE_UNREAD).not.toContain(HOSTILE);
+    expect(clock.pendingSleeps()).toBe(0);
   });
 });
 

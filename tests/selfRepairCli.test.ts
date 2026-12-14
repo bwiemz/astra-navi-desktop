@@ -3,7 +3,15 @@
  * no daemon, no wall time.
  */
 import { describe, expect, it } from "vitest";
-import { runCli } from "../src/cli/index.ts";
+import { REPAIR_STILL_WAITING_LINE, runCli } from "../src/cli/index.ts";
+import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
+import {
+  REPAIR_CALL_DEADLINE_MS,
+  REPAIR_GLANCE_MS,
+  REPAIR_RETRY_DEADLINE_MS,
+  REPAIR_SLOW_NOTE_MS,
+} from "../src/core/selfRepair/deadline.ts";
+import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import type { RepairJob } from "../src/core/selfRepair/journal.ts";
 import { summaryRow } from "../src/core/selfRepair/report.ts";
@@ -196,5 +204,170 @@ describe("astra repair stop|retry", () => {
     const { code, err } = await r.run(["repair", "retry", "brain"]);
     expect(code).toBe(1);
     expect(err).toBe("Self-repair is turned off in settings.\n");
+  });
+});
+
+describe("when her daemon does not answer", () => {
+  /** A daemon that takes the connection and never answers a repair call. */
+  function silentRig() {
+    const clock = new FakeRepairClock(NOW);
+    const asked: string[] = [];
+    const client = {
+      connect: async () => undefined,
+      close: async () => undefined,
+      call: (method: string) => {
+        if (!method.startsWith("repair.")) return Promise.resolve({ ok: true });
+        asked.push(method);
+        return new Promise(() => undefined);
+      },
+    } as unknown as DaemonIpcClient;
+    let out = "";
+    let err = "";
+    let code: number | undefined;
+    const start = async (args: string[]): Promise<void> => {
+      void runCli(args, {
+        stdout: { write: (s: string) => void (out += s) },
+        stderr: { write: (s: string) => void (err += s) },
+        createClient: () => client,
+        now: () => NOW,
+        repairClock: clock,
+      }).then((c) => (code = c));
+      // Until the call is out: its deadline is then on the clock.
+      for (let turn = 0; asked.length === 0; turn += 1) {
+        if (turn > 1_000) throw new Error("the command never asked her daemon");
+        await new Promise<void>((done) => setImmediate(done));
+      }
+    };
+    return {
+      clock,
+      asked,
+      start,
+      out: () => out,
+      err: () => err,
+      code: () => code,
+    };
+  }
+
+  it("astra repairs says it is still waiting, then gives up at its deadline with a non-zero exit", async () => {
+    const r = silentRig();
+    await r.start(["repairs"]);
+    await r.clock.advance(REPAIR_SLOW_NOTE_MS - 1);
+    expect(r.err()).toBe("");
+    await r.clock.advance(1);
+    expect(r.err()).toBe(REPAIR_STILL_WAITING_LINE);
+    await r.clock.advance(REPAIR_CALL_DEADLINE_MS - REPAIR_SLOW_NOTE_MS - 1);
+    expect(r.code()).toBeUndefined();
+    await r.clock.advance(1);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(r.code()).toBe(1);
+    expect(r.out()).toBe("");
+    expect(r.err()).toBe(
+      `${REPAIR_STILL_WAITING_LINE}Her daemon did not answer within 15 s. Her repair log could not be read. Try again; if this goes on, run astra status.\n`,
+    );
+    expect(r.asked).toEqual(["repair.list"]);
+    expect(r.clock.pendingSleeps()).toBe(0);
+  });
+
+  it("astra repair retry waits longer, then says it is not known whether she took it", async () => {
+    const r = silentRig();
+    await r.start(["repair", "retry", "brain"]);
+    await r.clock.advance(REPAIR_RETRY_DEADLINE_MS - 1);
+    expect(r.code()).toBeUndefined();
+    await r.clock.advance(1);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(r.code()).toBe(1);
+    expect(r.out()).toBe("");
+    expect(r.err()).toBe(
+      `${REPAIR_STILL_WAITING_LINE}Her daemon did not answer within 60 s. It is not known whether it is trying brain again: run astra repairs to see.\n`,
+    );
+    expect(r.asked).toEqual(["repair.retry"]);
+  });
+
+  it("astra repair stop gives up at the call's deadline", async () => {
+    const r = silentRig();
+    await r.start(["repair", "stop", "brain"]);
+    await r.clock.advance(REPAIR_CALL_DEADLINE_MS);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(r.code()).toBe(1);
+    expect(r.err()).toBe(
+      `${REPAIR_STILL_WAITING_LINE}Her daemon did not answer within 15 s. It is not known whether it stopped repairing brain: run astra repairs to see.\n`,
+    );
+  });
+
+  /** Lets queued work run until `done()` holds; bounded, so a test fails rather than spins. */
+  async function until(done: () => boolean, what: string): Promise<void> {
+    for (let turn = 0; !done(); turn += 1) {
+      if (turn > 1_000) throw new Error(what);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  it("in a terminal, a recovery-key reminder her daemon never answers holds the command up only for a glance", async () => {
+    const clock = new FakeRepairClock(NOW);
+    const asked: string[] = [];
+    const client = {
+      connect: async () => undefined,
+      close: async () => undefined,
+      call: (method: string) => {
+        asked.push(method);
+        return new Promise(() => undefined);
+      },
+    } as unknown as DaemonIpcClient;
+    let err = "";
+    let code: number | undefined;
+    void runCli(["repairs"], {
+      stdout: { write: () => undefined },
+      stderr: { write: (s: string) => void (err += s), isTTY: true },
+      createClient: () => client,
+      now: () => NOW,
+      repairClock: clock,
+    }).then((c) => (code = c));
+    await until(() => asked.length > 0, "the reminder never asked");
+    expect(asked).toEqual(["recoveryKey.status"]);
+    await clock.advance(REPAIR_GLANCE_MS);
+    await until(() => asked.length > 1, "the repair call never went out");
+    expect(asked).toEqual(["recoveryKey.status", "repair.list"]);
+    await clock.advance(REPAIR_CALL_DEADLINE_MS);
+    await until(() => code !== undefined, "the command never ended");
+    expect(code).toBe(1);
+    expect(err).toContain("Her daemon did not answer within 15 s.");
+  });
+
+  it("run on its own (--standalone), a repair call that never answers gives up at its deadline too", async () => {
+    const clock = new FakeRepairClock(NOW);
+    let stopped = false;
+    const daemon = {
+      start: async () => undefined,
+      stop: async () => {
+        stopped = true;
+      },
+      hasSavedUserData: () => false,
+      getEncryptedStore: () => null,
+      getRegisteredRpcHandler: () => () => new Promise(() => undefined),
+    } as unknown as AstraDaemon;
+    let err = "";
+    let code: number | undefined;
+    void runCli(["repairs", "--standalone"], {
+      stdout: { write: () => undefined },
+      stderr: { write: (s: string) => void (err += s) },
+      createDaemon: () => daemon,
+      now: () => NOW,
+      repairClock: clock,
+    }).then((c) => (code = c));
+    await until(() => clock.pendingSleeps() > 0, "the call never went out");
+    await clock.advance(REPAIR_CALL_DEADLINE_MS - 1);
+    expect(code).toBeUndefined();
+    await clock.advance(1);
+    await until(() => code !== undefined, "the command never ended");
+    expect(code).toBe(1);
+    expect(err).toContain("Her daemon did not answer within 15 s.");
+    expect(stopped).toBe(true);
+  });
+
+  it("an answer before the slow mark prints no waiting line", async () => {
+    const r = rig();
+    const { code, err } = await r.run(["repairs"]);
+    expect(code).toBe(0);
+    expect(err).not.toContain(REPAIR_STILL_WAITING_LINE);
   });
 });

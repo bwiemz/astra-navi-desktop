@@ -11,6 +11,7 @@ import type { ApprovalDesk } from "../core/missionApproval.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { Recall } from "../core/recall.ts";
+import type { RepairClock } from "../core/selfRepair/clock.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import type { StandingOrders } from "../core/standingOrders.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
@@ -62,6 +63,8 @@ export interface WorkbenchDeps {
   repairList?(): Promise<unknown>;
   /** G23: `repair.retry` of her brain, for the Repair log card's Retry. */
   retryBrainRepair?(): Promise<unknown>;
+  /** The clock the Retry's deadline runs on (tests pin it). */
+  repairClock?: RepairClock;
 }
 
 export interface WorkbenchController {
