@@ -956,6 +956,38 @@ describe("which brain is hers to repair", () => {
       expect(engine.calls.filter((c) => c === "reload")).toHaveLength(1);
     });
 
+    it("his Retry whose switch back waits on the built-in load: let go once, nothing worked around", async () => {
+      const { rig, engine, managed } = await heldRig();
+      let loaded: () => void = () => undefined;
+      const loadEnds = new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+      engine.reloadGate = loadEnds;
+      // As her daemon does: moving back unloads her built-in model, which waits for its load.
+      rig.state.switchWait = (held) => (held ? Promise.resolve() : loadEnds);
+      await rig.start();
+      const ended = nextEvent(
+        rig,
+        (e) =>
+          e.kind === "brain" &&
+          (e.phase === "gave_up" || e.phase === "worked_around" || e.phase === "cancelled"),
+      );
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await driveUntil(rig, engine.reloading);
+      const retried = rig.rpc("repair.retry", { target: "brain" });
+      // As her engine does: a model on its way out of the card answers no prompt.
+      engine.answers = false;
+      loaded();
+      await retried;
+      expect((await settle(rig, ended)).phase).not.toBe("worked_around");
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+      // Made once, let go once: the job's own release joined his.
+      const holdEvents = rig.events().filter((e) => e.phase === "engine_hold");
+      expect(holdEvents).toHaveLength(2);
+      expect(rig.state.holdCalls).toEqual([true, false]);
+    });
+
     it("the card hears each change of the hold: made, then let go by his Retry or his settings", async () => {
       const { rig } = await heldRig();
       await rig.start();

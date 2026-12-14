@@ -170,6 +170,11 @@ export type Rig = {
     holdFails: ((held: boolean) => boolean) | null;
     /** When set, reads the server in place of `serverPrint` (to hold it, or to throw). */
     readServerPrint: (() => Promise<ServerFingerprint | null>) | null;
+    /**
+     * When set, a `setBuiltInEngineHold` waits here once it has moved her replies, as the daemon's
+     * own waits for her built-in model to unload (which waits for a load under way to end).
+     */
+    switchWait: ((held: boolean) => Promise<void>) | null;
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
@@ -253,6 +258,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     serverPrint: { version: "version: 1", files: [] },
     holdFails: null,
     readServerPrint: null,
+    switchWait: null,
   };
   let managedWhileHeld: ManagedServerForRepair | null = null;
   const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
@@ -277,7 +283,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
               state.managed = managedWhileHeld;
               managedWhileHeld = null;
             }
-            return Promise.resolve();
+            return state.switchWait?.(held) ?? Promise.resolve();
           },
           managedServerBinary: () => state.serverBinary,
         }

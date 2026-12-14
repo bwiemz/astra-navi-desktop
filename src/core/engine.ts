@@ -807,8 +807,16 @@ export class LocalEngine {
   private remoteStale = false;
   private remoteSessionWasIsolated = false;
   private remoteSessionSyncedCount = 0;
-  /** Active routed provider session when `modelRouter` selects non-local provider for activeTaskId. */
-  private routedSession: { key: string; session: ChatSessionLike; label: string } | null = null;
+  /**
+   * Active routed provider session when `modelRouter` selects non-local provider for activeTaskId.
+   * `moved`: the engine behind it was moved (G23), so the next `session` call opens a new one.
+   */
+  private routedSession: {
+    key: string;
+    session: ChatSessionLike;
+    label: string;
+    moved?: boolean;
+  } | null = null;
   private routedStale = false;
   private routedSessionWasIsolated = false;
   private routedSessionSyncedCount = 0;
@@ -2167,6 +2175,7 @@ export class LocalEngine {
         if (
           !this.routedSession ||
           this.routedStale ||
+          this.routedSession.moved === true ||
           this.routedSession.key !== routeKey ||
           needsHistoryTransferUpgrade
         ) {
@@ -2450,9 +2459,11 @@ export class LocalEngine {
    * The engine her replies go to was moved under her (G23's hold, or letting it go): the next
    * `session` call opens a session on the one answering now, even when both make the same route
    * key (the cascade). Nothing is disposed here, so a reply running now ends on the session it has.
+   * The session is not marked stale: what it holds, that reply included, is still read into her
+   * history when it is closed.
    */
   routeMoved(): void {
-    if (this.routedSession) this.routedStale = true;
+    if (this.routedSession) this.routedSession.moved = true;
   }
 
   /**

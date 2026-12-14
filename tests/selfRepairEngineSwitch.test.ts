@@ -8,15 +8,20 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { ConfigSchema, ConfigStore, type Config } from "../src/core/config.ts";
+import { LocalEngine } from "../src/core/engine.ts";
 import { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
+import type { ChatSessionLike } from "../src/core/openaiBackend.ts";
+import type { ModelSpec, ProviderAdapter } from "../src/core/providers/types.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { BUILT_IN_UNLOAD_WAIT_MS } from "../src/daemon/handlers/builtInEngineHold.ts";
 import {
   createCloudCascadeHandlers,
   type CloudCascadeController,
 } from "../src/daemon/handlers/cloudCascadeHandlers.ts";
+import { consentGivenGate } from "./helpers/consentGate.ts";
 
 type HandlerDeps = Parameters<typeof createCloudCascadeHandlers>[0];
 
@@ -332,5 +337,124 @@ describe("G23 on her daemon", () => {
     });
     await daemon.setBuiltInEngineHold(false);
     expect((await daemon.status()).localEngine?.standingIn).toBe(false);
+  });
+});
+
+/** A session on a loopback server: it keeps its own conversation, as the managed server's does. */
+class ServerSession implements ChatSessionLike {
+  private items: ChatHistoryItem[] = [];
+  /** When set, a prompt waits here before it answers: a reply still running. */
+  gate: Promise<void> | null = null;
+  disposed = false;
+  getChatHistory(): ChatHistoryItem[] {
+    return [...this.items];
+  }
+  setChatHistory(items: ChatHistoryItem[]): void {
+    this.items = [...items];
+  }
+  async prompt(text: string): Promise<string> {
+    this.items.push({ type: "user", text });
+    await this.gate;
+    const reply = `heard: ${text}`;
+    this.items.push({ type: "model", response: [reply] });
+    return reply;
+  }
+  decide(): Promise<{ claimed: { value: number } }> {
+    return Promise.resolve({ claimed: { value: 0 } });
+  }
+  dispose(): void {
+    this.disposed = true;
+  }
+}
+
+/** Her brain's server on loopback, as the router sees it; each session it opens is kept. */
+class LoopbackServer implements ProviderAdapter {
+  readonly id = "local-llama" as const;
+  readonly locality = "local-loopback" as const;
+  readonly sessions: ServerSession[] = [];
+  getModelSpec(modelId: string): ModelSpec {
+    return {
+      provider: "local-llama",
+      modelId,
+      label: "Small",
+      locality: "local-loopback",
+      supportsTools: true,
+      supportsVision: false,
+      supportsStructuredOutput: true,
+      contextWindow: 8192,
+    };
+  }
+  isAvailable(): Promise<{ ok: boolean }> {
+    return Promise.resolve({ ok: true });
+  }
+  readyWithoutDownload(): boolean {
+    return true;
+  }
+  complete(): Promise<never> {
+    return Promise.reject(new Error("not used here"));
+  }
+  createSession(): ChatSessionLike {
+    const session = new ServerSession();
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+describe("G23 on her real engine: a move keeps the conversation", () => {
+  async function engineOnServer(): Promise<{ engine: LocalEngine; server: LoopbackServer }> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-g23-engine-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const server = new LoopbackServer();
+    const router = new ModelRouter({ modelCallGate: consentGivenGate(), home: dir });
+    router.registerProvider(server);
+    router.bindTask({ taskId: "default", provider: "local-llama", modelId: "auto" });
+    const engine = new LocalEngine({
+      modelCallGate: consentGivenGate(),
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 8192,
+      idleUnloadMs: 0,
+      modelRouter: router,
+      onStatus: () => undefined,
+    });
+    cleanups.push(() => engine.dispose());
+    return { engine, server };
+  }
+
+  const userTurns = (items: readonly ChatHistoryItem[]): string[] =>
+    items.flatMap((item) => (item.type === "user" ? [item.text] : []));
+
+  it("the turns on the old engine's session carry over to the new one", async () => {
+    const { engine, server } = await engineOnServer();
+    const before = await engine.session("You are Astra Navi.");
+    await before.prompt("one");
+    await before.prompt("two");
+    engine.routeMoved();
+    // Read before the new session is open, too: her history still holds those turns.
+    expect(userTurns(engine.getHistory())).toEqual(["one", "two"]);
+    const after = await engine.session("You are Astra Navi.");
+    expect(after).not.toBe(before);
+    expect(server.sessions[0]?.disposed).toBe(true);
+    expect(userTurns(after.getChatHistory())).toEqual(["one", "two"]);
+  });
+
+  it("a reply running at the move ends on its session, and is kept", async () => {
+    const { engine, server } = await engineOnServer();
+    const before = await engine.session("You are Astra Navi.");
+    await before.prompt("one");
+    let answer: () => void = () => undefined;
+    const running = server.sessions[0];
+    if (running === undefined) throw new Error("no session");
+    running.gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const reply = before.prompt("two");
+    engine.routeMoved();
+    expect(running.disposed).toBe(false);
+    answer();
+    expect(await reply).toBe("heard: two");
+    const after = await engine.session("You are Astra Navi.");
+    expect(userTurns(after.getChatHistory())).toEqual(["one", "two"]);
+    expect(after.getChatHistory().at(-1)).toEqual({ type: "model", response: ["heard: two"] });
   });
 });

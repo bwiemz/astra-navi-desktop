@@ -352,21 +352,35 @@ export function registerSelfRepairSubsystem(
     if (engineSettings() !== settingsBefore) await releaseEngineHold();
   };
 
+  /** A release under way: the hold reads as let go from its start, and a second call joins it. */
+  let releasing: Promise<void> | null = null;
+
   /**
    * Lets the hold go, so her replies go back to the server: his Retry or his settings. The switch
-   * back comes first: if it fails, the hold stays, and the next try lets it go.
+   * back comes first: if it fails, the hold stays, and the next try lets it go. The switch can wait
+   * on her built-in model's load to end (it is unloaded then), so a job checking meanwhile already
+   * finds the hold let go.
    */
-  const releaseEngineHold = async (): Promise<void> => {
-    if (engineHolds.current() === null) return;
-    await switchEngine(false);
-    await engineHolds.end();
-    holdChanged();
+  const releaseEngineHold = (): Promise<void> => {
+    if (releasing !== null) return releasing;
+    if (engineHolds.current() === null) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      try {
+        await switchEngine(false);
+        await engineHolds.end();
+        holdChanged();
+      } finally {
+        releasing = null;
+      }
+    };
+    releasing = run();
+    return releasing;
   };
 
   const engineHold: EngineHoldLike = {
     hold: holdEngine,
     release: releaseEngineHold,
-    held: () => engineHolds.current() !== null,
+    held: () => engineHolds.current() !== null && releasing === null,
   };
 
   const endBrainOverride = async (): Promise<void> => {
