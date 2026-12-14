@@ -326,7 +326,7 @@ export class MissionControl {
   ) {
     this.cwd = cwd;
     this.onFinished = onFinished;
-    this.options = options;
+    this.options = { ...options };
     this.subWorkerPool =
       options.subWorkerPool ??
       new MissionSubWorkerPool({
@@ -340,6 +340,15 @@ export class MissionControl {
     this.subWorkerPool.addTaintListener((event) => {
       this.latchSubWorkerTaint(event);
     });
+  }
+
+  /** Attaches or clears the isolated git worktree manager (`SA-7a` / `H1.3`). */
+  setIsolatedWorkspace(wm: IsolatedWorkspaceManager | null): void {
+    if (wm) {
+      this.options.isolatedWorkspace = wm;
+    } else {
+      delete this.options.isolatedWorkspace;
+    }
   }
 
   /** Exposes the bounded read-only sub-worker pool (`SA-7b`) owned by this `MissionControl`. */
@@ -665,11 +674,17 @@ export class MissionControl {
     let execCwd = baseCwd;
     mission.isolationMode = "direct";
 
-    // Step 1: Isolated git worktree when `isolatedWorkspace` is attached and step mutates.
+    // Step 1: Isolated git worktree when explicitly requested or when attached for a mutating step.
+    if (startOptions.isolateWorktree === true && !this.options.isolatedWorkspace) {
+      return finish(
+        "failed",
+        "Isolated worktree requested but IsolatedWorkspaceManager is not attached.",
+      );
+    }
     const wantWorktree =
       Boolean(this.options.isolatedWorkspace) &&
-      isMutating &&
-      startOptions.isolateWorktree !== false;
+      (startOptions.isolateWorktree === true ||
+        (isMutating && startOptions.isolateWorktree !== false));
 
     if (wantWorktree && this.options.isolatedWorkspace) {
       try {

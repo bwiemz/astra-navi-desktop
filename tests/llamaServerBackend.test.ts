@@ -21,6 +21,8 @@ import {
   resolveManagedLlamaAutoConfig,
   StreamingThinkStripper,
   stripThinkingBlocks,
+  type ManagedLlamaSessionPromptOptions,
+  type ManagedLlamaStepTelemetry,
 } from "../src/core/llamaServerBackend.ts";
 import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 
@@ -565,5 +567,184 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     expect(spawnCalls[1]).not.toContain("--lora");
     expect(backend.getActiveLoraPath()).toBeNull();
     expect(backend.status().lastError).toMatch(/SHA-256 mismatch/i);
+  });
+
+  it("switches to non-streaming JSON when logprobs + tools are active and falls back gracefully on HTTP 400 logprobs rejection", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, "llama-server");
+    const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
+    await writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(fakeModel, "GGUF-base", "utf8");
+
+    const seenRequests: Array<{
+      accept: string;
+      body: Record<string, unknown>;
+    }> = [];
+    let rejectAllLogprobs = false;
+
+    const httpSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += String(chunk);
+      });
+      req.on("end", () => {
+        const body = JSON.parse(rawBody || "{}") as Record<string, unknown>;
+        seenRequests.push({
+          accept: String(req.headers["accept"] ?? ""),
+          body,
+        });
+
+        const hasTools = Array.isArray(body["tools"]) && body["tools"].length > 0;
+        const wantsLogprobs = body["logprobs"] === true;
+        const wantsStream = body["stream"] === true;
+
+        // Reproduce real CUDA llama-server HTTP 400 when stream + logprobs + tools are combined
+        if (wantsStream && wantsLogprobs && hasTools) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: "logprobs is not supported with tools + stream",
+                type: "invalid_request_error",
+              },
+            }),
+          );
+          return;
+        }
+        // Reproduce a stricter server rejecting logprobs even without streaming
+        if (rejectAllLogprobs && wantsLogprobs) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: "logprobs is not supported with tools",
+                type: "invalid_request_error",
+              },
+            }),
+          );
+          return;
+        }
+
+        if (!wantsStream) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { role: "assistant", content: "JSON verified answer." },
+                  logprobs: {
+                    content: [
+                      {
+                        token: "JSON",
+                        logprob: -0.05,
+                        top_logprobs: [
+                          { token: "JSON", logprob: -0.05 },
+                          { token: "Text", logprob: -3.1 },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Streamed reply." } }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const port = (httpSrv.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({
+        enabled: true,
+        binaryPath: fakeBin,
+        modelPath: fakeModel,
+        modelId: "qwen3.5-9b",
+      }),
+      probeCapabilities: async (bin) => parseLlamaServerHelpOutput("  --jinja\n  -fa\n", bin, 1),
+      allocatePort: async () => port,
+      spawnImpl: () => new FakeChildProcess() as unknown as ChildProcess,
+    });
+    cleanups.push(() => backend.dispose());
+
+    const session = backend.createSession({
+      taskId: "default",
+      modelId: "qwen3.5-9b",
+      systemPrompt: "You are helpful.",
+    });
+    const dummyFunctions = {
+      ping_tool: {
+        description: "Ping",
+        params: { type: "object", properties: {} },
+        handler: async () => "pong",
+      },
+    };
+    const promptWithOpts = (
+      text: string,
+      opts: ManagedLlamaSessionPromptOptions,
+    ): Promise<string> =>
+      session.prompt(text, opts as Parameters<typeof session.prompt>[1]);
+
+    // 1. logprobs: true + tools -> switches to non-streaming JSON (no return_progress), captures logprobs cleanly!
+    const telemetries1: ManagedLlamaStepTelemetry[] = [];
+    const reply1 = await promptWithOpts("Check status", {
+      functions: dummyFunctions,
+      logprobs: true,
+      topLogprobs: 5,
+      onStepTelemetry: (t) => telemetries1.push(t),
+    });
+    expect(reply1).toBe("JSON verified answer.");
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.accept).toBe("application/json");
+    expect(seenRequests[0]?.body["stream"]).toBe(false);
+    expect(seenRequests[0]?.body["return_progress"]).toBeUndefined();
+    expect(seenRequests[0]?.body["logprobs"]).toBe(true);
+    expect(seenRequests[0]?.body["top_logprobs"]).toBe(5);
+    expect(telemetries1[0]?.logprobs).toHaveLength(1);
+
+    // 2. HTTP 400 fallback when a server rejects logprobs + tools even non-streaming -> drops logprobs & retries SSE!
+    rejectAllLogprobs = true;
+    seenRequests.length = 0;
+    const reply2 = await promptWithOpts("Fallback test", {
+      functions: dummyFunctions,
+      logprobs: true,
+      topLogprobs: 5,
+    });
+    expect(reply2).toBe("Streamed reply.");
+    expect(seenRequests).toHaveLength(2);
+    expect(seenRequests[0]?.body["stream"]).toBe(false);
+    expect(seenRequests[0]?.body["logprobs"]).toBe(true);
+    expect(seenRequests[1]?.accept).toBe("text/event-stream");
+    expect(seenRequests[1]?.body["stream"]).toBe(true);
+    expect(seenRequests[1]?.body["return_progress"]).toBe(true);
+    expect(seenRequests[1]?.body["logprobs"]).toBeUndefined();
+    expect(seenRequests[1]?.body["top_logprobs"]).toBeUndefined();
+
+    // 3. Default turn without logprobs + tools -> stays SSE streaming with return_progress: true!
+    rejectAllLogprobs = false;
+    seenRequests.length = 0;
+    const reply3 = await promptWithOpts("Default stream test", {
+      functions: dummyFunctions,
+    });
+    expect(reply3).toBe("Streamed reply.");
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.accept).toBe("text/event-stream");
+    expect(seenRequests[0]?.body["stream"]).toBe(true);
+    expect(seenRequests[0]?.body["return_progress"]).toBe(true);
+    expect(seenRequests[0]?.body["logprobs"]).toBeUndefined();
   });
 });

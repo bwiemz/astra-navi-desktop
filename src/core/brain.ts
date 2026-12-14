@@ -823,6 +823,25 @@ function isHistory(value: unknown): value is ChatHistoryItem[] {
  * computer, which can use tools here. Everything it wants shown or asked goes out
  * through `deps.emit`.
  */
+/**
+ * Maps canonical `BRAIN_MODELS` / `MOE_WORKSTATION_MODELS` identifiers (`"small"`, `"standard"`,
+ * `"large"`, `"largeMoe"`, `"xl"`, `"xlMoe"`) and GGUF filenames / model IDs to their calibrated
+ * `ConformalModelTier` (`"4B" | "9B" | "27B" | "30B" | "default"`).
+ */
+export function inferConformalModelTierFromHint(hint: string): ConformalModelTier {
+  const raw = hint.trim().toLowerCase();
+  if (!raw || raw === "auto") return "default";
+  if (raw === "small") return "4B";
+  if (raw === "standard") return "9B";
+  if (raw === "large") return "27B";
+  if (raw === "xl" || raw === "largemoe" || raw === "xlmoe") return "30B";
+  if (/\b4b\b|qwen3\.[58]-4b/.test(raw)) return "4B";
+  if (/\b9b\b|qwen3\.[58]-9b/.test(raw)) return "9B";
+  if (/\b27b\b|qwen3\.[58]-27b/.test(raw)) return "27B";
+  if (/\b(?:30|32|35|70|72|122)b\b|qwen3\.[58]-(?:30|32|35|122)b/.test(raw)) return "30B";
+  return "default";
+}
+
 // Kept here for those who read it from the brain (the suite checks its own copy against it).
 export { CLAIM_THRESHOLD } from "./followThrough.ts";
 
@@ -1256,11 +1275,23 @@ export class Brain {
   }
 
   private inferConformalModelTier(): ConformalModelTier {
-    const raw = (this.deps.config.value.brain || "").toLowerCase();
-    if (/\b4b\b|qwen3\.5-4b/.test(raw)) return "4B";
-    if (/\b9b\b|qwen3\.5-9b/.test(raw)) return "9B";
-    if (/\b27b\b|qwen3\.5-27b/.test(raw)) return "27B";
-    if (/\b30b\b|\b35b\b/.test(raw)) return "30B";
+    const candidates: Array<string | undefined> = [
+      this.deps.config.value.brain,
+      this.deps.config.value.inference?.model,
+      this.deps.config.value.inference?.managedLlamaServer?.modelId,
+      this.deps.config.value.inference?.managedLlamaServer?.modelPath,
+    ];
+    try {
+      const loc = this.deps.engine.effectiveLocality?.(this.activeTaskId);
+      if (loc?.label) candidates.push(loc.label);
+    } catch {
+      // Minimal engine test stubs may omit effectiveLocality.
+    }
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const tier = inferConformalModelTierFromHint(candidate);
+      if (tier !== "default") return tier;
+    }
     return "default";
   }
 
