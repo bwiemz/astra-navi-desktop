@@ -16,7 +16,6 @@ import {
   isLockedDefaultRuleId,
   type DataRoutingPolicy,
   type DataRoutingRule,
-  type RoutingMode,
 } from "../../core/dataRoutingPolicy.ts";
 import {
   LocalEmbedder,
@@ -99,7 +98,6 @@ import {
   OpenAiAdapter,
   validateProviderEndpointUrl,
   type ProviderAdapter,
-  type ProviderKind,
 } from "../../core/providers/index.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -111,9 +109,15 @@ import {
   isVramBudgetProfileSetting,
   selectGgufFromHfTree,
 } from "../../shared/customBrainIpc.ts";
-import { ALL_OPENAI_SERVER_PRESET_IDS } from "../../shared/openaiPresets.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createBuiltInEngineHold } from "./builtInEngineHold.ts";
+import {
+  isValidOpenAiPreset,
+  isValidProviderKind,
+  isValidRoutingMode,
+  VALID_OPENAI_PRESETS,
+  VALID_PROVIDER_KINDS,
+} from "./providerChoices.ts";
 
 /** Whether her notes are found by meaning (the recall model) or by their words only. */
 export interface RecallModelStatus {
@@ -125,33 +129,6 @@ export interface RecallModelStatus {
   state: EmbedderStatus;
   matching: "meaning" | "words";
   detail: string;
-}
-
-export const VALID_PROVIDER_KINDS: readonly ProviderKind[] = [
-  "local-llama",
-  "mlx",
-  "openai",
-  "anthropic",
-  "gemini",
-];
-const VALID_ROUTING_MODES: readonly RoutingMode[] = [
-  "local-only",
-  "local-or-lan",
-  "cloud-redacted",
-  "cloud-allowed",
-];
-const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = ALL_OPENAI_SERVER_PRESET_IDS;
-
-export function isValidProviderKind(value: string): value is ProviderKind {
-  return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
-}
-
-function isValidRoutingMode(value: string): value is RoutingMode {
-  return (VALID_ROUTING_MODES as readonly string[]).includes(value);
-}
-
-function isValidOpenAiPreset(value: string): value is OpenAiServerPreset {
-  return (VALID_OPENAI_PRESETS as readonly string[]).includes(value);
 }
 
 export interface CloudCascadeHandlerDeps {

@@ -271,11 +271,10 @@ import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import {
   createCloudCascadeHandlers,
-  isValidProviderKind,
-  VALID_PROVIDER_KINDS,
   type CloudCascadeController,
   type RecallModelStatus,
 } from "./handlers/cloudCascadeHandlers.ts";
+import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerChoices.ts";
 import {
   createBuildWatchHandlers,
   type BuildWatchHandlers,
