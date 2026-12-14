@@ -130,6 +130,10 @@ const REPAIR_VERIFY_PROMPT = "Say OK.";
 const REPAIR_VERIFY_MAX_TOKENS = 8;
 const REPAIR_REPLY_RUNNING = "A reply is running; the brain file was left alone.";
 const DOWNLOAD_PAUSED = "The brain's download is paused; only he resumes it.";
+const REPAIR_LOAD_STOPPED = "Her brain's reload was stopped: the repair's time for it ran out.";
+/** What a download stopped with a repair's reload says; it is no pause of his. */
+const REPAIR_DOWNLOAD_STOPPED =
+  "The brain's download stopped when a repair's time for it ran out. It picks up where it left off at the next load.";
 
 export type EngineStatus =
   | {
@@ -408,6 +412,8 @@ export interface FallbackLoadOptions {
   computeBackend?: ComputeBackend;
   /** False when Vulkan preflight determined Flash Attention is unavailable/dropped. */
   vulkanFlashAttentionSupported?: boolean;
+  /** Stops the load: given to llama.cpp as its load and context signal, and no fallback follows. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -442,17 +448,20 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
   ): Promise<{ model: M; context: Awaited<ReturnType<M["createContext"]>> }> => {
     let model: M | null = null;
     try {
+      opts.signal?.throwIfAborted();
       const requestFlash = useLeanKv && opts.allowLeanKv && allowQuantizedKvValue;
       const modelOptions: LlamaModelOptions = {
         modelPath: opts.modelPath,
         gpuLayers,
         defaultContextFlashAttention: !allowQuantizedKvValue ? false : requestFlash ? true : "auto",
+        ...(opts.signal ? { loadSignal: opts.signal } : {}),
       };
       await opts.checkCpuWeights?.(modelOptions);
       model = await loader.loadModel(modelOptions);
       const canUseQ8Kv = requestFlash && model.flashAttentionSupported;
       const context = (await model.createContext({
         contextSize: { min: minContext, max: maxContext },
+        ...(opts.signal ? { createSignal: opts.signal } : {}),
         ...(opts.processorOnly ? { threads: opts.processorOnly.threads } : {}),
         ...tuned(opts.adapter),
         ...(!allowQuantizedKvValue
@@ -486,6 +495,8 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
       ...(vulkanFaBlocked ? { flashAttentionFallback: true } : {}),
     };
   } catch (error1) {
+    // Told to stop: no other way of loading is tried.
+    if (opts.signal?.aborted) throw error1;
     // Runtime Vulkan Flash-Attention drop guard: retry immediately on GPU with FA off & unquantized V cache.
     if (isVulkanFlashAttentionKvError(error1) && !vulkanFaBlocked) {
       const safeGpu = await attempt(
@@ -514,6 +525,7 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
         ...(vulkanFaBlocked ? { flashAttentionFallback: true } : {}),
       };
     } catch (error2) {
+      if (opts.signal?.aborted) throw error2;
       if (isVulkanFlashAttentionKvError(error2)) {
         const safeSecond = await attempt(
           { fitContext: { contextSize: relaxedMin } },
@@ -784,6 +796,12 @@ export class LocalEngine {
   private loading: Promise<Loaded> | null = null;
   /** The load under way is a repair's work-around (set as `load` begins; see `endRepairOverride`). */
   private loadingWorkAround = false;
+  /** The load under way was begun by a repair and no reply has come to wait on it. */
+  private loadingForRepairOnly = false;
+  /** Stops the load under way: given to llama.cpp as its load and context signal. */
+  private loadAbort: AbortController | null = null;
+  /** A load a repair has told to stop, still winding down: a reply waits it out, then loads afresh. */
+  private stoppedLoad: Promise<Loaded> | null = null;
   /** Active OpenAI-compatible session when `options.inference.provider === "openai-compatible"`. */
   private remoteSession: OpenAiCompatibleSession | null = null;
   private remoteStale = false;
@@ -2362,11 +2380,17 @@ export class LocalEngine {
     // Being put away right now: wait, then load afresh, instead of taking a session
     // that is about to be thrown out.
     while (this.unloading) await this.unloading.catch(() => undefined);
+    // A load a repair stopped is no load for this reply: wait it out, then load afresh.
+    while (this.loading !== null && this.loading === this.stoppedLoad) {
+      await this.loading.catch(() => undefined);
+    }
     if (this.disposed) throw new Error("The engine has been shut down.");
     if (this.loaded) {
       if (this.loaded.stale) this.instructStale(this.loaded, systemPrompt);
       return this.loaded.session;
     }
+    // A reply waiting on a repair's load makes it a load the reply needs: it is never stopped.
+    if (this.loading) this.loadingForRepairOnly = false;
     this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
       this.loading = null;
     });
@@ -3201,21 +3225,70 @@ export class LocalEngine {
    * starts no turn. It comes back without instructions of its own; the next turn gives them and
    * reads the conversation kept meanwhile, without loading again. Refused while he has paused
    * the download: the load would start it again, and the unload would forget his pause.
+   *
+   * `signal` is the repair step's time limit. Aborted before the load begins, nothing is put away
+   * or loaded. Aborted during a load that no reply waits on, the load and any download it began are
+   * stopped, and this returns once they have; a load a reply waits on goes on for that reply, and
+   * only the wait here ends. Either way it throws.
    */
-  async repairReload(): Promise<void> {
+  async repairReload(signal?: AbortSignal): Promise<void> {
     if (this.downloadPaused) throw new Error(DOWNLOAD_PAUSED);
+    if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
     await this.unload();
     if (this.disposed) throw new Error("The engine has been shut down.");
     while (this.unloading) await this.unloading.catch(() => undefined);
+    if (signal?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
     // A turn that came in meanwhile may have loaded it already, with its own instructions.
     if (!this.loaded) {
-      this.loading ??= this.loadNoting(null, true).finally(() => {
-        this.loading = null;
-      });
-      await this.loading;
+      if (this.loading === null) {
+        this.loadingForRepairOnly = true;
+        this.loading = this.loadNoting(null, true).finally(() => {
+          this.loading = null;
+          this.loadingForRepairOnly = false;
+        });
+      }
+      await this.untilLoadedOrStopped(this.loading, signal);
     }
     // No turn began meanwhile: start the countdowns a finished reply would have started.
     if (this.resting) this.armTimers();
+  }
+
+  /**
+   * Waits for `load`, or for `signal`. Aborted while only a repair waits on the load, it stops the
+   * load and its download and waits for them to stop, so the card is free before the next fix.
+   */
+  private async untilLoadedOrStopped(load: Promise<Loaded>, signal?: AbortSignal): Promise<void> {
+    if (signal === undefined) {
+      await load;
+      return;
+    }
+    let stopping = false;
+    let onAbort: () => void = () => undefined;
+    const aborted = new Promise<"stopped">((resolve) => {
+      onAbort = () => {
+        // At once, in the abort itself: no reply may come to wait on a load given up already.
+        if (this.loading === load && this.loadingForRepairOnly) {
+          stopping = true;
+          this.stoppedLoad = load;
+          // The load's own stop first: its download then knows whose stop it was.
+          this.loadAbort?.abort();
+          this.download?.abort();
+        }
+        resolve("stopped");
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      const first = await Promise.race([load.then(() => "loaded" as const), aborted]);
+      if (first === "loaded") return;
+      if (stopping) await load.catch(() => undefined);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      // Also when the load finished in the same moment it was told to stop.
+      if (this.stoppedLoad === load) this.stoppedLoad = null;
+    }
+    throw new Error(REPAIR_LOAD_STOPPED);
   }
 
   /** For a repair: true when the loaded model answers a short prompt. Never throws. */
@@ -3345,19 +3418,27 @@ export class LocalEngine {
   }
 
   /** With `systemPrompt` null (a repair's reload) it comes back with no session of its own. */
-  /** `load`, keeping `needsGraphicsCard` up to date with how it ended. */
+  /** `load`, keeping `needsGraphicsCard` up to date with how it ended, and stoppable by a repair. */
   private async loadNoting(systemPrompt: string | null, mayDownload: boolean): Promise<Loaded> {
+    const loadAbort = new AbortController();
+    this.loadAbort = loadAbort;
     try {
-      const loaded = await this.load(systemPrompt, mayDownload);
+      const loaded = await this.load(systemPrompt, mayDownload, loadAbort.signal);
       this.refusedForCard = false;
       return loaded;
     } catch (error) {
       if (brainNeedsGraphicsCard(error) === "no-gpu") this.refusedForCard = true;
       throw error;
+    } finally {
+      if (this.loadAbort === loadAbort) this.loadAbort = null;
     }
   }
 
-  private async load(systemPrompt: string | null, mayDownload = true): Promise<Loaded> {
+  private async load(
+    systemPrompt: string | null,
+    mayDownload = true,
+    stop?: AbortSignal,
+  ): Promise<Loaded> {
     const { options } = this;
     // Read before the first wait, so what is loading is known while it loads.
     const override = this.repairOverride;
@@ -3482,6 +3563,9 @@ export class LocalEngine {
       await mkdir(options.modelsDir, { recursive: true });
       const total = chosen.download.sizeBytes;
       const disk = await probeDiskSpace(options.modelsDir, total);
+      // A stop that came before there was a download to stop: never start one. From here to the
+      // controller below nothing waits, so a later stop finds it.
+      if (stop?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
       options.onStatus({
         stage: "downloading",
         label: chosen.label,
@@ -3535,6 +3619,31 @@ export class LocalEngine {
           requiredBytes: disk.requiredBytes,
           error: null,
         });
+      } catch (error) {
+        // A repair's time ran out under this download: said as such, never as a pause of his.
+        if (stop?.aborted && !this.downloadPausedByUser) {
+          const stoppedState: ModelDownloadState = {
+            ...this.dlState,
+            state: "error",
+            bytesPerSec: 0,
+            etaSeconds: null,
+            error: REPAIR_DOWNLOAD_STOPPED,
+          };
+          options.onStatus({
+            stage: "downloading",
+            label: chosen.label,
+            received: stoppedState.received,
+            total: stoppedState.total,
+            bytesPerSec: 0,
+            etaSeconds: null,
+            paused: false,
+            error: REPAIR_DOWNLOAD_STOPPED,
+            freeDiskBytes: disk.availableBytes,
+          });
+          this.emitDownloadState(stoppedState);
+          throw new Error(REPAIR_LOAD_STOPPED, { cause: error });
+        }
+        throw error;
       } finally {
         this.download = null;
       }
@@ -3551,6 +3660,7 @@ export class LocalEngine {
     if (this.options.choice !== options.choice || this.disposed) {
       throw new Error("Loading was cancelled.");
     }
+    if (stop?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
 
     // A tuning that has gone missing is no reason not to load: she runs without it.
     let adapter = options.adapterFor?.(chosen) ?? null;
@@ -3577,6 +3687,7 @@ export class LocalEngine {
       ...(vulkanFaSupported !== undefined
         ? { vulkanFlashAttentionSupported: vulkanFaSupported }
         : {}),
+      ...(stop ? { signal: stop } : {}),
     });
     if (cpuFallback) {
       console.warn(

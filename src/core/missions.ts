@@ -31,6 +31,11 @@ import type {
 import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
 import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
 import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
+import type { ObservedStep, ObservedTrajectory } from "./skillCompiler.ts";
+import type {
+  DistillObservationResult,
+  PostMissionSkillDistiller,
+} from "./skillEvolution.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 
 export interface MissionWorktreeSummary {
@@ -110,6 +115,10 @@ export interface MissionControlOptions {
   leaseGuard?: MissionExecutorLeaseManager | (() => MissionExecutorLeaseManager | null) | null;
   /** When true, every guarded mission step & merge requires an active local lease (`no-active-lease` fails closed). */
   multiPcRequireLease?: boolean | (() => boolean);
+  /** Optional offline H2.1a post-mission WASI 0.3 skill distiller (`SkillWeaver`/`Alita`). */
+  skillDistiller?: PostMissionSkillDistiller | (() => PostMissionSkillDistiller | null) | null;
+  /** Optional callback invoked when post-mission distillation produces a candidate or block verdict. */
+  onSkillDistilled?: (result: DistillObservationResult, mission: Mission) => void;
 }
 
 export interface MissionStartOptions {
@@ -137,6 +146,12 @@ export interface MissionStartOptions {
   captureSnapshotWithWorktree?: boolean;
   /** Optional command timeout override in milliseconds. */
   timeoutMs?: number;
+  /** Optional stable task key grouping repeated verified multi-step missions for WASI 0.3 skill distillation. */
+  taskKey?: string;
+  /** Optional verified multi-step trajectory captured for this mission (distilled offline strictly when zero-taint). */
+  recordedSteps?: readonly ObservedStep[];
+  /** Explicit owner confirmation flag for verified direct trajectories. */
+  ownerConfirmed?: boolean;
 }
 
 /** A job may run this long before it is taken to be stuck. */
@@ -348,6 +363,45 @@ export class MissionControl {
     };
   }
 
+  private resolveSkillDistiller(): PostMissionSkillDistiller | null {
+    const raw = this.options.skillDistiller;
+    if (typeof raw === "function") return raw() ?? null;
+    return raw ?? null;
+  }
+
+  /**
+   * Feeds a completed verified mission trajectory directly into the attached offline WASI 0.3
+   * skill distiller, unconditionally enforcing SA-4 zero-taint isolation against live safety state.
+   */
+  async observeVerifiedMissionTrajectory(
+    missionId: string,
+    trajectory: ObservedTrajectory,
+  ): Promise<DistillObservationResult | null> {
+    const distiller = this.resolveSkillDistiller();
+    if (!distiller) return null;
+    const safety = this.getEffectiveSafetyState(missionId);
+    const result = await distiller.observeTrajectory(trajectory, {
+      tainted: safety.tainted === true,
+      readOutsideText: safety.readOutsideText === true || trajectory.readOutsideText === true,
+      audioTaint: safety.audioTaint === true,
+      visualTaint: safety.visualTaint === true,
+      contextPulseTaint: safety.contextPulseTaint === true,
+      vaultRagTaint: safety.vaultRagTaint === true,
+      dreamingExcluded: safety.dreamingExcluded === true,
+      ownerConfirmed: trajectory.ownerConfirmed === true,
+      provenanceClass: trajectory.provenanceClass ?? "owner_direct",
+    });
+    const mission = this.get(missionId);
+    if (mission) {
+      try {
+        this.options.onSkillDistilled?.(result, mission);
+      } catch {
+        // Observer errors must never disrupt mission completion.
+      }
+    }
+    return result;
+  }
+
   private resolveLeaseGuard(): MissionExecutorLeaseManager | null {
     const raw = this.options.leaseGuard;
     if (typeof raw === "function") return raw() ?? null;
@@ -426,6 +480,22 @@ export class MissionControl {
       const snapshot = this.cloneMission(mission);
       if (!opts?.suppressOnFinished) {
         this.onFinished(snapshot);
+      }
+      if (
+        snapshot.state === "succeeded" &&
+        startOptions.recordedSteps &&
+        startOptions.recordedSteps.length > 0 &&
+        this.resolveSkillDistiller()
+      ) {
+        const trajectory: ObservedTrajectory = {
+          taskKey: startOptions.taskKey?.trim() || snapshot.title,
+          title: snapshot.title,
+          steps: startOptions.recordedSteps,
+          at: snapshot.finishedAt ?? new Date().toISOString(),
+          ownerConfirmed: startOptions.ownerConfirmed === true,
+          provenanceClass: "owner_direct",
+        };
+        void this.observeVerifiedMissionTrajectory(snapshot.id, trajectory).catch(() => undefined);
       }
       return snapshot;
     };

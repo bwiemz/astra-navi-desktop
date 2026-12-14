@@ -29,6 +29,7 @@ import {
   type ParsedShellSegment,
 } from "./shellSnapshotTargets.ts";
 import { compareText } from "./textDiff.ts";
+import { verifyShellCommandPreExec } from "./runtimeTruth.ts";
 import { compileSafeRegex, testSafeRegex } from "./safeRegex.ts";
 
 /**
@@ -1563,6 +1564,13 @@ export async function assessDryRunCommandSafety(
   const trimmed = command.trim();
   if (!trimmed || trimmed.includes("\0")) {
     return { safe: false, reason: "empty or invalid shell command" };
+  }
+  const careCheck = verifyShellCommandPreExec(trimmed);
+  if (careCheck.verdict === "block") {
+    return {
+      safe: false,
+      reason: `CARE pre-execution verifier blocked command (${careCheck.riskFlags.join(", ")})`,
+    };
   }
   if (hasShellExpansion(trimmed, windows)) {
     return { safe: false, reason: "shell expansion or globbing is not allowed in isolated dry-run" };

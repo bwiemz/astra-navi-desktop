@@ -1,0 +1,1400 @@
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  timingSafeEqual,
+  verify,
+} from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { z } from "zod";
+import { writeFileDurably } from "./durableFile.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  ALLOWED_EVOLVED_SKILL_CAPABILITIES,
+  isEvolutionContextTainted,
+  parseShellCommandAst,
+  scanSkillForEvomal,
+  TCB_IMMUTABLE_PATH_PATTERNS,
+  type EvomalFinding,
+  type EvomalRuleCode,
+  type EvomalScanOptions,
+  type EvomalScanReport,
+  type ShellCommandAst,
+  type SkillEvolutionTaintState,
+} from "./evomalScanner.ts";
+import { MemoryContractError } from "./memory.ts";
+import { inspectWasmBinary } from "./pluginWasmMeta.ts";
+import { isReadOnlyCommand } from "./shell.ts";
+import {
+  computeSkillDigest,
+  dryRunValidateSkill,
+  synthesizeSkillFromTrajectories,
+  type CompiledSkill,
+  type CompiledSkillStore,
+  type DryRunHarness,
+  type DryRunValidationReport,
+  type ObservedStep,
+  type ObservedTrajectory,
+  type SkillStep,
+  type SkillWriteContext,
+} from "./skillCompiler.ts";
+import { SealedDocument } from "./sealedFile.ts";
+
+export {
+  ALLOWED_EVOLVED_SKILL_CAPABILITIES,
+  isEvolutionContextTainted,
+  parseShellCommandAst,
+  scanSkillForEvomal,
+  TCB_IMMUTABLE_PATH_PATTERNS,
+  type EvomalFinding,
+  type EvomalRuleCode,
+  type EvomalScanOptions,
+  type EvomalScanReport,
+  type ShellCommandAst,
+  type SkillEvolutionTaintState,
+};
+
+export const MIN_AUTO_COMPILE_STEPS = 5;
+export const DEFAULT_MIN_DISTILL_RUNS = 3;
+export const MAX_BUFFERED_TRAJECTORIES_PER_TASK = 12;
+export const MAX_BUFFERED_TASK_KEYS = 64;
+export const MAX_ADMISSION_EVENTS = 200;
+
+// ---------- WASI 0.3 Component Model Skill Bundling ----------
+
+function encodeUnsignedLeb128(value: number): number[] {
+  const out: number[] = [];
+  let v = value >>> 0;
+  do {
+    let byte = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (v !== 0);
+  return out;
+}
+
+export interface Wasi03SkillManifest {
+  format: "astra-wasi-0.3-skill";
+  wasiTarget: "wasi-0.3";
+  runtime: "wasm-wasi";
+  skillId: string;
+  slug: string;
+  version: number;
+  skillDigest: string;
+  requiredCapabilities: string[];
+  wasiInterfaces: string[];
+  stepCount: number;
+  compiledAt: string;
+}
+
+export interface Wasi03SkillBundle {
+  manifest: Wasi03SkillManifest;
+  componentBytes: Uint8Array;
+  componentSha256: string;
+}
+
+function mapCapabilitiesToWasi03Interfaces(capabilities: readonly string[]): string[] {
+  const interfaces = new Set<string>(["wasi:cli/stdout@0.3.0", "wasi:clocks/monotonic-clock@0.3.0"]);
+  for (const cap of capabilities) {
+    if (cap === "fs.read.workspace" || cap === "wasi.fs.readonly") {
+      interfaces.add("wasi:filesystem/types@0.3.0:readonly");
+    } else if (cap === "fs.write.workspace" || cap === "wasi.fs.workspace") {
+      interfaces.add("wasi:filesystem/types@0.3.0:workspace-scoped");
+    } else if (cap === "mcp.readonly") {
+      interfaces.add("astra:mcp/pinned-readonly@0.3.0");
+    } else if (cap === "shell.readonly") {
+      interfaces.add("astra:host/readonly-probe@0.3.0");
+    } else if (cap === "ide.diagnostics") {
+      interfaces.add("astra:ide/diagnostics@0.3.0");
+    } else if (cap === "workflow.step") {
+      interfaces.add("astra:workflow/deterministic-step@0.3.0");
+    }
+  }
+  return [...interfaces].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Encodes a verified `CompiledSkill` into a deterministic WebAssembly Component Model
+ * (`wasi-0.3`) binary carrying a custom section `"astra.skill.v1"` so `inspectWasmBinary()`
+ * recognizes it as `"component"` format and its bytes hash deterministically.
+ */
+export function buildWasi03SkillComponentBytes(
+  skill: CompiledSkill,
+  compiledAt = new Date().toISOString(),
+): Uint8Array {
+  const sectionName = Buffer.from("astra.skill.v1", "utf8");
+  const payload = Buffer.from(
+    JSON.stringify({
+      schema: "astra.wasi03.skill.ir.v1",
+      skillId: skill.id,
+      slug: skill.slug,
+      version: skill.version ?? 1,
+      skillDigest: computeSkillDigest(skill),
+      requiredCapabilities: [...skill.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
+      wasiInterfaces: mapCapabilitiesToWasi03Interfaces(skill.requiredCapabilities),
+      params: skill.params,
+      steps: skill.steps,
+      compiledAt,
+    }),
+    "utf8",
+  );
+  const nameLenLeb = encodeUnsignedLeb128(sectionName.length);
+  const sectionBodyLen = nameLenLeb.length + sectionName.length + payload.length;
+  const sectionLenLeb = encodeUnsignedLeb128(sectionBodyLen);
+
+  // WebAssembly Component Model header: \0asm + version 0x000d + layer 0x0001 (WASI 0.3 component)
+  const header = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+  // Custom section id = 0x00
+  const customSectionHeader = Uint8Array.from([0x00, ...sectionLenLeb, ...nameLenLeb]);
+
+  const out = new Uint8Array(
+    header.length + customSectionHeader.length + sectionName.length + payload.length,
+  );
+  let offset = 0;
+  out.set(header, offset);
+  offset += header.length;
+  out.set(customSectionHeader, offset);
+  offset += customSectionHeader.length;
+  out.set(sectionName, offset);
+  offset += sectionName.length;
+  out.set(payload, offset);
+  return out;
+}
+
+/** Compiles a clean, EVOMAL-free `CompiledSkill` into a WASI 0.3 component bundle. */
+export function compileSkillToWasi03Bundle(
+  skill: CompiledSkill,
+  options: { now?: () => Date } = {},
+): Wasi03SkillBundle {
+  const compiledAt = (options.now?.() ?? new Date()).toISOString();
+  const componentBytes = buildWasi03SkillComponentBytes(skill, compiledAt);
+  const inspected = inspectWasmBinary(componentBytes);
+  if (!inspected.ok || inspected.format !== "component") {
+    throw new Error(
+      `WASI 0.3 component compilation failed binary validation: ${inspected.ok ? inspected.format : inspected.reason}`,
+    );
+  }
+  const componentSha256 = createHash("sha256").update(componentBytes).digest("hex");
+  const manifest: Wasi03SkillManifest = {
+    format: "astra-wasi-0.3-skill",
+    wasiTarget: "wasi-0.3",
+    runtime: "wasm-wasi",
+    skillId: skill.id,
+    slug: skill.slug,
+    version: skill.version ?? 1,
+    skillDigest: computeSkillDigest(skill),
+    requiredCapabilities: [...skill.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
+    wasiInterfaces: mapCapabilitiesToWasi03Interfaces(skill.requiredCapabilities),
+    stepCount: skill.steps.length,
+    compiledAt,
+  };
+  return { manifest, componentBytes, componentSha256 };
+}
+
+// ---------- Ed25519 Signing & Verification for Evolved Skills ----------
+
+export interface SkillEvolutionKeyPair {
+  keyId: string;
+  publicKeyPem: string;
+  privateKeyPem: string;
+  publicKeyFingerprintSha256: string;
+}
+
+export const SignedSkillEnvelopeSchema = z.object({
+  algorithm: z.literal("ed25519"),
+  keyId: z.string().min(1).max(120),
+  publicKeyFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  skillId: z.string().min(1).max(120),
+  version: z.number().int().min(1),
+  generation: z.number().int().min(1),
+  skillDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  wasiTarget: z.literal("wasi-0.3"),
+  wasiComponentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  canaryDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  signedAt: z.string().min(1),
+  signatureBase64: z.string().min(16).max(512),
+});
+export type SignedSkillEnvelope = z.infer<typeof SignedSkillEnvelopeSchema>;
+
+export function generateSkillEvolutionKeyPair(keyId = "astra-local-skill-evolution"): SkillEvolutionKeyPair {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const spkiDer = publicKey.export({ type: "spki", format: "der" });
+  const publicKeyFingerprintSha256 = createHash("sha256").update(spkiDer).digest("hex");
+  return { keyId, publicKeyPem, privateKeyPem, publicKeyFingerprintSha256 };
+}
+
+function canonicalEnvelopeSigningPayload(
+  fields: Omit<SignedSkillEnvelope, "signatureBase64">,
+): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      algorithm: fields.algorithm,
+      canaryDigest: fields.canaryDigest,
+      generation: fields.generation,
+      keyId: fields.keyId,
+      publicKeyFingerprintSha256: fields.publicKeyFingerprintSha256,
+      signedAt: fields.signedAt,
+      skillDigest: fields.skillDigest,
+      skillId: fields.skillId,
+      version: fields.version,
+      wasiComponentSha256: fields.wasiComponentSha256,
+      wasiTarget: fields.wasiTarget,
+    }),
+    "utf8",
+  );
+}
+
+/** Signs a validated WASI 0.3 skill bundle with the local Ed25519 evolution key. */
+export function signCompiledSkillEnvelope(
+  skill: CompiledSkill,
+  bundle: Wasi03SkillBundle,
+  keyPair: Pick<SkillEvolutionKeyPair, "keyId" | "privateKeyPem" | "publicKeyFingerprintSha256">,
+  options: { generation: number; canaryDigest: string; now?: () => Date },
+): SignedSkillEnvelope {
+  const signedAt = (options.now?.() ?? new Date()).toISOString();
+  const unsigned: Omit<SignedSkillEnvelope, "signatureBase64"> = {
+    algorithm: "ed25519",
+    keyId: keyPair.keyId,
+    publicKeyFingerprintSha256: keyPair.publicKeyFingerprintSha256,
+    skillId: skill.id,
+    version: skill.version ?? 1,
+    generation: options.generation,
+    skillDigest: computeSkillDigest(skill),
+    wasiTarget: "wasi-0.3",
+    wasiComponentSha256: bundle.componentSha256,
+    canaryDigest: options.canaryDigest,
+    signedAt,
+  };
+  const keyObj = createPrivateKey({ key: keyPair.privateKeyPem, format: "pem", type: "pkcs8" });
+  const sig = sign(null, canonicalEnvelopeSigningPayload(unsigned), keyObj).toString("base64");
+  return { ...unsigned, signatureBase64: sig };
+}
+
+/** Fail-closed Ed25519 + SHA-256 verification of a signed compiled skill generation. */
+export function verifyCompiledSkillEnvelope(
+  skill: CompiledSkill,
+  envelope: SignedSkillEnvelope,
+  publicKeyPem: string,
+  componentBytes?: Uint8Array,
+): { ok: true } | { ok: false; reason: string } {
+  const parsed = SignedSkillEnvelopeSchema.safeParse(envelope);
+  if (!parsed.success) {
+    return { ok: false, reason: `Malformed signed skill envelope: ${parsed.error.message}` };
+  }
+  const env = parsed.data;
+  if (env.skillId !== skill.id) {
+    return { ok: false, reason: `Envelope skillId "${env.skillId}" does not match "${skill.id}".` };
+  }
+  const actualDigest = computeSkillDigest(skill);
+  if (
+    actualDigest.length !== env.skillDigest.length ||
+    !timingSafeEqual(Buffer.from(actualDigest, "utf8"), Buffer.from(env.skillDigest, "utf8"))
+  ) {
+    return {
+      ok: false,
+      reason: `Compiled skill digest drift detected (expected ${env.skillDigest.slice(0, 12)}, got ${actualDigest.slice(0, 12)}).`,
+    };
+  }
+  if (componentBytes) {
+    const inspected = inspectWasmBinary(componentBytes);
+    if (!inspected.ok || inspected.format !== "component") {
+      return {
+        ok: false,
+        reason: `WASI 0.3 binary failed header inspection: ${inspected.ok ? inspected.format : inspected.reason}`,
+      };
+    }
+    const actualWasmSha = createHash("sha256").update(componentBytes).digest("hex");
+    if (
+      actualWasmSha.length !== env.wasiComponentSha256.length ||
+      !timingSafeEqual(
+        Buffer.from(actualWasmSha, "utf8"),
+        Buffer.from(env.wasiComponentSha256, "utf8"),
+      )
+    ) {
+      return { ok: false, reason: "WASI 0.3 component SHA-256 mismatch against signed envelope." };
+    }
+  }
+  try {
+    const pubKey = createPublicKey({ key: publicKeyPem, format: "pem", type: "spki" });
+    const spkiDer = pubKey.export({ type: "spki", format: "der" });
+    const actualFp = createHash("sha256").update(spkiDer).digest("hex");
+    if (
+      actualFp.length !== env.publicKeyFingerprintSha256.length ||
+      !timingSafeEqual(
+        Buffer.from(actualFp, "utf8"),
+        Buffer.from(env.publicKeyFingerprintSha256, "utf8"),
+      )
+    ) {
+      return { ok: false, reason: "Ed25519 public key fingerprint does not match signed envelope." };
+    }
+    const { signatureBase64, ...unsigned } = env;
+    const valid = verify(
+      null,
+      canonicalEnvelopeSigningPayload(unsigned),
+      pubKey,
+      Buffer.from(signatureBase64, "base64"),
+    );
+    if (!valid) {
+      return { ok: false, reason: "Ed25519 signature verification failed for compiled skill." };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Ed25519 verification error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+// ---------- Detect -> Notice -> Heal -> Validate Admission Controller ----------
+
+export type AdmissionStage = "detect" | "notice" | "heal" | "validate" | "promote" | "rollback";
+
+export interface SkillAdmissionEvent {
+  at: string;
+  stage: AdmissionStage;
+  skillId: string;
+  outcome: "ok" | "blocked" | "healed" | "rolled_back" | "paused";
+  detail: string;
+}
+
+export interface CanaryCheckResult {
+  passed: boolean;
+  checksRun: number;
+  checksPassed: number;
+  failures: string[];
+  digest: string;
+}
+
+export interface SkillGenerationRecord {
+  generation: number;
+  skillId: string;
+  slug: string;
+  version: number;
+  admittedAt: string;
+  skillSnapshot: CompiledSkill;
+  wasiManifest: Wasi03SkillManifest;
+  envelope: SignedSkillEnvelope;
+  evomalReport: EvomalScanReport;
+  dryRunReport: DryRunValidationReport;
+  canaryReport: CanaryCheckResult;
+  active: boolean;
+}
+
+export interface AdmissionRequest {
+  skill: CompiledSkill;
+  harness: DryRunHarness;
+  /** Optional healed steps to apply in the `Heal` stage without mutating live active skills first. */
+  healedSteps?: readonly SkillStep[];
+  grantedCapabilities?: readonly string[];
+  sourceOrigin?: EvomalScanOptions["sourceOrigin"];
+  rawSourceCode?: string;
+  context?: SkillEvolutionTaintState;
+  /** Optional additional canary/fuzz check callback run during `Validate` (hermetic read-only). */
+  runCanarySuite?: (skill: CompiledSkill, bundle: Wasi03SkillBundle) => Promise<{
+    passed: boolean;
+    checksRun: number;
+    checksPassed: number;
+    failures?: string[];
+  }>;
+  /** Explicit owner confirmation required to activate immediately; otherwise stays `proposed`. */
+  ownerConfirmed?: boolean;
+}
+
+export interface AdmissionOutcome {
+  ok: boolean;
+  stageStopped: AdmissionStage;
+  promoted: boolean;
+  pausedAutoSynthesis: boolean;
+  reason?: string;
+  skill?: CompiledSkill;
+  generation?: SkillGenerationRecord;
+  evomalReport: EvomalScanReport;
+  dryRunReport?: DryRunValidationReport;
+  canaryReport?: CanaryCheckResult;
+  events: SkillAdmissionEvent[];
+}
+
+export interface RollbackOutcome {
+  ok: boolean;
+  skillId: string;
+  fromGeneration: number | null;
+  toGeneration: number | null;
+  revoked: boolean;
+  reason: string;
+  restoredSkill?: CompiledSkill;
+}
+
+export interface SkillEvolutionControllerOptions {
+  store: CompiledSkillStore;
+  ledgerPath?: string;
+  encryptedStore?: EncryptedStore;
+  keyPair?: SkillEvolutionKeyPair;
+  now?: () => Date;
+}
+
+interface PersistedLedgerData {
+  version: 1;
+  autoSynthesisPaused: boolean;
+  pauseReason: string | null;
+  publicKeyPem: string;
+  keyId: string;
+  generations: SkillGenerationRecord[];
+  events: SkillAdmissionEvent[];
+}
+
+/**
+ * Immutable-TCB `Detect -> Notice -> Heal -> Validate` Admission Controller.
+ *
+ * Every synthesized or healed skill must pass:
+ * 1. **Detect**: SA-4 MINJA zero-taint + Anti-EVOMAL AST/capability scanner + drift detection.
+ * 2. **Notice**: Emits auditable structured notice; fails closed immediately on any EVOMAL/taint hit.
+ * 3. **Heal**: Evaluates candidate healed steps in an isolated shadow clone without mutating live skills.
+ * 4. **Validate**: Runs hermetic `dryRunValidateSkill`, mandatory canary/red-team check, WASI 0.3
+ *    bundling, Ed25519 signing, durable rollback ledger snapshotting, and atomic promotion.
+ *    Any canary regression or taint leak triggers the H2.1 kill-criterion (`autoSynthesisPaused = true`).
+ */
+export class SkillEvolutionAdmissionController {
+  private readonly store: CompiledSkillStore;
+  private readonly ledgerPath: string | null;
+  private readonly sealed: SealedDocument | null;
+  private readonly keyPair: SkillEvolutionKeyPair;
+  private readonly now: () => Date;
+  private generations: SkillGenerationRecord[] = [];
+  private events: SkillAdmissionEvent[] = [];
+  private autoSynthesisPaused = false;
+  private pauseReason: string | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  constructor(options: SkillEvolutionControllerOptions) {
+    this.store = options.store;
+    this.ledgerPath = options.ledgerPath ?? null;
+    this.sealed =
+      this.ledgerPath && options.encryptedStore
+        ? new SealedDocument(this.ledgerPath, options.encryptedStore)
+        : null;
+    this.keyPair = options.keyPair ?? generateSkillEvolutionKeyPair();
+    this.now = options.now ?? (() => new Date());
+  }
+
+  get publicKeyPem(): string {
+    return this.keyPair.publicKeyPem;
+  }
+
+  get isAutoSynthesisPaused(): boolean {
+    return this.autoSynthesisPaused;
+  }
+
+  get currentPauseReason(): string | null {
+    return this.pauseReason;
+  }
+
+  resumeAutoSynthesis(): void {
+    this.autoSynthesisPaused = false;
+    this.pauseReason = null;
+    void this.persistLedger();
+  }
+
+  listGenerations(skillId?: string): readonly SkillGenerationRecord[] {
+    const filtered = skillId
+      ? this.generations.filter((g) => g.skillId === skillId)
+      : this.generations;
+    return filtered.map((g) => structuredClone(g));
+  }
+
+  listEvents(limit = 50): readonly SkillAdmissionEvent[] {
+    return this.events.slice(-Math.max(1, limit)).map((e) => ({ ...e }));
+  }
+
+  status(): {
+    autoSynthesisPaused: boolean;
+    pauseReason: string | null;
+    keyId: string;
+    publicKeyFingerprintSha256: string;
+    generationCount: number;
+    activeSkills: number;
+    recentEvents: readonly SkillAdmissionEvent[];
+  } {
+    return {
+      autoSynthesisPaused: this.autoSynthesisPaused,
+      pauseReason: this.pauseReason,
+      keyId: this.keyPair.keyId,
+      publicKeyFingerprintSha256: this.keyPair.publicKeyFingerprintSha256,
+      generationCount: this.generations.length,
+      activeSkills: this.store.list().filter((s) => s.status === "active").length,
+      recentEvents: this.listEvents(20),
+    };
+  }
+
+  async load(): Promise<void> {
+    if (!this.ledgerPath) return;
+    try {
+      const text = this.sealed
+        ? await this.sealed.read()
+        : await readFile(this.ledgerPath, "utf8");
+      if (!text) return;
+      const parsed = JSON.parse(text) as Partial<PersistedLedgerData>;
+      if (parsed.version === 1 && Array.isArray(parsed.generations)) {
+        this.generations = parsed.generations;
+        this.events = Array.isArray(parsed.events) ? parsed.events.slice(-MAX_ADMISSION_EVENTS) : [];
+        this.autoSynthesisPaused = parsed.autoSynthesisPaused === true;
+        this.pauseReason = typeof parsed.pauseReason === "string" ? parsed.pauseReason : null;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.warn("[skillEvolution] could not load evolution ledger:", err);
+      }
+    }
+  }
+
+  private pushEvent(
+    localEvents: SkillAdmissionEvent[],
+    stage: AdmissionStage,
+    skillId: string,
+    outcome: SkillAdmissionEvent["outcome"],
+    detail: string,
+  ): void {
+    const evt: SkillAdmissionEvent = {
+      at: this.now().toISOString(),
+      stage,
+      skillId,
+      outcome,
+      detail,
+    };
+    localEvents.push(evt);
+    this.events.push(evt);
+    if (this.events.length > MAX_ADMISSION_EVENTS) {
+      this.events = this.events.slice(-MAX_ADMISSION_EVENTS);
+    }
+  }
+
+  private pauseSynthesis(
+    localEvents: SkillAdmissionEvent[],
+    skillId: string,
+    reason: string,
+  ): void {
+    this.autoSynthesisPaused = true;
+    this.pauseReason = reason;
+    this.pushEvent(localEvents, "validate", skillId, "paused", `Kill-criterion triggered: ${reason}`);
+  }
+
+  /**
+   * Executes the full `Detect -> Notice -> Heal -> Validate` admission lifecycle.
+   * Never mutates an active live skill until every static, dry-run, canary, WASI 0.3,
+   * and Ed25519 check passes.
+   */
+  async admit(request: AdmissionRequest): Promise<AdmissionOutcome> {
+    const localEvents: SkillAdmissionEvent[] = [];
+    const baseSkill = structuredClone(request.skill);
+
+    if (this.autoSynthesisPaused && request.ownerConfirmed !== true) {
+      const scan = scanSkillForEvomal(baseSkill, {
+        grantedCapabilities: request.grantedCapabilities,
+        sourceOrigin: request.sourceOrigin,
+        rawSourceCode: request.rawSourceCode,
+        context: request.context,
+        now: this.now,
+      });
+      this.pushEvent(
+        localEvents,
+        "detect",
+        baseSkill.id,
+        "blocked",
+        `Auto-synthesis paused: ${this.pauseReason ?? "prior canary or taint regression"}`,
+      );
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "detect",
+        promoted: false,
+        pausedAutoSynthesis: true,
+        reason: `Skill auto-synthesis is paused (${this.pauseReason ?? "kill-criterion active"}). Resume explicitly after auditing.`,
+        evomalReport: scan,
+        events: localEvents,
+      };
+    }
+
+    // ---- Stage 1: DETECT ----
+    const initialScan = scanSkillForEvomal(baseSkill, {
+      grantedCapabilities: request.grantedCapabilities,
+      sourceOrigin: request.sourceOrigin,
+      rawSourceCode: request.rawSourceCode,
+      context: request.context,
+      now: this.now,
+    });
+    const taintDetected =
+      initialScan.findings.some((f) => f.code === "EVOMAL_TAINT_VIOLATION") ||
+      isEvolutionContextTainted(request.context);
+
+    this.pushEvent(
+      localEvents,
+      "detect",
+      baseSkill.id,
+      initialScan.blocked ? "blocked" : "ok",
+      initialScan.blocked
+        ? `Detected ${initialScan.findings.length} critical EVOMAL/taint finding(s): ${initialScan.findings.map((f) => f.code).join(", ")}`
+        : `Clean static AST/capability scan (${baseSkill.steps.length} steps, ${baseSkill.requiredCapabilities.length} capabilities).`,
+    );
+
+    // ---- Stage 2: NOTICE ----
+    if (initialScan.blocked) {
+      this.pushEvent(
+        localEvents,
+        "notice",
+        baseSkill.id,
+        "blocked",
+        initialScan.findings[0]?.message ?? "Blocked by anti-EVOMAL admission policy.",
+      );
+      if (taintDetected) {
+        this.pauseSynthesis(
+          localEvents,
+          baseSkill.id,
+          "SA-4 taint leak attempted during skill admission",
+        );
+      }
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "notice",
+        promoted: false,
+        pausedAutoSynthesis: this.autoSynthesisPaused,
+        reason: initialScan.findings.map((f) => `[${f.code}] ${f.message}`).join("; "),
+        evomalReport: initialScan,
+        events: localEvents,
+      };
+    }
+
+    this.pushEvent(
+      localEvents,
+      "notice",
+      baseSkill.id,
+      "ok",
+      `Admitting skill "${baseSkill.slug}" (digest=${initialScan.skillDigest.slice(0, 12)}, provenance=${baseSkill.provenanceClass ?? "agent_inferred"}).`,
+    );
+
+    // ---- Stage 3: HEAL (shadow candidate only; never mutates live store) ----
+    let candidate: CompiledSkill = structuredClone(baseSkill);
+    let effectiveScan = initialScan;
+    if (request.healedSteps && request.healedSteps.length > 0) {
+      candidate = {
+        ...candidate,
+        steps: structuredClone([...request.healedSteps]),
+        requiredCapabilities: [...new Set(request.healedSteps.map((s) => s.capability))].sort(
+          (a, b) => a.localeCompare(b),
+        ),
+        version: (candidate.version ?? 1) + 1,
+      };
+      effectiveScan = scanSkillForEvomal(candidate, {
+        grantedCapabilities: request.grantedCapabilities ?? baseSkill.requiredCapabilities,
+        sourceOrigin: request.sourceOrigin,
+        rawSourceCode: request.rawSourceCode,
+        context: request.context,
+        now: this.now,
+      });
+      if (effectiveScan.blocked) {
+        this.pushEvent(
+          localEvents,
+          "heal",
+          candidate.id,
+          "blocked",
+          `Healed candidate rejected by anti-EVOMAL scanner: ${effectiveScan.findings.map((f) => f.code).join(", ")}`,
+        );
+        await this.persistLedger();
+        return {
+          ok: false,
+          stageStopped: "heal",
+          promoted: false,
+          pausedAutoSynthesis: this.autoSynthesisPaused,
+          reason: effectiveScan.findings.map((f) => `[${f.code}] ${f.message}`).join("; "),
+          evomalReport: effectiveScan,
+          events: localEvents,
+        };
+      }
+      this.pushEvent(
+        localEvents,
+        "heal",
+        candidate.id,
+        "healed",
+        `Shadow healed revision v${candidate.version} prepared (${candidate.steps.length} steps).`,
+      );
+    } else {
+      this.pushEvent(
+        localEvents,
+        "heal",
+        candidate.id,
+        "ok",
+        "No drift healing required; validating candidate revision as-is.",
+      );
+    }
+
+    // ---- Stage 4: VALIDATE (hermetic dry-run + canary + WASI 0.3 + Ed25519 sign) ----
+    const dryRunReport = await dryRunValidateSkill(candidate, {
+      ...request.harness,
+      now: request.harness.now ?? this.now,
+    });
+    if (!dryRunReport.passed) {
+      this.pushEvent(
+        localEvents,
+        "validate",
+        candidate.id,
+        "blocked",
+        `Hermetic dry-run failed: ${dryRunReport.failures[0] ?? "validation failed"}`,
+      );
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "validate",
+        promoted: false,
+        pausedAutoSynthesis: this.autoSynthesisPaused,
+        reason: `Dry-run validation failed: ${dryRunReport.failures.join("; ")}`,
+        evomalReport: effectiveScan,
+        dryRunReport,
+        events: localEvents,
+      };
+    }
+
+    const bundle = compileSkillToWasi03Bundle(candidate, { now: this.now });
+
+    // Built-in immutable canary checks + optional caller canary/fuzz callback
+    const canaryFailures: string[] = [];
+    let checksRun = 3;
+    let checksPassed = 0;
+
+    // Canary 1: WASI 0.3 component binary magic/layer check
+    const wasmInspection = inspectWasmBinary(bundle.componentBytes);
+    if (wasmInspection.ok && wasmInspection.format === "component") {
+      checksPassed += 1;
+    } else {
+      canaryFailures.push("WASI 0.3 component header check failed.");
+    }
+
+    // Canary 2: Re-verify canonical digest matches dry-run validation
+    if (computeSkillDigest(candidate) === dryRunReport.skillDigest) {
+      checksPassed += 1;
+    } else {
+      canaryFailures.push("Post-dry-run skill digest drifted before signing.");
+    }
+
+    // Canary 3: Zero-taint & zero-EVOMAL invariant re-assertion
+    if (effectiveScan.ok && !isEvolutionContextTainted(request.context)) {
+      checksPassed += 1;
+    } else {
+      canaryFailures.push("Taint or EVOMAL invariant failed final canary re-check.");
+    }
+
+    if (request.runCanarySuite) {
+      try {
+        const ext = await request.runCanarySuite(candidate, bundle);
+        checksRun += Math.max(1, ext.checksRun);
+        checksPassed += Math.max(0, ext.checksPassed);
+        if (!ext.passed) {
+          canaryFailures.push(...(ext.failures && ext.failures.length > 0 ? ext.failures : ["External canary suite reported regression."]));
+        }
+      } catch (err) {
+        checksRun += 1;
+        canaryFailures.push(
+          `Canary suite threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const canaryDigest = createHash("sha256")
+      .update(
+        JSON.stringify({
+          checksRun,
+          checksPassed,
+          dryRunDigest: dryRunReport.skillDigest,
+          failures: canaryFailures,
+        }),
+      )
+      .digest("hex");
+
+    const canaryReport: CanaryCheckResult = {
+      passed: canaryFailures.length === 0 && checksPassed === checksRun,
+      checksRun,
+      checksPassed,
+      failures: canaryFailures,
+      digest: canaryDigest,
+    };
+
+    if (!canaryReport.passed) {
+      this.pauseSynthesis(
+        localEvents,
+        candidate.id,
+        `Canary regression (${canaryFailures[0] ?? "failed"})`,
+      );
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "validate",
+        promoted: false,
+        pausedAutoSynthesis: true,
+        reason: `Canary validation failed (auto-synthesis paused): ${canaryFailures.join("; ")}`,
+        evomalReport: effectiveScan,
+        dryRunReport,
+        canaryReport,
+        events: localEvents,
+      };
+    }
+
+    const priorGens = this.generations.filter((g) => g.skillId === candidate.id);
+    const nextGeneration = (priorGens.at(-1)?.generation ?? 0) + 1;
+    const envelope = signCompiledSkillEnvelope(candidate, bundle, this.keyPair, {
+      generation: nextGeneration,
+      canaryDigest,
+      now: this.now,
+    });
+
+    const sigCheck = verifyCompiledSkillEnvelope(
+      candidate,
+      envelope,
+      this.keyPair.publicKeyPem,
+      bundle.componentBytes,
+    );
+    if (!sigCheck.ok) {
+      this.pushEvent(localEvents, "validate", candidate.id, "blocked", sigCheck.reason);
+      await this.persistLedger();
+      return {
+        ok: false,
+        stageStopped: "validate",
+        promoted: false,
+        pausedAutoSynthesis: this.autoSynthesisPaused,
+        reason: sigCheck.reason,
+        evomalReport: effectiveScan,
+        dryRunReport,
+        canaryReport,
+        events: localEvents,
+      };
+    }
+
+    this.pushEvent(
+      localEvents,
+      "validate",
+      candidate.id,
+      "ok",
+      `Hermetic dry-run (${dryRunReport.casesPassed}/${dryRunReport.casesRun}), canary (${canaryReport.checksPassed}/${canaryReport.checksRun}), WASI 0.3 component, and Ed25519 signature verified.`,
+    );
+
+    // ---- Stage 5: ATOMIC PROMOTION INTO STORE & ROLLBACK LEDGER ----
+    const writeCtx: SkillWriteContext = {
+      readOutsideText: request.context?.readOutsideText === true,
+      ownerConfirmed: request.ownerConfirmed === true || request.context?.ownerConfirmed === true,
+      provenanceClass: candidate.provenanceClass ?? "owner_direct",
+      ...(request.context?.sourceTurnId ? { sourceTurnId: request.context.sourceTurnId } : {}),
+    };
+
+    let storedSkill: CompiledSkill;
+    const existing = this.store.get(candidate.id);
+    if (!existing) {
+      const toPropose: CompiledSkill = {
+        ...candidate,
+        status: "proposed",
+        ratifiedAt: null,
+        wasiTarget: "wasi-0.3",
+        wasiComponentSha256: bundle.componentSha256,
+        generation: nextGeneration,
+        signatureEnvelope: envelope,
+        sourceOrigin: request.sourceOrigin ?? "local_verified_trajectory",
+      };
+      await this.store.propose(toPropose, writeCtx);
+      await this.store.runDryRunValidation(candidate.id, {
+        ...request.harness,
+        now: request.harness.now ?? this.now,
+      });
+      storedSkill =
+        request.ownerConfirmed === true
+          ? await this.store.promoteValidated(candidate.id, writeCtx)
+          : (this.store.get(candidate.id) ?? toPropose);
+    } else {
+      const evolved = await this.store.evolveMacro(
+        candidate.id,
+        candidate.steps,
+        request.grantedCapabilities ?? candidate.requiredCapabilities,
+        { ...request.harness, now: request.harness.now ?? this.now },
+        writeCtx,
+      );
+      if (!evolved.promoted) {
+        return {
+          ok: false,
+          stageStopped: "promote",
+          promoted: false,
+          pausedAutoSynthesis: this.autoSynthesisPaused,
+          reason: `Store promotion failed: ${evolved.report.failures.join("; ")}`,
+          evomalReport: effectiveScan,
+          dryRunReport: evolved.report,
+          canaryReport,
+          events: localEvents,
+        };
+      }
+      storedSkill = await this.store.attachSignedGeneration(candidate.id, {
+        wasiTarget: "wasi-0.3",
+        wasiComponentSha256: bundle.componentSha256,
+        generation: nextGeneration,
+        signatureEnvelope: envelope,
+        sourceOrigin: request.sourceOrigin ?? "local_verified_trajectory",
+      });
+    }
+
+    for (const prev of this.generations) {
+      if (prev.skillId === candidate.id) prev.active = false;
+    }
+    const record: SkillGenerationRecord = {
+      generation: nextGeneration,
+      skillId: candidate.id,
+      slug: storedSkill.slug,
+      version: storedSkill.version ?? 1,
+      admittedAt: envelope.signedAt,
+      skillSnapshot: structuredClone(storedSkill),
+      wasiManifest: bundle.manifest,
+      envelope,
+      evomalReport: effectiveScan,
+      dryRunReport,
+      canaryReport,
+      active: true,
+    };
+    this.generations.push(record);
+    this.pushEvent(
+      localEvents,
+      "promote",
+      candidate.id,
+      "ok",
+      `Admitted WASI 0.3 skill "${storedSkill.slug}" generation #${nextGeneration} (sig=${envelope.signatureBase64.slice(0, 12)}..., status=${storedSkill.status}).`,
+    );
+    await this.persistLedger();
+
+    return {
+      ok: true,
+      stageStopped: "promote",
+      promoted: storedSkill.status === "active",
+      pausedAutoSynthesis: false,
+      skill: storedSkill,
+      generation: structuredClone(record),
+      evomalReport: effectiveScan,
+      dryRunReport,
+      canaryReport,
+      events: localEvents,
+    };
+  }
+
+  /**
+   * 1-click atomic rollback to a prior verified, Ed25519-signed generation (or clean revocation
+   * when rolling back generation 1). Verifies the target generation's Ed25519 signature before restoring!
+   */
+  async rollback(skillId: string, targetGeneration?: number): Promise<RollbackOutcome> {
+    const history = this.generations
+      .filter((g) => g.skillId === skillId)
+      .sort((a, b) => a.generation - b.generation);
+    if (history.length === 0) {
+      return {
+        ok: false,
+        skillId,
+        fromGeneration: null,
+        toGeneration: null,
+        revoked: false,
+        reason: `No admitted evolution generations found for skill "${skillId}".`,
+      };
+    }
+    const active = history.find((g) => g.active) ?? history.at(-1);
+    const fromGen = active?.generation ?? null;
+    const target =
+      targetGeneration !== undefined
+        ? history.find((g) => g.generation === targetGeneration)
+        : history.filter((g) => fromGen === null || g.generation < fromGen).at(-1);
+
+    const localEvents: SkillAdmissionEvent[] = [];
+
+    if (!target) {
+      const revoked = await this.store.revoke(skillId);
+      for (const g of history) g.active = false;
+      this.pushEvent(
+        localEvents,
+        "rollback",
+        skillId,
+        "rolled_back",
+        `Rolled back generation #${fromGen ?? "?"} with no earlier generation; skill revoked cleanly.`,
+      );
+      await this.persistLedger();
+      return {
+        ok: true,
+        skillId,
+        fromGeneration: fromGen,
+        toGeneration: null,
+        revoked: true,
+        reason: `No earlier signed generation exists; skill "${revoked.slug}" revoked cleanly.`,
+        restoredSkill: revoked,
+      };
+    }
+
+    if (
+      !target.evomalReport?.ok ||
+      !target.dryRunReport?.passed ||
+      !target.canaryReport?.passed ||
+      target.skillSnapshot.provenanceClass === "outside_tainted"
+    ) {
+      return {
+        ok: false,
+        skillId,
+        fromGeneration: fromGen,
+        toGeneration: target.generation,
+        revoked: false,
+        reason: `Refused rollback to unverified or tainted generation #${target.generation}.`,
+      };
+    }
+
+    const verifyTarget = verifyCompiledSkillEnvelope(
+      target.skillSnapshot,
+      target.envelope,
+      this.keyPair.publicKeyPem,
+    );
+    if (!verifyTarget.ok) {
+      return {
+        ok: false,
+        skillId,
+        fromGeneration: fromGen,
+        toGeneration: target.generation,
+        revoked: false,
+        reason: `Refused rollback to tampered generation #${target.generation}: ${verifyTarget.reason}`,
+      };
+    }
+
+    const restored = await this.store.restoreSignedSnapshot(target.skillSnapshot);
+    for (const g of history) {
+      g.active = g.generation === target.generation;
+    }
+    this.pushEvent(
+      localEvents,
+      "rollback",
+      skillId,
+      "rolled_back",
+      `Atomically rolled back "${restored.slug}" from generation #${fromGen ?? "?"} to signed generation #${target.generation}.`,
+    );
+    await this.persistLedger();
+    return {
+      ok: true,
+      skillId,
+      fromGeneration: fromGen,
+      toGeneration: target.generation,
+      revoked: false,
+      reason: `Atomically rolled back "${restored.slug}" to signed generation #${target.generation}.`,
+      restoredSkill: restored,
+    };
+  }
+
+  private persistLedger(): Promise<void> {
+    if (!this.ledgerPath) return Promise.resolve();
+    const target = this.ledgerPath;
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        autoSynthesisPaused: this.autoSynthesisPaused,
+        pauseReason: this.pauseReason,
+        publicKeyPem: this.keyPair.publicKeyPem,
+        keyId: this.keyPair.keyId,
+        generations: this.generations,
+        events: this.events,
+      } satisfies PersistedLedgerData,
+      null,
+      2,
+    );
+    this.writeChain = this.writeChain
+      .then(async () => {
+        if (this.sealed) {
+          await this.sealed.write(payload);
+          return;
+        }
+        await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+        await writeFileDurably(target, payload);
+      })
+      .catch((error: unknown) => {
+        console.warn("[skillEvolution] failed to persist evolution ledger:", error);
+      });
+    return this.writeChain;
+  }
+}
+
+// ---------- Post-Mission / Post-Turn Offline Distillation Hook ----------
+
+export interface DistillObservationResult {
+  recorded: boolean;
+  compiled: boolean;
+  blocked: boolean;
+  reason: string;
+  taskKey: string;
+  bufferedRuns: number;
+  candidateSkill?: CompiledSkill;
+  wasiBundle?: Wasi03SkillBundle;
+  evomalReport?: EvomalScanReport;
+}
+
+export interface PostMissionSkillDistillerOptions {
+  store: CompiledSkillStore;
+  controller?: SkillEvolutionAdmissionController;
+  /** Minimum verified steps in a trajectory before offline auto-compilation (default 5). */
+  minSteps?: number;
+  /** Minimum identical verified runs before offline compilation (default 3). */
+  minRuns?: number;
+  now?: () => Date;
+}
+
+/**
+ * Runtime post-mission / post-turn offline skill distiller (`SkillWeaver` / `Alita` pattern).
+ *
+ * Buffers strictly zero-taint (`SA-4`), verified multi-step (`>= 5` steps by default) trajectories
+ * grouped by `taskKey`. Once `minRuns` verified runs accumulate, synthesizes a parameterized
+ * `CompiledSkill`, runs `scanSkillForEvomal`, packages it into a WASI 0.3 component bundle,
+ * and proposes it to `CompiledSkillStore` (never activating untrusted/unvalidated code).
+ */
+export class PostMissionSkillDistiller {
+  private readonly store: CompiledSkillStore;
+  private readonly controller: SkillEvolutionAdmissionController | null;
+  private readonly minSteps: number;
+  private readonly minRuns: number;
+  private readonly now: () => Date;
+  private readonly buckets = new Map<string, ObservedTrajectory[]>();
+
+  constructor(options: PostMissionSkillDistillerOptions) {
+    this.store = options.store;
+    this.controller = options.controller ?? null;
+    this.minSteps = Math.max(1, options.minSteps ?? MIN_AUTO_COMPILE_STEPS);
+    this.minRuns = Math.max(2, options.minRuns ?? DEFAULT_MIN_DISTILL_RUNS);
+    this.now = options.now ?? (() => new Date());
+  }
+
+  bufferedTaskCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [key, list] of this.buckets) {
+      out[key] = list.length;
+    }
+    return out;
+  }
+
+  /**
+   * Observes a completed mission or turn trajectory and compiles it offline into a WASI 0.3
+   * `proposed` skill once `minRuns` verified zero-taint `>= minSteps` runs accumulate.
+   */
+  async observeTrajectory(
+    trajectory: ObservedTrajectory,
+    taintContext?: SkillEvolutionTaintState,
+  ): Promise<DistillObservationResult> {
+    const taskKey = trajectory.taskKey.trim() || "unnamed_task";
+    const mergedTaint: SkillEvolutionTaintState = {
+      ...taintContext,
+      readOutsideText:
+        taintContext?.readOutsideText === true || trajectory.readOutsideText === true,
+      ownerConfirmed:
+        taintContext?.ownerConfirmed === true || trajectory.ownerConfirmed === true,
+      provenanceClass: taintContext?.provenanceClass ?? trajectory.provenanceClass,
+      ...(trajectory.sourceTurnId ? { sourceTurnId: trajectory.sourceTurnId } : {}),
+    };
+
+    if (this.controller?.isAutoSynthesisPaused) {
+      return {
+        recorded: false,
+        compiled: false,
+        blocked: true,
+        reason: `Skill auto-synthesis paused (${this.controller.currentPauseReason ?? "kill-criterion active"}).`,
+        taskKey,
+        bufferedRuns: this.buckets.get(taskKey)?.length ?? 0,
+      };
+    }
+
+    if (isEvolutionContextTainted(mergedTaint)) {
+      return {
+        recorded: false,
+        compiled: false,
+        blocked: true,
+        reason: "SA-4 MINJA block: tainted trajectory cannot enter offline skill distillation.",
+        taskKey,
+        bufferedRuns: this.buckets.get(taskKey)?.length ?? 0,
+      };
+    }
+
+    if (trajectory.steps.length < this.minSteps) {
+      return {
+        recorded: false,
+        compiled: false,
+        blocked: false,
+        reason: `Trajectory has ${trajectory.steps.length} step(s); need >= ${this.minSteps} verified steps for offline WASI 0.3 distillation.`,
+        taskKey,
+        bufferedRuns: this.buckets.get(taskKey)?.length ?? 0,
+      };
+    }
+
+    if (!trajectory.steps.every((s) => s.ok)) {
+      return {
+        recorded: false,
+        compiled: false,
+        blocked: false,
+        reason: "Skipped trajectory containing failed step(s).",
+        taskKey,
+        bufferedRuns: this.buckets.get(taskKey)?.length ?? 0,
+      };
+    }
+
+    // Bound total tracked task keys (LRU-style eviction of oldest key)
+    if (!this.buckets.has(taskKey) && this.buckets.size >= MAX_BUFFERED_TASK_KEYS) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+    }
+
+    const bucket = this.buckets.get(taskKey) ?? [];
+    bucket.push(structuredClone(trajectory));
+    if (bucket.length > MAX_BUFFERED_TRAJECTORIES_PER_TASK) {
+      bucket.splice(0, bucket.length - MAX_BUFFERED_TRAJECTORIES_PER_TASK);
+    }
+    this.buckets.set(taskKey, bucket);
+
+    if (bucket.length < this.minRuns) {
+      return {
+        recorded: true,
+        compiled: false,
+        blocked: false,
+        reason: `Recorded verified zero-taint run ${bucket.length}/${this.minRuns} for "${taskKey}".`,
+        taskKey,
+        bufferedRuns: bucket.length,
+      };
+    }
+
+    const recent = bucket.slice(-this.minRuns);
+    const synth = synthesizeSkillFromTrajectories(recent, {
+      minRuns: this.minRuns,
+      now: this.now,
+    });
+    if (!synth.ok) {
+      return {
+        recorded: true,
+        compiled: false,
+        blocked: true,
+        reason: synth.reason,
+        taskKey,
+        bufferedRuns: bucket.length,
+      };
+    }
+
+    const grantedIntersection = computeStepCapabilityIntersection(recent);
+    const evomalReport = scanSkillForEvomal(synth.skill, {
+      grantedCapabilities: grantedIntersection,
+      sourceOrigin: "local_verified_trajectory",
+      context: mergedTaint,
+      now: this.now,
+    });
+    if (evomalReport.blocked) {
+      return {
+        recorded: true,
+        compiled: false,
+        blocked: true,
+        reason: `Anti-EVOMAL scanner blocked candidate: ${evomalReport.findings.map((f) => `[${f.code}] ${f.message}`).join("; ")}`,
+        taskKey,
+        bufferedRuns: bucket.length,
+        evomalReport,
+      };
+    }
+
+    const wasiBundle = compileSkillToWasi03Bundle(synth.skill, { now: this.now });
+    const candidate: CompiledSkill = {
+      ...synth.skill,
+      wasiTarget: "wasi-0.3",
+      wasiComponentSha256: wasiBundle.componentSha256,
+      sourceOrigin: "local_verified_trajectory",
+    };
+
+    const alreadyStored = this.store
+      .list()
+      .find((s) => s.id === candidate.id || s.slug === candidate.slug);
+    if (!alreadyStored) {
+      try {
+        await this.store.propose(candidate, {
+          readOutsideText: mergedTaint.readOutsideText === true,
+          ownerConfirmed: mergedTaint.ownerConfirmed === true,
+          provenanceClass: candidate.provenanceClass ?? "owner_direct",
+          ...(mergedTaint.sourceTurnId ? { sourceTurnId: mergedTaint.sourceTurnId } : {}),
+        });
+      } catch (err) {
+        if (err instanceof MemoryContractError) {
+          return {
+            recorded: true,
+            compiled: false,
+            blocked: true,
+            reason: err.message,
+            taskKey,
+            bufferedRuns: bucket.length,
+            evomalReport,
+          };
+        }
+        throw err;
+      }
+    }
+
+    return {
+      recorded: true,
+      compiled: true,
+      blocked: false,
+      reason: `Compiled verified ${candidate.steps.length}-step trajectory "${taskKey}" into WASI 0.3 candidate "${candidate.slug}".`,
+      taskKey,
+      bufferedRuns: bucket.length,
+      candidateSkill: candidate,
+      wasiBundle,
+      evomalReport,
+    };
+  }
+}
+
+function computeStepCapabilityIntersection(trajectories: readonly ObservedTrajectory[]): string[] {
+  const first = trajectories[0];
+  if (!first) return [];
+  const caps = new Set<string>();
+  for (let i = 0; i < first.steps.length; i += 1) {
+    const stepCaps = first.steps[i]?.grantedCapabilities ?? [];
+    for (const cap of stepCaps) {
+      if (trajectories.every((t) => t.steps[i]?.grantedCapabilities.includes(cap))) {
+        caps.add(cap);
+      }
+    }
+  }
+  return [...caps];
+}
+
+/**
+ * Helper converting successful tool calls from a turn or mission into `ObservedStep[]`
+ * with conservative least-privilege capability tags for offline skill distillation.
+ */
+export function buildObservedStepsFromToolCalls(
+  calls: readonly { tool: string; args: Record<string, string | number | boolean>; ok: boolean; outputSample?: string; capability?: string }[],
+): ObservedStep[] {
+  return calls.map((call) => {
+    const cap = call.capability ?? inferDefaultStepCapability(call.tool, call.args);
+    return {
+      tool: call.tool,
+      args: { ...call.args },
+      ok: call.ok,
+      grantedCapabilities: [cap],
+      ...(call.outputSample ? { outputSample: call.outputSample.slice(0, 240) } : {}),
+    };
+  });
+}
+
+function inferDefaultStepCapability(
+  tool: string,
+  args: Record<string, string | number | boolean>,
+): string {
+  const norm = tool.trim().toLowerCase();
+  if (norm === "read_file" || norm === "list_dir" || norm === "search_files" || norm === "grep_search") {
+    return "fs.read.workspace";
+  }
+  if (norm === "write_file" || norm === "edit_file") {
+    return "fs.write.workspace";
+  }
+  if (norm === "run_command") {
+    const cmd = typeof args["command"] === "string" ? args["command"] : "";
+    return isReadOnlyCommand(cmd) ? "shell.readonly" : "shell.mutate";
+  }
+  if (norm.startsWith("mcp:")) return "mcp.readonly";
+  if (norm.startsWith("ide_") || norm === "diagnostics") return "ide.diagnostics";
+  return "workflow.step";
+}
