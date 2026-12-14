@@ -7,11 +7,20 @@ import { homedir, hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
+  estimateWireTokens,
   fitWireMessagesToContext,
   isWireContextOverflowError,
   parseReportedContextLimit,
   type WireContextMessage,
 } from "./contextFit.ts";
+import {
+  ContextFoldTracker,
+  DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  foldWireSubTrajectories,
+  SessionKvPrefixStabilizer,
+  type ContextFoldStats,
+  type KvPrefixMetrics,
+} from "./contextFolding.ts";
 import {
   negotiateKvCachePlan,
   probeKvAndSpeculativeCapabilities,
@@ -49,6 +58,7 @@ import {
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
+  type OpenAiToolSpec,
 } from "./openaiBackend.ts";
 import {
   buildAudioTaintContext,
@@ -2752,6 +2762,11 @@ export interface ManagedLlamaStepTelemetry {
   contextSize: number;
   contextTrimmed: boolean;
   droppedTurns: number;
+  contextFolded?: boolean;
+  contextFoldTokensSaved?: number;
+  kvPrefixFingerprint?: string;
+  kvStaticPrefixHit?: boolean;
+  kvStepReuseRatio?: number;
   logprobs?: TokenLogprobEntry[];
 }
 
@@ -2945,6 +2960,18 @@ export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptio
   logprobs?: boolean;
   /** Number of top token logprobs (`1..20`, default `10`) when `logprobs === true`. */
   topLogprobs?: number;
+  /** Optional 32K pre-rot Context Folding ceiling override in tokens (default `32_768`). */
+  preRotCeilingTokens?: number;
+  /**
+   * Opt-in Manus monotonic append-only tool table mode (retains previously seen session tools for
+   * decode-time GBNF/logit masking). Defaults to `false` (still deterministically orders offered tools).
+   */
+  monotonicToolPrefix?: boolean;
+  /**
+   * Opt-in wrap-up KV prefix preservation (`tool_choice: "none"` with preserved `tools`).
+   * Defaults to `false` (tools omitted on wrap-up for maximum compatibility).
+   */
+  preserveToolsOnWrapUp?: boolean;
   /** Telemetry hook invoked per step (context-fit stats + optional logprobs for conformal/probe hooks). */
   onStepTelemetry?: (telemetry: ManagedLlamaStepTelemetry) => void;
 }
@@ -2970,11 +2997,23 @@ class ManagedLlamaChatSession implements ChatSessionLike {
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
   private learnedContextTokens: number | null = null;
+  private readonly kvPrefixStabilizer = new SessionKvPrefixStabilizer<OpenAiToolSpec>();
+  private readonly foldTracker = new ContextFoldTracker({
+    preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  });
 
   constructor(backend: ManagedLlamaServerBackend, modelId: string, systemPrompt: string) {
     this.backend = backend;
     this.modelId = modelId;
     this.systemPrompt = systemPrompt;
+  }
+
+  getKvPrefixMetrics(): KvPrefixMetrics {
+    return this.kvPrefixStabilizer.getMetrics();
+  }
+
+  getContextFoldStats(): ContextFoldStats {
+    return this.foldTracker.getStats();
   }
 
   getChatHistory(): ChatHistoryItem[] {
@@ -2987,6 +3026,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
       this.systemPrompt = sys.text;
     }
     this.history = items.filter((item) => item.type !== "system");
+    this.kvPrefixStabilizer.reset();
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
@@ -3090,7 +3130,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
           const stepOptions: ManagedLlamaSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
-          const activeTools = req.allowTools ? tools : [];
+          const rawActiveTools = req.allowTools ? tools : [];
           const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
 
           const resolveContextBudget = (): number =>
@@ -3098,6 +3138,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
           const buildFittedStep = (
             sourceMessages: readonly WireMessage[],
+            activeToolsForStep: readonly OpenAiToolSpec[],
             shrinkRatio: number,
           ): {
             messages: WireMessage[];
@@ -3106,6 +3147,8 @@ class ManagedLlamaChatSession implements ChatSessionLike {
             estimatedTokens: number;
             effectiveMaxTokens: number;
             knownCtx: number;
+            folded: boolean;
+            foldTokensSaved: number;
           } => {
             const knownCtx = resolveContextBudget();
             const reserveOut = Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.35));
@@ -3113,7 +3156,11 @@ class ManagedLlamaChatSession implements ChatSessionLike {
               1_024,
               Math.floor(knownCtx * shrinkRatio) - reserveOut,
             );
-            const fit = fitWireMessagesToContext(sourceMessages, activeTools, targetInput);
+            const fit = fitWireMessagesToContext(sourceMessages, activeToolsForStep, targetInput, {
+              preRotCeilingTokens:
+                stepOptions.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+              enableContextFolding: true,
+            });
             const headroom = Math.max(512, knownCtx - fit.estimatedTokens - 256);
             const effectiveMaxTokens = Math.max(512, Math.min(requestedMaxTokens, Math.floor(headroom)));
             return {
@@ -3123,6 +3170,8 @@ class ManagedLlamaChatSession implements ChatSessionLike {
               estimatedTokens: fit.estimatedTokens,
               effectiveMaxTokens,
               knownCtx,
+              folded: fit.folded === true,
+              foldTokensSaved: fit.foldTokensSaved ?? 0,
             };
           };
 
@@ -3132,7 +3181,14 @@ class ManagedLlamaChatSession implements ChatSessionLike {
           let shrinkRatio = 0.9;
           let stepRes: SharedModelStepResult;
           for (;;) {
-            const fitted = buildFittedStep(attemptSource, shrinkRatio);
+            const stabilized = this.kvPrefixStabilizer.stabilize({
+              messages: attemptSource,
+              tools: rawActiveTools,
+              allowTools: req.allowTools,
+              monotonicAppendOnly: stepOptions.monotonicToolPrefix === true,
+              preserveToolsOnWrapUp: stepOptions.preserveToolsOnWrapUp === true,
+            });
+            const fitted = buildFittedStep(stabilized.messages, stabilized.tools, shrinkRatio);
             const effectiveMaxTokens =
               parseRetries > 0
                 ? Math.max(fitted.effectiveMaxTokens, Math.min(4096, Math.max(512, fitted.knownCtx - fitted.estimatedTokens - 256)))
@@ -3142,7 +3198,8 @@ class ManagedLlamaChatSession implements ChatSessionLike {
               stepRes = await this.backend.runChatStep(conn, {
                 model: this.modelId || conn.modelId,
                 messages: fitted.messages,
-                tools: activeTools,
+                tools: stabilized.tools,
+                toolChoice: stabilized.toolChoice,
                 options: { ...stepOptions, maxTokens: effectiveMaxTokens },
                 nameMap,
                 forceDisableThinking: req.disableThinkingForRecovery,
@@ -3155,6 +3212,12 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 contextSize: fitted.knownCtx,
                 contextTrimmed: fitted.trimmed,
                 droppedTurns: fitted.droppedTurns,
+                ...(fitted.folded
+                  ? { contextFolded: true, contextFoldTokensSaved: fitted.foldTokensSaved }
+                  : {}),
+                kvPrefixFingerprint: stabilized.prefixFingerprint,
+                kvStaticPrefixHit: stabilized.staticPrefixHit,
+                kvStepReuseRatio: stabilized.stepReuseRatio,
                 ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
               });
               break;
@@ -3220,6 +3283,28 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
           wire.push({ role: "user", content: wrapUpPrompt });
+        },
+        contextFolding: {
+          tracker: this.foldTracker,
+          preRotCeilingTokens: options.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+          contextLimitTokens: this.learnedContextTokens ?? Math.max(2_048, conn.contextSize),
+          estimateActiveTokens: () => estimateWireTokens(wire, tools),
+          foldWireContext: () => {
+            const folded = foldWireSubTrajectories(wire, {
+              preRotCeilingTokens: options.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+              maxInputTokens: this.learnedContextTokens ?? Math.max(2_048, conn.contextSize),
+              tools,
+            });
+            if (folded.folded) {
+              wire.splice(0, wire.length, ...folded.messages);
+              this.foldTracker.recordExternalFold(folded);
+            }
+            return {
+              folded: folded.folded,
+              tokensSaved: folded.tokensSaved,
+              branchesFolded: folded.branchesFolded,
+            };
+          },
         },
       });
       finalAssistantText = loopResult.text;
@@ -4190,6 +4275,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       model: string;
       messages: readonly WireMessage[];
       tools: readonly unknown[];
+      toolChoice?: "none";
       options: ManagedLlamaSessionPromptOptions;
       nameMap: OpenAiToolNameMap;
       forceDisableThinking?: boolean;
@@ -4251,7 +4337,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
     if (input.tools.length > 0) {
       bodyPayload["tools"] = input.tools;
-      if (input.options.maxParallelFunctionCalls === 1) {
+      if (input.toolChoice === "none") {
+        bodyPayload["tool_choice"] = "none";
+      } else if (input.options.maxParallelFunctionCalls === 1) {
         bodyPayload["parallel_tool_calls"] = false;
       }
     }

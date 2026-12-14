@@ -1,4 +1,9 @@
 import type { ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
+import {
+  ContextFoldTracker,
+  type ContextFoldStats,
+  type FoldBranchRecord,
+} from "./contextFolding.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
 
 /**
@@ -147,6 +152,20 @@ export interface SharedToolLoopOptions {
   ) => void;
   /** Appends the concise tool-free closing wrap-up nudge before the final wrap-up step. */
   appendWrapUpPrompt: (wrapUpPrompt: string) => void;
+  /**
+   * Optional 32K pre-rot Context Folding (`FoldAgent`) hook: tracks `branch` / `fold`
+   * sub-trajectories and triggers structured compression before context rot / truncation.
+   */
+  contextFolding?: {
+    tracker?: ContextFoldTracker;
+    preRotCeilingTokens?: number;
+    contextLimitTokens?: number;
+    estimateActiveTokens?: () => number;
+    foldWireContext?: (reason: "pre-rot" | "branch") =>
+      | { folded: boolean; tokensSaved: number; branchesFolded?: number }
+      | undefined;
+    onFolded?: (record: FoldBranchRecord) => void;
+  };
 }
 
 export interface SharedToolLoopResult {
@@ -156,6 +175,8 @@ export interface SharedToolLoopResult {
   toolStepsExecuted: number;
   usedWrapUp: boolean;
   usedEmptyReplyRecovery: boolean;
+  /** Populated when `contextFolding` was supplied on `SharedToolLoopOptions`. */
+  contextFoldStats?: ContextFoldStats;
 }
 
 /** Validates an optional step-ceiling override, defaulting to `DEFAULT_MAX_TOOL_STEPS` (14). */
@@ -301,6 +322,14 @@ export async function runSharedToolLoop(
   let usedWrapUp = false;
   let usedEmptyReplyRecovery = false;
   let exhaustedToolSteps = false;
+  const foldTracker = options.contextFolding
+    ? (options.contextFolding.tracker ??
+      new ContextFoldTracker({
+        ...(options.contextFolding.preRotCeilingTokens !== undefined
+          ? { preRotCeilingTokens: options.contextFolding.preRotCeilingTokens }
+          : {}),
+      }))
+    : null;
 
   const recordStepText = (stepResult: SharedModelStepResult): void => {
     if (!stepResult.text) return;
@@ -438,6 +467,29 @@ export async function runSharedToolLoop(
 
     options.appendToolTurn(stepResult, executions);
 
+    if (foldTracker && options.contextFolding) {
+      for (const exec of executions) {
+        foldTracker.recordToolExecution({
+          stepIndex: step,
+          toolName: exec.realName,
+          params: exec.params,
+          resultText: exec.resultText,
+          status: exec.status,
+        });
+      }
+      const estimatedTokens = options.contextFolding.estimateActiveTokens?.();
+      if (
+        typeof estimatedTokens === "number" &&
+        foldTracker.shouldAutoFold(estimatedTokens, options.contextFolding.contextLimitTokens)
+      ) {
+        options.contextFolding.foldWireContext?.("pre-rot");
+        const foldedRec = foldTracker.foldActiveBranch({ step });
+        if (foldedRec) {
+          options.contextFolding.onFolded?.(foldedRec);
+        }
+      }
+    }
+
     if (step === maxToolSteps - 1) {
       exhaustedToolSteps = true;
     }
@@ -465,5 +517,6 @@ export async function runSharedToolLoop(
     toolStepsExecuted,
     usedWrapUp,
     usedEmptyReplyRecovery,
+    ...(foldTracker ? { contextFoldStats: foldTracker.getStats() } : {}),
   };
 }

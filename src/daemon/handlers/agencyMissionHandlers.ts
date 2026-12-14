@@ -34,6 +34,14 @@ import {
 } from "../../core/missionPlan.ts";
 import { judgeStep, stepFingerprint } from "../../core/missionRules.ts";
 import type { MissionControl } from "../../core/missions.ts";
+import {
+  createMultiStepPlanConsensusHook,
+  runIsolatedWriteWorker,
+  runScoutBatch,
+  verifyMultiStepPlanConsensus,
+  type ScoutTaskSpec,
+} from "../../core/orchestrationTools.ts";
+import type { PlanCandidate } from "../../core/planConsensus.ts";
 import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import type { PolicyContext } from "../../core/permissions.ts";
@@ -840,7 +848,19 @@ export function createAgencyMissionHandlers(
     };
   }
 
+  function ensurePlanConsensusHookRegistered(): void {
+    const hooks = deps.getEngine()?.hooks?.();
+    if (!hooks) return;
+    if (hooks.list().includes("plan-consensus")) return;
+    hooks.register(
+      createMultiStepPlanConsensusHook({
+        isEnabled: () => deps.config.value.handsOff !== true,
+      }),
+    );
+  }
+
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
+    ensurePlanConsensusHookRegistered();
     return {
       "mission.list": () => ({
         missions: deps.getBoard()?.list() ?? [],
@@ -1254,6 +1274,231 @@ export function createAgencyMissionHandlers(
             ? { expectA11yText: params["expectA11yText"] }
             : {}),
         });
+      },
+      "mission.subworkers.spawnScout": async (params) => {
+        ensurePlanConsensusHookRegistered();
+        if (deps.config.value.handsOff) {
+          throw new Error('Refused spawnScout: "Hands off the controls" is enabled.');
+        }
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const rawTasks = Array.isArray(params["tasks"]) ? params["tasks"] : [];
+        const tasks: ScoutTaskSpec[] = rawTasks
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item, idx) => {
+            const steps = Array.isArray(item["steps"])
+              ? item["steps"]
+                  .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+                  .map((s) => ({
+                    tool: typeof s["tool"] === "string" ? s["tool"].trim() : "",
+                    ...(s["input"] && typeof s["input"] === "object" && !Array.isArray(s["input"])
+                      ? { input: s["input"] as Record<string, unknown> }
+                      : {}),
+                  }))
+                  .filter((s) => s.tool.length > 0)
+              : undefined;
+            return {
+              ...(typeof item["id"] === "string" && item["id"].trim() ? { id: item["id"].trim() } : {}),
+              title:
+                typeof item["title"] === "string" && item["title"].trim()
+                  ? item["title"].trim()
+                  : `Scout ${idx + 1}`,
+              ...(typeof item["tool"] === "string" && item["tool"].trim()
+                ? { tool: item["tool"].trim() }
+                : {}),
+              ...(item["input"] && typeof item["input"] === "object" && !Array.isArray(item["input"])
+                ? { input: item["input"] as Record<string, unknown> }
+                : {}),
+              ...(steps && steps.length > 0 ? { steps } : {}),
+              ...(typeof item["maxToolCalls"] === "number" && Number.isFinite(item["maxToolCalls"])
+                ? { maxToolCalls: Math.trunc(item["maxToolCalls"]) }
+                : {}),
+            };
+          });
+        const parentMissionId =
+          typeof params["parentMissionId"] === "string" && params["parentMissionId"].trim()
+            ? params["parentMissionId"].trim()
+            : undefined;
+        const baseWorkspace = resolve(deps.getWorkspaceDir() || process.cwd());
+        let workspaceDir = baseWorkspace;
+        if (typeof params["workspaceDir"] === "string" && params["workspaceDir"].trim()) {
+          const requestedRaw = params["workspaceDir"].trim();
+          const requested = resolve(baseWorkspace, requestedRaw);
+          const rel = relative(baseWorkspace, requested);
+          let escapes = rel.startsWith("..") || isAbsolute(rel);
+          if (!escapes) {
+            try {
+              const realRel = relative(realpathSync(baseWorkspace), realpathSync(requested));
+              if (realRel.startsWith("..") || isAbsolute(realRel)) escapes = true;
+            } catch {
+              // Non-existent target falls through to scout tool refusal.
+            }
+          }
+          if (escapes) {
+            throw new Error(
+              `Refused spawnScout workspaceDir "${requestedRaw}": must stay inside daemon workspace.`,
+            );
+          }
+          workspaceDir = requested;
+        }
+        return runScoutBatch(missions, {
+          ...(parentMissionId ? { parentMissionId } : {}),
+          tasks,
+          workspaceDir,
+          policyContext: () => ({
+            workspace: workspaceDir,
+            home: deps.getHomeDir() || homedir(),
+            privateDirs: deps.getPrivateDirs(),
+            handsOff: deps.config.value.handsOff,
+            sequenceGuard: deps.sequenceGuard,
+          }),
+        });
+      },
+      "mission.subworkers.metrics": (params) => {
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const parentMissionId =
+          typeof params["parentMissionId"] === "string" && params["parentMissionId"].trim()
+            ? params["parentMissionId"].trim()
+            : undefined;
+        return {
+          ok: true,
+          metrics: missions.getSubWorkerMetrics(),
+          taint: missions.getSubWorkerTaint(parentMissionId),
+        };
+      },
+      "mission.subworkers.abort": (params) => {
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const parentMissionId =
+          typeof params["parentMissionId"] === "string" && params["parentMissionId"].trim()
+            ? params["parentMissionId"].trim()
+            : undefined;
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim()
+            ? params["reason"].trim().slice(0, 120)
+            : "rpc-abort";
+        const report = parentMissionId
+          ? missions.subWorkers.abortForMission(parentMissionId, reason)
+          : missions.abortAllSubWorkers(reason);
+        return { ok: true, report };
+      },
+      "mission.isolatedWorker.spawn": async (params) => {
+        ensurePlanConsensusHookRegistered();
+        if (deps.config.value.handsOff) {
+          throw new Error('Refused isolatedWorker.spawn: "Hands off the controls" is enabled.');
+        }
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const title = typeof params["title"] === "string" ? params["title"].trim() : "";
+        const command = typeof params["command"] === "string" ? params["command"].trim() : "";
+        if (!title || !command) {
+          throw new Error('mission.isolatedWorker.spawn requires "title" and "command".');
+        }
+        const baseWorkspace = resolve(deps.getWorkspaceDir() || process.cwd());
+        let cwd: string | undefined;
+        if (typeof params["cwd"] === "string" && params["cwd"].trim()) {
+          const requestedRaw = params["cwd"].trim();
+          const requested = resolve(baseWorkspace, requestedRaw);
+          const rel = relative(baseWorkspace, requested);
+          let escapes = rel.startsWith("..") || isAbsolute(rel);
+          if (!escapes) {
+            try {
+              const realRel = relative(realpathSync(baseWorkspace), realpathSync(requested));
+              if (realRel.startsWith("..") || isAbsolute(realRel)) escapes = true;
+            } catch {
+              // Non-existent subdir fails in git worktree setup.
+            }
+          }
+          if (escapes) {
+            throw new Error(
+              `Refused isolatedWorker.spawn cwd "${requestedRaw}": must stay inside daemon workspace.`,
+            );
+          }
+          cwd = requested;
+        }
+        return runIsolatedWriteWorker(
+          {
+            missions,
+            leaseGuard: missions.getLeaseGuard(),
+            requireActiveLease: params["requireActiveLease"] === true,
+            workspaceDir: baseWorkspace,
+          },
+          {
+            title,
+            command,
+            ...(typeof params["missionId"] === "string" && params["missionId"].trim()
+              ? { missionId: params["missionId"].trim() }
+              : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(typeof params["baseRef"] === "string" && params["baseRef"].trim()
+              ? { baseRef: params["baseRef"].trim() }
+              : {}),
+            ...(typeof params["leaseEpoch"] === "number" && Number.isFinite(params["leaseEpoch"])
+              ? { leaseEpoch: Math.trunc(params["leaseEpoch"]) }
+              : {}),
+            ...(typeof params["useBubblewrap"] === "boolean"
+              ? { useBubblewrap: params["useBubblewrap"] }
+              : {}),
+            ...(typeof params["requireBubblewrap"] === "boolean"
+              ? { requireBubblewrap: params["requireBubblewrap"] }
+              : {}),
+            ...(typeof params["timeoutMs"] === "number" && Number.isFinite(params["timeoutMs"])
+              ? { timeoutMs: Math.trunc(params["timeoutMs"]) }
+              : {}),
+            ...(typeof params["idempotencyKey"] === "string" && params["idempotencyKey"].trim()
+              ? { idempotencyKey: params["idempotencyKey"].trim() }
+              : {}),
+          },
+        );
+      },
+      "mission.isolatedWorker.diff": async (params) => {
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const missionId =
+          typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
+        if (!missionId) throw new Error('mission.isolatedWorker.diff requires "missionId".');
+        const preview = await missions.inspectWorktreeDiff(missionId);
+        return { ok: true, preview };
+      },
+      "mission.isolatedWorker.cleanup": async (params) => {
+        const missions = deps.getMissions();
+        if (!missions) throw new Error("MissionControl is not initialized.");
+        const missionId =
+          typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
+        if (!missionId) throw new Error('mission.isolatedWorker.cleanup requires "missionId".');
+        const reason =
+          typeof params["reason"] === "string" && params["reason"].trim()
+            ? params["reason"].trim().slice(0, 120)
+            : "rpc-cleanup";
+        return missions.cleanupWorktree(missionId, { reason });
+      },
+      "mission.planConsensus.verify": async (params) => {
+        ensurePlanConsensusHookRegistered();
+        const rawCandidates = Array.isArray(params["candidates"]) ? params["candidates"] : [];
+        const candidates: PlanCandidate[] = rawCandidates
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+          .map((c) => ({
+            commands: Array.isArray(c["commands"])
+              ? c["commands"].filter((cmd): cmd is string => typeof cmd === "string")
+              : [],
+            ...(Array.isArray(c["targetPaths"])
+              ? { targetPaths: c["targetPaths"].filter((p): p is string => typeof p === "string") }
+              : {}),
+            ...(Array.isArray(c["targetControls"])
+              ? {
+                  targetControls: c["targetControls"].filter(
+                    (ctrl): ctrl is string => typeof ctrl === "string",
+                  ),
+                }
+              : {}),
+          }));
+        const minAgreement =
+          typeof params["minAgreement"] === "number" && Number.isFinite(params["minAgreement"])
+            ? Math.max(0.5, Math.min(1, params["minAgreement"]))
+            : 1.0;
+        const verdict = await verifyMultiStepPlanConsensus({ candidates, minAgreement });
+        return { ok: true, verdict };
       },
       "approval.pending": () => ({
         cards: deps.getApprovalDesk()?.allCards() ?? [],
