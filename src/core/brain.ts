@@ -1805,6 +1805,15 @@ export class Brain {
   /** Stops the current reply and drops what the user had queued behind it. Events still get told. */
   interrupt(): void {
     this.dropWaiting((message) => !message.event || message.continuation === true);
+    // A correction of the answer he stopped goes with it, as with an edit: one queued before
+    // the stop (while the answer's hooks still ran) would be a second go after it. That answer
+    // had its turn, so its ticket is not "dropped": it settles as the answer ends, or here when
+    // that answer has already ended.
+    const corrections = this.backlog.filter((message) => message.correction === true);
+    this.backlog = this.backlog.filter((message) => message.correction !== true);
+    for (const { ticket } of corrections) {
+      if (ticket && ticket !== this.currentTicket) ticket.settle("finished");
+    }
     this.denyAllPending();
     // Before the abort, so the hold ends as stopped even when no segment's stop is tied to it.
     this.wordsHold?.settle("aborted");
@@ -3651,12 +3660,15 @@ export class Brain {
                 ) {
                   this.actionsRun += 1;
                   // And it went through: a job "carry on" starts is told so, and does not redo it.
-                  this.untracedRuns.push({
-                    tool: toolName,
-                    result: clipForTrace(withoutSecrets(result)),
-                    outcome: "done",
-                    after: this.tracedCalls.length,
-                  });
+                  // Only while its own answer is the one being written, as for a traced call.
+                  if (this.abort?.signal === signal) {
+                    this.untracedRuns.push({
+                      tool: toolName,
+                      result: clipForTrace(withoutSecrets(result)),
+                      outcome: "done",
+                      after: this.tracedCalls.length,
+                    });
+                  }
                 }
                 if (stoppedUnderIt) {
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, result);
@@ -6017,18 +6029,22 @@ export class Brain {
           by: "her",
         }),
       traced: (call) => {
-        this.tracedCalls.push({
-          ...call,
-          endedAt: Date.now(),
-          // Secrets are taken out of the whole text first, then it is cut short: cut
-          // first, and a secret that straddles the cut would keep its beginning.
-          input: clipForTrace(withoutSecrets(call.input)),
-          // What is never written down is not written here either.
-          result: NEVER_SAVED.has(call.tool) ? "" : clipForTrace(withoutSecrets(call.result)),
-          ...(call.gateReason
-            ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
-            : {}),
-        });
+        // A call outliving its answer belongs to none (8B-1): one that comes back once another
+        // answer is being written (his edit's) is not that answer's call.
+        if (turnStop === undefined || this.abort?.signal === turnStop) {
+          this.tracedCalls.push({
+            ...call,
+            endedAt: Date.now(),
+            // Secrets are taken out of the whole text first, then it is cut short: cut
+            // first, and a secret that straddles the cut would keep its beginning.
+            input: clipForTrace(withoutSecrets(call.input)),
+            // What is never written down is not written here either.
+            result: NEVER_SAVED.has(call.tool) ? "" : clipForTrace(withoutSecrets(call.result)),
+            ...(call.gateReason
+              ? { gateReason: withoutSecrets(call.gateReason).slice(0, 300) }
+              : {}),
+          });
+        }
         // Self-repair hears of it by the tool's name only, never what it was asked or said.
         if (call.outcome === "failed") {
           this.repairHint({ kind: "tool-failed", tool: call.tool }, turnStop);
