@@ -26,6 +26,19 @@ export function stripProsodyMarkers(text: string): string {
     .trim();
 }
 
+/**
+ * A slash-joined run as it is said aloud: a path becomes its last part. The whole run is
+ * matched from its start, so a relative path's first folder is not left in front of the name.
+ * A rooted path, or one of three parts or more, counts as a path; "and/or" and all-number runs
+ * (a date, a fraction) are left as written.
+ */
+function spokenPath(run: string): string {
+  const parts = run.split("/");
+  if (!run.startsWith("/") && parts.length < 3) return run;
+  if (parts.every((part) => /^[\d.]*$/.test(part))) return run;
+  return parts.pop() ?? "";
+}
+
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
   let out = text
     // Fenced code is never read out; inline code keeps its words.
@@ -42,7 +55,7 @@ function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/[*_~|>#]/g, "")
     // File paths are noise aloud; keep the last part, which is usually the name that matters.
-    .replace(/(?:~|\/)[\w.-]*(?:\/[\w.-]+)+/g, (path) => path.split("/").pop() ?? "")
+    .replace(/(?<![\w./-])[\w.-]*(?:\/[\w.-]+)+/g, spokenPath)
     .replace(/\p{Extended_Pictographic}/gu, "")
     .replace(/\s+/g, " ")
     .trim();
