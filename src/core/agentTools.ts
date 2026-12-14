@@ -9,6 +9,12 @@ import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  verifyPostActionHealth,
+  type LoopbackHttpHealthProbe,
+  type MutatingOperationKind,
+  type PostActionHealthReport,
+} from "./coactRouter.ts";
 import { disclosedKindsForTool, type CostAuditInput } from "./costAudit.ts";
 import {
   arrangeWindows,
@@ -86,6 +92,7 @@ import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
+import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -333,6 +340,12 @@ export interface ToolHost {
   dryRunner?: CausalDryRunner;
   /** Optional zero-tool QuarantinedReader used to isolate untrusted web/external content (F6.2). */
   quarantinedReader?: QuarantinedReader;
+  /** Optional verbatim current-turn evidence (user turns + tool outputs) for H1.2 write-time memory entailment. */
+  turnEvidenceText?: () => string | null;
+  /** Optional loopback HTTP health probes checked by CoAct-1 `verifyPostActionHealth` after mutating commands. */
+  postActionHealthProbes?: () => readonly LoopbackHttpHealthProbe[] | null;
+  /** Optional observer notified with each post-action health verification report. */
+  onPostActionHealth?: (report: PostActionHealthReport) => void;
   /** Consumes one invocation from a matched CapabilityGrant immediately prior to live execution (F6.1). */
   consumeGrant?(grantId: string): boolean;
   /** Captures a pre-mutation filesystem snapshot before write_file / mutating run_command (F6.3). */
@@ -681,6 +694,21 @@ function gate<Input>(
           return ENOUGH_SEARCHING;
         }
       }
+      const carePreExec =
+        toolName === TOOLS.runCommand &&
+        typeof input === "object" &&
+        input !== null &&
+        typeof (input as Record<string, unknown>)["command"] === "string"
+          ? verifyShellCommandPreExec((input as Record<string, unknown>)["command"] as string)
+          : null;
+      if (carePreExec && carePreExec.verdict === "block" && !isDryRun) {
+        audit(
+          "refused",
+          "refused",
+          `CARE pre-exec blocked (${carePreExec.riskFlags.join(", ")})`,
+        );
+        return `That failed: blocked by CARE pre-execution safety verifier (${carePreExec.riskFlags.join(", ")}) before shell execution.`;
+      }
       const verdict = await toolVerdict(toolName, input, policySnapshot);
       if (verdict.decision === "ask") {
         const summary = verdict.summary ?? describeRequest(toolName, input, policySnapshot.workspace);
@@ -721,9 +749,16 @@ function gate<Input>(
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
+        const careHintsNote =
+          carePreExec && carePreExec.affectedServiceHints.length > 0
+            ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
+            : null;
         const allowed = await host.ask({
           ...summary,
-          note: [previewNote, summary.note, verdict.reason].filter(Boolean).join("\n") || null,
+          note:
+            [previewNote, careHintsNote, summary.note, verdict.reason]
+              .filter(Boolean)
+              .join("\n") || null,
           sensitive: verdict.sensitive,
           risk,
           actionPreview,
@@ -954,6 +989,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.runCommand,
         (input) => input.why || "Running a command",
         async (input) => {
+          const care = verifyShellCommandPreExec(input.command);
+          if (care.verdict === "block") {
+            return `That failed: blocked by CARE pre-execution safety verifier (${care.riskFlags.join(", ")}) before shell execution.`;
+          }
           const policy = host.policy();
           if (policy.workspace) {
             await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
@@ -1072,6 +1111,28 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             ? "It was stopped after running too long."
             : `Exit code ${result.exitCode ?? "unknown"}${result.exitCode === 0 ? " (success)" : " (failed)"}.`;
           const warnings = [undoWarning, partialSnapWarning].filter(Boolean);
+          if (care.affectedServiceHints.length > 0) {
+            warnings.push(`CARE service warning: ${care.affectedServiceHints.join(" ")}`);
+          }
+          const healthProbes = !effect.onlyLooks ? (host.postActionHealthProbes?.() ?? null) : null;
+          if (healthProbes && healthProbes.length > 0) {
+            const opKind: MutatingOperationKind = care.riskFlags.some((f) =>
+              f.startsWith("runtime_cache_wipe:"),
+            )
+              ? "cache_purge"
+              : /\b(?:uninstall|purge|remove)\b/i.test(input.command)
+                ? "package_remove"
+                : /\b(?:rm|rmdir|clean)\b/i.test(input.command)
+                  ? "cleanup"
+                  : "file_mutation";
+            const healthReport = await verifyPostActionHealth({
+              operationKind: opKind,
+              operationSummary: input.command.slice(0, 200),
+              httpProbes: healthProbes,
+            });
+            host.onPostActionHealth?.(healthReport);
+            warnings.push(healthReport.summary);
+          }
           const body = result.output || "(no output)";
           return warnings.length > 0
             ? `${status}\n${body}\n${warnings.join("\n")}`
@@ -1366,10 +1427,35 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.remember,
         () => "Making a note",
         async (input) => {
+          const localOnly = host.localOnlyRead?.() ?? null;
+          const verbatimEvidence = host.turnEvidenceText?.();
+          if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
+            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence);
+            const isTaintedTurn =
+              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+            const explicitRememberAsk =
+              !isTaintedTurn &&
+              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(verbatimEvidence);
+            const sentenceGrounded =
+              entailment.missingNumbers.length === 0 &&
+              (entailment.entailed || entailment.overlapRatio >= 0.4 || explicitRememberAsk);
+            if (!sentenceGrounded) {
+              const normalizedCand = input.text.trim().toLowerCase();
+              const alreadyStored = host.memory
+                .allHistory()
+                .some((existing) => existing.text.trim().toLowerCase() === normalizedCand);
+              if (!alreadyStored) {
+                const detail =
+                  entailment.missingNumbers.length > 0
+                    ? `unverified numbers: ${entailment.missingNumbers.join(", ")}`
+                    : `overlap ${Math.round(entailment.overlapRatio * 100)}% < 40%`;
+                return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
+              }
+            }
+          }
           // After reading local-only data (a connector, an imported skill) the note may hold
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
           // standing instructions, and goes when that connector's data is purged.
-          const localOnly = host.localOnlyRead?.() ?? null;
           const connectorKinds = [
             ...new Set(
               (localOnly ?? [])

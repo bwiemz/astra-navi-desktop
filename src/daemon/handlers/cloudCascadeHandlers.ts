@@ -49,8 +49,12 @@ import {
   type HybridPipelineRequest,
   type HybridPipelineResult,
 } from "../../core/hybridPipeline.ts";
-import { LlamaRpcTunnelManager } from "../../core/llamaRpcTunnel.ts";
 import {
+  LlamaRpcDistributedFabric,
+  LlamaRpcTunnelManager,
+} from "../../core/llamaRpcTunnel.ts";
+import {
+  extractExtendedManagedLlamaConfig,
   ManagedLlamaServerBackend,
   resolveManagedLlamaAutoConfig,
 } from "../../core/llamaServerBackend.ts";
@@ -233,6 +237,7 @@ export interface CloudCascadeController {
   ): Promise<HelperModelStatus[]>;
   noteHelperModelsNeeded(what: string, keys: readonly HelperModelKey[]): void;
   getSdftEpochManager(): SdftEpochManager;
+  getDistributedFabric(): LlamaRpcDistributedFabric | null;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
@@ -241,6 +246,7 @@ export function createCloudCascadeHandlers(
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
+  let distributedFabric: LlamaRpcDistributedFabric | null = null;
   let sdftEpochManager: SdftEpochManager | null = null;
   let sdftEpochStoreRef: EncryptedStore | null = null;
   const getSdftEpochManager = (): SdftEpochManager => {
@@ -293,6 +299,7 @@ export function createCloudCascadeHandlers(
     const modelRouter = deps.getModelRouter();
     const engine = deps.getEngine();
     if (!modelRouter || !engine) return;
+    deps.getResourceGovernor()?.admitDefaultSentinels();
     const managedCfg = cfg.inference.managedLlamaServer;
     const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
     const autoBrainModelPath = activeBrainMeta
@@ -300,7 +307,7 @@ export function createCloudCascadeHandlers(
       : null;
     const extraManagedBinDirs = [join(deps.dataPath, "bin"), "/usr/local/lib/ollama", "/usr/lib/ollama"];
     const autoDecision = resolveManagedLlamaAutoConfig({
-      localEngine: cfg.inference.localEngine ?? "auto",
+      localEngine: cfg.inference.localEngine,
       managedEnabled: managedCfg?.enabled,
       configuredModelPath: managedCfg?.modelPath,
       activeBrainModelPath: autoBrainModelPath,
@@ -315,7 +322,14 @@ export function createCloudCascadeHandlers(
       } else if (configuredRpcTunnels.length === 0 && rpcTunnelManager) {
         const prevRpc = rpcTunnelManager;
         rpcTunnelManager = null;
+        distributedFabric = null;
         void prevRpc.killAll("rpc-tunnels-cleared").catch(() => undefined);
+      }
+      if (rpcTunnelManager && configuredRpcTunnels.length > 0) {
+        distributedFabric = new LlamaRpcDistributedFabric({
+          manager: rpcTunnelManager,
+          tunnels: configuredRpcTunnels,
+        });
       }
       if (managedLlamaServer && hadRpcManager !== (rpcTunnelManager !== null)) {
         const prev = managedLlamaServer;
@@ -327,15 +341,21 @@ export function createCloudCascadeHandlers(
         managedLlamaServer = new ManagedLlamaServerBackend({
           config: () => {
             const cur = deps.config.value.inference.managedLlamaServer;
+            const localEngine = deps.config.value.inference.localEngine;
             const curBrainMeta = BRAIN_MODELS[deps.config.value.brain as keyof typeof BRAIN_MODELS];
             const fallbackPath = curBrainMeta
               ? join(modelsDir(deps.dataPath), curBrainMeta.fileName)
               : "";
             const effectiveModelPath = (cur?.modelPath ?? "").trim() || fallbackPath;
+            const enabled =
+              localEngine === "node-llama-cpp"
+                ? false
+                : cur?.enabled === true ||
+                  localEngine === "llama-server" ||
+                  localEngine === "auto" ||
+                  (localEngine === undefined && cur?.enabled !== false);
             return {
-              enabled:
-                cur?.enabled === true ||
-                (cur?.enabled !== false && deps.config.value.inference.localEngine !== "node-llama-cpp"),
+              enabled,
               modelPath: effectiveModelPath,
               ...(cur?.modelId?.trim() ? { modelId: cur.modelId.trim() } : {}),
               mmprojPath: cur?.mmprojPath?.trim() || null,
@@ -345,6 +365,10 @@ export function createCloudCascadeHandlers(
               enableMtp: cur?.enableMtp === true,
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
               parallelSlots: cur?.parallelSlots ?? 2,
+              ...extractExtendedManagedLlamaConfig(
+                cur,
+                (deps.config.value as Record<string, unknown>)["strictVerifiedMode"],
+              ),
               ...(cur?.rpcTunnels && cur.rpcTunnels.length > 0
                 ? { rpcTunnels: cur.rpcTunnels }
                 : {}),
@@ -355,6 +379,19 @@ export function createCloudCascadeHandlers(
               handsOff: deps.config.value.handsOff === true,
               dataDir: deps.dataPath,
             };
+          },
+          resolveActiveLora: async () => {
+            try {
+              const active = await getSdftEpochManager().getActiveEpoch();
+              if (!active?.adapterPath) return null;
+              return {
+                adapterPath: active.adapterPath,
+                adapterSha256: active.adapterSha256,
+                epochId: active.epochId,
+              };
+            } catch {
+              return null;
+            }
           },
           extraBinDirs: extraManagedBinDirs,
           idleUnloadMs:
@@ -379,6 +416,7 @@ export function createCloudCascadeHandlers(
       if (rpcTunnelManager) {
         const prevRpc = rpcTunnelManager;
         rpcTunnelManager = null;
+        distributedFabric = null;
         void prevRpc.killAll("managed-llama-disabled").catch(() => undefined);
       }
       modelRouter.registerProvider(new LocalLlamaAdapter(engine.createLocalLlamaBridge(), cfg.brain));
@@ -1608,14 +1646,24 @@ export function createCloudCascadeHandlers(
             : typeof params["epochId"] === "string" && params["epochId"].trim()
               ? params["epochId"].trim()
               : undefined;
-        return mgr.rollback(target);
+        const result = await mgr.rollback(target);
+        if (managedLlamaServer?.getActiveLoraPath()) {
+          await managedLlamaServer.stop().catch(() => undefined);
+        }
+        return result;
       },
+      "inference.fabric.status": () => ({
+        configured: distributedFabric !== null,
+        fabric: distributedFabric?.status() ?? null,
+        sentinelPlane: deps.getResourceGovernor()?.getSentinelPlaneSnapshot() ?? null,
+      }),
     };
   }
 
   async function disposeManagedLlamaServer(): Promise<void> {
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
+    distributedFabric = null;
     if (rpcTunnelManager) {
       const prevRpc = rpcTunnelManager;
       rpcTunnelManager = null;
@@ -1626,6 +1674,7 @@ export function createCloudCascadeHandlers(
   return {
     getManagedLlamaServer: () => managedLlamaServer,
     getRpcTunnelManager: () => rpcTunnelManager,
+    getDistributedFabric: () => distributedFabric,
     disposeManagedLlamaServer,
     registerProvidersFromConfig,
     getEffectiveInferenceLocality,

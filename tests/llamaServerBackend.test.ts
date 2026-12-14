@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -13,9 +14,11 @@ import {
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   ESTIMATED_UNIFIED_CUDA_SAVED_MB,
+  extractExtendedManagedLlamaConfig,
   LOOPBACK_LLAMA_HOST,
   ManagedLlamaServerBackend,
   parseLlamaServerHelpOutput,
+  resolveManagedLlamaAutoConfig,
   StreamingThinkStripper,
   stripThinkingBlocks,
 } from "../src/core/llamaServerBackend.ts";
@@ -388,5 +391,179 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     });
     expect(builtLegacy.args).toContain("--reasoning-budget");
     expect(builtLegacy.args).not.toContain("--reasoning-budget-message");
+  });
+
+  it("auto-promotes llama-server when localEngine is auto or llama-server even with default managedEnabled=false", () => {
+    // Regression guard: Zod default `managedLlamaServer.enabled: false` MUST NOT defeat explicit
+    // `localEngine: "auto"` or `"llama-server"` when both binary and GGUF exist on disk.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "auto",
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: (p) => p === "/models/Qwen3.5-9B-Q4_K_M.gguf",
+      }).useManagedLlama,
+    ).toBe(true);
+
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "llama-server",
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: (p) => p === "/models/Qwen3.5-9B-Q4_K_M.gguf",
+      }).useManagedLlama,
+    ).toBe(true);
+
+    // Explicit `node-llama-cpp` pin ALWAYS overrides even if `managedEnabled: true`.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "node-llama-cpp",
+        managedEnabled: true,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+
+    // Legacy config with `localEngine: undefined` and explicit `managedEnabled: false` stays on node-llama-cpp.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: undefined,
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+
+    const ext = extractExtendedManagedLlamaConfig(
+      {
+        speculativeMode: "eagle3",
+        draftModelPath: "/models/draft.gguf",
+        preferTurboQuant: true,
+        preferExpectedAttention: true,
+        asymmetricKv: true,
+        kvCacheKeyPrecision: "q8_0",
+        kvCacheValuePrecision: "q4_0",
+      },
+      { enabled: true, enableHiddenStateProbe: true },
+    );
+    expect(ext).toEqual({
+      speculativeMode: "eagle3",
+      draftModelPath: "/models/draft.gguf",
+      preferTurboQuant: true,
+      preferExpectedAttention: true,
+      asymmetricKv: true,
+      kvCacheKeyPrecision: "q8_0",
+      kvCacheValuePrecision: "q4_0",
+      enableHiddenStateProbe: true,
+    });
+  });
+
+  it("verifies active SDFT LoRA SHA-256, passes --lora on spawn, fails closed on tampered adapter, and scopes loopback probe fetch", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, "llama-server");
+    const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
+    const loraFile = join(dir, "sdft-epoch-1.gguf");
+    await writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(fakeModel, "GGUF-base", "utf8");
+    await writeFile(loraFile, "GGUF-sdft-lora-v1", "utf8");
+    const goodSha = createHash("sha256").update("GGUF-sdft-lora-v1").digest("hex");
+
+    // Reject flag-injection path in arg builder
+    expect(() =>
+      buildManagedLlamaServerArgs({
+        config: { enabled: true, modelPath: fakeModel, loraPath: "--evil-flag" },
+        port: 18099,
+        apiKey: "tok",
+      }),
+    ).toThrow(/invalid adapter path/i);
+
+    let activeLoraSpec: { adapterPath: string; adapterSha256: string } | null = {
+      adapterPath: loraFile,
+      adapterSha256: goodSha,
+    };
+    const spawnCalls: string[][] = [];
+    let seenAuthHeader = "";
+    const httpSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/v1/probe/hidden-state") {
+        seenAuthHeader = String(req.headers["authorization"] ?? "");
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "Hello from LoRA!" } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const srv = { port: (httpSrv.address() as AddressInfo).port };
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({
+        enabled: true,
+        binaryPath: fakeBin,
+        modelPath: fakeModel,
+        modelId: "qwen3.5-9b",
+      }),
+      resolveActiveLora: () => activeLoraSpec,
+      probeCapabilities: async (bin) =>
+        parseLlamaServerHelpOutput("  --lora FILE\n  --jinja\n  -fa\n  -ctk\n  -ctv\n", bin, 1),
+      allocatePort: async () => srv.port,
+      spawnImpl: (_cmd, args) => {
+        spawnCalls.push([...args]);
+        return new FakeChildProcess() as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => backend.dispose());
+
+    // 1. Valid SHA-256 -> --lora passed cleanly
+    const r1 = await backend.complete({
+      taskId: "default",
+      dataClassification: "local-only",
+      modelId: "qwen3.5-9b",
+      messages: [{ role: "user", content: "Hi" }],
+    });
+    expect(r1.text).toContain("Hello from LoRA!");
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]).toContain("--lora");
+    expect(spawnCalls[0]?.[spawnCalls[0].indexOf("--lora") + 1]).toBe(loraFile);
+    expect(backend.getActiveLoraPath()).toBe(loraFile);
+    expect(backend.status().activeLoraPath).toBe(loraFile);
+
+    // Loopback probe fetch injects private bearer token strictly for /v1/probe/hidden-state
+    const probeCfg = backend.createLoopbackProbeClientConfig();
+    if (!probeCfg) throw new Error("Expected loopback probe client config");
+    expect(probeCfg.baseUrl).toBe(`http://127.0.0.1:${srv.port}`);
+    const probeResp = await probeCfg.fetchImpl(`${probeCfg.baseUrl}/v1/probe/hidden-state`);
+    expect(probeResp.status).toBe(404);
+    expect(seenAuthHeader).toMatch(/^Bearer [0-9a-f]{64}$/);
+    await expect(probeCfg.fetchImpl(`${probeCfg.baseUrl}/v1/chat/completions`)).rejects.toThrow(
+      /outside loopback hidden-state endpoint/i,
+    );
+
+    // 2. Tampered SHA-256 -> fails closed to base weights without crashing chat!
+    activeLoraSpec = { adapterPath: loraFile, adapterSha256: "0".repeat(64) };
+    await backend.complete({
+      taskId: "default",
+      dataClassification: "local-only",
+      modelId: "qwen3.5-9b",
+      messages: [{ role: "user", content: "Second turn" }],
+    });
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1]).not.toContain("--lora");
+    expect(backend.getActiveLoraPath()).toBeNull();
+    expect(backend.status().lastError).toMatch(/SHA-256 mismatch/i);
   });
 });

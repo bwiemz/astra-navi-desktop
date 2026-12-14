@@ -269,6 +269,12 @@ export interface VerifiedToolReceipt {
   receiptHashSha256: string;
 }
 
+/** Structured BrainEvent payload emitted decoupled from free-form LLM prose (`H1.2`). */
+export type ToolReceiptsBrainEvent = {
+  type: "tool-receipts";
+  receipts: VerifiedToolReceipt[];
+};
+
 function sha256Hex(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }

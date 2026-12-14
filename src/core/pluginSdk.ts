@@ -563,6 +563,18 @@ export async function verifyPluginBundle(options: {
       return { ok: false, reason: wasmCheck.reason };
     }
   }
+  if (parsed.data.verificationEnvelope) {
+    const confinement = verifyPluginEnvelopeConfinement(
+      parsed.data.permissions,
+      parsed.data.verificationEnvelope,
+    );
+    if (!confinement.confined) {
+      return {
+        ok: false,
+        reason: `Plugin formal verificationEnvelope confinement breach: ${confinement.violations[0] ?? "unconfined policy IR"}`,
+      };
+    }
+  }
   if (parsed.data.evalCases && parsed.data.evalCases.length > 0 && options.evalContext) {
     const evalRes = await runPluginBundledEvals(parsed.data, options.evalContext);
     if (!evalRes.ok) {
@@ -750,6 +762,37 @@ export class PluginRegistry {
         verdict: null,
         reason: `Plugin "${pluginId}" is not registered.`,
       };
+    }
+    if (plugin.verificationEnvelope) {
+      const confinement = verifyPluginEnvelopeConfinement(
+        plugin.permissions,
+        plugin.verificationEnvelope,
+      );
+      if (!confinement.confined) {
+        return {
+          allowed: false,
+          verdict: null,
+          reason: `Plugin "${pluginId}" failed Progent verificationEnvelope confinement: ${confinement.violations[0] ?? "confinement breach"}`,
+        };
+      }
+      if (!plugin.verificationEnvelope.policyIr.allowedCapabilities.includes(requiredScope)) {
+        return {
+          allowed: false,
+          verdict: null,
+          reason: `Plugin "${pluginId}" verificationEnvelope does not grant capability "${requiredScope}".`,
+        };
+      }
+      if (
+        context.readOutsideText === true &&
+        (requiredScope === "read_web" || requiredScope === "connect_mcp") &&
+        !plugin.verificationEnvelope.policyIr.allowNetworkEgress
+      ) {
+        return {
+          allowed: false,
+          verdict: null,
+          reason: `Plugin "${pluginId}" verificationEnvelope blocks tainted network egress.`,
+        };
+      }
     }
     const evaluated = await evaluateManifestToolAuthorization(plugin, toolName, input, context, {
       requiredScope,
