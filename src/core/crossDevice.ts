@@ -1446,6 +1446,8 @@ export function createDaemonCommandHandlers(
     if (!accepted) {
       throw new Error("She already has a few messages waiting. Give her a moment.");
     }
+    // His phone turn reached the brain: a "make that fifteen" after it is not about her timer.
+    if (!brain.isDryRunMode()) daemon.getFastFollowUps()?.clear();
     return {
       accepted: true,
       queued: true,

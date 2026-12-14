@@ -78,6 +78,7 @@ import { LocalEngine, type EngineStatus } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
+import { FastFollowUps } from "../core/fastFollowUps.ts";
 import { FastVoiceTimerManager, warmFastVoiceEarcons, type FastVoiceAudioFrame, type FastVoiceCommandResult, type FastVoiceLatencyTelemetry } from "../core/fastVoiceCommands.ts";
 import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
@@ -669,6 +670,7 @@ export class AstraDaemon {
   private board: MissionBoard | null = null;
   private missionInbox: MissionInboxStore | null = null;
   private fastVoiceTimers: FastVoiceTimerManager | null = null;
+  private fastFollowUps: FastFollowUps | null = null;
   private semanticResolver: SemanticResolver | null = null;
   private guidedCoach: GuidedCoach | null = null;
   private spatialBinder: SpatialContextBinder | null = null;
@@ -920,6 +922,7 @@ export class AstraDaemon {
       getSpatialBinder: () => this.spatialBinder,
       sendChat: (input, onEvent) => this.sendChat(input, onEvent),
       handleFastVoiceUtterance: (text, options) => this.handleFastVoiceUtterance(text, options),
+      clearFastFollowUps: () => this.fastFollowUps?.clear(),
     });
     this.buildWatch = createBuildWatchHandlers({
       dataPath: this.dataPath,
@@ -942,6 +945,7 @@ export class AstraDaemon {
       hearingOverrides: this.options.hearingOverrides,
       getBrain: () => this.brain,
       getFastVoiceTimers: () => this.fastVoiceTimers,
+      getFastFollowUps: () => this.fastFollowUps,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
       getBuildWatch: () => this.buildWatch.supervisor(),
@@ -1410,6 +1414,9 @@ export class AstraDaemon {
   }
   getFastVoiceTimers(): FastVoiceTimerManager | null {
     return this.fastVoiceTimers;
+  }
+  getFastFollowUps(): FastFollowUps | null {
+    return this.fastFollowUps;
   }
   getFastVoiceTelemetry(): readonly FastVoiceLatencyTelemetry[] {
     return this.voiceAudio.getFastVoiceTelemetry();
@@ -3321,6 +3328,8 @@ export class AstraDaemon {
       },
     });
     await this.fastVoiceTimers.start();
+    // One memory of her last fast timer action for every route: a phone timer is edited at the PC.
+    this.fastFollowUps = new FastFollowUps();
     await this.buildWatch.start();
     warmFastVoiceEarcons();
 
@@ -3365,13 +3374,17 @@ export class AstraDaemon {
           ...(seen ? { seenOnScreen: [seen] } : {}),
           text,
         }),
-      onAwayMessage: (text, device, options) =>
-        takeAwayMessage(
+      onAwayMessage: (text, device, options) => {
+        const taken = takeAwayMessage(
           this.brain,
           text,
           () => this.uiBridge.onVoiceSpeak?.(text, device.name),
           options,
-        ),
+        );
+        // His phone turn reached the brain (no fast command took it): the memory no longer follows.
+        if (taken && this.brain?.isDryRunMode() !== true) this.fastFollowUps?.clear();
+        return taken;
+      },
       onAwayStop: () => {
         this.uiBridge.onAwayStop?.();
         this.brain?.interrupt();
@@ -4880,7 +4893,7 @@ export class AstraDaemon {
       typeof params.taskId === "string" && params.taskId.trim() ? params.taskId.trim() : "default";
     // Resolve preview / dry-run mode BEFORE fast voice dispatch or any action runs.
     const dryRun = params.dryRun === true || this.brain.isDryRunMode();
-    if (params.spoken === true) {
+    if (params.spoken === true && params.fastPathTried !== true) {
       const fast = await answerFastVoiceFirst(
         (utterance, options) => this.handleFastVoiceUtterance(utterance, options),
         { text, away: params.away === true, dryRun },
@@ -5070,6 +5083,9 @@ export class AstraDaemon {
       if (params.signal?.aborted) throw new Error("Stopped before the turn began.");
       this.brainEventListeners.add(listener);
       try {
+        // His words go to the brain, so a "make that fifteen" after them is not about her timer. A
+        // queued job's turn (`queue`, `queue:<id>`) is one the queue started, not his words now.
+        if (!dryRun && !/^queue(?::|$)/.test(taskId)) this.fastFollowUps?.clear();
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
           ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),

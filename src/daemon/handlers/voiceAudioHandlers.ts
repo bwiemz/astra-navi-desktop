@@ -3,6 +3,7 @@ import type { DesktopApp } from "../../core/apps.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { BuildWatchSupervisor } from "../../core/buildWatchSupervisor.ts";
 import type { ConfigStore } from "../../core/config.ts";
+import type { FastFollowUps } from "../../core/fastFollowUps.ts";
 import {
   tryHandleFastVoiceCommand,
   type FastVoiceAudioFrame,
@@ -66,6 +67,8 @@ export interface VoiceAudioHandlerDeps {
   };
   getBrain: () => Brain | null;
   getFastVoiceTimers: () => FastVoiceTimerManager | null;
+  /** The daemon's one memory of her last fast timer action, shared by every route here. */
+  getFastFollowUps: () => FastFollowUps | null;
   getMissionInbox: () => MissionInboxStore | null;
   getGameWatch: () => GameWatch | null;
   getBuildWatch: () => BuildWatchSupervisor | null;
@@ -219,6 +222,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       ...(deps.setHandsOff ? { setHandsOff: (enabled) => deps.setHandsOff?.(enabled) } : {}),
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
       timers: deps.getFastVoiceTimers(),
+      followUps: deps.getFastFollowUps(),
       missionInbox: deps.getMissionInbox(),
       gameWatch: deps.getGameWatch(),
       buildWatch: deps.getBuildWatch(),
