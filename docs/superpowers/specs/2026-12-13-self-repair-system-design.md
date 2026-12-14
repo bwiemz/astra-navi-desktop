@@ -710,7 +710,8 @@ From the fix wave (after the final review):
   stop as well. A check past its own limit is treated the same. A rebuild that waits for its part to fall quiet
   waits at most 5 min. A part still in use then is not cut off: the step is skipped. At the gate, a use is waited out
   for 5 min, and her brain's turn for up to an hour, as long as a load that downloads her brain (a turn may do that,
-  and a long tool loop runs for minutes). A use is proof the part works (§5.3), so once the part was in use it is
+  and a long tool loop runs for minutes). A hold or a use is waited out without the host's GPU lock, so its other GPU
+  repairs go ahead meanwhile; under the lock the gates are read again, and a use that starts then gives it back. A use is proof the part works (§5.3), so once the part was in use it is
   probed again before the step: if it reads well, the job stops with no report and no give-up ("It was no longer
   broken, so no fix was needed."); her brain reads well after a good turn. Only a part still broken when the gate's
   wait runs out ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card

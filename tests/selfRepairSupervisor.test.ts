@@ -1052,6 +1052,71 @@ describe("a stopped or timed-out step lets the GPU lock go, and is asked to stop
     expect(await job).toBe("gave_up");
   });
 
+  it("a brain job waiting behind a long turn holds no GPU lock: a voice GPU repair on the host runs meanwhile (NB-F1)", async () => {
+    const { sup, clock } = setup();
+    let turn = true;
+    let reloaded = false;
+    const brain = makeTarget(
+      [
+        fix("reload", { gpu: true }, () => {
+          reloaded = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    brain.inUse = () => turn;
+    brain.inUseCapMs = 60 * 60_000;
+    brain.probe = () => Promise.resolve({ state: "broken", errorClass: "load" });
+    sup.addTarget(brain);
+    const later = laterGpuPart(clock);
+    sup.addTarget(later);
+    const job = sup.runJob("brain", SIG, "h");
+    await clock.advance(60_000);
+    expect(await drive(clock, sup.runJob("voice:daemon", VOICE_SIG, "h"))).toBe("fixed");
+    expect(later.ranAt).not.toBeNull();
+    expect(reloaded).toBe(false);
+    // The turn ends and the brain still reads broken: its job takes the lock and runs its fix.
+    turn = false;
+    expect(await drive(clock, job)).toBe("fixed");
+    expect(reloaded).toBe(true);
+  });
+
+  it("a use that starts while the job waits under the lock for a free card gives the lock back (NB-F1)", async () => {
+    let free = false;
+    const { sup, clock } = setup({ over: { gpuFree: () => free } });
+    let turn = false;
+    let reloaded = false;
+    const brain = makeTarget(
+      [
+        fix("reload", { gpu: true }, () => {
+          reloaded = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    brain.inUse = () => turn;
+    brain.inUseCapMs = 60 * 60_000;
+    brain.probe = () => Promise.resolve({ state: "broken", errorClass: "load" });
+    sup.addTarget(brain);
+    const later = laterGpuPart(clock);
+    sup.addTarget(later);
+    // The brain's job takes the lock and waits for the card (a game is on it).
+    const job = sup.runJob("brain", SIG, "h");
+    await clock.advance(30_000);
+    // A turn begins, then the card comes free: the voice repair gets the lock, not the brain.
+    turn = true;
+    await clock.advance(GATE_RECHECK_MS);
+    const other = sup.runJob("voice:daemon", VOICE_SIG, "h");
+    free = true;
+    expect(await drive(clock, other)).toBe("fixed");
+    expect(reloaded).toBe(false);
+    turn = false;
+    expect(await drive(clock, job)).toBe("fixed");
+    expect(reloaded).toBe(true);
+  });
+
   it("a step that honours its signal stops at the limit, and the next step runs at once", async () => {
     const { sup, clock, journal } = setup();
     const t = makeTarget(

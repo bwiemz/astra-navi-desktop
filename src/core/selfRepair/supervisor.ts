@@ -606,12 +606,12 @@ export class RepairSupervisor {
   ): Promise<GateLease | null | "in-use"> {
     const { clock } = this.opts;
     const capMs = target.inUseCapMs ?? IN_USE_WAIT_CAP_MS;
+    // Kept across every pass below, so the NB3 probe and the in-use cap see the whole wait.
     let busySince: number | null = null;
     let busyTooLong = false;
     let wasInUse = false;
-    // One predicate, re-checked together, so a hold or a use that starts during a long GPU wait
-    // still stops the step.
-    const ready = async (): Promise<boolean> => {
+    /** No hold and no use, or a use past its cap (which ends the wait). */
+    const quiet = (): boolean => {
       if (target.voiceOrHearing === true && this.isHeldNow()) return false;
       if (step.checkInUse && target.inUse?.() === true) {
         wasInUse = true;
@@ -622,23 +622,51 @@ export class RepairSupervisor {
         return true;
       }
       busySince = null;
-      return step.gpu ? await this.opts.gpuFree() : true;
+      return true;
     };
     if (!step.gpu) {
-      if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) return null;
+      if (!(await waitUntil(quiet, clock, signal, GATE_RECHECK_MS))) return null;
       return busyTooLong ? "in-use" : { release: () => undefined, handedOff: false, wasInUse };
     }
-    const release = await this.gpu.acquire(signal);
-    if (release === null) return null;
-    if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) {
+    // A hold or a use is waited out without the GPU lock (NB-F1): a job waiting behind a long turn
+    // must not keep the host's other GPU repairs waiting. Under the lock the whole check runs again,
+    // so a hold or a use that starts during a long GPU wait still stops the step.
+    for (;;) {
+      if (!(await waitUntil(quiet, clock, signal, GATE_RECHECK_MS))) return null;
+      if (busyTooLong) return "in-use";
+      const release = await this.gpu.acquire(signal);
+      if (release === null) return null;
+      const underLock = await this.untilCardFree(quiet, signal);
+      if (underLock === "go" && !busyTooLong) return { release, handedOff: false, wasInUse };
       release();
-      return null;
+      if (underLock === null) return null;
+      if (busyTooLong) return "in-use";
+      // In use or held again: the lock goes back, and the wait starts over without it.
     }
-    if (busyTooLong) {
-      release();
-      return "in-use";
+  }
+
+  /**
+   * Under the GPU lock: waits for a free card while the part stays quiet. "go" when the card is
+   * free (or the part's use ran past its cap), "again" when the part is in use or held again,
+   * null when the job's signal aborted.
+   */
+  private async untilCardFree(
+    quiet: () => boolean,
+    signal: AbortSignal,
+  ): Promise<"go" | "again" | null> {
+    for (;;) {
+      if (signal.aborted) return null;
+      if (!quiet()) return "again";
+      let free = false;
+      try {
+        free = await this.opts.gpuFree();
+      } catch {
+        // An unanswered read is a busy card, as the gates have always taken it.
+      }
+      if (signal.aborted) return null;
+      if (free) return "go";
+      await this.opts.clock.sleep(GATE_RECHECK_MS, signal);
     }
-    return { release, handedOff: false, wasInUse };
   }
 
   /**
