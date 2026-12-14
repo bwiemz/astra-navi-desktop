@@ -1,5 +1,6 @@
 /** Shared types for her own-code fixes. Each task of the plan adds its types here. */
 import type { ErrorName } from "../signature.ts";
+import type { CheckName } from "./checks.ts";
 
 /** The commit a fix is built on; `branch: null` means HEAD was detached. */
 export type BaseStamp = { commit: string; branch: string | null };
@@ -20,3 +21,37 @@ export type CodeFault = {
 
 /** The stage a try failed at. */
 export type TryStage = "brain" | "isolate" | "patch" | "verify";
+
+/**
+ * The brain her code fixes ask. Each call gets one JSON answer under the call's schema, token cap
+ * and signal. It lives here, not in tryRunner.ts, so the brain host need not import the try.
+ */
+export interface FixBrain {
+  readonly label: string;
+  ask(req: {
+    system: string;
+    user: string;
+    schema: Record<string, unknown>;
+    maxTokens: number;
+    signal: AbortSignal;
+  }): Promise<string>;
+  stop(): Promise<void>;
+}
+
+/**
+ * A try that passed every check. `patch` is `git diff --cached` from `base` and holds the `src/`
+ * change and the new test; `digest` is the hex SHA-256 of `patch`. `files` are the changed `src/`
+ * paths (the test is not one of them), and `checks` the checks that ran and passed.
+ */
+export type ReadyFix = {
+  base: BaseStamp;
+  patch: string;
+  digest: string;
+  testPath: string;
+  test: string;
+  note: string;
+  checks: CheckName[];
+  brain: string;
+  swallowsError: boolean;
+  files: string[];
+};

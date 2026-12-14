@@ -93,6 +93,12 @@ export function reproduces(
   return { ok: true };
 }
 
+/** The first failed test's first failure message, or "" when no test failed. */
+export function firstFailure(vitestJson: unknown): string {
+  const assertions = readReport(vitestJson)?.files.flatMap((f) => f.assertions) ?? [];
+  return assertions.find((a) => a.status === "failed")?.failureMessages[0] ?? "";
+}
+
 /** Every test in the file ran and passed: at least one passed, none failed, skipped, pending or todo. */
 function judgeNewTest(report: VitestReport): string | null {
   const assertions = report.files.flatMap((f) => f.assertions);
@@ -132,6 +138,35 @@ function vitestArgs(name: string, files: readonly string[]): string[] {
     `--outputFile=/work/.codefix/${name}.json`,
     ...files,
   ];
+}
+
+type RunOpts = { worktree: string; wallMs: number; signal?: AbortSignal };
+
+/**
+ * Runs vitest on `files` in the sandbox, its JSON report at /work/.codefix/<name>.json. A stale
+ * report is removed first, so `json` is this run's report, or undefined when none was written.
+ */
+export async function runVitestJson(
+  run: SandboxRunner,
+  name: string,
+  files: readonly string[],
+  opts: RunOpts,
+): Promise<{ result: SandboxResult; json: unknown }> {
+  const reportPath = path.join(opts.worktree, ".codefix", `${name}.json`);
+  rmSync(reportPath, { force: true });
+  const result = await run(vitestArgs(name, files), opts);
+  try {
+    return { result, json: JSON.parse(readFileSync(reportPath, "utf8")) as unknown };
+  } catch {
+    return { result, json: undefined };
+  }
+}
+
+/** Why the run does not show every test in it running and passing, or null when it does. */
+export function testRunProblem(vitestJson: unknown, result: SandboxResult): string | null {
+  const report = readReport(vitestJson);
+  if (report === null) return "no test report was written";
+  return judgeNewTest(report) ?? (result.exitCode === 0 ? null : "vitest exited non-zero");
 }
 
 type Edit = "eq" | "del" | "ins";
@@ -266,20 +301,8 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   };
 
   // 1. The new test.
-  const newRun = await ctx.run(vitestArgs("new-test", [ctx.testPath]), opts);
-  let report: VitestReport | null = null;
-  try {
-    report = readReport(
-      JSON.parse(readFileSync(path.join(ctx.worktree, ".codefix", "new-test.json"), "utf8")),
-    );
-  } catch {
-    // No readable report: reported just below.
-  }
-  if (report === null) {
-    push("new test", false, `no test report was written\n${describeRun(newRun)}`);
-    return results;
-  }
-  const problem = judgeNewTest(report) ?? (newRun.exitCode === 0 ? null : "vitest exited non-zero");
+  const { result: newRun, json } = await runVitestJson(ctx.run, "new-test", [ctx.testPath], opts);
+  const problem = testRunProblem(json, newRun);
   if (problem !== null) {
     push("new test", false, `${problem}\n${describeRun(newRun)}`);
     return results;

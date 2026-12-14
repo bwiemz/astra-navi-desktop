@@ -62,7 +62,8 @@ export function identityEnv(): NodeJS.ProcessEnv {
   };
 }
 
-async function mustGit(repo: string, args: readonly string[]): Promise<string> {
+/** git's stdout; throws when git fails. */
+export async function mustGit(repo: string, args: readonly string[]): Promise<string> {
   const r = await runGit(args, { cwd: repo });
   if (r.code !== 0) throw new Error(`git ${args[0] ?? ""} failed: ${r.stderr.trim()}`);
   return r.stdout;
