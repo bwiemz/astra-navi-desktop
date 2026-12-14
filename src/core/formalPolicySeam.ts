@@ -40,7 +40,7 @@ function normalizePathPrefix(raw: string): string | null {
   if (!raw || raw.includes("\0")) return null;
   const slashNorm = raw.trim().replaceAll("\\", "/");
   if (!slashNorm || /(?:^|\/)\.\.(?:\/|$)/.test(slashNorm)) return null;
-  const cleaned = posixPath.normalize(slashNorm).replace(/\/+$/, "");
+  const cleaned = posixPath.normalize(slashNorm).replace(/(?<!\/)\/+$/, "");
   return cleaned || "/";
 }
 
