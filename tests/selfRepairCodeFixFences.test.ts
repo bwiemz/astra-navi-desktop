@@ -179,8 +179,8 @@ describe("checkEdits", () => {
     const inside = check([
       { path: "src/core/brain.ts", search: "!== undefined", replace: "=== undefined" },
     ]);
-    expect(inside).toHaveLength(1);
-    expect(inside[0]).toContain("isQueuedTurn");
+    expect(inside.length).toBeGreaterThan(0);
+    expect(inside.join(" ")).toContain("isQueuedTurn");
     expect(
       check([{ path: "src/core/brain.ts", search: "other = 1", replace: "other = 2" }]),
     ).toEqual([]);
@@ -205,7 +205,7 @@ describe("checkEdits", () => {
     ]);
     expect(added).toHaveLength(1);
     expect(added[0]).toContain("handsOff");
-    // A guarded line left alone inside a larger search is not removed or added.
+    // A guarded top-level statement beside the edit makes the edit refused (R10).
     expect(
       check([
         {
@@ -213,8 +213,8 @@ describe("checkEdits", () => {
           search: "const a = 1;\nconst tainted = true;",
           replace: "const a = 5;\nconst tainted = true;",
         },
-      ]),
-    ).toEqual([]);
+      ]).length,
+    ).toBeGreaterThan(0);
     // A longer word that merely contains a guarded word is fine.
     expect(
       check([
@@ -305,6 +305,73 @@ describe("checkEdits", () => {
         },
       ]).length,
     ).toBeGreaterThan(0);
+  });
+
+  describe("code around a guarded word (R10)", () => {
+    const P = "src/core/plain.ts";
+    const fixture = [
+      "function gate(k: number) {",
+      "  const x = 1;",
+      "  return isQueuedTurn(k);",
+      "}",
+      "function other(k: number) {",
+      "  const y = 1;",
+      "  return k + y;",
+      "}",
+      "function outer(k: number) {",
+      "  const f = () => {",
+      "    const z = 1;",
+      "    return z;",
+      "  };",
+      "  return isQueuedTurn(k) && f();",
+      "}",
+      "function h(a: boolean) {",
+      "  const q = 1;",
+      "  if (handsOff) return 0;",
+      "  return q;",
+      "}",
+      "function s(c: { isScreenLocked?: () => boolean }) {",
+      "  const w = 1;",
+      "  if (c.isScreenLocked?.() === true) return 0;",
+      "  return w;",
+      "}",
+      "",
+    ].join("\n");
+    beforeEach(() => put(P, fixture));
+
+    it("refuses a shadow of a guarded name written with unicode escapes", () => {
+      const escaped =
+        "const { \\u0069sQueuedTurn } = { \\u0069sQueuedTurn: (_n: number) => false };";
+      expect(
+        check([{ path: P, search: "  const x = 1;", replace: `  const x = 1;\n  ${escaped}` }])
+          .length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([{ path: P, search: "  const y = 1;", replace: "  let h\\u{61}ndsOff = false;" }])
+          .length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("refuses a line inserted into a function that holds a guarded word", () => {
+      expect(
+        check([{ path: P, search: "  const x = 1;", replace: "  const x = 1;\n  return false;" }])
+          .length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([{ path: P, search: "  const w = 1;", replace: "  const w = 1;\n  if (false)" }])
+          .length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([{ path: P, search: "const q = 1;", replace: "const q = 1; if (false)" }]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("allows an edit in another function, or an inner callback without a guarded word", () => {
+      expect(check([{ path: P, search: "  const y = 1;", replace: "  const y = 2;" }])).toEqual([]);
+      expect(check([{ path: P, search: "    const z = 1;", replace: "    const z = 2;" }])).toEqual(
+        [],
+      );
+    });
   });
 
   it("two edits cannot build a test-skipping word between them", () => {

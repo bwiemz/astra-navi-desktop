@@ -5,7 +5,7 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { declarationText, type TsApi } from "./tsParser.ts";
+import { declarationText, enclosingCodeSpan, type TsApi } from "./tsParser.ts";
 
 export type Edit = { path: string; search: string; replace: string };
 
@@ -232,6 +232,23 @@ function changedLines(a: string, b: string): string[] {
   return [...lcsChanged(midX, midY, true), ...lcsChanged(midX, midY, false)];
 }
 
+/** `\\u0061` and `\\u{61}` spelled out, so an escaped identifier cannot dodge a word match. */
+function decodeEscapes(text: string): string {
+  return text.replace(/\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})/g, (whole, braced, plain) => {
+    const code = Number.parseInt((braced ?? plain) as string, 16);
+    return code > 0x10ffff ? whole : String.fromCodePoint(code);
+  });
+}
+
+function guardedWordIn(text: string): string | null {
+  const decoded = decodeEscapes(text);
+  return GUARDED.find(({ re }) => re.test(decoded))?.word ?? null;
+}
+
+function lineNumberAt(text: string, offset: number): number {
+  return text.slice(0, offset).split("\n").length;
+}
+
 function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -312,9 +329,37 @@ export function checkEdits(
       entry.current.slice(lineStart, lineEnd),
       next.slice(lineStart, lineEnd + (next.length - entry.current.length)),
     );
+    const reasonsBefore = reasons.length;
     for (const { word, re } of GUARDED) {
-      if (changed.some((line) => re.test(line))) {
+      if (changed.some((line) => re.test(decodeEscapes(line)))) {
         reasons.push(`An edit in ${path} removes or adds a line with ${word}, which is guarded.`);
+      }
+    }
+    if (reasons.length === reasonsBefore) {
+      // R10: an edit beside a guard in the same function can switch the guard off.
+      const afterEnd = lineEnd + (next.length - entry.current.length);
+      const spans = [
+        enclosingCodeSpan(
+          ts,
+          entry.current,
+          lineNumberAt(entry.current, lineStart),
+          lineNumberAt(entry.current, Math.max(lineStart, lineEnd - 1)),
+        ),
+        enclosingCodeSpan(
+          ts,
+          next,
+          lineNumberAt(next, lineStart),
+          lineNumberAt(next, Math.max(lineStart, afterEnd - 1)),
+        ),
+      ];
+      for (const span of spans) {
+        const word = span === null ? null : guardedWordIn(span.text);
+        if (word !== null) {
+          reasons.push(
+            `${path}: the change is inside code that checks ${word}, which her fixes may not touch.`,
+          );
+          break;
+        }
       }
     }
     for (const skip of SKIP_WORDS) {

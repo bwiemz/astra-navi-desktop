@@ -169,3 +169,40 @@ export function newSwallowingCatches(
   for (const name of names) total += Math.max(0, (now.get(name) ?? 0) - (was.get(name) ?? 0));
   return total;
 }
+
+/**
+ * The code an edit touching the 1-based lines `startLine`..`endLine` sits in: the innermost
+ * function-like node that holds the whole span, else the smallest run of top-level statements
+ * overlapping it; null when the span touches no code (blank lines, comments).
+ */
+export function enclosingCodeSpan(
+  ts: TsApi,
+  source: string,
+  startLine: number,
+  endLine: number,
+): { start: number; end: number; text: string } | null {
+  const sf = parse(ts, source);
+  const lineOf = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1;
+  const holder: { fn: FunctionLike | null } = { fn: null };
+  const visit = (node: tsTypes.Node): void => {
+    const first = lineOf(node.getStart(sf));
+    const last = lineOf(node.getEnd());
+    if (first > startLine || last < endLine) return;
+    if (isFunctionLike(ts, node)) holder.fn = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  const fn = holder.fn;
+  if (fn !== null) {
+    const start = fn.getStart(sf);
+    return { start, end: fn.getEnd(), text: source.slice(start, fn.getEnd()) };
+  }
+  const touched = sf.statements.filter(
+    (st) => lineOf(st.getStart(sf)) <= endLine && lineOf(st.getEnd()) >= startLine,
+  );
+  const [firstStatement] = touched;
+  const lastStatement = touched[touched.length - 1];
+  if (firstStatement === undefined || lastStatement === undefined) return null;
+  const start = firstStatement.getStart(sf);
+  return { start, end: lastStatement.getEnd(), text: source.slice(start, lastStatement.getEnd()) };
+}
