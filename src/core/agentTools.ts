@@ -1432,7 +1432,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const localOnly = host.localOnlyRead?.() ?? null;
           const verbatimEvidence = host.turnEvidenceText?.();
           if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
-            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence);
+            // Her prompt gives her today's date, and an episode note is asked to carry it.
+            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence, {
+              today: new Date(),
+            });
             const isTaintedTurn =
               host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
             // Only his words can ask: "note" in what a tool said, or in her own reply to a
