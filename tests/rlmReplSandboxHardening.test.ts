@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -97,22 +97,30 @@ describe("RLM Python REPL bwrap sandbox", () => {
   });
 
   it.runIf(process.platform === "linux" && bwrapBinary !== null && pythonBinary !== null)(
-    "hides the session bus and the system bus from the code it runs",
+    "hides /run, the session bus and the system bus from the code it runs",
     async () => {
+      // A runner with no session bus would pass the bus checks even unfixed; an empty /run
+      // inside the sandbox is the check that means something on every host that has entries there.
+      expect(readdirSync("/run").length).toBeGreaterThan(0);
       const workspaceDir = makeTempDir("rlm-harden-ws-");
       const res = await executeRlmPythonRepl({
         workspaceDir,
         requireBubblewrap: true,
         code: [
           "import os",
-          'RESULT = {"user_bus": os.path.exists(f"/run/user/{os.getuid()}/bus"),',
+          'RESULT = {"run_entries": sorted(os.listdir("/run")),',
+          '          "user_bus": os.path.exists(f"/run/user/{os.getuid()}/bus"),',
           '          "system_bus": os.path.exists("/run/dbus/system_bus_socket")}',
         ].join("\n"),
       });
       expect(res.error ?? "").toBe("");
       expect(res.ok).toBe(true);
       expect(res.isolationMode).toBe("bwrap");
-      expect(JSON.parse(res.resultText ?? "null")).toEqual({ user_bus: false, system_bus: false });
+      expect(JSON.parse(res.resultText ?? "null")).toEqual({
+        run_entries: [],
+        user_bus: false,
+        system_bus: false,
+      });
     },
   );
 });
