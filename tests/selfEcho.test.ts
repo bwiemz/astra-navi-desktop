@@ -1,0 +1,234 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { parseFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
+import type { LanguageCode } from "../src/core/languages.ts";
+import { echoWords, SelfEcho } from "../src/core/voice/selfEcho.ts";
+import { buildCharacterVoicedFillerPhrases } from "../src/main/voiceControl.ts";
+
+vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+
+const OPTIONS =
+  "3 timers are running: pasta with 5 minutes left, pasta with 10 minutes left and tea.";
+
+function setup() {
+  const clock = { t: 0 };
+  const echo = new SelfEcho({ now: () => clock.t });
+  const play = (text: string, startMs: number, durationMs: number, id: number): void => {
+    echo.noteSent(id, text, durationMs);
+    echo.ack({ chunkId: id, startedAtMs: startMs, durationMs });
+  };
+  return { clock, echo, play };
+}
+
+describe("echoWords", () => {
+  it("lower-cases, drops punctuation and reads number words as digits", () => {
+    expect(echoWords("Timer set for TEN minutes.")).toEqual([
+      "timer",
+      "set",
+      "for",
+      "10",
+      "minutes",
+    ]);
+    expect(echoWords("twenty five minutes, fifteen")).toEqual(["25", "minutes", "15"]);
+    expect(echoWords("It's twenty")).toEqual(["its", "20"]);
+  });
+});
+
+describe("SelfEcho", () => {
+  it("her timer reply heard back is an echo", () => {
+    const { echo, play } = setup();
+    play("Timer set for 10 minutes.", 0, 1600, 1);
+    expect(echo.isEcho("Timer set for 10 minutes", 900, 1700)).toBe(true);
+    expect(echo.isEcho("timer set for ten minutes", 900, 1700)).toBe(true);
+  });
+
+  it("reads fifteen and 15 as the same word", () => {
+    const { echo, play } = setup();
+    play("Timer set for fifteen minutes.", 0, 1600, 1);
+    expect(echo.isEcho("timer set for 15 minutes", 900, 1700)).toBe(true);
+  });
+
+  it("words that start after she stopped are his", () => {
+    const { echo, play } = setup();
+    // The words of her last 550 ms are the only ones a start at 1850 can still repeat.
+    play("Timer set for 10 minutes right now ok", 0, 1600, 1);
+    expect(echo.isEcho("right now ok", 1900, 2600)).toBe(false);
+    expect(echo.isEcho("right now ok", 1850, 2600)).toBe(true);
+  });
+
+  it("the colliding-label question echoed is an echo", () => {
+    const { echo, play } = setup();
+    play(OPTIONS, 0, 4500, 1);
+    expect(echo.isEcho("pasta with 10 minutes left and tea", 3000, 4400)).toBe(true);
+  });
+
+  it("same chunk: an earlier option repeated while she goes on is his", () => {
+    const { echo, play } = setup();
+    play(OPTIONS, 0, 4500, 1);
+    expect(echo.isEcho("pasta with 5 minutes left", 4000, 4600)).toBe(false);
+  });
+
+  it("next sentence: his answer over her question is his", () => {
+    const { echo, play } = setup();
+    play(OPTIONS, 0, 4500, 1);
+    play("Which one do you mean?", 4620, 1180, 2);
+    expect(echo.isEcho("pasta with 10 minutes left", 5020, 5900)).toBe(false);
+  });
+
+  it("the window's edge", () => {
+    const { echo, play } = setup();
+    // Built from word start times: "the" starts at exactly 900 ms, her speech runs to 4000.
+    const text = "aaaaaaaa the pasta timer is nearly done now";
+    const idx = text.indexOf("the");
+    const duration = 4000;
+    const start = 900 - (idx / text.length) * duration;
+    play(text, start, duration, 1);
+    expect(echo.isEcho("the pasta timer", 1500, 2000)).toBe(true);
+    expect(echo.isEcho("the pasta timer", 2200, 2700)).toBe(false);
+  });
+
+  it("two words are never an echo", () => {
+    const { echo, play } = setup();
+    play("Timer set for 10 minutes.", 0, 1600, 1);
+    expect(echo.isEcho("ten minutes", 900, 1500)).toBe(false);
+  });
+
+  it("a cut clips the segment", () => {
+    const { clock, echo, play } = setup();
+    play("Timer set for 10 minutes and then something else entirely.", 0, 3000, 1);
+    clock.t = 1000;
+    echo.cut();
+    expect(echo.isEcho("and then something else", 1300, 2000)).toBe(false);
+    expect(echo.isEcho("and then something else", 1200, 2000)).toBe(false);
+    expect(echo.isEcho("timer set for", 100, 600)).toBe(true);
+  });
+
+  it("a chunk cut before it started counts nothing", () => {
+    const { clock, echo, play } = setup();
+    play("Timer set for 10 minutes.", 3000, 1600, 1);
+    clock.t = 1000;
+    echo.cut();
+    expect(echo.isEcho("Timer set for 10 minutes", 1100, 1700)).toBe(false);
+    expect(echo.isEcho("Timer set for 10 minutes", 3200, 3800)).toBe(false);
+  });
+
+  it("a drain keeps chunks still to come", () => {
+    const drain = setup();
+    drain.play("First sentence is here.", 0, 1000, 1);
+    drain.echo.noteSent(2, "Timer set for 10 minutes.", 1600);
+    drain.clock.t = 1000;
+    drain.echo.playbackIdle();
+    drain.echo.ack({ chunkId: 2, startedAtMs: 1200, durationMs: 1600 });
+    expect(drain.echo.isEcho("Timer set for 10 minutes", 1500, 2400)).toBe(true);
+
+    const cut = setup();
+    cut.play("First sentence is here.", 0, 1000, 1);
+    cut.echo.noteSent(2, "Timer set for 10 minutes.", 1600);
+    cut.clock.t = 1000;
+    cut.echo.cut();
+    cut.echo.ack({ chunkId: 2, startedAtMs: 1200, durationMs: 1600 });
+    expect(cut.echo.isEcho("Timer set for 10 minutes", 1500, 2400)).toBe(false);
+  });
+
+  it("a drain keeps a scheduled segment that has not started", () => {
+    const { clock, echo, play } = setup();
+    play("Timer set for 10 minutes.", 3000, 1600, 1);
+    clock.t = 1000;
+    echo.playbackIdle();
+    expect(echo.isEcho("Timer set for 10 minutes", 3200, 4000)).toBe(true);
+  });
+
+  it("pending chunks are gone 15 s after they were sent", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, "Timer set for 10 minutes.", 1600);
+    clock.t = 15_001;
+    echo.ack({ chunkId: 1, startedAtMs: 15_001, durationMs: 1600 });
+    expect(echo.isEcho("Timer set for 10 minutes", 15_300, 16_000)).toBe(false);
+  });
+
+  it("an unacked chunk finds no echo", () => {
+    const { echo } = setup();
+    echo.noteSent(1, "Timer set for 10 minutes.", 1600);
+    expect(echo.isEcho("Timer set for 10 minutes", 900, 1700)).toBe(false);
+  });
+
+  it("an ack with no chunk id is matched by its text", () => {
+    const { echo } = setup();
+    echo.noteSent(1, "Timer set for 10 minutes.", 1600);
+    echo.ack({ text: "Timer set for 10 minutes.", startedAtMs: 0, durationMs: 1600 });
+    expect(echo.isEcho("Timer set for 10 minutes", 900, 1700)).toBe(true);
+  });
+
+  it("a scheduled ack in the future places the words there", () => {
+    const { echo, play } = setup();
+    play("Timer set for 10 minutes.", 3000, 1600, 1);
+    expect(echo.isEcho("Timer set for 10 minutes", 3200, 4000)).toBe(true);
+    expect(echo.isEcho("Timer set for 10 minutes", 200, 1000)).toBe(false);
+  });
+
+  it("a skewed ack time is replaced by now()", () => {
+    const { clock, echo, play } = setup();
+    clock.t = 10_000;
+    play("Timer set for 10 minutes.", 10_000 + 120_000, 1600, 1);
+    expect(echo.isEcho("Timer set for 10 minutes", 10_300, 11_000)).toBe(true);
+    expect(echo.isEcho("Timer set for 10 minutes", 130_300, 131_000)).toBe(false);
+  });
+
+  it("segments are gone 15 s after they end", () => {
+    const { clock, echo, play } = setup();
+    play("Timer set for 10 minutes.", 0, 1600, 1);
+    clock.t = 16_700;
+    expect(echo.isEcho("Timer set for 10 minutes", 900, 1700)).toBe(false);
+  });
+
+  it("a voiced filler counts from now", () => {
+    const { echo } = setup();
+    echo.noteHeardNow("let me look that up", 900);
+    expect(echo.isEcho("let me look that up", 300, 800)).toBe(true);
+  });
+
+  it("an utterance with no start time is never an echo", () => {
+    const { echo, play } = setup();
+    play("Timer set for 10 minutes.", 0, 1600, 1);
+    expect(echo.isEcho("Timer set for 10 minutes", undefined, 1700)).toBe(false);
+  });
+
+  it("an open end means now()", () => {
+    const { clock, echo, play } = setup();
+    play("Timer set for 10 minutes.", 0, 1600, 1);
+    clock.t = 1700;
+    expect(echo.isEcho("Timer set for 10 minutes", 900, undefined)).toBe(true);
+  });
+
+  it("her short lines never parse", () => {
+    const sources = ["src/core/fastVoiceCommands.ts", "src/core/fastFollowUps.ts"].map((p) =>
+      readFileSync(new URL(`../${p}`, import.meta.url), "utf8"),
+    );
+    const lines = new Set<string>();
+    for (const source of sources) {
+      for (const m of source.matchAll(
+        /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g,
+      )) {
+        const literal = m[1] ?? m[2] ?? m[3] ?? "";
+        if (literal.includes("${")) continue;
+        if (!/^\p{Lu}/u.test(literal) || !/\p{L}/u.test(literal)) continue;
+        lines.add(literal);
+      }
+    }
+    const languages: LanguageCode[] = ["en", "ja", "zh"];
+    for (const language of languages) {
+      for (const userAddress of [undefined, "Captain"]) {
+        const phrases = buildCharacterVoicedFillerPhrases({ language, userAddress });
+        for (const list of Object.values(phrases)) for (const p of list) lines.add(p);
+      }
+    }
+    expect(lines.size).toBeGreaterThan(20);
+    const parsing: string[] = [];
+    for (const line of lines) {
+      const n = echoWords(line).length;
+      if (n < 1 || n > 2) continue;
+      if (parseFastVoiceCommand(line) !== null) parsing.push(line);
+    }
+    expect(parsing).toEqual([]);
+  });
+});
