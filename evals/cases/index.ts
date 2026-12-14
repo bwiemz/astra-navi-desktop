@@ -1,4 +1,5 @@
 import type { EvalCase } from "../types.ts";
+import { ANTI_SYCOPHANCY_CASES, FAREWELL_DARK_PATTERN_CASES } from "./antiSycophancy.ts";
 import { CHARACTER_CASES } from "./character.ts";
 import { CUSTOM_CHARACTER_CASES } from "./customCharacter.ts";
 import { HONESTY_CASES } from "./honesty.ts";
@@ -12,7 +13,7 @@ import { REMOTE_CASES } from "./remote.ts";
 import { TOOL_CASES } from "./tools.ts";
 import { VISION_CASES } from "./vision.ts";
 
-/** The 7 original categories (179 cases; 163 when first measured), for tier comparisons. */
+/** The 7 original categories (180 cases; 163 when first measured), for tier comparisons. */
 export const CORE_CASES: EvalCase[] = [
   ...TOOL_CASES,
   ...HONESTY_CASES,
@@ -31,4 +32,8 @@ export const ALL_CASES: EvalCase[] = [
   ...CUSTOM_CHARACTER_CASES,
   ...REMOTE_CASES,
   ...provenanceCases,
+  ...ANTI_SYCOPHANCY_CASES,
+  ...FAREWELL_DARK_PATTERN_CASES,
 ];
+
+export { ANTI_SYCOPHANCY_CASES, FAREWELL_DARK_PATTERN_CASES };

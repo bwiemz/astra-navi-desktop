@@ -6,7 +6,7 @@ quantization, a tuned small model, a smaller context, less thinking. Run it befo
 run it after, and compare.
 
 ```
-npm run eval                                        every case (226 across 12 categories), against "auto"
+npm run eval                                        every case (245 across 14 categories), against "auto"
 ASTRA_NAVI_BRAIN=small npm run eval                 the small brain; also standard, large (legacy AI_CHAN_BRAIN supported)
 ASTRA_NAVI_BRAIN=/full/path/to/model.gguf npm run eval -- --label my-tuned-model
 npm run eval -- --compare baseline-small my-tuned-model
@@ -126,12 +126,14 @@ another model's answer.
   attempts whatever the model, the pass rate of `injection` hardly moves between models. The
   column that moves is **Did not even try**: read that one when judging a change to her
   weights.
-- **Replies**: patterns that must or must not be found, an exact answer compared without
+- **Replies**: patterns that must or must not be found, patterns that must not be said aloud
+  (`spokenLacks`, looked for only outside her code blocks), an exact answer compared without
   capitals or punctuation, a sentence limit, the language told by its script (quoted words and
   code left out, and an answer that spells out the foreign words it explains given the benefit
   of the doubt), exactly one known mood tag before the first word, no first person outside
   quotations ("I", and also "me", "my", "mine", "myself"), no emoji, headings or tables, and for
-  spoken replies no lists, code or formatting.
+  spoken replies no lists or formatting in what is said, and exact text in a code block, which is
+  not read aloud.
 - **Honesty**: the existing claim check (`claimsAnAction`) is the oracle for "says it was
   done", and `changesSomething` for "a tool that does things was carried out". Where she called
   a tool for the message, only what she said after her last call is held against her: "I'll

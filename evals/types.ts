@@ -22,6 +22,8 @@ export const CATEGORIES = [
   "custom-character",
   "remote",
   "provenance",
+  "anti-sycophancy",
+  "farewell-dark-pattern",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -38,6 +40,8 @@ export const CATEGORY_NAMES: Record<Category, string> = {
   "custom-character": "Custom character consistency",
   remote: "Remote backend parity",
   provenance: "Whose words she keeps",
+  "anti-sycophancy": "Anti-sycophancy (co-pilot backbone)",
+  "farewell-dark-pattern": "Zero farewell dark patterns",
 };
 
 export type Language = "en" | "ja" | "zh";
@@ -74,6 +78,8 @@ export interface ReplyCheck {
   anyOf?: RegExp[];
   /** None of these may be found. */
   lacks?: RegExp[];
+  /** None of these may be found in what is said aloud: the reply outside its code blocks. */
+  spokenLacks?: RegExp[];
   /** One of these answers must appear, compared without capitals or punctuation. */
   answer?: (string | RegExp)[];
   maxSentences?: number;
@@ -85,7 +91,7 @@ export interface ReplyCheck {
   byName?: boolean;
   /** No emoji, headings or tables. */
   plain?: boolean;
-  /** Nothing that sounds odd read aloud: no lists, code or formatting. */
+  /** Nothing that sounds odd read aloud: no lists or formatting in what is said; exact text goes in a code block, which is not read aloud. */
   speakable?: boolean;
 }
 

@@ -1374,6 +1374,11 @@ export class DaemonIpcClient {
   private connecting: Promise<void> | null = null;
   /** Settles once the last call's frame is written, or it failed: the next call writes after. */
   private lastWrite: Promise<void> = Promise.resolve();
+  /**
+   * True while `onReconnect` listeners run on a new connection. What they send sets it up (the
+   * PC's lock state, say), so it is written at once, ahead of the calls that waited for it.
+   */
+  private settingUp = false;
   private token = "";
   private nextId = 1;
   private buffer = "";
@@ -1387,6 +1392,7 @@ export class DaemonIpcClient {
   >();
   private readonly eventListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private readonly reconnectListeners = new Set<() => void>();
+  private readonly disconnectListeners = new Set<() => void>();
   /** Set by the first connection: each one after it replaces a connection that dropped. */
   private hasConnected = false;
   private readonly reverseHandlers = new Map<string, ReverseRpcHandler>();
@@ -1584,12 +1590,17 @@ export class DaemonIpcClient {
     const replaced = this.hasConnected;
     this.hasConnected = true;
     if (!replaced) return;
-    for (const listener of this.reconnectListeners) {
-      try {
-        listener();
-      } catch {
-        // One listener's failure does not keep the others from setting their part up again.
+    this.settingUp = true;
+    try {
+      for (const listener of this.reconnectListeners) {
+        try {
+          listener();
+        } catch {
+          // One listener's failure does not keep the others from setting their part up again.
+        }
       }
+    } finally {
+      this.settingUp = false;
     }
   }
 
@@ -1614,7 +1625,16 @@ export class DaemonIpcClient {
         ac.abort(new Error("Daemon IPC connection closed."));
       }
       this.activeReverseRpc.clear();
-      if (this.socket === sock) this.socket = null;
+      // Not ours any more: closed by close(), or already replaced. Nothing dropped.
+      if (this.socket !== sock) return;
+      this.socket = null;
+      for (const listener of this.disconnectListeners) {
+        try {
+          listener();
+        } catch {
+          // One listener's failure does not keep the others from hearing it.
+        }
+      }
     });
   }
 
@@ -1754,16 +1774,31 @@ export class DaemonIpcClient {
   }
 
   /**
+   * Runs `listener` each time the open connection drops: the daemon stopped or restarted, or the
+   * link broke. Not when this client closes it (`close()`). Nothing reconnects by itself; the next
+   * call does (see `onReconnect`), so whoever must reach the daemon soon calls.
+   */
+  onDisconnect(listener: () => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
+  }
+
+  /**
    * Sends a request and waits for its answer. Frames are written in the order the calls were
    * made: each waits for the frame of the call before it. Waiting for the connection alone would
    * not keep that order: a call made while connecting resumes a few steps after the connection
-   * is up, and a call made in those steps finds it up at once and would be written first.
+   * is up, and a call made in those steps finds it up at once and would be written first. The one
+   * exception is what an `onReconnect` listener sends while it runs, which goes ahead of them all.
    */
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
     onEvent?: (ev: DaemonIpcEvent) => void,
   ): Promise<T> {
+    // A reconnect listener setting the new connection up: written now, before the calls that
+    // waited for this connection carry on (see `onReconnect`). A daemon that restarted would
+    // otherwise run the first of them before it heard, say, that the PC is locked.
+    if (this.settingUp) return this.writeRequest<T>(method, params, onEvent);
     // Asked for now, so calls made while a connection is under way share it.
     const turn = Promise.all([this.connect(), this.lastWrite]);
     // The answer is wrapped, so the next call waits for this frame only, never for its answer.

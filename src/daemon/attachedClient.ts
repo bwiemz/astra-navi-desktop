@@ -16,6 +16,7 @@ import type {
 } from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
 import type {
+  BrainEvent,
   HoldForWordsResult,
   HoldListenerState,
   PastExchange,
@@ -108,6 +109,22 @@ export interface AttachedDaemonClientOptions extends DaemonIpcClientOptions {
   strictHandshake?: boolean;
   /** Optional reverse-RPC handlers registered prior to `connectAndVerify()`. */
   reverseHandlers?: Record<string, ReverseRpcHandler>;
+  /**
+   * How long a lock state the daemon did not take waits before it is sent again: `firstMs` at
+   * first, doubling up to `maxMs` (default 500 ms, then up to 15 s). See `setScreenLocked`.
+   */
+  screenLockRetryMs?: { firstMs: number; maxMs: number };
+}
+
+const DEFAULT_SCREEN_LOCK_RETRY_MS = { firstMs: 500, maxMs: 15_000 } as const;
+
+/** The lock state the desktop last set, and where it stands with the daemon. */
+interface ScreenLockState {
+  readonly locked: boolean;
+  /** The daemon took it, on the connection open now. */
+  landed: boolean;
+  /** A `screenLock.set` carrying it has been sent and not yet answered. */
+  sending: boolean;
 }
 
 export interface StartableStoppableDaemon {
@@ -260,7 +277,20 @@ export class AttachedDaemonClient {
   private readonly broadcastListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private unsubscribeIpc: (() => void) | null = null;
   private unsubscribeReconnect: (() => void) | null = null;
+  private unsubscribeDisconnect: (() => void) | null = null;
+  private readonly screenLockRetryMs: { firstMs: number; maxMs: number };
+  private screenLock: ScreenLockState | null = null;
+  private screenLockRetry: ReturnType<typeof setTimeout> | null = null;
+  private screenLockRetryDelayMs = 0;
   private subscribed = false;
+  /**
+   * Whether the daemon last said her work is held for his words (8B-1). Only this desktop's
+   * voice asks for a hold (`chat.hold`), on this link, so the daemon ends the hold as
+   * `link-closed` when the link closes: but says so on that link, which is gone.
+   */
+  private holdOpen = false;
+  /** How many hold events the daemon has broadcast here: an answer to `chat.hold` checks it. */
+  private holdEvents = 0;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
   private cachedHello: DaemonHelloResponse | null = null;
@@ -277,8 +307,10 @@ export class AttachedDaemonClient {
       verifyHandshake,
       strictHandshake,
       reverseHandlers,
+      screenLockRetryMs,
       ...clientOptions
     } = options;
+    this.screenLockRetryMs = screenLockRetryMs ?? DEFAULT_SCREEN_LOCK_RETRY_MS;
     const defaults = resolveDefaultDaemonBuildInfo();
     this.ipc = createClient ? createClient(clientOptions) : new DaemonIpcClient(clientOptions);
     this.clientName = clientName ?? "astra-desktop";
@@ -408,15 +440,13 @@ export class AttachedDaemonClient {
           // Only broadcast events (no requestId) go to shared subscribers, avoiding duplicates
           // with per-request `onEvent` callbacks on this same client.
           if (ev.requestId !== undefined) return;
-          for (const listener of this.broadcastListeners) {
-            try {
-              listener(ev);
-            } catch {
-              // Isolate subscriber errors.
-            }
-          }
+          this.noteHold(ev);
+          this.tellListeners(ev);
         });
       }
+
+      // One handler for a dropped link, whichever of here and setScreenLocked registers it first.
+      this.unsubscribeDisconnect ??= this.ipc.onDisconnect(() => this.onLinkDropped());
 
       if (!this.subscribed) {
         await this.ipc.call("events.subscribe");
@@ -434,6 +464,39 @@ export class AttachedDaemonClient {
     }
   }
 
+  private tellListeners(ev: DaemonIpcEvent): void {
+    for (const listener of this.broadcastListeners) {
+      try {
+        listener(ev);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+
+  /** Follows the daemon's word on whether her work is held for his words. */
+  private noteHold(ev: DaemonIpcEvent): void {
+    if (ev.event !== "brain:event") return;
+    const params = ev.params as { type?: unknown; state?: unknown } | null;
+    if (params?.type !== "hold") return;
+    this.holdEvents += 1;
+    if (params.state === "held") this.holdOpen = true;
+    else if (params.state === "settled") this.holdOpen = false;
+  }
+
+  /**
+   * The link dropped while her work was held: the daemon has ended the hold as `link-closed`
+   * (or went away with it), but its word was lost with the link. The desktop is told the same
+   * here, so the voice side and the window stop waiting on a hold that is over. Letting go of
+   * the daemon on purpose (`detach`, as quitting does) tells nothing.
+   */
+  private endHoldOnLostLink(): void {
+    if (this.detached || !this.holdOpen) return;
+    this.holdOpen = false;
+    const ended = { type: "hold", state: "settled", how: "link-closed" } satisfies BrainEvent;
+    this.tellListeners({ event: "brain:event", params: ended });
+  }
+
   private helloRequest(): DaemonHelloRequest {
     return {
       clientName: this.clientName,
@@ -449,9 +512,13 @@ export class AttachedDaemonClient {
    * capabilities (by which permission cards and page reads find it) and its event subscription
    * with the old connection, so both are set up again on this one. Otherwise every broadcast,
    * and every question meant for the desktop, would be lost for the rest of the app's life.
+   * Before both, it is told the lock state the desktop last set (see `setScreenLocked`).
    */
   private async restoreConnectionState(): Promise<void> {
     if (this.detached) return;
+    // Sent before anything is awaited, so it lands ahead of the calls that waited for this
+    // connection: a daemon that restarted starts out unlocked and would run them as if unlocked.
+    this.resendScreenLock();
     if (this.verifyHandshake) {
       try {
         const rawHello = await this.ipc.call<unknown>(
@@ -466,6 +533,109 @@ export class AttachedDaemonClient {
     if (this.detached || !this.subscribed) return;
     // Should this connection drop too, the next one runs this again.
     await this.ipc.call("events.subscribe").catch(() => undefined);
+  }
+
+  /**
+   * Tells the daemon whether this PC's screen is locked. The daemon refuses the PC's commands
+   * that the lock screen does not allow, but only while it knows, so this keeps it told. The
+   * state is kept and sent again, first of all, on every new connection, since a daemon that
+   * restarted starts out unlocked. A send that fails is tried again, after `screenLockRetryMs`.
+   * While the PC is locked, a dropped link is opened again by itself rather than at the PC's
+   * next call, which may be a long way off.
+   * Resolves true once the daemon took this state, false when it is left to those retries.
+   */
+  setScreenLocked(locked: boolean): Promise<boolean> {
+    if (this.detached) return Promise.resolve(false);
+    this.unsubscribeDisconnect ??= this.ipc.onDisconnect(() => this.onLinkDropped());
+    this.clearScreenLockRetry();
+    this.screenLockRetryDelayMs = 0;
+    const state: ScreenLockState = { locked, landed: false, sending: false };
+    this.screenLock = state;
+    return this.sendScreenLock(state);
+  }
+
+  private sendScreenLock(state: ScreenLockState): Promise<boolean> {
+    if (this.detached || this.screenLock !== state) return Promise.resolve(false);
+    state.sending = true;
+    return this.ipc.call("screenLock.set", { locked: state.locked }).then(
+      () => {
+        state.sending = false;
+        if (this.screenLock === state) {
+          state.landed = true;
+          this.screenLockRetryDelayMs = 0;
+          this.clearScreenLockRetry();
+        }
+        return true;
+      },
+      () => {
+        state.sending = false;
+        if (this.screenLock === state && !state.landed) this.retryScreenLockLater();
+        return false;
+      },
+    );
+  }
+
+  /** A new connection: whatever the old one held, this one is told again. */
+  private resendScreenLock(): void {
+    const state = this.screenLock;
+    if (!state) return;
+    state.landed = false;
+    this.clearScreenLockRetry();
+    void this.sendScreenLock(state);
+  }
+
+  private onLinkDropped(): void {
+    // The hold first: it settles even when no lock state was ever set.
+    this.endHoldOnLostLink();
+    const state = this.screenLock;
+    if (!state || this.detached) return;
+    state.landed = false;
+    // An unlocked PC whose state landed loses nothing by waiting for its next call, since a
+    // restarted daemon starts out unlocked anyway. One whose state did not land already has a
+    // retry coming: a failed send is retried whichever way it went.
+    if (state.locked) this.retryScreenLockLater();
+  }
+
+  private retryScreenLockLater(): void {
+    if (this.detached || this.screenLockRetry) return;
+    const { firstMs, maxMs } = this.screenLockRetryMs;
+    this.screenLockRetryDelayMs =
+      this.screenLockRetryDelayMs === 0
+        ? firstMs
+        : Math.min(maxMs, this.screenLockRetryDelayMs * 2);
+    const timer = setTimeout(() => {
+      this.screenLockRetry = null;
+      void this.retryScreenLock();
+    }, this.screenLockRetryDelayMs);
+    timer.unref?.();
+    this.screenLockRetry = timer;
+  }
+
+  private async retryScreenLock(): Promise<void> {
+    const state = this.screenLock;
+    if (!state || state.landed || state.sending || this.detached) return;
+    try {
+      // A new connection sends the state itself (restoreConnectionState), ahead of everything.
+      await this.ipc.connect();
+    } catch {
+      if (this.screenLock === state && !state.landed && !state.sending) {
+        this.retryScreenLockLater();
+      }
+      return;
+    }
+    if (this.detached) {
+      // Detached while it opened: detach() closed the link before this one was up.
+      await this.ipc.close().catch(() => undefined);
+      return;
+    }
+    if (this.screenLock === state && !state.landed && !state.sending) {
+      void this.sendScreenLock(state);
+    }
+  }
+
+  private clearScreenLockRetry(): void {
+    if (this.screenLockRetry) clearTimeout(this.screenLockRetry);
+    this.screenLockRetry = null;
   }
 
   /** Performs or refreshes the `daemon.hello` protocol/version/build-hash handshake. */
@@ -619,11 +789,17 @@ export class AttachedDaemonClient {
    * known. Closing this connection settles the hold. An answer it does not know is "none".
    */
   async holdChat(): Promise<HoldForWordsResult> {
+    const eventsBefore = this.holdEvents;
     const answer = await this.call<unknown>("chat.hold");
     const result =
       typeof answer === "object" && answer !== null
         ? (answer as { result?: unknown }).result
         : undefined;
+    // The daemon says she is held before it answers, but not to a link it does not know yet: when
+    // this call opened a dropped link again, its frame went before the desktop subscribed again.
+    // Then the answer is the only word that she is held, unless some word came since the ask,
+    // which is newer than the answer (her hold ended before the answer arrived, say).
+    if (result === "held" && this.holdEvents === eventsBefore) this.holdOpen = true;
     return result === "held" || result === "interrupted" ? result : "none";
   }
 
@@ -815,6 +991,10 @@ export class AttachedDaemonClient {
     await this.closeAudioPlane();
     if (this.detached && !this.ipc.isConnected()) return;
     this.detached = true;
+    this.clearScreenLockRetry();
+    this.screenLock = null;
+    this.unsubscribeDisconnect?.();
+    this.unsubscribeDisconnect = null;
     if (this.subscribed && this.ipc.isConnected()) {
       this.subscribed = false;
       await this.ipc.call("events.unsubscribe").catch(() => undefined);
@@ -825,6 +1005,7 @@ export class AttachedDaemonClient {
     this.unsubscribeIpc = null;
     this.unsubscribeReconnect?.();
     this.unsubscribeReconnect = null;
+    this.holdOpen = false;
     this.broadcastListeners.clear();
     await this.ipc.close().catch(() => undefined);
   }

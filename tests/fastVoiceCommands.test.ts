@@ -1765,6 +1765,7 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
         "Added 10 minutes to the pasta timer, not 5. 30 minutes left.",
         "The pasta timer isn't running any more.",
         "One of the pasta timers isn't running any more, so I left them as they are.",
+        "One of the timers isn't running any more, so I left them as they are.",
         UNCLEAR,
         RANGE,
         "Okay, I left them as they are.",
@@ -2233,6 +2234,44 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
         expect(res.ok).toBe(false);
         expect(res.reply).toBe(
           "One of the pasta timers isn't running any more, so I left them as they are.",
+        );
+        expect(mgr.listActive()).toEqual(others);
+        expect(followUps.isLive()).toBe(false);
+      }
+      {
+        // "pasta" fitted two with different names, and the spicy pasta one has fired. She names
+        // them as he did: "the spicy pasta timers" is not what he said, and is no pair at all.
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer for spicy pasta");
+        await say("set a 10 minute timer for pasta sauce");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("add 5 minutes to the timer"));
+        clock.now += 31_000;
+        const others = mgr.listActive();
+        expect(others.map((t) => t.label)).toEqual(["pasta sauce", "tea"]);
+        const res = expectMatched(await say("pasta"));
+        expect(res.ok).toBe(false);
+        expect(res.reply).toBe(
+          "One of the pasta timers isn't running any more, so I left them as they are.",
+        );
+        expect(mgr.listActive()).toEqual(others);
+        expect(followUps.isLive()).toBe(false);
+      }
+      {
+        // Two timers with no name fitted "the timer", and one has fired: "the timers", never
+        // "the timer timers".
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer");
+        await say("set a 10 minute timer");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("add 5 minutes to the timer"));
+        clock.now += 31_000;
+        const others = mgr.listActive();
+        expect(others.map((t) => t.label)).toEqual(["timer", "tea"]);
+        const res = expectMatched(await say("the timer"));
+        expect(res.ok).toBe(false);
+        expect(res.reply).toBe(
+          "One of the timers isn't running any more, so I left them as they are.",
         );
         expect(mgr.listActive()).toEqual(others);
         expect(followUps.isLive()).toBe(false);

@@ -43,7 +43,7 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     label: "Brain & Performance",
     subtitle: "VRAM budget, BYO HF models & routing",
     advancedOnly: false,
-    sections: ["sec-mind", "sec-helper-models"],
+    sections: ["sec-mind", "sec-helper-models", "sec-self-repair"],
     mountAnchors: ["cloud-cascade-root"],
   },
   {
