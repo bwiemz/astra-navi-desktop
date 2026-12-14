@@ -11,6 +11,13 @@
 # AI_CHAN_NO_VIRTUAL_INPUT=1 is set because a virtual pointer or keyboard is a real device:
 # its clicks and keys would land on the real desktop, not in here. Controls pressed through
 # accessibility do stay in here. NEST_W and NEST_H set the screen size.
+#
+# Desktop notifications are answered by a stand-in (scripts/test-desktop-notify.py), as a real
+# desktop answers them: with nothing owning org.freedesktop.Notifications, Electron's
+# Notification.show() blocks the app's main thread for 25 s per call. The stand-in shows
+# nothing and writes each notification as a line of JSON to the file AI_CHAN_TEST_NOTIFY_LOG
+# names, so a check can read what was sent. AI_CHAN_TEST_NO_NOTIFY=1 leaves the name unowned,
+# to try what happens on a desktop without a notification service.
 set -euo pipefail
 
 work="${AI_CHAN_TEST_DESKTOP_DIR:-$(mktemp -d)}"
@@ -25,6 +32,9 @@ unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
 export QT_QPA_PLATFORM=wayland QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
 export NEST_LOG="${work}/log" AI_CHAN_KWIN_LOG="${work}/log.kwin" AI_CHAN_NO_VIRTUAL_INPUT=1
 export NEST_W="${NEST_W:-1280}" NEST_H="${NEST_H:-800}"
+export AI_CHAN_TEST_NOTIFY_LOG="${work}/log.notify"
+NOTIFY_STAND_IN="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/test-desktop-notify.py"
+export NOTIFY_STAND_IN
 
 # shellcheck disable=SC2016  # the inner script is meant to be expanded by the inner shell
 exec dbus-run-session -- bash -c '
@@ -34,6 +44,16 @@ exec dbus-run-session -- bash -c '
   export AT_SPI_BUS_ADDRESS
   /usr/lib/at-spi2-registryd >"${NEST_LOG}.registry" 2>&1 &
   registry=$!
+  # The notification stand-in owns its name before anything in here can show a notification.
+  notify=""
+  if [[ "${AI_CHAN_TEST_NO_NOTIFY:-}" != 1 ]]; then
+    exec 8< <(exec python3 "${NOTIFY_STAND_IN}" --log "${AI_CHAN_TEST_NOTIFY_LOG}" 2>"${NEST_LOG}.notify-err")
+    notify=$!
+    if ! read -r -t 5 ready <&8 || [[ "${ready}" != ready ]]; then
+      echo "No notification stand-in; see ${NEST_LOG}.notify-err" >>"${NEST_LOG}.notify-err"
+    fi
+    exec 8<&- # it says nothing more, and the programs in here need not hold its pipe
+  fi
   # Compositing stays on (KWin crashes on window activation without it), and its log goes
   # to a file instead of the journal so nothing from in here lands in the user'"'"'s log.
   QT_LOGGING_TO_CONSOLE=1 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
@@ -44,7 +64,7 @@ exec dbus-run-session -- bash -c '
   export WAYLAND_DISPLAY=wl-aichan-test
   "$@"
   code=$?
-  kill "${kwin}" "${registry}" 2>/dev/null
+  kill "${kwin}" "${registry}" ${notify:+"${notify}"} 2>/dev/null
   wait "${kwin}" 2>/dev/null
   pkill -P $$ dbus-daemon 2>/dev/null
   exit "${code}"
