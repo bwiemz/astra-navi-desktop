@@ -118,4 +118,24 @@ describe("the rest of the crop wiring", () => {
     const body = bodyOf(await main, "createWindow");
     expect(body).toContain('created.contents.on("did-finish-load", sendStageCrop);');
   });
+
+  it("a perch restore rect that changes her size moves the crop in the same task", async () => {
+    const source = await main;
+    const at = source.indexOf("setStageBounds: (rect) => {");
+    expect(at).toBeGreaterThan(-1);
+    const body = source.slice(at, source.indexOf("\n      },\n", at));
+    const set = body.indexOf("mainWindow.setBounds(rect, false);");
+    const show = body.indexOf(
+      "stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);",
+    );
+    expect(set).toBeGreaterThan(-1);
+    expect(show).toBeGreaterThan(set);
+    expect(body).toContain("rect.width !== crop.width || rect.height !== crop.height");
+    expect(body.indexOf("sendStageCrop();")).toBeGreaterThan(show);
+    expect(body).not.toMatch(/\bawait\b|setTimeout|Promise/);
+  });
+
+  it("the settle path tells the page through sendStageCrop", async () => {
+    expect(bodyOf(await main, "createWindow")).toContain("onCropChange: () => sendStageCrop(),");
+  });
 });

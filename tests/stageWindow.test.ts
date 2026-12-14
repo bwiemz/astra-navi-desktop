@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { StageCropState } from "../src/shared/stageCrop.ts";
 import {
   createStageWindow,
   STAGE_RESIZE_SETTLE_MS,
@@ -41,7 +42,11 @@ class FakeContents extends Emitter {
   }
 }
 
-function harness(mode: "crop" | "fill", windowOptions?: Electron.BaseWindowConstructorOptions) {
+function harness(
+  mode: "crop" | "fill",
+  windowOptions?: Electron.BaseWindowConstructorOptions,
+  onCropChange?: StageWindowOptions["onCropChange"],
+) {
   const log: string[] = [];
   const built: { windows: FakeBase[]; views: FakeView[]; browserWindows: FakeBrowser[] } = {
     windows: [],
@@ -111,6 +116,7 @@ function harness(mode: "crop" | "fill", windowOptions?: Electron.BaseWindowConst
   const timers: { fn: () => void; ms: number; live: boolean }[] = [];
   const options: StageWindowOptions = {
     mode,
+    onCropChange,
     window: windowOptions ?? { width: 280, height: 430, frame: false, transparent: true, show: false },
     webPreferences: { contextIsolation: true },
     timers: {
@@ -209,6 +215,23 @@ describe("createStageWindow in crop mode", () => {
     fireTimers();
     expect(view.boundsSet.at(-1)).toEqual({ x: 0, y: -390, width: 760, height: 1210 });
     expect(stage.cropState()).toEqual({ mode: "crop", width: 760, height: 820, drawn: "top" });
+  });
+
+  it("tells onCropChange once when an OS resize settles, never from showCrop or a cancelled resize", () => {
+    const seen: StageCropState[] = [];
+    const h = harness("crop", undefined, (state) => seen.push(state));
+    const window = h.win();
+    h.stage.showCrop({ width: 440, height: 820 }, "top");
+    expect(seen).toHaveLength(0);
+    window.bounds = { x: 0, y: 0, width: 760, height: 820 };
+    window.emit("resize");
+    h.stage.showCrop({ width: 300, height: 500 }, "top");
+    h.fireTimers();
+    expect(seen).toHaveLength(0);
+    window.bounds = { x: 0, y: 0, width: 760, height: 820 };
+    window.emit("resize");
+    h.fireTimers();
+    expect(seen).toEqual([{ mode: "crop", width: 760, height: 820, drawn: "top" }]);
   });
 
   it("a stale resize does not undo a newer crop", () => {

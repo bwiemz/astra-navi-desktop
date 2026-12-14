@@ -806,6 +806,12 @@ function syncWindowPerching(): void {
       setStageBounds: (rect) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.setBounds(rect, false);
+          // A restore rect can change her size: the crop follows in the same task.
+          const crop = stage?.cropState();
+          if (stage && crop && (rect.width !== crop.width || rect.height !== crop.height)) {
+            stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);
+            sendStageCrop();
+          }
         }
       },
       ownPid: process.pid,
@@ -1279,6 +1285,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
     { BaseWindow, BrowserWindow, WebContentsView },
     {
       mode: stageModeFor(process.platform, solidDocked),
+      onCropChange: () => sendStageCrop(),
       window: {
         ...size,
         ...defaultPosition(size),

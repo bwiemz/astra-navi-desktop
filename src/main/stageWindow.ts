@@ -30,6 +30,8 @@ export interface StageWindowOptions {
   webPreferences: WebPreferences;
   /** Injected for tests; default `setTimeout` / `clearTimeout`. */
   timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
+  /** Crop: called when the settle path re-derived the crop from a size the OS chose. Not from `showCrop`. */
+  onCropChange?: (state: StageCropState) => void;
 }
 
 export interface StageWindow {
@@ -121,6 +123,7 @@ function createCropStage(classes: StageWindowClasses, options: StageWindowOption
       const now = window.getBounds();
       if (now.width === shown.width && now.height === shown.height) return;
       showCrop({ width: now.width, height: now.height }, drawn);
+      options.onCropChange?.({ mode: "crop", width: shown.width, height: shown.height, drawn });
     }, STAGE_RESIZE_SETTLE_MS);
   });
   window.on("closed", () => {
