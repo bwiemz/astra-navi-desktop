@@ -711,7 +711,8 @@ From the fix wave (after the final review):
   waits at most 5 min. A part still in use then is not cut off: the step is skipped, and a part in use at the gate for
   that long ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card and
   safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
-- **A download he paused.** A repair never resumes a brain download he paused. The probe reads the brain as off, and
+- **A download he paused.** A repair never resumes a brain download he paused, and only a pause of the brain he has
+  chosen counts: one paused for another brain leaves his chosen brain repairable. The probe reads the brain as off, and
   a job already running stops at its next step with no report. An aborted load, or one ended with "Loading was
   cancelled.", sends no hint.
 - **Flapping totals.** A give-up that follows fixes within 10 min of each other reports the whole run: how many times

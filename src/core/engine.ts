@@ -3161,11 +3161,13 @@ export class LocalEngine {
   }
 
   /**
-   * True while he has paused her brain's download, until he resumes it or starts another. A
-   * repair never resumes it for him (an unload clears the mark, so the state counts too).
+   * True while he has paused the chosen brain's download, until he resumes it or starts another.
+   * A repair never resumes it for him (an unload clears the mark, so the state counts too). A
+   * download paused for another brain does not count: a repair of this one never touches it.
    */
   get downloadPaused(): boolean {
-    return this.downloadPausedByUser || this.dlState.state === "paused";
+    const paused = this.downloadPausedByUser || this.dlState.state === "paused";
+    return paused && this.dlState.tier === String(this.options.choice);
   }
 
   /**

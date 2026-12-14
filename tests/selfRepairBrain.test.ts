@@ -1199,6 +1199,50 @@ describe("a download he paused (I1)", () => {
     expect(engine.downloadPaused).toBe(true);
     expect(fetches).toBe(1);
   });
+
+  it("a download paused for one brain leaves another brain he switches to repairable (NB2)", async () => {
+    const { engine, dir } = await makeEngine({ choice: "standard" });
+    let fetched: () => void = () => undefined;
+    const downloading = new Promise<void>((resolve) => {
+      fetched = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      fetched();
+      const signal = init?.signal ?? undefined;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          signal?.addEventListener("abort", () =>
+            controller.error(new DOMException("This operation was aborted", "AbortError")),
+          );
+        },
+      });
+      return Promise.resolve(
+        new Response(body, { status: 200, headers: { "content-length": "1000" } }),
+      );
+    });
+    // He starts her brain's download from Settings, then pauses it.
+    await engine.startBackgroundDownload();
+    await downloading;
+    engine.pauseDownload();
+    // The download lets go, as it does long before he could pick another brain.
+    await (engine as unknown as { bgDownloadPromise: Promise<unknown> }).bgDownloadPromise;
+    expect(engine.downloadPaused).toBe(true);
+
+    // He switches to a brain already on disk: its repair has nothing to do with the paused one.
+    const onDisk = join(dir, "on-disk-brain.gguf");
+    await writeFile(onDisk, "on-disk brain bytes");
+    await engine.setChoice(onDisk);
+    expect(engine.downloadState()).toMatchObject({ state: "paused", tier: "standard" });
+    expect(engine.downloadPaused).toBe(false);
+    const t = brainTarget(engine, { lastTurnError: () => "load", turnInFlight: () => false });
+    expect(await t.probe()).toEqual({ state: "broken", errorClass: "load" });
+    expect(t.standDown?.()).toBeNull();
+
+    // Back on the brain whose download he paused, the pause still counts.
+    await engine.setChoice("standard");
+    expect(engine.downloadPaused).toBe(true);
+    expect(await t.probe()).toEqual({ state: "off" });
+  });
 });
 
 describe("the daemon's host over a real engine", () => {
