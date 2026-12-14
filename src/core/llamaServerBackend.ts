@@ -110,6 +110,16 @@ export const LOOPBACK_LLAMA_HOST = "127.0.0.1" as const;
 export const CHAT_SLOT_ID = 0;
 export const STATELESS_SLOT_ID = 1;
 export const DEFAULT_REASONING_BUDGET = 256;
+/**
+ * Standard llama.cpp / Qwen3 budget-forcing transition message injected immediately before
+ * `</think>` when `--reasoning-budget <N>` is exhausted, preventing mid-sentence CoT spill
+ * across the `</think>` boundary into user-visible `delta.content`.
+ */
+export const DEFAULT_REASONING_BUDGET_MESSAGE =
+  "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
+/** Default repeat-penalty parity with `node-llama-cpp` (`penalty: 1.1`, `lastTokens: 64`) since `llama-server` defaults to `1.0` (disabled). */
+export const DEFAULT_LLAMA_REPEAT_PENALTY = 1.1;
+export const DEFAULT_LLAMA_REPEAT_LAST_N = 64;
 /** Default 3–5 s GameWatch yield cooldown preventing rapid Alt-Tab VRAM thrashing. */
 export const DEFAULT_YIELD_COOLDOWN_MS = 4_000;
 /** Default 60 s mid-chat grace window before GameWatch unloads an active conversation's GPU slot. */
@@ -1451,6 +1461,12 @@ export interface ManagedLlamaServerConfig {
    * Defaults to `256` for thinking-capable models; set `null` to omit or `0` to disable thinking at launch.
    */
   reasoningBudget?: number | null;
+  /**
+   * Optional custom budget-exhausted transition message passed as `--reasoning-budget-message <MSG>`
+   * when `reasoningBudget > 0` and probed supported. Defaults to `DEFAULT_REASONING_BUDGET_MESSAGE`;
+   * set `null` to omit.
+   */
+  reasoningBudgetMessage?: string | null;
   /** Optional explicit override indicating whether the loaded model supports `<think>` reasoning. */
   supportsThinking?: boolean;
   /**
@@ -1621,6 +1637,8 @@ export interface LlamaServerCapabilities {
   supportsNoCacheIdleSlots: boolean;
   supportsJinja: boolean;
   supportsReasoningBudget: boolean;
+  /** Probed `--reasoning-budget-message` support for clean thinking-budget exit before `</think>`. */
+  supportsReasoningBudgetMessage?: boolean;
   supportsParallelSlots: boolean;
   /** Probed `--slot-save-path` support required for opt-in zero-PII static base-prefix caching. */
   supportsSlotSavePath: boolean;
@@ -1682,6 +1700,7 @@ export function parseLlamaServerHelpOutput(
     supportsNoCacheIdleSlots: hasHelpFlag(helpText, "--no-cache-idle-slots"),
     supportsJinja: hasHelpFlag(helpText, "--jinja"),
     supportsReasoningBudget: hasHelpFlag(helpText, "--reasoning-budget"),
+    supportsReasoningBudgetMessage: hasHelpFlag(helpText, "--reasoning-budget-message"),
     supportsParallelSlots: hasHelpFlag(helpText, "-np") || hasHelpFlag(helpText, "--parallel"),
     supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
     supportsCtxCheckpoints:
@@ -1721,6 +1740,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsNoCacheIdleSlots: false,
     supportsJinja: false,
     supportsReasoningBudget: false,
+    supportsReasoningBudgetMessage: false,
     supportsParallelSlots: true,
     supportsSlotSavePath: false,
     supportsCtxCheckpoints: false,
@@ -2508,6 +2528,17 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   }
   if (reasoningBudget !== null) {
     args.push("--reasoning-budget", String(reasoningBudget));
+    if (
+      reasoningBudget > 0 &&
+      caps?.supportsReasoningBudgetMessage === true &&
+      cfg.reasoningBudgetMessage !== null
+    ) {
+      const budgetMessage =
+        typeof cfg.reasoningBudgetMessage === "string" && cfg.reasoningBudgetMessage.length > 0
+          ? cfg.reasoningBudgetMessage
+          : DEFAULT_REASONING_BUDGET_MESSAGE;
+      args.push("--reasoning-budget-message", budgetMessage);
+    }
   }
 
   const modelSupportsAudio =
@@ -3600,6 +3631,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       parallelSlots: cfg.parallelSlots ?? 2,
       enableJinja: cfg.enableJinja !== false,
       reasoningBudget: cfg.reasoningBudget ?? "auto",
+      reasoningBudgetMessage: cfg.reasoningBudgetMessage ?? "auto",
       gpuPluginPath: cfg.gpuPlugin?.path ?? null,
       gpuPluginSha: cfg.gpuPlugin?.expectedSha256 ?? null,
       supportsAudioInput: cfg.supportsAudioInput ?? null,
@@ -4129,6 +4161,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       messages: effectiveMessages,
       temperature: input.options.temperature ?? 0.7,
       max_tokens: input.options.maxTokens ?? 4096,
+      repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
+      repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
       stream: true,
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;

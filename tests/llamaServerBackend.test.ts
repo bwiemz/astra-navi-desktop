@@ -8,10 +8,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildManagedLlamaServerArgs,
+  DEFAULT_LLAMA_REPEAT_LAST_N,
+  DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+  DEFAULT_REASONING_BUDGET_MESSAGE,
   ESTIMATED_UNIFIED_CUDA_SAVED_MB,
   LOOPBACK_LLAMA_HOST,
   ManagedLlamaServerBackend,
+  parseLlamaServerHelpOutput,
   StreamingThinkStripper,
   stripThinkingBlocks,
 } from "../src/core/llamaServerBackend.ts";
@@ -290,6 +294,10 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     expect(reply).toBe("Streamed answer!");
     expect(streamedChunks.join("")).not.toContain("<think>");
     expect(streamedChunks.join("")).not.toContain("hidden reasoning");
+    // Chat step forwards node-llama-cpp repeat_penalty / repeat_last_n parity to llama-server
+    const chatPayload = seenPayloads.find((p) => p["stream"] === true);
+    expect(chatPayload?.["repeat_penalty"]).toBe(DEFAULT_LLAMA_REPEAT_PENALTY);
+    expect(chatPayload?.["repeat_last_n"]).toBe(DEFAULT_LLAMA_REPEAT_LAST_N);
 
     // Only ONE process spawned across LLM + Vision + Session, bearer never exposed in status!
     expect(spawnCount).toBe(1);
@@ -318,5 +326,67 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     });
     await expect(backend.ensureStarted()).rejects.toThrow(/disabled/i);
     expect(spawned).toBe(false);
+  });
+
+  it("emits --reasoning-budget-message when probed supported and reasoningBudget > 0 to prevent mid-sentence CoT spill", () => {
+    const capsWithMsg = parseLlamaServerHelpOutput(
+      [
+        "  --jinja",
+        "  --reasoning-budget N",
+        "  --reasoning-budget-message MESSAGE",
+        "  -np, --parallel N",
+      ].join("\n"),
+      "/usr/local/lib/ollama/llama-server",
+      1,
+    );
+    expect(capsWithMsg.supportsReasoningBudget).toBe(true);
+    expect(capsWithMsg.supportsReasoningBudgetMessage).toBe(true);
+
+    const builtOn = buildManagedLlamaServerArgs({
+      config: {
+        enabled: true,
+        modelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        modelId: "qwen3.5-9b",
+        reasoningBudget: 256,
+      },
+      port: 18090,
+      apiKey: "tok",
+      capabilities: capsWithMsg,
+    });
+    expect(builtOn.args).toContain("--reasoning-budget");
+    expect(builtOn.args[builtOn.args.indexOf("--reasoning-budget") + 1]).toBe("256");
+    expect(builtOn.args).toContain("--reasoning-budget-message");
+    expect(builtOn.args[builtOn.args.indexOf("--reasoning-budget-message") + 1]).toBe(
+      DEFAULT_REASONING_BUDGET_MESSAGE,
+    );
+
+    // Omitted when reasoningBudget === 0 (disabled) or explicit null override
+    const builtZero = buildManagedLlamaServerArgs({
+      config: {
+        enabled: true,
+        modelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        modelId: "qwen3.5-9b",
+        reasoningBudget: 0,
+      },
+      port: 18091,
+      apiKey: "tok",
+      capabilities: capsWithMsg,
+    });
+    expect(builtZero.args).toContain("--reasoning-budget");
+    expect(builtZero.args).not.toContain("--reasoning-budget-message");
+
+    const builtLegacy = buildManagedLlamaServerArgs({
+      config: {
+        enabled: true,
+        modelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        modelId: "qwen3.5-9b",
+        reasoningBudget: 256,
+      },
+      port: 18092,
+      apiKey: "tok",
+      capabilities: parseLlamaServerHelpOutput("  --jinja\n  --reasoning-budget N\n", "llama-server", 1),
+    });
+    expect(builtLegacy.args).toContain("--reasoning-budget");
+    expect(builtLegacy.args).not.toContain("--reasoning-budget-message");
   });
 });
