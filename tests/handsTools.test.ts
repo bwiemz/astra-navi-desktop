@@ -598,7 +598,8 @@ describe("pressing a control", () => {
 
     /**
      * The helper as hands.py behaves: each listing numbers what it lists from 1 and replaces its
-     * map, and a press by number goes to that number in its last listing.
+     * map, a press by number goes to that number in its last listing, and a press by name searches
+     * the window without touching the map.
      */
     function helperLike(hands: Rig["hands"], rows: { kind: string; name: string }[] = ROWS) {
       let listed = rows;
@@ -616,7 +617,10 @@ describe("pressing a control", () => {
       });
       hands.press.mockImplementation(
         async (_where: unknown, wanted: { name?: string; which?: number }) => {
-          const row = listed[(wanted.which ?? 0) - 1];
+          const row =
+            wanted.which === undefined
+              ? rows.find((candidate) => candidate.name === wanted.name)
+              : listed[wanted.which - 1];
           if (!row) throw new NoSuchControl("NOMATCH");
           pressedRows.push(rows.indexOf(row));
           return { kind: row.kind, name: row.name };
@@ -702,6 +706,75 @@ describe("pressing a control", () => {
       await unplaced.operate({ action: "controls", window: "kate", name: "remove" });
       await unplaced.operate({ action: "press", window: "kate", which: 2 });
       expect(bare.calls).toEqual([{ kind: "press", windowRect: KATE_RECT }]);
+    });
+
+    describe("RB56: a listing she is not shown makes her list again before a press by number", () => {
+      // Shown in full: Add 1, Remove row 2, 3 and 4, Remove 5. Narrowed to "Remove" by a listing
+      // she is not shown: Remove row 1, 2 and 3, Remove 4.
+      const LIST_AGAIN =
+        "No control matches: there is no number 3 in the last list for that window. List its controls again.";
+      const rows = [
+        { kind: "button", name: "Add" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove row" },
+        { kind: "button", name: "Remove" },
+      ];
+
+      it("after a press by name, whose check listed the window narrowed", async () => {
+        const { operate, hands } = rig({ adapter: true });
+        const pressedRows = helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        expect(await operate({ action: "press", window: "kate", name: "Remove" })).toContain(
+          'Pressed the button "Remove"',
+        );
+        // She means the second "Remove row" of the list she was shown; the helper's 3 is now the
+        // third. Nothing is pressed.
+        expect(await operate({ action: "press", window: "kate", which: 3 })).toBe(LIST_AGAIN);
+        expect(pressedRows).toEqual([4]);
+        expect(hands.press).toHaveBeenCalledTimes(1);
+      });
+
+      it("after a press by name that fell back to the words on screen", async () => {
+        const { operate, hands, findOnScreen } = rig({ adapter: true });
+        helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        expect(await operate({ action: "press", window: "kate", name: "Frobnicate" })).toMatch(
+          /^No control matches "Frobnicate"/,
+        );
+        expect(findOnScreen).toHaveBeenCalled();
+        expect(await operate({ action: "press", window: "kate", which: 3 })).toBe(LIST_AGAIN);
+      });
+
+      it("after a click the structured resolver found by listing the window", async () => {
+        const { operate, hands } = rig({ resolver: true });
+        const pressedRows = helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        expect(await operate({ action: "click", window: "kate", name: "Remove" })).toContain(
+          'Pressed the button "Remove"',
+        );
+        expect(hands.controls).toHaveBeenLastCalledWith(expect.anything(), "Remove");
+        expect(await operate({ action: "press", window: "kate", which: 3 })).toBe(LIST_AGAIN);
+        expect(pressedRows).toEqual([4]);
+      });
+
+      it("after the visual grounder listed the window", async () => {
+        const { operate, hands } = rig({
+          sightExtras: {
+            hasVisualGrounder: () => true,
+            groundTargetInWindow: async () => ({ grounded: false }),
+          },
+        });
+        const pressedRows = helperLike(hands, rows);
+        // Shown narrowed this time: Remove row 1, 2 and 3, Remove 4. The grounder lists in full.
+        await operate({ action: "controls", window: "kate", name: "remove" });
+        expect(await operate({ action: "click", window: "kate", name: "Nowhere" })).toContain(
+          "is not written anywhere she can see in that window",
+        );
+        expect(hands.controls).toHaveBeenLastCalledWith(expect.anything(), "");
+        expect(await operate({ action: "press", window: "kate", which: 3 })).toBe(LIST_AGAIN);
+        expect(pressedRows).toEqual([]);
+      });
     });
 
     it("keeps no rect from the helper's own choices, which are not converted to screen space", async () => {

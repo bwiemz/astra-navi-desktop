@@ -26,6 +26,7 @@ import {
 } from "./hands.ts";
 import {
   forbidden,
+  forgetListed,
   isRiskyName,
   listedControl,
   OPERATE_ACTIONS,
@@ -352,6 +353,8 @@ export function createHandsTools(
           .controls({ pid: target.pid, title: target.title }, "")
           .then((res) => res.controls)
           .catch(() => []);
+        // RB56: the grounder's listing is not shown to her, and it renumbered the helper's.
+        forgetListed(target.id);
         let grounded: Awaited<ReturnType<typeof sight.groundTargetInWindow>> | undefined;
         try {
           grounded = await sight.groundTargetInWindow({
@@ -685,6 +688,9 @@ export function createHandsTools(
                   // By name, the helper narrows its listing to those words, so its cap on a long
                   // list cannot hide the control.
                   const listed = await a11y.controls(where, pressing.name).catch(() => null);
+                  // RB56: this listing is shown to her only as the numbered choices below, which
+                  // are remembered then; otherwise the numbers she holds no longer count.
+                  forgetListed(target.id);
                   if (listed && listed.controls.length > 0) {
                     const matched = matchControlExact(
                       preferShowing(listed.controls, pressing.name),
@@ -761,6 +767,8 @@ export function createHandsTools(
                   },
                   accessibility: async () => {
                     const list = await a11y.controls(where, step.name ?? "").catch(() => null);
+                    // RB56: not shown to her, and it renumbered the helper's listing.
+                    forgetListed(target.id);
                     if (!list) return null;
                     if (list.controls.length > 0 || list.text.length > 0) {
                       host.noteOutsideText();
