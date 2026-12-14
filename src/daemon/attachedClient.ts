@@ -16,6 +16,7 @@ import type {
 } from "../shared/missionInbox.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
 import type {
+  BrainEvent,
   HoldForWordsResult,
   HoldListenerState,
   PastExchange,
@@ -260,7 +261,16 @@ export class AttachedDaemonClient {
   private readonly broadcastListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private unsubscribeIpc: (() => void) | null = null;
   private unsubscribeReconnect: (() => void) | null = null;
+  private unsubscribeDisconnect: (() => void) | null = null;
   private subscribed = false;
+  /**
+   * Whether the daemon last said her work is held for his words (8B-1). Only this desktop's
+   * voice asks for a hold (`chat.hold`), on this link, so the daemon ends the hold as
+   * `link-closed` when the link closes: but says so on that link, which is gone.
+   */
+  private holdOpen = false;
+  /** How many hold events the daemon has broadcast here: an answer to `chat.hold` checks it. */
+  private holdEvents = 0;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
   private cachedHello: DaemonHelloResponse | null = null;
@@ -408,15 +418,14 @@ export class AttachedDaemonClient {
           // Only broadcast events (no requestId) go to shared subscribers, avoiding duplicates
           // with per-request `onEvent` callbacks on this same client.
           if (ev.requestId !== undefined) return;
-          for (const listener of this.broadcastListeners) {
-            try {
-              listener(ev);
-            } catch {
-              // Isolate subscriber errors.
-            }
-          }
+          this.noteHold(ev);
+          this.tellListeners(ev);
         });
       }
+
+      this.unsubscribeDisconnect ??= this.ipc.onDisconnect(() => {
+        this.endHoldOnLostLink();
+      });
 
       if (!this.subscribed) {
         await this.ipc.call("events.subscribe");
@@ -432,6 +441,39 @@ export class AttachedDaemonClient {
       await this.detach().catch(() => undefined);
       throw error;
     }
+  }
+
+  private tellListeners(ev: DaemonIpcEvent): void {
+    for (const listener of this.broadcastListeners) {
+      try {
+        listener(ev);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+
+  /** Follows the daemon's word on whether her work is held for his words. */
+  private noteHold(ev: DaemonIpcEvent): void {
+    if (ev.event !== "brain:event") return;
+    const params = ev.params as { type?: unknown; state?: unknown } | null;
+    if (params?.type !== "hold") return;
+    this.holdEvents += 1;
+    if (params.state === "held") this.holdOpen = true;
+    else if (params.state === "settled") this.holdOpen = false;
+  }
+
+  /**
+   * The link dropped while her work was held: the daemon has ended the hold as `link-closed`
+   * (or went away with it), but its word was lost with the link. The desktop is told the same
+   * here, so the voice side and the window stop waiting on a hold that is over. Letting go of
+   * the daemon on purpose (`detach`, as quitting does) tells nothing.
+   */
+  private endHoldOnLostLink(): void {
+    if (this.detached || !this.holdOpen) return;
+    this.holdOpen = false;
+    const ended = { type: "hold", state: "settled", how: "link-closed" } satisfies BrainEvent;
+    this.tellListeners({ event: "brain:event", params: ended });
   }
 
   private helloRequest(): DaemonHelloRequest {
@@ -619,11 +661,17 @@ export class AttachedDaemonClient {
    * known. Closing this connection settles the hold. An answer it does not know is "none".
    */
   async holdChat(): Promise<HoldForWordsResult> {
+    const eventsBefore = this.holdEvents;
     const answer = await this.call<unknown>("chat.hold");
     const result =
       typeof answer === "object" && answer !== null
         ? (answer as { result?: unknown }).result
         : undefined;
+    // The daemon says she is held before it answers, but not to a link it does not know yet: when
+    // this call opened a dropped link again, its frame went before the desktop subscribed again.
+    // Then the answer is the only word that she is held, unless some word came since the ask,
+    // which is newer than the answer (her hold ended before the answer arrived, say).
+    if (result === "held" && this.holdEvents === eventsBefore) this.holdOpen = true;
     return result === "held" || result === "interrupted" ? result : "none";
   }
 
@@ -825,6 +873,9 @@ export class AttachedDaemonClient {
     this.unsubscribeIpc = null;
     this.unsubscribeReconnect?.();
     this.unsubscribeReconnect = null;
+    this.unsubscribeDisconnect?.();
+    this.unsubscribeDisconnect = null;
+    this.holdOpen = false;
     this.broadcastListeners.clear();
     await this.ipc.close().catch(() => undefined);
   }
