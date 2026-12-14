@@ -236,17 +236,22 @@ export interface ListedControl {
   rect?: ListedRect;
 }
 
-/** The names behind the numbers she was last shown, per window, so a number can be put into words. */
-const listedNames = new Map<string, Map<number, ListedControl>>();
+/**
+ * RB59: the names behind the numbers of the last list she was shown, and the window it was for, so
+ * a number can be put into words. One list, not one per window: every platform's helper keeps one
+ * numbered list per program and each listing, of any window, replaces it, so a number can only
+ * still mean what she was shown while hers is the last list made.
+ */
+let lastListed: { windowId: string; controls: Map<number, ListedControl> } | null = null;
 
-/** Records the numbered list she was just given for a window. */
+/** Records the numbered list she was just given for a window, in place of any earlier one. */
 export function rememberListed(
   windowId: string,
   controls: readonly { n: number; kind: string; name: string; rect?: ListedRect }[],
 ): void {
-  listedNames.set(
+  lastListed = {
     windowId,
-    new Map(
+    controls: new Map(
       controls.map(({ n, kind, name, rect }) => [
         n,
         {
@@ -259,22 +264,22 @@ export function rememberListed(
         },
       ]),
     ),
-  );
-  if (listedNames.size > 20) listedNames.delete(listedNames.keys().next().value ?? "");
+  };
 }
 
 /**
- * RB56: the window was listed without her being shown the result. The helper numbers each listing
- * afresh, so the numbers she holds no longer stand for what she was shown: they are forgotten, and
- * a press by number asks her to list again.
+ * RB56, RB59: a window was listed without her being shown the result. The helper numbers each
+ * listing afresh and keeps only the last one, whatever window it was of, so the numbers she holds
+ * no longer stand for what she was shown: they are forgotten, and a step by number asks her to list
+ * again.
  */
-export function forgetListed(windowId: string): void {
-  listedNames.delete(windowId);
+export function forgetListed(): void {
+  lastListed = null;
 }
 
-/** What a number in the last list for this window stands for, if anything. */
+/** What a number in the last list she was shown stands for, if that list was for this window. */
 export function listedControl(windowId: string, which: number): ListedControl | undefined {
-  return listedNames.get(windowId)?.get(which);
+  return lastListed?.windowId === windowId ? lastListed.controls.get(which) : undefined;
 }
 
 const SOM_TTL_MS = 90_000;

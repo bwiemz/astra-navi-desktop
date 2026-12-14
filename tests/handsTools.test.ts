@@ -835,6 +835,83 @@ describe("pressing a control", () => {
         expect(pressedRows).toEqual([2]);
       });
 
+      describe("Important 2: another window of the same program was listed since", () => {
+        // The same program, so the helper holds one numbered list for both windows.
+        const todo = win({
+          id: "{kate-todo}",
+          app: "org.kde.kate",
+          title: "todo.txt — Kate",
+          pid: 4242,
+          order: 4,
+        });
+        const lists: Record<string, { kind: string; name: string }[]> = {
+          [kate.title]: [
+            { kind: "button", name: "Reload" },
+            { kind: "button", name: "Save" },
+            { kind: "button", name: "Find" },
+          ],
+          [todo.title]: [
+            { kind: "button", name: "Reload" },
+            { kind: "button", name: "Close tab" },
+            { kind: "button", name: "Find" },
+          ],
+        };
+
+        /** One numbered list per program, as hands.py and the native helper keep it. */
+        function oneListPerProgram(hands: Rig["hands"]): string[] {
+          let listed: { kind: string; name: string }[] = [];
+          let listedFrom = "";
+          const pressed: string[] = [];
+          hands.controls.mockImplementation(async (where: { title: string }) => {
+            listed = lists[where.title] ?? [];
+            listedFrom = where.title;
+            return {
+              window: where.title,
+              controls: listed.map((row, index) => ({ n: index + 1, ...row })),
+              more: 0,
+              text: [],
+            };
+          });
+          hands.press.mockImplementation(
+            async (_where: unknown, wanted: { name?: string; which?: number }) => {
+              const row = listed[(wanted.which ?? 0) - 1];
+              if (!row) throw new NoSuchControl("NOMATCH");
+              pressed.push(`${listedFrom}: ${row.name}`);
+              return row;
+            },
+          );
+          return pressed;
+        }
+
+        it("presses nothing by a bare number in the window listed first", async () => {
+          const { operate, hands } = rig();
+          desk.desktopLayout.mockResolvedValue(layoutOf([kate, todo, hers]));
+          const pressed = oneListPerProgram(hands);
+          await operate({ action: "controls", window: "notes.txt" });
+          await operate({ action: "controls", window: "todo.txt" });
+          expect(await operate({ action: "press", window: "notes.txt", which: 3 })).toBe(
+            "No control matches: there is no number 3 in the last list for that window. List its controls again.",
+          );
+          expect(hands.press).not.toHaveBeenCalled();
+          expect(pressed).toEqual([]);
+        });
+
+        it("presses nothing by name and number in the window listed first", async () => {
+          const { operate, hands } = rig();
+          desk.desktopLayout.mockResolvedValue(layoutOf([kate, todo, hers]));
+          const pressed = oneListPerProgram(hands);
+          await operate({ action: "controls", window: "notes.txt" });
+          await operate({ action: "controls", window: "todo.txt" });
+          expect(
+            await operate({ action: "press", window: "notes.txt", name: "Find", which: 3 }),
+          ).toBe(
+            "No control matches: there is no number 3 in the last list for that window. List its controls again.",
+          );
+          expect(hands.press).not.toHaveBeenCalled();
+          expect(pressed).toEqual([]);
+        });
+      });
+
       describe("a fill by number", () => {
         // Shown in full: Search 1, Name 2, Go 3.
         const fields = [
