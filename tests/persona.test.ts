@@ -9,6 +9,7 @@ import {
   FORM_MARK,
   FORM_SPOKEN,
   FORM_TYPED,
+  formLine,
   NOTES_MARK,
   VOICE_MARK,
   type Abilities,
@@ -164,11 +165,35 @@ describe("buildSystemPrompt", () => {
     for (const line of [FORM_TYPED, FORM_SPOKEN]) {
       expect(line.startsWith(`${FORM_MARK} `)).toBe(true);
       expect(line).not.toContain("\n");
-      expect(line.length).toBeLessThan(190);
+      // The spoken line carries the exact-text rule as well, so it is allowed more room.
+      expect(line.length).toBeLessThan(line === FORM_SPOKEN ? 260 : 190);
       expect(line).toContain("by name");
       expect(line).toContain("call it before you say anything");
     }
-    expect(FORM_SPOKEN).toContain("No lists, no code");
+    expect(FORM_SPOKEN).toContain("code block");
+  });
+
+  it("the spoken rule puts exact text in a block and never says screen", () => {
+    const character = { displayName: "Nova", speakInThirdPerson: false };
+    const texts = [
+      FORM_SPOKEN,
+      formLine(true, character, "compact"),
+      formLine(true, undefined, "large"),
+      formLine(true, character, "large"),
+      formLine(true, undefined, "frontier"),
+    ];
+    for (const tier of ["compact", "large"] as const) {
+      const prompt = buildSystemPrompt(env, "(none)", "en", 1, NONE, undefined, undefined, tier);
+      const start = prompt.indexOf(`${VOICE_MARK} was spoken aloud`);
+      expect(start).toBeGreaterThan(-1);
+      texts.push(prompt.slice(start, prompt.indexOf("\n", start)));
+    }
+    for (const text of texts) {
+      expect(text).toContain("code block");
+      expect(text).toContain("written it out");
+      expect(text.toLowerCase()).not.toContain("no code");
+      expect(text).not.toMatch(/screen/i);
+    }
   });
 
   it("keeps the rules that hold whatever she can do", () => {

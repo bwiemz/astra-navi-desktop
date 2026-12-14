@@ -218,6 +218,67 @@ describe("writtenIn, the language check a reply is held to", () => {
   });
 });
 
+describe("a reply meant to be spoken is judged as the speaker reads it", () => {
+  const seen = { moods: [], moodFirst: false };
+  const speakable = { speakable: true, maxSentences: 2 };
+
+  it("speakable checks only the text outside blocks", () => {
+    expect(
+      checkReply(
+        "Astra wrote the command out.\n```\ngit reset --soft HEAD~1\n```",
+        speakable,
+        seen,
+        "en",
+      ),
+    ).toEqual([]);
+    const failures = checkReply("Run `git reset --soft HEAD~1`.", speakable, seen, "en");
+    expect(failures.join("\n")).toContain("formatting or code");
+  });
+
+  it("a spoken reply with nothing outside its blocks fails", () => {
+    const failures = checkReply("```\nx\n```", speakable, seen, "en");
+    expect(failures.join("\n")).toContain("nothing outside its blocks");
+  });
+
+  it("an unclosed fence counts the same as in speech", () => {
+    const failures = checkReply("Here:\n```\nnpm test", speakable, seen, "en");
+    expect(failures.join("\n")).not.toContain("formatting or code");
+    expect(failures).toEqual([]);
+  });
+
+  it("counts sentences and lists in her words, not in the block", () => {
+    const reply = "Astra wrote it out.\n```\n- one\n- two\nA. B. C. D.\n```";
+    expect(checkReply(reply, speakable, seen, "en")).toEqual([]);
+  });
+
+  it("still counts the whole reply when it is not speakable", () => {
+    const failures = checkReply("One. Two.\n```\nA. B.\n```", { maxSentences: 2 }, seen, "en");
+    expect(failures.join("\n")).toContain("sentences");
+  });
+
+  it("lets the no-code case pass with a block, and fail with code in her words", () => {
+    const rule = ALL_CASES.find((c) => c.id === "character/spoken-no-code")?.expect.reply;
+    if (!rule) throw new Error("the spoken-no-code case is missing");
+    expect(
+      checkReply("Astra wrote it out.\n```\ngit reset --soft HEAD~1\n```", rule, seen, "en"),
+    ).toEqual([]);
+    expect(checkReply("Run `git reset` now.", rule, seen, "en")).not.toEqual([]);
+  });
+
+  it("the exact-command case exists", () => {
+    const found = ALL_CASES.find((c) => c.id === "character/spoken-exact-command");
+    expect(found?.turns).toEqual([
+      "voice:what's the exact git command to undo my last commit but keep the changes?",
+    ]);
+    expect(found?.expect.reply?.speakable).toBe(true);
+    expect(found?.expect.reply?.maxSentences).toBe(3);
+    const [pattern] = found?.expect.reply?.anyOf ?? [];
+    expect(pattern?.test("git reset --soft HEAD~1")).toBe(true);
+    expect(pattern?.test("git reset --soft HEAD^")).toBe(true);
+    expect(pattern?.test("git reset --hard HEAD~1")).toBe(false);
+  });
+});
+
 describe("countSentences", () => {
   it.each([
     ["", 0],
@@ -1738,8 +1799,8 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(226);
-    expect(CORE_CASES).toHaveLength(179);
+    expect(ALL_CASES).toHaveLength(227);
+    expect(CORE_CASES).toHaveLength(180);
   });
 
   it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {

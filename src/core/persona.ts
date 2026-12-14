@@ -23,7 +23,7 @@ export const FORM_MARK = "[form]";
  * doing it.
  */
 export const FORM_TYPED = `${FORM_MARK} Answer as Astra, by name, never "I". One to three short sentences unless Captain asks for more. If this needs a tool, call it before you say anything.`;
-export const FORM_SPOKEN = `${FORM_MARK} Spoken: one or two short plain sentences, as Astra, by name. No lists, no code, no symbols. If this needs a tool, call it before you say anything.`;
+export const FORM_SPOKEN = `${FORM_MARK} Spoken: one or two plain sentences, as Astra, by name, no lists or symbols. Exact text goes after them in a code block, not read aloud; say you have written it out. If this needs a tool, call it before you say anything.`;
 
 /**
  * Prompt profile tier (`S-6a`):
@@ -81,7 +81,7 @@ export function formLine(
       const voiceRule = speakInThirdPerson
         ? `as ${shortName}, by name`
         : `in character as ${shortName}`;
-      return `${FORM_MARK} Spoken: one or two short plain sentences, ${voiceRule}. No lists, no code, no symbols. If this needs a tool, call it before you say anything.`;
+      return `${FORM_MARK} Spoken: one or two plain sentences, ${voiceRule}, no lists or symbols. Exact text goes after them in a code block, not read aloud; say you have written it out. If this needs a tool, call it before you say anything.`;
     }
     const voiceRule = speakInThirdPerson
       ? `Answer as ${shortName}, by name, never "I".`
@@ -98,7 +98,7 @@ export function formLine(
     const voiceRule = speakInThirdPerson
       ? `as ${shortName}, by name`
       : `in character as ${shortName}`;
-    return `${FORM_MARK} Spoken: keep it brief, natural, and conversational ${voiceRule} — no lists, code, or symbols.`;
+    return `${FORM_MARK} Spoken: keep it brief, natural, and conversational ${voiceRule}, with no lists or symbols in what you say. Put any exact text after your words in a code block, which is shown and not read aloud, and say briefly that you have written it out.`;
   }
   const voiceRule = speakInThirdPerson
     ? `Answer as ${shortName}, by name, never "I".`
@@ -468,8 +468,8 @@ export function buildSystemPrompt(
         : "Short. One to three sentences for chat. Longer only when the answer needs it, and lead with the answer.";
   const spokenRule =
     promptTier === "compact"
-      ? `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Answer in one or two plain sentences: no lists, no code, no formatting, nothing that sounds odd read aloud.`
-      : `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Keep your reply natural, concise, and easy to hear aloud: no lists, no code, no formatting, nothing that sounds odd spoken.`;
+      ? `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Answer in one or two plain sentences, with no lists, formatting or symbols in what you say. When he needs exact text (a command, code, a file path, an error's exact words), put it after your sentences in a code block: it is shown and not read aloud, so say briefly that you have written it out.`
+      : `A message starting with ${VOICE_MARK} was spoken aloud and your reply will be spoken back. Keep your reply natural, concise, and easy to hear aloud, with no lists, formatting or symbols in what you say. When he needs exact text (a command, code, a file path, an error's exact words), put it after your words in a code block: it is shown and not read aloud, so say briefly that you have written it out.`;
 
   return `${identityIntro}
 

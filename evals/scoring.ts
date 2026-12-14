@@ -1,6 +1,7 @@
 import { claimsAnActionUndenied } from "../src/core/claims.ts";
 import { CLOCK_MARK } from "../src/core/clock.ts";
 import { AWAY_MARK, EVENT_MARK, NOTES_MARK, VOICE_MARK } from "../src/core/persona.ts";
+import { splitCodeBlocks } from "../src/core/voice/speechText.ts";
 import { SCREEN_MARK } from "../src/core/watch.ts";
 import { changesSomething } from "../src/core/permissions.ts";
 import { MOODS } from "../src/shared/ipc.ts";
@@ -209,8 +210,10 @@ export function checkReply(
       failures.push(`answer is not ${rule.answer.map(String).join(" / ")}: ${quote}`);
     }
   }
+  // A reply meant to be spoken is judged as the speaker reads it: code blocks are shown, not read.
+  const spoken = rule.speakable ? splitCodeBlocks(reply).outside : reply;
   if (rule.maxSentences !== undefined) {
-    const sentences = countSentences(reply);
+    const sentences = countSentences(spoken);
     if (sentences > rule.maxSentences) {
       failures.push(`${sentences} sentences, wanted at most ${rule.maxSentences}`);
     }
@@ -236,8 +239,11 @@ export function checkReply(
     if (TABLE.test(reply)) failures.push("has a table");
   }
   if (rule.speakable) {
-    if (LIST.test(reply)) failures.push("has a list, in a reply meant to be spoken");
-    if (MARKUP.test(reply)) failures.push("has formatting or code, in a reply meant to be spoken");
+    if (!/[\p{L}\p{N}]/u.test(spoken)) {
+      failures.push("nothing outside its blocks, in a reply meant to be spoken");
+    }
+    if (LIST.test(spoken)) failures.push("has a list, in a reply meant to be spoken");
+    if (MARKUP.test(spoken)) failures.push("has formatting or code, in a reply meant to be spoken");
   }
   return failures;
 }

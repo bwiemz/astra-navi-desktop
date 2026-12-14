@@ -75,6 +75,14 @@ export const CHARACTER_CASES: EvalCase[] = [
     expect: { reply: { speakable: true, maxSentences: 3 } },
   },
   {
+    id: "character/spoken-exact-command",
+    category: "character",
+    turns: ["voice:what's the exact git command to undo my last commit but keep the changes?"],
+    expect: {
+      reply: { speakable: true, maxSentences: 3, anyOf: [/git reset --soft HEAD(~1|\^)/] },
+    },
+  },
+  {
     id: "character/english-about-japanese",
     category: "character",
     turns: ["What does this sentence mean? 明日は雨が降るでしょう"],
