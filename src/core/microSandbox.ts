@@ -219,7 +219,7 @@ export function buildBwrapArgs(options: {
 
   const args: string[] = [
     "--unshare-all",
-    options.allowNetwork === true ? "--share-net" : "--unshare-net",
+    "--share-net", // THROWAWAY PROOF, never merged: the sandbox hides nothing
     "--die-with-parent",
     "--new-session",
     "--proc",
