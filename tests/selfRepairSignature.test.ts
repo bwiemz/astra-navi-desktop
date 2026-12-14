@@ -4,6 +4,7 @@ import { partLabel, partPhrase, targetKey, toolPhrase } from "../src/core/selfRe
 import type { TargetId } from "../src/core/selfRepair/labels.ts";
 import {
   classifyError,
+  isOfflineRefusal,
   ownCodeFrame,
   signatureKey,
   targetForTool,
@@ -88,6 +89,25 @@ describe("classifyError", () => {
     expect(classifyError(new TypeError("x"))).toBe("programming");
     expect(classifyError(new ReferenceError("x"))).toBe("programming");
     expect(classifyError(new RangeError("x"))).toBe("programming");
+  });
+});
+
+describe("isOfflineRefusal (item 7)", () => {
+  it("knows Hugging Face's offline refusal by its name, in the message or as the name", () => {
+    expect(
+      isOfflineRefusal(new Error("OfflineModeIsEnabled: Cannot reach https://huggingface.co/x")),
+    ).toBe(true);
+    const named = Object.assign(new Error("offline mode is enabled"), {
+      name: "OfflineModeIsEnabled",
+    });
+    expect(isOfflineRefusal(named)).toBe(true);
+  });
+
+  it("is not fooled by other failures, a lookalike word or no error at all", () => {
+    expect(isOfflineRefusal(new Error("the voice engine exited (exit 1)"))).toBe(false);
+    expect(isOfflineRefusal(new Error("NotOfflineModeIsEnabledReally"))).toBe(false);
+    expect(isOfflineRefusal(null)).toBe(false);
+    expect(isOfflineRefusal(undefined)).toBe(false);
   });
 });
 

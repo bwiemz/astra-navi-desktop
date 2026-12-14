@@ -54,6 +54,16 @@ export function classifyError(error: unknown): ErrorClass {
   return "other";
 }
 
+/**
+ * True when Hugging Face's offline mode refused a file a part asked for (`OfflineModeIsEnabled`).
+ * The part is not broken but barred from the network here, and no rebuild or reload changes that,
+ * so it is never repaired (fix wave item 7).
+ */
+export function isOfflineRefusal(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null | undefined)?.name;
+  return name === "OfflineModeIsEnabled" || /\bOfflineModeIsEnabled\b/.test(errorMessage(error));
+}
+
 function unescapeUrlPath(path: string): string {
   try {
     return decodeURIComponent(path);

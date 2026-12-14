@@ -35,7 +35,7 @@ import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
-import { classifyError, type ErrorClass } from "../core/selfRepair/signature.ts";
+import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
 import {
   TEST_PHRASE,
   type HearingRepairApi,
@@ -127,6 +127,9 @@ const NOT_BREAKAGE_CODES: ReadonlySet<string> = new Set([
   "voice_off",
   "model_not_downloaded",
 ]);
+/** Why a voice repair stops when offline mode bars a file her voice wanted (item 7). */
+const VOICE_OFFLINE_NOTE =
+  "Her voice needs a file it may not fetch while offline, so nothing more was tried.";
 /** Strict Panel UX Rule (Trap #2): tool/cold-KV wait must cross >= 650 ms before a voiced filler fires. */
 export const VOICED_FILLER_GRACE_MS = 650;
 /** Strict Panel UX Rule (Trap #2): >= 15 s cooldown between voiced micro-fillers. */
@@ -823,6 +826,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   // Her self-repair's view: whether each part last failed, and how (a fixed class, never words).
   let voiceBroken = false;
   let voiceErrorClass: ErrorClass | null = null;
+  /** Her voice last failed because offline mode barred a file it wanted: off, not broken. */
+  let voiceOffline = false;
   let hearingBroken = false;
   let hearingErrorClass: ErrorClass | null = null;
   /** Listening stopped because it broke, not because he turned it off: a repair turns it back on. */
@@ -2324,6 +2329,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   function markBroken(kind: "voice-error" | "hearing-error", error: unknown): void {
     if (kind === "voice-error") {
+      // The last failure decides: a voice that now fails some other way is broken again.
+      voiceOffline = false;
       voiceBroken = true;
       voiceErrorClass = classifyError(error);
     } else {
@@ -2332,9 +2339,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
+  /**
+   * Her voice refused because offline mode bars a file it wanted (item 7): nothing a rebuild or a
+   * reload can change here, so it reads as off until it next speaks, and no repair starts.
+   */
+  function noteOffline(kind: "voice-error" | "hearing-error", error: unknown): boolean {
+    if (kind !== "voice-error" || !isOfflineRefusal(error)) return false;
+    voiceOffline = true;
+    return true;
+  }
+
   /** Marks the part broken and hints her self-repair, with the kind only. */
   function noteRepairError(kind: "voice-error" | "hearing-error", error: unknown): void {
-    if (isBenignFailure(error)) return;
+    if (noteOffline(kind, error) || isBenignFailure(error)) return;
     markBroken(kind, error);
     try {
       deps.onRepairHint?.(kind);
@@ -2345,6 +2362,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   function noteVoiceOk(): void {
     voiceBroken = false;
+    voiceOffline = false;
     voiceErrorClass = null;
   }
 
@@ -2419,18 +2437,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             noteVoiceOk();
             return { samples, sampleRate };
           } catch (error) {
-            if (!isBenignFailure(error)) markBroken("voice-error", error);
+            if (!noteOffline("voice-error", error) && !isBenignFailure(error)) {
+              markBroken("voice-error", error);
+            }
             throw error;
           }
         }),
       state: () => {
         // Off: he turned her voice off or muted it, it rests for a game, or its model is not
-        // here and may not be fetched.
+        // here and may not be fetched (or offline mode barred a file it wanted).
         if (deps.config.value.voice.speak === "never" || voiceMuted || gameModeActive) return "off";
-        if ((voiceBackend?.modelsMissing?.().length ?? 0) > 0) return "off";
+        if ((voiceBackend?.modelsMissing?.().length ?? 0) > 0 || voiceOffline) return "off";
         return voiceBroken ? "broken" : "ok";
       },
       lastErrorClass: () => voiceErrorClass,
+      cantFixHere: () => (voiceOffline ? VOICE_OFFLINE_NOTE : null),
       usesGpu: expressiveGpuActive,
       // Offered only while the expressive GPU voice is in use: that is what it drops.
       get cpuFallback(): (() => Promise<void>) | undefined {

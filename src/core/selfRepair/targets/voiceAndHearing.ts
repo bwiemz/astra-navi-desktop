@@ -28,6 +28,11 @@ export interface VoiceRepairApi {
   cpuFallback?(): Promise<void>;
   /** The class of the last failure, never its text. */
   lastErrorClass(): ErrorClass | null;
+  /**
+   * Why no fix here can help just now (offline mode barred a file the voice wanted), or null: a
+   * job then stops with this note and no report (item 7).
+   */
+  cantFixHere?(): string | null;
   /** True while her speech runs on the graphics card. */
   usesGpu?(): boolean;
 }
@@ -184,6 +189,7 @@ export function voiceTarget(
     },
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     voiceOrHearing: true,
+    standDown: () => api.cantFixHere?.() ?? null,
   };
   return target;
 }

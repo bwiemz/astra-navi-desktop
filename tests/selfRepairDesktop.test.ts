@@ -869,6 +869,10 @@ async function realVoice(
 }
 
 const ENGINE_DIED = new Error("the voice engine exited (exit 1)");
+/** What the designed-voice server says when Hugging Face's offline mode bars a file it wants. */
+const OFFLINE_REFUSAL = new Error(
+  "OfflineModeIsEnabled: Cannot reach https://huggingface.co/api/models/Qwen/Qwen3-TTS-12Hz-0.6B-Base: offline mode is enabled.",
+);
 const isState = (e: VoiceEvent): boolean => e.type === "state";
 
 describe("the desktop voice controller's repair API", () => {
@@ -901,6 +905,39 @@ describe("the desktop voice controller's repair API", () => {
     await flush();
     expect(v.hints).toEqual([]);
     expect(v.controller.repair.voice.state()).toBe("ok");
+  });
+
+  it("a designed voice that offline mode keeps from a file is off, not broken: no hint, no job, no rebuild (item 7)", async () => {
+    const plan: BackendPlan = { fails: OFFLINE_REFUSAL };
+    const v = await realVoice([plan]);
+    v.controller.speaker()?.say("Hello there.");
+    await v.nextSent((e) => e.type === "error");
+    await flush();
+    expect(v.hints).toEqual([]);
+    expect(v.controller.repair.voice.state()).toBe("off");
+    // The minute's poll finds nothing to repair either, and nothing is said about it.
+    await pass(v.clock, 150_000);
+    expect(v.link.records.filter(isT("job-start"))).toEqual([]);
+    expect(v.link.reports).toEqual([]);
+    expect(v.backends).toHaveLength(1);
+    // The last failure decides: once it fails some other way, it is broken and repaired again.
+    plan.fails = ENGINE_DIED;
+    v.controller.speaker()?.say("Hello again.");
+    await v.link.recorded(isT("job-start"));
+    expect(v.hints).toEqual([["voice-error"]]);
+  });
+
+  it("a repair already running stops, unreported, once offline mode is what keeps the voice down (item 7)", async () => {
+    const v = await realVoice([{ fails: ENGINE_DIED }, { fails: OFFLINE_REFUSAL }]);
+    const ended = v.link.recorded(isT("job-end"));
+    v.controller.speaker()?.say("Hello there.");
+    const end = await drive(v.clock, ended);
+    expect(end).toMatchObject({ outcome: "cancelled", detail: expect.stringMatching(/offline/) });
+    // One rebuild, whose check met the offline refusal; no rebuild ladder after it.
+    expect(v.link.records.filter(isT("attempt-start"))).toHaveLength(1);
+    expect(v.backends).toHaveLength(2);
+    expect(v.link.reports).toEqual([]);
+    expect(v.controller.repair.voice.state()).toBe("off");
   });
 
   it("gaze: each rebuild sends one fresh state event through sendVoice", async () => {
