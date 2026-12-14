@@ -147,11 +147,19 @@ const RENDERER_SHA256_RE = /^[0-9a-f]{64}$/;
  * accepts explicit user-supplied 64-hex BYO `.onnx` digests.
  */
 export function verifyFaceDetectorPinForRenderer(params: {
-  modelId?: FaceDetectorArchitecture;
+  modelId?: FaceDetectorArchitecture | (string & {});
   expectedSha256?: string;
 }): RendererFaceDetectorPinCheck {
-  const modelId: FaceDetectorArchitecture = params.modelId ?? "ultraface-rfb-320";
-  const catalogPin = OPT_IN_FACE_DETECTOR_RENDERER_PINS[modelId];
+  const modelId = params.modelId ?? "ultraface-rfb-320";
+  if (typeof modelId !== "string" || !Object.hasOwn(OPT_IN_FACE_DETECTOR_RENDERER_PINS, modelId)) {
+    return {
+      allowed: false,
+      resolvedSha256: null,
+      source: "rejected",
+      reason: `Unknown face detector modelId "${String(modelId)}"; refused fail-closed.`,
+    };
+  }
+  const catalogPin = OPT_IN_FACE_DETECTOR_RENDERER_PINS[modelId as FaceDetectorArchitecture];
   const rawSha = (params.expectedSha256 ?? "").trim().toLowerCase();
 
   // Never allow any unverified placeholder catalog digest to masquerade as a valid pin

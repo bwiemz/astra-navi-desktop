@@ -1117,9 +1117,14 @@ export class SpatialContextBinder {
       return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
     }
     const appLower = (ctx.window?.app ?? "").toLowerCase();
+    const titleLower = (ctx.window?.title ?? "").toLowerCase();
     const roleLower = (ctx.element?.role ?? "").toLowerCase();
+    const isTerminal = /\b(?:terminal|konsole|alacritty|kitty|wezterm|iterm|powershell|cmd|wt)\b/.test(
+      appLower,
+    );
     const targetKind =
-      options.buildFailing === true || /\b(?:terminal|konsole|alacritty|kitty|wezterm|wt|powershell)\b/.test(appLower)
+      options.buildFailing === true ||
+      (options.buildFailing !== false && isTerminal && /\b(?:error|fail)/i.test(titleLower))
         ? "failing_terminal"
         : /\b(?:text|edit|caret|code|editor|document)\b/.test(roleLower)
           ? "text_caret"

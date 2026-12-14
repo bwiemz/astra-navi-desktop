@@ -29,9 +29,9 @@ async function loadHologramWebcamModule(): Promise<{
     { sha256: string; verifiedUpstreamPin: boolean }
   >;
   verifyFaceDetectorPinForRenderer: (params: {
-    modelId?: "ultraface-rfb-320" | "blazeface-short-range";
+    modelId?: string;
     expectedSha256?: string;
-  }) => { allowed: boolean; resolvedSha256: string | null };
+  }) => { allowed: boolean; resolvedSha256: string | null; source: string; reason: string };
   HologramWebcamDriver: new (opts: Record<string, unknown>) => {
     start(): Promise<boolean>;
     getStatus(): { mode: string; weightsVerified: boolean };
@@ -206,6 +206,44 @@ describe("H1.4c: 60 FPS Zero-GPU-Overhead Oculesics & Shared-Attention Gaze", ()
     expect(editorGaze.targetKind).toBe("text_caret");
     expect(editorGaze.dx).toBeLessThan(-0.3);
 
+    // Verifier #353 regression #2: normal terminal without buildFailing / error title is active_window, not failing_terminal
+    const normalTermGaze = binder.toGeometryOnlyGazeSignal(
+      {
+        coordinates: { x: 400, y: 300 },
+        x: 400,
+        y: 300,
+        window: { id: "w3", app: "konsole", title: "zsh — ~/Projects", bounds: terminalRect },
+        element: { role: "window", name: "Terminal" },
+        platform: "linux",
+        capturedAtMs: Date.now(),
+        stale: false,
+        degraded: false,
+        promptContext: "",
+        summary: "",
+      },
+      stageRect,
+    );
+    expect(normalTermGaze.targetKind).toBe("active_window");
+
+    const failingTermGaze = binder.toGeometryOnlyGazeSignal(
+      {
+        coordinates: { x: 400, y: 300 },
+        x: 400,
+        y: 300,
+        window: { id: "w4", app: "konsole", title: "zsh — ~/Projects", bounds: terminalRect },
+        element: { role: "window", name: "Terminal" },
+        platform: "linux",
+        capturedAtMs: Date.now(),
+        stale: false,
+        degraded: false,
+        promptContext: "",
+        summary: "",
+      },
+      stageRect,
+      { buildFailing: true },
+    );
+    expect(failingTermGaze.targetKind).toBe("failing_terminal");
+
     // 4. ProceduralAvatarController + StageLayerManager wire Oculesics & glance back to viewer
     const animator = new ProceduralAvatarController();
     const oculesics = new OculesicsGazeController({ seed: 42 });
@@ -304,6 +342,14 @@ describe("H1.4c (CLM-86): Verified Upstream OPT_IN_FACE_DETECTOR_PINS & Renderer
         modelId: "ultraface-rfb-320",
       }).resolvedSha256,
     ).toBe(renUltra.sha256);
+
+    // Verifier #353 regression #1: unknown / prototype modelId returns fail-closed without throwing TypeError
+    for (const badId of ["nonexistent", "__proto__", "constructor", "toString"]) {
+      const check = verifyFaceDetectorPinForRenderer({ modelId: badId });
+      expect(check.allowed).toBe(false);
+      expect(check.source).toBe("rejected");
+      expect(check.resolvedSha256).toBeNull();
+    }
 
     // HologramWebcamDriver refuses placeholder digest, zeroes rejected weights, and falls back to luma
     const fakeWeights = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
