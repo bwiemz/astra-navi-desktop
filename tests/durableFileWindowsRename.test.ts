@@ -25,6 +25,8 @@ const inject = vi.hoisted(() => ({
   target: null as string | null,
   codes: [] as string[],
   calls: 0,
+  /** When each of those renames was tried (`performance.now()`). */
+  triedAt: [] as number[],
   /** Every path opened for writing, and every path copied to. */
   writtenTo: [] as string[],
   /** In order: each path opened, flushed, and each file placed by a rename. */
@@ -35,6 +37,7 @@ const inject = vi.hoisted(() => ({
 function failRename(to: unknown): void {
   if (inject.target === null || resolve(String(to)) !== inject.target) return;
   inject.calls += 1;
+  inject.triedAt.push(performance.now());
   const code = inject.codes.shift();
   if (code) {
     throw Object.assign(new Error(`${code}: operation not permitted, rename`), { code });
@@ -120,10 +123,20 @@ afterEach(() => {
   inject.target = null;
   inject.codes = [];
   inject.calls = 0;
+  inject.triedAt = [];
   inject.writtenTo = [];
   inject.steps = [];
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+/**
+ * The time from each try of the target's rename to the next: the writer's waits alone. The
+ * write around them is not timed, since its flush to the disk can take seconds on a busy runner.
+ */
+function waitsBetweenTries(): { count: number; total: number } {
+  const waits = inject.triedAt.slice(1).map((at, index) => at - (inject.triedAt[index] ?? at));
+  return { count: waits.length, total: waits.reduce((sum, wait) => sum + wait, 0) };
+}
 
 function onPlatform(platform: NodeJS.Platform): void {
   Object.defineProperty(process, "platform", { value: platform, configurable: true });
@@ -138,6 +151,7 @@ function folderWithTarget(codes: string[]): { dir: string; target: string } {
   inject.target = resolve(target);
   inject.codes = [...codes];
   inject.calls = 0;
+  inject.triedAt = [];
   inject.writtenTo = [];
   inject.steps = [];
   return { dir, target };
@@ -156,12 +170,13 @@ describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name
     for (const code of ["EPERM", "EACCES", "EBUSY"]) {
       const { dir, target } = folderWithTarget([code, code]);
       onPlatform("win32");
-      const began = Date.now();
       await write(target, Buffer.from(`new after ${code}`));
-      const took = Date.now() - began;
       expect(readFileSync(target, "utf8")).toBe(`new after ${code}`);
       expect(inject.calls).toBe(3);
-      expect(took).toBeLessThan(1000);
+      // Two waits (10 and 20 ms) between the three tries.
+      const waited = waitsBetweenTries();
+      expect(waited.count).toBe(2);
+      expect(waited.total).toBeLessThan(1000);
       expect(readdirSync(dir)).toEqual(["key-slots.json"]);
     }
   });
@@ -169,18 +184,18 @@ describe.each(Object.entries(writers))("a durable write (%s) on Windows", (_name
   it("gives up after a bounded backoff with the last error, leaving the old file whole and no copy", async () => {
     const { dir, target } = folderWithTarget(Array.from({ length: 50 }, () => "EBUSY"));
     onPlatform("win32");
-    const began = Date.now();
     const failed = await write(target, Buffer.from("new")).then(
       () => null,
       (error: unknown) => error as NodeJS.ErrnoException,
     );
-    const took = Date.now() - began;
     expect(failed?.code).toBe("EBUSY");
     // Six tries: the first, and one after each wait (10, 20, 40, 80, 160 ms: 310 ms in all).
     expect(WINDOWS_RENAME_RETRY_DELAYS_MS).toEqual([10, 20, 40, 80, 160]);
     expect(inject.calls).toBe(WINDOWS_RENAME_RETRY_DELAYS_MS.length + 1);
-    expect(took).toBeGreaterThanOrEqual(300);
-    expect(took).toBeLessThan(1000);
+    const waited = waitsBetweenTries();
+    expect(waited.count).toBe(WINDOWS_RENAME_RETRY_DELAYS_MS.length);
+    expect(waited.total).toBeGreaterThanOrEqual(300);
+    expect(waited.total).toBeLessThan(1000);
     expect(readFileSync(target, "utf8")).toBe("old");
     // Only ever the temporary file beside it was written; it is gone again.
     expect(inject.writtenTo.filter((path) => path === resolve(target))).toEqual([]);
