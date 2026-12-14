@@ -370,15 +370,27 @@ function fold(records: JournalRecord[]): Fold {
   return { records, jobs, judged, attemptIndex, protectedJobs, firstIndex };
 }
 
+const HISTORY_UNREADABLE =
+  "Her repair log could not be read, so which fixes crashed her is not known.";
+
 /**
  * The repair log could not be read this session, so which fixes crashed her is unknown (Minor 5).
  * `barred` throws it rather than answer "none".
  */
 export class RepairHistoryUnreadable extends Error {
   constructor() {
-    super("Her repair log could not be read, so which fixes crashed her is not known.");
+    super(HISTORY_UNREADABLE);
     this.name = "RepairHistoryUnreadable";
   }
+}
+
+/**
+ * True for the journal's own "could not be read" answer, wherever it was thrown (NB4). Over the
+ * daemon's socket only an error's message crosses, so the desktop knows it by its wording.
+ */
+export function isRepairHistoryUnreadable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === "RepairHistoryUnreadable" || error.message === HISTORY_UNREADABLE;
 }
 
 export class RepairJournal {

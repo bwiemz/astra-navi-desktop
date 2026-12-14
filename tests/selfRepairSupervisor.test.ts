@@ -6,6 +6,7 @@ import {
   FIX_TIMEOUT_MS,
   GATE_RECHECK_MS,
   GPU_BARRED_NOTE,
+  GPU_UNKNOWN_NOTE,
   IN_USE_NOTE,
   IN_USE_WAIT_CAP_MS,
   RepairSupervisor,
@@ -75,8 +76,14 @@ class FakeJournal implements RepairJournalLike {
     if (this.failStats) return Promise.reject(new Error("daemon unreachable"));
     return Promise.resolve(this.stats);
   }
+  /** The next `barred` calls refuse with these, in order: a link that dropped (NB4). */
+  barredRefusals: Error[] = [];
+  barredCalls = 0;
   barred(): Promise<Set<string>> {
+    this.barredCalls += 1;
     if (this.failBarred) return Promise.reject(new RepairHistoryUnreadable());
+    const refusal = this.barredRefusals.shift();
+    if (refusal !== undefined) return Promise.reject(refusal);
     return Promise.resolve(this.barredIds);
   }
   types(): string[] {
@@ -301,6 +308,59 @@ describe("RepairSupervisor job loop", () => {
     const [job] = outcomes;
     expect(job).toMatchObject({ attempts: [], detail: GPU_BARRED_NOTE });
     expect(spokenReport(job as RepairJob, "my brain")).toContain("there was no fix I could try");
+  });
+
+  it("a history read that fails for another reason is asked again, and the GPU fix runs once it answers (NB4)", async () => {
+    const journal = new FakeJournal();
+    journal.barredRefusals = [new Error("Daemon IPC connection closed."), new Error("Timed out")];
+    const { sup, clock } = setup({ journal });
+    sup.addTarget(makeTarget([fix("gpu", { gpu: true }), fix("cpu")], always));
+    const start = clock.now();
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("fixed");
+    expect(fixOrder(journal)).toEqual(["gpu"]);
+    expect(journal.barredCalls).toBe(3);
+    expect(journal.records.find((r) => r.t === "attempt-start")?.at).toBe(
+      start + 2 * GATE_RECHECK_MS,
+    );
+  });
+
+  it("a history read that keeps failing leaves GPU fixes out of that job only, in words that do not blame the log (NB4)", async () => {
+    const journal = new FakeJournal();
+    journal.barredRefusals = Array.from({ length: 100 }, () => new Error("Timed out"));
+    const { sup, clock, outcomes } = setup({ journal });
+    sup.addTarget(makeTarget([fix("gpu", { gpu: true })], always));
+    const start = clock.now();
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("gave_up");
+    const [job] = outcomes;
+    expect(job).toMatchObject({ attempts: [], detail: GPU_UNKNOWN_NOTE });
+    expect(job?.detail).not.toMatch(/could not be read/);
+    // Asked again for a minute, then given up on for this job.
+    expect((job?.endedAt ?? 0) - start).toBe(60_000);
+
+    // Nothing is latched: the next job asks again, and runs its GPU fix on the answer.
+    journal.barredRefusals = [];
+    expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
+    expect(fixOrder(journal)).toEqual(["gpu"]);
+  });
+
+  it("the journal's own answer, known by its words alone as the daemon's socket carries it, is not asked again (NB4)", async () => {
+    const journal = new FakeJournal();
+    journal.barredRefusals = [new Error(new RepairHistoryUnreadable().message)];
+    const { sup, outcomes } = setup({ journal });
+    sup.addTarget(makeTarget([fix("gpu", { gpu: true }), fix("cpu")], never));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("gave_up");
+    expect(journal.barredCalls).toBe(1);
+    expect(fixOrder(journal)).toEqual(["cpu"]);
+    expect(outcomes[0]?.detail).toBe(GPU_BARRED_NOTE);
+  });
+
+  it("a target with no GPU fix never waits on a history read that failed (NB4)", async () => {
+    const journal = new FakeJournal();
+    journal.barredRefusals = [new Error("Timed out")];
+    const { sup } = setup({ journal });
+    sup.addTarget(makeTarget([fix("cpu")], always));
+    expect(await sup.runJob("brain", SIG, "h")).toBe("fixed");
+    expect(journal.barredCalls).toBe(1);
   });
 
   it("awaits attempt-start before the fix runs", async () => {

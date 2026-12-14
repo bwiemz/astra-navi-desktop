@@ -15,10 +15,18 @@ import { ConfigStore } from "../src/core/config.ts";
 import { HelperModelNotDownloadedError } from "../src/core/helperModels.ts";
 import { HOLD_CAP_MS } from "../src/core/interruptionHold.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
-import type { JournalRecord, RepairJob } from "../src/core/selfRepair/journal.ts";
+import {
+  RepairHistoryUnreadable,
+  type JournalRecord,
+  type RepairJob,
+} from "../src/core/selfRepair/journal.ts";
 import { plainReport } from "../src/core/selfRepair/report.ts";
 import type { ErrorClass, FailureSignature } from "../src/core/selfRepair/signature.ts";
-import type { PastJob } from "../src/core/selfRepair/supervisor.ts";
+import {
+  GPU_BARRED_NOTE,
+  GPU_UNKNOWN_NOTE,
+  type PastJob,
+} from "../src/core/selfRepair/supervisor.ts";
 import { TEST_PHRASE } from "../src/core/selfRepair/targets/voiceAndHearing.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
@@ -176,8 +184,15 @@ class WatchedLink implements DaemonRepairLink {
     return this.inner === null ? new Map() : this.inner.fixStats(sig);
   }
 
+  /** The next `barred` calls refuse with these, in order (NB4). */
+  barredRefusals: Error[] = [];
+  barredCalls = 0;
+
   async barred(sig: FailureSignature): Promise<Set<string>> {
+    this.barredCalls += 1;
     if (this.down) throw new Error(UNREACHABLE);
+    const refusal = this.barredRefusals.shift();
+    if (refusal !== undefined) throw refusal;
     return this.inner === null ? new Set() : this.inner.barred(sig);
   }
 
@@ -433,6 +448,64 @@ describe("the desktop host over a link", () => {
     const end = await drive(clock, link.recorded(isT("job-end")));
     expect(end).toMatchObject({ outcome: "fixed" });
     expect(voice.rebuilds).toEqual(["voice"]);
+  });
+
+  it("a history read the link drops is asked again: his GPU voice is rebuilt, not dropped for the processor's (NB4)", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    // The link drops, then an answer it cannot read, then the daemon answers.
+    link.barredRefusals = [new Error("Daemon IPC connection closed."), new Error("bad shape")];
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.gpu = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    const reported = link.nextReport();
+    host.hint("voice-error");
+    const end = await drive(clock, link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "fixed", fixThatWorked: "rebuild" });
+    expect(link.barredCalls).toBe(3);
+    expect(voice.rebuilds).toEqual(["voice"]);
+    expect((await reported).detail ?? "").not.toMatch(/could not be read/);
+  });
+
+  it("a history read that keeps failing leaves the GPU fixes out of this job, and never says the log could not be read (NB4)", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    link.barredRefusals = Array.from({ length: 50 }, () => new Error("Timed out"));
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.gpu = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    const reported = link.nextReport();
+    host.hint("voice-error");
+    await drive(clock, link.recorded(isT("job-end")));
+    const job = await reported;
+    // No GPU rebuild ran on a history nobody could check, and the log is not blamed.
+    expect(voice.rebuilds).toEqual([]);
+    expect(job).toMatchObject({ outcome: "gave_up", attempts: [], detail: GPU_UNKNOWN_NOTE });
+    expect(JSON.stringify(job)).not.toMatch(/could not be read/);
+    expect(plainReport(job, "Voice")).not.toMatch(/could not be read/);
+  });
+
+  it("the daemon's own answer that its log could not be read, as its socket carries it, still keeps GPU fixes out (NB4)", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    // Only the message crosses the socket: the error's name is lost on the way.
+    link.barredRefusals = [new Error(new RepairHistoryUnreadable().message)];
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    voice.gpu = true;
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    const reported = link.nextReport();
+    host.hint("voice-error");
+    await drive(clock, link.recorded(isT("job-end")));
+    const job = await reported;
+    expect(link.barredCalls).toBe(1);
+    expect(voice.rebuilds).toEqual([]);
+    expect(job).toMatchObject({ outcome: "gave_up", attempts: [], detail: GPU_BARRED_NOTE });
   });
 
   it.each([

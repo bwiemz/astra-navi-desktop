@@ -11,13 +11,14 @@ import type {
 } from "../../shared/repairEvents.ts";
 import type { RepairClock } from "./clock.ts";
 import { AsyncMutex, waitUntil } from "./gates.ts";
-import type {
-  AttemptResult,
-  CarriedRun,
-  JobOutcome,
-  RepairAttempt,
-  RepairJob,
-  RepairJournal,
+import {
+  isRepairHistoryUnreadable,
+  type AttemptResult,
+  type CarriedRun,
+  type JobOutcome,
+  type RepairAttempt,
+  type RepairJob,
+  type RepairJournal,
 } from "./journal.ts";
 import { targetKey, type TargetId } from "./labels.ts";
 import { targetForTool, type ErrorClass, type FailureSignature } from "./signature.ts";
@@ -139,6 +140,18 @@ const SAFE_MODE_NOTE = "Repairs are paused in safe mode.";
 /** Why a ladder ran out sooner (Minor 5): its GPU fixes were left out. */
 export const GPU_BARRED_NOTE =
   "Her repair log could not be read, so no fix that uses the graphics card was tried.";
+/**
+ * Why a ladder ran out sooner when the log never answered (NB4): its GPU fixes were left out of
+ * this job only. Not the log's fault, so not its wording.
+ */
+export const GPU_UNKNOWN_NOTE =
+  "Which fixes are safe could not be checked just then, so no fix that uses the graphics card was tried this time.";
+/**
+ * How long a job asks again for its history when the answer did not come (NB4): a minute, as
+ * long as any check gets. The desktop's link to the daemon is back well within it after a blip;
+ * past it the job goes on without its GPU fixes rather than wait for ever.
+ */
+const HISTORY_RETRY_MS = 60_000;
 const KEPT_JOBS = 200;
 /**
  * A fix step's limit (I5): twice the longest wait the spec puts between tries (5 min). A restart
@@ -680,20 +693,55 @@ export class RepairSupervisor {
     }
   }
 
+  /**
+   * Which fixes crashed her for this signature (NB4). The journal's own "could not be read" is
+   * unknown history, as the journal latches it for the run. Any other failure (the desktop's link
+   * dropped, or an answer it could not read) says nothing about the log: it is asked again for
+   * `HISTORY_RETRY_MS` when a GPU fix hangs on it, then is unknown for this job only.
+   */
+  private async readBarred(
+    signature: FailureSignature,
+    retry: boolean,
+    signal: AbortSignal,
+  ): Promise<Set<string> | "unreadable" | "unknown"> {
+    const { clock, journal } = this.opts;
+    const until = clock.now() + HISTORY_RETRY_MS;
+    for (;;) {
+      try {
+        return await journal.barred(signature);
+      } catch (error) {
+        if (isRepairHistoryUnreadable(error)) return "unreadable";
+        if (!retry || signal.aborted || clock.now() >= until) return "unknown";
+      }
+      await clock.sleep(GATE_RECHECK_MS, signal);
+    }
+  }
+
   /** The learned best fix, then the ladder, then restart-type fixes again with growing waits. */
   private async plan(
     target: RepairTarget,
     signature: FailureSignature,
-  ): Promise<{ stepAt: (index: number) => Step | undefined; gpuBarred: boolean }> {
+    signal: AbortSignal,
+  ): Promise<{ stepAt: (index: number) => Step | undefined; gpuNote: string | undefined }> {
     // Unknown history (a failed read): the stats only order the ladder, so it runs plain; but a
     // fix that crashed her before cannot be ruled out, so no GPU fix runs (R4 fail-safe, Minor 5).
-    const [stats, barred] = await Promise.all([
-      this.opts.journal.fixStats(signature).catch(() => new Map<string, FixStat>()),
-      this.opts.journal.barred(signature).catch(() => null),
-    ]);
     const all = target.fixes();
+    const [stats, history] = await Promise.all([
+      this.opts.journal.fixStats(signature).catch(() => new Map<string, FixStat>()),
+      this.readBarred(
+        signature,
+        all.some((f) => f.gpu),
+        signal,
+      ),
+    ]);
+    const barred = history instanceof Set ? history : null;
     const ladder = all.filter((f) => (barred === null ? !f.gpu : !barred.has(f.id)));
-    const gpuBarred = barred === null && ladder.length < all.length;
+    const gpuNote =
+      barred === null && ladder.length < all.length
+        ? history === "unreadable"
+          ? GPU_BARRED_NOTE
+          : GPU_UNKNOWN_NOTE
+        : undefined;
     let learned: RepairFix | undefined;
     let bestVerified = 0;
     for (const fix of ladder) {
@@ -714,7 +762,7 @@ export class RepairSupervisor {
       if (fix === undefined) return undefined;
       return { fix, waitMs: REPEAT_WAITS_MS[Math.min(r, REPEAT_WAITS_MS.length - 1)] ?? 0 };
     };
-    return { stepAt, gpuBarred };
+    return { stepAt, gpuNote };
   }
 
   private async execute(
@@ -823,7 +871,7 @@ export class RepairSupervisor {
     try {
       await this.limit();
       event("started", 0);
-      const { stepAt, gpuBarred } = await this.plan(target, signature);
+      const { stepAt, gpuNote } = await this.plan(target, signature, signal);
       // `done` counts tries toward the limit; `seq` numbers every try, a skipped one too.
       let seq = 0;
       for (;;) {
@@ -831,7 +879,7 @@ export class RepairSupervisor {
         if (base + done >= (await this.limit())) return await finish("gave_up", null);
         const step = stepAt(done);
         if (step === undefined) {
-          return await finish("gave_up", null, gpuBarred ? GPU_BARRED_NOTE : undefined);
+          return await finish("gave_up", null, gpuNote);
         }
         await clock.sleep(step.waitMs, signal);
         if (signal.aborted) return await finish("cancelled", null);

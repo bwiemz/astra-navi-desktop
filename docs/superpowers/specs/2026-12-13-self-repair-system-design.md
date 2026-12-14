@@ -735,7 +735,11 @@ From the fix wave (after the final review):
   off. The `host-start` is tried again before the run's first record, and a run without one writes no `host-stop`.
 - **An unreadable log.** Once a read of the journal fails, the session treats its history as unknown, not empty.
   `barred` refuses to answer, every GPU fix is left out (the R4 fail-safe), and the card and `astra repairs` say the
-  log could not be read and that GPU fixes are off until she restarts.
+  log could not be read and that GPU fixes are off until she restarts. Only that answer counts: on the desktop, a
+  `repair.barred` call that fails another way (the link dropped, timed out, or sent a shape it cannot read) says
+  nothing about the log. A job with GPU fixes asks again every 5 s for a minute; if no answer comes, that job alone
+  leaves its GPU fixes out, and says only that which fixes are safe could not be checked just then. The next job asks
+  again.
 - **Packaged builds.** No fault is classified as her own code in a packaged build (an `app.asar` root), because the
   dependencies bundled with her share that folder. So no `needs_code_fix` is written there.
 - **Desktop notifications.** On Linux a notification goes out only once `org.freedesktop.Notifications` is known to
