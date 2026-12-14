@@ -7,11 +7,26 @@ import { homedir, hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
+  estimateWireTokens,
   fitWireMessagesToContext,
   isWireContextOverflowError,
   parseReportedContextLimit,
   type WireContextMessage,
 } from "./contextFit.ts";
+import {
+  ContextFoldTracker,
+  DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  foldWireSubTrajectories,
+  SessionKvPrefixStabilizer,
+  type ContextFoldStats,
+  type KvPrefixMetrics,
+} from "./contextFolding.ts";
+import {
+  negotiateKvCachePlan,
+  probeKvAndSpeculativeCapabilities,
+  resolveSpeculativeDecodingArgs,
+  type SpeculativeDecodingMode,
+} from "./kvCompression.ts";
 import {
   buildSafeLlamaRpcArgs,
   parseStrictLoopbackRpcEndpoint,
@@ -43,6 +58,7 @@ import {
   type ChatSessionLike,
   type ChatSessionPromptOptions,
   type OpenAiToolNameMap,
+  type OpenAiToolSpec,
 } from "./openaiBackend.ts";
 import {
   buildAudioTaintContext,
@@ -1521,6 +1537,14 @@ export interface ManagedLlamaServerConfig {
   rpcEndpoints?: readonly string[];
   /** Optional `llama-server --version` string or numeric build number (`>= 12658` required for `--rpc`). */
   llamaCppBuild?: string | number | null;
+  /** Opt-in TurboQuant 3-bit KV cache (`-ctk tq3_0 -ctv tq3_0 -fa on`) when advertised by binary. */
+  preferTurboQuant?: boolean;
+  /** Opt-in Expected Attention KV compression (`--kv-compress expected-attention`) when advertised. */
+  preferExpectedAttention?: boolean;
+  /** Optional explicit speculative decoding mode (`"mtp"` | `"eagle3"` | `"external_draft"` | `"none"`). */
+  speculativeMode?: SpeculativeDecodingMode;
+  /** Opt-in loopback-only custom `llama.cpp` hidden-state / Lookback Lens probe flag (`--enable-hidden-state-probe`). */
+  enableHiddenStateProbe?: boolean;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -1659,6 +1683,16 @@ export interface LlamaServerCapabilities {
   supportsFlashAttn?: boolean;
   /** True when `-ctk`, `-ctv`, AND `-fa` are all advertised by `llama-server --help`. */
   supportsAsymmetricKv?: boolean;
+  /** Probed TurboQuant 3-bit KV (`tq3_0`) capability from `kvCompression.ts`. */
+  supportsTurboQuant3?: boolean;
+  /** Probed Expected Attention KV compression flag support. */
+  supportsExpectedAttention?: boolean;
+  /** Probed `--spec-type draft-eagle3` speculative decoding support. */
+  supportsEagle3?: boolean;
+  /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
+  supportsSpecDraftNMax?: boolean;
+  /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
+  supportsHiddenStateProbe?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
 }
@@ -1683,12 +1717,10 @@ export function parseLlamaServerHelpOutput(
       : hasHelpFlag(helpText, "--moe-cache-size")
         ? "--moe-cache-size"
         : null;
-  const supportsCacheTypeK =
-    hasHelpFlag(helpText, "-ctk") || hasHelpFlag(helpText, "--cache-type-k");
-  const supportsCacheTypeV =
-    hasHelpFlag(helpText, "-ctv") || hasHelpFlag(helpText, "--cache-type-v");
-  const supportsFlashAttn =
-    hasHelpFlag(helpText, "-fa") || hasHelpFlag(helpText, "--flash-attn");
+  const kvSpecCaps = probeKvAndSpeculativeCapabilities(helpText);
+  const supportsCacheTypeK = kvSpecCaps.supportsCacheTypeK;
+  const supportsCacheTypeV = kvSpecCaps.supportsCacheTypeV;
+  const supportsFlashAttn = kvSpecCaps.supportsFlashAttn;
   return {
     probed: true,
     binaryPath,
@@ -1698,7 +1730,7 @@ export function parseLlamaServerHelpOutput(
     supportsMoeCacheCpuShare: hasHelpFlag(helpText, "--moe-cache-cpu-share"),
     supportsNCpuMoe: hasHelpFlag(helpText, "--n-cpu-moe"),
     supportsCpuMoe: hasHelpFlag(helpText, "--cpu-moe"),
-    supportsSpecType: hasHelpFlag(helpText, "--spec-type"),
+    supportsSpecType: kvSpecCaps.supportsSpecType,
     supportsMmproj: hasHelpFlag(helpText, "--mmproj"),
     supportsNoMmprojOffload: hasHelpFlag(helpText, "--no-mmproj-offload"),
     supportsKvUnified: hasHelpFlag(helpText, "--kv-unified"),
@@ -1721,7 +1753,12 @@ export function parseLlamaServerHelpOutput(
     supportsCacheTypeK,
     supportsCacheTypeV,
     supportsFlashAttn,
-    supportsAsymmetricKv: supportsCacheTypeK && supportsCacheTypeV && supportsFlashAttn,
+    supportsAsymmetricKv: kvSpecCaps.supportsAsymmetricKv,
+    supportsTurboQuant3: kvSpecCaps.supportsTurboQuant3,
+    supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
+    supportsEagle3: kvSpecCaps.supportsEagle3,
+    supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
+    supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
@@ -2343,6 +2380,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   modelSupportsThinking: boolean;
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
+  turboQuantActive: boolean;
+  expectedAttentionActive: boolean;
+  eagle3Enabled: boolean;
+  hiddenStateProbeEnabled: boolean;
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -2466,6 +2507,40 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // H2.2 TurboQuant (`tq3_0`) / Expected Attention capability-gated KV negotiation
+  const negotiatedKv = negotiateKvCachePlan({
+    contextSize: effectiveContextSize,
+    flashAttention,
+    capabilities: caps,
+    preferTurboQuant: cfg.preferTurboQuant,
+    preferExpectedAttention: cfg.preferExpectedAttention,
+    asymmetricKv: cfg.asymmetricKv,
+    requestedKeyType: kvKeyPrecision,
+    requestedValueType: kvValuePrecision,
+  });
+  if (negotiatedKv.turboQuantActive) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-ctk"), "-ctv");
+    baseArgs.push("-ctk", "tq3_0", "-ctv", "tq3_0");
+  }
+  if (negotiatedKv.expectedAttentionActive) {
+    baseArgs.push("--kv-compress", "expected-attention");
+  }
+
+  // H2.2 EAGLE-3 speculative decoding capability-gated CLI flags (when explicitly selected)
+  const eagle3Resolved =
+    !mtpResolved.enabled && cfg.speculativeMode === "eagle3"
+      ? resolveSpeculativeDecodingArgs({
+          mode: "eagle3",
+          draftTokens: cfg.mtpDraftTokens ?? 3,
+          draftModelPath: cfg.draftModelPath ?? null,
+          capabilities: caps,
+        })
+      : null;
+  if (eagle3Resolved && eagle3Resolved.activeMode === "eagle3") {
+    baseArgs = stripCliFlagPair(baseArgs, "-md");
+    baseArgs.push(...eagle3Resolved.cliArgs);
+  }
+
   const args: string[] = [
     ...baseArgs,
     "--host",
@@ -2477,6 +2552,13 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     "-ngl",
     gpuLayers,
   ];
+
+  // H2.2 Loopback-only hidden-state / Lookback Lens probe flag (opt-in + probed supported)
+  const hiddenStateProbeEnabled =
+    cfg.enableHiddenStateProbe === true && caps?.supportsHiddenStateProbe === true;
+  if (hiddenStateProbeEnabled) {
+    args.push("--enable-hidden-state-probe");
+  }
 
   const mmprojPath = cfg.mmprojPath?.trim() || null;
   const unifiedVision = mmprojPath !== null;
@@ -2644,6 +2726,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     modelSupportsThinking,
     staticBasePrefixCacheActive,
     staticBasePrefixFileName,
+    turboQuantActive: negotiatedKv.turboQuantActive,
+    expectedAttentionActive: negotiatedKv.expectedAttentionActive,
+    eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
+    hiddenStateProbeEnabled,
   };
 }
 
@@ -2681,6 +2767,11 @@ export interface ManagedLlamaStepTelemetry {
   contextSize: number;
   contextTrimmed: boolean;
   droppedTurns: number;
+  contextFolded?: boolean;
+  contextFoldTokensSaved?: number;
+  kvPrefixFingerprint?: string;
+  kvStaticPrefixHit?: boolean;
+  kvStepReuseRatio?: number;
   logprobs?: TokenLogprobEntry[];
 }
 
@@ -2874,6 +2965,18 @@ export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptio
   logprobs?: boolean;
   /** Number of top token logprobs (`1..20`, default `10`) when `logprobs === true`. */
   topLogprobs?: number;
+  /** Optional 32K pre-rot Context Folding ceiling override in tokens (default `32_768`). */
+  preRotCeilingTokens?: number;
+  /**
+   * Opt-in Manus monotonic append-only tool table mode (retains previously seen session tools for
+   * decode-time GBNF/logit masking). Defaults to `false` (still deterministically orders offered tools).
+   */
+  monotonicToolPrefix?: boolean;
+  /**
+   * Opt-in wrap-up KV prefix preservation (`tool_choice: "none"` with preserved `tools`).
+   * Defaults to `false` (tools omitted on wrap-up for maximum compatibility).
+   */
+  preserveToolsOnWrapUp?: boolean;
   /** Telemetry hook invoked per step (context-fit stats + optional logprobs for conformal/probe hooks). */
   onStepTelemetry?: (telemetry: ManagedLlamaStepTelemetry) => void;
 }
@@ -2899,11 +3002,23 @@ class ManagedLlamaChatSession implements ChatSessionLike {
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
   private learnedContextTokens: number | null = null;
+  private readonly kvPrefixStabilizer = new SessionKvPrefixStabilizer<OpenAiToolSpec>();
+  private readonly foldTracker = new ContextFoldTracker({
+    preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  });
 
   constructor(backend: ManagedLlamaServerBackend, modelId: string, systemPrompt: string) {
     this.backend = backend;
     this.modelId = modelId;
     this.systemPrompt = systemPrompt;
+  }
+
+  getKvPrefixMetrics(): KvPrefixMetrics {
+    return this.kvPrefixStabilizer.getMetrics();
+  }
+
+  getContextFoldStats(): ContextFoldStats {
+    return this.foldTracker.getStats();
   }
 
   getChatHistory(): ChatHistoryItem[] {
@@ -2916,6 +3031,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
       this.systemPrompt = sys.text;
     }
     this.history = items.filter((item) => item.type !== "system");
+    this.kvPrefixStabilizer.reset();
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
@@ -3022,7 +3138,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
           const stepOptions: ManagedLlamaSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
-          const activeTools = req.allowTools ? tools : [];
+          const rawActiveTools = req.allowTools ? tools : [];
           const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
 
           const resolveContextBudget = (): number =>
@@ -3030,6 +3146,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
           const buildFittedStep = (
             sourceMessages: readonly WireMessage[],
+            activeToolsForStep: readonly OpenAiToolSpec[],
             shrinkRatio: number,
           ): {
             messages: WireMessage[];
@@ -3038,14 +3155,23 @@ class ManagedLlamaChatSession implements ChatSessionLike {
             estimatedTokens: number;
             effectiveMaxTokens: number;
             knownCtx: number;
+            folded: boolean;
+            foldTokensSaved: number;
           } => {
             const knownCtx = resolveContextBudget();
-            const reserveOut = Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.35));
+            const reserveOut = Math.min(
+              requestedMaxTokens,
+              Math.max(1_024, Math.floor(knownCtx * 0.15)),
+            );
             const targetInput = Math.max(
               1_024,
               Math.floor(knownCtx * shrinkRatio) - reserveOut,
             );
-            const fit = fitWireMessagesToContext(sourceMessages, activeTools, targetInput);
+            const fit = fitWireMessagesToContext(sourceMessages, activeToolsForStep, targetInput, {
+              preRotCeilingTokens:
+                stepOptions.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+              enableContextFolding: true,
+            });
             const headroom = Math.max(512, knownCtx - fit.estimatedTokens - 256);
             const effectiveMaxTokens = Math.max(512, Math.min(requestedMaxTokens, Math.floor(headroom)));
             return {
@@ -3055,16 +3181,25 @@ class ManagedLlamaChatSession implements ChatSessionLike {
               estimatedTokens: fit.estimatedTokens,
               effectiveMaxTokens,
               knownCtx,
+              folded: fit.folded === true,
+              foldTokensSaved: fit.foldTokensSaved ?? 0,
             };
           };
 
           let attemptSource: readonly WireMessage[] = wire;
           let contextRetries = 0;
           let parseRetries = 0;
-          let shrinkRatio = 0.9;
+          let shrinkRatio = 0.95;
           let stepRes: SharedModelStepResult;
           for (;;) {
-            const fitted = buildFittedStep(attemptSource, shrinkRatio);
+            const stabilized = this.kvPrefixStabilizer.stabilize({
+              messages: attemptSource,
+              tools: rawActiveTools,
+              allowTools: req.allowTools,
+              monotonicAppendOnly: stepOptions.monotonicToolPrefix === true,
+              preserveToolsOnWrapUp: stepOptions.preserveToolsOnWrapUp === true,
+            });
+            const fitted = buildFittedStep(stabilized.messages, stabilized.tools, shrinkRatio);
             const effectiveMaxTokens =
               parseRetries > 0
                 ? Math.max(fitted.effectiveMaxTokens, Math.min(4096, Math.max(512, fitted.knownCtx - fitted.estimatedTokens - 256)))
@@ -3074,7 +3209,8 @@ class ManagedLlamaChatSession implements ChatSessionLike {
               stepRes = await this.backend.runChatStep(conn, {
                 model: this.modelId || conn.modelId,
                 messages: fitted.messages,
-                tools: activeTools,
+                tools: stabilized.tools,
+                toolChoice: stabilized.toolChoice,
                 options: { ...stepOptions, maxTokens: effectiveMaxTokens },
                 nameMap,
                 forceDisableThinking: req.disableThinkingForRecovery,
@@ -3087,6 +3223,12 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 contextSize: fitted.knownCtx,
                 contextTrimmed: fitted.trimmed,
                 droppedTurns: fitted.droppedTurns,
+                ...(fitted.folded
+                  ? { contextFolded: true, contextFoldTokensSaved: fitted.foldTokensSaved }
+                  : {}),
+                kvPrefixFingerprint: stabilized.prefixFingerprint,
+                kvStaticPrefixHit: stabilized.staticPrefixHit,
+                kvStepReuseRatio: stabilized.stepReuseRatio,
                 ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
               });
               break;
@@ -3152,6 +3294,28 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
           wire.push({ role: "user", content: wrapUpPrompt });
+        },
+        contextFolding: {
+          tracker: this.foldTracker,
+          preRotCeilingTokens: options.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+          contextLimitTokens: this.learnedContextTokens ?? Math.max(2_048, conn.contextSize),
+          estimateActiveTokens: () => estimateWireTokens(wire, tools),
+          foldWireContext: () => {
+            const folded = foldWireSubTrajectories(wire, {
+              preRotCeilingTokens: options.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+              maxInputTokens: this.learnedContextTokens ?? Math.max(2_048, conn.contextSize),
+              tools,
+            });
+            if (folded.folded) {
+              wire.splice(0, wire.length, ...folded.messages);
+              this.foldTracker.recordExternalFold(folded);
+            }
+            return {
+              folded: folded.folded,
+              tokensSaved: folded.tokensSaved,
+              branchesFolded: folded.branchesFolded,
+            };
+          },
         },
       });
       finalAssistantText = loopResult.text;
@@ -4122,6 +4286,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       model: string;
       messages: readonly WireMessage[];
       tools: readonly unknown[];
+      toolChoice?: "none";
       options: ManagedLlamaSessionPromptOptions;
       nameMap: OpenAiToolNameMap;
       forceDisableThinking?: boolean;
@@ -4183,7 +4348,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
     if (input.tools.length > 0) {
       bodyPayload["tools"] = input.tools;
-      if (input.options.maxParallelFunctionCalls === 1) {
+      if (input.toolChoice === "none") {
+        bodyPayload["tool_choice"] = "none";
+      } else if (input.options.maxParallelFunctionCalls === 1) {
         bodyPayload["parallel_tool_calls"] = false;
       }
     }

@@ -5,6 +5,13 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
+import type { EpisodeRecord } from "./episodic.ts";
+import {
+  MEMORY_STATUS_NO_VERIFIED_RECORD,
+  runHippoRagPpr,
+  type HippoRagPprOptions,
+  type HippoRagPprResult,
+} from "./hippoRagPpr.ts";
 import {
   ACCEPT_LEFTOVER_OWNER_RULES_ENV,
   ACCEPT_UNSEALED_ROWS_ENV,
@@ -3272,6 +3279,45 @@ export class MemoryStore {
       factHits: [...factBest.values()].sort((a, b) => b.weight - a.weight),
     };
   }
+
+  /**
+   * HippoRAG-2 Passage-Anchored Dual-Node Personalized PageRank over active (or `asOf`-valid),
+   * non-quarantined, non-`outside_tainted` memories, bi-temporal entity edges, and optional clean
+   * episodes, enforcing the calibrated `NO_VERIFIED_RECORD` retrieval floor.
+   */
+  expandHippoRagPpr(
+    query: string,
+    options: HippoRagPprOptions & {
+      asOf?: string;
+      namespace?: string;
+      episodes?: readonly EpisodeRecord[];
+    } = {},
+  ): HippoRagPprResult {
+    const activeMemories = options.asOf
+      ? this.queryAtTime(options.asOf, {
+          namespace: options.namespace,
+          includeQuarantined: false,
+          includeOutsideTainted: false,
+        })
+      : this.all(options.namespace, {
+          includeInvalidated: false,
+          includeQuarantined: false,
+          includeOutsideTainted: false,
+          includeUntrusted: false,
+          includeLocalOnly: false,
+        });
+    const activeEdges = this.getEdges({
+      asOf: options.asOf,
+      namespace: options.namespace,
+      includeInvalidated: false,
+      includeQuarantined: false,
+      includeOutsideTainted: false,
+    });
+    return runHippoRagPpr(query, activeMemories, activeEdges, options.episodes ?? [], options);
+  }
+
+  /** Constant retrieval sentinel emitted when HippoRAG-2 PPR / hybrid recall falls below floor. */
+  static readonly NO_VERIFIED_RECORD_MARKER = MEMORY_STATUS_NO_VERIFIED_RECORD;
 
   /** Reads SQLite v5 `memory_facts` directly for audit/verification tests. */
   sqlFactsSnapshot(): SqlFactRow[] {

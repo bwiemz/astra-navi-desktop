@@ -17,6 +17,13 @@ import {
   toolForLiveState,
 } from "./claims.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  buildEpistemicDecisionRecord,
+  DEFAULT_EFE_POLICY_SCORER,
+  type EpistemicDecisionRecord,
+  type EpistemicDecisionRecorder,
+  type PolicyScorer,
+} from "./epistemicPolicySeam.ts";
 import { TOOLS } from "./permissions.ts";
 import { describeWrongSums, sumsIn } from "./sums.ts";
 import type { TracedCheck } from "./trace.ts";
@@ -142,6 +149,10 @@ export interface FinishedReply {
    * it is, from 0 to 1, or null when the look could not be had.
    */
   secondLook(): Promise<number | null>;
+  /** H3 Seam 2: Optional Expected Free Energy `PolicyScorer` for epistemic telemetry. */
+  policyScorer?: PolicyScorer;
+  /** H3 Seam 2: Optional callback recording the structured `EpistemicDecisionRecord`. */
+  onEpistemicDecision?: EpistemicDecisionRecorder;
 }
 
 /** One thing to be done about a reply, in the order found. */
@@ -158,6 +169,8 @@ export interface Checked {
   followUps: FollowUp[];
   /** True when something in the reply was not so: it is then not one to learn from. */
   falseClaim: boolean;
+  /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored inside hard outer bounds. */
+  epistemicDecision?: EpistemicDecisionRecord;
 }
 
 const debug = (line: string): void => {
@@ -402,5 +415,37 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       again("sum", SUM_CORRECTION, false);
     }
   }
-  return { followUps, falseClaim };
+  const scorer = turn.policyScorer ?? DEFAULT_EFE_POLICY_SCORER;
+  const hardBound = turn.aborted() || turn.handsOff === true || turn.userWentOn();
+  const scoreRes = scorer.scorePolicies([
+    {
+      id: "accept_reply",
+      action: "accept_reply",
+      pragmaticRisk: falseClaim ? 0.85 : 0.12,
+      epistemicValue: 0.05,
+    },
+    {
+      id: "verify_or_correct",
+      action: followUps[0]?.did ?? "verify_with_tool",
+      pragmaticRisk: 0.25,
+      epistemicValue: falseClaim ? 0.85 : 0.2,
+      blockedByHardBound: hardBound,
+      ...(hardBound ? { hardBoundReason: "Follow-through retry bounded by abort/handsOff/user-moved-on." } : {}),
+    },
+  ]);
+  const chosen = scoreRes.chosen;
+  const epistemicDecision: EpistemicDecisionRecord = buildEpistemicDecisionRecord({
+    domain: "follow_through",
+    chosenAction: followUps.length > 0 ? (followUps[0]?.did ?? "note") : "accept_reply",
+    uncertaintyEstimate: falseClaim ? 0.8 : 0.15,
+    pragmaticRisk: chosen?.pragmaticRisk ?? 0.2,
+    epistemicValue: chosen?.epistemicValue ?? 0.1,
+    expectedFreeEnergy: chosen?.expectedFreeEnergy ?? 0,
+    hardBoundActive: hardBound,
+    ...(hardBound ? { hardBoundReason: "abort/handsOff/userWentOn hard outer bound" } : {}),
+    rationale: scoreRes.reason,
+  });
+  turn.onEpistemicDecision?.(epistemicDecision);
+
+  return { followUps, falseClaim, epistemicDecision };
 }

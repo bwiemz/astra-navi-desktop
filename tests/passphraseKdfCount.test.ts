@@ -32,10 +32,21 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+/** The daemon of the session under way: left open when a test times out mid-session. */
+let openDaemon: InstanceType<typeof AstraDaemon> | null = null;
+
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+  // A test that timed out mid-session still holds her.db; its folder can't be removed (EBUSY
+  // on Windows) until that daemon has stopped.
+  const left = openDaemon;
+  openDaemon = null;
+  try {
+    await left?.stop();
+  } finally {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -51,6 +62,7 @@ async function session(dataDir: string, workspace: string, n: number): Promise<n
     skipBackgroundTimers: true,
     encryptionPassphrase: PASSPHRASE,
   });
+  openDaemon = daemon;
   await daemon.start();
   try {
     await daemon.getMemoryStore()?.save({ kind: "fact", text: `Session ${n} fact` });
@@ -64,20 +76,30 @@ async function session(dataDir: string, workspace: string, n: number): Promise<n
     expect(daemon.getMemoryStore()?.all()).toHaveLength(n);
   } finally {
     await daemon.stop();
+    if (openDaemon === daemon) openDaemon = null;
   }
   return kdf.calls - before;
 }
 
 describe("Passphrase mode key derivation cost", () => {
-  it("costs one scrypt per session, however many sessions and writes came before", async () => {
+  it("costs one scrypt per session, however many sessions and writes came before", async ({
+    signal,
+  }) => {
     const dataDir = await makeTempDir("astra-kdf-sessions-");
     const workspace = await makeTempDir("astra-kdf-sessions-ws-");
     const perSession: number[] = [];
-    for (let n = 1; n <= 20; n += 1) perSession.push(await session(dataDir, workspace, n));
+    // Once timed out, no session is started in a folder being removed.
+    for (let n = 1; n <= 20 && !signal.aborted; n += 1) {
+      perSession.push(await session(dataDir, workspace, n));
+    }
     // The first session also wraps the new data key once.
     expect(perSession[0]).toBeLessThanOrEqual(2);
     expect(perSession.slice(1)).toEqual(Array.from({ length: 19 }, () => 1));
-  }, 60_000);
+    // 120 s: 20 daemon sessions, each a start and a stop with her.db and sealed files written. On
+    // Windows CI this took 18.8-34.0 s in five passing runs; each session is about 1-2.6 s. The two
+    // runs that failed at 60 s (49276068677, 49276762869) each met two runner stalls of 14-20 s, in
+    // which every file running beside it slowed by 15-36 s while the shard's median did not move.
+  }, 120_000);
 
   it("re-seals a passphrase store from before key slots once, then costs one scrypt per session", async () => {
     const dataDir = await makeTempDir("astra-kdf-legacy-");

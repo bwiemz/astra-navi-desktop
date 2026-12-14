@@ -740,6 +740,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.arrangeWindows,
   TOOLS.batchOrganize,
   TOOLS.clipboardQuickAction,
+  TOOLS.spawnIsolatedWorker,
 ]);
 /** Looking in her own memory is not something she did for the user; it stays out of her journal. */
 /** The text without the full stops at its end, so a sentence built round it does not end in two. */

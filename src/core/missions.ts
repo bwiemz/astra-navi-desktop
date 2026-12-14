@@ -1,9 +1,12 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
 } from "../shared/snapshotUndoEvents.ts";
+import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
 import type { MissionExecutorLeaseManager } from "./missionLease.ts";
 import {
@@ -58,6 +61,8 @@ export interface Mission {
   output: string;
   /** How this mission was isolated/protected before shell execution (`SA-7a`). */
   isolationMode?: "worktree" | "snapshot_undo" | "direct";
+  /** True when worktree command executed inside Linux `bwrap --unshare-net` confinement. */
+  bubblewrapUsed?: boolean;
   /** Isolated git worktree metadata when executed inside a git worktree (`SA-7a`). */
   worktree?: MissionWorktreeSummary;
   /** Pre-shell SnapshotUndo snapshot ID when captured before mutating shell execution (`SA-7a`). */
@@ -152,6 +157,10 @@ export interface MissionStartOptions {
   recordedSteps?: readonly ObservedStep[];
   /** Explicit owner confirmation flag for verified direct trajectories. */
   ownerConfirmed?: boolean;
+  /** When true on Linux with a verified `bwrapBinaryPath`, confines worktree execution in `bwrap --unshare-net`. */
+  useBubblewrap?: boolean;
+  /** Verified absolute path to Linux `bwrap` binary (used only when `useBubblewrap === true`). */
+  bwrapBinaryPath?: string;
 }
 
 /** A job may run this long before it is taken to be stuck. */
@@ -163,6 +172,98 @@ const NO_SAFE_UNDO_COPY_CODES = new Set(["ESNAPSHOTUNSEALED", "ESNAPSHOTKEYMISSI
 function isNonGitRepoError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return /not a valid git repository|not inside a git working tree/i.test(msg);
+}
+
+function buildMinimalBubblewrapEnv(execCwd: string): NodeJS.ProcessEnv {
+  return withGitSafetySettings({
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    LANG: process.env["LANG"] ?? "C.UTF-8",
+    LC_ALL: process.env["LC_ALL"] ?? "C.UTF-8",
+    TERM: "dumb",
+    HOME: "/tmp",
+    TMPDIR: "/tmp",
+    TEMP: "/tmp",
+    TMP: "/tmp",
+    PWD: execCwd,
+  });
+}
+
+function runCommandInWorktreeBubblewrap(
+  bwrapBinary: string,
+  command: string,
+  execCwd: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<CommandResult> {
+  if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
+    return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
+  }
+  const bwrapArgs: string[] = [
+    "--unshare-net",
+    "--unshare-pid",
+    "--new-session",
+    "--die-with-parent",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+  ];
+  if (existsSync("/home")) {
+    bwrapArgs.push("--tmpfs", "/home");
+  }
+  if (existsSync("/root")) {
+    bwrapArgs.push("--tmpfs", "/root");
+  }
+  bwrapArgs.push(
+    "--bind",
+    execCwd,
+    execCwd,
+    "--chdir",
+    execCwd,
+    "--",
+    "/bin/sh",
+    "-c",
+    command,
+  );
+  return new Promise<CommandResult>((resolvePromise) => {
+    execFile(
+      bwrapBinary,
+      bwrapArgs,
+      {
+        cwd: execCwd,
+        env: buildMinimalBubblewrapEnv(execCwd),
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        encoding: "utf8",
+        windowsHide: true,
+        signal,
+      },
+      (error, stdout, stderr) => {
+        const combined = [stdout, stderr].filter(Boolean).join(stdout && stderr ? "\n" : "");
+        const trimmed = combined.length > 6000 ? combined.slice(-6000) : combined;
+        if (!error) {
+          resolvePromise({ exitCode: 0, output: trimmed, timedOut: false });
+          return;
+        }
+        const errRec = error as NodeJS.ErrnoException & {
+          killed?: boolean;
+          code?: number | string;
+        };
+        const timedOut = Boolean(errRec.killed && !signal.aborted);
+        const exitCode = typeof errRec.code === "number" ? errRec.code : 1;
+        resolvePromise({
+          exitCode,
+          output: trimmed || error.message,
+          timedOut,
+        });
+      },
+    );
+  });
 }
 
 function resolveSnapshotPaths(
@@ -400,6 +501,11 @@ export class MissionControl {
       }
     }
     return result;
+  }
+
+  /** Exposes the execution-time Multi-PC Ed25519 lease guard attached to this `MissionControl`, if any. */
+  getLeaseGuard(): MissionExecutorLeaseManager | null {
+    return this.resolveLeaseGuard();
   }
 
   private resolveLeaseGuard(): MissionExecutorLeaseManager | null {
@@ -646,11 +752,28 @@ export class MissionControl {
     let result: CommandResult | null = null;
     let execError: unknown = null;
     try {
-      result = await runCommand(command, {
-        cwd: execCwd,
-        timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
-        signal: stopper.signal,
-      });
+      const useBwrap =
+        process.platform === "linux" &&
+        startOptions.useBubblewrap === true &&
+        typeof startOptions.bwrapBinaryPath === "string" &&
+        isAbsolute(startOptions.bwrapBinaryPath) &&
+        mission.isolationMode === "worktree";
+      if (useBwrap && startOptions.bwrapBinaryPath) {
+        mission.bubblewrapUsed = true;
+        result = await runCommandInWorktreeBubblewrap(
+          startOptions.bwrapBinaryPath,
+          command,
+          execCwd,
+          startOptions.timeoutMs ?? MISSION_LIMIT_MS,
+          stopper.signal,
+        );
+      } else {
+        result = await runCommand(command, {
+          cwd: execCwd,
+          timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
+          signal: stopper.signal,
+        });
+      }
     } catch (error) {
       execError = error;
     }

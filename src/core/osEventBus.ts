@@ -298,6 +298,11 @@ export class OsContextEventBus {
   private pushedVoiceActive: boolean | null = null;
   private pushedPhoneOnLan: boolean | null = null;
   private pushedScreenLocked: boolean | null = null;
+  /**
+   * Whether the lock was on at the last poll, as the bus read it itself: on Linux, from the
+   * screen saver service. False where it reads none (Windows, macOS: there only pushes tell).
+   */
+  private polledScreenLocked = false;
   private pushedHeadsetActive: boolean | null = null;
   private pushedAudioActive: boolean | null = null;
   private pushedGameName: string | null | undefined = undefined;
@@ -530,15 +535,21 @@ export class OsContextEventBus {
     });
   }
 
-  /** Pushes explicit OS screen-lock state into the shared bus. */
+  /**
+   * Pushes explicit OS screen-lock state into the shared bus. A pushed lock holds until a push
+   * says unlocked, but a push cannot end a lock the bus still reads itself: on Linux the desktop
+   * pushes only sleep and wake, and the lock screen is often still up after a wake. The
+   * snapshot returned is what the bus now holds, which may be locked after an unlocked push.
+   */
   setScreenLocked(locked: boolean): OsContextSnapshot {
     this.pushedScreenLocked = Boolean(locked);
+    const screenLocked = this.lockedWith(this.pushedScreenLocked);
     const nowMs = this.now();
     const focusMinutes = this.computeFocusMinutes(nowMs, {
       activeApp: this.snapshot.activeApp,
       windowFullScreen: this.snapshot.windowFullScreen,
       micCaptureActive: this.snapshot.micCaptureActive,
-      screenLocked: Boolean(locked),
+      screenLocked,
       idleSeconds: this.snapshot.idleSeconds,
       gamingActive: this.snapshot.gamingActive,
     });
@@ -546,9 +557,17 @@ export class OsContextEventBus {
       ...this.snapshot,
       at: new Date(nowMs).toISOString(),
       atMs: nowMs,
-      screenLocked: Boolean(locked),
+      screenLocked,
       focusMinutes,
     });
+  }
+
+  /**
+   * Locked when a push says so or the bus's own reading does. An unlocked push used to
+   * override that reading for good, so after one sleep and wake on Linux a lock went unseen.
+   */
+  private lockedWith(pushed: boolean | null): boolean {
+    return pushed === true || this.polledScreenLocked;
   }
 
   /** Pushes headset / audio output state into the shared bus (gates headset-only game-lull banter). */
@@ -658,12 +677,11 @@ export class OsContextEventBus {
       }
     }
 
-    const screenLocked =
-      this.pushedScreenLocked !== null
-        ? this.pushedScreenLocked
-        : lockRes.status === "fulfilled" && typeof lockRes.value === "boolean"
-          ? lockRes.value
-          : screenLockedFromIdle;
+    this.polledScreenLocked =
+      lockRes.status === "fulfilled" && typeof lockRes.value === "boolean"
+        ? lockRes.value
+        : screenLockedFromIdle;
+    const screenLocked = this.lockedWith(this.pushedScreenLocked);
 
     let pipeWireCaptureStreams: PlatformAudioStream[] = [];
     if (pwRes.status === "fulfilled" && typeof pwRes.value === "string" && pwRes.value.length > 0) {

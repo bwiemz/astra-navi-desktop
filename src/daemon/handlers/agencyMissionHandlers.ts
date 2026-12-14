@@ -35,6 +35,7 @@ import {
 } from "../../core/missionPlan.ts";
 import { judgeStep, stepFingerprint } from "../../core/missionRules.ts";
 import type { MissionControl } from "../../core/missions.ts";
+import { createMultiStepPlanConsensusHook } from "../../core/orchestrationTools.ts";
 import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OfflineCoordinator } from "../../core/offlineCoordinator.ts";
 import type { PolicyContext } from "../../core/permissions.ts";
@@ -81,6 +82,7 @@ import {
 } from "../../shared/windowsAgentPlatform.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { queueCarryOnWith } from "./carryOnQueue.ts";
+import { createOrchestrationRpcHandlers } from "./orchestrationRpcHandlers.ts";
 
 export interface AgencyMissionHandlerDeps {
   config: ConfigStore;
@@ -856,7 +858,19 @@ export function createAgencyMissionHandlers(
     };
   }
 
+  function ensurePlanConsensusHookRegistered(): void {
+    const hooks = deps.getEngine()?.hooks?.();
+    if (!hooks) return;
+    if (hooks.list().includes("plan-consensus")) return;
+    hooks.register(
+      createMultiStepPlanConsensusHook({
+        isEnabled: () => deps.config.value.handsOff !== true,
+      }),
+    );
+  }
+
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
+    ensurePlanConsensusHookRegistered();
     return {
       "mission.list": () => ({
         missions: deps.getBoard()?.list() ?? [],
@@ -1271,6 +1285,7 @@ export function createAgencyMissionHandlers(
             : {}),
         });
       },
+      ...createOrchestrationRpcHandlers(deps, ensurePlanConsensusHookRegistered),
       "approval.pending": () => ({
         cards: deps.getApprovalDesk()?.allCards() ?? [],
       }),

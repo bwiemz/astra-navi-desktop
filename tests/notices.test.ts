@@ -538,7 +538,14 @@ describe("the notifications tool", () => {
   });
 
   it("reads no more than a handful in one second, however many are sent", () => {
-    for (let count = 1; count <= 500; count++) fake.say(line("Spam", `buy now ${count}`, ""));
+    // The cap counts per wall-clock second: a burst that crossed into the next second would
+    // get a second handful (30 on a loaded CI runner). The clock is held inside one second.
+    vi.useFakeTimers({ toFake: ["Date"], now: Math.floor(Date.now() / 1000) * 1000 });
+    try {
+      for (let count = 1; count <= 500; count++) fake.say(line("Spam", `buy now ${count}`, ""));
+    } finally {
+      vi.useRealTimers();
+    }
     expect(notices.held).toBeLessThanOrEqual(20);
     expect(notices.held).toBeGreaterThan(0);
   });
