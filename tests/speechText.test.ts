@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { cleanForSpeech, SentenceSplitter } from "../src/core/voice/speechText.ts";
+import {
+  cleanForSpeech,
+  readExactly,
+  SentenceSplitter,
+  spokenLocation,
+  splitCodeBlocks,
+} from "../src/core/voice/speechText.ts";
 
 describe("cleanForSpeech", () => {
   it("removes markup and keeps the words", () => {
@@ -85,5 +91,35 @@ describe("SentenceSplitter", () => {
     splitter.push("```\nunclosed code");
     splitter.flush();
     expect([...splitter.push("Hello again. "), ...splitter.flush()]).toEqual(["Hello again."]);
+  });
+});
+
+describe("splitCodeBlocks", () => {
+  it("a closed block, an unclosed block, and prose after a block", () => {
+    const closed = splitCodeBlocks("Run this:\n```sh\ngit reset --soft HEAD~1\n```\nThen restart.");
+    expect(closed.blocks).toEqual(["git reset --soft HEAD~1"]);
+    expect(closed.outside.replace(/\s+/g, " ").trim()).toBe("Run this: Then restart.");
+    const open = splitCodeBlocks("Here:\n```\nnpm test");
+    expect(open.blocks).toEqual(["npm test"]);
+    expect(open.outside.trim()).toBe("Here:");
+  });
+});
+
+describe("readExactly", () => {
+  it("reads a command, a C++ error, a TypeScript error, a traceback line and a Windows path", () => {
+    expect(readExactly("git reset --soft HEAD~1")).toBe("git reset dash dash soft HEAD tilde 1");
+    const cpp = readExactly("error C2065: 'Inventory::Slot': undeclared identifier");
+    expect(cpp).toContain("Inventory Slot");
+    expect(cpp).toContain("undeclared identifier");
+    expect(readExactly("TS2345: Argument of type 'string' is not assignable")).toMatch(/^TS2345/);
+    const trace = readExactly('File "app/main.py", line 12, in run');
+    expect(trace).toContain("main.py");
+    expect(trace).toContain("line 12");
+    expect(readExactly("C:\\Proj\\Source\\Inv.cpp(142)")).toBe("Inv.cpp, line 142");
+  });
+
+  it("says a location by name and line", () => {
+    expect(spokenLocation("Source/Inventory/Inv.cpp", 142)).toBe("Inv.cpp, line 142");
+    expect(spokenLocation("Inv.cpp")).toBe("Inv.cpp");
   });
 });

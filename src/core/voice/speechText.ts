@@ -26,11 +26,54 @@ export function stripProsodyMarkers(text: string): string {
     .trim();
 }
 
+/** The sentence she says when exact text was shown and not spoken. */
+export const WRITTEN_OUT_LINE = "I've written it out for you.";
+
+const FENCE_RE = /```(?:[\w+#.-]*\n)?([\s\S]*?)(?:```|$)/g;
+
+/**
+ * Her text split as speech splits it: a fence runs to its closing fence, or to the end.
+ * The language tag is dropped. `outside` is everything that is not in a fence.
+ */
+export function splitCodeBlocks(text: string): { outside: string; blocks: string[] } {
+  const blocks: string[] = [];
+  const outside = text.replace(FENCE_RE, (_all, body: string) => {
+    blocks.push(body.replace(/\n$/, ""));
+    return " ";
+  });
+  return { outside, blocks };
+}
+
+/** The spoken location of a file and line: its name, then "line N". */
+export function spokenLocation(file: string, line?: number): string {
+  const name = file.split(/[\\/]/).filter(Boolean).pop() ?? file;
+  return line === undefined ? name : `${name}, line ${line}`;
+}
+
+// A path with a slash or backslash, then optionally "(N)", ":N" or ", line N".
+const EXACT_PATH_RE =
+  /(?:[A-Za-z]:)?[\w.~-]*(?:[\\/][\w.-]+)+(?:\((\d+)\)|:(\d+)|,\s*line\s+(\d+))?/g;
+
+/** Every word and number in order, for "read me the exact …". */
+export function readExactly(text: string): string {
+  return text
+    .replace(EXACT_PATH_RE, (path, paren?: string, colon?: string, lineWord?: string) => {
+      const line = paren ?? colon ?? lineWord;
+      const file = path.replace(/(?:\(\d+\)|:\d+|,\s*line\s+\d+)$/, "");
+      return ` ${spokenLocation(file, line === undefined ? undefined : Number(line))} `;
+    })
+    .replace(/::|->|_/g, " ")
+    .replace(/~/g, " tilde ")
+    .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
+    .replace(/(^|\s)-(?=\w)/g, "$1dash ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
-  let out = text
+  let out = splitCodeBlocks(text)
     // Fenced code is never read out; inline code keeps its words.
-    .replace(/```[\s\S]*?(```|$)/g, " ")
-    .replace(/`([^`]*)`/g, "$1")
+    .outside.replace(/`([^`]*)`/g, "$1")
     .replace(MOOD_TAG_RE, " ");
   if (stripProsody) {
     out = out.replace(PROSODY_MARKER_RE, " ");
