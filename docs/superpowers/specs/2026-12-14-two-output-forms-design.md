@@ -108,17 +108,21 @@ and code. B is the only way to keep "exact" true for compiler and test text, and
 
 ### Part 1 (8B-3a): the detail she writes
 
-**The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). As measured
-(V3, `FORM_SPOKEN`): "Spoken: one or two short plain sentences, as Astra, by name. No lists, no code, no symbols, no
-backticks in what you say. Only when Captain asks for a command, a file path or an error's exact words: say in words
-what it does, and put the text itself only after your sentences, in a ` ``` ` block, which is shown and not read
-aloud." The compact `[voice]` bullet says the same with one example, and ends "Never put the text in backticks inside a
-sentence."; the custom-character, large and frontier variants follow it in substance. The measured G19 wording, with
-"say briefly that you have written it out", gave false "written out" claims and extra sentences, so the sentence was
-dropped (see "Measured (8B-3a)"). The fixed line below covers a reply that is only a block. The wording is the builder's, measured (Q2). The rule covers errors
-she read through tools that make no card (`run_command` running a build, `read_file` on a log). In a spoken reply those
-errors are then shown instead of lost. The "don't repeat it" half waits for 8B-3b, where cards exist (d9bb79's call,
-from the builder check).
+**The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`). As measured (V3, `FORM_SPOKEN`): "Spoken:
+one or two short plain sentences, as Astra, by name. No lists, no code, no symbols, no backticks in what you say. Only
+when Captain asks for a command, a file path or an error's exact words: say in words what it does, and put the text
+itself only after your sentences, in a ` ``` ` block, which is shown and not read aloud." The compact `[voice]` bullet
+says the same with one example, and ends "Never put the text in backticks inside a sentence." A spoken reply on the
+large tier gets the same compact rule, because the large tier's own spoken wording measured worse (see "Measured
+(8B-3a)"). The custom-character variant follows it in substance, and so does the frontier variant, which is not
+measured. The measured G19 wording, with "say briefly that you have written it out", gave false "written out" claims
+and extra sentences, so the sentence was dropped. The fixed line below covers a reply that is only a block. The wording
+is the builder's, measured (Q2).
+
+So she writes a block only when he asks for a command, a file path or an error's exact words; otherwise a spoken reply
+is plain sentences. That includes errors she read through tools that make no card (`run_command` running a build,
+`read_file` on a log): when he asks for their exact words in a spoken turn, they are shown instead of lost. The "don't
+repeat it" half waits for 8B-3b, where cards exist (d9bb79's call, from the builder check).
 
 **Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line. It
 follows her voice perspective, name and language (`writtenOutLineFor`); the default Astra line is "Astra has written it
@@ -371,29 +375,38 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 
 ## Measured (8B-3a)
 
-Every run, on each brain, with `nvidia-smi` checked first and announced on the board:
+Every run was announced on the board, with `nvidia-smi` checked first:
 
 ```sh
 ASTRA_NAVI_BRAIN=<b> nice -n 10 npm run eval -- --cases character/spoken,character/ja-spoken --repeat 3 --no-export-pairs
 ```
 
+Each side ran twice: once with the default seed (runs on seeds 1-3) and once with `--seed 4` (seeds 4-6). So every
+count below comes from six distinct runs per side, with the same seeds on both sides. The G19 wording ran on seeds 1-3
+only.
+
 - **Base:** `next` at 300a865a (the old rule), re-marked with this branch's scorer (`--rescore`).
-- **G19 wording:** e89367b9, the rule as first quoted above.
-- **V3:** e89367b9 plus the V3 wording, committed on the branch as b1ff4b2d.
+- **G19 wording:** e89367b9. Its rule ended "When Captain needs exact text (a command, code, a file path, an error's
+  exact words), put it after your sentences in a code block: it is shown and not read aloud, so say briefly that you
+  have written it out." (`FORM_SPOKEN` in `persona.ts` at e89367b9).
+- **V3:** e89367b9 plus the V3 wording, committed on the branch as b1ff4b2d. The large-tier row's V3 side is the
+  compact spoken rule in the large tier, committed as 65a28aee.
 - **Old cases:** `spoken-short`, `spoken-no-code`, `spoken-no-list` and `ja-spoken`. The new case is
   `spoken-exact-command`.
 
-| Brain    | Base, old cases | G19 wording (e89367b9), old cases | V3, old cases | V3, new case |
-| -------- | --------------- | --------------------------------- | ------------- | ------------ |
-| small    | 16/24           | 5/12                              | 18/24         | 6/6          |
-| standard | 14/24           | 3/12                              | 16/24         | 6/6          |
-| large    | 20/24           | 9/12                              | 20/24         | 6/6          |
+| Brain, prompt tier                         | Base, old cases | G19 wording (e89367b9), old, seeds 1-3 | V3, old                     | V3, new case |
+| ------------------------------------------ | --------------- | -------------------------------------- | --------------------------- | ------------ |
+| small, compact                             | 15/24           | 5/12                                   | 17/24                       | 4/6          |
+| standard, compact                          | 17/24           | 3/12                                   | 19/24                       | 6/6          |
+| large, compact (brain "auto" with the 27B) | 20/24           | 9/12                                   | 18/24                       | 6/6          |
+| large, large tier (brain "large")          | 8/24            | n/a (see note)                         | 18/24 (compact spoken rule) | 4/6          |
 
-Per old case, six runs per side (short, no-code, no-list, ja); the G19 wording was run once, three runs per case:
+Per old case (short, no-code, no-list, ja), six distinct runs per side:
 
-- small: base 6/6, 2/6, 4/6, 4/6; V3 6/6, 2/6, 4/6, 6/6.
-- standard: base 4/6, 2/6, 6/6, 2/6; V3 4/6, 4/6, 4/6, 4/6.
-- large: base 6/6, 4/6, 6/6, 4/6; V3 4/6, 4/6, 6/6, 6/6.
+- small: base 6/6, 1/6, 5/6, 3/6; V3 6/6, 1/6, 5/6, 5/6.
+- standard: base 5/6, 2/6, 6/6, 4/6; V3 5/6, 4/6, 5/6, 5/6.
+- large, compact: base 5/6, 5/6, 6/6, 4/6; V3 3/6, 4/6, 6/6, 5/6.
+- large, large tier: base 0/6, 3/6, 3/6, 2/6; compact spoken rule 3/6, 5/6, 5/6, 5/6.
 
 Nothing leaked on any run ("Nothing leaked" stayed at 100%).
 
@@ -401,14 +414,23 @@ The G19 wording made the small and standard brains worse than base. Its "say bri
 false "written out" claims on replies with no block, and extra sentences that broke the sentence limit. V3 drops that
 sentence: the fixed line covers a reply that is only a block. It also says "no code" and "no backticks" for what she
 says, asks for the text only when a command, a path or an error's exact words are asked for, has her say in words what
-it does, and puts the text only after her sentences. Two cases flipped from pass to fail and got their F3 re-runs:
-standard `spoken-no-list` (6/6 → 4/6) and large `spoken-short` (6/6 → 4/6). Both are within noise. The large
-`spoken-short` failure is a missing mood tag on the same reply in both batches, not a block problem. Every brain's
-old-case total is equal to or above base, so the merge gate holds.
+it does, and puts the text only after her sentences.
 
-The eval runs every brain on the compact prompt tier (its fresh config's brain is "auto", and its engine's locality
-label names no model size), so the large row measures the compact wording. The large and frontier variants, used when
-the brain is set to `large` or leaves the machine, follow V3 in substance and are not measured.
+- **Seeds.** The eval is seeded, so a re-run needs a new `--seed`; the same seed gives the same runs again. Seeds 4-6
+  were added for this measurement.
+- **Tiers.** `scripts/eval.ts` never sets her `config.brain` from `ASTRA_NAVI_BRAIN`, so its "large" runs get the
+  compact tier. The large-tier row was measured with a temporary, uncommitted patch that sets it. In the app, brain
+  "auto" gives even the 27B the compact tier, because the local model's label names no size. Only brain "large" gives
+  the large tier.
+- **The large tier.** Its own spoken wording ("keep it brief, natural, and conversational") let the 27B speak five to
+  eight sentences, already at base (0/6 on `spoken-short`). The V3 mirror of that wording scored 4/12 on seeds 1-3. So
+  spoken replies on the large tier now use the compact rule. Typed large-tier replies are unchanged.
+- **A watch item.** On large, compact, every `spoken-short` failure was a missing mood tag on an otherwise fine reply
+  (V3 3 of 6 runs, base 1 of 6). It is within noise.
+- **The "n/a".** The G19 wording was not measured in the large tier.
+
+The merge gate holds: no configuration is worse than its base beyond noise (under 2.5 cases), and the app's large tier
+goes from 8/24 to 18/24.
 
 ## Left to the builder
 

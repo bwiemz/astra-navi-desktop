@@ -38,7 +38,8 @@ the G19 vote" with this plan).
   - the model note `"(Shown on his screen word for word, with the file and line. Don't repeat it; say what it means.)"`;
   - the extra-items line `"There is 1 more written down."` / `"There are N more written down."`;
   - the mark stays `"Not read aloud"`.
-- **Never "screen" in what she is told to say** (H1): the persona says "written it out".
+- **Never "screen" in what she is told to say** (H1): the persona says "written it out" (the measured V3 wording
+  replaced that, and the persona no longer says it: see the spec).
 - **One mark per reply id:** the speaker sends `unspoken` at most once per id given to `beginReply`.
 - **Speech gates:**
   - the written-out line is pushed onto the reply's own speech before `end()`, never through `say()`;
