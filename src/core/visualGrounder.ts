@@ -1,3 +1,4 @@
+import type { WaylandA11yRectAssessment } from "./a11yScreenRects.ts";
 import type {
   ResourceGovernor,
   VisionSpawnArbitrationDecision,
@@ -28,7 +29,13 @@ import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
  *   (`outsideTextTainted: true`) so callers keep VPI step-up approval intact.
  */
 
-export type GrounderModelId = "ui-tars-1.5-7b" | "qwen3.5-9b" | "local-vision-sidecar";
+export type GrounderModelId =
+  | "ui-tars-1.5-7b"
+  | "qwen3.5-9b"
+  | "local-vision-sidecar"
+  | "omniparser-v2"
+  | "qwen3-vl-8b"
+  | "gta1-7b";
 
 /** Structural interface satisfied by `LlamaVisionSidecar` without creating circular imports. */
 export interface LocalVisionSidecarGrounderAdapter {
@@ -115,6 +122,36 @@ export function buildAccessibilityTreeContext(
     opaqueCanvasDetected: visibleLabeled.length === 0,
     ...(options?.widgetRole ? { widgetRole: options.widgetRole } : {}),
   };
+}
+
+/**
+ * Converts a `WaylandA11yRectAssessment` into `AccessibilityTreeContext` so broken Wayland
+ * GTK4 or drifted Electron rects explicitly unlock visual coordinate grounding fallback
+ * instead of pretending usable screen coordinates exist.
+ */
+export function buildAccessibilityTreeContextFromWaylandAssessment(
+  assessment: WaylandA11yRectAssessment,
+  targetDescription: string,
+  options?: { widgetRole?: string; requiresCoordinates?: boolean },
+): AccessibilityTreeContext {
+  const base = buildAccessibilityTreeContext(
+    assessment.controls.controls,
+    targetDescription,
+    options,
+  );
+  if (
+    options?.requiresCoordinates &&
+    assessment.fallbackAction === "semantic_name_or_visual_grounder" &&
+    assessment.usableRectCount === 0
+  ) {
+    return {
+      hasMatchingLabeledElement: false,
+      labeledInteractiveCount: 0,
+      opaqueCanvasDetected: true,
+      ...(options.widgetRole ? { widgetRole: options.widgetRole } : {}),
+    };
+  }
+  return base;
 }
 
 export interface GroundedCoordinate {
@@ -275,7 +312,10 @@ function inferSpace(
   if (
     model === "qwen3.5-9b" ||
     model === "ui-tars-1.5-7b" ||
-    model === "local-vision-sidecar"
+    model === "local-vision-sidecar" ||
+    model === "omniparser-v2" ||
+    model === "qwen3-vl-8b" ||
+    model === "gta1-7b"
   ) {
     // Qwen-VL, UI-TARS-1.5, and local vision sidecar grounding default to 0..1000 normalized grid.
     if (imageSize.width <= 1000 && imageSize.height <= 1000) {

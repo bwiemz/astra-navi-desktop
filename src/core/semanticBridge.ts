@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { CoActHybridRouter } from "./coactRouter.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { IdeBridgeServer, IdeDiagnostic } from "./ideBridge.ts";
 import {
@@ -1591,6 +1592,7 @@ export interface LiveSemanticBridgeStack extends SemanticBridgeBundle {
   readonly platform: NodeJS.Platform;
   readonly interactiveBrowserActionsEnabled: boolean;
   readonly availability: LiveSemanticBridgeAvailability;
+  readonly coact: CoActHybridRouter;
   dispose(): void;
 }
 
@@ -1697,6 +1699,7 @@ export function createLiveSemanticBridgeStack(
       ? () => rawInteractiveOpt() === true
       : () => rawInteractiveOpt === true;
   const resolver = new SemanticResolver();
+  const coact = new CoActHybridRouter();
 
   const domProbe =
     options.nativeHostRegistered !== undefined
@@ -1806,6 +1809,7 @@ export function createLiveSemanticBridgeStack(
       return isInteractiveBrowserActionsEnabled();
     },
     availability,
+    coact,
     dispose: () => {
       editorLsp.dispose();
     },

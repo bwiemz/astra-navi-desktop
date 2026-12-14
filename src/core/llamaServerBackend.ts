@@ -1540,6 +1540,11 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
 export interface ManagedLlamaServerStatus {
   enabled: boolean;
   running: boolean;
+  /**
+   * G23: self-repair moved her replies to her built-in engine because this server would not
+   * start; the settings page shows this line in place of the server's state. Never a path.
+   */
+  standIn?: { line: string };
   available: boolean;
   host: typeof LOOPBACK_LLAMA_HOST;
   port: number | null;

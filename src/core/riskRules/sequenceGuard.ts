@@ -290,6 +290,22 @@ export function classifyToolSequenceRole(
     };
   }
 
+  if (toolName === "rlm_python_repl") {
+    const files =
+      typeof input === "object" && input !== null && Array.isArray((input as Record<string, unknown>)["files"])
+        ? ((input as Record<string, unknown>)["files"] as unknown[])
+            .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+            .slice(0, 4)
+        : [];
+    const target = files.join(", ") || "rlm_context";
+    return {
+      role: "private_read",
+      sensitive: true,
+      target,
+      what: files.length > 0 ? `mounted workspace files (${target}) in RLM REPL` : "workspace files in RLM REPL",
+    };
+  }
+
   if (toolName === "run_command" || toolName === "start_mission") {
     const command = readInputString(input, "command");
     const unwrappedVariants = normalizeShellForPreview(command);

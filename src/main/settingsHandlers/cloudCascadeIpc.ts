@@ -22,6 +22,7 @@ import { BRAIN_MODELS, findCatalogEntry } from "../../core/models.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import { probeOpenAiModels, type OpenAiProbeResult } from "../../core/openaiBackend.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
+import { engineHoldLine } from "../../core/selfRepair/report.ts";
 import type { LlamaVisionSidecar } from "../../core/visionSidecar.ts";
 import type {
   CascadeFailoverMode,
@@ -116,6 +117,8 @@ export interface CloudCascadeIpcDeps {
   isSessionReadLocalOnly?: () => boolean;
   modelRouter?: () => ModelRouter | null;
   managedLlamaServer?: () => ManagedLlamaServerBackend | null;
+  /** G23: since when her built-in engine stands in for her brain's server; null when it does not. */
+  builtInEngineHold?: () => Promise<{ since: number } | null>;
   onInferenceChanged?: () => Promise<void>;
   onCascadeChanged?: () => Promise<void> | void;
   attachedClient?: () => {
@@ -975,7 +978,10 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
     "settings:managed-llama-status",
     async (event): Promise<ManagedLlamaServerStatus> => {
       assertSettingsWindow(event);
-      return buildManagedLlamaStatus();
+      const status = buildManagedLlamaStatus();
+      // G23: while her built-in engine stands in, the line names it, not the server.
+      const hold = await deps.builtInEngineHold?.().catch(() => null);
+      return hold ? { ...status, standIn: { line: engineHoldLine(hold.since) } } : status;
     },
   );
 
