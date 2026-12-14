@@ -21,7 +21,11 @@ import {
   type RepairJournalLike,
   type RepairTarget,
 } from "../src/core/selfRepair/supervisor.ts";
-import { brainTarget, type EngineLike } from "../src/core/selfRepair/targets/brain.ts";
+import {
+  brainTarget,
+  type EngineHoldLike,
+  type EngineLike,
+} from "../src/core/selfRepair/targets/brain.ts";
 import { cleanUpRigs, makeRig, nextEvent } from "./helpers/selfRepairHost.ts";
 
 /**
@@ -991,6 +995,125 @@ describe("brainTarget", () => {
       expect(t.fixes()).toEqual([]);
       expect((await t.verify(signal())).ok).toBe(false);
       expect(engine.calls).toEqual([]);
+    });
+
+    /** A hold that notes what it did in the engine's own call list, so the order shows. */
+    function holdFor(engine: FakeEngine, on = false): EngineHoldLike & { on: boolean } {
+      const hold = {
+        on,
+        hold: () => {
+          engine.calls.push("hold");
+          hold.on = true;
+          return Promise.resolve();
+        },
+        release: () => {
+          engine.calls.push("release");
+          hold.on = false;
+          return Promise.resolve();
+        },
+        held: () => hold.on,
+      };
+      return hold;
+    }
+
+    function managedTarget(
+      engine: FakeEngine,
+      server: ServerCalls,
+      engineHold?: EngineHoldLike,
+    ): RepairTarget {
+      return brainTarget(engine, {
+        lastTurnError: () => "load",
+        turnInFlight: () => false,
+        managedServer: server,
+        inProcess: false,
+        ...(engineHold ? { engineHold } : {}),
+      });
+    }
+
+    it("with the built-in engine to stand in, offers use-built-in-engine last, as a GPU workaround (G23)", () => {
+      const engine = new FakeEngine();
+      const t = managedTarget(engine, serverThatAnswers(true), holdFor(engine));
+      expect(t.fixes().map((f) => [f.id, f.gpu, f.restartType, f.workaround === true])).toEqual([
+        ["restart-llama-server", true, true, false],
+        ["use-built-in-engine", true, false, true],
+      ]);
+    });
+
+    it("use-built-in-engine holds to the built-in engine, loads it, and checks it answers", async () => {
+      const engine = new FakeEngine();
+      engine.override = SMALLER;
+      const hold = holdFor(engine);
+      await fixById(managedTarget(engine, fakeServer(), hold), "use-built-in-engine").run(signal());
+      expect(engine.calls).toEqual(["override:none", "hold", "reload", "verify"]);
+      expect(engine.reloadsWith).toEqual([null]);
+      expect(hold.on).toBe(true);
+    });
+
+    it("a built-in engine that won't load or answer lets the hold go, so the server is tried again", async () => {
+      const fails = new FakeEngine();
+      fails.reloadFails = true;
+      const failsHold = holdFor(fails);
+      await expect(
+        fixById(managedTarget(fails, fakeServer(), failsHold), "use-built-in-engine").run(signal()),
+      ).rejects.toThrow("the load failed");
+      expect(fails.calls).toEqual(["override:none", "hold", "reload", "release"]);
+      expect(failsHold.on).toBe(false);
+
+      const silent = new FakeEngine();
+      silent.verifies = () => false;
+      const silentHold = holdFor(silent);
+      await expect(
+        fixById(managedTarget(silent, fakeServer(), silentHold), "use-built-in-engine").run(
+          signal(),
+        ),
+      ).rejects.toThrow(/built-in engine didn't answer/);
+      expect(silent.calls).toEqual(["override:none", "hold", "reload", "verify", "release"]);
+      expect(silentHold.on).toBe(false);
+    });
+
+    it("while held, the check asks the built-in engine, never the server", async () => {
+      const engine = new FakeEngine();
+      const server = serverThatAnswers(false);
+      const t = managedTarget(engine, server, holdFor(engine, true));
+      expect((await t.verify(signal())).ok).toBe(true);
+      expect(engine.calls).toEqual(["verify"]);
+      expect(server.calls).toEqual([]);
+    });
+
+    it("restart-llama-server lets a hold go first: it proves the server, not the stand-in", async () => {
+      const engine = new FakeEngine();
+      const server = fakeServer();
+      const hold = holdFor(engine, true);
+      await fixById(managedTarget(engine, server, hold), "restart-llama-server").run(signal());
+      expect(engine.calls).toEqual(["override:none", "release"]);
+      expect(server.calls).toEqual(["stop", "start"]);
+      expect(hold.on).toBe(false);
+
+      // With no hold on, nothing is let go.
+      const quiet = new FakeEngine();
+      await fixById(managedTarget(quiet, fakeServer(), holdFor(quiet)), "restart-llama-server").run(
+        signal(),
+      );
+      expect(quiet.calls).toEqual(["override:none"]);
+    });
+
+    it("under a supervisor, a server that never comes back ends worked around on the built-in engine, tried once", async () => {
+      const { clock, sup } = supervisor();
+      const engine = new FakeEngine();
+      const hold = holdFor(engine);
+      sup.addTarget(managedTarget(engine, serverThatAnswers(false), hold));
+      const outcome = await settle(
+        clock,
+        sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error"),
+      );
+      expect(outcome).toBe("worked_around");
+      const [job] = sup.state().jobs;
+      expect(job?.fixThatWorked).toBe("use-built-in-engine");
+      expect(job?.attempts.map((a) => a.fix)).toEqual([
+        "restart-llama-server",
+        "use-built-in-engine",
+      ]);
+      expect(hold.on).toBe(true);
     });
 
     it("under a supervisor, only restarts the server, and never loads in-process", async () => {

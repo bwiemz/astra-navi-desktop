@@ -36,6 +36,10 @@ const FIX_VERBS: Readonly<Record<string, { active: string; passive: string }>> =
     active: "switched to a smaller brain",
     passive: "was swapped for a smaller one",
   },
+  "use-built-in-engine": {
+    active: "switched to my built-in engine for now",
+    passive: "was moved to the built-in engine",
+  },
   rebuild: { active: "restarted it", passive: "was restarted" },
   "rebuild-later": { active: "restarted it", passive: "was restarted" },
   "cpu-voice": { active: "moved it to the processor", passive: "was moved to the processor" },
