@@ -33,7 +33,8 @@ the G19 vote" with this plan).
   - at most `200` live `jumpId`s;
   - a refusal shows for `4_000` ms.
 - **Fixed copy:**
-  - the spoken line `"I've written it out for you."`;
+  - the spoken line `"I've written it out for you."` (`WRITTEN_OUT_LINE`; the final review replaced it with
+    `writtenOutLineFor`, which follows her voice perspective, name and language: see the spec);
   - the model note `"(Shown on his screen word for word, with the file and line. Don't repeat it; say what it means.)"`;
   - the extra-items line `"There is 1 more written down."` / `"There are N more written down."`;
   - the mark stays `"Not read aloud"`.
@@ -98,6 +99,9 @@ export function readExactly(text: string): string;
 export function spokenLocation(file: string, line?: number): string;
 export const WRITTEN_OUT_LINE = "I've written it out for you.";
 ```
+
+(The final review replaced `WRITTEN_OUT_LINE` with `writtenOutLineFor(language, displayName, speakInThirdPerson)`: see
+the spec.)
 
 - [ ] **Step 1: Write the failing tests** (`describe("splitCodeBlocks")`, `describe("readExactly")`):
   - `"a closed block, an unclosed block, and prose after a block"`:
@@ -702,3 +706,10 @@ onIdeClientsChanged(listener: () => void): () => void;
 - [ ] **Step 6: Run** `node scripts/check-doc-counts.mjs`, `npm run check` and `npm run test:e2e`. Expected: all pass.
 - [ ] **Step 7: Commit** `feat(two-forms): she reads a card when asked; measured, changelog and counts`. Run the final
       whole-branch review. Open the PR into `next` and merge it on green + CLEAN.
+
+**Carried from 8B-3a** (left for this task):
+
+- (i) `ReadBackMemory.lineFor` drops the "N more" count when there are no items but `more` > 0.
+- (ii) The card path's `spokenLocation(...)` prefix must go through `readExactly`, because "My_Inventory.cpp" is spoken
+  "MyInventory.cpp". Add a test with an underscore file name.
+- (iii) `moreWrittenDown` and `readBackAsk` are English only. Localize them together.

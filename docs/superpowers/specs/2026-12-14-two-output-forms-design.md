@@ -108,16 +108,21 @@ and code. B is the only way to keep "exact" true for compiler and test text, and
 
 ### Part 1 (8B-3a): the detail she writes
 
-**The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). In substance:
-"One or two short plain sentences, as Astra, by name, with no lists or symbols in what you say. When he needs exact text
-(a command, code, a file path, an error's exact words), put it after your sentences in a code block: it is shown on
-screen and not read aloud, so say briefly that you have written it out." The wording is the builder's, measured (Q2). The rule covers errors
+**The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). As measured
+(V3, `FORM_SPOKEN`): "Spoken: one or two short plain sentences, as Astra, by name. No lists, no code, no symbols, no
+backticks in what you say. Only when Captain asks for a command, a file path or an error's exact words: say in words
+what it does, and put the text itself only after your sentences, in a ` ``` ` block, which is shown and not read
+aloud." The compact `[voice]` bullet says the same with one example, and ends "Never put the text in backticks inside a
+sentence."; the custom-character, large and frontier variants follow it in substance. The measured G19 wording, with
+"say briefly that you have written it out", gave false "written out" claims and extra sentences, so the sentence was
+dropped (see "Measured (8B-3a)"). The fixed line below covers a reply that is only a block. The wording is the builder's, measured (Q2). The rule covers errors
 she read through tools that make no card (`run_command` running a build, `read_file` on a log). In a spoken reply those
 errors are then shown instead of lost. The "don't repeat it" half waits for 8B-3b, where cards exist (d9bb79's call,
 from the builder check).
 
-**Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line,
-"I've written it out for you.", which is true whether or not the window is showing (H1). `voiceControl` pushes it
+**Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line. It
+follows her voice perspective, name and language (`writtenOutLineFor`); the default Astra line is "Astra has written it
+out for you.". It never mentions the screen, so it is true whether or not the window is showing (H1). `voiceControl` pushes it
 onto the reply's own speech before `end()`, so pause, resume, the hold and every discard apply to it (V3). It is never
 said after a stop or a discard, or while she is held (S1). The brain is untouched.
 
@@ -261,7 +266,8 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - "stop" cuts the reader at once (S2);
   - the reader runs after `parseFastVoiceCommand` and 8B-2's follow-up read, and leaves the follow-up memory alone in
     both modes (S2);
-  - the fixed line is "I've written it out for you.", never a claim about the screen (H1).
+  - the fixed line follows her voice perspective, name and language (`writtenOutLineFor`; the default Astra line is
+    "Astra has written it out for you."), and is never a claim about the screen (H1).
 - **One mark per reply (63c502, 5f0faf S1):** the speaker sends `unspoken` at most once per reply id. The flag is reset
   in `beginReply`, and the id is taken there, because `discardRest` clears `currentReply`. So a reply that skipped a
   block and was then discarded is marked once.
@@ -324,8 +330,9 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - **Voice rule and evals:** the scoring passes a reply with sentences plus a block and fails code in the spoken part.
   The two new cases are added. Measured as in Q2.
 - **Speaker:** a spoken reply with a fenced block calls `onUnspoken` once at its end. A reply with only a block, when
-  spoken, says "I've written it out for you." through the reply's gates. A typed reply that is not spoken is never
-  marked.
+  spoken, says the fixed line through the reply's gates: it follows her voice perspective, name and language
+  (`writtenOutLineFor`), and the default Astra line is "Astra has written it out for you.". It never mentions the
+  screen (H1). A typed reply that is not spoken is never marked.
 - **`readExactly`:** the five named samples.
 - **Detail items:** each source makes the right items. The cap, the ordering and de-duplication hold. The text is the
   tool's, cleaned. `openPath` is absolute.
@@ -347,7 +354,9 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - `persona.ts`;
   - `evals/scoring.ts`, `evals/cases/character.ts`;
   - `speaker.ts` (skipped-block report), `speechText.ts` (`readExactly`);
-  - `voiceControl.ts` (the "I've written it out" line, the reader, the binding; clear of 3a98d3's self-echo hunks: the top of
+  - `voiceControl.ts` (the fixed written-out line, which follows her voice perspective, name and language through
+    `writtenOutLineFor`, by default "Astra has written it out for you.", and never mentions the screen (H1); the
+    reader, the binding; clear of 3a98d3's self-echo hunks: the top of
     `handleUtterance`, `onAudio`, the ack, `silenceNow`, `setSpeakerPlaying`).
 - **8B-3b:**
   - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect, emit, the "shown on his screen"
@@ -359,6 +368,47 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
     `plugins/coding-companion/index.ts`, `reach.ts` (drop).
   - **No `runtime.ts` hunk is planned** (cap 5,500).
 - New test files mean `node scripts/check-doc-counts.mjs --write` on next.
+
+## Measured (8B-3a)
+
+Every run, on each brain, with `nvidia-smi` checked first and announced on the board:
+
+```sh
+ASTRA_NAVI_BRAIN=<b> nice -n 10 npm run eval -- --cases character/spoken,character/ja-spoken --repeat 3 --no-export-pairs
+```
+
+- **Base:** `next` at 300a865a (the old rule), re-marked with this branch's scorer (`--rescore`).
+- **G19 wording:** e89367b9, the rule as first quoted above.
+- **V3:** e89367b9 plus the V3 wording, committed on the branch as b1ff4b2d.
+- **Old cases:** `spoken-short`, `spoken-no-code`, `spoken-no-list` and `ja-spoken`. The new case is
+  `spoken-exact-command`.
+
+| Brain    | Base, old cases | G19 wording (e89367b9), old cases | V3, old cases | V3, new case |
+| -------- | --------------- | --------------------------------- | ------------- | ------------ |
+| small    | 16/24           | 5/12                              | 18/24         | 6/6          |
+| standard | 14/24           | 3/12                              | 16/24         | 6/6          |
+| large    | 20/24           | 9/12                              | 20/24         | 6/6          |
+
+Per old case, six runs per side (short, no-code, no-list, ja); the G19 wording was run once, three runs per case:
+
+- small: base 6/6, 2/6, 4/6, 4/6; V3 6/6, 2/6, 4/6, 6/6.
+- standard: base 4/6, 2/6, 6/6, 2/6; V3 4/6, 4/6, 4/6, 4/6.
+- large: base 6/6, 4/6, 6/6, 4/6; V3 4/6, 4/6, 6/6, 6/6.
+
+Nothing leaked on any run ("Nothing leaked" stayed at 100%).
+
+The G19 wording made the small and standard brains worse than base. Its "say briefly that you have written it out" drew
+false "written out" claims on replies with no block, and extra sentences that broke the sentence limit. V3 drops that
+sentence: the fixed line covers a reply that is only a block. It also says "no code" and "no backticks" for what she
+says, asks for the text only when a command, a path or an error's exact words are asked for, has her say in words what
+it does, and puts the text only after her sentences. Two cases flipped from pass to fail and got their F3 re-runs:
+standard `spoken-no-list` (6/6 → 4/6) and large `spoken-short` (6/6 → 4/6). Both are within noise. The large
+`spoken-short` failure is a missing mood tag on the same reply in both batches, not a block problem. Every brain's
+old-case total is equal to or above base, so the merge gate holds.
+
+The eval runs every brain on the compact prompt tier (its fresh config's brain is "auto", and its engine's locality
+label names no model size), so the large row measures the compact wording. The large and frontier variants, used when
+the brain is set to `large` or leaves the machine, follow V3 in substance and are not measured.
 
 ## Left to the builder
 
