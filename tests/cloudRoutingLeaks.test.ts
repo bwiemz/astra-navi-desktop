@@ -1855,6 +1855,18 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     return { ...started, toolResults };
   }
 
+  /**
+   * Stops a daemon once its conversation is on disk, for a test that reads its folder next: a
+   * restart on it, a backup of it, a restore over it. `stop()` waits at most 5 s for her to close
+   * and then returns, and each reply queues a save of the conversation: on a loaded runner those
+   * saves can still be landing then, and the folder holds an older conversation. `hold()` waits
+   * for them, as a profile restore does before it stops her.
+   */
+  async function stopOnceSaved(daemon: AstraDaemon): Promise<void> {
+    await daemon.getBrain()?.hold();
+    await daemon.stop();
+  }
+
   it("leaves what notifications said out of a hybrid run sent to a cloud model", async () => {
     const { cloud, rpc } = await sessionThatReadNotifications();
     await rpc("model.bindTask", { taskId: "research", provider: "openai", modelId: "gpt-4.1" });
@@ -1893,7 +1905,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
 
   it("keeps that conversation on this machine after a restart, until a new one starts", async () => {
     const first = await sessionThatReadNotifications();
-    await first.daemon.stop();
+    await stopOnceSaved(first.daemon);
 
     // The next launch picks the same conversation up, its task now bound to a cloud model.
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
@@ -1918,7 +1930,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
 
   it("does not bring the old conversation back for a message sent while a new one is starting", async () => {
     const first = await sessionThatReadNotifications();
-    await first.daemon.stop();
+    await stopOnceSaved(first.daemon);
 
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
     daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
@@ -1955,7 +1967,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
 
   it("drops a take-back's read of the old conversation when a new one starts meanwhile", async () => {
     const first = await sessionThatReadNotifications();
-    await first.daemon.stop();
+    await stopOnceSaved(first.daemon);
 
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
     daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
@@ -2002,7 +2014,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     expect(JSON.stringify(first.daemon.getEngine()?.getHistory())).toContain(
       "Small talk number 34",
     );
-    await first.daemon.stop();
+    await stopOnceSaved(first.daemon);
 
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
     daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
@@ -2020,7 +2032,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
 
     // A new conversation lifts it, and the next launch does not bring it back.
     await rpc("chat.new");
-    await daemon.stop();
+    await stopOnceSaved(daemon);
     const after = await startCloudDaemon({ dataDir: first.dir });
     after.daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
     await after.rpc("chat.send", { taskId: "default", text: "Hello again.", cloudConsent: true });
@@ -2029,7 +2041,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
 
   it("keeps it on this machine after a restart when its only exchange is taken back", async () => {
     const first = await sessionThatReadNotifications();
-    await first.daemon.stop();
+    await stopOnceSaved(first.daemon);
 
     const { daemon, cloud, rpc } = await startCloudDaemon({ dataDir: first.dir });
     daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
@@ -2065,8 +2077,9 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     const backupPassphrase = "a made-up passphrase for this test backup";
     const sourceStore = first.daemon.getEncryptedStore();
     if (!sourceStore) throw new Error("The first daemon has no encrypted store.");
-    // Stopped first, so the conversation is saved before the backup is made.
-    await first.daemon.stop();
+    // Stopped first, once every save its replies queued has landed, so the backup holds the
+    // conversation as it ended.
+    await stopOnceSaved(first.daemon);
     await exportProfileBackup(first.dir, archive, {
       passphrase: backupPassphrase,
       encryptedStore: sourceStore,
@@ -2079,7 +2092,7 @@ describe("cloud routing leaks: what notifications said is never uploaded later",
     expect(bodiesContaining(other.cloud, "Plan a picnic.")).not.toEqual([]);
     const targetStore = other.daemon.getEncryptedStore();
     if (!targetStore) throw new Error("The second daemon has no encrypted store.");
-    await other.daemon.stop();
+    await stopOnceSaved(other.daemon);
 
     // The backup is restored over it, and the app starts again on the restored profile.
     await importProfileBackup(archive, other.dir, {
