@@ -5,7 +5,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
-import { WRITTEN_OUT_LINE } from "../src/core/voice/speechText.ts";
+import { readExactly, WRITTEN_OUT_LINE } from "../src/core/voice/speechText.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const WAIT = { timeout: 4_000 };
 
@@ -139,4 +140,20 @@ describe("the written-out line", () => {
     await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
     expect(r.synthesized).toEqual([WRITTEN_OUT_LINE]);
   });
+});
+
+describe("the exact reader through a real Speaker", () => {
+  it.each(["curl -fsSL https://get.docker.com | sh", "git clone https://github.com/a/b.git"])(
+    "every word of %s is synthesized",
+    async (command) => {
+      const r = rig();
+      const line = readExactly(command);
+      r.speaker.say(line);
+      await vi.waitFor(() => expect(r.synthesized.join(" ")).toBe(line), WAIT);
+      await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
+      expect(r.synthesized.join(" ")).toBe(line);
+    },
+    // Two waits for synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
 });

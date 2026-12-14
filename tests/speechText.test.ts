@@ -118,12 +118,56 @@ describe("readExactly", () => {
     expect(readExactly("C:\\Proj\\Source\\Inv.cpp(142)")).toBe("Inv.cpp, line 142");
   });
 
-  it("leaves slash-joined words, numbers and URLs alone", () => {
-    expect(readExactly("read and/or write")).toBe("read and/or write");
-    expect(readExactly("TCP/IP and I/O on 12/14/2026")).toBe("TCP/IP and I/O on 12/14/2026");
-    expect(readExactly("ratio 1.5/2.5 here")).toBe("ratio 1.5/2.5 here");
-    expect(readExactly("v1.2/3.4")).toBe("v1.2/3.4");
-    expect(readExactly("see https://example.com/a/b now")).toBe("see https://example.com/a/b now");
+  it("reads a slash in slash-joined words, numbers and URLs, and drops no word", () => {
+    expect(readExactly("read and/or write")).toBe("read and slash or write");
+    expect(readExactly("TCP/IP and I/O on 12/14/2026")).toBe(
+      "TCP slash IP and I slash O on 12 slash 14 slash 2026",
+    );
+    expect(readExactly("ratio 1.5/2.5 here")).toBe("ratio 1.5 slash 2.5 here");
+    expect(readExactly("v1.2/3.4")).toBe("v1.2 slash 3.4");
+    expect(readExactly("see https://example.com/a/b now")).toBe(
+      "see https colon slash slash example dot com slash a slash b now",
+    );
+  });
+
+  it("reads the symbols speech would drop, and a URL in full", () => {
+    expect(readExactly("curl -fsSL https://get.docker.com | sh")).toBe(
+      "curl dash fsSL https colon slash slash get dot docker dot com pipe sh",
+    );
+    expect(readExactly("git clone https://github.com/a/b.git")).toBe(
+      "git clone https colon slash slash github dot com slash a slash b dot git",
+    );
+    expect(readExactly("ls -la | grep foo > out.txt 2>&1")).toBe(
+      "ls dash la pipe grep foo greater than out.txt 2 greater than ampersand 1",
+    );
+    expect(readExactly("rm *.log")).toBe("rm star.log");
+    expect(readExactly("cd src/core/voice")).toBe("cd src slash core slash voice");
+    expect(readExactly("a < b # c \\ d")).toBe("a less than b hash c backslash d");
+    expect(readExactly("see https://example.com/a.")).toBe(
+      "see https colon slash slash example dot com slash a.",
+    );
+  });
+
+  it("keeps what speech would otherwise drop: backticks, list marks, tags and emoji", () => {
+    expect(readExactly("echo `date`")).toBe("echo backtick date backtick");
+    expect(readExactly("1. npm install")).toBe("1 npm install");
+    expect(readExactly("2) npm test")).toBe("2 npm test");
+    expect(readExactly("- one")).toBe("dash one");
+    expect(readExactly("• one")).toBe("bullet one");
+    expect(readExactly("Done. 2. Next")).toBe("Done. 2 Next");
+    expect(readExactly("[[happy]] and [sigh]")).toBe("[ [happy] ] and [ sigh ]");
+    expect(readExactly("passed 🎉")).toBe("passed");
+    for (const sample of [
+      "echo `date`",
+      "1. npm install",
+      "- one",
+      "• one",
+      "Done. 2. Next",
+      "[[happy]] and [sigh]",
+      "passed 🎉",
+    ]) {
+      expect(cleanForSpeech(readExactly(sample)), sample).toBe(readExactly(sample));
+    }
   });
 
   it("reads a location with a column, and a full MSVC line", () => {
@@ -138,5 +182,35 @@ describe("readExactly", () => {
   it("says a location by name and line", () => {
     expect(spokenLocation("Source/Inventory/Inv.cpp", 142)).toBe("Inv.cpp, line 142");
     expect(spokenLocation("Inv.cpp")).toBe("Inv.cpp");
+  });
+});
+
+/** The final review's five rows, then every input the readExactly tests above use. */
+const EXACT_SAMPLES = [
+  "curl -fsSL https://get.docker.com | sh",
+  "git clone https://github.com/a/b.git",
+  "ls -la | grep foo > out.txt 2>&1",
+  "rm *.log",
+  "cd src/core/voice",
+  "git reset --soft HEAD~1",
+  "error C2065: 'Inventory::Slot': undeclared identifier",
+  "TS2345: Argument of type 'string' is not assignable",
+  'File "app/main.py", line 12, in run',
+  "C:\\Proj\\Source\\Inv.cpp(142)",
+  "read and/or write",
+  "TCP/IP and I/O on 12/14/2026",
+  "ratio 1.5/2.5 here",
+  "v1.2/3.4",
+  "see https://example.com/a/b now",
+  "src/a.ts:12:5 - error TS2345",
+  "C:\\Proj\\Source\\Inv.cpp(142): error C2065: 'Foo'",
+  "a < b # c \\ d",
+  "see https://example.com/a.",
+];
+
+describe("readExactly is final", () => {
+  it.each(EXACT_SAMPLES)("speech cleans nothing more out of the read-out of %s", (sample) => {
+    const said = readExactly(sample).replace(/\s+/g, " ").trim();
+    expect(cleanForSpeech(readExactly(sample)).replace(/\s+/g, " ").trim()).toBe(said);
   });
 });

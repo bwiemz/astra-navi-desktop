@@ -57,22 +57,70 @@ export function spokenLocation(file: string, line?: number): string {
 const EXACT_PATH_RE =
   /(?<![\w:/\\.~-])((?:(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])[\w.-]+(?:[\\/][\w.-]+)*|(?:[\w.-]+[\\/])+[\w.-]*\.[A-Za-z]\w*))(?:\((\d+)\)|:(\d+)(?::(\d+))?|,\s*line\s+(\d+))?/g;
 
-/** Every word and number in order, for "read me the exact …". */
+// A URL with any scheme, to its first space. Punctuation at its end belongs to the sentence.
+const URL_RE = /([\w+.-]*):\/\/(\S*?)([.,;:!?'")\]]*)(?=\s|$)/g;
+const URL_WORDS: Record<string, string> = {
+  "/": "slash",
+  ".": "dot",
+  ":": "colon",
+  "?": "question mark",
+  "=": "equals",
+};
+// What speech would drop or rewrite, said as a word. A full stop next to one is left against it,
+// so "*.log" stays one word and no sentence ends there.
+const SYMBOL_WORDS: Record<string, string> = {
+  "|": "pipe",
+  ">": "greater than",
+  "<": "less than",
+  "*": "star",
+  "#": "hash",
+  "&": "ampersand",
+  "\\": "backslash",
+  "/": "slash",
+  "`": "backtick",
+};
+
+/**
+ * Every word and number in order, for "read me the exact …". What it returns is final: speech
+ * cleans nothing more out of it (`cleanForSpeech` leaves it as it is), so every word is said.
+ */
 export function readExactly(text: string): string {
-  return text
-    .replace(
-      EXACT_PATH_RE,
-      (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
-        const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
-        return column === undefined ? where : `${where}, column ${column}`;
-      },
-    )
-    .replace(/::|->|_/g, " ")
-    .replace(/~/g, " tilde ")
-    .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
-    .replace(/(^|\s)-(?=\w)/g, "$1dash ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return (
+    text
+      .replace(
+        URL_RE,
+        (_all, scheme: string, rest: string, after: string) =>
+          ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `,
+      )
+      .replace(
+        EXACT_PATH_RE,
+        (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
+          const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
+          return column === undefined ? where : `${where}, column ${column}`;
+        },
+      )
+      .replace(/::|->|_/g, " ")
+      .replace(/~/g, " tilde ")
+      .replace(/[|<>*#&\\/`]/g, (symbol, at: number, all: string) => {
+        const before = all[at - 1] === "." ? "" : " ";
+        const after = all[at + 1] === "." ? "" : " ";
+        return `${before}${SYMBOL_WORDS[symbol] ?? symbol}${after}`;
+      })
+      .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
+      .replace(/(^|\s)-(?=\w)/g, "$1dash ")
+      .replace(/\p{Extended_Pictographic}/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      // A list mark opening a sentence is dropped by speech: say the mark, or keep its number.
+      .replace(
+        /(^|[.!?…] )(?:(\d+)[.)]|([-•])) /g,
+        (_all, start: string, number?: string, mark?: string) =>
+          `${start}${number ?? (mark === "-" ? "dash" : "bullet")} `,
+      )
+      // Speech takes these for its own mood and prosody tags and drops them: break them open.
+      .replace(MOOD_TAG_RE, (tag) => `[ ${tag.slice(1, -1)} ]`)
+      .replace(PROSODY_MARKER_RE, (_tag, inner: string) => `[ ${inner} ]`)
+  );
 }
 
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
