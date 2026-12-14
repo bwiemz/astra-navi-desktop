@@ -694,7 +694,8 @@ async function quarantineGateResult(
 
 /**
  * Where her own code runs from: `src` when run from source, the bundle's folder in the built app.
- * A fault whose top frame is under it is a fault in her code.
+ * A fault whose top frame is under it is a fault in her code, except in a packaged build, where
+ * the dependencies bundled with her share that folder and no fault counts (`ownCodeFrame`).
  */
 const OWN_CODE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** How much of a fault's own message is kept, for his repair log only. */

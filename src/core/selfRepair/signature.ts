@@ -72,9 +72,26 @@ function unescapeUrlPath(path: string): string {
   }
 }
 
-/** `src/...:line` of the top stack frame when it lies under `srcRoot`, for a TypeError, ReferenceError or RangeError. */
-export function ownCodeFrame(error: unknown, srcRoot: string): string | null {
-  if (!isProgrammingError(error)) return null;
+/**
+ * True when `root` lies inside a packaged build: electron-builder packs the app into `app.asar`
+ * (`asar: true` in electron-builder.yml).
+ */
+export function isPackagedRoot(root: string): boolean {
+  return /(?:^|\/)app\.asar(?:\/|$)/i.test(root.replaceAll("\\", "/"));
+}
+
+/**
+ * `src/...:line` of the top stack frame when it lies under `srcRoot`, for a TypeError,
+ * ReferenceError or RangeError. Never in a packaged build (Minor 8): there her code and the
+ * dependencies bundled with it share one folder, so a frame cannot be told to be hers, and a
+ * false "bug in my own code" would be spoken.
+ */
+export function ownCodeFrame(
+  error: unknown,
+  srcRoot: string,
+  packaged = isPackagedRoot(srcRoot),
+): string | null {
+  if (packaged || !isProgrammingError(error)) return null;
   const stack = (error as Error).stack;
   if (typeof stack !== "string") return null;
   let root = srcRoot.replaceAll("\\", "/");

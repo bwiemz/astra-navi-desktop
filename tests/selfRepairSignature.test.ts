@@ -5,6 +5,7 @@ import type { TargetId } from "../src/core/selfRepair/labels.ts";
 import {
   classifyError,
   isOfflineRefusal,
+  isPackagedRoot,
   ownCodeFrame,
   signatureKey,
   targetForTool,
@@ -123,6 +124,27 @@ describe("ownCodeFrame", () => {
       "TypeError: x\n    at f (/repo/src/core/x.ts:12:5)\n    at g (/repo/src/core/y.ts:3:1)",
     );
     expect(ownCodeFrame(e, "/repo/src")).toBe("src/core/x.ts:12");
+  });
+
+  it("never in a packaged build, given as a flag or told by the app.asar root (Minor 8)", () => {
+    const e = fail("TypeError: x\n    at f (/repo/src/core/x.ts:12:5)");
+    expect(ownCodeFrame(e, "/repo/src", true)).toBeNull();
+    expect(ownCodeFrame(e, "/repo/src", false)).toBe("src/core/x.ts:12");
+    // A dependency bundled into the packaged app sits under the same root as her code.
+    const packed = "/opt/Astra Navi/resources/app.asar/out";
+    const bundled = fail(`TypeError: x\n    at f (${packed}/main/index.js:9000:5)`);
+    expect(ownCodeFrame(bundled, packed)).toBeNull();
+    const win = "C:\\Program Files\\Astra Navi\\resources\\app.asar\\out\\";
+    const winFault = fail(`TypeError: x\n    at f (${win}main\\index.js:12:5)`);
+    expect(ownCodeFrame(winFault, win)).toBeNull();
+  });
+
+  it("knows a packaged root only by its app.asar", () => {
+    expect(isPackagedRoot("/opt/Astra Navi/resources/app.asar/out/")).toBe(true);
+    expect(isPackagedRoot("C:\\Program Files\\Astra\\resources\\app.asar\\out")).toBe(true);
+    expect(isPackagedRoot("/home/me/AI Chan/src/")).toBe(false);
+    expect(isPackagedRoot("/home/me/AI Chan/out/")).toBe(false);
+    expect(isPackagedRoot("/home/me/my.app.asar.notes/src")).toBe(false);
   });
 
   it("handles Windows separators", () => {
