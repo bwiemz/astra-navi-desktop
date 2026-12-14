@@ -29,12 +29,14 @@ export function stripProsodyMarkers(text: string): string {
 /**
  * A slash-joined run as it is said aloud: a path becomes its last part. The whole run is
  * matched from its start, so a relative path's first folder is not left in front of the name.
- * A rooted path, or one of three parts or more, counts as a path; "and/or" and all-number runs
- * (a date, a fraction) are left as written.
+ * A rooted path counts as a path, and so does an unrooted run of four parts or more, or of three
+ * ending in a file name; "and/or", "TCP/IP/UDP" and all-number runs (a date, a fraction) are left
+ * as written.
  */
 function spokenPath(run: string): string {
   const parts = run.split("/");
-  if (!run.startsWith("/") && parts.length < 3) return run;
+  const fileName = /\.\w+$/.test(parts.at(-1) ?? "");
+  if (!run.startsWith("/") && (parts.length < 3 || (parts.length === 3 && !fileName))) return run;
   if (parts.every((part) => /^[\d.]*$/.test(part))) return run;
   return parts.pop() ?? "";
 }

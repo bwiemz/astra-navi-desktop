@@ -35,6 +35,7 @@ describe("cleanForSpeech", () => {
   it("leaves dates, fractions and two-word slashes as they are", () => {
     expect(cleanForSpeech("It was due on 12/14/2026.")).toBe("It was due on 12/14/2026.");
     expect(cleanForSpeech("Add 1/2 cup, and/or a pinch.")).toBe("Add 1/2 cup, and/or a pinch.");
+    expect(cleanForSpeech("It speaks TCP/IP/UDP.")).toBe("It speaks TCP/IP/UDP.");
   });
 });
 
