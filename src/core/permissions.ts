@@ -348,6 +348,7 @@ export const TOOLS = {
   ideContext: "ide_context",
   browserTab: "browser_tab",
   summarizeLecture: "summarize_lecture",
+  rlmPythonRepl: "rlm_python_repl",
 } as const;
 
 /**
@@ -367,6 +368,7 @@ export const LOCAL_ONLY_RESULT_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.ideContext,
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
+  TOOLS.rlmPythonRepl,
 ]);
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -405,6 +407,7 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
   TOOLS.ideContext,
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
+  TOOLS.rlmPythonRepl,
 ]);
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
@@ -1456,6 +1459,37 @@ async function evaluateRuleVerdict(
       if (isNetworkPath(target)) return onAnotherMachine();
       if (isPrivatePath(target, effectiveContext)) {
         return { decision: "ask", sensitive: true, reason: SENSITIVE_REASON };
+      }
+      return { decision: "allow" };
+    }
+    case TOOLS.rlmPythonRepl: {
+      if (effectiveContext.away) {
+        return {
+          decision: "ask",
+          sensitive: false,
+          rememberable: false,
+          reason: AWAY_DEVICE_REASON,
+        };
+      }
+      if (visualTainted) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: visualTaintReason(effectiveContext, "running the sandboxed RLM Python REPL"),
+        };
+      }
+      const rawFiles =
+        typeof input === "object" && input !== null && Array.isArray((input as Record<string, unknown>)["files"])
+          ? ((input as Record<string, unknown>)["files"] as unknown[])
+          : [];
+      for (const item of rawFiles) {
+        if (typeof item !== "string" || !item.trim()) continue;
+        const target = await resolvePath(item, effectiveContext);
+        if (isNetworkPath(target)) return onAnotherMachine();
+        if (isPrivatePath(target, effectiveContext)) {
+          return { decision: "ask", sensitive: true, rememberable: false, reason: SENSITIVE_REASON };
+        }
       }
       return { decision: "allow" };
     }
