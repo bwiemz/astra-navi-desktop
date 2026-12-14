@@ -352,14 +352,21 @@ describe("the settings page's engine line", () => {
   it("a repair log that never answers holds the status up only for a glance, and leaves the line out", async () => {
     const clock = new FakeRepairClock(NOW);
     let settled = false;
-    const status = managedStatus(() => new Promise(() => undefined), clock).then((shown) => {
+    let asked: () => void = () => undefined;
+    const holdAsked = new Promise<void>((resolve) => {
+      asked = resolve;
+    });
+    const status = managedStatus(() => {
+      asked();
+      return new Promise(() => undefined);
+    }, clock).then((shown) => {
       settled = true;
       return shown;
     });
-    for (let turn = 0; clock.pendingSleeps() === 0; turn += 1) {
-      if (turn > 1_000) throw new Error("the status never asked for the hold");
-      await new Promise<void>((done) => setImmediate(done));
-    }
+    // Waited on as it happens, not for a count of turns, which a loaded run can outlast: the
+    // deadline's sleep is set in the same synchronous run that asks for the hold.
+    await holdAsked;
+    expect(clock.pendingSleeps()).toBe(1);
     await clock.advance(REPAIR_GLANCE_MS - 1);
     expect(settled).toBe(false);
     await clock.advance(1);
