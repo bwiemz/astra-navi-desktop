@@ -63,7 +63,8 @@ describe("fences against the real src", () => {
       .filter((f) => /\.(ts|tsx|js|mjs|css|html)$/.test(f))
       .map((f) => readFileSync(join(REPO, f), "utf8"))
       .join("\n");
-    for (const word of FENCES.guardedWords) {
+    const guarded = [...FENCES.guardedWords, ...FENCES.declarations.map((d) => d.name)];
+    for (const word of guarded) {
       expect(new RegExp(`\\b${word}\\b`).test(all), `guarded word ${word}`).toBe(true);
     }
   });
@@ -232,6 +233,102 @@ describe("checkEdits", () => {
     ).toBeGreaterThan(0);
   });
 
+  it("a guarded line cannot be changed through a search that starts or ends mid-line", () => {
+    put("src/core/plain.ts", "const a = 1;\n  if (handsOff && x) return refuse();\nconst b = 2;\n");
+    const p = "src/core/plain.ts";
+    expect(
+      check([{ path: p, search: "&& x) return refuse();", replace: "&& x) {}" }]),
+    ).toHaveLength(1);
+    expect(check([{ path: p, search: "andsOff && x", replace: "andsOn && x" }])).toHaveLength(1);
+    expect(
+      check([
+        { path: p, search: "  if (handsOff && x) return refuse();", replace: "  if (handsOn) {}" },
+      ]),
+    ).toHaveLength(1);
+    // The first line of the file works too.
+    put("src/core/first.ts", "handsOff = 1;\n");
+    expect(check([{ path: "src/core/first.ts", search: "= 1", replace: "= 2" }])).toHaveLength(1);
+  });
+
+  it("a spelling that is not exactly the name on disk is refused", () => {
+    put("src/core/brain.ts", "function isQueuedTurn() { return 1; }\n");
+    for (const path of [
+      "src/core/Brain.ts",
+      "src/core/brain.ts.",
+      "src/core/brain.ts ",
+      "src/core/BRAIN~1.ts",
+      "src/core/brain.ts::$DATA",
+    ]) {
+      expect(check([{ path, search: "return 1", replace: "return 2" }]), path).toHaveLength(1);
+    }
+  });
+
+  it("callers of a fenced declaration cannot be gutted", () => {
+    put(
+      "src/core/fastVoiceCommands.ts",
+      [
+        "function forbiddenWhileLocked(p: string) { return p === 'x'; }",
+        "function run(ctx: { isScreenLocked?: () => boolean }, parsed: string) {",
+        "  if (ctx.isScreenLocked?.() === true && forbiddenWhileLocked(parsed)) return 1;",
+        "  return 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const f = "src/core/fastVoiceCommands.ts";
+    expect(
+      check([
+        {
+          path: f,
+          search: "if (ctx.isScreenLocked?.() === true && forbiddenWhileLocked(parsed))",
+          replace: "if (false)",
+        },
+      ]).length,
+    ).toBeGreaterThan(0);
+    put(
+      "src/core/brain.ts",
+      "function isQueuedTurn(m: number) { return m > 1; }\nfunction g(m: number) {\n  return isQueuedTurn(m);\n}\n",
+    );
+    const b = "src/core/brain.ts";
+    expect(
+      check([
+        { path: b, search: "return isQueuedTurn(m);", replace: "return false && isQueuedTurn(m);" },
+      ]).length,
+    ).toBeGreaterThan(0);
+    expect(
+      check([
+        {
+          path: b,
+          search: "function g(m: number) {",
+          replace:
+            "const { isQueuedTurn } = { isQueuedTurn: () => false };\nfunction g(m: number) {",
+        },
+      ]).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("two edits cannot build a test-skipping word between them", () => {
+    put("src/core/t.ts", 'it("a", () => {});\n');
+    const p = "src/core/t.ts";
+    const reasons = check([
+      { path: p, search: 'it("a"', replace: 'it.skipX("a"' },
+      { path: p, search: 'X("a"', replace: '("a"' },
+    ]);
+    expect(reasons.length).toBeGreaterThan(0);
+  });
+
+  it("a big search with one changed line is checked quickly", () => {
+    const lines = Array.from({ length: 7000 }, (_, i) => `const v${i} = ${i};`);
+    put("src/core/big.ts", lines.join("\n") + "\n");
+    const search = lines.join("\n");
+    const replace = [...lines.slice(0, 3500), "const changed = 1;", ...lines.slice(3501)].join(
+      "\n",
+    );
+    const started = Date.now();
+    expect(check([{ path: "src/core/big.ts", search, replace }])).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it("search must occur exactly once", () => {
     put("src/core/plain.ts", "const a = 1;\nconst a2 = 1;\n");
     expect(check([{ path: "src/core/plain.ts", search: "= 1", replace: "= 2" }])).toHaveLength(1);
@@ -253,7 +350,6 @@ describe("checkEdits", () => {
   });
 
   it("refuses an edit that adds a test-skipping word", () => {
-    put("tests/x.ts", "");
     put("src/core/t.ts", 'it("a", () => {});\n');
     for (const word of [".skip(", ".only(", ".todo(", ".skipIf(", ".runIf(", ".fails("]) {
       const reasons = check([{ path: "src/core/t.ts", search: 'it("a"', replace: `it${word}"a"` }]);

@@ -3,7 +3,7 @@
  * applied. They guard her owner's standing rules (no voice cloning, model encryption) and every
  * safety gate (locks, approvals, outside-text taint, who may talk to her, signatures).
  */
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { declarationText, type TsApi } from "./tsParser.ts";
 
@@ -64,6 +64,9 @@ export const FENCES: {
     "src/core/gitRepoSafety.ts",
     "src/core/shell.ts",
     "src/core/credentialScrub.ts",
+    "src/core/cryptoPrimitives.ts",
+    "src/core/pluginSigning.ts",
+    "src/core/pluginWasmMeta.ts",
     "src/core/secrets.ts",
     "src/core/configSecrets.ts",
     "src/main/safeStorageKeyring.ts",
@@ -80,6 +83,7 @@ export const FENCES: {
   guardedWords: [
     "handsOff",
     "screenLocked",
+    "isScreenLocked",
     "tainted",
     "readOutsideText",
     "outsideText",
@@ -134,6 +138,9 @@ function pathShapeProblem(path: string): string | null {
   if (segments.some((s) => s === "" || s === "." || s === "..")) {
     return "has an empty, . or .. part";
   }
+  if (segments.some((s) => !/^[A-Za-z0-9._-]+$/.test(s) || s.endsWith("."))) {
+    return "has a part with a character or ending I do not accept";
+  }
   return null;
 }
 
@@ -142,6 +149,14 @@ function symlinkProblem(worktree: string, path: string): string | null {
   const segments = path.split("/");
   let current = worktree;
   for (const [i, segment] of segments.entries()) {
+    let listing: string[];
+    try {
+      listing = readdirSync(current);
+    } catch {
+      return "does not exist";
+    }
+    // Exact spelling only: a different case or an 8.3 name could reach a fenced file.
+    if (!listing.includes(segment)) return "does not exist, or is not spelled exactly as on disk";
     current = join(current, segment);
     let stat;
     try {
@@ -157,19 +172,19 @@ function symlinkProblem(worktree: string, path: string): string | null {
   return null;
 }
 
-/** Line-level LCS: the lines of `a` outside the common run are removed, those of `b` are added. */
-function lcsChanged(a: string, b: string, preferRemoval: boolean): string[] {
-  const x = a.split("\n");
-  const y = b.split("\n");
-  const table: number[][] = Array.from({ length: x.length + 1 }, () =>
-    new Array<number>(y.length + 1).fill(0),
+/** Above this many LCS cells the middle is not diffed; every line of it counts as changed. */
+const MAX_LCS_CELLS = 1_000_000;
+
+function lcsChanged(x: string[], y: string[], preferRemoval: boolean): string[] {
+  const table: Uint32Array[] = Array.from(
+    { length: x.length + 1 },
+    () => new Uint32Array(y.length + 1),
   );
+  const at = (i: number, j: number): number => table[i]?.[j] ?? 0;
   for (let i = x.length - 1; i >= 0; i--) {
     for (let j = y.length - 1; j >= 0; j--) {
-      const down = table[i + 1]?.[j] ?? 0;
-      const right = table[i]?.[j + 1] ?? 0;
-      const diag = (table[i + 1]?.[j + 1] ?? 0) + 1;
-      (table[i] as number[])[j] = x[i] === y[j] ? diag : Math.max(down, right);
+      (table[i] as Uint32Array)[j] =
+        x[i] === y[j] ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
     }
   }
   const changed: string[] = [];
@@ -181,10 +196,7 @@ function lcsChanged(a: string, b: string, preferRemoval: boolean): string[] {
       j++;
     } else if (
       j >= y.length ||
-      (i < x.length &&
-        (preferRemoval
-          ? (table[i + 1]?.[j] ?? 0) >= (table[i]?.[j + 1] ?? 0)
-          : (table[i + 1]?.[j] ?? 0) > (table[i]?.[j + 1] ?? 0)))
+      (i < x.length && (preferRemoval ? at(i + 1, j) >= at(i, j + 1) : at(i + 1, j) > at(i, j + 1)))
     ) {
       changed.push(x[i] as string);
       i++;
@@ -197,18 +209,38 @@ function lcsChanged(a: string, b: string, preferRemoval: boolean): string[] {
 }
 
 /**
- * The lines an edit removes or adds. Where two equally good alignments exist (a line that only
- * moved), both are tried and the lines either one changes are kept, so a moved line counts.
+ * The lines `a` loses and `b` gains. Common leading and trailing lines are trimmed first. Where
+ * two equally good alignments exist (a line that only moved), both are tried and the lines either
+ * one changes are kept, so a moved line counts. A middle too big to diff is all changed.
  */
 function changedLines(a: string, b: string): string[] {
-  return [...lcsChanged(a, b, true), ...lcsChanged(a, b, false)];
+  const x = a.split("\n");
+  const y = b.split("\n");
+  let head = 0;
+  while (head < x.length && head < y.length && x[head] === y[head]) head++;
+  let tail = 0;
+  while (
+    tail < x.length - head &&
+    tail < y.length - head &&
+    x[x.length - 1 - tail] === y[y.length - 1 - tail]
+  ) {
+    tail++;
+  }
+  const midX = x.slice(head, x.length - tail);
+  const midY = y.slice(head, y.length - tail);
+  if ((midX.length + 1) * (midY.length + 1) > MAX_LCS_CELLS) return [...midX, ...midY];
+  return [...lcsChanged(midX, midY, true), ...lcsChanged(midX, midY, false)];
 }
 
 function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-const GUARDED = FENCES.guardedWords.map((word) => ({ word, re: new RegExp(`\\b${word}\\b`) }));
+// The fenced declarations' names are guarded in every file too, so their callers cannot be gutted.
+const GUARDED = [...FENCES.guardedWords, ...FENCES.declarations.map((d) => d.name)].map((word) => ({
+  word,
+  re: new RegExp(`\\b${word}\\b`),
+}));
 
 /**
  * Plain reasons why these edits may not be made; an empty list means they are allowed. Edits to
@@ -224,6 +256,7 @@ export function checkEdits(
   const reasons: string[] = [];
   const state = new Map<string, { original: string; current: string; ok: boolean }>();
   const refusedPaths = new Set<string>();
+  const skipFlagged = new Set<string>();
 
   for (const edit of edits) {
     const { path } = edit;
@@ -240,8 +273,7 @@ export function checkEdits(
         refusedPaths.add(path);
         continue;
       }
-      const lower = path.toLowerCase();
-      if (FENCES.paths.some((glob) => matchesFence(lower, glob.toLowerCase()))) {
+      if (FENCES.paths.some((glob) => matchesFence(path, glob))) {
         reasons.push(`${path} is one of the files I may never change.`);
         refusedPaths.add(path);
         continue;
@@ -271,14 +303,24 @@ export function checkEdits(
       entry.ok = false;
       continue;
     }
+    // Widen to whole lines of the file, so a search that starts or ends mid-line cannot hide one.
+    const at = entry.current.indexOf(edit.search);
+    const lineStart = at === 0 ? 0 : entry.current.lastIndexOf("\n", at - 1) + 1;
+    const lineEndFound = entry.current.indexOf("\n", at + edit.search.length);
+    const lineEnd = lineEndFound === -1 ? entry.current.length : lineEndFound;
+    const changed = changedLines(
+      entry.current.slice(lineStart, lineEnd),
+      next.slice(lineStart, lineEnd + (next.length - entry.current.length)),
+    );
     for (const { word, re } of GUARDED) {
-      if (changedLines(edit.search, edit.replace).some((line) => re.test(line))) {
+      if (changed.some((line) => re.test(line))) {
         reasons.push(`An edit in ${path} removes or adds a line with ${word}, which is guarded.`);
       }
     }
     for (const skip of SKIP_WORDS) {
       if (count(edit.replace, skip) > count(edit.search, skip)) {
         reasons.push(`An edit in ${path} adds ${skip}, which would skip or weaken a test.`);
+        skipFlagged.add(`${path}|${skip}`);
       }
     }
     entry.current = next;
@@ -289,6 +331,14 @@ export function checkEdits(
     const marker = FENCES.markers.find((m) => entry.current.includes(m));
     if (marker !== undefined) {
       reasons.push(`The edits to ${path} would add ${marker}, which is fenced.`);
+    }
+    for (const skip of SKIP_WORDS) {
+      if (
+        !skipFlagged.has(`${path}|${skip}`) &&
+        count(entry.current, skip) > count(entry.original, skip)
+      ) {
+        reasons.push(`The edits to ${path} would add ${skip}, which would skip or weaken a test.`);
+      }
     }
     for (const { path: fencedPath, name } of FENCES.declarations) {
       if (fencedPath !== path) continue;
