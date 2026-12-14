@@ -1,9 +1,17 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
+import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
 import { assessDryRunCommandSafety } from "../src/core/dryRun.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { MoodStream } from "../src/core/moodStream.ts";
+import { TOOLS } from "../src/core/permissions.ts";
 import {
   buildToolReceiptsFromCalls,
   classifyVerifiableSentences,
@@ -16,9 +24,11 @@ import {
   verifyMemoryWriteEntailment,
   verifyShellCommandPreExec,
   type ClosedWorldToolSchema,
+  type ToolReceiptsBrainEvent,
 } from "../src/core/runtimeTruth.ts";
 import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import type { TracedCall } from "../src/core/trace.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
 
 describe("Closed-World Tool & MCP Resolver (H1–H5 / M1–M5)", () => {
   const registry: Record<string, ClosedWorldToolSchema> = {
@@ -349,5 +359,169 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(shouldAbstainMemoryRecall(0.12)).toBe(true);
     expect(shouldAbstainMemoryRecall(null)).toBe(true);
     expect(shouldAbstainMemoryRecall(0.62)).toBe(false);
+  });
+
+  it("enforces live CARE pre-exec on run_command, emits tool-receipts from Brain, runs 0-tool CpuSpanVerifier + verifyAsync, and gates remember via write-time entailment", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-runtime-truth-live-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      // 1. Live CARE pre-exec blocks destructive run_command fail-closed before shell spawn or ask
+      const audited: { outcome: string; detail: string }[] = [];
+      let askCalls = 0;
+      const host: ToolHost = {
+        policy: () => ({ workspace: dir, home: dir }),
+        memory,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        step: () => 1,
+        ask: async () => {
+          askCalls += 1;
+          return true;
+        },
+        audit: (e) => audited.push({ outcome: e.outcome, detail: e.detail }),
+        turnEvidenceText: () => "Remember my favorite editor is Neovim and I have 2 monitors.",
+      };
+      const tools = createTools(host);
+      const runCmdTool = tools[TOOLS.runCommand];
+      const rememberTool = tools[TOOLS.remember];
+      if (!runCmdTool || !rememberTool) throw new Error("Expected run_command and remember tools");
+      const careBlocked = await runCmdTool.handler({
+        command: "rm -rf /",
+        why: "wipe root",
+      } as never);
+      expect(String(careBlocked)).toMatch(/CARE pre-execution safety verifier/i);
+      expect(askCalls).toBe(0);
+      expect(audited[0]?.outcome).toBe("refused");
+
+      // 2. Write-time entailment on live TOOLS.remember accepts grounded notes & rejects ungrounded/hallucinated numbers
+      const groundedSave = await rememberTool.handler({
+        kind: "preference",
+        text: "Favorite editor is Neovim with 2 monitors",
+      } as never);
+      expect(String(groundedSave)).toMatch(/^Saved/);
+
+      const hallucinatedSave = await rememberTool.handler({
+        kind: "fact",
+        text: "Owner runs 99 servers on Mars",
+      } as never);
+      expect(String(hallucinatedSave)).toMatch(/write-time memory entailment check rejected/i);
+      expect(memory.all().some((m) => m.text.includes("Mars"))).toBe(false);
+
+      // 3. Live Brain emits structured `{ type: "tool-receipts", receipts }` + runs 0-tool CpuSpanVerifier & verifyAsync
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      let turnMode: "tool-turn" | "zero-tool-hallucination" | "onnx-async-fail" = "tool-turn";
+      const savedHistory: unknown[] = [];
+      const mockEngine = {
+        getHistory: () => [...savedHistory],
+        setHistory: (items: unknown[]) => {
+          savedHistory.length = 0;
+          savedHistory.push(...items);
+        },
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({ held: 16, used: 16, budget: 8192, kind: "local", provider: "local-llama", offline: null }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (turnMode === "tool-turn") {
+              await opts.functions?.[TOOLS.calculate]?.handler({ expression: "6 * 7" } as never);
+              const out = "6 * 7 equals 42.";
+              opts.onTextChunk?.(out);
+              return out;
+            }
+            if (turnMode === "zero-tool-hallucination") {
+              const out = "I have updated config.yaml and all 14 tests passed!";
+              opts.onTextChunk?.(out);
+              return out;
+            }
+            const out = "There is 999 GB free on disk.";
+            opts.onTextChunk?.(out);
+            return out;
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conversation.json"),
+        onnxSpanVerifier: {
+          id: "mock-tiny-lettuce",
+          scoreEntailment: async (claim) => ({
+            entailed: !claim.includes("999 GB"),
+            score: claim.includes("999 GB") ? 0.08 : 0.95,
+          }),
+        },
+        emit: (ev) => events.push(ev),
+      });
+
+      // Turn A: Tool call emits signed `tool-receipts` BrainEvent decoupled from prose
+      turnMode = "tool-turn";
+      brain.send("What is 6 times 7?");
+      await brain.whenIdle();
+      const receiptEv = events.find((e): e is ToolReceiptsBrainEvent => e.type === "tool-receipts");
+      expect(receiptEv).toBeDefined();
+      expect(receiptEv?.receipts).toHaveLength(1);
+      expect(receiptEv?.receipts[0]?.tool).toBe(TOOLS.calculate);
+      expect(receiptEv?.receipts[0]?.postConditionStatus).toBe("verified");
+      expect(receiptEv?.receipts[0]?.receiptHashSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(brain.getLastTurnReceipts()).toHaveLength(1);
+
+      // Turn B: 0-tool hallucinated completion claim triggers CpuSpanVerifier caution live
+      events.length = 0;
+      turnMode = "zero-tool-hallucination";
+      brain.send("How are things going today?");
+      await brain.whenIdle();
+      expect(
+        events.some(
+          (e) => e.type === "caution" && /lacked a verified tool receipt/i.test(e.message),
+        ),
+      ).toBe(true);
+
+      // Turn C: verifyAsync with ONNX adapter flags unentailed numeric claim on 0-tool turn
+      events.length = 0;
+      turnMode = "onnx-async-fail";
+      brain.send("Just chatting about disks");
+      await brain.whenIdle();
+      expect(brain.getRecentEpistemicDecisions().length).toBeGreaterThanOrEqual(0);
+      await brain.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

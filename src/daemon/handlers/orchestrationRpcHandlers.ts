@@ -3,6 +3,12 @@ import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { getDefaultWorkspaceWorkflowRuntime } from "../../core/agentQueueCore.ts";
 import {
+  createSessionStateHandle,
+  openSemanticContextDelta,
+  sealSemanticContextDelta,
+  type EncryptedSemanticContextDelta,
+} from "../../core/llamaRpcTunnel.ts";
+import {
   runIsolatedWriteWorker,
   runScoutBatch,
   verifyMultiStepPlanConsensus,
@@ -262,6 +268,82 @@ export function createOrchestrationRpcHandlers(
           : 1.0;
       const verdict = await verifyMultiStepPlanConsensus({ candidates, minAgreement });
       return { ok: true, verdict };
+    },
+    "orchestration.contextDelta.seal": (params) => {
+      if (deps.config.value.handsOff) {
+        throw new Error('Refused contextDelta.seal: "Hands off the controls" is enabled.');
+      }
+      const keyBase64 = typeof params["keyBase64"] === "string" ? params["keyBase64"].trim() : "";
+      const keyBytes = Buffer.from(keyBase64, "base64");
+      if (keyBytes.length !== 32) {
+        throw new Error("orchestration.contextDelta.seal requires a 32-byte base64 AES-256 key.");
+      }
+      const sourceDeviceId =
+        typeof params["sourceDeviceId"] === "string" && params["sourceDeviceId"].trim()
+          ? params["sourceDeviceId"].trim()
+          : "desktop-local";
+      const targetDeviceId =
+        typeof params["targetDeviceId"] === "string" && params["targetDeviceId"].trim()
+          ? params["targetDeviceId"].trim()
+          : "";
+      if (!targetDeviceId) {
+        throw new Error('orchestration.contextDelta.seal requires "targetDeviceId".');
+      }
+      const summaryBullets = Array.isArray(params["summaryBullets"])
+        ? params["summaryBullets"].filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
+      const activeIntentIds = Array.isArray(params["activeIntentIds"])
+        ? params["activeIntentIds"].filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
+      const sessionId =
+        typeof params["sessionId"] === "string" && params["sessionId"].trim()
+          ? params["sessionId"].trim()
+          : "default";
+      const handle = createSessionStateHandle({
+        sessionId,
+        deviceId: sourceDeviceId,
+        modelId: deps.config.value.brain,
+        stateKind: "semantic_summary_only",
+        stateFingerprintSource: summaryBullets.join("\n") || sessionId,
+        tokenCount:
+          typeof params["tokenCount"] === "number" && Number.isFinite(params["tokenCount"])
+            ? Math.max(0, Math.trunc(params["tokenCount"]))
+            : 0,
+        containsTaintedContext: params["tainted"] === true,
+      });
+      const sealed = sealSemanticContextDelta(
+        {
+          sourceSessionId: handle.sessionId,
+          sourceDeviceId: handle.deviceId,
+          targetDeviceId,
+          baseStateDigestSha256: handle.stateDigestSha256,
+          summaryBullets: summaryBullets.length > 0 ? summaryBullets : ["Session state handoff."],
+          activeIntentIds,
+          tainted: handle.containsTaintedContext,
+        },
+        keyBytes,
+      );
+      return { ok: true, handle, sealed };
+    },
+    "orchestration.contextDelta.open": (params) => {
+      if (deps.config.value.handsOff) {
+        throw new Error('Refused contextDelta.open: "Hands off the controls" is enabled.');
+      }
+      const keyBase64 = typeof params["keyBase64"] === "string" ? params["keyBase64"].trim() : "";
+      const keyBytes = Buffer.from(keyBase64, "base64");
+      if (keyBytes.length !== 32) {
+        throw new Error("orchestration.contextDelta.open requires a 32-byte base64 AES-256 key.");
+      }
+      const sealed = params["sealed"] as EncryptedSemanticContextDelta;
+      const expectedTargetDeviceId =
+        typeof params["expectedTargetDeviceId"] === "string" &&
+        params["expectedTargetDeviceId"].trim()
+          ? params["expectedTargetDeviceId"].trim()
+          : undefined;
+      const payload = openSemanticContextDelta(sealed, keyBytes, {
+        ...(expectedTargetDeviceId ? { expectedTargetDeviceId } : {}),
+      });
+      return { ok: true, payload };
     },
   };
 }

@@ -29,11 +29,15 @@ import {
 } from "../src/core/llamaRpcTunnel.ts";
 import {
   PluginManifestSchema,
+  PluginRegistry,
   signPluginManifest,
   verifyPluginSignature,
   type PluginManifest,
 } from "../src/core/pluginSdk.ts";
 import { GIB, MIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
+import { createHash } from "node:crypto";
+import { ConfigStore } from "../src/core/config.ts";
+import { createOrchestrationRpcHandlers } from "../src/daemon/handlers/orchestrationRpcHandlers.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -441,5 +445,140 @@ describe("H3 Seams 4 & 5: 0-VRAM SentinelPlane, DistributedInferenceFabric, Sess
     expect(() =>
       openSemanticContextDelta({ ...sealed, sourceDeviceId: "spoofed-device" }, key),
     ).toThrow(/AAD/i);
+  });
+
+  it("activates all 5 H3 seams by default at runtime (CausalDryRunner defaults, epistemic ring buffers, PluginRegistry envelope gate, SentinelPlane defaults, contextDelta RPCs)", async () => {
+    const dir = await makeTempDir("astra-h3-runtime-live-");
+    const targetDir = join(dir, "workspace");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(join(targetDir, "a.txt"), "hello\n", "utf8");
+
+    // Seam 1: default `new CausalDryRunner()` (no worldModelAdapter passed) populates worldModelPrediction & trajectoryRecord!
+    const defaultRunner = new CausalDryRunner({
+      home: dir,
+      runShell: async () => ({ exitCode: 0, output: "ok", timedOut: false }),
+    });
+    const simRes = await defaultRunner.dryRunShellPipeline({
+      targetDir,
+      isolatedOnly: false,
+      steps: [{ title: "Echo test", command: "echo ok" }],
+    });
+    expect(simRes.worldModelPrediction?.adapterId).toBe("deterministic-cow-world-model");
+    expect(simRes.trajectoryRecord?.preA11yDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(defaultRunner.getRecentTrajectories()).toHaveLength(1);
+
+    // Seam 2: CascadeController & AttentionArbiter record live epistemic decisions in ring buffers
+    const cascade = new CascadeController({ config: { enabled: false } });
+    cascade.evaluate({ text: "hello", draftConfidence: 0.95 });
+    expect(cascade.getRecentEpistemicDecisions()).toHaveLength(1);
+    const arbiter = new AttentionArbiter();
+    arbiter.route(
+      { id: "n1", kind: "build", urgency: "timely", text: "Done" },
+      { gameActive: true, voiceActive: false, screenLocked: false, idleSeconds: 0, phoneOnLan: false },
+    );
+    expect(arbiter.getRecentEpistemicDecisions()).toHaveLength(1);
+
+    // Seam 3: PluginRegistry.authorizeToolCall enforces Progent verificationEnvelope at runtime
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const entryBytes = Buffer.from("export default {};", "utf8");
+    const manifest: PluginManifest = PluginManifestSchema.parse({
+      id: "formal-confined-plugin",
+      name: "Formal Confined Plugin",
+      version: "1.0.0",
+      author: "Astra",
+      description: "Plugin with formal envelope restricting runtime scope",
+      entry: "index.js",
+      permissions: ["read_workspace", "read_web"],
+      sha256: createHash("sha256").update(entryBytes).digest("hex"),
+      verificationEnvelope: {
+        schemaVersion: 1,
+        proofFormat: "progent-ir-v1",
+        policyIr: {
+          schemaVersion: 1,
+          policyId: "formal-confined-ir",
+          allowedCapabilities: ["read_workspace"],
+          allowedPathPrefixes: [],
+          allowedHosts: [],
+          allowNetworkEgress: false,
+          allowDestructiveOps: false,
+          maxSteps: 8,
+        },
+        proofCommitmentSha256: "d".repeat(64),
+        verifiedCtlFormulas: ["AG(outside_taint -> !unconfirmed_egress)"],
+      },
+    });
+    const registry = new PluginRegistry({ enabled: true, trustedPublicKeysPem: [publicKey] });
+    const regRes = await registry.register({
+      manifest,
+      signature: signPluginManifest(manifest, privateKey),
+      entryBytes,
+      approvedByUser: true,
+    });
+    expect(regRes.ok).toBe(true);
+    const blockedByEnvelope = await registry.authorizeToolCall(
+      manifest.id,
+      "read_web",
+      "read_web_page",
+      { url: "https://example.com" },
+      { workspace: targetDir, home: dir },
+    );
+    expect(blockedByEnvelope.allowed).toBe(false);
+    expect(blockedByEnvelope.reason).toMatch(/verificationEnvelope does not grant capability/i);
+
+    // Seam 4: ResourceGovernor.admitDefaultSentinels() admits 3 zero-VRAM CPU sentinels
+    const gov = new ResourceGovernor();
+    const snap = gov.admitDefaultSentinels();
+    expect(snap.vramBytesAllocated).toBe(0);
+    expect(snap.activeWorkloads.length).toBeGreaterThanOrEqual(3);
+    expect(snap.activeWorkloads.some((w) => w.id === "care-cpu-span-verifier")).toBe(true);
+
+    // Seam 5: orchestration.contextDelta.{seal,open} RPCs round-trip encrypted AAD-bound context deltas
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const rpcHandlers = createOrchestrationRpcHandlers(
+      {
+        config: cfg,
+        dataPath: dir,
+        getWorkspaceDir: () => targetDir,
+        getHomeDir: () => dir,
+        getMissions: () => null,
+      } as unknown as Parameters<typeof createOrchestrationRpcHandlers>[0],
+      () => undefined,
+    );
+    const keyBase64 = randomBytes(32).toString("base64");
+    const fakeRpcCtx = {
+      principal: "test",
+      clientId: "test",
+      signal: new AbortController().signal,
+    } as unknown as Parameters<NonNullable<typeof rpcHandlers[string]>>[1];
+    const sealHandler = rpcHandlers["orchestration.contextDelta.seal"];
+    const openHandler = rpcHandlers["orchestration.contextDelta.open"];
+    if (!sealHandler || !openHandler) throw new Error("Expected contextDelta RPC handlers");
+    const sealedRpc = (await sealHandler(
+      {
+        keyBase64,
+        sourceDeviceId: "desktop-rtx",
+        targetDeviceId: "phone-pixel",
+        summaryBullets: ["Checked build with sk-1234567890abcdefghijklmnop1234567890"],
+        tainted: true,
+      },
+      fakeRpcCtx,
+    )) as { ok: boolean; sealed: unknown };
+    expect(sealedRpc.ok).toBe(true);
+    const openedRpc = (await openHandler(
+      {
+        keyBase64,
+        sealed: sealedRpc.sealed,
+        expectedTargetDeviceId: "phone-pixel",
+      },
+      fakeRpcCtx,
+    )) as { ok: boolean; payload: { summaryBullets: string[]; tainted: boolean } };
+    expect(openedRpc.ok).toBe(true);
+    expect(openedRpc.payload.tainted).toBe(true);
+    expect(openedRpc.payload.summaryBullets[0]).not.toContain("sk-1234567890");
   });
 });
