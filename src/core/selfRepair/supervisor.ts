@@ -36,7 +36,25 @@ export interface RepairFix {
   gpu: boolean;
   restartType: boolean;
   workaround?: boolean;
-  run(signal: AbortSignal): Promise<void>;
+  /** The step's own limit; left out, `FIX_TIMEOUT_MS`. */
+  timeoutMs?: number;
+  /**
+   * `gates` re-reads the hold, the graphics card and safe mode: a fix that waits inside its own
+   * run asks it before acting, and throws `RepairStepSkipped` when it says no.
+   */
+  run(signal: AbortSignal, gates?: () => Promise<boolean>): Promise<void>;
+}
+
+/**
+ * Thrown by a fix that did nothing because the moment passed while it waited: a hold, a game or
+ * safe mode began, or the part stayed in use. The try is recorded as skipped, is not counted,
+ * and runs again once the supervisor's own gates allow it (spec §5.3: a skip is not an attempt).
+ */
+export class RepairStepSkipped extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RepairStepSkipped";
+  }
 }
 
 export interface RepairTarget {
@@ -106,6 +124,26 @@ const FLAP_WINDOW_MS = 10 * 60_000;
 const OWN_CODE_ONCE_MS = 24 * 3_600_000;
 const SAFE_MODE_NOTE = "Repairs are paused in safe mode.";
 const KEPT_JOBS = 200;
+/**
+ * A fix step's limit (I5): twice the longest wait the spec puts between tries (5 min). A restart
+ * takes 20-40 s (spec §5.3), and even a step that waits out rebuild-later's 30 s and a capped
+ * quiet wait (5 min) ends well inside it, so a step past it is stuck, not slow.
+ */
+export const FIX_TIMEOUT_MS = 10 * 60_000;
+/**
+ * How long a step past its limit gets to let go before the job stops waiting for it: the minute
+ * every target gives its check. Until then no next step starts over it (spec §5.3).
+ */
+export const STUCK_SETTLE_MS = 60_000;
+/**
+ * The longest a fix waits for its part to fall quiet (I5): the longest wait the spec puts between
+ * tries. A part in use that long while broken is a stuck flag far more often than him.
+ */
+export const IN_USE_WAIT_CAP_MS = 5 * 60_000;
+/** Why a job gave up on a step that never ended (fixed wording: the report keys on it). */
+export const STUCK_NOTE = "A repair step did not finish, so the repair stopped there.";
+/** Why a job gave up because its part stayed in use (fixed wording: the report keys on it). */
+export const IN_USE_NOTE = "The part stayed in use, so no fix could run without cutting it off.";
 
 const MIN_ATTEMPTS = 3;
 const MAX_ATTEMPTS = 20;
@@ -117,6 +155,7 @@ type FixStat = { verified: number; failedInARow: number };
 type Step = { fix: RepairFix; waitMs: number };
 type VerifyResult = { ok: boolean; what: string; detail?: string };
 type Raced<T> = { aborted: true } | { aborted: false; value: T };
+type AttemptEnd = "verified" | "failed" | "cancelled" | "skipped" | "stuck";
 type RunningJob = { controller: AbortController; promise: Promise<JobOutcome> };
 /** Holds the GPU lock (if the step needs it) until the step's own promise settles. */
 type Lease = { release(): void; handedOff: boolean };
@@ -506,24 +545,34 @@ export class RepairSupervisor {
 
   /**
    * The gates before a step: hold (voice and hearing), in use (a fix only), then the one host-wide
-   * GPU lock and a free GPU. Waiting is never an attempt. Null means the job's signal aborted.
+   * GPU lock and a free GPU. Waiting is never an attempt. Null means the job's signal aborted;
+   * "in-use" means the part stayed in use for `IN_USE_WAIT_CAP_MS` without a break.
    */
   private async enter(
     target: RepairTarget,
     signal: AbortSignal,
     step: { gpu: boolean; checkInUse: boolean },
-  ): Promise<Lease | null> {
+  ): Promise<Lease | null | "in-use"> {
     const { clock } = this.opts;
+    let busySince: number | null = null;
+    let busyTooLong = false;
     // One predicate, re-checked together, so a hold or a use that starts during a long GPU wait
     // still stops the step.
     const ready = async (): Promise<boolean> => {
       if (target.voiceOrHearing === true && this.isHeldNow()) return false;
-      if (step.checkInUse && target.inUse?.() === true) return false;
+      if (step.checkInUse && target.inUse?.() === true) {
+        busySince ??= clock.now();
+        if (clock.now() - busySince < IN_USE_WAIT_CAP_MS) return false;
+        // Ends the wait: a flag stuck on must not hold the job, and its report, for ever.
+        busyTooLong = true;
+        return true;
+      }
+      busySince = null;
       return step.gpu ? await this.opts.gpuFree() : true;
     };
     if (!step.gpu) {
       if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) return null;
-      return { release: () => undefined, handedOff: false };
+      return busyTooLong ? "in-use" : { release: () => undefined, handedOff: false };
     }
     const release = await this.gpu.acquire(signal);
     if (release === null) return null;
@@ -531,7 +580,37 @@ export class RepairSupervisor {
       release();
       return null;
     }
+    if (busyTooLong) {
+      release();
+      return "in-use";
+    }
     return { release, handedOff: false };
+  }
+
+  /**
+   * True when `work` settles within `STUCK_SETTLE_MS`, false when it is still running then, null
+   * when the job's signal aborts first. Never awaits `work` past that.
+   */
+  private async settlesWithin(
+    work: Promise<unknown>,
+    signal: AbortSignal,
+  ): Promise<boolean | null> {
+    const timerCtl = new AbortController();
+    try {
+      const raced = await raceAbort(
+        Promise.race([
+          work.then(
+            () => true,
+            () => true,
+          ),
+          this.opts.clock.sleep(STUCK_SETTLE_MS, timerCtl.signal).then(() => false),
+        ]),
+        signal,
+      );
+      return raced.aborted ? null : raced.value;
+    } finally {
+      timerCtl.abort();
+    }
   }
 
   /** The learned best fix, then the ladder, then restart-type fixes again with growing waits. */
@@ -605,6 +684,8 @@ export class RepairSupervisor {
     };
 
     let started = false;
+    /** Tries counted toward the limit: a skipped one is not. */
+    let done = 0;
     /** Never throws: the outcome event and `onOutcome` must go out whatever the journal does. */
     const finish = async (
       outcome: JobOutcome,
@@ -623,7 +704,7 @@ export class RepairSupervisor {
       } else if (outcome === "fixed" || outcome === "worked_around") {
         this.lastFixed.set(key, {
           at: job.endedAt,
-          attempts: base + job.attempts.length,
+          attempts: base + done,
           fixes: (carried?.fixes ?? 0) + 1,
           since: carried?.since ?? job.startedAt,
         });
@@ -672,7 +753,8 @@ export class RepairSupervisor {
       await this.limit();
       event("started", 0);
       const stepAt = await this.plan(target, signature);
-      let done = 0;
+      // `done` counts tries toward the limit; `seq` numbers every try, a skipped one too.
+      let seq = 0;
       for (;;) {
         if (signal.aborted) return await finish("cancelled", null);
         if (base + done >= (await this.limit())) return await finish("gave_up", null);
@@ -683,6 +765,7 @@ export class RepairSupervisor {
         // After the wait, so a gate passed before a long wait is never stale.
         const lease = await this.enter(target, signal, { gpu: step.fix.gpu, checkInUse: true });
         if (lease === null) return await finish("cancelled", null);
+        if (lease === "in-use") return await finish("gave_up", null, IN_USE_NOTE);
         try {
           // The limit may have been lowered during the wait.
           if (base + done >= (await this.limit())) return await finish("gave_up", null);
@@ -693,8 +776,12 @@ export class RepairSupervisor {
           const why = target.standDown?.() ?? null;
           if (why !== null) return await finish("cancelled", null, why);
           done += 1;
-          const attempt = await this.attempt(target, job, base + done, step, signal, event, lease);
+          seq += 1;
+          const attempt = await this.attempt(target, job, base + seq, step, signal, event, lease);
           if (attempt === "cancelled") return await finish("cancelled", null);
+          if (attempt === "stuck") return await finish("gave_up", null, STUCK_NOTE);
+          // Not a try: the same step runs again once the gates allow it.
+          if (attempt === "skipped") done -= 1;
           if (attempt === "verified") {
             return await finish(
               step.fix.workaround === true ? "worked_around" : "fixed",
@@ -719,7 +806,7 @@ export class RepairSupervisor {
     signal: AbortSignal,
     event: (phase: RepairPhase, attempt: number) => void,
     lease: Lease,
-  ): Promise<"verified" | "failed" | "cancelled"> {
+  ): Promise<AttemptEnd> {
     const { journal, clock } = this.opts;
     const record: RepairAttempt = {
       n,
@@ -760,31 +847,64 @@ export class RepairSupervisor {
       await end("interrupted", null);
       return "cancelled";
     }
+    // Read again by a fix that waited inside its own run (T11): what held at the gate may not now.
+    const gates = async (): Promise<boolean> => {
+      if (signal.aborted) return false;
+      if (target.voiceOrHearing === true && this.isHeldNow()) return false;
+      if (step.fix.gpu && !(await this.opts.gpuFree())) return false;
+      return (await this.readSafeMode(signal)) === false;
+    };
+    const fixTimer = new AbortController();
     try {
-      const runPromise = (async () => step.fix.run(signal))();
-      // The GPU lock goes back only when the fix itself has let go, aborted or not.
+      const runPromise = (async () => step.fix.run(signal, gates))();
+      // The GPU lock goes back when the fix itself has let go, aborted or not, or when the job
+      // stops waiting for a fix stuck past its limit.
       lease.handedOff = true;
       const free = (): void => lease.release();
       runPromise.then(free, free);
-      const ran = await raceAbort(runPromise, signal);
+      const ran = await raceAbort(
+        Promise.race([
+          runPromise.then(() => "ran" as const),
+          clock
+            .sleep(step.fix.timeoutMs ?? FIX_TIMEOUT_MS, fixTimer.signal)
+            .then(() => "timed-out" as const),
+        ]),
+        signal,
+      );
       if (ran.aborted) {
         await end("interrupted", null);
         return "cancelled";
       }
-    } catch {
+      if (ran.value === "timed-out") {
+        // A hung load, synth or transcribe: the try failed at its limit (I5).
+        await end("failed", null);
+        const letGo = await this.settlesWithin(runPromise, signal);
+        if (letGo === null) return "cancelled";
+        if (letGo) return "failed";
+        // Still running: no next step may start over it, so the job ends here and reports.
+        lease.release();
+        return "stuck";
+      }
+    } catch (error) {
       if (signal.aborted) {
         await end("interrupted", null);
         return "cancelled";
       }
+      if (error instanceof RepairStepSkipped) {
+        await end("skipped", null);
+        return "skipped";
+      }
       await end("failed", null);
       return "failed";
+    } finally {
+      fixTimer.abort();
     }
 
     const verifyLease = await this.enter(target, signal, {
       gpu: target.verifyUsesGpu,
       checkInUse: false,
     });
-    if (verifyLease === null) {
+    if (verifyLease === null || verifyLease === "in-use") {
       await end("interrupted", null);
       return "cancelled";
     }
@@ -824,14 +944,17 @@ export class RepairSupervisor {
       }
       if (winner.timedOut) {
         verifyCtl.abort();
-        // The next step waits for the timed-out check to let go (a stop does not).
-        await raceAbort(verifyPromise, signal);
-        if (signal.aborted) {
+        // The next step waits for the timed-out check to let go (a stop does not), for a while.
+        const letGo = await this.settlesWithin(verifyPromise, signal);
+        if (letGo === null || signal.aborted) {
           await end("interrupted", null);
           return "cancelled";
         }
         await end("failed", null);
-        return "failed";
+        if (letGo) return "failed";
+        // A check that never ends: the job reports rather than start a step over it (I5).
+        verifyLease.release();
+        return "stuck";
       }
       const v = winner.value;
       const verify = v.detail === undefined ? { what: v.what, ok: v.ok } : { ...v };

@@ -2,7 +2,12 @@
 
 import type { LocalEngine } from "../../engine.ts";
 import type { ErrorClass } from "../signature.ts";
-import type { ProbeResult, RepairFix, RepairTarget } from "../supervisor.ts";
+import {
+  RepairStepSkipped,
+  type ProbeResult,
+  type RepairFix,
+  type RepairTarget,
+} from "../supervisor.ts";
 
 export type EngineLike = Pick<
   LocalEngine,
@@ -40,6 +45,13 @@ export type BrainTargetDeps = {
 };
 
 const VERIFY_TIMEOUT_MS = 60_000;
+/**
+ * The limit of a step whose load may download her brain first (a reload of a missing file, or the
+ * re-download after a failed hash, spec §5.4): several gigabytes over a slow home link. The load
+ * alone takes 20-40 s; past an hour the step is stuck (I5).
+ */
+const DOWNLOAD_STEP_TIMEOUT_MS = 60 * 60_000;
+const GATES_CHANGED = "A game or safe mode began during the check, so the brain was not reloaded.";
 const VERIFIED_WHAT = "it loaded and answered a short prompt";
 const REPLY_RUNNING = "A reply began during the check; the brain was left loaded.";
 /** Why a job ends, untried, when he pauses the brain's download during it. */
@@ -54,6 +66,7 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       id: "reload",
       gpu: true,
       restartType: true,
+      timeoutMs: DOWNLOAD_STEP_TIMEOUT_MS,
       run: async () => {
         // Only the work-around may verify a smaller brain: this one proves his chosen brain.
         engine.setRepairOverride(null);
@@ -114,12 +127,18 @@ function inProcessFallbacks(engine: EngineLike, deps: BrainTargetDeps): RepairFi
       // It reloads afterwards so the attempt can verify, and a reload uses the card.
       gpu: true,
       restartType: false,
-      run: async (signal) => {
+      timeoutMs: DOWNLOAD_STEP_TIMEOUT_MS,
+      run: async (signal, gates) => {
         engine.setRepairOverride(null);
         await engine.rehashBrainFile(deps.turnInFlight);
         if (signal.aborted) return;
         // The hash takes a while: a reply that began meanwhile keeps its model.
         if (deps.turnInFlight()) throw new Error(REPLY_RUNNING);
+        // So may a game or safe mode that began meanwhile (T11).
+        if (gates !== undefined && !(await gates())) {
+          if (signal.aborted) return;
+          throw new RepairStepSkipped(GATES_CHANGED);
+        }
         await engine.repairReload();
       },
     },

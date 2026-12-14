@@ -8,7 +8,13 @@ import { resampleLinear } from "../../voiceWav.ts";
 import type { RepairClock } from "../clock.ts";
 import { waitUntil } from "../gates.ts";
 import type { ErrorClass } from "../signature.ts";
-import type { ProbeResult, RepairFix, RepairTarget } from "../supervisor.ts";
+import {
+  IN_USE_WAIT_CAP_MS,
+  RepairStepSkipped,
+  type ProbeResult,
+  type RepairFix,
+  type RepairTarget,
+} from "../supervisor.ts";
 
 export const TEST_PHRASE = "Testing one two three.";
 
@@ -74,10 +80,15 @@ function targetInUse(target: RepairTarget): boolean {
   return target.inUse?.() === true;
 }
 
+const STILL_IN_USE = "It stayed in use, so it was not restarted.";
+const GATES_CHANGED = "A hold, a game or safe mode began while it waited, so it was not restarted.";
+
 /**
  * `inUse` is read when the rebuild is about to run, not only at the supervisor's gate: a sentence
  * or his speech that began since (during the link's round trips, or the 30 s wait) is never cut
- * off. A stopped job's wait ends with its signal, and then nothing is rebuilt.
+ * off, but the wait for quiet ends at `IN_USE_WAIT_CAP_MS` (I5). After any wait the step's gates
+ * are read again (T11): a hold, a game or safe mode that began meanwhile skips the step. A
+ * stopped job's wait ends with its signal, and then nothing is rebuilt.
  */
 function rebuildFixes(
   rebuild: () => Promise<void>,
@@ -85,8 +96,24 @@ function rebuildFixes(
   gpu: () => boolean,
   inUse: () => boolean,
 ): RepairFix[] {
-  const rebuildWhenQuiet = async (signal: AbortSignal): Promise<void> => {
-    if (!(await waitUntil(() => !inUse(), clock, signal, IN_USE_RECHECK_MS))) return;
+  const rebuildWhenQuiet = async (
+    signal: AbortSignal,
+    gates: (() => Promise<boolean>) | undefined,
+    waited: boolean,
+  ): Promise<void> => {
+    const since = clock.now();
+    let quietWait = false;
+    const quiet = (): boolean => {
+      if (!inUse()) return true;
+      quietWait = true;
+      return clock.now() - since >= IN_USE_WAIT_CAP_MS;
+    };
+    if (!(await waitUntil(quiet, clock, signal, IN_USE_RECHECK_MS))) return;
+    if (inUse()) throw new RepairStepSkipped(STILL_IN_USE);
+    if ((waited || quietWait) && gates !== undefined && !(await gates())) {
+      if (signal.aborted) return;
+      throw new RepairStepSkipped(GATES_CHANGED);
+    }
     await rebuild();
   };
   return [
@@ -96,7 +123,7 @@ function rebuildFixes(
         return gpu();
       },
       restartType: true,
-      run: (signal) => rebuildWhenQuiet(signal),
+      run: (signal, gates) => rebuildWhenQuiet(signal, gates, false),
     },
     {
       id: "rebuild-later",
@@ -104,10 +131,10 @@ function rebuildFixes(
         return gpu();
       },
       restartType: true,
-      run: async (signal) => {
+      run: async (signal, gates) => {
         await clock.sleep(REBUILD_LATER_WAIT_MS, signal);
         if (signal.aborted) return;
-        await rebuildWhenQuiet(signal);
+        await rebuildWhenQuiet(signal, gates, true);
       },
     },
   ];

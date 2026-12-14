@@ -10,6 +10,7 @@
 import type { JobOutcome, RepairJob } from "./journal.ts";
 import { partLabel, partPhrase, toolPhrase } from "./labels.ts";
 import type { McpNameLookup, TargetId } from "./labels.ts";
+import { IN_USE_NOTE } from "./supervisor.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SAFE_MODE_DETAIL = "Repairs are paused in safe mode.";
@@ -121,9 +122,14 @@ export function codeFixAside(job: RepairJob, phrase: string): string {
   return `[repairs] ${spokenReport(job, phrase)}`;
 }
 
+/** The job's own tries: a skipped one did nothing and is no try (spec §5.3). */
+function ownTries(job: RepairJob): number {
+  return job.attempts.filter((a) => a.result !== "skipped").length;
+}
+
 /** Every try of the run a job belongs to: those carried from the jobs before it, and its own. */
 export function totalTries(job: RepairJob): number {
-  return (job.carried?.attempts ?? 0) + job.attempts.length;
+  return (job.carried?.attempts ?? 0) + ownTries(job);
 }
 
 /** Whole minutes, at least one, from the run's first start (or the job's) to its end. */
@@ -141,7 +147,13 @@ export function spokenReport(job: RepairJob, phrase: string): string {
       if (job.carried !== undefined) {
         return `I couldn't keep ${phrase} working: I got it working ${plural(job.carried.fixes, "time", "times")} in ${minutes}, and it keeps breaking (${plural(totalTries(job), "try", "tries")} in all). The details are in the repair log.`;
       }
-      return `I couldn't get ${phrase} working again: I tried ${plural(job.attempts.length, "fix", "fixes")} over ${minutes}. The details are in the repair log.`;
+      // Never "I tried 0 fixes": say why nothing was tried.
+      if (ownTries(job) === 0) {
+        return job.detail === IN_USE_NOTE
+          ? `I couldn't try to repair ${phrase}: it stayed in use the whole time. The details are in the repair log.`
+          : `I couldn't get ${phrase} working again, and there was no fix I could try. The details are in the repair log.`;
+      }
+      return `I couldn't get ${phrase} working again: I tried ${plural(ownTries(job), "fix", "fixes")} over ${minutes}. The details are in the repair log.`;
     }
     case "needs_code_fix":
       return `${upperFirst(phrase)} hit a bug in my own code, and I can't fix code yet. The details are in the repair log.`;
@@ -162,7 +174,7 @@ export function plainSummary(job: RepairJob, phrase: string): string {
 }
 
 export function summaryRow(job: RepairJob, label: string, now: number, maxAttempts = 10): string {
-  const n = job.attempts.length;
+  const n = ownTries(job);
   const tries = plural(n, "try", "tries");
   const when = whenText(job.endedAt ?? job.startedAt, now);
   switch (job.outcome) {

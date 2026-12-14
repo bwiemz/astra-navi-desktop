@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { createRealClock, FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import type { JournalRecord } from "../src/core/selfRepair/journal.ts";
+import { spokenReport } from "../src/core/selfRepair/report.ts";
 import {
+  FIX_TIMEOUT_MS,
+  GATE_RECHECK_MS,
+  IN_USE_NOTE,
+  IN_USE_WAIT_CAP_MS,
   RepairSupervisor,
+  STUCK_NOTE,
+  STUCK_SETTLE_MS,
   type RepairFix,
   type RepairJournalLike,
   type RepairTarget,
+  type SupervisorOptions,
 } from "../src/core/selfRepair/supervisor.ts";
+import {
+  voiceTarget,
+  type VoiceRepairApi,
+} from "../src/core/selfRepair/targets/voiceAndHearing.ts";
 import type { RepairChangedEvent } from "../src/shared/repairEvents.ts";
 import type { RepairJob } from "../src/core/selfRepair/journal.ts";
 
@@ -25,6 +37,8 @@ class FakeJournal implements RepairJournalLike {
   failTypes = new Set<string>();
   failStats = false;
   private held: (() => void)[] = [];
+  private waiters: { match: (r: JournalRecord) => boolean; resolve: (r: JournalRecord) => void }[] =
+    [];
   log: string[] = [];
 
   async append(r: JournalRecord): Promise<void> {
@@ -34,6 +48,17 @@ class FakeJournal implements RepairJournalLike {
     if (this.failTypes.has(r.t)) throw new Error(`disk full (${r.t})`);
     this.records.push(r);
     this.log.push(`append:${r.t}`);
+    for (const w of [...this.waiters]) {
+      if (!w.match(r)) continue;
+      this.waiters.splice(this.waiters.indexOf(w), 1);
+      w.resolve(r);
+    }
+  }
+  /** The first record `match` accepts, already written or still to come: a journal event. */
+  recorded(match: (r: JournalRecord) => boolean): Promise<JournalRecord> {
+    const seen = this.records.find(match);
+    if (seen !== undefined) return Promise.resolve(seen);
+    return new Promise((resolve) => this.waiters.push({ match, resolve }));
   }
   release(): void {
     for (const r of this.held.splice(0)) r();
@@ -89,7 +114,13 @@ function makeTarget(
 const never: VerifyFn = () => Promise.resolve({ ok: false, what: "check" });
 const always: VerifyFn = () => Promise.resolve({ ok: true, what: "check" });
 
-function setup(opts: { max?: () => number | Promise<number>; journal?: FakeJournal } = {}) {
+function setup(
+  opts: {
+    max?: () => number | Promise<number>;
+    journal?: FakeJournal;
+    over?: Partial<SupervisorOptions>;
+  } = {},
+) {
   const clock = new FakeRepairClock();
   const journal = opts.journal ?? new FakeJournal();
   const outcomes: RepairJob[] = [];
@@ -100,6 +131,7 @@ function setup(opts: { max?: () => number | Promise<number>; journal?: FakeJourn
     maxAttempts: opts.max ?? (() => 10),
     gpuFree: () => true,
     onOutcome: (j) => outcomes.push(j),
+    ...opts.over,
   });
   const events: RepairChangedEvent[] = [];
   sup.on((e) => events.push(e));
@@ -516,6 +548,223 @@ describe("RepairSupervisor failure handling", () => {
     const { sup } = setup({ journal });
     await sup.stop();
     expect(journal.saved).toBe(1);
+  });
+});
+
+/** Steps the fake clock until `done` settles. Bounded: it throws rather than spin for ever. */
+async function drive<T>(
+  clock: FakeRepairClock,
+  done: Promise<T>,
+  stepMs = GATE_RECHECK_MS,
+): Promise<T> {
+  let settled = false;
+  const watched = done.finally(() => {
+    settled = true;
+  });
+  for (let i = 0; i < 2_000 && !settled; i += 1) await clock.advance(stepMs);
+  if (!settled) throw new Error("did not settle");
+  return watched;
+}
+
+const isEnd = (r: JournalRecord): boolean => r.t === "attempt-end";
+
+/** A voice the test steers: broken until a rebuild heals it (when `heals`). */
+function steeredVoice() {
+  const v = {
+    state: "broken" as "ok" | "broken",
+    heals: false,
+    rebuilds: 0,
+    api: undefined as unknown as VoiceRepairApi,
+  };
+  v.api = {
+    rebuild: () => {
+      v.rebuilds += 1;
+      if (v.heals) v.state = "ok";
+      return Promise.resolve();
+    },
+    synthTest: () =>
+      Promise.resolve({
+        samples: new Float32Array(24_000).fill(v.state === "ok" ? 0.5 : 0),
+        sampleRate: 24_000,
+      }),
+    state: () => v.state,
+    lastErrorClass: () => "exit",
+  };
+  return v;
+}
+
+describe("every step ends (I5)", () => {
+  it("a fix that never resolves fails its try at the limit, then frees the GPU lock and reports", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    const hung = makeTarget(
+      [fix("reload", { gpu: true }, () => new Promise<void>(() => undefined))],
+      always,
+    );
+    sup.addTarget(hung);
+    let otherRanAt: number | null = null;
+    sup.addTarget({
+      id: { kind: "voice", host: "daemon" },
+      probe: () => Promise.resolve({ state: "ok" }),
+      fixes: () => [
+        fix("rebuild", { gpu: true }, () => {
+          otherRanAt = clock.now();
+          return Promise.resolve();
+        }),
+      ],
+      verify: () => Promise.resolve({ ok: true, what: "check" }),
+      verifyUsesGpu: false,
+      verifyTimeoutMs: 1_000,
+    });
+    const start = clock.now();
+    const job = sup.runJob("brain", SIG, "h");
+    await journal.recorded((r) => r.t === "attempt-start");
+    // The other part's GPU step waits on the host's one lock meanwhile.
+    const other = sup.runJob("voice:daemon", { target: "voice:daemon", errorClass: "exit" }, "h");
+
+    await clock.advance(FIX_TIMEOUT_MS);
+    const failed = await journal.recorded(isEnd);
+    expect(failed).toMatchObject({ result: "failed", at: start + FIX_TIMEOUT_MS });
+    expect(otherRanAt).toBeNull();
+
+    await clock.advance(STUCK_SETTLE_MS);
+    expect(await job).toBe("gave_up");
+    expect(outcomes[0]).toMatchObject({ outcome: "gave_up", detail: STUCK_NOTE });
+    expect(spokenReport(outcomes[0] as RepairJob, "my brain")).toMatch(
+      /I tried 1 fix over 11 minutes/,
+    );
+    expect(await drive(clock, other)).toBe("fixed");
+    expect(otherRanAt).toBe(start + FIX_TIMEOUT_MS + STUCK_SETTLE_MS);
+  });
+
+  it("a fix past its limit that lets go within the minute leaves the job its next step", async () => {
+    const { sup, clock, journal } = setup();
+    let letGo: () => void = () => undefined;
+    const t = makeTarget(
+      [
+        fix("slow", { timeoutMs: 1_000 }, () => new Promise<void>((resolve) => (letGo = resolve))),
+        fix("next"),
+      ],
+      (n) => Promise.resolve({ ok: n === 1, what: "check" }),
+    );
+    sup.addTarget(t);
+    const job = sup.runJob("brain", SIG, "h");
+    await journal.recorded((r) => r.t === "attempt-start");
+    await clock.advance(1_000);
+    await journal.recorded(isEnd);
+    letGo();
+    expect(await job).toBe("fixed");
+    expect(fixOrder(journal)).toEqual(["slow", "next"]);
+  });
+
+  it("a check that never ends is given up on a minute after its limit, freeing the lock", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    const t = makeTarget([fix("a")], () => new Promise(() => undefined), 1_000);
+    t.verifyUsesGpu = true;
+    sup.addTarget(t);
+    const job = sup.runJob("brain", SIG, "h");
+    await journal.recorded((r) => r.t === "attempt-start");
+    await clock.advance(1_000);
+    await clock.advance(STUCK_SETTLE_MS);
+    expect(await job).toBe("gave_up");
+    expect(outcomes[0]?.detail).toBe(STUCK_NOTE);
+    expect(journal.records.find(isEnd)).toMatchObject({ result: "failed" });
+    // The lock is free: another GPU step gets it at once.
+    sup.addTarget({
+      ...makeTarget([fix("b", { gpu: true })], always),
+      id: { kind: "voice", host: "daemon" },
+    });
+    expect(
+      await sup.runJob("voice:daemon", { target: "voice:daemon", errorClass: "exit" }, "h"),
+    ).toBe("fixed");
+  });
+
+  it("a part stuck in use is waited on for at most the cap, then the job reports that it never tried", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    let ran = false;
+    const t = makeTarget(
+      [
+        fix("rebuild", {}, () => {
+          ran = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    t.inUse = () => true;
+    sup.addTarget(t);
+    const start = clock.now();
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("gave_up");
+    expect(ran).toBe(false);
+    expect(journal.records.some((r) => r.t === "attempt-start")).toBe(false);
+    const job = outcomes[0] as RepairJob;
+    expect(job.detail).toBe(IN_USE_NOTE);
+    expect((job.endedAt ?? 0) - start).toBeGreaterThanOrEqual(IN_USE_WAIT_CAP_MS);
+    expect((job.endedAt ?? 0) - start).toBeLessThan(IN_USE_WAIT_CAP_MS + 2 * GATE_RECHECK_MS);
+    expect(spokenReport(job, "my voice")).toBe(
+      "I couldn't try to repair my voice: it stayed in use the whole time. The details are in the repair log.",
+    );
+  });
+
+  it("a rebuild whose part stays in use past the cap is skipped, not counted, and nothing is rebuilt", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    const v = steeredVoice();
+    const t = voiceTarget("daemon", v.api, clock);
+    // Quiet at the supervisor's gate, then in use for good: the rebuild's own wait must end.
+    let reads = 0;
+    t.inUse = () => {
+      reads += 1;
+      return reads > 1;
+    };
+    sup.addTarget(t);
+    expect(
+      await drive(
+        clock,
+        sup.runJob("voice:daemon", { target: "voice:daemon", errorClass: "exit" }, "h"),
+      ),
+    ).toBe("gave_up");
+    expect(v.rebuilds).toBe(0);
+    const job = outcomes[0] as RepairJob;
+    expect(job.attempts.map((a) => a.result)).toEqual(["skipped"]);
+    expect(job.detail).toBe(IN_USE_NOTE);
+    expect(journal.records.find(isEnd)).toMatchObject({ result: "skipped" });
+  });
+
+  it("a hold that began during rebuild-later's wait skips the step; it runs again once the hold ends", async () => {
+    let held = false;
+    const { sup, clock, journal, outcomes } = setup({ over: { isHeld: () => held } });
+    const v = steeredVoice();
+    sup.addTarget(voiceTarget("daemon", v.api, clock));
+    const job = sup.runJob("voice:daemon", { target: "voice:daemon", errorClass: "exit" }, "h");
+    // Try 1 (rebuild) fails its check; try 2 is rebuild-later, which waits 30 s first.
+    await journal.recorded((r) => r.t === "attempt-start" && r.n === 2);
+    held = true;
+    v.heals = true;
+    await clock.advance(30_000);
+    expect(await journal.recorded((r) => r.t === "attempt-end" && r.n === 2)).toMatchObject({
+      result: "skipped",
+    });
+    expect(v.rebuilds).toBe(1);
+    held = false;
+    expect(await drive(clock, job)).toBe("fixed");
+    expect(v.rebuilds).toBe(2);
+    expect(outcomes[0]?.attempts.map((a) => [a.n, a.fix, a.result])).toEqual([
+      [1, "rebuild", "failed"],
+      [2, "rebuild-later", "skipped"],
+      [3, "rebuild-later", "verified"],
+    ]);
+  });
+
+  it("safe mode that began during rebuild-later's wait stops the step, and the job stands down", async () => {
+    let safe = false;
+    const { sup, clock, journal, outcomes } = setup({ over: { safeMode: () => safe } });
+    const v = steeredVoice();
+    sup.addTarget(voiceTarget("daemon", v.api, clock));
+    const job = sup.runJob("voice:daemon", { target: "voice:daemon", errorClass: "exit" }, "h");
+    await journal.recorded((r) => r.t === "attempt-start" && r.n === 2);
+    safe = true;
+    expect(await drive(clock, job)).toBe("cancelled");
+    expect(v.rebuilds).toBe(1);
+    expect(outcomes[0]?.detail).toBe("Repairs are paused in safe mode.");
   });
 });
 
