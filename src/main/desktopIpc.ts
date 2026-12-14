@@ -48,7 +48,7 @@ import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
 /**
  * What her own desktop window may ask of the main process. Only messages coming from
- * `mainWindow.webContents` are accepted, channel by channel.
+ * the stage page's contents are accepted, channel by channel.
  */
 
 export interface DesktopIpcDeps {

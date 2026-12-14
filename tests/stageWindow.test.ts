@@ -41,7 +41,7 @@ class FakeContents extends Emitter {
   }
 }
 
-function harness(mode: "crop" | "fill") {
+function harness(mode: "crop" | "fill", windowOptions?: Electron.BaseWindowConstructorOptions) {
   const log: string[] = [];
   const built: { windows: FakeBase[]; views: FakeView[]; browserWindows: FakeBrowser[] } = {
     windows: [],
@@ -71,6 +71,10 @@ function harness(mode: "crop" | "fill") {
     }
     getBounds(): Box {
       return { ...this.bounds };
+    }
+    contentBounds: Box | null = null;
+    getContentBounds(): Box {
+      return { ...(this.contentBounds ?? this.bounds) };
     }
   }
   class FakeBrowser extends FakeBase {
@@ -107,7 +111,7 @@ function harness(mode: "crop" | "fill") {
   const timers: { fn: () => void; ms: number; live: boolean }[] = [];
   const options: StageWindowOptions = {
     mode,
-    window: { width: 280, height: 430, frame: false, transparent: true, show: false },
+    window: windowOptions ?? { width: 280, height: 430, frame: false, transparent: true, show: false },
     webPreferences: { contextIsolation: true },
     timers: {
       set(fn, ms) {
@@ -176,6 +180,19 @@ describe("createStageWindow in crop mode", () => {
     expect(view.boundsSet.at(-1)).toEqual({ x: -320, y: -390, width: 760, height: 1210 });
     expect(stage.cropState()).toEqual({ mode: "crop", width: 440, height: 820, drawn: "top" });
     expect(timers.filter((t) => t.live)).toHaveLength(0);
+  });
+
+  it("remembers the size the view shows, clamped, not the one it was given", () => {
+    const { stage } = harness("crop");
+    stage.showCrop({ width: 1000, height: 1000 }, "bottom");
+    expect(stage.cropState()).toEqual({ mode: "crop", width: 760, height: 820, drawn: "bottom" });
+    stage.showCrop({ width: 10, height: Number.NaN }, "top");
+    expect(stage.cropState()).toEqual({ mode: "crop", width: 280, height: 430, drawn: "top" });
+  });
+
+  it("reports a first crop the view really shows when the window has no size", () => {
+    const h = harness("crop", {});
+    expect(h.stage.cropState().width).toBe(280);
   });
 
   it("follows a size the OS changed, once it has settled", () => {
@@ -255,7 +272,8 @@ describe("createStageWindow in fill mode", () => {
     stage.showCrop({ width: 440, height: 820 }, "top");
     expect(log).not.toContain("setBounds");
     h.browser().bounds = { x: 5, y: 6, width: 300, height: 500 };
-    expect(stage.cropState()).toEqual({ mode: "fill", width: 300, height: 500, drawn: "top" });
+    h.browser().contentBounds = { x: 6, y: 30, width: 298, height: 470 };
+    expect(stage.cropState()).toEqual({ mode: "fill", width: 298, height: 470, drawn: "top" });
   });
 
   it("onceReadyToShow fires on the window's ready-to-show", () => {

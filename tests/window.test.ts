@@ -534,7 +534,10 @@ describe("what her window's page may ask of the app", () => {
     expect(source).toMatch(
       /function fromMainWindow\([^)]*\): boolean \{\s*const contents = stageContents\(\);\s*return contents !== null && event\.sender === contents;/,
     );
-    expect(source).toContain("contents !== null && contents === stageContents();");
+    const restrictAt = source.indexOf("function restrictPermissions(): void {");
+    expect(restrictAt).toBeGreaterThan(-1);
+    const restrictBody = source.slice(restrictAt, source.indexOf("\n}\n", restrictAt));
+    expect(restrictBody).toContain("contents !== null && contents === stageContents();");
     expect(source).toContain("event.sender === stageContents()");
     expect(source).not.toMatch(/\bmainWindow\??\.webContents/);
     expect(source).not.toMatch(/\bwindow\??\.webContents/);

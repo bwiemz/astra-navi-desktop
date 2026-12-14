@@ -76,7 +76,8 @@ function createFillStage(classes: StageWindowClasses, options: StageWindowOption
       drawn = side;
     },
     cropState() {
-      const { width, height } = window.getBounds();
+      // The page's own area: `getBounds()` also counts the frame of a solid-docked window.
+      const { width, height } = window.getContentBounds();
       return { mode: "fill", width, height, drawn };
     },
     onceReadyToShow(listener) {
@@ -103,9 +104,11 @@ function createCropStage(classes: StageWindowClasses, options: StageWindowOption
   };
   const showCrop = (size: { width: number; height: number }, side: StageDrawnSide): void => {
     cancelSettle();
-    shown = { width: size.width, height: size.height };
+    // Remember the size the view really shows (clamped), never the one asked for.
+    const crop = cropFor(size, side);
+    shown = { width: crop.width, height: crop.height };
     drawn = side;
-    view.setBounds(viewBoundsFor(cropFor(shown, drawn)));
+    view.setBounds(viewBoundsFor(crop));
   };
   showCrop(shown, drawn);
 

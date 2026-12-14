@@ -948,10 +948,11 @@ export async function inspectBrowserWindowConfigs(): Promise<readonly WindowSecu
     const absPath = resolve(REPO_ROOT, target.relPath);
     const content = await readFile(absPath, "utf8");
     const cleanContent = stripJsComments(content);
-    const bwIdx = cleanContent.indexOf("new BrowserWindow(");
     // The stage is built by `createStageWindow(classes, { mode, window, webPreferences })`: its
     // webPreferences sit in the second argument's options object instead of a `new BrowserWindow({`.
+    // Look there first, so an unrelated `new BrowserWindow(` in the same file is not inspected.
     const stageIdx = cleanContent.indexOf("createStageWindow(");
+    const bwIdx = stageIdx === -1 ? cleanContent.indexOf("new BrowserWindow(") : -1;
     let webPrefsBlock = "";
     let usedHardenedHelper = false;
     let hardenedCallOptionsBlock = "";
