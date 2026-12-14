@@ -6,6 +6,7 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
@@ -554,50 +555,150 @@ def _apply_limits(memory_mb, cpu_seconds):
         pass
 
 
-def _install_fallback_guards(allowed_read_paths, scratch_dir):
-    # Defense-in-depth for subprocess fallback (when bwrap is unavailable):
-    # disable socket creation and block writes/reads outside mounted context + scratch dir.
-    try:
-        import socket as _socket
-
-        def _blocked_socket(*_a, **_kw):
-            raise PermissionError("Network access is disabled inside RLM Python sandbox.")
-
-        _socket.socket = _blocked_socket
-        _socket.create_connection = _blocked_socket
-        _socket.getaddrinfo = _blocked_socket
-    except Exception:
-        pass
-
-    _orig_open = builtins.open
+def _install_audit_and_fallback_guards(allowed_read_paths, scratch_dir, strict_fallback):
+    # Immutable C-level PEP 578 sys.addaudithook (cannot be removed or monkey-patched from Python).
     allowed_real = {os.path.realpath(p) for p in allowed_read_paths}
     scratch_real = os.path.realpath(scratch_dir)
+    stdlib_prefixes = tuple(
+        sorted(
+            {
+                os.path.realpath(p)
+                for p in list(sys.path) + [sys.prefix, sys.base_prefix, sys.exec_prefix]
+                if isinstance(p, str) and p and os.path.isdir(p) and os.path.realpath(p) not in ("/", "/tmp")
+            }
+        )
+    )
+    write_flags = (
+        getattr(os, "O_WRONLY", 1)
+        | getattr(os, "O_RDWR", 2)
+        | getattr(os, "O_CREAT", 64)
+        | getattr(os, "O_TRUNC", 512)
+        | getattr(os, "O_APPEND", 1024)
+    )
 
-    def _safe_open(file, mode="r", *args, **kwargs):
-        if isinstance(file, int):
-            return _orig_open(file, mode, *args, **kwargs)
-        target = os.path.realpath(os.fspath(file))
-        is_write = any(flag in str(mode) for flag in ("w", "a", "x", "+"))
-        if is_write:
-            if target == scratch_real or target.startswith(scratch_real + os.sep):
-                return _orig_open(file, mode, *args, **kwargs)
-            raise PermissionError(f"Write refused outside sandbox scratch dir: {file}")
-        if target in allowed_real or target == scratch_real or target.startswith(scratch_real + os.sep):
-            return _orig_open(file, mode, *args, **kwargs)
-        raise PermissionError(f"Read refused outside mounted context_files: {file}")
+    def _in_dir(target, root):
+        return target == root or target.startswith(root + os.sep)
 
-    builtins.open = _safe_open
-    io.open = _safe_open
-    try:
-        import subprocess as _subprocess
+    def _resolve_candidate(raw_path):
+        raw = os.fsdecode(raw_path)
+        abs_p = os.path.abspath(raw)
+        real_p = os.path.realpath(abs_p)
+        parent_real = os.path.realpath(os.path.dirname(abs_p))
+        return raw, real_p, parent_real
 
-        def _blocked_popen(*_a, **_kw):
-            raise PermissionError("Subprocess spawning is disabled inside RLM Python sandbox.")
+    _ALWAYS_BLOCKED_EVENTS = {
+        "os.system",
+        "os.popen",
+        "os.fork",
+        "os.forkpty",
+        "pty.spawn",
+        "os.kill",
+        "os.killpg",
+        "os.symlink",
+        "os.link",
+        "os.chmod",
+        "os.chown",
+        "os.chroot",
+        "os.chdir",
+        "os.putenv",
+        "os.unsetenv",
+    }
+    _ALWAYS_BLOCKED_PREFIXES = (
+        "os.exec",
+        "os.spawn",
+        "os.posix_spawn",
+        "subprocess.",
+        "socket.",
+        "ctypes.",
+        "cffi.",
+        "urllib.",
+        "http.client.",
+        "ftplib.",
+        "smtplib.",
+        "telnetlib.",
+        "webbrowser.",
+    )
+    _MUTATING_FS_EVENTS = {
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.rename",
+        "os.replace",
+        "os.mkdir",
+        "os.truncate",
+        "shutil.rmtree",
+        "shutil.move",
+        "shutil.copyfile",
+    }
 
-        _subprocess.Popen = _blocked_popen
-    except Exception:
-        pass
-    return _orig_open
+    def _audit_hook(event, args):
+        if event in _ALWAYS_BLOCKED_EVENTS or event.startswith(_ALWAYS_BLOCKED_PREFIXES):
+            raise PermissionError(f"Blocked by RLM C-level audit hook: {event}")
+
+        if event in _MUTATING_FS_EVENTS:
+            for arg in args:
+                if isinstance(arg, int):
+                    raise PermissionError(f"Blocked dir_fd mutation by RLM audit hook: {event}")
+                if isinstance(arg, (str, bytes, os.PathLike)):
+                    raw, real_p, parent_real = _resolve_candidate(arg)
+                    if not (_in_dir(real_p, scratch_real) and _in_dir(parent_real, scratch_real)):
+                        raise PermissionError(f"Blocked FS mutation outside scratch: {event} ({raw})")
+            return
+
+        if event == "open":
+            path, mode, flags = args
+            if isinstance(path, int):
+                return
+            raw, target, parent_real = _resolve_candidate(path)
+            is_write = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
+                isinstance(flags, int) and (flags & write_flags) != 0
+            )
+            if is_write:
+                if _in_dir(target, scratch_real) and _in_dir(parent_real, scratch_real):
+                    return
+                raise PermissionError(f"Write blocked by RLM audit hook outside scratch dir: {raw}")
+            if target in allowed_real or _in_dir(target, scratch_real):
+                return
+            if any(_in_dir(target, prefix) for prefix in stdlib_prefixes):
+                return
+            if strict_fallback:
+                raise PermissionError(f"Read blocked by RLM audit hook outside context_files: {raw}")
+            return
+
+        if strict_fallback and event in ("os.listdir", "os.scandir"):
+            if not args or args[0] is None:
+                return
+            if isinstance(args[0], int):
+                raise PermissionError(f"Blocked fd directory scan by RLM audit hook: {event}")
+            raw, target, _ = _resolve_candidate(args[0])
+            if _in_dir(target, scratch_real) or any(_in_dir(target, prefix) for prefix in stdlib_prefixes):
+                return
+            raise PermissionError(f"Directory scan blocked by RLM audit hook: {raw}")
+
+    if strict_fallback:
+        try:
+            import socket as _socket
+
+            def _blocked_socket(*_a, **_kw):
+                raise PermissionError("Network access is disabled inside RLM Python sandbox.")
+
+            _socket.socket = _blocked_socket
+            _socket.create_connection = _blocked_socket
+            _socket.getaddrinfo = _blocked_socket
+        except Exception:
+            pass
+        try:
+            import subprocess as _subprocess
+
+            def _blocked_popen(*_a, **_kw):
+                raise PermissionError("Subprocess spawning is disabled inside RLM Python sandbox.")
+
+            _subprocess.Popen = _blocked_popen
+        except Exception:
+            pass
+
+    sys.addaudithook(_audit_hook)
+    return builtins.open
 
 
 def main():
@@ -620,9 +721,9 @@ def main():
     scratch_dir = manifest.get("scratch_dir", "/tmp")
 
     _apply_limits(memory_mb, cpu_seconds)
-    raw_open = builtins.open
-    if strict_fallback:
-        raw_open = _install_fallback_guards(list(context_files.values()), scratch_dir)
+    raw_open = _install_audit_and_fallback_guards(
+        list(context_files.values()), scratch_dir, strict_fallback
+    )
 
     def _resolve_key(key):
         if key not in context_files:
@@ -1009,6 +1110,7 @@ export async function executeRlmPythonRepl(
 
   const sandboxDir = mkdtempSync(join(tmpdir(), "astra-rlm-"));
   const scratchDir = join(sandboxDir, "scratch");
+  mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
   try {
     const harnessPath = join(sandboxDir, "harness.py");
     const manifestPath = join(sandboxDir, "manifest.json");
@@ -1043,8 +1145,8 @@ export async function executeRlmPythonRepl(
       : ["-I", "-u", harnessPath, manifestPath, codePath];
 
     const child = spawn(command, args, {
-      cwd: bwrapBinary ? tmpdir() : sandboxDir,
-      env: buildCleanPythonEnv(bwrapBinary ? "/tmp" : sandboxDir),
+      cwd: bwrapBinary ? tmpdir() : scratchDir,
+      env: buildCleanPythonEnv(bwrapBinary ? "/tmp" : scratchDir),
       shell: false,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
@@ -1062,7 +1164,7 @@ export async function executeRlmPythonRepl(
       error: string;
       sub_queries: number;
     } | null = null;
-    let hostSubQueries = 0;
+    let hostSubQueriesExecuted = 0;
 
     const killChild = (): void => {
       try {
@@ -1099,20 +1201,22 @@ export async function executeRlmPythonRepl(
         return;
       }
       if (parsed["type"] === "sub_query") {
-        hostSubQueries += 1;
-        const id = typeof parsed["id"] === "number" ? parsed["id"] : hostSubQueries;
+        if (hostSubQueriesExecuted >= maxSubQueries) {
+          if (!child.stdin.destroyed) {
+            child.stdin.write(
+              `${JSON.stringify({ ok: false, error: `Exceeded max sub_query calls (${maxSubQueries}).` })}\n`,
+            );
+          }
+          return;
+        }
+        hostSubQueriesExecuted += 1;
+        const id = hostSubQueriesExecuted;
         const question =
           typeof parsed["question"] === "string" ? parsed["question"].slice(0, 1000) : "";
         const slice =
           typeof parsed["slice"] === "string"
             ? parsed["slice"].slice(0, MAX_RLM_SUB_QUERY_SLICE_CHARS)
             : "";
-        if (hostSubQueries > maxSubQueries) {
-          child.stdin.write(
-            `${JSON.stringify({ ok: false, error: `Exceeded max sub_query calls (${maxSubQueries}).` })}\n`,
-          );
-          return;
-        }
         try {
           const handler = request.subQueryHandler ?? defaultExtractiveSubQuery;
           const answer = await handler({ id, question, slice });
@@ -1135,7 +1239,7 @@ export async function executeRlmPythonRepl(
           truncated: parsed["truncated"] === true,
           result: typeof parsed["result"] === "string" ? parsed["result"] : "",
           error: typeof parsed["error"] === "string" ? parsed["error"] : "",
-          sub_queries: typeof parsed["sub_queries"] === "number" ? parsed["sub_queries"] : hostSubQueries,
+          sub_queries: hostSubQueriesExecuted,
         };
       }
     };
@@ -1244,7 +1348,7 @@ export async function executeRlmPythonRepl(
       stderr: scrubbedStderr,
       resultText: scrubbedResult,
       outputTruncated: Boolean(frame?.truncated),
-      subQueriesExecuted: frame?.sub_queries ?? hostSubQueries,
+      subQueriesExecuted: hostSubQueriesExecuted,
       timedOut,
       durationMs: Math.max(0, Date.now() - started),
       outsideTextTainted: mountResult.mounts.length > 0 || scrubbedStdout.length > 0 || scrubbedResult.length > 0,

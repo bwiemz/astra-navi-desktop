@@ -1036,12 +1036,9 @@ export function createAgencyMissionHandlers(
             sequenceGuard: deps.sequenceGuard,
           },
           handsOff: deps.config.value.handsOff,
-          ...(typeof params["useBubblewrap"] === "boolean"
-            ? { useBubblewrap: params["useBubblewrap"] }
-            : {}),
-          ...(typeof params["requireBubblewrap"] === "boolean"
-            ? { requireBubblewrap: params["requireBubblewrap"] }
-            : {}),
+          // Never allow RPC callers on Linux to downgrade out of OS kernel bubblewrap confinement.
+          useBubblewrap: process.platform === "linux",
+          requireBubblewrap: process.platform === "linux",
           ...(typeof params["timeoutMs"] === "number" && Number.isFinite(params["timeoutMs"])
             ? { timeoutMs: Math.trunc(params["timeoutMs"]) }
             : {}),

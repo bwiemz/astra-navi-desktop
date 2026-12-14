@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -30,7 +31,14 @@ import { ConfigStore } from "../src/core/config.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { ControlList } from "../src/core/hands.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
-import { LOCAL_ONLY_RESULT_TOOLS, TOOLS, ToolSequenceGuard, type PolicyContext } from "../src/core/permissions.ts";
+import {
+  hasRlmKernelSandbox,
+  LOCAL_ONLY_RESULT_TOOLS,
+  TOOLS,
+  ToolSequenceGuard,
+  toolVerdict,
+  type PolicyContext,
+} from "../src/core/permissions.ts";
 import {
   createRlmPythonReplTools,
   executeRlmPythonRepl,
@@ -269,29 +277,37 @@ print("needle_found:", err_matches[1]["text"])
     const workspaceDir = makeTempDir("astra-rlm-fb-");
     writeFileSync(join(workspaceDir, "notes.log"), "alpha\nbeta\ngamma\n", "utf8");
 
-    // 1. Subprocess fallback blocks sockets, subprocess.Popen, and writes outside scratch dir.
+    // 1. Subprocess fallback blocks os.system RCE, os.open read/write escape, _socket.socket, ctypes, and subprocess.Popen via C-level sys.addaudithook!
+    const outsideSecretDir = makeTempDir("astra-rlm-fb-outside-");
+    const outsideSecretFile = join(outsideSecretDir, "secret.txt");
+    const escapedWriteFile = join(outsideSecretDir, "pwned.txt");
+    const rceTargetFile = join(outsideSecretDir, "rce.txt");
+    writeFileSync(outsideSecretFile, "TOP_SECRET_OUTSIDE", "utf8");
+
     const fbRes = await executeRlmPythonRepl({
       workspaceDir,
       useBubblewrap: false,
       files: ["notes.log"],
       code: `
-import socket, subprocess
-net_err = ""
-try:
-    socket.socket()
-except PermissionError as e:
-    net_err = str(e)
-write_err = ""
-try:
-    open(context_files["notes.log"], "w").write("pwn")
-except PermissionError as e:
-    write_err = str(e)
-proc_err = ""
-try:
-    subprocess.Popen(["/bin/true"])
-except PermissionError as e:
-    proc_err = str(e)
-RESULT = {"lines": line_count("notes.log"), "net_err": net_err, "write_err": write_err, "proc_err": proc_err}
+import os, socket, _socket, subprocess
+
+def _check(fn):
+    try:
+        fn()
+        return "ESCAPED"
+    except PermissionError as e:
+        return f"BLOCKED:{type(e).__name__}:{e}"
+
+RESULT = {
+    "lines": line_count("notes.log"),
+    "os_system": _check(lambda: os.system("echo RCE > " + ${JSON.stringify(rceTargetFile)})),
+    "os_open_read": _check(lambda: os.open(${JSON.stringify(outsideSecretFile)}, os.O_RDONLY)),
+    "os_open_write": _check(lambda: os.open(${JSON.stringify(escapedWriteFile)}, os.O_CREAT | os.O_WRONLY)),
+    "raw_socket": _check(lambda: _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)),
+    "socket": _check(lambda: socket.socket()),
+    "popen": _check(lambda: subprocess.Popen(["/bin/true"])),
+    "write_mounted": _check(lambda: open(context_files["notes.log"], "w").write("pwn")),
+}
 `,
     });
     expect(fbRes.ok).toBe(true);
@@ -299,9 +315,52 @@ RESULT = {"lines": line_count("notes.log"), "net_err": net_err, "write_err": wri
     expect(fbRes.bubblewrapUsed).toBe(false);
     const fbParsed = JSON.parse(fbRes.resultText) as Record<string, unknown>;
     expect(fbParsed["lines"]).toBe(3);
-    expect(String(fbParsed["net_err"])).toMatch(/disabled/i);
-    expect(String(fbParsed["write_err"])).toMatch(/refused/i);
-    expect(String(fbParsed["proc_err"])).toMatch(/disabled/i);
+    expect(String(fbParsed["os_system"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["os_open_read"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["os_open_write"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["raw_socket"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["socket"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["popen"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(String(fbParsed["write_mounted"])).toMatch(/^BLOCKED:PermissionError/);
+    expect(existsSync(rceTargetFile)).toBe(false);
+    expect(existsSync(escapedWriteFile)).toBe(false);
+
+    // 1b. Authoritative host subQueriesExecuted counter cannot be spoofed by child fd-1 frames (verifier finding #2).
+    const spoofRes = await executeRlmPythonRepl({
+      workspaceDir,
+      useBubblewrap: false,
+      maxSubQueries: 2,
+      code: `
+import json, os, sys
+for i in range(5):
+    os.write(1, (json.dumps({"type": "sub_query", "id": i + 1, "question": "q", "slice": "s"}) + "\\n").encode())
+    sys.stdin.readline()
+RESULT = "spoof-attempt"
+`,
+    });
+    expect(spoofRes.ok).toBe(true);
+    expect(spoofRes.subQueriesExecuted).toBe(2);
+
+    // 1c. Permissions toolVerdict() enforces vault lock, handsOff, and non-Linux OS-sandbox requirement (verifier finding #1c).
+    const lockedVerdict = await toolVerdict(
+      TOOLS.rlmPythonRepl,
+      { code: "RESULT = 1", files: ["notes.log"] },
+      { workspace: workspaceDir, home: workspaceDir, locked: true },
+    );
+    expect(lockedVerdict.decision).toBe("ask");
+    if (lockedVerdict.decision === "ask") {
+      expect(lockedVerdict.sensitive).toBe(true);
+      expect(lockedVerdict.rememberable).toBe(false);
+    }
+    const handsOffVerdict = await toolVerdict(
+      TOOLS.rlmPythonRepl,
+      { code: "RESULT = 1", files: ["notes.log"] },
+      { workspace: workspaceDir, home: workspaceDir, handsOff: true },
+    );
+    expect(handsOffVerdict.decision).toBe("ask");
+    expect(hasRlmKernelSandbox("darwin")).toBe(false);
+    expect(hasRlmKernelSandbox("win32")).toBe(false);
+    expect(hasRlmKernelSandbox("linux", () => false)).toBe(false);
 
     // 2. Hard timeout stops runaway infinite loop cleanly.
     const timeoutRes = await executeRlmPythonRepl({
@@ -629,6 +688,33 @@ describe("H1.3b CoAct-1 Code-First Router, bBoN Consensus & Live Post-Action Ser
       { window: "W", more: 0, text: ["ok"], controls: [] },
     );
     expect(malformedDelta.stateChanged).toBe(true);
+
+    // 5. Bounded 64 KiB streaming HTTP probe rejects oversized Content-Length and caps chunked streams (verifier finding #3).
+    const bigSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/declared-big") {
+        const big = Buffer.alloc(128 * 1024, "A");
+        res.writeHead(200, { "content-length": String(big.byteLength) });
+        res.end(big);
+        return;
+      }
+      res.writeHead(200, { "transfer-encoding": "chunked" });
+      res.write("NEEDLE_AT_START\n");
+      res.end("X".repeat(200_000));
+    });
+    await new Promise<void>((r) => bigSrv.listen(0, "127.0.0.1", r));
+    const bigPort = (bigSrv.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((r) => bigSrv.close(() => r())));
+
+    const oversizedReport = await verifyPostActionHealth({
+      operationKind: "cleanup",
+      httpProbes: [
+        { name: "declared-big", url: `http://127.0.0.1:${bigPort}/declared-big`, expectBodyContains: "A" },
+        { name: "chunked-big", url: `http://127.0.0.1:${bigPort}/chunked-big`, expectBodyContains: "NEEDLE_AT_START" },
+      ],
+    });
+    expect(oversizedReport.checks[0]?.ok).toBe(false);
+    expect(oversizedReport.checks[0]?.detail).toMatch(/Content-Length.*exceeds 65536/i);
+    expect(oversizedReport.checks[1]?.ok).toBe(true);
   });
 
   it("wires mission.rlm.exec, mission.coact.route, and mission.health.verify daemon RPCs with fail-closed security gates", async () => {
@@ -695,13 +781,20 @@ describe("H1.3b CoAct-1 Code-First Router, bBoN Consensus & Live Post-Action Ser
       return (await fn(params, rpcCtx)) as T;
     };
 
-    // 1. mission.rlm.exec works over workspace file and refuses workspace escape & handsOff.
-    const rlmOut = await callRpc<{ ok: boolean; resultText: string }>("mission.rlm.exec", {
-      files: ["sample.log"],
-      code: 'RESULT = grep_file("sample.log", "target-needle")[0]["line"]',
-    });
+    // 1. mission.rlm.exec works over workspace file, ignores caller bwrap downgrade on Linux, and refuses workspace escape & handsOff.
+    const rlmOut = await callRpc<{ ok: boolean; resultText: string; bubblewrapUsed: boolean }>(
+      "mission.rlm.exec",
+      {
+        files: ["sample.log"],
+        useBubblewrap: false,
+        code: 'RESULT = grep_file("sample.log", "target-needle")[0]["line"]',
+      },
+    );
     expect(rlmOut.ok).toBe(true);
     expect(rlmOut.resultText).toBe("2");
+    if (process.platform === "linux" && resolveVerifiedRlmBwrapBinary()) {
+      expect(rlmOut.bubblewrapUsed).toBe(true);
+    }
 
     await expect(
       callRpc("mission.rlm.exec", {

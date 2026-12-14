@@ -732,6 +732,43 @@ async function runTcpLoopbackProbe(
   });
 }
 
+export const MAX_HEALTH_PROBE_BODY_BYTES = 65_536;
+
+async function readBoundedProbeBody(resp: Response, maxBytes: number): Promise<string> {
+  if (!resp.body) {
+    const raw = await resp.text();
+    return raw.slice(0, maxBytes);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength <= remaining) {
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      } else {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        break;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+}
+
 async function runHttpLoopbackProbe(
   probe: LoopbackHttpHealthProbe,
   fetchImpl: typeof fetch,
@@ -758,9 +795,25 @@ async function runHttpLoopbackProbe(
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const bodyText = probe.expectBodyContains
-      ? (await resp.text()).slice(0, 65_536)
-      : "";
+    const contentLengthHeader = resp.headers?.get?.("content-length");
+    const declaredLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : Number.NaN;
+    let bodyText = "";
+    if (probe.expectBodyContains) {
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_HEALTH_PROBE_BODY_BYTES) {
+        await resp.body?.cancel().catch(() => undefined);
+        return {
+          kind: "http",
+          name: probe.name,
+          ok: false,
+          statusCode: resp.status,
+          latencyMs: Math.max(0, Date.now() - started),
+          detail: `HTTP ${resp.status} Content-Length (${declaredLength}) exceeds ${MAX_HEALTH_PROBE_BODY_BYTES}-byte health probe cap.`,
+        };
+      }
+      bodyText = await readBoundedProbeBody(resp, MAX_HEALTH_PROBE_BODY_BYTES);
+    } else {
+      await resp.body?.cancel().catch(() => undefined);
+    }
     const statusOk = resp.status >= minStatus && resp.status <= maxStatus;
     const bodyOk = !probe.expectBodyContains || bodyText.includes(probe.expectBodyContains);
     const ok = statusOk && bodyOk;
