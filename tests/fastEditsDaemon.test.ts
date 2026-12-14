@@ -595,4 +595,29 @@ describe("the daemon holds one fast memory for every route", () => {
     },
     testLimit(30_000),
   );
+
+  it(
+    "an attached desktop's fast command clears the memory, except in dry-run mode",
+    async () => {
+      const r = await startDaemon();
+      await setTimer(r, SET_PASTA);
+      const brain = r.daemon.getBrain();
+      if (!brain) throw new Error("expected the daemon's brain");
+      // Talking over her interrupts her turn, which is no fast command: the binding stays.
+      await r.client.call("chat.interrupt");
+      expect(r.followUps.binding()?.label).toBe("pasta");
+
+      brain.setDryRunMode(true);
+      expect(await r.client.call("voice.clearFollowUps")).toEqual({ ok: true });
+      expect(r.followUps.binding()?.label).toBe("pasta");
+      brain.setDryRunMode(false);
+
+      expect(await r.client.call("voice.clearFollowUps")).toEqual({ ok: true });
+      expect(r.followUps.isLive()).toBe(false);
+      const said = await r.send({ text: FIFTEEN, spoken: true });
+      expect(said.reply).not.toBe(CHANGED_TO_15);
+      expect(named(r, "pasta")?.durationMs).toBe(10 * MINUTE);
+    },
+    testLimit(30_000),
+  );
 });

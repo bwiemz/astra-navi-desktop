@@ -1557,6 +1557,9 @@ const voice = createVoiceController({
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
   fastFollowUps: () => daemon?.getFastFollowUps() ?? null,
+  clearAttachedFollowUps: () => {
+    void attachedClient?.clearFollowUps().catch(() => undefined);
+  },
   missionInbox: () => daemon?.getMissionInbox() ?? null,
   stopAttachedTask: (actionCtx) => {
     const remote = attachedClient;

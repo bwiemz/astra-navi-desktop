@@ -649,6 +649,12 @@ export interface VoiceControllerDeps {
    * Embedded it is her daemon's own; attached it is null, and the daemon reads its own.
    */
   fastFollowUps?: FastFollowUps | (() => FastFollowUps | null);
+  /**
+   * Attached: a fast command was carried out here (a stop is this desktop's), so her daemon's
+   * fast memory drops what it held, as it does for one carried out in her own process: "never
+   * mind" ends her "which one?". Not called for a preview.
+   */
+  clearAttachedFollowUps?: () => void;
   /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
   /**
@@ -1633,6 +1639,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       } else {
         deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
+        // Attached, this desktop holds no fast memory: her daemon's must hear of it too.
+        if (isAttached && !isDryRun) deps.clearAttachedFollowUps?.();
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
       }

@@ -360,8 +360,12 @@ interface AttachedDesktop {
   forwarded: Forwarded[];
   /** Locks or unlocks this PC, and tells her daemon as index.ts does while attached. */
   setPcLocked(locked: boolean): Promise<void>;
+  /** Whether an approval waits for his answer on this PC. */
+  setPendingApproval(pending: boolean): void;
   /** The reply to the `index`-th forwarded utterance. */
   answerTo(index: number): Promise<string>;
+  /** Resolves once the daemon has taken every fast-memory clear this desktop sent it so far. */
+  cleared(): Promise<void>;
 }
 
 /**
@@ -389,7 +393,7 @@ async function attachedDesktop(): Promise<AttachedDesktop> {
     tokenFile,
     skipBackgroundTimers: true,
     encryptionPassphrase: "fast-edits-voice-test-passphrase",
-    // A model request would be a turn that reached her brain; none should.
+    // A model request is a turn that reached her brain; only words no fast command took make one.
     fetchImpl: async (_input, init) => {
       modelRequests.push(typeof init?.body === "string" ? init.body : "");
       return new Response("no model in this test", { status: 503 });
@@ -398,6 +402,18 @@ async function attachedDesktop(): Promise<AttachedDesktop> {
   // Stopping the daemon flushes its voice timers before the temp home goes.
   cleanups.push(() => daemon.stop());
   await daemon.start();
+  // Her brain asks the loopback model above, so a turn that reaches it ends there, offline.
+  await daemon.getConfigStore().update({
+    inference: {
+      provider: "openai-compatible",
+      preset: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "test-model",
+      apiKey: "",
+    },
+  });
+  await daemon.getEngine()?.setInferenceBackend(daemon.getConfigStore().value.inference);
+  daemon.syncRoutingAndOfflineFromConfig();
   const timers = daemon.getFastVoiceTimers();
   const followUps = daemon.getFastFollowUps();
   if (!timers || !followUps) throw new Error("expected the daemon's timers and fast memory");
@@ -407,13 +423,28 @@ async function attachedDesktop(): Promise<AttachedDesktop> {
   cleanups.push(() => attached.detach());
   await attached.connectAndVerify();
   let pcLocked = false;
+  let pendingApproval = false;
   const forwarded: Forwarded[] = [];
+  const clears: Promise<unknown>[] = [];
   const voice = await listeningVoice({
     brain: () => null,
     isAttachedToDaemon: () => true,
     fastVoiceTimers: () => null,
     fastFollowUps: () => null,
     isScreenLocked: () => pcLocked,
+    hasPendingApproval: () => pendingApproval,
+    // As index.ts asks her daemon to stop its task when "stop" is carried out here.
+    stopAttachedTask: (actionCtx) =>
+      attached.actMissionInbox(
+        { action: "stop" },
+        actionCtx.source ? { source: actionCtx.source } : {},
+      ),
+    // As index.ts tells her daemon that a fast command was carried out here.
+    clearAttachedFollowUps: () => {
+      const call = attached.clearFollowUps();
+      call.catch(() => undefined);
+      clears.push(call);
+    },
     // As index.ts sends his spoken words to the daemon while attached.
     onSpokenSend: (text, options) => {
       const events: DaemonIpcEvent[] = [];
@@ -444,12 +475,27 @@ async function attachedDesktop(): Promise<AttachedDesktop> {
       pcLocked = locked;
       await attached.call("screenLock.set", { locked });
     },
+    setPendingApproval: (pending) => {
+      pendingApproval = pending;
+    },
     answerTo: async (index) => {
       const sent = forwarded[index];
       if (!sent) throw new Error(`expected utterance ${index} to reach the daemon`);
       return (await sent.answer).reply;
     },
+    cleared: async () => {
+      await Promise.all(clears);
+    },
   };
+}
+
+/** Waits until her daemon is done with forwarded words, however their turn ended. */
+async function settled(sent: Forwarded | undefined): Promise<void> {
+  if (!sent) throw new Error("expected the words to reach her daemon");
+  await sent.answer.then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 /** The earcons a forwarded utterance's stream carried, in order. */
@@ -562,6 +608,94 @@ describe("attached, the desktop holds no fast memory: her daemon reads its own",
         Buffer.from(audio.pcm16le, "base64").byteLength / 2,
       );
       expect(d.modelRequests).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "attached: never mind drops her open question, so a name said after it cancels nothing",
+    async () => {
+      const d = await attachedDesktop();
+      const { voice: v, timers, followUps, forwarded } = d;
+      timers.setTimer(10 * MINUTE, "pasta");
+      timers.setTimer(20 * MINUTE, "tea");
+      const before = timers.listActive();
+
+      expect(await v.say("cancel the timer")).toEqual({ type: "heard", text: "cancel the timer" });
+      expect(await d.answerTo(0)).toBe(
+        "2 timers are running: pasta and tea. Which one do you mean?",
+      );
+      expect(followUps.question()).not.toBeNull();
+
+      // A stop is this desktop's to carry out: answered here, never forwarded as words.
+      expect(await v.say("never mind")).toEqual({
+        type: "heard",
+        text: "never mind",
+        noReply: true,
+      });
+      expect(forwarded).toHaveLength(1);
+      await d.cleared();
+      expect(followUps.isLive()).toBe(false);
+
+      // Within the minute, "pasta" is no answer any more: it goes on as words, and no timer goes.
+      expect(await v.say("pasta")).toEqual({ type: "heard", text: "pasta" });
+      expect(forwarded[1]?.text).toBe("pasta");
+      await settled(forwarded[1]);
+      expect(timers.listActive()).toEqual(before);
+      expect(d.modelRequests.some((body) => body.includes("pasta"))).toBe(true);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "attached: a stop said here drops the binding, on a locked PC and with an approval waiting too",
+    async () => {
+      const d = await attachedDesktop();
+      const { voice: v, timers, followUps, forwarded } = d;
+      expect(await v.say(SET_PASTA)).toEqual({ type: "heard", text: SET_PASTA });
+      await d.answerTo(0);
+      const [pasta] = timers.listActive();
+      if (!pasta) throw new Error(`expected "${SET_PASTA}" to set a timer`);
+      expect(followUps.binding()?.timerId).toBe(pasta.id);
+
+      expect(await v.say("stop")).toEqual({ type: "heard", text: "stop", noReply: true });
+      await d.cleared();
+      expect(followUps.isLive()).toBe(false);
+      // So the bare edit after it is words for the brain, and the timer stays as it was.
+      expect(await v.say(FIFTEEN)).toEqual({ type: "heard", text: FIFTEEN });
+      expect(forwarded[1]?.text).toBe(FIFTEEN);
+      await settled(forwarded[1]);
+      expect(timers.listActive().map((t) => [t.id, t.durationMs])).toEqual([
+        [pasta.id, 10 * MINUTE],
+      ]);
+      expect(d.modelRequests.some((body) => body.includes(FIFTEEN))).toBe(true);
+
+      // On a locked PC, or with an approval waiting, the desktop asks her daemon to stop nothing
+      // and interrupts no turn there; the stop still ends what her fast memory held.
+      const binding = {
+        timerId: pasta.id,
+        label: "pasta",
+        action: "set" as const,
+        durationMs: 10 * MINUTE,
+        unit: "m" as const,
+      };
+      await d.setPcLocked(true);
+      followUps.bind(binding);
+      expect(await v.say("stop")).toEqual({ type: "heard", text: "stop", noReply: true });
+      await d.cleared();
+      expect(followUps.isLive()).toBe(false);
+      await d.setPcLocked(false);
+
+      d.setPendingApproval(true);
+      followUps.bind(binding);
+      expect(await v.say("never mind")).toEqual({
+        type: "heard",
+        text: "never mind",
+        noReply: true,
+      });
+      await d.cleared();
+      expect(followUps.isLive()).toBe(false);
+      expect(forwarded).toHaveLength(2);
     },
     testLimit(30_000),
   );

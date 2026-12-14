@@ -382,6 +382,13 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           ...(result.dryRun ? { dryRun: true } : {}),
         };
       },
+      // An attached desktop carried out a fast command itself (a stop is the desktop's, and on a
+      // locked PC or with an approval waiting it reaches no other route here): the memory drops
+      // what it held, as it does for a command carried out here. A preview changes nothing.
+      "voice.clearFollowUps": () => {
+        if (deps.getBrain()?.isDryRunMode() !== true) deps.getFastFollowUps()?.clear();
+        return { ok: true };
+      },
     };
   }
 
