@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -359,6 +359,102 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(shouldAbstainMemoryRecall(0.12)).toBe(true);
     expect(shouldAbstainMemoryRecall(null)).toBe(true);
     expect(shouldAbstainMemoryRecall(0.62)).toBe(false);
+  });
+
+  it("counts today's date as said only when it is passed, in each way an episode note writes it, and only today's", () => {
+    const today = new Date(2026, 11, 14, 15, 0);
+    const said = "We played chess together tonight.";
+    const todays = [
+      "Played chess together on 2026-12-14",
+      "Played chess together on December 14, 2026",
+      "Played chess together, Dec 14",
+      "Played chess together on 14 December 2026",
+      "Played chess together on the 14th of December",
+      "Played chess together on 12/14/2026",
+      "Played chess together on 14/12",
+      "2026年12月14日 played chess together",
+    ];
+    for (const note of todays) {
+      expect(verifyMemoryWriteEntailment(note, said, { today }).missingNumbers, note).toEqual([]);
+      expect(verifyMemoryWriteEntailment(note, said, { today }).entailed, note).toBe(true);
+      // Without the date passed (the overnight memory pass), the date is a number he never said.
+      // "14th" was never read as a number by this check, so that one passes either way.
+      if (!note.includes("14th")) {
+        expect(verifyMemoryWriteEntailment(note, said).missingNumbers.length, note).toBeGreaterThan(
+          0,
+        );
+      }
+    }
+    const notToday = [
+      "Played chess together on 2026-12-13",
+      "Played chess together on December 14, 2025",
+      "Played chess together on 12/15",
+    ];
+    for (const note of notToday) {
+      expect(
+        verifyMemoryWriteEntailment(note, said, { today }).missingNumbers.length,
+        note,
+      ).toBeGreaterThan(0);
+    }
+    // Today's date never covers another number in the same note.
+    expect(
+      verifyMemoryWriteEntailment("Played chess together on 2026-12-14 for 3 hours", said, {
+        today,
+      }).missingNumbers,
+    ).toEqual(["3"]);
+  });
+
+  it("matches a number he said in words to its digits, as whole words only", () => {
+    const said = "I have three monitors and twenty-five plugins, and someone left.";
+    expect(
+      verifyMemoryWriteEntailment("Has 3 monitors and 25 plugins", said).missingNumbers,
+    ).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", said).missingNumbers).toEqual(["4"]);
+    // The "one" inside "someone" is not "1".
+    expect(verifyMemoryWriteEntailment("1 person left", said).missingNumbers).toEqual(["1"]);
+    expect(
+      verifyMemoryWriteEntailment("Has 25 plugins", "twenty five plugins").missingNumbers,
+    ).toEqual([]);
+  });
+
+  it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 11, 14, 15, 0));
+    const dir = await mkdtemp(join(tmpdir(), "astra-runtime-truth-date-"));
+    try {
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+      const host: ToolHost = {
+        policy: () => ({ workspace: dir, home: dir }),
+        memory,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        step: () => 1,
+        ask: async () => true,
+        audit: () => undefined,
+        turnEvidenceText: () => "That was a fun game of chess we played together tonight.",
+      };
+      const rememberTool = createTools(host)[TOOLS.remember];
+      if (!rememberTool) throw new Error("Expected the remember tool");
+      const dated = await rememberTool.handler({
+        kind: "episode",
+        text: "Played a game of chess together on 2026-12-14",
+      } as never);
+      expect(String(dated)).toMatch(/^Saved/);
+      const otherDay = await rememberTool.handler({
+        kind: "episode",
+        text: "Played a game of chess together on 2026-12-11",
+      } as never);
+      expect(String(otherDay)).toMatch(/write-time memory entailment check rejected/i);
+      expect(memory.all().some((m) => m.text.includes("2026-12-11"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("enforces live CARE pre-exec on run_command, emits tool-receipts from Brain, runs 0-tool CpuSpanVerifier + verifyAsync, and gates remember via write-time entailment", async () => {
