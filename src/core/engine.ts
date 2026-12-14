@@ -3282,11 +3282,10 @@ export class LocalEngine {
     try {
       const first = await Promise.race([load.then(() => "loaded" as const), aborted]);
       if (first === "loaded") return;
+      if (stopping) await load.catch(() => undefined);
     } finally {
       signal.removeEventListener("abort", onAbort);
-    }
-    if (stopping) {
-      await load.catch(() => undefined);
+      // Also when the load finished in the same moment it was told to stop.
       if (this.stoppedLoad === load) this.stoppedLoad = null;
     }
     throw new Error(REPAIR_LOAD_STOPPED);
@@ -3564,6 +3563,9 @@ export class LocalEngine {
       await mkdir(options.modelsDir, { recursive: true });
       const total = chosen.download.sizeBytes;
       const disk = await probeDiskSpace(options.modelsDir, total);
+      // A stop that came before there was a download to stop: never start one. From here to the
+      // controller below nothing waits, so a later stop finds it.
+      if (stop?.aborted) throw new Error(REPAIR_LOAD_STOPPED);
       options.onStatus({
         stage: "downloading",
         label: chosen.label,

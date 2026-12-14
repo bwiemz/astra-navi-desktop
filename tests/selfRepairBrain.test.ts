@@ -149,14 +149,22 @@ vi.mock("node-llama-cpp", () => ({
 }));
 
 /** Which catalog files count as downloaded, by path, without writing gigabytes. */
-const disk = vi.hoisted(() => ({ onDisk: new Set<string>() }));
+const disk = vi.hoisted(() => ({
+  onDisk: new Set<string>(),
+  /** When set, the check waits on it, after calling `checking`: a load held before its download. */
+  gate: null as Promise<void> | null,
+  checking: null as (() => void) | null,
+}));
 
 vi.mock("../src/core/models.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof models>();
   return {
     ...actual,
-    isDownloaded: async (model: ResolvedModel): Promise<boolean> =>
-      disk.onDisk.has(model.path) || (await actual.isDownloaded(model)),
+    isDownloaded: async (model: ResolvedModel): Promise<boolean> => {
+      disk.checking?.();
+      if (disk.gate) await disk.gate;
+      return disk.onDisk.has(model.path) || (await actual.isDownloaded(model));
+    },
   };
 });
 
@@ -230,6 +238,8 @@ afterEach(async () => {
   llm.state.prompts = [];
   llm.FakeChatSession.made = [];
   disk.onDisk.clear();
+  disk.gate = null;
+  disk.checking = null;
   hashing.gate = null;
   hashing.started = null;
   vi.restoreAllMocks();
@@ -767,6 +777,27 @@ describe("LocalEngine.repairReload when its time runs out", () => {
     const state = engine.downloadState();
     expect(state.state).toBe("error");
     expect(state.error).toMatch(/picks up where it left off/);
+    expect(llm.state.loads).toHaveLength(0);
+  });
+
+  it("told to stop before its download begins, never starts the download", async () => {
+    const { engine } = await makeEngine({ choice: "standard" });
+    dl.hold = true;
+    let release: () => void = () => undefined;
+    disk.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const checking = new Promise<void>((resolve) => {
+      disk.checking = resolve;
+    });
+    const limit = new AbortController();
+    const reload = engine.repairReload(limit.signal);
+    await checking;
+    limit.abort();
+    release();
+    await expect(reload).rejects.toThrow(/time for it ran out/);
+    expect(dl.signals).toHaveLength(0);
+    expect(engine.downloadPaused).toBe(false);
     expect(llm.state.loads).toHaveLength(0);
   });
 });
