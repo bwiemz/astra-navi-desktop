@@ -49,6 +49,8 @@ const CURSOR_POLL_MS = 45;
 const LAYOUT_POLL_IDLE_MS = 360;
 const LAYOUT_POLL_CARRY_MS = 110;
 const CARRY_BOOST_WINDOW_MS = 900;
+/** RB67: how long a resize on a bridge that anchors in the compositor waits for its report. */
+const STAGE_REPORT_TIMEOUT_MS = 250;
 
 export interface PerchGateState {
   enabled: boolean;
@@ -140,8 +142,25 @@ export interface PerchBridgeLike {
   sendMove(x: number, y: number): void;
   sendRestore(x: number, y: number): void;
   sendPoll?(): void;
+  /**
+   * RB67: only on a bridge that keeps her corner inside the compositor when her window's size
+   * changes (the KWin perch script). Tells it which corner to keep: top-right or bottom-right.
+   */
+  sendAnchor?(edge: StageAnchor): void;
   setCompanionLayer?(keepAbove: boolean, skipTaskbar: boolean): Promise<boolean>;
   stop(restoreTo?: { x: number; y: number } | null): Promise<void>;
+}
+
+type AnchoringBridge = PerchBridgeLike & { sendAnchor(edge: StageAnchor): void };
+
+/** RB67: "this bridge anchors in the compositor" means it has `sendAnchor`. */
+function anchorsInCompositor(bridge: PerchBridgeLike): bridge is AnchoringBridge {
+  return typeof bridge.sendAnchor === "function";
+}
+
+/** A compositor's size for her window, within a pixel of a size asked for (scaling may round). */
+function hasStageSize(rect: PerchRect, size: { width: number; height: number }): boolean {
+  return Math.abs(rect.width - size.width) <= 1 && Math.abs(rect.height - size.height) <= 1;
 }
 
 export interface WindowPerchControllerOptions {
@@ -401,6 +420,14 @@ export class WindowPerchController {
   private lastStageSize: { width: number; height: number } | null = null;
   /** RB45: the edge of her window her body is drawn at, as her last resize said. */
   private stageAnchor: StageAnchor = "bottom";
+  /** RB67: the corner last sent to an anchoring bridge; null when each bridge session starts. */
+  private sentAnchorEdge: StageAnchor | null = null;
+  /** RB67: the size her window was resized to on an anchoring bridge, until KWin reports it. */
+  private awaitedStageSize: { width: number; height: number } | null = null;
+  private awaitedStageDeadlineMs = 0;
+  private stageReportTimer: ReturnType<typeof setTimeout> | null = null;
+  /** RB67: KWin's report already put her at her new size; the next step must not re-anchor her. */
+  private stageAnchoredByCompositor = false;
   private lastStepAtMs = 0;
   private lastCarryAtMs = -Infinity;
 
@@ -525,17 +552,77 @@ export class WindowPerchController {
    * <-> expanded 440x820 <-> log 760x820) so bottom-right character anchoring updates immediately
    * without waiting for a delayed compositor event or spring bounce. `anchor` is the edge her body
    * is drawn at (RB45): "top" while her balloon opens below her at a visit, else "bottom".
+   * RB67: on a bridge that anchors in the compositor (KWin), the compositor keeps her corner, so
+   * nothing steps until it reports the new size (see `beforeStageResize`).
    */
   notifyStageSize(size: { width: number; height: number }, anchor: StageAnchor = "bottom"): void {
     if (this.disposed) return;
     this.stageAnchor = anchor;
     const width = Math.max(120, Math.round(size.width));
     const height = Math.max(160, Math.round(size.height));
-    if (this.kwinCompanionRect) {
+    if (this.anchoringBridge()) {
+      // RB67: the new size lands a frame or more from now, and KWin keeps her corner when it does.
+      // A move sent now would land first, at the old size: wait for KWin to say where she is.
+      this.awaitStageReport({ width, height });
+    } else if (this.kwinCompanionRect) {
       this.kwinCompanionRect = { ...this.kwinCompanionRect, width, height };
     }
     if (this.isActive()) {
       this.stepNow(this.now());
+    }
+  }
+
+  /**
+   * RB67: called just before her window is resized. On a bridge that keeps her corner inside the
+   * compositor, tells it which corner to keep ("top": top-right, "bottom": bottom-right), so KWin
+   * re-places her in the same tick the new size lands. Sent once per change of corner.
+   */
+  beforeStageResize(anchor: StageAnchor): void {
+    if (this.disposed) return;
+    const bridge = this.anchoringBridge();
+    if (!bridge) return;
+    const edge: StageAnchor = anchor === "top" ? "top" : "bottom";
+    if (edge === this.sentAnchorEdge) return;
+    bridge.sendAnchor(edge);
+    this.sentAnchorEdge = edge;
+  }
+
+  /** RB67: the running bridge when it keeps her corner inside the compositor, else null. */
+  private anchoringBridge(): AnchoringBridge | null {
+    const bridge = this.kwinBridge;
+    return bridge?.running === true && anchorsInCompositor(bridge) ? bridge : null;
+  }
+
+  /** RB67: steps nothing until KWin reports her at `size`, or until the deadline. */
+  private awaitStageReport(size: { width: number; height: number }): void {
+    this.awaitedStageSize = { ...size };
+    this.awaitedStageDeadlineMs = this.now() + STAGE_REPORT_TIMEOUT_MS;
+    if (this.stageReportTimer !== null) clearTimeout(this.stageReportTimer);
+    this.stageReportTimer = setTimeout(() => {
+      this.stageReportTimer = null;
+      this.stepNow(this.now());
+    }, STAGE_REPORT_TIMEOUT_MS);
+    this.stageReportTimer.unref();
+  }
+
+  private endStageReportWait(): void {
+    this.awaitedStageSize = null;
+    if (this.stageReportTimer !== null) {
+      clearTimeout(this.stageReportTimer);
+      this.stageReportTimer = null;
+    }
+  }
+
+  /**
+   * RB67: stops waiting without KWin's report and takes the size as asked for, as on a bridge
+   * that cannot anchor: the next step re-anchors her and moves her, so she can never be stuck.
+   */
+  private abandonStageReportWait(): void {
+    const awaited = this.awaitedStageSize;
+    if (!awaited) return;
+    this.endStageReportWait();
+    if (this.kwinCompanionRect) {
+      this.kwinCompanionRect = { ...this.kwinCompanionRect, ...awaited };
     }
   }
 
@@ -798,6 +885,15 @@ export class WindowPerchController {
       if (!this.lastAppliedRect || event.type === "companion") {
         this.lastAppliedRect = { ...event.companionRect };
       }
+      if (this.awaitedStageSize && hasStageSize(event.companionRect, this.awaitedStageSize)) {
+        // RB67: her new size has landed and KWin kept her corner: go on from exactly there.
+        this.endStageReportWait();
+        this.lastAppliedRect = { ...event.companionRect };
+        this.engine.seedPosition(event.companionRect);
+        this.stageAnchoredByCompositor = true;
+        // The wait held her still: the next step is at most one frame, not a leap over the wait.
+        this.lastStepAtMs = Math.max(this.lastStepAtMs, this.now() - VISIT_ANIMATION_INTERVAL_MS);
+      }
     }
 
     if (event.cursor) {
@@ -902,6 +998,18 @@ export class WindowPerchController {
       return this.getTelemetry();
     }
 
+    // RB67: her resize has not landed yet, and KWin will place her when it does. Nothing steps or
+    // moves until it reports; the report steps her again, or the deadline's timer does.
+    if (this.awaitedStageSize !== null) {
+      if (nowMs < this.awaitedStageDeadlineMs) {
+        this.stopAnimTimer();
+        return this.getTelemetry();
+      }
+      // No report: re-anchor and move her as on any other bridge, from one frame back.
+      this.abandonStageReportWait();
+      this.lastStepAtMs = Math.max(this.lastStepAtMs, nowMs - VISIT_ANIMATION_INTERVAL_MS);
+    }
+
     const displays = this.currentDisplays();
     const stageBounds = this.currentStageBounds();
     const stageSize = stageBounds
@@ -953,11 +1061,16 @@ export class WindowPerchController {
       (this.lastStageSize.width !== stageSize.width ||
         this.lastStageSize.height !== stageSize.height);
     this.lastStageSize = { width: stageSize.width, height: stageSize.height };
+    const anchoredByCompositor = this.stageAnchoredByCompositor;
+    this.stageAnchoredByCompositor = false;
     if (stageSizeChanged && this.visitMotion && this.lastAppliedRect) {
       // Mid-trip the target is the destination: keep her where she is and let the spring go on.
-      const corner = this.stageAnchor === "top" ? "top-right" : "bottom-right";
-      const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, corner);
-      this.engine.seedPosition(here);
+      // RB67: after KWin's report she is already seeded where KWin kept her corner.
+      if (!anchoredByCompositor) {
+        const corner = this.stageAnchor === "top" ? "top-right" : "bottom-right";
+        const here = this.reanchoredAt(this.lastAppliedRect, stageSize, displays, corner);
+        this.engine.seedPosition(here);
+      }
     } else if (stageSizeChanged) {
       const snapped = this.engine.computeTarget({
         displays,
@@ -1107,6 +1220,7 @@ export class WindowPerchController {
     this.disposed = true;
     this.gate.enabled = false;
     this.stopTimers();
+    this.endStageReportWait();
     this.setDodgePassThrough(false);
     if (this.kwinStarting) {
       await this.kwinStarting.catch(() => undefined);
@@ -1391,6 +1505,8 @@ export class WindowPerchController {
 
   private handleGlobalPause(reason: Exclude<PerchPauseReason, null>): void {
     const travelOnly = !this.gate.enabled && this.isActive();
+    // A restore home is computed at the size she was resized to.
+    this.abandonStageReportWait();
     this.clearVisit();
     this.stopPollingTimers();
     this.setDodgePassThrough(false);
@@ -1495,6 +1611,8 @@ export class WindowPerchController {
     }
 
     this.kwinBridge = bridge;
+    // RB67: a new script keeps its own default corner until told otherwise.
+    this.sentAnchorEdge = null;
     this.kwinStarting = bridge
       .start()
       .then((ok) => {
@@ -1541,6 +1659,9 @@ export class WindowPerchController {
   ): Promise<void> {
     const moveHome = opts.moveHome !== false;
     const session = this.travelSession;
+    // The restore is computed at the size she was resized to; the bridge's report will not come.
+    this.abandonStageReportWait();
+    this.stageAnchoredByCompositor = false;
     this.clearVisit();
     this.stopTimers();
     this.setDodgePassThrough(false);
@@ -1559,6 +1680,8 @@ export class WindowPerchController {
       if (this.kwinStarting) await this.kwinStarting.catch(() => undefined);
       const bridge = this.kwinBridge;
       this.kwinBridge = null;
+      // RB67: the next session's script starts with its own default corner.
+      this.sentAnchorEdge = null;
       const isKwin = this.compositorBackend === "kwin-wayland";
       const stopping = (async () => {
         if (bridge) {
