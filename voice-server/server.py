@@ -22,21 +22,53 @@ from typing import Any, BinaryIO
 
 import numpy as np
 import torch
+from huggingface_hub import constants as hub_constants
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from qwen_tts import Qwen3TTSModel
 
 PROTOCOL_FD = 3
 MAX_TEXT_CHARS = 600
 
 
-def load_model(name: str) -> tuple[Any, str]:
-    """Loads the model on the graphics card when there is one, otherwise on the processor."""
+def load_from(folder: str) -> tuple[Any, str]:
+    """Loads the model from a folder on this computer: on the graphics card when there is
+    one, otherwise on the processor. Nothing is asked of the network."""
     if torch.cuda.is_available():
         return Qwen3TTSModel.from_pretrained(
-            name, device_map="cuda:0", dtype=torch.bfloat16
+            folder, device_map="cuda:0", dtype=torch.bfloat16, local_files_only=True
         ), "cuda"
     return Qwen3TTSModel.from_pretrained(
-        name, device_map="cpu", dtype=torch.float32
+        folder, device_map="cpu", dtype=torch.float32, local_files_only=True
     ), "cpu"
+
+
+def load_model(name: str) -> tuple[Any, str]:
+    """Loads the model from the copy already on this computer. Only when there is none, or
+    a download stopped part-way, and the user said yes to downloading it, is it fetched.
+
+    It is always loaded by its folder, never by its Hugging Face name: given a name, the
+    tokenizer asks huggingface.co about the model at every start, which sends a request each
+    time and, with the network switched off (no download consent), fails, so she could not
+    speak at all.
+    """
+    if Path(name).is_dir():
+        return load_from(name)
+    offline = hub_constants.HF_HUB_OFFLINE
+    try:
+        folder = snapshot_download(name, local_files_only=True)
+    except LocalEntryNotFoundError:
+        if offline:
+            raise
+    else:
+        try:
+            return load_from(folder)
+        except OSError:
+            # A file is missing: a download that stopped part-way.
+            if offline:
+                raise
+    # Not here, or not all of it, and the user said yes: the only time the network is asked.
+    return load_from(snapshot_download(name))
 
 
 def send(
