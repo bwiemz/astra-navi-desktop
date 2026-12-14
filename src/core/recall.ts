@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { MEMORY_STATUS_NO_VERIFIED_RECORD, runHippoRagPpr } from "./hippoRagPpr.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   ACT_R_DECAY_LAMBDA,
@@ -79,6 +81,10 @@ export interface RelevantOptions {
   proactiveCooldownDays?: number;
   /** Optional reference epoch ms for deterministic ACT-R activation decay & cooldown checks. */
   nowMs?: number;
+  /** Optional clean episodes anchored into HippoRAG-2 passage-anchored dual-node PPR. */
+  episodes?: readonly EpisodeRecord[];
+  /** Optional calibrated HippoRAG-2 PPR floor override for `NO_VERIFIED_RECORD`. */
+  pprVerifiedFloor?: number;
 }
 
 export interface UnifiedSearchResult {
@@ -95,12 +101,20 @@ export interface RecallOptions {
   connectorManager?: MemoryConnectorManager;
 }
 
+export { MEMORY_STATUS_NO_VERIFIED_RECORD };
+
 export interface HybridRecallResult {
   results: Recalled[];
   abstained: boolean;
   abstentionReason: string | null;
   channelsUsed: string[];
   filteredOutCount: number;
+  /** HippoRAG-2 retrieval confidence verdict (`VERIFIED_RECORD` vs `NO_VERIFIED_RECORD`). */
+  verifiedRecordStatus?: "VERIFIED_RECORD" | "NO_VERIFIED_RECORD";
+  /** Emits `[MEMORY_STATUS: NO_VERIFIED_RECORD]` when recall abstains below the verified floor. */
+  statusMarker?: string | null;
+  /** Top HippoRAG-2 Passage-Anchored PPR score observed for this query. */
+  pprTopScore?: number;
 }
 
 export interface AbstentionInput {
@@ -610,6 +624,9 @@ export class Recall {
         abstentionReason: "chitchat_or_empty_query",
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore: 0,
       };
     }
 
@@ -628,6 +645,9 @@ export class Recall {
         abstentionReason: "embedder_unavailable",
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore: 0,
       };
     }
 
@@ -728,19 +748,52 @@ export class Recall {
       }
     }
 
-    // Channel 3: 1-to-2-hop entity-graph expansion over temporally valid, non-quarantined edges.
+    // Channel 3: 1-to-2-hop entity-graph expansion + HippoRAG-2 Passage-Anchored Dual-Node PPR.
     const seedEntities = this.collectSeedEntities(query, pool, directSeeds, options);
     const expansion = this.store.expandEntityGraph(seedEntities, {
       maxHops: options.maxHops ?? 2,
       asOf: options.asOf,
       namespace: options.namespace,
     });
-    const graphByFact = new Map<string, { hops: 1 | 2; weight: number }>();
+    const graphByFact = new Map<string, { hops: 1 | 2 | 3; weight: number }>();
     for (const hit of expansion.factHits) {
       if (!poolIds.has(hit.factId)) continue;
       graphByFact.set(hit.factId, { hops: hit.hops, weight: hit.weight });
     }
+    const activeEdgesForPpr = this.store.getEdges({
+      asOf: options.asOf,
+      namespace: options.namespace,
+      includeInvalidated: options.includeInvalidated,
+      includeQuarantined: options.includeQuarantined,
+      includeOutsideTainted: options.includeOutsideTainted,
+    });
+    const passageSeedWeights = new Map<string, number>();
+    for (const id of directSeeds) {
+      const semW = semanticScores.get(id) ?? 0;
+      const lexW = lexicalScores.get(id) ?? 0;
+      const w = Math.max(semW, lexW);
+      if (w > 0) passageSeedWeights.set(id, w);
+    }
+    const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, options.episodes ?? [], {
+      extraSeedEntities: seedEntities,
+      passageSeedWeights,
+      limit: Math.max(limit * 3, 12),
+      ...(options.pprVerifiedFloor !== undefined
+        ? { verifiedFloor: options.pprVerifiedFloor }
+        : {}),
+    });
+    let pprContributed = false;
+    for (const pprHit of ppr.hits) {
+      if (pprHit.sourceType !== "memory" || !poolIds.has(pprHit.sourceId)) continue;
+      const prev = graphByFact.get(pprHit.sourceId);
+      const pprWeight = Number((0.45 + 0.55 * pprHit.normalizedScore).toFixed(4));
+      if (!prev || pprWeight > prev.weight) {
+        graphByFact.set(pprHit.sourceId, { hops: pprHit.hops, weight: pprWeight });
+        pprContributed = true;
+      }
+    }
     if (graphByFact.size > 0) channelsUsed.push("entity_graph");
+    if (pprContributed) channelsUsed.push("hipporag2_ppr");
 
     // Fuse all 4 channels.
     const scored: Recalled[] = [];
@@ -806,6 +859,9 @@ export class Recall {
         abstentionReason: abstention.reason,
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore: ppr.topScore,
       };
     }
 
@@ -817,12 +873,16 @@ export class Recall {
       .filter((entry) => entry.score >= best - windowSpread || (entry.graphHops ?? 0) > 0)
       .slice(0, limit);
 
+    const abstained = results.length === 0;
     return {
       results,
-      abstained: results.length === 0,
-      abstentionReason: results.length === 0 ? "below_confidence_threshold" : null,
+      abstained,
+      abstentionReason: abstained ? "below_confidence_threshold" : null,
       channelsUsed,
       filteredOutCount,
+      verifiedRecordStatus: abstained ? "NO_VERIFIED_RECORD" : "VERIFIED_RECORD",
+      statusMarker: abstained ? MEMORY_STATUS_NO_VERIFIED_RECORD : null,
+      pprTopScore: ppr.topScore,
     };
   }
 
