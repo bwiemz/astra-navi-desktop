@@ -1,0 +1,594 @@
+/**
+ * Two output forms on the desktop voice (8B-3a). Exact text in her reply is shown in a block and
+ * not spoken: a spoken reply that was only a block says "I've written it out for you." on its own
+ * speech instead. "Read me the exact command" is answered here, without the brain, by reading the
+ * latest reply's block word for word.
+ */
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import { FastFollowUps } from "../src/core/fastFollowUps.ts";
+import { parseFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
+import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import type { ListenerOptions } from "../src/core/voice/listener.ts";
+import { readBackAsk } from "../src/core/voice/readBack.ts";
+import type { Speaker } from "../src/core/voice/speaker.ts";
+import { WRITTEN_OUT_LINE } from "../src/core/voice/speechText.ts";
+import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
+import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
+import type { BrainEvent, HoldEnd, HoldForWordsResult, VoiceEvent } from "../src/shared/ipc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+vi.mock("electron", () => ({
+  app: { getAppPath: () => process.cwd() },
+}));
+
+const WAIT = { timeout: 4_000 };
+
+/** A reply that is only a block: nothing of it is read aloud. */
+const BLOCK_ONLY = "```\nx\n```";
+const S1 = "The kettle is on.";
+const S2 = "The tea will be ready soon.";
+const S3 = "Your cup is on the desk.";
+const ASK_COMMAND = "read me the exact command";
+const ASK_ERROR = "read me the exact error";
+/** Words that go to the brain: no fast command reads them, and they ask for no exact text. */
+const READ_ME_THE_TIMER = "read me the timer";
+
+type Heard = Extract<VoiceEvent, { type: "heard" }>;
+type Mode = "embedded" | "attached";
+const MODES: Mode[] = ["embedded", "attached"];
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await Promise.resolve(fn()).catch(() => undefined);
+  }
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+interface ListenerInternals {
+  warm: () => Promise<void>;
+  options: ListenerOptions;
+}
+
+interface VoiceOptions {
+  /** Where she runs: in this process (the default), or in her daemon this desktop attaches to. */
+  mode?: Mode;
+  isScreenLocked?: () => boolean;
+}
+
+interface TwoFormsVoice {
+  controller: VoiceController;
+  speaker: Speaker;
+  listener: ListenerInternals;
+  hearing: HearingTimeline;
+  events: VoiceEvent[];
+  /** His words that reached the brain: hers here, or her daemon's when attached. */
+  reachedBrain: string[];
+  /** What the voice side told the brain's hold, in order: `hold`, then `release(how)`. */
+  holdLog: string[];
+  /** One per hold asked for: the brain's answer, still to come. */
+  holds: Deferred<HoldForWordsResult>[];
+  /** Embedded: her daemon's fast memory, as index.ts hands it over. */
+  followUps: FastFollowUps;
+  /** Attached: tells her daemon a fast command was carried out here. */
+  clearAttachedFollowUps: ReturnType<typeof vi.fn>;
+  /** Steps the clock the controller is given. */
+  advance(ms: number): void;
+  /** Holds every synthesis from now on until the returned function is called. */
+  holdSynthesis(): () => void;
+  /** Says his words and resolves with what she heard once they are routed. */
+  say(words: string): Promise<Heard>;
+}
+
+/** A listening desktop voice that speaks every reply, on a clock the test steps. */
+async function twoFormsVoice(options: VoiceOptions = {}): Promise<TwoFormsVoice> {
+  const mode = options.mode ?? "embedded";
+  const dir = await mkdtemp(join(tmpdir(), "astra-two-forms-voice-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+  const config = new ConfigStore(join(dir, "config.json"));
+  await config.load();
+  cleanups.push(() => config.whenSaved());
+  await config.update({
+    handsOff: false,
+    voice: { ...config.value.voice, needsName: false, alwaysListening: false, speak: "always" },
+  });
+  // Noon, so no late-night prosody depends on when the test runs.
+  let nowAt = new Date(2026, 11, 14, 12, 0, 0).getTime();
+  let synthesisGate: Promise<void> | null = null;
+  const hearing = createHearingTimeline();
+  const events: VoiceEvent[] = [];
+  const reachedBrain: string[] = [];
+  const holdLog: string[] = [];
+  const holds: Deferred<HoldForWordsResult>[] = [];
+  const followUps = new FastFollowUps();
+  const clearAttachedFollowUps = vi.fn();
+  let routed: ((heard: Heard) => void) | null = null;
+  const brain = {
+    send: (text: string) => {
+      reachedBrain.push(text);
+    },
+    interrupt: () => undefined,
+  } as unknown as Brain;
+  const controller = createVoiceController({
+    config,
+    mainWindow: () => null,
+    ...(mode === "embedded"
+      ? { brain: () => brain, fastFollowUps: () => followUps }
+      : {
+          brain: () => null,
+          isAttachedToDaemon: () => true,
+          // index.ts: `daemon` is null while attached, so the desktop holds no fast memory.
+          fastFollowUps: () => null,
+          clearAttachedFollowUps,
+          onSpokenSend: (text: string) => {
+            reachedBrain.push(text);
+          },
+        }),
+    ...(options.isScreenLocked ? { isScreenLocked: options.isScreenLocked } : {}),
+    sendToWindow: (channel, payload) => {
+      if (channel !== "voice:event") return;
+      const event = payload as VoiceEvent;
+      events.push(event);
+      if (event.type !== "heard") return;
+      const done = routed;
+      routed = null;
+      done?.(event);
+    },
+    // The real binder probes the screen through a helper; nothing here points at anything.
+    spatialBinder: { capture: async () => null } as unknown as SpatialContextBinder,
+    interruptBrain: () => undefined,
+    holdBrain: () => {
+      holdLog.push("hold");
+      const hold = deferred<HoldForWordsResult>();
+      holds.push(hold);
+      return hold.promise;
+    },
+    releaseHold: (how) => {
+      holdLog.push(`release(${how})`);
+    },
+    rebuildTrayMenu: () => undefined,
+    hearing,
+    now: () => new Date(nowAt),
+    createBackendOverride: () => ({
+      label: "mock-voice",
+      supports: () => true,
+      warm: async () => undefined,
+      synthesize: async () => {
+        if (synthesisGate) await synthesisGate;
+        return { samples: new Float32Array(16_000), sampleRate: 16_000 };
+      },
+      rest: async () => undefined,
+      dispose: async () => undefined,
+    }),
+  });
+  cleanups.push(() => controller.dispose());
+  await controller.createVoice();
+  const listener = controller.listener() as unknown as ListenerInternals;
+  listener.warm = async () => undefined;
+  controller.setListening(true);
+  await vi.waitFor(() => expect(controller.listening()).toBe(true), WAIT);
+  const speaker = controller.speaker();
+  if (!speaker) throw new Error("expected her voice to be built");
+  return {
+    controller,
+    speaker,
+    listener,
+    hearing,
+    events,
+    reachedBrain,
+    holdLog,
+    holds,
+    followUps,
+    clearAttachedFollowUps,
+    advance: (ms) => {
+      nowAt += ms;
+    },
+    holdSynthesis: () => {
+      const gate = deferred<undefined>();
+      synthesisGate = gate.promise;
+      return () => {
+        synthesisGate = null;
+        gate.resolve(undefined);
+      };
+    },
+    say: (words) => {
+      const heard = new Promise<Heard>((resolve) => {
+        routed = resolve;
+      });
+      listener.options.onUtterance(words);
+      return heard;
+    },
+  };
+}
+
+function brain(v: TwoFormsVoice, event: BrainEvent): void {
+  v.controller.onBrainEvent(event);
+}
+
+function settled(how: HoldEnd): BrainEvent {
+  return { type: "hold", state: "settled", how };
+}
+
+/** Reply `id` begins, answering his spoken words. */
+function begins(v: TwoFormsVoice, id: string): void {
+  brain(v, { type: "status", state: "thinking", spoken: true, initiated: false, reply: id });
+}
+
+/** Reply `id` says `text` and ends. */
+function replies(v: TwoFormsVoice, id: string, text: string): void {
+  begins(v, id);
+  brain(v, { type: "text", delta: text });
+  brain(v, { type: "reply-end" });
+}
+
+/** Reply `id` is only a block; it ends, and its written-out line has been spoken. */
+async function blockReply(v: TwoFormsVoice, id: string): Promise<void> {
+  const mark = v.events.length;
+  replies(v, id, BLOCK_ONLY);
+  await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+}
+
+/** He talks over her and the brain holds her work: her speech pauses. */
+async function heldBargeIn(v: TwoFormsVoice): Promise<void> {
+  v.controller.setSpeakerPlaying(true);
+  v.listener.options.onSpeechStart();
+  const hold = v.holds.at(-1);
+  if (!hold) throw new Error("no hold was asked for");
+  hold.resolve("held");
+  await flush();
+  expect(v.speaker.paused).toBe(true);
+}
+
+/** The sentences she handed out to be played since event `mark`, fillers and earcons aside. */
+function spokenSince(v: TwoFormsVoice, mark: number): string[] {
+  return v.events
+    .slice(mark)
+    .flatMap((event) =>
+      event.type === "audio" && event.isFiller !== true && event.text ? [event.text] : [],
+    );
+}
+
+function unspoken(v: TwoFormsVoice): string[] {
+  return v.events.flatMap((event) => (event.type === "unspoken" ? [event.reply] : []));
+}
+
+function stopsSince(v: TwoFormsVoice, mark: number): number {
+  return v.events.slice(mark).filter((event) => event.type === "stop").length;
+}
+
+/** Where in the voice events the first audio of `text` is, or -1. */
+function audioIndex(v: TwoFormsVoice, text: string): number {
+  return v.events.findIndex((event) => event.type === "audio" && event.text === text);
+}
+
+/** Lets pending work run: a sentence that was going to be synthesised would have been by now. */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Answered here: the window hears his words with no reply to come, on the fast route. */
+function expectAnsweredHere(v: TwoFormsVoice, heard: Heard, words: string): void {
+  expect(heard).toEqual({ type: "heard", text: words, noReply: true });
+  expect(v.hearing.latest()?.route).toBe("fast");
+  expect(v.reachedBrain).toEqual([]);
+}
+
+/** Sent on: the brain (or her daemon) has his words, and the window waits for her reply. */
+function expectSentOn(v: TwoFormsVoice, heard: Heard, words: string): void {
+  expect(heard).toEqual({ type: "heard", text: words });
+  expect(v.hearing.latest()?.route).toBe("voice");
+  expect(v.reachedBrain).toEqual([words]);
+}
+
+describe("a block-only spoken reply says it was written out", () => {
+  it(
+    "a block-only spoken reply says the written-out line through its own speech",
+    async () => {
+      const v = await twoFormsVoice();
+      const pushLine = vi.spyOn(v.speaker, "pushWrittenOutLine");
+      const end = vi.spyOn(v.speaker, "end");
+      const say = vi.spyOn(v.speaker, "say");
+
+      replies(v, "r1", BLOCK_ONLY);
+
+      expect(pushLine).toHaveBeenCalledTimes(1);
+      expect(end).toHaveBeenCalledTimes(1);
+      // Before `end()`, which flushes the splitter: queued after it, the line would wait.
+      expect(pushLine.mock.invocationCallOrder[0]).toBeLessThan(
+        end.mock.invocationCallOrder[0] ?? 0,
+      );
+      expect(say).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "an unclosed fence still gets the written-out line",
+    async () => {
+      const v = await twoFormsVoice();
+
+      replies(v, "r1", "```\nnpm test");
+
+      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "stop before the reply ends means no written-out line",
+    async () => {
+      const v = await twoFormsVoice();
+      begins(v, "r1");
+      brain(v, { type: "text", delta: "```\nx\n" });
+
+      expectAnsweredHere(v, await v.say("stop"), "stop");
+      // The stop's own short answer plays before the reply ends.
+      await flush();
+      const mark = v.events.length;
+      brain(v, { type: "text", delta: "```" });
+      brain(v, { type: "reply-end" });
+      await flush();
+
+      expect(spokenSince(v, mark)).toEqual([]);
+      expect(spokenSince(v, 0)).not.toContain(WRITTEN_OUT_LINE);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "held, it waits; discarded, it is never said and the reply is marked once",
+    async () => {
+      // Held: the line waits with her paused speech, and his cough picks it up again.
+      const held = await twoFormsVoice();
+      begins(held, "r1");
+      brain(held, { type: "text", delta: BLOCK_ONLY });
+      await heldBargeIn(held);
+      const heldMark = held.events.length;
+
+      brain(held, { type: "reply-end" });
+      await flush();
+      expect(spokenSince(held, heldMark)).toEqual([]);
+
+      held.listener.options.onEndedWithoutWords?.();
+      expect(held.holdLog).toEqual(["hold", "release(no-words)"]);
+      await vi.waitFor(() => expect(spokenSince(held, heldMark)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+      expect(unspoken(held)).toEqual(["r1"]);
+
+      // Discarded: the hold ends with the link, and the line goes with what she had to say.
+      const lost = await twoFormsVoice();
+      begins(lost, "r1");
+      brain(lost, { type: "text", delta: BLOCK_ONLY });
+      await heldBargeIn(lost);
+      const lostMark = lost.events.length;
+      brain(lost, { type: "reply-end" });
+      await flush();
+
+      brain(lost, settled("link-closed"));
+      await flush();
+
+      expect(spokenSince(lost, lostMark)).toEqual([]);
+      expect(lost.speaker.paused).toBe(false);
+      expect(unspoken(lost)).toEqual(["r1"]);
+    },
+    testLimit(20_000),
+  );
+});
+
+describe('"read me the exact …" is answered here, from her latest reply', () => {
+  it.each(MODES)(
+    "the reader reads her block, word for word (%s)",
+    async (mode) => {
+      const v = await twoFormsVoice({ mode });
+      await blockReply(v, "r1");
+      const discard = vi.spyOn(v.speaker, "discardRest");
+      const say = vi.spyOn(v.speaker, "say");
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      // Through `stopSpeaking()`, then `say()`.
+      expect(discard).toHaveBeenCalledTimes(1);
+      expect(say).toHaveBeenCalledTimes(1);
+      expect(say).toHaveBeenCalledWith("x");
+      expect(discard.mock.invocationCallOrder[0]).toBeLessThan(
+        say.mock.invocationCallOrder[0] ?? 0,
+      );
+      expect(stopsSince(v, mark)).toBe(1);
+      await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["x"]), WAIT);
+      expect(v.reachedBrain).toEqual([]);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "the reader stops and marks a reply still speaking",
+    async () => {
+      const v = await twoFormsVoice();
+      begins(v, "r1");
+      brain(v, { type: "text", delta: `${S1} ${S2} ${S3}` });
+      await vi.waitFor(() => expect(spokenSince(v, 0)).toContain(S2), WAIT);
+      v.controller.setSpeakerPlaying(true);
+      // The rest of the reply is still being said when he asks.
+      const release = v.holdSynthesis();
+      brain(v, { type: "text", delta: "\n```\nnpm test\n```" });
+      brain(v, { type: "reply-end" });
+      await flush();
+      expect(v.speaker.quiet).toBe(false);
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+      release();
+
+      await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["npm test"]), WAIT);
+      expect(spokenSince(v, 0)).not.toContain(S3);
+      expect(unspoken(v)).toEqual(["r1"]);
+      const marked = v.events.findIndex((event) => event.type === "unspoken");
+      const stopped = v.events.findIndex((event, i) => i >= mark && event.type === "stop");
+      expect(marked).toBeLessThan(audioIndex(v, "npm test"));
+      expect(stopped).toBeGreaterThanOrEqual(mark);
+      expect(stopped).toBeLessThan(audioIndex(v, "npm test"));
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "the reader releases a hold",
+    async () => {
+      const v = await twoFormsVoice();
+      await blockReply(v, "r1");
+      await heldBargeIn(v);
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      expect(v.holdLog).toEqual(["hold", "release(answered-here)"]);
+      expect(v.speaker.paused).toBe(false);
+      await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["x"]), WAIT);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "stop cuts the reader",
+    async () => {
+      const v = await twoFormsVoice();
+      await blockReply(v, "r1");
+      const release = v.holdSynthesis();
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+      await flush();
+      // The read-out is under way.
+      expect(v.speaker.quiet).toBe(false);
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say("stop"), "stop");
+
+      expect(stopsSince(v, mark)).toBeGreaterThanOrEqual(1);
+      release();
+      await flush();
+      expect(spokenSince(v, mark)).not.toContain("x");
+      expect(spokenSince(v, 0)).not.toContain("x");
+    },
+    testLimit(20_000),
+  );
+
+  it.each(MODES)(
+    "the reader leaves the follow-up memory alone (%s)",
+    async (mode) => {
+      const v = await twoFormsVoice({ mode });
+      v.followUps.bind({
+        timerId: "tmr-pasta",
+        label: "pasta",
+        action: "set",
+        durationMs: 10 * 60_000,
+        unit: "m",
+      });
+      const clear = vi.spyOn(v.followUps, "clear");
+      await blockReply(v, "r1");
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      expect(clear).not.toHaveBeenCalled();
+      expect(v.clearAttachedFollowUps).not.toHaveBeenCalled();
+      expect(v.followUps.binding()?.timerId).toBe("tmr-pasta");
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "read me the timer goes to the model",
+    async () => {
+      expect(parseFastVoiceCommand(READ_ME_THE_TIMER)).toBeNull();
+      expect(readBackAsk(READ_ME_THE_TIMER)).toBeNull();
+      const v = await twoFormsVoice();
+      await blockReply(v, "r1");
+
+      expectSentOn(v, await v.say(READ_ME_THE_TIMER), READ_ME_THE_TIMER);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "refused while the PC is locked",
+    async () => {
+      let locked = false;
+      const v = await twoFormsVoice({ isScreenLocked: () => locked });
+      await blockReply(v, "r1");
+      locked = true;
+      const discard = vi.spyOn(v.speaker, "discardRest");
+      const say = vi.spyOn(v.speaker, "say");
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+      await flush();
+
+      expect(say).not.toHaveBeenCalled();
+      expect(discard).not.toHaveBeenCalled();
+      expect(stopsSince(v, mark)).toBe(0);
+      expect(spokenSince(v, mark)).toEqual([]);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "nothing bound goes to the model",
+    async () => {
+      const v = await twoFormsVoice();
+
+      expectSentOn(v, await v.say(ASK_ERROR), ASK_ERROR);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "after 120 s it goes to the model",
+    async () => {
+      const v = await twoFormsVoice();
+      await blockReply(v, "r1");
+      v.advance(120_000);
+      // Up to 120 s after the reply ended it is still bound.
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      v.advance(1);
+
+      expectSentOn(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "muted, it reads nothing",
+    async () => {
+      const v = await twoFormsVoice();
+      await blockReply(v, "r1");
+      v.controller.setMuted({ voice: true });
+      const say = vi.spyOn(v.speaker, "say");
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+      await flush();
+
+      expect(say).not.toHaveBeenCalled();
+      expect(spokenSince(v, mark)).toEqual([]);
+    },
+    testLimit(20_000),
+  );
+});
