@@ -4,6 +4,10 @@ This is how the reference clips in ``assets/voice`` were made, and how to make n
 The voice comes from the description alone. No recording of any person is given to the
 model, so the result is an original synthetic voice, not a copy of anyone's.
 
+The design model is loaded from the copy already on this computer, as the speech server
+loads its own, so nothing is asked of huggingface.co while it is there. Only when there is
+no copy yet is it downloaded.
+
     python design.py --out ../assets/voice --name bright --describe "A young woman's voice, ..."
 """
 
@@ -15,7 +19,7 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
-from qwen_tts import Qwen3TTSModel
+from server import load_model
 
 DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 # An original line written for this project, long enough to carry the voice's character.
@@ -52,12 +56,9 @@ def main() -> int:
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
-    on_gpu = torch.cuda.is_available()
-    model = Qwen3TTSModel.from_pretrained(
-        DESIGN_MODEL,
-        device_map="cuda:0" if on_gpu else "cpu",
-        dtype=torch.bfloat16 if on_gpu else torch.float32,
-    )
+    # By its folder, never by its Hub name: given a name, the tokenizer asks huggingface.co
+    # about the model on every run (21 requests in one run), and fails with the network off.
+    model, _device = load_model(DESIGN_MODEL)
     with torch.inference_mode():
         wavs, sample_rate = model.generate_voice_design(
             text=args.line, language="English", instruct=args.describe
