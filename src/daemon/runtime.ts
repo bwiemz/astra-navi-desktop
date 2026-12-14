@@ -1247,6 +1247,17 @@ export class AstraDaemon {
   getManagedLlamaServer(): ManagedLlamaServerBackend | null {
     return this.cloudCascade.getManagedLlamaServer();
   }
+  /**
+   * G23: self-repair's built-in engine standing in for her brain's server, which would not start
+   * (true), or her replies back to the server (false).
+   */
+  setBuiltInEngineHold(held: boolean): Promise<void> {
+    return this.cloudCascade.setBuiltInEngineHold(held);
+  }
+  /** G23: the server binary the managed server would run now, held or not; null with none. */
+  managedServerBinary(): string | null {
+    return this.cloudCascade.managedServerBinary();
+  }
   getHandoffContinuity(): HandoffContinuityManager | null {
     return this.handoffContinuity;
   }
@@ -4776,6 +4787,12 @@ export class AstraDaemon {
     workspaceDir: string;
     dataDir: string;
     socketPath: string | null;
+    /**
+     * Which engine writes her replies when they are made on this machine: her brain's server or
+     * her built-in one, and whether the built-in one is standing in for a server that would not
+     * start (G23). Null when her replies come from a server of his choosing.
+     */
+    localEngine: { answering: "llama-server" | "built-in"; standingIn: boolean } | null;
   }> {
     const [health, brainInfo, reachStatus] = await Promise.all([
       this.health(),
@@ -4798,6 +4815,14 @@ export class AstraDaemon {
       workspaceDir: this.getWorkspaceDir(),
       dataDir: this.dataPath,
       socketPath: this.ipcServer?.socketPath ?? null,
+      localEngine:
+        this.engine === null || this.config.value.inference.provider !== "local"
+          ? null
+          : {
+              answering:
+                this.cloudCascade.getManagedLlamaServer() !== null ? "llama-server" : "built-in",
+              standingIn: this.cloudCascade.isBuiltInEngineHeld(),
+            },
     };
   }
 

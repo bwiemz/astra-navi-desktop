@@ -137,6 +137,10 @@ const VALID_ROUTING_MODES: readonly RoutingMode[] = [
 ];
 const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = ALL_OPENAI_SERVER_PRESET_IDS;
 
+/** G23: how long her built-in model waits, at most, for a running reply before it unloads. */
+export const BUILT_IN_UNLOAD_WAIT_MS = 10 * 60_000;
+const BUILT_IN_UNLOAD_STEP_MS = 1_000;
+
 export function isValidProviderKind(value: string): value is ProviderKind {
   return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
 }
@@ -186,6 +190,12 @@ export interface CloudCascadeController {
   getRpcTunnelManager(): LlamaRpcTunnelManager | null;
   disposeManagedLlamaServer(): Promise<void>;
   registerProvidersFromConfig(cfg: Config): void;
+  /** G23: her replies to the built-in engine (true) in place of the managed server, or back. */
+  setBuiltInEngineHold(held: boolean): Promise<void>;
+  /** G23: true while her built-in engine stands in for the managed server. */
+  isBuiltInEngineHeld(): boolean;
+  /** G23: the server binary the managed server would run now, held or not; null with none. */
+  managedServerBinary(): string | null;
   getEffectiveInferenceLocality(taskId?: string): EffectiveInferenceLocality;
   routeLocality(taskId?: string): EffectiveInferenceLocality;
   boundLocality(activeTask: string): EffectiveInferenceLocality;
@@ -241,6 +251,15 @@ export function createCloudCascadeHandlers(
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
+  /**
+   * G23: while self-repair holds her replies on the built-in engine (her brain's server would
+   * not start), no server is built, whatever `resolveManagedLlamaAutoConfig` would pick.
+   */
+  let builtInEngineHeld = false;
+  /** The last server let go: a hold waits for it, so one model is on the graphics card. */
+  let serverLeaving: Promise<void> = Promise.resolve();
+  /** A wait to unload her built-in model once the reply running on it ends; null when none. */
+  let unloadWait: ReturnType<typeof setTimeout> | null = null;
   let sdftEpochManager: SdftEpochManager | null = null;
   let sdftEpochStoreRef: EncryptedStore | null = null;
   const getSdftEpochManager = (): SdftEpochManager => {
@@ -289,25 +308,47 @@ export function createCloudCascadeHandlers(
     await recall?.warm();
   }
 
-  function registerProvidersFromConfig(cfg: Config): void {
-    const modelRouter = deps.getModelRouter();
-    const engine = deps.getEngine();
-    if (!modelRouter || !engine) return;
+  const extraManagedBinDirs = [
+    join(deps.dataPath, "bin"),
+    "/usr/local/lib/ollama",
+    "/usr/lib/ollama",
+  ];
+
+  /**
+   * Whether these settings put her replies on the managed server, and the binary it would run:
+   * found the way the server finds its own, so the hold fingerprints the file that is started.
+   */
+  function managedServerChoice(cfg: Config): {
+    useManaged: boolean;
+    binaryPath: string | null;
+  } {
     const managedCfg = cfg.inference.managedLlamaServer;
     const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
     const autoBrainModelPath = activeBrainMeta
       ? join(modelsDir(deps.dataPath), activeBrainMeta.fileName)
       : null;
-    const extraManagedBinDirs = [join(deps.dataPath, "bin"), "/usr/local/lib/ollama", "/usr/lib/ollama"];
+    const binaryPath = findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs);
     const autoDecision = resolveManagedLlamaAutoConfig({
       localEngine: cfg.inference.localEngine ?? "auto",
       managedEnabled: managedCfg?.enabled,
       configuredModelPath: managedCfg?.modelPath,
       activeBrainModelPath: autoBrainModelPath,
       configuredBinaryPath: managedCfg?.binaryPath,
-      discoveredBinaryPath: findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs),
+      discoveredBinaryPath: binaryPath,
     });
-    if (autoDecision.useManagedLlama && autoDecision.resolvedModelPath) {
+    return {
+      useManaged: autoDecision.useManagedLlama && autoDecision.resolvedModelPath !== null,
+      binaryPath,
+    };
+  }
+
+  function registerProvidersFromConfig(cfg: Config): void {
+    const modelRouter = deps.getModelRouter();
+    const engine = deps.getEngine();
+    if (!modelRouter || !engine) return;
+    const managedCfg = cfg.inference.managedLlamaServer;
+    // A hold is read first: while her built-in engine stands in, the server is not built.
+    if (!builtInEngineHeld && managedServerChoice(cfg).useManaged) {
       const configuredRpcTunnels = managedCfg?.rpcTunnels ?? [];
       const hadRpcManager = rpcTunnelManager !== null;
       if (configuredRpcTunnels.length > 0 && !rpcTunnelManager) {
@@ -374,7 +415,7 @@ export function createCloudCascadeHandlers(
       if (managedLlamaServer) {
         const prev = managedLlamaServer;
         managedLlamaServer = null;
-        void prev.dispose().catch(() => undefined);
+        serverLeaving = prev.dispose().catch(() => undefined);
       }
       if (rpcTunnelManager) {
         const prevRpc = rpcTunnelManager;
@@ -1613,7 +1654,75 @@ export function createCloudCascadeHandlers(
     };
   }
 
+  function stopUnloadWait(): void {
+    if (unloadWait !== null) clearTimeout(unloadWait);
+    unloadWait = null;
+  }
+
+  /**
+   * Her built-in model, loaded while it stood in, makes room for the server: at once when no
+   * reply is running, else once the running one ends (checked each second, up to ten minutes).
+   * A reply is never cut off, and a hold that starts again keeps the model.
+   */
+  function unloadBuiltInForServer(engine: LocalEngine, waitedMs = 0): void {
+    unloadWait = null;
+    if (builtInEngineHeld || !engine.isLocalModelLoaded()) return;
+    if (deps.getBrain()?.isTurnActive() !== true) {
+      void engine
+        .unload()
+        .catch((error: unknown) => deps.onError?.("built-in-engine-unload", error));
+      return;
+    }
+    if (waitedMs >= BUILT_IN_UNLOAD_WAIT_MS) return;
+    unloadWait = setTimeout(
+      () => unloadBuiltInForServer(engine, waitedMs + BUILT_IN_UNLOAD_STEP_MS),
+      BUILT_IN_UNLOAD_STEP_MS,
+    );
+    unloadWait.unref?.();
+  }
+
+  /**
+   * G23: her replies go to the built-in engine (true) in place of the managed server, which is
+   * stopped first, or back to the server (false). Her next reply opens a fresh session on the
+   * engine now answering: a session kept from the other engine is never reused.
+   */
+  async function setBuiltInEngineHold(held: boolean): Promise<void> {
+    if (held === builtInEngineHeld) return;
+    const engine = deps.getEngine();
+    if (!engine || !deps.getModelRouter()) {
+      throw new Error("Her engine is not running, so her replies cannot be moved.");
+    }
+    stopUnloadWait();
+    builtInEngineHeld = held;
+    try {
+      registerProvidersFromConfig(deps.config.value);
+    } catch (error) {
+      // Left as it was, so a later call makes the move again.
+      builtInEngineHeld = !held;
+      try {
+        registerProvidersFromConfig(deps.config.value);
+      } catch {
+        // The next change of his settings registers them again.
+      }
+      throw error;
+    }
+    engine.refresh();
+    if (held) {
+      // The server's model leaves the graphics card before hers loads.
+      await serverLeaving;
+      return;
+    }
+    unloadBuiltInForServer(engine);
+  }
+
+  /** The server binary the managed server would run now, held or not; null with no server. */
+  function managedServerBinary(): string | null {
+    const choice = managedServerChoice(deps.config.value);
+    return choice.useManaged ? choice.binaryPath : null;
+  }
+
   async function disposeManagedLlamaServer(): Promise<void> {
+    stopUnloadWait();
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
     if (rpcTunnelManager) {
@@ -1628,6 +1737,9 @@ export function createCloudCascadeHandlers(
     getRpcTunnelManager: () => rpcTunnelManager,
     disposeManagedLlamaServer,
     registerProvidersFromConfig,
+    setBuiltInEngineHold,
+    isBuiltInEngineHeld: () => builtInEngineHeld,
+    managedServerBinary,
     getEffectiveInferenceLocality,
     routeLocality,
     boundLocality,
