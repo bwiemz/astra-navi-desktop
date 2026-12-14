@@ -26,7 +26,8 @@ describe("the reminders tool's move", () => {
   let store: ReminderStore;
   let orderIds: string[];
   let watchIds: string[];
-  let writeFails: boolean;
+  /** How many of the next saves reject. */
+  let failures: number;
 
   const call = (input: unknown): Promise<string> => {
     const host: ToolHost = {
@@ -62,10 +63,16 @@ describe("the reminders tool's move", () => {
     clock = new Date(2026, 10, 20, 15, 0, 0).getTime();
     orderIds = [];
     watchIds = [];
-    writeFails = false;
+    failures = 0;
     store = new ReminderStore(join(dir, "reminders.json"), () => undefined, {
       now: () => clock,
-      write: () => (writeFails ? Promise.reject(new Error("disk full")) : Promise.resolve()),
+      write: () => {
+        if (failures > 0) {
+          failures -= 1;
+          return Promise.reject(new Error("disk full"));
+        }
+        return Promise.resolve();
+      },
     });
     await store.start();
   });
@@ -142,13 +149,13 @@ describe("the reminders tool's move", () => {
 
   it("keeps the old time when the change could not be saved", async () => {
     const set = await store.add("bins", at(16), false);
-    writeFails = true;
+    // The first save rejects; the store's catch-up save then succeeds.
+    failures = 1;
     expect(await call({ move: set.id, at: "18:00" })).toBe(
       `Nothing was moved: the change could not be saved, so reminder [${set.id}] keeps its old time.`,
     );
     expect(store.list()[0]?.dueAt).toBe(at(16).toISOString());
-    // The catch-up save fails too; let it settle before the folder goes.
-    writeFails = false;
+    // afterEach flushes the catch-up save before the folder goes.
   });
 
   it("lets cancel win when a call carries both", async () => {
@@ -190,6 +197,11 @@ describe("move's permissions and card", () => {
     expect(
       describeRequest(TOOLS.reminders, { move: "ab12", at: "18:00", text: "bins and glass" }).note,
     ).toBe("New time: at 18:00. New words: bins and glass");
+    for (const text of ["", "  "]) {
+      expect(
+        describeRequest(TOOLS.reminders, { move: "ab12", at: "18:00", in_minutes: 0, text }).note,
+      ).toBe("New time: at 18:00.");
+    }
   });
 
   it("names what the handler will do when cancel and move both come", () => {

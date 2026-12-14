@@ -200,11 +200,11 @@ export function describeRequest(
           typeof minutes === "number" && minutes > 0
             ? `in ${minutes} minutes`
             : `at ${stringField(input, "at") ?? "an unstated time"}`;
-        const words = stringField(input, "text");
+        const words = (stringField(input, "text") ?? "").trim();
         return {
           title: "Move this reminder?",
           detail: moveId,
-          note: `New time: ${when}.${words !== null ? ` New words: ${words}` : ""}`,
+          note: `New time: ${when}.${words !== "" ? ` New words: ${words}` : ""}`,
         };
       }
       return {
