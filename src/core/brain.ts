@@ -5283,7 +5283,8 @@ export class Brain {
         stop.signal,
       );
       if (result.did === "nothing") return;
-      if (this.turnActive || this.turnsBegun !== begun || this.disposed) return;
+      // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
+      if (this.turnActive || this.turnsBegun !== begun || this.disposed || this.held) return;
       const oldExchangeCount = splitHistoryExchanges(history).exchanges.length;
       const nextExchangeCount = splitHistoryExchanges(result.items).exchanges.length;
       engine.setHistory(result.items);
