@@ -31,6 +31,7 @@ import {
   type SettingsPage,
 } from "./helpers/rendererHarness.ts";
 import { standInStage } from "./helpers/stageStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 vi.mock("../src/renderer/src/stage.ts", async () =>
@@ -937,6 +938,109 @@ describe.skipIf(!shouldRunPrivateBus())(
       expect(script).not.toMatch(/\bconsole\s*\./);
       expect(script).not.toContain("workspace.activeWindow =");
     });
+
+    it("RB67: keeps her top-right or bottom-right inside KWin when her window grows or shrinks, and a clamped grow does not stick", async () => {
+      if (!privateBus) throw new Error("privateBus unavailable");
+      const env = { ...process.env, DBUS_SESSION_BUS_ADDRESS: privateBus.address };
+      // Run 3's screen and KCalc spot: 1600x900, her compact window at 840,104.
+      const spot: PerchRect = { x: 840, y: 104, width: 280, height: 430 };
+      kwin = await startKwinStandIn(
+        privateBus.address,
+        [
+          {
+            internalId: "{astra-stage}",
+            caption: "Astra Navi",
+            resourceClass: "astra-navi-desktop",
+            pid: 1001,
+            normalWindow: true,
+            frameGeometry: { ...spot },
+          },
+        ],
+        {
+          screens: [
+            {
+              name: "DP-1",
+              geometry: { x: 0, y: 0, width: 1600, height: 900 },
+              workArea: { x: 0, y: 0, width: 1600, height: 900 },
+              devicePixelRatio: 1,
+            },
+          ],
+        },
+      );
+      const liveKwin = kwin;
+      const reported: Array<PerchRect | null> = [];
+      const bridge = new KwinPerchBridge({
+        appId: "astra-navi-desktop",
+        title: "Astra Navi",
+        ownPid: 1001,
+        scriptDir,
+        env,
+        onEvent: (event) => {
+          if (event.type === "companion") reported.push(event.companionRect);
+        },
+      });
+      const stage = (): PerchRect => {
+        const found = liveKwin.windows().find((w) => w.internalId === "{astra-stage}");
+        if (!found) throw new Error("Astra stage window missing");
+        return { ...found.frameGeometry };
+      };
+      const polls = (): number => liveKwin.sent.filter((c) => c.member === "NextCmd").length;
+      // The script has handled a command once it asks for the next one.
+      const deliver = async (send: () => void, label: string): Promise<void> => {
+        const before = polls();
+        send();
+        await waitFor(() => polls() > before, 4000, label);
+      };
+      // Electron's new size lands at the old top-left, as KWin keeps it when no script steps in.
+      const land = (width: number, height: number): void => {
+        const { x, y } = stage();
+        liveKwin.moveWindow("{astra-stage}", { x, y, width, height });
+      };
+
+      expect(await bridge.start()).toBe(true);
+      try {
+        await waitFor(() => reported.length > 0, 4000, "the script adopting her window");
+
+        await deliver(() => bridge.sendAnchor("top"), "the top anchor reaching the script");
+        land(440, 820);
+        // The top-right (1120, 104) is kept in the same tick; 104 + 820 > 900 clamps the top to 80.
+        expect(stage()).toEqual({ x: 680, y: 80, width: 440, height: 820 });
+        await waitFor(
+          () => reported.at(-1)?.height === 820,
+          4000,
+          "KWin reporting the grown window",
+        );
+        expect(reported.at(-1)).toEqual({ x: 680, y: 80, width: 440, height: 820 });
+        land(280, 430);
+        // The clamp did not stick: she is back at exactly the first rect.
+        expect(stage()).toEqual(spot);
+
+        // A move the script applies sets the corner to keep.
+        await deliver(() => bridge.sendMove(1296, 462), "the move reaching the script");
+        expect(stage()).toEqual({ x: 1296, y: 462, width: 280, height: 430 });
+        await deliver(() => bridge.sendAnchor("bottom"), "the bottom anchor reaching the script");
+        land(440, 820);
+        // The bottom-right (1576, 892) is kept, as the static corner helper keeps it at home.
+        expect(stage()).toEqual({ x: 1136, y: 72, width: 440, height: 820 });
+        land(280, 430);
+        expect(stage()).toEqual({ x: 1296, y: 462, width: 280, height: 430 });
+
+        // So does the user's drag; a grow that would reach above the screen is clamped to its top.
+        const dropped: PerchRect = { x: 220, y: 320, width: 280, height: 430 };
+        liveKwin.setUserDragging("{astra-stage}", true, { ...dropped, x: 200, y: 300 });
+        liveKwin.setUserDragging("{astra-stage}", false, dropped);
+        land(440, 820);
+        expect(stage()).toEqual({ x: 60, y: 0, width: 440, height: 820 });
+        land(280, 430);
+        expect(stage()).toEqual(dropped);
+
+        // Geometry only: nothing printed, and every call answered.
+        expect(liveKwin.printed).toEqual([]);
+        expect(liveKwin.failedCalls).toEqual([]);
+      } finally {
+        await bridge.stop(null);
+      }
+    }, testLimit(30_000));
   },
 );
 
