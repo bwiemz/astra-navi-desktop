@@ -84,6 +84,31 @@ describe("buildSystemPrompt", () => {
   };
   const withOnly = (ability: keyof Abilities): string =>
     buildSystemPrompt(env, "(none)", "en", 1, { ...NONE, [ability]: true });
+  /** Every spoken `[form]` reminder: Astra's, a custom character's, and the larger tiers'. */
+  const spokenReminders = (): string[] => [
+    FORM_SPOKEN,
+    formLine(true, { displayName: "Nova" }, "compact"),
+    formLine(true, { displayName: "Nova", speakInThirdPerson: false }, "compact"),
+    formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact"),
+    formLine(
+      true,
+      { displayName: "Nova", speakInThirdPerson: false, userAddress: "Sam" },
+      "compact",
+    ),
+    formLine(true, undefined, "large"),
+    formLine(true, { displayName: "Nova", speakInThirdPerson: false }, "large"),
+    formLine(true, undefined, "frontier"),
+  ];
+  /** The `[voice]` bullet of her instructions at a tier. */
+  const spokenRuleOf = (
+    tier: "compact" | "large" | "frontier",
+    character?: { userAddress: string },
+  ): string => {
+    const prompt = buildSystemPrompt(env, "(none)", "en", 1, NONE, character, undefined, tier);
+    const start = prompt.indexOf(`${VOICE_MARK} was spoken aloud`);
+    expect(start).toBeGreaterThan(-1);
+    return prompt.slice(start, prompt.indexOf("\n", start));
+  };
 
   it("spends words only on the abilities that are switched on", () => {
     const bare = buildSystemPrompt(env, "(none)", "en", 1, NONE);
@@ -165,61 +190,77 @@ describe("buildSystemPrompt", () => {
     for (const line of [FORM_TYPED, FORM_SPOKEN]) {
       expect(line.startsWith(`${FORM_MARK} `)).toBe(true);
       expect(line).not.toContain("\n");
-      // The spoken line carries the decided 8B-3 rule in full, so it is allowed more room.
-      expect(line.length).toBeLessThan(line === FORM_SPOKEN ? 380 : 190);
       expect(line).toContain("by name");
       expect(line).toContain("call it before you say anything");
     }
-    expect(FORM_SPOKEN).toContain("code block");
+    expect(FORM_TYPED.length).toBeLessThan(190);
+    // The spoken line carries the measured 8B-3a rule in full, so it is allowed more room: the
+    // longest spoken reminder (Nova's, in the first person, to "the user": 393), rounded up to
+    // the next 10.
+    for (const line of spokenReminders()) {
+      expect(line.startsWith(`${FORM_MARK} `)).toBe(true);
+      expect(line).not.toContain("\n");
+      expect(line.length, line).toBeLessThanOrEqual(400);
+    }
+    expect(FORM_SPOKEN).toContain("``` block");
   });
 
-  it("the spoken rule puts exact text in a block and never says screen", () => {
-    const character = { displayName: "Nova", speakInThirdPerson: false };
-    const texts = [
-      FORM_SPOKEN,
-      formLine(true, character, "compact"),
-      formLine(true, undefined, "large"),
-      formLine(true, character, "large"),
-      formLine(true, undefined, "frontier"),
-    ];
-    for (const tier of ["compact", "large"] as const) {
-      const prompt = buildSystemPrompt(env, "(none)", "en", 1, NONE, undefined, undefined, tier);
-      const start = prompt.indexOf(`${VOICE_MARK} was spoken aloud`);
-      expect(start).toBeGreaterThan(-1);
-      texts.push(prompt.slice(start, prompt.indexOf("\n", start)));
+  it("a custom character's spoken reminder says what Astra's says, in its own voice and address", () => {
+    expect(formLine(true, { displayName: "Nova" }, "compact")).toBe(
+      FORM_SPOKEN.replace("as Astra, by name", "as Nova, by name"),
+    );
+    expect(formLine(true, { displayName: "Nova", speakInThirdPerson: false }, "compact")).toBe(
+      FORM_SPOKEN.replace("as Astra, by name", "in character as Nova"),
+    );
+    expect(formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact")).toBe(
+      FORM_SPOKEN.replace("as Astra, by name", "as Nova, by name").replace(
+        "when Captain asks",
+        "when the user asks",
+      ),
+    );
+  });
+
+  it("the spoken rule puts exact text in a block, never in backticks, and never says screen", () => {
+    const texts = [...spokenReminders()];
+    for (const tier of ["compact", "large", "frontier"] as const) {
+      for (const character of [undefined, { userAddress: "Sam" }]) {
+        texts.push(spokenRuleOf(tier, character));
+      }
     }
     for (const text of texts) {
-      expect(text).toContain("code block");
-      expect(text).toContain("written it out");
-      expect(text.toLowerCase()).not.toContain("no code");
-      expect(text).not.toMatch(/screen/i);
+      expect(text, text).toMatch(/``` block|fenced code block/);
+      expect(text, text).toContain("shown and not read aloud");
+      expect(text, text).toMatch(
+        /no backticks in what you say|Never put the text in backticks inside a sentence\./,
+      );
+      expect(text, text).toContain("say in words what it does");
+      expect(text, text).toContain("a command, a file path");
+      expect(text, text).toContain("an error's exact words");
+      // The measured G19 wording made her claim "written out" and add sentences: it is gone.
+      expect(text, text).not.toContain("written it out");
+      expect(text, text).not.toMatch(/screen/i);
       // The user is named as everywhere else in her rules, never "he" with nothing to refer to.
-      expect(text).not.toMatch(/\bhe\b/i);
+      expect(text, text).not.toMatch(/\bhe\b/i);
     }
   });
 
   it("the spoken rule names the user as the rest of her rules do", () => {
-    expect(FORM_SPOKEN).toContain("When Captain needs exact text");
+    expect(FORM_SPOKEN).toContain("Only when Captain asks for a command");
     expect(formLine(true, { displayName: "Nova", userAddress: "Captain" }, "compact")).toContain(
-      "When Captain needs exact text",
+      "Only when Captain asks for a command",
     );
     expect(formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact")).toContain(
-      "When the user needs exact text",
+      "Only when the user asks for a command",
     );
-    for (const tier of ["compact", "large"] as const) {
-      const captain = buildSystemPrompt(env, "(none)", "en", 1, NONE, undefined, undefined, tier);
-      expect(captain).toContain("When Captain needs exact text");
-      const custom = buildSystemPrompt(
-        env,
-        "(none)",
-        "en",
-        1,
-        NONE,
-        { userAddress: "Sam" },
-        undefined,
-        tier,
+    expect(spokenRuleOf("compact")).toContain("when Captain asks for a command");
+    expect(spokenRuleOf("compact", { userAddress: "Sam" })).toContain(
+      "when the user asks for a command",
+    );
+    for (const tier of ["large", "frontier"] as const) {
+      expect(spokenRuleOf(tier)).toContain("When Captain needs exact text");
+      expect(spokenRuleOf(tier, { userAddress: "Sam" })).toContain(
+        "When the user needs exact text",
       );
-      expect(custom).toContain("When the user needs exact text");
     }
   });
 
