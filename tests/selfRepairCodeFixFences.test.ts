@@ -180,7 +180,7 @@ describe("checkEdits", () => {
       { path: "src/core/brain.ts", search: "!== undefined", replace: "=== undefined" },
     ]);
     expect(inside.length).toBeGreaterThan(0);
-    expect(inside.join(" ")).toContain("isQueuedTurn");
+    expect(inside.join(" ")).toContain("would change isQueuedTurn");
     expect(
       check([{ path: "src/core/brain.ts", search: "other = 1", replace: "other = 2" }]),
     ).toEqual([]);
@@ -205,7 +205,7 @@ describe("checkEdits", () => {
     ]);
     expect(added).toHaveLength(1);
     expect(added[0]).toContain("handsOff");
-    // A guarded top-level statement beside the edit makes the edit refused (R10).
+    // A guarded line left alone inside a larger search is not removed or added.
     expect(
       check([
         {
@@ -213,8 +213,8 @@ describe("checkEdits", () => {
           search: "const a = 1;\nconst tainted = true;",
           replace: "const a = 5;\nconst tainted = true;",
         },
-      ]).length,
-    ).toBeGreaterThan(0);
+      ]),
+    ).toEqual([]);
     // A longer word that merely contains a guarded word is fine.
     expect(
       check([
@@ -307,7 +307,7 @@ describe("checkEdits", () => {
     ).toBeGreaterThan(0);
   });
 
-  describe("code around a guarded word (R10)", () => {
+  describe("code around a guarded word (R11)", () => {
     const P = "src/core/plain.ts";
     const fixture = [
       "function gate(k: number) {",
@@ -329,6 +329,23 @@ describe("checkEdits", () => {
       "  const q = 1;",
       "  if (handsOff) return 0;",
       "  return q;",
+      "}",
+      "function outer2(h: boolean) {",
+      "  let blocked = handsOff;",
+      "  const f = () => {",
+      "    blocked = true;",
+      "  };",
+      "  f();",
+      "  if (blocked) return 0;",
+      "  return 1;",
+      "}",
+      "class C {",
+      "  guarded(k: number) { return isQueuedTurn(k); }",
+      "  plain() { return 1; }",
+      "}",
+      "function esc(k: number) {",
+      "  const e = 1;",
+      "  return \\u0069sQueuedTurn(k) && e;",
       "}",
       "function s(c: { isScreenLocked?: () => boolean }) {",
       "  const w = 1;",
@@ -366,11 +383,125 @@ describe("checkEdits", () => {
       ).toBeGreaterThan(0);
     });
 
-    it("allows an edit in another function, or an inner callback without a guarded word", () => {
+    it("allows an edit in another function, or a plain method beside a guarded one", () => {
       expect(check([{ path: P, search: "  const y = 1;", replace: "  const y = 2;" }])).toEqual([]);
-      expect(check([{ path: P, search: "    const z = 1;", replace: "    const z = 2;" }])).toEqual(
-        [],
+      expect(check([{ path: P, search: "return 1; }\n}", replace: "return 2; }\n}" }])).toEqual([]);
+    });
+
+    it("refuses an edit in an inner callback of a function that holds a guard", () => {
+      expect(
+        check([{ path: P, search: "    const z = 1;", replace: "    const z = 2;" }]).length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([{ path: P, search: "blocked = true;", replace: "blocked = false;" }]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("refuses a change in a function whose guarded word is only written with a unicode escape", () => {
+      expect(
+        check([{ path: P, search: "  const e = 1;", replace: "  const e = 2;" }]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("refuses a guarded function swallowed by a comment opened on the line above it", () => {
+      put(
+        "src/core/doc.ts",
+        [
+          "/** Refuses while hands are off. */",
+          "export function act(opts: { handsOff: boolean }): string {",
+          "  if (opts.handsOff) return 'refused';",
+          "  return 'ok';",
+          "}",
+          "/** Next. */",
+          "export function next(): number { return 1; }",
+          "",
+        ].join("\n"),
       );
+      expect(
+        check([
+          {
+            path: "src/core/doc.ts",
+            search: "/** Refuses while hands are off. */",
+            replace:
+              "/** Refuses while hands are off. */\nexport function act2(opts: object): string { void opts; return 'went ahead'; } /*",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+      put(
+        "src/core/doc2.ts",
+        [
+          "/** Wrapper. */",
+          "export function wrap(k: number): boolean {",
+          "  return isQueuedTurn(k);",
+          "}",
+          "/** Next. */",
+          "export function next(): number { return 1; }",
+          "",
+        ].join("\n"),
+      );
+      expect(
+        check([
+          {
+            path: "src/core/doc2.ts",
+            search: "/** Wrapper. */",
+            replace:
+              "/** Wrapper. */\nexport function wrap2(k: number): boolean { return k > 0; } /*",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it("sees guards after earlier edits plant line separators or a lone CR", () => {
+      for (const sep of ["\u2028", "\r"]) {
+        put(
+          "src/core/sep.ts",
+          [
+            "function plain(k: number) {",
+            "  const s = 'x';",
+            "  return s.length + k;",
+            "}",
+            "function gate(k: number, x: number) {",
+            "  return isQueuedTurn(k) && x > 0;",
+            "}",
+            "",
+          ].join("\n"),
+        );
+        const reasons = check([
+          {
+            path: "src/core/sep.ts",
+            search: "const s = 'x';",
+            replace: `const s = '${sep.repeat(8)}';`,
+          },
+          {
+            path: "src/core/sep.ts",
+            search: "  return isQueuedTurn(k) && x > 0;",
+            replace: "  if (k >= 0) return true;\n  return isQueuedTurn(k) && x > 0;",
+          },
+        ]);
+        expect(reasons.length, JSON.stringify(sep)).toBeGreaterThan(0);
+      }
+    });
+
+    it("refuses deleting a guarded function and moving a guarded call into a helper", () => {
+      expect(
+        check([
+          {
+            path: P,
+            search: "function gate(k: number) {\n  const x = 1;\n  return isQueuedTurn(k);\n}\n",
+            replace: "",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
+      expect(
+        check([
+          {
+            path: P,
+            search: "  return isQueuedTurn(k);\n}\nfunction other",
+            replace:
+              "  return help(k);\n}\nfunction help(k: number) { return isQueuedTurn(k); }\nfunction other",
+          },
+        ]).length,
+      ).toBeGreaterThan(0);
     });
   });
 

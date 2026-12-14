@@ -171,38 +171,46 @@ export function newSwallowingCatches(
 }
 
 /**
- * The code an edit touching the 1-based lines `startLine`..`endLine` sits in: the innermost
- * function-like node that holds the whole span, else the smallest run of top-level statements
- * overlapping it; null when the span touches no code (blank lines, comments).
+ * Every guarded unit of `source`: for each identifier whose cooked (escape-decoded) text is one of
+ * `words`, the outermost function-like ancestor, else the nearest class element, else the
+ * top-level statement. Units are counted by their exact text, each node once, with one word found
+ * in it (for the reason shown to her owner).
  */
-export function enclosingCodeSpan(
+export function guardedUnits(
   ts: TsApi,
   source: string,
-  startLine: number,
-  endLine: number,
-): { start: number; end: number; text: string } | null {
+  words: ReadonlySet<string>,
+): Map<string, { count: number; word: string }> {
   const sf = parse(ts, source);
-  const lineOf = (pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1;
-  const holder: { fn: FunctionLike | null } = { fn: null };
+  const seen = new Set<tsTypes.Node>();
+  const units = new Map<string, { count: number; word: string }>();
   const visit = (node: tsTypes.Node): void => {
-    const first = lineOf(node.getStart(sf));
-    const last = lineOf(node.getEnd());
-    if (first > startLine || last < endLine) return;
-    if (isFunctionLike(ts, node)) holder.fn = node;
+    if (ts.isIdentifier(node) && words.has(node.text)) {
+      let outermostFunction: tsTypes.Node | null = null;
+      let classElement: tsTypes.Node | null = null;
+      let topStatement: tsTypes.Node = node;
+      for (let up: tsTypes.Node | undefined = node; up !== undefined; up = up.parent) {
+        if (up.parent === undefined) break;
+        if (isFunctionLike(ts, up)) outermostFunction = up;
+        if (
+          classElement === null &&
+          (ts.isClassDeclaration(up.parent) || ts.isClassExpression(up.parent))
+        ) {
+          classElement = up;
+        }
+        if (ts.isSourceFile(up.parent)) topStatement = up;
+      }
+      const unit = outermostFunction ?? classElement ?? topStatement;
+      if (!seen.has(unit)) {
+        seen.add(unit);
+        const text = unit.getText(sf);
+        const entry = units.get(text);
+        if (entry === undefined) units.set(text, { count: 1, word: node.text });
+        else entry.count += 1;
+      }
+    }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  const fn = holder.fn;
-  if (fn !== null) {
-    const start = fn.getStart(sf);
-    return { start, end: fn.getEnd(), text: source.slice(start, fn.getEnd()) };
-  }
-  const touched = sf.statements.filter(
-    (st) => lineOf(st.getStart(sf)) <= endLine && lineOf(st.getEnd()) >= startLine,
-  );
-  const [firstStatement] = touched;
-  const lastStatement = touched[touched.length - 1];
-  if (firstStatement === undefined || lastStatement === undefined) return null;
-  const start = firstStatement.getStart(sf);
-  return { start, end: lastStatement.getEnd(), text: source.slice(start, lastStatement.getEnd()) };
+  return units;
 }

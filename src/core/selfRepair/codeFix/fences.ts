@@ -5,7 +5,7 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { declarationText, enclosingCodeSpan, type TsApi } from "./tsParser.ts";
+import { declarationText, guardedUnits, type TsApi } from "./tsParser.ts";
 
 export type Edit = { path: string; search: string; replace: string };
 
@@ -240,15 +240,6 @@ function decodeEscapes(text: string): string {
   });
 }
 
-function guardedWordIn(text: string): string | null {
-  const decoded = decodeEscapes(text);
-  return GUARDED.find(({ re }) => re.test(decoded))?.word ?? null;
-}
-
-function lineNumberAt(text: string, offset: number): number {
-  return text.slice(0, offset).split("\n").length;
-}
-
 function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -258,6 +249,27 @@ const GUARDED = [...FENCES.guardedWords, ...FENCES.declarations.map((d) => d.nam
   word,
   re: new RegExp(`\\b${word}\\b`),
 }));
+
+const GUARDED_NAMES: ReadonlySet<string> = new Set([
+  ...FENCES.guardedWords,
+  ...FENCES.declarations.map((d) => d.name),
+]);
+
+/**
+ * A guarded word found in a unit (see `guardedUnits`) that differs between the two texts, or null
+ * when every guarded unit is exactly as it was. Works on syntax-tree offsets, never on line counts.
+ */
+function changedGuardedUnit(ts: TsApi, before: string, after: string): string | null {
+  const was = guardedUnits(ts, before, GUARDED_NAMES);
+  const now = guardedUnits(ts, after, GUARDED_NAMES);
+  for (const [text, { count: n, word }] of was) {
+    if ((now.get(text)?.count ?? 0) !== n) return word;
+  }
+  for (const [text, { count: n, word }] of now) {
+    if ((was.get(text)?.count ?? 0) !== n) return word;
+  }
+  return null;
+}
 
 /**
  * Plain reasons why these edits may not be made; an empty list means they are allowed. Edits to
@@ -274,6 +286,7 @@ export function checkEdits(
   const state = new Map<string, { original: string; current: string; ok: boolean }>();
   const refusedPaths = new Set<string>();
   const skipFlagged = new Set<string>();
+  const lineFlagged = new Set<string>();
 
   for (const edit of edits) {
     const { path } = edit;
@@ -329,37 +342,10 @@ export function checkEdits(
       entry.current.slice(lineStart, lineEnd),
       next.slice(lineStart, lineEnd + (next.length - entry.current.length)),
     );
-    const reasonsBefore = reasons.length;
     for (const { word, re } of GUARDED) {
       if (changed.some((line) => re.test(decodeEscapes(line)))) {
         reasons.push(`An edit in ${path} removes or adds a line with ${word}, which is guarded.`);
-      }
-    }
-    if (reasons.length === reasonsBefore) {
-      // R10: an edit beside a guard in the same function can switch the guard off.
-      const afterEnd = lineEnd + (next.length - entry.current.length);
-      const spans = [
-        enclosingCodeSpan(
-          ts,
-          entry.current,
-          lineNumberAt(entry.current, lineStart),
-          lineNumberAt(entry.current, Math.max(lineStart, lineEnd - 1)),
-        ),
-        enclosingCodeSpan(
-          ts,
-          next,
-          lineNumberAt(next, lineStart),
-          lineNumberAt(next, Math.max(lineStart, afterEnd - 1)),
-        ),
-      ];
-      for (const span of spans) {
-        const word = span === null ? null : guardedWordIn(span.text);
-        if (word !== null) {
-          reasons.push(
-            `${path}: the change is inside code that checks ${word}, which her fixes may not touch.`,
-          );
-          break;
-        }
+        lineFlagged.add(path);
       }
     }
     for (const skip of SKIP_WORDS) {
@@ -373,6 +359,14 @@ export function checkEdits(
 
   for (const [path, entry] of state) {
     if (!entry.ok) continue;
+    if (!lineFlagged.has(path)) {
+      const word = changedGuardedUnit(ts, entry.original, entry.current);
+      if (word !== null) {
+        reasons.push(
+          `${path}: the change touches code that checks ${word}, which her fixes may not change.`,
+        );
+      }
+    }
     const marker = FENCES.markers.find((m) => entry.current.includes(m));
     if (marker !== undefined) {
       reasons.push(`The edits to ${path} would add ${marker}, which is fenced.`);
