@@ -15,7 +15,10 @@ import type {
   ScrapbookEntryKind,
 } from "../../core/dailyRituals.ts";
 import type { LocalEngine } from "../../core/engine.ts";
-import { createOmniAudioEnvelope } from "../../core/llamaServerBackend.ts";
+import {
+  createOmniAudioEnvelope,
+  isOmniAudioCapableModel,
+} from "../../core/llamaServerBackend.ts";
 import {
   buildAudioTaintContext,
   evaluateOmniAudioModelSelection,
@@ -158,6 +161,44 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
   let voiceCascade: StreamingVoiceCascade | null = null;
   let talkerReasoner: TalkerReasonerOrchestrator | null = null;
 
+  const isDaemonLocked = (): boolean =>
+    deps.getMissions()?.getEffectiveSafetyState().locked === true;
+
+  const syncVoiceKillSwitches = (): { handsOff: boolean; locked: boolean } => {
+    const handsOff = deps.config.value.handsOff === true;
+    const locked = isDaemonLocked();
+    if (voiceCascade) {
+      voiceCascade.setHandsOff(handsOff);
+      voiceCascade.setLocked(locked);
+    }
+    if (talkerReasoner) {
+      talkerReasoner.setHandsOff(handsOff);
+      talkerReasoner.setLocked(locked);
+    }
+    return { handsOff, locked };
+  };
+
+  const resolveDaemonVramGbCap = (): number | null => {
+    const profile = deps.config.value.hardware.vramBudgetProfile;
+    switch (profile) {
+      case "8gb":
+        return 8;
+      case "12gb":
+        return 12;
+      case "16gb":
+        return 16;
+      case "24gb":
+        return 24;
+      case "32gb":
+        return 32;
+      case "enterprise":
+        return 64;
+      case "auto":
+      default:
+        return null;
+    }
+  };
+
   const ensureVoiceCascade = (): StreamingVoiceCascade => {
     if (!voiceCascade) {
       voiceCascade = new StreamingVoiceCascade({
@@ -167,7 +208,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         language: deps.config.value.language,
       });
     }
-    voiceCascade.setHandsOff(deps.config.value.handsOff);
+    syncVoiceKillSwitches();
     return voiceCascade;
   };
 
@@ -844,14 +885,12 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         });
       },
       "voice.cascade.status": () => {
-        const handsOff = deps.config.value.handsOff;
-        if (voiceCascade) {
-          voiceCascade.setHandsOff(handsOff);
-        }
+        const { handsOff, locked } = syncVoiceKillSwitches();
         return {
           initialized: voiceCascade !== null,
           handsOff,
-          defaultTtsTier: selectStreamingTtsTier({ handsOff }),
+          locked,
+          defaultTtsTier: selectStreamingTtsTier({ handsOff: handsOff || locked }),
           availableTtsProfiles: Object.values(STREAMING_TTS_PROFILES),
           allowedSpeculativePrefetchKinds: [...SPECULATIVE_PREFETCH_ALLOWED_KINDS],
           cascade: voiceCascade ? voiceCascade.getStatus() : null,
@@ -951,7 +990,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         });
       },
       "voice.omni.ingestClip": async (params) => {
-        const handsOff = deps.config.value.handsOff;
+        const { handsOff, locked } = syncVoiceKillSwitches();
         const audioBase64 = typeof params["audioBase64"] === "string" ? params["audioBase64"].trim() : "";
         const maxBase64Chars = Math.ceil((OMNI_AUDIO_MAX_BYTES * 4) / 3) + 64;
         if (!audioBase64 || audioBase64.length > maxBase64Chars) {
@@ -967,27 +1006,60 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         const rawFormat = params["format"];
         const format: OmniAudioFormat =
           rawFormat === "pcm16le" || rawFormat === "opus" ? rawFormat : "wav";
-        const modelId =
+        const decodedBytes = Buffer.from(audioBase64, "base64");
+
+        // Fail closed on daemon vault lock BEFORE trusting any caller parameters (scrubbing buffer!)
+        if (locked) {
+          decodedBytes.fill(0);
+          return {
+            ok: false,
+            code: "hands-off-active",
+            reason: "Refused live utterance Omni Ear routing while daemon vault/screen lock is active.",
+            scrubbed: true,
+          };
+        }
+
+        // Gate opt-in, model selection, VRAM ceiling, and co-loaded brain strictly on daemon-owned
+        // config & runtime state — NEVER let untrusted RPC params spoof opt-in or GPU VRAM!
+        const managedCfg = deps.config.value.inference.managedLlamaServer;
+        const configuredModel = (managedCfg?.modelId || managedCfg?.modelPath || "").trim();
+        const daemonOmniOptedIn =
+          managedCfg?.enabled === true &&
+          configuredModel.length > 0 &&
+          isOmniAudioCapableModel(null, configuredModel);
+
+        const requestedModel =
           typeof params["modelId"] === "string" && params["modelId"].trim()
             ? params["modelId"].trim()
-            : "gemma-4-e4b-omni";
-        const decodedBytes = Buffer.from(audioBase64, "base64");
+            : configuredModel || "gemma-4-e4b-omni";
+
+        const vramCap = resolveDaemonVramGbCap();
+        const callerVram =
+          typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+            ? params["totalVramGb"]
+            : 0;
+        const effectiveVramGb =
+          vramCap !== null ? Math.min(vramCap, callerVram > 0 ? callerVram : vramCap) : callerVram;
+
+        const engineLoaded = deps.getEngine()?.isLoaded() === true;
+        const effectiveCoLoadedBrain = engineLoaded || params["coLoadedBrainActive"] === true;
+
         const result = await withLiveUtteranceOmniEar(
           {
-            modelId,
-            totalVramGb:
-              typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
-                ? params["totalVramGb"]
-                : 0,
-            userOptIn: params["userOptIn"] === true,
-            handsOff,
-            coLoadedBrainActive: params["coLoadedBrainActive"] === true,
+            modelId: requestedModel,
+            totalVramGb: effectiveVramGb,
+            // Caller cannot escalate opt-in when daemon-owned omni config is off!
+            userOptIn: daemonOmniOptedIn,
+            handsOff: handsOff || locked,
+            coLoadedBrainActive: effectiveCoLoadedBrain,
             activeBrainParamsB:
               typeof params["activeBrainParamsB"] === "number"
                 ? params["activeBrainParamsB"]
                 : undefined,
             hostRamGb: typeof params["hostRamGb"] === "number" ? params["hostRamGb"] : undefined,
-            nCpuMoe: typeof params["nCpuMoe"] === "number" ? params["nCpuMoe"] : undefined,
+            nCpuMoe:
+              managedCfg?.cpuMoeLayers ??
+              (typeof params["nCpuMoe"] === "number" ? params["nCpuMoe"] : undefined),
             coLoadGpuTts: params["coLoadGpuTts"] === true,
             gpuTtsModelId:
               typeof params["gpuTtsModelId"] === "string" ? params["gpuTtsModelId"] : undefined,
@@ -1043,7 +1115,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         }
         return {
           ok: true,
-          modelId: result.evaluation.profile?.id ?? modelId,
+          modelId: result.evaluation.profile?.id ?? requestedModel,
           durationSec: result.durationSec,
           byteLength: result.byteLength,
           taint: result.taint,
@@ -1053,18 +1125,31 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         };
       },
       "voice.talkerReasoner.status": (params) => {
-        const eligibilityOpts = parseTalkerReasonerEligibility(params);
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        const eligibilityOpts = {
+          ...parseTalkerReasonerEligibility(params),
+          handsOff: handsOff || locked || params["handsOff"] === true,
+        };
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
-        if (talkerReasoner) {
-          talkerReasoner.setHandsOff(deps.config.value.handsOff);
-        }
         return {
           eligibility,
+          handsOff,
+          locked,
           orchestrator: talkerReasoner ? talkerReasoner.getStatus() : null,
         };
       },
       "voice.talkerReasoner.delegate": async (params) => {
-        const eligibilityOpts = parseTalkerReasonerEligibility(params);
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        const vramCap = resolveDaemonVramGbCap();
+        const parsed = parseTalkerReasonerEligibility(params);
+        const eligibilityOpts: TalkerReasonerEligibilityOptions = {
+          ...parsed,
+          totalVramGb:
+            vramCap !== null && parsed.transport === "local"
+              ? Math.min(vramCap, parsed.totalVramGb)
+              : parsed.totalVramGb,
+          handsOff: handsOff || locked || parsed.handsOff === true,
+        };
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
         if (!eligibility.allowed) {
           return {

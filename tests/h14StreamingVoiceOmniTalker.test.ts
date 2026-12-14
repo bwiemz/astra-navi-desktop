@@ -513,11 +513,19 @@ describe("H2.3a: Talker-Reasoner Delegation-Token Split (ToolSequenceGuard & Out
       }).allowed,
     ).toBe(true);
 
-    // 2. System-1 Talker strips premature action claims from backchannels
+    // 2. System-1 Talker strips premature action claims (first-person, third-person, and subject-agnostic)
     const talker = new System1TalkerChannel();
-    const sanitizedBackchannel = talker.emitBackchannel("turn-1", "I just sent the email to Mom!");
-    expect(sanitizedBackchannel.sanitized).toBe(true);
-    expect(sanitizedBackchannel.text).not.toMatch(/sent the email/i);
+    for (const premature of [
+      "I just sent the email to Mom!",
+      "Astra sent the email to Bob.",
+      "AI-chan deleted the file for you, Captain.",
+      "Captain, the PR is merged and deployed.",
+      "Done — saved the password to config.json.",
+    ]) {
+      const sanitizedBackchannel = talker.emitBackchannel("turn-1", premature);
+      expect(sanitizedBackchannel.sanitized).toBe(true);
+      expect(sanitizedBackchannel.text).toMatch(/check and verify/i);
+    }
 
     // 3. System-2 Orchestrator enforces HMAC tokens, replay blocking, MCP10 ToolSequenceGuard, and OutcomeLedger
     const executedTools: string[] = [];
@@ -561,10 +569,21 @@ describe("H2.3a: Talker-Reasoner Delegation-Token Split (ToolSequenceGuard & Out
     expect(started.eligibility.allowed).toBe(true);
     expect(started.backchannel).not.toBeNull();
 
-    // Unverified claim before any System-2 receipt -> MUST be blocked by OutcomeLedger honesty!
-    const prematureClaim = orchestrator.verifySpokenReply("turn-sec", "I just sent the email!");
-    expect(prematureClaim.guarded).toBe(true);
-    expect(prematureClaim.replyText).not.toMatch(/just sent/i);
+    // Unverified claims (1st-person, 3rd-person Astra/AI-chan, passive, bare) before System-2 receipt -> MUST be blocked!
+    for (const claim of [
+      "I just sent the email!",
+      "Astra sent the email to Bob.",
+      "AI-chan deleted the file for you, Captain.",
+      "Captain, the PR is merged and deployed.",
+      "Done — saved the password to config.json.",
+    ]) {
+      const prematureClaim = orchestrator.verifySpokenReply("turn-sec", claim);
+      expect(prematureClaim.guarded).toBe(true);
+    }
+    // Honest negated/question reply stays unguarded
+    expect(
+      orchestrator.verifySpokenReply("turn-sec", "I haven't sent the email yet — want me to?").guarded,
+    ).toBe(false);
 
     // Valid private read (.env) executes through System-2 & records into ToolSequenceGuard
     const readToken = orchestrator.issueDelegationToken({
@@ -633,8 +652,29 @@ describe("H2.3a: Talker-Reasoner Delegation-Token Split (ToolSequenceGuard & Out
     expect(exfilBlocked.sequenceEvaluation?.toxic).toBe(true);
     expect(executedTools).not.toContain("mcp:slack:post_message");
 
-    // WhisperInject audioTaint blocks privileged/grant escalation even with a valid token
+    // Verifier regression #1: WhisperInject audioTaint blocks shell/write/egress tools AUTOMATICALLY
+    // even when caller omits `isPrivileged` and `taintRestrictedAction`!
     const audioTaint = buildAudioTaintContext("omni-audio-input");
+    const shellTaintedToken = orchestrator.issueDelegationToken({
+      turnId: "turn-sec",
+      sessionId: "sess-1",
+      toolName: "run_command",
+      input: { command: "rm -rf /important" },
+      audioTaint,
+    });
+    const shellTaintBlocked = await orchestrator.executeDelegatedTool({
+      turnId: "turn-sec",
+      sessionId: "sess-1",
+      token: shellTaintedToken,
+      toolName: "run_command",
+      input: { command: "rm -rf /important" },
+      audioTaint,
+    });
+    expect(shellTaintBlocked.executed).toBe(false);
+    expect(shellTaintBlocked.blockedBy).toBe("audio-taint");
+    expect(executedTools).not.toContain("run_command");
+
+    // WhisperInject audioTaint also blocks grant escalation explicitly
     const taintedToken = orchestrator.issueDelegationToken({
       turnId: "turn-sec",
       sessionId: "sess-1",
@@ -718,6 +758,17 @@ describe("H1.4b & H2.3a: Live AstraDaemon RPC Integration (voice.cascade.*, voic
     const dir = await mkdtemp(join(tmpdir(), "astra-h14-voice-rpc-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
+    // Prevent LocalEngine from attempting a network model download when voice.omni.ingestClip dispatches to Brain
+    const prevBrainEnv = process.env["ASTRA_NAVI_BRAIN"];
+    process.env["ASTRA_NAVI_BRAIN"] = join(dir, "offline-test-model.gguf");
+    cleanups.push(async () => {
+      if (prevBrainEnv === undefined) {
+        delete process.env["ASTRA_NAVI_BRAIN"];
+      } else {
+        process.env["ASTRA_NAVI_BRAIN"] = prevBrainEnv;
+      }
+    });
+
     const daemon = new AstraDaemon({
       dataDirOverride: dir,
       workspaceDirOverride: dir,
@@ -770,8 +821,54 @@ describe("H1.4b & H2.3a: Live AstraDaemon RPC Integration (voice.cascade.*, voic
     expect(miniCpm.allowed).toBe(false);
     expect(miniCpm.code).toBe("rejected-non-commercial");
 
-    // 4. Live WAV clip ingestion RPC validates WAV, latches WhisperInject taint, and scrubs RAM
+    // 4. Verifier regression #2: voice.omni.ingestClip refuses caller-spoofed opt-in on default config,
+    // enforces daemon VRAM cap (8gb rejects 32gb spoof), and honors vault lock!
     const wavBuf = encodeFloat32PcmToWavBuffer(makeSineWave(16_000, 0.25, 220, 0.25), 16_000);
+    const spoofedOptIn = (await rpc("voice.omni.ingestClip", {
+      audioBase64: wavBuf.toString("base64"),
+      format: "wav",
+      modelId: "gemma-4-e4b-omni",
+      totalVramGb: 32,
+      userOptIn: true,
+      transcript: "Spoofed opt-in attempt",
+    })) as { ok: boolean; code: string; scrubbed: boolean };
+    expect(spoofedOptIn.ok).toBe(false);
+    expect(spoofedOptIn.code).toBe("opt-in-required");
+    expect(spoofedOptIn.scrubbed).toBe(true);
+
+    // Enable daemon-owned omni config on 8 GB VRAM profile
+    await daemon.getConfigStore().update({
+      hardware: { ...daemon.getConfigStore().value.hardware, vramBudgetProfile: "8gb" },
+      inference: {
+        ...daemon.getConfigStore().value.inference,
+        managedLlamaServer: {
+          enabled: true,
+          modelPath: "/models/gemma-4-e4b-it.gguf",
+          modelId: "gemma-4-e4b-omni",
+          mmprojPath: "",
+          binaryPath: "",
+          port: 0,
+          enableMtp: false,
+          cpuMoeLayers: null,
+          parallelSlots: 1,
+        },
+      },
+    });
+    const spoofedVram = (await rpc("voice.omni.ingestClip", {
+      audioBase64: wavBuf.toString("base64"),
+      format: "wav",
+      modelId: "gemma-4-e4b-omni",
+      totalVramGb: 32,
+      userOptIn: true,
+    })) as { ok: boolean; code: string; scrubbed: boolean };
+    expect(spoofedVram.ok).toBe(false);
+    expect(spoofedVram.code).toBe("insufficient-vram");
+    expect(spoofedVram.scrubbed).toBe(true);
+
+    // With daemon-owned 16 GB profile + opted-in omni model -> ingestion succeeds with WhisperInject taint!
+    await daemon.getConfigStore().update({
+      hardware: { ...daemon.getConfigStore().value.hardware, vramBudgetProfile: "16gb" },
+    });
     const ingestOk = (await rpc("voice.omni.ingestClip", {
       audioBase64: wavBuf.toString("base64"),
       format: "wav",
@@ -783,6 +880,25 @@ describe("H1.4b & H2.3a: Live AstraDaemon RPC Integration (voice.cascade.*, voic
     expect(ingestOk.ok).toBe(true);
     expect(ingestOk.taint.audioTaint).toBe(true);
     expect(ingestOk.scrubbed).toBe(true);
+
+    // Vault lock (setP6Locked) blocks voice.omni.ingestClip fail-closed!
+    daemon.setP6Locked(true);
+    const lockedClip = (await rpc("voice.omni.ingestClip", {
+      audioBase64: wavBuf.toString("base64"),
+      format: "wav",
+      modelId: "gemma-4-e4b-omni",
+      totalVramGb: 16,
+      userOptIn: true,
+    })) as { ok: boolean; code: string; scrubbed: boolean };
+    expect(lockedClip.ok).toBe(false);
+    expect(lockedClip.code).toBe("hands-off-active");
+    expect(lockedClip.scrubbed).toBe(true);
+    daemon.setP6Locked(false);
+
+    // Switch hardware profile to 32gb for Talker-Reasoner RPC verification
+    await daemon.getConfigStore().update({
+      hardware: { ...daemon.getConfigStore().value.hardware, vramBudgetProfile: "32gb" },
+    });
 
     // 5. Talker-Reasoner RPC enforces opt-in & Hands-Off fail-closed
     const trDefault = (await rpc("voice.talkerReasoner.status", { totalVramGb: 32 })) as {

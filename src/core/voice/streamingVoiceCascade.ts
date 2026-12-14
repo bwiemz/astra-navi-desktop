@@ -563,6 +563,7 @@ export class StreamingVoiceCascade {
 
   // Live turn tracking & latency telemetry
   private handsOff = false;
+  private locked = false;
   private speechMs = 0;
   private silenceMs = 0;
   private lastAecMs = 0;
@@ -608,8 +609,18 @@ export class StreamingVoiceCascade {
   /** Synchronously enforces Hands-Off: cancels playback/prefetches and zeroes capture RAM. */
   setHandsOff(off: boolean): void {
     this.handsOff = Boolean(off);
-    this.prefetcher.setHandsOff(this.handsOff);
+    this.prefetcher.setHandsOff(this.handsOff || this.locked);
     if (this.handsOff) {
+      this.cancelActiveReply();
+      this.resetUtteranceState();
+    }
+  }
+
+  /** Synchronously enforces vault/screen lock: cancels playback/prefetches and zeroes capture RAM. */
+  setLocked(locked: boolean): void {
+    this.locked = Boolean(locked);
+    this.prefetcher.setHandsOff(this.handsOff || this.locked);
+    if (this.locked) {
       this.cancelActiveReply();
       this.resetUtteranceState();
     }
@@ -672,7 +683,7 @@ export class StreamingVoiceCascade {
       prefetchKindHint?: string;
     } = {},
   ): Promise<StreamingVoiceMicStepResult> {
-    if (this.handsOff || rawMicFrame.length === 0) {
+    if (this.handsOff || this.locked || rawMicFrame.length === 0) {
       return {
         cleaned16k: new Float32Array(0),
         aecMs: 0,
