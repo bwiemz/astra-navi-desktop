@@ -52,6 +52,7 @@ import {
 import {
   addressTermsFor,
   classifyNoteProvenance,
+  contentWords,
   provenanceMark,
   RELATED_MEANING,
   sharedWordShare,
@@ -1597,35 +1598,65 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         () => "Making a note",
         async (input) => {
           const localOnly = host.localOnlyRead?.() ?? null;
+          const replaces = replacesId(input.replaces);
+          const old = replaces ? host.memory.get(replaces) : undefined;
+          const address = host.userAddress?.()?.trim() || "Captain";
+          const addressTerms = addressTermsFor(address);
+          // Write-time entailment (#165): a note with a number the turn never held is refused.
+          // One the turn does not otherwise ground is kept, but only as her reading.
+          let groundedInTurn = true;
           const verbatimEvidence = host.turnEvidenceText?.();
           if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
-            const entailment = verifyMemoryWriteEntailment(input.text, verbatimEvidence);
-            const isTaintedTurn =
-              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
-            const explicitRememberAsk =
-              !isTaintedTurn &&
-              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(verbatimEvidence);
-            const sentenceGrounded =
-              entailment.missingNumbers.length === 0 &&
-              (entailment.entailed || entailment.overlapRatio >= 0.4 || explicitRememberAsk);
-            if (!sentenceGrounded) {
+            // The note a correction can really replace, as `correct` takes one. The words it
+            // keeps were told to her before this turn. A note saved after a local-only read
+            // replaces nothing, so it borrows nothing.
+            const corrected =
+              old !== undefined &&
+              localOnly === null &&
+              isActiveMemory(old) &&
+              !isHeldForReview(old) &&
+              old.kind === input.kind
+                ? old
+                : undefined;
+            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence);
+            const { missingNumbers } = corrected
+              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`)
+              : inTurn;
+            if (missingNumbers.length > 0) {
               const normalizedCand = input.text.trim().toLowerCase();
               const alreadyStored = host.memory
                 .allHistory()
                 .some((existing) => existing.text.trim().toLowerCase() === normalizedCand);
               if (!alreadyStored) {
-                const detail =
-                  entailment.missingNumbers.length > 0
-                    ? `unverified numbers: ${entailment.missingNumbers.join(", ")}`
-                    : `overlap ${Math.round(entailment.overlapRatio * 100)}% < 40%`;
+                const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
                 return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
               }
             }
+            const isTaintedTurn =
+              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+            const explicitRememberAsk =
+              !isTaintedTurn &&
+              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(verbatimEvidence);
+            // Words as the classifier counts them too: Japanese and Chinese in pairs of
+            // characters, her name for him left out. A correction is measured by the words it
+            // changes; the rest came from the note it corrects.
+            const noteWords = [...contentWords(input.text, addressTerms)];
+            const kept = corrected ? contentWords(corrected.text, addressTerms) : null;
+            const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
+            const measured = changed.length > 0 ? changed : noteWords;
+            const turnWords = contentWords(verbatimEvidence, addressTerms);
+            const wordShare =
+              measured.length === 0
+                ? 0
+                : measured.filter((word) => turnWords.has(word)).length / measured.length;
+            const turnHoldsNote =
+              inTurn.missingNumbers.length === 0 && (inTurn.entailed || inTurn.overlapRatio >= 0.4);
+            groundedInTurn =
+              explicitRememberAsk || wordShare >= 0.4 || (changed.length === 0 && turnHoldsNote);
           }
           // After reading local-only data (a connector, an imported skill) the note may hold
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
           // standing instructions, and goes when that connector's data is purged.
-          const replaces = replacesId(input.replaces);
           const connectorKinds = [
             ...new Set(
               (localOnly ?? [])
@@ -1658,8 +1689,6 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               : saved;
           }
 
-          const address = host.userAddress?.()?.trim() || "Captain";
-          const addressTerms = addressTermsFor(address);
           // The closest note by meaning, looked up once: it can say which note a correction
           // means, and whether a plain save is about to sit beside a near-copy.
           // On a route that leaves this machine her reply may not carry another saved note's
@@ -1669,8 +1698,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             ? null
             : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
           const ownerMessages = host.ownerWords?.() ?? [];
-          const old = replaces ? host.memory.get(replaces) : undefined;
-          const provenanceClass = classifyNoteProvenance({
+          const classified = classifyNoteProvenance({
             noteText: input.text,
             ownerMessages,
             addressTerms,
@@ -1683,6 +1711,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 }
               : {}),
           });
+          // A note this turn does not ground is her reading, whatever his older messages hold.
+          const provenanceClass = groundedInTurn ? classified : "agent_inferred";
           const reason =
             provenanceClass === "owner_direct"
               ? "You said this."
