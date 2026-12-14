@@ -23,7 +23,7 @@ import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { withoutSecrets } from "./learner.ts";
 import { openNoFollowSync } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
-import { TOOLS, type PolicyContext } from "./permissions.ts";
+import { hasRlmKernelSandbox, TOOLS, type PolicyContext } from "./permissions.ts";
 import { isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import { windowsEnvValue, windowsSystemRoot } from "./windowsPrograms.ts";
@@ -40,7 +40,8 @@ type ToolName = (typeof TOOLS)[keyof typeof TOOLS];
  *
  * Security invariants:
  * - On Linux, runs inside `bwrap --unshare-net --ro-bind / / --tmpfs /tmp --tmpfs /home --tmpfs /root
- *   --die-with-parent --new-session`, exposing ONLY validated workspace files under read-only
+ *   --tmpfs /run --unshare-pid/ipc/uts --unshare-user-try --cap-drop ALL --die-with-parent
+ *   --new-session`, exposing ONLY validated workspace files under read-only
  *   `/tmp/rlm-ctx/f*` bind mounts.
  * - On non-Linux or when `bwrap` is unavailable (unless `requireBubblewrap: true`), falls back to a
  *   bounded isolated subprocess with scrubbed env, POSIX `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_FSIZE`,
@@ -558,6 +559,13 @@ export function buildRlmBwrapArgs(params: {
   if (existsSync("/root")) {
     args.push("--tmpfs", "/root");
   }
+  // /run holds unix path sockets: the session bus at /run/user/<uid>/bus, the system bus,
+  // Wayland and PipeWire. `--unshare-net` does not cut path sockets, and the user bus can start
+  // programs outside the sandbox, so the code must not see any of them. Bind sources below are
+  // host paths, so a mounted file that lives under /run still binds in.
+  if (existsSync("/run")) {
+    args.push("--tmpfs", "/run");
+  }
   args.push("--ro-bind", params.sandboxDir, "/tmp/rlm-sys");
   for (const mount of params.mounts) {
     args.push("--ro-bind", mount.realPath, mount.sandboxPath);
@@ -565,6 +573,13 @@ export function buildRlmBwrapArgs(params: {
   args.push(
     "--unshare-net",
     "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    // The -try forms keep working where the host refuses that namespace (setuid bwrap, cgroup v1).
+    "--unshare-user-try",
+    "--unshare-cgroup-try",
+    "--cap-drop",
+    "ALL",
     "--die-with-parent",
     "--new-session",
     "--chdir",
@@ -1478,6 +1493,8 @@ export interface RlmToolServices {
   bwrapBinaryPath?: string;
   pythonBinaryPath?: string;
   subQueryHandler?: (req: RlmSubQueryRequest) => Promise<string> | string;
+  /** The same check the permission policy makes; tests replace it. */
+  kernelSandboxAvailable?: () => boolean;
 }
 
 /**
@@ -1533,7 +1550,13 @@ export function createRlmPythonReplTools(
             typeof input["timeout_ms"] === "number" && Number.isFinite(input["timeout_ms"])
               ? Math.trunc(input["timeout_ms"])
               : undefined;
-          const requireBubblewrap = input["require_bubblewrap"] === true;
+          // The permission policy runs this tool without asking only when it sees bwrap on the
+          // host. If the executor's own binary check then disagreed, it would fall back to the
+          // plain subprocess with nobody asked, so bwrap is required whenever the policy counted
+          // on it. Where there is no bwrap, the policy has already asked about the fallback.
+          const kernelSandboxAvailable = services.kernelSandboxAvailable ?? hasRlmKernelSandbox;
+          const requireBubblewrap =
+            input["require_bubblewrap"] === true || kernelSandboxAvailable();
 
           const res = await executeRlmPythonRepl({
             code,
