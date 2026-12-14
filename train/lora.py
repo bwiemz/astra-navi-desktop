@@ -593,6 +593,7 @@ def train(settings: Settings) -> int:
     }
     if settings.qlora and on_card:
         try:
+            import bitsandbytes  # noqa: F401
             from transformers import BitsAndBytesConfig
 
             load_kwargs["quantization_config"] = BitsAndBytesConfig(

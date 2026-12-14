@@ -9,8 +9,9 @@ import {
 import { existsSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { writeFileDurably } from "./durableFile.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { MAX_DREAM_GPU_TEMP_C, DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT } from "./memoryDreamer.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import type { SdftExample } from "./trainingExport.ts";
 
 /**
@@ -35,6 +36,8 @@ export const DEFAULT_SDFT_MAX_FORGETTING_DROP_PT = 0.5;
 export const DEFAULT_SDFT_KL_BETA = 0.1;
 export const DEFAULT_SDFT_TEMP = 1.0;
 export const DEFAULT_SDFT_CE_WEIGHT = 0.25;
+export const SDFT_EPOCHS_SEALED_FILE = "sdft-epochs.enc";
+export const SDFT_SIGNING_KEY_SEALED_FILE = "sdft-signing-key.enc";
 
 export interface SdftOvernightGateState {
   /** Must be explicitly true (strictly opt-in). */
@@ -261,7 +264,7 @@ export interface UnsignedNeuralEpochManifest {
   adapterSha256: string;
   sampleCount: number;
   sampleIds: string[];
-  taintCleanVerified: true;
+  taintCleanVerified: boolean;
   klAnchorBeta: number;
   sdftTemperature: number;
   ceWeight: number;
@@ -339,7 +342,7 @@ export function verifyNeuralEpochManifest(
   publicKeyPem: string,
 ): boolean {
   if (!manifest || manifest.version !== 1 || manifest.mode !== "sdft") return false;
-  if (manifest.taintCleanVerified !== true) return false;
+  if (manifest.status === "rejected" || manifest.taintCleanVerified !== true) return false;
   if (!manifest.signatureBase64 || !manifest.adapterSha256 || !manifest.baseModelSha256) return false;
   const expectedFp = createHash("sha256").update(publicKeyPem).digest("hex");
   if (manifest.keyFingerprintSha256 !== expectedFp) return false;
@@ -439,6 +442,8 @@ interface SdftRegistryState {
 
 export interface SdftEpochManagerOptions {
   rootDir: string;
+  /** Unlocked `EncryptedStore` for sealing `sdft-epochs.enc` & `sdft-signing-key.enc` (zero plaintext in dataDir). */
+  encryptedStore?: EncryptedStore | null;
   keyPair?: NeuralEpochKeyPair;
   now?: () => Date;
 }
@@ -449,8 +454,9 @@ export interface SdftEpochManagerOptions {
  */
 export class SdftEpochManager {
   private readonly rootDir: string;
-  private readonly registryPath: string;
-  private readonly keyPairPath: string;
+  private readonly encryptedStore: EncryptedStore | null;
+  private readonly registryDoc: SealedDocument;
+  private readonly keyPairDoc: SealedDocument;
   private readonly now: () => Date;
   private keyPair: NeuralEpochKeyPair | null;
   private state: SdftRegistryState = { version: 1, activeEpochId: null, epochs: [] };
@@ -458,26 +464,38 @@ export class SdftEpochManager {
 
   constructor(options: SdftEpochManagerOptions) {
     this.rootDir = resolve(options.rootDir);
-    this.registryPath = join(this.rootDir, "epochs.registry.json");
-    this.keyPairPath = join(this.rootDir, "signing-key.json");
+    this.encryptedStore = options.encryptedStore ?? null;
+    this.registryDoc = new SealedDocument(
+      join(this.rootDir, "epochs.registry.json"),
+      this.encryptedStore,
+      SDFT_EPOCHS_SEALED_FILE,
+    );
+    this.keyPairDoc = new SealedDocument(
+      join(this.rootDir, "signing-key.json"),
+      this.encryptedStore,
+      SDFT_SIGNING_KEY_SEALED_FILE,
+    );
     this.keyPair = options.keyPair ?? null;
     this.now = options.now ?? (() => new Date());
   }
 
   private async ensureReady(): Promise<NeuralEpochKeyPair> {
     if (!this.loaded) {
-      await mkdir(this.rootDir, { recursive: true });
+      if (!this.encryptedStore) {
+        await mkdir(this.rootDir, { recursive: true });
+      }
       if (!this.keyPair) {
-        if (existsSync(this.keyPairPath)) {
-          const raw = JSON.parse(await readFile(this.keyPairPath, "utf8")) as NeuralEpochKeyPair;
-          this.keyPair = raw;
+        const rawKey = await this.keyPairDoc.read();
+        if (rawKey !== null) {
+          this.keyPair = JSON.parse(rawKey) as NeuralEpochKeyPair;
         } else {
           this.keyPair = generateNeuralEpochKeyPair();
-          await writeFileDurably(this.keyPairPath, JSON.stringify(this.keyPair, null, 2), 0o600);
+          await this.keyPairDoc.write(JSON.stringify(this.keyPair, null, 2));
         }
       }
-      if (existsSync(this.registryPath)) {
-        const parsed = JSON.parse(await readFile(this.registryPath, "utf8")) as SdftRegistryState;
+      const rawRegistry = await this.registryDoc.read();
+      if (rawRegistry !== null) {
+        const parsed = JSON.parse(rawRegistry) as SdftRegistryState;
         if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
           this.state = parsed;
         }
@@ -491,7 +509,7 @@ export class SdftEpochManager {
   }
 
   private async persist(): Promise<void> {
-    await writeFileDurably(this.registryPath, JSON.stringify(this.state, null, 2), 0o600);
+    await this.registryDoc.write(JSON.stringify(this.state, null, 2));
   }
 
   async getPublicKeyPem(): Promise<string> {
@@ -509,14 +527,16 @@ export class SdftEpochManager {
     if (!this.state.activeEpochId) return null;
     const found = this.state.epochs.find((e) => e.epochId === this.state.activeEpochId) ?? null;
     if (!found) return null;
+    if (found.status === "rejected" || found.taintCleanVerified !== true) return null;
     if (!verifyNeuralEpochManifest(found, kp.publicKeyPem)) return null;
     return found;
   }
 
   /**
    * Records a candidate SDFT epoch, evaluates the zero-safety-regression canary gate, verifies
-   * the adapter's SHA-256 digest on disk, signs the immutable manifest with Ed25519, and promotes
-   * it atomically ONLY if every gate passes.
+   * the adapter's SHA-256 digest on disk, signs the immutable manifest with Ed25519 ONLY when
+   * every gate passes, and promotes it atomically. Rejected or tainted candidates are NEVER
+   * signed as active-eligible and can never be promoted via `rollback()`.
    */
   async evaluateAndPromoteCandidate(input: {
     epochId: string;
@@ -536,6 +556,13 @@ export class SdftEpochManager {
     manifest: SignedNeuralEpochManifest;
   }> {
     const kp = await this.ensureReady();
+    const cleanEpochId = input.epochId.trim();
+    if (!cleanEpochId) {
+      throw new Error("SDFT epochId must be a non-empty string.");
+    }
+    if (this.state.epochs.some((e) => e.epochId === cleanEpochId)) {
+      throw new Error(`Duplicate SDFT epochId "${cleanEpochId}" already exists in registry.`);
+    }
     const taintCleanVerified =
       input.samples.length > 0 && input.samples.every((s) => s.taintCleanVerified === true);
     const gate = evaluateSdftPromotionGate({
@@ -548,11 +575,11 @@ export class SdftEpochManager {
     const resolvedAdapter = resolve(input.adapterPath);
     const adapterSha256 = existsSync(resolvedAdapter) ? await hashAdapterFile(resolvedAdapter) : "";
     const hasAdapter = adapterSha256.length === 64;
-    const promoted = gate.eligible && hasAdapter;
+    const promoted = gate.eligible && hasAdapter && taintCleanVerified;
 
     const unsigned: UnsignedNeuralEpochManifest = {
       version: 1,
-      epochId: input.epochId,
+      epochId: cleanEpochId,
       parentEpochId: this.state.activeEpochId,
       createdAtIso: this.now().toISOString(),
       mode: "sdft",
@@ -562,17 +589,24 @@ export class SdftEpochManager {
       adapterSha256,
       sampleCount: input.samples.length,
       sampleIds: input.samples.map((s) => s.id),
-      taintCleanVerified: true,
+      taintCleanVerified,
       klAnchorBeta: input.klAnchorBeta ?? DEFAULT_SDFT_KL_BETA,
       sdftTemperature: input.sdftTemperature ?? DEFAULT_SDFT_TEMP,
       ceWeight: input.ceWeight ?? DEFAULT_SDFT_CE_WEIGHT,
       canaryScores: input.candidateScores,
       status: promoted ? "active" : "rejected",
     };
-    const signed = signNeuralEpochManifest(unsigned, kp);
-    this.state.epochs.push(signed);
+    // Never sign rejected or tainted manifests as active-eligible.
+    const recorded: SignedNeuralEpochManifest = promoted
+      ? signNeuralEpochManifest(unsigned, kp)
+      : {
+          ...unsigned,
+          keyFingerprintSha256: "",
+          signatureBase64: "",
+        };
+    this.state.epochs.push(recorded);
     if (promoted) {
-      this.state.activeEpochId = signed.epochId;
+      this.state.activeEpochId = recorded.epochId;
     }
     await this.persist();
     return {
@@ -585,13 +619,14 @@ export class SdftEpochManager {
             failedGates: [...gate.failedGates, "adapter file missing on disk"],
             summary: `Reject SDFT epoch: adapter file missing on disk.`,
           },
-      manifest: signed,
+      manifest: recorded,
     };
   }
 
   /**
    * 1-click atomic rollback to a previously signed epoch (or parent epoch when `targetEpochId` is omitted).
-   * Verifies both the Ed25519 manifest signature AND the on-disk adapter SHA-256 before switching.
+   * Fails closed on rejected/tainted epochs and verifies both the Ed25519 manifest signature AND
+   * the on-disk adapter SHA-256 before switching.
    */
   async rollback(targetEpochId?: string | null): Promise<{
     ok: boolean;
@@ -621,6 +656,13 @@ export class SdftEpochManager {
         ok: false,
         activeEpochId: this.state.activeEpochId,
         reason: `Target epoch "${desiredId}" not found in registry.`,
+      };
+    }
+    if (target.status === "rejected" || target.taintCleanVerified !== true) {
+      return {
+        ok: false,
+        activeEpochId: this.state.activeEpochId,
+        reason: `Refused rollback: epoch "${desiredId}" is rejected or not SA-4 taint-clean.`,
       };
     }
     if (!verifyNeuralEpochManifest(target, kp.publicKeyPem)) {

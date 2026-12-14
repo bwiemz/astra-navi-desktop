@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { isCleanForDreamingPromotion } from "./memoryDreamer.ts";
+import { TOOLS } from "./permissions.ts";
 import { SealedLog } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -68,13 +69,21 @@ export interface SdftExample extends SftExample {
 }
 
 const OWNER_RULES_BLOCK_RE = /#\s*owner\s+rules\b|<owner_rules>|\[owner[_\s-]?rules\]/i;
-const UNTRUSTED_TOOL_NAMES = new Set([
-  "read_web_page",
-  "web_search",
-  "look_at_screen",
-  "read_notices",
-  "read_email",
-  "read_calendar",
+export const UNTRUSTED_SDFT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  TOOLS.readWebPage,
+  TOOLS.webSearch,
+  TOOLS.lookAtScreen,
+  TOOLS.notifications,
+  TOOLS.agenda,
+  TOOLS.searchConnectors,
+  TOOLS.listenToPc,
+  TOOLS.borrowPhoneCamera,
+  TOOLS.research,
+  TOOLS.browserTab,
+  TOOLS.summarizeLecture,
+  TOOLS.phone,
+  TOOLS.remote,
+  TOOLS.activateSkill,
 ]);
 
 /**
@@ -115,7 +124,7 @@ export function isTraceCleanForWeightAdaptation(
   }
   if (options?.strictExternalToolBan) {
     for (const call of trace.calls) {
-      if (UNTRUSTED_TOOL_NAMES.has(call.tool) || call.tool.startsWith("mcp:")) {
+      if (UNTRUSTED_SDFT_TOOL_NAMES.has(call.tool) || call.tool.startsWith("mcp:")) {
         return false;
       }
     }

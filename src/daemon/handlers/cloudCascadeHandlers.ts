@@ -24,6 +24,7 @@ import {
   RECALL_MODEL_SIZE_MB,
   type EmbedderStatus,
 } from "../../core/embedder.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import { downloadHelperModel } from "../../core/helperModelDownload.ts";
@@ -155,6 +156,7 @@ export interface CloudCascadeHandlerDeps {
   offlineProbe?: () => Promise<boolean>;
   networkInterfaces?: NetworkInterfacesProvider;
   getEngine: () => LocalEngine | null;
+  getEncryptedStore?: () => EncryptedStore | null;
   getBrain: () => Brain | null;
   getModelRouter: () => ModelRouter | null;
   getDataRoutingPolicy: () => DataRoutingPolicy | null;
@@ -240,9 +242,20 @@ export function createCloudCascadeHandlers(
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
   let sdftEpochManager: SdftEpochManager | null = null;
+  let sdftEpochStoreRef: EncryptedStore | null = null;
   const getSdftEpochManager = (): SdftEpochManager => {
-    if (!sdftEpochManager) {
-      sdftEpochManager = new SdftEpochManager({ rootDir: join(deps.dataPath, "sdft-epochs") });
+    const enc = deps.getEncryptedStore ? deps.getEncryptedStore() : null;
+    if (deps.getEncryptedStore && !enc) {
+      throw new Error(
+        "Data vault is locked; SDFT epoch store requires an unlocked EncryptedStore.",
+      );
+    }
+    if (!sdftEpochManager || sdftEpochStoreRef !== enc) {
+      sdftEpochStoreRef = enc;
+      sdftEpochManager = new SdftEpochManager({
+        rootDir: join(deps.dataPath, "sdft-epochs"),
+        encryptedStore: enc,
+      });
     }
     return sdftEpochManager;
   };

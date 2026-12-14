@@ -356,6 +356,17 @@ for (const file of traceFiles) {
     sdft.push(...sdftExtracted.examples);
   }
 }
+if (liveFolders.length > 0 && (format === "sdft" || sdftOut)) {
+  if (traceFiles.length === 0 && reports.length === 0) {
+    console.error(
+      "Cannot export --format sdft from --live alone: --live holds pre-extracted pairs/SFT without raw TurnTrace SA-4 taint metadata. Pass --traces <file> or --report <file> instead.",
+    );
+    process.exit(1);
+  }
+  console.error(
+    "Note: skipping --live folders for SDFT export (SDFT requires raw TurnTrace records from --traces or --report for SA-4 taint verification).",
+  );
+}
 for (const folder of liveFolders) {
   const live = await readLive(folder);
   pairs.push(...live.pairs);

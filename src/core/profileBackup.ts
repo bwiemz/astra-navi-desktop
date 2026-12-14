@@ -281,6 +281,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "mission-inbox.enc",
   MISSION_LEASE_FILENAME,
   "voice-timers.enc",
+  "sdft-epochs.enc",
+  "sdft-signing-key.enc",
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

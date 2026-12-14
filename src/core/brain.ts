@@ -3840,6 +3840,16 @@ export class Brain {
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
         const llmMs = Math.max(0, promptWallMs - toolsMs);
+        const turnVisualTaint =
+          this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true;
+        const turnMcpTaint =
+          this.mcpTaint || this.tracedCalls.some((call) => call.tool.startsWith("mcp:"));
+        const turnTainted =
+          this.readOutsideText ||
+          this.audioTaint ||
+          turnVisualTaint ||
+          this.contextPulseTaint ||
+          turnMcpTaint;
         try {
           deps.onTrace({
             at: new Date(traceBegan).toISOString(),
@@ -3867,6 +3877,11 @@ export class Brain {
             reply: withheld ? "" : withoutSecrets(this.replyText),
             checks: this.tracedChecks,
             withheld,
+            ...(this.readOutsideText ? { outside: true } : {}),
+            ...(this.audioTaint ? { audioTaint: true } : {}),
+            ...(turnVisualTaint ? { visualTaint: true } : {}),
+            ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+            ...(turnTainted ? { tainted: true } : {}),
             ms: {
               whole: Date.now() - traceBegan,
               firstWord: this.firstWordAt === null ? null : this.firstWordAt - traceBegan,

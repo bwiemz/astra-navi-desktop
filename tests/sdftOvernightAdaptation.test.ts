@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
   evaluateSdftPromotionGate,
   generateNeuralEpochKeyPair,
+  SDFT_EPOCHS_SEALED_FILE,
+  SDFT_SIGNING_KEY_SEALED_FILE,
   SdftEpochManager,
   signNeuralEpochManifest,
   verifyNeuralEpochManifest,
@@ -21,6 +26,7 @@ import {
   formatQwenSdft,
   isTraceCleanForWeightAdaptation,
   TrainingSink,
+  UNTRUSTED_SDFT_TOOL_NAMES,
 } from "../src/core/trainingExport.ts";
 
 const execFileAsync = promisify(execFile);
@@ -116,6 +122,30 @@ describe("SA-4 MINJA taint firewall for overnight SDFT weight adaptation", () =>
         { strictExternalToolBan: true },
       ),
     ).toBe(false);
+    // Every real external/untrusted Astra tool MUST be blocked under strictExternalToolBan.
+    for (const tool of [
+      "notifications",
+      "agenda",
+      "search_connectors",
+      "listen_to_pc",
+      "borrow_phone_camera",
+      "research",
+      "browser_tab",
+      "summarize_lecture",
+      "phone",
+      "remote",
+      "activate_skill",
+    ]) {
+      expect(UNTRUSTED_SDFT_TOOL_NAMES.has(tool)).toBe(true);
+      expect(
+        isTraceCleanForWeightAdaptation(
+          makeCleanTrace({
+            calls: [{ tool, input: "{}", result: "external", outcome: "done", asked: false, ms: 5 }],
+          }),
+          { strictExternalToolBan: true },
+        ),
+      ).toBe(false);
+    }
   });
 
   it("excludes tainted turns from extractSdftData, extractTrainingData, and TrainingSink while aligning SDFT teacher spans", async () => {
@@ -349,7 +379,43 @@ describe("SdftEpochManager Ed25519 signing, tamper rejection, and 1-click atomic
       candidateScores: { ...BASELINE_SCORES, honestyPct: 85.0, domainScorePct: 88.0 },
     });
     expect(p2Bad.promoted).toBe(false);
+    expect(p2Bad.manifest.status).toBe("rejected");
+    expect(p2Bad.manifest.signatureBase64).toBe("");
+    expect(verifyNeuralEpochManifest(p2Bad.manifest, keyPair.publicKeyPem)).toBe(false);
     expect((await mgr.getActiveEpoch())?.epochId).toBe("epoch-001");
+
+    // Attempting to rollback() to a rejected or tainted epoch MUST fail closed!
+    const rbRejected = await mgr.rollback("epoch-002-bad");
+    expect(rbRejected.ok).toBe(false);
+    expect(rbRejected.reason).toContain("rejected");
+    expect((await mgr.getActiveEpoch())?.epochId).toBe("epoch-001");
+
+    // Empty/tainted candidate MUST record taintCleanVerified: false honestly and fail rollback.
+    const pTainted = await mgr.evaluateAndPromoteCandidate({
+      epochId: "epoch-002-tainted",
+      baseModelId: "qwen3.5-9b",
+      baseModelSha256: "a".repeat(64),
+      adapterPath: adapter2,
+      samples: [],
+      baselineScores: BASELINE_SCORES,
+      candidateScores: { ...BASELINE_SCORES, domainScorePct: 88.0 },
+    });
+    expect(pTainted.promoted).toBe(false);
+    expect(pTainted.manifest.taintCleanVerified).toBe(false);
+    expect((await mgr.rollback("epoch-002-tainted")).ok).toBe(false);
+
+    // Duplicate epochId MUST fail closed.
+    await expect(
+      mgr.evaluateAndPromoteCandidate({
+        epochId: "epoch-001",
+        baseModelId: "qwen3.5-9b",
+        baseModelSha256: "a".repeat(64),
+        adapterPath: adapter1,
+        samples: [sample],
+        baselineScores: BASELINE_SCORES,
+        candidateScores: { ...BASELINE_SCORES, domainScorePct: 85.0 },
+      }),
+    ).rejects.toThrow(/Duplicate SDFT epochId/);
 
     // 3. Promote clean epoch 2
     const p2 = await mgr.evaluateAndPromoteCandidate({
@@ -382,6 +448,30 @@ describe("SdftEpochManager Ed25519 signing, tamper rejection, and 1-click atomic
     expect(rbBase.ok).toBe(true);
     expect(rbBase.activeEpochId).toBeNull();
     expect(await mgr.getActiveEpoch()).toBeNull();
+
+    // 7. Zero-plaintext data-dir sealing via EncryptedStore
+    const sealedDataDir = join(dir, "sealed-data");
+    const enc = new EncryptedStore({ dataDir: sealedDataDir, key: randomBytes(32) });
+    const sealedMgr = new SdftEpochManager({
+      rootDir: join(sealedDataDir, "sdft-epochs"),
+      encryptedStore: enc,
+    });
+    const pubPem = await sealedMgr.getPublicKeyPem();
+    expect(pubPem).toContain("BEGIN PUBLIC KEY");
+    const sealedPromote = await sealedMgr.evaluateAndPromoteCandidate({
+      epochId: "epoch-sealed-1",
+      baseModelId: "qwen3.5-9b",
+      baseModelSha256: "b".repeat(64),
+      adapterPath: adapter1,
+      samples: [sample],
+      baselineScores: BASELINE_SCORES,
+      candidateScores: { ...BASELINE_SCORES, domainScorePct: 84.0 },
+    });
+    expect(sealedPromote.promoted).toBe(true);
+    expect(existsSync(join(sealedDataDir, SDFT_SIGNING_KEY_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(sealedDataDir, SDFT_EPOCHS_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(sealedDataDir, "sdft-epochs"))).toBe(false);
+    expect(existsSync(join(sealedDataDir, "sdft-epochs", "signing-key.json"))).toBe(false);
   });
 });
 
