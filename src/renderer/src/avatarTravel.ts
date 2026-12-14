@@ -485,12 +485,18 @@ export function balloonFoldStep(
 }
 
 /**
- * RB52: the corner her window keeps as it resizes. Its top-right only while her body is drawn at
- * the top and still wanted there; once she is wanted home, its bottom-right, where the app puts
- * her home, so a window that shrinks there never leaves her above it.
+ * RB52: the corner her window keeps as it resizes. Its top-right while her body is drawn at the
+ * top and still wanted there; once she is wanted home, its bottom-right, where the app puts her
+ * home, so a window that shrinks there never leaves her above it. I2: only the way home (`home`,
+ * a pause) changes corner. While she is away, a new visit's shrink keeps the corner her body is
+ * drawn at, and she changes side once the window is compact.
  */
-export function stageAnchorFor(belowApplied: boolean, belowWanted: boolean): StageAnchor {
-  return belowApplied && belowWanted ? "top" : "bottom";
+export function stageAnchorFor(
+  belowApplied: boolean,
+  belowWanted: boolean,
+  workingAway: boolean,
+): StageAnchor {
+  return belowApplied && (belowWanted || workingAway) ? "top" : "bottom";
 }
 
 /** RB52: what her window, about to be sized, needs from her balloon's fold. */
@@ -503,6 +509,8 @@ export interface BalloonFoldWindow {
   /** A question waits, or the ask box or the log is open: her window grows for it. */
   opensWindow: boolean;
   balloonOpen: boolean;
+  /** From a visit's first cue until `done`, `return` or `home` (RB21). */
+  workingAway: boolean;
 }
 
 /**
@@ -510,10 +518,11 @@ export interface BalloonFoldWindow {
  * ends the fold first, so her body is back at the bottom before the window grows about it. At
  * home with her body still drawn atop a grown window that only her balloon keeps open, the
  * balloon folds, so the window shrinks about its bottom (her home) and it opens above her after.
+ * I2: not while she is away; a new visit's shrink is not the way home.
  */
 export function balloonFoldForWindow(w: BalloonFoldWindow): "start" | "release" | "keep" {
   if (w.folding) return w.layout === "compact" && w.opensWindow ? "release" : "keep";
   const grown = w.layout === "balloon" || w.layout === "log";
-  const atopHome = w.belowApplied && !w.belowWanted;
+  const atopHome = w.belowApplied && !w.belowWanted && !w.workingAway;
   return atopHome && grown && w.balloonOpen && !w.opensWindow ? "start" : "keep";
 }

@@ -453,6 +453,41 @@ describe("she always lands at her real home, drawn at the bottom of her window (
     expect(drawnAtTop(companion)).toBe(false);
   }, testLimit(30_000));
 
+  it("I2: leaving a below spot with her balloon open for an above visit shrinks about the top", async () => {
+    const companion = await open();
+    await windowIs(companion, COMPACT);
+    await presence(companion, cue("travel", BELOW));
+    await brain(companion, { type: "status", state: "thinking", spoken: false, initiated: false });
+    await brain(companion, { type: "text", delta: "Pressed it." });
+    await presence(companion, cue("done"));
+    expect(anchor(companion)).toBe("top");
+    await windowIs(companion, GROWN);
+    expect(drawnAtTop(companion)).toBe(true);
+    const asked = companion.calls("window:layout").length;
+
+    // The next tool within the reading cap: a visit low enough for her balloon to open above her.
+    const LOW = { targetId: "t-low", kind: "type" as const };
+    await presence(companion, cue("travel", LOW));
+    expect(balloonShown(companion)).toBe(false);
+    // She is not going home: the window keeps the corner her body is drawn at, so it stays put.
+    expect(askedSince(companion, asked)).toEqual([["compact", "top"]]);
+    expect(drawnAtTop(companion)).toBe(true);
+
+    // Compact, her body goes back to the bottom, where the new visit wants it.
+    await windowIs(companion, COMPACT);
+    expect(drawnAtTop(companion)).toBe(false);
+    expect(balloonShown(companion)).toBe(false);
+    expect(askedSince(companion, asked)).toEqual([["compact", "top"]]);
+
+    await presence(companion, cue("arrive", LOW));
+    await presence(companion, cue("done"));
+    expect(balloonShown(companion)).toBe(true);
+    expect(askedSince(companion, asked)).toEqual([
+      ["compact", "top"],
+      ["balloon", "bottom"],
+    ]);
+  }, testLimit(30_000));
+
   it("at 'home' with the ask box open since 'done', keeps the fold until it closes", async () => {
     const companion = await open();
     await windowIs(companion, COMPACT);

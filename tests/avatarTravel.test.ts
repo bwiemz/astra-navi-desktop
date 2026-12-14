@@ -519,12 +519,21 @@ describe("her balloon below her at a spot near the top (RB45, RB46)", () => {
 
 describe("her window's corner and fold on the way home (RB52)", () => {
   it("keeps her top-right corner only while her body is drawn at the top and wanted there", () => {
-    expect(stageAnchorFor(true, true)).toBe("top");
+    expect(stageAnchorFor(true, true, false)).toBe("top");
     // Home is wanted: the window shrinks about its bottom, where her home is.
-    expect(stageAnchorFor(true, false)).toBe("bottom");
+    expect(stageAnchorFor(true, false, false)).toBe("bottom");
     // Not drawn at the top yet: the window still keeps the corner her body is at.
-    expect(stageAnchorFor(false, true)).toBe("bottom");
-    expect(stageAnchorFor(false, false)).toBe("bottom");
+    expect(stageAnchorFor(false, true, false)).toBe("bottom");
+    expect(stageAnchorFor(false, false, false)).toBe("bottom");
+  });
+
+  it("I2: away and drawn at the top, keeps her top-right corner on the shrink for the next visit", () => {
+    // A new visit wants her balloon above her: she is not going home, so her body stays put.
+    expect(stageAnchorFor(true, false, true)).toBe("top");
+    expect(stageAnchorFor(true, true, true)).toBe("top");
+    // Drawn at the bottom, away or not: the bottom.
+    expect(stageAnchorFor(false, false, true)).toBe("bottom");
+    expect(stageAnchorFor(false, true, true)).toBe("bottom");
   });
 
   const folding = {
@@ -534,6 +543,7 @@ describe("her window's corner and fold on the way home (RB52)", () => {
     layout: "compact" as const,
     opensWindow: false,
     balloonOpen: false,
+    workingAway: false,
   };
   const home = {
     folding: false,
@@ -542,6 +552,7 @@ describe("her window's corner and fold on the way home (RB52)", () => {
     layout: "balloon" as const,
     opensWindow: false,
     balloonOpen: true,
+    workingAway: false,
   };
 
   it("ends the fold when a question, the ask box or the log would grow her compact window", () => {
@@ -563,5 +574,9 @@ describe("her window's corner and fold on the way home (RB52)", () => {
     expect(balloonFoldForWindow({ ...home, belowWanted: true })).toBe("keep");
     expect(balloonFoldForWindow({ ...home, belowApplied: false })).toBe("keep");
     expect(balloonFoldForWindow({ ...home, folding: true })).toBe("keep");
+  });
+
+  it("I2: does not fold her balloon while she is away: a new visit's shrink is not the way home", () => {
+    expect(balloonFoldForWindow({ ...home, workingAway: true })).toBe("keep");
   });
 });

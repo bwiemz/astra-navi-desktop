@@ -459,6 +459,7 @@ function updateLayout(): void {
     layout,
     opensWindow: !avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen),
     balloonOpen: !balloon.hidden,
+    workingAway,
   });
   if (fold === "release") releaseFold();
   else if (fold === "start") startFold();
@@ -490,7 +491,7 @@ function updateLayout(): void {
   syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted, stageAnchorFor(balloonBelowApplied(), balloonBelowWanted));
+  bridge.setLayout(wanted, stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway));
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
