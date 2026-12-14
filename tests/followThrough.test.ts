@@ -781,6 +781,7 @@ describe("which tools count as having done something", () => {
       TOOLS.browserTab,
       TOOLS.summarizeLecture,
       TOOLS.rlmPythonRepl,
+      TOOLS.spawnScout,
     ]);
     for (const tool of Object.values(TOOLS)) {
       expect(ACTION_TOOLS.has(tool) || looksOnly.has(tool), tool).toBe(true);

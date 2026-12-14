@@ -15,6 +15,17 @@ import type {
   ScrapbookEntryKind,
 } from "../../core/dailyRituals.ts";
 import type { LocalEngine } from "../../core/engine.ts";
+import {
+  createOmniAudioEnvelope,
+  isOmniAudioCapableModel,
+} from "../../core/llamaServerBackend.ts";
+import {
+  buildAudioTaintContext,
+  evaluateOmniAudioModelSelection,
+  OMNI_AUDIO_MAX_BYTES,
+  withLiveUtteranceOmniEar,
+  type OmniAudioFormat,
+} from "../../core/omniAudioInput.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import type { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
 import type { Initiative } from "../../core/initiative.ts";
@@ -31,15 +42,30 @@ import type { ReminderStore } from "../../core/reminders.ts";
 import type { ResearchDesk } from "../../core/research.ts";
 import { describeRoutine, type RoutineWatch } from "../../core/routines.ts";
 import type { BootStartStatus } from "../../core/safeMode.ts";
+import { withoutSecrets } from "../../core/secrets.ts";
 import type { SharedAttention } from "../../core/sharedAttention.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../../core/status.ts";
+import {
+  evaluateTalkerReasonerEligibility,
+  TalkerReasonerOrchestrator,
+  type TalkerReasonerEligibilityOptions,
+} from "../../core/talkerReasoner.ts";
 import {
   diagnoseRedBuild,
   type DiagnoseRedBuildContext,
   type UnrealBuildWatcher,
   type UnrealRedBuildDiagnosis,
 } from "../../core/unrealBuildWatch.ts";
+import {
+  selectStreamingTtsTier,
+  STREAMING_TTS_PROFILES,
+  type StreamingTtsProfileId,
+} from "../../core/voice/expressiveGpuTts.ts";
+import {
+  SPECULATIVE_PREFETCH_ALLOWED_KINDS,
+  StreamingVoiceCascade,
+} from "../../core/voice/streamingVoiceCascade.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -131,6 +157,99 @@ export interface CompanionController {
 }
 
 export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionController {
+  // Strictly lazy H1.4b / H2.3a holders (zero boot timers / model loads on default boot).
+  let voiceCascade: StreamingVoiceCascade | null = null;
+  let talkerReasoner: TalkerReasonerOrchestrator | null = null;
+
+  const isDaemonLocked = (): boolean =>
+    deps.getMissions()?.getEffectiveSafetyState().locked === true;
+
+  const syncVoiceKillSwitches = (): { handsOff: boolean; locked: boolean } => {
+    const handsOff = deps.config.value.handsOff === true;
+    const locked = isDaemonLocked();
+    if (voiceCascade) {
+      voiceCascade.setHandsOff(handsOff);
+      voiceCascade.setLocked(locked);
+    }
+    if (talkerReasoner) {
+      talkerReasoner.setHandsOff(handsOff);
+      talkerReasoner.setLocked(locked);
+    }
+    return { handsOff, locked };
+  };
+
+  const resolveDaemonVramGbCap = (): number | null => {
+    const profile = deps.config.value.hardware.vramBudgetProfile;
+    switch (profile) {
+      case "8gb":
+        return 8;
+      case "12gb":
+        return 12;
+      case "16gb":
+        return 16;
+      case "24gb":
+        return 24;
+      case "32gb":
+        return 32;
+      case "enterprise":
+        return 64;
+      case "auto":
+      default:
+        return null;
+    }
+  };
+
+  const ensureVoiceCascade = (): StreamingVoiceCascade => {
+    if (!voiceCascade) {
+      voiceCascade = new StreamingVoiceCascade({
+        moonshine: {
+          decodeWindow: async () => "",
+        },
+        language: deps.config.value.language,
+      });
+    }
+    syncVoiceKillSwitches();
+    return voiceCascade;
+  };
+
+  const parseTalkerReasonerEligibility = (
+    params: Record<string, unknown>,
+  ): TalkerReasonerEligibilityOptions => {
+    const rawTransport = params["transport"];
+    const transport: TalkerReasonerEligibilityOptions["transport"] =
+      rawTransport === "byo-pinned-mtls-lan" || rawTransport === "cloud"
+        ? rawTransport
+        : "local";
+    const rawTier = params["vramTier"];
+    const vramTier =
+      rawTier === "8gb" ||
+      rawTier === "12gb" ||
+      rawTier === "16gb" ||
+      rawTier === "24gb" ||
+      rawTier === "32gb" ||
+      rawTier === "enterprise"
+        ? rawTier
+        : undefined;
+    return {
+      userOptIn: params["userOptIn"] === true,
+      totalVramGb:
+        typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+          ? params["totalVramGb"]
+          : 0,
+      ...(vramTier ? { vramTier } : {}),
+      transport,
+      pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
+      ...(typeof params["talkerModelId"] === "string"
+        ? { talkerModelId: params["talkerModelId"] }
+        : {}),
+      ...(typeof params["reasonerModelId"] === "string"
+        ? { reasonerModelId: params["reasonerModelId"] }
+        : {}),
+      requestTalkerAudioTokens: params["requestTalkerAudioTokens"] === true,
+      handsOff: deps.config.value.handsOff || params["handsOff"] === true,
+    };
+  };
+
   function handleProactiveEmission(emission: ProactiveEmission): void {
     const projectName =
       typeof emission.metadata?.["projectName"] === "string"
@@ -764,6 +883,336 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           sourceKind,
           ...(trustedPublicKeysPem ? { trustedPublicKeysPem } : {}),
         });
+      },
+      "voice.cascade.status": () => {
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        return {
+          initialized: voiceCascade !== null,
+          handsOff,
+          locked,
+          defaultTtsTier: selectStreamingTtsTier({ handsOff: handsOff || locked }),
+          availableTtsProfiles: Object.values(STREAMING_TTS_PROFILES),
+          allowedSpeculativePrefetchKinds: [...SPECULATIVE_PREFETCH_ALLOWED_KINDS],
+          cascade: voiceCascade ? voiceCascade.getStatus() : null,
+        };
+      },
+      "voice.cascade.selectTtsTier": (params) => {
+        const rawProfile = params["requestedProfile"];
+        const requestedProfile: StreamingTtsProfileId =
+          rawProfile === "qwen3-tts-0.6b" || rawProfile === "chatterbox-turbo"
+            ? rawProfile
+            : "kokoro-82m";
+        const handsOff = deps.config.value.handsOff || params["handsOff"] === true;
+        const selection = selectStreamingTtsTier({
+          requestedProfile,
+          userOptIn: params["userOptIn"] === true,
+          totalVramGb:
+            typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+              ? params["totalVramGb"]
+              : 0,
+          freeVramGb:
+            typeof params["freeVramGb"] === "number" && Number.isFinite(params["freeVramGb"])
+              ? params["freeVramGb"]
+              : null,
+          coResidentBrainParamsB:
+            typeof params["coResidentBrainParamsB"] === "number" &&
+            Number.isFinite(params["coResidentBrainParamsB"])
+              ? params["coResidentBrainParamsB"]
+              : undefined,
+          transport: params["transport"] === "lan-pinned" ? "lan-pinned" : "local",
+          lanPinnedVerified: params["lanPinnedVerified"] === true,
+          gameModeActive: params["gameModeActive"] === true,
+          handsOff,
+          offline: params["offline"] === true,
+        });
+        if (params["applyToCascade"] === true) {
+          const cascade = ensureVoiceCascade();
+          cascade.updateTtsTierOptions({
+            requestedProfile,
+            userOptIn: params["userOptIn"] === true,
+            totalVramGb:
+              typeof params["totalVramGb"] === "number" ? params["totalVramGb"] : 0,
+            freeVramGb:
+              typeof params["freeVramGb"] === "number" ? params["freeVramGb"] : null,
+            coResidentBrainParamsB:
+              typeof params["coResidentBrainParamsB"] === "number"
+                ? params["coResidentBrainParamsB"]
+                : undefined,
+            transport: params["transport"] === "lan-pinned" ? "lan-pinned" : "local",
+            lanPinnedVerified: params["lanPinnedVerified"] === true,
+            gameModeActive: params["gameModeActive"] === true,
+            handsOff,
+            offline: params["offline"] === true,
+          });
+        }
+        return selection;
+      },
+      "voice.omni.evaluate": (params) => {
+        const modelId = typeof params["modelId"] === "string" ? params["modelId"] : "";
+        const rawTier = params["vramTier"];
+        const vramTier =
+          rawTier === "8gb" ||
+          rawTier === "12gb" ||
+          rawTier === "16gb" ||
+          rawTier === "24gb" ||
+          rawTier === "32gb" ||
+          rawTier === "enterprise"
+            ? rawTier
+            : undefined;
+        return evaluateOmniAudioModelSelection({
+          modelId,
+          totalVramGb:
+            typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+              ? params["totalVramGb"]
+              : 0,
+          userOptIn: params["userOptIn"] === true,
+          coLoadedBrainActive: params["coLoadedBrainActive"] === true,
+          activeBrainParamsB:
+            typeof params["activeBrainParamsB"] === "number"
+              ? params["activeBrainParamsB"]
+              : undefined,
+          hostRamGb: typeof params["hostRamGb"] === "number" ? params["hostRamGb"] : undefined,
+          nCpuMoe: typeof params["nCpuMoe"] === "number" ? params["nCpuMoe"] : undefined,
+          coLoadGpuTts: params["coLoadGpuTts"] === true,
+          gpuTtsModelId:
+            typeof params["gpuTtsModelId"] === "string" ? params["gpuTtsModelId"] : undefined,
+          talkerAudioTokenMode: params["talkerAudioTokenMode"] === true,
+          endpointUrl:
+            typeof params["endpointUrl"] === "string" ? params["endpointUrl"] : undefined,
+          pinnedCertSha256:
+            typeof params["pinnedCertSha256"] === "string"
+              ? params["pinnedCertSha256"]
+              : undefined,
+          mtlsClientCertConfigured: params["mtlsClientCertConfigured"] === true,
+          ...(vramTier ? { vramTier } : {}),
+          servedModelId:
+            typeof params["servedModelId"] === "string" ? params["servedModelId"] : undefined,
+        });
+      },
+      "voice.omni.ingestClip": async (params) => {
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        const audioBase64 = typeof params["audioBase64"] === "string" ? params["audioBase64"].trim() : "";
+        const maxBase64Chars = Math.ceil((OMNI_AUDIO_MAX_BYTES * 4) / 3) + 64;
+        if (!audioBase64 || audioBase64.length > maxBase64Chars) {
+          return {
+            ok: false,
+            code: "validation-failed",
+            reason: !audioBase64
+              ? 'voice.omni.ingestClip requires non-empty "audioBase64".'
+              : `voice.omni.ingestClip payload exceeds ${OMNI_AUDIO_MAX_BYTES} byte cap.`,
+            scrubbed: true,
+          };
+        }
+        const rawFormat = params["format"];
+        const format: OmniAudioFormat =
+          rawFormat === "pcm16le" || rawFormat === "opus" ? rawFormat : "wav";
+        const decodedBytes = Buffer.from(audioBase64, "base64");
+
+        // Fail closed on daemon vault lock BEFORE trusting any caller parameters (scrubbing buffer!)
+        if (locked) {
+          decodedBytes.fill(0);
+          return {
+            ok: false,
+            code: "hands-off-active",
+            reason: "Refused live utterance Omni Ear routing while daemon vault/screen lock is active.",
+            scrubbed: true,
+          };
+        }
+
+        // Gate opt-in, model selection, VRAM ceiling, and co-loaded brain strictly on daemon-owned
+        // config & runtime state — NEVER let untrusted RPC params spoof opt-in or GPU VRAM!
+        const managedCfg = deps.config.value.inference.managedLlamaServer;
+        const configuredModel = (managedCfg?.modelId || managedCfg?.modelPath || "").trim();
+        const daemonOmniOptedIn =
+          managedCfg?.enabled === true &&
+          configuredModel.length > 0 &&
+          isOmniAudioCapableModel(null, configuredModel);
+
+        const requestedModel =
+          typeof params["modelId"] === "string" && params["modelId"].trim()
+            ? params["modelId"].trim()
+            : configuredModel || "gemma-4-e4b-omni";
+
+        const vramCap = resolveDaemonVramGbCap();
+        const callerVram =
+          typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+            ? params["totalVramGb"]
+            : 0;
+        const effectiveVramGb =
+          vramCap !== null ? Math.min(vramCap, callerVram > 0 ? callerVram : vramCap) : callerVram;
+
+        const engineLoaded = deps.getEngine()?.isLoaded() === true;
+        const effectiveCoLoadedBrain = engineLoaded || params["coLoadedBrainActive"] === true;
+
+        const result = await withLiveUtteranceOmniEar(
+          {
+            modelId: requestedModel,
+            totalVramGb: effectiveVramGb,
+            // Caller cannot escalate opt-in when daemon-owned omni config is off!
+            userOptIn: daemonOmniOptedIn,
+            handsOff: handsOff || locked,
+            coLoadedBrainActive: effectiveCoLoadedBrain,
+            activeBrainParamsB:
+              typeof params["activeBrainParamsB"] === "number"
+                ? params["activeBrainParamsB"]
+                : undefined,
+            hostRamGb: typeof params["hostRamGb"] === "number" ? params["hostRamGb"] : undefined,
+            nCpuMoe:
+              managedCfg?.cpuMoeLayers ??
+              (typeof params["nCpuMoe"] === "number" ? params["nCpuMoe"] : undefined),
+            coLoadGpuTts: params["coLoadGpuTts"] === true,
+            gpuTtsModelId:
+              typeof params["gpuTtsModelId"] === "string" ? params["gpuTtsModelId"] : undefined,
+            talkerAudioTokenMode: params["talkerAudioTokenMode"] === true,
+            bytes: decodedBytes,
+            format,
+            sampleRate: typeof params["sampleRate"] === "number" ? params["sampleRate"] : undefined,
+            channels: params["channels"] === 2 ? 2 : params["channels"] === 1 ? 1 : undefined,
+            durationSec:
+              typeof params["durationSec"] === "number" ? params["durationSec"] : undefined,
+            transcript:
+              typeof params["transcript"] === "string" ? params["transcript"] : undefined,
+            language: typeof params["language"] === "string" ? params["language"] : undefined,
+            source: "omni-audio-input",
+            scrubInputOnFinish: true,
+          },
+          ({ payload, quarantinedTurn }) => {
+            const brain = deps.getBrain();
+            if (!brain) {
+              return {
+                dispatchedToBrain: false,
+                reason: "Brain is not initialized on this daemon instance.",
+              };
+            }
+            const envelope =
+              payload.format === "wav"
+                ? createOmniAudioEnvelope(payload.data, { source: "mic-ptt" })
+                : null;
+            const accepted = brain.send(quarantinedTurn.content, {
+              spoken: true,
+              ...(envelope ? { omniAudio: envelope } : {}),
+              audioTaint: true,
+            });
+            if (!accepted && envelope) {
+              envelope.payload?.scrub();
+              envelope.pcm16kWavBase64 = "";
+            }
+            return {
+              dispatchedToBrain: accepted,
+              reason: accepted
+                ? "Forwarded quarantined taint-guarded omni audio clip to Brain."
+                : "Brain queue did not accept the omni audio turn.",
+            };
+          },
+        );
+        if (!result.ok) {
+          return {
+            ok: false,
+            code: result.code,
+            reason: withoutSecrets(result.reason),
+            scrubbed: true,
+          };
+        }
+        return {
+          ok: true,
+          modelId: result.evaluation.profile?.id ?? requestedModel,
+          durationSec: result.durationSec,
+          byteLength: result.byteLength,
+          taint: result.taint,
+          scrubbed: true,
+          dispatchedToBrain: result.result.dispatchedToBrain,
+          reason: withoutSecrets(result.result.reason),
+        };
+      },
+      "voice.talkerReasoner.status": (params) => {
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        const eligibilityOpts = {
+          ...parseTalkerReasonerEligibility(params),
+          handsOff: handsOff || locked || params["handsOff"] === true,
+        };
+        const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
+        return {
+          eligibility,
+          handsOff,
+          locked,
+          orchestrator: talkerReasoner ? talkerReasoner.getStatus() : null,
+        };
+      },
+      "voice.talkerReasoner.delegate": async (params) => {
+        const { handsOff, locked } = syncVoiceKillSwitches();
+        const vramCap = resolveDaemonVramGbCap();
+        const parsed = parseTalkerReasonerEligibility(params);
+        const eligibilityOpts: TalkerReasonerEligibilityOptions = {
+          ...parsed,
+          totalVramGb:
+            vramCap !== null && parsed.transport === "local"
+              ? Math.min(vramCap, parsed.totalVramGb)
+              : parsed.totalVramGb,
+          handsOff: handsOff || locked || parsed.handsOff === true,
+        };
+        const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
+        if (!eligibility.allowed) {
+          return {
+            executed: false,
+            blockedBy: "ineligible",
+            reason: withoutSecrets(eligibility.reason),
+            eligibility,
+          };
+        }
+        const toolName = typeof params["toolName"] === "string" ? params["toolName"].trim() : "";
+        if (!toolName) {
+          return {
+            executed: false,
+            blockedBy: "token",
+            reason: 'voice.talkerReasoner.delegate requires non-empty "toolName".',
+          };
+        }
+        const turnId =
+          typeof params["turnId"] === "string" && params["turnId"].trim()
+            ? params["turnId"].trim().slice(0, 64)
+            : `rpc-turn-${Date.now()}`;
+        const sessionId =
+          typeof params["sessionId"] === "string" && params["sessionId"].trim()
+            ? params["sessionId"].trim().slice(0, 64)
+            : "daemon-rpc";
+        const toolInput = params["input"] ?? {};
+
+        if (!talkerReasoner) {
+          talkerReasoner = new TalkerReasonerOrchestrator({
+            eligibility: eligibilityOpts,
+            executor: async ({ toolName: name }) => ({
+              ok: true,
+              result: `Policy-checked delegation dry-run for "${name}" (no side effect executed).`,
+              explicitKind: "executed_unverified",
+            }),
+          });
+        }
+        talkerReasoner.setHandsOff(deps.config.value.handsOff);
+        const audioTaint =
+          params["audioTaint"] === true ? buildAudioTaintContext("omni-audio-input") : null;
+        talkerReasoner.beginTurn({ turnId });
+        const token = talkerReasoner.issueDelegationToken({
+          turnId,
+          sessionId,
+          toolName,
+          input: toolInput,
+          audioTaint,
+        });
+        const outcome = await talkerReasoner.executeDelegatedTool({
+          turnId,
+          sessionId,
+          token,
+          toolName,
+          input: toolInput,
+          audioTaint,
+          stepUpApproved: params["stepUpApproved"] === true,
+          isPrivileged: params["isPrivileged"] === true,
+        });
+        return {
+          ...outcome,
+          reason: withoutSecrets(outcome.reason),
+          eligibility,
+        };
       },
     };
   }

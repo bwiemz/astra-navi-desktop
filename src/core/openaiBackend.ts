@@ -10,6 +10,14 @@ import {
   isWireContextOverflowError,
   parseReportedContextLimit,
 } from "./contextFit.ts";
+import {
+  ContextFoldTracker,
+  DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  foldWireSubTrajectories,
+  SessionKvPrefixStabilizer,
+  type ContextFoldStats,
+  type KvPrefixMetrics,
+} from "./contextFolding.ts";
 import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
 import type { AudioTaintContext } from "./omniAudioInput.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
@@ -83,7 +91,7 @@ interface WireMessage {
   tool_call_id?: string;
 }
 
-interface OpenAiToolSpec {
+export interface OpenAiToolSpec {
   type: "function";
   function: {
     name: string;
@@ -1008,6 +1016,10 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
   /** Remote model's discovered/explicit context window in tokens (independent of local GGUF contextSize). */
   private remoteContextTokens: number | null;
   private probedRemoteContext = false;
+  private readonly kvPrefixStabilizer = new SessionKvPrefixStabilizer<OpenAiToolSpec>();
+  private readonly foldTracker = new ContextFoldTracker({
+    preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  });
   /** Remembered per-session so a server rejecting `chat_template_kwargs` (400/422) never costs 2 round trips again. */
   private supportsChatTemplateKwargs = true;
   private systemPrompt: string;
@@ -1105,12 +1117,21 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     ];
   }
 
+  getKvPrefixMetrics(): KvPrefixMetrics {
+    return this.kvPrefixStabilizer.getMetrics();
+  }
+
+  getContextFoldStats(): ContextFoldStats {
+    return this.foldTracker.getStats();
+  }
+
   setChatHistory(items: ChatHistoryItem[]): void {
     const sys = items.find((item) => item.type === "system");
     if (sys && sys.type === "system" && typeof sys.text === "string") {
       this.systemPrompt = sys.text;
     }
     this.history = items.filter((item) => item.type !== "system");
+    this.kvPrefixStabilizer.reset();
   }
 
   meter(): { input: number; output: number; held: number; size: number; kept: number } {
@@ -1144,7 +1165,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     tools: readonly OpenAiToolSpec[],
     maxInputTokens: number,
   ): boolean {
-    const fitted = fitWireMessagesToContext(wire, tools, maxInputTokens);
+    const fitted = fitWireMessagesToContext(wire, tools, maxInputTokens, {
+      enableContextFolding: true,
+    });
     if (!fitted.trimmed) return false;
     wire.splice(0, wire.length, ...fitted.messages);
     return true;
@@ -1414,22 +1437,28 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
           }
           const stepOptions: ChatSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
-          const activeTools = req.allowTools ? tools : [];
+          const rawActiveTools = req.allowTools ? tools : [];
+          const stabilized = this.kvPrefixStabilizer.stabilize({
+            messages: stepMessages,
+            tools: rawActiveTools,
+            allowTools: req.allowTools,
+          });
+          const activeTools = stabilized.tools;
           const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
 
-          // Proactive pre-send context guard when server context limit is known: trim stale tool
-          // outputs / oldest turns before sending so long sessions never brick on HTTP 400.
+          let attemptMessages: WireMessage[] = stabilized.messages;
+          // Proactive pre-send context guard when server context limit is known: fold/trim stale
+          // tool outputs / oldest turns before sending so long sessions never brick on HTTP 400.
           if (this.remoteContextTokens !== null) {
             const reserveOut = Math.min(requestedMaxTokens, Math.floor(this.remoteContextTokens * 0.35));
             const targetInput = Math.max(1_024, Math.floor(this.remoteContextTokens * 0.9) - reserveOut);
-            if (OpenAiCompatibleSession.trimWireToTokenBudget(stepMessages, activeTools, targetInput)) {
+            if (OpenAiCompatibleSession.trimWireToTokenBudget(attemptMessages, activeTools, targetInput)) {
               if (stepMessages === wire) {
                 this.pruneHistoryToTokenBudget(targetInput);
               }
             }
           }
 
-          let attemptMessages = stepMessages;
           let contextRetries = 0;
           let parseRetries = 0;
           for (;;) {
@@ -1528,6 +1557,32 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
           wire.push({ role: "user", content: wrapUpPrompt });
+        },
+        contextFolding: {
+          tracker: this.foldTracker,
+          preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+          ...(this.remoteContextTokens !== null
+            ? { contextLimitTokens: this.remoteContextTokens }
+            : {}),
+          estimateActiveTokens: () => estimateWireTokens(wire, tools),
+          foldWireContext: () => {
+            const folded = foldWireSubTrajectories(wire, {
+              preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+              ...(this.remoteContextTokens !== null
+                ? { maxInputTokens: this.remoteContextTokens }
+                : {}),
+              tools,
+            });
+            if (folded.folded) {
+              wire.splice(0, wire.length, ...folded.messages);
+              this.foldTracker.recordExternalFold(folded);
+            }
+            return {
+              folded: folded.folded,
+              tokensSaved: folded.tokensSaved,
+              branchesFolded: folded.branchesFolded,
+            };
+          },
         },
       });
       completedNormally = true;

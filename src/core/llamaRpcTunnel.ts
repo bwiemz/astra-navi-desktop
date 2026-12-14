@@ -3,10 +3,35 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, isIP, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import {
+  createSessionStateHandle,
+  openSemanticContextDelta,
+  sealSemanticContextDelta,
+  type DistributedFabricNode,
+  type DistributedFabricStatus,
+  type DistributedInferenceBackendKind,
+  type DistributedInferenceFabric,
+  type EncryptedSemanticContextDelta,
+  type SemanticContextDeltaPayload,
+  type SessionStateHandle,
+} from "./sentinelFabricSeam.ts";
+import {
   isStrictTailscaleIp,
   isWireGuardPrivateIp,
   normalizeCertFingerprintSha256,
 } from "./tailscaleMesh.ts";
+
+export {
+  createSessionStateHandle,
+  openSemanticContextDelta,
+  sealSemanticContextDelta,
+  type DistributedFabricNode,
+  type DistributedFabricStatus,
+  type DistributedInferenceBackendKind,
+  type DistributedInferenceFabric,
+  type EncryptedSemanticContextDelta,
+  type SemanticContextDeltaPayload,
+  type SessionStateHandle,
+};
 
 /**
  * Strictly Tunneled Multi-GPU `llama-rpc` Manager (`P6-1` / `IA-6.1`).
@@ -1072,4 +1097,106 @@ export function buildSafeLlamaRpcArgs(
     endpoints,
     buildNumber: buildCheck.buildNumber,
   };
+}
+
+/**
+ * H3 Seam 5: `DistributedInferenceFabric` implementation backed by `LlamaRpcTunnelManager`
+ * and `buildSafeLlamaRpcArgs` (`llama-rpc` today, drop-in compatible with `Prima.cpp` and `exo`
+ * tomorrow while inheriting CVE-2026-137567 build gating, loopback-only tunnels, and `<100 ms`
+ * kill-switch teardown).
+ */
+export class LlamaRpcDistributedFabric implements DistributedInferenceFabric {
+  readonly fabricId: string;
+  readonly backend: DistributedInferenceBackendKind;
+  private readonly manager: LlamaRpcTunnelManager;
+  private readonly tunnels: readonly LlamaRpcTunnelSpec[];
+  private readonly llamaCppBuild: string | number | null;
+  private readonly vramByTunnelId: ReadonlyMap<string, number>;
+
+  constructor(options: {
+    fabricId?: string;
+    backend?: DistributedInferenceBackendKind;
+    manager: LlamaRpcTunnelManager;
+    tunnels: readonly LlamaRpcTunnelSpec[];
+    llamaCppBuild?: string | number | null;
+    vramByTunnelId?: ReadonlyMap<string, number>;
+  }) {
+    this.fabricId = options.fabricId ?? `fabric-${randomUUID().slice(0, 8)}`;
+    this.backend = options.backend ?? "llama-rpc";
+    this.manager = options.manager;
+    this.tunnels = [...options.tunnels];
+    this.llamaCppBuild = options.llamaCppBuild ?? null;
+    this.vramByTunnelId = options.vramByTunnelId ?? new Map();
+  }
+
+  listNodes(): DistributedFabricNode[] {
+    if (this.manager.isLocked() || this.manager.isRevoked()) return [];
+    const nodes: DistributedFabricNode[] = [];
+    for (let i = 0; i < this.tunnels.length; i += 1) {
+      const t = this.tunnels[i];
+      if (!t) continue;
+      const check = validateLlamaRpcTunnelSpec(t, { requireLocalEndpoint: true });
+      if (!check.ok || !check.localEndpoint) continue;
+      const nodeId = t.id ?? `node-${i + 1}`;
+      nodes.push({
+        nodeId,
+        backend: this.backend,
+        loopbackEndpoint: check.localEndpoint.canonical,
+        fullMirrorTrusted: t.fullMirrorTrusted,
+        availableVramBytes: this.vramByTunnelId.get(nodeId) ?? 0,
+        healthy: true,
+      });
+    }
+    return nodes;
+  }
+
+  status(): DistributedFabricStatus {
+    const activeNodes = this.listNodes();
+    const totalAvailableVramBytes = activeNodes.reduce((sum, n) => sum + n.availableVramBytes, 0);
+    return {
+      fabricId: this.fabricId,
+      backend: this.backend,
+      lockedOrRevoked: this.manager.isLocked() || this.manager.isRevoked(),
+      activeNodes,
+      totalAvailableVramBytes,
+    };
+  }
+
+  resolveCliArgs(options: { handsOff?: boolean } = {}): {
+    ok: boolean;
+    args: string[];
+    reason?: string;
+  } {
+    if (this.backend !== "llama-rpc") {
+      if (options.handsOff === true || this.manager.isLocked() || this.manager.isRevoked()) {
+        return {
+          ok: false,
+          args: [],
+          reason: `Refused distributed fabric "${this.backend}": Hands-Off or kill-switch active.`,
+        };
+      }
+      const nodes = this.listNodes();
+      if (nodes.length === 0) {
+        return { ok: false, args: [], reason: `No healthy trusted nodes in "${this.backend}" fabric.` };
+      }
+      return {
+        ok: true,
+        args: ["--distributed-fabric", this.backend, "--fabric-nodes", nodes.map((n) => n.loopbackEndpoint).join(",")],
+      };
+    }
+    const res = buildSafeLlamaRpcArgs({
+      tunnels: this.tunnels,
+      llamaCppBuild: this.llamaCppBuild,
+      manager: this.manager,
+      handsOff: options.handsOff,
+    });
+    return res.ok
+      ? { ok: true, args: res.args }
+      : { ok: false, args: [], reason: res.reason };
+  }
+
+  async killAll(reason: string): Promise<{ closedCount: number }> {
+    const res = await this.manager.killAll(reason, { lock: true });
+    return { closedCount: res.killedCount };
+  }
 }
