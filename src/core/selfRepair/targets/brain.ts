@@ -33,7 +33,8 @@ export type ManagedServerLike = {
 /**
  * G23: her built-in engine standing in for a managed server that would not start. `hold` stops the
  * server and sends her replies to the built-in engine, kept across restarts while the server reads
- * the same; `release` sends them back to the server.
+ * the same; `release` sends them back to the server, and with nothing held, or a release already
+ * under way (when `held` reads false), it ends with that one.
  */
 export type EngineHoldLike = {
   hold(): Promise<void>;
@@ -112,8 +113,9 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       run: async () => {
         // Its check, too, must prove his chosen brain, not a work-around left set.
         engine.setRepairOverride(null);
-        // Nor the built-in engine standing in: this step proves the server.
-        if (engineHold?.held() === true) await engineHold.release();
+        // Nor the built-in engine standing in: this step proves the server. Awaited even when the
+        // hold reads let go: a release of his settings may still be taking her model off the card.
+        await engineHold?.release();
         await managedServer.stop();
         await managedServer.ensureStarted();
       },

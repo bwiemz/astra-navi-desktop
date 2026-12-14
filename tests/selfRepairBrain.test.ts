@@ -1345,12 +1345,35 @@ describe("brainTarget", () => {
       expect(server.calls).toEqual(["stop", "start"]);
       expect(hold.on).toBe(false);
 
-      // With no hold on, nothing is let go.
+      // With no hold on, it still asks: a release with nothing held does nothing.
       const quiet = new FakeEngine();
-      await fixById(managedTarget(quiet, fakeServer(), holdFor(quiet)), "restart-llama-server").run(
+      const off = holdFor(quiet);
+      await fixById(managedTarget(quiet, fakeServer(), off), "restart-llama-server").run(signal());
+      expect(quiet.calls).toEqual(["override:none", "release"]);
+      expect(off.on).toBe(false);
+    });
+
+    it("restart-llama-server waits for a release under way, so the server never shares the card", async () => {
+      const engine = new FakeEngine();
+      const server = fakeServer();
+      let released: () => void = () => undefined;
+      // His settings let the hold go a moment ago: it reads let go, but her model is still leaving.
+      const leaving: EngineHoldLike = {
+        hold: () => Promise.resolve(),
+        held: () => false,
+        release: () =>
+          new Promise<void>((resolve) => {
+            released = resolve;
+          }),
+      };
+      const run = fixById(managedTarget(engine, server, leaving), "restart-llama-server").run(
         signal(),
       );
-      expect(quiet.calls).toEqual(["override:none"]);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(server.calls).toEqual([]);
+      released();
+      await run;
+      expect(server.calls).toEqual(["stop", "start"]);
     });
 
     it("under a supervisor, a server that never comes back ends worked around on the built-in engine, tried once", async () => {
