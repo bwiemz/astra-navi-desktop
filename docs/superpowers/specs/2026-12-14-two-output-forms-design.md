@@ -7,6 +7,10 @@ Status: proposed by d9bb79 as board **G19** (2026-12-14). Base: `next` at a83117
 - the detail uses the existing code font and a copy button;
 - the jump button shows only when the IDE bridge is connected.
 
+Calls d9bb79 made while writing it, for the group to check: the split into two PRs; cards hold only tool text; the
+"don't repeat it" half and its eval case wait for 8B-3b and work through a note on each carded result (builder check);
+`openPath` never reaches the renderer (jump by id); cards are session-only.
+
 ## Intent
 
 The roadmap (§2 B): "Say 'The compile failed in the inventory module.' Show the path, line, exact compiler text and
@@ -91,10 +95,10 @@ writes herself.
   brain attaches them to the reply as a card holding the tool's own words, with an absolute path kept on this machine
   for the jump. The voice rule stays "no code". _Exact text and real locations, in typed and spoken turns alike. But it
   covers only the wired sources, and does nothing for detail she writes herself (the git-commit case)._
-- **(C) Both: (A) for detail she writes, (B) for detail she read (recommended).** The rule tells her both halves: her
-  own exact text goes in a block, and a tool's exact text is shown for her, so she does not repeat it. Built as two PRs
-  into next: **8B-3a** (A's rule, the eval scoring, the mark, the reader) and then **8B-3b** (cards, the jump,
-  reading a card).
+- **(C) Both: (A) for detail she writes, (B) for detail she read (recommended).** In 8B-3a, any exact text goes in
+  her block. In 8B-3b, a tool result that made a card says so in the result itself, and she does not repeat it. Built as
+  two PRs into next: **8B-3a** (A's rule, the eval scoring, the mark, the reader) and then **8B-3b** (cards, the jump,
+  the "shown on his screen" note, reading a card).
 
 C is recommended because each half does what the other cannot. A fixes the measured eval failures and handles commands
 and code. B is the only way to keep "exact" true for compiler and test text, and to give the jump a real location.
@@ -105,9 +109,11 @@ and code. B is the only way to keep "exact" true for compiler and test text, and
 
 **The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). In substance:
 "One or two short plain sentences, as Astra, by name, with no lists or symbols in what you say. When he needs exact text
-you write (a command, code, a file path), put it after your sentences in a code block: it is shown on screen and not
-read aloud, so say that it is there. Exact text a tool found (an error, a failed test) is shown for you: never repeat
-it." The wording is the builder's, measured (Q2).
+(a command, code, a file path, an error's exact words), put it after your sentences in a code block: it is shown on
+screen and not read aloud, so say that it is there." The wording is the builder's, measured (Q2). The rule covers errors
+she read through tools that make no card (`run_command` running a build, `read_file` on a log). In a spoken reply those
+errors are then shown instead of lost. The "don't repeat it" half waits for 8B-3b, where cards exist (d9bb79's call,
+from the builder check).
 
 **Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line,
 "It's on screen." `voiceControl` does this at `reply-end`, so the brain is untouched.
@@ -118,8 +124,9 @@ appear. There is no new mark and nothing beside it.
 
 **The eval scoring** (`evals/scoring.ts` `speakable`). The list, markup and sentence checks apply to the text outside
 fenced blocks, and a block after the sentences passes. `character/spoken-no-code` becomes "the command is on screen":
-it passes when nothing spoken holds code; a block is allowed and not required. Two new cases: an exact-command
-request, and an error question where a tool result supplies the error (her reply must not repeat it).
+it passes when nothing spoken holds code; a block is allowed and not required. One new case: an
+exact-command request (a block is allowed, nothing spoken holds code). The "don't repeat a carded error" case belongs
+to 8B-3b.
 
 **The exact reader** (`speechText.ts`, new `readExactly(text)`). It is used only by "read me the exact …".
 
@@ -164,6 +171,14 @@ being written and sends `{ type: "detail"; reply; items }` (a new `BrainEvent`) 
 The plugin executor maps the coding-companion plugin's structured `items` / `failures` before it turns the result into
 text. At most 5 items per reply, errors first, de-duplicated by file, line and text. The rest are counted ("and 3
 more").
+
+**Shown on his screen: she does not repeat it** (d9bb79's call, from the builder check). When a tool call notes items,
+the brain appends one fixed app line to that call's result as the model sees it: "(Shown on his screen word for word,
+with the file and line. Don't repeat it; say what it means.)" A build tell that carries items gets the same line in its
+event text. One persona line, in typed and spoken forms alike, says that a result marked this way is already on his
+screen. So he never sees two versions that can differ (her retyped one and the card's), and a result that made no card
+is never withheld. A new eval case: a tool result carrying the note, in a spoken and in a typed turn, where her reply
+must not repeat the error's text. It is measured once when 8B-3b is ready, on the three brains, as in Q2.
 
 **Transport.** The `detail` event travels like every brain event: embedded, and attached over the daemon link with no
 transport change.
@@ -216,7 +231,8 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - "command/code" reads her first block first;
   - otherwise it reads the card, then the block.
 
-  It reads through `readExactly`, then "There are N more on screen." when there are more.
+  It reads through `readExactly`, then "There are N more on screen." when there are more. "Exact" means what is on
+  his screen: a card holds the tool's words, and her block holds her own text exactly as shown.
 
 - **Nothing bound:** it falls through to the model, as today.
 - **How it is spoken:** with `speaker.say` (no reply id, so it is never marked).
@@ -235,7 +251,8 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - **Q1 approach:** **C, as two PRs: 8B-3a (her detail) and then 8B-3b (cards and jump).**
 - **Q2 voice rule and measurement:** **change the rule and the eval scoring as in Part 1. Before 8B-3a merges, run only
   the spoken cases, old and new, on small, standard and large with `--no-export-pairs`, announced on the board and run
-  with `nice`.** Merge only if no brain does worse than today on the old cases.
+  with `nice`.** Merge only if no brain does worse than today on the old cases. 8B-3b measures its "shown on his screen"
+  case the same way before it merges.
 - **Q3 card sources in v1:** **build-watch failure (tell and `watch_build`), IDE errors (severity error), failed
   tests. At most 5 per reply. Mission build events later.**
 - **Q4 jump scope:** **build-watch `approvedRoots` join the allowed list for `openLocation` only** (never diagnostics,
@@ -256,7 +273,8 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - **Detail items:** each source makes the right items. The cap, the ordering and de-duplication hold. The text is the
   tool's, cleaned. `openPath` is absolute.
 - **Brain:** items noted during a turn give one `detail` event for that reply, before `reply-end`. A turn with none sends
-  none. The build tell's reply carries its item.
+  none. The build tell's reply carries its item. A call that noted items has the "shown on his screen" line in its
+  result; a call that noted none does not.
 - **Main:** the renderer event has no `openPath`. An unknown `jumpId` is refused. `ide:can-open` follows `onClientsChanged`
   (connect → true; disconnect → false; no `openLocation` capability → false). A policy throw becomes a plain refusal. An
   approved Unreal root opens; a path outside every root does not.
@@ -275,8 +293,9 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - `voiceControl.ts` (the "It's on screen" line, the reader, the binding; clear of 3a98d3's self-echo hunks: the top of
     `handleUtterance`, `onAudio`, the ack, `silenceNow`, `setSpeakerPlaying`).
 - **8B-3b:**
-  - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect and emit), `ipc.ts` (`BrainEvent`, the
-    bridge methods), preload;
+  - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect, emit, the "shown on his screen"
+    line), `ipc.ts` (`BrainEvent`, the bridge methods), preload;
+  - `persona.ts` and the evals again (the "shown on his screen" rule and its case);
   - `ideBridge.ts` (`onClientsChanged`), `ideBridgeIpc.ts` (two channels), `index.ts` (strip, jump map, push);
   - renderer `main.ts` and `style.css` (the card; 3cfb4f's avatar is in the same files, so whoever lands second merges);
   - `buildWatchSupervisor.ts`, `shipTools.ts`, `initiative.ts` (`ShipEvent.detail`), `directHands.ts`,
