@@ -11,7 +11,7 @@ import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Writable } from "node:stream";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
   PluginManifestSchema,
@@ -83,7 +83,16 @@ function hasCargo(): boolean {
 
 const HAS_CARGO = hasCargo();
 
-const suiteTempDirs: string[] = [];
+// The Rust host is built into the crate's own git-ignored target folder, not a fresh temp one, so
+// a build already there is reused and cargo only checks it is up to date. Cold on a Windows runner
+// this build takes 20-40 s (about 1 s on Linux), and a slow moment on the runner ran it past the
+// 60 s below, so CI's Windows unit jobs build it first, with SIDECAR_PREBUILD_COMMAND; the last
+// test in this file checks that they still do.
+const SIDECAR_BUILD_ARGS = ["build", "--offline", "--features", "wasi-p3"];
+const SIDECAR_TARGET_FROM_ROOT = "hands/astra-wasm-host/target/vitest";
+const SIDECAR_TARGET_DIR = join(ROOT, ...SIDECAR_TARGET_FROM_ROOT.split("/"));
+const SIDECAR_PREBUILD_COMMAND = `cargo ${SIDECAR_BUILD_ARGS.join(" ")} --manifest-path hands/astra-wasm-host/Cargo.toml --target-dir ${SIDECAR_TARGET_FROM_ROOT}`;
+
 const perTestTempDirs: string[] = [];
 const closeCallbacks: Array<() => Promise<void>> = [];
 
@@ -97,16 +106,14 @@ async function makeTempDir(prefix = "astra-p5-wasm-"): Promise<string> {
 
 beforeAll(async () => {
   if (!HAS_CARGO) return;
-  const targetDir = await mkdtemp(join(tmpdir(), "astra-p5-cargo-target-"));
-  suiteTempDirs.push(targetDir);
-  execFileSync("cargo", ["build", "--offline", "--features", "wasi-p3"], {
+  execFileSync("cargo", SIDECAR_BUILD_ARGS, {
     cwd: RUST_CRATE_DIR,
-    env: buildCargoEnv({ CARGO_TARGET_DIR: targetDir }),
+    env: buildCargoEnv({ CARGO_TARGET_DIR: SIDECAR_TARGET_DIR }),
     stdio: "pipe",
     timeout: 60_000,
   });
   const binName = process.platform === "win32" ? "astra-wasm-host.exe" : "astra-wasm-host";
-  const candidate = join(targetDir, "debug", binName);
+  const candidate = join(SIDECAR_TARGET_DIR, "debug", binName);
   if (existsSync(candidate)) {
     builtSidecarBin = candidate;
   }
@@ -121,13 +128,6 @@ afterEach(async () => {
   }
   while (perTestTempDirs.length > 0) {
     const dir = perTestTempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
-});
-
-afterAll(async () => {
-  while (suiteTempDirs.length > 0) {
-    const dir = suiteTempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
@@ -1287,5 +1287,18 @@ describe("Phase 5 P5-5 — Lean Rust astra-wasm-host Sidecar, WIT v0.4.0 & Stage
       },
       testLimit(25_000),
     );
+  });
+});
+
+describe("the Rust host build CI makes before the Windows unit tests", () => {
+  it("is this file's build, into the same folder, before the tests start", () => {
+    const ci = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    const jobStart = ci.indexOf("\n  verify-windows-unit:\n");
+    expect(jobStart, "ci.yml has no verify-windows-unit job").toBeGreaterThan(-1);
+    const nextJob = ci.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
+    const job = nextJob === -1 ? ci.slice(jobStart) : ci.slice(jobStart, jobStart + 1 + nextJob);
+    const prebuild = job.indexOf(SIDECAR_PREBUILD_COMMAND);
+    expect(prebuild, "verify-windows-unit no longer makes this build").toBeGreaterThan(-1);
+    expect(prebuild).toBeLessThan(job.indexOf("npx vitest run"));
   });
 });
