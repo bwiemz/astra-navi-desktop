@@ -169,6 +169,14 @@ function writeReport(wt: string, name: string, json: unknown): void {
   writeFileSync(path.join(wt, ".codefix", `${name}.json`), JSON.stringify(json));
 }
 
+/** Does what the real `node -e` command does: writes the formatted text whole to the named file. */
+function writeFormatted(wt: string, argv: readonly string[], formatted: string): SandboxResult {
+  const out = path.join(wt, (argv[3] ?? "").replace(/^\/work\//, ""));
+  mkdirSync(path.dirname(out), { recursive: true });
+  writeFileSync(out, formatted);
+  return OK;
+}
+
 describe("runChecks", () => {
   it("stops at the first failing check", async () => {
     const wt = scratch();
@@ -239,9 +247,7 @@ describe("runChecks", () => {
         if (argv.some((a) => a.includes("vitest"))) {
           writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
         }
-        if (argv.some((a) => a.includes("prettier"))) {
-          return Promise.resolve({ ...OK, stdout: formatted });
-        }
+        if (argv[0] === "-e") return Promise.resolve(writeFormatted(wt, argv, formatted));
         void touched;
         return Promise.resolve(OK);
       };
@@ -264,5 +270,68 @@ describe("runChecks", () => {
     const last = touched[touched.length - 1];
     expect(last).toMatchObject({ name: "prettier", ok: false });
     expect(last?.output).toContain("src/core/calc.ts");
+  });
+
+  it("the prettier check passes a well formatted file over 70,000 characters", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    const lines = Array.from({ length: 4000 }, (_, i) => `export const v${i} = ${i};`);
+    const text = `${lines.join("\n")}\n`;
+    expect(text.length).toBeGreaterThan(70_000);
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), text);
+    const run: SandboxRunner = (argv) => {
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      if (argv[0] === "-e") return Promise.resolve(writeFormatted(wt, argv, text));
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(
+      ctxWith(run, wt, { changedLines: new Map([["src/core/calc.ts", [3998, 3999]]]) }),
+    );
+    expect(results[results.length - 1]).toMatchObject({ name: "prettier", ok: true });
+  });
+
+  it("the prettier check fails plainly when the formatted text was not written", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), "const a = 1;\n");
+    const run: SandboxRunner = (argv) => {
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(ctxWith(run, wt));
+    const last = results[results.length - 1];
+    expect(last).toMatchObject({ name: "prettier", ok: false });
+    expect(last?.output).toMatch(/could not be read in full/);
+  });
+
+  it("the prettier check tells touched from untouched lines in a large file with far apart changes", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    const good = Array.from({ length: 4000 }, (_, i) => `export const v${i} = ${i};`);
+    const bad = [...good];
+    bad[499] = "export const v499  =  499;";
+    bad[2999] = "export const v2999  =  2999;";
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), `${bad.join("\n")}\n`);
+    const run: SandboxRunner = (argv) => {
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      if (argv[0] === "-e") {
+        return Promise.resolve(writeFormatted(wt, argv, `${good.join("\n")}\n`));
+      }
+      return Promise.resolve(OK);
+    };
+    const lastFor = async (line: number): Promise<CheckResult | undefined> => {
+      const results = await runChecks(
+        ctxWith(run, wt, { changedLines: new Map([["src/core/calc.ts", [line]]]) }),
+      );
+      return results[results.length - 1];
+    };
+    expect(await lastFor(2000)).toMatchObject({ name: "prettier", ok: true });
+    expect(await lastFor(3000)).toMatchObject({ name: "prettier", ok: false });
   });
 });

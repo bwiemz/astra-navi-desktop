@@ -1,5 +1,5 @@
 /** The checks her patched worktree must pass, run in the sandbox, in order, stopping at the first failure. */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { findImportingTests } from "./importScan.ts";
 import type { SandboxResult, SandboxRunner } from "./sandbox.ts";
@@ -110,6 +110,19 @@ function judgeNewTest(report: VitestReport): string | null {
   return null;
 }
 
+/** `node -e` script run in the sandbox: prettier's output for argv[1] is written whole to argv[2]. */
+const PRETTIER_TO_FILE = [
+  'const { execFileSync } = require("node:child_process");',
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  "const [file, out] = process.argv.slice(1);",
+  "fs.mkdirSync(path.dirname(out), { recursive: true });",
+  'const text = execFileSync(process.execPath, ["node_modules/prettier/bin/prettier.cjs", file], {',
+  '  maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "inherit"],',
+  "});",
+  "fs.writeFileSync(out, text);",
+].join("\n");
+
 function vitestArgs(name: string, files: readonly string[]): string[] {
   return [
     "node_modules/vitest/vitest.mjs",
@@ -119,6 +132,67 @@ function vitestArgs(name: string, files: readonly string[]): string[] {
     `--outputFile=/work/.codefix/${name}.json`,
     ...files,
   ];
+}
+
+type Edit = "eq" | "del" | "ins";
+const MAX_EDIT_DISTANCE = 3000;
+
+/** Myers' shortest edit script between two line lists; null when they differ by more than the cap. */
+function editScript(a: readonly string[], b: readonly string[]): Edit[] | null {
+  const n = a.length;
+  const m = b.length;
+  const max = Math.min(n + m, MAX_EDIT_DISTANCE);
+  const offset = max + 1;
+  let v = new Array<number>(2 * max + 3).fill(0);
+  const trace: number[][] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice());
+    const next = v.slice();
+    for (let k = -d; k <= d; k += 2) {
+      const down =
+        k === -d || (k !== d && (v[offset + k - 1] as number) < (v[offset + k + 1] as number));
+      let x = down ? (v[offset + k + 1] as number) : (v[offset + k - 1] as number) + 1;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      next[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+    v = next;
+  }
+  if (found < 0) return null;
+  const edits: Edit[] = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const pv = trace[d] as number[];
+    const k = x - y;
+    const down =
+      k === -d || (k !== d && (pv[offset + k - 1] as number) < (pv[offset + k + 1] as number));
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = pv[offset + prevK] as number;
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      edits.push("eq");
+      x--;
+      y--;
+    }
+    edits.push(down ? "ins" : "del");
+    x = prevX;
+    y = prevY;
+  }
+  while (x > 0 && y > 0) {
+    edits.push("eq");
+    x--;
+    y--;
+  }
+  return edits.reverse();
 }
 
 /** Lines of `before` that `after` changed or lost, plus the gaps where `after` added lines. */
@@ -132,29 +206,13 @@ function differingLines(before: readonly string[], after: readonly string[]): Se
     endB--;
     endA--;
   }
-  const n = endB - start;
-  const m = endA - start;
-  if (n * m > 4_000_000) {
-    for (let i = start; i < endB; i++) differing.add(i + 1);
-    if (n === 0) {
-      differing.add(start);
-      differing.add(start + 1);
-    }
+  const edits = editScript(before.slice(start, endB), after.slice(start, endA));
+  if (edits === null) {
+    // Too different to line up: every line of the middle counts as differing, the safe side.
+    for (let i = start; i <= endB + 1; i++) differing.add(i);
     return differing;
   }
-  const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      const row = lcs[i] as number[];
-      row[j] =
-        before[start + i] === after[start + j]
-          ? ((lcs[i + 1] as number[])[j + 1] as number) + 1
-          : Math.max((lcs[i + 1] as number[])[j] as number, row[j + 1] as number);
-    }
-  }
-  let i = 0;
-  let j = 0;
-  const at = (x: number, y: number): number => (lcs[x] as number[])[y] as number;
+  let i = start;
   // A run of changes either removes patched lines (those are the differing lines) or only adds
   // formatter lines, which sit between two patched lines and count against both neighbours.
   let hunkStart = -1;
@@ -167,22 +225,17 @@ function differingLines(before: readonly string[], after: readonly string[]): Se
     hunkStart = -1;
     hunkDeleted = false;
   };
-  const openHunk = (): void => {
-    if (hunkStart < 0) hunkStart = start + i;
-  };
-  while (i < n || j < m) {
-    if (i < n && j < m && before[start + i] === after[start + j]) {
+  for (const edit of edits) {
+    if (edit === "eq") {
       closeHunk();
       i++;
-      j++;
-    } else if (i < n && (j >= m || at(i + 1, j) >= at(i, j + 1))) {
-      openHunk();
+      continue;
+    }
+    if (hunkStart < 0) hunkStart = i;
+    if (edit === "del") {
       hunkDeleted = true;
-      differing.add(start + i + 1);
+      differing.add(i + 1);
       i++;
-    } else {
-      openHunk();
-      j++;
     }
   }
   closeHunk();
@@ -273,15 +326,27 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   if (!push("eslint", lint.exitCode === 0 && !lint.timedOut, describeRun(lint))) return results;
 
   const complaints: string[] = [];
-  for (const file of files) {
-    const r = await ctx.run(["node_modules/prettier/bin/prettier.cjs", file], opts);
+  for (const [index, file] of files.entries()) {
+    // The formatted text goes to a file, not stdout: the sandbox keeps only the first ~64,000
+    // characters of stdout, and a cut-off text would make every later line look reformatted.
+    const outName = `prettier-${index}.txt`;
+    const outHost = path.join(ctx.worktree, ".codefix", outName);
+    rmSync(outHost, { force: true });
+    const r = await ctx.run(["-e", PRETTIER_TO_FILE, file, `/work/.codefix/${outName}`], opts);
     if (r.exitCode !== 0 || r.timedOut) {
       push("prettier", false, `${file}\n${describeRun(r)}`);
       return results;
     }
+    let formatted: string;
+    try {
+      formatted = readFileSync(outHost, "utf8");
+    } catch {
+      push("prettier", false, `${file}\nthe formatted text could not be read in full`);
+      return results;
+    }
     const patched = readFileSync(path.join(ctx.worktree, file), "utf8").split("\n");
     const touched = new Set(ctx.changedLines.get(file) ?? []);
-    const bad = [...differingLines(patched, r.stdout.split("\n"))]
+    const bad = [...differingLines(patched, formatted.split("\n"))]
       .filter((line) => touched.has(line))
       .sort((a, b) => a - b);
     if (bad.length > 0)
