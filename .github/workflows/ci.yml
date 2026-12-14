@@ -200,6 +200,14 @@ jobs:
       # this one is up to date. That test checks this command matches its own build.
       - name: Build the Rust WASM host the unit tests run
         run: cargo build --offline --features wasi-p3 --manifest-path hands/astra-wasm-host/Cargo.toml --target-dir hands/astra-wasm-host/target/vitest
+      # The first Windows PowerShell (5.1) started on a fresh runner takes 4-9 s to reach its first
+      # line, and its first Add-Type 2-4 s more; every later one takes about 0.2 s each. The steps
+      # above use pwsh 7, so powershell.exe was still cold when the first daemon test on each part
+      # connected, and the pipe-owner check (src/daemon/windowsPipeOwner.ts) counts that start
+      # against its 20 s. On a busy runner it ran past it. Started here, before the tests, every
+      # check's PowerShell starts warm. tests/windowsPipeOwner.test.ts checks this step is here.
+      - name: Start Windows PowerShell and its C# compiler once before the tests
+        run: powershell.exe -NoProfile -NonInteractive -Command "Add-Type -TypeDefinition 'public static class AstraWarmUp { }'"
       - name: Run unit tests, part ${{ matrix.shard }} of 3
         run: npx vitest run --shard=${{ matrix.shard }}/3
 
