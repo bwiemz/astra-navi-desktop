@@ -74,7 +74,7 @@ import {
 } from "./sentinelFabricSeam.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
-import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
+import { compact, EARLIER_MARK, historyText, trimOldResults, withoutTails } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import {
@@ -580,6 +580,16 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
+/** What the app puts after his message, each on a line of its own after a blank one: not his words. */
+const OWNER_TAIL_MARKS: readonly string[] = [
+  CLOCK_MARK,
+  SCREEN_MARK,
+  NOTES_MARK,
+  RAPPORT_MARK,
+  TONE_MARK,
+  CONTEXT_PULSE_MARK,
+  FORM_MARK,
+];
 const SHORT_TURN_CHITCHAT_RE =
   /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|alright|cheers)[\s!?.…,]*$/i;
 /** How long a reply may be held up waiting for her notes to be found. */
@@ -999,7 +1009,10 @@ export class Brain {
   private turnProbeClient: LlamaHiddenStateProbeClient | null = null;
   private activeTurnLeavesMachine = false;
   private currentTurnMessageText = "";
-  private readonly turnEphemeralToolOutputs: string[] = [];
+  /** The turn's message when it is his, not an event the ship sent: "" otherwise. */
+  private currentTurnOwnerText = "";
+  /** What each tool answered this turn, with the tool's name (#165's memory-write evidence). */
+  private readonly turnEphemeralToolOutputs: { tool: string; text: string }[] = [];
   private lastTurnReceipts: VerifiedToolReceipt[] = [];
   private lastConformalDecision: ConformalAbstentionDecision | null = null;
   private lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null = null;
@@ -1342,22 +1355,55 @@ export class Brain {
     }
   }
 
-  private buildTurnEvidenceText(currentMessage: string): string {
-    const parts: string[] = [];
-    if (currentMessage.trim()) parts.push(currentMessage);
+  /** The last three user items of the conversation, as it holds them: the app's additions too. */
+  private recentUserItems(): Extract<ChatHistoryItem, { type: "user" }>[] {
     const history = this.deps.engine.getHistory?.() ?? [];
-    const recentUsers = history
+    return history
       .filter((item): item is Extract<ChatHistoryItem, { type: "user" }> => item.type === "user")
       .slice(-3);
-    for (const u of recentUsers) {
+  }
+
+  /**
+   * His own words in the turn, which alone can ask her to remember: his message, unless the
+   * ship sent it, and his last three before it. Events and summaries are left out, and so is
+   * what the app put after each message (the time, the screen, her notes, the rapport line).
+   */
+  private turnOwnerWords(): string {
+    const parts: string[] = [];
+    if (this.currentTurnOwnerText.trim()) parts.push(this.currentTurnOwnerText);
+    for (const item of this.recentUserItems()) {
+      const head = item.text.trimStart();
+      if (head.startsWith(EVENT_MARK) || head.startsWith(EARLIER_MARK)) continue;
+      const own = withoutTails(item.text, OWNER_TAIL_MARKS);
+      if (own.trim()) parts.push(own);
+    }
+    return parts.join("\n");
+  }
+
+  /**
+   * The turn as evidence: his words, then her calls and what the tools answered. For a note she
+   * is writing (`forMemoryWrite`), her own words are no evidence for it: what she asked a tool
+   * for is left out, and so is everything `remember` itself took or answered, or a refused note
+   * tried again would find itself there.
+   */
+  private buildTurnEvidenceText(
+    currentMessage: string,
+    options: { forMemoryWrite?: boolean } = {},
+  ): string {
+    const forMemoryWrite = options.forMemoryWrite === true;
+    const parts: string[] = [];
+    if (currentMessage.trim()) parts.push(currentMessage);
+    for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
     }
     for (const call of this.tracedCalls) {
-      if (call.input) parts.push(call.input);
+      if (forMemoryWrite && call.tool === TOOLS.remember) continue;
+      if (call.input && !forMemoryWrite) parts.push(call.input);
       if (call.result) parts.push(call.result);
     }
     for (const out of this.turnEphemeralToolOutputs) {
-      if (out) parts.push(out);
+      if (forMemoryWrite && out.tool === TOOLS.remember) continue;
+      if (out.text) parts.push(out.text);
     }
     return parts.join("\n");
   }
@@ -3072,6 +3118,9 @@ export class Brain {
 
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
       this.currentTurnMessageText = effectiveMessageText;
+      // An event, or a queued job's task (written by a mission or workflow), is not his typing.
+      this.currentTurnOwnerText =
+        message.event || turnTaskId.startsWith("queue:") ? "" : effectiveMessageText;
       this.turnEphemeralToolOutputs.length = 0;
       this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
       this.turnProbeClient = null;
@@ -3197,7 +3246,10 @@ export class Brain {
                 const tracedBefore = this.tracedCalls.length;
                 const result = await origHandler(params as never);
                 if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
-                  this.turnEphemeralToolOutputs.push(result.slice(0, 8_000));
+                  this.turnEphemeralToolOutputs.push({
+                    tool: toolName,
+                    text: result.slice(0, 8_000),
+                  });
                 }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -4436,6 +4488,7 @@ export class Brain {
       }
     } finally {
       this.currentTurnMessageText = "";
+      this.currentTurnOwnerText = "";
       this.turnEphemeralToolOutputs.length = 0;
       this.turnProbeClient = null;
       // The call the turn started on, and the one it escalated to if any: each that went out
@@ -5199,7 +5252,9 @@ export class Brain {
       dryRun: this.turnDryRun,
       ...(this.dryRunner ? { dryRunner: this.dryRunner } : {}),
       ...(this.quarantinedReader ? { quarantinedReader: this.quarantinedReader } : {}),
-      turnEvidenceText: () => this.buildTurnEvidenceText(this.currentTurnMessageText),
+      turnEvidenceText: () =>
+        this.buildTurnEvidenceText(this.currentTurnMessageText, { forMemoryWrite: true }),
+      turnOwnerText: () => this.turnOwnerWords(),
       ...(deps.postActionHealthProbes
         ? {
             postActionHealthProbes: deps.postActionHealthProbes,
