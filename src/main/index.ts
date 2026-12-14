@@ -176,6 +176,7 @@ import { createNotificationGuard, type NotificationGuard } from "./notificationG
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
+import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
@@ -1212,6 +1213,12 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     }
     syncMainWebcamStatus();
     syncDesktopCursorGazeTimer();
+  });
+  // A lock tells the page to stop drawing her only when it happens. A page loaded while the
+  // screen is locked (the desktop started locked, or the window was made again) is told now:
+  // it listens from its first script on.
+  window.webContents.on("did-finish-load", () => {
+    if (screenLocked && !window.isDestroyed()) window.webContents.send("stage:suspend", true);
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
@@ -3212,7 +3219,8 @@ async function main(): Promise<void> {
 
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
 
-  const onPowerSleepOrLock = (reason: string): void => {
+  // `handOff` false: the lock is not new (read at start), so the desktop starts no handoff.
+  const onPowerSleepOrLock = (reason: string, handOff = true): void => {
     if (quitting) return;
     const wasLocked = screenLocked;
     screenLocked = true;
@@ -3237,7 +3245,7 @@ async function main(): Promise<void> {
     syncDesktopCursorGazeTimer();
     syncMainWebcamStatus();
     sendPresence();
-    if (wasLocked) return;
+    if (wasLocked || !handOff) return;
     if (!config.value.tier10.sessionContinuity && !config.value.devices.station) return;
     if (attachedMode && attachedClient) {
       void attachedClient
@@ -3289,10 +3297,40 @@ async function main(): Promise<void> {
       handler({ screenLocked: false }, { emitEvent: () => undefined }),
     ).catch((error: unknown) => console.warn("[continuity] wake failed:", error));
   };
-  powerMonitor.on("suspend", () => onPowerSleepOrLock("system-suspend"));
-  powerMonitor.on("lock-screen", () => onPowerSleepOrLock("screen-locked"));
-  powerMonitor.on("resume", () => onPowerWakeOrUnlock());
-  powerMonitor.on("unlock-screen", () => onPowerWakeOrUnlock());
+  // Each event ends the start reading's re-checks (below): from then on the events say it.
+  let lockAtStart: ScreenLockAtStart | null = null;
+  powerMonitor.on("suspend", () => {
+    lockAtStart?.stop();
+    onPowerSleepOrLock("system-suspend");
+  });
+  powerMonitor.on("lock-screen", () => {
+    lockAtStart?.stop();
+    onPowerSleepOrLock("screen-locked");
+  });
+  powerMonitor.on("resume", () => {
+    lockAtStart?.stop();
+    onPowerWakeOrUnlock();
+  });
+  powerMonitor.on("unlock-screen", () => {
+    lockAtStart?.stop();
+    onPowerWakeOrUnlock();
+  });
+  // The events only tell of a change, so the lock as it stands is read once, now they are
+  // heard: started while locked, she would take it as unlocked until the next one. Windows only
+  // (see screenLockAtStart.ts); macOS and Linux go on as before, sending nothing at attach.
+  // A lock read here is not new, so it starts no handoff: the desktop that saw it come did,
+  // or, for a daemon that never knew, the daemon does on taking the lock.
+  lockAtStart = applyScreenLockAtStart({
+    platform: process.platform,
+    idleState: () => powerMonitor.getSystemIdleState(60),
+    onLocked: () => onPowerSleepOrLock("screen-locked", false),
+    // An attached daemon may still hold the lock a desktop that crashed told it. One embedded
+    // here started with this desktop, unlocked.
+    onUnlocked: () => {
+      if (attachedMode && attachedClient) void attachedClient.setScreenLocked(false);
+    },
+    onLockEnded: () => onPowerWakeOrUnlock(),
+  });
 
   if (process.platform === "linux" && !linuxDesktopEnv?.isKdeWayland && daemon) {
     void daemon
