@@ -9,7 +9,9 @@ import {
   createRlmPythonReplTools,
   executeRlmPythonRepl,
   resolveVerifiedRlmBwrapBinary,
+  resolveRlmRuntimeBinds,
   resolveVerifiedRlmPythonBinary,
+  type RlmSandboxFsProbe,
 } from "../src/core/rlmPythonRepl.ts";
 
 const tempDirs: string[] = [];
@@ -62,14 +64,64 @@ async function runReplTool(
 const pythonBinary = resolveVerifiedRlmPythonBinary();
 const bwrapBinary = resolveVerifiedRlmBwrapBinary();
 
+/** A fake host filesystem: `links` are symlinks with their targets, `present` real entries. */
+function fakeFs(opts: {
+  links?: Record<string, string>;
+  present?: readonly string[];
+  realpaths?: Record<string, string>;
+  unresolvable?: readonly string[];
+}): RlmSandboxFsProbe {
+  const links = opts.links ?? {};
+  const present = new Set(opts.present ?? []);
+  return {
+    kind: (path) => (path in links ? "symlink" : present.has(path) ? "present" : "absent"),
+    readlink: (path) => {
+      const target = links[path];
+      if (target === undefined) throw new Error(`not a link: ${path}`);
+      return target;
+    },
+    realpath: (path) => {
+      if (opts.unresolvable?.includes(path)) throw new Error(`cannot resolve ${path}`);
+      return opts.realpaths?.[path] ?? path;
+    },
+  };
+}
+
+const ETC_LOADER = ["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime"];
+
+/** The `[flag, a, b]` triples of a bwrap arg list, for order-free comparison. */
+function triples(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const flag = args[i];
+    if (flag === "--ro-bind" || flag === "--symlink") {
+      out.push(`${flag} ${args[i + 1]} ${args[i + 2]}`);
+      i += 2;
+    }
+  }
+  return out;
+}
+
+/** The bind args for a python the resolver accepts; fails the test if it refuses. */
+function buildRlmRuntimeBindArgs(
+  python: string,
+  probe: RlmSandboxFsProbe,
+  protectedDirs: readonly string[] = ["/home/u"],
+): string[] {
+  const r = resolveRlmRuntimeBinds(python, { probe, protectedDirs });
+  if (!r.ok) throw new Error(`refused: ${r.reason}`);
+  return r.args;
+}
+
 describe("RLM Python REPL bwrap sandbox", () => {
-  it("covers /run and drops every namespace and capability it can", () => {
+  it("drops every namespace and capability it can, and never binds the whole disk", () => {
     const args = buildRlmBwrapArgs({
       sandboxDir: "/tmp/rlm-sandbox-x",
       mounts: [],
       pythonBinary: "/usr/bin/python3",
+      fsProbe: fakeFs({ links: { "/bin": "usr/bin", "/lib": "usr/lib" }, present: ETC_LOADER }),
     });
-    const pythonAt = args.indexOf("/usr/bin/python3");
+    const pythonAt = args.lastIndexOf("/usr/bin/python3");
     expect(pythonAt).toBeGreaterThan(0);
     const sandboxFlags = args.slice(0, pythonAt);
     for (const flag of [
@@ -86,29 +138,210 @@ describe("RLM Python REPL bwrap sandbox", () => {
     expect(capDrop).toBeGreaterThanOrEqual(0);
     expect(sandboxFlags[capDrop + 1]).toBe("ALL");
 
-    if (existsSync("/run")) {
-      const runTmpfs = sandboxFlags.findIndex(
-        (a, i) => a === "--tmpfs" && sandboxFlags[i + 1] === "/run",
+    const binds = triples(sandboxFlags);
+    expect(binds).not.toContain("--ro-bind / /");
+    for (const hidden of ["/home", "/root", "/run", "/var", "/mnt", "/media", "/srv", "/opt"]) {
+      expect(binds.some((b) => b.split(" ")[2]?.startsWith(hidden) === true)).toBe(false);
+    }
+    // The sandbox's own files land on the tmpfs /tmp, after it is made.
+    expect(sandboxFlags.indexOf("/tmp/rlm-sys")).toBeGreaterThan(
+      sandboxFlags.lastIndexOf("--tmpfs"),
+    );
+  });
+
+  it("mirrors the host's own loader links (merged-usr Arch and Fedora)", () => {
+    const arch = buildRlmRuntimeBindArgs(
+      "/usr/bin/python3",
+      fakeFs({
+        links: { "/bin": "usr/bin", "/sbin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib" },
+        present: ETC_LOADER,
+        realpaths: { "/usr/bin/python3": "/usr/bin/python3.14" },
+      }),
+    );
+    expect(triples(arch).sort()).toEqual(
+      [
+        "--ro-bind /usr /usr",
+        "--symlink usr/bin /bin",
+        "--symlink usr/bin /sbin",
+        "--symlink usr/lib /lib",
+        "--symlink usr/lib /lib64",
+        ...ETC_LOADER.map((e) => `--ro-bind ${e} ${e}`),
+      ].sort(),
+    );
+
+    const fedora = buildRlmRuntimeBindArgs(
+      "/usr/bin/python3",
+      fakeFs({ links: { "/lib": "usr/lib", "/lib64": "usr/lib64" }, present: ETC_LOADER }),
+    );
+    expect(triples(fedora)).toContain("--symlink usr/lib64 /lib64");
+  });
+
+  it("binds real loader directories on split-usr hosts, /lib32 and /libx32 included", () => {
+    const args = buildRlmRuntimeBindArgs(
+      "/bin/python3",
+      fakeFs({ present: ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] }),
+    );
+    for (const dir of ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"]) {
+      expect(triples(args)).toContain(`--ro-bind ${dir} ${dir}`);
+    }
+    // /bin/python3 is inside a bound directory, so nothing more is added.
+    expect(triples(args)).toHaveLength(7);
+  });
+
+  it("binds a python installed outside /usr: its prefix, or the whole store or brew tree", () => {
+    const optPython = buildRlmRuntimeBindArgs(
+      "/usr/local/bin/python3",
+      fakeFs({ realpaths: { "/usr/local/bin/python3": "/opt/py313/bin/python3.13" } }),
+    );
+    expect(triples(optPython)).toContain("--ro-bind /opt/py313 /opt/py313");
+
+    const nix = buildRlmRuntimeBindArgs("/nix/store/abc-python3-3.13/bin/python3", fakeFs({}));
+    expect(triples(nix)).toContain("--ro-bind /nix/store /nix/store");
+
+    const guix = buildRlmRuntimeBindArgs("/gnu/store/xyz-python-3.11/bin/python3", fakeFs({}));
+    expect(triples(guix)).toContain("--ro-bind /gnu/store /gnu/store");
+
+    const brew = buildRlmRuntimeBindArgs(
+      "/home/linuxbrew/.linuxbrew/bin/python3",
+      fakeFs({
+        realpaths: {
+          "/home/linuxbrew/.linuxbrew/bin/python3":
+            "/home/linuxbrew/.linuxbrew/Cellar/python@3.13/3.13.1/bin/python3.13",
+        },
+      }),
+    );
+    expect(triples(brew)).toContain(
+      "--ro-bind /home/linuxbrew/.linuxbrew /home/linuxbrew/.linuxbrew",
+    );
+  });
+
+  it("refuses a python whose prefix would show a home folder, the workspace or another drive", () => {
+    const refusedFor = (python: string, protectedDirs: readonly string[] = ["/home/u"]) =>
+      resolveRlmRuntimeBinds(python, { probe: fakeFs({}), protectedDirs }).ok;
+    expect(refusedFor("/home/u/bin/python3")).toBe(false); // would bind /home/u
+    expect(refusedFor("/home/u/python3")).toBe(false); // not a <prefix>/bin layout
+    expect(refusedFor("/srv/py/python3")).toBe(false);
+    expect(refusedFor("/opt/python3")).toBe(false);
+    expect(refusedFor("/srv/bin/python3")).toBe(false); // prefix /srv
+    expect(refusedFor("/tmp/x/bin/python3")).toBe(false); // covered again inside
+    expect(refusedFor("/run/media/u/stick/bin/python3")).toBe(false);
+    expect(refusedFor("/opt/tools/bin/not-python")).toBe(false);
+    // A prefix that holds the workspace or her home would show all of it.
+    expect(refusedFor("/data/work/bin/python3", ["/home/u", "/data/work/project"])).toBe(false);
+    expect(refusedFor("/data/bin/python3", ["/data/u"])).toBe(false);
+
+    expect(refusedFor("/opt/bin/python3")).toBe(false); // prefix /opt
+    expect(refusedFor("/var/roothome/bin/python3")).toBe(false); // Silverblue's root home
+    // Per-user data trees: ~/.local/share holds keyrings and her own data folder.
+    expect(refusedFor("/home/u/.local/bin/python3")).toBe(false);
+    expect(refusedFor("/home/u/.config/bin/python3")).toBe(false);
+    // A python install with its own folder under home is still fine (uv, conda).
+    expect(refusedFor("/home/u/.local/share/uv/python/cpython-3.13/bin/python3.13")).toBe(true);
+    expect(refusedFor("/home/u/miniconda3/bin/python3")).toBe(true);
+
+    // Fedora Silverblue: /home links to /var/home, so python's real path is under /var/home
+    // while $HOME still reads /home/u.
+    const silverblue = fakeFs({
+      realpaths: { "/home/u/bin/python3": "/var/home/u/bin/python3", "/home/u": "/var/home/u" },
+    });
+    expect(
+      resolveRlmRuntimeBinds("/home/u/bin/python3", {
+        probe: silverblue,
+        protectedDirs: ["/home/u"],
+      }).ok,
+    ).toBe(false);
+    // Even when the home folder's real path isn't known, /var/home/<user> is a home folder.
+    expect(
+      resolveRlmRuntimeBinds("/var/home/u/bin/python3", { probe: fakeFs({}), protectedDirs: [] })
+        .ok,
+    ).toBe(false);
+    // A workspace reached through a link is compared by its real path too.
+    const linkedWorkspace = fakeFs({ realpaths: { "/w/project": "/data/tools/project" } });
+    expect(
+      resolveRlmRuntimeBinds("/data/tools/bin/python3", {
+        probe: linkedWorkspace,
+        protectedDirs: ["/home/u", "/w/project"],
+      }).ok,
+    ).toBe(false);
+    // A `..` left in a path that can't be resolved is normalised before the checks.
+    expect(
+      resolveRlmRuntimeBinds("/home/u/x/../bin/python3", {
+        probe: fakeFs({ unresolvable: ["/home/u/x/../bin/python3"] }),
+        protectedDirs: ["/home/u"],
+      }).ok,
+    ).toBe(false);
+
+    const pyenv = resolveRlmRuntimeBinds("/home/u/.pyenv/versions/3.13.1/bin/python3.13", {
+      probe: fakeFs({}),
+      protectedDirs: ["/home/u", "/home/u/project"],
+    });
+    expect(pyenv.ok).toBe(true);
+    if (pyenv.ok) {
+      expect(triples(pyenv.args)).toContain(
+        "--ro-bind /home/u/.pyenv/versions/3.13.1 /home/u/.pyenv/versions/3.13.1",
       );
-      expect(runTmpfs).toBeGreaterThan(sandboxFlags.indexOf("/")); // after --ro-bind / /
-      // The sandbox's own files are bound on top of the covered tree, never under it.
-      expect(runTmpfs).toBeLessThan(sandboxFlags.indexOf("/tmp/rlm-sys"));
     }
   });
 
-  it.runIf(process.platform === "linux" && bwrapBinary !== null && pythonBinary !== null)(
-    "hides /run, the session bus and the system bus from the code it runs",
+  it("runs python by its real path, so a link from outside the bound tree still starts", () => {
+    const probe = fakeFs({
+      links: { "/bin": "usr/bin" },
+      realpaths: { "/home/u/.local/bin/python3": "/usr/bin/python3.12" },
+    });
+    const r = resolveRlmRuntimeBinds("/home/u/.local/bin/python3", { probe });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.execPath).toBe("/usr/bin/python3.12");
+    // Nothing of the home folder is bound for it.
+    expect(triples(r.args).some((b) => b.includes("/home/"))).toBe(false);
+    const args = buildRlmBwrapArgs({
+      sandboxDir: "/tmp/rlm-sandbox-x",
+      mounts: [],
+      pythonBinary: "/home/u/.local/bin/python3",
+      fsProbe: probe,
+    });
+    expect(args).toContain("/usr/bin/python3.12");
+    expect(args).not.toContain("/home/u/.local/bin/python3");
+  });
+
+  it("never binds / even for a python sitting at the top of the disk", () => {
+    const r = resolveRlmRuntimeBinds("/python3", { probe: fakeFs({}) });
+    expect(r.ok).toBe(false);
+  });
+
+  it.runIf(process.platform === "linux" && bwrapBinary !== null)(
+    "refuses before running when the python install can't be bound safely",
     async () => {
-      // A runner with no session bus would pass the bus checks even unfixed; an empty /run
-      // inside the sandbox is the check that means something on every host that has entries there.
+      const workspaceDir = makeTempDir("rlm-harden-badpy-");
+      // An executable "python3" that is not in a <prefix>/bin/ install (and lives under /tmp).
+      const fakePython = join(workspaceDir, "python3");
+      writeFileSync(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const res = await executeRlmPythonRepl({
+        workspaceDir,
+        requireBubblewrap: true,
+        pythonBinaryPath: fakePython,
+        code: "RESULT = 1",
+      });
+      expect(res.ok).toBe(false);
+      expect(res.isolationMode).toBe("refused");
+      expect(res.error ?? "").toContain("can bind without showing more of the disk");
+    },
+  );
+
+  it.runIf(process.platform === "linux" && bwrapBinary !== null && pythonBinary !== null)(
+    "shows the code only the runtime: no /run, no buses, no home, no other drives",
+    async () => {
+      // A runner with no session bus would pass the bus checks even unfixed; the listing of /
+      // is the check that means something on every host.
       expect(readdirSync("/run").length).toBeGreaterThan(0);
+      expect(existsSync("/var")).toBe(true);
       const workspaceDir = makeTempDir("rlm-harden-ws-");
       const res = await executeRlmPythonRepl({
         workspaceDir,
         requireBubblewrap: true,
         code: [
           "import os",
-          'RESULT = {"run_entries": sorted(os.listdir("/run")),',
+          'RESULT = {"root": sorted(os.listdir("/")),',
           '          "user_bus": os.path.exists(f"/run/user/{os.getuid()}/bus"),',
           '          "system_bus": os.path.exists("/run/dbus/system_bus_socket")}',
         ].join("\n"),
@@ -116,11 +349,35 @@ describe("RLM Python REPL bwrap sandbox", () => {
       expect(res.error ?? "").toBe("");
       expect(res.ok).toBe(true);
       expect(res.isolationMode).toBe("bwrap");
-      expect(JSON.parse(res.resultText ?? "null")).toEqual({
-        run_entries: [],
-        user_bus: false,
-        system_bus: false,
-      });
+      const seen = JSON.parse(res.resultText ?? "null") as {
+        root: string[];
+        user_bus: boolean;
+        system_bus: boolean;
+      };
+      expect(seen.user_bus).toBe(false);
+      expect(seen.system_bus).toBe(false);
+      const allowed = new Set([
+        "bin",
+        "sbin",
+        "lib",
+        "lib32",
+        "lib64",
+        "libx32",
+        "usr",
+        "etc",
+        "dev",
+        "proc",
+        "tmp",
+        "nix",
+        "gnu",
+        "home",
+        "opt",
+      ]);
+      expect(seen.root.filter((e) => !allowed.has(e))).toEqual([]);
+      // home/opt/nix/gnu appear only when the host's python itself lives there.
+      for (const absent of ["run", "var", "mnt", "media", "srv", "root"]) {
+        expect(seen.root).not.toContain(absent);
+      }
     },
   );
 });
