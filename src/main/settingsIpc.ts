@@ -266,6 +266,8 @@ export interface SettingsIpcDeps {
   offlineState?(): OfflineState | null;
   onOfflineChanged?(): void;
   onAmbientPresenceChanged?(): Promise<void> | void;
+  /** Self-repair's switch or tries changed: an attached daemon is told (`forwardSelfRepair`). */
+  onSelfRepairChanged?(): Promise<void> | void;
   checkConnectivity?(): Promise<OfflineState | null>;
   replayOfflineOutbox?(): Promise<{
     replayed: number;
@@ -430,6 +432,18 @@ export interface SettingsController {
   setGameModeYield(active: boolean): void;
   notifyHandsOff(active: boolean): void;
   notifyVaultLocked(locked: boolean): void;
+}
+
+/**
+ * Attached to a background daemon, her repairs run there and read its own settings, so this
+ * app's saved self-repair settings are sent to it (I3). Embedded, they are one store already.
+ */
+export async function forwardSelfRepair(
+  attached: { call(method: string, params?: Record<string, unknown>): Promise<unknown> } | null,
+  config: Pick<ConfigStore, "value">,
+): Promise<void> {
+  if (attached === null) return;
+  await attached.call("config.patch", { patch: { selfRepair: { ...config.value.selfRepair } } });
 }
 
 export function createSettingsController(deps: SettingsIpcDeps): SettingsController {
@@ -1728,6 +1742,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.ambientPresence !== undefined) {
       await attempt(async () => {
         await deps.onAmbientPresenceChanged?.();
+      });
+    }
+    if (patch.selfRepair !== undefined) {
+      await attempt(async () => {
+        await deps.onSelfRepairChanged?.();
       });
     }
     if (patch.hardware !== undefined) {

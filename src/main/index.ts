@@ -178,7 +178,7 @@ import { createNotificationGuard, type NotificationGuard } from "./notificationG
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
-import { createSettingsController } from "./settingsIpc.ts";
+import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
@@ -1970,6 +1970,7 @@ const settings = createSettingsController({
       });
     }
   },
+  onSelfRepairChanged: () => forwardSelfRepair(attachedMode ? attachedClient : null, config),
   checkConnectivity: async () => {
     const coord = daemon?.getOfflineCoordinator();
     if (coord) return coord.checkConnectivity({ forceProbe: true });

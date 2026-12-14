@@ -3,9 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { forwardSelfRepair } from "../src/main/settingsIpc.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import type { SettingsView } from "../src/shared/settings.ts";
 import { openSettingsPage, type SettingsPage } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -89,4 +92,57 @@ describe("the self-repair controls on the settings page", () => {
     expect(page.config.value.selfRepair.maxAttempts).toBe(10);
     expect(page.stamp().failed).toBe(true);
   });
+});
+
+describe("the self-repair settings, attached to a background daemon (I3)", () => {
+  let page: SettingsPage | null = null;
+  let background: AstraDaemon | null = null;
+  afterEach(async () => {
+    const closing = page;
+    page = null;
+    await closing?.close();
+    const stopping = background;
+    background = null;
+    await stopping?.stop();
+  });
+
+  it(
+    "reach the daemon's own settings when switched off or given fewer tries",
+    async () => {
+      // The daemon the app attached to: its own process, its own settings store.
+      const daemon = new AstraDaemon({
+        dataDirOverride: dir,
+        workspaceDirOverride: dir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      await daemon.start();
+      background = daemon;
+      const calls: string[] = [];
+      const client = {
+        call: (method: string, params?: Record<string, unknown>) => {
+          calls.push(method);
+          return daemon.invokeRpc(method, params);
+        },
+      };
+      page = await openSettingsPage({
+        deps: ({ config }) => ({ onSelfRepairChanged: () => forwardSelfRepair(client, config) }),
+      });
+      expect(daemon.getConfigStore().value.selfRepair).toEqual({ enabled: true, maxAttempts: 10 });
+
+      page.setChecked("selfRepair", false);
+      await page.settle();
+      expect(daemon.getConfigStore().value.selfRepair).toEqual({ enabled: false, maxAttempts: 10 });
+
+      page.fill("selfRepair-maxAttempts", "4");
+      await page.settle();
+      expect(daemon.getConfigStore().value.selfRepair).toEqual({ enabled: false, maxAttempts: 4 });
+      expect(calls).toEqual(["config.patch", "config.patch"]);
+
+      // Embedded, the daemon reads the app's own store: nothing is sent.
+      await forwardSelfRepair(null, page.config);
+      expect(calls).toHaveLength(2);
+    },
+    testLimit(30_000),
+  );
 });
