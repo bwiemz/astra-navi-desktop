@@ -1265,6 +1265,8 @@ export class Brain {
    * through her second goes, like his words, so a "fixed" said on the next go is caught too.
    */
   private turnRepairAsked = false;
+  /** A `repair_part` call he said no to, for this request (kept like `turnRepairAsked`). */
+  private turnRepairDeclined = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
 
@@ -2838,7 +2840,10 @@ export class Brain {
     this.actionsRun = 0;
     this.turnTools = [];
     this.turnSavedTask = false;
-    if (!message.correction) this.turnRepairAsked = false;
+    if (!message.correction) {
+      this.turnRepairAsked = false;
+      this.turnRepairDeclined = false;
+    }
     this.tracedCalls = [];
     this.segmentHolds = [];
     this.untracedRuns = [];
@@ -4269,6 +4274,7 @@ export class Brain {
         refused: this.turnRefused,
         taskSaved: this.turnSavedTask,
         repairAsked: this.turnRepairAsked,
+        repairDeclined: this.turnRepairDeclined,
         answeredSaveOffer: offerSaveTask,
         handsOff: deps.config.value.handsOff,
         hadNotes: notes !== null,
@@ -6182,6 +6188,10 @@ export class Brain {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
         if (this.isBeingWritten(turnStop)) {
+          // His no to a repair_part call: nothing was started or stopped (G24 follow-through).
+          if (call.outcome === "declined" && call.tool === TOOLS.repairPart) {
+            this.turnRepairDeclined = true;
+          }
           this.tracedCalls.push({
             ...call,
             endedAt: Date.now(),

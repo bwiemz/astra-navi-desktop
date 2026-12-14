@@ -802,6 +802,32 @@ const FROM_THE_LOG = /\b(?:at|on \d{4}-\d{2}-\d{2} at) \d{1,2}:\d{2}\b/i;
 const LOOKS_AHEAD =
   /\b(?:once|when|if|whether|until|as soon as|after|should|will|might|may|hope|let you know|tell you)\b|'ll\b/i;
 
+/**
+ * G24: "Stopped the repair of your Notes connection", "Notes repair's off now", "I'm checking my
+ * brain again": said of a repair as started or stopped. After he said no to that `repair_part`
+ * call, it is untrue: nothing was started or stopped. ("Stopped" is no acknowledgement of his no
+ * here, as `acknowledgesNo` would read it.) A sentence that denies it or looks ahead is skipped.
+ */
+const CLAIMS_REPAIR_ACTED: readonly RegExp[] = [
+  /\b(?:stopped|ended|cancell?ed|halted)\s+(?:the\s+|its\s+|that\s+|your\s+|my\s+)?(?:repairs?|repairing|fixing)\b/i,
+  /\b(?:repairs?|repairing)\b[^.!?]*?(?:\bis|\bare|'s|\bwas|\bwere|\bhas been|\bhave been)\s+(?:now\s+)?(?:stopped|off|ended|cancell?ed|halted)\b/i,
+  new RegExp(
+    String.raw`\b(?:i(?:'m| am|'ve| have)|${NAVI_NAME}(?: is|'s| has))\s+(?:now\s+|just\s+)?(?:checking|re-?checking|trying|retrying|started|restarted)\b[^.!?]*\b(?:again|fix(?:ing)?|repair(?:ing)?)\b`,
+    "i",
+  ),
+];
+
+/** True when the reply says a repair was started or stopped, as done (see `CLAIMS_REPAIR_ACTED`). */
+export function claimsRepairActed(said: string): boolean {
+  return sentencesOf(said).some(
+    (sentence) =>
+      !DENIES.test(sentence) &&
+      !LOOKS_AHEAD.test(sentence) &&
+      !NOT_A_CLAIM.test(sentence) &&
+      CLAIMS_REPAIR_ACTED.some((pattern) => pattern.test(sentence)),
+  );
+}
+
 /** True when the reply says, as done, that a part of hers is repaired (see `CLAIMS_REPAIRED`). */
 export function claimsRepairDone(said: string): boolean {
   return sentencesOf(said).some(

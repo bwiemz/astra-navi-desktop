@@ -461,6 +461,37 @@ describe("never on words that are not his", () => {
     expect(yes.stopped).toEqual(["voice:daemon"]);
   });
 
+  it("'stopped' after his no to the stop gets the note that nothing was changed", async () => {
+    let host: ToolHost | null = null;
+    const rig = await brainRig(
+      async (prompt, r) => {
+        if (host === null) throw new Error("no host");
+        await guarded<unknown>(
+          host,
+          "mcp:x.y",
+          () => "Running x: y",
+          () => Promise.resolve("Status: fine."),
+        )({ query: "status" });
+        await callRepair(prompt, r, STOP_VOICE);
+        prompt.say("[[neutral]] Stopped the repair of your voice.");
+      },
+      {
+        tools: (fns, given) => {
+          host = given;
+          return fns;
+        },
+        answer: (request) => (request.title === "Stop this repair?" ? "deny" : "allow"),
+      },
+    );
+    await said(rig, "check the status on x, then stop repairing your voice");
+    expect(rig.stopped).toEqual([]);
+    expect(rig.events).toContainEqual({
+      type: "caution",
+      message:
+        "She said that was done, but it was not: the step needed your say-so and did not get it, so nothing was changed.",
+    });
+  });
+
   it("her own words read back as he cut in are not his (G17/G18)", async () => {
     const rig = await brainRig(async (prompt, r) => {
       await callRepair(prompt, r, STOP_VOICE);

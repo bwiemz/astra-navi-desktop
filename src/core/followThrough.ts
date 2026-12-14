@@ -6,6 +6,7 @@ import {
   asksForSomething,
   claimsAnAction,
   claimsFlatly,
+  claimsRepairActed,
   claimsRepairDone,
   claimsTaskSaved,
   declinesToSay,
@@ -120,6 +121,8 @@ export interface FinishedReply {
   taskSaved?: boolean;
   /** A `repair_part` call went through in this reply: a repair was asked to start or stop (G24). */
   repairAsked?: boolean;
+  /** A `repair_part` call was put to him and he said no: nothing was started or stopped (G24). */
+  repairDeclined?: boolean;
   /** His message answered her offer to save (the one-turn flag was consumed by it). */
   answeredSaveOffer?: boolean;
   /** Hands-Off mode is active: she must not be pushed to retry with more tools. */
@@ -269,6 +272,13 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     falseClaim = true;
     debug(`said a repair worked that was only asked for: ${start(reply)}`);
     note("claimed", REPAIR_ASKED_NOTICE);
+  }
+  // "Stopped the repair" after he said no to that stop: the general rule above reads "stopped" as
+  // her taking his no, so this one says it plainly.
+  if (!turn.aborted() && !falseClaim && turn.repairDeclined === true && claimsRepairActed(said)) {
+    falseClaim = true;
+    debug(`said a repair was started or stopped after a no: ${start(reply)}`);
+    note("claimed", REFUSED_NOTICE);
   }
 
   // The same for looking: "AI-chan checked the notifications: one from Spotify…", said

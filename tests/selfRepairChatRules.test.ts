@@ -4,7 +4,7 @@
  * for has worked. Nothing here runs a repair.
  */
 import { describe, expect, it } from "vitest";
-import { claimsRepairDone } from "../src/core/claims.ts";
+import { claimsRepairActed, claimsRepairDone } from "../src/core/claims.ts";
 import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import {
@@ -357,6 +357,67 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
       followUps: [],
       falseClaim: false,
     });
+  });
+});
+
+describe("a repair said started or stopped after he said no (follow-through)", () => {
+  it("names a repair as started or stopped, as done", () => {
+    for (const said of [
+      "Stopped the repair of your Notes connection.",
+      "Done. Notes repair's off now.",
+      "I'm checking my brain again now.",
+      "Astra is trying to fix the Notes connection again.",
+      "I've restarted the Notes repair.",
+    ]) {
+      expect(claimsRepairActed(said), said).toBe(true);
+    }
+  });
+
+  it("not what takes his no, denies it, or looks ahead", () => {
+    for (const said of [
+      "You said no, so Astra stopped trying.",
+      "Okay, I didn't stop the Notes repair.",
+      "If you change your mind, I'll stop the repair.",
+      "You said no, so the repair keeps running.",
+      "I left the Notes repair running.",
+      "I'm checking with you first.",
+      "The repair has not been stopped.",
+    ]) {
+      expect(claimsRepairActed(said), said).toBe(false);
+    }
+  });
+
+  it("gets the note that it needed his say-so, and only after his no", async () => {
+    const reply = (refused: boolean): FinishedReply => ({
+      message: { text: "stop repairing the Notes connection", spoken: false, event: false },
+      reply: "Stopped the repair of your Notes connection.",
+      saidBeforeLastTool: 0,
+      steps: 1,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused,
+      repairDeclined: refused,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 0,
+      offeredFewer: false,
+      has: () => true,
+      offered: () => true,
+      aborted: () => false,
+      userWentOn: () => false,
+      secondLook: () => Promise.resolve(0),
+    });
+    const checked = await checkReply(reply(true));
+    expect(checked.falseClaim).toBe(true);
+    expect(checked.followUps).toEqual([
+      {
+        found: "claimed",
+        did: "note",
+        notice:
+          "She said that was done, but it was not: the step needed your say-so and did not get it, so nothing was changed.",
+      },
+    ]);
+    expect((await checkReply(reply(false))).followUps).toEqual([]);
   });
 });
 
