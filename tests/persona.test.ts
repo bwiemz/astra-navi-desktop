@@ -193,6 +193,33 @@ describe("buildSystemPrompt", () => {
       expect(text).toContain("written it out");
       expect(text.toLowerCase()).not.toContain("no code");
       expect(text).not.toMatch(/screen/i);
+      // The user is named as everywhere else in her rules, never "he" with nothing to refer to.
+      expect(text).not.toMatch(/\bhe\b/i);
+    }
+  });
+
+  it("the spoken rule names the user as the rest of her rules do", () => {
+    expect(FORM_SPOKEN).toContain("When Captain needs exact text");
+    expect(formLine(true, { displayName: "Nova", userAddress: "Captain" }, "compact")).toContain(
+      "When Captain needs exact text",
+    );
+    expect(formLine(true, { displayName: "Nova", userAddress: "Sam" }, "compact")).toContain(
+      "When the user needs exact text",
+    );
+    for (const tier of ["compact", "large"] as const) {
+      const captain = buildSystemPrompt(env, "(none)", "en", 1, NONE, undefined, undefined, tier);
+      expect(captain).toContain("When Captain needs exact text");
+      const custom = buildSystemPrompt(
+        env,
+        "(none)",
+        "en",
+        1,
+        NONE,
+        { userAddress: "Sam" },
+        undefined,
+        tier,
+      );
+      expect(custom).toContain("When the user needs exact text");
     }
   });
 
