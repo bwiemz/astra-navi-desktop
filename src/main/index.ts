@@ -194,6 +194,7 @@ import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { createSettingsController } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createStageWindow, type StageWindow } from "./stageWindow.ts";
+import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
 import { createVoiceController, forwardedCuePlayer } from "./voiceControl.ts";
@@ -295,12 +296,6 @@ let initiative: Initiative | null = null;
 let mainWindow: BaseWindow | null = null;
 /** The stage: the window and its page. The page is reached only through `stageContents()`. */
 let stage: StageWindow | null = null;
-
-/** The stage's page, or null when the stage is gone or its page is destroyed. */
-function stageContents(): Electron.WebContents | null {
-  const contents = stage?.contents ?? null;
-  return contents !== null && !contents.isDestroyed() ? contents : null;
-}
 let browserDeck: BrowserDeck | null = null;
 let brainAsleep = false;
 let brainAsleepFor: string | null = null;
@@ -1114,11 +1109,23 @@ function appState(showNotice: boolean): AppState {
         providers: config.value.providers,
       }),
     brainDownloading,
+    stageCrop: stage?.cropState() ?? null,
   };
+}
+
+/** The stage's page, or null when the stage is gone or its page is destroyed. */
+function stageContents(): Electron.WebContents | null {
+  const contents = stage?.contents ?? null;
+  return contents !== null && !contents.isDestroyed() ? contents : null;
 }
 
 function sendToWindow(channel: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
+}
+
+/** Tells the page which part of itself her window shows. */
+function sendStageCrop(): void {
+  if (stage) sendToWindow("stage:crop", stage.cropState());
 }
 
 /** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
@@ -1206,12 +1213,22 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
  * `anchor` is the edge her body is drawn at (RB45): the window keeps its bottom-right corner, or
  * its top-right while her balloon opens below her at a work spot.
  */
-function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): void {
+function resizeWindow(
+  layout: WindowLayout,
+  anchor: StageAnchor = "bottom",
+  drawn: StageDrawnSide = "bottom",
+): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
-  if (bounds.width === size.width && bounds.height === size.height) return;
+  if (bounds.width === size.width && bounds.height === size.height) {
+    if (drawn === stage?.cropState().drawn) return;
+    // Same size, her body now drawn on the other side: only the crop moves.
+    stage?.showCrop(size, drawn);
+    sendStageCrop();
+    return;
+  }
   // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
   // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
   // temporarily unlock resizability and min/max bounds around the programmatic resize.
@@ -1228,13 +1245,16 @@ function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): voi
       // first is in time.
       windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
+      stage?.showCrop(size, drawn);
     } else if (anchor === "top") {
       heldCorner = null;
       mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
+      stage?.showCrop(size, drawn);
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
       mainWindow.setBounds(next.bounds);
+      stage?.showCrop(size, drawn);
     }
   } finally {
     if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
@@ -1243,6 +1263,7 @@ function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): voi
       mainWindow.setResizable(false);
     }
   }
+  sendStageCrop();
   if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
@@ -1257,7 +1278,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
   const created = createStageWindow(
     { BaseWindow, BrowserWindow, WebContentsView },
     {
-      mode: "fill",
+      mode: stageModeFor(process.platform, solidDocked),
       window: {
         ...size,
         ...defaultPosition(size),
@@ -1354,6 +1375,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("did-finish-load", sendStageCrop);
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
     let reported = false;
     created.contents.once("did-finish-load", () => {
@@ -1476,11 +1498,13 @@ function resetWindowToPrimary(): void {
   }
   const nextRect = { ...defaultPosition(size), ...size };
   mainWindow.setBounds(nextRect);
+  stage?.showCrop(size, stage.cropState().drawn);
   windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  sendStageCrop();
   liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
