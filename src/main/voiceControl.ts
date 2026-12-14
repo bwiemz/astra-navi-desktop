@@ -37,6 +37,12 @@ import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
+import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
+import {
+  TEST_PHRASE,
+  type HearingRepairApi,
+  type VoiceRepairApi,
+} from "../core/selfRepair/targets/voiceAndHearing.ts";
 import {
   isDeicticUtterance,
   SpatialContextBinder,
@@ -111,6 +117,22 @@ const FILLER_SAMPLE_RATE = 24_000;
 /** Hard RAM ceiling for pre-cached `<50ms` character micro-fillers & earcons (`V-4a`). */
 export const MAX_FILLER_CACHE_BYTES = 2 * 1024 * 1024;
 const EARCON_COOLDOWN_MS = 1_600;
+/** Error codes that say the request was wrong or the voice was busy, not that it is broken. */
+const NOT_BREAKAGE_CODES: ReadonlySet<string> = new Set([
+  "unknown_voice",
+  "unsupported_language",
+  "empty_text",
+  "text_too_long",
+  "audio_too_long",
+  "busy",
+  "cancelled",
+  "stopped",
+  "voice_off",
+  "model_not_downloaded",
+]);
+/** Why a voice repair stops when offline mode bars a file her voice wanted (item 7). */
+const VOICE_OFFLINE_NOTE =
+  "Her voice needs a file it may not fetch while offline, so nothing more was tried.";
 /** Strict Panel UX Rule (Trap #2): tool/cold-KV wait must cross >= 650 ms before a voiced filler fires. */
 export const VOICED_FILLER_GRACE_MS = 650;
 /** Strict Panel UX Rule (Trap #2): >= 15 s cooldown between voiced micro-fillers. */
@@ -723,6 +745,29 @@ export interface VoiceControllerDeps {
   streamingAsrGate?: MoonshineV2StreamingGate;
   /** Optional voiced activity/wait grace timer in ms (clamped `>= 650 ms` per Panel UX Rule). */
   voicedFillerGraceMs?: number;
+  /**
+   * A voice or listening error that may mean the part is broken: a hint for her self-repair. It
+   * carries the kind only, never the error's words; an error that is not breakage sends none.
+   */
+  onRepairHint?(kind: "voice-error" | "hearing-error"): void;
+}
+
+/** The desktop voice and listener as her self-repair sees them (Task 8's API, plus `inUse`). */
+export interface DesktopVoiceRepair {
+  voice: VoiceRepairApi;
+  hearing: HearingRepairApi;
+  /**
+   * True while a rebuild would cut something off: she is speaking (a sentence being made, queued
+   * or played), his speech is being captured or turned into words, or a repair check runs.
+   */
+  inUse(): boolean;
+  /**
+   * True while her brain holds its work for his words (8B-1), or is being asked to: a listener
+   * rebuilt now would lose them.
+   */
+  held(): boolean;
+  /** True while her speech is paused for his barge-in (8B-1), to go on or be dropped. */
+  speakerPaused(): boolean;
 }
 
 export interface VoiceController {
@@ -776,6 +821,8 @@ export interface VoiceController {
   yieldForGame(game: string): Promise<void>;
   resumeAfterGame(): Promise<void>;
   dispose(): Promise<void>;
+  /** What her self-repair uses to look at, test and rebuild this voice and listener. */
+  readonly repair: DesktopVoiceRepair;
 }
 
 /**
@@ -840,6 +887,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
+  // Her self-repair's view: whether each part last failed, and how (a fixed class, never words).
+  let voiceBroken = false;
+  let voiceErrorClass: ErrorClass | null = null;
+  /** Her voice last failed because offline mode barred a file it wanted: off, not broken. */
+  let voiceOffline = false;
+  let hearingBroken = false;
+  let hearingErrorClass: ErrorClass | null = null;
+  /** Listening stopped because it broke, not because he turned it off: a repair turns it back on. */
+  let resumeListening = false;
+  /** Repair checks (the test phrase made or heard) running now: a rebuild would cut them off. */
+  let repairChecks = 0;
+  /** Bumped by each listening or mic choice of his, so a repair can tell one came. */
+  let listenChoices = 0;
+  /** Listening paused while the voice is rebuilt, to come back after: still his listening. */
+  let pausedForRebuild = false;
+  /** A reply is being written (from "thinking" to the next status): gaps in it are not silence. */
+  let replyOpen = false;
   const voicedGraceMs = Math.max(
     VOICED_FILLER_GRACE_MS,
     Math.round(deps.voicedFillerGraceMs ?? VOICED_FILLER_GRACE_MS),
@@ -1742,7 +1806,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return "to-brain";
   }
 
+  /** His choice: listening on or off. A repair never undoes it. */
   function setListening(on: boolean): void {
+    listenChoices += 1;
+    resumeListening = false;
+    pausedForRebuild = false;
+    applyListening(on);
+  }
+
+  function applyListening(on: boolean): void {
     if (on && micMuted) {
       micMuted = false;
       listeningBeforeMicMute = false;
@@ -1750,7 +1822,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
       // Asked for while the voice is being swapped: do it once the swap is done.
-      void voiceRebuild.then(() => setListening(true));
+      void voiceRebuild.then(() => applyListening(true));
       return;
     }
     listening = on;
@@ -1774,8 +1846,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (!isHelperModelNotDownloaded(error)) throw error;
       tellVoiceNeedsDownload(error.keys);
     });
-    Promise.all([listener.warm(), warmVoice])
+    const ears = listener;
+    const choices = listenChoices;
+    let earsFailed = false;
+    const warmEars = listener.warm().catch((error: unknown) => {
+      earsFailed = true;
+      throw error;
+    });
+    Promise.all([warmEars, warmVoice])
       .then(() => {
+        if (listener === ears) noteHearingOk();
         if (!listening) return;
         sendVoice({ type: "state", state: "listening" });
         if (!canSpeak) {
@@ -1786,12 +1866,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
       })
       .catch((error: unknown) => {
+        // Still wanted only if he has not chosen since this start (off, or the mic muted).
+        const stillWanted = listening && choices === listenChoices;
         listening = false;
         sendVoice({ type: "state", state: "off" });
         sendVoice({
           type: "error",
           message: `Voice could not start: ${error instanceof Error ? error.message : String(error)}`,
         });
+        // Not one being swapped out: listening stopped because a part broke, not because he chose.
+        if (listener === ears && !rebuildingVoice && !isBenignFailure(error)) {
+          if (stillWanted) resumeListening = true;
+          noteRepairError(earsFailed ? "hearing-error" : "voice-error", error);
+        }
       });
   }
 
@@ -1879,6 +1966,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       getCompanionState: deps.companionState,
       getUserVocalTone: () => lastUserVocalTone,
       onAudio: (samples, sampleRate, meta) => {
+        noteVoiceOk();
         // Cancel any pending activity/cold-KV filler timer & trigger 25 ms crossfade abort if a
         // voiced filler is currently playing the instant real TTS frame 0 arrives!
         cancelVoicedActivityFiller();
@@ -1929,6 +2017,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // Her voice model is not here and may not be fetched: said once, not for every reply.
         if (isHelperModelNotDownloaded(error)) tellVoiceNeedsDownload(error.keys);
         else sendVoice({ type: "error", message: `She could not speak: ${message}` });
+        noteRepairError("voice-error", error);
       },
     });
     const recogniseLang = LANGUAGES[language].recognise;
@@ -1941,7 +2030,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // streaming is enabled) so default batch Moonshine Base runs once per committed utterance
     // instead of re-decoding the full window every 160 ms.
     activeStreamingAsrGate = deps.streamingAsrGate ?? null;
-    listener = new Listener({
+    const ears: Listener = new Listener({
       cacheDir,
       mayDownload: mayDownloadHelper,
       language: recogniseLang,
@@ -1983,6 +2072,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
+        noteHearingOk();
         void handleUtterance(
           text,
           sttMs,
@@ -2023,20 +2113,30 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         if (!routing) reportListener("idle");
       },
-      onError: (message) => {
+      onError: (message, error) => {
         // No words will come to end a pause.
         if (speaker?.paused) stopSpeaking();
         sendVoice({ type: "error", message: `Listening failed: ${message}` });
+        // A listener already replaced (or being replaced) failing late is not this one breaking.
+        if (listener === ears && !rebuildingVoice) {
+          noteRepairError("hearing-error", error ?? new Error(message));
+        }
         // Words still being routed report the listener once they are.
         if (routingUtterances === 0) reportListener("idle");
       },
     });
+    listener = ears;
   }
 
-  async function rebuildVoice(): Promise<void> {
+  /** `byRepair`: her self-repair asked for it, so his listening or mic choice made meanwhile stands. */
+  async function rebuildVoice(byRepair: boolean): Promise<void> {
     const wasListening = listening;
+    const choices = listenChoices;
     const prevWasOnnx = voiceBackend instanceof OnnxVoice;
-    if (wasListening) setListening(false);
+    if (wasListening) {
+      applyListening(false);
+      pausedForRebuild = byRepair;
+    }
     stopSpeaking();
     rebuildingVoice = true;
     try {
@@ -2048,13 +2148,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     } finally {
       rebuildingVoice = false;
+      pausedForRebuild = false;
     }
-    if (wasListening) setListening(true);
+    // A repair's rebuild never undoes his mute or his "stop listening" made while it ran.
+    if (wasListening && (!byRepair || choices === listenChoices)) applyListening(true);
   }
 
   /** Builds the voice and the listener for the current settings, replacing any earlier ones. */
   function createVoice(): Promise<void> {
-    voiceRebuild = voiceRebuild.catch(() => undefined).then(rebuildVoice);
+    return queueRebuild(false);
+  }
+
+  function queueRebuild(byRepair: boolean): Promise<void> {
+    voiceRebuild = voiceRebuild.catch(() => undefined).then(() => rebuildVoice(byRepair));
     return voiceRebuild;
   }
 
@@ -2084,12 +2190,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
     if (typeof state.mic === "boolean") {
+      if (state.mic !== micMuted) {
+        // His mic choice: a repair must not undo it, nor bring back listening that broke before.
+        listenChoices += 1;
+        resumeListening = false;
+      }
       if (state.mic && !micMuted) {
         micMuted = true;
         // No words will come to end a pause, or a hold.
         if (speaker?.paused) stopSpeaking();
         noWordsComing();
-        listeningBeforeMicMute = listening;
+        // Listening paused for a rebuild is still his listening: unmuting brings it back.
+        listeningBeforeMicMute = listening || pausedForRebuild;
         if (listening) {
           listening = false;
           listener?.reset();
@@ -2161,6 +2273,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           interruptedForCurrentSpeech = false;
           noWordResumes = 0;
           hasEmittedAudioForTurn = false;
+          replyOpen = true;
           // A new reply replaces whatever she was still saying. Before it is named: a discard
           // here names the reply it drops.
           stopSpeaking();
@@ -2195,6 +2308,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             scheduleVoicedActivityFiller();
           }
         } else {
+          replyOpen = false;
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
           if (speakThisReply) speaker?.end();
@@ -2299,6 +2413,184 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     await OnnxVoice.disposeSharedEngines();
   }
 
+  // --- Her self-repair's view of this voice and listener (Task 8's API, as the daemon's) ---
+
+  /**
+   * Not breakage: a model he never allowed to be fetched, work that was stopped, or an error that
+   * says the request was wrong or the voice busy (the daemon's list, Task 8).
+   */
+  function isBenignFailure(error: unknown): boolean {
+    if (isHelperModelNotDownloaded(error)) return true;
+    const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
+    return name === "AbortError" || (typeof code === "string" && NOT_BREAKAGE_CODES.has(code));
+  }
+
+  function markBroken(kind: "voice-error" | "hearing-error", error: unknown): void {
+    if (kind === "voice-error") {
+      // The last failure decides: a voice that now fails some other way is broken again.
+      voiceOffline = false;
+      voiceBroken = true;
+      voiceErrorClass = classifyError(error);
+    } else {
+      hearingBroken = true;
+      hearingErrorClass = classifyError(error);
+    }
+  }
+
+  /**
+   * Her voice refused because offline mode bars a file it wanted (item 7): nothing a rebuild or a
+   * reload can change here, so it reads as off until it next speaks, and no repair starts.
+   */
+  function noteOffline(kind: "voice-error" | "hearing-error", error: unknown): boolean {
+    if (kind !== "voice-error" || !isOfflineRefusal(error)) return false;
+    voiceOffline = true;
+    return true;
+  }
+
+  /** Marks the part broken and hints her self-repair, with the kind only. */
+  function noteRepairError(kind: "voice-error" | "hearing-error", error: unknown): void {
+    if (noteOffline(kind, error) || isBenignFailure(error)) return;
+    markBroken(kind, error);
+    try {
+      deps.onRepairHint?.(kind);
+    } catch {
+      // A hint must never break speaking or listening.
+    }
+  }
+
+  function noteVoiceOk(): void {
+    voiceBroken = false;
+    voiceOffline = false;
+    voiceErrorClass = null;
+  }
+
+  function noteHearingOk(): void {
+    hearingBroken = false;
+    hearingErrorClass = null;
+  }
+
+  /** True while her speech runs on the expressive GPU voice; false while that is yielded. */
+  function expressiveGpuActive(): boolean {
+    if (!(voiceBackend instanceof ExpressiveGpuTtsBackend)) return false;
+    const status = voiceBackend.status();
+    return status.enabled && status.activeBackend === "expressive-gpu" && !status.gameModeYielded;
+  }
+
+  /**
+   * The cpu-voice work-around: the expressive voice's own game yield, in memory only. No setting
+   * changes; it lasts until the next rebuild of the voice, or until a real game ends.
+   */
+  async function dropGpuVoice(): Promise<void> {
+    const backend = voiceBackend;
+    if (!(backend instanceof ExpressiveGpuTtsBackend)) {
+      throw new Error("Her voice is not on the graphics card.");
+    }
+    await backend.yieldForGame();
+  }
+
+  /** Waits out a rebuild in flight, so a check never reaches a voice or listener being let go. */
+  async function repairCheck<T>(work: () => Promise<T>): Promise<T> {
+    repairChecks += 1;
+    try {
+      await voiceRebuild.catch(() => undefined);
+      return await work();
+    } finally {
+      repairChecks -= 1;
+    }
+  }
+
+  /** One `createVoice` rebuilds the voice and the listener together, so both repairs use it. */
+  async function repairRebuild(): Promise<void> {
+    const wanted = listening || resumeListening;
+    const choices = listenChoices;
+    try {
+      await queueRebuild(true);
+      // Listening stopped only because it broke: back on. A choice of his since cleared this.
+      if (resumeListening && !micMuted) {
+        resumeListening = false;
+        applyListening(true);
+      }
+    } catch (error) {
+      // A rebuild that failed midway left listening off: still wanted, unless he chose since.
+      if (wanted && choices === listenChoices && !listening && !micMuted) resumeListening = true;
+      throw error;
+    } finally {
+      // Her gaze follows the state events: after a rebuild, done or cut short, a fresh one lets
+      // it go, through `sendVoice` (3cfb4f). Listening back on has sent its own ("starting",
+      // then "listening" or "off"), so this never says "listening" before the models are warm.
+      if (!listening) sendVoice({ type: "state", state: "off" });
+    }
+  }
+
+  const repair: DesktopVoiceRepair = {
+    voice: {
+      rebuild: repairRebuild,
+      synthTest: () =>
+        repairCheck(async () => {
+          const backend = voiceBackend;
+          if (backend === null) throw new Error("Her voice is not built.");
+          try {
+            // Straight on the engine, never through the Speaker: never played, never sent.
+            const { samples, sampleRate } = await backend.synthesize(TEST_PHRASE, "en");
+            noteVoiceOk();
+            return { samples, sampleRate };
+          } catch (error) {
+            if (!noteOffline("voice-error", error) && !isBenignFailure(error)) {
+              markBroken("voice-error", error);
+            }
+            throw error;
+          }
+        }),
+      state: () => {
+        // Off: he turned her voice off or muted it, it rests for a game, or its model is not
+        // here and may not be fetched (or offline mode barred a file it wanted).
+        if (deps.config.value.voice.speak === "never" || voiceMuted || gameModeActive) return "off";
+        if ((voiceBackend?.modelsMissing?.().length ?? 0) > 0 || voiceOffline) return "off";
+        return voiceBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => voiceErrorClass,
+      cantFixHere: () => (voiceOffline ? VOICE_OFFLINE_NOTE : null),
+      usesGpu: expressiveGpuActive,
+      // Offered only while the expressive GPU voice is in use: that is what it drops.
+      get cpuFallback(): (() => Promise<void>) | undefined {
+        return expressiveGpuActive() ? dropGpuVoice : undefined;
+      },
+    },
+    hearing: {
+      rebuild: repairRebuild,
+      transcribe: (samples16k) =>
+        repairCheck(async () => {
+          const current = listener;
+          if (current === null) throw new Error("Her hearing is not built.");
+          try {
+            const text = await current.transcribeQueued(samples16k);
+            noteHearingOk();
+            return text;
+          } catch (error) {
+            if (!isBenignFailure(error)) markBroken("hearing-error", error);
+            throw error;
+          }
+        }),
+      state: () => {
+        // Off: the mic is muted, he has not asked her to listen, or the models are not here and
+        // may not be fetched. Listening that broke is still wanted.
+        if (micMuted || (!listening && !resumeListening) || listener === null) return "off";
+        if (listener.modelsMissing().length > 0) return "off";
+        return hearingBroken ? "broken" : "ok";
+      },
+      lastErrorClass: () => hearingErrorClass,
+    },
+    inUse: () =>
+      repairChecks > 0 ||
+      speakerPlaying ||
+      speaker?.quiet === false ||
+      // A spoken reply still being written: a rebuild in a gap would leave the rest unspoken.
+      (replyOpen && speakThisReply) ||
+      listener?.busy() === true,
+    held: heldNow,
+    speakerPaused: () => speaker?.paused === true,
+  };
+
   return {
     setListening,
     setMuted,
@@ -2339,5 +2631,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     yieldForGame,
     resumeAfterGame,
     dispose,
+    repair,
   };
 }

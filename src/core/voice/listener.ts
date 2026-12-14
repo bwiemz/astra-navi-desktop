@@ -1013,7 +1013,8 @@ export interface ListenerOptions {
    * the recogniser found no words in it. Not called for an utterance handled natively.
    */
   onEndedWithoutWords?: () => void;
-  onError(message: string): void;
+  /** `error` is what was thrown, so a fixed class can be read from it (never its words). */
+  onError(message: string, error?: unknown): void;
 }
 
 interface VadModel {
@@ -1060,6 +1061,8 @@ export class Listener {
   private chain: Promise<void> = Promise.resolve();
   private queued = 0;
   private epoch = 0;
+  /** Clips being turned into words now; one dropped by a reset still holds the model until done. */
+  private transcribing = 0;
   /** Rolling ambient room noise floor RMS tracked on unvoiced frames for wake-room SNR gating. */
   private noiseFloorRms = 0.006;
 
@@ -1103,6 +1106,42 @@ export class Listener {
     } catch {
       return "";
     }
+  }
+
+  /** True while speech is being captured or turned into words: a rebuild now would cut it off. */
+  busy(): boolean {
+    return this.recording || this.transcribing > 0;
+  }
+
+  /**
+   * Turns a 16 kHz clip into words in turn behind the microphone audio already queued, loading
+   * the models first if need be (downloads only as `mayDownload` allows). Unlike
+   * `transcribeWindowIfLoaded`, a failure is thrown, not hidden: her self-repair checks with it.
+   */
+  transcribeQueued(audio16k: Float32Array): Promise<string> {
+    const run = this.chain.then(async () => {
+      this.transcribing += 1;
+      try {
+        const { transcribe } = await this.load();
+        const { language } = this.options;
+        const runStt = () =>
+          language === null
+            ? transcribe(audio16k)
+            : transcribe(audio16k, { language, task: "transcribe" });
+        const pool = this.resolveOnnxPool();
+        const result = pool
+          ? await pool.withLease(this.sttPoolSessionId(), runStt)
+          : await runStt();
+        return (Array.isArray(result) ? (result[0]?.text ?? "") : result.text).trim();
+      } finally {
+        this.transcribing -= 1;
+      }
+    });
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** Releases loaded VAD & STT ONNX sessions and unregisters them from `ResourceGovernor.onnxPool`. */
@@ -1162,7 +1201,7 @@ export class Listener {
         this.queued -= 1;
       })
       .catch((error: unknown) => {
-        this.options.onError(error instanceof Error ? error.message : String(error));
+        this.options.onError(error instanceof Error ? error.message : String(error), error);
       });
   }
 
@@ -1462,6 +1501,7 @@ export class Listener {
     frames.forEach((part, index) => audio.set(part, index * FRAME));
     let text = "";
     let sttMs = 0;
+    this.transcribing += 1;
     try {
       if (this.options.onUtteranceAudio && (await this.options.onUtteranceAudio(audio))) {
         this.options.streamingAsrGate?.reset();
@@ -1495,6 +1535,7 @@ export class Listener {
         }
       }
     } finally {
+      this.transcribing -= 1;
       // Whatever happened, she is listening again; the window must not stay on "working it out".
       if (epoch === this.epoch) this.options.onState("listening");
     }

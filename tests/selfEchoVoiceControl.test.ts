@@ -439,12 +439,15 @@ describe("her echo is dropped before routing", () => {
   it(
     "an echo is never breakage",
     async () => {
-      const v = await embeddedEcho();
+      // Self-repair (#109) hears of breakage through onRepairHint (G18: it lands first, so assert it).
+      const onRepairHint = vi.fn();
+      const v = await embeddedEcho({ onRepairHint });
       v.herLine(1, ANSWER, 0, 1600);
 
       await v.sayAndWaitForDrop(ANSWER, 900, 1700);
 
       expect(v.events.filter((e) => e.type === "error")).toEqual([]);
+      expect(onRepairHint).not.toHaveBeenCalled();
     },
     testLimit(20_000),
   );
