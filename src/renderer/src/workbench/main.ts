@@ -94,6 +94,21 @@ let repairsHost: HTMLElement | null = null;
 let readingRepairs = false;
 let repairsChanged = false;
 
+/** The card's Retry (G23): her replies back to her brain's server, then the card read again. */
+const repairActions = {
+  onRetryBrainServer: (): void => {
+    void (async () => {
+      try {
+        const res = await window.workbench.missionControl.retryBrainServer();
+        setStatus(res.message);
+      } catch {
+        setStatus("Her brain's server couldn't be tried again just now. Try again.");
+      }
+      await refreshRepairLog();
+    })();
+  },
+};
+
 async function refreshRepairLog(): Promise<void> {
   if (readingRepairs || refreshBtn.disabled) {
     repairsChanged = true;
@@ -104,7 +119,7 @@ async function refreshRepairLog(): Promise<void> {
     const mc = await window.workbench.missionControl.getSnapshot();
     const { repairs } = mc as MissionControlM4Snapshot;
     if (lastMc) lastMc = { ...lastMc, repairs };
-    if (repairsHost) renderRepairLog(repairsHost, repairs);
+    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);
   } catch {
     // The next change, or Refresh, reads it again.
   } finally {
@@ -151,7 +166,7 @@ function renderAll(): void {
   );
   repairsHost = document.createElement("div");
   panelMap.missions.appendChild(repairsHost);
-  renderRepairLog(repairsHost, lastMc.repairs);
+  renderRepairLog(repairsHost, lastMc.repairs, repairActions);
 
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
     onUpsertMemory: async (input) => {

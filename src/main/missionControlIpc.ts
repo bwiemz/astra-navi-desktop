@@ -45,7 +45,13 @@ import {
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
-import { attemptLines, jobLabel, plainReport, summaryRow } from "../core/selfRepair/report.ts";
+import {
+  attemptLines,
+  engineHoldLine,
+  jobLabel,
+  plainReport,
+  summaryRow,
+} from "../core/selfRepair/report.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import {
   describeCheck,
@@ -208,6 +214,8 @@ export interface RepairListAnswer {
   maxAttempts: number;
   /** Her daemon could not read the log this session (Minor 5); unset from one that does not say. */
   historyUnreadable?: boolean;
+  /** G23: since when her built-in engine stands in for her brain's server; unset when it does not. */
+  engineHold?: { since: number };
 }
 
 const JOB_OUTCOMES: ReadonlySet<unknown> = new Set([
@@ -258,7 +266,7 @@ function isListedJob(raw: unknown): raw is RepairJob & { label?: unknown } {
 /** The daemon's `repair.list` answer, or null when it is not one. */
 export function readRepairList(raw: unknown): RepairListAnswer | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const { jobs, enabled, safeMode, maxAttempts, historyUnreadable } = raw as Record<
+  const { jobs, enabled, safeMode, maxAttempts, historyUnreadable, engineHold } = raw as Record<
     string,
     unknown
   >;
@@ -279,7 +287,15 @@ export function readRepairList(raw: unknown): RepairListAnswer | null {
     safeMode,
     maxAttempts,
     ...(historyUnreadable === true ? { historyUnreadable: true } : {}),
+    ...readEngineHold(engineHold),
   };
+}
+
+/** `repair.list`'s engine hold, kept only when it is one: a time it began, and nothing else. */
+function readEngineHold(raw: unknown): { engineHold?: { since: number } } {
+  if (typeof raw !== "object" || raw === null) return {};
+  const { since } = raw as Record<string, unknown>;
+  return typeof since === "number" && Number.isFinite(since) ? { engineHold: { since } } : {};
 }
 
 /** Jobs the Repair log card shows; it points at `astra repairs` for the rest. */
@@ -319,6 +335,7 @@ export function repairLogView(list: RepairListAnswer, now: number): RepairLogVie
     enabled: list.enabled,
     safeMode: list.safeMode,
     ...(list.historyUnreadable === true ? { historyUnreadable: true } : {}),
+    ...(list.engineHold ? { engineHold: { line: engineHoldLine(list.engineHold.since) } } : {}),
     older: Math.max(0, list.jobs.length - REPAIR_LOG_JOBS),
     jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => ({
       id: job.id,
@@ -344,6 +361,10 @@ export function repairNotice(raw: unknown, jobId: string): string | null {
   if (!list || !job || (job.outcome !== "gave_up" && job.outcome !== "needs_code_fix")) return null;
   return plainReport(job, job.label, list.maxAttempts);
 }
+
+/** G23: the card's Retry did not reach her daemon, or it refused. Fixed words, no paths. */
+export const BRAIN_RETRY_FAILED =
+  "Her brain's server couldn't be tried again just now. Try again, or run astra repair retry brain.";
 
 /** How long a snapshot waits for her repair log before its card says it is unavailable (Minor 3). */
 export const REPAIR_LOG_WAIT_MS = 2_500;
@@ -403,6 +424,8 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   attachedClient?(): AttachedDaemonClient | null;
   /** Her daemon's `repair.list` answer, for the Repair log card; no card without it. */
   repairList?(): Promise<unknown>;
+  /** G23: `repair.retry` of her brain, the card's Retry: her replies go back to her server. */
+  retryBrainRepair?(): Promise<unknown>;
   runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
@@ -1083,6 +1106,23 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           }
           default:
             return { ok: false, message: "Unknown mission action." };
+        }
+      },
+    );
+
+    ipcMain.handle(
+      "mc:brain-server-retry",
+      async (event): Promise<{ ok: boolean; message: string }> => {
+        if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
+        const retry = deps.retryBrainRepair;
+        if (!retry) return { ok: false, message: "Self-repair is not available." };
+        try {
+          await retry();
+          return { ok: true, message: "Trying her brain's server again." };
+        } catch (error) {
+          // Fixed words on the card: an error can name a file, and the card shows no paths.
+          console.warn("[repairs] her brain's server was not tried again:", error);
+          return { ok: false, message: BRAIN_RETRY_FAILED };
         }
       },
     );

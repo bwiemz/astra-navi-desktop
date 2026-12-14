@@ -15,7 +15,7 @@ import {
 import { dataDir } from "../core/paths.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import { partLabel } from "../core/selfRepair/labels.ts";
-import { summaryRow, targetOf } from "../core/selfRepair/report.ts";
+import { engineHoldLine, summaryRow, targetOf } from "../core/selfRepair/report.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
@@ -172,6 +172,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 
 const REPAIR_TARGET_FORMS =
   "Targets: brain, voice:daemon, hearing:daemon, mcp:<id> (voice:desktop and hearing:desktop are repaired by the desktop app).";
+/** G23: how to send her replies back to her brain's server, after the hold's line. */
+const RETRY_SERVER_LINE = "To try her brain's server again: astra repair retry brain";
+/** G23: `astra status`, while her built-in engine stands in for her brain's server. */
+const BUILT_IN_STANDING_IN_LINE = `Her built-in engine is answering in place of her brain's server, which wouldn't start. ${RETRY_SERVER_LINE}`;
 
 function printHelp(out: CliOutputStream): void {
   out.write(
@@ -956,6 +960,7 @@ export async function runCli(
           safeMode: boolean;
           maxAttempts: number;
           historyUnreadable?: boolean;
+          engineHold?: { since: number };
         };
         if (asJson) {
           out.write(`${JSON.stringify(list, null, 2)}\n`);
@@ -970,6 +975,9 @@ export async function runCli(
             ? "Her repair log could not be read, so until she restarts she won't try a fix that uses the graphics card."
             : "Nothing has needed repairing.";
         out.write(`${rows.length > 0 ? rows.join("\n") : none}\n`);
+        if (list.engineHold !== undefined) {
+          out.write(`${engineHoldLine(list.engineHold.since)} ${RETRY_SERVER_LINE}\n`);
+        }
         if (!list.enabled) out.write("Self-repair is off. Turn it on in Settings.\n");
         if (list.safeMode) out.write("Repairs are paused in safe mode.\n");
         return 0;
@@ -1034,10 +1042,16 @@ export async function runCli(
           recall?: RecallModelStatus | null;
           helperModels?: HelperModelStatus[];
           workspaceDir?: string;
+          localEngine?: { answering: string; standingIn: boolean } | null;
         };
+        // The engine that answers is named, so a stand-in is never taken for her server (G23).
+        const engine = s.localEngine ? ` engine=${s.localEngine.answering}` : "";
         out.write(
-          `via=${via} brain="${s.brain?.label ?? "unknown"}" activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
+          `via=${via} brain="${s.brain?.label ?? "unknown"}"${engine} activeTasks=${s.activeTasks ?? 0} memories=${s.memoryCount ?? 0} workspace=${s.workspaceDir ?? ""}\n`,
         );
+        if (s.localEngine?.standingIn === true) {
+          out.write(`${BUILT_IN_STANDING_IN_LINE}\n`);
+        }
         if (s.recall) {
           out.write(`recall=${s.recall.matching} (${s.recall.state}): ${s.recall.detail}\n`);
         }

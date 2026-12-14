@@ -222,6 +222,8 @@ export interface MissionControlBridge {
   setSkillStatus(id: string, action: "ratify" | "revoke"): Promise<{ ok: boolean; message: string }>;
   verifyPolicies(): Promise<PolicyConflictGraph>;
   inspectReplay(bundlePath?: string): Promise<ReplayInspectResult>;
+  /** G23: the Repair log card's Retry: her replies go back to her brain's server. */
+  retryBrainServer(): Promise<{ ok: boolean; message: string }>;
 }
 
 /** Builds sequential + retry/gate DAG edges for a mission's ordered steps. */

@@ -200,6 +200,15 @@ export function summaryRow(job: RepairJob, label: string, now: number, maxAttemp
   }
 }
 
+/**
+ * G23: what every surface says while her built-in engine stands in for her brain's server: the
+ * Repair log card, `astra repairs` and the settings page. It names the engine answering and
+ * never a path.
+ */
+export function engineHoldLine(since: number): string {
+  return `Using her built-in engine: her brain's server wouldn't start (since ${hhmm(since)}).`;
+}
+
 /** The line for a try whose fix crashed her: that fix is barred for the signature until he asks. */
 export const CRASHED_TRY_LINE = 'She won\'t use this fix again until you say "try again".';
 

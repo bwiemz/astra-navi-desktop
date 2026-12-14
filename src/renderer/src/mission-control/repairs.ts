@@ -6,9 +6,10 @@ import type {
 
 /**
  * The Repair log card in Mission Control: what her self-repair tried, newest job first. It only
- * reads; stopping or retrying a repair is `astra repair stop|retry`. Every line arrives worded by
- * main (`repairLogView`, which also picks the newest jobs); a job's detail is the only free text,
- * and it is set as text.
+ * reads, but for one button: while her built-in engine stands in for her brain's server (G23),
+ * Retry sends her replies back to the server. Stopping or retrying any other repair is
+ * `astra repair stop|retry`. Every line arrives worded by main (`repairLogView`, which also picks
+ * the newest jobs); a job's detail is the only free text, and it is set as text.
  */
 
 const EMPTY_LINE =
@@ -84,8 +85,39 @@ function openedJobs(container: HTMLElement): Set<string> {
   return opened;
 }
 
+/** What the card's one button does: her replies back to her brain's server. */
+export interface RepairLogActions {
+  onRetryBrainServer?(): void;
+}
+
+/**
+ * The notice while her built-in engine stands in: main's line, and Retry when the page can send
+ * it. Retry is pressed once; the card drawn again after it shows what came of it.
+ */
+function engineHoldNotice(line: string, onRetry: (() => void) | undefined): HTMLElement {
+  const notice = el("div", "step-item");
+  notice.dataset.notice = "engine-hold";
+  const top = el("div", "list-row-top");
+  top.appendChild(el("strong", "", line));
+  if (onRetry) {
+    const retry = el("button", "btn-primary", "Retry her server");
+    retry.type = "button";
+    retry.addEventListener("click", () => {
+      retry.disabled = true;
+      onRetry();
+    });
+    top.appendChild(retry);
+  }
+  notice.appendChild(top);
+  return notice;
+}
+
 /** Draws the card into `container`, replacing what was there; nothing without a view. */
-export function renderRepairLog(container: HTMLElement, view: RepairLogView | undefined): void {
+export function renderRepairLog(
+  container: HTMLElement,
+  view: RepairLogView | undefined,
+  actions: RepairLogActions = {},
+): void {
   const opened = openedJobs(container);
   container.replaceChildren();
   if (!view) return;
@@ -100,6 +132,10 @@ export function renderRepairLog(container: HTMLElement, view: RepairLogView | un
   header.appendChild(info);
   card.appendChild(header);
 
+  if (view.engineHold) {
+    const onRetry = actions.onRetryBrainServer;
+    card.appendChild(engineHoldNotice(view.engineHold.line, onRetry && (() => onRetry())));
+  }
   if (view.jobs.length > 0) {
     const list = el("div", "step-list");
     for (const job of view.jobs) list.appendChild(jobRow(job, opened));

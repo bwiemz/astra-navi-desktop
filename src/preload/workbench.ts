@@ -49,6 +49,8 @@ const missionControl: MissionControlBridge = {
   verifyPolicies: () => ipcRenderer.invoke("mc:policy-verify") as Promise<PolicyConflictGraph>,
   inspectReplay: (bundlePath?: string) =>
     ipcRenderer.invoke("mc:replay-inspect", bundlePath) as Promise<ReplayInspectResult>,
+  retryBrainServer: () =>
+    ipcRenderer.invoke("mc:brain-server-retry") as Promise<{ ok: boolean; message: string }>,
 };
 
 const studioTools: StudioToolsBridge = {

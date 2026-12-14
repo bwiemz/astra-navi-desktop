@@ -56,4 +56,9 @@ export interface RepairLogView {
   unavailable?: boolean;
   /** Her repair log could not be read this session: the card says so, and why (Minor 5). */
   historyUnreadable?: boolean;
+  /**
+   * G23: her built-in engine is standing in for her brain's server, worded in main and shown with
+   * a Retry that sends her replies back to the server. Never a path.
+   */
+  engineHold?: { line: string };
 }
