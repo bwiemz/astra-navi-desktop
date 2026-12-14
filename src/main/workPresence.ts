@@ -197,7 +197,7 @@ export class WorkPresenceController {
   private staleTimer: Timer | null = null;
   /**
    * RB46: after a visit with her balloon below her, `home` once she has landed or at the return
-   * cap, whichever comes first; null otherwise.
+   * cap, whichever comes first; null otherwise. RB55: any newer target calls it off.
    */
   private returnTimer: Timer | null = null;
   private disposed = false;
@@ -293,6 +293,9 @@ export class WorkPresenceController {
   private show(raw: WorkTarget): Promise<WorkTargetReply> {
     const paused = this.deps.pauseReason() !== null;
     if (paused) this.onPause();
+    // RB46, RB55: a newer target, a trip or work shown in place, calls off the last trip's late
+    // `home`, which would cut its cue short. The renderer's own cap releases her balloon's fold.
+    this.clearReturnTimer();
     const target = this.logical(raw);
     const ui = this.deps.uiOpen();
     if (paused || !this.deps.enabled() || ui.askOpen || ui.logOpen) {
@@ -326,8 +329,6 @@ export class WorkPresenceController {
       settled: false,
     };
     this.trip = trip;
-    // A new trip: the last one's landing no longer opens her balloon (RB46).
-    this.clearReturnTimer();
     this.send("travel", this.tripFields(trip));
     return this.wait(
       target.targetId,

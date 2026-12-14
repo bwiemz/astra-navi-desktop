@@ -1072,6 +1072,31 @@ describe("WorkPresenceController: her balloon below her at a spot near the top (
     expect(homes(disposed)).toBe(0);
   });
 
+  it("RB55: work shown in place before she lands calls off the late home", async () => {
+    const datapad = harness({ grownSize: () => GROWN });
+    await tripAndReturn(datapad, TOP_PRESS);
+    // He opened the ask box: the next target is shown where she is, as a datapad.
+    datapad.setUi({ askOpen: true });
+    const mark = datapad.sent.length;
+    void datapad.controller.handle(PRESS);
+    expect(datapad.phases().slice(mark)).toEqual(["work"]);
+    expect(datapad.last()).toMatchObject({ kind: "datapad", targetId: null });
+    datapad.perch.landHome();
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(datapad.phases().slice(mark)).toEqual(["work"]);
+
+    // The same for a look from where she is, when she cannot travel.
+    const look = harness({ grownSize: () => GROWN });
+    await tripAndReturn(look, TOP_PRESS);
+    look.perch.canTravel.mockReturnValue(false);
+    const from = look.sent.length;
+    void look.controller.handle(LOOK);
+    expect(look.phases().slice(from)).toEqual(["look"]);
+    look.perch.landHome();
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(look.phases().slice(from)).toEqual(["look"]);
+  });
+
   it("an above trip sends no home after its return (RB34 unchanged)", async () => {
     const h = harness({ grownSize: () => GROWN });
     await tripAndReturn(h, PRESS);
