@@ -487,6 +487,51 @@ describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatible
     expect(fit.estimatedTokens).toBe(estimateWireTokens(messages, sampleTools));
   });
 
+  it("preserves Turn 0 during 16K follow-through retries with 42+ hardened tool schemas without spurious compaction", () => {
+    const hardenedToolSet = Array.from({ length: 44 }, (_, i) => ({
+      type: "function",
+      function: {
+        name: `tool_${i}`,
+        description: `Hardened desktop bridge tool ${i} with full guidance text. `.repeat(6),
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            target: { type: "string", description: "Target path, URL, or resource identifier." },
+            why: { type: "string", description: "Short reason shown in the permission prompt." },
+          },
+          required: ["target"],
+        },
+      },
+    }));
+    const systemPrompt = "You are Astra Navi, local navigator. ".repeat(360);
+    const messages: WireContextMessage[] = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: "1499かける0.85はいくつ？" },
+      { role: "assistant", content: "1499 × 0.85 は 1274.15 です！" },
+      {
+        role: "user",
+        content:
+          "Captain asked for a sum and you gave a figure without the calculator. Call calculate now with that sum.",
+      },
+    ];
+    // Matches ManagedLlamaChatSession 16K budget: floor(16384 * 0.95) - floor(16384 * 0.15) = 13107
+    const fit16k = fitWireMessagesToContext(messages, hardenedToolSet, 13_107, {
+      enableContextFolding: true,
+    });
+    expect(fit16k.droppedTurns).toBe(0);
+    expect(fit16k.messages.some((m) => String(m.content).includes("1499かける0.85"))).toBe(true);
+
+    // Even when fixed tool schemas push slightly past budget, never replace a short sole Turn 0
+    // with a same-sized compaction notice that saves negligible tokens while causing amnesia.
+    const tightBudget = Math.max(1_024, estimateWireTokens(messages, hardenedToolSet) - 150);
+    const fitTight = fitWireMessagesToContext(messages, hardenedToolSet, tightBudget, {
+      enableContextFolding: true,
+    });
+    expect(fitTight.droppedTurns).toBe(0);
+    expect(fitTight.messages.some((m) => String(m.content).includes("1499かける0.85"))).toBe(true);
+  });
+
   it("fits multi-turn wire history across earlier tool outputs, dropped turns, and newest tool binary-cut without mutating input", () => {
     const hugeOldOutput = "old-log-line\n".repeat(600);
     const hugeNewOutput = "new-result-line\n".repeat(900);

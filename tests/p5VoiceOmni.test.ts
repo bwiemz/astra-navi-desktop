@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -49,9 +49,14 @@ import {
 } from "../src/core/voice/voiceStudioPack.ts";
 import { encodePcm16Wav } from "../src/core/voiceCloneStudio.ts";
 import { wrapRawOpusPacketsInOgg } from "../src/core/voiceWav.ts";
+import {
+  buildWorkshopPackSigningPayload,
+  signWorkshopPackDirectory,
+} from "../src/core/workshopPack.ts";
 import { registerVoiceHardwareIpc } from "../src/main/settingsHandlers/voiceHardwareIpc.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
 import type { SettingsBridge } from "../src/shared/settings.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const { ipcHandlers } = vi.hoisted(() => ({
   ipcHandlers: new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
@@ -779,6 +784,108 @@ describe("Phase 5 Track p5-voice-omni (VO-8a, VO-5, VO-6, VO-7)", () => {
       const badCode = await validateVoiceStudioAnpack(packDir);
       expect(badCode.ok).toBe(false);
       expect(badCode.violations.some((v) => v.includes("evil.js"))).toBe(true);
+    });
+
+    // ---------- manifest.sig is a signature, not a program ----------
+    // The signature is base64 text, and "MZ" (a Windows program's first two bytes) is two base64 letters,
+    // so before this the program check refused 1 good signed pack in 4,096, at build and on import.
+    // These packs carry no voice clip: only the signature file is under test.
+    async function buildUnsignedPack(id: string): Promise<string> {
+      const packDir = makeTempDir("astra-voice-studio-sig-");
+      await buildVoiceStudioAnpack({
+        packDir,
+        id,
+        name: "Astra Sig Test",
+        author: "Test Author",
+        targetEngine: "pocket-tts",
+        consent: makeValidConsent(),
+      });
+      return packDir;
+    }
+
+    it(
+      'keeps a signed pack whose signature happens to start with "MZ", and the signature still verifies',
+      async () => {
+        const packDir = await buildUnsignedPack("astra-sig-mz");
+
+        // Ed25519 is deterministic, so try fresh keys over this pack until one signs it as "MZ…" (about 4,096 tries).
+        const first = generateKeyPairSync("ed25519")
+          .privateKey.export({ type: "pkcs8", format: "pem" })
+          .toString();
+        const payload = buildWorkshopPackSigningPayload(
+          (await signWorkshopPackDirectory(packDir, first)).files,
+        );
+        let found: { sigBase64: string; pubPem: string } | null = null;
+        for (let tries = 0; tries < 200_000 && found === null; tries += 1) {
+          const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+          const sigBase64 = sign(null, payload, privateKey).toString("base64");
+          if (sigBase64.startsWith("MZ")) {
+            found = {
+              sigBase64,
+              pubPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+            };
+          }
+        }
+        if (found === null) throw new Error("No key signed this pack as MZ in 200,000 tries.");
+        writeFileSync(join(packDir, "manifest.sig"), `${found.sigBase64}\n`, "utf8");
+
+        const checked = await validateVoiceStudioAnpack(packDir, {
+          requireSignature: true,
+          trustedPublicKeysPem: [found.pubPem],
+        });
+        expect(checked.violations).toEqual([]);
+        expect(checked.ok).toBe(true);
+        expect(checked.audit.signatureStatus).toBe("verified");
+      },
+      testLimit(30_000),
+    );
+
+    it("refuses a manifest.sig that is not one base64 signature, also when the signature is handed in apart from it", async () => {
+      const packDir = makeTempDir("astra-voice-studio-sig-");
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+      await buildVoiceStudioAnpack({
+        packDir,
+        id: "astra-sig-shape",
+        name: "Astra Sig Shape",
+        author: "Test Author",
+        targetEngine: "pocket-tts",
+        consent: makeValidConsent(),
+        privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      });
+      const realSig = readFileSync(join(packDir, "manifest.sig"), "utf8").trim();
+      // Handed in this way, the workshop audit checks the signature given and not the file on disk.
+      const handedIn = { signatureBase64: realSig, trustedPublicKeysPem: [pubPem] };
+      expect((await validateVoiceStudioAnpack(packDir, handedIn)).ok).toBe(true);
+
+      const notOneSignature: ReadonlyArray<readonly [string, Buffer]> = [
+        ["a Windows program", Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00])],
+        ["a script", Buffer.from("#!/bin/sh\nrm -rf ~\n")],
+        ["plain words", Buffer.from("hello\n")],
+        ["two signatures", Buffer.from(`${realSig}\n${realSig}\n`)],
+        ["a signature cut short", Buffer.from(`${realSig.slice(0, 40)}\n`)],
+      ];
+      for (const [label, bytes] of notOneSignature) {
+        writeFileSync(join(packDir, "manifest.sig"), bytes);
+        const checked = await validateVoiceStudioAnpack(packDir, handedIn);
+        expect(checked.ok, label).toBe(false);
+        expect(checked.violations, label).toContain(
+          'Signature file "manifest.sig" is not one base64 Ed25519 signature.',
+        );
+      }
+    });
+
+    it("still refuses a Windows program under any other name", async () => {
+      const packDir = await buildUnsignedPack("astra-sig-other");
+      writeFileSync(
+        join(packDir, "notes.txt"),
+        Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+      );
+      const checked = await validateVoiceStudioAnpack(packDir);
+      expect(checked.ok).toBe(false);
+      expect(checked.violations).toContain(
+        'Forbidden binary payload (PE/MZ executable header) detected in "notes.txt".',
+      );
     });
 
     it("mounts Live-Room Calibration & Consent-Gated Voice Studio inside #sec-voice with zero innerHTML", async () => {

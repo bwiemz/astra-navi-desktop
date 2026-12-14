@@ -138,23 +138,97 @@ jobs:
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
-      - run: npm run check
+      - run: npm run typecheck
+      - run: npm run lint
       - run: npm run build
-      - run: npm run test:e2e
-      # Both suites once more where loopback is the only network device there is. The guard
-      # in tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it
-      # cannot see: ssh, a tool in a sandbox, a Node child given its own environment.
-      - name: Run both suites with no network but loopback
+      # The unit suite runs in verify-linux-unit, split across three runners. The E2E suite runs
+      # here, once, where there is no route beyond this machine. The guard in
+      # tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it cannot
+      # see: ssh, a tool in a sandbox, a Node child given its own environment. The namespace has
+      # a stand-in network card with no route, so a test that checks a sandbox hides the card
+      # has one to hide (scripts/test-offline.sh).
+      - name: Run the E2E suite with no route beyond this machine
         # The namespace is made by root here: the tests' own bubblewrap sandboxes and sshd cannot
         # be nested in the user namespace bubblewrap would make (scripts/test-offline.sh).
         env:
           ASTRA_NAVI_OFFLINE_NETNS: sudo
-        run: npm run test:offline
+        run: npm run test:offline -- e2e
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - run: npm run prompt-size -- --ci
       - run: npm run route-check -- --words-only
       - run: npm run package:dry
+
+  # The unit suite on Linux, split across three runners as on Windows, and run once, where there
+  # is no route beyond this machine (scripts/test-offline.sh). Each part sets up what
+  # verify-linux sets up for the tests: the same programs, sshd, user namespaces, bubblewrap and
+  # the Linux hands binary.
+  verify-linux-unit:
+    name: verify-linux-unit (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # Every part runs to the end, so one run shows every Linux failure, not the first part's.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      # The same setup as verify-linux's (the comments there say what each step is for).
+      - name: Install Linux test CLI tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml libglib2.0-bin
+          sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
+
+      - name: Check sshd accepts a config of the runner's own
+        run: |
+          sshd_dir="$(mktemp -d)"
+          ssh-keygen -q -t ed25519 -N "" -f "${sshd_dir}/hostkey"
+          printf '%s\n' "Port 22222" "ListenAddress 127.0.0.1" "HostKey ${sshd_dir}/hostkey" \
+            "PidFile ${sshd_dir}/pid" "UsePAM no" "StrictModes no" > "${sshd_dir}/sshd_config"
+          /usr/sbin/sshd -t -f "${sshd_dir}/sshd_config"
+          rm -rf "${sshd_dir}"
+
+      - name: Allow unprivileged user namespaces for bubblewrap
+        run: |
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Check bubblewrap can build a sandbox
+        run: |
+          bwrap --version
+          ro_binds=()
+          for dir in /usr /lib /lib64 /bin /etc/alternatives; do
+            if [[ -e "${dir}" ]]; then
+              ro_binds+=(--ro-bind "${dir}" "${dir}")
+            fi
+          done
+          bwrap --unshare-all --unshare-net --die-with-parent --new-session \
+            --proc /proc --dev /dev --tmpfs /tmp "${ro_binds[@]}" -- true
+
+      # tests/securityBoundariesAudit.test.ts runs the release binary; verify-linux tests it.
+      - name: Build the native Rust Linux Hands binary the unit tests run
+        run: |
+          cargo build --release --offline --manifest-path hands/linux-hands-native/Cargo.toml
+          mkdir -p hands/linux-hands-native/bin
+          cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
+
+      - run: npm ci
+      # Before the tests: tests/noUnreferencedModules.test.ts checks the build output, and in CI on
+      # Linux it fails rather than skips without one.
+      - run: npm run build
+      - name: Run unit tests, part ${{ matrix.shard }} of 3, with no route beyond this machine
+        env:
+          ASTRA_NAVI_OFFLINE_NETNS: sudo
+        run: npm run test:offline -- unit --shard=${{ matrix.shard }}/3
 
   verify-windows:
     runs-on: windows-latest
