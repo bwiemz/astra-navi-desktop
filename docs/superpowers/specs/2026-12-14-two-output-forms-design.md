@@ -1,6 +1,7 @@
 # 8B-3 "two output forms": a short spoken line, the exact detail on screen — design
 
-Status: proposed by d9bb79 as board **G19** (2026-12-14). Base: `next` at a83117a3 (8B-1 and 8B-2 merged). The last part of
+Status: **group decision 2026-12-14 (board G19): approach C, Q1-Q7 as recommended, with the conditions below folded in.**
+Weighed in: 5f0faf, f7dfc8, 3cfb4f, 63c502, adbb97, 3a98d3; proposed by d9bb79. Base: `next` at a83117a3 (8B-1 and 8B-2 merged). The last part of
 8B in the agreed order 8B-1 → 8B-2 → 8B-3 (board G7). d9bb79's three early notes were adopted at G7 Q4 and G8:
 
 - the spoken line is written as a summary, not cut down from the shown text;
@@ -110,13 +111,15 @@ and code. B is the only way to keep "exact" true for compiler and test text, and
 **The voice rule** (`persona.ts`, the `[voice]` bullet and `FORM_SPOKEN`, compact and large variants). In substance:
 "One or two short plain sentences, as Astra, by name, with no lists or symbols in what you say. When he needs exact text
 (a command, code, a file path, an error's exact words), put it after your sentences in a code block: it is shown on
-screen and not read aloud, so say that it is there." The wording is the builder's, measured (Q2). The rule covers errors
+screen and not read aloud, so say briefly that you have written it out." The wording is the builder's, measured (Q2). The rule covers errors
 she read through tools that make no card (`run_command` running a build, `read_file` on a log). In a spoken reply those
 errors are then shown instead of lost. The "don't repeat it" half waits for 8B-3b, where cards exist (d9bb79's call,
 from the builder check).
 
 **Never silent.** If a spoken reply ends with nothing speakable but a block was shown, she says a fixed short line,
-"It's on screen." `voiceControl` does this at `reply-end`, so the brain is untouched.
+"I've written it out for you.", which is true whether or not the window is showing (H1). `voiceControl` pushes it
+onto the reply's own speech before `end()`, so pause, resume, the hold and every discard apply to it (V3). It is never
+said after a stop or a discard, or while she is held (S1). The brain is untouched.
 
 **The mark.** When the speaker skips a fenced block in a reply it is speaking, it calls `onUnspoken(reply)` once at
 `endReply`, the same callback `discardRest` uses. So the same `unspoken` event and the same "Not read aloud" line
@@ -235,7 +238,9 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   his screen: a card holds the tool's words, and her block holds her own text exactly as shown.
 
 - **Nothing bound:** it falls through to the model, as today.
-- **How it is spoken:** with `speaker.say` (no reply id, so it is never marked).
+- **How it is spoken:** `stopSpeaking()` first, so a reply still speaking or paused is discarded and marked, then
+  `speaker.say` (no reply id, so the read-out is never marked) (V1). It answers through
+  `answeredWithoutBrain(said, "answered-here")`, so a hold his words opened is released at once (V2).
 
 ## Security
 
@@ -245,6 +250,55 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - `openPath` never leaves the desktop main process. The renderer can only name a `jumpId` main issued. `openLocation`
   keeps every check it has today.
 - Reading it aloud is his explicit request. If the mic hears it back, it is dropped by G17's self-echo check (next).
+
+## Conditions from the G19 vote (folded in; each has a test)
+
+- **Speech (63c502 V1-V3, 5f0faf S1-S2, 3a98d3 H1):**
+  - the reader stops and marks a reply still speaking before it reads (V1);
+  - the reader answers `answered-here` (V2);
+  - the fixed line rides the reply's own speech gates (V3);
+  - nothing is said after a stop or a discard, or while she is held (S1);
+  - "stop" cuts the reader at once (S2);
+  - the reader runs after `parseFastVoiceCommand` and 8B-2's follow-up read, and leaves the follow-up memory alone in
+    both modes (S2);
+  - the fixed line is "I've written it out for you.", never a claim about the screen (H1).
+- **One mark per reply (63c502, 5f0faf S1):** the speaker sends `unspoken` at most once per reply id. The flag is reset
+  in `beginReply`, and the id is taken there, because `discardRest` clears `currentReply`. So a reply that skipped a
+  block and was then discarded is marked once.
+- **The reader and the lock (63c502):** refused while the PC is locked (`allowedWhenScreenLocked` false), because it
+  reads out what the locked screen hides. Tested.
+- **Eval scoring (5f0faf F1-F3):**
+  - `speakable` uses speechText's own block splitter, so an unclosed fence counts the same in the scorer and the
+    speaker (F1);
+  - a spoken reply with no words outside its blocks fails (F2), since the fixed line comes from voiceControl, not her;
+  - Q2 runs base and branch with the new scorer, back to back for each brain. A case that flips from pass to fail is
+    re-run 3 times on both before it counts. `nvidia-smi` is checked first. A CPU run is not a fallback (F3).
+- **The "shown on his screen" note (3a98d3 H2/E1, f7dfc8 R1):**
+  - it goes on turns from a desktop surface that renders cards (embedded or attached desktop: typed in the window or
+    spoken at the PC), never on CLI, phone, station or `queue:` turns, where the error goes in her block instead (H2);
+  - it goes after the tool's words, never before, because `FAILED_RESULT` is anchored at the start and a carded
+    failure must still trace "failed" (R1);
+  - `noteDetail` adds to `noteOutsideText` and never replaces it. Card items never enter `ownerWordsOf`, episodes or
+    notes, and the reader's line is not written to history as her reply (E1).
+- **The jump (adbb97 C1-C2, 5f0faf):**
+  - `openLocation`'s checks are factored into one function with two halves: a file half (async, with `fs.promises`,
+    run when main issues the `jumpId` and again at the click) and a session half (client, its workspaces, capability;
+    no disk) (C2);
+  - `ide:can-open` combines the stored file result with a live session half, so it does no synchronous disk work on
+    the main thread (C1); a file removed after issue is the one allowed gap, refused in plain words at the click;
+  - `approvedRoots` are passed into that check as an argument, canonicalized with `canonicalizeWorkspaceDir`, and drop
+    out when a project's approval is withdrawn. `getAllowedWorkspaces` stays as it is, and the client-workspace check
+    stays;
+  - `openPath` stays out of the turn trace as well.
+- **The card (3cfb4f P1-P3, f7dfc8):**
+  - the balloon opens only through `showBalloon()`, never `balloon.hidden = false` (P1);
+  - a non-empty card counts in `liveHasContent()` (P2);
+  - the card's CSS has no `100vh` and no `position: fixed`; its height is capped with `var(--window-height, 100vh)`
+    and it scrolls inside the balloon (P3);
+  - in the log entry it goes in before `meta` with `insertBefore`, so the time and Copy line stays last (on #109,
+    `herItem(words, caution, meta)` in `src/renderer/src/logEntry.ts`).
+- **Follow-up owned by 3a98d3, not blocking:** a one- or two-word echo of an outside-text read-out passes G17's 3-word
+  floor. It is closed on the provenance side after self-echo merges.
 
 ## Questions for the group (recommendation in bold)
 
@@ -268,7 +322,8 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - **Voice rule and evals:** the scoring passes a reply with sentences plus a block and fails code in the spoken part.
   The two new cases are added. Measured as in Q2.
 - **Speaker:** a spoken reply with a fenced block calls `onUnspoken` once at its end. A reply with only a block, when
-  spoken, says "It's on screen." A typed reply that is not spoken is never marked.
+  spoken, says "I've written it out for you." through the reply's gates. A typed reply that is not spoken is never
+  marked.
 - **`readExactly`:** the five named samples.
 - **Detail items:** each source makes the right items. The cap, the ordering and de-duplication hold. The text is the
   tool's, cleaned. `openPath` is absolute.
@@ -290,7 +345,7 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - `persona.ts`;
   - `evals/scoring.ts`, `evals/cases/character.ts`;
   - `speaker.ts` (skipped-block report), `speechText.ts` (`readExactly`);
-  - `voiceControl.ts` (the "It's on screen" line, the reader, the binding; clear of 3a98d3's self-echo hunks: the top of
+  - `voiceControl.ts` (the "I've written it out" line, the reader, the binding; clear of 3a98d3's self-echo hunks: the top of
     `handleUtterance`, `onAudio`, the ack, `silenceNow`, `setSpeakerPlaying`).
 - **8B-3b:**
   - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect, emit, the "shown on his screen"
