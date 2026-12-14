@@ -174,6 +174,7 @@ import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
 import { repairNotice } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
+import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
@@ -2483,15 +2484,19 @@ function repairChanged(change: unknown): void {
     .catch(() => undefined);
 }
 
+let notices: NotificationGuard | null = null;
+
+/** Never blocks: on Linux it goes out only once the notification service is known to answer. */
 function desktopNotification(message: string): void {
-  if (Notification.isSupported()) {
-    const body = message.replace(/</g, "‹").replace(/>/g, "›");
-    const notice = new Notification({ title: "Astra Navi", body });
-    notice.on("click", () => showWindow(true));
-    notice.show();
-  } else if (mainWindow && !mainWindow.isVisible()) {
-    mainWindow.showInactive();
-  }
+  notices ??= createNotificationGuard({
+    platform: process.platform,
+    isSupported: () => Notification.isSupported(),
+    create: (body) => new Notification({ title: "Astra Navi", body }),
+    fallback: () => {
+      if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
+    },
+  });
+  notices.show(message.replace(/</g, "‹").replace(/>/g, "›"), () => showWindow(true));
 }
 
 async function importFromCommandLine(): Promise<boolean> {
