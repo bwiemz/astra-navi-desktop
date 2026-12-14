@@ -673,10 +673,16 @@ describe("Durable AgentQueueManager persistence & crash-safe recovery", () => {
     expect(report.resumableJobIds).toEqual(expect.arrayContaining(["job-pure", "job-ext-missing"]));
     expect(report.waitingApprovalIds).toContain("job-ext-indet");
 
-    await vi.waitFor(async () => {
-      expect((await queue2.get("job-pure"))?.state).toBe("done");
-      expect((await queue2.get("job-ext-missing"))?.state).toBe("done");
-    });
+    // Each resumed job is done only after the queue has written its whole state to disk, flushed,
+    // a few times over, one write after another. On a busy Windows runner those writes took more
+    // than vitest's default 1 s wait (job 151961319017); slowed to 250 ms each here, they do too.
+    await vi.waitFor(
+      async () => {
+        expect((await queue2.get("job-pure"))?.state).toBe("done");
+        expect((await queue2.get("job-ext-missing"))?.state).toBe("done");
+      },
+      { timeout: 20_000 },
+    );
 
     // `job-ext-applied` must NEVER have been re-executed!
     expect(executedIds.sort()).toEqual(["job-ext-missing", "job-pure"]);
@@ -704,7 +710,7 @@ describe("Durable AgentQueueManager persistence & crash-safe recovery", () => {
     const missionOutcomes = queue2.listVerifiedOutcomes("mission-q");
     expect(missionOutcomes.length).toBeGreaterThanOrEqual(4);
     expect(queue2.listVerifiedOutcomes("other-mission")).toEqual([]);
-  });
+  }, testLimit(30_000));
 
   it("preserves paused jobs and unfinished queued jobs across graceful dispose + restart", async () => {
     const dir = await makeTempDir("astra-durable-pause-");

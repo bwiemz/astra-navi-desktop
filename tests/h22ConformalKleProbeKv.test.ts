@@ -34,8 +34,15 @@ import {
 import {
   buildManagedLlamaServerArgs,
   parseLlamaServerHelpOutput,
+  type ManagedLlamaStepTelemetry,
   type TokenLogprobEntry,
 } from "../src/core/llamaServerBackend.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
 import {
   createConformalCalibrationTurnHook,
   TurnHookPipeline,
@@ -649,5 +656,150 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
             false && Number(p["max_tokens"] ?? 0) >= 256,
       ),
     ).toBe(true);
+  });
+
+  it("wires live Brain Strict Verified Mode logprobs + onStepTelemetry into ConformalCalibrationTurnHook + LlamaHiddenStateProbeClient (stock HTTP 404 fallback, 0 overhead when off)", async () => {
+    const dir = await makeTempDir("astra-h22-brain-live-");
+    const stock404 = await startLoopbackServer((_req, res) => {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const calStore = new ConformalCalibrationStore({
+      filePath: join(dir, "conformal-calibration.json"),
+    });
+    calStore.setProfile({
+      schemaVersion: 1,
+      modelTier: "default",
+      alpha: 0.1,
+      threshold: 0.45,
+      sampleCount: 20,
+      correctSampleCount: 15,
+      errorSampleCount: 5,
+      empiricalErrorRateOnAdmitted: 0,
+      empiricalAbstentionRate: 0.25,
+      calibratedAt: "2026-12-14T00:00:00.000Z",
+    });
+
+    let strictFlag = false;
+    let nextLogprobs: TokenLogprobEntry[] = makeConfidentLogprobs();
+    let nextReply = "Water boils at 100 C.";
+    const seenPromptOpts: { logprobs?: boolean; hasTelemetry: boolean }[] = [];
+    const savedHistory: unknown[] = [];
+    const events: BrainEvent[] = [];
+
+    const mockEngine = {
+      getHistory: () => [...savedHistory],
+      setHistory: (items: unknown[]) => {
+        savedHistory.length = 0;
+        savedHistory.push(...items);
+      },
+      renew: () => undefined,
+      modelChoice: () => "auto",
+      modelLabel: () => "mock-local",
+      isLoaded: () => true,
+      load: async () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      countTokens: () => 16,
+      brainInfo: async () => ({ label: "mock-local" }),
+      routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+      meter: () => ({ held: 16, used: 16, budget: 8192, kind: "local", provider: "local-llama", offline: null }),
+      sideQuestion: async () => "Completely conflicting unrelated guess about Antarctica penguins",
+      session: async () => ({
+        getLoopbackProbeClientConfig: () => ({ baseUrl: stock404.url, fetchImpl: fetch }),
+        prompt: async (
+          _text: string,
+          opts: {
+            logprobs?: boolean;
+            onStepTelemetry?: (t: ManagedLlamaStepTelemetry) => void;
+            onTextChunk?: (c: string) => void;
+          },
+        ) => {
+          seenPromptOpts.push({
+            logprobs: opts.logprobs,
+            hasTelemetry: typeof opts.onStepTelemetry === "function",
+          });
+          opts.onStepTelemetry?.({
+            step: 0,
+            estimatedInputTokens: 64,
+            contextSize: 16_384,
+            contextTrimmed: false,
+            droppedTurns: 0,
+            ...(opts.logprobs === true ? { logprobs: nextLogprobs } : {}),
+          });
+          opts.onTextChunk?.(nextReply);
+          return nextReply;
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      anchor: async () => undefined,
+      wordBias: () => null,
+      refresh: () => undefined,
+      restingNow: () => undefined,
+      hooks: () => null,
+    } as unknown as LocalEngine;
+
+    const envFacts: EnvironmentFacts = {
+      userName: "tester",
+      home: dir,
+      workspace: dir,
+      osName: "Linux",
+      desktop: "none",
+      commands: new Set(),
+    };
+
+    // 1. Default off (strictVerifiedMode=false & no store injected): logprobs MUST NOT be requested (0 overhead).
+    const defaultBrain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngine,
+      historyFile: join(dir, "default-conv.json"),
+      emit: () => undefined,
+    });
+    defaultBrain.send("Hi Astra");
+    await defaultBrain.whenIdle();
+    expect(seenPromptOpts[0]?.logprobs).toBeUndefined();
+    expect(seenPromptOpts[0]?.hasTelemetry).toBe(true);
+    await defaultBrain.dispose();
+
+    // 2. Strict Verified Mode ON: logprobs captured -> Tier-1 + Tier-2 KLE + stock HTTP 404 probe fallback!
+    strictFlag = true;
+    const strictBrain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngine,
+      historyFile: join(dir, "strict-conv.json"),
+      conformalCalibrationStore: calStore,
+      strictVerifiedMode: () => strictFlag,
+      emit: (ev) => events.push(ev),
+    });
+
+    // Confident low-entropy turn -> admitted cleanly, probe gracefully falls back to stock_fallback on HTTP 404
+    nextLogprobs = makeConfidentLogprobs();
+    nextReply = "Water boils at 100 C.";
+    strictBrain.send("At what temperature does water boil?");
+    await strictBrain.whenIdle();
+    expect(seenPromptOpts[1]?.logprobs).toBe(true);
+    expect(strictBrain.getLastConformalDecision()?.action).toBe("admit");
+    expect(strictBrain.getLastHiddenStateProbeEval()?.mode).toBe("stock_fallback");
+
+    // High-entropy uncertain turn -> calibrated abstention + caution event!
+    events.length = 0;
+    nextLogprobs = makeUncertainLogprobs();
+    nextReply = "The Mars rover license plate is XZ-991.";
+    strictBrain.send("What is the Mars rover license plate?");
+    await strictBrain.whenIdle();
+    expect(strictBrain.getLastConformalDecision()?.action).toBe("abstain");
+    expect(strictBrain.getLastConformalDecision()?.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
+    expect(events.some((e) => e.type === "caution")).toBe(true);
+    await strictBrain.dispose();
   });
 });

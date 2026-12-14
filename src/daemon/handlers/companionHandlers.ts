@@ -205,6 +205,26 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         moonshine: {
           decodeWindow: async () => "",
         },
+        prefetcher: {
+          executors: {
+            active_window_context: async () => deps.getSharedAttention()?.getState().current ?? null,
+            calendar_read: async () => {
+              const agenda = deps.getAgenda();
+              if (!agenda) return [];
+              const now = new Date();
+              const end = deps.briefingDayEnd
+                ? deps.briefingDayEnd(now)
+                : now.getTime() + 24 * 60 * 60 * 1000;
+              return agenda.between(now, new Date(end)).catch(() => []);
+            },
+            build_status_read: async () => ({
+              watchedProjects: [...deps.unrealBuildWatchers.keys()],
+              sharedAttention: deps.getSharedAttention()?.getState().current ?? null,
+            }),
+            memory_recall: async ({ query }) =>
+              deps.getEpisodicGraph()?.queryEpisodes({ query, limit: 4 }) ?? [],
+          },
+        },
         language: deps.config.value.language,
       });
     }
@@ -1023,10 +1043,13 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         // config & runtime state — NEVER let untrusted RPC params spoof opt-in or GPU VRAM!
         const managedCfg = deps.config.value.inference.managedLlamaServer;
         const configuredModel = (managedCfg?.modelId || managedCfg?.modelPath || "").trim();
+        const voiceOmniFlag =
+          (deps.config.value.voice as unknown as Record<string, unknown>)["omniAudioEar"] === true;
         const daemonOmniOptedIn =
-          managedCfg?.enabled === true &&
-          configuredModel.length > 0 &&
-          isOmniAudioCapableModel(null, configuredModel);
+          voiceOmniFlag ||
+          (managedCfg?.enabled === true &&
+            configuredModel.length > 0 &&
+            isOmniAudioCapableModel(null, configuredModel));
 
         const requestedModel =
           typeof params["modelId"] === "string" && params["modelId"].trim()

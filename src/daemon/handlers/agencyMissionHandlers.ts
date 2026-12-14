@@ -1349,6 +1349,7 @@ export function createAgencyMissionHandlers(
           ok: true,
           enabled: deps.config.value.tier10.skillCompiler,
           controller: controller?.status() ?? null,
+          generations: controller?.listGenerations() ?? [],
           bufferedTasks: distiller?.bufferedTaskCounts() ?? {},
         };
       },

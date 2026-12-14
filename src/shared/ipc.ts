@@ -1,5 +1,7 @@
 import type { AiReportCategory } from "../core/aiReport.ts";
 import type { StagePresenceEnums } from "../core/companionState.ts";
+import type { PeripheralCueSignal } from "../core/innerThoughts.ts";
+import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
 import type { PermissionRiskLevel } from "../core/riskRules.ts";
@@ -191,10 +193,12 @@ export type {
   PerchState,
   PerchStatus,
   PerchTelemetry,
+  PeripheralCueSignal,
   PermissionRiskLevel,
   SnapshotCapturedEvent,
   StagePresenceEnums,
   SubtitleCaptionItem,
+  VerifiedToolReceipt,
 };
 
 /** Types shared by the main process and the window. No runtime code lives here. */
@@ -288,6 +292,8 @@ export type BrainEvent =
   | { type: "permission-resolved"; id: string; allowed: boolean; reason?: "spoke-over" }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
+  /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
+  | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
   /** Her work paused while his words are made out (8B-1), and how that pause ended. */
@@ -409,6 +415,37 @@ export interface ActiveWindowDirection {
   dy: number;
   /** Monotonic sequence counter incremented whenever focus changes to a different window. */
   windowSeq: number;
+}
+
+export type SharedAttentionGazeTargetKind =
+  | "none"
+  | "viewer"
+  | "active_window"
+  | "text_caret"
+  | "failing_terminal";
+
+/**
+ * Strictly geometry-and-enum-only gaze hint bridged from `SharedAttention` / `SpatialContextBinder`.
+ * Contains ZERO window titles, file paths, app names, or raw text (`H1.4c`).
+ */
+export interface SharedAttentionGazeSignal {
+  targetKind: SharedAttentionGazeTargetKind;
+  /** Normalized horizontal screen direction in `[-1, 1]` (-1 = left of stage, +1 = right). */
+  dx: number;
+  /** Normalized vertical screen direction in `[-1, 1]` (+1 = above stage, -1 = below). */
+  dy: number;
+  /** Confidence in `[0, 1]`. */
+  confidence: number;
+  /** Optional glance duration in seconds (default `1.2 s`, clamped to `[0.35, 3.0]`). */
+  holdSec?: number;
+}
+
+/** Embodied 3D stage settings shared between Settings, main process, and 60 FPS stage renderer. */
+export interface StageEmbodimentConfig {
+  /** Procedural 0-VRAM oculesics gaze & physiological blink/saccade controller (0 Hz idle settle). */
+  oculesicsGaze: boolean;
+  /** Opt-in GPU neural facial lip-sync / streaming co-speech gesture adapters (0-VRAM heuristic default). */
+  neuralFaceGesture: boolean;
 }
 
 /** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
@@ -538,6 +575,8 @@ export interface AppState {
   windowPerching: boolean;
   /** Opt-in live subtitles & translation click-through overlay (off by default, RAM-only). */
   liveSubtitles?: boolean;
+  /** Embodied 3D stage settings (`oculesicsGaze`, opt-in `neuralFaceGesture`). */
+  stageEmbodiment?: StageEmbodimentConfig;
   /** Whether mouse clicks currently pass through the overlay window. */
   clickThrough: boolean;
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
@@ -894,6 +933,12 @@ export interface AichanBridge {
   reportReachGeometry?(geometry: StageReachGeometry): void;
   /** Whether her ask box, log and reply balloon are open, on every change. */
   reportUiOpenState?(state: StageUiOpenState): void;
+  /** Receives strictly enum-only Level-1 `InnerThoughts` peripheral cues (`H1.4a`, 0 text/audio). */
+  onPeripheralCue?(listener: (cue: PeripheralCueSignal) => void): void;
+  /** Receives geometry-and-enum-only `SharedAttention` gaze hints (`H1.4c`, zero titles/text). */
+  onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
+  /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
+  onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
 }
 
 export interface MainWindowClickThroughInput {

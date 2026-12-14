@@ -335,6 +335,7 @@ export class CascadeController {
   private resourceGovernor: ResourceGovernor | undefined;
   private readonly policyScorer: PolicyScorer;
   private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
+  private readonly recentEpistemicDecisions: EpistemicDecisionRecord[] = [];
   private evaluatedTurns = 0;
   private escalatedTurns = 0;
   private blockedByVramGuard = 0;
@@ -401,7 +402,7 @@ export class CascadeController {
         hardBoundActive: false,
         rationale: "Small local brain sufficient; cascade escalation not triggered.",
       });
-      this.onEpistemicDecision?.(epistemicDecision);
+      this.recordEpistemic(epistemicDecision);
       return {
         escalate: false,
         reasons: base.reasons,
@@ -471,7 +472,7 @@ export class CascadeController {
         ...(vramCheck.reason ? { hardBoundReason: vramCheck.reason } : {}),
         rationale: `Hard VRAM guard blocked escalation: ${vramCheck.reason ?? "dual-local-gguf"}.`,
       });
-      this.onEpistemicDecision?.(epistemicDecision);
+      this.recordEpistemic(epistemicDecision);
       return {
         escalate: false,
         reasons: base.reasons,
@@ -492,7 +493,7 @@ export class CascadeController {
       hardBoundActive: false,
       rationale: efe.reason,
     });
-    this.onEpistemicDecision?.(epistemicDecision);
+    this.recordEpistemic(epistemicDecision);
     this.lastVramGuardReason = null;
     return {
       escalate: true,
@@ -502,6 +503,19 @@ export class CascadeController {
       vramGuardReason: null,
       epistemicDecision,
     };
+  }
+
+  private recordEpistemic(record: EpistemicDecisionRecord): void {
+    this.recentEpistemicDecisions.push(record);
+    if (this.recentEpistemicDecisions.length > 100) {
+      this.recentEpistemicDecisions.splice(0, this.recentEpistemicDecisions.length - 100);
+    }
+    this.onEpistemicDecision?.(record);
+  }
+
+  /** Returns recent H3 Seam 2 `EpistemicDecisionRecord`s emitted by this cascade controller. */
+  getRecentEpistemicDecisions(): readonly EpistemicDecisionRecord[] {
+    return [...this.recentEpistemicDecisions];
   }
 
   recordEscalated(): void {

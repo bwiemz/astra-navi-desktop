@@ -289,6 +289,8 @@ export function evaluateExpressiveGpuEligibility(params: {
   freeVramBytes?: number | null;
   gameModeActive?: boolean;
   offline?: boolean;
+  handsOff?: boolean;
+  coResidentBrainParamsB?: number;
 }): ExpressiveGpuEligibility {
   const { config, resourceGovernor } = params;
   const endpoint = validateExpressiveGpuTtsEndpoint(config);
@@ -300,6 +302,16 @@ export function evaluateExpressiveGpuEligibility(params: {
       eligible: false,
       reason: "disabled",
       detail: "Expressive GPU TTS is off (default); using local Kokoro-82M ONNX.",
+      vramTier,
+      endpoint,
+    };
+  }
+
+  if (params.handsOff) {
+    return {
+      eligible: false,
+      reason: "disabled",
+      detail: "Hands-Off active: yielding expressive GPU TTS to local CPU Kokoro-82M ONNX.",
       vramTier,
       endpoint,
     };
@@ -359,13 +371,46 @@ export function evaluateExpressiveGpuEligibility(params: {
       }
     }
 
-    const minFreeVramBytes = Math.max(0, config.minFreeVramGb) * GIB;
+    const requestedProfile = resolveStreamingTtsProfile(String(config.engine), config.model);
+    const minFreeGbRequired =
+      requestedProfile === "chatterbox-turbo"
+        ? Math.max(config.minFreeVramGb, STREAMING_TTS_PROFILES["chatterbox-turbo"].minFreeVramGb)
+        : config.minFreeVramGb;
+    const minFreeVramBytes = Math.max(0, minFreeGbRequired) * GIB;
     const liveFree =
       params.freeVramBytes !== undefined && params.freeVramBytes !== null
         ? params.freeVramBytes
         : rec && rec.freeVramBytes > 0
           ? rec.freeVramBytes
           : null;
+    if (
+      !config.allowBelow16GbOverride &&
+      requestedProfile !== "kokoro-82m" &&
+      rec
+    ) {
+      const tierCheck = selectStreamingTtsTier({
+        requestedProfile,
+        userOptIn: config.userConsented,
+        totalVramGb: rec.profile.nominalVramGb,
+        freeVramGb: liveFree !== null ? liveFree / GIB : null,
+        coResidentBrainParamsB: params.coResidentBrainParamsB,
+        transport: "local",
+        gameModeActive: params.gameModeActive,
+        handsOff: params.handsOff,
+      });
+      if (tierCheck.fellBackToCpu) {
+        return {
+          eligible: false,
+          reason:
+            tierCheck.fallbackReason === "insufficient-free-vram"
+              ? "insufficient-free-vram"
+              : "vram-tier-below-16gb",
+          detail: tierCheck.reason,
+          vramTier,
+          endpoint,
+        };
+      }
+    }
     if (
       !config.allowBelow16GbOverride &&
       minFreeVramBytes > 0 &&
@@ -375,7 +420,7 @@ export function evaluateExpressiveGpuEligibility(params: {
       return {
         eligible: false,
         reason: "insufficient-free-vram",
-        detail: `Free GPU VRAM (${(liveFree / GIB).toFixed(2)} GiB) is below required ${config.minFreeVramGb.toFixed(1)} GiB headroom; using CPU Kokoro-82M ONNX.`,
+        detail: `Free GPU VRAM (${(liveFree / GIB).toFixed(2)} GiB) is below required ${minFreeGbRequired.toFixed(1)} GiB headroom; using CPU Kokoro-82M ONNX.`,
         vramTier,
         endpoint,
       };
@@ -867,6 +912,10 @@ export interface ExpressiveGpuTtsBackendOptions {
   isGameModeActive?: () => boolean;
   /** Optional offline predicate (when true, LAN expressive TTS makes zero network calls). */
   isOffline?: () => boolean;
+  /** Optional Hands-Off predicate (when true, immediately yields to local CPU Kokoro-82M). */
+  isHandsOff?: () => boolean;
+  /** Optional active co-resident local brain parameter count (in B, e.g. 4, 9, 27) for VRAM co-residency guard. */
+  getCoResidentBrainParamsB?: () => number | undefined;
   /** Optional explicit auth token (never surfaced in status/errors; falls back to `process.env[authTokenEnv]`). */
   authToken?: string;
   /** Optional clock override for deterministic status timestamps. */
@@ -912,6 +961,8 @@ function buildSynthesisPayload(
   language: LanguageCode,
   prosody?: ProsodyHints,
 ): Record<string, unknown> {
+  const activeProfile = resolveStreamingTtsProfile(String(config.engine), config.model);
+  const safeSentence = stripUnsupportedParalinguisticTags(sentence, activeProfile) || sentence.trim();
   const speed =
     prosody?.speedScale !== undefined && Number.isFinite(prosody.speedScale)
       ? Number(Math.max(0.7, Math.min(1.4, prosody.speedScale)).toFixed(3))
@@ -919,7 +970,7 @@ function buildSynthesisPayload(
   if (config.engine === "openai-audio-wav") {
     return {
       model: config.model,
-      input: sentence,
+      input: safeSentence,
       voice: config.voice,
       response_format: config.responseFormat === "wav" ? "wav" : "pcm",
       speed,
@@ -930,13 +981,14 @@ function buildSynthesisPayload(
   return {
     model: config.model,
     engine: config.engine,
-    text: sentence,
+    text: safeSentence,
     language,
     speaker: config.voice,
     voice: config.voice,
     sample_rate: config.sampleRate,
     format: config.responseFormat,
     speed,
+    ...(activeProfile === "chatterbox-turbo" ? { paralinguistic_tags: true } : {}),
     ...(prosody?.mood ? { mood: prosody.mood } : {}),
     ...(prosody?.styleInstruction ? { style_instruction: prosody.styleInstruction } : {}),
   };
@@ -957,6 +1009,8 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   private readonly getFreeVramBytes?: ExpressiveGpuTtsBackendOptions["getFreeVramBytes"];
   private readonly isGameModeActive?: () => boolean;
   private readonly isOffline?: () => boolean;
+  private readonly isHandsOff?: () => boolean;
+  private readonly getCoResidentBrainParamsB?: () => number | undefined;
   private readonly explicitAuthToken?: string;
   private readonly now: () => number;
   private readonly onStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
@@ -975,6 +1029,8 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     this.getFreeVramBytes = options.getFreeVramBytes;
     this.isGameModeActive = options.isGameModeActive;
     this.isOffline = options.isOffline;
+    this.isHandsOff = options.isHandsOff;
+    this.getCoResidentBrainParamsB = options.getCoResidentBrainParamsB;
     this.explicitAuthToken = options.authToken;
     this.now = options.now ?? (() => Date.now());
     this.onStatusChange = options.onStatusChange;
@@ -1044,6 +1100,15 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
       lastLatencyMs: this.lastStatus.lastLatencyMs,
       eligibility,
     });
+  }
+
+  /** Returns the currently active streaming TTS profile (`kokoro-82m` when fallen back to CPU). */
+  activeStreamingProfile(): StreamingTtsProfileId {
+    const eligibility = this.evaluateSync();
+    if (!eligibility.eligible || this.runtimeFallback) return "kokoro-82m";
+    const cfg = this.currentConfig();
+    const resolved = resolveStreamingTtsProfile(String(cfg.engine), cfg.model);
+    return resolved === "kokoro-82m" ? "qwen3-tts-0.6b" : resolved;
   }
 
   supports(language: LanguageCode): boolean {
@@ -1297,6 +1362,8 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     language: LanguageCode,
     prosody?: ProsodyHints,
   ): AsyncGenerator<SpokenAudioStreamChunk> {
+    const fallbackText = stripUnsupportedParalinguisticTags(sentence, "kokoro-82m");
+    if (!fallbackText) return;
     if (!this.fallbackBackend.supports(language)) {
       throw new ExpressiveGpuTtsError(
         "unsupported-language",
@@ -1305,10 +1372,10 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     }
     if (typeof this.fallbackBackend.synthesizeStream === "function") {
       let idx = 0;
-      for await (const chunk of this.fallbackBackend.synthesizeStream(sentence, language, prosody)) {
+      for await (const chunk of this.fallbackBackend.synthesizeStream(fallbackText, language, prosody)) {
         yield {
           chunkIndex: chunk.chunkIndex ?? idx,
-          text: chunk.text ?? sentence,
+          text: chunk.text ?? fallbackText,
           partialPcm: chunk.partialPcm,
           samples: chunk.samples,
           sampleRate: chunk.sampleRate,
@@ -1318,10 +1385,10 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
       }
       return;
     }
-    const spoken = await this.fallbackBackend.synthesize(sentence, language);
+    const spoken = await this.fallbackBackend.synthesize(fallbackText, language);
     yield {
       chunkIndex: 0,
-      text: sentence,
+      text: fallbackText,
       samples: spoken.samples,
       sampleRate: spoken.sampleRate,
       cues: extractExpressiveCues(spoken.samples, spoken.sampleRate),
@@ -1356,6 +1423,8 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
       freeVramBytes,
       gameModeActive: this.gameModeYielded || this.isGameModeActive?.() === true,
       offline: this.isOffline?.() === true,
+      handsOff: this.isHandsOff?.() === true,
+      coResidentBrainParamsB: this.getCoResidentBrainParamsB?.(),
     });
   }
 
@@ -1584,6 +1653,20 @@ export interface StreamingTtsTierSelectionResult {
  *   and the H1.4 VRAM co-residency kill-criterion (never lets `Chatterbox Turbo` blow out
  *   `16 GB` VRAM beside a co-resident `9B` brain, nor co-loads GPU TTS beside `30B` Thinker on `24 GB`).
  */
+/**
+ * Resolves a config engine or model identifier into its canonical `StreamingTtsProfileId`
+ * (`kokoro-82m` CPU default, `qwen3-tts-0.6b`, or opt-in MIT `chatterbox-turbo`).
+ */
+export function resolveStreamingTtsProfile(
+  engine?: string,
+  model?: string,
+): StreamingTtsProfileId {
+  const combined = `${engine ?? ""} ${model ?? ""}`.toLowerCase();
+  if (/\bchatterbox\b/.test(combined)) return "chatterbox-turbo";
+  if (/\bqwen3[-_\s]*tts\b/.test(combined)) return "qwen3-tts-0.6b";
+  return "kokoro-82m";
+}
+
 export function selectStreamingTtsTier(
   options: StreamingTtsTierSelectionOptions = {},
 ): StreamingTtsTierSelectionResult {

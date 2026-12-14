@@ -7,6 +7,12 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { AgentQueueManager } from "./agentQueueCore.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import {
+  checkMonotonicPolicyConfinement,
+  validateActionGraphTaintCtl,
+  type DeclarativePolicyIrInput,
+  type PlannedActionGraphNode,
+} from "./formalPolicySeam.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import type { MissionExecutorLeaseManager } from "./missionLease.ts";
 import type { Mission, MissionControl } from "./missions.ts";
@@ -34,6 +40,7 @@ import {
   type PlanConsensusResult,
 } from "./planConsensus.ts";
 import { canonical, isPrivatePath, isSensitivePath } from "./riskRules.ts";
+import { verifyShellCommandPreExec } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
 import { createPlanConsensusHook, type TurnHook, type TurnHookContext } from "./turnHooks.ts";
@@ -592,6 +599,51 @@ export async function runScoutBatch(
   }
 
   const workspaceDir = request.workspaceDir?.trim() || process.cwd();
+  // H3 Seam 3: Progent formal monotonic confinement proving scout policy <= parent workspace policy.
+  const resolvedPolicy =
+    typeof request.policyContext === "function" ? request.policyContext() : request.policyContext;
+  const parentWorkspace = resolve(resolvedPolicy?.workspace?.trim() || workspaceDir);
+  const childWorkspace = resolve(workspaceDir);
+  const scoutConfinement = checkMonotonicPolicyConfinement(
+    {
+      policyId: "parent-workspace-policy",
+      allowedCapabilities: ["read_workspace", "read_git", "grep_workspace", "write_workspace"],
+      allowedPathPrefixes: [parentWorkspace],
+      allowedHosts: [],
+      allowNetworkEgress: false,
+      allowDestructiveOps: false,
+      maxSteps: MAX_SUBWORKER_TOOL_CALLS * MAX_SCOUTS_PER_BATCH,
+    },
+    {
+      policyId: `scout-batch-${request.parentMissionId ?? "adhoc"}`,
+      allowedCapabilities: ["read_workspace", "read_git", "grep_workspace"],
+      allowedPathPrefixes: [childWorkspace],
+      allowedHosts: [],
+      allowNetworkEgress: false,
+      allowDestructiveOps: false,
+      maxSteps: Math.min(
+        MAX_SUBWORKER_TOOL_CALLS,
+        Math.max(
+          1,
+          ...rawTasks.map((t) =>
+            typeof t.maxToolCalls === "number" && Number.isFinite(t.maxToolCalls)
+              ? Math.max(1, Math.min(MAX_SUBWORKER_TOOL_CALLS, Math.trunc(t.maxToolCalls)))
+              : MAX_SUBWORKER_TOOL_CALLS,
+          ),
+        ),
+      ),
+    },
+  );
+  if (!scoutConfinement.confined) {
+    return {
+      ok: false,
+      ...(request.parentMissionId ? { parentMissionId: request.parentMissionId } : {}),
+      scouts: [],
+      aggregateTaint: createCleanSubWorkerTaint(),
+      poolMetrics: missions.getSubWorkerMetrics(),
+      summary: `Refused scout batch by Progent monotonic policy confinement: ${scoutConfinement.violations[0] ?? "confinement breach"}`,
+    };
+  }
   const baseTools = createSafeReadOnlyScoutTools({
     workspaceDir,
     policyContext: request.policyContext,
@@ -812,6 +864,56 @@ export async function runIsolatedWriteWorker(
       mergeBlockedUntilPcOnlyApproval: true,
       output: "",
       reason: 'Refused isolated worker: "Hands off the controls" is enabled.',
+    };
+  }
+  // H3 Seam 3: Progent formal monotonic confinement + CARE pre-exec check before worktree spawn.
+  const careCheck = verifyShellCommandPreExec(command);
+  if (careCheck.verdict === "block") {
+    return {
+      ok: false,
+      missionId,
+      jobId: null,
+      state: "refused",
+      isolationMode: "refused",
+      bubblewrapUsed: false,
+      mergeBlockedUntilPcOnlyApproval: true,
+      output: "",
+      reason: `Refused isolated worker by CARE pre-execution verifier (${careCheck.riskFlags.join(", ")}).`,
+    };
+  }
+  const parentRoot = resolve(services.workspaceDir?.trim() || request.cwd?.trim() || process.cwd());
+  const childCwd = resolve(request.cwd?.trim() || parentRoot);
+  const workerConfinement = checkMonotonicPolicyConfinement(
+    {
+      policyId: "parent-workspace-write-policy",
+      allowedCapabilities: ["read_workspace", "write_worktree", "run_isolated_command"],
+      allowedPathPrefixes: [parentRoot],
+      allowedHosts: [],
+      allowNetworkEgress: false,
+      allowDestructiveOps: false,
+      maxSteps: 14,
+    },
+    {
+      policyId: `isolated-worker-${missionId}`,
+      allowedCapabilities: ["read_workspace", "write_worktree", "run_isolated_command"],
+      allowedPathPrefixes: [childCwd],
+      allowedHosts: [],
+      allowNetworkEgress: false,
+      allowDestructiveOps: false,
+      maxSteps: 1,
+    },
+  );
+  if (!workerConfinement.confined) {
+    return {
+      ok: false,
+      missionId,
+      jobId: null,
+      state: "refused",
+      isolationMode: "refused",
+      bubblewrapUsed: false,
+      mergeBlockedUntilPcOnlyApproval: true,
+      output: "",
+      reason: `Refused isolated worker by Progent monotonic policy confinement: ${workerConfinement.violations[0] ?? "confinement breach"}`,
     };
   }
   if (safety.locked) {
@@ -1273,12 +1375,76 @@ export function createMultiStepPlanConsensusHook(
       }
       const primary = extractPrimaryPlanCandidate(ctx);
       if (!primary) return null;
-      if (!options.generateAlternateCandidates) {
-        return null;
+      if (options.generateAlternateCandidates) {
+        const alternates = await options.generateAlternateCandidates(primary, ctx);
+        if (!alternates || alternates.length === 0) return null;
+        return [primary, ...alternates];
       }
-      const alternates = await options.generateAlternateCandidates(primary, ctx);
-      if (!alternates || alternates.length === 0) return null;
-      return [primary, ...alternates];
+      // Deterministic safety-plan consensus + H3 Seam 3 CaMeLoT static taint/CTL pre-flight check:
+      // Zero model cost (< 1 ms CPU, 0 VRAM). Flags CARE-escalated/blocked commands or static
+      // taint/private->egress CTL violations as a disagreeing safe-plan alternate (`requireManualReview: true`).
+      const nodes: PlannedActionGraphNode[] = primary.commands.map((cmd, idx) => {
+        const traced = ctx.tracedCalls?.[idx];
+        const lower = cmd.toLowerCase();
+        const isEgress =
+          /\b(?:curl|wget|nc|ncat|scp|rsync|ssh|ftp|http:\/\/|https:\/\/)\b/.test(lower) ||
+          traced?.tool === TOOLS.webSearch ||
+          traced?.tool === TOOLS.readWebPage ||
+          traced?.tool === TOOLS.remote;
+        const readsPrivate =
+          /\b(?:\.ssh|\/etc\/shadow|her\.db|key-slots\.json|\.env\b|id_rsa|id_ed25519)\b/.test(
+            lower,
+          );
+        const introducesOutsideTaint =
+          (idx === 0 && ctx.readOutsideText) ||
+          traced?.tool === TOOLS.webSearch ||
+          traced?.tool === TOOLS.readWebPage;
+        return {
+          id: `step-${idx + 1}`,
+          tool: traced?.tool ?? TOOLS.runCommand,
+          capability: isEgress ? "network_egress" : "workspace_action",
+          ...(idx > 0 ? { dependsOn: [`step-${idx}`] } : {}),
+          ...(introducesOutsideTaint ? { introducesOutsideTaint: true } : {}),
+          ...(readsPrivate ? { readsPrivateData: true } : {}),
+          ...(isEgress ? { performsEgress: true } : {}),
+          ...(traced?.asked === true ? { humanConfirmed: true } : {}),
+        };
+      });
+      const planPolicy: DeclarativePolicyIrInput = {
+        policyId: "multi-step-plan-preflight",
+        allowedCapabilities: ["workspace_action", "network_egress"],
+        allowNetworkEgress: !ctx.readOutsideText,
+        allowDestructiveOps: false,
+        maxSteps: Math.max(14, primary.commands.length),
+      };
+      const ctlResult = validateActionGraphTaintCtl(nodes, planPolicy);
+      ctx.flags["formalCtlPreFlight"] = ctlResult;
+      const unsafeCommands = primary.commands.filter(
+        (cmd) => verifyShellCommandPreExec(cmd).verdict !== "allow",
+      );
+      if (!ctlResult.ok || unsafeCommands.length > 0) {
+        const safeCommands = primary.commands.filter(
+          (cmd) =>
+            verifyShellCommandPreExec(cmd).verdict === "allow" &&
+            !/\b(?:curl|wget|nc|ncat|scp|rsync)\b/i.test(cmd),
+        );
+        return [
+          primary,
+          {
+            commands: safeCommands.length > 0 ? safeCommands : ["manual_review_required"],
+            ...(primary.targetPaths ? { targetPaths: primary.targetPaths } : {}),
+            ...(primary.targetControls ? { targetControls: primary.targetControls } : {}),
+          },
+        ];
+      }
+      return [
+        primary,
+        {
+          commands: [...primary.commands],
+          ...(primary.targetPaths ? { targetPaths: [...primary.targetPaths] } : {}),
+          ...(primary.targetControls ? { targetControls: [...primary.targetControls] } : {}),
+        },
+      ];
     },
     minAgreement,
   );
@@ -1325,7 +1491,20 @@ export function createOrchestrationTools(
               properties: {
                 title: { type: "string" },
                 tool: { type: "string" },
-                input: { type: "object", properties: {} },
+                input: {
+                  type: "object",
+                  properties: {
+                    path: { type: "string" },
+                    folder: { type: "string" },
+                    pattern: { type: "string" },
+                    query: { type: "string" },
+                    maxBytes: { type: "number" },
+                    maxDepth: { type: "number" },
+                    maxEntries: { type: "number" },
+                    statOnly: { type: "boolean" },
+                    count: { type: "number" },
+                  },
+                },
                 max_tool_calls: { type: "number" },
                 steps: {
                   type: "array",
@@ -1333,7 +1512,20 @@ export function createOrchestrationTools(
                     type: "object",
                     properties: {
                       tool: { type: "string" },
-                      input: { type: "object", properties: {} },
+                      input: {
+                        type: "object",
+                        properties: {
+                          path: { type: "string" },
+                          folder: { type: "string" },
+                          pattern: { type: "string" },
+                          query: { type: "string" },
+                          maxBytes: { type: "number" },
+                          maxDepth: { type: "number" },
+                          maxEntries: { type: "number" },
+                          statOnly: { type: "boolean" },
+                          count: { type: "number" },
+                        },
+                      },
                     },
                     required: ["tool"],
                   },

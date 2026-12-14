@@ -1887,6 +1887,43 @@ export class ResourceGovernor {
     return this.sentinelPlane.snapshot();
   }
 
+  /**
+   * Idempotently admits Astra's always-on 0-VRAM CPU verification & perception sentinels
+   * (`care-cpu-span-verifier`, `vigil-efsm`, `conformal-entropy-sentinel`) on the `SentinelPlane`
+   * with strict `requestedVramBytes: 0` enforcement.
+   */
+  admitDefaultSentinels(): SentinelPlaneSnapshot {
+    const defaults: readonly {
+      id: string;
+      label: string;
+      backend: SentinelBackendKind;
+      estimatedRamBytes: number;
+    }[] = [
+      {
+        id: "care-cpu-span-verifier",
+        label: "CARE + CpuSpanVerifier Runtime Truth Guard",
+        backend: "deterministic-cpu",
+        estimatedRamBytes: 12 * MIB,
+      },
+      {
+        id: "vigil-efsm",
+        label: "Vigil EFSM & ToolSequenceGuard Sentinel",
+        backend: "deterministic-cpu",
+        estimatedRamBytes: 8 * MIB,
+      },
+      {
+        id: "conformal-entropy-sentinel",
+        label: "Conformal Span-Entropy Calibration Sentinel",
+        backend: "deterministic-cpu",
+        estimatedRamBytes: 16 * MIB,
+      },
+    ];
+    for (const item of defaults) {
+      this.sentinelPlane.registerWorkload({ ...item, requestedVramBytes: 0 });
+    }
+    return this.sentinelPlane.snapshot();
+  }
+
   /** Stops schedulers and disposes pooled ONNX sessions cleanly. */
   async dispose(): Promise<void> {
     this.stopIdleScheduler();

@@ -479,6 +479,28 @@ export class SdftEpochManager {
     this.now = options.now ?? (() => new Date());
   }
 
+  private async loadReadOnly(): Promise<NeuralEpochKeyPair | null> {
+    if (!this.loaded) {
+      if (!this.keyPair) {
+        const rawKey = await this.keyPairDoc.read().catch(() => null);
+        if (rawKey !== null) {
+          this.keyPair = JSON.parse(rawKey) as NeuralEpochKeyPair;
+        }
+      }
+      const rawRegistry = await this.registryDoc.read().catch(() => null);
+      if (rawRegistry !== null) {
+        const parsed = JSON.parse(rawRegistry) as SdftRegistryState;
+        if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
+          this.state = parsed;
+        }
+      }
+      if (this.keyPair) {
+        this.loaded = true;
+      }
+    }
+    return this.keyPair;
+  }
+
   private async ensureReady(): Promise<NeuralEpochKeyPair> {
     if (!this.loaded) {
       if (!this.encryptedStore) {
@@ -518,13 +540,13 @@ export class SdftEpochManager {
   }
 
   async listEpochs(): Promise<readonly SignedNeuralEpochManifest[]> {
-    await this.ensureReady();
+    await this.loadReadOnly();
     return [...this.state.epochs];
   }
 
   async getActiveEpoch(): Promise<SignedNeuralEpochManifest | null> {
-    const kp = await this.ensureReady();
-    if (!this.state.activeEpochId) return null;
+    const kp = await this.loadReadOnly();
+    if (!kp || !this.state.activeEpochId) return null;
     const found = this.state.epochs.find((e) => e.epochId === this.state.activeEpochId) ?? null;
     if (!found) return null;
     if (found.status === "rejected" || found.taintCleanVerified !== true) return null;

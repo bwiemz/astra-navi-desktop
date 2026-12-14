@@ -341,6 +341,161 @@ export interface SettingsView {
   vramRecommendation?: HardwareRecommendProfileResponse;
   /** Optional registered BYO custom brain models list (`models.custom.list`). */
   customBrain?: CustomBrainListResponse;
+  /** Opt-in streaming voice cascade (`MoonshineV2StreamingGate` + software AEC3 + prefetch). */
+  voiceStreamingCascade?: boolean;
+  /** Opt-in taint-guarded local Omni Audio Ear routing (`omniAudioInput.ts`). */
+  voiceOmniAudioEar?: boolean;
+  /** Opt-in full-duplex Talker-Reasoner spoken turn orchestrator. */
+  voiceTalkerReasoner?: boolean;
+  /** Procedural 0-VRAM oculesics gaze controller on 60 FPS stage (0 Hz idle settle). */
+  stageOculesicsGaze?: boolean;
+  /** Opt-in GPU neural facial lip-sync / streaming co-speech gesture adapters (0-VRAM default). */
+  stageNeuralFaceGesture?: boolean;
+  /** Opt-in Strict Verified Mode & Conformal Abstention configuration (`H2.4`). */
+  strictVerifiedMode?: StrictVerifiedModeSettingsView;
+  /** Opt-in Overnight SDFT QLoRA configuration (`H2.2`). */
+  sdft?: SdftConfigSettingsView;
+}
+
+export type LocalEnginePreference = "auto" | "llama-server" | "node-llama-cpp";
+
+export interface StrictVerifiedModeSettingsView {
+  enabled: boolean;
+  conformalAlpha: number;
+  enableHiddenStateProbe: boolean;
+  calibrationPath: string;
+  hiddenStateProbeUrl: string;
+}
+
+export interface SdftConfigSettingsView {
+  enabled: boolean;
+  minSamples: number;
+  minIdleMinutes: number;
+  maxGpuTempC: number;
+}
+
+export interface SdftEpochSummaryView {
+  epochId: string;
+  parentEpochId: string | null;
+  createdAtIso: string;
+  baseModelId: string;
+  adapterPath: string;
+  sampleCount: number;
+  status: string;
+  taintCleanVerified: boolean;
+  domainScorePct: number;
+  coreScorePct: number;
+}
+
+export interface SdftStatusBridgeView {
+  enabled: boolean;
+  running: boolean;
+  minSamples: number;
+  minIdleMinutes: number;
+  maxGpuTempC: number;
+  activeEpochId: string | null;
+  activeAdapterPath: string | null;
+  activeAdapterVerified: boolean;
+  epochCount: number;
+  epochs: SdftEpochSummaryView[];
+  lastCheck: {
+    attempted: boolean;
+    ranTrainer: boolean;
+    allowed: boolean;
+    reason: string;
+    failedChecks: string[];
+    cleanSampleCount: number;
+    skippedTaintedCount: number;
+    checkedAt: string;
+  } | null;
+}
+
+export interface ConformalStatusBridgeView {
+  enabled: boolean;
+  conformalAlpha: number;
+  enableHiddenStateProbe: boolean;
+  calibrationPath: string;
+  hiddenStateProbeUrl: string;
+  calibrationLoaded: boolean;
+  profiles: {
+    modelTier: string;
+    alpha: number;
+    threshold: number;
+    sampleCount: number;
+    calibratedAt: string;
+  }[];
+}
+
+export interface SkillEvolutionStatusBridgeView {
+  available: boolean;
+  autoSynthesisPaused: boolean;
+  pauseReason: string | null;
+  keyId: string | null;
+  publicKeyFingerprintSha256: string | null;
+  generationCount: number;
+  activeSkills: number;
+  generations: {
+    skillId: string;
+    slug: string;
+    generation: number;
+    version: number;
+    admittedAt: string;
+    active: boolean;
+  }[];
+}
+
+export interface McpPinStatusBridgeView {
+  lockfileMode: "tofu" | "strict";
+  pinnedServerCount: number;
+  pinnedToolCount: number;
+  servers: {
+    serverId: string;
+    toolCount: number;
+    pinnedAt: string | null;
+    hasPendingDrift: boolean;
+    pendingDriftSummary: string | null;
+  }[];
+}
+
+export interface AutobiographicalMemoryBridgeView {
+  schema: string;
+  generatedAt: string;
+  counts: {
+    episodic: number;
+    pattern: number;
+    semantic: number;
+    stateResponsive: number;
+  };
+  personaSnapshotPresent: boolean;
+  personaHashSha256: string | null;
+  markdownPreview: string;
+}
+
+export interface PersonaSnapshotBridgeView {
+  snapshot: Record<string, unknown>;
+  snapshotHashSha256: string;
+  capturedAt: string;
+}
+
+export interface PersonaSnapshotVerifyBridgeView {
+  ok: boolean;
+  reason: string;
+  snapshotHashSha256?: string;
+}
+
+export interface InnerThoughtsStatusBridgeView {
+  available: boolean;
+  thoughtCount: number;
+  pendingBreakpointCount: number;
+  recentThoughts: {
+    id: string;
+    category: string;
+    level: number;
+    channel: string;
+    status: string;
+    rationale: string;
+    createdAtMs: number;
+  }[];
 }
 
 export interface OfflineSettingsView {
@@ -592,6 +747,7 @@ export interface VisionSidecarView {
 export interface InferenceSettingsView {
   provider: InferenceProvider;
   preset: OpenAiServerPreset;
+  localEngine?: LocalEnginePreference;
   baseUrl: string;
   model: string;
   hasApiKey: boolean;
@@ -770,11 +926,19 @@ export interface SettingsPatch {
   inference?: Partial<{
     provider: InferenceProvider;
     preset: OpenAiServerPreset;
+    localEngine: LocalEnginePreference;
     baseUrl: string;
     model: string;
     /** A new Bearer key, or an empty string `""` to clear the saved key. */
     apiKey: string;
   }>;
+  voiceStreamingCascade?: boolean;
+  voiceOmniAudioEar?: boolean;
+  voiceTalkerReasoner?: boolean;
+  stageOculesicsGaze?: boolean;
+  stageNeuralFaceGesture?: boolean;
+  strictVerifiedMode?: Partial<StrictVerifiedModeSettingsView>;
+  sdft?: Partial<SdftConfigSettingsView>;
   tier10?: Partial<Tier10Settings>;
   listeners?: ListenersSettingsPatch;
   connectors?: ConnectorsSettingsPatch;
@@ -1373,6 +1537,31 @@ export interface SettingsBridge {
   avatarStudio?: AvatarStudioBridge;
   /** Phase 6 (`SA-8`): Read-Only-First Live Personal Connectors (Email drafts, CalDAV, GitHub triage, Vault RAG). */
   liveConnectors?: LiveConnectorsBridge;
+  /** Roadmap v3 (`H1.2` / `H2.1` / `H2.2` / `H2.4` / `H1.4a`): Runtime evolution, SDFT, conformal, MCP pins, autobiographical memory & InnerThoughts IPC controls. */
+  roadmapV3?: {
+    getSdftStatus(): Promise<SdftStatusBridgeView>;
+    runSdftOvernight(forceCheck?: boolean): Promise<{ ok: boolean; detail: string; status: SdftStatusBridgeView }>;
+    rollbackSdftEpoch(targetEpochId?: string): Promise<{ ok: boolean; detail: string; status: SdftStatusBridgeView }>;
+    getConformalStatus(): Promise<ConformalStatusBridgeView>;
+    getSkillEvolutionStatus(): Promise<SkillEvolutionStatusBridgeView>;
+    rollbackSkillEvolution(
+      skillId: string,
+      targetGeneration?: number,
+    ): Promise<{ ok: boolean; reason: string; status: SkillEvolutionStatusBridgeView }>;
+    resumeSkillEvolution(): Promise<{ ok: boolean; status: SkillEvolutionStatusBridgeView }>;
+    getMcpPinStatus(): Promise<McpPinStatusBridgeView>;
+    getAutobiographicalView(): Promise<AutobiographicalMemoryBridgeView>;
+    exportAutobiographicalMemory(format?: "jsonld" | "markdown"): Promise<{
+      ok: boolean;
+      format: string;
+      content: string;
+      counts?: AutobiographicalMemoryBridgeView["counts"];
+      error?: string;
+    }>;
+    capturePersonaSnapshot(): Promise<PersonaSnapshotBridgeView>;
+    verifyPersonaSnapshot(snapshot: Record<string, unknown>): Promise<PersonaSnapshotVerifyBridgeView>;
+    getInnerThoughtsStatus(limit?: number): Promise<InnerThoughtsStatusBridgeView>;
+  };
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";

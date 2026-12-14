@@ -18,6 +18,7 @@ import {
   normalizeScaledControlRects,
 } from "../src/core/a11yScreenRects.ts";
 import type { ToolHost } from "../src/core/agentTools.ts";
+import { Brain } from "../src/core/brain.ts";
 import {
   classifyCodeFirstIntent,
   CoActHybridRouter,
@@ -28,8 +29,11 @@ import {
   verifyPostActionHealth,
 } from "../src/core/coactRouter.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { ControlList } from "../src/core/hands.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
 import {
   hasRlmKernelSandbox,
@@ -842,5 +846,140 @@ describe("H1.3b CoAct-1 Code-First Router, bBoN Consensus & Live Post-Action Ser
     );
     expect(healthOut.healthy).toBe(true);
     expect(healthOut.recommendedAction).toBe("ok");
+  });
+
+  it("registers and routes rlm_python_repl directly in live Brain turns and runs CoAct-1 + verifyPostActionHealth live", async () => {
+    const dir = makeTempDir("astra-brain-rlm-coact-live-");
+    writeFileSync(join(dir, "server.log"), "INFO boot\nERROR timeout=42\nINFO ok\n", "utf8");
+    const server = createServer((_req: IncomingMessage, res: ServerResponse) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("service-healthy");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    try {
+
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const offeredSets: string[][] = [];
+    let rlmToolOutput = "";
+    let cmdToolOutput = "";
+    let turnIndex = 0;
+    const savedHistory: unknown[] = [];
+    let brainRef: Brain | null = null;
+
+    const mockEngine = {
+      getHistory: () => [...savedHistory],
+      setHistory: (items: unknown[]) => {
+        savedHistory.length = 0;
+        savedHistory.push(...items);
+      },
+      renew: () => undefined,
+      modelChoice: () => "auto",
+      modelLabel: () => "mock-local",
+      isLoaded: () => true,
+      load: async () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      countTokens: () => 16,
+      brainInfo: async () => ({ label: "mock-local" }),
+      routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+      meter: () => ({ held: 16, used: 16, budget: 8192, kind: "local", provider: "local-llama", offline: null }),
+      session: async () => ({
+        prompt: async (
+          _text: string,
+          opts: {
+            functions?: Record<string, { handler: (input: Record<string, unknown>) => Promise<string> }>;
+            onTextChunk?: (c: string) => void;
+          },
+        ) => {
+          turnIndex += 1;
+          const names = Object.keys(opts.functions ?? {});
+          offeredSets.push(names);
+          if (turnIndex === 1) {
+            const rlmFn = opts.functions?.[TOOLS.rlmPythonRepl];
+            if (!rlmFn) throw new Error("Expected rlm_python_repl to be offered on live Brain turn");
+            rlmToolOutput = await rlmFn.handler({
+              files: ["server.log"],
+              code: 'RESULT = [l for l in read_slice("server.log", 0, 500).splitlines() if "ERROR" in l]',
+            });
+            const out = "Found 1 ERROR line in server.log.";
+            opts.onTextChunk?.(out);
+            return out;
+          }
+          const runFn = opts.functions?.[TOOLS.runCommand];
+          if (!runFn) throw new Error("Expected run_command");
+          cmdToolOutput = await runFn.handler({
+            command: "echo updated > marker.txt",
+            why: "write marker",
+          });
+          const out = "Updated marker.txt and verified service health.";
+          opts.onTextChunk?.(out);
+          return out;
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      anchor: async () => undefined,
+      wordBias: () => null,
+      refresh: () => undefined,
+      restingNow: () => undefined,
+      hooks: () => null,
+    } as unknown as LocalEngine;
+
+    const envFacts: EnvironmentFacts = {
+      userName: "tester",
+      home: dir,
+      workspace: dir,
+      osName: "Linux",
+      desktop: "none",
+      commands: new Set(),
+    };
+
+    const brain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngine,
+      historyFile: join(dir, "conversation.json"),
+      postActionHealthProbes: () => [
+        { name: "local-service", url: `http://127.0.0.1:${port}/`, expectBodyContains: "service-healthy" },
+      ],
+      lab: { fittingTools: true },
+      emit: (ev) => {
+        if (ev.type === "permission") {
+          queueMicrotask(() => brainRef?.answerPermission(ev.request.id, "allow"));
+        }
+      },
+    });
+    brainRef = brain;
+
+    // Turn 1: rlm_python_repl routed and executed live via Brain
+    brain.send("Use the rlm_python_repl to inspect our huge server.log file");
+    await brain.whenIdle();
+    expect(offeredSets[0]).toContain(TOOLS.rlmPythonRepl);
+    expect(rlmToolOutput).toContain("timeout=42");
+    expect(brain.hasReadOutsideText()).toBe(true);
+
+    // Turn 2: mutating run_command triggers live verifyPostActionHealth against loopback HTTP server
+    brain.send("Write a marker file via shell command");
+    await brain.whenIdle();
+    expect(cmdToolOutput).toContain("Post-action health check passed");
+    expect(brain.getLastPostActionHealth()?.healthy).toBe(true);
+
+    // Direct CoAct-1 routeCoActAction enforces banking window safety fail-closed
+    const bankingBlocked = await brain.routeCoActAction({
+      intent: "Click Transfer",
+      safety: { windowTitle: "Chase Online Banking - Firefox" },
+      visualGroundingAvailable: true,
+    });
+    expect(bankingBlocked.ok).toBe(false);
+    expect(bankingBlocked.error).toMatch(/banking/i);
+    await brain.dispose();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
