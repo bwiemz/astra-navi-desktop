@@ -298,6 +298,11 @@ it("works", () => { expect(area({ w: 1 })).toBe(2); });
       "default import": 'import d from "vitest";',
       "dynamic vitest": 'const v = await import("vitest");',
       "alias vi": "const w = vi;",
+      "vitest alias":
+        'import { vitest } from "vitest";\nawait vitest.importActual("node:child_process");',
+      "vi chain": 'await vi.clearAllMocks().importActual("node:child_process");',
+      "vi chain alias":
+        'const w = vi.restoreAllMocks();\nawait w.importActual("node:child_process");',
       "pass vi": "foo(vi);",
       "vi.mock not called": "const m = vi.mock;",
       "process.getBuiltinModule": 'process.getBuiltinModule("node:child_process");',
@@ -320,6 +325,7 @@ it("works", () => { expect(area({ w: 1 })).toBe(2); });
       "const spy = { mock: { results: [] } };\nexpect(spy.mock.results).toEqual([]);",
       'it.each([1, 2])("n %i", (n) => { expect(n).toBeGreaterThan(0); });',
       'vi.mock("../../src/x.ts");',
+      "vi.useFakeTimers().setSystemTime(0);",
       "const arr = [1];\nconst i = 0;\nexpect(arr[i]).toBe(1);",
     ];
     for (const code of allowed) {

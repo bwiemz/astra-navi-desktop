@@ -116,7 +116,7 @@ export function checkTestText(text: string, ts: TsApi): string[] {
           (bindings !== undefined && ts.isNamespaceImport(bindings)) ||
           (bindings !== undefined &&
             ts.isNamedImports(bindings) &&
-            bindings.elements.some((e) => e.propertyName !== undefined))
+            bindings.elements.some((e) => e.propertyName !== undefined || e.name.text === "vitest"))
         ) {
           reasons.add("The test imports vitest as a default, a namespace or under another name.");
         }
@@ -138,7 +138,7 @@ export function checkTestText(text: string, ts: TsApi): string[] {
         }
       } else if (ts.isIdentifier(callee) && (callee.text === "it" || callee.text === "test"))
         hasTest = true;
-      else if (isViMember(callee) && VI_MODULE_FNS.has(callee.name.text)) {
+      else if (ts.isPropertyAccessExpression(callee) && VI_MODULE_FNS.has(callee.name.text)) {
         checkSpec(node.arguments[0], `a call to ${callee.name.text}`);
       }
     } else if (ts.isMetaProperty(node)) {
@@ -166,7 +166,12 @@ export function checkTestText(text: string, ts: TsApi): string[] {
           reasons.add("The test uses vi other than as vi.name.");
         }
       }
-      if (isViMember(parent) && parent.name === node && VI_MODULE_FNS.has(node.text)) {
+      if (
+        ts.isPropertyAccessExpression(parent) &&
+        parent.name === node &&
+        VI_MODULE_FNS.has(node.text) &&
+        (node.text !== "mock" || isViMember(parent))
+      ) {
         const direct = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
         if (!direct) reasons.add(`The test uses vi.${node.text} other than as a direct call.`);
       }
