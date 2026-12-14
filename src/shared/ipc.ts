@@ -807,9 +807,9 @@ export interface AichanBridge {
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
-  /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
   /** The stage window's crop of the fixed page (Linux); sent when it changes. */
   onStageCrop?(listener: (state: StageCropState) => void): void;
+  /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
   onDesktopCursorDirection?(listener: (dir: { dx: number; dy: number }) => void): void;
   /** Opt-in music spectrum FFT bins (`0..255` or `0..1`) driving co-listening sway (`A-5`). */
   onMusicSpectrum?(listener: (bins: ArrayLike<number>) => void): void;
