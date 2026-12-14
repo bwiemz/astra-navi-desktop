@@ -230,8 +230,11 @@ Each try runs in a fresh worktree of the base commit, made by `MissionWorktreeMa
      (`**/*.{test,spec}.?(c|m)[jt]s?(x)`) applies and covers it. A unit test pins this: the path matches the config's
      `include` (or `configDefaults.include` when none is set) and none of its `exclude` globs. Otherwise the test would
      never run in CI once the fix is applied.
-   - The kept branch adds a test file, so README's unit count goes up by one. The note says so, and the Claude session
-     that turns the branch into a PR recounts it (`node scripts/check-doc-counts.mjs`).
+   - README's unit count doesn't change. `scripts/check-doc-counts.mjs` counts only top-level `tests/*.test.ts`, and
+     its header says the unit suite has no nested test files. The first applied fix makes that sentence untrue. So
+     part 3's own PR updates the header to name `tests/selfRepairCodeFix/` as the one nested folder, kept out of the
+     count on purpose. The Claude session that turns a kept branch into a PR may move the test to the top level, and
+     then recounts (`node scripts/check-doc-counts.mjs --write`).
    - The routine runs it in the sandbox **before** any change.
    - It must fail, with the recorded error class, at the recorded top frame.
    - A test that passes, fails differently, or doesn't run goes back to the brain with the reason.
@@ -505,8 +508,8 @@ The list names what she may not touch, so everything else in `src/` is open. Tha
 3. **A fixed, non-personal commit identity,** never his name, email or key: §5.8, step 4.
 4. **Apply on a detached `HEAD`:** §5.8, steps 2 and 5, and Undo. To keep the `HEAD` check meaningful and her commit
    on a branch, step 5 is now a fast-forward to the kept branch's own commit, instead of a cherry-pick.
-5. **The new test path is inside vitest's include,** pinned by a test, and README is recounted by the PR session:
-   §5.4, step 1.
+5. **The new test path is inside vitest's include,** pinned by a test: §5.4, step 1. The README recount the
+   condition asked for turned out not to be needed: the count script counts top-level test files only (§5.4, step 1).
 
 **Still open until ~20:30Z.** Anything that arrives is folded in before the plan goes to Brandon.
 
