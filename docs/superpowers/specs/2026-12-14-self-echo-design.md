@@ -44,7 +44,9 @@ then routed as his words. This design leaves the barge-in alone and changes only
 - Better barge-in detection (an echo still pauses her briefly). That is an audio problem, not a words problem.
 - Rewording any of her lines. The check makes it unnecessary.
 - Text written without spaces (Japanese, Chinese). It counts as one word per run, so the 3-word floor never catches its
-  echoes. Found while planning; a follow-up.
+  echoes. Found while planning; a follow-up. A likely route (5f0faf): tokenize such runs per character or as character
+  bigrams in `echoWords`, with their own floor (about 6 characters) so a short real reply never matches; the 80% and
+  stretch rule then apply unchanged.
 - `main`. It is in the beta freeze, its voiceControl.ts differs from next's (8B-1, 8B-2), and the R10/R24 cases exist
   only on next. **Open item:** the timer echo exists on main too (main 43fda6ee: "Timer set for 2 minutes for tea."
   parses as a new set, adbb97). It reaches main when next does.
