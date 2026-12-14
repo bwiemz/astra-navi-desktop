@@ -4,7 +4,7 @@
  *
  * Boots a REAL `AstraDaemon` inside an isolated temporary `ASTRA_NAVI_DATA_DIR` (using shared
  * read-only model caches and an unlocked test vault — never touching `~/.local/share/ai-chan`,
- * `~/.config/ai-chan`, or `/home/brandon/Projects/AI Chan`) connected to a REAL local CUDA v13
+ * `~/.config/ai-chan`, or the repository checkout) connected to a REAL local CUDA v13
  * `llama-server` (`Qwen3.5-9B-Q4_K_M`, plus `Qwen3.5-4B-Q4_K_M` for real SDFT GGUF LoRA loading)
  * and executes all 10 integrated runtime tracks live:
  *
