@@ -16,7 +16,7 @@ import {
   type Dirent,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -597,6 +597,7 @@ const RLM_PREFIX_FORBIDDEN_ROOTS = [
   "/media",
   "/srv",
   "/boot",
+  "/opt",
 ] as const;
 /** Trees nothing may be bound from at all: covered again inside the sandbox, or volatile. */
 const RLM_PREFIX_NEVER_UNDER = ["/tmp", "/dev", "/proc", "/sys", "/run"] as const;
@@ -606,17 +607,37 @@ const RLM_PREFIX_NEVER_UNDER = ["/tmp", "/dev", "/proc", "/sys", "/run"] as cons
  * code more than a python install: a forbidden root, a home folder itself (`/home/<user>`), or
  * any folder that holds one of `protectedDirs` (her home, the workspace).
  */
-function pythonInstallPrefix(realPython: string, protectedDirs: readonly string[]): string | null {
-  const binDir = dirname(realPython);
-  if (basename(binDir) !== "bin" || !/^python(3(\.\d+)*)?$/.test(basename(realPython))) {
+function pythonInstallPrefix(
+  realPython: string,
+  protectedDirs: readonly string[],
+  probe: RlmSandboxFsProbe,
+): string | null {
+  // These are Linux paths whatever the OS running the check, hence posix throughout.
+  const binDir = posix.dirname(realPython);
+  if (
+    posix.basename(binDir) !== "bin" ||
+    !/^python(3(\.\d+)*)?$/.test(posix.basename(realPython))
+  ) {
     return null;
   }
-  const prefix = dirname(binDir);
-  if (!isAbsolute(prefix) || prefix === "/") return null;
+  const prefix = posix.dirname(binDir);
+  if (!posix.isAbsolute(prefix) || prefix === "/") return null;
   if ((RLM_PREFIX_FORBIDDEN_ROOTS as readonly string[]).includes(prefix)) return null;
-  if (dirname(prefix) === "/home") return null;
+  // A home folder itself; Fedora Silverblue and Kinoite keep homes at /var/home/<user>.
+  if (/^(?:\/var)?\/home\/[^/]+$/.test(prefix)) return null;
   if (RLM_PREFIX_NEVER_UNDER.some((root) => isWithin(prefix, root))) return null;
-  if (protectedDirs.some((dir) => dir !== "" && isWithin(resolve(dir), prefix))) return null;
+  for (const dir of protectedDirs) {
+    if (dir === "") continue;
+    // The python side is a real path, so compare the protected folder both as given and real:
+    // $HOME is /home/u while its real path may be /var/home/u, and a workspace may be a link.
+    const forms = [posix.resolve(dir)];
+    try {
+      forms.push(probe.realpath(dir));
+    } catch {
+      // A folder that can't be resolved is compared as given.
+    }
+    if (forms.some((form) => isWithin(form, prefix))) return null;
+  }
   return prefix;
 }
 
@@ -659,12 +680,14 @@ export function resolveRlmRuntimeBinds(
   } catch {
     // An unresolvable binary fails to start inside the sandbox and is reported as such.
   }
+  // Normalised, so a `..` left in an unresolved path can't slip a prefix past the checks.
+  realPython = posix.resolve(realPython);
   const inBoundRuntime =
     isWithin(realPython, "/usr") || realRootDirs.some((dir) => isWithin(realPython, dir));
   if (!inBoundRuntime) {
     const wholeTree = RLM_WHOLE_TREE_PYTHON_ROOTS.find((root) => isWithin(realPython, root));
     const prefix =
-      wholeTree ?? pythonInstallPrefix(realPython, options.protectedDirs ?? [homedir()]);
+      wholeTree ?? pythonInstallPrefix(realPython, options.protectedDirs ?? [homedir()], probe);
     if (prefix === null) {
       return {
         ok: false,

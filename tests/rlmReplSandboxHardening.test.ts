@@ -69,6 +69,7 @@ function fakeFs(opts: {
   links?: Record<string, string>;
   present?: readonly string[];
   realpaths?: Record<string, string>;
+  unresolvable?: readonly string[];
 }): RlmSandboxFsProbe {
   const links = opts.links ?? {};
   const present = new Set(opts.present ?? []);
@@ -79,7 +80,10 @@ function fakeFs(opts: {
       if (target === undefined) throw new Error(`not a link: ${path}`);
       return target;
     },
-    realpath: (path) => opts.realpaths?.[path] ?? path,
+    realpath: (path) => {
+      if (opts.unresolvable?.includes(path)) throw new Error(`cannot resolve ${path}`);
+      return opts.realpaths?.[path] ?? path;
+    },
   };
 }
 
@@ -225,6 +229,40 @@ describe("RLM Python REPL bwrap sandbox", () => {
     // A prefix that holds the workspace or her home would show all of it.
     expect(refusedFor("/data/work/bin/python3", ["/home/u", "/data/work/project"])).toBe(false);
     expect(refusedFor("/data/bin/python3", ["/data/u"])).toBe(false);
+
+    expect(refusedFor("/opt/bin/python3")).toBe(false); // prefix /opt
+
+    // Fedora Silverblue: /home links to /var/home, so python's real path is under /var/home
+    // while $HOME still reads /home/u.
+    const silverblue = fakeFs({
+      realpaths: { "/home/u/bin/python3": "/var/home/u/bin/python3", "/home/u": "/var/home/u" },
+    });
+    expect(
+      resolveRlmRuntimeBinds("/home/u/bin/python3", {
+        probe: silverblue,
+        protectedDirs: ["/home/u"],
+      }).ok,
+    ).toBe(false);
+    // Even when the home folder's real path isn't known, /var/home/<user> is a home folder.
+    expect(
+      resolveRlmRuntimeBinds("/var/home/u/bin/python3", { probe: fakeFs({}), protectedDirs: [] })
+        .ok,
+    ).toBe(false);
+    // A workspace reached through a link is compared by its real path too.
+    const linkedWorkspace = fakeFs({ realpaths: { "/w/project": "/data/tools/project" } });
+    expect(
+      resolveRlmRuntimeBinds("/data/tools/bin/python3", {
+        probe: linkedWorkspace,
+        protectedDirs: ["/home/u", "/w/project"],
+      }).ok,
+    ).toBe(false);
+    // A `..` left in a path that can't be resolved is normalised before the checks.
+    expect(
+      resolveRlmRuntimeBinds("/home/u/x/../bin/python3", {
+        probe: fakeFs({ unresolvable: ["/home/u/x/../bin/python3"] }),
+        protectedDirs: ["/home/u"],
+      }).ok,
+    ).toBe(false);
 
     const pyenv = resolveRlmRuntimeBinds("/home/u/.pyenv/versions/3.13.1/bin/python3.13", {
       probe: fakeFs({}),
