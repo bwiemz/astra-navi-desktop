@@ -1764,6 +1764,7 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
         "Changed the pasta timer to 15 minutes.",
         "Added 10 minutes to the pasta timer, not 5. 30 minutes left.",
         "The pasta timer isn't running any more.",
+        "One of the pasta timers isn't running any more, so I left them as they are.",
         UNCLEAR,
         RANGE,
         "Okay, I left them as they are.",
@@ -1825,6 +1826,78 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
       expect(followUps.binding()?.timerId).toBe(named(mgr, "eggs")?.id);
       expectMatched(await say("stop"));
       expect(followUps.isLive()).toBe(false);
+    });
+
+    it("a status keeps the binding only when it was about the bound timer alone", async () => {
+      {
+        // Asked about another timer: a bare edit after it changes nothing.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        expect(followUps.binding()?.timerId).toBe(named(mgr, "pasta")?.id);
+        expect(expectMatched(await say("how long is left on the tea timer")).reply).toBe(
+          "20 minutes left on the tea timer.",
+        );
+        expect(followUps.isLive()).toBe(false);
+        const before = mgr.listActive();
+        expect((await say("make that five")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+      }
+      {
+        // A status that lists several was about no one timer.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        expect(expectMatched(await say("how long is left?")).reply).toBe(
+          "2 timers running — pasta: 10 minutes; tea: 20 minutes.",
+        );
+        expect(followUps.isLive()).toBe(false);
+        // Nor does the name of the bound timer, when another running timer has it too.
+        await say("set a 5 minute timer for pasta");
+        expect(followUps.binding()).not.toBeNull();
+        expectMatched(await say("how long is left on the pasta timer"));
+        expect(followUps.isLive()).toBe(false);
+        const before = mgr.listActive();
+        expect((await say("make that fifteen")).matched).toBe(false);
+        expect(mgr.listActive()).toEqual(before);
+      }
+      {
+        // About the bound timer alone, by its name or with no other running: the binding stays.
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        const pasta = named(mgr, "pasta");
+        const held = followUps.binding();
+        expectMatched(await say("how long is left on the pasta timer"));
+        expect(followUps.binding()).toEqual(held);
+        expect(expectMatched(await say("make that five")).reply).toBe(
+          "Changed the pasta timer to 5 minutes.",
+        );
+        expect(leftOn(mgr, pasta?.id)).toBe(5 * MINUTE);
+      }
+      {
+        const { mgr, followUps, say } = await editRig();
+        await say("set a 10 minute timer for pasta");
+        const held = followUps.binding();
+        expect(expectMatched(await say("how long is left?")).reply).toBe(
+          "10 minutes left on the pasta timer.",
+        );
+        expect(followUps.binding()).toEqual(held);
+        expect(followUps.binding()?.timerId).toBe(named(mgr, "pasta")?.id);
+      }
+      {
+        // Her open question stays through any status (R8): it names its own candidates.
+        const { followUps, say } = await editRig();
+        await say("set a 20 minute timer for tea");
+        await say("set a 10 minute timer for pasta");
+        await say("set a 30 minute timer for eggs");
+        expectMatched(await say("cancel the timer"));
+        const asked = followUps.question();
+        expect(asked).not.toBeNull();
+        expectMatched(await say("how long is left on the tea timer"));
+        expectMatched(await say("how long is left?"));
+        expect(followUps.question()).toEqual(asked);
+      }
     });
 
     it("a bound edit meets the lock screen as the explicit one does", async () => {
@@ -2076,7 +2149,18 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
     });
 
     it("neither leaves them", async () => {
-      for (const words of ["neither", "none of them", "leave them"]) {
+      const noThanks = [
+        "neither",
+        "none of them",
+        "leave them",
+        "leave it",
+        // A leading "no" or "nah" is how it is most often said.
+        "no, leave them",
+        "No, leave them.",
+        "no, neither",
+        "nah, leave them",
+      ];
+      for (const words of noThanks) {
         const { mgr, followUps, say } = await editRig();
         await say("set a 10 minute timer for pasta");
         await say("set a 20 minute timer for tea");
@@ -2088,14 +2172,16 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
         expect(mgr.listActive(), words).toEqual(before);
         expect(followUps.isLive(), words).toBe(false);
       }
-      const { followUps, cancelBuild, cancelOrder, say } = watchScene();
-      expect(expectMatched(await say("stop watching")).reply).toBe(WHICH_WATCH);
-      const still = expectMatched(await say("neither"));
-      expect(still.ok).toBe(true);
-      expect(still.reply).toBe("Okay, I'm still watching them.");
-      expect(cancelBuild).not.toHaveBeenCalled();
-      expect(cancelOrder).not.toHaveBeenCalled();
-      expect(followUps.isLive()).toBe(false);
+      for (const words of noThanks) {
+        const { followUps, cancelBuild, cancelOrder, say } = watchScene();
+        expect(expectMatched(await say("stop watching")).reply).toBe(WHICH_WATCH);
+        const still = expectMatched(await say(words));
+        expect(still.ok, words).toBe(true);
+        expect(still.reply, words).toBe("Okay, I'm still watching them.");
+        expect(cancelBuild, words).not.toHaveBeenCalled();
+        expect(cancelOrder, words).not.toHaveBeenCalled();
+        expect(followUps.isLive(), words).toBe(false);
+      }
     });
 
     it("never mind stays a stop", async () => {
@@ -2133,13 +2219,32 @@ describe("fast voice timers: corrections, fractions, several timers and edits", 
         expect(mgr.listActive(), answer).toEqual(others);
       }
       {
-        // "pasta" fitted two, and one has fired: he may have meant that one, so nothing is guessed.
+        // "pasta" fitted two, and one has fired: he may have meant that one, so nothing is guessed,
+        // and the other pasta timer still runs, so the reply does not say the pasta timer stopped.
         const { mgr, clock, followUps, say } = await editRig();
         await say("set a 30 second timer for pasta");
         await say("set a 10 minute timer for pasta");
         await say("set a 20 minute timer for tea");
         expectMatched(await say("add 5 minutes to the timer"));
         clock.now += 31_000;
+        const others = mgr.listActive();
+        expect(others.map((t) => t.label)).toEqual(["pasta", "tea"]);
+        const res = expectMatched(await say("pasta"));
+        expect(res.ok).toBe(false);
+        expect(res.reply).toBe(
+          "One of the pasta timers isn't running any more, so I left them as they are.",
+        );
+        expect(mgr.listActive()).toEqual(others);
+        expect(followUps.isLive()).toBe(false);
+      }
+      {
+        // Both pasta timers fired: then neither is running, and that is what she says.
+        const { mgr, clock, followUps, say } = await editRig();
+        await say("set a 30 second timer for pasta");
+        await say("set a 40 second timer for pasta");
+        await say("set a 20 minute timer for tea");
+        expectMatched(await say("cancel the timer"));
+        clock.now += 41_000;
         const others = mgr.listActive();
         const res = expectMatched(await say("pasta"));
         expect(res.ok).toBe(false);

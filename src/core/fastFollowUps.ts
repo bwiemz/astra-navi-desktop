@@ -177,8 +177,9 @@ export class FastFollowUps {
   /**
    * Updates the memory once a matched command's outcome is known. A "which one?" that names timers
    * or watches to choose from is held as the open question. A set of one timer, an extend or a
-   * change (bound, answered or neither) binds to that timer and renews the window. A timer status
-   * or a watch list leaves it. A bound edit she refused leaves it exactly as it was, unless its
+   * change (bound, answered or neither) binds to that timer and renews the window. A watch list
+   * leaves it, and so does a timer status, except that a binding stays only when the status was
+   * about the bound timer alone. A bound edit she refused leaves it exactly as it was, unless its
    * timer is gone. An answer spends the question whatever came of it. Anything else clears it.
    * A dry run changes nothing.
    */
@@ -197,10 +198,16 @@ export class FastFollowUps {
       return;
     }
     if (reading?.answer !== true) {
-      const looksOnly =
-        (parsed.kind === "timer" && parsed.subcommand === "status") ||
-        (parsed.kind === "watch" && parsed.subcommand === "list");
-      if (looksOnly) return;
+      if (parsed.kind === "watch" && parsed.subcommand === "list") return;
+      if (parsed.kind === "timer" && parsed.subcommand === "status") {
+        // An open question stays: an answer is read only against her candidates. A binding stays
+        // only if he asked about its timer, or a bare edit next would change one he did not mean.
+        const binding = this.binding();
+        if (binding !== null && !aboutBoundAlone(binding, parsed.labelQuery, result.activeTimers)) {
+          this.clear();
+        }
+        return;
+      }
       if (reading !== null && !result.ok) {
         if (reading.gone === true) this.clear();
         return;
@@ -228,6 +235,8 @@ const FIRM_MARKER_RE = /\b(?:make (?:that|it)|change (?:it|that) to)\b/;
 const TAIL_RE = /(?:[\s,]+(instead))?(?:[\s,]+(?:please|thanks|thank you))?$/;
 /** "a minute", "one minute": also how a pause is said ("no, one minute"). */
 const PAUSE_MINUTE_RE = /^(?:a|an|one|1) (?:minute|min)$/;
+/** A bare one, no unit said, or one more: "No one.", "Actually, one more" answer someone else. */
+const BARE_ONE_RE = /^(?:one|1)(?: more)?$/;
 
 /**
  * What follows an edit marker, when the words carry one: "fifteen" from "make that fifteen",
@@ -248,14 +257,31 @@ function editOf(words: string): { value: string; firm: boolean } | null {
 /**
  * "Actually, one sec", "no, a minute": a pause, not a new length, so it never binds. A second is
  * never a sensible edit after any marker; a minute binds only behind a firm marker ("make that
- * one minute", "change it to a minute", "a minute instead").
+ * one minute", "change it to a minute", "a minute instead"). So does a bare one or one more:
+ * "No one." and "Actually, one more" behind only "no" or "actually" never bind.
  */
 function isHoldOn(
   edit: { value: string; firm: boolean },
   time: NonNullable<ReturnType<typeof readTimeValue>>,
 ): boolean {
   if ("unclear" in time) return false;
-  return time.ms === 1_000 || (!edit.firm && PAUSE_MINUTE_RE.test(edit.value));
+  if (time.ms === 1_000) return true;
+  return !edit.firm && (PAUSE_MINUTE_RE.test(edit.value) || BARE_ONE_RE.test(edit.value));
+}
+
+/**
+ * Whether a timer status was about the bound timer alone: the name it gave fits that timer and no
+ * other running one (the `timersNamed` rule the status itself uses), or it gave none while that
+ * timer is the only one running.
+ */
+function aboutBoundAlone(
+  binding: TimerBinding,
+  labelQuery: string | null,
+  active: readonly ActiveVoiceTimer[] = [],
+): boolean {
+  const covered = labelQuery?.trim() ? timersNamed(active, labelQuery) : active;
+  const [only] = covered;
+  return covered.length === 1 && only?.id === binding.timerId;
 }
 
 /** What a bare number is read against: the amount added after an extend, else the timer's length. */
@@ -413,8 +439,12 @@ const ANSWER_LEAD_RE = /^the\s+/;
 const TIMER_ANSWER_TAIL_RE = /(?:\s+(?:one|timer|please))+$/;
 /** The same for a watch, where "the Orbit build" names Orbit, as "stop watching" reads it. */
 const WATCH_ANSWER_TAIL_RE = /(?:\s+(?:one|build|project|please))+$/;
-/** "Neither", "none of them", "leave them", "leave it": keep them all as they are. */
-const NEITHER_RE = /^(?:(?:neither|none)(?: of them)?|leave (?:them|it)(?: alone| be)?)$/;
+/**
+ * "Neither", "none of them", "leave them", "leave it": keep them all as they are. A leading "no"
+ * or "nah" ("no, leave them") changes nothing either.
+ */
+const NEITHER_RE =
+  /^(?:(?:no|nah) )?(?:(?:neither|none)(?: of them)?|leave (?:them|it)(?: alone| be)?)$/;
 /** "Both", "all of them": every candidate, which only a cancel takes. */
 const ALL_OF_THEM_RE = /^(?:both|all)(?: of them)?$/;
 const ORDINALS: ReadonlyMap<string, number> = new Map([
@@ -511,12 +541,16 @@ function timerAnswerReading(
   if (!only) return null;
   if (fits.length === 1) return finishReading(command, only, timers);
   // Several fit (two pasta timers): ask again among those still running. When fewer than two
-  // still run, one he may have meant is gone: say so and change nothing rather than guess.
+  // still run, one he may have meant is gone: say so and change nothing rather than guess. While
+  // one of them runs, "the pasta timer isn't running" would be false, so the reply says "one of".
   const active = timers.listActive();
   const running = fits.flatMap((c) => active.filter((t) => t.id === c.id));
   if (running.length < 2) {
     const gone = fits.find((c) => !running.some((t) => t.id === c.id)) ?? only;
-    return goneReading(askedParsed(command, gone.label), gone.label);
+    const parsed = askedParsed(command, gone.label);
+    if (running.length === 0) return goneReading(parsed, gone.label);
+    const reply = `One of the ${gone.label} timers isn't running any more, so I left them as they are.`;
+    return { parsed, plan: { action: "decline", reply }, unit: null, gone: true };
   }
   return {
     parsed: askedParsed(command, words),

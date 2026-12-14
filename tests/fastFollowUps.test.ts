@@ -228,6 +228,12 @@ describe("FastFollowUps.read", () => {
       "make it a second",
       "um, no, 1 minute",
       "no, a moment",
+      // A bare one, or one more, behind only "no" or "actually" is how people answer each other.
+      "No one.",
+      "Actually, one.",
+      "no, one more",
+      "um, no, 1",
+      "actually, 1 more",
     ]) {
       expect(memory.read(words, timers), words).toBeNull();
     }
@@ -237,6 +243,7 @@ describe("FastFollowUps.read", () => {
       ["a minute instead", 60_000],
       ["actually, two minutes", 120_000],
       ["no, 20", 1_200_000],
+      ["make that one", 60_000],
     ];
     for (const [words, durationMs] of binds) {
       expect(memory.read(words, timers)?.plan, words).toEqual({
@@ -246,6 +253,13 @@ describe("FastFollowUps.read", () => {
         durationMs,
       });
     }
+    expect(memory.read("make it one more", timers)?.plan).toEqual({
+      action: "extend",
+      timerId: id,
+      label: "pasta",
+      addMs: 60_000,
+      remainingMs: 660_000,
+    });
   });
 
   it("reads an answer to her question by id, and changes nothing", async () => {
