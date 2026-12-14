@@ -114,6 +114,28 @@ export const CompiledSkillSchema = z.object({
   version: z.number().int().min(1).optional(),
   preChecks: z.array(z.record(z.string(), z.unknown())).optional(),
   revisions: z.array(SkillRevisionSchema).optional(),
+  wasiTarget: z.enum(["wasi-0.2", "wasi-0.3"]).optional(),
+  wasiComponentSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  generation: z.number().int().min(1).optional(),
+  sourceOrigin: z
+    .enum(["local_verified_trajectory", "external_import", "web_scraped", "third_party_raw"])
+    .optional(),
+  signatureEnvelope: z
+    .object({
+      algorithm: z.literal("ed25519"),
+      keyId: z.string().min(1).max(120),
+      publicKeyFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/),
+      skillId: z.string().min(1).max(120),
+      version: z.number().int().min(1),
+      generation: z.number().int().min(1),
+      skillDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      wasiTarget: z.literal("wasi-0.3"),
+      wasiComponentSha256: z.string().regex(/^[a-f0-9]{64}$/),
+      canaryDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      signedAt: z.string().min(1),
+      signatureBase64: z.string().min(16).max(512),
+    })
+    .optional(),
 });
 export type CompiledSkill = z.infer<typeof CompiledSkillSchema>;
 
@@ -1013,6 +1035,51 @@ export class CompiledSkillStore {
     }
     await this.persist();
     return { promoted: true, skill: structuredClone(skill), report };
+  }
+
+  /** Attaches signed WASI 0.3 generation metadata to an admitted compiled skill and persists durably. */
+  async attachSignedGeneration(
+    id: string,
+    meta: {
+      wasiTarget: "wasi-0.2" | "wasi-0.3";
+      wasiComponentSha256: string;
+      generation: number;
+      signatureEnvelope: NonNullable<CompiledSkill["signatureEnvelope"]>;
+      sourceOrigin?: CompiledSkill["sourceOrigin"];
+    },
+  ): Promise<CompiledSkill> {
+    const skill = this.skills.find((s) => s.id === id);
+    if (!skill) throw new Error(`Unknown compiled skill "${id}".`);
+    skill.wasiTarget = meta.wasiTarget;
+    skill.wasiComponentSha256 = meta.wasiComponentSha256;
+    skill.generation = meta.generation;
+    skill.signatureEnvelope = structuredClone(meta.signatureEnvelope);
+    if (meta.sourceOrigin) skill.sourceOrigin = meta.sourceOrigin;
+    skill.updatedAt = this.now().toISOString();
+    await this.persist();
+    return structuredClone(skill);
+  }
+
+  /**
+   * Atomically restores a previously signed, verified `CompiledSkill` generation snapshot
+   * during 1-click evolution rollback without allowing untainted-bypass mutations.
+   */
+  async restoreSignedSnapshot(snapshot: CompiledSkill): Promise<CompiledSkill> {
+    const parsed = CompiledSkillSchema.parse(snapshot);
+    assertSkillContentsClean(parsed);
+    const restored: CompiledSkill = {
+      ...structuredClone(parsed),
+      updatedAt: this.now().toISOString(),
+      driftReason: null,
+    };
+    const idx = this.skills.findIndex((s) => s.id === restored.id);
+    if (idx >= 0) {
+      this.skills[idx] = restored;
+    } else {
+      this.skills.push(restored);
+    }
+    await this.persist();
+    return structuredClone(restored);
   }
 
   /** Revokes a compiled skill so it cannot be executed until rebuilt. */
