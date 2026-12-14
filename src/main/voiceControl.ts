@@ -72,6 +72,7 @@ import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { Speaker } from "../core/voice/speaker.ts";
+import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
 import { herFullName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
@@ -2243,8 +2244,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // Every segment ends with one, and its text is complete: its last sentence is spoken
         // now, not left waiting for idle. It counts as unspoken only when text remained.
         if (speakThisReply) {
-          // A reply that was only a block says so on its own speech, before `end()` flushes it.
-          if (speaker?.writtenLineDue()) speaker.pushWrittenOutLine();
+          // A reply that was only a block says so on its own speech, before `end()` flushes it,
+          // in her language and voice, as her voice sample is.
+          if (speaker?.writtenLineDue()) {
+            speaker.pushWrittenOutLine(
+              writtenOutLineFor(
+                deps.config.value.language,
+                deps.config.value.character.displayName,
+                deps.config.value.character.speakInThirdPerson,
+              ),
+            );
+          }
           speaker?.end();
         }
         speaker?.endReply();

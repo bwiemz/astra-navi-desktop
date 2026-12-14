@@ -26,8 +26,31 @@ export function stripProsodyMarkers(text: string): string {
     .trim();
 }
 
-/** The sentence she says when exact text was shown and not spoken. */
-export const WRITTEN_OUT_LINE = "I've written it out for you.";
+/**
+ * The sentence she says when exact text was shown and not spoken, in her language, by her name
+ * when she speaks of herself in the third person. It never mentions the screen.
+ */
+export function writtenOutLineFor(
+  language: LanguageCode,
+  displayName: string,
+  speakInThirdPerson: boolean,
+): string {
+  const shortName = displayName.trim() || "Astra";
+  const isAstra = shortName === "Astra" || shortName === "Astra Navi";
+  if (language === "ja") {
+    return speakInThirdPerson
+      ? `${isAstra ? "アストラ" : shortName}が書いておいたよ。`
+      : "書いておいたよ。";
+  }
+  if (language === "zh") {
+    return speakInThirdPerson
+      ? `${isAstra ? "阿斯特拉" : shortName}已经写出来了。`
+      : "我已经写出来了。";
+  }
+  return speakInThirdPerson
+    ? `${isAstra ? "Astra" : shortName} has written it out for you.`
+    : "I've written it out for you.";
+}
 
 const FENCE_RE = /```(?:[\w+#.-]*\n)?([\s\S]*?)(?:```|$)/g;
 

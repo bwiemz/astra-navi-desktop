@@ -5,6 +5,7 @@ import {
   SentenceSplitter,
   spokenLocation,
   splitCodeBlocks,
+  writtenOutLineFor,
 } from "../src/core/voice/speechText.ts";
 
 describe("cleanForSpeech", () => {
@@ -212,5 +213,32 @@ describe("readExactly is final", () => {
   it.each(EXACT_SAMPLES)("speech cleans nothing more out of the read-out of %s", (sample) => {
     const said = readExactly(sample).replace(/\s+/g, " ").trim();
     expect(cleanForSpeech(readExactly(sample)).replace(/\s+/g, " ").trim()).toBe(said);
+  });
+});
+
+describe("writtenOutLineFor", () => {
+  it("follows her language, name and voice perspective", () => {
+    expect(writtenOutLineFor("en", "", true)).toBe("Astra has written it out for you.");
+    expect(writtenOutLineFor("en", "Astra Navi", true)).toBe("Astra has written it out for you.");
+    expect(writtenOutLineFor("en", " Nova ", true)).toBe("Nova has written it out for you.");
+    expect(writtenOutLineFor("en", "Nova", false)).toBe("I've written it out for you.");
+    expect(writtenOutLineFor("ja", "", true)).toBe("アストラが書いておいたよ。");
+    expect(writtenOutLineFor("ja", "Astra Navi", true)).toBe("アストラが書いておいたよ。");
+    expect(writtenOutLineFor("ja", "Nova", true)).toBe("Novaが書いておいたよ。");
+    expect(writtenOutLineFor("ja", "Nova", false)).toBe("書いておいたよ。");
+    expect(writtenOutLineFor("zh", "", true)).toBe("阿斯特拉已经写出来了。");
+    expect(writtenOutLineFor("zh", "Astra", true)).toBe("阿斯特拉已经写出来了。");
+    expect(writtenOutLineFor("zh", "Nova", true)).toBe("Nova已经写出来了。");
+    expect(writtenOutLineFor("zh", "Nova", false)).toBe("我已经写出来了。");
+  });
+
+  it("never mentions the screen", () => {
+    for (const language of ["en", "ja", "zh"] as const) {
+      for (const name of ["", "Astra Navi", "Nova"]) {
+        for (const thirdPerson of [true, false]) {
+          expect(writtenOutLineFor(language, name, thirdPerson)).not.toMatch(/screen|画面|屏幕/i);
+        }
+      }
+    }
   });
 });

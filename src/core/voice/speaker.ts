@@ -12,11 +12,11 @@ import type { LanguageCode } from "../languages.ts";
 import type { ProsodyHints, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
 import {
+  cleanForSpeech,
   DualLanguageSegmenter,
   parseProsodyScript,
   SentenceSplitter,
   splitCodeBlocks,
-  WRITTEN_OUT_LINE,
   type DualLanguageConfig,
   type DualLanguageSubtitlePair,
 } from "./speechText.ts";
@@ -328,15 +328,16 @@ export class Speaker {
   writtenLineDue(): boolean {
     if (this.currentReply === null) return false;
     const { outside, blocks } = splitCodeBlocks(this.replyText);
-    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(outside);
+    // Judged as the splitter speaks it: a lone "[sigh]" or mood tag outside the block says nothing.
+    return blocks.length > 0 && !/[\p{L}\p{N}]/u.test(cleanForSpeech(outside));
   }
 
   /**
-   * Queues the fixed "written out" line on the reply's own speech. Call it before `end()`. A fence
-   * the reply left open is closed first: the splitter drops fence-less text while inside one.
+   * Queues the fixed "written out" `line` on the reply's own speech. Call it before `end()`. A
+   * fence the reply left open is closed first: the splitter drops fence-less text while inside one.
    */
-  pushWrittenOutLine(): void {
-    this.push(this.splitter.insideBlock ? `\n\`\`\`\n${WRITTEN_OUT_LINE}` : ` ${WRITTEN_OUT_LINE}`);
+  pushWrittenOutLine(line: string): void {
+    this.push(this.splitter.insideBlock ? `\n\`\`\`\n${line}` : ` ${line}`);
   }
 
   /** Tells `onUnspoken` about this reply, once. */

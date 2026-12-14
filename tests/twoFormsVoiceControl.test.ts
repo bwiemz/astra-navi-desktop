@@ -1,7 +1,7 @@
 /**
  * Two output forms on the desktop voice (8B-3a). Exact text in her reply is shown in a block and
- * not spoken: a spoken reply that was only a block says "I've written it out for you." on its own
- * speech instead. "Read me the exact command" is answered here, without the brain, by reading the
+ * not spoken: a spoken reply that was only a block says "Astra has written it out for you." (in her
+ * language and voice) on its own speech instead. "Read me the exact command" is answered here, without the brain, by reading the
  * latest reply's block word for word.
  */
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,7 +16,6 @@ import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";
 import { readBackAsk } from "../src/core/voice/readBack.ts";
 import type { Speaker } from "../src/core/voice/speaker.ts";
-import { WRITTEN_OUT_LINE } from "../src/core/voice/speechText.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
 import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult, VoiceEvent } from "../src/shared/ipc.ts";
@@ -30,6 +29,8 @@ const WAIT = { timeout: 4_000 };
 
 /** A reply that is only a block: nothing of it is read aloud. */
 const BLOCK_ONLY = "```\nx\n```";
+/** What the default Astra says for a block-only reply: by name, in English. */
+const WRITTEN_OUT = "Astra has written it out for you.";
 const S1 = "The kettle is on.";
 const S2 = "The tea will be ready soon.";
 const S3 = "Your cup is on the desk.";
@@ -74,6 +75,10 @@ interface VoiceOptions {
   isScreenLocked?: () => boolean;
   /** When she speaks her replies; every reply by default. */
   speak?: Config["voice"]["speak"];
+  /** Her language; English by default. */
+  language?: Config["language"];
+  /** Who she is; the default Astra when absent. */
+  character?: Partial<Config["character"]>;
 }
 
 interface TwoFormsVoice {
@@ -116,6 +121,10 @@ async function twoFormsVoice(options: VoiceOptions = {}): Promise<TwoFormsVoice>
       alwaysListening: false,
       speak: options.speak ?? "always",
     },
+    ...(options.language ? { language: options.language } : {}),
+    ...(options.character
+      ? { character: { ...config.value.character, ...options.character } }
+      : {}),
   });
   // Noon, so no late-night prosody depends on when the test runs.
   let nowAt = new Date(2026, 11, 14, 12, 0, 0).getTime();
@@ -250,7 +259,7 @@ function replies(v: TwoFormsVoice, id: string, text: string): void {
 async function blockReply(v: TwoFormsVoice, id: string): Promise<void> {
   const mark = v.events.length;
   replies(v, id, BLOCK_ONLY);
-  await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+  await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual([WRITTEN_OUT]), WAIT);
 }
 
 /** He talks over her and the brain holds her work: her speech pauses. */
@@ -323,7 +332,70 @@ describe("a block-only spoken reply says it was written out", () => {
         end.mock.invocationCallOrder[0] ?? 0,
       );
       expect(say).not.toHaveBeenCalled();
-      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT]), WAIT);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "the default Astra says it by name",
+    async () => {
+      const v = await twoFormsVoice();
+      const pushLine = vi.spyOn(v.speaker, "pushWrittenOutLine");
+
+      replies(v, "r1", BLOCK_ONLY);
+
+      expect(pushLine).toHaveBeenCalledWith("Astra has written it out for you.");
+      await vi.waitFor(
+        () => expect(spokenSince(v, 0)).toEqual(["Astra has written it out for you."]),
+        WAIT,
+      );
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "the line follows her language and voice perspective",
+    async () => {
+      const ja = await twoFormsVoice({ language: "ja" });
+      const jaLine = vi.spyOn(ja.speaker, "pushWrittenOutLine");
+      replies(ja, "r1", BLOCK_ONLY);
+      expect(jaLine).toHaveBeenCalledWith("アストラが書いておいたよ。");
+
+      const firstPerson = await twoFormsVoice({
+        character: { displayName: "Nova", speakInThirdPerson: false },
+      });
+      const firstLine = vi.spyOn(firstPerson.speaker, "pushWrittenOutLine");
+      replies(firstPerson, "r1", BLOCK_ONLY);
+      expect(firstLine).toHaveBeenCalledWith("I've written it out for you.");
+      await vi.waitFor(
+        () => expect(spokenSince(firstPerson, 0)).toEqual(["I've written it out for you."]),
+        WAIT,
+      );
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "prose after a block is spoken, with no written-out line, and the block is read on asking",
+    async () => {
+      const v = await twoFormsVoice();
+      const pushLine = vi.spyOn(v.speaker, "pushWrittenOutLine");
+
+      replies(v, "r1", "Run this:\n```\nnpm test\n```\nThen restart.");
+
+      await vi.waitFor(
+        () => expect(spokenSince(v, 0)).toEqual(["Run this:", "Then restart."]),
+        WAIT,
+      );
+      await vi.waitFor(() => expect(v.speaker.quiet).toBe(true), WAIT);
+      expect(pushLine).not.toHaveBeenCalled();
+      expect(spokenSince(v, 0)).not.toContain(WRITTEN_OUT);
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["npm test"]), WAIT);
     },
     testLimit(20_000),
   );
@@ -335,7 +407,7 @@ describe("a block-only spoken reply says it was written out", () => {
 
       replies(v, "r1", "```\nnpm test");
 
-      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+      await vi.waitFor(() => expect(spokenSince(v, 0)).toEqual([WRITTEN_OUT]), WAIT);
     },
     testLimit(20_000),
   );
@@ -356,7 +428,7 @@ describe("a block-only spoken reply says it was written out", () => {
       await flush();
 
       expect(spokenSince(v, mark)).toEqual([]);
-      expect(spokenSince(v, 0)).not.toContain(WRITTEN_OUT_LINE);
+      expect(spokenSince(v, 0)).not.toContain(WRITTEN_OUT);
     },
     testLimit(20_000),
   );
@@ -377,7 +449,7 @@ describe("a block-only spoken reply says it was written out", () => {
 
       held.listener.options.onEndedWithoutWords?.();
       expect(held.holdLog).toEqual(["hold", "release(no-words)"]);
-      await vi.waitFor(() => expect(spokenSince(held, heldMark)).toEqual([WRITTEN_OUT_LINE]), WAIT);
+      await vi.waitFor(() => expect(spokenSince(held, heldMark)).toEqual([WRITTEN_OUT]), WAIT);
       expect(unspoken(held)).toEqual(["r1"]);
 
       // Discarded: the hold ends with the link, and the line goes with what she had to say.

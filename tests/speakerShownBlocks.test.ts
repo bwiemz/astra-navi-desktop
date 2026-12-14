@@ -5,10 +5,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
-import { readExactly, WRITTEN_OUT_LINE } from "../src/core/voice/speechText.ts";
+import { readExactly } from "../src/core/voice/speechText.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const WAIT = { timeout: 4_000 };
+/** The line the controller hands in; the speaker says whatever it is given. */
+const LINE = "Astra has written it out for you.";
 
 function rig(): { speaker: Speaker; synthesized: string[]; unspoken: string[] } {
   const synthesized: string[] = [];
@@ -126,20 +128,55 @@ describe("the written-out line", () => {
     expect(r.speaker.writtenLineDue()).toBe(false);
   });
 
+  it("is due when what is outside the block has nothing speech would say", () => {
+    const r = rig();
+    r.speaker.beginReply("r1");
+    r.speaker.push("[sigh]\n```\nx\n```");
+    expect(r.speaker.writtenLineDue()).toBe(true);
+
+    r.speaker.beginReply("r2");
+    r.speaker.push("[[happy]] 🎉\n```\nx\n```");
+    expect(r.speaker.writtenLineDue()).toBe(true);
+
+    r.speaker.beginReply("r3");
+    r.speaker.push("[sigh] Here.\n```\nx\n```");
+    expect(r.speaker.writtenLineDue()).toBe(false);
+  });
+
   it.each([
     ["an unclosed fence", "```\nnpm test"],
     ["a closed fence", "```\nx\n```"],
-  ])("is spoken after %s, and the block is not", async (_name, text) => {
-    const r = rig();
-    r.speaker.beginReply("r5");
-    r.speaker.push(text);
-    r.speaker.pushWrittenOutLine();
-    r.speaker.end();
-    r.speaker.endReply();
-    await vi.waitFor(() => expect(r.synthesized).toEqual([WRITTEN_OUT_LINE]), WAIT);
-    await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
-    expect(r.synthesized).toEqual([WRITTEN_OUT_LINE]);
-  });
+  ])(
+    "is spoken after %s, and the block is not",
+    async (_name, text) => {
+      const r = rig();
+      r.speaker.beginReply("r5");
+      r.speaker.push(text);
+      r.speaker.pushWrittenOutLine(LINE);
+      r.speaker.end();
+      r.speaker.endReply();
+      await vi.waitFor(() => expect(r.synthesized).toEqual([LINE]), WAIT);
+      await vi.waitFor(() => expect(r.speaker.quiet).toBe(true), WAIT);
+      expect(r.synthesized).toEqual([LINE]);
+    },
+    // Two waits for synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "is said in the words it is given",
+    async () => {
+      const r = rig();
+      r.speaker.beginReply("r6");
+      r.speaker.push("```\nnpm test\n```");
+      r.speaker.pushWrittenOutLine("アストラが書いておいたよ。");
+      r.speaker.end();
+      r.speaker.endReply();
+      await vi.waitFor(() => expect(r.synthesized).toEqual(["アストラが書いておいたよ。"]), WAIT);
+    },
+    // A wait for synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
 });
 
 describe("the exact reader through a real Speaker", () => {
