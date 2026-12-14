@@ -396,6 +396,8 @@ export const TOOLS = {
   browserTab: "browser_tab",
   summarizeLecture: "summarize_lecture",
   rlmPythonRepl: "rlm_python_repl",
+  spawnScout: "spawn_scout",
+  spawnIsolatedWorker: "spawn_isolated_worker",
 } as const;
 
 /**
@@ -416,6 +418,7 @@ export const LOCAL_ONLY_RESULT_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
   TOOLS.rlmPythonRepl,
+  TOOLS.spawnScout,
 ]);
 
 const ALWAYS_ALLOWED: ReadonlySet<string> = new Set([
@@ -457,6 +460,7 @@ const ONLY_LOOKS: ReadonlySet<string> = new Set([
   TOOLS.browserTab,
   TOOLS.summarizeLecture,
   TOOLS.rlmPythonRepl,
+  TOOLS.spawnScout,
 ]);
 
 /** The standing order the user was asked about for a keep_watch call, by its arguments object. */
@@ -2223,6 +2227,45 @@ async function evaluateRuleVerdict(
         return { ...verdict, sensitive: true, rememberable: false };
       }
       return verdict;
+    }
+    case TOOLS.spawnScout: {
+      if (effectiveContext.locked) {
+        return {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: "Vault is locked; read-only scouts cannot run until unlocked.",
+        };
+      }
+      return { decision: "allow" };
+    }
+    case TOOLS.spawnIsolatedWorker: {
+      const cmd = stringField(input, "command") ?? "";
+      const title = stringField(input, "title") ?? "Isolated worktree worker";
+      if (effectiveContext.away) {
+        throw new Error(
+          replaceInternalCaptain(
+            "Isolated write workers can only be started at the PC. Tell Captain to ask for it there.",
+            effectiveContext.userAddress,
+          ),
+        );
+      }
+      const actionPreview = buildActionPreview(TOOLS.runCommand, { command: cmd });
+      return {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason:
+          "Runs a mutating command inside an isolated git worktree (and bubblewrap sandbox on Linux when available). Changes stay off your main branch until you explicitly approve a local-console merge.",
+        actionPreview,
+        summary: {
+          title: `Run isolated worktree worker "${title.slice(0, 60)}"?`,
+          detail: cmd.slice(0, 300),
+          note: "Base branch stays untouched; merging requires explicit local-console approval.",
+          rawCommand: cmd,
+          actionPreview,
+        },
+      };
     }
     // Looking at the agenda is free, from another device too: it is the user's own day,
     // like their reminders. Putting something on her own list, or taking it off, is

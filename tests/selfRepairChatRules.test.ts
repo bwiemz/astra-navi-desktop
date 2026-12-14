@@ -498,9 +498,11 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
         true,
       ),
     );
-    expect(truthful).toEqual({ followUps: [], falseClaim: false });
+    // toMatchObject: the check also returns its epistemic decision record (main #127). An array
+    // still has to match exactly, so followUps is held to [].
+    expect(truthful).toMatchObject({ followUps: [], falseClaim: false });
     // Some other tool did the work: what it did is not this rule's to judge.
-    expect(await checkReply(finished("GitHub is fixed now.", false))).toEqual({
+    expect(await checkReply(finished("GitHub is fixed now.", false))).toMatchObject({
       followUps: [],
       falseClaim: false,
     });

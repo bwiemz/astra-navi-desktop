@@ -35,6 +35,12 @@ import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
 import { verifyMemoryWriteEntailment } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  extractMultilingualSleepInsightsFromTurn,
+  runLettaSleepTimeDistillation,
+  type SleepTimeDistillerFn,
+  type SleepTimeLanguage,
+} from "./sleepTimeDreaming.ts";
 import { unpackVector, type HerStore } from "./store.ts";
 
 /**
@@ -204,6 +210,17 @@ export interface DreamConflict {
   reason: string;
 }
 
+export interface DreamSleepTimeLesson {
+  journalId: string;
+  memoryId: string;
+  lessonId: string;
+  topic: string;
+  language: SleepTimeLanguage;
+  confidence: number;
+  sourceTurnAt: string;
+  sourcePassageSha256: string;
+}
+
 export interface DreamingRunDeps {
   window: DreamingWindowState;
   memory: MemoryStore;
@@ -220,6 +237,8 @@ export interface DreamingRunDeps {
   journal?: DreamingJournal;
   /** Optional precomputed vectors keyed by memory ID (falls back to SQLite `memory_vectors`). */
   vectors?: ReadonlyMap<string, Float32Array>;
+  /** Optional strictly local-only Letta Sleep-Time LLM distiller over clean owner turns. */
+  sleepTimeDistiller?: SleepTimeDistillerFn;
   dedupeThreshold?: number;
   /** Optional ACT-R activation archival threshold (default `-1.5`). */
   actrDecayThreshold?: number;
@@ -265,6 +284,10 @@ export interface DreamingReport {
   skippedTaintedTurns?: number;
   /** Dreaming 2.0 (`SA-4`): journal entry IDs written during this pass. */
   journalEntryIds?: string[];
+  /** Letta Sleep-Time Compute (H2.1b): multilingual (EN/JA/ZH) procedural lessons distilled from zero-taint turns. */
+  sleepTimeLessons?: DreamSleepTimeLesson[];
+  /** Letta Sleep-Time Compute (H2.1b): count of JA/ZH/EN multilingual semantic triples promoted. */
+  multilingualTriplesCount?: number;
 }
 
 function normalizeKey(text: string): string {
@@ -616,6 +639,23 @@ export function extractOwnerTriplesFromTurn(
     }
   }
 
+  // Letta Sleep-Time Compute (H2.1b): also extract JA/ZH/EN multilingual semantic triples.
+  const multilingual = extractMultilingualSleepInsightsFromTurn(turn, exclusionPolicy);
+  for (const mt of multilingual.triples) {
+    if (seen.has(mt.fingerprint)) continue;
+    seen.add(mt.fingerprint);
+    out.push({
+      subject: mt.subject,
+      field: mt.field,
+      value: mt.value,
+      text: mt.text,
+      kind: mt.kind,
+      confidence: mt.confidence,
+      sourceTurnAt: mt.sourceTurnAt,
+      fingerprint: mt.fingerprint,
+    });
+  }
+
   return out;
 }
 
@@ -682,6 +722,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
       closedLoopIds: [],
       skippedTaintedTurns: 0,
       journalEntryIds: [],
+      sleepTimeLessons: [],
+      multilingualTriplesCount: 0,
     };
   }
 
@@ -740,6 +782,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   const archivedByDecayIds: string[] = [];
   const closedLoopIds: string[] = [];
   const journalEntryIds: string[] = [];
+  const sleepTimeLessons: DreamSleepTimeLesson[] = [];
+  let multilingualTriplesCount = 0;
   let skippedTaintedTurns = 0;
   const exclusion = memory.getExclusionPolicy();
   const queueReview = (ids: readonly string[], code: ReviewCode): void => {
@@ -905,6 +949,159 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
         });
       } catch {
         // Policy / exclusion / poison contract rejected promotion: fail closed silently.
+      }
+    }
+  }
+
+  // Phase 1c (H2.1b Letta Sleep-Time Compute): strictly zero-taint multilingual (EN/JA/ZH)
+  // semantic + procedural troubleshooting/project lesson distillation during idle/AC/thermal-safe windows.
+  if (cleanOwnerTurns.length > 0) {
+    const sleepBatch = await runLettaSleepTimeDistillation({
+      turns: cleanOwnerTurns,
+      exclusionPolicy: exclusion,
+      sleepTimeDistiller: deps.sleepTimeDistiller,
+      localOnlyVerified:
+        deps.window.localOnly !== false && deps.window.inferenceLocalityLeavesMachine !== true,
+    });
+
+    for (const mt of sleepBatch.triples) {
+      if (mt.language !== "en") multilingualTriplesCount += 1;
+      if (
+        journal?.isTombstoned(mt.fingerprint) ||
+        journal?.isTombstoned(buildMemoryTextFingerprint(mt.text))
+      ) {
+        continue;
+      }
+      const existingActive = memory.all().filter((m) => isActiveMemory(m));
+      const dup = existingActive.some(
+        (m) =>
+          (normalizeEntity(m.subject ?? "") === mt.subject &&
+            normalizeField(m.field ?? "") === mt.field &&
+            normalizeKey(m.value ?? "") === normalizeKey(mt.value)) ||
+          normalizeKey(m.text) === normalizeKey(mt.text),
+      );
+      if (dup) continue;
+      const conflictingOwner = existingActive.some(
+        (m) =>
+          inferProvenanceClass(m) === "owner_direct" &&
+          normalizeEntity(m.subject ?? "") === mt.subject &&
+          normalizeField(m.field ?? "") === mt.field &&
+          m.value !== undefined &&
+          normalizeKey(m.value) !== normalizeKey(mt.value),
+      );
+      if (conflictingOwner) continue;
+      try {
+        const saved = await memory.save({
+          kind: mt.kind,
+          text: mt.text,
+          subject: mt.subject,
+          field: mt.field,
+          value: mt.value,
+          source: "learned",
+          provenanceClass: "agent_inferred",
+          sourceExcerpt: mt.sourcePassage,
+          tags: ["learned", "dreaming-triple", "sleep-time", `lang:${mt.language}`],
+          reason: `Distilled by Letta Sleep-Time Compute (${mt.language}, sha=${mt.sourcePassageSha256.slice(0, 10)})`,
+          validFrom: mt.sourceTurnAt || nowIso,
+          ingestedAt: nowIso,
+          autonomous: true,
+          enforcePoisonCheck: true,
+        });
+        promotedMemoryIds.add(saved.memory.id);
+        let jEntry: DreamingJournalEntry | null = null;
+        if (journal) {
+          jEntry = journal.record({
+            at: nowIso,
+            kind: "triple_backfill",
+            summary: `Sleep-Time (${mt.language}) (${mt.subject}, ${mt.field}, ${mt.value})`,
+            memoryId: saved.memory.id,
+            episodeId,
+            sourceTurnAt: mt.sourceTurnAt,
+            subject: mt.subject,
+            field: mt.field,
+            value: mt.value,
+            confidence: mt.confidence,
+            fingerprint: mt.fingerprint,
+            forgettable: true,
+            restorable: false,
+          });
+          journalEntryIds.push(jEntry.id);
+        }
+        promotedTriples.push({
+          journalId: jEntry?.id ?? `ep-${episodeId ?? 0}-${saved.memory.id}`,
+          memoryId: saved.memory.id,
+          episodeId,
+          subject: mt.subject,
+          field: mt.field,
+          confidence: mt.confidence,
+          sourceTurnAt: mt.sourceTurnAt,
+        });
+      } catch {
+        // Policy / exclusion / poison rejected: fail closed.
+      }
+    }
+
+    for (const lesson of sleepBatch.lessons) {
+      if (
+        journal?.isTombstoned(lesson.fingerprint) ||
+        journal?.isTombstoned(buildMemoryTextFingerprint(lesson.text))
+      ) {
+        continue;
+      }
+      const existingActive = memory.all().filter((m) => isActiveMemory(m));
+      if (existingActive.some((m) => normalizeKey(m.text) === normalizeKey(lesson.text))) {
+        continue;
+      }
+      try {
+        const saved = await memory.save({
+          kind: "fact",
+          text: lesson.text,
+          points: [`Problem: ${lesson.problemSummary}`, `Resolution: ${lesson.resolutionSteps}`],
+          subject: lesson.topic,
+          field: "procedural_lesson",
+          value: lesson.resolutionSteps.slice(0, 120),
+          source: "learned",
+          provenanceClass: "agent_inferred",
+          sourceExcerpt: lesson.sourcePassage,
+          tags: lesson.tags,
+          reason: `Letta Sleep-Time procedural lesson (${lesson.language}, sha=${lesson.sourcePassageSha256.slice(0, 10)})`,
+          validFrom: lesson.sourceTurnAt || nowIso,
+          ingestedAt: nowIso,
+          autonomous: true,
+          enforcePoisonCheck: true,
+        });
+        promotedMemoryIds.add(saved.memory.id);
+        let jEntry: DreamingJournalEntry | null = null;
+        if (journal) {
+          jEntry = journal.record({
+            at: nowIso,
+            kind: "triple_backfill",
+            summary: `Sleep-Time procedural lesson [${lesson.topic}] (${lesson.language})`,
+            memoryId: saved.memory.id,
+            episodeId,
+            sourceTurnAt: lesson.sourceTurnAt,
+            subject: lesson.topic,
+            field: "procedural_lesson",
+            value: lesson.resolutionSteps.slice(0, 120),
+            confidence: lesson.confidence,
+            fingerprint: lesson.fingerprint,
+            forgettable: true,
+            restorable: false,
+          });
+          journalEntryIds.push(jEntry.id);
+        }
+        sleepTimeLessons.push({
+          journalId: jEntry?.id ?? `ep-${episodeId ?? 0}-${saved.memory.id}`,
+          memoryId: saved.memory.id,
+          lessonId: lesson.id,
+          topic: lesson.topic,
+          language: lesson.language,
+          confidence: lesson.confidence,
+          sourceTurnAt: lesson.sourceTurnAt,
+          sourcePassageSha256: lesson.sourcePassageSha256,
+        });
+      } catch {
+        // Policy / exclusion / poison rejected: fail closed.
       }
     }
   }
@@ -1328,6 +1525,8 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
     closedLoopIds,
     skippedTaintedTurns,
     journalEntryIds,
+    sleepTimeLessons,
+    multilingualTriplesCount,
   };
 }
 

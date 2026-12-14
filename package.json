@@ -24,6 +24,7 @@
     "verify:plugins": "node scripts/sign-plugins.ts --verify",
     "chat": "node scripts/chat.ts",
     "eval": "node scripts/eval.ts",
+    "calibrate:conformal": "node scripts/calibrate-conformal.ts",
     "benchmark:catalog": "node scripts/benchmark-catalog.ts",
     "check:model-sizes": "node scripts/check-model-sizes.ts",
     "prompt-size": "node scripts/prompt-size.ts",

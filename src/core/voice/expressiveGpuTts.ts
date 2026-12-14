@@ -1424,3 +1424,308 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     return { ...next };
   }
 }
+
+// --- H1.4b Streaming Sentence-Incremental TTS Tier Selector ---------------
+
+export const CHATTERBOX_PARALINGUISTIC_TAGS = [
+  "[laughs]",
+  "[chuckle]",
+  "[sigh]",
+  "[gasp]",
+  "[cough]",
+] as const;
+
+export type ChatterboxParalinguisticTag = (typeof CHATTERBOX_PARALINGUISTIC_TAGS)[number];
+
+export type StreamingTtsProfileId = "kokoro-82m" | "qwen3-tts-0.6b" | "chatterbox-turbo";
+
+export interface StreamingTtsProfile {
+  readonly id: StreamingTtsProfileId;
+  readonly name: string;
+  readonly license: "Apache-2.0" | "MIT";
+  readonly device: "cpu" | "gpu";
+  readonly defaultTier: boolean;
+  readonly optInOnly: boolean;
+  readonly streamingSentenceIncremental: true;
+  readonly minVramGb: number;
+  readonly estimatedVramGb: number;
+  readonly minFreeVramGb: number;
+  readonly firstAudioTargetMs: number;
+  readonly supportsParalinguisticTags: boolean;
+  readonly paralinguisticTags: readonly ChatterboxParalinguisticTag[];
+  readonly notes: string;
+}
+
+/**
+ * Commercial-clean streaming sentence-incremental TTS tier catalog (`H1.4b` / `H2.3a`):
+ * - `kokoro-82m`: Apache-2.0 CPU 0-VRAM default (`~92 MB` RAM, zero VRAM pressure).
+ * - `qwen3-tts-0.6b`: Apache-2.0 `>= 16 GB` GPU / pinned-LAN expressive streaming TTS.
+ * - `chatterbox-turbo`: Opt-in MIT `0.35B–0.5B` expressive GPU TTS (`~2.5–3.5 GB` VRAM) with
+ *   paralinguistic tags (`[laughs]`, `[chuckle]`, `[sigh]`, `[gasp]`, `[cough]`), auto-yielding
+ *   to CPU `Kokoro-82M` on Game Mode, low headroom, or `16 GB` co-residency with the `9B` brain.
+ */
+export const STREAMING_TTS_PROFILES: Readonly<Record<StreamingTtsProfileId, StreamingTtsProfile>> =
+  Object.freeze({
+    "kokoro-82m": Object.freeze({
+      id: "kokoro-82m",
+      name: "Kokoro-82M ONNX (CPU 0-VRAM Default)",
+      license: "Apache-2.0",
+      device: "cpu",
+      defaultTier: true,
+      optInOnly: false,
+      streamingSentenceIncremental: true,
+      minVramGb: 0,
+      estimatedVramGb: 0,
+      minFreeVramGb: 0,
+      firstAudioTargetMs: 120,
+      supportsParalinguisticTags: false,
+      paralinguisticTags: [] as const,
+      notes: "Zero-VRAM CPU default; guaranteed zero VRAM cliff during gaming or 9B/27B inference.",
+    }),
+    "qwen3-tts-0.6b": Object.freeze({
+      id: "qwen3-tts-0.6b",
+      name: "Qwen3-TTS-12Hz-0.6B (Apache-2.0 Expressive GPU)",
+      license: "Apache-2.0",
+      device: "gpu",
+      defaultTier: false,
+      optInOnly: true,
+      streamingSentenceIncremental: true,
+      minVramGb: 16,
+      estimatedVramGb: 1.5,
+      minFreeVramGb: 2.0,
+      firstAudioTargetMs: 180,
+      supportsParalinguisticTags: false,
+      paralinguisticTags: [] as const,
+      notes: "Opt-in Apache-2.0 streaming GPU TTS for >= 16 GB local GPUs or pinned-mTLS LAN.",
+    }),
+    "chatterbox-turbo": Object.freeze({
+      id: "chatterbox-turbo",
+      name: "Chatterbox Turbo (MIT Opt-In Expressive GPU)",
+      license: "MIT",
+      device: "gpu",
+      defaultTier: false,
+      optInOnly: true,
+      streamingSentenceIncremental: true,
+      minVramGb: 16,
+      estimatedVramGb: 3.0,
+      minFreeVramGb: 4.0,
+      firstAudioTargetMs: 190,
+      supportsParalinguisticTags: true,
+      paralinguisticTags: CHATTERBOX_PARALINGUISTIC_TAGS,
+      notes:
+        "Opt-in MIT expressive GPU TTS with paralinguistic tags ([laughs], [chuckle], [sigh], [gasp], [cough]). Auto-yields to CPU Kokoro-82M when co-resident with 9B on <= 16 GB VRAM or under Game Mode.",
+    }),
+  });
+
+const PARALINGUISTIC_TAG_STRIP_RE = /\[(?:laughs|chuckle|sigh|gasp|cough)\]/gi;
+
+/**
+ * Strips paralinguistic stage tags (`[laughs]`, `[chuckle]`, `[sigh]`, `[gasp]`, `[cough]`)
+ * when synthesizing on a tier that does not interpret them natively, preventing literal readout.
+ */
+export function stripUnsupportedParalinguisticTags(
+  text: string,
+  profileId: StreamingTtsProfileId,
+): string {
+  const profile = STREAMING_TTS_PROFILES[profileId];
+  if (profile.supportsParalinguisticTags) return text;
+  return text
+    .replace(PARALINGUISTIC_TAG_STRIP_RE, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;!?])/g, "$1")
+    .trim();
+}
+
+export interface StreamingTtsTierSelectionOptions {
+  /** Requested streaming TTS tier (defaults to `"kokoro-82m"`). */
+  requestedProfile?: StreamingTtsProfileId;
+  /** Explicit user opt-in required for GPU TTS tiers (`qwen3-tts-0.6b` / `chatterbox-turbo`). */
+  userOptIn?: boolean;
+  /** Total local GPU VRAM in GiB (e.g. `8`, `12`, `16`, `24`, `32`). */
+  totalVramGb?: number;
+  /** Live free local GPU VRAM in GiB when available. */
+  freeVramGb?: number | null;
+  /** Parameter count (in B) of the active co-resident local LLM brain (e.g. `4`, `9`, `27`, `30`). */
+  coResidentBrainParamsB?: number;
+  /** Transport mode (`"local"` default; `"lan-pinned"` bypasses local VRAM pressure when verified). */
+  transport?: "local" | "lan-pinned";
+  /** True when pinned-mTLS LAN TTS endpoint has passed `validateExpressiveGpuTtsEndpoint`. */
+  lanPinnedVerified?: boolean;
+  /** True when fullscreen Game Mode is active (forces 0-VRAM CPU fallback). */
+  gameModeActive?: boolean;
+  /** True when Hands-Off / privacy lock is active (forces 0-VRAM local fallback). */
+  handsOff?: boolean;
+  /** True when device is offline (disables LAN GPU TTS). */
+  offline?: boolean;
+}
+
+export interface StreamingTtsTierSelectionResult {
+  selected: StreamingTtsProfile;
+  requested: StreamingTtsProfileId;
+  fellBackToCpu: boolean;
+  fallbackReason:
+    | "default-cpu"
+    | "opt-in-required"
+    | "game-mode"
+    | "hands-off"
+    | "offline-lan"
+    | "lan-pin-unverified"
+    | "insufficient-vram"
+    | "insufficient-free-vram"
+    | "vram-coresidency-kill-criterion"
+    | "none";
+  reason: string;
+}
+
+/**
+ * Deterministic streaming sentence-incremental TTS tier selector (`H1.4b` / `H2.3a`):
+ * - Always defaults to 0-VRAM CPU `Kokoro-82M`.
+ * - Enforces explicit opt-in, Game Mode yield, Hands-Off local-only lock, LAN pin checks,
+ *   and the H1.4 VRAM co-residency kill-criterion (never lets `Chatterbox Turbo` blow out
+ *   `16 GB` VRAM beside a co-resident `9B` brain, nor co-loads GPU TTS beside `30B` Thinker on `24 GB`).
+ */
+export function selectStreamingTtsTier(
+  options: StreamingTtsTierSelectionOptions = {},
+): StreamingTtsTierSelectionResult {
+  const requested: StreamingTtsProfileId =
+    options.requestedProfile && Object.hasOwn(STREAMING_TTS_PROFILES, options.requestedProfile)
+      ? options.requestedProfile
+      : "kokoro-82m";
+  const kokoro = STREAMING_TTS_PROFILES["kokoro-82m"];
+
+  if (requested === "kokoro-82m") {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: false,
+      fallbackReason: "default-cpu",
+      reason: "Using default 0-VRAM CPU Kokoro-82M streaming TTS.",
+    };
+  }
+
+  const target = STREAMING_TTS_PROFILES[requested];
+  if (options.userOptIn !== true) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "opt-in-required",
+      reason: `${target.name} is strictly opt-in; using 0-VRAM CPU Kokoro-82M.`,
+    };
+  }
+
+  if (options.handsOff === true) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "hands-off",
+      reason: "Hands-Off active; yielding expressive GPU TTS to local CPU Kokoro-82M.",
+    };
+  }
+
+  if (options.gameModeActive === true) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "game-mode",
+      reason: "Game Mode active; yielding GPU VRAM to game and using CPU Kokoro-82M.",
+    };
+  }
+
+  const transport = options.transport ?? "local";
+  if (transport === "lan-pinned") {
+    if (options.offline === true) {
+      return {
+        selected: kokoro,
+        requested,
+        fellBackToCpu: true,
+        fallbackReason: "offline-lan",
+        reason: "Device is offline; skipping pinned-LAN GPU TTS and using CPU Kokoro-82M.",
+      };
+    }
+    if (options.lanPinnedVerified !== true) {
+      return {
+        selected: kokoro,
+        requested,
+        fellBackToCpu: true,
+        fallbackReason: "lan-pin-unverified",
+        reason: "LAN GPU TTS requires a verified HTTPS DER SHA-256 certificate pin; using CPU Kokoro-82M.",
+      };
+    }
+    return {
+      selected: target,
+      requested,
+      fellBackToCpu: false,
+      fallbackReason: "none",
+      reason: `Approved pinned-LAN ${target.name} (${target.license}).`,
+    };
+  }
+
+  // Local GPU tier checks
+  const totalVramGb =
+    typeof options.totalVramGb === "number" && Number.isFinite(options.totalVramGb)
+      ? options.totalVramGb
+      : 0;
+  if (totalVramGb < target.minVramGb) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "insufficient-vram",
+      reason: `${target.name} requires >= ${target.minVramGb} GB VRAM (detected ${totalVramGb.toFixed(1)} GB); using CPU Kokoro-82M.`,
+    };
+  }
+
+  const brainB =
+    typeof options.coResidentBrainParamsB === "number" &&
+    Number.isFinite(options.coResidentBrainParamsB)
+      ? options.coResidentBrainParamsB
+      : 0;
+
+  // H1.4 kill-criterion: Chatterbox Turbo (~2.5-3.5 GB) co-resident with >= 9B brain on <= 16 GB VRAM
+  // risks OOM / paging; yield cleanly to 0-VRAM CPU Kokoro-82M.
+  if (requested === "chatterbox-turbo" && totalVramGb < 20 && brainB >= 9) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "vram-coresidency-kill-criterion",
+      reason: `Chatterbox Turbo (~${target.estimatedVramGb.toFixed(1)} GB VRAM) co-resident with ${brainB}B brain on ${totalVramGb.toFixed(1)} GB GPU violates VRAM safety budget; falling back to CPU Kokoro-82M.`,
+    };
+  }
+
+  // VO-8b / 24 GB kill-criterion: never co-load GPU TTS beside >= 27B / 30B Thinker on < 30 GB VRAM.
+  if (totalVramGb < 30 && brainB >= 27) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "vram-coresidency-kill-criterion",
+      reason: `Refused co-loading ${target.name} beside ${brainB}B brain on ${totalVramGb.toFixed(1)} GB GPU; falling back to 0-VRAM CPU Kokoro-82M.`,
+    };
+  }
+
+  if (
+    typeof options.freeVramGb === "number" &&
+    Number.isFinite(options.freeVramGb) &&
+    options.freeVramGb < target.minFreeVramGb
+  ) {
+    return {
+      selected: kokoro,
+      requested,
+      fellBackToCpu: true,
+      fallbackReason: "insufficient-free-vram",
+      reason: `Free VRAM (${options.freeVramGb.toFixed(2)} GB) is below ${target.minFreeVramGb.toFixed(1)} GB required by ${target.name}; using CPU Kokoro-82M.`,
+    };
+  }
+
+  return {
+    selected: target,
+    requested,
+    fellBackToCpu: false,
+    fallbackReason: "none",
+    reason: `Approved local ${target.name} (${target.license}, ${totalVramGb.toFixed(1)} GB VRAM).`,
+  };
+}

@@ -12,10 +12,11 @@ import {
   validateToolArguments,
 } from "./grammarGuard.ts";
 import { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS } from "./directHands.ts";
+import { ORCHESTRATION_HINTS, ORCHESTRATION_TOOLS } from "./orchestrationTools.ts";
 import { TOOLS } from "./permissions.ts";
 import { RLM_HINTS } from "./rlmPythonRepl.ts";
 
-export { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS };
+export { DIRECT_HAND_HINTS, DIRECT_HAND_TOOLS, ORCHESTRATION_HINTS, ORCHESTRATION_TOOLS };
 
 export {
   canonicalizeArgs,
@@ -395,6 +396,7 @@ export const HINTS: Readonly<Record<string, Hint>> = {
   },
   ...DIRECT_HAND_HINTS,
   ...RLM_HINTS,
+  ...ORCHESTRATION_HINTS,
 };
 
 const EXPLICIT_CALENDAR_RE = /\b(?:calendar|agenda)\b|カレンダー|予定表|日历|日程表/i;
