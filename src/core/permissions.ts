@@ -69,8 +69,10 @@ import {
 import { isGitControlPath, isInGitControlArea } from "./gitRepoSafety.ts";
 import { isNetworkPath, withLinkMemo } from "./pathIdentity.ts";
 import {
+  asksFor,
   BRAIN_RETRY_ASK,
   isBrainPart,
+  namedIn,
   namesBrain,
   REPAIR_AFTER_OUTSIDE_TEXT_ASK,
 } from "./selfRepair/chatControl.ts";
@@ -228,6 +230,11 @@ export interface PolicyContext {
    * else he did not type or say; left out, none. `repair_part` acts only on what these name (G24).
    */
   ownTurnWords?: string;
+  /**
+   * The words that name the `repair_part` part given, from the same lookup the tool makes; null
+   * when there is no such part (the tool refuses it). Left out, unknown: then nothing is skipped.
+   */
+  repairPartNames?: (part: string | null) => readonly string[] | null;
   /**
    * Files she may only change through their own tool (the Deck Log), even though they
    * sit in her folder. Otherwise writing the file directly would dodge that tool's check.
@@ -1819,12 +1826,21 @@ async function evaluateRuleVerdict(
     // put to him first, and never covered by a standing grant or "for this chat". Everything else
     // the tool refuses itself unless his own words name the part (`chatControl.ts`), so a question
     // is put only for a call that would then go ahead.
-    case TOOLS.repairPart:
-      if (
-        stringField(input, "action") === "retry" &&
-        isBrainPart(stringField(input, "part")) &&
-        namesBrain(effectiveContext.ownTurnWords ?? "")
-      ) {
+    case TOOLS.repairPart: {
+      const words = effectiveContext.ownTurnWords ?? "";
+      const action = stringField(input, "action") ?? "";
+      const part = stringField(input, "part");
+      // A call the tool refuses (his words name another part, or none, or ask for something else)
+      // is not put to him: his yes would change nothing. The tool checks the same words with the
+      // same lookup; when the lookup is not given, nothing is skipped.
+      const names = isBrainPart(part) ? null : effectiveContext.repairPartNames?.(part);
+      const refusedAnyway =
+        !asksFor(action, words) ||
+        (isBrainPart(part)
+          ? !namesBrain(words)
+          : names === null || (names !== undefined && !namedIn(words, names)));
+      if (refusedAnyway) return { decision: "allow" };
+      if (action === "retry" && isBrainPart(part)) {
         return { decision: "ask", sensitive: false, rememberable: false, reason: BRAIN_RETRY_ASK };
       }
       // Text from outside, read this conversation, could be what named the part and the action
@@ -1845,6 +1861,7 @@ async function evaluateRuleVerdict(
         };
       }
       return { decision: "allow" };
+    }
     case TOOLS.lookAtScreen:
       // Thinking back over what she saw while keeping watch takes no new picture; the
       // user allowed that seeing when they switched the watch on.

@@ -40,6 +40,7 @@ import {
 import { isAmbiguousClock, settleWhen, type ReminderStore } from "./reminders.ts";
 import {
   asksFor,
+  findPart,
   namedIn,
   type RepairChatControl,
   type RepairChatOutcome,
@@ -608,10 +609,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
               async (input) => {
                 const control = services.repairControl?.() ?? null;
                 if (control === null) return chatRepairReply({ kind: "host-down" }, input.part);
-                const given = (input.part ?? "").trim().toLowerCase();
-                const part = control
-                  .parts()
-                  .find((p) => p.label.toLowerCase() === given || p.key === given);
+                const part = findPart(control.parts(), input.part ?? null);
                 if (part === undefined) return chatRepairReply({ kind: "unknown" }, input.part);
                 // His own words for this request must name it and ask for this action: an event, a
                 // job's carry-on text, a web page, an MCP result or her own words read back never

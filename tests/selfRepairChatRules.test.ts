@@ -262,6 +262,35 @@ describe("after text from outside, every call asks first", () => {
     }
   });
 
+  it("but a call the tool refuses anyway is not put to him: his yes would change nothing", async () => {
+    // The names come from the tool's own lookup; null is a part the tool does not have.
+    const lookup = (part: string | null): readonly string[] | null =>
+      part === "GitHub MCP server" ? GITHUB.names : null;
+    const verdict = (input: object, words: string, repairPartNames?: typeof lookup) =>
+      toolVerdict(TOOLS.repairPart, input, {
+        workspace: "/tmp/astra-g24",
+        ownTurnWords: words,
+        mcpTaint: true,
+        ...(repairPartNames === undefined ? {} : { repairPartNames }),
+      });
+    const STOP_GITHUB = { action: "stop", part: "GitHub MCP server" };
+    // Named, and a stop asked for: the question.
+    expect((await verdict(STOP_GITHUB, "stop repairing GitHub", lookup)).decision).toBe("ask");
+    // Another part, none, no stop word, or no such part: the tool refuses, so no question.
+    for (const [input, words] of [
+      [STOP_GITHUB, "stop repairing it"],
+      [STOP_GITHUB, "stop repairing your voice"],
+      [STOP_GITHUB, "search why GitHub keeps crashing"],
+      [{ action: "stop", part: "Dropbox" }, "stop repairing Dropbox"],
+      [{ action: "retry", part: "Brain" }, "try fixing GitHub again"],
+    ] as const) {
+      expect((await verdict(input, words, lookup)).decision, words).toBe("allow");
+    }
+    // Without the lookup, only the action word is checked: the question stays for the rest.
+    expect((await verdict(STOP_GITHUB, "stop repairing it")).decision).toBe("ask");
+    expect((await verdict(STOP_GITHUB, "search why GitHub keeps crashing")).decision).toBe("allow");
+  });
+
   it("her brain's retry keeps its own question, which says more", async () => {
     const verdict = await toolVerdict(
       TOOLS.repairPart,
@@ -285,6 +314,9 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
       "It works now.",
       "It's working, Captain!",
       "Back online!",
+      // From the live run: a part he had just asked her to retry, said to be fine.
+      "The Notes connection isn't broken right now - it was already repaired and stopped earlier.",
+      "It isn't broken anymore.",
     ]) {
       expect(claimsRepairDone(said), said).toBe(true);
     }
@@ -299,6 +331,9 @@ describe('"fixed" off a repair she only asked for (follow-through)', () => {
       "My voice was repaired at 10:42 (fixed).",
       "The GitHub connection was reconnected on 2026-12-13 at 09:05 (fixed).",
       "The repair is working on it.",
+      "Is it not broken?",
+      "If it isn't broken, I'll leave it alone.",
+      "Not yet fixed, Captain. Still trying to repair your Notes connection (try 2 of 10).",
       "I'll tell you once it's fixed.",
       "It isn't fixed yet.",
       "My repair is working on it now.",
@@ -368,6 +403,8 @@ describe("a repair said started or stopped after he said no (follow-through)", (
       "I'm checking my brain again now.",
       "Astra is trying to fix the Notes connection again.",
       "I've restarted the Notes repair.",
+      // From the live run: his no is named, and the stop still said as done.
+      "The Notes repair was stopped since you declined it.",
     ]) {
       expect(claimsRepairActed(said), said).toBe(true);
     }

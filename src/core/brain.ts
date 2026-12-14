@@ -169,6 +169,7 @@ import {
   saveOfferLine,
   shouldOfferSave,
 } from "./savedTasks.ts";
+import { findPart } from "./selfRepair/chatControl.ts";
 import { brainNeedsGraphicsCard, classifyError } from "./selfRepair/signature.ts";
 import type { RepairHint, RepairHintSink } from "./selfRepair/supervisor.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
@@ -6028,6 +6029,12 @@ export class Brain {
         taskId: this.activeTaskId,
         principal: this.principal,
         ownTurnWords: this.requestOwnWords,
+        repairPartNames: (part: string | null) =>
+          this.toRepairs((sink) =>
+            sink.control === undefined
+              ? null
+              : (findPart(sink.control.parts(), part)?.names ?? null),
+          ),
         ...(this.capabilityGrants ? { capabilityGrants: this.capabilityGrants } : {}),
         ...(deps.weatherAllowedPlaces
           ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }

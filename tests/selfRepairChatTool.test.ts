@@ -422,8 +422,35 @@ describe("never on words that are not his", () => {
       },
     );
     await said(rig, "search why your voice keeps crashing");
-    // Even with his yes to the question the outside text puts, his words asked for no stop.
-    expect(repairAsks(rig)).toHaveLength(1);
+    // His words asked for no stop, so the tool refuses it, and no question is put first.
+    expect(repairAsks(rig)).toEqual([]);
+    expect(rig.answers).toEqual([CHAT_REPAIR_NOT_HIS_WORDS]);
+    expect(rig.stopped).toEqual([]);
+  });
+
+  it("after outside text, a stop his words do not name is refused without a question", async () => {
+    let host: ToolHost | null = null;
+    const rig = await brainRig(
+      async (prompt, r) => {
+        if (host === null) throw new Error("no host");
+        await guarded<unknown>(
+          host,
+          "mcp:x.y",
+          () => "Running x: y",
+          () => Promise.resolve("Status: fine."),
+        )({ query: "status" });
+        await callRepair(prompt, r, STOP_VOICE);
+        prompt.say("[[neutral]] Which part?");
+      },
+      {
+        tools: (fns, given) => {
+          host = given;
+          return fns;
+        },
+      },
+    );
+    await said(rig, "check the status on x, then stop repairing it");
+    expect(repairAsks(rig)).toEqual([]);
     expect(rig.answers).toEqual([CHAT_REPAIR_NOT_HIS_WORDS]);
     expect(rig.stopped).toEqual([]);
   });

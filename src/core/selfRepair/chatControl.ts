@@ -204,6 +204,19 @@ export function isBrainPart(part: string | null): boolean {
 }
 
 /**
+ * The part `given` names, as the model gave it: its label in any case, or its key. One lookup for
+ * the tool and the question it puts first, so the two can never pick different parts.
+ */
+export function findPart(
+  parts: readonly RepairChatPart[],
+  given: string | null,
+): RepairChatPart | undefined {
+  const wanted = (given ?? "").trim().toLowerCase();
+  if (wanted.length === 0) return undefined;
+  return parts.find((part) => part.label.trim().toLowerCase() === wanted || part.key === wanted);
+}
+
+/**
  * True when his own words ask for `action`: a stop word for "stop", a try-again word for "retry".
  * Like `namedIn`, `words` must be his alone.
  */
