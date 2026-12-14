@@ -1,0 +1,967 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Window } from "happy-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigSchema, type Config, type ConfigStore } from "../src/core/config.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
+import { buildToolReceiptsFromCalls } from "../src/core/runtimeTruth.ts";
+import { SharedAttention } from "../src/core/sharedAttention.ts";
+import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import type { VoiceBackend } from "../src/core/voice/backend.ts";
+import {
+  ExpressiveGpuTtsBackend,
+  resolveStreamingTtsProfile,
+} from "../src/core/voice/expressiveGpuTts.ts";
+import { createVoiceController, type TalkerBackchannelSnapshot } from "../src/main/voiceControl.ts";
+import type { BrainEvent, VoiceEvent } from "../src/shared/ipc.ts";
+
+vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+
+vi.mock("@babylonjs/core/Engines/engine", async () => {
+  const { NullEngine } = await import("@babylonjs/core/Engines/nullEngine");
+  class HeadlessTestEngine extends NullEngine {
+    override getDeltaTime(): number {
+      return 33;
+    }
+  }
+  return { Engine: HeadlessTestEngine };
+});
+
+vi.mock("babylon-mmd/esm/Loader/sdefInjector", () => ({
+  SdefInjector: { OverrideEngineCreateEffect: () => undefined },
+}));
+
+vi.mock("babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance", () => ({
+  GetMmdWasmInstance: () => Promise.reject(new Error("headless test: skip bullet wasm")),
+}));
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function makeSineWave(
+  sampleRate: number,
+  durationSec: number,
+  freqHz = 220,
+  amp = 0.25,
+): Float32Array {
+  const n = Math.max(1, Math.round(sampleRate * durationSec));
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    out[i] = Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * amp;
+  }
+  return out;
+}
+
+function makeConfigStore(
+  overrides: Partial<Config> = {},
+  voiceExtras: Record<string, unknown> = {},
+): ConfigStore {
+  const base = ConfigSchema.parse({});
+  let value: Config = {
+    ...base,
+    ...overrides,
+    voice: {
+      ...base.voice,
+      ...(overrides.voice ?? {}),
+      ...voiceExtras,
+    } as Config["voice"],
+  };
+  return {
+    get value() {
+      return value;
+    },
+    update: async (patch: Partial<Config>) => {
+      value = {
+        ...value,
+        ...patch,
+        voice: {
+          ...value.voice,
+          ...(patch.voice ?? {}),
+        },
+      };
+      return value;
+    },
+  } as unknown as ConfigStore;
+}
+
+function makeMockVoiceBackend(spokenTexts: string[] = []): VoiceBackend {
+  return {
+    kind: "onnx-cpu",
+    label: "Mock Kokoro-82M",
+    supports: () => true,
+    warm: async () => undefined,
+    synthesize: async (text: string) => {
+      spokenTexts.push(text);
+      return { samples: makeSineWave(16_000, 0.1, 320, 0.2), sampleRate: 16_000 };
+    },
+    async *synthesizeStream(text: string) {
+      spokenTexts.push(text);
+      yield {
+        chunkIndex: 0,
+        text,
+        samples: makeSineWave(16_000, 0.1, 320, 0.2),
+        sampleRate: 16_000,
+      };
+    },
+    rest: async () => undefined,
+    dispose: async () => undefined,
+  };
+}
+
+function makeGovernor(totalVramGb: number, freeVramGb = totalVramGb * 0.5): ResourceGovernor {
+  const gib = 1024 * 1024 * 1024;
+  const vramBudgetProfile =
+    totalVramGb >= 32
+      ? "32gb"
+      : totalVramGb >= 24
+        ? "24gb"
+        : totalVramGb >= 16
+          ? "16gb"
+          : totalVramGb >= 12
+            ? "12gb"
+            : "8gb";
+  return new ResourceGovernor({
+    vramBudgetProfile,
+    hardwareProfile: {
+      cpuThreads: 16,
+      totalRamBytes: 64 * gib,
+      freeRamBytes: 48 * gib,
+      gpus: [
+        {
+          name: `Test GPU ${totalVramGb}GB`,
+          vendor: "nvidia",
+          vramBytes: Math.round(totalVramGb * gib),
+          freeVramBytes: Math.round(freeVramGb * gib),
+          unified: false,
+        },
+      ],
+      totalVramBytes: Math.round(totalVramGb * gib),
+      freeVramBytes: Math.round(freeVramGb * gib),
+      unifiedMemory: false,
+    } as never,
+    freeVramBytes: async () => Math.round(freeVramGb * gib),
+  });
+}
+
+function buildGlbBuffer(jsonObj: Record<string, unknown>, binData: Uint8Array): Uint8Array {
+  const jsonBytes = Buffer.from(JSON.stringify(jsonObj), "utf8");
+  const jsonPaddedLen = Math.ceil(jsonBytes.length / 4) * 4;
+  const jsonChunk = Buffer.alloc(jsonPaddedLen, 0x20);
+  jsonBytes.copy(jsonChunk);
+
+  const binPaddedLen = Math.ceil(binData.byteLength / 4) * 4;
+  const binChunk = Buffer.alloc(binPaddedLen, 0x00);
+  Buffer.from(binData).copy(binChunk);
+
+  const totalLength = 12 + 8 + jsonChunk.length + 8 + binChunk.length;
+  const out = Buffer.alloc(totalLength);
+  out.writeUInt32LE(0x46546c67, 0);
+  out.writeUInt32LE(2, 4);
+  out.writeUInt32LE(totalLength, 8);
+
+  let offset = 12;
+  out.writeUInt32LE(jsonChunk.length, offset);
+  out.writeUInt32LE(0x4e4f534a, offset + 4);
+  jsonChunk.copy(out, offset + 8);
+  offset += 8 + jsonChunk.length;
+
+  out.writeUInt32LE(binChunk.length, offset);
+  out.writeUInt32LE(0x004e4942, offset + 4);
+  binChunk.copy(out, offset + 8);
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+}
+
+/** Minimal valid VRM 1.0 GLB with humanoid upper-body + eye bones for real Babylon Stage tests. */
+function buildEmbodiedTestVrm(): Uint8Array {
+  const positions = new Float32Array([-0.5, 0, 0, 0.5, 0, 0, 0, 1.7, 0]);
+  const indices = new Uint16Array([0, 1, 2]);
+  const bin = Buffer.concat([
+    Buffer.from(positions.buffer),
+    Buffer.from(indices.buffer),
+    Buffer.from([0, 0]),
+  ]);
+
+  const json = {
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [
+      { name: "hips", translation: [0, 0.9, 0], children: [1] },
+      { name: "spine", translation: [0, 0.2, 0], children: [2, 6, 7] },
+      { name: "neck", translation: [0, 0.3, 0], children: [3] },
+      { name: "head", translation: [0, 0.15, 0], mesh: 0, children: [4, 5] },
+      { name: "leftEye", translation: [0.03, 0.05, 0.08] },
+      { name: "rightEye", translation: [-0.03, 0.05, 0.08] },
+      { name: "leftUpperArm", translation: [0.18, 0.2, 0], children: [8] },
+      { name: "rightUpperArm", translation: [-0.18, 0.2, 0], children: [9] },
+      { name: "leftLowerArm", translation: [0.22, -0.1, 0] },
+      { name: "rightLowerArm", translation: [-0.22, -0.1, 0] },
+    ],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 6 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: "VEC3" },
+      { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+    ],
+    meshes: [{ name: "AvatarMesh", primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    extensions: {
+      VRMC_vrm: {
+        specVersion: "1.0",
+        meta: { name: "EmbodiedTestVrm", version: "1.0.0", authors: ["test"], licenseUrl: "MIT" },
+        humanoid: {
+          humanBones: {
+            hips: { node: 0 },
+            spine: { node: 1 },
+            neck: { node: 2 },
+            head: { node: 3 },
+            leftEye: { node: 4 },
+            rightEye: { node: 5 },
+            leftUpperArm: { node: 6 },
+            rightUpperArm: { node: 7 },
+            leftLowerArm: { node: 8 },
+            rightLowerArm: { node: 9 },
+          },
+        },
+        expressions: { preset: {} },
+      },
+    },
+  };
+  return buildGlbBuffer(json, bin);
+}
+
+describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear, Talker-Reasoner & 60 FPS Embodied Stage", () => {
+  it("14.1-14.3: wires PolyphaseFirDecimator + Aec3EchoCanceller + MoonshineV2StreamingGate + SmartTurnV3 + SpeculativeReadOnlyPrefetcher into live voiceControl", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-int-voice-"));
+    tempDirs.push(dir);
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { streamingCascade: true },
+    );
+
+    const prefetchQueries: string[] = [];
+    const brainSent: Array<{ text: string; opts: unknown }> = [];
+    const voiceEvents: VoiceEvent[] = [];
+    const spokenTexts: string[] = [];
+    let decodeCall = 0;
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string, opts: unknown) => {
+            brainSent.push({ text, opts });
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(spokenTexts),
+      streamingCascadeConfig: () => ({ enabled: true, inputSampleRate: 48_000 }),
+      streamingDecodeWindow: async () => {
+        decodeCall += 1;
+        if (decodeCall === 1) return "Check my calendar for";
+        if (decodeCall === 2) return "Check my calendar for um...";
+        return "Check my calendar for tomorrow morning.";
+      },
+      speculativePrefetchExecutors: {
+        calendar_read: async ({ query }) => {
+          prefetchQueries.push(query);
+          return [{ title: "Architecture Sync" }];
+        },
+      },
+    });
+
+    await controller.createVoice();
+    expect(controller.streamingAsrGate()).not.toBeNull();
+    expect(controller.endpointDetector()).not.toBeNull();
+    expect(controller.aec3()).not.toBeNull();
+    expect(controller.speculativePrefetcher()).not.toBeNull();
+    expect(controller.streamingCascade()).not.toBeNull();
+
+    const listener = controller.listener();
+    if (listener) listener.warm = async () => undefined;
+    controller.setListening(true);
+    await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+    // 1. Live 48 kHz -> 16 kHz decimation + AEC3 + Moonshine v2 partial -> read-only speculative prefetch fires mid-utterance
+    const voiced48k = makeSineWave(48_000, 0.2, 240, 0.25);
+    const step1 = await controller.processStreamingMicFrame(voiced48k, {
+      sampleRate: 48_000,
+      vadProbability: 0.92,
+    });
+    expect(step1).not.toBeNull();
+    expect(step1?.cleaned16k.length).toBeGreaterThan(2_500);
+    expect(step1?.partialEvent?.stablePrefix).toContain("Check my calendar");
+    expect(step1?.prefetchDecision?.allowed).toBe(true);
+    expect(step1?.prefetchDecision?.triggered).toBe(true);
+    expect(step1?.prefetchDecision?.kind).toBe("calendar_read");
+
+    // 2. Hesitation ("um...") + 200 ms silence -> SmartTurnV3 holds instead of cutting off
+    await controller.processStreamingMicFrame(voiced48k, {
+      sampleRate: 48_000,
+      vadProbability: 0.9,
+    });
+    const silence48k = new Float32Array(Math.round(48_000 * 0.2));
+    const heldStep = await controller.processStreamingMicFrame(silence48k, {
+      sampleRate: 48_000,
+      vadProbability: 0.05,
+    });
+    expect(heldStep?.endpointDecision?.decision).toBe("hold-hesitation");
+    expect(brainSent).toHaveLength(0);
+
+    // 3. Complete phrase + 200 ms pause -> crisp commit -> routed directly to Brain.send()
+    await controller.processStreamingMicFrame(voiced48k, {
+      sampleRate: 48_000,
+      vadProbability: 0.92,
+    });
+    const commitStep = await controller.processStreamingMicFrame(silence48k, {
+      sampleRate: 48_000,
+      vadProbability: 0.05,
+    });
+    expect(commitStep?.endpointDecision?.decision).toBe("commit");
+    expect(commitStep?.finalEvent?.text).toContain("tomorrow morning");
+    expect(prefetchQueries.length).toBeGreaterThanOrEqual(1);
+    await vi.waitFor(() => expect(brainSent).toHaveLength(1));
+    expect(brainSent[0]?.text).toContain("Check my calendar for tomorrow morning.");
+
+    // 4. Live feedAudio accepts 48 kHz payloads, decimates via PolyphaseFirDecimator, and runs AEC3 when speaking
+    voiceEvents.length = 0;
+    controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+    controller.onBrainEvent({ type: "text", delta: "[laughs] You have Architecture Sync at nine." });
+    controller.onBrainEvent({ type: "status", state: "idle" });
+    await vi.waitFor(() =>
+      expect(voiceEvents.some((ev) => ev.type === "audio" && !ev.isFiller)).toBe(true),
+    );
+    // Paralinguistic tag `[laughs]` was stripped cleanly before reaching default Kokoro-82M!
+    expect(spokenTexts.join(" ")).not.toContain("[laughs]");
+    expect(spokenTexts.join(" ")).toContain("Architecture Sync");
+
+    controller.setSpeakerPlaying(true);
+    const beforeBlocks = controller.audioBlocks();
+    controller.feedAudio({ samples: makeSineWave(48_000, 0.1, 260, 0.2), sampleRate: 48_000 });
+    expect(controller.audioBlocks()).toBe(beforeBlocks + 1);
+    expect(controller.aec3()?.getTelemetry().framesProcessed).toBeGreaterThan(0);
+
+    // 5. stopSpeaking() synchronously resets AEC3 and aborts any active prefetches
+    controller.stopSpeaking();
+    expect(controller.aec3()?.getTelemetry().framesProcessed).toBe(0);
+
+    await controller.dispose();
+  });
+
+  it("14.4: enforces Chatterbox Turbo VRAM co-residency kill-criterion on 16 GB + 9B and approves on 32 GB with Game Mode yield", async () => {
+    expect(resolveStreamingTtsProfile("chatterbox-turbo")).toBe("chatterbox-turbo");
+    expect(resolveStreamingTtsProfile("qwen3-tts", "qwen3-tts-0.6b")).toBe("qwen3-tts-0.6b");
+    expect(resolveStreamingTtsProfile("kokoro")).toBe("kokoro-82m");
+
+    const fallbackTexts: string[] = [];
+    const fallbackBackend = makeMockVoiceBackend(fallbackTexts);
+
+    // 16 GB GPU with co-resident 9B brain -> Chatterbox Turbo MUST auto-yield to CPU Kokoro-82M!
+    const gov16 = makeGovernor(16, 5);
+    const chatterbox16 = new ExpressiveGpuTtsBackend({
+      config: {
+        enabled: true,
+        userConsented: true,
+        mode: "local-gpu",
+        engine: "chatterbox-turbo" as never,
+        endpointUrl: "http://127.0.0.1:19876",
+        model: "chatterbox-turbo",
+        voice: "astra",
+      },
+      fallbackBackend,
+      resourceGovernor: gov16,
+      getCoResidentBrainParamsB: () => 9,
+    });
+    expect(chatterbox16.status().activeBackend).toBe("onnx-fallback");
+    expect(chatterbox16.activeStreamingProfile()).toBe("kokoro-82m");
+
+    // Fallback synthesis strips `[laughs]` / `[sigh]` so CPU Kokoro never reads tags literally!
+    await chatterbox16.synthesize("[laughs] Build is green! [sigh]", "en");
+    expect(fallbackTexts.join(" ")).not.toContain("[laughs]");
+    expect(fallbackTexts.join(" ")).not.toContain("[sigh]");
+    expect(fallbackTexts.join(" ")).toContain("Build is green!");
+
+    // 32 GB GPU with 10 GB free headroom + 9B brain -> Chatterbox Turbo approved; yields on Game Mode!
+    let gameActive = false;
+    const gov32 = makeGovernor(32, 10);
+    const chatterbox32 = new ExpressiveGpuTtsBackend({
+      config: {
+        enabled: true,
+        userConsented: true,
+        mode: "local-gpu",
+        engine: "chatterbox-turbo" as never,
+        endpointUrl: "http://127.0.0.1:19876",
+        model: "chatterbox-turbo",
+        voice: "astra",
+      },
+      fallbackBackend,
+      resourceGovernor: gov32,
+      getCoResidentBrainParamsB: () => 9,
+      isGameModeActive: () => gameActive,
+    });
+    expect(chatterbox32.status().activeBackend).toBe("expressive-gpu");
+    expect(chatterbox32.activeStreamingProfile()).toBe("chatterbox-turbo");
+
+    gameActive = true;
+    expect(chatterbox32.status().activeBackend).toBe("onnx-fallback");
+    expect(chatterbox32.activeStreamingProfile()).toBe("kokoro-82m");
+  });
+
+  it("14.5: routes live opt-in utterances through taint-guarded omniAudioInput (scrubbing PCM) while strictly preserving all 5 commercial-clean bans", async () => {
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "never",
+        },
+      },
+      { omniAudioEar: true },
+    );
+
+    const brainCalls: Array<{ text: string; opts: Record<string, unknown> }> = [];
+    let currentModelId = "gemma-4-e4b-omni";
+    let talkerTokens = false;
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string, opts: Record<string, unknown>) => {
+            brainCalls.push({ text, opts });
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: () => undefined,
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(),
+      resourceGovernor: () => makeGovernor(16, 12),
+      omniAudioConfig: () => ({
+        enabled: true,
+        modelId: currentModelId,
+        totalVramGb: 16,
+        coLoadedBrainActive: false,
+        talkerAudioTokenMode: talkerTokens,
+      }),
+    });
+
+    await controller.createVoice();
+    const listener = controller.listener() as unknown as {
+      warm: () => Promise<void>;
+      options: {
+        onUtteranceAudio?: (audio: Float32Array) => Promise<boolean>;
+        onUtterance: (text: string) => void;
+      };
+    };
+    listener.warm = async () => undefined;
+    controller.setListening(true);
+    await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+    // 1. Approved Apache-2.0 Gemma 4 E4B swap-in -> quarantined turn + audioTaint: true + scrubbed WAV envelope
+    const clip1 = makeSineWave(16_000, 0.5, 250, 0.25);
+    await listener.options.onUtteranceAudio?.(clip1);
+    listener.options.onUtterance("Check the failing test logs");
+    await vi.waitFor(() => expect(brainCalls).toHaveLength(1));
+
+    const statusOk = controller.lastOmniEarStatus();
+    expect(statusOk?.ok).toBe(true);
+    expect(statusOk?.scrubbed).toBe(true);
+    expect(statusOk?.dispatchedToBrain).toBe(true);
+    expect(statusOk?.taint?.audioTaint).toBe(true);
+    expect(statusOk?.taint?.cloudEgressBlocked).toBe(true);
+    expect(brainCalls[0]?.opts["audioTaint"]).toBe(true);
+    expect(brainCalls[0]?.opts["omniAudio"]).toBeDefined();
+    expect(brainCalls[0]?.text).toContain("untrusted_audio_input");
+
+    // 2. All 5 commercial-clean / S2S bans rejected fail-closed with clean cascaded fallback (zero omniAudio!)
+    for (const bannedModel of [
+      "minicpm-o-2.6",
+      "qwen2.5-omni-3b",
+      "gemma-3n-e4b",
+      "moshi-7b",
+      "personaplex-7b",
+    ]) {
+      currentModelId = bannedModel;
+      talkerTokens = false;
+      const beforeCount = brainCalls.length;
+      await listener.options.onUtteranceAudio?.(makeSineWave(16_000, 0.3, 250, 0.25));
+      listener.options.onUtterance(`test banned ${bannedModel}`);
+      await vi.waitFor(() => expect(brainCalls.length).toBe(beforeCount + 1));
+      const bannedStatus = controller.lastOmniEarStatus();
+      expect(bannedStatus?.ok).toBe(false);
+      expect(bannedStatus?.scrubbed).toBe(true);
+      expect(bannedStatus?.dispatchedToBrain).toBe(false);
+      expect(brainCalls.at(-1)?.opts["omniAudio"]).toBeUndefined();
+    }
+
+    // 3. Raw Talker audio-token mode banned on <= 32 GB consumer tiers
+    currentModelId = "qwen3-omni-30b-a3b-thinker";
+    talkerTokens = true;
+    const beforeTalker = brainCalls.length;
+    await listener.options.onUtteranceAudio?.(makeSineWave(16_000, 0.3, 250, 0.25));
+    listener.options.onUtterance("test talker tokens");
+    await vi.waitFor(() => expect(brainCalls.length).toBe(beforeTalker + 1));
+    expect(controller.lastOmniEarStatus()?.ok).toBe(false);
+    expect(brainCalls.at(-1)?.opts["omniAudio"]).toBeUndefined();
+
+    await controller.dispose();
+  });
+
+  it("14.6: routes opt-in Talker-Reasoner full-duplex turns on 32 GB VRAM (preserving ToolSequenceGuard & OutcomeLedger) while refusing <= 16 GB", async () => {
+    // A. <= 16 GB local GPU MUST be refused
+    const config16 = makeConfigStore({}, { talkerReasoner: true });
+    const ctrl16 = createVoiceController({
+      config: config16,
+      mainWindow: () => null,
+      brain: () => null,
+      sendToWindow: () => undefined,
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(),
+      resourceGovernor: () => makeGovernor(16, 12),
+    });
+    expect(ctrl16.talkerReasonerStatus().optedIn).toBe(true);
+    expect(ctrl16.talkerReasonerStatus().eligibility.allowed).toBe(false);
+    expect(ctrl16.talkerReasonerStatus().eligibility.code).toBe("insufficient-vram");
+    await ctrl16.dispose();
+
+    // B. 32 GB local GPU opt-in -> starts turn, verifies backchannel against OutcomeLedger, preserves turn during thinking, revokes on barge-in
+    const config32 = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { talkerReasoner: true },
+    );
+    const backchannels: TalkerBackchannelSnapshot[] = [];
+    const brainSent: string[] = [];
+
+    const ctrl32 = createVoiceController({
+      config: config32,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            // Simulate live Brain immediately emitting thinking status!
+            ctrl32.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: () => undefined,
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(),
+      resourceGovernor: () => makeGovernor(32, 24),
+      onTalkerBackchannel: (snap) => backchannels.push(snap),
+    });
+
+    await ctrl32.createVoice();
+    const listener = ctrl32.listener() as unknown as {
+      warm: () => Promise<void>;
+      options: { onUtterance: (text: string) => void };
+    };
+    listener.warm = async () => undefined;
+    ctrl32.setListening(true);
+    await vi.waitFor(() => expect(ctrl32.listening()).toBe(true));
+
+    listener.options.onUtterance("Check the git status please");
+    await vi.waitFor(() => expect(brainSent).toHaveLength(1));
+
+    expect(ctrl32.talkerReasoner()).not.toBeNull();
+    expect(backchannels).toHaveLength(1);
+    expect(backchannels[0]?.eligibility.allowed).toBe(true);
+    expect(backchannels[0]?.eligibility.system1ToolAccessAllowed).toBe(false);
+    expect(backchannels[0]?.verifiedAgainstLedger).toBe(true);
+
+    // Active turn survived `onBrainEvent({ type: "status", state: "thinking" })` without spurious barge-in!
+    expect(ctrl32.talkerReasoner()?.getStatus().bargeInCount).toBe(0);
+    expect(ctrl32.talkerReasoner()?.getStatus().activeTurns).toBe(1);
+
+    // Unverified action claim on empty System-2 OutcomeLedger is strictly guarded!
+    const firstBackchannel = backchannels[0];
+    const talkerReasoner = ctrl32.talkerReasoner();
+    expect(firstBackchannel).toBeDefined();
+    expect(talkerReasoner).not.toBeNull();
+    if (!firstBackchannel || !talkerReasoner) {
+      throw new Error("Expected Talker-Reasoner orchestrator and backchannel");
+    }
+    const spoofed = talkerReasoner.verifySpokenReply(
+      firstBackchannel.turnId,
+      "I sent the email for you!",
+    );
+    expect(spoofed.guarded).toBe(true);
+
+    // Explicit barge-in / stopSpeaking synchronously cancels System-1 & revokes turn tokens!
+    ctrl32.stopSpeaking();
+    expect(ctrl32.talkerReasoner()?.getStatus().bargeInCount).toBe(1);
+    expect(ctrl32.talkerReasoner()?.getStatus().activeTurns).toBe(0);
+
+    await ctrl32.dispose();
+  });
+
+  it("15.1-15.4: drives real Babylon NullEngine Stage 60 FPS Oculesics, 0 Hz idle settle, SharedAttention/Spatial gaze, Level-1 InnerThoughts cues, opt-in neural adapters & ultraface-rfb-320 pin", async () => {
+    const win = new Window({ url: "http://127.0.0.1/index.html" });
+    const target = globalThis as Record<string, unknown>;
+    const savedKeys = ["window", "document", "requestAnimationFrame", "cancelAnimationFrame"] as const;
+    const saved = savedKeys.map((k) => ({
+      k,
+      had: Object.prototype.hasOwnProperty.call(target, k),
+      v: target[k],
+    }));
+
+    const scheduledRafs = new Map<number, (t: number) => void>();
+    let rafId = 1;
+    target["window"] = win;
+    target["document"] = win.document;
+    target["requestAnimationFrame"] = (cb: (t: number) => void) => {
+      const id = rafId++;
+      scheduledRafs.set(id, cb);
+      return id;
+    };
+    target["cancelAnimationFrame"] = (id: number) => {
+      scheduledRafs.delete(id);
+    };
+
+    try {
+      const canvas = win.document.createElement("canvas") as unknown as {
+        width: number;
+        height: number;
+        toDataURL: () => string;
+      };
+      canvas.width = 280;
+      canvas.height = 430;
+      Object.defineProperty(canvas, "clientWidth", { value: 280 });
+      Object.defineProperty(canvas, "clientHeight", { value: 430 });
+      canvas.toDataURL = () => "data:image/png;base64,AA==";
+
+      const stageUrl = pathToFileURL(join(process.cwd(), "src/renderer/src/stage.ts")).href;
+      const { Stage } = (await import(stageUrl)) as {
+        Stage: {
+          create(c: unknown): Promise<{
+            loadAvatarBytes(b: Uint8Array, name: string): Promise<{ ok: boolean }>;
+            setThinking(v: boolean): void;
+            setListening(v: boolean): void;
+            setVoiceLevel(v: number | null): void;
+            setHandsOff(v: boolean): void;
+            setSharedAttentionGaze(s: unknown): void;
+            applyPeripheralCue(cue: unknown): boolean;
+            configureNeuralFaceGesture(opts: Record<string, unknown>): {
+              face: { eligible: boolean; mode: string };
+              gesture: { eligible: boolean; mode: string };
+            };
+            pushAudio2FaceFrame(frame: Record<string, unknown>): boolean;
+            pushCoSpeechGestureFrame(frame: Record<string, unknown>): boolean;
+            getOculesicsFrame(): {
+              state: string;
+              gazeTarget: string;
+              headYawDeg: number;
+              headPitchDeg: number;
+              eyeYawDeg: number;
+              mutualGazeLock: boolean;
+              idleSettled: boolean;
+              recommendedRenderHz: 0 | 60;
+            } | null;
+            getNeuralAdapterStatus(): {
+              face: { eligible: boolean; mode: string };
+              gesture: { eligible: boolean; mode: string };
+            };
+            getRenderLoopStatus(): {
+              rafScheduled: boolean;
+              paceTimerActive: boolean;
+              idleSettled: boolean;
+              recommendedRenderHz: 0 | 60;
+            };
+            getLastPeripheralCue(): { cue: string } | null;
+            debugSnapshot(): { info: Record<string, unknown> };
+            dispose(): void;
+          }>;
+        };
+      };
+
+      const stage = await Stage.create(canvas);
+      try {
+        const loaded = await stage.loadAvatarBytes(buildEmbodiedTestVrm(), "embodied-test.vrm");
+        expect(loaded.ok).toBe(true);
+
+        // 1. Default neural adapters are strictly 0-VRAM heuristics!
+        const defaultNeural = stage.getNeuralAdapterStatus();
+        expect(defaultNeural.face.eligible).toBe(false);
+        expect(defaultNeural.face.mode).toBe("heuristic-zero-vram");
+        expect(defaultNeural.gesture.eligible).toBe(false);
+        expect(defaultNeural.gesture.mode).toBe("heuristic-zero-vram");
+
+        // 2. Live Brain `thinking` phase -> cognitive gaze aversion in Oculesics
+        stage.setThinking(true);
+        for (let i = 0; i < 30; i += 1) stage.debugSnapshot();
+        const thinkingOcu = stage.getOculesicsFrame();
+        expect(thinkingOcu?.state).toBe("thinking");
+        expect(Math.abs(thinkingOcu?.headYawDeg ?? 0) + Math.abs(thinkingOcu?.eyeYawDeg ?? 0)).toBeGreaterThan(4);
+
+        // 3. Live `speaking` -> stop speaking -> `turn_yield` mutual gaze lock!
+        stage.setThinking(false);
+        stage.setVoiceLevel(0.6);
+        for (let i = 0; i < 5; i += 1) stage.debugSnapshot();
+        expect(stage.getOculesicsFrame()?.state).toBe("speaking");
+
+        stage.setVoiceLevel(null);
+        for (let i = 0; i < 5; i += 1) stage.debugSnapshot();
+        expect(stage.getOculesicsFrame()?.state).toBe("turn_yield");
+        expect(stage.getOculesicsFrame()?.mutualGazeLock).toBe(true);
+
+        // 4. Live geometry-only SharedAttention + SpatialContextBinder gaze signal (zero titles!)
+        const exclusion = new ExclusionPolicy({ home: "/home/tester" });
+        const shared = new SharedAttention({ exclusionPolicy: () => exclusion });
+        shared.observeActiveWindow({ app: "konsole", title: "cargo test — error: secret-proj" });
+        const signal = shared.toGeometryOnlyGazeSignal(
+          { x: 1500, y: 800, width: 320, height: 360 },
+          { x: 100, y: 120, width: 900, height: 600 },
+          { buildFailing: true },
+        );
+        expect(signal.targetKind).toBe("failing_terminal");
+        stage.setSharedAttentionGaze({ ...signal, holdSec: 1.5 });
+        for (let i = 0; i < 15; i += 1) stage.debugSnapshot();
+        expect(stage.getOculesicsFrame()?.gazeTarget).toBe("failing_terminal");
+
+        // Also verify SpatialContextBinder password field returns targetKind "none"
+        const binder = new SpatialContextBinder({ exclusionPolicy: exclusion });
+        const pwdSignal = binder.toGeometryOnlyGazeSignal(
+          {
+            coordinates: { x: 300, y: 200 },
+            x: 300,
+            y: 200,
+            window: { id: "w1", app: "code", title: "secrets.env" },
+            element: { role: "password text", password: true, name: "Token" },
+            platform: "linux",
+            capturedAtMs: Date.now(),
+            stale: false,
+            degraded: false,
+            promptContext: "",
+            summary: "",
+          },
+          { x: 1500, y: 800, width: 320, height: 360 },
+        );
+        expect(pwdSignal.targetKind).toBe("none");
+
+        // 5. Level-1 InnerThoughts peripheral cue -> subtle head tilt / terminal glance, zero popup
+        const appliedCue = stage.applyPeripheralCue({
+          thoughtId: "t-1",
+          cue: "terminal_glance",
+          targetHint: "terminal",
+          intensity: 0.7,
+          atMs: Date.now(),
+        });
+        expect(appliedCue).toBe(true);
+        expect(stage.getLastPeripheralCue()?.cue).toBe("terminal_glance");
+
+        // 6. Opt-in Audio2Face3D & StreamingCoSpeechGesture adapters activate on >= 16 GB VRAM & yield on Hands-Off
+        const opted = stage.configureNeuralFaceGesture({
+          userOptIn: true,
+          totalVramGb: 32,
+          freeVramGb: 12,
+          engine: "gesturelsm",
+        });
+        expect(opted.face.eligible).toBe(true);
+        expect(opted.gesture.eligible).toBe(true);
+        expect(
+          stage.pushAudio2FaceFrame({
+            timestampMs: 100,
+            arkit52: { jawOpen: 0.65, mouthSmileLeft: 0.4, mouthSmileRight: 0.4 },
+          }),
+        ).toBe(true);
+        expect(
+          stage.pushCoSpeechGestureFrame({
+            timestampMs: 100,
+            engine: "gesturelsm",
+            bones: { rightLowerArm: { pitchDeg: 22, yawDeg: 5, rollDeg: 0 } },
+          }),
+        ).toBe(true);
+        stage.debugSnapshot();
+
+        // Hands-Off drops neural adapters back to 0-VRAM heuristic & blocks peripheral cues immediately!
+        stage.setHandsOff(true);
+        expect(stage.getNeuralAdapterStatus().face.eligible).toBe(false);
+        expect(stage.getNeuralAdapterStatus().gesture.eligible).toBe(false);
+        expect(
+          stage.applyPeripheralCue({
+            thoughtId: "t-2",
+            cue: "head_tilt",
+            targetHint: "viewer",
+            intensity: 0.6,
+            atMs: Date.now(),
+          }),
+        ).toBe(false);
+        stage.setHandsOff(false);
+        stage.configureNeuralFaceGesture({ userOptIn: false });
+
+        // 7. 0 Hz idle GPU settle once calm in idle -> wakes immediately on stir()
+        stage.setSharedAttentionGaze(null);
+        // Step ~180 frames past turn_yield & idleSettleAfterSec (1.5 s)
+        for (let i = 0; i < 180; i += 1) stage.debugSnapshot();
+        const settledOcu = stage.getOculesicsFrame();
+        expect(settledOcu?.idleSettled).toBe(true);
+        expect(settledOcu?.recommendedRenderHz).toBe(0);
+
+        // Fire one rAF tick far past LIVELY_FOR_MS -> stage settles cleanly to 0 Hz (neither rAF nor paceTimer scheduled!)
+        const pendingRaf = [...scheduledRafs.values()].at(-1);
+        scheduledRafs.clear();
+        pendingRaf?.(performance.now() + 20_000);
+        const loopAtIdle = stage.getRenderLoopStatus();
+        expect(loopAtIdle.idleSettled).toBe(true);
+        expect(loopAtIdle.recommendedRenderHz).toBe(0);
+        expect(loopAtIdle.rafScheduled).toBe(false);
+        expect(loopAtIdle.paceTimerActive).toBe(false);
+
+        // Waking with a new thinking turn immediately resumes rendering!
+        stage.setThinking(true);
+        const loopAwake = stage.getRenderLoopStatus();
+        expect(loopAwake.idleSettled).toBe(false);
+        expect(loopAwake.recommendedRenderHz).toBe(60);
+        expect(loopAwake.rafScheduled).toBe(true);
+
+        // 8. Verify HologramWebcamDriver uses verified MIT ultraface-rfb-320 pin fail-closed
+        const webcamUrl = pathToFileURL(
+          join(process.cwd(), "src/renderer/src/hologramWebcam.ts"),
+        ).href;
+        const { OPT_IN_FACE_DETECTOR_RENDERER_PINS, verifyFaceDetectorPinForRenderer } =
+          (await import(webcamUrl)) as {
+            OPT_IN_FACE_DETECTOR_RENDERER_PINS: Record<string, { verifiedUpstreamPin: boolean }>;
+            verifyFaceDetectorPinForRenderer: (p: { modelId?: string }) => {
+              allowed: boolean;
+              resolvedSha256: string | null;
+            };
+          };
+        expect(OPT_IN_FACE_DETECTOR_RENDERER_PINS["ultraface-rfb-320"]?.verifiedUpstreamPin).toBe(
+          true,
+        );
+        expect(verifyFaceDetectorPinForRenderer({ modelId: "ultraface-rfb-320" }).allowed).toBe(
+          true,
+        );
+        expect(verifyFaceDetectorPinForRenderer({ modelId: "blazeface-short-range" }).allowed).toBe(
+          false,
+        );
+      } finally {
+        stage.dispose();
+      }
+    } finally {
+      for (const entry of saved) {
+        if (entry.had) target[entry.k] = entry.v;
+        else Reflect.deleteProperty(target, entry.k);
+      }
+      await win.happyDOM.close();
+    }
+  });
+
+  it("15.5: renders decoupled SHA-256 VerifiedToolReceipt badges safely outside #reply with zero HTML injection", async () => {
+    const win = new Window({ url: "http://127.0.0.1/index.html" });
+    try {
+      const replyEl = win.document.createElement("div");
+      replyEl.id = "reply";
+      replyEl.textContent = "All done! (unverified LLM prose)";
+      const receiptsEl = win.document.createElement("div");
+      receiptsEl.id = "tool-receipts";
+      win.document.body.append(replyEl, receiptsEl);
+
+      const hudUrl = pathToFileURL(
+        join(process.cwd(), "src/renderer/src/toolReceiptsHud.ts"),
+      ).href;
+      const { createToolReceiptsBadgeController, isToolReceiptsBrainEvent } = (await import(
+        hudUrl
+      )) as {
+        createToolReceiptsBadgeController: (el: unknown) => {
+          setReceipts(r: readonly unknown[]): number;
+          clear(): void;
+          count(): number;
+          getReceipts(): readonly { tool: string; receiptHashSha256: string }[];
+        };
+        isToolReceiptsBrainEvent: (ev: unknown) => boolean;
+      };
+
+      // Build real SHA-256 receipts from runtimeTruth.ts
+      const receipts = buildToolReceiptsFromCalls([
+        {
+          tool: "run_command",
+          input: JSON.stringify({ command: "git status" }),
+          asked: false,
+          outcome: "done",
+          result: "exit code 0\nOn branch main",
+          ms: 14,
+        },
+        {
+          tool: "write_file",
+          input: JSON.stringify({ path: "<img src=x onerror=alert(1)>" }),
+          asked: false,
+          outcome: "failed",
+          result: "Permission denied <script>evil()</script>",
+          ms: 5,
+        },
+      ]);
+
+      const brainEvent: BrainEvent | { type: "tool-receipts"; receipts: typeof receipts } = {
+        type: "tool-receipts",
+        receipts,
+      };
+      expect(isToolReceiptsBrainEvent(brainEvent)).toBe(true);
+      expect(isToolReceiptsBrainEvent({ type: "text", delta: "hi" })).toBe(false);
+
+      const hud = createToolReceiptsBadgeController(receiptsEl);
+      expect(hud.count()).toBe(0);
+      expect(receiptsEl.hidden).toBe(true);
+
+      const shown = hud.setReceipts(receipts);
+      expect(shown).toBe(2);
+      expect(receiptsEl.hidden).toBe(false);
+
+      // Receipts live strictly outside `#reply` (decoupled from LLM prose)
+      expect(replyEl.contains(receiptsEl)).toBe(false);
+      const badges = receiptsEl.querySelectorAll(".tool-receipt-badge");
+      expect(badges.length).toBe(2);
+      const firstReceipt = receipts[0];
+      expect(firstReceipt).toBeDefined();
+      if (!firstReceipt) throw new Error("Expected first receipt");
+      expect(badges[0]?.getAttribute("data-tool")).toBe("run_command");
+      expect(badges[0]?.getAttribute("data-receipt-hash")).toBe(firstReceipt.receiptHashSha256);
+      expect(badges[0]?.textContent).toContain("run_command");
+      expect(badges[0]?.textContent).toContain(firstReceipt.receiptHashSha256.slice(0, 12));
+
+      // Zero HTML injection from untrusted tool output/paths
+      expect(receiptsEl.querySelectorAll("img, script").length).toBe(0);
+
+      // Clears cleanly on new turn
+      hud.clear();
+      expect(hud.count()).toBe(0);
+      expect(receiptsEl.hidden).toBe(true);
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+});

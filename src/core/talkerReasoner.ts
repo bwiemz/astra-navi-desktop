@@ -737,6 +737,19 @@ export class TalkerReasonerOrchestrator {
     });
   }
 
+  /** Updates live eligibility options, synchronously aborting active turns if disallowed. */
+  updateEligibility(next: TalkerReasonerEligibilityOptions): TalkerReasonerEligibility {
+    this.eligibilityOptions = { ...next };
+    this.handsOff = next.handsOff === true;
+    const evaluated = this.getEligibility();
+    if (!evaluated.allowed) {
+      for (const turnId of [...this.turnAborts.keys()]) {
+        this.bargeIn(turnId);
+      }
+    }
+    return evaluated;
+  }
+
   /** Synchronously propagates Hands-Off, aborting all active turns and revoking tokens. */
   setHandsOff(off: boolean): void {
     this.handsOff = Boolean(off);
