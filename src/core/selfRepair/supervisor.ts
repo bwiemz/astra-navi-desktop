@@ -22,7 +22,13 @@ import {
   type RepairJournal,
 } from "./journal.ts";
 import { targetKey, type TargetId } from "./labels.ts";
-import { targetForTool, type ErrorClass, type FailureSignature } from "./signature.ts";
+import {
+  targetForTool,
+  type ErrorClass,
+  type ErrorName,
+  type FailureSignature,
+  type RawFrame,
+} from "./signature.ts";
 
 export type RepairJournalLike = Pick<RepairJournal, "append" | "whenSaved" | "fixStats" | "barred">;
 
@@ -93,6 +99,11 @@ export type SupervisorOptions = {
   isSpeakerPaused?: () => boolean;
   safeMode?: () => boolean | Promise<boolean>;
   onOutcome?: (job: RepairJob) => void;
+  /** Turns a fault's raw frames into `src/` positions; null when the top one will not translate. */
+  translateFault?: (frames: {
+    top: RawFrame;
+    callers: RawFrame[];
+  }) => { topFrame: string; callers: string[] } | null;
 };
 
 /** A job from the journal, as far as the quiet rule reads it (`seedGiveUps`). */
@@ -116,7 +127,15 @@ export type RepairHint = {
   target?: TargetId;
   /** A fixed class, never text. */
   errorClass?: ErrorClass;
-  codeSuspect?: { errorClass: ErrorClass; topFrame: string; message?: string };
+  codeSuspect?: {
+    errorClass: ErrorClass;
+    topFrame: string;
+    message?: string;
+    errorName?: ErrorName;
+    callers?: string[];
+    /** The raw frames, for translation; never journaled. */
+    frames?: { top: RawFrame; callers: RawFrame[] };
+  };
 };
 
 /** What her brain is handed (Task 10): hints in, and the fixed words it may add to a reply. */
@@ -529,6 +548,18 @@ export class RepairSupervisor {
     }
   }
 
+  /** The fault's frames in `src/` terms, or null when none are given, they will not translate, or it throws. */
+  private translate(
+    frames: { top: RawFrame; callers: RawFrame[] } | undefined,
+  ): { topFrame: string; callers: string[] } | null {
+    if (frames === undefined || this.opts.translateFault === undefined) return null;
+    try {
+      return this.opts.translateFault(frames);
+    } catch {
+      return null;
+    }
+  }
+
   /** A failure in her own code: no fix exists, so say so once a day per tool. */
   private async recordOwnCode(h: RepairHint): Promise<void> {
     const { tool, codeSuspect } = h;
@@ -540,7 +571,13 @@ export class RepairSupervisor {
     this.ownCodeSeen.set(tool, now);
     const key = `tool:${tool}`;
     const signature: FailureSignature = { target: key, errorClass: codeSuspect.errorClass };
-    const suspect = { errorClass: codeSuspect.errorClass, topFrame: codeSuspect.topFrame };
+    const translated = this.translate(codeSuspect.frames);
+    const suspect = {
+      errorClass: codeSuspect.errorClass,
+      topFrame: translated?.topFrame ?? codeSuspect.topFrame,
+      ...(codeSuspect.errorName === undefined ? {} : { errorName: codeSuspect.errorName }),
+      ...(translated === null ? {} : { callers: translated.callers }),
+    };
     const job: RepairJob = {
       id: randomUUID(),
       target: key,
