@@ -234,7 +234,7 @@ export class LlamaHiddenStateProbeClient implements HiddenStateProbeAdapterLike 
         `LlamaHiddenStateProbeClient refuses non-loopback endpoint "${rawUrl}". Hidden-state probes are strictly loopback-only.`,
       );
     }
-    this.baseUrl = rawUrl ? rawUrl.replace(/\/+$/, "") : null;
+    this.baseUrl = rawUrl ? rawUrl.replace(/(?<!\/)\/+$/, "") : null;
     this.apiKey = options.apiKey?.trim() || null;
     this.abstentionThreshold = clamp01(options.abstentionThreshold ?? 0.55);
     this.sepLinearWeights = options.sepLinearWeights;
