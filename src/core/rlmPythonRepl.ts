@@ -3,12 +3,12 @@ import {
   accessSync,
   closeSync,
   constants as fsConstants,
-  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -16,7 +16,7 @@ import {
   type Dirent,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -39,10 +39,10 @@ type ToolName = (typeof TOOLS)[keyof typeof TOOLS];
  * multi-megabyte files directly into the LLM context window.
  *
  * Security invariants:
- * - On Linux, runs inside `bwrap --unshare-net --ro-bind / / --tmpfs /tmp --tmpfs /home --tmpfs /root
- *   --tmpfs /run --unshare-pid/ipc/uts --unshare-user-try --cap-drop ALL --die-with-parent
- *   --new-session`, exposing ONLY validated workspace files under read-only
- *   `/tmp/rlm-ctx/f*` bind mounts.
+ * - On Linux, runs inside `bwrap --unshare-net --unshare-pid/ipc/uts --unshare-user-try
+ *   --cap-drop ALL --die-with-parent --new-session` with only the Python runtime bound read-only
+ *   (/usr, the loader dirs and /etc files, Python's install; never `/`) and a tmpfs /tmp, exposing
+ *   ONLY validated workspace files under read-only `/tmp/rlm-ctx/f*` bind mounts.
  * - On non-Linux or when `bwrap` is unavailable (unless `requireBubblewrap: true`), falls back to a
  *   bounded isolated subprocess with scrubbed env, POSIX `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_FSIZE`,
  *   hard wall-clock timeout (`SIGKILL`), Python-level network/write guards, and isolated temp `cwd`.
@@ -536,16 +536,109 @@ export function validateAndResolveRlmMounts(options: RlmMountValidationOptions):
   return { mounts, refused, totalBytes };
 }
 
+/** How the sandbox builder sees the host's filesystem; tests replace it. */
+export interface RlmSandboxFsProbe {
+  kind(path: string): "symlink" | "present" | "absent";
+  readlink(path: string): string;
+  realpath(path: string): string;
+}
+
+const hostFsProbe: RlmSandboxFsProbe = {
+  kind: (path) => {
+    try {
+      return lstatSync(path).isSymbolicLink() ? "symlink" : "present";
+    } catch {
+      return "absent";
+    }
+  },
+  readlink: (path) => readlinkSync(path),
+  realpath: (path) => realpathSync(path),
+};
+
+/** Top-level loader and binary directories: links into /usr on merged-usr hosts, real elsewhere. */
+const RLM_ROOT_RUNTIME_DIRS = ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] as const;
+/** The only /etc entries the dynamic loader and Python's start-up read. */
+const RLM_ETC_RUNTIME_ENTRIES = [
+  "/etc/ld.so.cache",
+  "/etc/ld.so.conf",
+  "/etc/ld.so.conf.d",
+  "/etc/localtime",
+  "/etc/alternatives",
+] as const;
+/**
+ * Pythons whose libraries sit beside them in a larger tree, reached by RPATH rather than
+ * ld.so.cache; the whole tree is bound. The Nix and Guix stores hold no secrets by design.
+ */
+const RLM_WHOLE_TREE_PYTHON_ROOTS = [
+  "/nix/store",
+  "/gnu/store",
+  "/home/linuxbrew/.linuxbrew",
+] as const;
+
+function isWithin(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(`${dir}/`);
+}
+
+/**
+ * The read-only runtime the sandbox sees: /usr, the top-level loader directories as the host
+ * has them, the loader's /etc files and Python's own install. Nothing else of the host's disk
+ * is bound, so the kernel, not only the Python audit hook, keeps the code to the files it was
+ * given. Home folders, /run (session and system buses), /var, /mnt, /media, /srv and /opt are
+ * simply absent.
+ */
+export function buildRlmRuntimeBindArgs(
+  pythonBinary: string,
+  probe: RlmSandboxFsProbe = hostFsProbe,
+): string[] {
+  const args: string[] = ["--ro-bind", "/usr", "/usr"];
+  const realRootDirs: string[] = [];
+  for (const dir of RLM_ROOT_RUNTIME_DIRS) {
+    const kind = probe.kind(dir);
+    if (kind === "symlink") {
+      // Mirror the host's own target: /lib64 is usr/lib on Arch but usr/lib64 on Fedora, and
+      // without it the ELF loader is not found and Python cannot start.
+      args.push("--symlink", probe.readlink(dir), dir);
+    } else if (kind === "present") {
+      args.push("--ro-bind", dir, dir);
+      realRootDirs.push(dir);
+    }
+  }
+  for (const entry of RLM_ETC_RUNTIME_ENTRIES) {
+    if (probe.kind(entry) !== "absent") args.push("--ro-bind", entry, entry);
+  }
+
+  let realPython = pythonBinary;
+  try {
+    realPython = probe.realpath(pythonBinary);
+  } catch {
+    // An unresolvable binary fails to start inside the sandbox and is reported as such.
+  }
+  const inBoundRuntime =
+    isWithin(realPython, "/usr") || realRootDirs.some((dir) => isWithin(realPython, dir));
+  if (!inBoundRuntime) {
+    const wholeTree = RLM_WHOLE_TREE_PYTHON_ROOTS.find((root) => isWithin(realPython, root));
+    // `<prefix>/bin/python3` → `<prefix>`. Never the whole disk.
+    const prefix = wholeTree ?? dirname(dirname(realPython));
+    if (prefix !== "/" && prefix !== "." && prefix !== "") {
+      args.push("--ro-bind", prefix, prefix);
+    }
+  }
+  return args;
+}
+
 /** Builds Linux `bwrap` arguments isolating Python with zero network and RO mounted context files. */
 export function buildRlmBwrapArgs(params: {
   sandboxDir: string;
   mounts: readonly RlmMountedFile[];
   pythonBinary: string;
+  fsProbe?: RlmSandboxFsProbe;
 }): string[] {
+  // No `--ro-bind / /`: only the runtime is bound (see buildRlmRuntimeBindArgs). /run in
+  // particular holds unix path sockets (the session bus at /run/user/<uid>/bus can start
+  // programs outside the sandbox) that `--unshare-net` does not cut. Bind sources are host
+  // paths, so a mounted file under /run or /home still binds in at its sandbox path.
   const args: string[] = [
-    "--ro-bind",
-    "/",
-    "/",
+    ...buildRlmRuntimeBindArgs(params.pythonBinary, params.fsProbe),
     "--dev",
     "/dev",
     "--proc",
@@ -553,19 +646,6 @@ export function buildRlmBwrapArgs(params: {
     "--tmpfs",
     "/tmp",
   ];
-  if (existsSync("/home")) {
-    args.push("--tmpfs", "/home");
-  }
-  if (existsSync("/root")) {
-    args.push("--tmpfs", "/root");
-  }
-  // /run holds unix path sockets: the session bus at /run/user/<uid>/bus, the system bus,
-  // Wayland and PipeWire. `--unshare-net` does not cut path sockets, and the user bus can start
-  // programs outside the sandbox, so the code must not see any of them. Bind sources below are
-  // host paths, so a mounted file that lives under /run still binds in.
-  if (existsSync("/run")) {
-    args.push("--tmpfs", "/run");
-  }
   args.push("--ro-bind", params.sandboxDir, "/tmp/rlm-sys");
   for (const mount of params.mounts) {
     args.push("--ro-bind", mount.realPath, mount.sandboxPath);
