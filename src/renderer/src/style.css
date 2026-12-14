@@ -1218,11 +1218,11 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 }
 
 /* On a short screen even that is not enough for the command to be read before it is
-     answered, so the message box steps aside until the question is settled. */
-@media (max-height: 760px) {
-  body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-ask {
-    display: none;
-  }
+     answered, so the message box steps aside until the question is settled. Her window's
+     height, not the viewport's (on Linux the page is taller than her window): the page sets
+     data-window-short at 760px or less. */
+body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidden])) .log-ask {
+  display: none;
 }
 
 /* Suggestions of what to ask are put away while she is the one asking. */

@@ -7,6 +7,7 @@ import {
   WINDOW_EXPANDED,
   WINDOW_LOG,
   type BrainEvent,
+  type PermissionRequest,
   type WindowLayout,
 } from "../src/shared/ipc.ts";
 import {
@@ -51,12 +52,13 @@ afterEach(async () => {
   await closing?.close();
 });
 
-async function open(stageCrop?: StageCropState): Promise<CompanionPage> {
+async function open(stageCrop?: StageCropState, fixedSize = false): Promise<CompanionPage> {
   const companion = await openCompanionPage({
     model: MODEL,
     seed: async ({ config }) => {
       await config.update({ noticeShown: true });
     },
+    fixedSize,
     ...(stageCrop !== undefined ? { stageCrop } : {}),
   });
   page = companion;
@@ -424,6 +426,66 @@ describe("her page in a window that is the page (fill mode)", () => {
   );
 });
 
+describe("a short window, where the log's message box steps aside for a question", () => {
+  const QUESTION: PermissionRequest = {
+    id: "perm-short-1",
+    title: "Delete the build folder?",
+    detail: "rm -r build",
+    note: null,
+    sensitive: false,
+    canRemember: false,
+  };
+
+  function short(companion: CompanionPage): boolean {
+    return companion.document.body.dataset["windowShort"] === "true";
+  }
+
+  it(
+    "goes by the window main says it shows, not the fixed page's viewport",
+    async () => {
+      const companion = await open(crop(280, 430, "bottom"), true);
+      await viewport(companion, STAGE_PAGE);
+      expect(companion.document.body.dataset["fixed"]).toBe("true");
+      // Compact is short too, as today: there is no log to make way in.
+      expect(short(companion)).toBe(true);
+
+      await ack(companion, crop(760, 700, "bottom"));
+      expect(short(companion)).toBe(true);
+      companion.click("log-toggle");
+      await companion.settle();
+      await brain(companion, { type: "permission", request: QUESTION });
+      expect(companion.isShown("permission")).toBe(true);
+      expect(companion.isShown("log-ask")).toBe(false);
+
+      await ack(companion, crop(760, 820, "bottom"));
+      expect(short(companion)).toBe(false);
+      expect(companion.isShown("log-ask")).toBe(true);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "goes by the viewport in fill mode, as the media query did",
+    async () => {
+      const companion = await open(undefined, true);
+      await viewport(companion, { width: 760, height: 700 });
+      expect(short(companion)).toBe(true);
+      companion.click("log-toggle");
+      await companion.settle();
+      await brain(companion, { type: "permission", request: QUESTION });
+      expect(companion.isShown("permission")).toBe(true);
+      expect(companion.isShown("log-ask")).toBe(false);
+
+      await viewport(companion, { width: 760, height: 820 });
+      expect(short(companion)).toBe(false);
+      expect(companion.isShown("log-ask")).toBe(true);
+      await viewport(companion, { width: 760, height: 760 });
+      expect(short(companion)).toBe(true);
+    },
+    testLimit(30_000),
+  );
+});
+
 describe("what her page places against the window", () => {
   const css = readFileSync(join(import.meta.dirname, "../src/renderer/src/style.css"), "utf8");
   const html = readFileSync(join(import.meta.dirname, "../src/renderer/index.html"), "utf8");
@@ -433,6 +495,15 @@ describe("what her page places against the window", () => {
     expect(viewportUnits.length).toBeGreaterThan(0);
     const boxed = css.match(/var\(--window-height, 100vh\)/g) ?? [];
     expect(boxed).toHaveLength(viewportUnits.length);
+  });
+
+  it("asks no media query about the viewport's size, which is not her window's", () => {
+    const queries = css.match(/@media[^{]*/g) ?? [];
+    expect(queries.some((query) => query.includes("prefers-reduced-motion"))).toBe(true);
+    const sized = queries.filter((query) =>
+      /\b(?:(?:min|max)-)?(?:device-)?(?:height|width|aspect-ratio)\b/.test(query),
+    );
+    expect(sized).toEqual([]);
   });
 
   it("holds everything shown inside the window box, and only scripts outside it", async () => {

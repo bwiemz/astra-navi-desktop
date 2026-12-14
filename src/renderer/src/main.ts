@@ -354,9 +354,17 @@ let magneticDragPointerId: number | null = null;
  * What used the window's size uses the box, and its size changes stand in for `resize`.
  */
 const windowBox = new WindowBoxTracker(window);
+/** Her window at most this tall is short: the log's message box steps aside for a question. */
+const SHORT_WINDOW_PX = 760;
 
-/** Writes the box to the page: in crop mode its place and size; in fill mode nothing (the viewport). */
+/** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
 function renderWindowBox(): void {
+  // In both modes, as `@media (max-height: 760px)` did when the viewport was always her window.
+  if (windowBox.size().height <= SHORT_WINDOW_PX) {
+    document.body.dataset["windowShort"] = "true";
+  } else {
+    delete document.body.dataset["windowShort"];
+  }
   const { style } = windowBoxElement;
   if (!windowBox.isCrop()) {
     for (const name of ["left", "top", "width", "height", "--window-height"]) {
@@ -373,6 +381,7 @@ function renderWindowBox(): void {
 }
 // First, so that what runs on a size change finds the box already in its new place.
 windowBox.onSizeChange(renderWindowBox);
+renderWindowBox();
 
 /** Main's word on which part of the page her window shows: `stage:crop`, and each app state. */
 function applyStageCrop(state: StageCropState | null): void {

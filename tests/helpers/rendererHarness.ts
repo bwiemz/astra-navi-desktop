@@ -1354,6 +1354,8 @@ export interface CompanionPageOptions {
    * `AppState` (Linux crop mode). Unset, `AppState` carries none, as before crop mode.
    */
   stageCrop?: StageCropState;
+  /** Her window keeps one size (`AppState.fixedSize`), as on Wayland without the KWin helper. */
+  fixedSize?: boolean;
 }
 
 /** The page's microphone: what a test makes it hear reaches the page's own capture code. */
@@ -1530,7 +1532,7 @@ export async function openCompanionPage(
         notice: UNOFFICIAL_NOTICE,
         showNotice,
         autoListen: config.value.voice.alwaysListening,
-        fixedSize: false,
+        fixedSize: options.fixedSize ?? false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
         webcamPresence: config.value.webcamPresence,
