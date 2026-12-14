@@ -19,6 +19,7 @@ import {
   setDefaultWorkspaceWorkflowRuntime,
 } from "./agentQueueCore.ts";
 import { createTools, pluginExecutorKey, type ToolHost } from "./agentTools.ts";
+import { createRlmPythonReplTools } from "./rlmPythonRepl.ts";
 import {
   arePathsAllowedByGlobs,
   extractPolicyRequestPaths,
@@ -4953,6 +4954,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     const toolMap = {
       ...createTools(host),
       ...createKnowledgeTools(host),
+      ...createRlmPythonReplTools(host),
       ...(sight && reach
         ? createDesktopTools(host, {
             sight,

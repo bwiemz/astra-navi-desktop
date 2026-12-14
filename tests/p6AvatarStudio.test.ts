@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,7 +23,12 @@ import {
   autoMapAvatarFromBytes,
   computeAvatarBudgetDiagnostics,
 } from "../src/core/avatarStudioMapper.ts";
-import { auditWorkshopPackDirectory } from "../src/core/workshopPack.ts";
+import {
+  auditWorkshopPackDirectory,
+  buildWorkshopPackSigningPayload,
+  signWorkshopPackDirectory,
+} from "../src/core/workshopPack.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import {
   registerAvatarStudioIpc,
   StageContextYieldController,
@@ -732,6 +737,125 @@ describe("Phase 6 EM-9: Avatar Studio Mapper, 1-Click .anpack Exporter, Stage 3D
     expect(detectRasterImageFormat(pngBuf)).toBe("png");
     const svgPng = rasterizeSvgMarkupToPng('<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#38e0ff"/></svg>', 64, 64);
     expect(detectRasterImageFormat(svgPng)).toBe("png");
+  });
+
+  // ---------- manifest.sig is a signature, not a program ----------
+  // The signature is base64 text, and "MZ" (a Windows program's first two bytes) is two base64 letters,
+  // so before this the program check refused 1 good signed pack in 4,096, at export and on import.
+  it(
+    'keeps a signed pack whose signature happens to start with "MZ", and the signature still verifies',
+    async () => {
+      const tempRoot = await makeTempDir("astra-p6-sig-");
+      const fakeDataDir = join(tempRoot, "sealed-data");
+      await mkdir(fakeDataDir, { recursive: true });
+      const outDir = join(tempRoot, "out-mz.anpack");
+      await exportAvatarStudioAnpack({
+        outDir,
+        mode: "3d",
+        id: "astra-sig-mz",
+        name: "Astra Sig MZ",
+        author: "Community Creator",
+        modelBytes: buildTestVrm10Bytes(),
+        modelFilename: "astra.vrm",
+        dataDir: fakeDataDir,
+      });
+
+      // Ed25519 is deterministic, so try fresh keys over this pack until one signs it as "MZ…" (about 4,096 tries).
+      const first = generateKeyPairSync("ed25519")
+        .privateKey.export({ type: "pkcs8", format: "pem" })
+        .toString();
+      const payload = buildWorkshopPackSigningPayload(
+        (await signWorkshopPackDirectory(outDir, first)).files,
+      );
+      let found: { sigBase64: string; pubPem: string } | null = null;
+      for (let tries = 0; tries < 200_000 && found === null; tries += 1) {
+        const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+        const sigBase64 = sign(null, payload, privateKey).toString("base64");
+        if (sigBase64.startsWith("MZ")) {
+          found = {
+            sigBase64,
+            pubPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+          };
+        }
+      }
+      if (found === null) throw new Error("No key signed this pack as MZ in 200,000 tries.");
+      await writeFile(join(outDir, "manifest.sig"), `${found.sigBase64}\n`, "utf8");
+
+      const checked = await validateAvatarStudioAnpack(outDir, {
+        requireSignature: true,
+        trustedPublicKeysPem: [found.pubPem],
+      });
+      expect(checked.violations).toEqual([]);
+      expect(checked.ok).toBe(true);
+      expect(checked.audit.signatureStatus).toBe("verified");
+    },
+    testLimit(30_000),
+  );
+
+  it("refuses a manifest.sig that is not one base64 signature, also when the signature is handed in apart from it", async () => {
+    const tempRoot = await makeTempDir("astra-p6-sig-");
+    const fakeDataDir = join(tempRoot, "sealed-data");
+    await mkdir(fakeDataDir, { recursive: true });
+    const outDir = join(tempRoot, "out-signed.anpack");
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    await exportAvatarStudioAnpack({
+      outDir,
+      mode: "3d",
+      id: "astra-sig-shape",
+      name: "Astra Sig Shape",
+      author: "Community Creator",
+      modelBytes: buildTestVrm10Bytes(),
+      modelFilename: "astra.vrm",
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      dataDir: fakeDataDir,
+    });
+    const realSig = (await readFile(join(outDir, "manifest.sig"), "utf8")).trim();
+    // Handed in this way, the workshop audit checks the signature given and not the file on disk.
+    const handedIn = { signatureBase64: realSig, trustedPublicKeysPem: [pubPem] };
+    expect((await validateAvatarStudioAnpack(outDir, handedIn)).ok).toBe(true);
+
+    const notOneSignature: ReadonlyArray<readonly [string, Buffer]> = [
+      ["a Windows program", Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00])],
+      ["a script", Buffer.from("#!/bin/sh\nrm -rf ~\n")],
+      ["plain words", Buffer.from("hello\n")],
+      ["two signatures", Buffer.from(`${realSig}\n${realSig}\n`)],
+      ["a signature cut short", Buffer.from(`${realSig.slice(0, 40)}\n`)],
+    ];
+    for (const [label, bytes] of notOneSignature) {
+      await writeFile(join(outDir, "manifest.sig"), bytes);
+      const checked = await validateAvatarStudioAnpack(outDir, handedIn);
+      expect(checked.ok, label).toBe(false);
+      expect(checked.violations, label).toContain(
+        'Signature file "manifest.sig" is not one base64 Ed25519 signature.',
+      );
+    }
+  });
+
+  it("still refuses a Windows program under any other name", async () => {
+    const tempRoot = await makeTempDir("astra-p6-sig-");
+    const fakeDataDir = join(tempRoot, "sealed-data");
+    await mkdir(fakeDataDir, { recursive: true });
+    const outDir = join(tempRoot, "out-unsigned.anpack");
+    await exportAvatarStudioAnpack({
+      outDir,
+      mode: "3d",
+      id: "astra-sig-other",
+      name: "Astra Sig Other",
+      author: "Community Creator",
+      modelBytes: buildTestVrm10Bytes(),
+      modelFilename: "astra.vrm",
+      dataDir: fakeDataDir,
+    });
+    await writeFile(
+      join(outDir, "notes.txt"),
+      Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+    );
+    const checked = await validateAvatarStudioAnpack(outDir);
+    expect(checked.ok).toBe(false);
+    expect(checked.violations).toContain(
+      'Forbidden binary payload (PE/MZ executable header) detected in "notes.txt".',
+    );
   });
 
   it("strictly rejects .svg, executable code extensions, traversal, symlinks, hardlinks, dataDir targets, and symlink-into-dataDir", async () => {

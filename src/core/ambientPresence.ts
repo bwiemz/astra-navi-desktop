@@ -21,6 +21,7 @@ import {
   type PinnedTailscaleConnectOptions,
   type TailscaleLookupAllFn,
 } from "./tailscaleMesh.ts";
+import { withoutSecrets } from "./secrets.ts";
 import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
 
 /**
@@ -1743,4 +1744,346 @@ export function createP6AmbientAndAncsSubsystems(
       };
     },
   };
+}
+
+// ---------- Cross-Device Ambient Presence Scheduler (PC / Phone / Watch) ----------
+
+export type PcPresenceSurfaceState = "active" | "focus" | "idle" | "locked" | "gaming";
+export type WatchPresenceState = "connected" | "dnd" | "disconnected";
+export type PresenceDeliverySurface = "desktop" | "watch" | "phone" | "held";
+
+export interface CrossDevicePresenceSnapshot {
+  pc: PcPresenceSurfaceState;
+  phone: AmbientPhonePresence;
+  phoneOnLan: boolean;
+  ancsConnected: boolean;
+  watch: WatchPresenceState;
+  handsOff: boolean;
+  locked: boolean;
+  updatedAtMs: number;
+}
+
+export interface ScheduledBreakpointTap {
+  id: string;
+  category: string;
+  summary: string;
+  urgent: boolean;
+  enqueuedAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface BreakpointTapRouteDecision {
+  tapId: string;
+  surface: PresenceDeliverySurface;
+  delivered: boolean;
+  reason: string;
+  atMs: number;
+}
+
+export interface AmbientPresenceSchedulerOptions {
+  engine: AmbientPresenceEngine;
+  /** Optional periodic macro-reconciliation interval in ms (default 30_000; starts ONLY when `start()` is called). */
+  intervalMs?: number;
+  nowMs?: () => number;
+  onDeliverTap?: (surface: Exclude<PresenceDeliverySurface, "held">, tap: ScheduledBreakpointTap) => void;
+  onMacroEvaluated?: (result: AmbientEvaluationResult) => void;
+}
+
+export const DEFAULT_AMBIENT_SCHEDULER_INTERVAL_MS = 30_000;
+const MAX_PENDING_PRESENCE_TAPS = 24;
+
+/**
+ * Unified PC / Phone / Watch Ambient Presence Scheduler (Roadmap H1.4a / §6.3).
+ *
+ * Keeps desktop, phone (Station LAN + BlueZ ANCS), and watch sharing one calm presence fabric:
+ * - Zero boot timers until explicitly started (`start()`).
+ * - Feeds ONLY macro transitions (`welcome_home` | `focus` | `gaming` | `away`) into
+ *   `AmbientPresenceEngine` (never per-turn conversational mood).
+ * - Routes Level-2 breakpoint taps to the least-intrusive active surface (`desktop`, `watch`,
+ *   or `phone`), holding calmly if every surface is busy/DND/unreachable.
+ * - Enforces synchronous `< 50 ms` `setHandsOff(true)` / `setLocked(true)` kill switches.
+ */
+export class AmbientPresenceScheduler {
+  private readonly engine: AmbientPresenceEngine;
+  private readonly intervalMs: number;
+  private readonly nowMs: () => number;
+  private readonly onDeliverTap?: (
+    surface: Exclude<PresenceDeliverySurface, "held">,
+    tap: ScheduledBreakpointTap,
+  ) => void;
+  private readonly onMacroEvaluated?: (result: AmbientEvaluationResult) => void;
+
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  private reconciling = false;
+  private lastEvaluatedKey = "";
+  private nextTapSeq = 1;
+  private readonly pendingTaps: ScheduledBreakpointTap[] = [];
+
+  private state: CrossDevicePresenceSnapshot;
+
+  constructor(options: AmbientPresenceSchedulerOptions) {
+    this.engine = options.engine;
+    this.intervalMs = Math.max(
+      1_000,
+      Math.min(10 * 60_000, Math.trunc(options.intervalMs ?? DEFAULT_AMBIENT_SCHEDULER_INTERVAL_MS)),
+    );
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.onDeliverTap = options.onDeliverTap;
+    this.onMacroEvaluated = options.onMacroEvaluated;
+    this.state = {
+      pc: "active",
+      phone: "home",
+      phoneOnLan: false,
+      ancsConnected: false,
+      watch: "disconnected",
+      handsOff: this.engine.isHandsOff,
+      locked: this.engine.isLocked,
+      updatedAtMs: this.nowMs(),
+    };
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  snapshot(): CrossDevicePresenceSnapshot {
+    return { ...this.state };
+  }
+
+  pendingTapCount(): number {
+    this.pruneExpiredTaps(this.nowMs());
+    return this.pendingTaps.length;
+  }
+
+  /** Starts periodic cross-device reconciliation (opt-in only; never invoked on default boot). */
+  start(): void {
+    if (this.running) return;
+    if (this.state.handsOff || this.state.locked) return;
+    this.running = true;
+    this.timer = setInterval(() => {
+      void this.reconcileNow().catch(() => undefined);
+    }, this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.lastEvaluatedKey = "";
+  }
+
+  /** Synchronous fail-closed Hands-Off propagation (stops timer & drops queued taps). */
+  setHandsOff(off: boolean): void {
+    const next = Boolean(off);
+    this.state.handsOff = next;
+    this.state.updatedAtMs = this.nowMs();
+    this.engine.setHandsOff(next);
+    if (next) {
+      this.pendingTaps.length = 0;
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+      this.running = false;
+    }
+  }
+
+  /** Synchronous fail-closed vault/screen lock propagation. */
+  setLocked(locked: boolean): void {
+    const next = Boolean(locked);
+    this.state.locked = next;
+    if (next) {
+      this.state.pc = "locked";
+    } else if (this.state.pc === "locked") {
+      this.state.pc = "active";
+    }
+    this.state.updatedAtMs = this.nowMs();
+    this.engine.setLocked(next);
+  }
+
+  /** Updates PC, phone, or watch presence state and immediately flushes eligible held taps. */
+  async updateDevicePresence(
+    patch: Partial<
+      Pick<CrossDevicePresenceSnapshot, "pc" | "phone" | "phoneOnLan" | "ancsConnected" | "watch">
+    >,
+  ): Promise<{
+    snapshot: CrossDevicePresenceSnapshot;
+    macroResult: AmbientEvaluationResult | null;
+    flushedTaps: BreakpointTapRouteDecision[];
+  }> {
+    const now = this.nowMs();
+    this.state = {
+      ...this.state,
+      ...patch,
+      updatedAtMs: now,
+    };
+    const macroResult = await this.reconcileNow();
+    const flushedTaps = this.flushPendingTaps();
+    return {
+      snapshot: this.snapshot(),
+      macroResult,
+      flushedTaps,
+    };
+  }
+
+  /** Evaluates the current PC/phone/watch macro state against `AmbientPresenceEngine`. */
+  async reconcileNow(force = false): Promise<AmbientEvaluationResult | null> {
+    if (this.reconciling || this.state.handsOff || this.state.locked) {
+      return null;
+    }
+    const attentionState: AmbientAttentionState =
+      this.state.pc === "focus"
+        ? "focus"
+        : this.state.pc === "idle" || this.state.pc === "locked"
+          ? "idle"
+          : "active";
+    const gameActive = this.state.pc === "gaming";
+    const key = `${this.state.phone}|${gameActive ? "1" : "0"}|${attentionState}|${this.state.ancsConnected ? "1" : "0"}`;
+    if (!force && key === this.lastEvaluatedKey) {
+      return null;
+    }
+    this.lastEvaluatedKey = key;
+    this.reconciling = true;
+    try {
+      const result = await this.engine.evaluateSignal({
+        kind: "macro",
+        actorRole: "owner",
+        phonePresence: this.state.phone,
+        gameActive,
+        attentionState,
+        ancsConnected: this.state.ancsConnected,
+      });
+      this.onMacroEvaluated?.(result);
+      return result;
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  /** Selects the calmest active surface (`desktop`, `watch`, `phone`, or `held`) for a breakpoint tap. */
+  resolveTapSurface(urgent = false): { surface: PresenceDeliverySurface; reason: string } {
+    if (this.state.handsOff) {
+      return { surface: "held", reason: "Hands-Off active." };
+    }
+    if (this.state.pc === "active" && !this.state.locked) {
+      return { surface: "desktop", reason: "PC active and unlocked." };
+    }
+    if (this.state.pc === "idle" && !this.state.locked) {
+      if (this.state.watch === "connected") {
+        return { surface: "watch", reason: "PC idle; routing calm tap to connected watch." };
+      }
+      return { surface: "desktop", reason: "PC idle at desk." };
+    }
+    if ((this.state.pc === "locked" || this.state.locked) && !this.state.handsOff) {
+      if (this.state.watch === "connected") {
+        return { surface: "watch", reason: "PC locked; routing tap to connected watch." };
+      }
+      if (this.state.phoneOnLan || this.state.ancsConnected || this.state.phone === "home") {
+        return { surface: "phone", reason: "PC locked; routing tap to paired phone." };
+      }
+      return { surface: "held", reason: "PC locked and no phone/watch reachable." };
+    }
+    if (this.state.pc === "gaming" || this.state.pc === "focus") {
+      if (urgent) {
+        if (this.state.watch === "connected") {
+          return { surface: "watch", reason: `Urgent tap routed to watch during ${this.state.pc}.` };
+        }
+        if (this.state.phoneOnLan || this.state.ancsConnected) {
+          return { surface: "phone", reason: `Urgent tap routed to phone during ${this.state.pc}.` };
+        }
+      }
+      return { surface: "held", reason: `Held calmly while PC is in ${this.state.pc}.` };
+    }
+    return { surface: "held", reason: "No eligible surface available." };
+  }
+
+  /** Schedules a cross-device breakpoint tap, delivering immediately or holding until a surface frees up. */
+  scheduleBreakpointTap(input: {
+    id?: string;
+    category: string;
+    summary: string;
+    urgent?: boolean;
+    ttlMs?: number;
+  }): BreakpointTapRouteDecision {
+    const now = this.nowMs();
+    this.pruneExpiredTaps(now);
+    const safeCategory = withoutSecrets(input.category).trim().slice(0, 64) || "whisper";
+    const safeSummary = withoutSecrets(input.summary).trim().slice(0, 240);
+    const tap: ScheduledBreakpointTap = {
+      id: input.id?.trim() || `tap-${this.nextTapSeq++}`,
+      category: safeCategory,
+      summary: safeSummary,
+      urgent: input.urgent === true,
+      enqueuedAtMs: now,
+      expiresAtMs: now + Math.max(5_000, Math.trunc(input.ttlMs ?? 10 * 60_000)),
+    };
+
+    const route = this.resolveTapSurface(tap.urgent);
+    if (route.surface !== "held") {
+      this.onDeliverTap?.(route.surface, tap);
+      return {
+        tapId: tap.id,
+        surface: route.surface,
+        delivered: true,
+        reason: route.reason,
+        atMs: now,
+      };
+    }
+
+    if (!this.state.handsOff) {
+      this.pendingTaps.push(tap);
+      while (this.pendingTaps.length > MAX_PENDING_PRESENCE_TAPS) {
+        this.pendingTaps.shift();
+      }
+    }
+    return {
+      tapId: tap.id,
+      surface: "held",
+      delivered: false,
+      reason: route.reason,
+      atMs: now,
+    };
+  }
+
+  /** Releases pending breakpoint taps when a surface becomes available. */
+  flushPendingTaps(): BreakpointTapRouteDecision[] {
+    const now = this.nowMs();
+    this.pruneExpiredTaps(now);
+    if (this.pendingTaps.length === 0 || this.state.handsOff) return [];
+    const decisions: BreakpointTapRouteDecision[] = [];
+    const remaining: ScheduledBreakpointTap[] = [];
+    for (const tap of this.pendingTaps) {
+      const route = this.resolveTapSurface(tap.urgent);
+      if (route.surface !== "held") {
+        this.onDeliverTap?.(route.surface, tap);
+        decisions.push({
+          tapId: tap.id,
+          surface: route.surface,
+          delivered: true,
+          reason: route.reason,
+          atMs: now,
+        });
+      } else {
+        remaining.push(tap);
+      }
+    }
+    this.pendingTaps.length = 0;
+    this.pendingTaps.push(...remaining);
+    return decisions;
+  }
+
+  private pruneExpiredTaps(now: number): void {
+    let write = 0;
+    for (let i = 0; i < this.pendingTaps.length; i += 1) {
+      const item = this.pendingTaps[i];
+      if (item && now < item.expiresAtMs) {
+        this.pendingTaps[write++] = item;
+      }
+    }
+    this.pendingTaps.length = write;
+  }
 }

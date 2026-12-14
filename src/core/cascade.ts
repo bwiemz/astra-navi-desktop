@@ -1,4 +1,11 @@
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  buildEpistemicDecisionRecord,
+  DEFAULT_EFE_POLICY_SCORER,
+  type EpistemicDecisionRecord,
+  type EpistemicDecisionRecorder,
+  type PolicyScorer,
+} from "./epistemicPolicySeam.ts";
 import type { OpenAiServerPreset } from "./openaiBackend.ts";
 import { TOOLS } from "./permissions.ts";
 import {
@@ -109,12 +116,18 @@ export interface CascadeEvaluationResult extends CascadeDecision {
   target: CascadeEscalationTarget | null;
   blockedByVramGuard: boolean;
   vramGuardReason: string | null;
+  /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored inside hard VRAM/policy bounds. */
+  epistemicDecision?: EpistemicDecisionRecord;
 }
 
 export interface CascadeControllerOptions {
   config?: Partial<CascadeConfig>;
   escalationTarget?: CascadeEscalationTarget;
   resourceGovernor?: ResourceGovernor;
+  /** H3 Seam 2: Optional Expected Free Energy `PolicyScorer` operating inside hard VRAM bounds. */
+  policyScorer?: PolicyScorer;
+  /** H3 Seam 2: Optional callback recording every cascade `EpistemicDecisionRecord`. */
+  onEpistemicDecision?: EpistemicDecisionRecorder;
 }
 
 export interface CascadeControllerStats {
@@ -320,6 +333,8 @@ export class CascadeController {
   private config: CascadeConfig;
   private target: CascadeEscalationTarget | undefined;
   private resourceGovernor: ResourceGovernor | undefined;
+  private readonly policyScorer: PolicyScorer;
+  private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
   private evaluatedTurns = 0;
   private escalatedTurns = 0;
   private blockedByVramGuard = 0;
@@ -331,6 +346,8 @@ export class CascadeController {
     this.config = { ...DEFAULT_CASCADE_CONFIG, ...options.config };
     this.target = options.escalationTarget ? { ...options.escalationTarget } : undefined;
     this.resourceGovernor = options.resourceGovernor;
+    this.policyScorer = options.policyScorer ?? DEFAULT_EFE_POLICY_SCORER;
+    this.onEpistemicDecision = options.onEpistemicDecision;
   }
 
   configure(
@@ -367,12 +384,31 @@ export class CascadeController {
     this.lastReasons = [...base.reasons];
     if (!base.escalate || !this.target) {
       this.lastVramGuardReason = null;
+      const uncertainty =
+        typeof input.draftConfidence === "number"
+          ? Math.max(0, Math.min(1, 1 - input.draftConfidence))
+          : 0.2;
+      const efe = this.policyScorer.scorePolicies([
+        { id: "stay_local", action: "stay_local", pragmaticRisk: uncertainty * 0.4, epistemicValue: 0.1 },
+      ]);
+      const epistemicDecision = buildEpistemicDecisionRecord({
+        domain: "cascade",
+        chosenAction: "stay_local",
+        uncertaintyEstimate: uncertainty,
+        pragmaticRisk: efe.chosen?.pragmaticRisk ?? 0.1,
+        epistemicValue: efe.chosen?.epistemicValue ?? 0.1,
+        expectedFreeEnergy: efe.chosen?.expectedFreeEnergy ?? 0,
+        hardBoundActive: false,
+        rationale: "Small local brain sufficient; cascade escalation not triggered.",
+      });
+      this.onEpistemicDecision?.(epistemicDecision);
       return {
         escalate: false,
         reasons: base.reasons,
         target: null,
         blockedByVramGuard: false,
         vramGuardReason: null,
+        epistemicDecision,
       };
     }
 
@@ -400,18 +436,63 @@ export class CascadeController {
       isSecondLocalGguf: input.isSecondLocalGguf,
     });
 
+    const uncertainty =
+      typeof input.draftConfidence === "number"
+        ? Math.max(0, Math.min(1, 1 - input.draftConfidence))
+        : 0.65;
+    const efe = this.policyScorer.scorePolicies([
+      {
+        id: "stay_local",
+        action: "stay_local",
+        pragmaticRisk: Math.min(0.95, uncertainty + (base.reasons.includes("high_impact_scope") ? 0.25 : 0)),
+        epistemicValue: 0.1,
+      },
+      {
+        id: "escalate_large",
+        action: "escalate_large",
+        pragmaticRisk: 0.25,
+        epistemicValue: Math.max(0.5, uncertainty),
+        blockedByHardBound: !vramCheck.allowed,
+        ...(vramCheck.reason ? { hardBoundReason: vramCheck.reason } : {}),
+      },
+    ]);
+
     if (!vramCheck.allowed) {
       this.blockedByVramGuard += 1;
       this.lastVramGuardReason = vramCheck.reason;
+      const epistemicDecision = buildEpistemicDecisionRecord({
+        domain: "cascade",
+        chosenAction: "stay_local",
+        uncertaintyEstimate: uncertainty,
+        pragmaticRisk: efe.chosen?.pragmaticRisk ?? uncertainty,
+        epistemicValue: efe.chosen?.epistemicValue ?? 0.1,
+        expectedFreeEnergy: efe.chosen?.expectedFreeEnergy ?? uncertainty,
+        hardBoundActive: true,
+        ...(vramCheck.reason ? { hardBoundReason: vramCheck.reason } : {}),
+        rationale: `Hard VRAM guard blocked escalation: ${vramCheck.reason ?? "dual-local-gguf"}.`,
+      });
+      this.onEpistemicDecision?.(epistemicDecision);
       return {
         escalate: false,
         reasons: base.reasons,
         target: null,
         blockedByVramGuard: true,
         vramGuardReason: vramCheck.reason,
+        epistemicDecision,
       };
     }
 
+    const epistemicDecision = buildEpistemicDecisionRecord({
+      domain: "cascade",
+      chosenAction: "escalate_large",
+      uncertaintyEstimate: uncertainty,
+      pragmaticRisk: efe.chosen?.pragmaticRisk ?? 0.25,
+      epistemicValue: efe.chosen?.epistemicValue ?? uncertainty,
+      expectedFreeEnergy: efe.chosen?.expectedFreeEnergy ?? 0,
+      hardBoundActive: false,
+      rationale: efe.reason,
+    });
+    this.onEpistemicDecision?.(epistemicDecision);
     this.lastVramGuardReason = null;
     return {
       escalate: true,
@@ -419,6 +500,7 @@ export class CascadeController {
       target: { ...this.target },
       blockedByVramGuard: false,
       vramGuardReason: null,
+      epistemicDecision,
     };
   }
 

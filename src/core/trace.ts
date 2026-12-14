@@ -101,6 +101,18 @@ export interface TurnTrace {
   provider?: string;
   modelId?: string;
   costUsd?: number;
+  /** SA-4 MINJA taint & provenance metadata carried on turn traces for safe offline training export. */
+  tainted?: boolean;
+  outside?: boolean;
+  visualTaint?: boolean;
+  audioTaint?: boolean;
+  contextPulseTaint?: boolean;
+  passiveOsEvent?: boolean;
+  quarantined?: boolean;
+  trust?: "trusted" | "untrusted";
+  sourceKind?: string;
+  provenanceClass?: string;
+  connectorKind?: string;
 }
 
 /** Long inputs and answers are cut to this many characters in a trace. */

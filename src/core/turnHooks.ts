@@ -7,10 +7,28 @@ import {
   type OutcomeMismatchTelemetryEvent,
   type OutcomeSpeechHonestyResult,
 } from "./characterState.ts";
+import {
+  computeStreamingSpanEntropy,
+  evaluateConformalAbstention,
+  runConditionalKleSampling,
+  type ConformalAbstentionDecision,
+  type ConformalCalibrationProfile,
+  type ConformalCalibrationStore,
+  type ConformalModelTier,
+  type StreamingEntropyOptions,
+} from "./conformalCalibration.ts";
+import type { Embedder } from "./embedder.ts";
+import type { LlamaHiddenStateProbeClient } from "./llamaHiddenStateProbe.ts";
+import type { TokenLogprobEntry } from "./llamaServerBackend.ts";
 import type { MoodStateChannel } from "./moodStream.ts";
 import { TOOLS, type PolicyContext, type ToolSequenceGuard } from "./permissions.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
 import type { SemanticCacheLookupResult, SemanticCommandCache } from "./semanticCache.ts";
+import {
+  buildObservedStepsFromToolCalls,
+  type DistillObservationResult,
+  type PostMissionSkillDistiller,
+} from "./skillEvolution.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -437,6 +455,200 @@ export function createOutcomeHonestyHook(options: OutcomeHonestyHookOptions = {}
     afterPlan(ctx) {
       if (!isEnabled()) return;
       return applyTurnOutcomeHonesty(ctx, options);
+    },
+  };
+}
+
+export interface SkillEvolutionTurnHookOptions {
+  isEnabled: () => boolean;
+  onDistilled?: (result: DistillObservationResult, ctx: TurnHookContext) => void;
+  now?: () => Date;
+}
+
+function parseFlatTracedArgs(rawInput: string): Record<string, string | number | boolean> {
+  try {
+    const parsed = JSON.parse(rawInput) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Post-turn runtime hook wiring `Brain` / `TurnHookPipeline.beforeCommit` into
+ * `PostMissionSkillDistiller` (H2.1a `SkillWeaver`/`Alita`).
+ *
+ * Strictly enforces SA-4 MINJA zero-taint isolation: any turn with `readOutsideText`,
+ * `visualTaint`, `audioTaint`, `vaultRagTaint`, `contextPulseTaint`, `handsOff`, `away`,
+ * `falseClaim`, or `dryRun` is immediately discarded before reaching the distiller.
+ */
+export function createSkillEvolutionTurnHook(
+  distiller: PostMissionSkillDistiller,
+  options: SkillEvolutionTurnHookOptions,
+): TurnHook {
+  return {
+    id: "skill-evolution-distiller",
+    async beforeCommit(ctx) {
+      if (
+        !options.isEnabled() ||
+        ctx.isEvent ||
+        ctx.falseClaim ||
+        ctx.readOutsideText ||
+        ctx.handsOff ||
+        ctx.away ||
+        ctx.flags.visualTaint === true ||
+        ctx.flags.audioTaint === true ||
+        ctx.flags.vaultRagTaint === true ||
+        ctx.flags.contextPulseTaint === true ||
+        ctx.flags.dryRun === true
+      ) {
+        return;
+      }
+      const calls = ctx.tracedCalls;
+      if (!calls || calls.length === 0) return;
+      if (!calls.every((c) => c.outcome === "done")) return;
+      const steps = buildObservedStepsFromToolCalls(
+        calls.map((c) => ({
+          tool: c.tool,
+          args: parseFlatTracedArgs(c.input),
+          ok: c.outcome === "done",
+          outputSample: c.result.slice(0, 200),
+        })),
+      );
+      const taskKey =
+        typeof ctx.flags.skillTaskKey === "string" && ctx.flags.skillTaskKey.trim()
+          ? ctx.flags.skillTaskKey.trim()
+          : ctx.userText.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 64) ||
+            "turn_workflow";
+      const result = await distiller.observeTrajectory(
+        {
+          taskKey,
+          title: ctx.userText.trim().slice(0, 120) || "Compiled turn workflow",
+          steps,
+          at: (options.now?.() ?? new Date()).toISOString(),
+          readOutsideText: false,
+          provenanceClass: "owner_direct",
+          ...(typeof ctx.flags.turnId === "string" ? { sourceTurnId: ctx.flags.turnId } : {}),
+        },
+        {
+          readOutsideText: false,
+          provenanceClass: "owner_direct",
+        },
+      );
+      ctx.flags.skillDistillationResult = result;
+      options.onDistilled?.(result, ctx);
+    },
+  };
+}
+
+export interface ConformalCalibrationTurnHookOptions {
+  calibrationStore: ConformalCalibrationStore;
+  modelTier?: ConformalModelTier | (() => ConformalModelTier);
+  strictVerifiedMode?: boolean | (() => boolean);
+  isEnabled?: () => boolean;
+  streamingOptions?: StreamingEntropyOptions;
+  /** Optional KV-cached alternative completion sampler invoked ONLY when Tier-1 entropy spikes. */
+  sampleAlternative?: (ctx: TurnHookContext, sampleIndex: number) => Promise<string>;
+  /** Local embedder for semantic similarity kernel inside Tier-2 KLE. */
+  embedder?: Embedder | null;
+  /** Optional custom `llama.cpp` hidden-state / Lookback Lens loopback probe client. */
+  probeClient?: LlamaHiddenStateProbeClient | null;
+  /** Callback notified with the calibration decision per evaluated turn. */
+  onDecision?: (decision: ConformalAbstentionDecision, profile: ConformalCalibrationProfile) => void;
+}
+
+/**
+ * H2.2 Turn hook wiring Tier-1 streaming `n_probs` span entropy, Tier-2 conditional KV-cached
+ * Kernel Language Entropy (KLE), optional custom `llama.cpp` hidden-state / Lookback Lens probe
+ * telemetry (with graceful stock fallback), and the Cherian Conformal Abstention Gate into
+ * `TurnHookPipeline.beforeCommit`.
+ */
+export function createConformalCalibrationTurnHook(
+  options: ConformalCalibrationTurnHookOptions,
+): TurnHook {
+  const isEnabled = options.isEnabled ?? (() => true);
+  return {
+    id: "conformal-kle-calibration",
+    async beforeCommit(ctx) {
+      if (!isEnabled() || ctx.isEvent) return;
+      const rawLogprobs = ctx.flags.tokenLogprobs;
+      const tokenLogprobs = Array.isArray(rawLogprobs)
+        ? (rawLogprobs as TokenLogprobEntry[])
+        : [];
+      const inlineTelemetry = ctx.flags.hiddenStateTelemetry;
+      if (tokenLogprobs.length === 0 && inlineTelemetry === undefined) {
+        return;
+      }
+
+      const tier =
+        typeof options.modelTier === "function"
+          ? options.modelTier()
+          : (options.modelTier ?? "default");
+      const strict =
+        typeof options.strictVerifiedMode === "function"
+          ? options.strictVerifiedMode()
+          : options.strictVerifiedMode === true;
+      const profile = options.calibrationStore.getProfile(tier);
+
+      // Tier 1: ~0 ms streaming span entropy over primary generation logprobs
+      const tier1 =
+        tokenLogprobs.length > 0
+          ? computeStreamingSpanEntropy(tokenLogprobs, options.streamingOptions)
+          : null;
+      ctx.flags.tier1EntropyReport = tier1;
+
+      // Tier 2: conditional KV-cached KLE ONLY when Tier-1 entropy spikes
+      let kleResult = null;
+      if (tier1 && tier1.shouldEscalateToKle && options.sampleAlternative) {
+        const sampler = options.sampleAlternative;
+        const kleRun = await runConditionalKleSampling({
+          primaryReply: ctx.replyText,
+          tier1,
+          embedder: options.embedder,
+          sampleAlternative: (idx) => sampler(ctx, idx),
+        });
+        kleResult = kleRun.kle;
+        ctx.flags.tier2KleResult = kleResult;
+      }
+
+      // Optional custom llama.cpp hidden-state / Lookback Lens probe (graceful stock fallback)
+      let probeUncertainty: number | null = null;
+      if (options.probeClient) {
+        const probeEval = await options.probeClient.evaluate({
+          tokenLogprobs,
+          kle: kleResult,
+          inlineTelemetry,
+        });
+        ctx.flags.hiddenStateProbeEval = probeEval;
+        if (probeEval.mode === "patched_hidden_state") {
+          probeUncertainty = probeEval.uncertainty;
+        }
+      }
+
+      const decision = evaluateConformalAbstention({
+        replyText: ctx.replyText,
+        profile,
+        tier1,
+        kle: kleResult,
+        probeUncertainty,
+        strictVerifiedMode: strict,
+      });
+      ctx.flags.conformalDecision = decision;
+      options.onDecision?.(decision, profile);
+
+      if (decision.action === "abstain" && decision.guardedReply) {
+        ctx.replyText = decision.guardedReply;
+        ctx.falseClaim = true;
+      } else if (decision.action === "hedge" && decision.guardedReply) {
+        ctx.replyText = decision.guardedReply;
+      }
     },
   };
 }

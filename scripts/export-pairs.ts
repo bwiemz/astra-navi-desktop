@@ -56,9 +56,11 @@ import {
 import { TraceFile } from "../src/core/traceFile.ts";
 import {
   extractReportTrainingData,
+  extractSdftData,
   extractTrainingData,
   TrainingSink,
   type PreferencePair,
+  type SdftExample,
   type SftExample,
   type SftTemplate,
   type ToolSchemaSummary,
@@ -106,7 +108,8 @@ const args = process.argv.slice(2);
 let out: string | null = null;
 let pairsOut: string | null = null;
 let sftOut: string | null = null;
-let format: "raw" | "pairs" | "sft" = "raw";
+let sdftOut: string | null = null;
+let format: "raw" | "pairs" | "sft" | "sdft" = "raw";
 let chatTemplate: SftTemplate = "qwen3";
 let deduplicate = false;
 let teacherOnly = false;
@@ -120,10 +123,11 @@ for (let index = 0; index < args.length; index += 1) {
   if (arg === "--out") out = args[(index += 1)] ?? null;
   else if (arg === "--pairs-out") pairsOut = args[(index += 1)] ?? null;
   else if (arg === "--sft-out") sftOut = args[(index += 1)] ?? null;
+  else if (arg === "--sdft-out") sdftOut = args[(index += 1)] ?? null;
   else if (arg === "--format") {
     const given = args[(index += 1)] ?? "";
-    if (given !== "raw" && given !== "pairs" && given !== "sft") {
-      console.error(`--format must be raw, pairs, or sft (got ${given}).`);
+    if (given !== "raw" && given !== "pairs" && given !== "sft" && given !== "sdft") {
+      console.error(`--format must be raw, pairs, sft, or sdft (got ${given}).`);
       process.exit(1);
     }
     format = given;
@@ -252,6 +256,7 @@ const sftUserSuffix = chatTemplate === "qwen3.5" ? `\n\n${FORM_TYPED}` : undefin
 const rawLines: Line[] = [];
 const pairs: PreferencePair[] = [];
 const sft: SftExample[] = [];
+const sdft: SdftExample[] = [];
 const takeRaw = (traces: readonly TurnTrace[], from: string, onlyPassed: boolean): void => {
   for (const pair of correctedPairs(traces)) rawLines.push({ kind: "corrected", from, ...pair });
   if (onlyPassed) {
@@ -303,6 +308,20 @@ for (const name of reports) {
           }
         }
       }
+      if (format === "sdft" || sdftOut) {
+        const sdftExtracted = extractSdftData(run.traces, {
+          from,
+          includeClean: run.pass,
+          includeNoToolClean: includeNoTool,
+          maxOfferedTools: maxOffered,
+          teacherOnlyForClean: teacherOnly,
+          systemPrompt: sftSystemPrompt,
+          userSuffix: sftUserSuffix,
+          chatTemplate,
+          toolSchemas,
+        });
+        sdft.push(...sdftExtracted.examples);
+      }
     }
   }
 }
@@ -322,6 +341,31 @@ for (const file of traceFiles) {
   });
   pairs.push(...extracted.pairs);
   sft.push(...extracted.sft);
+  if (format === "sdft" || sdftOut) {
+    const sdftExtracted = extractSdftData(traces, {
+      from: file,
+      includeClean: true,
+      includeNoToolClean: includeNoTool,
+      maxOfferedTools: maxOffered,
+      teacherOnlyForClean: teacherOnly,
+      systemPrompt: sftSystemPrompt,
+      userSuffix: sftUserSuffix,
+      chatTemplate,
+      toolSchemas,
+    });
+    sdft.push(...sdftExtracted.examples);
+  }
+}
+if (liveFolders.length > 0 && (format === "sdft" || sdftOut)) {
+  if (traceFiles.length === 0 && reports.length === 0) {
+    console.error(
+      "Cannot export --format sdft from --live alone: --live holds pre-extracted pairs/SFT without raw TurnTrace SA-4 taint metadata. Pass --traces <file> or --report <file> instead.",
+    );
+    process.exit(1);
+  }
+  console.error(
+    "Note: skipping --live folders for SDFT export (SDFT requires raw TurnTrace records from --traces or --report for SA-4 taint verification).",
+  );
 }
 for (const folder of liveFolders) {
   const live = await readLive(folder);
@@ -358,7 +402,7 @@ async function writeOut(target: string, text: string): Promise<void> {
 // Decided for every file asked for before any is written: a target inside a data folder (the
 // one she uses on this machine, or one read from here) is refused and nothing is written.
 try {
-  for (const target of [out, pairsOut, sftOut]) {
+  for (const target of [out, pairsOut, sftOut, sdftOut]) {
     if (target === null) continue;
     for (const folder of dataFolders) {
       await assertExportTargetOutsideDataDir(resolve(target), folder);
@@ -372,18 +416,37 @@ try {
 
 if (pairsOut) await writeOut(pairsOut, toJsonl(pairs));
 if (sftOut) await writeOut(sftOut, toJsonl(finalSft));
-if (!pairsOut && !sftOut) {
-  const selected = format === "pairs" ? pairs : format === "sft" ? finalSft : rawLines;
+if (sdftOut) await writeOut(sdftOut, toJsonl(sdft));
+if (!pairsOut && !sftOut && !sdftOut) {
+  const selected =
+    format === "pairs"
+      ? pairs
+      : format === "sft"
+        ? finalSft
+        : format === "sdft"
+          ? sdft
+          : rawLines;
   const text = toJsonl(selected);
   if (out) await writeOut(out, text);
   else process.stdout.write(text);
 } else if (out) {
-  const selected = format === "pairs" ? pairs : format === "sft" ? finalSft : rawLines;
+  const selected =
+    format === "pairs"
+      ? pairs
+      : format === "sft"
+        ? finalSft
+        : format === "sdft"
+          ? sdft
+          : rawLines;
   await writeOut(out, toJsonl(selected));
 }
 
 console.error(
-  `${pairs.length} preference pairs and ${finalSft.length} SFT examples${
-    pairsOut || sftOut ? ` written (${[pairsOut, sftOut].filter(Boolean).join(", ")})` : out ? ` written to ${out}` : ""
+  `${pairs.length} preference pairs, ${finalSft.length} SFT examples, and ${sdft.length} SA-4 taint-clean SDFT examples${
+    pairsOut || sftOut || sdftOut
+      ? ` written (${[pairsOut, sftOut, sdftOut].filter(Boolean).join(", ")})`
+      : out
+        ? ` written to ${out}`
+        : ""
   }.` + (without > 0 ? ` ${without} runs had no records kept (made before records were kept).` : ""),
 );

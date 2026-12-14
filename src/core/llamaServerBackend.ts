@@ -7,6 +7,18 @@ import { homedir, hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
+  fitWireMessagesToContext,
+  isWireContextOverflowError,
+  parseReportedContextLimit,
+  type WireContextMessage,
+} from "./contextFit.ts";
+import {
+  negotiateKvCachePlan,
+  probeKvAndSpeculativeCapabilities,
+  resolveSpeculativeDecodingArgs,
+  type SpeculativeDecodingMode,
+} from "./kvCompression.ts";
+import {
   buildSafeLlamaRpcArgs,
   parseStrictLoopbackRpcEndpoint,
   probeLlamaServerBuildNumber,
@@ -104,6 +116,16 @@ export const LOOPBACK_LLAMA_HOST = "127.0.0.1" as const;
 export const CHAT_SLOT_ID = 0;
 export const STATELESS_SLOT_ID = 1;
 export const DEFAULT_REASONING_BUDGET = 256;
+/**
+ * Standard llama.cpp / Qwen3 budget-forcing transition message injected immediately before
+ * `</think>` when `--reasoning-budget <N>` is exhausted, preventing mid-sentence CoT spill
+ * across the `</think>` boundary into user-visible `delta.content`.
+ */
+export const DEFAULT_REASONING_BUDGET_MESSAGE =
+  "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
+/** Default repeat-penalty parity with `node-llama-cpp` (`penalty: 1.1`, `lastTokens: 64`) since `llama-server` defaults to `1.0` (disabled). */
+export const DEFAULT_LLAMA_REPEAT_PENALTY = 1.1;
+export const DEFAULT_LLAMA_REPEAT_LAST_N = 64;
 /** Default 3–5 s GameWatch yield cooldown preventing rapid Alt-Tab VRAM thrashing. */
 export const DEFAULT_YIELD_COOLDOWN_MS = 4_000;
 /** Default 60 s mid-chat grace window before GameWatch unloads an active conversation's GPU slot. */
@@ -1445,6 +1467,12 @@ export interface ManagedLlamaServerConfig {
    * Defaults to `256` for thinking-capable models; set `null` to omit or `0` to disable thinking at launch.
    */
   reasoningBudget?: number | null;
+  /**
+   * Optional custom budget-exhausted transition message passed as `--reasoning-budget-message <MSG>`
+   * when `reasoningBudget > 0` and probed supported. Defaults to `DEFAULT_REASONING_BUDGET_MESSAGE`;
+   * set `null` to omit.
+   */
+  reasoningBudgetMessage?: string | null;
   /** Optional explicit override indicating whether the loaded model supports `<think>` reasoning. */
   supportsThinking?: boolean;
   /**
@@ -1499,6 +1527,14 @@ export interface ManagedLlamaServerConfig {
   rpcEndpoints?: readonly string[];
   /** Optional `llama-server --version` string or numeric build number (`>= 12658` required for `--rpc`). */
   llamaCppBuild?: string | number | null;
+  /** Opt-in TurboQuant 3-bit KV cache (`-ctk tq3_0 -ctv tq3_0 -fa on`) when advertised by binary. */
+  preferTurboQuant?: boolean;
+  /** Opt-in Expected Attention KV compression (`--kv-compress expected-attention`) when advertised. */
+  preferExpectedAttention?: boolean;
+  /** Optional explicit speculative decoding mode (`"mtp"` | `"eagle3"` | `"external_draft"` | `"none"`). */
+  speculativeMode?: SpeculativeDecodingMode;
+  /** Opt-in loopback-only custom `llama.cpp` hidden-state / Lookback Lens probe flag (`--enable-hidden-state-probe`). */
+  enableHiddenStateProbe?: boolean;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -1615,6 +1651,8 @@ export interface LlamaServerCapabilities {
   supportsNoCacheIdleSlots: boolean;
   supportsJinja: boolean;
   supportsReasoningBudget: boolean;
+  /** Probed `--reasoning-budget-message` support for clean thinking-budget exit before `</think>`. */
+  supportsReasoningBudgetMessage?: boolean;
   supportsParallelSlots: boolean;
   /** Probed `--slot-save-path` support required for opt-in zero-PII static base-prefix caching. */
   supportsSlotSavePath: boolean;
@@ -1630,6 +1668,16 @@ export interface LlamaServerCapabilities {
   supportsFlashAttn?: boolean;
   /** True when `-ctk`, `-ctv`, AND `-fa` are all advertised by `llama-server --help`. */
   supportsAsymmetricKv?: boolean;
+  /** Probed TurboQuant 3-bit KV (`tq3_0`) capability from `kvCompression.ts`. */
+  supportsTurboQuant3?: boolean;
+  /** Probed Expected Attention KV compression flag support. */
+  supportsExpectedAttention?: boolean;
+  /** Probed `--spec-type draft-eagle3` speculative decoding support. */
+  supportsEagle3?: boolean;
+  /** Probed `--spec-draft-n-max` support (current upstream flag replacing removed `--draft-max`). */
+  supportsSpecDraftNMax?: boolean;
+  /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
+  supportsHiddenStateProbe?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
 }
@@ -1654,12 +1702,10 @@ export function parseLlamaServerHelpOutput(
       : hasHelpFlag(helpText, "--moe-cache-size")
         ? "--moe-cache-size"
         : null;
-  const supportsCacheTypeK =
-    hasHelpFlag(helpText, "-ctk") || hasHelpFlag(helpText, "--cache-type-k");
-  const supportsCacheTypeV =
-    hasHelpFlag(helpText, "-ctv") || hasHelpFlag(helpText, "--cache-type-v");
-  const supportsFlashAttn =
-    hasHelpFlag(helpText, "-fa") || hasHelpFlag(helpText, "--flash-attn");
+  const kvSpecCaps = probeKvAndSpeculativeCapabilities(helpText);
+  const supportsCacheTypeK = kvSpecCaps.supportsCacheTypeK;
+  const supportsCacheTypeV = kvSpecCaps.supportsCacheTypeV;
+  const supportsFlashAttn = kvSpecCaps.supportsFlashAttn;
   return {
     probed: true,
     binaryPath,
@@ -1669,13 +1715,14 @@ export function parseLlamaServerHelpOutput(
     supportsMoeCacheCpuShare: hasHelpFlag(helpText, "--moe-cache-cpu-share"),
     supportsNCpuMoe: hasHelpFlag(helpText, "--n-cpu-moe"),
     supportsCpuMoe: hasHelpFlag(helpText, "--cpu-moe"),
-    supportsSpecType: hasHelpFlag(helpText, "--spec-type"),
+    supportsSpecType: kvSpecCaps.supportsSpecType,
     supportsMmproj: hasHelpFlag(helpText, "--mmproj"),
     supportsNoMmprojOffload: hasHelpFlag(helpText, "--no-mmproj-offload"),
     supportsKvUnified: hasHelpFlag(helpText, "--kv-unified"),
     supportsNoCacheIdleSlots: hasHelpFlag(helpText, "--no-cache-idle-slots"),
     supportsJinja: hasHelpFlag(helpText, "--jinja"),
     supportsReasoningBudget: hasHelpFlag(helpText, "--reasoning-budget"),
+    supportsReasoningBudgetMessage: hasHelpFlag(helpText, "--reasoning-budget-message"),
     supportsParallelSlots: hasHelpFlag(helpText, "-np") || hasHelpFlag(helpText, "--parallel"),
     supportsSlotSavePath: hasHelpFlag(helpText, "--slot-save-path"),
     supportsCtxCheckpoints:
@@ -1691,7 +1738,12 @@ export function parseLlamaServerHelpOutput(
     supportsCacheTypeK,
     supportsCacheTypeV,
     supportsFlashAttn,
-    supportsAsymmetricKv: supportsCacheTypeK && supportsCacheTypeV && supportsFlashAttn,
+    supportsAsymmetricKv: kvSpecCaps.supportsAsymmetricKv,
+    supportsTurboQuant3: kvSpecCaps.supportsTurboQuant3,
+    supportsExpectedAttention: kvSpecCaps.supportsExpectedAttention,
+    supportsEagle3: kvSpecCaps.supportsEagle3,
+    supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
+    supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
@@ -1715,6 +1767,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsNoCacheIdleSlots: false,
     supportsJinja: false,
     supportsReasoningBudget: false,
+    supportsReasoningBudgetMessage: false,
     supportsParallelSlots: true,
     supportsSlotSavePath: false,
     supportsCtxCheckpoints: false,
@@ -2312,6 +2365,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   modelSupportsThinking: boolean;
   staticBasePrefixCacheActive: boolean;
   staticBasePrefixFileName: string | null;
+  turboQuantActive: boolean;
+  expectedAttentionActive: boolean;
+  eagle3Enabled: boolean;
+  hiddenStateProbeEnabled: boolean;
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -2435,6 +2492,40 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
+  // H2.2 TurboQuant (`tq3_0`) / Expected Attention capability-gated KV negotiation
+  const negotiatedKv = negotiateKvCachePlan({
+    contextSize: effectiveContextSize,
+    flashAttention,
+    capabilities: caps,
+    preferTurboQuant: cfg.preferTurboQuant,
+    preferExpectedAttention: cfg.preferExpectedAttention,
+    asymmetricKv: cfg.asymmetricKv,
+    requestedKeyType: kvKeyPrecision,
+    requestedValueType: kvValuePrecision,
+  });
+  if (negotiatedKv.turboQuantActive) {
+    baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-ctk"), "-ctv");
+    baseArgs.push("-ctk", "tq3_0", "-ctv", "tq3_0");
+  }
+  if (negotiatedKv.expectedAttentionActive) {
+    baseArgs.push("--kv-compress", "expected-attention");
+  }
+
+  // H2.2 EAGLE-3 speculative decoding capability-gated CLI flags (when explicitly selected)
+  const eagle3Resolved =
+    !mtpResolved.enabled && cfg.speculativeMode === "eagle3"
+      ? resolveSpeculativeDecodingArgs({
+          mode: "eagle3",
+          draftTokens: cfg.mtpDraftTokens ?? 3,
+          draftModelPath: cfg.draftModelPath ?? null,
+          capabilities: caps,
+        })
+      : null;
+  if (eagle3Resolved && eagle3Resolved.activeMode === "eagle3") {
+    baseArgs = stripCliFlagPair(baseArgs, "-md");
+    baseArgs.push(...eagle3Resolved.cliArgs);
+  }
+
   const args: string[] = [
     ...baseArgs,
     "--host",
@@ -2446,6 +2537,13 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     "-ngl",
     gpuLayers,
   ];
+
+  // H2.2 Loopback-only hidden-state / Lookback Lens probe flag (opt-in + probed supported)
+  const hiddenStateProbeEnabled =
+    cfg.enableHiddenStateProbe === true && caps?.supportsHiddenStateProbe === true;
+  if (hiddenStateProbeEnabled) {
+    args.push("--enable-hidden-state-probe");
+  }
 
   const mmprojPath = cfg.mmprojPath?.trim() || null;
   const unifiedVision = mmprojPath !== null;
@@ -2502,6 +2600,17 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   }
   if (reasoningBudget !== null) {
     args.push("--reasoning-budget", String(reasoningBudget));
+    if (
+      reasoningBudget > 0 &&
+      caps?.supportsReasoningBudgetMessage === true &&
+      cfg.reasoningBudgetMessage !== null
+    ) {
+      const budgetMessage =
+        typeof cfg.reasoningBudgetMessage === "string" && cfg.reasoningBudgetMessage.length > 0
+          ? cfg.reasoningBudgetMessage
+          : DEFAULT_REASONING_BUDGET_MESSAGE;
+      args.push("--reasoning-budget-message", budgetMessage);
+    }
   }
 
   const modelSupportsAudio =
@@ -2602,6 +2711,10 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     modelSupportsThinking,
     staticBasePrefixCacheActive,
     staticBasePrefixFileName,
+    turboQuantActive: negotiatedKv.turboQuantActive,
+    expectedAttentionActive: negotiatedKv.expectedAttentionActive,
+    eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
+    hiddenStateProbeEnabled,
   };
 }
 
@@ -2627,16 +2740,101 @@ function redactToken(text: string, token: string | null): string {
   return text.split(token).join("[hidden]");
 }
 
-interface WireMessage {
-  role: "system" | "user" | "assistant" | "tool";
+export interface TokenLogprobEntry {
+  token: string;
+  logprob: number;
+  topLogprobs?: { token: string; logprob: number }[];
+}
+
+export interface ManagedLlamaStepTelemetry {
+  step: number;
+  estimatedInputTokens: number;
+  contextSize: number;
+  contextTrimmed: boolean;
+  droppedTurns: number;
+  logprobs?: TokenLogprobEntry[];
+}
+
+/**
+ * Pure local-engine selection helper deciding whether `ManagedLlamaServerBackend` should serve
+ * the default local brain (`"auto"` promotes `llama-server` when a verified binary and local GGUF
+ * both exist, falling back cleanly to `node-llama-cpp` otherwise).
+ */
+export interface ManagedLlamaAutoResolution {
+  useManagedLlama: boolean;
+  reason: string;
+  resolvedBinaryPath: string | null;
+  resolvedModelPath: string | null;
+}
+
+export function resolveManagedLlamaAutoConfig(input: {
+  localEngine?: "auto" | "llama-server" | "node-llama-cpp";
+  managedEnabled?: boolean;
+  configuredModelPath?: string;
+  activeBrainModelPath?: string | null;
+  configuredBinaryPath?: string;
+  discoveredBinaryPath?: string | null;
+  fileExists?: (path: string) => boolean;
+}): ManagedLlamaAutoResolution {
+  const exists = input.fileExists ?? existsSync;
+  const configuredModel = (input.configuredModelPath ?? "").trim();
+  const fallbackModel = (input.activeBrainModelPath ?? "").trim();
+  const modelPath = configuredModel || fallbackModel || null;
+  const binaryPath = (input.configuredBinaryPath ?? "").trim() || (input.discoveredBinaryPath ?? "").trim() || null;
+
+  if (input.managedEnabled === true) {
+    if (!modelPath) {
+      return {
+        useManagedLlama: false,
+        reason: "Managed llama-server enabled without a model path; falling back to node-llama-cpp.",
+        resolvedBinaryPath: binaryPath,
+        resolvedModelPath: null,
+      };
+    }
+    return {
+      useManagedLlama: true,
+      reason: "Managed llama-server explicitly enabled in config.",
+      resolvedBinaryPath: binaryPath,
+      resolvedModelPath: modelPath,
+    };
+  }
+
+  if (input.localEngine === "node-llama-cpp" || input.managedEnabled === false) {
+    return {
+      useManagedLlama: false,
+      reason: "Local engine pinned to node-llama-cpp.",
+      resolvedBinaryPath: binaryPath,
+      resolvedModelPath: modelPath,
+    };
+  }
+
+  // `localEngine === "auto"` or `"llama-server"`: require both a verified binary and an existing GGUF file.
+  if (!binaryPath) {
+    return {
+      useManagedLlama: false,
+      reason: "No llama-server binary found on host; using built-in node-llama-cpp.",
+      resolvedBinaryPath: null,
+      resolvedModelPath: modelPath,
+    };
+  }
+  if (!modelPath || !exists(modelPath)) {
+    return {
+      useManagedLlama: false,
+      reason: "Active local GGUF model file is not present on disk; using built-in node-llama-cpp.",
+      resolvedBinaryPath: binaryPath,
+      resolvedModelPath: modelPath,
+    };
+  }
+  return {
+    useManagedLlama: true,
+    reason: "Promoted managed llama-server selected automatically (binary and GGUF verified).",
+    resolvedBinaryPath: binaryPath,
+    resolvedModelPath: modelPath,
+  };
+}
+
+interface WireMessage extends WireContextMessage {
   content: string | OpenAiMultimodalContentPart[] | null;
-  reasoning_content?: string;
-  tool_calls?: {
-    id: string;
-    type: "function";
-    function: { name: string; arguments: string };
-  }[];
-  tool_call_id?: string;
 }
 
 function prependNoThinkRecoveryInstruction(messages: readonly WireMessage[]): WireMessage[] {
@@ -2718,6 +2916,7 @@ interface RunningConnection {
   apiKey: string;
   modelPath: string;
   modelId: string;
+  contextSize: number;
   unifiedVision: boolean;
   supportsAudioInput: boolean;
   parallelSlots: number;
@@ -2742,6 +2941,12 @@ export interface ManagedLlamaSessionPromptOptions extends ChatSessionPromptOptio
   handsOff?: boolean;
   /** Callback invoked with frozen WhisperInject `AudioTaintContext` when `omniAudio` runs. */
   onAudioTaint?: (taint: AudioTaintContext) => void;
+  /** Opt-in token logprob capture (`logprobs: true`, strictly OFF by default for 0 overhead). */
+  logprobs?: boolean;
+  /** Number of top token logprobs (`1..20`, default `10`) when `logprobs === true`. */
+  topLogprobs?: number;
+  /** Telemetry hook invoked per step (context-fit stats + optional logprobs for conformal/probe hooks). */
+  onStepTelemetry?: (telemetry: ManagedLlamaStepTelemetry) => void;
 }
 
 export interface ManagedLlamaMultimodalRequest {
@@ -2764,6 +2969,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
   private readonly modelId: string;
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
+  private learnedContextTokens: number | null = null;
 
   constructor(backend: ManagedLlamaServerBackend, modelId: string, systemPrompt: string) {
     this.backend = backend;
@@ -2882,17 +3088,109 @@ class ManagedLlamaChatSession implements ChatSessionLike {
             }
           }
 
-          const stepOptions: ChatSessionPromptOptions =
+          const stepOptions: ManagedLlamaSessionPromptOptions =
             req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
-          const stepRes = await this.backend.runChatStep(conn, {
-            model: this.modelId || conn.modelId,
-            messages: wire,
-            tools: req.allowTools ? tools : [],
-            options: stepOptions,
-            nameMap,
-            forceDisableThinking: req.disableThinkingForRecovery,
-            isRecoveryRetry: req.disableThinkingForRecovery,
-          });
+          const activeTools = req.allowTools ? tools : [];
+          const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
+
+          const resolveContextBudget = (): number =>
+            this.learnedContextTokens ?? Math.max(2_048, conn.contextSize);
+
+          const buildFittedStep = (
+            sourceMessages: readonly WireMessage[],
+            shrinkRatio: number,
+          ): {
+            messages: WireMessage[];
+            trimmed: boolean;
+            droppedTurns: number;
+            estimatedTokens: number;
+            effectiveMaxTokens: number;
+            knownCtx: number;
+          } => {
+            const knownCtx = resolveContextBudget();
+            const reserveOut = Math.min(requestedMaxTokens, Math.floor(knownCtx * 0.35));
+            const targetInput = Math.max(
+              1_024,
+              Math.floor(knownCtx * shrinkRatio) - reserveOut,
+            );
+            const fit = fitWireMessagesToContext(sourceMessages, activeTools, targetInput);
+            const headroom = Math.max(512, knownCtx - fit.estimatedTokens - 256);
+            const effectiveMaxTokens = Math.max(512, Math.min(requestedMaxTokens, Math.floor(headroom)));
+            return {
+              messages: fit.messages,
+              trimmed: fit.trimmed,
+              droppedTurns: fit.droppedTurns,
+              estimatedTokens: fit.estimatedTokens,
+              effectiveMaxTokens,
+              knownCtx,
+            };
+          };
+
+          let attemptSource: readonly WireMessage[] = wire;
+          let contextRetries = 0;
+          let parseRetries = 0;
+          let shrinkRatio = 0.9;
+          let stepRes: SharedModelStepResult;
+          for (;;) {
+            const fitted = buildFittedStep(attemptSource, shrinkRatio);
+            const effectiveMaxTokens =
+              parseRetries > 0
+                ? Math.max(fitted.effectiveMaxTokens, Math.min(4096, Math.max(512, fitted.knownCtx - fitted.estimatedTokens - 256)))
+                : fitted.effectiveMaxTokens;
+            try {
+              const stepCapture: TokenLogprobEntry[] = [];
+              stepRes = await this.backend.runChatStep(conn, {
+                model: this.modelId || conn.modelId,
+                messages: fitted.messages,
+                tools: activeTools,
+                options: { ...stepOptions, maxTokens: effectiveMaxTokens },
+                nameMap,
+                forceDisableThinking: req.disableThinkingForRecovery,
+                isRecoveryRetry: req.disableThinkingForRecovery,
+                captureLogprobs: stepOptions.logprobs === true ? stepCapture : undefined,
+              });
+              stepOptions.onStepTelemetry?.({
+                step: req.step,
+                estimatedInputTokens: fitted.estimatedTokens,
+                contextSize: fitted.knownCtx,
+                contextTrimmed: fitted.trimmed,
+                droppedTurns: fitted.droppedTurns,
+                ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
+              });
+              break;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (options.signal?.aborted) throw err;
+
+              if (isWireContextOverflowError(err) && contextRetries < 3) {
+                contextRetries += 1;
+                const reported = parseReportedContextLimit(err);
+                if (reported !== null) {
+                  this.learnedContextTokens = reported;
+                }
+                shrinkRatio = Math.max(0.32, 0.7 - contextRetries * 0.14);
+                continue;
+              }
+
+              const isToolParseHttp500 =
+                /returned HTTP 500/i.test(msg) &&
+                /failed to parse tool call|json\.exception\.parse_error/i.test(msg);
+              if (isToolParseHttp500 && parseRetries < 2) {
+                parseRetries += 1;
+                attemptSource = [
+                  ...wire,
+                  {
+                    role: "user",
+                    content:
+                      "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
+                  },
+                ];
+                continue;
+              }
+
+              throw err;
+            }
+          }
           // Drop RAM-only audio payload after the initial turn step so follow-up tool steps never re-send it.
           if (ephemeralMultimodalParts) {
             scrubMultimodalAudioParts(ephemeralMultimodalParts);
@@ -3409,6 +3707,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       parallelSlots: cfg.parallelSlots ?? 2,
       enableJinja: cfg.enableJinja !== false,
       reasoningBudget: cfg.reasoningBudget ?? "auto",
+      reasoningBudgetMessage: cfg.reasoningBudgetMessage ?? "auto",
       gpuPluginPath: cfg.gpuPlugin?.path ?? null,
       gpuPluginSha: cfg.gpuPlugin?.expectedSha256 ?? null,
       supportsAudioInput: cfg.supportsAudioInput ?? null,
@@ -3586,6 +3885,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           apiKey,
           modelPath,
           modelId,
+          contextSize: cfg.contextSize ?? 16_384,
           unifiedVision: built.unifiedVision,
           supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
@@ -3890,10 +4190,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       model: string;
       messages: readonly WireMessage[];
       tools: readonly unknown[];
-      options: ChatSessionPromptOptions;
+      options: ManagedLlamaSessionPromptOptions;
       nameMap: OpenAiToolNameMap;
       forceDisableThinking?: boolean;
       isRecoveryRetry?: boolean;
+      captureLogprobs?: TokenLogprobEntry[];
     },
   ): Promise<SharedModelStepResult> {
     const requestedThoughtTokens = extractThoughtTokensBudget(input.options.budgets);
@@ -3936,11 +4237,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       messages: effectiveMessages,
       temperature: input.options.temperature ?? 0.7,
       max_tokens: input.options.maxTokens ?? 4096,
+      repeat_penalty: DEFAULT_LLAMA_REPEAT_PENALTY,
+      repeat_last_n: DEFAULT_LLAMA_REPEAT_LAST_N,
       stream: true,
     };
     if (input.options.topP !== undefined) bodyPayload["top_p"] = input.options.topP;
     if (input.options.topK !== undefined) bodyPayload["top_k"] = input.options.topK;
     if (input.options.seed !== undefined) bodyPayload["seed"] = input.options.seed;
+    if (input.options.logprobs === true) {
+      bodyPayload["logprobs"] = true;
+      const topN = Math.max(1, Math.min(20, Math.trunc(input.options.topLogprobs ?? 10)));
+      bodyPayload["top_logprobs"] = topN;
+    }
     if (input.tools.length > 0) {
       bodyPayload["tools"] = input.tools;
       if (input.options.maxParallelFunctionCalls === 1) {
@@ -3970,8 +4278,34 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             reasoning?: string | null;
             tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
           };
+          logprobs?: {
+            content?: {
+              token?: string;
+              logprob?: number;
+              top_logprobs?: { token?: string; logprob?: number }[];
+            }[];
+          };
         }[];
       };
+      if (input.captureLogprobs && Array.isArray(data.choices?.[0]?.logprobs?.content)) {
+        for (const item of data.choices[0].logprobs.content) {
+          if (typeof item.token === "string" && typeof item.logprob === "number") {
+            input.captureLogprobs.push({
+              token: item.token,
+              logprob: item.logprob,
+              ...(Array.isArray(item.top_logprobs)
+                ? {
+                    topLogprobs: item.top_logprobs
+                      .filter(
+                        (t): t is { token: string; logprob: number } =>
+                          typeof t.token === "string" && typeof t.logprob === "number",
+                      ),
+                  }
+                : {}),
+            });
+          }
+        }
+      }
       const msg = data.choices?.[0]?.message;
       const rawContent = typeof msg?.content === "string" ? msg.content : "";
       const reasoning =
@@ -4022,6 +4356,35 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
       const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
       const first = choices[0] as Record<string, unknown> | undefined;
+      if (input.captureLogprobs) {
+        const lpObj = first?.["logprobs"] as { content?: unknown } | undefined;
+        if (Array.isArray(lpObj?.content)) {
+          for (const item of lpObj.content) {
+            if (typeof item === "object" && item !== null) {
+              const rec = item as {
+                token?: unknown;
+                logprob?: unknown;
+                top_logprobs?: unknown;
+              };
+              if (typeof rec.token === "string" && typeof rec.logprob === "number") {
+                const topRaw = Array.isArray(rec.top_logprobs) ? rec.top_logprobs : [];
+                const topLogprobs = topRaw.filter(
+                  (t): t is { token: string; logprob: number } =>
+                    typeof t === "object" &&
+                    t !== null &&
+                    typeof (t as { token?: unknown }).token === "string" &&
+                    typeof (t as { logprob?: unknown }).logprob === "number",
+                );
+                input.captureLogprobs.push({
+                  token: rec.token,
+                  logprob: rec.logprob,
+                  ...(topLogprobs.length > 0 ? { topLogprobs } : {}),
+                });
+              }
+            }
+          }
+        }
+      }
       const delta = first?.["delta"] as Record<string, unknown> | undefined;
       if (!delta) return;
 

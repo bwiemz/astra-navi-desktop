@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
+import { computeActiveWindowDirection, type ScreenRect } from "../shared/hologramCamera.ts";
 import {
   desktopLayout,
   detectLinuxWindowBackend,
@@ -1075,5 +1076,64 @@ export class SpatialContextBinder {
       "";
     const body = sanitizeSpatialText(rawBody, 256);
     return `<pointed_element ${attrs.join(" ")}>${escapeXmlAttr(body)}</pointed_element>`;
+  }
+
+  /**
+   * Projects a captured `SpatialContext` into a strictly geometry-and-enum-only gaze vector
+   * for the 60 FPS Oculesics controller (ZERO titles, paths, element text, or password/excluded windows).
+   */
+  toGeometryOnlyGazeSignal(
+    ctx: SpatialContext | null | undefined,
+    stageRect: ScreenRect,
+    options: { buildFailing?: boolean } = {},
+  ): {
+    targetKind: "none" | "active_window" | "text_caret" | "failing_terminal";
+    dx: number;
+    dy: number;
+    confidence: number;
+  } {
+    if (!ctx || ctx.stale || ctx.excluded) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    if (ctx.window && this.isWindowExcluded(ctx.window)) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    if (ctx.element && isPasswordOrSecureElement(ctx.element)) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    const targetBounds: ScreenRect =
+      normalizeBounds(ctx.element?.bounds) ??
+      normalizeBounds(ctx.window?.bounds) ?? {
+        x: Math.round(ctx.x),
+        y: Math.round(ctx.y),
+        width: 1,
+        height: 1,
+      };
+    const dir = computeActiveWindowDirection({
+      stageBounds: stageRect,
+      activeWindowBounds: targetBounds,
+    });
+    if (!dir) {
+      return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    const appLower = (ctx.window?.app ?? "").toLowerCase();
+    const titleLower = (ctx.window?.title ?? "").toLowerCase();
+    const roleLower = (ctx.element?.role ?? "").toLowerCase();
+    const isTerminal = /\b(?:terminal|konsole|alacritty|kitty|wezterm|iterm|powershell|cmd|wt)\b/.test(
+      appLower,
+    );
+    const targetKind =
+      options.buildFailing === true ||
+      (options.buildFailing !== false && isTerminal && /\b(?:error|fail)/i.test(titleLower))
+        ? "failing_terminal"
+        : /\b(?:text|edit|caret|code|editor|document)\b/.test(roleLower)
+          ? "text_caret"
+          : "active_window";
+    return {
+      targetKind,
+      dx: dir.dx,
+      dy: dir.dy,
+      confidence: ctx.degraded ? 0.65 : 0.9,
+    };
   }
 }
