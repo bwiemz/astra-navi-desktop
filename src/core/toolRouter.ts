@@ -223,6 +223,16 @@ export const HINTS: Readonly<Record<string, Hint>> = {
       /\b(?:self[- ]check|check yourself|are you (?:ok|okay|working|all right)|diagnos|what can you do)\b|自己診断|自检/i,
     sayings: ["run a self check", "is everything working with you", "check your own systems"],
   },
+  [TOOLS.repairPart]: {
+    words:
+      /\brepair(?:s|ing)?\b|\b(?:stop|quit) (?:fixing|repairing)\b|\btry (?:fixing|to fix)\b|\bfix (?:yourself|your (?:voice|brain|hearing|ears|mic(?:rophone)?))\b|修理|修復|修复/i,
+    sayings: [
+      "try fixing the github connection again",
+      "stop repairing your voice",
+      "have another go at fixing your hearing",
+      "修理をやめて",
+    ],
+  },
   [TOOLS.tidyStorage]: {
     words:
       /\b(?:tidy|clean up|free up|unused models?|storage|taking up space|disk space)\b|片付け|容量|清理|空间/i,
