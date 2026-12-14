@@ -480,12 +480,16 @@ describe("what her window's page may ask of the app", () => {
       send(own, "log", "TOP");
       send(own, "log", { anchor: "top" });
       send(own, "huge", "top");
+      send(own, "balloon", "bottom", "top");
+      send(own, "balloon", "bottom", "sideways");
       expect(resized).toEqual([
-        ["balloon", "top"],
-        ["compact", "bottom"],
-        ["compact", "bottom"],
-        ["log", "bottom"],
-        ["log", "bottom"],
+        ["balloon", "top", "bottom"],
+        ["compact", "bottom", "bottom"],
+        ["compact", "bottom", "bottom"],
+        ["log", "bottom", "bottom"],
+        ["log", "bottom", "bottom"],
+        ["balloon", "bottom", "top"],
+        ["balloon", "bottom", "bottom"],
       ]);
     } finally {
       vi.doUnmock("electron");

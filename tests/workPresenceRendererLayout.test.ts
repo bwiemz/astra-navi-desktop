@@ -359,12 +359,12 @@ describe("she always lands at her real home, drawn at the bottom of her window (
     expect(balloonShown(companion)).toBe(false);
   }
 
-  /** The window sizes asked for since `from`, with the corner each one keeps. */
+  /** The window sizes asked for since `from`, with the corner each one keeps (the drawn side is pinned elsewhere). */
   function askedSince(companion: CompanionPage, from: number): unknown[][] {
     return companion
       .calls("window:layout")
       .slice(from)
-      .map((call) => call.args);
+      .map((call) => call.args.slice(0, 2));
   }
 
   it("ends the fold for an approval question while her window is compact, and grows it about its bottom", async () => {
