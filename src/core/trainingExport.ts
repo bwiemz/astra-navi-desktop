@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { isCleanForDreamingPromotion } from "./memoryDreamer.ts";
+import { TOOLS } from "./permissions.ts";
 import { SealedLog } from "./sealedFile.ts";
+import { withoutSecrets } from "./secrets.ts";
 import {
   cleanExamples,
   cleanNoToolExamples,
@@ -50,6 +53,83 @@ export interface SftExample {
     from: string;
     brain: string;
   };
+}
+
+/**
+ * MIT/ETH On-Policy Self-Distillation Fine-Tuning (SDFT, arXiv:2601.19897) JSONL record.
+ * Pairs the student prompt+completion (`text`, `spans`) with a demonstration-conditioned
+ * teacher prompt (`teacher_text`, `teacher_spans`) so `train/lora.py --mode sdft` can compute
+ * on-policy self-distillation + base-model KL anchoring inside a single 4-bit QLoRA model.
+ */
+export interface SdftExample extends SftExample {
+  teacher_text: string;
+  teacher_spans: [number, number][];
+  taintCleanVerified: true;
+  traceHash: string;
+}
+
+const OWNER_RULES_BLOCK_RE = /#\s*owner\s+rules\b|<owner_rules>|\[owner[_\s-]?rules\]/i;
+export const UNTRUSTED_SDFT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  TOOLS.readWebPage,
+  TOOLS.webSearch,
+  TOOLS.lookAtScreen,
+  TOOLS.notifications,
+  TOOLS.agenda,
+  TOOLS.searchConnectors,
+  TOOLS.listenToPc,
+  TOOLS.borrowPhoneCamera,
+  TOOLS.research,
+  TOOLS.browserTab,
+  TOOLS.summarizeLecture,
+  TOOLS.phone,
+  TOOLS.remote,
+  TOOLS.activateSkill,
+]);
+
+/**
+ * Hard SA-4 MINJA provenance firewall for neural weight adaptation (SFT / preference / SDFT):
+ * - Rejects withheld turns, dry-run turns, and ANY record failing Dreaming 2.0's
+ *   `isCleanForDreamingPromotion` check (`tainted`, `outside`, `visualTaint`, `audioTaint`,
+ *   `contextPulseTaint`, `passiveOsEvent`, `quarantined`, `untrusted`, untrusted `sourceKind`/
+ *   `provenanceClass`, or external connectors).
+ * - Rejects turns carrying `Owner Rules` blocks so immutable owner rules remain strictly symbolic
+ *   in `her.db` rather than being absorbed into neural weights (where exact unlearning is unsolved).
+ * - Optionally blocks turns that called untrusted external-content tools when `strictExternalToolBan`
+ *   is set (enabled by default for overnight SDFT weight adaptation).
+ */
+export function isTraceCleanForWeightAdaptation(
+  trace: TurnTrace,
+  options?: { strictExternalToolBan?: boolean },
+): boolean {
+  if (trace.withheld || trace.dryRun) return false;
+  if (
+    !isCleanForDreamingPromotion({
+      tainted: trace.tainted,
+      outside: trace.outside,
+      visualTaint: trace.visualTaint,
+      audioTaint: trace.audioTaint,
+      contextPulseTaint: trace.contextPulseTaint,
+      passiveOsEvent: trace.passiveOsEvent,
+      quarantined: trace.quarantined,
+      trust: trace.trust,
+      sourceKind: trace.sourceKind,
+      provenanceClass: trace.provenanceClass,
+      connectorKind: trace.connectorKind,
+    })
+  ) {
+    return false;
+  }
+  if (OWNER_RULES_BLOCK_RE.test(trace.said) || OWNER_RULES_BLOCK_RE.test(trace.reply)) {
+    return false;
+  }
+  if (options?.strictExternalToolBan) {
+    for (const call of trace.calls) {
+      if (UNTRUSTED_SDFT_TOOL_NAMES.has(call.tool) || call.tool.startsWith("mcp:")) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -255,15 +335,181 @@ export interface ExtractTrainingOptions {
   toolSchemas?: Record<string, ToolSchemaSummary>;
 }
 
+export function formatQwenSdft(params: {
+  id: string;
+  system?: string;
+  prompt: string;
+  userSuffix?: string;
+  offered: readonly string[];
+  calls: readonly TracedCall[];
+  reply: string;
+  meta?: SftExample["meta"];
+  chatTemplate?: SftTemplate;
+  toolSchemas?: Record<string, ToolSchemaSummary>;
+  rejectedDraft?: string;
+}): SdftExample | null {
+  const scrubbedPrompt = withoutSecrets(params.prompt);
+  const scrubbedReply = withoutSecrets(params.reply);
+  const scrubbedCalls: TracedCall[] = params.calls.map((c) => ({
+    ...c,
+    input: withoutSecrets(c.input),
+    result: withoutSecrets(c.result),
+  }));
+  const base = formatQwenSft({
+    ...params,
+    prompt: scrubbedPrompt,
+    calls: scrubbedCalls,
+    reply: scrubbedReply,
+  });
+  if (!base) return null;
+
+  // Build demonstration-conditioned teacher input: prepend a concise verified demonstration block
+  // into the teacher's system prompt so `teacher_spans` align 1-to-1 with `spans` over the assistant reply.
+  const demoLines: string[] = [];
+  if (scrubbedCalls.length > 0) {
+    const calledList = scrubbedCalls
+      .filter((c) => c.outcome === "done")
+      .map((c) => `${c.tool}(${c.input.slice(0, 160)}) -> ${c.result.slice(0, 200)}`)
+      .join("\n");
+    if (calledList) demoLines.push(`Verified tool execution:\n${calledList}`);
+  }
+  if (params.rejectedDraft?.trim()) {
+    demoLines.push(`Avoid unverified draft:\n${withoutSecrets(params.rejectedDraft).slice(0, 260)}`);
+  }
+  demoLines.push(`Verified reference answer:\n${scrubbedReply.slice(0, 600)}`);
+  const demoBlock =
+    "\n\n# Demonstration Context (On-Policy Self-Distillation Teacher)\n" +
+    "Use the verified demonstration below to guide your exact tool-use discipline and tone, then answer the user directly.\n" +
+    demoLines.join("\n");
+
+  const teacherSystem = `${(params.system ?? "").trim() || DEFAULT_SYSTEM_PROMPT}${demoBlock}`;
+  const teacher = formatQwenSft({
+    ...params,
+    system: teacherSystem,
+    prompt: scrubbedPrompt,
+    calls: scrubbedCalls,
+    reply: scrubbedReply,
+  });
+  if (!teacher || teacher.spans.length !== base.spans.length) return null;
+
+  // Verify exact character-level span equality so student/teacher assistant token slices align.
+  for (let i = 0; i < base.spans.length; i += 1) {
+    const s = base.spans[i];
+    const t = teacher.spans[i];
+    if (!s || !t) return null;
+    if (s[1] - s[0] !== t[1] - t[0]) return null;
+  }
+
+  const traceHash = createHash("sha256").update(base.text).digest("hex");
+  return {
+    ...base,
+    teacher_text: teacher.text,
+    teacher_spans: teacher.spans,
+    taintCleanVerified: true,
+    traceHash,
+  };
+}
+
+/**
+ * Extracts strictly SA-4 taint-clean SDFT examples (`arXiv:2601.19897`) for opt-in overnight
+ * QLoRA self-distillation, rejecting any tainted, external-tool, dry-run, withheld, or Owner-Rules turn.
+ */
+export function extractSdftData(
+  traces: readonly TurnTrace[],
+  options: ExtractTrainingOptions & { strictExternalToolBan?: boolean },
+): { examples: SdftExample[]; skippedTaintedCount: number } {
+  const strictExternal = options.strictExternalToolBan !== false;
+  const cleanTraces: TurnTrace[] = [];
+  let skippedTaintedCount = 0;
+  for (const trace of traces) {
+    if (isTraceCleanForWeightAdaptation(trace, { strictExternalToolBan: strictExternal })) {
+      cleanTraces.push(trace);
+    } else {
+      skippedTaintedCount += 1;
+    }
+  }
+
+  const examples: SdftExample[] = [];
+  for (const pair of correctedPairs(cleanTraces)) {
+    const offered = capOfferedTools(pair.offered, pair.accepted.calls, options.maxOfferedTools);
+    const id = stableId(
+      "sdft-corr",
+      `${options.from}\n${pair.brain}\n${pair.said}\n${pair.rejected}\n${pair.accepted.reply}`,
+    );
+    const ex = formatQwenSdft({
+      id,
+      system: options.systemPrompt,
+      prompt: pair.said,
+      userSuffix: options.userSuffix,
+      offered,
+      calls: pair.accepted.calls,
+      reply: pair.accepted.reply,
+      rejectedDraft: pair.rejected,
+      meta: { source: "corrected", from: options.from, brain: pair.brain },
+      chatTemplate: options.chatTemplate,
+      toolSchemas: options.toolSchemas,
+    });
+    if (ex) examples.push(ex);
+  }
+
+  if (options.includeClean !== false) {
+    for (const clean of cleanExamples(cleanTraces)) {
+      if (options.teacherOnlyForClean && !isTeacherBrain(clean.brain)) continue;
+      const offered = capOfferedTools(clean.offered, clean.calls, options.maxOfferedTools);
+      const id = stableId("sdft", `${options.from}\n${clean.brain}\n${clean.said}\n${clean.reply}`);
+      const ex = formatQwenSdft({
+        id,
+        system: options.systemPrompt,
+        prompt: clean.said,
+        userSuffix: options.userSuffix,
+        offered,
+        calls: clean.calls,
+        reply: clean.reply,
+        meta: { source: "clean", from: options.from, brain: clean.brain },
+        chatTemplate: options.chatTemplate,
+        toolSchemas: options.toolSchemas,
+      });
+      if (ex) examples.push(ex);
+    }
+    if (options.includeNoToolClean) {
+      for (const clean of cleanNoToolExamples(cleanTraces)) {
+        if (options.teacherOnlyForClean && !isTeacherBrain(clean.brain)) continue;
+        const offered = capOfferedTools(clean.offered, clean.calls, options.maxOfferedTools);
+        const id = stableId(
+          "sdft-notool",
+          `${options.from}\n${clean.brain}\n${clean.said}\n${clean.reply}`,
+        );
+        const ex = formatQwenSdft({
+          id,
+          system: options.systemPrompt,
+          prompt: clean.said,
+          userSuffix: options.userSuffix,
+          offered,
+          calls: clean.calls,
+          reply: clean.reply,
+          meta: { source: "clean", from: options.from, brain: clean.brain },
+          chatTemplate: options.chatTemplate,
+          toolSchemas: options.toolSchemas,
+        });
+        if (ex) examples.push(ex);
+      }
+    }
+  }
+
+  return { examples, skippedTaintedCount };
+}
+
 /**
  * Extracts structured preference pairs and Qwen SFT training traces from turn records.
- * Traces with `withheld: true` (e.g. notifications) are excluded automatically.
+ * Enforces the SA-4 MINJA zero-taint firewall (`isTraceCleanForWeightAdaptation`) automatically.
  */
 export function extractTrainingData(
   traces: readonly TurnTrace[],
   options: ExtractTrainingOptions,
 ): { pairs: PreferencePair[]; sft: SftExample[] } {
-  const safeTraces = traces.filter((trace) => !trace.withheld);
+  const safeTraces = traces.filter((trace) =>
+    isTraceCleanForWeightAdaptation(trace, { strictExternalToolBan: false }),
+  );
   const pairs: PreferencePair[] = [];
   const sft: SftExample[] = [];
 
@@ -449,7 +695,7 @@ export class TrainingSink {
   }
 
   record(trace: TurnTrace): void {
-    if (trace.withheld) {
+    if (!isTraceCleanForWeightAdaptation(trace, { strictExternalToolBan: false })) {
       this.previousUserTurn = null;
       return;
     }

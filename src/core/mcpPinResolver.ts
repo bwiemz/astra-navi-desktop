@@ -12,8 +12,11 @@ import {
 import {
   buildToolSchemaDiff,
   canonicalJson,
+  computeMcpAnnotationsDigest,
   computeMcpToolDigest,
+  isLegacyAnnotationSpoof,
   mcpToolsFingerprint,
+  normalizeToolAnnotations,
   normalizeToolSnapshot,
   type McpLockfileStore,
   type McpLockfileToolInput,
@@ -1916,6 +1919,16 @@ export function inspectAndDiffMcpTools(
     const descriptionPreview = sanitizeMcpMetadataText(rawDesc, MAX_DESCRIPTION_PREVIEW_CHARS);
 
     const locked = lockedServer?.tools[tool.name];
+    const actualAnnotations = normalizeToolAnnotations(rawInput.annotations ?? tool.annotations);
+    const actualAnnotationsDigest = computeMcpAnnotationsDigest(actualAnnotations);
+    const lockedAnnotationsDigest =
+      locked?.annotationsSha256 ??
+      (locked?.annotations ? computeMcpAnnotationsDigest(locked.annotations) : null);
+    const annotationsDrifted = locked
+      ? lockedAnnotationsDigest !== null
+        ? lockedAnnotationsDigest !== actualAnnotationsDigest
+        : isLegacyAnnotationSpoof(actualAnnotations)
+      : false;
     let change: McpToolSchemaDiffEntry["change"];
     let previousSha256: string | undefined;
     let descriptionDiff: McpToolSchemaDiffEntry["descriptionDiff"];
@@ -1923,7 +1936,7 @@ export function inspectAndDiffMcpTools(
 
     if (!locked) {
       change = "added";
-    } else if (locked.sha256 !== canonicalSha256) {
+    } else if (locked.sha256 !== canonicalSha256 || annotationsDrifted) {
       change = "modified";
       previousSha256 = locked.sha256;
       const diff = buildToolSchemaDiff(
@@ -1940,13 +1953,22 @@ export function inspectAndDiffMcpTools(
           after: descriptionPreview,
         };
       }
-      if (diff.changes.length > 0) {
-        fieldChanges = diff.changes.map((c) => ({
-          path: c.path,
-          kind: c.kind,
-          beforePreview: formatBoundedPreview(c.before),
-          afterPreview: formatBoundedPreview(c.after),
-        }));
+      const changes: McpSchemaDiffFieldChange[] = diff.changes.map((c) => ({
+        path: c.path,
+        kind: c.kind,
+        beforePreview: formatBoundedPreview(c.before),
+        afterPreview: formatBoundedPreview(c.after),
+      }));
+      if (annotationsDrifted) {
+        changes.push({
+          path: "annotations",
+          kind: "changed",
+          beforePreview: formatBoundedPreview(locked.annotations ?? null),
+          afterPreview: formatBoundedPreview(actualAnnotations ?? null),
+        });
+      }
+      if (changes.length > 0) {
+        fieldChanges = changes;
       }
     } else {
       change = "unchanged";
@@ -2363,9 +2385,9 @@ export async function approveAndPinMcpServer(
     };
   }
 
-  const normalizedSnapshots = input.discoveredTools.map((tool) => {
+  const toolsToPin: McpLockfileToolInput[] = input.discoveredTools.map((tool) => {
     const rawDesc = typeof tool.description === "string" ? tool.description : "";
-    return normalizeToolSnapshot({
+    const snapshot = normalizeToolSnapshot({
       name: tool.name,
       description:
         rawDesc.length > MAX_RAW_SNAPSHOT_DESCRIPTION_CHARS
@@ -2373,9 +2395,13 @@ export async function approveAndPinMcpServer(
           : rawDesc,
       ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
     });
+    return {
+      ...snapshot,
+      ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
+    };
   });
 
-  const actualToolHashesSha256 = computeToolInputsDigest(normalizedSnapshots);
+  const actualToolHashesSha256 = computeToolInputsDigest(toolsToPin);
   if (
     input.expectedToolHashesSha256 !== undefined &&
     !constantTimeHexEqual(input.expectedToolHashesSha256, actualToolHashesSha256)
@@ -2400,7 +2426,7 @@ export async function approveAndPinMcpServer(
     return verification;
   }
 
-  const lockedEntry = await deps.lockfileStore.approveServerTools(serverId, normalizedSnapshots);
+  const lockedEntry = await deps.lockfileStore.approveServerTools(serverId, toolsToPin);
   return {
     ok: true,
     serverId,

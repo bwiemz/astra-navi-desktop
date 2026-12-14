@@ -37,6 +37,15 @@ import {
   type GrantRevokeAllResult,
   type IssueCapabilityGrantInput,
 } from "./capabilityGrants.ts";
+import {
+  enforceOutcomeSpeechHonesty,
+  OutcomeLedger,
+  outcomePromptDirective,
+} from "./characterState.ts";
+import {
+  buildToolReceiptsFromCalls,
+  CpuSpanVerifier,
+} from "./runtimeTruth.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
 import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
@@ -1289,6 +1298,7 @@ export class Brain {
           VOICE_MARK,
           EARLIER_MARK,
           FORM_MARK,
+          "[Verified Outcome Ledger",
           // "[deck_log] AI-chan closed Kate." A tool's name in brackets is her writing
           // out a call she did not make.
           ...Object.values(TOOLS).map((name) => `[${name}]`),
@@ -3602,7 +3612,7 @@ export class Brain {
                 try {
                   result = await origHandler(params as never);
                 } catch (error) {
-                  this.savedTasks.record({
+                  const failedCall = {
                     tool: toolName,
                     args: params,
                     ok: false,
@@ -3610,7 +3620,10 @@ export class Brain {
                     before: latchesBefore,
                     after: this.currentLatchState(),
                     notedOutside: this.outsideNotes > notesBefore,
-                  });
+                  };
+                  // Back after his edit cut it off: filed under no request (see below).
+                  if (this.isBeingWritten(signal)) this.savedTasks.record(failedCall);
+                  else this.savedTasks.noteUnfiled(failedCall);
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, undefined);
                   throw error;
                 } finally {
@@ -3626,7 +3639,23 @@ export class Brain {
                   const saved = await this.savedTaskTools();
                   if (saved.length > 0) result = savedTasksAreNotNotes(saved.slice(0, 2));
                 }
-                {
+                // Back after his edit cut it off, it is none of the edit's calls: no job she
+                // offers to save is built from it. What it let in is still known to have come in.
+                // It wrote no trace record (see `traced`), so it is judged by how it reads.
+                if (!this.isBeingWritten(signal)) {
+                  this.savedTasks.noteUnfiled({
+                    tool: toolName,
+                    args: params,
+                    ok: typeof result === "string" && !looksLikeFailedResult(result),
+                    asked: false,
+                    before: latchesBefore,
+                    after: this.currentLatchState(),
+                    notedOutside: this.outsideNotes > notesBefore,
+                    ...(toolName.startsWith("workflow:") && this.savedTaskRanOwnMachine
+                      ? { ownMachine: true }
+                      : {}),
+                  });
+                } else {
                   const tracedNow =
                     this.tracedCalls.length > tracedBefore
                       ? this.tracedCalls[this.tracedCalls.length - 1]
@@ -3653,22 +3682,21 @@ export class Brain {
                 // A saved task or skill that ran did something, as an action tool does. These
                 // handlers write no trace record, so it is counted here, by how the reply reads:
                 // one that did not run ("Not run: ...", "That failed: ...") adds nothing.
+                // Only while its own answer is the one being written, as for a traced call.
                 if (
                   (toolName.startsWith("workflow:") || toolName.startsWith("skill:")) &&
                   typeof result === "string" &&
-                  !looksLikeFailedResult(result)
+                  !looksLikeFailedResult(result) &&
+                  this.isBeingWritten(signal)
                 ) {
                   this.actionsRun += 1;
                   // And it went through: a job "carry on" starts is told so, and does not redo it.
-                  // Only while its own answer is the one being written, as for a traced call.
-                  if (this.abort?.signal === signal) {
-                    this.untracedRuns.push({
-                      tool: toolName,
-                      result: clipForTrace(withoutSecrets(result)),
-                      outcome: "done",
-                      after: this.tracedCalls.length,
-                    });
-                  }
+                  this.untracedRuns.push({
+                    tool: toolName,
+                    result: clipForTrace(withoutSecrets(result)),
+                    outcome: "done",
+                    after: this.tracedCalls.length,
+                  });
                 }
                 if (stoppedUnderIt) {
                   this.noteCutCall(toolName, signal, tracedBefore, untracedBefore, result);
@@ -3999,8 +4027,29 @@ export class Brain {
           }
           throw error;
         }
+        let stepSystem = effectiveSystem;
+        let injectedLedgerDirective = false;
+        if (ctx.step > 0 && ctx.kind === "prompt" && this.tracedCalls.length > 0) {
+          const ledger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+          const summary = ledger.summarize();
+          // Only mutate the system prompt when a risky outcome exists (drafted-only, failed,
+          // unverified, or cancelled); on clean succeeding tool steps keep `wire[0]` untouched
+          // so llama-server preserves its slot-0 KV prefix cache.
+          if (
+            summary.hasDraftedOnly ||
+            summary.hasFailures ||
+            summary.executedUnverified.length > 0 ||
+            summary.cancelled.length > 0
+          ) {
+            const directive = outcomePromptDirective(ledger);
+            if (directive.length > 0 && !stepSystem.includes(directive)) {
+              stepSystem = `${stepSystem}\n\n${directive}`;
+              injectedLedgerDirective = true;
+            }
+          }
+        }
         if (!targetLeavesMachine) {
-          return {};
+          return injectedLedgerDirective ? { systemPrompt: stepSystem } : {};
         }
         // Allowed and consented: this step's prompt now goes, its attempt written first (if
         // that cannot be written, nothing goes).
@@ -4028,7 +4077,7 @@ export class Brain {
         const scrub = (text: string): string =>
           scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
         return {
-          systemPrompt: scrub(effectiveSystem),
+          systemPrompt: scrub(stepSystem),
           scrubText: scrub,
         };
       };
@@ -4132,9 +4181,63 @@ export class Brain {
         this.toRepairs((sink) => sink.turnOk());
       }
       // What she wrote after her last tool call is still being held back, in case it
-      // was thinking that slipped out. She has finished: let it go now, so that the
-      // checks below read the whole of what she said and not only the part before it.
-      if (!signal.aborted) this.moodStream.flush();
+      // was thinking that slipped out OR an ungrounded action claim. Apply pre-flush
+      // outcome & receipt verification BEFORE releasing held text so UI/TTS never emit
+      // unverified claims first.
+      const turnReceipts =
+        !signal.aborted && this.tracedCalls.length > 0
+          ? buildToolReceiptsFromCalls(this.tracedCalls)
+          : [];
+      const preFlushVerifier = new CpuSpanVerifier();
+      let preFlushCaution: string | null = null;
+      let preFlushGuarded = false;
+      let ranPreFlushTransform = false;
+      if (!signal.aborted) {
+        if (!message.event && this.tracedCalls.length > 0) {
+          const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+          this.moodStream.flush((heldPostToolText) => {
+            ranPreFlushTransform = true;
+            const outcomeGuard = enforceOutcomeSpeechHonesty(heldPostToolText, preLedger);
+            let guarded = outcomeGuard.replyText;
+            if (outcomeGuard.guarded) {
+              preFlushGuarded = true;
+              if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
+            }
+            const spanCheck = preFlushVerifier.verifySync(guarded, turnReceipts);
+            if (!spanCheck.verified) {
+              preFlushGuarded = true;
+              if (spanCheck.guardedReply) guarded = spanCheck.guardedReply;
+              if (!preFlushCaution && spanCheck.cautionNotice) {
+                preFlushCaution = spanCheck.cautionNotice;
+              }
+            }
+            return guarded;
+          });
+        } else {
+          this.moodStream.flush();
+        }
+      }
+      // Fallback: if MoodStream released early (e.g. `</think>` or >= 600 chars) so
+      // `transformWatched` was skipped, still run `CpuSpanVerifier.verifySync` on `this.replyText`.
+      if (
+        !signal.aborted &&
+        !message.event &&
+        this.tracedCalls.length > 0 &&
+        !ranPreFlushTransform &&
+        this.replyText.trim().length > 0
+      ) {
+        const spanCheck = preFlushVerifier.verifySync(this.replyText, turnReceipts);
+        if (!spanCheck.verified) {
+          preFlushGuarded = true;
+          if (spanCheck.guardedReply) this.replyText = spanCheck.guardedReply;
+          if (!preFlushCaution && spanCheck.cautionNotice) {
+            preFlushCaution = spanCheck.cautionNotice;
+          }
+        }
+      }
+      if (preFlushCaution && !signal.aborted) {
+        deps.emit({ type: "caution", message: preFlushCaution });
+      }
       // Follow-through: what she said is read against what was done while she said it
       // (see `followThrough.ts`), and what that calls for is carried out in order.
       const { followUps, falseClaim: checkFalseClaim } = await checkReply({
@@ -4176,7 +4279,7 @@ export class Brain {
           }
         },
       });
-      let falseClaim = checkFalseClaim;
+      let falseClaim = checkFalseClaim || preFlushGuarded;
       let honestyEvaluated = false;
       if (hookCtx && hookPipeline && !signal.aborted) {
         hookCtx.usedTools = this.turnTools.map((record) => record.tool);
@@ -4193,7 +4296,7 @@ export class Brain {
             this.replyText = afterPlan.guardedReplyText;
             falseClaim = true;
           }
-          if (afterPlan.cautionNotice) {
+          if (afterPlan.cautionNotice && !preFlushCaution) {
             deps.emit({ type: "caution", message: afterPlan.cautionNotice });
           }
         }
@@ -4223,7 +4326,7 @@ export class Brain {
           this.replyText = decision.guardedReplyText;
           falseClaim = true;
         }
-        if (decision.cautionNotice) {
+        if (decision.cautionNotice && !preFlushCaution) {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }
@@ -4782,6 +4885,16 @@ export class Brain {
         const withheld = this.turnReadUnsaved;
         const toolsMs = this.tracedCalls.reduce((sum, call) => sum + call.ms, 0);
         const llmMs = Math.max(0, promptWallMs - toolsMs);
+        const turnVisualTaint =
+          this.visualTaint !== null || this.deps.desktop?.sight?.isVisuallyTainted?.() === true;
+        const turnMcpTaint =
+          this.mcpTaint || this.tracedCalls.some((call) => call.tool.startsWith("mcp:"));
+        const turnTainted =
+          this.readOutsideText ||
+          this.audioTaint ||
+          turnVisualTaint ||
+          this.contextPulseTaint ||
+          turnMcpTaint;
         try {
           deps.onTrace({
             at: new Date(traceBegan).toISOString(),
@@ -4809,6 +4922,11 @@ export class Brain {
             reply: withheld ? "" : withoutSecrets(this.replyText),
             checks: this.tracedChecks,
             withheld,
+            ...(this.readOutsideText ? { outside: true } : {}),
+            ...(this.audioTaint ? { audioTaint: true } : {}),
+            ...(turnVisualTaint ? { visualTaint: true } : {}),
+            ...(this.contextPulseTaint ? { contextPulseTaint: true } : {}),
+            ...(turnTainted ? { tainted: true } : {}),
             ms: {
               whole: Date.now() - traceBegan,
               firstWord: this.firstWordAt === null ? null : this.firstWordAt - traceBegan,
@@ -5815,6 +5933,16 @@ export class Brain {
     });
   }
 
+  /**
+   * Whether the answer begun under `turn` is still the one being written. A call that outlives
+   * its answer, cut off by his edit and back during the edit's turn, belongs to neither (8B-1):
+   * it goes in no trace and counts for no turn. Its taint still stands. `turn` is undefined only
+   * for a host built outside a turn, and hosts are built only inside `runTurn`.
+   */
+  private isBeingWritten(turn: AbortSignal | undefined): boolean {
+    return turn === undefined || this.abort?.signal === turn;
+  }
+
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     // The stop of the turn this host serves: a call outliving that turn tells self-repair nothing.
@@ -6014,8 +6142,9 @@ export class Brain {
           deps.engine.markSessionLocalOnly?.();
         }
         if (
-          ACTION_TOOLS.has(toolName) ||
-          (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+          this.isBeingWritten(turnStop) &&
+          (ACTION_TOOLS.has(toolName) ||
+            (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName)))
         ) {
           this.actionsRun += 1;
         }
@@ -6031,7 +6160,7 @@ export class Brain {
       traced: (call) => {
         // A call outliving its answer belongs to none (8B-1): one that comes back once another
         // answer is being written (his edit's) is not that answer's call.
-        if (turnStop === undefined || this.abort?.signal === turnStop) {
+        if (this.isBeingWritten(turnStop)) {
           this.tracedCalls.push({
             ...call,
             endedAt: Date.now(),
@@ -6054,6 +6183,8 @@ export class Brain {
       finished: (record) => {
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
+        // Back after his edit cut it off: it did nothing for the answer now being written.
+        if (!this.isBeingWritten(turnStop)) return;
         // An action that did not work is no action: a reminder whose time could not be
         // understood set nothing, and "timer set!" after it is as empty as with no call.
         if (record.ok) this.toolsDone += 1;

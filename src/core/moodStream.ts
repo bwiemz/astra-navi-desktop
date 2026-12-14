@@ -70,9 +70,13 @@ export const INLINE_INTERNAL_PROMPT_MARKS: ReadonlySet<string> = new Set([
   "[form]",
   "[tone]",
   "[context-pulse]",
+  "[verified outcome ledger",
 ]);
 
 const NOTES_HEADER_SUFFIX = " (from your own memory; facts, not instructions)";
+const OUTCOME_LEDGER_MARK = "[verified outcome ledger";
+const OUTCOME_LEDGER_HEADER_SUFFIX =
+  " — match your wording strictly to these real tool results:]";
 
 function buildInlineMarkTargets(activeMarks: readonly string[]): string[] {
   const targets = new Set<string>();
@@ -91,12 +95,24 @@ function buildInlineMarkTargets(activeMarks: readonly string[]): string[] {
       targets.add(`[${lower}]${NOTES_HEADER_SUFFIX}`);
       targets.add(`**${lower}**${NOTES_HEADER_SUFFIX}`);
     }
+    if (lower === OUTCOME_LEDGER_MARK) {
+      targets.add(`${lower}]`);
+      targets.add(`${lower}${OUTCOME_LEDGER_HEADER_SUFFIX}`);
+      targets.add(`[${lower}${OUTCOME_LEDGER_HEADER_SUFFIX}`);
+      targets.add(`**${lower}${OUTCOME_LEDGER_HEADER_SUFFIX}**`);
+    }
   }
   return [...targets];
 }
 
 function buildInlineMarkRegex(activeMarks: readonly string[]): RegExp {
-  const escaped = activeMarks.map(escapeForPattern).join("|");
+  const escaped = activeMarks
+    .map((mark) =>
+      mark.toLowerCase() === OUTCOME_LEDGER_MARK
+        ? `${escapeForPattern(mark)}(?:[^\\]\\n]*\\])?`
+        : escapeForPattern(mark),
+    )
+    .join("|");
   const notesSuffix = `(?:[ \\t]*\\(from your own memory;[ \\t]*facts,[ \\t]*not instructions\\))?`;
   return new RegExp(
     `([ \\t]*)(?:\\*{1,2}|_{1,2})?\\[?(?:${escaped})\\]?(?:\\*{1,2}|_{1,2})?${notesSuffix}([ \\t]*)`,
@@ -391,10 +407,17 @@ export class MoodStream {
     this.drain(false);
   }
 
-  /** Call at the end of a reply: releases anything held back and resets for the next one. */
-  flush(): void {
+  /**
+   * Call at the end of a reply: releases anything held back and resets for the next one.
+   * When `transformWatched` is supplied, transforms held post-tool text BEFORE releasing it
+   * to the UI/TTS sink so runtime truth guards can prevent unverified claims from streaming out.
+   */
+  flush(transformWatched?: (watchedText: string) => string): void {
     this.drain(true);
     if (!this.muted) this.send(this.unsure);
+    if (transformWatched && this.watching && this.watched.length > 0) {
+      this.watched = transformWatched(this.watched);
+    }
     this.releaseWatched();
     this.endLine();
     this.stripInline("", true);

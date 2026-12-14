@@ -28,6 +28,22 @@ describe("cleanForSpeech", () => {
       "Saved to notes.md for you.",
     );
   });
+
+  it("says a relative path's file name, not its first folder run into it", () => {
+    expect(cleanForSpeech("The error is in src/core/brain.ts at line 12.")).toBe(
+      "The error is in brain.ts at line 12.",
+    );
+    expect(cleanForSpeech("Open `./src/main/index.ts` first.")).toBe("Open index.ts first.");
+    expect(cleanForSpeech("It failed at /repo/src/brain.ts:2775.")).toBe(
+      "It failed at brain.ts:2775.",
+    );
+  });
+
+  it("leaves dates, fractions and two-word slashes as they are", () => {
+    expect(cleanForSpeech("It was due on 12/14/2026.")).toBe("It was due on 12/14/2026.");
+    expect(cleanForSpeech("Add 1/2 cup, and/or a pinch.")).toBe("Add 1/2 cup, and/or a pinch.");
+    expect(cleanForSpeech("It speaks TCP/IP/UDP.")).toBe("It speaks TCP/IP/UDP.");
+  });
 });
 
 describe("SentenceSplitter", () => {

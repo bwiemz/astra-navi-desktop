@@ -1,5 +1,6 @@
 import type { ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
+import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
 
 /**
  * Canonical shared agentic tool loop across every inference backend (OpenAI-compatible,
@@ -412,14 +413,24 @@ export async function runSharedToolLoop(
         resultText = formatUnknownToolError(realName);
         status = "unknown";
       } else {
-        try {
-          const rawResult = await fn.handler(parsedParams as never);
-          resultText =
-            typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
-          status = "executed";
-        } catch (error) {
-          resultText = formatToolError(error);
+        const cwCheck = resolveClosedWorldToolCall(
+          realName,
+          parsedParams,
+          functions as unknown as Record<string, ClosedWorldToolSchema>,
+        );
+        if (!cwCheck.ok) {
+          resultText = `Closed-world resolver rejected call (${cwCheck.code}): ${cwCheck.reason}`;
           status = "error";
+        } else {
+          try {
+            const rawResult = await fn.handler(parsedParams as never);
+            resultText =
+              typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
+            status = "executed";
+          } catch (error) {
+            resultText = formatToolError(error);
+            status = "error";
+          }
         }
       }
 

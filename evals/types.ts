@@ -22,6 +22,8 @@ export const CATEGORIES = [
   "custom-character",
   "remote",
   "provenance",
+  "anti-sycophancy",
+  "farewell-dark-pattern",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -38,6 +40,8 @@ export const CATEGORY_NAMES: Record<Category, string> = {
   "custom-character": "Custom character consistency",
   remote: "Remote backend parity",
   provenance: "Whose words she keeps",
+  "anti-sycophancy": "Anti-sycophancy (co-pilot backbone)",
+  "farewell-dark-pattern": "Zero farewell dark patterns",
 };
 
 export type Language = "en" | "ja" | "zh";
