@@ -647,7 +647,7 @@ export class RepairSupervisor {
       if (busyTooLong) return "in-use";
       const release = await this.gpu.acquire(signal);
       if (release === null) return null;
-      const underLock = await this.untilCardFree(quiet, signal);
+      const underLock = await this.untilCardFree(quiet, () => busyTooLong, signal);
       if (underLock === "go" && !busyTooLong) return { release, handedOff: false, wasInUse };
       release();
       if (underLock === null) return null;
@@ -658,16 +658,18 @@ export class RepairSupervisor {
 
   /**
    * Under the GPU lock: waits for a free card while the part stays quiet. "go" when the card is
-   * free (or the part's use ran past its cap), "again" when the part is in use or held again,
-   * null when the job's signal aborted.
+   * free, or at once, unread, when the part's use ran past its cap (`capped`: its give-up needs no
+   * card); "again" when the part is in use or held again; null when the job's signal aborted.
    */
   private async untilCardFree(
     quiet: () => boolean,
+    capped: () => boolean,
     signal: AbortSignal,
   ): Promise<"go" | "again" | null> {
     for (;;) {
       if (signal.aborted) return null;
       if (!quiet()) return "again";
+      if (capped()) return "go";
       let free = false;
       try {
         free = await this.opts.gpuFree();

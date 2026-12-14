@@ -1184,6 +1184,33 @@ describe("a stopped or timed-out step lets the GPU lock go, and is asked to stop
     expect(reloaded).toBe(true);
   });
 
+  it("under the lock, a use past its cap gives up at once, without waiting for a free card", async () => {
+    let cardReads = 0;
+    const { sup, clock, outcomes } = setup({
+      over: {
+        gpuFree: () => {
+          cardReads += 1;
+          return false;
+        },
+      },
+    });
+    const brain = makeTarget([fix("reload", { gpu: true })], always);
+    // Quiet at the wait before the lock, in use from the first look under it: with a cap of 0,
+    // that use is past its cap at once, and the card (a game on it for good) is never asked.
+    let looks = 0;
+    brain.inUse = () => {
+      looks += 1;
+      return looks > 1;
+    };
+    brain.inUseCapMs = 0;
+    brain.probe = () => Promise.resolve({ state: "broken", errorClass: "load" });
+    sup.addTarget(brain);
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("gave_up");
+    expect(outcomes[0]?.detail).toBe(IN_USE_NOTE);
+    expect(looks).toBe(2);
+    expect(cardReads).toBe(0);
+  });
+
   it("a step that honours its signal stops at the limit, and the next step runs at once", async () => {
     const { sup, clock, journal } = setup();
     const t = makeTarget(
