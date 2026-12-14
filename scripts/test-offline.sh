@@ -90,7 +90,9 @@ const socket = net.connect({ host: "198.51.100.1", port: 9 });
 socket.setTimeout(5000, () => say("timeout"));
 socket.on("error", (error) => say(error.code));
 socket.on("connect", () => say("connected"));'
-found="$("${offline[@]}" node -e "${probe}")"
+# A namespace that could not be set up (say, no dummy device on this kernel) says so here too,
+# after the error the failing command printed.
+found="$("${offline[@]}" node -e "${probe}")" || found="nothing: the namespace could not be set up"
 if [[ "${found}" != "${expected_devices} ENETUNREACH" ]]; then
   echo "test:offline: expected the devices '${expected_devices}' and no route beyond this machine (ENETUNREACH), found: '${found}'." >&2
   exit 2
