@@ -77,10 +77,10 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
       gpu: true,
       restartType: true,
       timeoutMs: DOWNLOAD_STEP_TIMEOUT_MS,
-      run: async () => {
+      run: async (signal) => {
         // Only the work-around may verify a smaller brain: this one proves his chosen brain.
         engine.setRepairOverride(null);
-        await engine.repairReload();
+        await engine.repairReload(signal);
       },
     });
   }
@@ -167,7 +167,7 @@ function inProcessFallbacks(engine: EngineLike, deps: BrainTargetDeps): RepairFi
           if (signal.aborted) return;
           throw new RepairStepSkipped(GATES_CHANGED);
         }
-        await engine.repairReload();
+        await engine.repairReload(signal);
       },
     },
     {
@@ -181,7 +181,7 @@ function inProcessFallbacks(engine: EngineLike, deps: BrainTargetDeps): RepairFi
         if (signal.aborted) return;
         engine.setRepairOverride(smaller);
         try {
-          await engine.repairReload();
+          await engine.repairReload(signal);
         } catch (error) {
           // It never loaded, so it is no work-around: the next load is his chosen brain again.
           engine.setRepairOverride(null);
