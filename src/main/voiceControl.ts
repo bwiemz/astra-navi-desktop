@@ -29,11 +29,21 @@ import {
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
+import { createOmniAudioEnvelope, isOmniAudioCapableModel } from "../core/llamaServerBackend.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
+import {
+  scrubAudioBuffer,
+  withLiveUtteranceOmniEar,
+  type AudioTaintContext,
+  type LiveUtteranceOmniEarOptions,
+  type OmniAudioInputPayload,
+  type QuarantinedAudioTurn,
+} from "../core/omniAudioInput.ts";
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
-import type { ResourceGovernor } from "../core/resourceGovernor.ts";
+import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
+import { withoutSecrets } from "../core/secrets.ts";
 import {
   isDeicticUtterance,
   SpatialContextBinder,
@@ -41,11 +51,23 @@ import {
   type SpatialCoordinates,
 } from "../core/spatialBinding.ts";
 import {
+  evaluateTalkerReasonerEligibility,
+  TalkerReasonerOrchestrator,
+  type System2ToolExecutor,
+  type TalkerReasonerEligibility,
+  type TalkerReasonerEligibilityOptions,
+} from "../core/talkerReasoner.ts";
+import {
   BargeInController,
   evaluateWakeRoomGate,
   type BargeInEvent,
   type NlmsEchoCanceller,
 } from "../core/voice/aec.ts";
+import {
+  Aec3EchoCanceller,
+  PolyphaseFirDecimator,
+  type Aec3EchoCancellerOptions,
+} from "../core/voice/aec3.ts";
 import type { ProsodyHints, VoiceBackend } from "../core/voice/backend.ts";
 import type { CallHushingMonitor } from "../core/voice/callHushing.ts";
 import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
@@ -57,17 +79,32 @@ import {
 import {
   evaluateExpressiveGpuEligibility,
   ExpressiveGpuTtsBackend,
+  resolveStreamingTtsProfile,
+  selectStreamingTtsTier,
+  STREAMING_TTS_PROFILES,
+  type StreamingTtsProfileId,
+  type StreamingTtsTierSelectionOptions,
+  type StreamingTtsTierSelectionResult,
 } from "../core/voice/expressiveGpuTts.ts";
 import { FullVoice } from "../core/voice/fullVoice.ts";
 import {
   Listener,
-  type MoonshineV2StreamingGate,
+  MoonshineV2StreamingGate,
   SmartTurnV3EndpointDetector,
   type ListenerUtteranceAudioStats,
+  type MoonshineStreamingEvent,
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { Speaker } from "../core/voice/speaker.ts";
+import {
+  inferSpeculativeReadOnlyKind,
+  SpeculativeReadOnlyPrefetcher,
+  StreamingVoiceCascade,
+  type SpeculativePrefetchKind,
+  type SpeculativeReadOnlyExecutor,
+  type StreamingVoiceMicStepResult,
+} from "../core/voice/streamingVoiceCascade.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { BrainEvent, Mood, VoiceEvent, VoicePlaybackAck } from "../shared/ipc.ts";
 import type {
@@ -469,8 +506,98 @@ export class PlaybackReferenceRing {
   }
 
   clear(): void {
+    scrubAudioBuffer(this.buffer);
     this.buffer = new Float32Array(0);
   }
+}
+
+const STREAMING_PARALINGUISTIC_TAG_RE = /\[(?:laughs|chuckle|sigh|gasp|cough)\]/gi;
+
+/**
+ * Strips paralinguistic stage tags from a streaming LLM token delta when the active TTS tier
+ * does not support them, while preserving inter-token spacing for `SentenceSplitter`.
+ */
+function sanitizeStreamingTtsDelta(delta: string, profileId: StreamingTtsProfileId): string {
+  if (STREAMING_TTS_PROFILES[profileId].supportsParalinguisticTags) return delta;
+  return delta.replace(STREAMING_PARALINGUISTIC_TAG_RE, "");
+}
+
+/** Standalone-safe reader for `@int-evo-daemon` PR 1 additive `config.voice` opt-in booleans. */
+function readVoiceRuntimeFlags(voice: Config["voice"]): {
+  streamingCascade: boolean;
+  omniAudioEar: boolean;
+  talkerReasoner: boolean;
+} {
+  const rec = voice as unknown as Record<string, unknown>;
+  return {
+    streamingCascade: rec["streamingCascade"] === true,
+    omniAudioEar: rec["omniAudioEar"] === true,
+    talkerReasoner: rec["talkerReasoner"] === true,
+  };
+}
+
+/** Extracts an approximate parameter count in billions (e.g. `4`, `9`, `27`, `30`) from a model key. */
+function inferModelParamsB(modelId: string | undefined): number | undefined {
+  if (!modelId) return undefined;
+  const match = /\b(\d+(?:\.\d+)?)\s*b\b/i.exec(modelId) ?? /(\d+(?:\.\d+)?)b(?:[-_.]|$)/i.exec(modelId);
+  if (!match?.[1]) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export interface StreamingVoiceRuntimeConfig {
+  enabled: boolean;
+  inputSampleRate?: number;
+  softwareAec3?: boolean;
+  speculativePrefetch?: boolean;
+  moonshineStreaming?: boolean;
+  requestedTtsProfile?: StreamingTtsProfileId;
+}
+
+export interface OmniAudioEarRuntimeConfig {
+  enabled: boolean;
+  modelId?: string;
+  totalVramGb?: number;
+  hostRamGb?: number;
+  coLoadedBrainActive?: boolean;
+  activeBrainParamsB?: number;
+  nCpuMoe?: number;
+  coLoadGpuTts?: boolean;
+  gpuTtsModelId?: string;
+  talkerAudioTokenMode?: boolean;
+  endpointUrl?: string;
+  pinnedCertSha256?: string;
+  mtlsClientCertConfigured?: boolean;
+  servedModelId?: string;
+}
+
+export interface TalkerReasonerRuntimeConfig {
+  enabled: boolean;
+  totalVramGb?: number;
+  transport?: "local" | "byo-pinned-mtls-lan" | "cloud";
+  pinnedMtlsVerified?: boolean;
+  talkerModelId?: string;
+  reasonerModelId?: string;
+  requestTalkerAudioTokens?: boolean;
+}
+
+export interface OmniEarRoutingSnapshot {
+  ok: boolean;
+  code: string;
+  modelId: string;
+  reason: string;
+  scrubbed: true;
+  dispatchedToBrain: boolean;
+  taint?: AudioTaintContext;
+  atMs: number;
+}
+
+export interface TalkerBackchannelSnapshot {
+  turnId: string;
+  text: string;
+  eligibility: TalkerReasonerEligibility;
+  verifiedAgainstLedger: boolean;
+  atMs: number;
 }
 
 async function readElectronCursorPosition(): Promise<SpatialCoordinates | null> {
@@ -530,6 +657,22 @@ export function toSamples(value: unknown): Float32Array | null {
   // Copied rather than viewed in place, because the bytes may not start on a 4-byte boundary.
   if (value instanceof Uint8Array && value.byteLength % 4 === 0) {
     return new Float32Array(value.slice().buffer);
+  }
+  return null;
+}
+
+function extractAudioPayload(value: unknown): { samples: Float32Array; sampleRate: number } | null {
+  const direct = toSamples(value);
+  if (direct) return { samples: direct, sampleRate: REF_SAMPLE_RATE };
+  if (typeof value === "object" && value !== null && "samples" in value) {
+    const rec = value as { samples?: unknown; sampleRate?: unknown };
+    const samples = toSamples(rec.samples);
+    if (!samples) return null;
+    const rawRate = typeof rec.sampleRate === "number" && Number.isFinite(rec.sampleRate)
+      ? Math.round(rec.sampleRate)
+      : REF_SAMPLE_RATE;
+    const sampleRate = rawRate >= 8_000 && rawRate <= 96_000 ? rawRate : REF_SAMPLE_RATE;
+    return { samples, sampleRate };
   }
   return null;
 }
@@ -627,6 +770,37 @@ export interface VoiceControllerDeps {
   streamingAsrGate?: MoonshineV2StreamingGate;
   /** Optional voiced activity/wait grace timer in ms (clamped `>= 650 ms` per Panel UX Rule). */
   voicedFillerGraceMs?: number;
+  /** Optional `H1.4b` Streaming Voice Cascade runtime config override (defaults to `config.voice.streamingCascade`). */
+  streamingCascadeConfig?: () => Partial<StreamingVoiceRuntimeConfig> | undefined;
+  /** Optional AEC3 options applied when Streaming Voice Cascade / software AEC3 is enabled. */
+  aec3Options?: Aec3EchoCancellerOptions;
+  /** Optional Moonshine v2 incremental decode callback override (defaults to `listener.transcribeWindowIfLoaded`). */
+  streamingDecodeWindow?: (audio16k: Float32Array) => Promise<string>;
+  /** Strictly allowlisted read-only speculative prefetcher executors (`memory_recall`, `calendar_read`, etc.). */
+  speculativePrefetchExecutors?: Partial<Record<SpeculativePrefetchKind, SpeculativeReadOnlyExecutor>>;
+  /** Optional observer invoked whenever a live spatial context is captured on speech onset. */
+  onSpatialCaptured?: (ctx: SpatialContext | null) => void;
+  /** Optional active local brain parameter size in B (e.g. `4`, `9`, `27`) for VRAM co-residency checks. */
+  getCoResidentBrainParamsB?: () => number | undefined;
+  /** Optional active local brain model identifier (for Omni Ear / Chatterbox co-residency checks). */
+  getActiveBrainModelId?: () => string | undefined;
+  /** Optional `VO-8a`/`VO-8b` opt-in Omni Audio Ear runtime config override (defaults to `config.voice.omniAudioEar`). */
+  omniAudioConfig?: () => Partial<OmniAudioEarRuntimeConfig> | undefined;
+  /** Optional custom live Omni Audio Ear dispatch hook (defaults to `brain.send(..., { audioTaint: true, omniAudio })`). */
+  onOmniAudioDispatch?: (ctx: {
+    payload: OmniAudioInputPayload;
+    quarantinedTurn: QuarantinedAudioTurn;
+    promptText: string;
+    sttMs?: number;
+    vocalTone?: UserVocalTone;
+    vocalToneConfidence?: number;
+  }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
+  /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
+  talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
+  /** Optional System-2 delegated tool executor for `TalkerReasonerOrchestrator` (always gated by ToolSequenceGuard + OutcomeLedger). */
+  talkerReasonerExecutor?: System2ToolExecutor;
+  /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
+  onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
 }
 
 export interface VoiceController {
@@ -668,6 +842,38 @@ export interface VoiceController {
   voiceBackend(): VoiceBackend | null;
   endpointDetector(): SmartTurnV3EndpointDetector | null;
   streamingAsrGate(): MoonshineV2StreamingGate | null;
+  /** Active `Aec3EchoCanceller` when Streaming Voice Cascade / software AEC3 is enabled, else `null`. */
+  aec3(): Aec3EchoCanceller | null;
+  /** Active `SpeculativeReadOnlyPrefetcher` when Streaming Voice Cascade is enabled, else `null`. */
+  speculativePrefetcher(): SpeculativeReadOnlyPrefetcher | null;
+  /** Active `StreamingVoiceCascade` instance when Streaming Voice Cascade is enabled, else `null`. */
+  streamingCascade(): StreamingVoiceCascade | null;
+  /** Evaluates the active streaming TTS tier (`kokoro-82m` CPU default, `qwen3-tts-0.6b`, or opt-in `chatterbox-turbo`). */
+  streamingTtsTier(): StreamingTtsTierSelectionResult;
+  /** Active opt-in `TalkerReasonerOrchestrator` (null when not opted in or ineligible). */
+  talkerReasoner(): TalkerReasonerOrchestrator | null;
+  /** Latest opt-in Talker–Reasoner eligibility & status snapshot. */
+  talkerReasonerStatus(): {
+    optedIn: boolean;
+    eligibility: TalkerReasonerEligibility;
+    lastBackchannel: TalkerBackchannelSnapshot | null;
+  };
+  /** Latest opt-in Omni Audio Ear live routing snapshot (secret-scrubbed, zero raw PCM). */
+  lastOmniEarStatus(): OmniEarRoutingSnapshot | null;
+  /**
+   * Processes one live streaming microphone frame directly through the integrated
+   * `StreamingVoiceCascade` (`PolyphaseFirDecimator` -> `Aec3EchoCanceller` ->
+   * `MoonshineV2StreamingGate` -> `SmartTurnV3EndpointDetector` -> `SpeculativeReadOnlyPrefetcher`),
+   * forwarding any committed utterance through `handleUtterance` (including Omni Ear & Talker–Reasoner).
+   */
+  processStreamingMicFrame(
+    samples: Float32Array,
+    options?: {
+      sampleRate?: number;
+      vadProbability?: number;
+      prefetchKindHint?: SpeculativePrefetchKind;
+    },
+  ): Promise<StreamingVoiceMicStepResult | null>;
   fillerCache(): VoiceMicroFillerCache;
   designedVoices(): string[];
   fullVoiceReady(): boolean;
@@ -696,6 +902,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voiceBackend: VoiceBackend | null = null;
   let activeEndpointDetector: SmartTurnV3EndpointDetector | null = null;
   let activeStreamingAsrGate: MoonshineV2StreamingGate | null = null;
+  let activeDecimator: PolyphaseFirDecimator | null = null;
+  let activeAec3: Aec3EchoCanceller | null = null;
+  let activeAec3RefRing: PlaybackReferenceRing | null = null;
+  let activePrefetcher: SpeculativeReadOnlyPrefetcher | null = null;
+  let activeStreamingCascade: StreamingVoiceCascade | null = null;
+  let activeTalkerReasoner: TalkerReasonerOrchestrator | null = null;
+  let activeTalkerTurnId: string | null = null;
+  let talkerTurnSeq = 0;
+  let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
+  let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
   let designedVoices: string[] = [];
   let fullVoiceReady = false;
   let rebuildingVoice = false;
@@ -756,6 +972,132 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
       : deps.resourceGovernor) ?? null;
+  const resolveCoResidentBrainParamsB = (): number | undefined => {
+    const explicit = deps.getCoResidentBrainParamsB?.();
+    if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return explicit;
+    const activeModel = deps.getActiveBrainModelId?.() ?? deps.config.value.brain;
+    return inferModelParamsB(activeModel);
+  };
+  const resolveStreamingConfig = (): StreamingVoiceRuntimeConfig => {
+    const flags = readVoiceRuntimeFlags(deps.config.value.voice);
+    const override = deps.streamingCascadeConfig?.();
+    const enabled =
+      override?.enabled ??
+      (flags.streamingCascade ||
+        Boolean(deps.streamingAsrGate) ||
+        Boolean(deps.aec3Options));
+    return {
+      enabled,
+      inputSampleRate: override?.inputSampleRate ?? REF_SAMPLE_RATE,
+      softwareAec3: override?.softwareAec3 ?? enabled,
+      speculativePrefetch: override?.speculativePrefetch ?? enabled,
+      moonshineStreaming: override?.moonshineStreaming ?? enabled,
+      ...(override?.requestedTtsProfile ? { requestedTtsProfile: override.requestedTtsProfile } : {}),
+    };
+  };
+  const resolveStreamingTtsTierOptions = (): StreamingTtsTierSelectionOptions => {
+    const rawExpressive = deps.expressiveGpuTtsConfig?.() ?? deps.config.value.voice.expressiveGpuTts;
+    const streamCfg = resolveStreamingConfig();
+    const requestedProfile =
+      streamCfg.requestedTtsProfile ??
+      (rawExpressive?.enabled
+        ? resolveStreamingTtsProfile(String(rawExpressive.engine), rawExpressive.model)
+        : "kokoro-82m");
+    const gov = resolveResourceGovernor();
+    const rec = gov ? gov.recommendProfile() : null;
+    return {
+      requestedProfile,
+      userOptIn: rawExpressive?.enabled === true && rawExpressive.userConsented === true,
+      totalVramGb: rec ? rec.profile.nominalVramGb : 0,
+      freeVramGb: rec && rec.freeVramBytes > 0 ? rec.freeVramBytes / GIB : null,
+      coResidentBrainParamsB: resolveCoResidentBrainParamsB(),
+      transport: rawExpressive?.mode === "lan-pinned" ? "lan-pinned" : "local",
+      lanPinnedVerified:
+        rawExpressive?.mode === "lan-pinned" &&
+        (rawExpressive.pinnedCertSha256 ?? "").replace(/[^0-9a-fA-F]/g, "").length === 64,
+      gameModeActive: gameModeActive || deps.isGameModeActive?.() === true,
+      handsOff: deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
+      offline: deps.isOffline?.() === true,
+    };
+  };
+  const currentStreamingTtsTier = (): StreamingTtsTierSelectionResult =>
+    selectStreamingTtsTier(resolveStreamingTtsTierOptions());
+  const resolveTalkerEligibilityOptions = (): {
+    optedIn: boolean;
+    options: TalkerReasonerEligibilityOptions;
+  } => {
+    const flags = readVoiceRuntimeFlags(deps.config.value.voice);
+    const override = deps.talkerReasonerConfig?.();
+    const optedIn = override?.enabled ?? flags.talkerReasoner;
+    const gov = resolveResourceGovernor();
+    const rec = gov ? gov.recommendProfile() : null;
+    const totalVramGb =
+      typeof override?.totalVramGb === "number" && Number.isFinite(override.totalVramGb)
+        ? override.totalVramGb
+        : rec
+          ? rec.profile.nominalVramGb
+          : 0;
+    return {
+      optedIn,
+      options: {
+        userOptIn: optedIn,
+        totalVramGb,
+        ...(rec ? { vramTier: rec.tier } : {}),
+        transport: override?.transport ?? "local",
+        pinnedMtlsVerified: override?.pinnedMtlsVerified === true,
+        talkerModelId: override?.talkerModelId,
+        reasonerModelId:
+          override?.reasonerModelId ?? deps.getActiveBrainModelId?.() ?? deps.config.value.brain,
+        requestTalkerAudioTokens: override?.requestTalkerAudioTokens === true,
+        handsOff: deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
+      },
+    };
+  };
+  const ensureTalkerReasoner = (): {
+    orchestrator: TalkerReasonerOrchestrator | null;
+    eligibility: TalkerReasonerEligibility;
+    optedIn: boolean;
+  } => {
+    const { optedIn, options } = resolveTalkerEligibilityOptions();
+    const eligibility = evaluateTalkerReasonerEligibility(options);
+    if (!optedIn || !eligibility.allowed) {
+      if (activeTalkerReasoner) {
+        activeTalkerReasoner.setHandsOff(true);
+      }
+      return { orchestrator: null, eligibility, optedIn };
+    }
+    if (!activeTalkerReasoner) {
+      activeTalkerReasoner = new TalkerReasonerOrchestrator({
+        eligibility: options,
+        executor:
+          deps.talkerReasonerExecutor ??
+          (async ({ toolName }) => ({
+            ok: false,
+            result: `Delegated tool "${toolName}" requires live System-2 Brain execution through ToolSequenceGuard & OutcomeLedger.`,
+            explicitKind: "failed",
+          })),
+      });
+    } else {
+      activeTalkerReasoner.updateEligibility(options);
+      activeTalkerReasoner.setHandsOff(options.handsOff === true);
+    }
+    return { orchestrator: activeTalkerReasoner, eligibility, optedIn };
+  };
+  const handleStreamingPartial = (partialEvent: MoonshineStreamingEvent): void => {
+    if (!activePrefetcher) return;
+    const isBlocked = deps.config.value.handsOff === true || deps.isScreenLocked?.() === true;
+    activePrefetcher.setHandsOff(isBlocked);
+    if (isBlocked || partialEvent.isFinal) return;
+    const prefix = partialEvent.stablePrefix.trim();
+    if (!prefix) return;
+    const kind = inferSpeculativeReadOnlyKind(prefix);
+    if (!kind) return;
+    activePrefetcher.trigger({
+      kind,
+      query: prefix,
+      audioTaint: true,
+    });
+  };
   const currentProsody = (): ProsodyHints => ({
     ...computeProsodyModulation(currentMood, { lateNight: isLateNightHour(nowDate()) }),
     mood: currentMood,
@@ -843,7 +1185,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
-  function stopSpeaking(): void {
+  function stopSpeaking(options: { preserveActiveTurn?: boolean } = {}): void {
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     cancelVoicedActivityFiller();
     activeFillerEndMs = 0;
@@ -853,6 +1195,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     bargeIn.endSpeaking();
     legacyAec?.reset();
     legacyRefRing?.clear();
+    activeAec3?.reset();
+    activeAec3RefRing?.clear();
+    if (!options.preserveActiveTurn) {
+      activePrefetcher?.abortAll();
+      activeStreamingCascade?.cancelActiveReply();
+      if (activeTalkerTurnId && activeTalkerReasoner) {
+        activeTalkerReasoner.bargeIn(activeTalkerTurnId);
+        activeTalkerTurnId = null;
+      }
+    }
     sendVoice({ type: "stop" });
   }
 
@@ -887,16 +1239,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function clearUtterancePcm(): void {
+    for (const chunk of utterancePcmChunks) scrubAudioBuffer(chunk);
     utterancePcmChunks = [];
     utterancePcmSamples = 0;
-    pendingVadTrimmedAudio = null;
+    if (pendingVadTrimmedAudio) {
+      scrubAudioBuffer(pendingVadTrimmedAudio);
+      pendingVadTrimmedAudio = null;
+    }
   }
 
   function takeUtteranceTonePcm(): Float32Array {
     // Prefer `Listener`'s VAD-trimmed utterance PCM so pre-speech room noise cannot skew vocal
     // tone classification; fall back to the bounded raw PCM ring only when VAD audio is absent.
     const vadAudio =
-      pendingVadTrimmedAudio && pendingVadTrimmedAudio.length > 0 ? pendingVadTrimmedAudio : null;
+      pendingVadTrimmedAudio && pendingVadTrimmedAudio.length > 0
+        ? pendingVadTrimmedAudio.slice()
+        : null;
     if (vadAudio) {
       clearUtterancePcm();
       return vadAudio;
@@ -1042,6 +1400,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (gen === spatialCaptureGen) {
           pendingSpatialContext = ctx;
         }
+        deps.onSpatialCaptured?.(ctx);
         return ctx;
       })
       .catch(() => null);
@@ -1396,6 +1755,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
 
     sendVoice({ type: "heard", text: said });
+    // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
+    if (activePrefetcher && !isHandsOff && !isLocked) {
+      const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
+      await activePrefetcher.consumeForUtterance(said, preferredKind).catch(() => undefined);
+    }
+
     const toneRes =
       capturedPcm.length >= 4_000 ? classifyUserVocalTone(capturedPcm, REF_SAMPLE_RATE) : null;
     lastUserVocalTone =
@@ -1409,10 +1774,169 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
     };
-    if (localBrain) {
-      localBrain.send(promptText, spokenOpts);
-    } else {
-      deps.onSpokenSend?.(promptText, spokenOpts);
+
+    // Opt-in `H2.3a` Talker–Reasoner full-duplex turn start (System-1 backchannel only;
+    // System-2 Brain ALWAYS owns tool execution, ToolSequenceGuard, and OutcomeLedger).
+    const talkerState = ensureTalkerReasoner();
+    if (talkerState.orchestrator && talkerState.eligibility.allowed) {
+      if (activeTalkerTurnId) {
+        talkerState.orchestrator.completeTurn(activeTalkerTurnId);
+        activeTalkerTurnId = null;
+      }
+      const turnId = `voice-turn-${++talkerTurnSeq}`;
+      activeTalkerTurnId = turnId;
+      const started = talkerState.orchestrator.beginTurn({
+        turnId,
+      });
+      if (started.backchannel && started.backchannel.text) {
+        const verified = talkerState.orchestrator.verifySpokenReply(
+          turnId,
+          started.backchannel.text,
+        );
+        lastTalkerBackchannel = {
+          turnId,
+          text: verified.replyText,
+          eligibility: started.eligibility,
+          verifiedAgainstLedger: !verified.guarded,
+          atMs: nowMs(),
+        };
+        deps.onTalkerBackchannel?.(lastTalkerBackchannel);
+      }
+    }
+
+    // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
+    // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
+    const omniOverride = deps.omniAudioConfig?.();
+    const omniOptIn = omniOverride?.enabled ?? readVoiceRuntimeFlags(deps.config.value.voice).omniAudioEar;
+    let dispatchedViaOmni = false;
+    try {
+      if (omniOptIn && capturedPcm.length > 0) {
+        const gov = resolveResourceGovernor();
+        const rec = gov ? gov.recommendProfile() : null;
+        const modelId =
+          omniOverride?.modelId ??
+          deps.getActiveBrainModelId?.() ??
+          deps.config.value.brain ??
+          "";
+        const totalVramGb =
+          typeof omniOverride?.totalVramGb === "number" && Number.isFinite(omniOverride.totalVramGb)
+            ? omniOverride.totalVramGb
+            : rec
+              ? rec.profile.nominalVramGb
+              : 0;
+        const omniOpts: LiveUtteranceOmniEarOptions = {
+          modelId,
+          totalVramGb,
+          userOptIn: true,
+          handsOff: isHandsOff || isLocked,
+          ...(omniOverride?.hostRamGb !== undefined ? { hostRamGb: omniOverride.hostRamGb } : {}),
+          ...(omniOverride?.coLoadedBrainActive !== undefined
+            ? { coLoadedBrainActive: omniOverride.coLoadedBrainActive }
+            : {}),
+          ...(omniOverride?.activeBrainParamsB !== undefined
+            ? { activeBrainParamsB: omniOverride.activeBrainParamsB }
+            : resolveCoResidentBrainParamsB() !== undefined
+              ? { activeBrainParamsB: resolveCoResidentBrainParamsB() }
+              : {}),
+          ...(omniOverride?.nCpuMoe !== undefined ? { nCpuMoe: omniOverride.nCpuMoe } : {}),
+          ...(omniOverride?.coLoadGpuTts !== undefined
+            ? { coLoadGpuTts: omniOverride.coLoadGpuTts }
+            : {}),
+          ...(omniOverride?.gpuTtsModelId ? { gpuTtsModelId: omniOverride.gpuTtsModelId } : {}),
+          ...(omniOverride?.talkerAudioTokenMode === true ? { talkerAudioTokenMode: true } : {}),
+          ...(omniOverride?.endpointUrl ? { endpointUrl: omniOverride.endpointUrl } : {}),
+          ...(omniOverride?.pinnedCertSha256
+            ? { pinnedCertSha256: omniOverride.pinnedCertSha256 }
+            : {}),
+          ...(omniOverride?.mtlsClientCertConfigured === true
+            ? { mtlsClientCertConfigured: true }
+            : {}),
+          ...(omniOverride?.servedModelId ? { servedModelId: omniOverride.servedModelId } : {}),
+          ...(rec ? { vramTier: rec.tier } : {}),
+          samples: capturedPcm,
+          sampleRate: REF_SAMPLE_RATE,
+          transcript: promptText,
+          language: deps.config.value.language,
+          source: "voice-transcription",
+          scrubInputOnFinish: true,
+        };
+        const omniResult = await withLiveUtteranceOmniEar(
+          omniOpts,
+          async ({ payload, quarantinedTurn, evaluation }) => {
+            if (deps.onOmniAudioDispatch) {
+              return await deps.onOmniAudioDispatch({
+                payload,
+                quarantinedTurn,
+                promptText,
+                sttMs,
+                vocalTone: spokenOpts.vocalTone,
+                vocalToneConfidence: spokenOpts.vocalToneConfidence,
+              });
+            }
+            if (!localBrain) {
+              return {
+                dispatchedToBrain: false,
+                reason: "No local Brain attached for direct Omni Audio envelope dispatch.",
+              };
+            }
+            const envelope =
+              payload.format === "wav" &&
+              isOmniAudioCapableModel(null, evaluation.profile?.id ?? modelId)
+                ? createOmniAudioEnvelope(payload.data, { source: "mic-ptt" })
+                : null;
+            const sentResult = localBrain.send(quarantinedTurn.content, {
+              ...spokenOpts,
+              ...(envelope ? { omniAudio: envelope } : {}),
+              audioTaint: true,
+            });
+            const accepted = sentResult !== false;
+            if (!accepted && envelope) {
+              envelope.payload?.scrub();
+              envelope.pcm16kWavBase64 = "";
+            }
+            return {
+              dispatchedToBrain: accepted,
+              reason: accepted
+                ? "Dispatched quarantined taint-guarded Omni Audio utterance to Brain."
+                : "Brain did not accept Omni Audio utterance.",
+            };
+          },
+        );
+        if (omniResult.ok) {
+          dispatchedViaOmni = omniResult.result.dispatchedToBrain;
+          lastOmniEarSnapshot = {
+            ok: true,
+            code: omniResult.evaluation.code,
+            modelId: omniResult.evaluation.profile?.id ?? modelId,
+            reason: withoutSecrets(omniResult.result.reason ?? omniResult.evaluation.reason),
+            scrubbed: true,
+            dispatchedToBrain: dispatchedViaOmni,
+            taint: omniResult.taint,
+            atMs: nowMs(),
+          };
+        } else {
+          lastOmniEarSnapshot = {
+            ok: false,
+            code: omniResult.code,
+            modelId,
+            reason: withoutSecrets(omniResult.reason),
+            scrubbed: true,
+            dispatchedToBrain: false,
+            atMs: nowMs(),
+          };
+        }
+      }
+    } finally {
+      // Unconditionally zero captured utterance PCM in RAM after tone/omni processing.
+      scrubAudioBuffer(capturedPcm);
+    }
+
+    if (!dispatchedViaOmni) {
+      if (localBrain) {
+        localBrain.send(promptText, spokenOpts);
+      } else {
+        deps.onSpokenSend?.(promptText, spokenOpts);
+      }
     }
   }
 
@@ -1533,6 +2057,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 getFreeVramBytes: deps.getFreeVramBytes,
                 isGameModeActive: () => gameModeActive || deps.isGameModeActive?.() === true,
                 isOffline: deps.isOffline,
+                isHandsOff: () => deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
+                getCoResidentBrainParamsB: resolveCoResidentBrainParamsB,
                 authToken: deps.expressiveAuthToken,
                 onStatusChange: deps.onExpressiveTtsStatusChange,
               })
@@ -1564,6 +2090,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         legacyRefRing?.push(samples, sampleRate);
+        activeAec3RefRing?.push(samples, sampleRate);
+        if (activeStreamingCascade) {
+          if (sampleRate === REF_SAMPLE_RATE) {
+            activeStreamingCascade.pushPlaybackReference(samples);
+          } else {
+            const tempRing = new PlaybackReferenceRing();
+            tempRing.push(samples, sampleRate);
+            const targetLen = Math.max(1, Math.round((samples.length * REF_SAMPLE_RATE) / Math.max(1, sampleRate)));
+            const ref16k = tempRing.pull(targetLen);
+            if (ref16k) activeStreamingCascade.pushPlaybackReference(ref16k);
+            tempRing.clear();
+          }
+        }
         if (meta?.text) {
           bargeIn.enqueueSpeaking({
             chunkId: meta.chunkId,
@@ -1605,10 +2144,93 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       new SmartTurnV3EndpointDetector({
         resourceGovernor: resolveResourceGovernor,
       });
-    // Streaming ASR gate is opt-in (provided via `deps.streamingAsrGate` when Moonshine v2
-    // streaming is enabled) so default batch Moonshine Base runs once per committed utterance
-    // instead of re-decoding the full window every 160 ms.
-    activeStreamingAsrGate = deps.streamingAsrGate ?? null;
+
+    // Tear down any previous streaming cascade resources cleanly on rebuild.
+    await activeStreamingCascade?.dispose().catch(() => undefined);
+    activeStreamingCascade = null;
+    activePrefetcher?.dispose();
+    activePrefetcher = null;
+    activeAec3?.reset();
+    activeAec3 = null;
+    activeAec3RefRing?.clear();
+    activeAec3RefRing = null;
+    activeDecimator?.reset();
+    activeDecimator = null;
+
+    const streamCfg = resolveStreamingConfig();
+    if (streamCfg.enabled) {
+      const inputRate = streamCfg.inputSampleRate ?? REF_SAMPLE_RATE;
+      if (inputRate > REF_SAMPLE_RATE && inputRate % REF_SAMPLE_RATE === 0) {
+        activeDecimator = new PolyphaseFirDecimator({
+          inputSampleRate: inputRate,
+          outputSampleRate: REF_SAMPLE_RATE,
+        });
+      }
+      if (streamCfg.softwareAec3 !== false) {
+        activeAec3 = new Aec3EchoCanceller({
+          sampleRate: REF_SAMPLE_RATE,
+          blockSize: 128,
+          numPartitions: 16,
+          enableRes: true,
+          ...(deps.aec3Options ?? {}),
+        });
+        activeAec3RefRing = new PlaybackReferenceRing();
+      }
+      if (streamCfg.speculativePrefetch !== false) {
+        activePrefetcher = new SpeculativeReadOnlyPrefetcher({
+          executors: deps.speculativePrefetchExecutors,
+        });
+        activePrefetcher.setHandsOff(
+          deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
+        );
+      }
+    }
+
+    // Streaming ASR gate is opt-in (either explicitly injected via `deps.streamingAsrGate` OR
+    // instantiated automatically when `voice.streamingCascade` is enabled on English Moonshine).
+    activeStreamingAsrGate =
+      deps.streamingAsrGate ??
+      (streamCfg.enabled && streamCfg.moonshineStreaming !== false && recogniseLang === null
+        ? new MoonshineV2StreamingGate({
+            tier: "small",
+            hopMs: 160,
+            stabilityWindow: 2,
+            resourceGovernor: resolveResourceGovernor,
+            decodeWindow:
+              deps.streamingDecodeWindow ??
+              ((audio16k) => listener?.transcribeWindowIfLoaded(audio16k) ?? Promise.resolve("")),
+            onPartial: (partialEvent) => handleStreamingPartial(partialEvent),
+          })
+        : null);
+
+    if (streamCfg.enabled) {
+      activeStreamingCascade = new StreamingVoiceCascade({
+        inputSampleRate: streamCfg.inputSampleRate ?? REF_SAMPLE_RATE,
+        aec3Options: deps.aec3Options,
+        moonshine: {
+          tier: "small",
+          hopMs: 160,
+          stabilityWindow: 1,
+          resourceGovernor: resolveResourceGovernor,
+          decodeWindow:
+            deps.streamingDecodeWindow ??
+            ((audio16k) => listener?.transcribeWindowIfLoaded(audio16k) ?? Promise.resolve("")),
+        },
+        smartTurn: {
+          resourceGovernor: resolveResourceGovernor,
+        },
+        prefetcher: {
+          executors: deps.speculativePrefetchExecutors,
+        },
+        ttsBackend: voiceBackend ?? undefined,
+        language,
+        ttsTierOptions: resolveStreamingTtsTierOptions(),
+        onBargeIn: () => triggerSpeechInterruption(),
+        nowMs,
+      });
+      activeStreamingCascade.setHandsOff(deps.config.value.handsOff === true);
+      activeStreamingCascade.setLocked(deps.isScreenLocked?.() === true);
+    }
     listener = new Listener({
       cacheDir,
       mayDownload: mayDownloadHelper,
@@ -1640,9 +2262,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         triggerSpeechInterruption();
       },
       onUtteranceAudio: async (audio) => {
-        // Capture `Listener`'s VAD-trimmed 16 kHz utterance PCM for vocal tone classification
-        // without pre-speech room noise, then return `false` so cascaded STT proceeds normally.
-        pendingVadTrimmedAudio = audio;
+        // Copy `Listener`'s VAD-trimmed 16 kHz utterance PCM into our own RAM buffer (scrubbed
+        // on consume/reset/dispose without mutating caller buffers), then return `false` so
+        // cascaded STT proceeds normally.
+        if (pendingVadTrimmedAudio) scrubAudioBuffer(pendingVadTrimmedAudio);
+        pendingVadTrimmedAudio = audio.slice();
         return false;
       },
       onUtterance: (text, sttMs, _speaker, audioStats) => {
@@ -1723,18 +2347,77 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function feedAudio(payload: unknown): void {
-    const samples = toSamples(payload);
+    const extracted = extractAudioPayload(payload);
     // A second of audio at most per message; anything larger is not from our capture code.
-    if (!listening || micMuted || !samples || samples.length > 16_000) return;
+    if (!listening || micMuted || !extracted || extracted.samples.length > extracted.sampleRate) {
+      return;
+    }
     debugAudioBlocks += 1;
-    const copy = samples.slice();
+    let mic16k = extracted.samples;
+    if (
+      extracted.sampleRate > REF_SAMPLE_RATE &&
+      extracted.sampleRate % REF_SAMPLE_RATE === 0
+    ) {
+      if (!activeDecimator || activeDecimator.inputSampleRate !== extracted.sampleRate) {
+        activeDecimator = new PolyphaseFirDecimator({
+          inputSampleRate: extracted.sampleRate,
+          outputSampleRate: REF_SAMPLE_RATE,
+        });
+      }
+      mic16k = activeDecimator.process(extracted.samples);
+    }
+    if (activeAec3 && activeAec3RefRing && !legacyAec && speakerPlaying) {
+      const ref = activeAec3RefRing.pull(mic16k.length);
+      if (ref && ref.length > 0) {
+        mic16k = activeAec3.process(mic16k, ref);
+        scrubAudioBuffer(ref);
+      }
+    }
+    const copy = mic16k.slice();
     utterancePcmChunks.push(copy);
     utterancePcmSamples += copy.length;
     while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
       const dropped = utterancePcmChunks.shift();
-      if (dropped) utterancePcmSamples -= dropped.length;
+      if (dropped) {
+        utterancePcmSamples -= dropped.length;
+        scrubAudioBuffer(dropped);
+      }
     }
-    listener?.feed(samples);
+    listener?.feed(mic16k);
+  }
+
+  async function processStreamingMicFrame(
+    samples: Float32Array,
+    options: {
+      sampleRate?: number;
+      vadProbability?: number;
+      prefetchKindHint?: SpeculativePrefetchKind;
+    } = {},
+  ): Promise<StreamingVoiceMicStepResult | null> {
+    if (!listening || micMuted) return null;
+    if (!activeStreamingCascade) return null;
+    activeStreamingCascade.setHandsOff(deps.config.value.handsOff === true);
+    activeStreamingCascade.setLocked(deps.isScreenLocked?.() === true);
+    const step = await activeStreamingCascade.processMicFrame(samples, {
+      ...(options.vadProbability !== undefined ? { vadProbability: options.vadProbability } : {}),
+      ...(options.prefetchKindHint ? { prefetchKindHint: options.prefetchKindHint } : {}),
+    });
+    if (step.cleaned16k.length > 0) {
+      const copy = step.cleaned16k.slice();
+      utterancePcmChunks.push(copy);
+      utterancePcmSamples += copy.length;
+      while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
+        const dropped = utterancePcmChunks.shift();
+        if (dropped) {
+          utterancePcmSamples -= dropped.length;
+          scrubAudioBuffer(dropped);
+        }
+      }
+    }
+    if (step.finalEvent?.text) {
+      await handleUtterance(step.finalEvent.text, Math.round(step.aecMs));
+    }
+    return step;
   }
 
   function setSpeakerPlaying(speaking: boolean): void {
@@ -1748,6 +2431,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       bargeIn.endSpeaking();
       legacyAec?.reset();
       legacyRefRing?.clear();
+      activeAec3?.reset();
+      activeAec3RefRing?.clear();
     }
     // The follow-up window starts when she stops talking, not when she started.
     if (!speaking && !replyWasInitiated) {
@@ -1762,7 +2447,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           interruptedForCurrentSpeech = false;
           hasEmittedAudioForTurn = false;
           waitingEarconPlayed = false;
-          stopSpeaking(); // a new reply replaces whatever she was still saying
+          stopSpeaking({ preserveActiveTurn: true }); // a new reply replaces whatever she was still saying
           const policy = deps.config.value.voice.speak;
           const hushedProactive = callHushingSignalState.active && event.initiated;
           // When she speaks first, she says it aloud if a voice conversation is going on,
@@ -1795,6 +2480,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         } else {
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
+          if (activeTalkerTurnId) {
+            activeTalkerReasoner?.completeTurn(activeTalkerTurnId);
+            activeTalkerTurnId = null;
+          }
           if (speakThisReply) speaker?.end();
           // After she spoke first, speech in the room is not a reply to her until her name is said.
           if (!replyWasInitiated) conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
@@ -1810,7 +2499,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         currentMood = event.mood;
         break;
       case "text":
-        if (speakThisReply) speaker?.push(event.delta);
+        if (speakThisReply) {
+          const activeTier =
+            voiceBackend instanceof ExpressiveGpuTtsBackend
+              ? voiceBackend.activeStreamingProfile()
+              : currentStreamingTtsTier().selected.id;
+          const safeDelta = sanitizeStreamingTtsDelta(event.delta, activeTier);
+          if (safeDelta) speaker?.push(safeDelta);
+        }
         break;
       case "waiting":
         // Her brain is still reading a long request (one on the processor alone takes a minute or
@@ -1874,6 +2570,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   async function dispose(): Promise<void> {
     cancelVoicedActivityFiller();
     unsubscribeCallHushing?.();
+    clearUtterancePcm();
+    activePrefetcher?.dispose();
+    activePrefetcher = null;
+    await activeStreamingCascade?.dispose().catch(() => undefined);
+    activeStreamingCascade = null;
+    activeTalkerReasoner?.dispose();
+    activeTalkerReasoner = null;
+    activeTalkerTurnId = null;
+    activeDecimator?.reset();
+    activeDecimator = null;
+    activeAec3?.reset();
+    activeAec3 = null;
+    activeAec3RefRing?.clear();
+    activeAec3RefRing = null;
     await voiceRebuild.catch(() => undefined);
     await listener?.dispose();
     await voiceBackend?.dispose();
@@ -1909,6 +2619,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     voiceBackend: () => voiceBackend,
     endpointDetector: () => activeEndpointDetector,
     streamingAsrGate: () => activeStreamingAsrGate,
+    aec3: () => activeAec3,
+    speculativePrefetcher: () => activePrefetcher,
+    streamingCascade: () => activeStreamingCascade,
+    streamingTtsTier: currentStreamingTtsTier,
+    talkerReasoner: () => activeTalkerReasoner,
+    talkerReasonerStatus: () => {
+      const { optedIn, options } = resolveTalkerEligibilityOptions();
+      return {
+        optedIn,
+        eligibility: evaluateTalkerReasonerEligibility(options),
+        lastBackchannel: lastTalkerBackchannel ? { ...lastTalkerBackchannel } : null,
+      };
+    },
+    lastOmniEarStatus: () => (lastOmniEarSnapshot ? { ...lastOmniEarSnapshot } : null),
+    processStreamingMicFrame,
     fillerCache: () => fillerCache,
     designedVoices: () => designedVoices,
     fullVoiceReady: () => fullVoiceReady,
