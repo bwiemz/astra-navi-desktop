@@ -285,11 +285,13 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
 /**
  * The same, for files named after what they hold: each recorded workflow
  * (`workflow-<random>.enc`), and her SSH key for each fleet machine with that machine's
- * confirmed identity (`fleet-<id>.enc`).
+ * confirmed identity (`fleet-<id>.enc`), and the record of repairs she tried on this computer.
  */
 const KEPT_ACROSS_RESTORE_PATTERNS: readonly RegExp[] = [
   /^workflow-[^/\\]+\.enc$/,
   /^fleet-[0-9a-f]{8,40}\.enc$/,
+  // The record of each repair she tried (`selfRepair/journal.ts`): what crashed on this computer.
+  /^repairs(?:-\d{10})?\.enc$/,
 ];
 
 /** True for a sealed file a re-sealed backup carries under its passphrase. */

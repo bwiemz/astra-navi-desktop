@@ -381,4 +381,45 @@ describe("attached to her daemon, the daemon holds the work", () => {
     },
     testLimit(30_000),
   );
+
+  it(
+    "what a reconnect listener sends goes ahead of the calls that waited for the new connection, which keep their order",
+    async () => {
+      const root = await tempDir("astra-reconnect-order-");
+      const socketPath = join(root, "order.sock");
+      const tokenFile = join(root, "order.token");
+      const heard: string[] = [];
+      const answer = (method: string) => (): { ok: true } => {
+        heard.push(method);
+        return { ok: true };
+      };
+      const handlers = {
+        "chat.send": answer("chat.send"),
+        "chat.holdListener": answer("chat.holdListener"),
+        "screenLock.set": answer("screenLock.set"),
+      };
+      let server = new DaemonIpcServer({ socketPath, tokenFile, handlers });
+      await server.start();
+      cleanups.push(() => server.stop());
+      const client = new DaemonIpcClient({ socketPath, tokenFile });
+      cleanups.push(() => client.close());
+      await client.call("chat.holdListener", { state: "idle" });
+      client.onReconnect(() => {
+        void inFlight(client.call("screenLock.set", { locked: true }));
+      });
+
+      // The daemon restarts; the next calls open a new connection and wait for it together.
+      await server.stop();
+      await vi.waitFor(() => expect(client.isConnected()).toBe(false), WAIT);
+      server = new DaemonIpcServer({ socketPath, tokenFile, handlers });
+      await server.start();
+      heard.length = 0;
+      const sent = client.call("chat.send", { text: EDIT });
+      const listened = client.call("chat.holdListener", { state: "idle" });
+      await Promise.all([sent, listened]);
+
+      expect(heard).toEqual(["screenLock.set", "chat.send", "chat.holdListener"]);
+    },
+    testLimit(30_000),
+  );
 });

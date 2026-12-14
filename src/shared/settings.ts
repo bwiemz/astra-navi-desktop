@@ -302,6 +302,8 @@ export interface SettingsView {
   liveSubtitles?: LiveSubtitlesConfig;
   /** Live runtime status for Live Subtitles reported by the main process. */
   liveSubtitlesStatus?: LiveSubtitlesStatus;
+  /** Self-repair: whether she repairs her own parts when they break, and how many tries before she tells you. */
+  selfRepair?: { enabled: boolean; maxAttempts: number };
   /** Opt-in anti-cheat-safe Tactical Officer game telemetry settings (off by default; zero raw tokens). */
   tacticalOfficer?: TacticalOfficerSettingsView;
   /** Live runtime status for Tactical Officer reported by the daemon/main process. */
@@ -751,6 +753,7 @@ export interface SettingsPatch {
   windowPerching?: boolean;
   goWhereSheWorks?: boolean;
   liveSubtitles?: Partial<LiveSubtitlesConfig>;
+  selfRepair?: { enabled?: boolean; maxAttempts?: number };
   tacticalOfficer?: TacticalOfficerSettingsPatch;
   windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
   hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;

@@ -330,6 +330,10 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("liveSubtitles-includeMicInCalls").disabled = !callsModeSelected;
   element<HTMLInputElement>("liveSubtitles-callsTranslate").disabled = !callsModeSelected;
   showSubtitlesStatus(view.liveSubtitlesStatus);
+  const repair = view.selfRepair ?? { enabled: true, maxAttempts: 10 };
+  element<HTMLInputElement>("selfRepair").checked = repair.enabled;
+  const repairTries = element<HTMLInputElement>("selfRepair-maxAttempts");
+  if (document.activeElement !== repairTries) repairTries.value = String(repair.maxAttempts);
   element<HTMLInputElement>("readNotices").checked = view.readNotices;
   const noticesSkip = element<HTMLInputElement>("noticesSkip");
   if (document.activeElement !== noticesSkip) noticesSkip.value = view.noticesSkip.join(", ");
@@ -525,6 +529,13 @@ onChange<HTMLInputElement>("liveSubtitles-includeMicInCalls", (control) => ({
 }));
 onChange<HTMLInputElement>("liveSubtitles-callsTranslate", (control) => ({
   liveSubtitles: { callsTranslateToEnglish: control.checked },
+}));
+
+onChange<HTMLInputElement>("selfRepair", (control) => ({
+  selfRepair: { enabled: control.checked },
+}));
+onChange<HTMLInputElement>("selfRepair-maxAttempts", (control) => ({
+  selfRepair: { maxAttempts: Number(control.value) },
 }));
 
 onChange<HTMLSelectElement>("brain", (control) => ({ brain: control.value }));

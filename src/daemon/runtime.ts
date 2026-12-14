@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../core/a2aTransport.ts";
 import { ActionLog } from "../core/actionLog.ts";
 import type { AgentQueueManager } from "../core/agentQueue.ts";
 import { type PluginToolExecutor } from "../core/agentTools.ts";
@@ -198,7 +197,7 @@ import {
   TurnHookPipeline,
 } from "../core/turnHooks.ts";
 import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBuildDiagnosis } from "../core/unrealBuildWatch.ts";
-import { sealLegacyStationFiles, tidyDeviceName } from "../core/station.ts";
+import { tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
 import { HerStore } from "../core/store.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
@@ -232,7 +231,6 @@ import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import {
   registerWorkspaceWorkflowSubsystem,
-  sealLegacyWorkflowFiles,
   type WorkflowRunner,
 } from "../core/workflowRunner.ts";
 import type { SelfCheckResult } from "../core/selfCheck.ts";
@@ -246,6 +244,8 @@ import {
   type DaemonRpcHandler,
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
+import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
+import { registerSelfRepairSubsystem, type SelfRepairOptions } from "./selfRepairSubsystem.ts";
 import {
   createAgencyMissionHandlers,
   type AgencyMissionController,
@@ -392,6 +392,7 @@ export interface AstraDaemonOptions {
   dataDirOverride?: string;
   workspaceDirOverride?: string;
   turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
+  selfRepair?: SelfRepairOptions; // her self-repair host; off unless given (R5)
   /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
   runtimeDirOverride?: string;
   /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
@@ -1851,27 +1852,6 @@ export class AstraDaemon {
   }
   async revokePlugin(pluginId: string): Promise<{ ok: boolean; message: string }> {
     return this.pluginLifecycle.revokePlugin(pluginId);
-  }
-  private async sealLegacyKeysAndState(enc: EncryptedStore, fleet: Fleet): Promise<void> {
-    const steps: [string, () => Promise<void> | void][] = [
-      ["The recorded workflows", () => sealLegacyWorkflowFiles(this.dataPath, enc)],
-      ["The station's files", () => sealLegacyStationFiles(stationDir(this.dataPath), enc)],
-      ["Her SSH keys", () => fleet.sealLegacy()],
-      [
-        "The A2A replay nonces",
-        () => void readSealedNoncesSync(enc, join(this.dataPath, LEGACY_NONCES_FILE)),
-      ],
-    ];
-    for (const [what, step] of steps) {
-      try {
-        await step();
-      } catch (error) {
-        console.warn(
-          `[daemon] ${what} an older version left readable could not be sealed:`,
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
   }
 
   async pluginConnectionsView(): Promise<PluginConnectionsView> {
@@ -3504,7 +3484,7 @@ export class AstraDaemon {
       machines: () => this.config.value.fleet.machines,
       userAddress: () => this.config.value.character.userAddress,
     });
-    await this.sealLegacyKeysAndState(encryptedStore, this.fleet);
+    await sealLegacyKeysAndState(this.dataPath, encryptedStore, this.fleet);
     // The tools each MCP server was first seen with are pinned in the data folder, sealed,
     // so a server that changes them is refused after a restart too, not pinned afresh.
     this.mcpLockfileStore = new McpLockfileStore({
@@ -4104,6 +4084,11 @@ export class AstraDaemon {
         pluginSandbox: this.pluginLifecycle.getPluginSandbox() ?? undefined,
       });
     }
+    const selfRepair = this.options.selfRepair;
+    if (selfRepair && selfRepair.enabled !== false && !this.subsystems.has("self-repair")) {
+      const caution = (message: string): void => this.emitBrainEvent({ type: "caution", message });
+      registerSelfRepairSubsystem(this, { ...selfRepair, voiceAudio: this.voiceAudio, caution });
+    }
 
     // From here her voice may be asked for (a listener started below can ask at once).
     this.voiceAudio.open();
@@ -4252,7 +4237,10 @@ export class AstraDaemon {
     this.initiative = new Initiative({
       deliver: (text, options) => {
         void (async () => {
-          if (this.engine && (await this.engine.isDownloaded())) {
+          // A report about her brain or voice is never told through it (self-repair): shown.
+          if (options.targets?.some((t) => t === "brain" || t.startsWith("voice:"))) {
+            this.showNotice(options.plain);
+          } else if (this.engine && (await this.engine.isDownloaded())) {
             this.brain?.announce(text, {
               outsideText: options.outsideText,
               ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
