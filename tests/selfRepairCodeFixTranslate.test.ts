@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { translateFault, translateFrame } from "../src/core/selfRepair/codeFix/translate.ts";
 
@@ -22,7 +23,7 @@ afterEach(async () => {
 async function writeMap(source: string): Promise<void> {
   await writeFile(
     join(root, "out/main/index.js.map"),
-    JSON.stringify({ version: 3, sources: [source], names: [], mappings: "AAWA" }),
+    JSON.stringify({ version: 3, sources: [source], names: [], mappings: "AAWA,KAGA" }),
   );
 }
 
@@ -36,6 +37,31 @@ describe("translateFrame", () => {
   it("a bundle frame maps to its src line", async () => {
     await writeMap("../../src/core/a.ts");
     expect(translateFrame(bundle(), root)).toBe("src/core/a.ts:12");
+  });
+
+  it("a frame at a later generated column maps to its own line", async () => {
+    await writeMap("../../src/core/a.ts");
+    const at = (column: number): string | null => translateFrame({ ...bundle(), column }, root);
+    expect(at(1)).toBe("src/core/a.ts:12");
+    expect(at(5)).toBe("src/core/a.ts:12");
+    expect(at(6)).toBe("src/core/a.ts:15");
+  });
+
+  it("a file:// source in a checkout whose folder has a space still resolves", async () => {
+    const spaced = join(root, "AI Chan");
+    await mkdir(join(spaced, "src/core"), { recursive: true });
+    await mkdir(join(spaced, "out/main"), { recursive: true });
+    await writeFile(
+      join(spaced, "out/main/index.js.map"),
+      JSON.stringify({
+        version: 3,
+        sources: [pathToFileURL(join(spaced, "src/core/a.ts")).href],
+        names: [],
+        mappings: "AAWA",
+      }),
+    );
+    const frame = { path: join(spaced, "out/main/index.js"), line: 1, column: 1 };
+    expect(translateFrame(frame, spaced)).toBe("src/core/a.ts:12");
   });
 
   it("a src frame is used as it is", () => {

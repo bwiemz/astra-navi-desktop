@@ -101,7 +101,7 @@ import {
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { classifyError, ownCodeFrame, ownCodeFrames } from "./selfRepair/signature.ts";
+import { classifyError, ownCodeFrameLabel, ownCodeFrames } from "./selfRepair/signature.ts";
 import type { RepairHint } from "./selfRepair/supervisor.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
@@ -714,22 +714,17 @@ const OWN_CODE_MESSAGE_CHARS = 300;
 function hintOwnCodeFault(host: ToolHost, toolName: string, error: unknown): void {
   if (!host.repairHint) return;
   try {
-    const topFrame = ownCodeFrame(error, OWN_CODE_ROOT);
-    if (topFrame === null) return;
     const found = ownCodeFrames(error, OWN_CODE_ROOT);
+    if (found === null) return;
     const message = error instanceof Error ? withoutSecrets(error.message) : "";
     host.repairHint({
       kind: "own-code",
       tool: toolName,
       codeSuspect: {
         errorClass: classifyError(error),
-        topFrame,
-        ...(found === null
-          ? {}
-          : {
-              errorName: found.errorName,
-              frames: { top: found.top, callers: found.callers },
-            }),
+        topFrame: ownCodeFrameLabel(found.top, OWN_CODE_ROOT),
+        errorName: found.errorName,
+        frames: { top: found.top, callers: found.callers },
         ...(message ? { message: message.slice(0, OWN_CODE_MESSAGE_CHARS) } : {}),
       },
     });

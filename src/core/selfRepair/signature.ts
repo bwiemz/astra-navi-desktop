@@ -51,9 +51,7 @@ function errorMessage(error: unknown): string {
 }
 
 function isProgrammingError(error: unknown): boolean {
-  return (
-    error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
-  );
+  return errorNameOf(error) !== null;
 }
 
 export function classifyError(error: unknown): ErrorClass {
@@ -206,11 +204,15 @@ export function ownCodeFrame(
   packaged = isPackagedRoot(srcRoot),
 ): string | null {
   const found = ownCodeFrames(error, srcRoot, packaged);
-  if (found === null) return null;
+  return found === null ? null : ownCodeFrameLabel(found.top, srcRoot);
+}
+
+/** `rootName/rel:line` for a frame under `srcRoot`, as `ownCodeFrame` gives it. */
+export function ownCodeFrameLabel(frame: RawFrame, srcRoot: string): string {
   let root = srcRoot.replaceAll("\\", "/");
   while (root.endsWith("/")) root = root.slice(0, -1);
   const rootName = root.slice(root.lastIndexOf("/") + 1);
-  return `${rootName}/${found.top.path.slice(root.length + 1)}:${found.top.line}`;
+  return `${rootName}/${frame.path.slice(root.length + 1)}:${frame.line}`;
 }
 
 /**

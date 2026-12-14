@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { RawFrame } from "../signature.ts";
 
 /** `<root>/<folder>/<rest>` as `rest` (with `/` separators), or null when `path` is not under it. */
@@ -43,7 +44,7 @@ export function translateFrame(
     if (!("originalSource" in entry) || typeof entry.originalSource !== "string") return null;
     // A source may be a path or a file URL; both resolve against the map file's folder.
     const source = entry.originalSource.startsWith("file://")
-      ? new URL(entry.originalSource).pathname
+      ? fileURLToPath(entry.originalSource)
       : resolve(dirname(mapPath), entry.originalSource);
     const original = under(checkoutRoot, "src", source);
     return original === null ? null : `src/${original}:${entry.originalLine + 1}`;

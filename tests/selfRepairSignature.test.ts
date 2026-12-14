@@ -248,6 +248,22 @@ describe("ownCodeFrame", () => {
     expect(found?.callers[0]).toEqual({ path: "/repo/src/core/x1.ts", line: 11, column: 3 });
   });
 
+  it("ownCodeFrames returns null when the top frame is not hers even if a later one is", () => {
+    const e = fail(
+      "TypeError: x\n    at f (/repo/node_modules/z/i.js:1:1)\n    at g (/repo/src/core/y.ts:3:1)",
+    );
+    expect(ownCodeFrames(e, "/repo/src")).toBeNull();
+  });
+
+  it("callers outside srcRoot are left out", () => {
+    const e = fail(
+      "TypeError: x\n    at f (/repo/src/core/x.ts:1:1)\n    at g (/repo/node_modules/z/i.js:2:2)\n    at h (/repo/src/core/y.ts:3:4)",
+    );
+    expect(ownCodeFrames(e, "/repo/src")?.callers).toEqual([
+      { path: "/repo/src/core/y.ts", line: 3, column: 4 },
+    ]);
+  });
+
   it("ownCodeFrames names the error", () => {
     const e = fail("RangeError: x\n    at f (/repo/src/core/x.ts:1:1)", () => new RangeError("x"));
     expect(ownCodeFrames(e, "/repo/src")?.errorName).toBe("RangeError");
