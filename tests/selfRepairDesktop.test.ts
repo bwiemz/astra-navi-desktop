@@ -25,6 +25,8 @@ import type { ErrorClass, FailureSignature } from "../src/core/selfRepair/signat
 import {
   GPU_BARRED_NOTE,
   GPU_UNKNOWN_NOTE,
+  HELD_BACK_NOTE,
+  IN_USE_WAIT_CAP_MS,
   type PastJob,
 } from "../src/core/selfRepair/supervisor.ts";
 import { TEST_PHRASE } from "../src/core/selfRepair/targets/voiceAndHearing.ts";
@@ -653,6 +655,49 @@ describe("the desktop host over a link", () => {
     voice.paused = false;
     const end = await drive(clock, link.recorded(isT("job-end")));
     expect(end).toMatchObject({ outcome: "fixed" });
+  });
+
+  it("a hold whose end never arrives cannot keep the later rebuild skipping for ever: past the in-use cap a skip counts as a try, and the ladder goes on", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const link = new WatchedLink();
+    const voice = new FakeVoice();
+    voice.voiceState = "broken";
+    // The first rebuild's check fails, so the later rebuild is due, and its 30 s wait reads no
+    // hold: the reading after it is a new hold, and the step is skipped again and again.
+    voice.rebuildHeals = false;
+    voice.repair.voice.cpuFallback = () => {
+      voice.voiceState = "ok";
+      return Promise.resolve();
+    };
+    // Its end is never heard: the hold stays up for the whole test.
+    voice.held = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { host } = makeHost(voice, link, clock);
+    await started(link);
+    const hintedAt = clock.now();
+    host.hint("voice-error");
+    // Before the fix it never ended: the drive below ran out at 33 minutes.
+    const end = await drive(clock, link.recorded(isT("job-end")));
+    expect(end).toMatchObject({ outcome: "worked_around", fixThatWorked: "cpu-voice" });
+    expect(clock.now() - hintedAt).toBeLessThan(2 * IN_USE_WAIT_CAP_MS);
+    const starts = link.records.flatMap((r) => (r.t === "attempt-start" ? [r] : []));
+    const ends = link.records.flatMap((r) => (r.t === "attempt-end" ? [r] : []));
+    expect(starts.map((r) => r.fix)).toEqual([
+      "rebuild",
+      ...starts.slice(1, -1).map(() => "rebuild-later"),
+      "cpu-voice",
+    ]);
+    // Skipped while the hold read as new, until the skip past the cap counted, with its note.
+    const later = ends.slice(1, -1);
+    expect(later.length).toBeGreaterThanOrEqual(2);
+    expect(later.map((r) => r.result)).toEqual([
+      ...later.slice(0, -1).map(() => "skipped"),
+      "failed",
+    ]);
+    expect(later.at(-1)?.verify).toEqual({ what: "held back", ok: false, detail: HELD_BACK_NOTE });
+    expect((later.at(-1)?.at ?? 0) - (starts[1]?.at ?? 0)).toBeGreaterThan(IN_USE_WAIT_CAP_MS);
+    // Nothing was rebuilt over the hold after the first try.
+    expect(voice.rebuilds).toEqual(["voice"]);
   });
 
   it("a session-end on the main window appends host-stop, best effort (R4)", async () => {

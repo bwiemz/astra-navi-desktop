@@ -7,8 +7,10 @@ import {
   GATE_RECHECK_MS,
   GPU_BARRED_NOTE,
   GPU_UNKNOWN_NOTE,
+  HELD_BACK_NOTE,
   IN_USE_NOTE,
   IN_USE_WAIT_CAP_MS,
+  RepairStepSkipped,
   RepairSupervisor,
   STUCK_NOTE,
   STUCK_SETTLE_MS,
@@ -962,6 +964,34 @@ describe("every step ends (I5)", () => {
     expect(await drive(clock, job)).toBe("cancelled");
     expect(v.rebuilds).toBe(1);
     expect(outcomes[0]?.detail).toBe("Repairs are paused in safe mode.");
+  });
+
+  it("a step skipped try after try counts once its skips outlast the part's own in-use cap, and the ladder goes on", async () => {
+    const { sup, clock, outcomes } = setup();
+    // Each try waits a minute inside its own run, then finds the moment gone (a hold that never
+    // settles): never counted, it would run again for ever.
+    const held = fix("held", {}, async () => {
+      await clock.sleep(60_000, new AbortController().signal);
+      throw new RepairStepSkipped("A hold began while it waited.");
+    });
+    const t = makeTarget([held, fix("next")], always);
+    t.inUseCapMs = 150_000;
+    sup.addTarget(t);
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("fixed");
+    const job = outcomes[0] as RepairJob;
+    // Skipped at 1 and 2 minutes in; the skip at 3, past the 2.5 minute cap, counts.
+    expect(job.attempts.map((a) => [a.fix, a.result])).toEqual([
+      ["held", "skipped"],
+      ["held", "skipped"],
+      ["held", "failed"],
+      ["next", "verified"],
+    ]);
+    expect(job.attempts[2]?.verify).toEqual({
+      what: "held back",
+      ok: false,
+      detail: HELD_BACK_NOTE,
+    });
+    expect(job.fixThatWorked).toBe("next");
   });
 });
 

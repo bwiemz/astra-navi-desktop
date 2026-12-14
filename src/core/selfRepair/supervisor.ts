@@ -50,6 +50,8 @@ export interface RepairFix {
  * Thrown by a fix that did nothing because the moment passed while it waited: a hold, a game or
  * safe mode began, or the part stayed in use. The try is recorded as skipped, is not counted,
  * and runs again once the supervisor's own gates allow it (spec §5.3: a skip is not an attempt).
+ * A step skipped again and again for longer than its part's in-use cap is counted after all, as
+ * a failed try with `HELD_BACK_NOTE`, so every ladder ends and reports.
  */
 export class RepairStepSkipped extends Error {
   constructor(message: string) {
@@ -176,6 +178,14 @@ export const STUCK_NOTE = "A repair step did not finish, so the repair stopped t
 export const IN_USE_NOTE = "The part stayed in use, so no fix could run without cutting it off.";
 /** Why a job ended untried after its part was in use and then read well (NB3): no report. */
 export const WORKS_NOW_NOTE = "It was no longer broken, so no fix was needed.";
+/**
+ * Why a skipped step was counted as a try after all: it kept being skipped for longer than its
+ * part's in-use cap, so a hold or a gate that never settles cannot keep a ladder from ending.
+ * Fixed wording: the report keys on it.
+ */
+export const HELD_BACK_NOTE = "This step kept being held back, so it counted as a try.";
+/** The try's record for a counted skip: no check ran, and the note says why it counts. */
+const HELD_BACK_CHECK = { what: "held back", ok: false, detail: HELD_BACK_NOTE } as const;
 
 const MIN_ATTEMPTS = 3;
 const MAX_ATTEMPTS = 20;
@@ -916,6 +926,8 @@ export class RepairSupervisor {
       const { stepAt, gpuNote } = await this.plan(target, signature, signal);
       // `done` counts tries toward the limit; `seq` numbers every try, a skipped one too.
       let seq = 0;
+      /** When the step now due began a run of skips, try after try; null when it is not in one. */
+      let skippedSince: number | null = null;
       for (;;) {
         if (signal.aborted) return await finish("cancelled", null);
         if (base + done >= (await this.limit())) return await finish("gave_up", null);
@@ -956,11 +968,19 @@ export class RepairSupervisor {
           if (why !== null) return await finish("cancelled", null, why);
           done += 1;
           seq += 1;
-          const attempt = await this.attempt(target, job, base + seq, step, signal, event, lease);
+          const triedAt = clock.now();
+          const attempt = await this.attempt(target, job, base + seq, step, signal, event, lease, {
+            skippedSince,
+          });
           if (attempt === "cancelled") return await finish("cancelled", null);
           if (attempt === "stuck") return await finish("gave_up", null, STUCK_NOTE);
           // Not a try: the same step runs again once the gates allow it.
-          if (attempt === "skipped") done -= 1;
+          if (attempt === "skipped") {
+            done -= 1;
+            skippedSince ??= triedAt;
+          } else {
+            skippedSince = null;
+          }
           if (attempt === "verified") {
             return await finish(
               step.fix.workaround === true ? "worked_around" : "fixed",
@@ -985,6 +1005,7 @@ export class RepairSupervisor {
     signal: AbortSignal,
     event: (phase: RepairPhase, attempt: number) => void,
     lease: Lease,
+    { skippedSince }: { skippedSince: number | null },
   ): Promise<AttemptEnd> {
     const { journal, clock } = this.opts;
     const record: RepairAttempt = {
@@ -1077,6 +1098,13 @@ export class RepairSupervisor {
         return "cancelled";
       }
       if (error instanceof RepairStepSkipped) {
+        // Skipped again, past the part's in-use cap since its first skip: a hold or a gate that
+        // never settles (a lost release) must not keep the job from ending and reporting.
+        const capMs = target.inUseCapMs ?? IN_USE_WAIT_CAP_MS;
+        if (skippedSince !== null && clock.now() - skippedSince > capMs) {
+          await end("failed", { ...HELD_BACK_CHECK });
+          return "failed";
+        }
         await end("skipped", null);
         return "skipped";
       }

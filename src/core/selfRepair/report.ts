@@ -10,7 +10,7 @@
 import type { JobOutcome, RepairJob } from "./journal.ts";
 import { partLabel, partPhrase, toolPhrase } from "./labels.ts";
 import type { McpNameLookup, TargetId } from "./labels.ts";
-import { IN_USE_NOTE } from "./supervisor.ts";
+import { HELD_BACK_NOTE, IN_USE_NOTE } from "./supervisor.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SAFE_MODE_DETAIL = "Repairs are paused in safe mode.";
@@ -221,9 +221,14 @@ export function attemptLines(job: RepairJob): string[] {
         lines.push(`${did}; ${knownCheck(a.verify?.what) ?? "checked it"}; it worked`);
         break;
       case "failed":
-        lines.push(
-          a.verify === null ? `${did}; the fix itself failed` : `${did}; it still didn't work`,
-        );
+        if (a.verify?.detail === HELD_BACK_NOTE) {
+          // Skipped past the part's in-use cap: counted, though the fix never ran.
+          lines.push(`${did}; held back too long, so it counted as a try`);
+        } else {
+          lines.push(
+            a.verify === null ? `${did}; the fix itself failed` : `${did}; it still didn't work`,
+          );
+        }
         break;
       case "crashed":
         lines.push(`${did}; she crashed during it`, CRASHED_TRY_LINE);

@@ -283,7 +283,8 @@ through the registry), and the dormant workflow selector repair.
   the part is working, so the next probe will settle it.
 - **Not during a hold (8B-1):** voice and hearing are never probed for breakage or repaired while the brain is held
   for his words or the speaker is paused for a barge-in. A paused speaker is healthy, and a listener restart mid-hold
-  would lose his words. The step is skipped (not an attempt) and retried after the hold settles.
+  would lose his words. The step is skipped (not an attempt) and retried after the hold settles; one skipped for
+  longer than the part's in-use cap counts after all (§10 "Every step ends").
 - **No sound:** a voice-out verify synthesises into memory and never plays. Nothing self-repair does makes a sound,
   except the report.
 - **Flapping:** if a target breaks again within 10 minutes of a verified fix, the old job resumes with its attempt
@@ -718,7 +719,10 @@ From the fix wave (after the final review):
   after it, also ends the job that way before its next fix, even one never seen as a use (one that fell wholly inside
   a wait between tries, the history read or a try). Only a part still broken when the gate's
   wait runs out ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card
-  and safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
+  and safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3), unless the same
+  step keeps being skipped for longer than its part's in-use cap: that skip counts as a failed try ("This step kept
+  being held back, so it counted as a try."), so a hold whose end is lost cannot keep a ladder from ending and
+  reporting.
 - **A download he paused.** A repair never resumes a brain download he paused, and only a pause of the brain he has
   chosen counts: one paused for another brain leaves his chosen brain repairable. The probe reads the brain as off, and
   a job already running stops at its next step with no report. An aborted load, or one ended with "Loading was

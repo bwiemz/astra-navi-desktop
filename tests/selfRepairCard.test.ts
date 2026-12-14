@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
-import { WORKS_NOW_NOTE } from "../src/core/selfRepair/supervisor.ts";
+import { HELD_BACK_NOTE, WORKS_NOW_NOTE } from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   readRepairList,
@@ -383,6 +383,29 @@ describe("the Repair log card", () => {
     const [row] = rows(container);
     if (row === undefined) throw new Error("no row");
     expect(linesOf(row)).toEqual(["Reloaded it; she crashed during it", CRASHED_LINE]);
+  });
+
+  it("words a skip counted as a try, once it was held back too long, from the fixed note alone", async () => {
+    const { container } = newPage();
+    const heldBack = { what: "held back", ok: false, detail: HELD_BACK_NOTE };
+    await renderRepairLog(
+      container,
+      view([
+        job({
+          outcome: "gave_up",
+          attempts: [
+            attempt(1, "rebuild-later", "skipped"),
+            attempt(2, "rebuild-later", "failed", { verify: heldBack }),
+          ],
+        }),
+      ]),
+    );
+    const [row] = rows(container);
+    if (row === undefined) throw new Error("no row");
+    expect(linesOf(row)).toEqual([
+      "Restarted it; skipped",
+      "Restarted it; held back too long, so it counted as a try",
+    ]);
   });
 
   it("shows a job's detail as text: a hostile detail or name makes no element", async () => {
