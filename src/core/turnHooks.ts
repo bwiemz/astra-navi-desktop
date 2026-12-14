@@ -7,6 +7,19 @@ import {
   type OutcomeMismatchTelemetryEvent,
   type OutcomeSpeechHonestyResult,
 } from "./characterState.ts";
+import {
+  computeStreamingSpanEntropy,
+  evaluateConformalAbstention,
+  runConditionalKleSampling,
+  type ConformalAbstentionDecision,
+  type ConformalCalibrationProfile,
+  type ConformalCalibrationStore,
+  type ConformalModelTier,
+  type StreamingEntropyOptions,
+} from "./conformalCalibration.ts";
+import type { Embedder } from "./embedder.ts";
+import type { LlamaHiddenStateProbeClient } from "./llamaHiddenStateProbe.ts";
+import type { TokenLogprobEntry } from "./llamaServerBackend.ts";
 import type { MoodStateChannel } from "./moodStream.ts";
 import { TOOLS, type PolicyContext, type ToolSequenceGuard } from "./permissions.ts";
 import { evaluatePlanConsensus, type PlanCandidate, type PlanConsensusResult } from "./planConsensus.ts";
@@ -531,6 +544,111 @@ export function createSkillEvolutionTurnHook(
       );
       ctx.flags.skillDistillationResult = result;
       options.onDistilled?.(result, ctx);
+    },
+  };
+}
+
+export interface ConformalCalibrationTurnHookOptions {
+  calibrationStore: ConformalCalibrationStore;
+  modelTier?: ConformalModelTier | (() => ConformalModelTier);
+  strictVerifiedMode?: boolean | (() => boolean);
+  isEnabled?: () => boolean;
+  streamingOptions?: StreamingEntropyOptions;
+  /** Optional KV-cached alternative completion sampler invoked ONLY when Tier-1 entropy spikes. */
+  sampleAlternative?: (ctx: TurnHookContext, sampleIndex: number) => Promise<string>;
+  /** Local embedder for semantic similarity kernel inside Tier-2 KLE. */
+  embedder?: Embedder | null;
+  /** Optional custom `llama.cpp` hidden-state / Lookback Lens loopback probe client. */
+  probeClient?: LlamaHiddenStateProbeClient | null;
+  /** Callback notified with the calibration decision per evaluated turn. */
+  onDecision?: (decision: ConformalAbstentionDecision, profile: ConformalCalibrationProfile) => void;
+}
+
+/**
+ * H2.2 Turn hook wiring Tier-1 streaming `n_probs` span entropy, Tier-2 conditional KV-cached
+ * Kernel Language Entropy (KLE), optional custom `llama.cpp` hidden-state / Lookback Lens probe
+ * telemetry (with graceful stock fallback), and the Cherian Conformal Abstention Gate into
+ * `TurnHookPipeline.beforeCommit`.
+ */
+export function createConformalCalibrationTurnHook(
+  options: ConformalCalibrationTurnHookOptions,
+): TurnHook {
+  const isEnabled = options.isEnabled ?? (() => true);
+  return {
+    id: "conformal-kle-calibration",
+    async beforeCommit(ctx) {
+      if (!isEnabled() || ctx.isEvent) return;
+      const rawLogprobs = ctx.flags.tokenLogprobs;
+      const tokenLogprobs = Array.isArray(rawLogprobs)
+        ? (rawLogprobs as TokenLogprobEntry[])
+        : [];
+      const inlineTelemetry = ctx.flags.hiddenStateTelemetry;
+      if (tokenLogprobs.length === 0 && inlineTelemetry === undefined) {
+        return;
+      }
+
+      const tier =
+        typeof options.modelTier === "function"
+          ? options.modelTier()
+          : (options.modelTier ?? "default");
+      const strict =
+        typeof options.strictVerifiedMode === "function"
+          ? options.strictVerifiedMode()
+          : options.strictVerifiedMode === true;
+      const profile = options.calibrationStore.getProfile(tier);
+
+      // Tier 1: ~0 ms streaming span entropy over primary generation logprobs
+      const tier1 =
+        tokenLogprobs.length > 0
+          ? computeStreamingSpanEntropy(tokenLogprobs, options.streamingOptions)
+          : null;
+      ctx.flags.tier1EntropyReport = tier1;
+
+      // Tier 2: conditional KV-cached KLE ONLY when Tier-1 entropy spikes
+      let kleResult = null;
+      if (tier1 && tier1.shouldEscalateToKle && options.sampleAlternative) {
+        const sampler = options.sampleAlternative;
+        const kleRun = await runConditionalKleSampling({
+          primaryReply: ctx.replyText,
+          tier1,
+          embedder: options.embedder,
+          sampleAlternative: (idx) => sampler(ctx, idx),
+        });
+        kleResult = kleRun.kle;
+        ctx.flags.tier2KleResult = kleResult;
+      }
+
+      // Optional custom llama.cpp hidden-state / Lookback Lens probe (graceful stock fallback)
+      let probeUncertainty: number | null = null;
+      if (options.probeClient) {
+        const probeEval = await options.probeClient.evaluate({
+          tokenLogprobs,
+          kle: kleResult,
+          inlineTelemetry,
+        });
+        ctx.flags.hiddenStateProbeEval = probeEval;
+        if (probeEval.mode === "patched_hidden_state") {
+          probeUncertainty = probeEval.uncertainty;
+        }
+      }
+
+      const decision = evaluateConformalAbstention({
+        replyText: ctx.replyText,
+        profile,
+        tier1,
+        kle: kleResult,
+        probeUncertainty,
+        strictVerifiedMode: strict,
+      });
+      ctx.flags.conformalDecision = decision;
+      options.onDecision?.(decision, profile);
+
+      if (decision.action === "abstain" && decision.guardedReply) {
+        ctx.replyText = decision.guardedReply;
+        ctx.falseClaim = true;
+      } else if (decision.action === "hedge" && decision.guardedReply) {
+        ctx.replyText = decision.guardedReply;
+      }
     },
   };
 }
