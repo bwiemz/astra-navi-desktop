@@ -598,7 +598,10 @@ const RLM_PREFIX_FORBIDDEN_ROOTS = [
   "/srv",
   "/boot",
   "/opt",
+  "/var/roothome",
 ] as const;
+/** Per-user data trees under a protected home: keyrings, app data (hers included), caches. */
+const RLM_PREFIX_FORBIDDEN_HOME_TREES = [".local", ".local/share", ".config", ".cache"] as const;
 /** Trees nothing may be bound from at all: covered again inside the sandbox, or volatile. */
 const RLM_PREFIX_NEVER_UNDER = ["/tmp", "/dev", "/proc", "/sys", "/run"] as const;
 
@@ -637,6 +640,11 @@ function pythonInstallPrefix(
       // A folder that can't be resolved is compared as given.
     }
     if (forms.some((form) => isWithin(form, prefix))) return null;
+    // A python sitting straight in ~/.local/bin would otherwise bind all of ~/.local.
+    const homeTrees = forms.flatMap((form) =>
+      RLM_PREFIX_FORBIDDEN_HOME_TREES.map((tree) => posix.join(form, tree)),
+    );
+    if (homeTrees.includes(prefix)) return null;
   }
   return prefix;
 }

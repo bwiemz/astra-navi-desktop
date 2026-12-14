@@ -231,6 +231,13 @@ describe("RLM Python REPL bwrap sandbox", () => {
     expect(refusedFor("/data/bin/python3", ["/data/u"])).toBe(false);
 
     expect(refusedFor("/opt/bin/python3")).toBe(false); // prefix /opt
+    expect(refusedFor("/var/roothome/bin/python3")).toBe(false); // Silverblue's root home
+    // Per-user data trees: ~/.local/share holds keyrings and her own data folder.
+    expect(refusedFor("/home/u/.local/bin/python3")).toBe(false);
+    expect(refusedFor("/home/u/.config/bin/python3")).toBe(false);
+    // A python install with its own folder under home is still fine (uv, conda).
+    expect(refusedFor("/home/u/.local/share/uv/python/cpython-3.13/bin/python3.13")).toBe(true);
+    expect(refusedFor("/home/u/miniconda3/bin/python3")).toBe(true);
 
     // Fedora Silverblue: /home links to /var/home, so python's real path is under /var/home
     // while $HOME still reads /home/u.
