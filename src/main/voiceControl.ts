@@ -16,6 +16,7 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
+import type { FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
@@ -594,6 +595,11 @@ export interface VoiceControllerDeps {
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
   /** Optional durable timer manager for zero-LLM fast voice timer commands. */
   fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
+  /**
+   * The fast path's short memory of its last timer action, which reads "make that fifteen".
+   * Embedded it is her daemon's own; attached it is null, and the daemon reads its own.
+   */
+  fastFollowUps?: FastFollowUps | (() => FastFollowUps | null);
   /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
   missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
   /**
@@ -823,6 +829,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
       : deps.fastVoiceTimers) ?? null;
+  const resolveFastFollowUps = (): FastFollowUps | null =>
+    (typeof deps.fastFollowUps === "function" ? deps.fastFollowUps() : deps.fastFollowUps) ?? null;
   const resolveMissionInbox = (): MissionInboxStore | null =>
     (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
   const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
@@ -1378,7 +1386,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (deps.brain() === null && typeof deps.onSpokenSend === "function");
     const pendingApproval =
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
-    const parsedFast = parseFastVoiceCommand(said);
+    const timers = resolveFastVoiceTimers();
+    const followUps = resolveFastFollowUps();
+    // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
+    // it stands for, so every gate below meets it as that command. Reading changes nothing.
+    const parsedFast = parseFastVoiceCommand(said) ?? followUps?.read(said, timers)?.parsed ?? null;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
     // Answered here, his words release a hold on her work; a stop ends that work instead.
     const stopWord = parsedFast?.kind === "stop";
@@ -1459,7 +1471,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return "answered-here";
       }
 
-      const timers = resolveFastVoiceTimers();
       const inboxWithheld = isLocked || (pendingApproval && parsedFast.kind !== "task_status");
       const missionInbox = inboxWithheld ? null : resolveMissionInbox();
       // Attached, the inbox is the daemon's: "stop" asks it there, under the same conditions.
@@ -1494,6 +1505,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           return deps.config.update({ handsOff: enabled });
         },
         timers,
+        followUps,
         missionInbox,
         ...(stopTaskElsewhere ? { stopTaskElsewhere } : {}),
         gameWatch,
@@ -1648,6 +1660,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         : {}),
     };
     if (localBrain) {
+      // His words are the brain's now: what the fast memory held is not what he is talking
+      // about. A preview is not his turn, so it leaves the memory.
+      if (!isDryRun) followUps?.clear();
       localBrain.send(promptText, spokenOpts);
     } else {
       deps.onSpokenSend?.(promptText, spokenOpts);

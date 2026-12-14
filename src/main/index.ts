@@ -1570,6 +1570,7 @@ const voice = createVoiceController({
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
+  fastFollowUps: () => daemon?.getFastFollowUps() ?? null,
   missionInbox: () => daemon?.getMissionInbox() ?? null,
   stopAttachedTask: (actionCtx) => {
     const remote = attachedClient;
@@ -3356,6 +3357,7 @@ async function main(): Promise<void> {
       typedTaken += 1;
     },
     brain: () => daemon?.getBrain() ?? null,
+    clearFastFollowUps: () => daemon?.getFastFollowUps()?.clear(),
     archive: () => daemon?.getArchive() ?? null,
     agenda: () => daemon?.getAgenda() ?? null,
     sight: () => daemon?.getSight() ?? null,
