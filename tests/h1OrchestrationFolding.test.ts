@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentQueueManager } from "../src/core/agentQueueCore.ts";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
@@ -1513,5 +1514,112 @@ describe("H1.3a Multi-Step Plan Consensus Hook (createPlanConsensusHook)", () =>
     expect(scoutOutput).toContain("Live Scout Workspace");
     expect(brain.hasReadOutsideText()).toBe(true);
     await brain.dispose();
+  });
+
+  it("fails closed when isolateWorktree is requested without IsolatedWorkspaceManager, and AstraDaemon wires isolatedWorkspace live", async () => {
+    const repoDir = makeTempDir("astra-iso-failclosed-repo-");
+    const runtimeDir = makeTempDir("astra-iso-failclosed-wt-");
+    const dataDir = makeTempDir("astra-iso-failclosed-data-");
+    initTempGitRepo(repoDir);
+
+    // 1. Standalone MissionControl without isolatedWorkspace MUST fail closed before spawning any shell command
+    const unattached = new MissionControl(repoDir, () => undefined, {
+      workspaceDir: repoDir,
+    });
+    const started = unattached.start(
+      "Must fail closed",
+      "echo LEAKED > marker.txt",
+      { isolateWorktree: true, mutating: true, cwd: repoDir },
+    );
+    const done = await unattached.waitForMission(started.id);
+    expect(done?.state).toBe("failed");
+    expect(done?.output).toMatch(/IsolatedWorkspaceManager is not attached/i);
+    expect(done?.worktree).toBeUndefined();
+    expect(existsSync(join(repoDir, "marker.txt"))).toBe(false);
+
+    // Also verify via runIsolatedWriteWorker (never executes on base repo)
+    const refusedWorker = await runIsolatedWriteWorker(
+      { missions: unattached, workspaceDir: repoDir },
+      {
+        title: "Refused unattached worker",
+        command: "echo LEAKED2 > marker2.txt",
+        cwd: repoDir,
+        useBubblewrap: false,
+      },
+    );
+    expect(refusedWorker.ok).toBe(false);
+    expect(refusedWorker.state).toBe("failed");
+    expect(refusedWorker.isolationMode).toBe("refused");
+    expect(existsSync(join(repoDir, "marker2.txt"))).toBe(false);
+
+    // 2. setIsolatedWorkspace(wm) attaches dynamically -> runs strictly inside git worktree, leaving base repo untouched
+    const wm = new IsolatedWorkspaceManager({
+      runtimeDir,
+      workspaceDir: repoDir,
+    });
+    cleanups.push(() => wm.dispose());
+    unattached.setIsolatedWorkspace(wm);
+    const attachedWorker = await runIsolatedWriteWorker(
+      { missions: unattached, workspaceDir: repoDir },
+      {
+        missionId: "iw-late-attached",
+        title: "Isolated write after setIsolatedWorkspace",
+        command: "echo ISOLATED_OK > worktree-only.txt",
+        cwd: repoDir,
+        useBubblewrap: false,
+      },
+    );
+    expect(attachedWorker.ok).toBe(true);
+    expect(attachedWorker.state).toBe("succeeded");
+    expect(attachedWorker.worktree?.worktreePath).toBeTruthy();
+    expect(existsSync(join(attachedWorker.worktree?.worktreePath ?? "", "worktree-only.txt"))).toBe(true);
+    expect(existsSync(join(repoDir, "worktree-only.txt"))).toBe(false);
+    await unattached.cleanupWorktree("iw-late-attached", { reason: "test-cleanup" });
+
+    // Clearing via setIsolatedWorkspace(null) re-engages fail-closed refusal
+    unattached.setIsolatedWorkspace(null);
+    const clearedStart = unattached.start(
+      "Must fail closed after clear",
+      "echo LEAKED3 > marker3.txt",
+      { isolateWorktree: true, mutating: true, cwd: repoDir },
+    );
+    const clearedDone = await unattached.waitForMission(clearedStart.id);
+    expect(clearedDone?.state).toBe("failed");
+    expect(existsSync(join(repoDir, "marker3.txt"))).toBe(false);
+
+    // 3. Real AstraDaemon wires workspaceManager into MissionControl automatically at boot
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: repoDir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+    });
+    await daemon.start();
+    try {
+      const daemonMissions = daemon.getMissions();
+      expect(daemonMissions).not.toBeNull();
+      if (!daemonMissions) throw new Error("Expected daemon.getMissions()");
+      const daemonWorker = await runIsolatedWriteWorker(
+        { missions: daemonMissions, workspaceDir: repoDir },
+        {
+          missionId: "iw-daemon-wired",
+          title: "Daemon live isolated worker",
+          command: "echo DAEMON_ISOLATED_OK > daemon-worktree-only.txt",
+          cwd: repoDir,
+          useBubblewrap: false,
+        },
+      );
+      expect(daemonWorker.ok).toBe(true);
+      expect(daemonWorker.state).toBe("succeeded");
+      expect(daemonWorker.isolationMode).toBe("worktree");
+      expect(daemonWorker.worktree?.worktreePath).toBeTruthy();
+      expect(
+        existsSync(join(daemonWorker.worktree?.worktreePath ?? "", "daemon-worktree-only.txt")),
+      ).toBe(true);
+      expect(existsSync(join(repoDir, "daemon-worktree-only.txt"))).toBe(false);
+      await daemonMissions.cleanupWorktree("iw-daemon-wired", { reason: "test-cleanup" });
+    } finally {
+      await daemon.stop();
+    }
   });
 });

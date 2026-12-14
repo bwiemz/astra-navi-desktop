@@ -60,7 +60,7 @@ function isThought(part: ChatModelResponse["response"][number]): boolean {
  * own after a blank one; the app's are the last of their kind in the message, so words
  * of the user's own that happen to look the same, earlier on, are left alone.
  */
-function withoutTails(text: string, marks: readonly string[]): string {
+export function withoutTails(text: string, marks: readonly string[]): string {
   const found = marks.map((mark) => text.lastIndexOf(`\n\n${mark}`)).filter((at) => at !== -1);
   return found.length === 0 ? text : text.slice(0, Math.min(...found));
 }

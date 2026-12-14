@@ -1845,6 +1845,7 @@ export class AstraDaemon {
     } | null,
   ): void {
     this.workspaceManager = handles?.workspaces ?? null;
+    this.missions?.setIsolatedWorkspace(this.workspaceManager);
     this.agentQueue = handles?.agentQueue ?? null;
     this.workflowRecorder = handles?.recorder ?? null;
     this.workflowRunner = handles?.runner ?? null;
@@ -4540,6 +4541,7 @@ export class AstraDaemon {
         leaseGuard: () => this.syncConnectors.getActiveMissionLeaseManager(),
         multiPcRequireLease: () => this.config.value.wave2.lanPeers.length > 0,
         ...(this.resourceGovernor ? { resourceGovernor: this.resourceGovernor } : {}),
+        ...(this.workspaceManager ? { isolatedWorkspace: this.workspaceManager } : {}),
         onSubWorkerTaint: (event) => {
           this.brain?.noteSubWorkerTaint(event.taint, event.source);
         },

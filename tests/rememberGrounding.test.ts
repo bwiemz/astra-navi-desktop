@@ -63,6 +63,8 @@ async function rememberWith(opts: {
     step: () => 1,
     ownerWords: () => [...opts.ownerWords],
     turnEvidenceText: () => opts.turn,
+    // As the brain gives it: his message and his last three, as his words were counted.
+    turnOwnerText: () => opts.ownerWords.slice(-4).join("\n"),
     localOnlyRead: () => (opts.localOnly ? [...opts.localOnly] : null),
   } as unknown as ToolHost;
   const tool = createTools(host)[TOOLS.remember] as unknown as {
