@@ -94,10 +94,32 @@ function voiceTimerLines(timers: ShipServices["timers"]): string[] {
   );
 }
 
-function clock(date: Date): string {
-  const sameDay = date.toDateString() === new Date().toDateString();
+function clock(date: Date, now: Date = new Date()): string {
+  const sameDay = date.toDateString() === now.toDateString();
   const time = date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   return sameDay ? `${time} today` : `${time} on ${date.toLocaleDateString("en-CA")}`;
+}
+
+/**
+ * "5:30" was read as the morning. If the evening was meant, the user should hear which it is
+ * while it can still be put right. Empty when the time was not an ambiguous clock.
+ */
+function ambiguousClockNote(
+  input: { in_minutes?: number; at?: string },
+  due: Date,
+  address: string | undefined,
+): string {
+  if (
+    (typeof input.in_minutes === "number" && input.in_minutes > 0) ||
+    !isAmbiguousClock(input.at)
+  ) {
+    return "";
+  }
+  const tellWhich = replaceInternalCaptain(
+    "tell Captain which, in case the other was meant",
+    address,
+  );
+  return ` ("${(input.at ?? "").trim()}" was read on the 24-hour clock, so that is ${due.getHours() < 12 ? "in the morning" : "after noon"}; ${tellWhich})`;
 }
 
 /** " The last build failed: Foo.cpp:12: message.", with only the parts the error has. */
@@ -178,17 +200,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
           }
           const { due } = settled;
           const reminder = await services.reminders.add(input.text, due, input.daily === true);
-          // "5:30" was read as the morning. If the evening was meant, the user should
-          // hear which it is while it can still be put right.
-          const tellWhich = replaceInternalCaptain(
-            "tell Captain which, in case the other was meant",
-            host.userAddress?.(),
-          );
-          const which =
-            !(typeof input.in_minutes === "number" && input.in_minutes > 0) &&
-            isAmbiguousClock(input.at)
-              ? ` ("${(input.at ?? "").trim()}" was read on the 24-hour clock, so that is ${due.getHours() < 12 ? "in the morning" : "after noon"}; ${tellWhich})`
-              : "";
+          const which = ambiguousClockNote(input, due, host.userAddress?.());
           return `Reminder [${reminder.id}] set for ${clock(due)}${reminder.daily ? ", repeating daily" : ""}${which}: ${reminder.text}`;
         },
       ),
@@ -196,7 +208,7 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
 
     [TOOLS.reminders]: defineChatSessionFunction({
       description:
-        "List the reminders, timers, standing orders (keep_watch) and build watches (watch_build) that are set, or cancel one by giving its id.",
+        "List the reminders, timers, standing orders (keep_watch) and build watches (watch_build) that are set, cancel one by giving its id, or move a reminder to a new time by giving its id as move with at or in_minutes (and text to change its words). Moving keeps the reminder; it cannot change whether it repeats (cancel it and set a new one for that).",
       params: {
         type: "object",
         properties: {
@@ -204,9 +216,26 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             type: "string",
             description: "Id of a reminder, standing order or build watch to cancel.",
           },
+          move: { type: "string", description: "Id of a reminder to move to a new time." },
+          at: {
+            type: "string",
+            description:
+              'With move: the new clock time or date, like "18:00" or "tomorrow 8:00". Empty when in_minutes is used.',
+          },
+          in_minutes: {
+            type: "number",
+            description: "With move: minutes from now. 0 when at is used.",
+          },
+          text: { type: "string", description: "With move: new words, if they change." },
         },
       },
-      handler: guarded<{ cancel?: string }>(
+      handler: guarded<{
+        cancel?: string;
+        move?: string;
+        at?: string;
+        in_minutes?: number;
+        text?: string;
+      }>(
         host,
         TOOLS.reminders,
         () => "Looking at the reminders",
@@ -222,6 +251,38 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
             return (await services.reminders.cancel(cancel))
               ? `Cancelled reminder ${cancel}.`
               : `No reminder has the id ${cancel}.`;
+          }
+          const move = (input.move ?? "").trim();
+          if (move) {
+            if (
+              (services.orders?.list() ?? []).some((order) => order.id === move) ||
+              (services.buildWatch?.list() ?? []).some((watch) => watch.id === move)
+            ) {
+              return "That one can't be moved; cancel it and set a new one.";
+            }
+            const old = services.reminders.list().find((r) => r.id === move);
+            if (!old) return `No reminder has the id ${move}.`;
+            const now = services.reminders.now();
+            const settled = settleWhen(
+              { at: input.at, in_minutes: input.in_minutes, daily: old.daily },
+              now,
+              "move",
+            );
+            if ("problem" in settled) {
+              return replaceInternalCaptain(settled.problem, host.userAddress?.());
+            }
+            const result = await services.reminders.reschedule(move, {
+              due: settled.due,
+              text: input.text,
+            });
+            if (!result.ok) {
+              return result.reason === "not-saved"
+                ? `Nothing was moved: the change could not be saved, so reminder [${move}] keeps its old time.`
+                : `No reminder has the id ${move}.`;
+            }
+            const stored = new Date(result.reminder.dueAt);
+            const which = ambiguousClockNote(input, stored, host.userAddress?.());
+            return `Moved reminder [${move}] to ${clock(stored, now)}${result.reminder.daily ? ", repeating daily" : ""}${which}: ${result.reminder.text}`;
           }
           const lines = [
             ...services.reminders

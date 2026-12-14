@@ -187,7 +187,26 @@ export function describeRequest(
         note: `For ${when}${record["daily"] === true ? ", repeating every day" : ""}.`,
       };
     }
-    case TOOLS.reminders:
+    case TOOLS.reminders: {
+      // A call with both cancel and move is a cancel: the handler does that first.
+      const moveId = (stringField(input, "move") ?? "").trim();
+      if (moveId !== "" && (stringField(input, "cancel") ?? "").trim() === "") {
+        const record = (typeof input === "object" && input !== null ? input : {}) as Record<
+          string,
+          unknown
+        >;
+        const minutes = record["in_minutes"];
+        const when =
+          typeof minutes === "number" && minutes > 0
+            ? `in ${minutes} minutes`
+            : `at ${stringField(input, "at") ?? "an unstated time"}`;
+        const words = stringField(input, "text");
+        return {
+          title: "Move this reminder?",
+          detail: moveId,
+          note: `New time: ${when}.${words !== null ? ` New words: ${words}` : ""}`,
+        };
+      }
       return {
         title: (stringField(input, "cancel") ?? "").startsWith("w-")
           ? "Cancel this standing order?"
@@ -197,6 +216,7 @@ export function describeRequest(
         detail: stringField(input, "cancel") ?? "",
         note: null,
       };
+    }
     case TOOLS.keepWatch: {
       const order = orderFor(input);
       return {
