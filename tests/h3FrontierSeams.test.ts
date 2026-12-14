@@ -537,15 +537,21 @@ describe("H3 Seams 4 & 5: 0-VRAM SentinelPlane, DistributedInferenceFabric, Sess
     expect(snap.activeWorkloads.some((w) => w.id === "care-cpu-span-verifier")).toBe(true);
 
     // Seam 5: orchestration.contextDelta.{seal,open} RPCs round-trip encrypted AAD-bound context deltas
+    // and fail closed on vault lock, Hands-Off, uninitialized MissionControl, or non-object sealed payloads
     const cfg = new ConfigStore(join(dir, "config.json"));
     await cfg.load();
+    let safetyState = { locked: false, handsOff: false };
+    let missionsAvailable = true;
     const rpcHandlers = createOrchestrationRpcHandlers(
       {
         config: cfg,
         dataPath: dir,
         getWorkspaceDir: () => targetDir,
         getHomeDir: () => dir,
-        getMissions: () => null,
+        getMissions: () =>
+          missionsAvailable
+            ? { getEffectiveSafetyState: () => safetyState }
+            : null,
       } as unknown as Parameters<typeof createOrchestrationRpcHandlers>[0],
       () => undefined,
     );
@@ -580,5 +586,52 @@ describe("H3 Seams 4 & 5: 0-VRAM SentinelPlane, DistributedInferenceFabric, Sess
     expect(openedRpc.ok).toBe(true);
     expect(openedRpc.payload.tainted).toBe(true);
     expect(openedRpc.payload.summaryBullets[0]).not.toContain("sk-1234567890");
+
+    // Non-plain-object sealed payloads must fail closed before decryption
+    expect(() => openHandler({ keyBase64, sealed: null }, fakeRpcCtx)).toThrow(/plain object/i);
+    expect(() => openHandler({ keyBase64, sealed: [] }, fakeRpcCtx)).toThrow(/plain object/i);
+    expect(() => openHandler({ keyBase64, sealed: "raw" }, fakeRpcCtx)).toThrow(/plain object/i);
+
+    // Invalid key length must fail closed
+    expect(() =>
+      sealHandler(
+        { keyBase64: randomBytes(16).toString("base64"), targetDeviceId: "phone-pixel" },
+        fakeRpcCtx,
+      ),
+    ).toThrow(/32-byte/i);
+    expect(() =>
+      openHandler(
+        { keyBase64: randomBytes(16).toString("base64"), sealed: sealedRpc.sealed },
+        fakeRpcCtx,
+      ),
+    ).toThrow(/32-byte/i);
+
+    // Vault locked: both seal and open MUST fail closed
+    safetyState = { locked: true, handsOff: false };
+    expect(() =>
+      sealHandler({ keyBase64, targetDeviceId: "phone-pixel" }, fakeRpcCtx),
+    ).toThrow(/vault is locked/i);
+    expect(() =>
+      openHandler({ keyBase64, sealed: sealedRpc.sealed }, fakeRpcCtx),
+    ).toThrow(/vault is locked/i);
+
+    // MissionControl Hands-Off: both seal and open MUST fail closed
+    safetyState = { locked: false, handsOff: true };
+    expect(() =>
+      sealHandler({ keyBase64, targetDeviceId: "phone-pixel" }, fakeRpcCtx),
+    ).toThrow(/Hands off/i);
+    expect(() =>
+      openHandler({ keyBase64, sealed: sealedRpc.sealed }, fakeRpcCtx),
+    ).toThrow(/Hands off/i);
+
+    // Uninitialized MissionControl: both seal and open MUST fail closed
+    safetyState = { locked: false, handsOff: false };
+    missionsAvailable = false;
+    expect(() =>
+      sealHandler({ keyBase64, targetDeviceId: "phone-pixel" }, fakeRpcCtx),
+    ).toThrow(/MissionControl is not initialized/i);
+    expect(() =>
+      openHandler({ keyBase64, sealed: sealedRpc.sealed }, fakeRpcCtx),
+    ).toThrow(/MissionControl is not initialized/i);
   });
 });
