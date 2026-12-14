@@ -60,6 +60,7 @@ import {
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
 import { createHandsTools } from "./handsTools.ts";
+import { createOrchestrationTools } from "./orchestrationTools.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import {
   IsolatedWorkspaceManager,
@@ -5269,6 +5270,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         : {}),
       ...(hasPhoneLink ? createPhoneTools(host) : {}),
       ...(fleet && fleet.machines().length > 0 ? createFleetTools(host, fleet as Fleet) : {}),
+      ...(missions
+        ? createOrchestrationTools(host, {
+            missions,
+            agentQueue: daemon.getAgentQueue(),
+            leaseGuard: missions.getLeaseGuard(),
+          })
+        : {}),
       ...(reminders && missions
         ? createShipTools(host, {
             reminders,

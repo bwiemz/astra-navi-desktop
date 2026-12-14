@@ -514,6 +514,7 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.arrangeWindows,
   TOOLS.batchOrganize,
   TOOLS.clipboardQuickAction,
+  TOOLS.spawnIsolatedWorker,
 ]);
 /** Looking in her own memory is not something she did for the user; it stays out of her journal. */
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
