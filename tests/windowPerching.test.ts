@@ -1045,7 +1045,10 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     bridgeRunning: () => boolean;
   }
 
-  function makeHarness(backend: "electron-bounds" | "kwin-wayland" = "electron-bounds"): Harness {
+  function makeHarness(
+    backend: "electron-bounds" | "kwin-wayland" = "electron-bounds",
+    extra: { onRestoreCornerHelper?: () => Promise<void> | void } = {},
+  ): Harness {
     let stage: PerchRect = { ...HOME };
     let layoutCalls = 0;
     const moves: Array<PerchRect & { at: number }> = [];
@@ -1091,6 +1094,9 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
         appId: "astra-navi-desktop",
         title: "Astra Navi",
         scriptDir: "/nonexistent",
+        ...(extra.onRestoreCornerHelper
+          ? { onRestoreCornerHelper: extra.onRestoreCornerHelper }
+          : {}),
         createBridge: () => {
           const bridge: FakeBridge = {
             running: false,
@@ -1758,6 +1764,85 @@ describe("WindowPerchController — on-demand visits and travel-only mode", () =
     await vi.advanceTimersByTimeAsync(4000);
     expect(landed).toBe(1);
     await h.controller.dispose();
+  });
+
+  /** KWin's static corner helper, reinstalled at the end of the teardown: held until released. */
+  function heldCornerHelper(order: string[]): {
+    onRestoreCornerHelper: () => Promise<void>;
+    release: () => void;
+  } {
+    let release: () => void = () => undefined;
+    return {
+      onRestoreCornerHelper: () => {
+        order.push("helper reinstalling");
+        return new Promise<void>((resolve) => {
+          release = () => {
+            order.push("helper back");
+            resolve();
+          };
+        });
+      },
+      release: () => release(),
+    };
+  }
+
+  it("RB53: on the KWin bridge in travel-only mode, tells she has landed only once the teardown is done", async () => {
+    const order: string[] = [];
+    const helper = heldCornerHelper(order);
+    const h = makeHarness("kwin-wayland", helper);
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.onReturnSettled(() => order.push(`landed after ${h.bridgeStops.length} stop`));
+    h.controller.visit(SPOT);
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    // She has settled home: the restore was sent with the script's stop, and the helper is on
+    // its way back. A grow now would leave her top-left where KWin keeps it.
+    expect(h.bridgeStops).toEqual([{ x: HOME.x, y: HOME.y }]);
+    expect(order).toEqual(["helper reinstalling"]);
+
+    helper.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual(["helper reinstalling", "helper back", "landed after 1 stop"]);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(order).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("RB53: a new visit started during the teardown calls off that landing; its own is told", async () => {
+    const order: string[] = [];
+    const helper = heldCornerHelper(order);
+    const h = makeHarness("kwin-wayland", helper);
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    let landed = 0;
+    h.controller.onReturnSettled(() => {
+      landed += 1;
+    });
+    h.controller.visit(SPOT);
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(4000);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(order).toEqual(["helper reinstalling"]);
+    expect(landed).toBe(0);
+
+    expect(h.controller.visit(OTHER_SPOT)).toBe(true);
+    helper.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(landed).toBe(0);
+
+    // The new trip flies, ends, and its own landing is told after its own teardown.
+    await startKwinSession(h);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.controller.isVisiting()).toBe(true);
+    h.controller.endVisit();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(landed).toBe(0);
+    helper.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(landed).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("ends the visit when the user drags her, and does not fly her back after the drop", async () => {

@@ -662,8 +662,9 @@ export class WindowPerchController {
   /**
    * RB46: calls `listener` once per ended visit (`endVisit()`, or the user dragging her off it),
    * on the first settled step after that while no visit is set: home in travel-only mode, back on
-   * her perch with perching on. A new visit before then calls it off. Returns an unsubscribe
-   * function.
+   * her perch with perching on. A new visit before then calls it off. RB53: travel-only on a
+   * Wayland bridge, it is called once the session's teardown has completed instead. Returns an
+   * unsubscribe function.
    */
   onReturnSettled(listener: () => void): () => void {
     this.returnSettledListeners.add(listener);
@@ -1038,19 +1039,47 @@ export class WindowPerchController {
       result.velocity,
     );
 
-    // RB46: the first settle after a visit ended is her return, told before the session ends.
-    if (result.settled && this.visitRect === null) this.notifyReturnSettled();
-    if (this.visitHoming && result.settled && this.visitRect === null) {
-      // Travel-only: she is home, so give back the bridge and every timer.
-      void this.deactivateAndRestore();
+    const landed = result.settled && this.visitRect === null;
+    if (landed && this.visitHoming && this.isWaylandBridgeBackend()) {
+      // RB53: travel-only on a Wayland bridge, her return is told once the teardown is done.
+      void this.endTravelThenTellReturn();
+    } else {
+      // RB46: the first settle after a visit ended is her return, told before the session ends.
+      if (landed) this.notifyReturnSettled();
+      if (this.visitHoming && result.settled && this.visitRect === null) {
+        // Travel-only: she is home, so give back the bridge and every timer.
+        void this.deactivateAndRestore();
+      }
     }
     this.notifyVisitArrival(visit !== null, result.rect, result.targetRect);
     return this.getTelemetry();
   }
 
+  /**
+   * RB53: travel-only on a Wayland bridge, she is home: the session ends, and only then is her
+   * return told. The teardown sends the restore move, stops the perch script, and on KWin
+   * reinstalls the static corner helper; a grow the renderer makes at `home` before the helper is
+   * back would keep her window's top-left and flash her down and right. Not told when a new visit
+   * or session started meanwhile; main's return cap covers a teardown that never completes.
+   */
+  private async endTravelThenTellReturn(): Promise<void> {
+    // The teardown's clearVisit() resets it.
+    const pending = this.returnPending;
+    this.returnPending = false;
+    const session = this.travelSession;
+    await this.deactivateAndRestore();
+    if (!pending || this.disposed) return;
+    if (session !== this.travelSession || this.visitRect !== null) return;
+    this.tellReturnSettled();
+  }
+
   private notifyReturnSettled(): void {
     if (!this.returnPending) return;
     this.returnPending = false;
+    this.tellReturnSettled();
+  }
+
+  private tellReturnSettled(): void {
     for (const listener of [...this.returnSettledListeners]) {
       try {
         listener();
