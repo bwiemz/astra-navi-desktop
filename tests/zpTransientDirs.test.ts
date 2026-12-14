@@ -9,6 +9,7 @@ import {
   TransientDirRefusedError,
   userCacheDir,
 } from "../src/core/transientDirs.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * The folders for files of the moment (`src/core/transientDirs.ts`): never inside the data
@@ -215,47 +216,83 @@ describe("openTransientDirs", () => {
     const root = await tempDir("astra-zp-transient-");
     const dataDir = join(root, "data");
     const options = { runtimeDir: join(root, "run"), cacheDir: join(root, "cache") };
-    let slept = 0;
-    const running = await openTransientDirs(dataDir, {
-      ...options,
-      pid: 7001,
-      isProcessAlive: (pid) => pid === 7001,
-      heartbeatMs: 200,
-      now: () => Date.now() + slept,
-    });
-    await mkdir(running.scratch, { recursive: true });
-    const home = join(running.scratch, "..");
-    // Two other instances touched their folders a moment ago: one live in another PID
-    // namespace, one that is about to crash. From here, both processes look gone.
-    const elsewhere = join(home, "..", "i-7002-0badc0de");
-    const crashing = join(home, "..", "i-7003-0badc0de");
-    for (const dir of [elsewhere, crashing]) await mkdir(join(dir, "scratch"), { recursive: true });
-    await new Promise((done) => setTimeout(done, 500));
-    expect(existsSync(elsewhere)).toBe(true);
-    expect(existsSync(crashing)).toBe(true);
+    // The test beats for the instance, one beat at a time, and its clock moves one beat per
+    // beat: on a real 200 ms interval a runner that stalled for two beats let them judge the
+    // folders before the test had touched the live one (CI, Windows). A beat reads the clock as
+    // the interval fires it, so a clock read during `beatOnce`'s tick is a beat beginning; the
+    // instance begins none while its last is still running.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let clockMs = Date.now();
+    let ticking = false;
+    let beatsBegun = 0;
+    let sleepsFor = 0;
+    try {
+      const running = await openTransientDirs(dataDir, {
+        ...options,
+        pid: 7001,
+        isProcessAlive: (pid) => pid === 7001,
+        heartbeatMs: 200,
+        now: () => {
+          if (ticking) {
+            beatsBegun += 1;
+            clockMs += sleepsFor + 200;
+            sleepsFor = 0;
+          }
+          return clockMs;
+        },
+      });
+      /** Fires the heartbeat until a beat begins, which is once the one before has ended. */
+      const beatOnce = async (): Promise<void> => {
+        const before = beatsBegun;
+        const giveUpAt = Date.now() + 10_000;
+        for (;;) {
+          ticking = true;
+          try {
+            vi.advanceTimersByTime(200);
+          } finally {
+            ticking = false;
+          }
+          if (beatsBegun > before) return;
+          if (Date.now() > giveUpAt) throw new Error("the instance's last beat never ended");
+          await new Promise((done) => setTimeout(done, 5));
+        }
+      };
+      await mkdir(running.scratch, { recursive: true });
+      const home = join(running.scratch, "..");
+      // Two other instances touched their folders a moment ago: one live in another PID
+      // namespace, one that is about to crash. From here, both processes look gone.
+      const elsewhere = join(home, "..", "i-7002-0badc0de");
+      const crashing = join(home, "..", "i-7003-0badc0de");
+      for (const dir of [elsewhere, crashing]) {
+        await mkdir(join(dir, "scratch"), { recursive: true });
+        await utimes(dir, new Date(clockMs), new Date(clockMs));
+      }
+      // Beaten on time twice, it judges both, and keeps them; the third beat begins only once
+      // that second beat's judging has ended.
+      for (let n = 0; n < 3; n += 1) await beatOnce();
+      expect(existsSync(elsewhere)).toBe(true);
+      expect(existsSync(crashing)).toBe(true);
 
-    // The machine sleeps for an hour: on waking, both folders look an hour untouched, until
-    // their owners' next beat. This instance's first beat after waking judges nothing.
-    slept = 60 * 60_000;
-    await vi.waitFor(
-      async () => {
-        expect((await stat(home)).mtimeMs).toBeGreaterThan(Date.now() + 30 * 60_000);
-      },
-      { timeout: 5_000, interval: 5 },
-    );
-    expect(existsSync(elsewhere)).toBe(true);
-    expect(existsSync(crashing)).toBe(true);
-    // The live one's owner beats; the other has none. Once this instance has beaten on time
-    // twice, the crash's is cleared and the live one kept.
-    const woken = new Date(Date.now() + slept);
-    await utimes(elsewhere, woken, woken);
-    await vi.waitFor(() => expect(existsSync(crashing)).toBe(false), {
-      timeout: 5_000,
-      interval: 25,
-    });
-    expect(existsSync(elsewhere)).toBe(true);
-    await running.release();
-  });
+      // The machine sleeps for an hour: on waking, both folders look an hour untouched, until
+      // their owners' next beat. This instance's first beat after waking judges nothing, which
+      // shows once the beat after it begins (judging nothing either: one beat on time).
+      sleepsFor = 60 * 60_000;
+      await beatOnce();
+      await beatOnce();
+      expect(existsSync(elsewhere)).toBe(true);
+      expect(existsSync(crashing)).toBe(true);
+      // The live one's owner beats; the other has none. Once this instance has beaten on time
+      // twice, the crash's is cleared and the live one kept.
+      await utimes(elsewhere, new Date(clockMs), new Date(clockMs));
+      await beatOnce();
+      await beatOnce();
+      expect(existsSync(crashing)).toBe(false);
+      expect(existsSync(elsewhere)).toBe(true);
+      await running.release();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, testLimit(30_000));
 
   it("clears a folder whose process id is in use again only once it has gone untouched for a day", async () => {
     const root = await tempDir("astra-zp-transient-");
