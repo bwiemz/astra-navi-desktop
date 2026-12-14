@@ -143,15 +143,19 @@ a red marker that must sit at the window's bottom-right):
   body is still drawn at the top. Using the drawn side reproduces exactly today's picture in every RB45 /
   RB52 state. `window:layout` therefore carries both: `setLayout(layout, anchor, drawn)`; `drawn` defaults
   to "bottom" for an older caller.
-- When only the drawn side changes (the layout stays), the renderer still sends `window:layout`, and main
-  moves the view without resizing the window: her body then moves inside the window, as it does today
-  when `data-balloon-below` flips, but in one frame.
+- The drawn side only flips while the window is compact (`syncBalloonSide` is its one writer, RB45), and
+  the compact crop is the same for both sides, so the renderer sends `drawn` with each layout request and
+  never on its own. Main still handles a request whose size is unchanged but whose `drawn` differs
+  (moves the view, no resize), defensively.
 - **Every size change sets the window and the view in the same synchronous task.** `resizeWindow`
   keeps its three branches (KWin `beforeStageResize` + `setSize`; `resizeAboutTopRight`;
   `resizeAboutCorner`) and, right after the window call, sets the view bounds for the new fitted size
-  and drawn side (crop mode only). Moves that keep the size (perching, docking, snapping) do not touch the view. A `resize`
-  listener re-derives the view from the window's real size and the current drawn side as a safety net for
-  size changes made anywhere else (`resetWindowToPrimary`, the OS).
+  and drawn side (crop mode only). Moves that keep the size (perching, docking, snapping) do not touch the view. `resetWindowToPrimary`,
+  the one other place that can change the size, also sets the view. A `resize` listener is the safety
+  net for a size change made by the OS: when the window's real size differs from the last crop shown, it
+  waits 250 ms and, if no newer crop was shown meanwhile and the size still differs, re-derives the view
+  from the real size and the current drawn side. (Acting at once would let a late `resize` event for an
+  older size undo a newer crop.)
 - After each crop change (and once after the page loads), main sends the renderer
   `stage:crop { mode, width, height, drawn }` (new channel, preload `onStageCrop`). Main is the
   authority on what the window shows.
