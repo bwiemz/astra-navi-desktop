@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   app,
+  BaseWindow,
   BrowserWindow,
   dialog,
   globalShortcut,
@@ -14,6 +15,7 @@ import {
   screen,
   session,
   shell,
+  WebContentsView,
 } from "electron";
 import { safeBrainLabel } from "../core/aiReport.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -193,6 +195,8 @@ import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
+import { createStageWindow, type StageWindow } from "./stageWindow.ts";
+import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
 import {
@@ -300,7 +304,9 @@ let gameWatch: GameWatch | null = null;
 let agenda: Agenda | null = null;
 let agendaWatch: AgendaWatch | null = null;
 let initiative: Initiative | null = null;
-let mainWindow: BrowserWindow | null = null;
+let mainWindow: BaseWindow | null = null;
+/** The stage: the window and its page. The page is reached only through `stageContents()`. */
+let stage: StageWindow | null = null;
 let browserDeck: BrowserDeck | null = null;
 let brainAsleep = false;
 let brainAsleepFor: string | null = null;
@@ -818,6 +824,16 @@ function syncWindowPerching(): void {
       setStageBounds: (rect) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.setBounds(rect, false);
+          // A restore rect can change her size: the crop follows in the same task. Main's `drawn`
+          // can be stale here: the page flips her drawn side while compact without telling main
+          // (both sides give the same compact crop). Her body stays put on the fixed page, but the
+          // box can sit off the window until the page's next layout request. The settle net,
+          // `dockWindowToEdge` and `resetWindowToPrimary` share this.
+          const crop = stage?.cropState();
+          if (stage && crop && (rect.width !== crop.width || rect.height !== crop.height)) {
+            stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);
+            sendStageCrop();
+          }
         }
       },
       ownPid: process.pid,
@@ -1121,11 +1137,23 @@ function appState(showNotice: boolean): AppState {
         providers: config.value.providers,
       }),
     brainDownloading,
+    stageCrop: stage?.cropState() ?? null,
   };
 }
 
+/** The stage's page, or null when the stage is gone or its page is destroyed. */
+function stageContents(): Electron.WebContents | null {
+  const contents = stage?.contents ?? null;
+  return contents !== null && !contents.isDestroyed() ? contents : null;
+}
+
 function sendToWindow(channel: string, payload?: unknown): void {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
+}
+
+/** Tells the page which part of itself her window shows. */
+function sendStageCrop(): void {
+  if (stage) sendToWindow("stage:crop", stage.cropState());
 }
 
 /** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
@@ -1193,6 +1221,13 @@ export function dockWindowToEdge(targetDisplayId: string | null, edge: DockEdge)
     width: placement.width,
     height: placement.height,
   });
+  // The dock can shrink her to fit the display: the crop follows in the same task. `drawn` is
+  // main's last-known side; see the note at the perch restore.
+  const crop = stage?.cropState();
+  if (stage && crop && (placement.width !== crop.width || placement.height !== crop.height)) {
+    stage.showCrop({ width: placement.width, height: placement.height }, crop.drawn);
+    sendStageCrop();
+  }
 }
 
 export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
@@ -1210,15 +1245,25 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
 }
 
 /**
- * `anchor` is the edge her body is drawn at (RB45): the window keeps its bottom-right corner, or
- * its top-right while her balloon opens below her at a work spot.
+ * `anchor` is the corner the window keeps (RB45): bottom-right, or top-right while her balloon
+ * opens below her at a work spot. `drawn` is the side her body is drawn at, which picks the crop.
  */
-function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): void {
+function resizeWindow(
+  layout: WindowLayout,
+  anchor: StageAnchor = "bottom",
+  drawn: StageDrawnSide = "bottom",
+): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
-  if (bounds.width === size.width && bounds.height === size.height) return;
+  if (bounds.width === size.width && bounds.height === size.height) {
+    if (drawn === stage?.cropState().drawn) return;
+    // Same size, her body now drawn on the other side: only the crop moves.
+    stage?.showCrop(size, drawn);
+    sendStageCrop();
+    return;
+  }
   // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
   // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
   // temporarily unlock resizability and min/max bounds around the programmatic resize.
@@ -1235,13 +1280,16 @@ function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): voi
       // first is in time.
       windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
+      stage?.showCrop(size, drawn);
     } else if (anchor === "top") {
       heldCorner = null;
       mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
+      stage?.showCrop(size, drawn);
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
       mainWindow.setBounds(next.bounds);
+      stage?.showCrop(size, drawn);
     }
   } finally {
     if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
@@ -1250,10 +1298,11 @@ function resizeWindow(layout: WindowLayout, anchor: StageAnchor = "bottom"): voi
       mainWindow.setResizable(false);
     }
   }
+  sendStageCrop();
   if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
-function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
+function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindow {
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
@@ -1261,26 +1310,35 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     canResize && !solidDocked
       ? WINDOW_COMPACT
       : fitWindow(WINDOW_EXPANDED, screen.getPrimaryDisplay().workAreaSize);
-  const window = new BrowserWindow({
-    ...size,
-    ...defaultPosition(size),
-    frame: solidDocked,
-    transparent: !solidDocked,
-    backgroundColor: solidDocked ? "#141824" : "#00000000",
-    hasShadow: solidDocked,
-    resizable: solidDocked,
-    maximizable: false,
-    fullscreenable: false,
-    skipTaskbar: !solidDocked,
-    alwaysOnTop: !solidDocked,
-    show: false,
-    title: WINDOW_TITLE,
-    webPreferences: buildHardenedWebPreferences({
-      preload: join(import.meta.dirname, "../preload/index.cjs"),
-      isPackaged: app.isPackaged,
-      backgroundThrottling: false,
-    }),
-  });
+  const created = createStageWindow(
+    { BaseWindow, BrowserWindow, WebContentsView },
+    {
+      mode: stageModeFor(process.platform, solidDocked),
+      onCropChange: () => sendStageCrop(),
+      window: {
+        ...size,
+        ...defaultPosition(size),
+        frame: solidDocked,
+        transparent: !solidDocked,
+        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        hasShadow: solidDocked,
+        resizable: solidDocked,
+        maximizable: false,
+        fullscreenable: false,
+        skipTaskbar: !solidDocked,
+        alwaysOnTop: !solidDocked,
+        show: false,
+        title: WINDOW_TITLE,
+      },
+      webPreferences: buildHardenedWebPreferences({
+        preload: join(import.meta.dirname, "../preload/index.cjs"),
+        isPackaged: app.isPackaged,
+        backgroundThrottling: false,
+      }),
+    },
+  );
+  stage = created;
+  const window = created.window;
   mainWindow = window;
   if (!solidDocked) {
     window.setAlwaysOnTop(true, "floating");
@@ -1304,9 +1362,9 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
-    window.once("ready-to-show", () => window.show());
+    created.onceReadyToShow(() => window.show());
   } else if (showOnReady === "showInactive") {
-    window.once("ready-to-show", () => window.showInactive());
+    created.onceReadyToShow(() => window.showInactive());
   }
   window.on("close", (event) => {
     if (quitting || recreatingWindow) return;
@@ -1340,6 +1398,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   window.on("closed", () => {
     if (mainWindow === window) {
       mainWindow = null;
+      stage = null;
       linuxInputRegion?.dispose();
       linuxInputRegion = null;
     }
@@ -1348,19 +1407,20 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
-    window.webContents.on("console-message", (details) => {
+    created.contents.on("console-message", (details) => {
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("did-finish-load", sendStageCrop);
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
     let reported = false;
-    window.webContents.once("did-finish-load", () => {
+    created.contents.once("did-finish-load", () => {
       if (reported) return;
       reported = true;
       const bounds = window.getBounds();
       console.log(
         `[astra-smoke] FIRST_WINDOW_READY ${JSON.stringify({
-          url: window.webContents.getURL(),
+          url: created.contents.getURL(),
           title: window.getTitle(),
           execPath: process.execPath,
           electronVersion: process.versions.electron,
@@ -1373,7 +1433,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
         if (!quitting) app.quit();
       }, 150);
     });
-    window.webContents.once("did-fail-load", (_ev, code, description, validatedURL) => {
+    created.contents.once("did-fail-load", (_ev, code, description, validatedURL) => {
       if (reported) return;
       reported = true;
       console.error(
@@ -1382,18 +1442,18 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
       app.exit(1);
     });
   }
-  attachNavigationGuards(window.webContents, {
+  attachNavigationGuards(created.contents, {
     kind: "app-origin",
     appOrigin: APP_ORIGIN,
     allowedPathnames: ["/", "/index.html"],
   });
-  void window.loadURL(`${APP_ORIGIN}/index.html`);
+  void created.contents.loadURL(`${APP_ORIGIN}/index.html`);
   return window;
 }
 
 function restrictPermissions(): void {
   const isOurWindow = (contents: Electron.WebContents | null): boolean =>
-    contents !== null && contents === mainWindow?.webContents;
+    contents !== null && contents === stageContents();
   session.defaultSession.setPermissionRequestHandler(
     (contents, permission, callback, details) => {
       const mediaDetails = details as Electron.MediaAccessPermissionRequest | undefined;
@@ -1474,11 +1534,13 @@ function resetWindowToPrimary(): void {
   }
   const nextRect = { ...defaultPosition(size), ...size };
   mainWindow.setBounds(nextRect);
+  stage?.showCrop(size, stage.cropState().drawn);
   windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  sendStageCrop();
   liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
@@ -1533,6 +1595,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
       recreatingWindow = false;
     }
     mainWindow = null;
+    stage = null;
     createWindow({ showOnReady });
     syncMainWebcamStatus();
     sendPresence();
@@ -2519,7 +2582,8 @@ async function refreshAttachedSnapshots(): Promise<void> {
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
-  return mainWindow !== null && event.sender === mainWindow.webContents;
+  const contents = stageContents();
+  return contents !== null && event.sender === contents;
 }
 
 function toldStopped(): void {
@@ -2887,7 +2951,7 @@ async function main(): Promise<void> {
     // When booted with locked encryption, no daemon/voice runtime was initialized;
     // tear down open windows and exit cleanly with code 0 instead of hanging on SIGTERM.
     if (lockedEncryptionError) {
-      for (const win of BrowserWindow.getAllWindows()) {
+      for (const win of BaseWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.destroy();
       }
       app.exit(0);
@@ -3825,7 +3889,7 @@ async function main(): Promise<void> {
     bridge: () => ideBridge,
     workspaceDir: () => workspaceDir(),
     fromTrustedWindow: (event) =>
-      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+      settings.fromSettingsWindow(event) || event.sender === stageContents(),
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {
@@ -3903,6 +3967,8 @@ async function main(): Promise<void> {
   scheduleDebugAids({
     config,
     mainWindow: () => mainWindow,
+    mainContents: stageContents,
+    stageCrop: () => stage?.cropState() ?? null,
     settingsWindow: () => settings.settingsWindow(),
     brain: () => daemon?.getBrain() ?? null,
     browserDeck: () => browserDeck,

@@ -480,12 +480,16 @@ describe("what her window's page may ask of the app", () => {
       send(own, "log", "TOP");
       send(own, "log", { anchor: "top" });
       send(own, "huge", "top");
+      send(own, "balloon", "bottom", "top");
+      send(own, "balloon", "bottom", "sideways");
       expect(resized).toEqual([
-        ["balloon", "top"],
-        ["compact", "bottom"],
-        ["compact", "bottom"],
-        ["log", "bottom"],
-        ["log", "bottom"],
+        ["balloon", "top", "bottom"],
+        ["compact", "bottom", "bottom"],
+        ["compact", "bottom", "bottom"],
+        ["log", "bottom", "bottom"],
+        ["log", "bottom", "bottom"],
+        ["balloon", "bottom", "top"],
+        ["balloon", "bottom", "bottom"],
       ]);
     } finally {
       vi.doUnmock("electron");
@@ -518,5 +522,24 @@ describe("what her window's page may ask of the app", () => {
     expect(traySource.slice(newConvAt, newConvAt + 220), "newConversation()").toContain(
       "deps.toldStopped()",
     );
+  });
+
+  // A late message from a page that is gone must not pass for her window's: the one gate is
+  // the stage's contents, null once the stage or its page is destroyed.
+  it("trusts only the stage's live contents, and never reaches the page through the window", async () => {
+    const source = await main;
+    expect(source).toMatch(
+      /function stageContents\(\): Electron\.WebContents \| null \{[^}]*contents\.isDestroyed\(\)/,
+    );
+    expect(source).toMatch(
+      /function fromMainWindow\([^)]*\): boolean \{\s*const contents = stageContents\(\);\s*return contents !== null && event\.sender === contents;/,
+    );
+    const restrictAt = source.indexOf("function restrictPermissions(): void {");
+    expect(restrictAt).toBeGreaterThan(-1);
+    const restrictBody = source.slice(restrictAt, source.indexOf("\n}\n", restrictAt));
+    expect(restrictBody).toContain("contents !== null && contents === stageContents();");
+    expect(source).toContain("event.sender === stageContents()");
+    expect(source).not.toMatch(/\bmainWindow\??\.webContents/);
+    expect(source).not.toMatch(/\bwindow\??\.webContents/);
   });
 });

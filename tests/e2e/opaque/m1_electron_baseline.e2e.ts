@@ -92,7 +92,8 @@ describe("F07: Electron Security Baseline", () => {
     const winSecSrc = await readFile(resolve(REPO_ROOT, "src/main/windowSecurity.ts"), "utf8");
     expect(
       mainSrc.includes('window.webContents.on("will-navigate"') ||
-        (mainSrc.includes("attachNavigationGuards(window.webContents") &&
+        ((mainSrc.includes("attachNavigationGuards(window.webContents") ||
+          mainSrc.includes("attachNavigationGuards(created.contents")) &&
           mainSrc.includes('kind: "app-origin"') &&
           winSecSrc.includes('.on("will-navigate"') &&
           winSecSrc.includes("isAllowedNavigationUrl")),

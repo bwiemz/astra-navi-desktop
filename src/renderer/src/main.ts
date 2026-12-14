@@ -98,8 +98,10 @@ import {
   stageAnchorFor,
 } from "./avatarTravel.ts";
 import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
+import type { StageCropState } from "../../shared/stageCrop.ts";
 import { UserAttention } from "./userAttention.ts";
 import { VoiceIO } from "./voice.ts";
+import { WindowBoxTracker } from "./windowBox.ts";
 
 /**
  * Optional Phase 1 / Phase 3 / Phase 4 preload bridge hooks wired in `src/preload/index.ts`.
@@ -212,6 +214,7 @@ const framingReset = element<HTMLButtonElement>("framing-reset");
 const statusPill = element<HTMLElement>("status-pill");
 const statusPillLabel = element<HTMLElement>("status-pill-label");
 const statusStop = element<HTMLButtonElement>("status-stop");
+const windowBoxElement = element<HTMLElement>("window-box");
 
 const IDLE_FACE_RESET_MS = 25_000;
 const PERMISSION_CLICK_GUARD_MS = 450;
@@ -344,24 +347,71 @@ let magneticChat: MagneticChatController | null = null;
 let magneticDragActive = false;
 let magneticDragPointerId: number | null = null;
 
+// ---------- the part of her page that her window shows ----------
+
+/**
+ * On Linux her page keeps one fixed size and her window shows a moving crop of it (`stage:crop`);
+ * everything shown is laid out in `#window-box`, that crop. Elsewhere the box is the viewport.
+ * What used the window's size uses the box, and its size changes stand in for `resize`.
+ */
+const windowBox = new WindowBoxTracker(window);
+/** Her window at most this tall is short: the log's message box steps aside for a question. */
+const SHORT_WINDOW_PX = 760;
+
+/** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
+function renderWindowBox(): void {
+  // In both modes, as `@media (max-height: 760px)` did when the viewport was always her window.
+  if (windowBox.size().height <= SHORT_WINDOW_PX) {
+    document.body.dataset["windowShort"] = "true";
+  } else {
+    delete document.body.dataset["windowShort"];
+  }
+  const { style } = windowBoxElement;
+  if (!windowBox.isCrop()) {
+    for (const name of ["left", "top", "width", "height", "--window-height"]) {
+      style.removeProperty(name);
+    }
+    return;
+  }
+  const box = windowBox.box();
+  style.left = `${box.x}px`;
+  style.top = `${box.y}px`;
+  style.width = `${box.width}px`;
+  style.height = `${box.height}px`;
+  style.setProperty("--window-height", `${box.height}px`);
+}
+// First, so that what runs on a size change finds the box already in its new place.
+windowBox.onSizeChange(renderWindowBox);
+renderWindowBox();
+
+/** Main's word on which part of the page her window shows: `stage:crop`, and each app state. */
+function applyStageCrop(state: StageCropState | null): void {
+  windowBox.applyCrop(state);
+  renderWindowBox();
+}
+
+/** Her stage, in the window box's coordinates (the magnetic chat's). */
 function currentStageRect(): { x: number; y: number; width: number; height: number } {
   const rect = canvas.getBoundingClientRect();
   if (rect.width > 0 && rect.height > 0) {
+    const box = windowBox.box();
     return {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
+      x: Math.round(rect.left - box.x),
+      y: Math.round(rect.top - box.y),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
   }
-  const winW = Math.max(280, window.innerWidth || 760);
-  const winH = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const winW = Math.max(280, size.width || 760);
+  const winH = Math.max(430, size.height || 820);
   return { x: Math.max(0, winW - 280), y: Math.max(0, winH - 430), width: 280, height: 430 };
 }
 
 function currentWorkAreas(): { id: string; x: number; y: number; width: number; height: number }[] {
-  const width = Math.max(320, window.innerWidth || 1280);
-  const height = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const width = Math.max(320, size.width || 1280);
+  const height = Math.max(430, size.height || 820);
   return [{ id: "viewport", x: 0, y: 0, width, height }];
 }
 
@@ -439,12 +489,17 @@ function balloonBelowApplied(): boolean {
  */
 function syncBalloonSide(): void {
   const compact =
-    (layout === null || layout === "compact") && window.innerHeight <= STAGE_HEIGHT_PX + 1;
-  if (balloonBelowNow(balloonBelowApplied(), balloonBelowWanted, compact)) {
+    (layout === null || layout === "compact") && windowBox.size().height <= STAGE_HEIGHT_PX + 1;
+  const below = balloonBelowNow(balloonBelowApplied(), balloonBelowWanted, compact);
+  if (below === balloonBelowApplied()) return;
+  if (below) {
     document.body.dataset["balloonBelow"] = "true";
   } else {
     delete document.body.dataset["balloonBelow"];
   }
+  // The box follows her stage in the same task, so her body keeps its place on the page.
+  windowBox.setDrawn(below ? "top" : "bottom");
+  renderWindowBox();
 }
 
 /** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
@@ -454,7 +509,7 @@ function onWindowResize(): void {
   releaseFold();
   updateLayout();
 }
-window.addEventListener("resize", onWindowResize);
+windowBox.onSizeChange(onWindowResize);
 
 function updateLayout(): void {
   // RB52: she always lands at her real home, drawn at the bottom of her window.
@@ -497,7 +552,12 @@ function updateLayout(): void {
   syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted, stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway));
+  // The corner the window keeps (RB52) and the side her body is drawn on can differ.
+  bridge.setLayout(
+    wanted,
+    stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway),
+    balloonBelowApplied() ? "top" : "bottom",
+  );
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
@@ -1495,7 +1555,7 @@ function closeLog(): void {
   logToggle.setAttribute("aria-pressed", "false");
   logPanel.hidden = true;
   balloon.append(live);
-  document.body.append(askForm);
+  windowBoxElement.append(askForm);
   askForm.hidden = true;
   balloon.hidden = !liveHasContent();
   updateLayout();
@@ -1540,7 +1600,7 @@ const finishMagneticDrag = (event: PointerEvent): void => {
 };
 window.addEventListener("pointerup", finishMagneticDrag);
 window.addEventListener("pointercancel", finishMagneticDrag);
-window.addEventListener("resize", () => {
+windowBox.onSizeChange(() => {
   if (!magneticChat) return;
   magneticChat.onStageMoved(currentStageRect(), currentWorkAreas());
   applyMagneticChatToLogPanel();
@@ -2358,7 +2418,7 @@ function queueReachGeometryReport(): void {
   });
 }
 // On the next frame, once the stage's own resize listener has resized its engine.
-window.addEventListener("resize", () => queueReachGeometryReport());
+windowBox.onSizeChange(() => queueReachGeometryReport());
 
 function scheduleFramingSave(framing: ModelFraming): void {
   queueReachGeometryReport();
@@ -2543,8 +2603,9 @@ canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
 canvas2d?.addEventListener("pointerdown", onStagePointerDown);
 
 window.addEventListener("pointermove", (event) => {
-  const gx = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-  const gy = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+  const box = windowBox.box();
+  const gx = ((event.clientX - box.x) / Math.max(1, box.width)) * 2 - 1;
+  const gy = ((event.clientY - box.y) / Math.max(1, box.height)) * 2 - 1;
   stage?.lookAt(gx, gy);
   stage?.setDesktopCursorDirection?.(gx, -gy);
   updateSilhouetteClickThrough(event.clientX, event.clientY);
@@ -2640,6 +2701,7 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  applyStageCrop(state.stageCrop ?? null);
   if (state.windowMode === "solid-docked" || state.windowMode !== windowMode) {
     if (lastSilhouettePassThrough !== false) {
       lastSilhouettePassThrough = false;
@@ -2960,6 +3022,7 @@ async function start(): Promise<void> {
   bridge.onBrainEvent(onBrainEvent);
   bridge.onVoiceEvent(onVoiceEvent);
   bridge.onAppState((state) => void applyState(state));
+  bridge.onStageCrop?.((state) => applyStageCrop(state));
   bridge.onShowNotice(() => setReply(notice));
   bridge.onFocusInput(openAsk);
   bridge.onListenRequest((on) => void setVoice(on));

@@ -15,6 +15,7 @@ import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { classifyDroppedPath, deriveCalendarNameFromPath, inspectDroppedFile } from "../core/dropRouter.ts";
+import { drawnSideOf, type StageDrawnSide } from "../shared/stageCrop.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { QuarantinedReader } from "../core/quarantinedReader.ts";
@@ -47,7 +48,7 @@ import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
 /**
  * What her own desktop window may ask of the main process. Only messages coming from
- * `mainWindow.webContents` are accepted, channel by channel.
+ * the stage page's contents are accepted, channel by channel.
  */
 
 export interface DesktopIpcDeps {
@@ -79,7 +80,7 @@ export interface DesktopIpcDeps {
   privateDirs?: readonly string[];
   voice: VoiceController;
   interruptBrain(): void;
-  resizeWindow(layout: WindowLayout, anchor?: StageAnchor): void;
+  resizeWindow(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   setClickThrough?(on: boolean): void;
   setSilhouettePassThrough?(passThrough: boolean): void;
   setQuietForOneHour?(active: boolean): Promise<void> | void;
@@ -228,11 +229,11 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     deps.voice.playbackStopped(at);
   });
 
-  ipcMain.on("window:layout", (event, layout: unknown, anchor: unknown) => {
+  ipcMain.on("window:layout", (event, layout: unknown, anchor: unknown, drawn: unknown) => {
     if (!fromMainWindow(event)) return;
     if (layout === "compact" || layout === "balloon" || layout === "log") {
       // RB45: the corner her window keeps; anything but exactly "top" is the usual bottom.
-      deps.resizeWindow(layout, anchor === "top" ? "top" : "bottom");
+      deps.resizeWindow(layout, anchor === "top" ? "top" : "bottom", drawnSideOf(drawn));
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.

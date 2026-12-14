@@ -31,6 +31,7 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
+import type { StageCropState } from "../shared/stageCrop.ts";
 import type {
   StageReachGeometry,
   StageUiOpenState,
@@ -42,7 +43,7 @@ const bridge: AichanBridge = {
   send: (text) => ipcRenderer.send("chat:send", text),
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
-  setLayout: (layout, anchor) => ipcRenderer.send("window:layout", layout, anchor),
+  setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
   history: () => ipcRenderer.invoke("chat:history") as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
@@ -161,6 +162,9 @@ const bridge: AichanBridge = {
     ipcRenderer.on("stage:desktop-cursor-dir", (_event, dir: { dx: number; dy: number }) =>
       listener(dir),
     );
+  },
+  onStageCrop: (listener) => {
+    ipcRenderer.on("stage:crop", (_event, state: StageCropState) => listener(state));
   },
   onMusicSpectrum: (listener) => {
     ipcRenderer.on("stage:music-spectrum", (_event, bins: ArrayLike<number>) => listener(bins));

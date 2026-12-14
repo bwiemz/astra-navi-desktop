@@ -31,6 +31,7 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
+import type { StageCropState, StageDrawnSide } from "./stageCrop.ts";
 import type {
   StageAnchor,
   StageReachGeometry,
@@ -511,6 +512,8 @@ export interface AppState {
    * and the conversation log opens over the balloon's place, not beside her.
    */
   fixedSize: boolean;
+  /** How the stage window shows her page; null or absent means it fills the window. */
+  stageCrop?: StageCropState | null;
   /** Desktop window mode (`floating` overlay or `solid-docked` window). */
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
@@ -722,8 +725,12 @@ export interface AichanBridge {
   send(text: string): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
-  /** `anchor`: the edge her body is drawn at, the corner kept as her window resizes (RB45). */
-  setLayout(layout: WindowLayout, anchor?: StageAnchor): void;
+  /**
+   * `anchor`: the corner the window keeps as it resizes, bottom-right or top-right while her
+   * balloon opens below her at a work spot (RB45). `drawn`: the side her body is drawn at, which
+   * picks the crop of the fixed page.
+   */
+  setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
   history(): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
@@ -804,6 +811,8 @@ export interface AichanBridge {
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
+  /** The stage window's crop of the fixed page (Linux); sent when it changes. */
+  onStageCrop?(listener: (state: StageCropState) => void): void;
   /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
   onDesktopCursorDirection?(listener: (dir: { dx: number; dy: number }) => void): void;
   /** Opt-in music spectrum FFT bins (`0..255` or `0..1`) driving co-listening sway (`A-5`). */
