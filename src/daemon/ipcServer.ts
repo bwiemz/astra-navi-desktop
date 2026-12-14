@@ -1386,6 +1386,9 @@ export class DaemonIpcClient {
     }
   >();
   private readonly eventListeners = new Set<(ev: DaemonIpcEvent) => void>();
+  private readonly reconnectListeners = new Set<() => void>();
+  /** Set by the first connection: each one after it replaces a connection that dropped. */
+  private hasConnected = false;
   private readonly reverseHandlers = new Map<string, ReverseRpcHandler>();
   private reverseFallbackHandler: ((method: string) => ReverseRpcHandler | undefined) | null = null;
   private readonly activeReverseRpc = new Map<string, AbortController>();
@@ -1578,6 +1581,16 @@ export class DaemonIpcClient {
     }
     this.socket = sock;
     this.attachListeners(sock);
+    const replaced = this.hasConnected;
+    this.hasConnected = true;
+    if (!replaced) return;
+    for (const listener of this.reconnectListeners) {
+      try {
+        listener();
+      } catch {
+        // One listener's failure does not keep the others from setting their part up again.
+      }
+    }
   }
 
   private attachListeners(sock: Socket): void {
@@ -1727,6 +1740,17 @@ export class DaemonIpcClient {
   onEvent(listener: (ev: DaemonIpcEvent) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  /**
+   * Runs `listener` each time a new connection replaces one that dropped (a call opens it by
+   * itself), once it is up and before the calls that waited for it carry on. The daemon keeps what a
+   * connection set up, such as its event subscription and the capabilities its `daemon.hello`
+   * named, with that connection alone, so whoever set those up does so again here.
+   */
+  onReconnect(listener: () => void): () => void {
+    this.reconnectListeners.add(listener);
+    return () => this.reconnectListeners.delete(listener);
   }
 
   /**

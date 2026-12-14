@@ -259,6 +259,7 @@ export class AttachedDaemonClient {
   private readonly verifyWindowsPipeOwner?: (pipePath: string, expectedSid: string) => Promise<void>;
   private readonly broadcastListeners = new Set<(ev: DaemonIpcEvent) => void>();
   private unsubscribeIpc: (() => void) | null = null;
+  private unsubscribeReconnect: (() => void) | null = null;
   private subscribed = false;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
@@ -347,13 +348,7 @@ export class AttachedDaemonClient {
       await this.ipc.connect();
 
       if (this.verifyHandshake) {
-        const helloReq: DaemonHelloRequest = {
-          clientName: this.clientName,
-          protocolVersion: this.protocolVersion,
-          appVersion: this.appVersion,
-          buildHash: this.buildHash,
-          capabilities: this.capabilities,
-        };
+        const helloReq = this.helloRequest();
         try {
           const rawHello = await this.ipc.call<unknown>(
             "daemon.hello",
@@ -428,11 +423,49 @@ export class AttachedDaemonClient {
         this.subscribed = true;
       }
 
+      this.unsubscribeReconnect ??= this.ipc.onReconnect(() => {
+        void this.restoreConnectionState();
+      });
+
       return rawHealth;
     } catch (error) {
       await this.detach().catch(() => undefined);
       throw error;
     }
+  }
+
+  private helloRequest(): DaemonHelloRequest {
+    return {
+      clientName: this.clientName,
+      protocolVersion: this.protocolVersion,
+      appVersion: this.appVersion,
+      buildHash: this.buildHash,
+      capabilities: this.capabilities,
+    };
+  }
+
+  /**
+   * The link dropped and a call opened a new connection. The daemon kept this desktop's
+   * capabilities (by which permission cards and page reads find it) and its event subscription
+   * with the old connection, so both are set up again on this one. Otherwise every broadcast,
+   * and every question meant for the desktop, would be lost for the rest of the app's life.
+   */
+  private async restoreConnectionState(): Promise<void> {
+    if (this.detached) return;
+    if (this.verifyHandshake) {
+      try {
+        const rawHello = await this.ipc.call<unknown>(
+          "daemon.hello",
+          this.helloRequest() as unknown as Record<string, unknown>,
+        );
+        if (isValidHelloPayload(rawHello)) this.cachedHello = rawHello;
+      } catch {
+        // A daemon without daemon.hello, or the link dropped again: the subscription still goes.
+      }
+    }
+    if (this.detached || !this.subscribed) return;
+    // Should this connection drop too, the next one runs this again.
+    await this.ipc.call("events.subscribe").catch(() => undefined);
   }
 
   /** Performs or refreshes the `daemon.hello` protocol/version/build-hash handshake. */
@@ -782,6 +815,8 @@ export class AttachedDaemonClient {
     }
     this.unsubscribeIpc?.();
     this.unsubscribeIpc = null;
+    this.unsubscribeReconnect?.();
+    this.unsubscribeReconnect = null;
     this.broadcastListeners.clear();
     await this.ipc.close().catch(() => undefined);
   }
