@@ -4,6 +4,7 @@
  * used up its time, so she can answer with what she has.
  */
 
+import { isQueueTaskId } from "./queueTaskId.ts";
 import { withoutUnseen } from "./unseen.ts";
 
 export type TurnBudgetKind = "spoken" | "typed" | "event" | "away";
@@ -127,7 +128,7 @@ export function budgetKindOf(m: {
   away?: boolean;
   taskId?: string;
 }): TurnBudgetKind | null {
-  if (m.taskId?.startsWith("queue:")) return null;
+  if (isQueueTaskId(m.taskId)) return null;
   if (m.away) return "away";
   if (m.event && !m.correction) return "event";
   return m.spoken ? "spoken" : "typed";

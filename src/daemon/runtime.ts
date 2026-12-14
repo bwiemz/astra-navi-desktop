@@ -36,6 +36,7 @@ import {
   hasSavedUserDataFromSignals,
   shouldPromptRecoveryKey,
 } from "../core/keyRecovery.ts";
+import { isQueueTaskId } from "../core/queueTaskId.ts";
 import { ResourceGovernor } from "../core/resourceGovernor.ts";
 import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { maskConfigSecrets } from "../core/configSecrets.ts";
@@ -5074,7 +5075,7 @@ export class AstraDaemon {
       try {
         // His words go to the brain, so a "make that fifteen" after them is not about her timer. A
         // queued job's turn (`queue`, `queue:<id>`) is one the queue started, not his words now.
-        if (!dryRun && !/^queue(?::|$)/.test(taskId)) this.fastFollowUps?.clear();
+        if (!dryRun && !isQueueTaskId(taskId)) this.fastFollowUps?.clear();
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
           ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
