@@ -54,6 +54,7 @@ import type { ServerFingerprint } from "../core/selfRepair/serverFingerprint.ts"
 import type { ErrorClass, FailureSignature } from "../core/selfRepair/signature.ts";
 import {
   RepairSupervisor,
+  TOO_SLOW_NOTE,
   WORKS_NOW_NOTE,
   type RepairHint,
   type RepairHintSink,
@@ -233,8 +234,9 @@ function brokenNow(jobs: readonly RepairJob[], keys: readonly string[], now: num
     if (newest === undefined) return false;
     if (newest.outcome === null) return true;
     if (newest.outcome !== "gave_up" && newest.outcome !== "cancelled") return false;
-    // A job that ended because the part read well again (NB3) found nothing broken.
-    if (newest.detail === WORKS_NOW_NOTE) return false;
+    // A job that ended because the part read well again (NB3) found nothing broken, and nor did
+    // one that stood down because her brain is slow on this processor, not broken (G25).
+    if (newest.detail === WORKS_NOW_NOTE || newest.detail === TOO_SLOW_NOTE) return false;
     return now - (newest.endedAt ?? newest.startedAt) < STILL_BROKEN_MS;
   });
 }

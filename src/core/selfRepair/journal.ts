@@ -99,6 +99,7 @@ const errorClassSchema = z.enum([
   "oom",
   "load",
   "programming",
+  "too-slow",
   "other",
 ]);
 const hostSchema = z.enum(["daemon", "desktop"]);
@@ -489,6 +490,9 @@ export class RepairJournal {
   ): Promise<Map<string, { verified: number; failedInARow: number }>> {
     const wanted = signatureKey(sig);
     const stats = new Map<string, { verified: number; failedInARow: number }>();
+    // A brain too slow on this processor is no fault any fix mends (G25): nothing it went through
+    // may become the first fix tried for it.
+    if (sig.errorClass === "too-slow") return stats;
     for (const job of fold(await this.read()).jobs) {
       if (signatureKey(job.signature) !== wanted) continue;
       for (const attempt of job.attempts) {

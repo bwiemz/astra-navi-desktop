@@ -11,6 +11,7 @@ export type ErrorClass =
   | "oom"
   | "load"
   | "programming"
+  | "too-slow"
   | "other";
 
 export type FailureSignature = { target: string; errorClass: ErrorClass };
@@ -58,6 +59,8 @@ function isProgrammingError(error: unknown): boolean {
 
 export function classifyError(error: unknown): ErrorClass {
   if (error instanceof PinnedDigestMismatchError) return "digest";
+  // Its words say "timed out" too, but a server that is only slow is not broken (G25).
+  if (brainTooSlow(error)) return "too-slow";
   // The card is busy just now (a game, his editor): like an out-of-memory, not breakage.
   if (brainNeedsGraphicsCard(error) === "gpu-busy") return "oom";
   // node-llama-cpp's InsufficientMemoryError sets no `name`, so read the constructor.
@@ -89,6 +92,23 @@ export function classifyError(error: unknown): ErrorClass {
 export function isOfflineRefusal(error: unknown): boolean {
   const name = (error as { name?: unknown } | null | undefined)?.name;
   return name === "OfflineModeIsEnabled" || /\bOfflineModeIsEnabled\b/.test(errorMessage(error));
+}
+
+/** How a too-slow brain's message begins (`BRAIN_TOO_SLOW_PREFIX` in llamaStreamDeadline.ts). */
+const TOO_SLOW_PREFIX = "Her brain reads too slowly on this processor";
+
+/**
+ * True when a request to her brain's server reached its firm end while the server was still
+ * reading or writing (`BrainTooSlowError`, matched by name so nothing is imported; G25): on the
+ * processor alone it reads her request too slowly to answer in time. A restart only passes the
+ * short check and leaves the next turn as slow, so it is never repaired. A copy that lost its name
+ * (the daemon's socket keeps only the message) is known by how its message begins.
+ */
+export function brainTooSlow(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { name, message } = error as { name?: unknown; message?: unknown };
+  if (name === "BrainTooSlowError") return true;
+  return typeof message === "string" && message.startsWith(TOO_SLOW_PREFIX);
 }
 
 /** Why her brain's load was refused before it began; see `brainNeedsGraphicsCard`. */

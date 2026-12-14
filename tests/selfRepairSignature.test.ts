@@ -6,6 +6,7 @@ import { partLabel, partPhrase, targetKey, toolPhrase } from "../src/core/selfRe
 import type { TargetId } from "../src/core/selfRepair/labels.ts";
 import {
   brainNeedsGraphicsCard,
+  brainTooSlow,
   classifyError,
   isOfflineRefusal,
   isPackagedRoot,
@@ -327,5 +328,40 @@ describe("RepairChangedEvent", () => {
     const only: StringKeys = "jobId";
     expect(only).toBe("jobId");
     expect(e.jobId).toBe("j1");
+  });
+});
+
+/** As `BrainTooSlowError` (llamaStreamDeadline.ts, on main) words it; matched without importing it. */
+const TOO_SLOW =
+  "Her brain reads too slowly on this processor to answer within 10 minutes, so the request timed out.";
+
+describe("a brain too slow on this processor (G25)", () => {
+  it("is its own class, by name or by how its message begins, though its words say timed out", () => {
+    const named = Object.assign(new Error(TOO_SLOW), { name: "BrainTooSlowError" });
+    expect(brainTooSlow(named)).toBe(true);
+    expect(classifyError(named)).toBe("too-slow");
+    // As the daemon's socket carries it, or a structured clone: the message alone.
+    expect(classifyError(new Error(TOO_SLOW))).toBe("too-slow");
+    expect(classifyError(structuredClone(named))).toBe("too-slow");
+    // Named so, whatever its words.
+    expect(classifyError(Object.assign(new Error("slow"), { name: "BrainTooSlowError" }))).toBe(
+      "too-slow",
+    );
+  });
+
+  it("leaves a stalled server, and every other timeout, a timeout", () => {
+    const stalled = Object.assign(
+      new Error(
+        "Her brain stopped while reading the request: no progress for 60 seconds, so the request timed out.",
+      ),
+      { name: "BrainStalledError", code: "ETIMEDOUT" },
+    );
+    expect(brainTooSlow(stalled)).toBe(false);
+    expect(classifyError(stalled)).toBe("timeout");
+    expect(classifyError(new Error("The operation was aborted due to timeout"))).toBe("timeout");
+    // Only at the start: a message that quotes the words further in is not this error.
+    expect(classifyError(new Error(`llama-server said: ${TOO_SLOW}`))).toBe("timeout");
+    expect(brainTooSlow(null)).toBe(false);
+    expect(brainTooSlow(TOO_SLOW)).toBe(false);
   });
 });
