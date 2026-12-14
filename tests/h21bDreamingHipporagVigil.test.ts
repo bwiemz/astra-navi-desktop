@@ -549,6 +549,54 @@ describe("H2.1b HippoRAG-2 Passage-Anchored Dual-Node PPR & NO_VERIFIED_RECORD F
     expect(ungroundedSearch.verifiedRecordStatus).toBe("NO_VERIFIED_RECORD");
     expect(ungroundedSearch.statusMarker).toBe(MEMORY_STATUS_NO_VERIFIED_RECORD);
 
+    // Regression #383.1: Flat low-margin semantic noise on an entity-anchored store MUST STILL
+    // abstain (`low_semantic_margin_off_topic`) and NEVER manufacture synthetic PPR graph hits!
+    const flatNoiseEmbedder: Embedder = {
+      async embed(texts: string[]): Promise<Float32Array[]> {
+        return texts.map((text, idx) => {
+          const vec = new Float32Array(8);
+          vec[0] = 0.915;
+          let h = 2166136261 ^ idx;
+          for (let i = 0; i < text.length; i += 1) {
+            h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+          }
+          const slot = 1 + ((h >>> 0) % 7);
+          vec[slot] = 0.403;
+          const norm = Math.hypot(...vec) || 1;
+          for (let i = 0; i < vec.length; i += 1) vec[i] = (vec[i] ?? 0) / norm;
+          return vec;
+        });
+      },
+    };
+    const flatRecall = new Recall(memory, flatNoiseEmbedder);
+    const flatOffTopic = await flatRecall.hybridSearch(
+      "explain quantum chromodynamics confinement",
+    );
+    expect(flatOffTopic.abstained).toBe(true);
+    expect(flatOffTopic.abstentionReason).toBe("low_semantic_margin_off_topic");
+    expect(flatOffTopic.results).toEqual([]);
+
+    // Regression #383.2: Audit query (`includeQuarantined: true`) MUST NOT allow clean-only PPR
+    // boosts to evict explicitly requested quarantined matches via `best - windowSpread`!
+    const { memory: mQuarantinedAudit } = await memory.save({
+      kind: "fact",
+      text: "Project Helios quarantined audit note for Kestrel.",
+      provenanceClass: "owner_direct",
+    });
+    await memory.quarantine(mQuarantinedAudit.id, "audit test quarantine");
+    const offlineEmbedder: Embedder = {
+      async embed(): Promise<Float32Array[]> {
+        throw new Error("offline");
+      },
+    };
+    const auditRecall = new Recall(memory, offlineEmbedder, db);
+    const auditOut = await auditRecall.hybridSearch("Kestrel", {
+      allowLexicalFallback: true,
+      includeQuarantined: true,
+      limit: 10,
+    });
+    expect(auditOut.results.some((r) => r.memory.id === mQuarantinedAudit.id)).toBe(true);
+
     // Direct runHippoRagPpr unit check with empty graph
     const emptyPpr = runHippoRagPpr("anything", [], []);
     expect(emptyPpr.verifiedRecordStatus).toBe("NO_VERIFIED_RECORD");

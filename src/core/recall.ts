@@ -749,7 +749,24 @@ export class Recall {
     }
 
     // Channel 3: 1-to-2-hop entity-graph expansion + HippoRAG-2 Passage-Anchored Dual-Node PPR.
-    const seedEntities = this.collectSeedEntities(query, pool, directSeeds, options);
+    const isAuditQuery =
+      options.includeInvalidated === true ||
+      options.includeQuarantined === true ||
+      options.includeOutsideTainted === true;
+    const semValuesDesc = [...semanticScores.values()].sort((a, b) => b - a);
+    const topSem = semValuesDesc[0] ?? 0;
+    const medianSem = semValuesDesc[Math.floor(semValuesDesc.length / 2)] ?? 0;
+    const isFlatSemanticNoise =
+      semanticAvailable &&
+      lexicalScores.size === 0 &&
+      trigramScores.size === 0 &&
+      pool.length >= 3 &&
+      semValuesDesc.length >= 2 &&
+      topSem < 0.855 &&
+      topSem - medianSem < 0.025;
+
+    const effectiveDirectSeeds = isFlatSemanticNoise ? new Set<string>() : directSeeds;
+    const seedEntities = this.collectSeedEntities(query, pool, effectiveDirectSeeds, options);
     const expansion = this.store.expandEntityGraph(seedEntities, {
       maxHops: options.maxHops ?? 2,
       asOf: options.asOf,
@@ -763,33 +780,53 @@ export class Recall {
     const activeEdgesForPpr = this.store.getEdges({
       asOf: options.asOf,
       namespace: options.namespace,
-      includeInvalidated: options.includeInvalidated,
-      includeQuarantined: options.includeQuarantined,
-      includeOutsideTainted: options.includeOutsideTainted,
+      includeInvalidated: false,
+      includeQuarantined: false,
+      includeOutsideTainted: false,
     });
-    const passageSeedWeights = new Map<string, number>();
-    for (const id of directSeeds) {
-      const semW = semanticScores.get(id) ?? 0;
-      const lexW = lexicalScores.get(id) ?? 0;
-      const w = Math.max(semW, lexW);
-      if (w > 0) passageSeedWeights.set(id, w);
-    }
-    const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, options.episodes ?? [], {
-      extraSeedEntities: seedEntities,
-      passageSeedWeights,
-      limit: Math.max(limit * 3, 12),
-      ...(options.pprVerifiedFloor !== undefined
-        ? { verifiedFloor: options.pprVerifiedFloor }
-        : {}),
-    });
+    const hasEntityGraphStructure =
+      activeEdgesForPpr.length > 0 ||
+      pool.some((m) => Boolean(m.subject || m.value || m.field || m.tags.length > 0));
+    let pprTopScore = 0;
     let pprContributed = false;
-    for (const pprHit of ppr.hits) {
-      if (pprHit.sourceType !== "memory" || !poolIds.has(pprHit.sourceId)) continue;
-      const prev = graphByFact.get(pprHit.sourceId);
-      const pprWeight = Number((0.45 + 0.55 * pprHit.normalizedScore).toFixed(4));
-      if (!prev || pprWeight > prev.weight) {
-        graphByFact.set(pprHit.sourceId, { hops: pprHit.hops, weight: pprWeight });
-        pprContributed = true;
+    // Run HippoRAG-2 dual-node PPR only when genuine entity-graph anchors exist, outside
+    // audit-flag queries (where PPR excludes quarantined/tainted/invalidated records and
+    // would asymmetrically evict explicitly audited hits via `best - windowSpread`), and
+    // never on flat low-margin semantic noise (which must reach the abstention gate).
+    if (!isAuditQuery && !isFlatSemanticNoise && hasEntityGraphStructure) {
+      const passageSeedWeights = new Map<string, number>();
+      for (const id of effectiveDirectSeeds) {
+        const semW = semanticScores.get(id) ?? 0;
+        const lexW = lexicalScores.get(id) ?? 0;
+        const triW = trigramScores.get(id) ?? 0;
+        const w = Math.max(semW, lexW, triW);
+        if (w > 0) passageSeedWeights.set(id, w);
+      }
+      const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, options.episodes ?? [], {
+        extraSeedEntities: seedEntities,
+        passageSeedWeights,
+        limit: Math.max(limit * 3, 12),
+        ...(options.pprVerifiedFloor !== undefined
+          ? { verifiedFloor: options.pprVerifiedFloor }
+          : {}),
+      });
+      pprTopScore = ppr.topScore;
+      if (ppr.seedEntities.length > 0) {
+        for (const pprHit of ppr.hits) {
+          if (
+            pprHit.sourceType !== "memory" ||
+            !poolIds.has(pprHit.sourceId) ||
+            pprHit.anchoredEntities.length === 0
+          ) {
+            continue;
+          }
+          const prev = graphByFact.get(pprHit.sourceId);
+          const pprWeight = Number((0.45 + 0.55 * pprHit.normalizedScore).toFixed(4));
+          if (!prev || pprWeight > prev.weight) {
+            graphByFact.set(pprHit.sourceId, { hops: pprHit.hops, weight: pprWeight });
+            pprContributed = true;
+          }
+        }
       }
     }
     if (graphByFact.size > 0) channelsUsed.push("entity_graph");
@@ -861,7 +898,7 @@ export class Recall {
         filteredOutCount,
         verifiedRecordStatus: "NO_VERIFIED_RECORD",
         statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
-        pprTopScore: ppr.topScore,
+        pprTopScore,
       };
     }
 
@@ -882,7 +919,7 @@ export class Recall {
       filteredOutCount,
       verifiedRecordStatus: abstained ? "NO_VERIFIED_RECORD" : "VERIFIED_RECORD",
       statusMarker: abstained ? MEMORY_STATUS_NO_VERIFIED_RECORD : null,
-      pprTopScore: ppr.topScore,
+      pprTopScore,
     };
   }
 
