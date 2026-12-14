@@ -15,10 +15,34 @@ export type ErrorClass =
 
 export type FailureSignature = { target: string; errorClass: ErrorClass };
 
-function errorCode(error: unknown): string | undefined {
+function ownCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null) return undefined;
   const { code } = error as { code?: unknown };
   return typeof code === "string" ? code : undefined;
+}
+
+/**
+ * The error's own code, else its cause's: Node's fetch fails as `TypeError: fetch failed` and puts
+ * the socket's code (`ECONNREFUSED`, `UND_ERR_CONNECT_TIMEOUT`, …) on `cause`, as a managed
+ * llama-server that has gone away does.
+ */
+function errorCode(error: unknown): string | undefined {
+  const own = ownCode(error);
+  if (own !== undefined || typeof error !== "object" || error === null) return own;
+  return ownCode((error as { cause?: unknown }).cause);
+}
+
+/** Codes that mean the other side did not answer in time. */
+const TIMEOUT_CODES: ReadonlySet<string> = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+/** Node's fetch not reaching its server: a TypeError, but never a fault in her code. */
+function isFetchFailure(error: unknown): boolean {
+  return error instanceof TypeError && error.message === "fetch failed";
 }
 
 function errorMessage(error: unknown): string {
@@ -48,7 +72,8 @@ export function classifyError(error: unknown): ErrorClass {
   const code = errorCode(error);
   if (code === "ENOENT") return "enoent";
   if (code === "ECONNREFUSED") return "econnrefused";
-  if (code === "ETIMEDOUT") return "timeout";
+  if (code !== undefined && TIMEOUT_CODES.has(code)) return "timeout";
+  if (isFetchFailure(error)) return "other";
   if (isProgrammingError(error)) return "programming";
   if (/\(exit \d+\)|\bexited\b|exit code/i.test(message)) return "exit";
   if (/timed out|timeout/i.test(message)) return "timeout";
@@ -124,7 +149,7 @@ export function ownCodeFrame(
   srcRoot: string,
   packaged = isPackagedRoot(srcRoot),
 ): string | null {
-  if (packaged || !isProgrammingError(error)) return null;
+  if (packaged || !isProgrammingError(error) || isFetchFailure(error)) return null;
   const stack = (error as Error).stack;
   if (typeof stack !== "string") return null;
   let root = srcRoot.replaceAll("\\", "/");
