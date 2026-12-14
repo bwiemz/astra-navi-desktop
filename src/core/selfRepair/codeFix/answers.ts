@@ -49,6 +49,18 @@ const BANNED_IDENTIFIERS: ReadonlySet<string> = new Set([
   "eval",
   "Function",
   "createRequire",
+  "process",
+  "globalThis",
+  "global",
+  "Reflect",
+  "constructor",
+  "getBuiltinModule",
+  "binding",
+  "dlopen",
+  "fetch",
+  "WebSocket",
+  "XMLHttpRequest",
+  "EventSource",
 ]);
 /** vitest calls that take a module specifier as their first argument. */
 const VI_MODULE_FNS: ReadonlySet<string> = new Set([
@@ -56,6 +68,8 @@ const VI_MODULE_FNS: ReadonlySet<string> = new Set([
   "doMock",
   "importActual",
   "importMock",
+  "unmock",
+  "doUnmock",
 ]);
 const TEST_OBJECTS: ReadonlySet<string> = new Set(["it", "test", "describe", "suite", "vi"]);
 
@@ -88,10 +102,26 @@ export function checkTestText(text: string, ts: TsApi): string[] {
     }
   };
   let hasTest = false;
+  const isViMember = (n: tsTypes.Node): n is tsTypes.PropertyAccessExpression =>
+    ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "vi";
 
   const visit = (node: tsTypes.Node): void => {
-    if (ts.isImportDeclaration(node)) checkSpec(node.moduleSpecifier, "an import");
-    else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined) {
+    if (ts.isImportDeclaration(node)) {
+      checkSpec(node.moduleSpecifier, "an import");
+      const clause = node.importClause;
+      if (ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "vitest") {
+        const bindings = clause?.namedBindings;
+        if (
+          clause?.name !== undefined ||
+          (bindings !== undefined && ts.isNamespaceImport(bindings)) ||
+          (bindings !== undefined &&
+            ts.isNamedImports(bindings) &&
+            bindings.elements.some((e) => e.propertyName !== undefined))
+        ) {
+          reasons.add("The test imports vitest as a default, a namespace or under another name.");
+        }
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined) {
       checkSpec(node.moduleSpecifier, "a re-export");
     } else if (ts.isImportEqualsDeclaration(node)) {
       reasons.add("The test uses import = require.");
@@ -100,11 +130,15 @@ export function checkTestText(text: string, ts: TsApi): string[] {
       checkSpec(arg, "an import type");
     } else if (ts.isCallExpression(node)) {
       const callee = node.expression;
-      if (callee.kind === ts.SyntaxKind.ImportKeyword)
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
         checkSpec(node.arguments[0], "a dynamic import");
-      else if (ts.isIdentifier(callee) && (callee.text === "it" || callee.text === "test"))
+        const first = node.arguments[0];
+        if (first !== undefined && ts.isStringLiteral(first) && first.text === "vitest") {
+          reasons.add("The test imports vitest dynamically.");
+        }
+      } else if (ts.isIdentifier(callee) && (callee.text === "it" || callee.text === "test"))
         hasTest = true;
-      else if (ts.isPropertyAccessExpression(callee) && VI_MODULE_FNS.has(callee.name.text)) {
+      else if (isViMember(callee) && VI_MODULE_FNS.has(callee.name.text)) {
         checkSpec(node.arguments[0], `a call to ${callee.name.text}`);
       }
     } else if (ts.isMetaProperty(node)) {
@@ -123,15 +157,25 @@ export function checkTestText(text: string, ts: TsApi): string[] {
 
     if (ts.isIdentifier(node)) {
       if (BANNED_IDENTIFIERS.has(node.text)) reasons.add(`The test uses ${node.text}.`);
-      if (VI_MODULE_FNS.has(node.text)) {
-        const parent = node.parent;
-        const direct =
-          ts.isPropertyAccessExpression(parent) &&
-          parent.name === node &&
-          ts.isCallExpression(parent.parent) &&
-          parent.parent.expression === parent;
-        if (!direct) reasons.add(`The test uses ${node.text} other than as a direct call.`);
+      const parent = node.parent;
+      if (node.text === "vi") {
+        const isImportName = ts.isImportSpecifier(parent);
+        const isObject = ts.isPropertyAccessExpression(parent) && parent.expression === node;
+        const isMemberName = ts.isPropertyAccessExpression(parent) && parent.name === node;
+        if (!isImportName && !isObject && !isMemberName) {
+          reasons.add("The test uses vi other than as vi.name.");
+        }
       }
+      if (isViMember(parent) && parent.name === node && VI_MODULE_FNS.has(node.text)) {
+        const direct = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+        if (!direct) reasons.add(`The test uses vi.${node.text} other than as a direct call.`);
+      }
+    }
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      (VI_MODULE_FNS.has(node.text) || BANNED_IDENTIFIERS.has(node.text))
+    ) {
+      reasons.add(`The test has the text "${node.text}" in a string.`);
     }
     if (
       (ts.isIdentifier(node) ||

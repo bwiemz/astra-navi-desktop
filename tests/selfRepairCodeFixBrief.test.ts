@@ -130,6 +130,30 @@ describe("buildBrief", () => {
     ).toContain("## Error\nError");
   });
 
+  it("buildBrief names every NAME shape only when the function's source has it", () => {
+    put("src/core/calc.ts", CALC);
+    const brief = (m: string): string => buildBrief(fault({ message: m }), dir, ts);
+    expect(brief("INJECTED is not a function")).not.toContain("INJECTED");
+    expect(brief("INJECTED is not a function")).toContain("<name> is not a function");
+    expect(brief("INJECTED is not defined")).toContain("<name> is not defined");
+    expect(brief("INJECTED is not iterable")).toContain("<name> is not iterable");
+    expect(brief("area is not a function")).toContain("area is not a function");
+  });
+
+  it("buildBrief drops a frame whose file is missing and caps callers at five", () => {
+    put("src/core/calc.ts", CALC);
+    const callers: string[] = ["src/core/missing.ts:1"];
+    for (let i = 0; i < 6; i++) {
+      put(`src/core/k${i}.ts`, `export function k${i}() {\n  return 1;\n}\n`);
+      callers.push(`src/core/k${i}.ts:2`);
+    }
+    const brief = buildBrief(fault({ callers }), dir, ts);
+    expect(brief).not.toContain("missing.ts");
+    expect(brief).toContain("k3.ts");
+    expect(brief).not.toContain("k5.ts");
+    expect(buildBrief(fault({ topFrame: "src/core/nope.ts:1" }), dir, ts)).not.toContain("nope.ts");
+  });
+
   it("buildBrief keeps a message key only when the crashing function's source has it", () => {
     put("src/core/calc.ts", CALC);
     const key = (k: string): string =>
@@ -261,6 +285,52 @@ it("works", () => { expect(area({ w: 1 })).toBe(2); });
     for (const [name, code] of Object.entries(refused)) {
       expect(checkTestText(`${good}\n${code}`, ts).length, name).toBeGreaterThan(0);
     }
+  });
+
+  it("checkTestText refuses vi and runtime-escape bypasses and allows ordinary mock use", () => {
+    const refused: Record<string, string> = {
+      "vi[importActual]": 'const cp = await vi["importActual"]("node:child_process");',
+      "vi[mock]": 'vi["mock"]("lodash");',
+      "destructured computed": 'const { ["importActual"]: ia } = vi;',
+      "Reflect.get": 'const ia = Reflect.get(vi, "importActual");',
+      "renamed vi": 'import { vi as w } from "vitest";\nw["import" + "Actual"]("x");',
+      namespace: 'import * as V from "vitest";\nV.vi.fn();',
+      "default import": 'import d from "vitest";',
+      "dynamic vitest": 'const v = await import("vitest");',
+      "alias vi": "const w = vi;",
+      "pass vi": "foo(vi);",
+      "vi.mock not called": "const m = vi.mock;",
+      "process.getBuiltinModule": 'process.getBuiltinModule("node:child_process");',
+      "process.binding": 'process.binding("spawn_sync");',
+      constructor: '(() => {}).constructor("return process")();',
+      getPrototypeOf: "const F = Object.getPrototypeOf(async function () {}).constructor;",
+      "globalThis eval": 'globalThis["eval"]("1");',
+      global: "global.x = 1;",
+      fetch: 'await fetch("http://x");',
+      WebSocket: 'new WebSocket("ws://x");',
+      XMLHttpRequest: "new XMLHttpRequest();",
+      EventSource: 'new EventSource("http://x");',
+      dlopen: "process.dlopen();",
+    };
+    for (const [name, code] of Object.entries(refused)) {
+      expect(checkTestText(`${good}\n${code}`, ts).length, name).toBeGreaterThan(0);
+    }
+    const allowed = [
+      "const f = vi.fn();\nf();\nexpect(f.mock.calls.length).toBe(1);",
+      "const spy = { mock: { results: [] } };\nexpect(spy.mock.results).toEqual([]);",
+      'it.each([1, 2])("n %i", (n) => { expect(n).toBeGreaterThan(0); });',
+      'vi.mock("../../src/x.ts");',
+      "const arr = [1];\nconst i = 0;\nexpect(arr[i]).toBe(1);",
+    ];
+    for (const code of allowed) {
+      expect(checkTestText(`${good}\n${code}`, ts), code).toEqual([]);
+    }
+    expect(
+      checkTestText(
+        'import { vi, expect } from "vitest";\nit("a", () => { expect(vi.fn()).toBeDefined(); });',
+        ts,
+      ),
+    ).toEqual([]);
   });
 
   it("TEST_ANSWER_SCHEMA and EDITS_ANSWER_SCHEMA match their zod schemas", () => {
