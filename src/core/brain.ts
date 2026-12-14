@@ -92,7 +92,7 @@ import {
 } from "./sentinelFabricSeam.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
-import { compact, EARLIER_MARK, historyText, trimOldResults, withoutTails } from "./compaction.ts";
+import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import {
@@ -607,6 +607,12 @@ interface QueuedMessage {
   seq?: number;
 }
 
+/** What he said in one of his own turns, and the turn it was (`turnsBegun` then). */
+interface OwnerWordsEntry {
+  words: string;
+  turn: number;
+}
+
 /**
  * Every restriction what a conversation read puts on a turn, as `newConversation` clears
  * them: kept with a background job "carry on" starts, which may run after a new one began.
@@ -833,16 +839,6 @@ const savedTasksAreNotNotes = (tasks: readonly { toolName: string; name: string 
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
-/** What the app puts after his message, each on a line of its own after a blank one: not his words. */
-const OWNER_TAIL_MARKS: readonly string[] = [
-  CLOCK_MARK,
-  SCREEN_MARK,
-  NOTES_MARK,
-  RAPPORT_MARK,
-  TONE_MARK,
-  CONTEXT_PULSE_MARK,
-  FORM_MARK,
-];
 const SHORT_TURN_CHITCHAT_RE =
   /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|alright|cheers)[\s!?.…,]*$/i;
 /** How long a reply may be held up waiting for her notes to be found. */
@@ -1264,8 +1260,17 @@ export class Brain {
   private makingRoom: AbortController | null = null;
   /** How much of the reply had been written when her last tool call in it began. */
   private saidBeforeLastTool = 0;
-  /** What he has said in this conversation, oldest first, for telling his words from her reading. */
-  private ownerWordsThisConversation: string[] = [];
+  /**
+   * What he has said in this conversation, oldest first, for telling his words from her reading:
+   * each with the turn it was said in (`turnsBegun` then).
+   */
+  private ownerWordsThisConversation: OwnerWordsEntry[] = [];
+  /**
+   * What the latest turn added to `ownerWordsThisConversation` (null for an event, or a turn of
+   * his that added nothing), so taking the turn back takes it out: set as the turn begins, so a
+   * turn he stopped is taken back as well as one that finished.
+   */
+  private lastTurnOwnWords: OwnerWordsEntry | null = null;
   /**
    * His own words in the request being answered, kept through her second goes at it (which are
    * `correction` turns); "" for an event or a clip of audio. What `repair_part` acts on (G24):
@@ -1395,8 +1400,6 @@ export class Brain {
   private turnProbeClient: LlamaHiddenStateProbeClient | null = null;
   private activeTurnLeavesMachine = false;
   private currentTurnMessageText = "";
-  /** The turn's message when it is his, not an event the ship sent: "" otherwise. */
-  private currentTurnOwnerText = "";
   /** What each tool answered this turn, with the tool's name (#165's memory-write evidence). */
   private readonly turnEphemeralToolOutputs: { tool: string; text: string }[] = [];
   private lastTurnReceipts: VerifiedToolReceipt[] = [];
@@ -1746,20 +1749,19 @@ export class Brain {
   }
 
   /**
-   * His own words in the turn, which alone can ask her to remember: his message, unless the
-   * ship sent it, and his last three before it. Events and summaries are left out, and so is
-   * what the app put after each message (the time, the screen, her notes, the rapport line).
+   * His own words in the turn, which alone can ask her to remember: what he said in this turn
+   * and the three before it, as `ownWords` counted it at each turn's start, and the words of the
+   * request this turn carries on, however far back the list holds them. That leaves out events,
+   * voice heard only as audio, a queued job he did not type, an element he pointed at and a
+   * file's text, and everything the app puts beside a message.
    */
   private turnOwnerWords(): string {
-    const parts: string[] = [];
-    if (this.currentTurnOwnerText.trim()) parts.push(this.currentTurnOwnerText);
-    for (const item of this.recentUserItems()) {
-      const head = item.text.trimStart();
-      if (head.startsWith(EVENT_MARK) || head.startsWith(EARLIER_MARK)) continue;
-      const own = withoutTails(item.text, OWNER_TAIL_MARKS);
-      if (own.trim()) parts.push(own);
-    }
-    return parts.join("\n");
+    const words = this.ownerWordsThisConversation
+      .filter((entry) => entry.turn > this.turnsBegun - 4)
+      .map((entry) => entry.words);
+    const request = this.requestOwnWords;
+    if (request.length > 0 && !words.includes(request)) words.push(request);
+    return words.join("\n");
   }
 
   /**
@@ -2476,6 +2478,16 @@ export class Brain {
     }
     await this.deps.companionState?.rollbackLastTurn(record?.turnId);
     await this.deps.openLoops?.rollbackLastTurn(record?.turnId);
+    // What he said in the turn taken back is no longer his words to her.
+    const taken = this.lastTurnOwnWords;
+    if (taken) {
+      this.ownerWordsThisConversation = this.ownerWordsThisConversation.filter(
+        (entry) => entry !== taken,
+      );
+    }
+    this.lastTurnOwnWords = null;
+    // A second go of the request taken back, still waiting, carries no words of his.
+    this.requestOwnWords = "";
     this.lastTurnRecord = null;
     this.saidBefore = undefined;
     return { removed: true, userText, forgottenMemories };
@@ -2621,6 +2633,7 @@ export class Brain {
     this.pickedMcpLastTurn = [];
     this.saidBefore = undefined;
     this.ownerWordsThisConversation = [];
+    this.lastTurnOwnWords = null;
     if (keptTaints.length === 0) {
       this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
     }
@@ -2669,6 +2682,7 @@ export class Brain {
     this.exchangeTaints = [];
     this.saidBefore = undefined;
     this.ownerWordsThisConversation = [];
+    this.lastTurnOwnWords = null;
     this.lastTurnRecord = null;
     // An offer belongs to the conversation it was made in.
     this.pendingOffer = null;
@@ -3219,22 +3233,32 @@ export class Brain {
       !message.emptyRetry &&
       !message.omniAudio;
     let ownWords = "";
+    let ownWordsEntry: OwnerWordsEntry | null = null;
     if (ownTurn) {
       // A queued background job's text counts as his only when the code that queued it says he
       // typed it, or a job "carry on" started brings his words along: kept here, never taken
       // from the message, they count even after a new conversation has forgotten them; once is enough.
       const queued = isQueuedTurn(message);
       ownWords = queued ? this.queuedWordsOf(message) : ownerWordsOf(message.text);
-      if (ownWords.length > 0 && !(queued && this.ownerWordsThisConversation.includes(ownWords))) {
-        this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, ownWords].slice(
+      if (
+        ownWords.length > 0 &&
+        !(queued && this.ownerWordsThisConversation.some((entry) => entry.words === ownWords))
+      ) {
+        const entry = { words: ownWords, turn: this.turnsBegun };
+        this.ownerWordsThisConversation = [...this.ownerWordsThisConversation, entry].slice(
           -OWNER_MESSAGES_KEPT,
         );
+        ownWordsEntry = entry;
       }
     }
     // Her second goes (a correction, a look done properly, an empty or cut-short reply tried
     // again, a continuation) carry on his request, so his words for it stand; anything else
     // starts a request of its own, which an event or a clip of audio makes without words of his.
-    if (!message.correction) this.requestOwnWords = ownWords;
+    if (!message.correction) {
+      this.requestOwnWords = ownWords;
+      // A dry run's turn is not kept (below): taking back the last turn means the one before it.
+      if (!turnDryRun) this.lastTurnOwnWords = ownWordsEntry;
+    }
     this.toolsDone = 0;
     this.turnRefused = false;
     this.turnReadUnsaved = false;
@@ -3961,9 +3985,6 @@ export class Brain {
 
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
       this.currentTurnMessageText = effectiveMessageText;
-      // An event, or a queued job's task (written by a mission or workflow), is not his typing.
-      this.currentTurnOwnerText =
-        message.event || turnTaskId.startsWith("queue:") ? "" : effectiveMessageText;
       this.turnEphemeralToolOutputs.length = 0;
       this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
       this.turnProbeClient = null;
@@ -5618,7 +5639,6 @@ export class Brain {
       }
     } finally {
       this.currentTurnMessageText = "";
-      this.currentTurnOwnerText = "";
       this.turnEphemeralToolOutputs.length = 0;
       this.turnProbeClient = null;
       // The call the turn started on, and the one it escalated to if any: each that went out
@@ -5651,6 +5671,13 @@ export class Brain {
         } catch {
           // ignore if engine disposed
         }
+      }
+      // What he said in a dry run the conversation does not keep is not kept as his words either.
+      if (turnDryRun && ownWordsEntry !== null) {
+        const dryRunWords = ownWordsEntry;
+        this.ownerWordsThisConversation = this.ownerWordsThisConversation.filter(
+          (entry) => entry !== dryRunWords,
+        );
       }
       // What notifications said was for this reply only. Once it is given, the list and
       // her own retelling of it are taken out of the conversation she holds in mind as
@@ -6885,7 +6912,7 @@ export class Brain {
         deps.config.value.character.userAddress,
       ),
       userAddress: () => deps.config.value.character.userAddress,
-      ownerWords: () => [...this.ownerWordsThisConversation],
+      ownerWords: () => this.ownerWordsThisConversation.map((entry) => entry.words),
       ask: async (request) => {
         const allowed = this.turnAway ? false : await this.askUser(request);
         if (!allowed) this.turnRefused = true;
