@@ -367,6 +367,47 @@ describe("WindowPerchEngine — geometry, clamping, multi-monitor, carry & curso
     expect(hopped.rect.x).toBeGreaterThanOrEqual(LEFT_NEG_DISPLAY.workArea.x);
     expect(hopped.rect.x + hopped.rect.width).toBeLessThanOrEqual(0);
   });
+
+  it("holds still on a step with no time passed, so a seeded stage glides instead of jumping", () => {
+    const input = {
+      activeWindow: {
+        id: "editor",
+        rect: { x: 300, y: 500, width: 1200, height: 700 },
+        maximized: false,
+        displayId: "DP-1",
+      },
+      stageSize: { width: 280, height: 430 },
+      displays: [PRIMARY_DISPLAY],
+      cursor: { x: 100, y: 100 },
+    };
+
+    // Her first placement, with nothing seeded, still goes straight to the target.
+    const fresh = new WindowPerchEngine().step({ ...input, nowMs: 1000, dtSec: 0 });
+    expect(fresh.rect).toEqual(fresh.targetRect);
+    expect(fresh.settled).toBe(true);
+
+    // Seeded where the stage already is (as when perching turns on), a step in the same
+    // millisecond moves nothing: she does not jump onto the title bar.
+    const engine = new WindowPerchEngine();
+    const start = { x: 2000, y: 900, width: 280, height: 430 };
+    engine.seedPosition(start);
+    const held = engine.step({ ...input, nowMs: 1000, dtSec: 0 });
+    expect(held.rect).toEqual(start);
+    expect(held.settled).toBe(false);
+
+    // Time passing moves her part of the way, then all the way.
+    const moved = engine.step({ ...input, nowMs: 1033, dtSec: 0.033 });
+    expect(moved.rect.x).toBeLessThan(start.x);
+    expect(moved.rect.x).toBeGreaterThan(held.targetRect.x);
+    expect(moved.rect.y).toBeLessThan(start.y);
+    expect(moved.rect.y).toBeGreaterThan(held.targetRect.y);
+    let last = moved;
+    for (let i = 2; i <= 40; i += 1) {
+      last = engine.step({ ...input, nowMs: 1000 + i * 33, dtSec: 0.033 });
+    }
+    expect(last.settled).toBe(true);
+    expect(last.rect).toEqual(last.targetRect);
+  });
 });
 
 describe("WindowPerchController — safety gates, privacy exclusions, click-through & shared geometry", () => {
@@ -786,11 +827,23 @@ describe.skipIf(!shouldRunPrivateBus())(
         ].join("; ");
       };
 
-      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142).
+      // 1. Wait until KWin actually moves Astra's stage window onto Kate's title bar (y = 540 - 430 + 32 = 142),
+      // and until she has finished getting there. When perching turns on she may jump straight there or glide
+      // (she glides when the start-up events reach her in different milliseconds, as on a busy runner). Her glide
+      // moves x and y on one spring, and x has farther to go (2260 -> 868 against 960 -> 142), so y reaches the
+      // bar while x is still 3-4 px short. Step 3 measures the drag from the x read here.
       await waitFor(
-        () =>
-          controller.getStatus().state === "perched" &&
-          Math.abs(stageWin().y - (540 - 430 + 32)) <= 2,
+        () => {
+          const target = controller.getTelemetry().targetRect;
+          const stage = stageWin();
+          return (
+            controller.getStatus().state === "perched" &&
+            Math.abs(stage.y - (540 - 430 + 32)) <= 2 &&
+            target !== null &&
+            stage.x === target.x &&
+            stage.y === target.y
+          );
+        },
         4000,
         "initial KWin Wayland perch on Kate",
         kwinState,

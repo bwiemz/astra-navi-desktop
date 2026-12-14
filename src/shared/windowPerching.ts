@@ -867,7 +867,9 @@ export class WindowPerchEngine {
     this.lastWindowId = winId;
     this.lastWindowRect = active ? { ...active.rect } : null;
 
-    if (!this.initialized || input.dtSec <= 0) {
+    // Only a placement with nothing seeded (a new or reset engine) jumps. A step with no time passed
+    // (two events in the same millisecond) falls through to the spring, which holds still at dt <= 0.
+    if (!this.initialized) {
       this.initialized = true;
       this.xState = { value: computed.targetRect.x, velocity: 0 };
       this.yState = { value: computed.targetRect.y, velocity: 0 };
