@@ -67,7 +67,7 @@ default. This plan is now written for that answer: no `codeFixes` config key, an
    - With the mission manager, each try would create an `astra/mission-*` branch in your repository.
    - With this layer, your repository gains a branch only at Apply.
 6. **Dreaming doesn't start while a code fix is working.**
-   - This needs a two-line check in the dreaming runner (`src/daemon/syncConnectorsHandlers.ts`), which belongs to
+   - This needs a two-line check in the dreaming runner (`src/daemon/handlers/syncConnectorsHandlers.ts`), which belongs to
      another session.
    - The check reads a small shared "code fix busy" flag, so `runtime.ts` gains no lines.
    - Task 9 asks that file's owner on the board first.
@@ -77,7 +77,7 @@ default. This plan is now written for that answer: no `codeFixes` config key, an
 ## Global constraints
 
 - Features go to `next`. Branch `feat/self-repair-code`, worktree `.claude/worktrees/self-repair-code`.
-- **`src/daemon/runtime.ts` gains no net lines.** It's at 5,452 of `RUNTIME_MAX_LOC = 5_500`. New daemon logic goes
+- **`src/daemon/runtime.ts` gains no net lines.** It's at 5,455 of `RUNTIME_MAX_LOC = 5_500` (after sync 19). New daemon logic goes
   in `src/core/selfRepair/codeFix/` and `src/daemon/selfRepairSubsystem.ts`.
 - **Where code fixes run:** Linux only (`process.platform === "linux"`), from a git checkout only (D1), and never in a
   packaged build (`isPackagedRoot`).
@@ -691,7 +691,7 @@ the task named.
   - `src/core/selfRepair/codeFix/window.ts`;
   - `src/core/selfRepair/codeFix/busy.ts`;
   - `src/core/selfRepair/codeFix/service.ts`.
-- Modify: `src/daemon/syncConnectorsHandlers.ts:~816`, the dreaming runner's re-entry guard. Ask its owner on the
+- Modify: `src/daemon/handlers/syncConnectorsHandlers.ts:~816`, the dreaming runner's re-entry guard. Ask its owner on the
   board first.
 - Test: create `tests/selfRepairCodeFixService.test.ts`, using `FakeRepairClock`, an in-memory `CodeFixJournal`
   (`SealedLog` in a temp dir), and fakes for `runTry` and the brain.
@@ -889,7 +889,7 @@ the task named.
   - `"self_check gains one line for the newest code-fix job"`.
 - [ ] **Step 2: Run them; they fail.**
       Run: `npx vitest run tests/selfRepairCodeFixDaemon.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement.** Then check `wc -l src/daemon/runtime.ts`: it must still read 5452.
+- [ ] **Step 3: Implement.** Then check `wc -l src/daemon/runtime.ts`: it must not have grown (5,455 after sync 19).
 - [ ] **Step 4: Run all `tests/selfRepair*.test.ts`, plus `tests/noUnreferencedModules.test.ts` and
       `tests/p3ArchitectureBoundaries.test.ts`.** Expected: PASS.
 - [ ] **Step 5: Commit.** Message: `feat(self-repair): wire her code fixes into the daemon, its reports and the self-repair switch`.
