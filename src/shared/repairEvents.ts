@@ -52,4 +52,6 @@ export interface RepairLogView {
   jobs: RepairJobView[];
   /** Jobs in her repair log older than these, which `astra repairs` lists. */
   older: number;
+  /** Her repair log did not answer in time: the card says so and shows no jobs (Minor 3). */
+  unavailable?: boolean;
 }

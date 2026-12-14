@@ -15,6 +15,7 @@ const EMPTY_LINE =
   "Nothing has needed repairing. When one of her parts breaks, what she tried shows here.";
 const OFF_LINE = "Self-repair is off. Turn it on in Settings.";
 const SAFE_MODE_LINE = "Repairs are paused in safe mode.";
+const UNAVAILABLE_LINE = "Repair log unavailable right now.";
 
 /** Each outcome in words, with the badge colour only as backup. */
 const OUTCOME_BADGES: Record<RepairOutcomeView, { text: string; className: string }> = {
@@ -37,8 +38,12 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-/** The line under the title: off, then safe mode, then an empty log; none when it is just working. */
+/**
+ * The line under the title: a log that did not answer, off, then safe mode, then an empty log;
+ * none when it is just working.
+ */
 function stateLine(view: RepairLogView): string | null {
+  if (view.unavailable === true) return UNAVAILABLE_LINE;
   if (!view.enabled) return OFF_LINE;
   if (view.safeMode) return SAFE_MODE_LINE;
   return view.jobs.length === 0 ? EMPTY_LINE : null;

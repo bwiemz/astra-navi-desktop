@@ -338,16 +338,35 @@ export function repairNotice(raw: unknown, jobId: string): string | null {
   return plainReport(job, job.label, list.maxAttempts);
 }
 
-/** Her repair log for a snapshot; left out when there is none to read (no self-repair host). */
-async function readRepairLog(
+/** How long a snapshot waits for her repair log before its card says it is unavailable (Minor 3). */
+export const REPAIR_LOG_WAIT_MS = 2_500;
+const LATE = Symbol("late");
+
+/**
+ * Her repair log for a snapshot; left out when there is none to read (no self-repair host). A log
+ * that has not answered within `waitMs` (a stalled journal, a hung link to her daemon) gives the
+ * card an unavailable view, so it never holds up the rest of the snapshot.
+ */
+export async function readRepairLog(
   repairList: (() => Promise<unknown>) | undefined,
+  waitMs = REPAIR_LOG_WAIT_MS,
 ): Promise<RepairLogView | undefined> {
   if (!repairList) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<typeof LATE>((resolve) => {
+    timer = setTimeout(() => resolve(LATE), waitMs);
+  });
   try {
-    const list = readRepairList(await repairList());
+    const raw = await Promise.race([repairList(), late]);
+    if (raw === LATE) {
+      return { enabled: true, safeMode: false, jobs: [], older: 0, unavailable: true };
+    }
+    const list = readRepairList(raw);
     return list === null ? undefined : repairLogView(list, Date.now());
   } catch {
     return undefined;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

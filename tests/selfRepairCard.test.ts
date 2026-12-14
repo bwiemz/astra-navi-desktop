@@ -15,7 +15,13 @@ import type { ResolvedModel } from "../src/core/models.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
-import { readRepairList, repairLogView, repairNotice } from "../src/main/missionControlIpc.ts";
+import {
+  readRepairList,
+  readRepairLog,
+  REPAIR_LOG_WAIT_MS,
+  repairLogView,
+  repairNotice,
+} from "../src/main/missionControlIpc.ts";
 import type { WorkbenchController } from "../src/main/workbenchIpc.ts";
 import type { RepairLogView } from "../src/shared/repairEvents.ts";
 import { openWorkbenchPage, type WorkbenchPage } from "./helpers/rendererHarness.ts";
@@ -107,6 +113,7 @@ const EMPTY =
   "Nothing has needed repairing. When one of her parts breaks, what she tried shows here.";
 const OFF = "Self-repair is off. Turn it on in Settings.";
 const SAFE = "Repairs are paused in safe mode.";
+const UNAVAILABLE = "Repair log unavailable right now.";
 
 function attempt(
   n: number,
@@ -398,6 +405,58 @@ describe("the Repair log card", () => {
     expect(container.querySelectorAll("article.card")).toHaveLength(1);
     await renderRepairLog(container, undefined);
     expect(container.children).toHaveLength(0);
+  });
+});
+
+describe("a repair log that does not answer (Minor 3)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("gives the card an unavailable view within the wait, so the snapshot is never held up", async () => {
+    vi.useFakeTimers();
+    let settled = false;
+    const read = readRepairLog(() => new Promise<unknown>(() => undefined)).then((v) => {
+      settled = true;
+      return v;
+    });
+    await vi.advanceTimersByTimeAsync(REPAIR_LOG_WAIT_MS - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const shown = await read;
+    expect(shown).toEqual({
+      enabled: true,
+      safeMode: false,
+      jobs: [],
+      older: 0,
+      unavailable: true,
+    });
+    expect(REPAIR_LOG_WAIT_MS).toBeGreaterThanOrEqual(2_000);
+    expect(REPAIR_LOG_WAIT_MS).toBeLessThanOrEqual(3_000);
+  });
+
+  it("an answer in time is the log as before, and no timer is left behind", async () => {
+    vi.useFakeTimers();
+    const shown = await readRepairLog(() =>
+      Promise.resolve({ jobs: [], enabled: true, safeMode: false, maxAttempts: 5 }),
+    );
+    expect(shown).toMatchObject({ enabled: true, jobs: [], older: 0 });
+    expect(shown?.unavailable).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the card says so, and shows no jobs", async () => {
+    const { container } = newPage();
+    await renderRepairLog(container, {
+      enabled: true,
+      safeMode: false,
+      jobs: [],
+      older: 0,
+      unavailable: true,
+    });
+    const said = [...container.querySelectorAll("article.card p.muted")].map((p) => p.textContent);
+    expect(said).toEqual([UNAVAILABLE]);
+    expect(rows(container)).toHaveLength(0);
   });
 });
 
