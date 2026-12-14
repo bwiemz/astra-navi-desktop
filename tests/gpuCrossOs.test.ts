@@ -616,21 +616,34 @@ describe("Phase 3.1: Native MTP, verified rolling catalog, Vulkan FA recovery, a
   });
 
   it("includes modernized 12-16 GB and 24-32 GB verified catalog entries (Gemma 4, Qwen3.6-35B-A3B MTP, GLM-4.7-Flash)", () => {
-    const requiredPresets = [
-      "gemma-4-12b",
+    const verifiedModernPresets = ["gemma-4-12b", "qwen3.6-35b-a3b-moe"] as const;
+    const pendingModernPresets = [
       "gemma-4-26b-a4b-moe",
       "gemma-4-31b",
-      "qwen3.6-35b-a3b-moe",
       "glm-4.7-flash-moe",
-    ];
-    for (const id of requiredPresets) {
+    ] as const;
+
+    for (const id of [...verifiedModernPresets, ...pendingModernPresets]) {
       const entry = requireCatalogEntry(id);
       expect(entry.model.url).toMatch(/^https:\/\/huggingface\.co\/.+\.gguf$/);
       expect(entry.model.sizeBytes).toBeGreaterThan(1_000_000_000);
-      expect(entry.benchmarkStatus).toBe("pending_gpu");
       const resolved = resolveBrain(id, "/models", 24 * GIB);
       expect(resolved.download?.url).toBe(entry.model.url);
     }
+
+    for (const id of verifiedModernPresets) {
+      const entry = requireCatalogEntry(id);
+      expect(entry.benchmarkStatus).toBe("verified");
+      expect(entry.benchmarks?.overallScorePercent).toBeGreaterThanOrEqual(90);
+      expect(entry.benchmarks?.tokensPerSec).toBeGreaterThan(50);
+      expect(entry.benchmarks?.measuredAt).toBe("2026-12-14");
+    }
+    for (const id of pendingModernPresets) {
+      const entry = requireCatalogEntry(id);
+      expect(entry.benchmarkStatus).toBe("pending_gpu");
+      expect(entry.benchmarks).toBeUndefined();
+    }
+
     expect(ROLLING_MODEL_CATALOG.length).toBeGreaterThanOrEqual(11);
     expect(findCatalogEntry("qwen3.6-35b-a3b-moe")?.model.supportsMtp).toBe(true);
     expect(findCatalogEntry("glm-4.7-flash-moe")?.model.supportsMtp).toBe(true);
