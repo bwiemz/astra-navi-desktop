@@ -419,10 +419,10 @@ export function registerSelfRepairSubsystem(
     const { inference } = config.value;
     // Her replies from an outside or other server are not hers to repair.
     if (inference.provider !== "local" || daemon.getEngine() === null) return "none";
-    // With the managed server set up, her replies come from it, not the in-process model.
-    return inference.managedLlamaServer?.enabled === true && daemon.getManagedLlamaServer() !== null
-      ? "managed"
-      : "in-process";
+    // With a managed server built, her replies come from it, not the in-process model: whether he
+    // turned it on or the daemon picked it for him (#112's auto rule), the server it built is
+    // what answers, so it is what is repaired (sync 17 S1).
+    return daemon.getManagedLlamaServer() !== null ? "managed" : "in-process";
   };
 
   const syncBrain = (): void => {
