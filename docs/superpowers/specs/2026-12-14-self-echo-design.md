@@ -225,3 +225,20 @@ alone. Conditions folded in above:
 - a chunk counts from its ack, and a `self-echo` trace (adbb97 a, b; a log line, see §3);
 - main's timer echo as an open item (adbb97 c);
 - short replies don't parse, satellites are a non-goal, and no value-import cycle (5f0faf C2-C4).
+
+## Decisions made while building
+
+- The test of her short lines builds its list from the code: the reply literals in `fastVoiceCommands.ts` and
+  `fastFollowUps.ts`, plus the voiced fillers of every language. To reach the fillers it stubs electron. None of those
+  lines parses as a command, so no line was reworded, and `fastVoiceCommands.ts` is unchanged.
+- The plan's grace-edge test case was impossible under the 800 ms lookback: an echo that starts 250 ms after her end can
+  only hold her last words. The case now uses a chunk ending "... right now ok" with the utterance "right now ok": true
+  at 1850, false at 1900. The rule is unchanged.
+- Every playback ack, "scheduled" or "started", goes to the matcher. The first ack for a chunk sets its start time, and
+  later acks for it change nothing.
+- Speech resumed after a barge-in pause comes back through `onAudio` as a new chunk with a new id. It becomes matchable
+  once acked, so no new hook was needed.
+- Apostrophes inside words are dropped when normalising ("it's" becomes "its").
+- A stop at the exact moment a chunk starts counts that chunk as not yet started, since nothing of it was heard.
+- The full unit suite ran once, at the end of the build, not after every task (it has about 690 files and flakes under
+  load on the build machine). Each task ran its own focused files plus typecheck.
