@@ -1539,6 +1539,9 @@ export class PersistentDbusGattClient {
         }
       };
 
+      child.stdin?.on("error", () => {
+        // Ignore asynchronous EPIPE/broken-pipe errors when the worker exits during teardown or RPC.
+      });
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         lineBuf += chunk;
@@ -1627,8 +1630,13 @@ export class PersistentDbusGattClient {
 
       child.once("exit", finish);
       try {
-        if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
-          child.stdin.write(`${JSON.stringify({ id: 0, cmd: "shutdown" })}\n`);
+        if (
+          child.stdin &&
+          !child.stdin.destroyed &&
+          child.stdin.writable &&
+          !child.stdin.writableEnded
+        ) {
+          child.stdin.write(`${JSON.stringify({ id: 0, cmd: "shutdown" })}\n`, () => undefined);
           child.stdin.end();
         }
       } catch {
@@ -1722,7 +1730,16 @@ export class PersistentDbusGattClient {
 
       this.pendingRpcs.set(id, { resolve, reject, timer });
       try {
-        child.stdin?.write(`${JSON.stringify({ ...payload, id })}\n`);
+        child.stdin?.write(`${JSON.stringify({ ...payload, id })}\n`, (err) => {
+          if (err) {
+            const pending = this.pendingRpcs.get(id);
+            if (pending) {
+              this.pendingRpcs.delete(id);
+              clearTimeout(pending.timer);
+              pending.reject(err);
+            }
+          }
+        });
       } catch (error) {
         this.pendingRpcs.delete(id);
         clearTimeout(timer);
