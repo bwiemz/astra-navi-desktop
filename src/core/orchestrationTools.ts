@@ -282,7 +282,7 @@ async function walkScoutFiles(
       if (entry.isDirectory() && SKIP_WALK_DIRS.has(entry.name)) continue;
       const full = join(current.dir, entry.name);
       if (isScoutPathBlocked(full, policy, exclusionPolicy)) continue;
-      const rel = relative(workspaceRoot, full) || entry.name;
+      const rel = (relative(workspaceRoot, full) || entry.name).replaceAll("\\", "/");
       if (entry.isDirectory()) {
         if (options.includeDirs) results.push(`${rel}/`);
         if (current.depth < options.maxDepth) {
@@ -411,7 +411,7 @@ export function createSafeReadOnlyScoutTools(
     const targetInfo = await stat(resolved.absPath).catch(() => null);
     const files: string[] =
       targetInfo?.isFile()
-        ? [relative(workspaceRoot, resolved.absPath)]
+        ? [relative(workspaceRoot, resolved.absPath).replaceAll("\\", "/")]
         : await walkScoutFiles(resolved.absPath, workspaceRoot, policy, options.exclusionPolicy, {
             maxDepth: 5,
             maxEntries: MAX_SCOUT_GREP_FILES,
