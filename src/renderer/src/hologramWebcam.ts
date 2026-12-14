@@ -92,6 +92,123 @@ export interface HologramWebcamDriverOptions {
   onStatusChange?: (status: HologramWebcamDriverStatus) => void;
 }
 
+export interface RendererFaceDetectorPinSpec {
+  readonly id: FaceDetectorArchitecture;
+  readonly repo: string;
+  readonly revision: string;
+  readonly filePath: string;
+  readonly size: number;
+  readonly sha256: string;
+  readonly verifiedUpstreamPin: boolean;
+}
+
+/**
+ * Renderer-safe mirror of `OPT_IN_FACE_DETECTOR_PINS` (`CLM-86`, zero `node:*` imports):
+ * - `ultraface-rfb-320` carries the verified upstream MIT commit + SHA-256.
+ * - `blazeface-short-range` remains unverified (`verifiedUpstreamPin: false`) and its placeholder
+ *   digest is refused fail-closed before ever entering WebWorker ONNX initialization.
+ */
+export const OPT_IN_FACE_DETECTOR_RENDERER_PINS: Readonly<
+  Record<FaceDetectorArchitecture, RendererFaceDetectorPinSpec>
+> = Object.freeze({
+  "ultraface-rfb-320": Object.freeze({
+    id: "ultraface-rfb-320",
+    repo: "Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB",
+    revision: "dffdddda9794a50607cba8f318507a28c1c27cab",
+    filePath: "models/onnx/version-RFB-320.onnx",
+    size: 1270727,
+    sha256: "34cd7e60aeff28744c657de7a3dc64e872d506741de66987f3426f2b79f88017",
+    verifiedUpstreamPin: true,
+  }),
+  "blazeface-short-range": Object.freeze({
+    id: "blazeface-short-range",
+    repo: "onnx-community/blazeface-short-range-ONNX",
+    revision: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    filePath: "onnx/blazeface_short_range.onnx",
+    size: 229632,
+    sha256: "4e9b6b8d19e5a8c6047281f29a8f10b76d1f648e91d3b5a7c0e8f24d1a3b5c7e",
+    verifiedUpstreamPin: false,
+  }),
+});
+
+export interface RendererFaceDetectorPinCheck {
+  allowed: boolean;
+  resolvedSha256: string | null;
+  source: "verified-upstream-pin" | "byo-explicit-sha256" | "rejected";
+  reason: string;
+}
+
+const RENDERER_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Verifies a renderer-side face detector pin choice fail-closed before passing weights to the
+ * WebWorker: rejects unverified placeholder digests (`verifiedUpstreamPin: false`), accepts the
+ * verified upstream `ultraface-rfb-320` pin when `expectedSha256` is omitted or matches, and
+ * accepts explicit user-supplied 64-hex BYO `.onnx` digests.
+ */
+export function verifyFaceDetectorPinForRenderer(params: {
+  modelId?: FaceDetectorArchitecture;
+  expectedSha256?: string;
+}): RendererFaceDetectorPinCheck {
+  const modelId: FaceDetectorArchitecture = params.modelId ?? "ultraface-rfb-320";
+  const catalogPin = OPT_IN_FACE_DETECTOR_RENDERER_PINS[modelId];
+  const rawSha = (params.expectedSha256 ?? "").trim().toLowerCase();
+
+  // Never allow any unverified placeholder catalog digest to masquerade as a valid pin
+  for (const pin of Object.values(OPT_IN_FACE_DETECTOR_RENDERER_PINS)) {
+    if (!pin.verifiedUpstreamPin && rawSha !== "" && rawSha === pin.sha256.toLowerCase()) {
+      return {
+        allowed: false,
+        resolvedSha256: null,
+        source: "rejected",
+        reason: `Refused unverified placeholder face-detector pin digest for "${pin.id}" (verifiedUpstreamPin=false).`,
+      };
+    }
+  }
+
+  if (rawSha === "") {
+    if (catalogPin.verifiedUpstreamPin) {
+      return {
+        allowed: true,
+        resolvedSha256: catalogPin.sha256,
+        source: "verified-upstream-pin",
+        reason: `Using verified upstream SHA-256 pin for "${catalogPin.id}" (${catalogPin.repo}@${catalogPin.revision.slice(0, 10)}).`,
+      };
+    }
+    return {
+      allowed: false,
+      resolvedSha256: null,
+      source: "rejected",
+      reason: `Face detector "${catalogPin.id}" has verifiedUpstreamPin=false; provide an explicit BYO .onnx SHA-256 or stay on 32x24 luma.`,
+    };
+  }
+
+  if (!RENDERER_SHA256_RE.test(rawSha)) {
+    return {
+      allowed: false,
+      resolvedSha256: null,
+      source: "rejected",
+      reason: "Invalid face-detector SHA-256 pin (must be 64 hex characters).",
+    };
+  }
+
+  if (catalogPin.verifiedUpstreamPin && rawSha === catalogPin.sha256.toLowerCase()) {
+    return {
+      allowed: true,
+      resolvedSha256: rawSha,
+      source: "verified-upstream-pin",
+      reason: `Matched verified upstream SHA-256 pin for "${catalogPin.id}".`,
+    };
+  }
+
+  return {
+    allowed: true,
+    resolvedSha256: rawSha,
+    source: "byo-explicit-sha256",
+    reason: `Using explicit user-pinned BYO ONNX SHA-256 for "${catalogPin.id}".`,
+  };
+}
+
 /** Pure priority resolver for webcam hard-stop guardrails. */
 export function resolveWebcamHardStopReason(
   state: HologramWebcamGuardState,
@@ -425,12 +542,31 @@ export class HologramWebcamDriver {
 
   private async startBackend(): Promise<boolean> {
     if (this.disposed) return false;
+    const modelId = this.options.modelId ?? "ultraface-rfb-320";
+    const pinCheck =
+      this.options.onnxConsentGranted === true && this.options.onnxWeights
+        ? verifyFaceDetectorPinForRenderer({
+            modelId,
+            expectedSha256: this.options.expectedSha256,
+          })
+        : null;
+    if (pinCheck && !pinCheck.allowed && this.options.onnxWeights) {
+      // Zero rejected weight copy and fall back cleanly to 32x24 luma without invoking ONNX.
+      new Uint8Array(this.options.onnxWeights).fill(0);
+    }
     const initMsg: WebcamFaceWorkerRequest = {
       type: "init",
-      modelId: this.options.modelId ?? "ultraface-rfb-320",
-      expectedSha256: this.options.expectedSha256,
-      consentGranted: this.options.onnxConsentGranted === true,
-      weights: this.options.onnxWeights ? this.options.onnxWeights.slice(0) : undefined,
+      modelId,
+      expectedSha256:
+        pinCheck && pinCheck.allowed
+          ? (pinCheck.resolvedSha256 ?? this.options.expectedSha256)
+          : undefined,
+      consentGranted:
+        this.options.onnxConsentGranted === true && (!pinCheck || pinCheck.allowed),
+      weights:
+        this.options.onnxWeights && (!pinCheck || pinCheck.allowed)
+          ? this.options.onnxWeights.slice(0)
+          : undefined,
       awayTimeoutMs: this.options.awayTimeoutMs,
       presentConfirmMs: this.options.presentConfirmMs,
     };
