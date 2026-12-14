@@ -11,6 +11,7 @@ import {
   RepairSupervisor,
   STUCK_NOTE,
   STUCK_SETTLE_MS,
+  WORKS_NOW_NOTE,
   type RepairFix,
   type RepairJournalLike,
   type RepairTarget,
@@ -716,6 +717,7 @@ describe("every step ends (I5)", () => {
       always,
     );
     t.inUse = () => true;
+    t.probe = () => Promise.resolve({ state: "broken", errorClass: "load" });
     sup.addTarget(t);
     const start = clock.now();
     expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("gave_up");
@@ -728,6 +730,79 @@ describe("every step ends (I5)", () => {
     expect(spokenReport(job, "my voice")).toBe(
       "I couldn't try to repair my voice: it stayed in use the whole time. The details are in the repair log.",
     );
+  });
+
+  it("a part in use past the cap that reads well by then ends untried, with no give-up (NB3)", async () => {
+    const { sup, clock, journal, outcomes } = setup();
+    let ran = false;
+    const t = makeTarget(
+      [
+        fix("rebuild", {}, () => {
+          ran = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    t.inUse = () => true;
+    let probes = 0;
+    t.probe = () => {
+      probes += 1;
+      return Promise.resolve({ state: "ok" });
+    };
+    sup.addTarget(t);
+    expect(await drive(clock, sup.runJob("brain", SIG, "h"))).toBe("cancelled");
+    expect(probes).toBe(1);
+    expect(ran).toBe(false);
+    const job = outcomes[0] as RepairJob;
+    expect(job.detail).toBe(WORKS_NOW_NOTE);
+    expect(journal.records.find((r) => r.t === "job-end")).toMatchObject({
+      outcome: "cancelled",
+      detail: WORKS_NOW_NOTE,
+    });
+    // No give-up latch: the next breakage is repaired at once.
+    expect(sup.state().givenUp).toEqual([]);
+  });
+
+  it("a part that was in use, then fell quiet, is probed again before its fix: one that works now is left alone (NB3)", async () => {
+    const { sup, clock, outcomes } = setup();
+    let ran = false;
+    let busy = true;
+    let broken = true;
+    const t = makeTarget(
+      [
+        fix("rebuild", {}, () => {
+          ran = true;
+          return Promise.resolve();
+        }),
+      ],
+      always,
+    );
+    t.inUse = () => busy;
+    t.probe = () =>
+      Promise.resolve(broken ? { state: "broken", errorClass: "load" } : { state: "ok" });
+    sup.addTarget(t);
+    const job = sup.runJob("brain", SIG, "h");
+    await clock.advance(60_000);
+    // A turn went well and ended: the part works.
+    broken = false;
+    busy = false;
+    expect(await drive(clock, job)).toBe("cancelled");
+    expect(ran).toBe(false);
+    expect(outcomes[0]?.detail).toBe(WORKS_NOW_NOTE);
+  });
+
+  it("a part that was in use and still reads broken once quiet gets its fix", async () => {
+    const { sup, clock } = setup();
+    let busy = true;
+    const t = makeTarget([fix("rebuild")], always);
+    t.inUse = () => busy;
+    t.probe = () => Promise.resolve({ state: "broken", errorClass: "load" });
+    sup.addTarget(t);
+    const job = sup.runJob("brain", SIG, "h");
+    await clock.advance(60_000);
+    busy = false;
+    expect(await drive(clock, job)).toBe("fixed");
   });
 
   it("a rebuild whose part stays in use past the cap is skipped, not counted, and nothing is rebuilt", async () => {

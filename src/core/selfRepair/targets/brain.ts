@@ -114,6 +114,9 @@ export function brainTarget(engine: EngineLike, deps: BrainTargetDeps): RepairTa
     verifyUsesGpu: true,
     verifyTimeoutMs: VERIFY_TIMEOUT_MS,
     inUse: () => deps.turnInFlight(),
+    // A turn may itself load, or download, her brain, and a long tool loop runs for minutes: a
+    // turn is waited out as long as such a load may take, and is proof she works (NB3).
+    inUseCapMs: DOWNLOAD_STEP_TIMEOUT_MS,
     // Paused during a job: every fix here would load, so the job ends rather than fail its tries.
     standDown: () => (inProcess && engine.downloadPaused ? DOWNLOAD_PAUSED_NOTE : null),
   };

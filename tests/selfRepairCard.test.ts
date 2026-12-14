@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
+import { WORKS_NOW_NOTE } from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   readRepairList,
@@ -746,6 +747,28 @@ describe("the caution: only a turn her broken brain failed carries one", () => {
     rig.handle.hint({ kind: "turn-error", errorClass: "load" });
     expect(rig.cautions).toEqual(["I'm repairing my brain.", plainSummary(job, "my brain")]);
     expect(rig.cautions[1]).toMatch(/^I couldn't get my brain working again: I tried 3 fixes over/);
+  });
+
+  it("a brain repair that ended because she works again raises none on a later failed turn (NB3)", async () => {
+    const rig = await makeRig({ engine: new FakeEngine() });
+    await rig.config.update({ selfRepair: { enabled: true, maxAttempts: 3 } });
+    await rig.start();
+    // A turn fails while his next one is under way: the repair waits for that turn.
+    rig.state.turnActive = true;
+    const waiting = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "started");
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    await driveUntil(rig, waiting);
+    // That turn goes well: her brain answered, then the turn ends.
+    const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "cancelled");
+    rig.brainSinks.at(-1)?.turnOk();
+    rig.state.turnActive = false;
+    await settle(rig, ended);
+    const job = rig.handle.supervisor.state().jobs.find((j) => j.target === "brain");
+    expect(job?.detail).toBe(WORKS_NOW_NOTE);
+    expect(rig.notices).toEqual([]);
+    // Nothing was found broken, so a later failed turn carries no caution about it.
+    rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+    expect(rig.cautions).toEqual([]);
   });
 
   it("a turn error with self-repair off, or from a brain that is not hers, raises none", async () => {

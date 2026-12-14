@@ -14,7 +14,10 @@ import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import type { JournalRecord } from "../src/core/selfRepair/journal.ts";
 import type { ErrorClass } from "../src/core/selfRepair/signature.ts";
 import {
+  IN_USE_NOTE,
+  IN_USE_WAIT_CAP_MS,
   RepairSupervisor,
+  WORKS_NOW_NOTE,
   type RepairJournalLike,
   type RepairTarget,
 } from "../src/core/selfRepair/supervisor.ts";
@@ -1131,6 +1134,48 @@ describe("the brain target under a supervisor", () => {
     // The reload that verified loaded his chosen brain, not the smaller one.
     expect(engine.reloadsWith).toEqual([null, null, SMALLER, null]);
     expect(engine.override).toBeNull();
+  });
+
+  it("a job waiting behind a turn longer than 5 min ends with no give-up when the turn succeeds (NB3)", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    let lastTurnError: ErrorClass | null = "load";
+    let turnInFlight = true;
+    sup.addTarget(
+      brainTarget(engine, {
+        lastTurnError: () => lastTurnError,
+        turnInFlight: () => turnInFlight,
+      }),
+    );
+    const job = sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error");
+    // His next turn runs a long tool loop, well past the five minutes a stuck flag gets.
+    await clock.advance(IN_USE_WAIT_CAP_MS + 2 * 60_000);
+    expect(sup.state().jobs[0]?.outcome).toBeNull();
+    // Her brain answers: the good turn clears the kept error, then the turn ends.
+    lastTurnError = null;
+    turnInFlight = false;
+    expect(await settle(clock, job)).toBe("cancelled");
+    const [ended] = sup.state().jobs;
+    expect(ended?.detail).toBe(WORKS_NOW_NOTE);
+    expect(ended?.attempts).toEqual([]);
+    // Nothing reloaded a brain that works, and nothing latched against a later repair.
+    expect(engine.calls).toEqual([]);
+    expect(sup.state().givenUp).toEqual([]);
+  });
+
+  it("a turn that never ends still gives up once the turn's cap passes, if the brain still reads broken", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    sup.addTarget(target(engine, { lastTurnError: "load", turnInFlight: true }));
+    const start = clock.now();
+    const job = sup.runJob("brain", { target: "brain", errorClass: "load" }, "turn-error");
+    await clock.advance(60 * 60_000 - 30_000);
+    expect(sup.state().jobs[0]?.outcome).toBeNull();
+    expect(await settle(clock, job)).toBe("gave_up");
+    const [ended] = sup.state().jobs;
+    expect(ended?.detail).toBe(IN_USE_NOTE);
+    expect((ended?.endedAt ?? 0) - start).toBeGreaterThanOrEqual(60 * 60_000);
+    expect(engine.calls).toEqual([]);
   });
 });
 

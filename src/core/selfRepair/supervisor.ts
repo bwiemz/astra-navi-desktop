@@ -65,6 +65,11 @@ export interface RepairTarget {
   verifyUsesGpu: boolean;
   verifyTimeoutMs: number;
   inUse?(): boolean;
+  /**
+   * The longest one use may last before it reads as a flag stuck on; left out,
+   * `IN_USE_WAIT_CAP_MS`. A part whose ordinary use runs longer (a turn of her brain) says so.
+   */
+  inUseCapMs?: number;
   voiceOrHearing?: boolean;
   /**
    * Why the part must not be repaired now, after a choice of his made during the job (a download
@@ -155,6 +160,8 @@ export const IN_USE_WAIT_CAP_MS = 5 * 60_000;
 export const STUCK_NOTE = "A repair step did not finish, so the repair stopped there.";
 /** Why a job gave up because its part stayed in use (fixed wording: the report keys on it). */
 export const IN_USE_NOTE = "The part stayed in use, so no fix could run without cutting it off.";
+/** Why a job ended untried after its part was in use and then read well (NB3): no report. */
+export const WORKS_NOW_NOTE = "It was no longer broken, so no fix was needed.";
 
 const MIN_ATTEMPTS = 3;
 const MAX_ATTEMPTS = 20;
@@ -170,6 +177,8 @@ type AttemptEnd = "verified" | "failed" | "cancelled" | "skipped" | "stuck";
 type RunningJob = { controller: AbortController; promise: Promise<JobOutcome> };
 /** Holds the GPU lock (if the step needs it) until the step's own promise settles. */
 type Lease = { release(): void; handedOff: boolean };
+/** A lease from the gates, and whether the part was in use while the job waited at them. */
+type GateLease = Lease & { wasInUse: boolean };
 
 /** Settles with the promise, or at once when the signal aborts, without ever awaiting the promise. */
 function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<Raced<T>> {
@@ -575,23 +584,26 @@ export class RepairSupervisor {
   /**
    * The gates before a step: hold (voice and hearing), in use (a fix only), then the one host-wide
    * GPU lock and a free GPU. Waiting is never an attempt. Null means the job's signal aborted;
-   * "in-use" means the part stayed in use for `IN_USE_WAIT_CAP_MS` without a break.
+   * "in-use" means the part stayed in use for its cap (`inUseCapMs`) without a break.
    */
   private async enter(
     target: RepairTarget,
     signal: AbortSignal,
     step: { gpu: boolean; checkInUse: boolean },
-  ): Promise<Lease | null | "in-use"> {
+  ): Promise<GateLease | null | "in-use"> {
     const { clock } = this.opts;
+    const capMs = target.inUseCapMs ?? IN_USE_WAIT_CAP_MS;
     let busySince: number | null = null;
     let busyTooLong = false;
+    let wasInUse = false;
     // One predicate, re-checked together, so a hold or a use that starts during a long GPU wait
     // still stops the step.
     const ready = async (): Promise<boolean> => {
       if (target.voiceOrHearing === true && this.isHeldNow()) return false;
       if (step.checkInUse && target.inUse?.() === true) {
+        wasInUse = true;
         busySince ??= clock.now();
-        if (clock.now() - busySince < IN_USE_WAIT_CAP_MS) return false;
+        if (clock.now() - busySince < capMs) return false;
         // Ends the wait: a flag stuck on must not hold the job, and its report, for ever.
         busyTooLong = true;
         return true;
@@ -601,7 +613,7 @@ export class RepairSupervisor {
     };
     if (!step.gpu) {
       if (!(await waitUntil(ready, clock, signal, GATE_RECHECK_MS))) return null;
-      return busyTooLong ? "in-use" : { release: () => undefined, handedOff: false };
+      return busyTooLong ? "in-use" : { release: () => undefined, handedOff: false, wasInUse };
     }
     const release = await this.gpu.acquire(signal);
     if (release === null) return null;
@@ -613,7 +625,19 @@ export class RepairSupervisor {
       release();
       return "in-use";
     }
-    return { release, handedOff: false };
+    return { release, handedOff: false, wasInUse };
+  }
+
+  /**
+   * The part's probe read again after it was in use (NB3): a use is proof it works (spec §5.3),
+   * and a good turn meanwhile clears her brain's error. A probe that fails reads as still broken.
+   */
+  private async stillBroken(target: RepairTarget): Promise<boolean> {
+    try {
+      return (await target.probe()).state === "broken";
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -814,8 +838,16 @@ export class RepairSupervisor {
         // After the wait, so a gate passed before a long wait is never stale.
         const lease = await this.enter(target, signal, { gpu: step.fix.gpu, checkInUse: true });
         if (lease === null) return await finish("cancelled", null);
-        if (lease === "in-use") return await finish("gave_up", null, IN_USE_NOTE);
+        // Once the part was in use, the job asks again whether it is broken: one that reads well
+        // now ends the job with no report and no give-up (NB3). Only a part still broken gives up.
+        if (lease === "in-use") {
+          if (await this.stillBroken(target)) return await finish("gave_up", null, IN_USE_NOTE);
+          return await finish("cancelled", null, WORKS_NOW_NOTE);
+        }
         try {
+          if (lease.wasInUse && !(await this.stillBroken(target))) {
+            return await finish("cancelled", null, WORKS_NOW_NOTE);
+          }
           // The limit may have been lowered during the wait.
           if (base + done >= (await this.limit())) return await finish("gave_up", null);
           const safe = await this.readSafeMode(signal);

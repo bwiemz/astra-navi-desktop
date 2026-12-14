@@ -708,9 +708,13 @@ From the fix wave (after the final review):
   included, a step's GPU lock goes back when the step lets go or at its limit plus a minute, whichever comes first, so
   nothing loads over a step that may still run and the lock is never held longer. A stopped job's step is asked to
   stop as well. A check past its own limit is treated the same. A rebuild that waits for its part to fall quiet
-  waits at most 5 min. A part still in use then is not cut off: the step is skipped, and a part in use at the gate for
-  that long ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card and
-  safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
+  waits at most 5 min. A part still in use then is not cut off: the step is skipped. At the gate, a use is waited out
+  for 5 min, and her brain's turn for up to an hour, as long as a load that downloads her brain (a turn may do that,
+  and a long tool loop runs for minutes). A use is proof the part works (§5.3), so once the part was in use it is
+  probed again before the step: if it reads well, the job stops with no report and no give-up ("It was no longer
+  broken, so no fix was needed."); her brain reads well after a good turn. Only a part still broken when the gate's
+  wait runs out ends the job with "it stayed in use the whole time". After any wait inside a step, the hold, the card
+  and safe mode are read again, and a change skips the step. A skipped step is not counted (§5.3).
 - **A download he paused.** A repair never resumes a brain download he paused, and only a pause of the brain he has
   chosen counts: one paused for another brain leaves his chosen brain repairable. The probe reads the brain as off, and
   a job already running stops at its next step with no report. An aborted load, or one ended with "Loading was
