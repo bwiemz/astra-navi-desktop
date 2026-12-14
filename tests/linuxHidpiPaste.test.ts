@@ -228,6 +228,20 @@ describe("O-2a: Linux clipboard paste settle delay and Linux/Sight HiDPI crop sc
     expect(seen.marks[0]?.center.x).toBeCloseTo(0.5, 3);
     expect(seen.marks[0]?.center.y).toBeCloseTo(125 / 300, 3);
 
+    // Her own window, in logical units, lies over that button on the 2x screenshot: the mask
+    // is scaled like the controls are, or this mark (and only this one) would survive.
+    const masked = await sight.lookAtWindowWithSom({
+      window: { x: 100, y: 50, width: 300, height: 200, app: "editor", title: "Doc" },
+      desktop: { width: 500, height: 300 },
+      controls: [
+        { n: 1, kind: "button", name: "Submit", rect: { x: 200, y: 100, width: 100, height: 50 } },
+        { n: 2, kind: "button", name: "Other", rect: { x: 110, y: 60, width: 50, height: 20 } },
+      ],
+      excludeRects: [{ x: 220, y: 110, width: 40, height: 30 }],
+    });
+    expect(masked.marks.map((mark) => mark.label)).toEqual(["Other"]);
+    expect(masked.marks[0]?.id).toBe(1);
+
     // Verify VideoBufferWatch remains 100% intact on Sight (PR #13 invariant)
     const pushed = sight.pushVideoFrame({
       atMs: Date.now(),

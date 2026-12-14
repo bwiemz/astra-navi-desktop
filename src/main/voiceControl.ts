@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { app, type BrowserWindow } from "electron";
+import { app, type BaseWindow } from "electron";
 import type { DesktopApp } from "../core/apps.ts";
 import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
@@ -630,7 +630,7 @@ export interface VoiceControllerDeps {
   config: ConfigStore;
   /** What she said and when, to spot her own voice heard back; defaults to one on this clock. */
   selfEcho?: SelfEcho;
-  mainWindow(): BrowserWindow | null;
+  mainWindow(): BaseWindow | null;
   brain(): Brain | null;
   /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
   onSpokenSend?(
@@ -970,10 +970,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let voiceRebuild: Promise<void> = Promise.resolve();
 
   function sendVoice(event: VoiceEvent): void {
-    if (process.env["AI_CHAN_DEBUG"] && event.type !== "audio") {
-      console.log("[voice]", JSON.stringify(event));
+    // Every state says whether speech heard now is for her, so she looks at him only then.
+    const out: VoiceEvent =
+      event.type === "state" ? { ...event, forHer: !nameRequired() || conversationOpen() } : event;
+    if (process.env["AI_CHAN_DEBUG"] && out.type !== "audio") {
+      console.log("[voice]", JSON.stringify(out));
     }
-    deps.sendToWindow("voice:event", event);
+    deps.sendToWindow("voice:event", out);
   }
 
   /**
@@ -1501,6 +1504,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (window && !window.isVisible()) window.showInactive();
         lastNamedAt = Date.now();
         conversationOpenUntil = Date.now() + CONVERSATION_WINDOW_MS;
+        // Said to her by name: she turns to look at him (no words go with it).
+        sendVoice({ type: "addressed" });
         if (rest.length === 0) {
           // Standalone wake (`"Hey Astra"`): play a pre-cached character-matched voiced filler
           // REPLACING `speaker.say(wakeReplyFor(...))` (NEVER BOTH — zero double-speak!).

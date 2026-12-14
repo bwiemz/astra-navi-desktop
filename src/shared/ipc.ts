@@ -31,6 +31,13 @@ import type {
   PerchStatus,
   PerchTelemetry,
 } from "./windowPerching.ts";
+import type { StageCropState, StageDrawnSide } from "./stageCrop.ts";
+import type {
+  StageAnchor,
+  StageReachGeometry,
+  StageUiOpenState,
+  StageWorkPresence,
+} from "./workPresence.ts";
 import type {
   TacticalCalloutView,
   TacticalGameId,
@@ -294,7 +301,10 @@ export interface VoicePlaybackAck {
 }
 
 export type VoiceEvent =
-  | { type: "state"; state: VoiceState }
+  /** `forHer`: speech heard now counts as said to her (no name needed, or a talk is open). */
+  | { type: "state"; state: VoiceState; forHer?: boolean }
+  /** What was just heard began with her name. Carries no text: it only turns her gaze. */
+  | { type: "addressed" }
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
@@ -502,6 +512,8 @@ export interface AppState {
    * and the conversation log opens over the balloon's place, not beside her.
    */
   fixedSize: boolean;
+  /** How the stage window shows her page; null or absent means it fills the window. */
+  stageCrop?: StageCropState | null;
   /** Desktop window mode (`floating` overlay or `solid-docked` window). */
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
@@ -674,6 +686,23 @@ export function resizeAboutCorner(
   return { bounds: placed, held: moved ? { corner, placed } : null };
 }
 
+/**
+ * RB45: resizes a window about its top-right corner, keeping it on the work area. While her
+ * balloon opens below her at a work spot her body is drawn at the window's top, so that corner
+ * is the part that must not move. Where the area is smaller than the window, its left and top
+ * edges are the ones kept in view, as `placeByCorner` does.
+ */
+export function resizeAboutTopRight(
+  bounds: Box,
+  size: { width: number; height: number },
+  area: Box,
+): Box {
+  const right = bounds.x + bounds.width;
+  const x = Math.max(area.x, Math.min(right - size.width, area.x + area.width - size.width));
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - size.height));
+  return { x, y, width: size.width, height: size.height };
+}
+
 export const APP_NOTICE =
   "Astra Navi Desktop is an open-source, local-first AI desktop companion. " +
   "Local LLM inference, local voice, local memory, and explicit user approvals run on your own hardware by default; " +
@@ -696,7 +725,12 @@ export interface AichanBridge {
   send(text: string): void;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
-  setLayout(layout: WindowLayout): void;
+  /**
+   * `anchor`: the corner the window keeps as it resizes, bottom-right or top-right while her
+   * balloon opens below her at a work spot (RB45). `drawn`: the side her body is drawn at, which
+   * picks the crop of the fixed page.
+   */
+  setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
   history(): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
@@ -777,6 +811,8 @@ export interface AichanBridge {
   coachAction(action: "prev" | "next" | "stop"): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
+  /** The stage window's crop of the fixed page (Linux); sent when it changes. */
+  onStageCrop?(listener: (state: StageCropState) => void): void;
   /** Electron-local 12 Hz geometry-only screen cursor direction (`A-5`; never over `R-1` JSON-RPC). */
   onDesktopCursorDirection?(listener: (dir: { dx: number; dy: number }) => void): void;
   /** Opt-in music spectrum FFT bins (`0..255` or `0..1`) driving co-listening sway (`A-5`). */
@@ -844,6 +880,14 @@ export interface AichanBridge {
   }>;
   /** Receives live active scoped grant count updates for the `#status-pill` shield dot (`SA-5b`). */
   onGrantsChanged?(listener: (payload: { activeCount: number; reason?: string }) => void): void;
+  /** Where she is in going to her work and back (geometry and enums only). */
+  onWorkPresence?(listener: (msg: StageWorkPresence) => void): void;
+  /** Her hand is in place for the work target `targetId`. */
+  reportWorkPresenceReady?(targetId: string): void;
+  /** Her shoulders and arm reach on the canvas, after a model load or framing change. */
+  reportReachGeometry?(geometry: StageReachGeometry): void;
+  /** Whether her ask box, log and reply balloon are open, on every change. */
+  reportUiOpenState?(state: StageUiOpenState): void;
 }
 
 export interface MainWindowClickThroughInput {

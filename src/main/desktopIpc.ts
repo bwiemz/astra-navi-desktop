@@ -15,6 +15,7 @@ import type { Brain } from "../core/brain.ts";
 import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { classifyDroppedPath, deriveCalendarNameFromPath, inspectDroppedFile } from "../core/dropRouter.ts";
+import { drawnSideOf, type StageDrawnSide } from "../shared/stageCrop.ts";
 import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { QuarantinedReader } from "../core/quarantinedReader.ts";
@@ -35,12 +36,19 @@ import type {
 } from "../shared/ipc.ts";
 import { detectMotionClipFormat } from "../shared/avatarMotion.ts";
 import { clampModelFraming } from "../shared/spatialStage.ts";
+import {
+  parseStageReachGeometry,
+  parseStageUiOpenState,
+  type StageAnchor,
+  type StageReachGeometry,
+  type StageUiOpenState,
+} from "../shared/workPresence.ts";
 import type { VoiceController } from "./voiceControl.ts";
 import { sanitizeExternalOpenUrl } from "./windowSecurity.ts";
 
 /**
  * What her own desktop window may ask of the main process. Only messages coming from
- * `mainWindow.webContents` are accepted, channel by channel.
+ * the stage page's contents are accepted, channel by channel.
  */
 
 export interface DesktopIpcDeps {
@@ -72,7 +80,7 @@ export interface DesktopIpcDeps {
   privateDirs?: readonly string[];
   voice: VoiceController;
   interruptBrain(): void;
-  resizeWindow(layout: WindowLayout): void;
+  resizeWindow(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
   setClickThrough?(on: boolean): void;
   setSilhouettePassThrough?(passThrough: boolean): void;
   setQuietForOneHour?(active: boolean): Promise<void> | void;
@@ -91,6 +99,10 @@ export interface DesktopIpcDeps {
     | Promise<{ ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number }>
     | { ok: boolean; revokedCount: number; activeCount: number; elapsedMs: number };
   missionAction?(action: "pause" | "resume" | "cancel", missionId: string): Promise<void>;
+  /** Work presence: her hand is in place, her arm geometry, and what of her window is open. */
+  onWorkPresenceReady?(targetId: string): void;
+  onReachGeometry?(geometry: StageReachGeometry): void;
+  onUiOpenState?(state: StageUiOpenState): void;
   openSettings(): void;
   importModel(): Promise<void>;
   importModelFile?(
@@ -217,10 +229,11 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     deps.voice.playbackStopped(at);
   });
 
-  ipcMain.on("window:layout", (event, layout: unknown) => {
+  ipcMain.on("window:layout", (event, layout: unknown, anchor: unknown, drawn: unknown) => {
     if (!fromMainWindow(event)) return;
     if (layout === "compact" || layout === "balloon" || layout === "log") {
-      deps.resizeWindow(layout);
+      // RB45: the corner her window keeps; anything but exactly "top" is the usual bottom.
+      deps.resizeWindow(layout, anchor === "top" ? "top" : "bottom", drawnSideOf(drawn));
     }
   });
   // The conversation log: the latest exchanges of earlier sessions, when those are kept.
@@ -435,6 +448,23 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     void Promise.resolve(deps.setLiveSubtitlesEnabled?.(enabled)).catch((error: unknown) =>
       console.warn("[stage] live-subtitles update failed:", error),
     );
+  });
+  // Work presence: geometry and booleans only; anything that does not parse is dropped.
+  ipcMain.on("stage:work-presence-ready", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null) return;
+    const { targetId } = raw as { targetId?: unknown };
+    if (typeof targetId !== "string" || targetId.length === 0 || targetId.length > 64) return;
+    deps.onWorkPresenceReady?.(targetId);
+  });
+  ipcMain.on("stage:reach-geometry", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const geometry = parseStageReachGeometry(raw);
+    if (geometry) deps.onReachGeometry?.(geometry);
+  });
+  ipcMain.on("stage:ui-open-state", (event, raw: unknown) => {
+    if (!fromMainWindow(event)) return;
+    const state = parseStageUiOpenState(raw);
+    if (state) deps.onUiOpenState?.(state);
   });
   ipcMain.handle("chat:clear-context-taint", async (event): Promise<{ cleared: boolean }> => {
     if (!fromMainWindow(event)) throw new Error("Not allowed from here.");

@@ -656,6 +656,10 @@ export interface PerchHelperScriptOptions {
  *   user exclusions run strictly in RAM inside the main process.
  * - Moves Astra's stage window solely via `companion.frameGeometry = ...` without ever touching
  *   `workspace.activeWindow` (zero focus theft).
+ *
+ * RB67: when her window's size changes (a commit from Electron lands a frame or more after the
+ * resize), the script keeps its top-right or bottom-right corner (the `anchor` command) in the same
+ * compositor tick, as the static corner helper does at home, and only then reports the rect.
  */
 export function perchHelperScript(options: PerchHelperScriptOptions): string {
   const target = `${asciiJson(options.to.bus)}, ${asciiJson(options.to.path)}, ${asciiJson(options.to.iface)}`;
@@ -676,6 +680,13 @@ ${KWIN_PRIVACY_FILTER}
   var userDragging = false;
   var applyingMove = false;
   var lastCompanionSize = null;
+  // RB67: when her window's size changes, the corner kept is its top-right ("top") or its
+  // bottom-right ("bottom", where her body is drawn at home, as the static corner helper keeps).
+  var anchorEdge = "bottom";
+  // The corner she belongs at, { right, top, bottom }. Set where she is put on purpose: adoption, a
+  // move this script applies, the user's drag, an anchor command. Never by this script's own
+  // re-placing, so a grow clamped at a screen edge does not stick once she shrinks again.
+  var held = null;
   var lastCursorSentAt = 0;
   var lastGeomSentAt = 0;
 
@@ -861,6 +872,36 @@ ${KWIN_PRIVACY_FILTER}
     } catch (e) {}
   }
 
+  function holdCorner(w) {
+    try {
+      var g = rectOf(w.frameGeometry);
+      if (g) held = { right: g.x + g.width, top: g.y, bottom: g.y + g.height };
+    } catch (e) {}
+  }
+
+  // RB67: her window's size changed: put the held corner back in this same compositor tick,
+  // clamped into the work area exactly as the static corner helper's place() does.
+  function keepHeldCorner(w, g) {
+    try {
+      if (!held) {
+        holdCorner(w);
+        return;
+      }
+      var area = workspace.clientArea(KWin.PlacementArea, w);
+      var x = held.right - g.width;
+      var y = anchorEdge === "top" ? held.top : held.bottom - g.height;
+      x = Math.max(area.x, Math.min(x, area.x + area.width - g.width));
+      y = Math.max(area.y, Math.min(y, area.y + area.height - g.height));
+      if (Math.abs(g.x - x) < 1 && Math.abs(g.y - y) < 1) return;
+      applyingMove = true;
+      try {
+        w.frameGeometry = { x: x, y: y, width: g.width, height: g.height };
+      } finally {
+        applyingMove = false;
+      }
+    } catch (e) {}
+  }
+
   function adoptCompanion(w) {
     try {
       companion = w;
@@ -878,6 +919,7 @@ ${KWIN_PRIVACY_FILTER}
       w.onAllDesktops = true;
       var g0 = rectOf(w.frameGeometry);
       if (g0) lastCompanionSize = { width: g0.width, height: g0.height };
+      holdCorner(w);
       if (w.interactiveMoveResizeStarted && w.interactiveMoveResizeStarted.connect) {
         w.interactiveMoveResizeStarted.connect(function () {
           userDragging = true;
@@ -887,6 +929,8 @@ ${KWIN_PRIVACY_FILTER}
       if (w.interactiveMoveResizeFinished && w.interactiveMoveResizeFinished.connect) {
         w.interactiveMoveResizeFinished.connect(function () {
           userDragging = false;
+          // Where the user dropped her is where she belongs now.
+          holdCorner(w);
           sendEvent("user-drag-end", true);
         });
       }
@@ -898,6 +942,8 @@ ${KWIN_PRIVACY_FILTER}
           var sizeChanged = !lastCompanionSize || g.width !== lastCompanionSize.width || g.height !== lastCompanionSize.height;
           if (sizeChanged) {
             lastCompanionSize = { width: g.width, height: g.height };
+            keepHeldCorner(w, g);
+            // Tells the app the final rect, after the corner was kept.
             sendEvent("companion", true);
           } else if (!applyingMove) {
             return;
@@ -1000,6 +1046,17 @@ ${KWIN_PRIVACY_FILTER}
       } finally {
         applyingMove = false;
       }
+      // The app put her here: this is the corner to keep. Read back, in case KWin adjusted it.
+      holdCorner(c);
+    } catch (e) {}
+  }
+
+  function applyAnchor(edge) {
+    try {
+      if (edge !== "top" && edge !== "bottom") return;
+      anchorEdge = edge;
+      var c = ensureCompanion();
+      if (c) holdCorner(c);
     } catch (e) {}
   }
 
@@ -1019,6 +1076,8 @@ ${KWIN_PRIVACY_FILTER}
               sendEvent("cursor", false);
             } else if (cmd && (cmd.cmd === "move" || cmd.cmd === "restore") && typeof cmd.x === "number" && typeof cmd.y === "number") {
               applyMove(cmd.x, cmd.y, cmd.cmd === "restore");
+            } else if (cmd && cmd.cmd === "anchor") {
+              applyAnchor(cmd.edge);
             }
           }
         } catch (e) {}
@@ -1073,6 +1132,9 @@ type PendingCommand =
   | { cmd: "poll" }
   | { cmd: "stop" };
 
+/** RB67: which corner of her window the perch script keeps when the window's size changes. */
+type AnchorCommand = { cmd: "anchor"; edge: "top" | "bottom" };
+
 /**
  * Bidirectional authenticated D-Bus bridge between the Electron main process and KWin's
  * live Wayland compositor script (`perchHelperScript`).
@@ -1089,6 +1151,8 @@ export class KwinPerchBridge {
   private started = false;
   private stopping = false;
   private queuedCmd: PendingCommand | null = null;
+  /** Kept apart from `queuedCmd`, whose latest-wins slot would let a move drop it. */
+  private queuedAnchor: AnchorCommand | null = null;
   private waitingReply: {
     resolve: (reply: BusCallReply) => void;
     timer: ReturnType<typeof setTimeout>;
@@ -1149,6 +1213,12 @@ export class KwinPerchBridge {
             const done = this.restoreDeliveredResolve;
             this.restoreDeliveredResolve = null;
             done();
+          }
+          // The corner goes first: it must be in place before her next size lands.
+          if (this.queuedAnchor) {
+            const anchor = this.queuedAnchor;
+            this.queuedAnchor = null;
+            return { signature: "s", body: [JSON.stringify(anchor)] };
           }
           if (this.queuedCmd) {
             const next = this.queuedCmd;
@@ -1212,6 +1282,7 @@ export class KwinPerchBridge {
       this.started = false;
       this.bus = null;
       this.queuedCmd = null;
+      this.queuedAnchor = null;
       if (loaded) {
         await bus
           .call(KWIN_SERVICE, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", [
@@ -1234,6 +1305,26 @@ export class KwinPerchBridge {
   sendRestore(x: number, y: number): void {
     if (!this.running) return;
     this.dispatchCommand({ cmd: "restore", x: Math.round(x), y: Math.round(y) });
+  }
+
+  /**
+   * RB67: tells the perch script which corner of her window to keep when its size next changes
+   * ("top": top-right, "bottom": bottom-right). KWin then re-places her in the same tick the new
+   * size lands, as the static corner helper does at home. It has its own slot, delivered before a
+   * queued move, so neither drops the other.
+   */
+  sendAnchor(edge: "top" | "bottom"): void {
+    if (!this.running) return;
+    if (edge !== "top" && edge !== "bottom") return;
+    const anchor: AnchorCommand = { cmd: "anchor", edge };
+    if (this.waitingReply) {
+      const waiting = this.waitingReply;
+      this.waitingReply = null;
+      clearTimeout(waiting.timer);
+      waiting.resolve({ signature: "s", body: [JSON.stringify(anchor)] });
+      return;
+    }
+    this.queuedAnchor = anchor;
   }
 
   sendPoll(): void {
@@ -1259,6 +1350,8 @@ export class KwinPerchBridge {
   async stop(restoreTo?: { x: number; y: number } | null): Promise<void> {
     if (!this.started && !this.bus) return;
     this.stopping = true;
+    // A corner still queued would go out ahead of the restore and end the wait for it early.
+    this.queuedAnchor = null;
     const bus = this.bus;
     const file = this.scriptFile;
 

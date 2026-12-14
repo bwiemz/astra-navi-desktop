@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   app,
+  BaseWindow,
   BrowserWindow,
   dialog,
   globalShortcut,
@@ -14,6 +15,7 @@ import {
   screen,
   session,
   shell,
+  WebContentsView,
 } from "electron";
 import { safeBrainLabel } from "../core/aiReport.ts";
 import type { Agenda } from "../core/agenda.ts";
@@ -96,6 +98,7 @@ import {
   WINDOW_LOG,
   fitWindow,
   resizeAboutCorner,
+  resizeAboutTopRight,
   resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import {
@@ -112,9 +115,19 @@ import {
 import {
   DEFAULT_PERCH_STATUS,
   DEFAULT_PERCH_TELEMETRY,
+  resolvePerchPauseReason,
   type PerchBackend,
   type PerchDisplay,
+  type PerchPauseReason,
 } from "../shared/windowPerching.ts";
+import {
+  WORK_PRESENCE_CAPABILITY,
+  parseWorkTarget,
+  type StageAnchor,
+  type StageReachGeometry,
+  type StageUiOpenState,
+  type WorkTargetReply,
+} from "../shared/workPresence.ts";
 import { createOffTacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import {
@@ -142,9 +155,11 @@ import type { PinnedMissionView } from "../core/missionPlan.ts";
 import { SubtitlesOverlayWindow } from "./subtitlesOverlay.ts";
 import {
   WindowPerchController,
+  convertPhysicalWindowRectToDip,
   resolvePerchBackend as resolveMultiCompositorPerchBackend,
   toSharedPerchBackend,
   type MultiCompositorPerchBackend,
+  type PerchGateState,
 } from "./windowPerching.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
@@ -180,6 +195,8 @@ import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
+import { createStageWindow, type StageWindow } from "./stageWindow.ts";
+import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
 import {
@@ -197,6 +214,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
   buildHardenedWebPreferences,
@@ -286,7 +304,9 @@ let gameWatch: GameWatch | null = null;
 let agenda: Agenda | null = null;
 let agendaWatch: AgendaWatch | null = null;
 let initiative: Initiative | null = null;
-let mainWindow: BrowserWindow | null = null;
+let mainWindow: BaseWindow | null = null;
+/** The stage: the window and its page. The page is reached only through `stageContents()`. */
+let stage: StageWindow | null = null;
 let browserDeck: BrowserDeck | null = null;
 let brainAsleep = false;
 let brainAsleepFor: string | null = null;
@@ -319,6 +339,13 @@ const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
 const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
 let linuxInputRegion: LinuxInputRegionController | null = null;
 let windowPerchController: WindowPerchController | null = null;
+let workPresence: WorkPresenceController | null = null;
+let latestReachGeometry: StageReachGeometry | null = null;
+let latestUiOpenState: StageUiOpenState = { askOpen: false, logOpen: false, balloonOpen: false };
+const noteTurnForPresence = watchTurnEnd(
+  (hasReplyText) => workPresence?.onTurnEnded(hasReplyText),
+  () => workPresence?.onTurnActivity(),
+);
 let perchTempClickThrough = false;
 let latestPerchStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS };
 let latestPerchTelemetry: PerchTelemetry = { ...DEFAULT_PERCH_TELEMETRY };
@@ -712,9 +739,40 @@ function sendCustomBrainTelemetry(): void {
   sendToWindow("stage:custom-brain-telemetry", telemetry);
 }
 
+/** Layout rects are physical pixels on Windows and X11; perching and work presence agree. */
+const LAYOUT_IS_PHYSICAL =
+  process.platform === "win32" ||
+  (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11");
+
+/** "Go where she works": she can be sent on visits, even with perching off. */
+function perchTravelOn(): boolean {
+  return config.value.goWhereSheWorks !== false && !quitting;
+}
+
+/**
+ * The perch controller is moving her window: perching is on, or a visit or travel trip is under
+ * way. Not merely because "go where she works" is on: at rest with perching off, resizing is as
+ * it always was.
+ */
+function perchMayMoveStage(): boolean {
+  return windowPerchController?.isMovingStage() === true;
+}
+
+/** The safety inputs perching and work presence both pause on. */
+function perchGateNow(): Omit<PerchGateState, "enabled" | "travel"> {
+  return {
+    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    windowMode: win32MpoGuard.effectiveWindowMode(),
+    handsOff: config.value.handsOff,
+    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
+    screenLocked,
+  };
+}
+
 function syncWindowPerching(): void {
   const enabled = config.value.windowPerching === true && !quitting;
-  if (!enabled && !windowPerchController) {
+  const travel = perchTravelOn();
+  if (!enabled && !travel && !windowPerchController) {
     const backend = resolvePerchBackend();
     const offStatus: PerchStatus = { ...DEFAULT_PERCH_STATUS, backend };
     latestPerchStatus = offStatus;
@@ -726,9 +784,7 @@ function syncWindowPerching(): void {
     const compositorBackend = resolveCompositorPerchBackend();
     windowPerchController = new WindowPerchController({
       backend: compositorBackend,
-      sourceIsPhysicalPixels:
-        process.platform === "win32" ||
-        (process.platform === "linux" && linuxDesktopEnv?.sessionType === "x11"),
+      sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
       kwin: linuxDesktopEnv?.isKdeWayland
         ? {
             appId: app.getName(),
@@ -768,6 +824,16 @@ function syncWindowPerching(): void {
       setStageBounds: (rect) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.setBounds(rect, false);
+          // A restore rect can change her size: the crop follows in the same task. Main's `drawn`
+          // can be stale here: the page flips her drawn side while compact without telling main
+          // (both sides give the same compact crop). Her body stays put on the fixed page, but the
+          // box can sit off the window until the page's next layout request. The settle net,
+          // `dockWindowToEdge` and `resetWindowToPrimary` share this.
+          const crop = stage?.cropState();
+          if (stage && crop && (rect.width !== crop.width || rect.height !== crop.height)) {
+            stage.showCrop({ width: rect.width, height: rect.height }, crop.drawn);
+            sendStageCrop();
+          }
         }
       },
       ownPid: process.pid,
@@ -782,21 +848,70 @@ function syncWindowPerching(): void {
         settings?.sendPerchStatus(status);
         rebuildTrayMenu();
         sendPresence();
+        // Paused, he is dragging her, or her bridge failed to start: she comes home and nothing
+        // waits on her.
+        if (perchStatusEndsPresence(status)) workPresence?.onPause();
       },
       onTelemetryChange: (telemetry) => {
         latestPerchTelemetry = telemetry;
         sendToWindow("stage:perch-telemetry", telemetry);
       },
     });
+    workPresence = createWorkPresence(windowPerchController);
   }
-  windowPerchController.syncGate({
-    enabled,
-    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
-    windowMode: win32MpoGuard.effectiveWindowMode(),
-    handsOff: config.value.handsOff,
-    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
-    screenLocked,
+  const wasVisiting = windowPerchController.isVisiting();
+  windowPerchController.syncGate({ enabled, travel, ...perchGateNow() });
+  // "Go where she works" turned off mid-visit: she comes home and nothing waits on her.
+  if (!travel && wasVisiting) workPresence?.onPause();
+}
+
+/** Work presence on the perch controller's visits; geometry only (see workPresence.ts). */
+function createWorkPresence(perch: WindowPerchController): WorkPresenceController {
+  return new WorkPresenceController({
+    enabled: perchTravelOn,
+    perch,
+    pauseReason: workPresencePauseReason,
+    // M2: the displays the perch clamps her into, so a placement is never shifted by a panel.
+    displays: () => perch.placementDisplays(),
+    // The perch controller's conversion of layout rects; a null window scales each rect by the
+    // display nearest to it, which is right for a target on another monitor.
+    toLogical: (rect) =>
+      convertPhysicalWindowRectToDip(rect, {
+        sourceIsPhysicalPixels: LAYOUT_IS_PHYSICAL,
+        displays: perchDisplaysNow(),
+        getMainWindow: () => null,
+      }).dipRect,
+    stageSize: workPresenceStageSize,
+    // RB45: fixed-size windows are already big, so her balloon never opens below her in them.
+    grownSize: () => (canResize ? { ...WINDOW_EXPANDED } : workPresenceStageSize()),
+    currentStageRect: () => perch.getLiveStageBounds(),
+    reach: () => latestReachGeometry,
+    uiOpen: () => latestUiOpenState,
+    sendToStage: (msg) => sendToWindow("stage:work-presence", msg),
+    now: () => Date.now(),
+    setTimeout,
+    clearTimeout,
   });
+}
+
+function workPresencePauseReason(): PerchPauseReason {
+  const gated = resolvePerchPauseReason({ ...perchGateNow(), enabled: true });
+  if (gated !== null) return gated;
+  return latestPerchStatus.state === "paused" ? latestPerchStatus.pauseReason : null;
+}
+
+/** Her window is compact during a trip (the renderer holds the balloon back) if it can resize. */
+function workPresenceStageSize(): { width: number; height: number } {
+  const bounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+  if (canResize || bounds === null) return { ...WINDOW_COMPACT };
+  return { width: bounds.width, height: bounds.height };
+}
+
+/** A work target from the daemon (in-process or attached), parsed again here: geometry only. */
+function handleWorkTarget(raw: unknown): Promise<WorkTargetReply> {
+  const target = parseWorkTarget(raw);
+  if (target === null || workPresence === null) return Promise.resolve({ outcome: "gated" });
+  return workPresence.handle(target);
 }
 
 function resolveSubtitlesOverlayBackend(): LiveSubtitlesStatus["overlayBackend"] {
@@ -1022,11 +1137,23 @@ function appState(showNotice: boolean): AppState {
         providers: config.value.providers,
       }),
     brainDownloading,
+    stageCrop: stage?.cropState() ?? null,
   };
 }
 
+/** The stage's page, or null when the stage is gone or its page is destroyed. */
+function stageContents(): Electron.WebContents | null {
+  const contents = stage?.contents ?? null;
+  return contents !== null && !contents.isDestroyed() ? contents : null;
+}
+
 function sendToWindow(channel: string, payload?: unknown): void {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
+}
+
+/** Tells the page which part of itself her window shows. */
+function sendStageCrop(): void {
+  if (stage) sendToWindow("stage:crop", stage.cropState());
 }
 
 /** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
@@ -1094,6 +1221,13 @@ export function dockWindowToEdge(targetDisplayId: string | null, edge: DockEdge)
     width: placement.width,
     height: placement.height,
   });
+  // The dock can shrink her to fit the display: the crop follows in the same task. `drawn` is
+  // main's last-known side; see the note at the perch restore.
+  const crop = stage?.cropState();
+  if (stage && crop && (placement.width !== crop.width || placement.height !== crop.height)) {
+    stage.showCrop({ width: placement.width, height: placement.height }, crop.drawn);
+    sendStageCrop();
+  }
 }
 
 export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
@@ -1110,12 +1244,26 @@ export function snapWindowToNearestEdge(thresholdPx = 36): DockEdge | null {
   return snapped.edge;
 }
 
-function resizeWindow(layout: WindowLayout): void {
+/**
+ * `anchor` is the corner the window keeps (RB45): bottom-right, or top-right while her balloon
+ * opens below her at a work spot. `drawn` is the side her body is drawn at, which picks the crop.
+ */
+function resizeWindow(
+  layout: WindowLayout,
+  anchor: StageAnchor = "bottom",
+  drawn: StageDrawnSide = "bottom",
+): void {
   if (!mainWindow || !canResize) return;
   const bounds = mainWindow.getBounds();
   const display = screen.getDisplayMatching(bounds);
   const size = fitWindow(WINDOW_SIZES[layout], display.workAreaSize);
-  if (bounds.width === size.width && bounds.height === size.height) return;
+  if (bounds.width === size.width && bounds.height === size.height) {
+    if (drawn === stage?.cropState().drawn) return;
+    // Same size, her body now drawn on the other side: only the crop moves.
+    stage?.showCrop(size, drawn);
+    sendStageCrop();
+    return;
+  }
   // On Electron Ozone Wayland, a `resizable: false` window pins `minSize` and `maxSize` to its
   // largest grown dimensions so subsequent `setSize()` shrinks are silently ignored unless we
   // temporarily unlock resizability and min/max bounds around the programmatic resize.
@@ -1126,15 +1274,22 @@ function resizeWindow(layout: WindowLayout): void {
     mainWindow.setMaximumSize(0, 0);
   }
   try {
-    if (
-      removeKwinHelper ||
-      (linuxDesktopEnv?.isKdeWayland && windowPerchController?.getStatus().enabled)
-    ) {
+    if (removeKwinHelper || (linuxDesktopEnv?.isKdeWayland && perchMayMoveStage())) {
+      // RB67: KWin's perch script keeps her corner when the new size lands, so it must know which
+      // corner before Electron commits that size. A commit takes at least one frame, so telling it
+      // first is in time.
+      windowPerchController?.beforeStageResize(anchor);
       mainWindow.setSize(size.width, size.height);
+      stage?.showCrop(size, drawn);
+    } else if (anchor === "top") {
+      heldCorner = null;
+      mainWindow.setBounds(resizeAboutTopRight(bounds, size, display.workArea));
+      stage?.showCrop(size, drawn);
     } else {
       const next = resizeAboutCorner(bounds, size, display.workArea, heldCorner);
       heldCorner = next.held;
       mainWindow.setBounds(next.bounds);
+      stage?.showCrop(size, drawn);
     }
   } finally {
     if (unlockForResize && mainWindow && !mainWindow.isDestroyed()) {
@@ -1143,12 +1298,11 @@ function resizeWindow(layout: WindowLayout): void {
       mainWindow.setResizable(false);
     }
   }
-  if (windowPerchController?.getStatus().enabled) {
-    windowPerchController.notifyStageSize(size);
-  }
+  sendStageCrop();
+  if (perchMayMoveStage()) windowPerchController?.notifyStageSize(size, anchor);
 }
 
-function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWindow {
+function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindow {
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
@@ -1156,26 +1310,35 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     canResize && !solidDocked
       ? WINDOW_COMPACT
       : fitWindow(WINDOW_EXPANDED, screen.getPrimaryDisplay().workAreaSize);
-  const window = new BrowserWindow({
-    ...size,
-    ...defaultPosition(size),
-    frame: solidDocked,
-    transparent: !solidDocked,
-    backgroundColor: solidDocked ? "#141824" : "#00000000",
-    hasShadow: solidDocked,
-    resizable: solidDocked,
-    maximizable: false,
-    fullscreenable: false,
-    skipTaskbar: !solidDocked,
-    alwaysOnTop: !solidDocked,
-    show: false,
-    title: WINDOW_TITLE,
-    webPreferences: buildHardenedWebPreferences({
-      preload: join(import.meta.dirname, "../preload/index.cjs"),
-      isPackaged: app.isPackaged,
-      backgroundThrottling: false,
-    }),
-  });
+  const created = createStageWindow(
+    { BaseWindow, BrowserWindow, WebContentsView },
+    {
+      mode: stageModeFor(process.platform, solidDocked),
+      onCropChange: () => sendStageCrop(),
+      window: {
+        ...size,
+        ...defaultPosition(size),
+        frame: solidDocked,
+        transparent: !solidDocked,
+        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        hasShadow: solidDocked,
+        resizable: solidDocked,
+        maximizable: false,
+        fullscreenable: false,
+        skipTaskbar: !solidDocked,
+        alwaysOnTop: !solidDocked,
+        show: false,
+        title: WINDOW_TITLE,
+      },
+      webPreferences: buildHardenedWebPreferences({
+        preload: join(import.meta.dirname, "../preload/index.cjs"),
+        isPackaged: app.isPackaged,
+        backgroundThrottling: false,
+      }),
+    },
+  );
+  stage = created;
+  const window = created.window;
   mainWindow = window;
   if (!solidDocked) {
     window.setAlwaysOnTop(true, "floating");
@@ -1199,9 +1362,9 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   syncEffectiveClickThrough();
   const showOnReady = options?.showOnReady ?? "show";
   if (showOnReady === "show") {
-    window.once("ready-to-show", () => window.show());
+    created.onceReadyToShow(() => window.show());
   } else if (showOnReady === "showInactive") {
-    window.once("ready-to-show", () => window.showInactive());
+    created.onceReadyToShow(() => window.showInactive());
   }
   window.on("close", (event) => {
     if (quitting || recreatingWindow) return;
@@ -1218,6 +1381,14 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
     syncDesktopCursorGazeTimer();
     sendPresence();
   });
+  window.on("will-move", () => {
+    // Only a move by the user, and only on Windows and macOS (KWin reports a drag itself; X11
+    // has no such event). He took hold of her mid-visit: with perching off, she stays put.
+    const perch = windowPerchController;
+    if (!perch?.isVisiting()) return;
+    if (!perch.getStatus().enabled) perch.noteSavedPosition(window.getBounds());
+    workPresence?.onPause();
+  });
   window.on("minimize", () => {
     syncDesktopCursorGazeTimer();
   });
@@ -1227,6 +1398,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   window.on("closed", () => {
     if (mainWindow === window) {
       mainWindow = null;
+      stage = null;
       linuxInputRegion?.dispose();
       linuxInputRegion = null;
     }
@@ -1235,19 +1407,20 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
   });
 
   if (process.env["AI_CHAN_DEBUG"]) {
-    window.webContents.on("console-message", (details) => {
+    created.contents.on("console-message", (details) => {
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("did-finish-load", sendStageCrop);
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
     let reported = false;
-    window.webContents.once("did-finish-load", () => {
+    created.contents.once("did-finish-load", () => {
       if (reported) return;
       reported = true;
       const bounds = window.getBounds();
       console.log(
         `[astra-smoke] FIRST_WINDOW_READY ${JSON.stringify({
-          url: window.webContents.getURL(),
+          url: created.contents.getURL(),
           title: window.getTitle(),
           execPath: process.execPath,
           electronVersion: process.versions.electron,
@@ -1260,7 +1433,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
         if (!quitting) app.quit();
       }, 150);
     });
-    window.webContents.once("did-fail-load", (_ev, code, description, validatedURL) => {
+    created.contents.once("did-fail-load", (_ev, code, description, validatedURL) => {
       if (reported) return;
       reported = true;
       console.error(
@@ -1269,18 +1442,18 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BrowserWi
       app.exit(1);
     });
   }
-  attachNavigationGuards(window.webContents, {
+  attachNavigationGuards(created.contents, {
     kind: "app-origin",
     appOrigin: APP_ORIGIN,
     allowedPathnames: ["/", "/index.html"],
   });
-  void window.loadURL(`${APP_ORIGIN}/index.html`);
+  void created.contents.loadURL(`${APP_ORIGIN}/index.html`);
   return window;
 }
 
 function restrictPermissions(): void {
   const isOurWindow = (contents: Electron.WebContents | null): boolean =>
-    contents !== null && contents === mainWindow?.webContents;
+    contents !== null && contents === stageContents();
   session.defaultSession.setPermissionRequestHandler(
     (contents, permission, callback, details) => {
       const mediaDetails = details as Electron.MediaAccessPermissionRequest | undefined;
@@ -1361,11 +1534,13 @@ function resetWindowToPrimary(): void {
   }
   const nextRect = { ...defaultPosition(size), ...size };
   mainWindow.setBounds(nextRect);
+  stage?.showCrop(size, stage.cropState().drawn);
   windowPerchController?.noteSavedPosition(nextRect);
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   sendToWindow("app:state", appState(false));
+  sendStageCrop();
   liveSubtitlesController?.repositionOverlay();
   rebuildTrayMenu();
   sendPresence();
@@ -1420,6 +1595,7 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
       recreatingWindow = false;
     }
     mainWindow = null;
+    stage = null;
     createWindow({ showOnReady });
     syncMainWebcamStatus();
     sendPresence();
@@ -2406,7 +2582,8 @@ async function refreshAttachedSnapshots(): Promise<void> {
 }
 
 function fromMainWindow(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean {
-  return mainWindow !== null && event.sender === mainWindow.webContents;
+  const contents = stageContents();
+  return contents !== null && event.sender === contents;
 }
 
 function toldStopped(): void {
@@ -2685,6 +2862,8 @@ async function shutDown(): Promise<void> {
   linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
   activeWindowDirectionTracker = null;
+  workPresence?.dispose();
+  workPresence = null;
   if (windowPerchController) {
     const perch = windowPerchController;
     windowPerchController = null;
@@ -2772,7 +2951,7 @@ async function main(): Promise<void> {
     // When booted with locked encryption, no daemon/voice runtime was initialized;
     // tear down open windows and exit cleanly with code 0 instead of hanging on SIGTERM.
     if (lockedEncryptionError) {
-      for (const win of BrowserWindow.getAllWindows()) {
+      for (const win of BaseWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.destroy();
       }
       app.exit(0);
@@ -2893,6 +3072,7 @@ async function main(): Promise<void> {
             sendToWindow("stage:snapshot-captured", event);
           }
           voice.onBrainEvent(event);
+          noteTurnForPresence(event);
           if (
             event.type === "reply-end" ||
             (event.type === "status" && event.state === "idle") ||
@@ -3041,6 +3221,7 @@ async function main(): Promise<void> {
           settings.sendTacticalStatus(status);
           sendToWindow("stage:tactical-telemetry", status);
         },
+        onWorkTarget: (target) => handleWorkTarget(target),
         onWindowsAgentStatusChange: (status) => {
           settings.sendWindowsAgentStatus(status);
           sendToWindow("stage:windows-agent-telemetry", status);
@@ -3052,6 +3233,8 @@ async function main(): Promise<void> {
     desktopRuntime = await attachOrStartDaemon({
       dataDir: dataDir(),
       createEmbeddedDaemon,
+      // Advertised here, not in the shared defaults: only this app can place her window.
+      capabilities: [WORK_PRESENCE_CAPABILITY],
       reverseHandlers: {
         "ui.askPermission": async (params, ctx) => {
           const card = params["card"] as
@@ -3079,6 +3262,7 @@ async function main(): Promise<void> {
           if (!browserDeck || !words) return [];
           return browserDeck.search(words, ctx.signal);
         },
+        "ui.workTarget": (params) => handleWorkTarget(params),
       },
       onVersionMismatch: (err) => {
         console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);
@@ -3143,6 +3327,7 @@ async function main(): Promise<void> {
           sendToWindow("stage:snapshot-captured", brainEv);
         }
         voice.onBrainEvent(brainEv);
+        noteTurnForPresence(brainEv);
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
         const tainted = p.tainted === true;
@@ -3568,6 +3753,14 @@ async function main(): Promise<void> {
       else if (action === "resume") await board.resume(missionId);
       else if (action === "cancel") await board.cancel(missionId, { from: "pc" });
     },
+    onWorkPresenceReady: (targetId) => workPresence?.onStageReady(targetId),
+    onReachGeometry: (geometry) => {
+      latestReachGeometry = geometry;
+    },
+    onUiOpenState: (state) => {
+      latestUiOpenState = state;
+      workPresence?.onUiOpenState(state);
+    },
     openSettings: () => settings.openSettings(),
     importModel,
     importModelFile,
@@ -3696,7 +3889,7 @@ async function main(): Promise<void> {
     bridge: () => ideBridge,
     workspaceDir: () => workspaceDir(),
     fromTrustedWindow: (event) =>
-      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+      settings.fromSettingsWindow(event) || event.sender === stageContents(),
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {
@@ -3774,6 +3967,8 @@ async function main(): Promise<void> {
   scheduleDebugAids({
     config,
     mainWindow: () => mainWindow,
+    mainContents: stageContents,
+    stageCrop: () => stage?.cropState() ?? null,
     settingsWindow: () => settings.settingsWindow(),
     brain: () => daemon?.getBrain() ?? null,
     browserDeck: () => browserDeck,

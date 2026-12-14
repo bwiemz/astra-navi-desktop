@@ -120,6 +120,7 @@ export const SettingsPatchSchema = z
     webcamPresence: z.boolean(),
     hologramMode: z.boolean(),
     windowPerching: z.boolean(),
+    goWhereSheWorks: z.boolean(),
     liveSubtitles: z
       .object({
         enabled: z.boolean(),

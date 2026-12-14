@@ -233,6 +233,7 @@ describe("Settings: voice, senses and search keys", () => {
       webcamPresence: () => settings.config.value.webcamPresence,
       hologramMode: () => settings.config.value.hologramMode,
       windowPerching: () => settings.config.value.windowPerching,
+      goWhereSheWorks: () => settings.config.value.goWhereSheWorks,
       workInPrograms: () => settings.config.value.hands.inPrograms,
       handsOff: () => settings.config.value.handsOff,
       doNotDisturb: () => settings.config.value.doNotDisturb,
@@ -254,6 +255,21 @@ describe("Settings: voice, senses and search keys", () => {
       expect(settings.input(id).checked, `#${id} shown`).toBe(!before);
       expect(settings.stamp(), `#${id} stamp`).toMatchObject({ text: "Saved", failed: false });
     }
+  });
+
+  it("has 'Go where she works' on by default, and clearing it keeps her home", async () => {
+    const settings = await open();
+    const box = settings.input("goWhereSheWorks");
+    expect(settings.isShown(box)).toBe(true);
+    expect(box.closest("label")?.textContent).toContain("Go where she works");
+    expect(box.checked).toBe(true);
+
+    settings.click(box);
+    await settings.settle();
+    expect(settings.calls("settings:save").at(-1)?.args[0]).toEqual({ goWhereSheWorks: false });
+    expect(settings.config.value.goWhereSheWorks).toBe(false);
+    expect((await settings.savedConfig())["goWhereSheWorks"]).toBe(false);
+    expect(box.checked).toBe(false);
   });
 
   it("ties the wake word to always listening, and keeps the names she answers to", async () => {

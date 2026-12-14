@@ -88,7 +88,20 @@ import {
   Stage,
   type StageCompanionStateEnums,
 } from "./stage.ts";
+import {
+  awayAfterCue,
+  BALLOON_FOLD_CAP_MS,
+  balloonBelowAfterCue,
+  balloonBelowNow,
+  balloonFoldForWindow,
+  balloonFoldStep,
+  stageAnchorFor,
+} from "./avatarTravel.ts";
+import type { StageUiOpenState, StageWorkPresence } from "../../shared/workPresence.ts";
+import type { StageCropState } from "../../shared/stageCrop.ts";
+import { UserAttention } from "./userAttention.ts";
 import { VoiceIO } from "./voice.ts";
+import { WindowBoxTracker } from "./windowBox.ts";
 
 /**
  * Optional Phase 1 / Phase 3 / Phase 4 preload bridge hooks wired in `src/preload/index.ts`.
@@ -201,6 +214,7 @@ const framingReset = element<HTMLButtonElement>("framing-reset");
 const statusPill = element<HTMLElement>("status-pill");
 const statusPillLabel = element<HTMLElement>("status-pill-label");
 const statusStop = element<HTMLButtonElement>("status-stop");
+const windowBoxElement = element<HTMLElement>("window-box");
 
 const IDLE_FACE_RESET_MS = 25_000;
 const PERMISSION_CLICK_GUARD_MS = 450;
@@ -228,6 +242,10 @@ let shownPermissionId: string | null = null;
 let lastTypedAt: number | null = null;
 let lastPermissionKey: string | undefined;
 let voiceState: VoiceState = "off";
+/** When he speaks or types to her, so she looks at him (booleans only, never his words). */
+const userAttention = new UserAttention((source, active) =>
+  stage?.setUserAttention?.(source, active),
+);
 let fixedSize = false;
 let senses: Senses | null = null;
 let asleep = false;
@@ -329,24 +347,71 @@ let magneticChat: MagneticChatController | null = null;
 let magneticDragActive = false;
 let magneticDragPointerId: number | null = null;
 
+// ---------- the part of her page that her window shows ----------
+
+/**
+ * On Linux her page keeps one fixed size and her window shows a moving crop of it (`stage:crop`);
+ * everything shown is laid out in `#window-box`, that crop. Elsewhere the box is the viewport.
+ * What used the window's size uses the box, and its size changes stand in for `resize`.
+ */
+const windowBox = new WindowBoxTracker(window);
+/** Her window at most this tall is short: the log's message box steps aside for a question. */
+const SHORT_WINDOW_PX = 760;
+
+/** Writes the box to the page: whether her window is short; in crop mode also its place and size. */
+function renderWindowBox(): void {
+  // In both modes, as `@media (max-height: 760px)` did when the viewport was always her window.
+  if (windowBox.size().height <= SHORT_WINDOW_PX) {
+    document.body.dataset["windowShort"] = "true";
+  } else {
+    delete document.body.dataset["windowShort"];
+  }
+  const { style } = windowBoxElement;
+  if (!windowBox.isCrop()) {
+    for (const name of ["left", "top", "width", "height", "--window-height"]) {
+      style.removeProperty(name);
+    }
+    return;
+  }
+  const box = windowBox.box();
+  style.left = `${box.x}px`;
+  style.top = `${box.y}px`;
+  style.width = `${box.width}px`;
+  style.height = `${box.height}px`;
+  style.setProperty("--window-height", `${box.height}px`);
+}
+// First, so that what runs on a size change finds the box already in its new place.
+windowBox.onSizeChange(renderWindowBox);
+renderWindowBox();
+
+/** Main's word on which part of the page her window shows: `stage:crop`, and each app state. */
+function applyStageCrop(state: StageCropState | null): void {
+  windowBox.applyCrop(state);
+  renderWindowBox();
+}
+
+/** Her stage, in the window box's coordinates (the magnetic chat's). */
 function currentStageRect(): { x: number; y: number; width: number; height: number } {
   const rect = canvas.getBoundingClientRect();
   if (rect.width > 0 && rect.height > 0) {
+    const box = windowBox.box();
     return {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
+      x: Math.round(rect.left - box.x),
+      y: Math.round(rect.top - box.y),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
   }
-  const winW = Math.max(280, window.innerWidth || 760);
-  const winH = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const winW = Math.max(280, size.width || 760);
+  const winH = Math.max(430, size.height || 820);
   return { x: Math.max(0, winW - 280), y: Math.max(0, winH - 430), width: 280, height: 430 };
 }
 
 function currentWorkAreas(): { id: string; x: number; y: number; width: number; height: number }[] {
-  const width = Math.max(320, window.innerWidth || 1280);
-  const height = Math.max(430, window.innerHeight || 820);
+  const size = windowBox.size();
+  const width = Math.max(320, size.width || 1280);
+  const height = Math.max(430, size.height || 820);
   return [{ id: "viewport", x: 0, y: 0, width, height }];
 }
 
@@ -392,9 +457,82 @@ function initMagneticChat(rawSaved?: unknown): void {
 
 let logOpen = false;
 let layout: WindowLayout | null = null;
+/** From a visit's first cue until `done`, `return` or `home` (RB21): her window stays compact. */
+let workingAway = false;
+/** Her balloon had something to show while she was away: it opens where she is at `done`. */
+let balloonHeld = false;
+let reportedUiOpen: StageUiOpenState | null = null;
+/** The CSS `--stage-height`: her body's box, and her window's height while compact. */
+const STAGE_HEIGHT_PX = 430;
+/** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
+let balloonBelowWanted = false;
+/**
+ * RB46: after a visit with her balloon below her, it stays folded until `home` or the cap; RB52:
+ * at home, also while her window shrinks about its bottom with her body still drawn at the top.
+ */
+let foldingHome = false;
+let foldTimer: number | null = null;
+
+/** Away, her reply waits; an approval question never does, as her turn waits on his answer. */
+function holdingBalloon(): boolean {
+  return (workingAway || foldingHome) && permissionQueue.length === 0;
+}
+
+/** RB45: her body is drawn at the top of her window, and her balloon opens below her. */
+function balloonBelowApplied(): boolean {
+  return document.body.dataset["balloonBelow"] === "true";
+}
+
+/**
+ * RB45: her body changes side only while her window is really compact (its size, and no larger
+ * size asked for since), where the top and the bottom of it are the same place.
+ */
+function syncBalloonSide(): void {
+  const compact =
+    (layout === null || layout === "compact") && windowBox.size().height <= STAGE_HEIGHT_PX + 1;
+  const below = balloonBelowNow(balloonBelowApplied(), balloonBelowWanted, compact);
+  if (below === balloonBelowApplied()) return;
+  if (below) {
+    document.body.dataset["balloonBelow"] = "true";
+  } else {
+    delete document.body.dataset["balloonBelow"];
+  }
+  // The box follows her stage in the same task, so her body keeps its place on the page.
+  windowBox.setDrawn(below ? "top" : "bottom");
+  renderWindowBox();
+}
+
+/** RB52: a fold kept for the shrink home ends once her body is back at the bottom of it. */
+function onWindowResize(): void {
+  syncBalloonSide();
+  if (!foldingHome || balloonBelowWanted || balloonBelowApplied()) return;
+  releaseFold();
+  updateLayout();
+}
+windowBox.onSizeChange(onWindowResize);
+
 function updateLayout(): void {
+  // RB52: she always lands at her real home, drawn at the bottom of her window.
+  const fold = balloonFoldForWindow({
+    folding: foldingHome,
+    belowApplied: balloonBelowApplied(),
+    belowWanted: balloonBelowWanted,
+    layout,
+    opensWindow: !avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen),
+    balloonOpen: !balloon.hidden,
+    workingAway,
+  });
+  if (fold === "release") releaseFold();
+  else if (fold === "start") startFold();
+  if (holdingBalloon() && !balloon.hidden) {
+    // What was up when she set off, or after a question was answered, waits for `done` too.
+    balloon.hidden = true;
+    balloonHeld = true;
+  }
+  // The ask box or the log he opens himself is not held back.
+  const away = holdingBalloon() && askForm.hidden && !logOpen;
   const wanted: WindowLayout =
-    avatarOnly
+    avatarOnly || away
       ? "compact"
       : logOpen && !fixedSize
         ? "log"
@@ -409,9 +547,107 @@ function updateLayout(): void {
     "--ask-clear",
     floating ? `${askForm.offsetHeight + 24}px` : "0px",
   );
+  reportUiOpen();
+  // Before asking for a new size: the request names the corner her body is drawn at.
+  syncBalloonSide();
   if (wanted === layout) return;
   layout = wanted;
-  bridge.setLayout(wanted);
+  // The corner the window keeps (RB52) and the side her body is drawn on can differ.
+  bridge.setLayout(
+    wanted,
+    stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway),
+    balloonBelowApplied() ? "top" : "bottom",
+  );
+}
+
+/** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
+function uiOpenState(): StageUiOpenState {
+  const shown = !avatarOnly;
+  return {
+    askOpen: shown && !askForm.hidden,
+    logOpen: shown && logOpen,
+    balloonOpen: shown && !balloon.hidden,
+  };
+}
+
+/** RB20: each open or close of the ask box, the log and her balloon, told to the app once. */
+function reportUiOpen(force = false): void {
+  const state = uiOpenState();
+  const last = reportedUiOpen;
+  const same =
+    last !== null &&
+    last.askOpen === state.askOpen &&
+    last.logOpen === state.logOpen &&
+    last.balloonOpen === state.balloonOpen;
+  if (same && !force) return;
+  reportedUiOpen = state;
+  bridge.reportUiOpenState?.(state);
+}
+
+/**
+ * A work-presence cue: away from a visit's first cue; what she held back opens when it ends.
+ * After a visit with her balloon below her, it stays folded for the flight home (RB46).
+ */
+function onWorkPresenceCue(msg: StageWorkPresence): void {
+  const wasAway = workingAway;
+  const before = reportedUiOpen;
+  workingAway = awayAfterCue(workingAway, msg);
+  balloonBelowWanted = balloonBelowAfterCue(balloonBelowWanted, msg);
+  const fold = balloonFoldStep(foldingHome, balloonBelowApplied(), msg);
+  if (fold === "start") startFold();
+  else if (fold === "cancel") stopFold();
+  if (fold === "release") {
+    releaseFoldOnceCompact();
+  } else if (wasAway && !workingAway && balloonHeld && !foldingHome) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
+  }
+  updateLayout();
+  // The app keeps her at her work only for a balloon reported open after `done`: it hears of an
+  // open balloon then, even when nothing changed.
+  if (msg.phase === "done" && uiOpenState().balloonOpen && reportedUiOpen === before) {
+    reportUiOpen(true);
+  }
+}
+
+/** RB46, RB52: folds her balloon for the way home, until she is home or the renderer's cap. */
+function startFold(): void {
+  stopFold();
+  foldingHome = true;
+  foldTimer = window.setTimeout(() => {
+    foldTimer = null;
+    if (balloonFoldStep(foldingHome, balloonBelowApplied(), "cap") !== "release") return;
+    releaseFold();
+    updateLayout();
+  }, BALLOON_FOLD_CAP_MS);
+}
+
+function stopFold(): void {
+  foldingHome = false;
+  if (foldTimer !== null) {
+    window.clearTimeout(foldTimer);
+    foldTimer = null;
+  }
+}
+
+/**
+ * RB46, RB52: at `home` her body goes back to the bottom of a compact window, and what was folded
+ * opens above her; a window not compact yet keeps it folded until it is (or the cap).
+ */
+function releaseFoldOnceCompact(): void {
+  syncBalloonSide();
+  if (!balloonBelowApplied()) releaseFold();
+}
+
+/** RB46: she has landed: her body goes back to the bottom, and what was held opens above her. */
+function releaseFold(): void {
+  stopFold();
+  balloonBelowWanted = false;
+  syncBalloonSide();
+  if (balloonHeld) {
+    balloonHeld = false;
+    if (liveHasContent()) showBalloon();
+  }
 }
 
 function updateStatusPill(): void {
@@ -526,6 +762,11 @@ function showBalloon(): void {
   if (logOpen) {
     // With the conversation open, what is live is shown at its foot, not in a balloon.
     logLive.hidden = !liveHasContent();
+    return;
+  }
+  if (holdingBalloon()) {
+    // She is working away from home: what she has to say opens where she is at `done`.
+    balloonHeld = true;
     return;
   }
   balloon.hidden = false;
@@ -1314,7 +1555,7 @@ function closeLog(): void {
   logToggle.setAttribute("aria-pressed", "false");
   logPanel.hidden = true;
   balloon.append(live);
-  document.body.append(askForm);
+  windowBoxElement.append(askForm);
   askForm.hidden = true;
   balloon.hidden = !liveHasContent();
   updateLayout();
@@ -1359,7 +1600,7 @@ const finishMagneticDrag = (event: PointerEvent): void => {
 };
 window.addEventListener("pointerup", finishMagneticDrag);
 window.addEventListener("pointercancel", finishMagneticDrag);
-window.addEventListener("resize", () => {
+windowBox.onSizeChange(() => {
   if (!magneticChat) return;
   magneticChat.onStageMoved(currentStageRect(), currentWorkAreas());
   applyMagneticChatToLogPanel();
@@ -1454,7 +1695,9 @@ askInput.addEventListener("input", () => {
   lastTypedAt = performance.now();
   recallIndex = -1;
   growInput();
+  userAttention.typed();
 });
+askInput.addEventListener("blur", () => userAttention.typingEnded());
 
 askInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== "Escape") lastTypedAt = performance.now();
@@ -2045,14 +2288,15 @@ const MIC_LABELS: Record<VoiceState, string> = {
   transcribing: "Working out what you said",
 };
 
-function setVoiceState(state: VoiceState): void {
+function setVoiceState(state: VoiceState, forHer = false): void {
   voiceState = state;
   micButton.dataset["state"] = state;
   micButton.title = MIC_LABELS[state];
   micButton.setAttribute("aria-label", MIC_LABELS[state]);
   micButton.setAttribute("aria-pressed", String(state !== "off"));
-  // She leans in while someone is speaking to her.
+  // She leans in while someone is speaking to her, and looks at him when it is for her.
   stage?.setListening(state === "hearing");
+  userAttention.voiceState(state, forHer);
   updateStatusPill();
 }
 
@@ -2087,7 +2331,10 @@ function onVoiceEvent(event: VoiceEvent): void {
     case "state":
       // The app may switch voice off by itself, for example when it fails to start.
       if (event.state === "off" && voice.micOn) voice.stopMic();
-      setVoiceState(event.state);
+      setVoiceState(event.state, event.forHer === true);
+      break;
+    case "addressed":
+      userAttention.addressed();
       break;
     case "heard": {
       setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);
@@ -2154,7 +2401,27 @@ function syncFramingInputs(framing: ModelFraming): void {
   framingOutline.value = String(framing.outlineThickness);
 }
 
+/** Her shoulders and arm reach on the canvas, so the app can plan where her hand goes. */
+function reportReachGeometry(): void {
+  const geometry = stage?.getReachGeometry?.();
+  if (geometry) bridge.reportReachGeometry?.(geometry);
+}
+
+let reachGeometryQueued = false;
+/** At most one report a frame, however fast the wheel, a slider, or a resize fires. */
+function queueReachGeometryReport(): void {
+  if (reachGeometryQueued) return;
+  reachGeometryQueued = true;
+  requestAnimationFrame(() => {
+    reachGeometryQueued = false;
+    reportReachGeometry();
+  });
+}
+// On the next frame, once the stage's own resize listener has resized its engine.
+windowBox.onSizeChange(() => queueReachGeometryReport());
+
 function scheduleFramingSave(framing: ModelFraming): void {
+  queueReachGeometryReport();
   if (!loadedModelHash) return;
   const targetHash = loadedModelHash;
   if (framingSaveTimer !== null) window.clearTimeout(framingSaveTimer);
@@ -2336,8 +2603,9 @@ canvas2d?.addEventListener("wheel", onStageWheel, { passive: false });
 canvas2d?.addEventListener("pointerdown", onStagePointerDown);
 
 window.addEventListener("pointermove", (event) => {
-  const gx = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-  const gy = (event.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+  const box = windowBox.box();
+  const gx = ((event.clientX - box.x) / Math.max(1, box.width)) * 2 - 1;
+  const gy = ((event.clientY - box.y) / Math.max(1, box.height)) * 2 - 1;
   stage?.lookAt(gx, gy);
   stage?.setDesktopCursorDirection?.(gx, -gy);
   updateSilhouetteClickThrough(event.clientX, event.clientY);
@@ -2433,6 +2701,7 @@ async function applyState(state: AppState): Promise<void> {
     : state.notice;
   fixedSize = state.fixedSize;
   clickThrough = state.clickThrough;
+  applyStageCrop(state.stageCrop ?? null);
   if (state.windowMode === "solid-docked" || state.windowMode !== windowMode) {
     if (lastSilhouettePassThrough !== false) {
       lastSilhouettePassThrough = false;
@@ -2510,6 +2779,7 @@ async function applyState(state: AppState): Promise<void> {
       loadedModelUrl = state.modelUrl;
       const framing = stage.setFraming(state.modelFraming ?? DEFAULT_MODEL_FRAMING);
       syncFramingInputs(framing);
+      reportReachGeometry();
       standIn.hidden = true;
       stage.play("wave"); // hello
     }
@@ -2752,6 +3022,7 @@ async function start(): Promise<void> {
   bridge.onBrainEvent(onBrainEvent);
   bridge.onVoiceEvent(onVoiceEvent);
   bridge.onAppState((state) => void applyState(state));
+  bridge.onStageCrop?.((state) => applyStageCrop(state));
   bridge.onShowNotice(() => setReply(notice));
   bridge.onFocusInput(openAsk);
   bridge.onListenRequest((on) => void setVoice(on));
@@ -2769,6 +3040,10 @@ async function start(): Promise<void> {
   });
   bridge.onActiveWindowDirection?.((dir) => {
     stage?.setActiveWindowDirection(dir);
+  });
+  bridge.onWorkPresence?.((msg) => {
+    stage?.setWorkPresence?.(msg);
+    onWorkPresenceCue(msg);
   });
   let pendingPerchTelemetry: PerchTelemetry | null = null;
   bridge.onPerchTelemetry?.((telemetry) => {
@@ -2974,6 +3249,7 @@ async function start(): Promise<void> {
   try {
     stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
+    stage.onReachReady?.((targetId) => bridge.reportWorkPresenceReady?.(targetId));
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
     }

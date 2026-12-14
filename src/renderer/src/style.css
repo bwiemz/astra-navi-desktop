@@ -32,6 +32,15 @@ body {
   user-select: none;
 }
 
+/* The part of her page that her window shows; everything she shows is placed against it. On
+   Linux her page keeps one fixed size and the window shows a moving crop of it: the page then
+   sets this box's left, top, width and height, and --window-height, to that crop. Otherwise it
+   is the whole viewport, as the window is. */
+.window-box {
+  position: absolute;
+  inset: 0;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -369,7 +378,7 @@ body[data-mood="sad"] {
   width: 404px;
   bottom: calc(var(--stage-height) - 10px);
   /* Everything above her head, less a margin: the reply scrolls inside this. */
-  max-height: calc(100vh - var(--stage-height) - 4px);
+  max-height: calc(var(--window-height, 100vh) - var(--stage-height) - 4px);
   display: flex;
   flex-direction: column;
   background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
@@ -1209,11 +1218,11 @@ body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
 }
 
 /* On a short screen even that is not enough for the command to be read before it is
-     answered, so the message box steps aside until the question is settled. */
-@media (max-height: 760px) {
-  body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-ask {
-    display: none;
-  }
+     answered, so the message box steps aside until the question is settled. Her window's
+     height, not the viewport's (on Linux the page is taller than her window): the page sets
+     data-window-short at 760px or less. */
+body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidden])) .log-ask {
+  display: none;
 }
 
 /* Suggestions of what to ask are put away while she is the one asking. */
@@ -2410,4 +2419,53 @@ body[data-avatar-only="true"] .ask {
 
 .coach-overlay-actions .button:last-child {
   margin-left: auto;
+}
+
+/* ---------- her balloon below her (RB45) ---------- */
+
+/* At a work spot near the top of the screen her grown window cannot fit above her, so her
+   balloon opens below her: her body is drawn at the top of the window, which grows downward.
+   What is placed against her body from outside her stage moves up with it; what is inside her
+   stage (the controls island, the pills, the popovers) moves with the stage itself. */
+body[data-balloon-below="true"] .stage-wrap {
+  top: 0;
+  bottom: auto;
+}
+
+body[data-balloon-below="true"] .grip {
+  bottom: calc(6px + var(--window-height, 100vh) - var(--stage-height));
+}
+
+body[data-balloon-below="true"] .corner-button {
+  bottom: calc(
+    max(8px, calc(var(--ask-clear, 0px) - 2px)) + var(--window-height, 100vh) - var(--stage-height)
+  );
+}
+
+body[data-balloon-below="true"] .badges {
+  bottom: calc(
+    max(52px, calc(var(--ask-clear, 0px) + 42px)) + var(--window-height, 100vh) -
+      var(--stage-height)
+  );
+}
+
+body[data-balloon-below="true"] .ask {
+  bottom: calc(14px + var(--window-height, 100vh) - var(--stage-height));
+}
+
+/* The panel opens just under her feet; its height is still the room beside her body. */
+body[data-balloon-below="true"] .balloon {
+  bottom: auto;
+  top: calc(var(--stage-height) - 10px);
+  transform-origin: 70% 0%;
+}
+
+/* The beam, mirrored: from the panel's top edge up towards her, ending in a point of light. */
+body[data-balloon-below="true"] .balloon::after {
+  bottom: auto;
+  top: -19px;
+  background:
+    radial-gradient(circle at 50% 4px, var(--mood-line) 0 2.5px, transparent 3.5px),
+    linear-gradient(rgb(98 227 255 / 0%), var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
+      no-repeat;
 }

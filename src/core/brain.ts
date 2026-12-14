@@ -15,6 +15,12 @@ import type {
   VoiceHoldRelease,
 } from "../shared/ipc.ts";
 import { herFullName, herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
+import type { WorkPresencePort } from "../shared/workPresence.ts";
+import {
+  createToolPresence,
+  presenceWindowExcluded,
+  type ToolPresence,
+} from "./workPresenceHost.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
@@ -386,6 +392,8 @@ export interface BrainDeps {
   offlineCoordinator?: OfflineCoordinator;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
+  /** Lets tools tell the desktop app where they are about to act. Left out: they do not. */
+  presence?: WorkPresencePort;
   /**
    * Called once a reply is finished with the record of it: what was asked, the tools on
    * offer, each call and its ending, what she said, which checks stepped in. See `trace.ts`.
@@ -1049,6 +1057,9 @@ export class Brain {
   private steps = 0;
   /** The reply being written answers a message from another device: nobody is at the PC. */
   private turnAway = false;
+  private toolPresenceMember: ToolPresence | undefined;
+  /** Stops a late-window watch when the turn that started it is over. */
+  private presenceTurn = new AbortController();
   /** The reply's time budget; kept for its corrections and continuations, as `turnAway` is. */
   private turnBudget: TurnBudget | null = null;
   /**
@@ -2912,6 +2923,7 @@ export class Brain {
       }
     }
     this.abort = new AbortController();
+    this.resetPresenceTurn();
     const { signal } = this.abort;
     // A hold carried over from the segment before now ends with this one's stop.
     if (this.wordsHold) this.linkHoldToSegment(this.wordsHold, signal);
@@ -5056,6 +5068,7 @@ export class Brain {
       if (untold && !message.retold && !this.disposed)
         this.backlog.unshift({ ...message, retold: true });
       this.abort = null;
+      this.resetPresenceTurn();
       this.turnConsent = null;
       this.denyAllPending();
       if (turnDryRun && historyBeforeDryRun !== null) {
@@ -6300,7 +6313,43 @@ export class Brain {
         return (this.steps += 1);
       },
       ...(maxToolSteps !== undefined ? { maxSteps: () => maxToolSteps } : {}),
+      ...(deps.presence ? { presence: this.toolPresence(deps.presence) } : {}),
     };
+  }
+
+  private resetPresenceTurn(): void {
+    this.presenceTurn.abort();
+    this.presenceTurn = new AbortController();
+  }
+
+  /** One per brain; reads `turnAway` live so a reply from another device is never copied stale. */
+  private toolPresence(port: WorkPresencePort): ToolPresence {
+    const hands = this.deps.hands;
+    const ownApps = hands?.ownApps ?? ["Astra Navi", "astra-navi-desktop", "ai-chan-desktop"];
+    const adapter = this.deps.desktop?.adapter;
+    this.toolPresenceMember ??= createToolPresence({
+      port,
+      away: () => this.turnAway || this.activeTaskId.startsWith("queue:"),
+      ...(adapter || hands
+        ? {
+            getLayout: () =>
+              adapter ? adapter.windowManager.layout() : desktopLayout(hands?.scriptDir ?? ""),
+          }
+        : {}),
+      ideClients: () => this.deps.directHands?.ide?.ideBridge?.listClients() ?? [],
+      // The same rules, looked up the same way, as the turn's own exclusion check.
+      isExcluded: (w) =>
+        presenceWindowExcluded(
+          w,
+          ownApps,
+          this.exclusionPolicy ??
+            this.deps.memory?.getExclusionPolicy?.() ??
+            this.deps.engine.getExclusionPolicy?.() ??
+            null,
+        ),
+      turnSignal: () => this.presenceTurn.signal,
+    });
+    return this.toolPresenceMember;
   }
 
   /** How an approved command is remembered: by the exact question the user answered. */
