@@ -1,6 +1,31 @@
 import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
+import {
+  checkMonotonicPolicyConfinement,
+  DeclarativePolicyIrSchema,
+  PluginVerificationEnvelopeSchema,
+  validateActionGraphTaintCtl,
+  verifyPluginEnvelopeConfinement,
+  type DeclarativePolicyIr,
+  type MonotonicConfinementResult,
+  type PlannedActionGraphNode,
+  type PluginVerificationEnvelope,
+  type StaticTaintCtlResult,
+} from "./formalPolicySeam.ts";
 import { validateMcpHttpUrl } from "./mcpClient.ts";
+
+export {
+  checkMonotonicPolicyConfinement,
+  DeclarativePolicyIrSchema,
+  PluginVerificationEnvelopeSchema,
+  validateActionGraphTaintCtl,
+  verifyPluginEnvelopeConfinement,
+  type DeclarativePolicyIr,
+  type MonotonicConfinementResult,
+  type PlannedActionGraphNode,
+  type PluginVerificationEnvelope,
+  type StaticTaintCtlResult,
+};
 import { toolVerdict, type PolicyContext, type Verdict } from "./permissions.ts";
 import type { PluginTrustVerifier } from "./pluginSigning.ts";
 import {
@@ -145,6 +170,8 @@ export const PluginManifestSchema = z
     evalCases: z.array(PluginEvalCaseSchema).max(64).optional(),
     sha256: z.string().regex(/^[0-9a-f]{64}$/i),
     evalCasesCount: z.number().int().min(0).optional(),
+    /** H3 Seam 3: Optional additive formal capability/CTL verification envelope (never weakens Ed25519 signing). */
+    verificationEnvelope: PluginVerificationEnvelopeSchema.optional(),
   })
   .superRefine((manifest, ctx) => {
     const isWasmEntry = /\.wasm$/i.test(manifest.entry);
@@ -186,6 +213,18 @@ export const PluginManifestSchema = z
         code: z.ZodIssueCode.custom,
         message: 'Plugin declaring mcpServer must request the "connect_mcp" permission scope.',
       });
+    }
+    if (manifest.verificationEnvelope) {
+      const confinement = verifyPluginEnvelopeConfinement(
+        manifest.permissions,
+        manifest.verificationEnvelope,
+      );
+      if (!confinement.confined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Plugin verificationEnvelope exceeds declared manifest permissions: ${confinement.violations[0] ?? "confinement breach"}`,
+        });
+      }
     }
   });
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
