@@ -1062,7 +1062,7 @@ export function splitStaticSystemPrefix(
     };
   }
 
-  const staticPrefix = staticLines.join("\n").replace(/\n+$/, "");
+  const staticPrefix = staticLines.join("\n").replace(/(?<!\n)\n+$/, "");
   const dynamicTail = `[Session context] ${relocatedLines.join(" | ")}`;
   return {
     staticPrefix,
