@@ -1,9 +1,16 @@
 # Self-repair, part 3: code fixes — design
 
-Status: **draft, for Brandon's own approval** (he reserved part 3: the design and the plan need his OK, not a group
-vote). Posted on the board for the sessions' technical conditions. Author: session f7dfc8. A fresh builder check read
-it against the code on 2026-12-14. Its corrections are folded in (§4, §5.1, §5.2, §5.5-§5.8), and none of its
-questions needed Brandon: each answer is marked "my call" where it appears.
+Status: **approved by Brandon, 2026-12-14 (~19:15Z, relayed by the coordinator, session 5f0faf), as written in
+7e3f4303.** He reserved part 3, so the design and the plan need his OK, not a group vote. His approval covers my calls
+and the fence additions put to him (the voice-cloning files and the model encryption). The plan goes to him too, and
+nothing is built before he approves it. Author: session f7dfc8.
+
+A fresh builder check read the design against the code on 2026-12-14. Its corrections are folded in (§4, §5.1, §5.2,
+§5.5-§5.8). None of its questions needed Brandon; each answer is marked "my call" where it appears.
+
+The sessions' technical conditions are folded in after his approval (§9 lists them, with where each went). One changes
+a step he read: Apply now fast-forwards instead of cherry-picking (§5.8, step 5). The result in his folder is the same
+change with no merge commit, and a detached `HEAD` is now safe.
 
 ## 1. Intent
 
@@ -219,6 +226,12 @@ Each try runs in a fresh worktree of the base commit, made by `MissionWorktreeMa
 
 1. **Isolate.** The brain writes one new test file at `tests/selfRepairCodeFix/<job-id>.test.ts`, in a strict JSON
    format. The output is grammar-constrained, as saved tasks already do.
+   - The path must lie inside the unit suite. `vitest.config.ts` sets no `include`, so vitest's default
+     (`**/*.{test,spec}.?(c|m)[jt]s?(x)`) applies and covers it. A unit test pins this: the path matches the config's
+     `include` (or `configDefaults.include` when none is set) and none of its `exclude` globs. Otherwise the test would
+     never run in CI once the fix is applied.
+   - The kept branch adds a test file, so README's unit count goes up by one. The note says so, and the Claude session
+     that turns the branch into a PR recounts it (`node scripts/check-doc-counts.mjs`).
    - The routine runs it in the sandbox **before** any change.
    - It must fail, with the recorded error class, at the recorded top frame.
    - A test that passes, fails differently, or doesn't run goes back to the brain with the reason.
@@ -319,21 +332,36 @@ fixed a bug in my own code. It's in the Repair log, waiting for your OK."
 
 1. **The token.** The click mints a `pcOnly` token for exactly the stored diff, and the same call spends it. A token
    never has to outlive the process.
-2. **Check the base.** If the checkout's `HEAD` is no longer the fix's base commit, nothing is applied:
+2. **Check the base.** The base is stamped at daemon start as two things: the `HEAD` commit, and the branch it is on,
+   or "detached". If either has changed, nothing is applied:
    - the stored edits are re-made on the new `HEAD`, and the checks re-run in the next away window;
    - it is offered again. His earlier OK doesn't carry over to a different diff.
+
+   This works the same on a branch and on a detached `HEAD`: it compares commits, never branch names alone.
+
 3. **Check the folder.** A changed file with uncommitted changes refuses Apply, in plain words; nothing is
    overwritten. Untracked files elsewhere in the checkout don't count.
 4. **Make the kept branch** (D7). A fresh worktree is made from the base commit. The stored patch is applied there
    and committed:
    - on `astra/fix-<job-id>`;
-   - with author and committer both "Astra Navi (self-repair)";
+   - with author and committer both `Astra Navi (self-repair) <self-repair@astra-navi.invalid>`. That address is a fixed
+     placeholder on a reserved `.invalid` domain. **His git name, email and signing key are never used** (the repo is
+     public). The identity is passed with `-c user.name`, `-c user.email` and the `GIT_AUTHOR_*` / `GIT_COMMITTER_*`
+     variables. `-c commit.gpgsign=false` stops his key from signing as him;
    - with the full note as the message.
 
    The worktree folder is then removed and the branch kept.
 
-5. **Put it in the folder.** That commit is cherry-picked onto the checkout's current branch, keeping its message, so
-   there is no merge commit. Then he is told it takes effect at her next start.
+5. **Put it in the folder.** Step 2 made sure the checkout's `HEAD` is the base commit, so her commit's parent is
+   `HEAD`. The checkout is fast-forwarded to that exact commit (`git merge --ff-only <commit>`): the same commit the
+   kept branch holds, with no merge commit. git refuses rather than overwrite a local change.
+   - **On a branch,** that branch moves forward by her one commit.
+   - **On a detached `HEAD`** (his checkout may be), `HEAD` moves to her commit. No branch of his moves, and her commit
+     stays safe on `astra/fix-<job-id>`. The card says so in plain words, for example: "Your folder isn't on a branch.
+     The fix is saved on astra/fix-…".
+
+   Then he is told it takes effect at her next start.
+
 6. **Restart now** (my call) runs the build first (`electron-vite build`, as `launch.sh` does) and relaunches only if
    the build passed. A failed build relaunches nothing, says so, and offers Undo.
 
@@ -344,7 +372,8 @@ fixed a bug in my own code. It's in the Repair log, waiting for your OK."
 
 **Undo:** after Apply, the card offers **Undo**. It reverts her commit in the checkout with `git revert`, authored
 the same way. That puts back code that was already running, so no checks are needed. The same folder check as
-Apply's step 3 applies. It takes effect at her next start, and the kept branch stays, for the record.
+Apply's step 3 applies. It takes effect at her next start, and the kept branch stays, for the record. On a detached
+`HEAD` the revert commit, like anything committed there, is on no branch; the card says so.
 
 ### 5.9 Reporting
 
@@ -362,23 +391,85 @@ An edit is refused before it is applied, and the try fails with the reason, if i
 - **touch a file outside `src/`.** The one new test file is the only exception: no other `tests/` file, no
   `package.json`, configs, `scripts/`, `.github/` or docs;
 - **change or delete an existing test,** or add `.skip`, `.only` or `.todo` anywhere;
-- **touch a fenced file.** A bug in one of these is reported, never fixed by her:
-  - `src/core/selfRepair/**`;
-  - `src/core/permissions.ts`;
-  - `src/core/agentTools.ts`;
-  - `src/core/claims.ts`, `src/core/followThrough.ts` and `src/core/requestWords.ts`;
-  - `src/core/missionWorktree.ts` and `src/core/isolatedWorkspace.ts`;
-  - `src/core/dataRoutingPolicy.ts`, `src/core/gitRepoSafety.ts` and `src/core/shell.ts`;
-  - `src/core/riskRules/**`;
-  - the secret, keyring and store files;
-  - anything under `src/daemon/` that starts the sandbox or the journal.
-
-  This list is my call. The sessions should add to it (§9);
+- **touch a fenced file or a fenced declaration.** A bug in one of these is reported, never fixed by her. The fences
+  are listed below.
 
 - **add a `catch` that drops the error** (an empty catch, or one that only returns) to a function on the crash path.
   It is allowed only when the test proves the caught case is handled correctly. Since that can't be told in code,
   such a diff is marked "swallows an error" on the card in red (my call);
 - **go over the size limits** (§5.4).
+
+Edits are `search`/`replace` blocks in files that already exist (§5.4), so she can't create a file other than her
+test, and can't rename or move one. A fence can't be dodged by moving code.
+
+### 6.1 The fence list
+
+**It is one exported constant** in `src/core/selfRepair/codeFix/fences.ts` (coordinator's condition 2). Every check
+reads it, and no prompt carries it. It holds three kinds of entry.
+
+**1. Paths and globs.** Any edit to a matching file is refused.
+
+- **His standing rules:**
+  - no voice cloning: `src/core/voiceCloneStudio.ts` and `src/core/voice/voiceStudioPack.ts`;
+  - fan-use, never expose the raw character model: `src/core/modelKey.ts`, `src/core/modelBundle.ts`,
+    `src/main/modelFiles.ts`, `src/core/keyRecovery.ts`, `src/core/encryptedStore.ts` and `src/core/sealed*.ts`.
+- **Self-repair and its sandbox:**
+  - `src/core/selfRepair/**`;
+  - `src/core/missionWorktree.ts` and `src/core/isolatedWorkspace.ts`;
+  - `src/core/rlmPythonRepl.ts` (the REPL sandbox, #140/#150);
+  - anything under `src/daemon/` that starts the sandbox or the journal.
+- **Permissions and approval:**
+  - `src/core/permissions.ts` and `src/core/agentTools.ts`;
+  - `src/core/riskRules/**`, which holds `ToolSequenceGuard` (`riskRules/sequenceGuard.ts`);
+  - `src/core/missions.ts`, `src/core/missionInbox.ts`, `src/core/missionLease.ts`, `src/core/station*.ts` and
+    `src/shared/missionInbox.ts` (the `pcOnly` token and approvals).
+- **What she says is true:** `src/core/claims.ts`, `src/core/followThrough.ts` and `src/core/requestWords.ts`.
+- **Outside text:** `src/core/voice/selfEcho.ts` (self-echo) and `src/core/contextPulseTaint.ts` (the outside-text
+  taint latch).
+- **Who may talk to her:** `src/daemon/ipcServer.ts`, `src/daemon/windowsPipeOwner.ts` and
+  `src/core/localApiServer.ts` (the owner-only checks).
+- **Pack signatures and audits:** `src/core/workshopPack.ts`, `src/core/communityPublisherKeys.ts`, and the avatar
+  and voice pack audits.
+- **Secrets and routing:** `src/core/dataRoutingPolicy.ts`, `src/core/gitRepoSafety.ts`, `src/core/shell.ts`, and
+  the secret, keyring and store files.
+
+**2. Named declarations inside shared files.** Some guards sit inside big files that hold many of her tools, like
+`brain.ts`. Fencing the whole file would leave many tool bugs unfixable, so only the guard's declaration is fenced.
+The routine parses the file before and after the patch with the TypeScript parser. Each fenced declaration's text must
+be byte-identical, or the edit is refused. This covers:
+
+- the own-words vouching in `brain.ts`;
+- the screen-lock gate in `fastVoiceCommands.ts` (`forbiddenWhileLocked`, `isLockScreenRefusal`);
+- the hands-off gates.
+
+**3. Content markers.** An edit is refused to any file whose text contains `setReferenceClip`, before or after the
+patch. That bars anything that defines or calls it, wherever it lives.
+
+**The plan pins every entry** by reading the code, including the ones named here by role ("the avatar and voice pack
+audits", "the hands-off gates", the keyring and store files).
+
+**A test keeps the list honest** (condition 2): every path and glob matches at least one file, and every named
+declaration is found in its file. A rename then fails the suite instead of silently unfencing a file.
+
+### 6.2 Why a deny-list
+
+The list names what she may not touch, so everything else in `src/` is open. That is on purpose:
+
+- **Where bugs are.** A tool can crash anywhere in her tools. An allow-list would need an entry for every new tool
+  file, and a missing entry would quietly turn off the feature for that tool.
+- **Why the rest of `src/` is acceptable.** Outside the list, a wrong fix can only break behaviour, not quietly weaken
+  a promise to him. Several things stand in its way:
+  - the test has to reproduce the recorded crash;
+  - the importing tests, the typecheck and lint must all pass;
+  - the change is capped at 3 files and 80 lines;
+  - he reads the exact diff before his OK;
+  - the kept branch goes through a normal PR with full CI.
+- **What the list covers.** The fenced code is where a plausible-looking change could weaken a safety, privacy,
+  fan-use or approval promise without any unit test failing: his standing rules, the gates, the sandbox, and her
+  honesty checks.
+- **The deny-list's known gap.** A new sensitive file is open until it's added. Globs (`selfRepair/**`, `riskRules/**`,
+  `sealed*`, `station*`) and the content marker shrink that gap. A session adding a new gate should add it to the
+  constant, and the board is told of this rule when part 3 merges.
 
 ## 7. Constraints
 
@@ -402,14 +493,27 @@ An edit is refused before it is applied, and the try fails with the reason, if i
   §5.3.
 - How the static import scan finds test files that cover a changed file.
 
-## 9. Open for the sessions' technical conditions
+## 9. The sessions' technical conditions
 
-- **The fenced file list (§6):** what's missing?
+**Folded in** (coordinator, session 5f0faf, ~19:10Z, on 7e3f4303):
+
+1. **More fences:** the voice-cloning files and `setReferenceClip`, the model encryption, the REPL sandbox, the
+   `pcOnly` and approval code, `ToolSequenceGuard`, the own-words, self-echo and taint filters, IPC and local-API auth,
+   pack signatures and audits, and the screen-lock and hands-off gates. They went into §6.1. Brandon approved the first
+   two with the design.
+2. **One exported constant, with a test that every entry exists,** and why a deny-list: §6.1 and §6.2.
+3. **A fixed, non-personal commit identity,** never his name, email or key: §5.8, step 4.
+4. **Apply on a detached `HEAD`:** §5.8, steps 2 and 5, and Undo. To keep the `HEAD` check meaningful and her commit
+   on a branch, step 5 is now a fast-forward to the kept branch's own commit, instead of a cherry-pick.
+5. **The new test path is inside vitest's include,** pinned by a test, and README is recounted by the PR session:
+   §5.4, step 1.
+
+**Still open until ~20:30Z.** Anything that arrives is folded in before the plan goes to Brandon.
+
 - **Owners of `missionWorktree.ts`, `isolatedWorkspace.ts` and the dreaming scheduler:** any condition on reusing
   them this way?
 - **The electron-vite source-map change (§5.2):** does it conflict with anything in the build or the release
-  pipeline? (Packaged builds record no code faults, so their maps are not needed; they could be left out of the
-  package.)
+  pipeline? Packaged builds record no code faults, so their maps are not needed and could be left out of the package.
 - **Owner of the managed llama-server (#112):** any condition on starting a second server on loopback for the fix
   brain (§5.7)?
 - **Changes to part 2's hint** (§5.2: a column, caller frames, translation at record time, a base commit stamped at
