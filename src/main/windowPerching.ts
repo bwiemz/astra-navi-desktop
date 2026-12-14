@@ -593,16 +593,29 @@ export class WindowPerchController {
     return bridge?.running === true && anchorsInCompositor(bridge) ? bridge : null;
   }
 
-  /** RB67: steps nothing until KWin reports her at `size`, or until the deadline. */
+  /**
+   * RB67: steps nothing until KWin reports her at `size`, or until the deadline. Every wait has
+   * this timer, and the timer always ends it.
+   */
   private awaitStageReport(size: { width: number; height: number }): void {
     this.awaitedStageSize = { ...size };
     this.awaitedStageDeadlineMs = this.now() + STAGE_REPORT_TIMEOUT_MS;
     if (this.stageReportTimer !== null) clearTimeout(this.stageReportTimer);
     this.stageReportTimer = setTimeout(() => {
       this.stageReportTimer = null;
+      // The timer is the deadline, whatever her clock reads: Node can run it when `Date.now()` has
+      // moved a millisecond less, and a wait left behind it would have nothing to end it.
+      this.giveUpStageReport(this.now());
       this.stepNow(this.now());
     }, STAGE_REPORT_TIMEOUT_MS);
     this.stageReportTimer.unref();
+  }
+
+  /** RB67: no report in time: re-anchor and move her as any bridge would, from one frame back. */
+  private giveUpStageReport(nowMs: number): void {
+    if (this.awaitedStageSize === null) return;
+    this.abandonStageReportWait();
+    this.lastStepAtMs = Math.max(this.lastStepAtMs, nowMs - VISIT_ANIMATION_INTERVAL_MS);
   }
 
   private endStageReportWait(): void {
@@ -1005,9 +1018,8 @@ export class WindowPerchController {
         this.stopAnimTimer();
         return this.getTelemetry();
       }
-      // No report: re-anchor and move her as on any other bridge, from one frame back.
-      this.abandonStageReportWait();
-      this.lastStepAtMs = Math.max(this.lastStepAtMs, nowMs - VISIT_ANIMATION_INTERVAL_MS);
+      // A step after the deadline, before its timer has run: give up now.
+      this.giveUpStageReport(nowMs);
     }
 
     const displays = this.currentDisplays();

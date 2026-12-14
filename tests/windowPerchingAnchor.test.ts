@@ -48,10 +48,16 @@ interface Harness {
   resize(width: number, height: number, anchor: StageAnchor): void;
   /** A compositor event saying where her window is. */
   report(rect: PerchRect, type?: KwinPerchEvent["type"], active?: KwinPerchActiveWindow): void;
+  /**
+   * Makes her clock read `ms` behind the timers' clock. In Node a timer can run when `Date.now()`
+   * has moved a millisecond less than its delay (libuv truncates its own clock).
+   */
+  setClockLag(ms: number): void;
 }
 
 function makeHarness(options: { anchors: boolean }): Harness {
   const log: string[] = [];
+  let clockLagMs = 0;
   const controller = new WindowPerchController({
     backend: "kwin-wayland",
     getLayout: async () => null,
@@ -61,7 +67,7 @@ function makeHarness(options: { anchors: boolean }): Harness {
     getStageBounds: () => ({ x: 0, y: 0, width: 280, height: 430 }),
     setStageBounds: () => undefined,
     ownPid: 9999,
-    now: () => Date.now(),
+    now: () => Date.now() - clockLagMs,
     kwin: {
       appId: "astra-navi-desktop",
       title: "Astra Navi",
@@ -105,6 +111,9 @@ function makeHarness(options: { anchors: boolean }): Harness {
         desktopSize: { width: 1600, height: 900 },
         ...(active ? { active } : {}),
       });
+    },
+    setClockLag: (ms) => {
+      clockLagMs = ms;
     },
   };
 }
@@ -256,6 +265,38 @@ describe("RB67: her window's resize is anchored inside KWin, not chased with a m
     h.report(SPOT_GROWN);
     await vi.advanceTimersByTimeAsync(2000);
     expect(h.since(mark)).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the fallback timer ends the wait even when it runs before her clock reaches the deadline", async () => {
+    const h = makeHarness({ anchors: true });
+    await settleAt(h, SPOT);
+    const mark = h.log.length;
+
+    h.resize(440, 820, "top");
+    // The timer runs when her clock has moved only 249 ms.
+    h.setClockLag(1);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.since(mark)).toEqual(["anchor top", `move ${SPOT_GROWN.x},${SPOT_GROWN.y}`]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a fallback timer that runs early never leaves her frozen mid-flight", async () => {
+    const h = makeHarness({ anchors: true });
+    h.controller.syncGate({ ...OPEN_GATE, enabled: false, travel: true });
+    h.controller.visit(SPOT);
+    await vi.advanceTimersByTimeAsync(0);
+    h.report(HOME);
+    await vi.advanceTimersByTimeAsync(16 * 3);
+    const mark = h.log.length;
+
+    h.resize(440, 820, "top");
+    h.setClockLag(1);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(movesIn(h.since(mark))).toHaveLength(1);
+    // No KWin event comes: the flight still goes on to the spot.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.controller.getTelemetry().stageRect).toEqual(SPOT_GROWN);
     expect(vi.getTimerCount()).toBe(0);
   });
 
