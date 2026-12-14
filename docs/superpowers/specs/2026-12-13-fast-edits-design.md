@@ -343,6 +343,22 @@ A fresh builder read this document against the code and raised seven questions. 
    itself do not. No brain.ts hunk.
 7. An ambiguous clock on `move` is handled as `set_reminder` handles it: the 24-hour reading plus a note.
 
+## Decisions made while building
+
+- A bound edit's unit is the unit of the time he said (or none when mixed), not the largest unit that divides evenly: otherwise "set a 60 minute timer" then "make that 5" would become 5 hours.
+- A failed bound edit keeps the binding without renewing it, so his repeat still reaches the fast path; a timer that is gone clears it.
+- Hold-on idioms never bind: "a second" never reads as a time, and "a minute" binds only behind an explicit "make that", "change it to" or a trailing "instead". "Actually, one sec" must not set a 1 s timer.
+- A timer status or watch list leaves an open question as it is, so "how long is left?" then "the pasta one" still works.
+- One utterance gets one fast-path try: a second try would drop the open question the first one left.
+- Her own colliding-label question, echoed by the mic, parses as an explicit command and clears the question without binding anything; the wider echo problem belongs to its own follow-up.
+- Queued jobs do not clear the binding, the phone's chat command does, and a clear happens before the brain is asked, because he did send the turn.
+- A locked PC is fully silent for a refused bound edit, exactly like the explicit command, so no earcon plays for a forwarded refusal.
+- Rescheduling a reminder takes only a new time and/or words: the one caller never changes "daily", so no unused field.
+- A move that could not be saved says "Nothing was moved" and names the old time, in the same shape as the other tool replies.
+- The move reply shows the day ("to 18:00 today"), as set_reminder does, so a move to tomorrow is not hidden.
+- If a call carries both cancel and move, cancel wins and the approval card says so, so the card always names what will happen.
+- The move gate and card use the first non-empty field, because local models send every field empty and a plain fallback would let a move through ungated after outside text.
+
 ## Follow-ups (not in this work)
 
 - Attached, a bound "make that …" first pays voiceControl's spatial wait (up to 800 ms, ~1385) before it reaches the
