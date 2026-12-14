@@ -219,6 +219,26 @@ describe("RepairSupervisor job loop", () => {
     expect(fixOrder(journal)).toHaveLength(20);
   });
 
+  it("never puts a workaround first, however often it worked (G23 Q2)", async () => {
+    const journal = new FakeJournal();
+    journal.stats = new Map([
+      ["w", { verified: 9, failedInARow: 0 }],
+      ["b", { verified: 1, failedInARow: 0 }],
+    ]);
+    const first = setup({ journal });
+    first.sup.addTarget(makeTarget([fix("a"), fix("b"), fix("w", { workaround: true })], always));
+    await first.sup.runJob("brain", SIG, "h");
+    expect(fixOrder(journal)).toEqual(["b"]);
+
+    // Only the workaround has a record: the ladder runs in its own order, the workaround last.
+    const j2 = new FakeJournal();
+    j2.stats = new Map([["w", { verified: 9, failedInARow: 0 }]]);
+    const second = setup({ journal: j2 });
+    second.sup.addTarget(makeTarget([fix("a"), fix("w", { workaround: true })], always));
+    await second.sup.runJob("brain", SIG, "h");
+    expect(fixOrder(j2)).toEqual(["a"]);
+  });
+
   it("ties on verified go to ladder order; no learned fix when none has a verified run", async () => {
     const journal = new FakeJournal();
     journal.stats = new Map([
