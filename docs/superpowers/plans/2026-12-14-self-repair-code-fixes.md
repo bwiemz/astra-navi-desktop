@@ -29,17 +29,13 @@ OK at the PC. Apply puts it in his folder and keeps it on its own branch.
 (7e3f4303), and the conditions were folded in at ba9403f8 and 22353b51. Read it before any task. Where this plan
 and the spec differ, the "Decisions made while planning" below say why, and Brandon approves them with this plan.
 
-## For Brandon: one question, and the calls I made
+## Approved by Brandon (2026-12-14), and his answer on the switch
 
-**Question (yours): should code fixes have their own switch?** The spec says code fixes are "off by default and
-opt-in, like part 2". Part 2 is actually **on** by default (`selfRepair.enabled` defaults to true), so that sentence
-contradicts itself.
+He approved this plan with the seven calls below (relayed by the coordinator, 5f0faf).
 
-- **(a) A separate setting, "Fix bugs in her own code", off until you turn it on** (my pick). It works in your git
-  folder and uses the graphics card for long stretches, so it should be your choice to switch on.
-- **(b) The same switch as part 2.** Code fixes would then be on as soon as this merges.
-
-The plan is written for (a). With (b), skip Task 12 step 5 and the switch check in Task 11.
+**His answer (D12): code fixes follow part 2's switch** (`selfRepair.enabled`, on by default). There is no separate
+setting. The question arose because the spec said "off by default and opt-in, like part 2", but part 2 is on by
+default. This plan is now written for that answer: no `codeFixes` config key, and no settings change.
 
 **Decisions made while planning** (each one changes or narrows something in the approved spec):
 
@@ -836,12 +832,8 @@ the task named.
 - Modify:
   - `src/daemon/selfRepairSubsystem.ts`: build the service in `start()`, feed it, add the RPCs, and extend the
     self-check line.
-  - `src/core/config.ts:312-318`: add `codeFixes: z.boolean().default(false)` to `selfRepair` (question (a)).
-  - `src/main/settingsSchema.ts:135`, `src/shared/settings.ts:306,756` and `src/main/settingsIpc.ts:865,1458`: pass
-    `codeFixes` through.
   - `src/shared/repairEvents.ts`: add `CodeFixView`.
 - Test: create `tests/selfRepairCodeFixDaemon.test.ts`, using `makeRig` from `tests/helpers/selfRepairHost.ts`.
-  Modify `tests/selfRepairSettings.test.ts` (defaults and patch cases).
 
 **Interfaces:**
 
@@ -867,8 +859,9 @@ the task named.
     - `codeFixRow(job, now)` and `codeFixCheckLine(job)`, as fixed text.
     - `detachedNote(branch)`: `Your folder isn't on a branch. The fix is saved on ${branch}.`
 - **Wiring in `start()`:**
-  - When `selfRepair.enabled && selfRepair.codeFixes` and `checkEligibility({ ownCodeRoot })` passes, build the
-    service and start it.
+  - When the self-repair subsystem runs (it does only while `selfRepair.enabled` is on, D12) and
+    `checkEligibility({ ownCodeRoot })` passes, build the service and start it. Turning `selfRepair.enabled` off
+    stops the service with the rest of self-repair.
     - `ownCodeRoot` is the same `fileURLToPath(new URL("..", import.meta.url))` that `agentTools.ts` uses. Pass it
       from a shared exported constant, instead of computing it twice.
   - Pass `translateFault` into the supervisor's options, bound to `env.checkoutRoot`.
@@ -888,21 +881,20 @@ the task named.
   - The service's changes go out through `broadcastEvent("repair:changed", …)`, as part 2's do.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `"with codeFixes off nothing is built and repair.codeFix.list says so"`.
+  - `"with selfRepair.enabled off, no code-fix service runs and repair.codeFix.list says so"`.
   - `"an ineligible checkout lists the plain reason"`.
   - `"a needs_code_fix outcome with a src frame is enqueued, and one with an out/ frame is not"`.
   - `"a ready fix raises one digestible alert with the fixed wording and is not raised again after a restart once told"`.
   - `"repair.codeFix.apply refuses a channel other than pc_local_console"`.
   - `"self_check gains one line for the newest code-fix job"`.
-  - Update the defaults in `tests/selfRepairSettings.test.ts` to `{ enabled: true, maxAttempts: 10, codeFixes: false }`.
 - [ ] **Step 2: Run them; they fail.**
-      Run: `npx vitest run tests/selfRepairCodeFixDaemon.test.ts tests/selfRepairSettings.test.ts`. Expected: FAIL.
+      Run: `npx vitest run tests/selfRepairCodeFixDaemon.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Then check `wc -l src/daemon/runtime.ts`: it must still read 5452.
 - [ ] **Step 4: Run all `tests/selfRepair*.test.ts`, plus `tests/noUnreferencedModules.test.ts` and
       `tests/p3ArchitectureBoundaries.test.ts`.** Expected: PASS.
 - [ ] **Step 5: Commit.** Message: `feat(self-repair): wire her code fixes into the daemon, its reports and the self-repair switch`.
 
-### Task 12: The Repair log card, PC-only buttons, Restart now, and the setting
+### Task 12: The Repair log card, PC-only buttons and Restart now
 
 **Files:**
 
@@ -912,7 +904,6 @@ the task named.
     code-fix list into the view.
   - `src/preload/workbench.ts` and `src/shared/missionControl.ts` (`MissionControlBridge`).
   - `src/renderer/src/workbench/main.ts`, to wire the actions.
-  - `src/renderer/settings.html:823-837` and `src/renderer/src/settings.ts:333-336,534-539`: the switch.
 - Create: `src/main/codeFixRestart.ts`.
 - Test: modify `tests/selfRepairCard.test.ts`. Create `tests/selfRepairCodeFixDesktop.test.ts`.
 
@@ -950,16 +941,12 @@ the task named.
     - `"mc:code-fix-apply from another sender is refused before any daemon call"`;
     - `"apply forwards the shown digest and pc_local_console"`;
     - `"buildThenRelaunch never relaunches on a failed build and says so"`.
-  - Settings: `"the code-fix switch loads off and patches selfRepair.codeFixes"` (question (a)).
 - [ ] **Step 2: Run them; they fail.**
-      Run: `npx vitest run tests/selfRepairCard.test.ts tests/selfRepairCodeFixDesktop.test.ts tests/selfRepairSettings.test.ts`.
+      Run: `npx vitest run tests/selfRepairCard.test.ts tests/selfRepairCodeFixDesktop.test.ts`.
       Expected: FAIL.
 - [ ] **Step 3: Implement the rows, the IPC handlers, the bridge and `buildThenRelaunch`.**
 - [ ] **Step 4: Run the tests; they pass.** Same command, plus `npm run typecheck`. Expected: PASS.
-- [ ] **Step 5: Add the setting** (only if Brandon picks (a)). Add a checkbox `#selfRepair-codeFixes` under
-      `sec-self-repair`, labelled "Fix bugs in her own code (while you're away, with your OK before anything changes)".
-      Load and save it like `#selfRepair`.
-- [ ] **Step 6: Commit.** Message: `feat(self-repair): the Repair log card shows her ready fixes with Apply, Undo and Restart now, at the PC only`.
+- [ ] **Step 5: Commit.** Message: `feat(self-repair): the Repair log card shows her ready fixes with Apply, Undo and Restart now, at the PC only`.
 
 ### Task 13: Docs, a live run, and the PR
 

@@ -5,6 +5,10 @@ Status: **approved by Brandon, 2026-12-14 (~19:15Z, relayed by the coordinator, 
 and the fence additions put to him (the voice-cloning files and the model encryption). The plan goes to him too, and
 nothing is built before he approves it. Author: session f7dfc8.
 
+**The plan was approved by Brandon too, 2026-12-14 (relayed by the coordinator):**
+`docs/superpowers/plans/2026-12-14-self-repair-code-fixes.md` at 8fa0dc8f, with its seven planning calls. On the one
+question in it, he chose the same switch as part 2 (D12, §7).
+
 A fresh builder check read the design against the code on 2026-12-14. Its corrections are folded in (§4, §5.1, §5.2,
 §5.5-§5.8). None of its questions needed Brandon; each answer is marked "my call" where it appears.
 
@@ -479,8 +483,9 @@ The list names what she may not touch, so everything else in `src/` is open. Tha
 - **Features go to `next`.** `src/daemon/runtime.ts` is at 5,452 of its 5,500-line cap, so part 3 adds no net lines
   there. The code-fix work lives in `src/core/selfRepair/codeFix/` and is wired through `selfRepairSubsystem.ts`.
 - **Local only:** no network in the sandbox, no hosted AI, no telemetry.
-- **Self-repair is off by default and opt-in,** like part 2. Code fixes follow the same switch, and need a git
-  checkout and Linux.
+- **D12 (2026-12-14, his answer on the plan): code fixes follow part 2's switch** (`selfRepair.enabled`, on by
+  default). There is no separate setting. (An earlier draft said "off by default and opt-in, like part 2"; part 2 is on
+  by default, so the sentence was wrong.) Code fixes also need a git checkout and Linux.
 - **Tests:** everything that runs a sandbox or a brain has a fake for the unit suite. The real path gets a live run on
   the small brain, in a throwaway data folder, before the PR.
 
