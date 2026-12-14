@@ -185,7 +185,7 @@ import {
 import { startsAtLogin } from "./loginStart.ts";
 import { registerMcpDirectoryIpc } from "./mcpDirectoryIpc.ts";
 import { registerMcpIpc } from "./mcpIpc.ts";
-import { readRepairList, repairNotice } from "./missionControlIpc.ts";
+import { attachedRepairNotice, readRepairList } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
@@ -2591,10 +2591,8 @@ function repairChanged(change: unknown): void {
   if (!remote || typeof change !== "object" || change === null) return;
   const { jobId, phase } = change as { jobId?: unknown; phase?: unknown };
   if (typeof jobId !== "string" || (phase !== "gave_up" && phase !== "needs_code_fix")) return;
-  void remote
-    .call("repair.list")
-    .then((list) => {
-      const text = repairNotice(list, jobId);
+  void attachedRepairNotice(() => remote.call("repair.list"), jobId)
+    .then((text) => {
       if (text !== null) notifyOnly(text);
     })
     .catch(() => undefined);

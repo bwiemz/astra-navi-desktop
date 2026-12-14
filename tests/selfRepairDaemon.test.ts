@@ -1727,3 +1727,29 @@ class FakeManaged implements ManagedServerForRepair {
     return Promise.resolve({ text: this.reply });
   }
 }
+
+describe("the rig's own cleanup", () => {
+  /** Her settings changed many times over, none of it awaited: saves still in flight. */
+  const saving = (rig: Rig, n: number): Promise<void>[] =>
+    Array.from({ length: n }, (_, i) => rig.config.update({ doNotDisturb: i % 2 === 0 }));
+
+  it("waits for her settings to be saved before her folder goes", async () => {
+    const rig = await makeRig();
+    const saves = saving(rig, 20);
+    await cleanUpRigs();
+    // Every save landed: none renamed into a folder already removed.
+    await expect(Promise.all(saves)).resolves.toHaveLength(20);
+    expect(existsSync(rig.dir)).toBe(false);
+  });
+
+  it("a restart, on the same folder, waits for its own saves too", async () => {
+    const rig = await makeRig();
+    await rig.stop();
+    const restarted = await makeRig({ restartOf: rig });
+    await restarted.stop();
+    const saves = saving(restarted, 40);
+    await cleanUpRigs();
+    await expect(Promise.all(saves)).resolves.toHaveLength(40);
+    expect(existsSync(rig.dir)).toBe(false);
+  });
+});

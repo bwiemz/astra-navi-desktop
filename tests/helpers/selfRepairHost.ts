@@ -216,10 +216,20 @@ export async function cleanUpRigs(): Promise<void> {
 
 export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const dir = options.restartOf?.dir ?? (await mkdtemp(join(tmpdir(), "astra-self-repair-host-")));
-  if (options.restartOf === undefined)
-    cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const clock = new FakeRepairClock(START_MS);
   const config = new ConfigStore(join(dir, "config.json"));
+  // Her settings are saved before her folder goes, in one step so the order cannot drift: a
+  // save still in flight would rename into a folder already removed. A restart shares the
+  // folder, so it waits for its own saves; they run before the first rig's step (last in, first
+  // out).
+  cleanups.push(
+    options.restartOf === undefined
+      ? async () => {
+          await config.whenSaved();
+          await rm(dir, { recursive: true, force: true });
+        }
+      : () => config.whenSaved(),
+  );
   const servers = (options.servers ?? []).map((s) =>
     McpServerConfigSchema.parse({ ...s, transport: "stdio", command: "node" }),
   );

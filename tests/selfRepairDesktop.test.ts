@@ -15,6 +15,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import { HelperModelNotDownloadedError } from "../src/core/helperModels.ts";
 import { HOLD_CAP_MS } from "../src/core/interruptionHold.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
+import { REPAIR_CALL_DEADLINE_MS, RepairCallLate } from "../src/core/selfRepair/deadline.ts";
 import {
   RepairHistoryUnreadable,
   type JournalRecord,
@@ -851,6 +852,174 @@ describe("the links", () => {
     await expect(link.hostState()).rejects.toThrow();
     await expect(link.fixStats(SIG)).rejects.toThrow();
     await expect(link.barred(SIG)).rejects.toThrow();
+  });
+
+  it.each(["embedded", "attached"] as const)(
+    "the %s link gives up on each read and report her daemon never answers, at its deadline and not before",
+    async (mode) => {
+      const clock = new FakeRepairClock(START_MS);
+      const never = (): Promise<unknown> => new Promise(() => undefined);
+      const link =
+        mode === "embedded"
+          ? embeddedLink({ invokeRpc: never }, clock)
+          : attachedLink({ call: never }, clock);
+      const calls: [string, () => Promise<unknown>][] = [
+        ["repair.hostState", () => link.hostState()],
+        ["repair.report", () => link.report(JOB)],
+        ["repair.fixStats", () => link.fixStats(SIG)],
+        ["repair.barred", () => link.barred(SIG)],
+        ["repair.list", () => link.pastJobs()],
+      ];
+      for (const [method, start] of calls) {
+        let outcome: unknown = "waiting";
+        start().then(
+          () => (outcome = "answered"),
+          (error: unknown) => (outcome = error),
+        );
+        await clock.advance(REPAIR_CALL_DEADLINE_MS - 1);
+        expect(outcome).toBe("waiting");
+        await clock.advance(1);
+        expect(outcome).toBeInstanceOf(RepairCallLate);
+        expect(outcome).toMatchObject({ method, afterMs: REPAIR_CALL_DEADLINE_MS });
+      }
+      expect(clock.pendingSleeps()).toBe(0);
+    },
+  );
+
+  it.each(["embedded", "attached"] as const)(
+    "the %s link never gives up on a record: her daemon may still write it, however late",
+    async (mode) => {
+      const clock = new FakeRepairClock(START_MS);
+      let land: (() => void) | undefined;
+      const slow = (): Promise<unknown> =>
+        new Promise((resolve) => {
+          land = () => resolve({ ok: true });
+        });
+      const link =
+        mode === "embedded"
+          ? embeddedLink({ invokeRpc: slow }, clock)
+          : attachedLink({ call: slow }, clock);
+      let outcome: unknown = "waiting";
+      link.record(RECORD).then(
+        () => (outcome = "written"),
+        (error: unknown) => (outcome = error),
+      );
+      await clock.advance(10 * REPAIR_CALL_DEADLINE_MS);
+      expect(outcome).toBe("waiting");
+      land?.();
+      await clock.advance(0);
+      expect(outcome).toBe("written");
+    },
+  );
+});
+
+describe("the desktop host when her daemon stops answering", () => {
+  /**
+   * An attached link to a daemon that answers nothing until `answer()`, which answers every call
+   * still waiting (a stalled daemon catching up) and each one after.
+   */
+  function silentLink(clock: FakeRepairClock): {
+    link: DaemonRepairLink;
+    calls: string[];
+    answer(): void;
+  } {
+    const calls: string[] = [];
+    const waiting: (() => void)[] = [];
+    let answering = false;
+    const reply = (method: string): unknown => {
+      switch (method) {
+        case "repair.hostState":
+          return ENABLED;
+        case "repair.list":
+          return { jobs: [] };
+        default:
+          return { ok: true };
+      }
+    };
+    const link = attachedLink(
+      {
+        call: (method) => {
+          calls.push(method);
+          if (answering) return Promise.resolve(reply(method));
+          return new Promise((resolve) => waiting.push(() => resolve(reply(method))));
+        },
+      },
+      clock,
+    );
+    const answer = (): void => {
+      answering = true;
+      for (const release of waiting.splice(0)) release();
+    };
+    return { link, calls, answer };
+  }
+
+  it("waits on her daemon only to each deadline, and sends its start record once, however late it lands", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const daemon = silentLink(clock);
+    makeHost(new FakeVoice(), daemon.link, clock);
+    await pass(clock, 2 * REPAIR_CALL_DEADLINE_MS);
+    // Its settings read gave up, then its wait for the start record did: the match is not stuck.
+    expect(daemon.calls).toEqual(["repair.hostState", "repair.record"]);
+    // Her daemon catches up: the start record it held is written now.
+    daemon.answer();
+    // The next settings match, a minute after the first.
+    await pass(clock, 60_000 - 2 * REPAIR_CALL_DEADLINE_MS);
+    // It sees its first start record landed: no second one, which would wipe what the daemon
+    // knows of the last run. It started: the past repairs are read for the quiet rule.
+    expect(daemon.calls.filter((m) => m === "repair.record")).toHaveLength(1);
+    expect(daemon.calls.slice(0, 4)).toEqual([
+      "repair.hostState",
+      "repair.record",
+      "repair.hostState",
+      "repair.list",
+    ]);
+  });
+
+  it("stop() ends with its start record still out, which is left to land on its own", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const daemon = silentLink(clock);
+    const { host } = makeHost(new FakeVoice(), daemon.link, clock);
+    await pass(clock, REPAIR_CALL_DEADLINE_MS + 5_000);
+    expect(daemon.calls).toEqual(["repair.hostState", "repair.record"]);
+    await drive(clock, host.stop());
+    // Not started, so no stop record: the start record alone is out.
+    expect(daemon.calls).toEqual(["repair.hostState", "repair.record"]);
+  });
+
+  it("sends its start record again when the first was refused", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const records: number[] = [];
+    let refuse = true;
+    const link = attachedLink(
+      {
+        call: (method) => {
+          if (method === "repair.hostState") return Promise.resolve(ENABLED);
+          if (method === "repair.list") return Promise.resolve({ jobs: [] });
+          if (method !== "repair.record") return Promise.resolve({ ok: true });
+          records.push(clock.now());
+          return refuse
+            ? Promise.reject(new Error("Daemon IPC connection closed."))
+            : Promise.resolve({ ok: true });
+        },
+      },
+      clock,
+    );
+    makeHost(new FakeVoice(), link, clock);
+    await pass(clock, 5_000);
+    expect(records).toHaveLength(1);
+    refuse = false;
+    await pass(clock, 60_000);
+    expect(records).toHaveLength(2);
+  });
+
+  it("stop() ends when her daemon never answers", async () => {
+    const clock = new FakeRepairClock(START_MS);
+    const daemon = silentLink(clock);
+    const { host } = makeHost(new FakeVoice(), daemon.link, clock);
+    await flush();
+    await drive(clock, host.stop());
+    // The settings read gave up; stopping, it wrote no start record.
+    expect(daemon.calls).toEqual(["repair.hostState"]);
   });
 });
 
