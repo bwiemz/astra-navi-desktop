@@ -31,6 +31,24 @@ import {
 import { compareText } from "./textDiff.ts";
 import { verifyShellCommandPreExec } from "./runtimeTruth.ts";
 import { compileSafeRegex, testSafeRegex } from "./safeRegex.ts";
+import {
+  ActionTrajectoryLogStore,
+  buildScrubbedTrajectoryRecord,
+  computePreA11yDigest,
+  DeterministicCoWWorldModelAdapter,
+  type ActionAstSummary,
+  type ActionTrajectoryRecord,
+  type PredictiveWorldModelAdapter,
+  type WorldModelPrediction,
+} from "./worldModelSeam.ts";
+
+export {
+  ActionTrajectoryLogStore,
+  DeterministicCoWWorldModelAdapter,
+  type ActionTrajectoryRecord,
+  type PredictiveWorldModelAdapter,
+  type WorldModelPrediction,
+};
 
 /**
  * Copy-on-Write Causal Dry-Run Engine (Tier 10 §5.1).
@@ -127,6 +145,10 @@ export interface CausalDryRunResult {
   summary: string;
   abortedReason?: string;
   kwinPlan?: HeadlessKwinDryRunPlan;
+  /** H3 Seam 1: Secret-scrubbed `(preA11yDigest, actionAst, postDelta, reversible)` transition log. */
+  trajectoryRecord?: ActionTrajectoryRecord;
+  /** H3 Seam 1: Optional `PredictiveWorldModelAdapter` prediction evaluated prior to CoW execution. */
+  worldModelPrediction?: WorldModelPrediction;
 }
 
 export interface ShellDryRunRequest {
@@ -158,6 +180,10 @@ export interface CausalDryRunnerDeps {
     step: GuiDryRunStep,
     context: { profileDir: string; plan: HeadlessKwinDryRunPlan },
   ) => Promise<{ ok: boolean; output: string }>;
+  /** H3 Seam 1: Optional predictive world-model adapter queried before CoW dry-run execution. */
+  worldModelAdapter?: PredictiveWorldModelAdapter;
+  /** H3 Seam 1: Optional durable secret-scrubbed trajectory store persisted via `writeFileDurably`. */
+  trajectoryLog?: ActionTrajectoryLogStore;
   home?: string;
   privateDirs?: readonly string[];
   maxFiles?: number;
@@ -2669,6 +2695,51 @@ export class CausalDryRunner {
         ...(abortedReason ? { abortedReason } : {}),
       };
       finalResult.summary = renderDryRunSummary(finalResult);
+      const actionAst: ActionAstSummary = {
+        kind: "shell",
+        operation: request.steps.map((s) => s.command).join(" && "),
+        target: resolvedTarget,
+        argKeys: request.steps.map((s) => s.title),
+        stepCount: request.steps.length,
+      };
+      const preState = {
+        kind: "shell",
+        targetDir: resolvedTarget,
+        stepCount: request.steps.length,
+        isolatedOnly,
+      };
+      const preA11yDigest = computePreA11yDigest(preState);
+      const worldModelPrediction = this.deps.worldModelAdapter
+        ? await this.deps.worldModelAdapter.predictTransition({
+            preA11yDigest,
+            actionAst,
+            targetDir: resolvedTarget,
+          })
+        : undefined;
+      const trajectoryRecord = buildScrubbedTrajectoryRecord({
+        preState,
+        actionAst,
+        postDelta: {
+          ok,
+          filesAdded: diffs.filter((d) => d.status === "added").length,
+          filesModified: diffs.filter((d) => d.status === "modified").length,
+          filesRemoved: diffs.filter((d) => d.status === "removed").length,
+          affectedPaths: diffs.map((d) => d.path),
+          postConditionsPassed: postConditions.filter((c) => c.passed).length,
+          postConditionsTotal: postConditions.length,
+          summary: finalResult.summary,
+        },
+        ...(worldModelPrediction
+          ? { predictedOutcomeMatch: (worldModelPrediction.expectedSuccessProbability >= 0.5) === ok }
+          : {}),
+        now: this.deps.now,
+      });
+      finalResult.trajectoryRecord = trajectoryRecord;
+      if (worldModelPrediction) {
+        finalResult.worldModelPrediction = worldModelPrediction;
+      }
+      await this.deps.worldModelAdapter?.observeOutcome?.(trajectoryRecord);
+      await this.deps.trajectoryLog?.append(trajectoryRecord);
       return finalResult;
     } finally {
       if (usedBackend === "btrfs" || usedBackend === "zfs") {
@@ -2761,6 +2832,51 @@ export class CausalDryRunner {
         ...(abortedReason ? { abortedReason } : {}),
       };
       finalResult.summary = renderDryRunSummary(finalResult);
+      const guiAst: ActionAstSummary = {
+        kind: "gui",
+        operation: request.steps.map((s) => `${s.action}:${s.target ?? ""}`).join(" -> "),
+        target: request.appCommand[0] ?? "gui",
+        argKeys: request.steps.map((s) => s.action),
+        stepCount: request.steps.length,
+      };
+      const guiPreState = {
+        kind: "gui",
+        app: request.appCommand[0] ?? "gui",
+        width: request.width ?? 1280,
+        height: request.height ?? 720,
+      };
+      const guiPreDigest = computePreA11yDigest(guiPreState);
+      const guiPrediction = this.deps.worldModelAdapter
+        ? await this.deps.worldModelAdapter.predictTransition({
+            preA11yDigest: guiPreDigest,
+            actionAst: guiAst,
+            targetDir: finalResult.targetDir,
+          })
+        : undefined;
+      const guiTrajectory = buildScrubbedTrajectoryRecord({
+        preState: guiPreState,
+        actionAst: guiAst,
+        postDelta: {
+          ok: finalResult.ok,
+          filesAdded: diffs.filter((d) => d.status === "added").length,
+          filesModified: diffs.filter((d) => d.status === "modified").length,
+          filesRemoved: diffs.filter((d) => d.status === "removed").length,
+          affectedPaths: diffs.map((d) => d.path),
+          postConditionsPassed: postConditions.filter((c) => c.passed).length,
+          postConditionsTotal: postConditions.length,
+          summary: finalResult.summary,
+        },
+        ...(guiPrediction
+          ? { predictedOutcomeMatch: (guiPrediction.expectedSuccessProbability >= 0.5) === finalResult.ok }
+          : {}),
+        now: this.deps.now,
+      });
+      finalResult.trajectoryRecord = guiTrajectory;
+      if (guiPrediction) {
+        finalResult.worldModelPrediction = guiPrediction;
+      }
+      await this.deps.worldModelAdapter?.observeOutcome?.(guiTrajectory);
+      await this.deps.trajectoryLog?.append(guiTrajectory);
       return finalResult;
     } finally {
       await rm(tempBase, { recursive: true, force: true }).catch(() => undefined);

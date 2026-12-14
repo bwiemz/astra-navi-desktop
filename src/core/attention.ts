@@ -1,3 +1,10 @@
+import {
+  buildEpistemicDecisionRecord,
+  DEFAULT_EFE_POLICY_SCORER,
+  type EpistemicDecisionRecord,
+  type EpistemicDecisionRecorder,
+  type PolicyScorer,
+} from "./epistemicPolicySeam.ts";
 import { desktopIdle, type DesktopIdle } from "./idleCheck.ts";
 import type { OsContextEventBus, OsContextSnapshot } from "./osEventBus.ts";
 import type { PlatformAdapter, PlatformAudioStream } from "./platform/adapter.ts";
@@ -72,6 +79,10 @@ export interface AttentionItem {
   at?: string;
   /** Set on build results whose producer knows the build's full lineage. */
   buildLineage?: BuildLineage;
+  /** H3 Seam 2: Optional epistemic value in `[0, 1]` used by EFE scoring strictly inside outer bounds. */
+  epistemicValue?: number;
+  /** H3 Seam 2: Optional pragmatic interruption cost in `[0, 1]` used by EFE scoring. */
+  interruptionCost?: number;
 }
 
 /** One queued event. An ID is queued once: a re-sent copy keeps the entry already queued. */
@@ -103,7 +114,9 @@ export type RouteSuppressedReason =
   | "hourly_budget"
   | "attention_state"
   /** A build result older than one already known: kept for the history, never told. */
-  | "stale_result";
+  | "stale_result"
+  /** H3 Seam 2: Deferred by Expected Free Energy PolicyScorer strictly inside outer bounds. */
+  | "efe_deferred";
 
 export interface AttentionRouteDecision {
   state: AttentionState;
@@ -113,6 +126,8 @@ export interface AttentionRouteDecision {
   queuedDigestSize: number;
   suppressedReason?: RouteSuppressedReason;
   item: AttentionItem;
+  /** H3 Seam 2: Unified `EpistemicDecisionRecord` scored strictly inside Focus/Game/Budget bounds. */
+  epistemicDecision?: EpistemicDecisionRecord;
 }
 
 export interface CategorySuppressionState {
@@ -404,6 +419,10 @@ export interface AttentionArbiterOptions {
   dismissalBackoffMaxMs?: number;
   /** Callback invoked when focus-transition auto-flush fires. */
   onAutoFlush?: (event: AutoFlushDigestEvent) => void;
+  /** H3 Seam 2: Optional Expected Free Energy `PolicyScorer` operating strictly inside Focus/Game/Budget bounds. */
+  policyScorer?: PolicyScorer;
+  /** H3 Seam 2: Optional callback recording structured `EpistemicDecisionRecord` telemetry. */
+  onEpistemicDecision?: EpistemicDecisionRecorder;
 }
 
 interface CategoryRecord {
@@ -469,6 +488,9 @@ export class AttentionArbiter {
     { sequence: number; outcome: BuildLineage["outcome"]; id: string }
   >();
   private readonly autoFlushListeners = new Set<(event: AutoFlushDigestEvent) => void>();
+  private readonly policyScorer: PolicyScorer;
+  private readonly customPolicyScorerProvided: boolean;
+  private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
   private observedState: AttentionState | null = null;
@@ -511,6 +533,9 @@ export class AttentionArbiter {
     if (options.onAutoFlush) {
       this.autoFlushListeners.add(options.onAutoFlush);
     }
+    this.policyScorer = options.policyScorer ?? DEFAULT_EFE_POLICY_SCORER;
+    this.customPolicyScorerProvided = options.policyScorer !== undefined;
+    this.onEpistemicDecision = options.onEpistemicDecision;
   }
 
   /** Current maximum unsolicited interruptions permitted per rolling hour. */
@@ -943,6 +968,19 @@ export class AttentionArbiter {
         };
       }
       this.pushDigest(item);
+      const hardBoundRec = buildEpistemicDecisionRecord({
+        domain: "attention_arbiter",
+        chosenAction: "queue_digest",
+        uncertaintyEstimate: 0.5,
+        pragmaticRisk: 0.95,
+        epistemicValue: item.epistemicValue ?? 0.3,
+        expectedFreeEnergy: 0.95,
+        hardBoundActive: true,
+        hardBoundReason: `Hard outer bound (${state}) prohibited unsolicited desktop interruption.`,
+        rationale: `Hard ${state} hush enforced before EFE scoring.`,
+        now: this.now,
+      });
+      this.onEpistemicDecision?.(hardBoundRec);
       return {
         state,
         action: "queue_digest",
@@ -951,6 +989,7 @@ export class AttentionArbiter {
         queuedDigestSize: this.digest.length,
         suppressedReason: "attention_state",
         item,
+        epistemicDecision: hardBoundRec,
       };
     }
 
@@ -1028,6 +1067,55 @@ export class AttentionArbiter {
         item,
       };
     }
+    // Strictly INSIDE permitted Focus/Game/Budget outer bounds: evaluate EFE PolicyScorer.
+    // Can ONLY defer low-value/high-cost items to digest; never bypasses any hard block above.
+    const hasExplicitEfeInputs =
+      this.customPolicyScorerProvided ||
+      item.epistemicValue !== undefined ||
+      item.interruptionCost !== undefined;
+    let epistemicDecision: EpistemicDecisionRecord | undefined;
+    if (item.urgency !== "critical" && hasExplicitEfeInputs) {
+      const efe = this.policyScorer.scorePolicies([
+        {
+          id: "deliver_desktop",
+          action: "deliver_desktop",
+          pragmaticRisk: item.interruptionCost ?? 0.25,
+          epistemicValue: item.epistemicValue ?? (item.urgency === "timely" ? 0.65 : 0.45),
+        },
+        {
+          id: "queue_digest",
+          action: "queue_digest",
+          pragmaticRisk: item.urgency === "timely" ? 0.35 : 0.15,
+          epistemicValue: 0.2,
+        },
+      ]);
+      const chosen = efe.chosen;
+      epistemicDecision = buildEpistemicDecisionRecord({
+        domain: "attention_arbiter",
+        chosenAction: chosen?.action ?? "deliver_desktop",
+        uncertaintyEstimate: 1 - (item.epistemicValue ?? 0.5),
+        pragmaticRisk: chosen?.pragmaticRisk ?? 0.25,
+        epistemicValue: chosen?.epistemicValue ?? 0.5,
+        expectedFreeEnergy: chosen?.expectedFreeEnergy ?? 0,
+        hardBoundActive: false,
+        rationale: efe.reason,
+        now: this.now,
+      });
+      this.onEpistemicDecision?.(epistemicDecision);
+      if (chosen?.action === "queue_digest") {
+        this.pushDigest(item);
+        return {
+          state,
+          action: "queue_digest",
+          wakeGpu: false,
+          notifyMobile: false,
+          queuedDigestSize: this.digest.length,
+          suppressedReason: "efe_deferred",
+          item,
+          epistemicDecision,
+        };
+      }
+    }
     if (item.urgency !== "critical") {
       this.recordInterruption(nowMs);
     }
@@ -1038,6 +1126,7 @@ export class AttentionArbiter {
       notifyMobile: false,
       queuedDigestSize: this.digest.length,
       item,
+      ...(epistemicDecision ? { epistemicDecision } : {}),
     };
   }
 

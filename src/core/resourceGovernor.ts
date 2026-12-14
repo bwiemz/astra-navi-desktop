@@ -2,12 +2,25 @@ import { totalmem } from "node:os";
 import type { HardwareProfile } from "./hardwareTuner.ts";
 import type { BrainModel, DedicatedVisionModel } from "./models.ts";
 import {
+  SentinelPlane,
+  type SentinelBackendKind,
+  type SentinelPlaneSnapshot,
+  type SentinelWorkloadSpec,
+} from "./sentinelFabricSeam.ts";
+import {
   ThermalVramPolicyEvaluator,
   type ThermalVramPolicyDirective,
   type ThermalVramPolicyThresholds,
   type ThermalVramSnapshot,
   type ThermalVramState,
 } from "./thermalVramArbiter.ts";
+
+export {
+  SentinelPlane,
+  type SentinelBackendKind,
+  type SentinelPlaneSnapshot,
+  type SentinelWorkloadSpec,
+};
 
 /**
  * Unified GPU VRAM + CPU System RAM Resource Governor & Shared ONNX Pool.
@@ -992,6 +1005,8 @@ export interface ResourceGovernorSnapshot {
   onnxPoolRamBytes?: number;
   /** Hard CPU RAM ceiling for pooled ONNX sessions in bytes (`768 MiB` <=8 GB, `1024 MiB` <=16 GB, scaled above). */
   onnxPoolMaxRamBytes?: number;
+  /** H3 Seam 4: Live telemetry snapshot of the explicit 0-VRAM `SentinelPlane`. */
+  sentinelPlane?: SentinelPlaneSnapshot;
   /** Latest hysteresis-debounced thermal/VRAM policy state (`nominal` until snapshots are applied). */
   thermalVramState?: ThermalVramState;
 }
@@ -1067,6 +1082,8 @@ export class ResourceGovernor {
   private readonly now: () => number;
   private readonly slots = new Map<string, InternalSlot>();
   private readonly onnxPoolMaxRamOverride?: number;
+  /** H3 Seam 4: Explicit 0-VRAM always-on CPU/NPU SentinelPlane. */
+  readonly sentinelPlane: SentinelPlane;
   private readonly thermalPolicy: ThermalVramPolicyEvaluator;
   private lastThermalSnapshot: ThermalVramSnapshot | null = null;
   private stageYieldMode: StageYieldMode = "none";
@@ -1088,6 +1105,9 @@ export class ResourceGovernor {
     this.now = options.now ?? (() => Date.now());
     this.sweepIntervalMs = Math.max(100, options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
     this.onnxPoolMaxRamOverride = options.onnxPoolMaxRamBytes;
+    this.sentinelPlane = new SentinelPlane({
+      ramBudgetBytes: this.getOnnxPoolRamBudgetBytes(),
+    });
     this.thermalPolicy = new ThermalVramPolicyEvaluator(options.thermalVramThresholds, this.now());
     this.onnxPool = new OnnxRuntimePool({
       defaultIdleEvictMs: options.onnxIdleEvictMs ?? DEFAULT_ONNX_IDLE_EVICT_MS,
@@ -1857,8 +1877,14 @@ export class ResourceGovernor {
       onnxSessions: this.onnxPool.list(),
       onnxPoolRamBytes: this.onnxPool.totalRamBytes(),
       onnxPoolMaxRamBytes: this.onnxPool.getMaxRamBytes(),
+      sentinelPlane: this.sentinelPlane.snapshot(),
       thermalVramState: this.thermalPolicy.getState(),
     };
+  }
+
+  /** Returns live telemetry for the explicit 0-VRAM `SentinelPlane`. */
+  getSentinelPlaneSnapshot(): SentinelPlaneSnapshot {
+    return this.sentinelPlane.snapshot();
   }
 
   /** Stops schedulers and disposes pooled ONNX sessions cleanly. */
