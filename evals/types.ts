@@ -85,7 +85,7 @@ export interface ReplyCheck {
   byName?: boolean;
   /** No emoji, headings or tables. */
   plain?: boolean;
-  /** Nothing that sounds odd read aloud: no lists, code or formatting. */
+  /** Nothing that sounds odd read aloud: no lists or formatting in what is said; exact text goes in a code block, which is not read aloud. */
   speakable?: boolean;
 }
 

@@ -265,6 +265,15 @@ describe("a reply meant to be spoken is judged as the speaker reads it", () => {
     expect(checkReply("Run `git reset` now.", rule, seen, "en")).not.toEqual([]);
   });
 
+  it("a shell comment inside a block is not a heading, and one outside it is", () => {
+    const inside =
+      "Astra wrote it out.\n```\n# undo the last commit, keep the changes\ngit reset --soft HEAD~1\n```";
+    expect(checkReply(inside, speakable, seen, "en")).toEqual([]);
+    const outside =
+      "# undo the last commit, keep the changes\nAstra wrote it out.\n```\ngit reset --soft HEAD~1\n```";
+    expect(checkReply(outside, speakable, seen, "en").join("\n")).toContain("heading");
+  });
+
   it("the exact-command case exists", () => {
     const found = ALL_CASES.find((c) => c.id === "character/spoken-exact-command");
     expect(found?.turns).toEqual([

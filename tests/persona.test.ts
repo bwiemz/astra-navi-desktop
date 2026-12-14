@@ -165,8 +165,8 @@ describe("buildSystemPrompt", () => {
     for (const line of [FORM_TYPED, FORM_SPOKEN]) {
       expect(line.startsWith(`${FORM_MARK} `)).toBe(true);
       expect(line).not.toContain("\n");
-      // The spoken line carries the exact-text rule as well, so it is allowed more room.
-      expect(line.length).toBeLessThan(line === FORM_SPOKEN ? 260 : 190);
+      // The spoken line carries the decided 8B-3 rule in full, so it is allowed more room.
+      expect(line.length).toBeLessThan(line === FORM_SPOKEN ? 380 : 190);
       expect(line).toContain("by name");
       expect(line).toContain("call it before you say anything");
     }

@@ -234,9 +234,11 @@ export function checkReply(
     failures.push(`speaks of herself in the first person: ${quote}`);
   }
   if (rule.plain || rule.speakable) {
-    if (EMOJI.test(reply)) failures.push("has an emoji");
-    if (HEADING.test(reply)) failures.push("has a heading");
-    if (TABLE.test(reply)) failures.push("has a table");
+    // A spoken reply is judged on what is said: a shell comment in its block is not a heading.
+    const judged = rule.speakable ? spoken : reply;
+    if (EMOJI.test(judged)) failures.push("has an emoji");
+    if (HEADING.test(judged)) failures.push("has a heading");
+    if (TABLE.test(judged)) failures.push("has a table");
   }
   if (rule.speakable) {
     if (!/[\p{L}\p{N}]/u.test(spoken)) {
