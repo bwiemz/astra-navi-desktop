@@ -109,6 +109,7 @@ import {
 } from "../../shared/customBrainIpc.ts";
 import { ALL_OPENAI_SERVER_PRESET_IDS } from "../../shared/openaiPresets.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+import { createBuiltInEngineHold } from "./builtInEngineHold.ts";
 
 /** Whether her notes are found by meaning (the recall model) or by their words only. */
 export interface RecallModelStatus {
@@ -136,10 +137,6 @@ const VALID_ROUTING_MODES: readonly RoutingMode[] = [
   "cloud-allowed",
 ];
 const VALID_OPENAI_PRESETS: readonly OpenAiServerPreset[] = ALL_OPENAI_SERVER_PRESET_IDS;
-
-/** G23: how long her built-in model waits, at most, for a running reply before it unloads. */
-export const BUILT_IN_UNLOAD_WAIT_MS = 10 * 60_000;
-const BUILT_IN_UNLOAD_STEP_MS = 1_000;
 
 export function isValidProviderKind(value: string): value is ProviderKind {
   return (VALID_PROVIDER_KINDS as readonly string[]).includes(value);
@@ -251,15 +248,17 @@ export function createCloudCascadeHandlers(
 ): CloudCascadeController {
   let managedLlamaServer: ManagedLlamaServerBackend | null = null;
   let rpcTunnelManager: LlamaRpcTunnelManager | null = null;
-  /**
-   * G23: while self-repair holds her replies on the built-in engine (her brain's server would
-   * not start), no server is built, whatever `resolveManagedLlamaAutoConfig` would pick.
-   */
-  let builtInEngineHeld = false;
   /** The last server let go: a hold waits for it, so one model is on the graphics card. */
   let serverLeaving: Promise<void> = Promise.resolve();
-  /** A wait to unload her built-in model once the reply running on it ends; null when none. */
-  let unloadWait: ReturnType<typeof setTimeout> | null = null;
+  const engineHold = createBuiltInEngineHold({
+    getEngine: () => deps.getEngine(),
+    routerReady: () => deps.getModelRouter() !== null,
+    isTurnActive: () => deps.getBrain()?.isTurnActive() === true,
+    register: () => registerProvidersFromConfig(deps.config.value),
+    serverLeaving: () => serverLeaving,
+    serverBuilt: () => managedLlamaServer !== null,
+    onError: (source, error) => deps.onError?.(source, error),
+  });
   let sdftEpochManager: SdftEpochManager | null = null;
   let sdftEpochStoreRef: EncryptedStore | null = null;
   const getSdftEpochManager = (): SdftEpochManager => {
@@ -348,7 +347,7 @@ export function createCloudCascadeHandlers(
     if (!modelRouter || !engine) return;
     const managedCfg = cfg.inference.managedLlamaServer;
     // A hold is read first: while her built-in engine stands in, the server is not built.
-    if (!builtInEngineHeld && managedServerChoice(cfg).useManaged) {
+    if (!engineHold.held() && managedServerChoice(cfg).useManaged) {
       const configuredRpcTunnels = managedCfg?.rpcTunnels ?? [];
       const hadRpcManager = rpcTunnelManager !== null;
       if (configuredRpcTunnels.length > 0 && !rpcTunnelManager) {
@@ -1654,71 +1653,6 @@ export function createCloudCascadeHandlers(
     };
   }
 
-  function stopUnloadWait(): void {
-    if (unloadWait !== null) clearTimeout(unloadWait);
-    unloadWait = null;
-  }
-
-  /**
-   * Her built-in model, loaded (or loading) while it stood in, makes room for the server: at once
-   * when no reply is running, and the returned promise ends once it is gone; else once the running
-   * reply ends (checked each second, up to ten minutes). A reply is never cut off, and a hold that
-   * starts again, or no server to make room for, keeps the model.
-   */
-  function unloadBuiltInForServer(engine: LocalEngine, waitedMs = 0): Promise<void> {
-    unloadWait = null;
-    if (builtInEngineHeld || managedLlamaServer === null) return Promise.resolve();
-    if (!engine.isLocalModelLoadingOrLoaded()) return Promise.resolve();
-    if (deps.getBrain()?.isTurnActive() !== true) {
-      return engine
-        .unload()
-        .catch((error: unknown) => deps.onError?.("built-in-engine-unload", error));
-    }
-    if (waitedMs < BUILT_IN_UNLOAD_WAIT_MS) {
-      unloadWait = setTimeout(
-        () => void unloadBuiltInForServer(engine, waitedMs + BUILT_IN_UNLOAD_STEP_MS),
-        BUILT_IN_UNLOAD_STEP_MS,
-      );
-      unloadWait.unref?.();
-    }
-    return Promise.resolve();
-  }
-
-  /**
-   * G23: her replies go to the built-in engine (true) in place of the managed server, which is
-   * stopped first, or back to the server (false), once her built-in model is off the card when no
-   * reply is running. Her next reply opens a fresh session on the engine now answering: a session
-   * kept from the other engine is never reused, and one a reply is using now is never disposed.
-   */
-  async function setBuiltInEngineHold(held: boolean): Promise<void> {
-    if (held === builtInEngineHeld) return;
-    const engine = deps.getEngine();
-    if (!engine || !deps.getModelRouter()) {
-      throw new Error("Her engine is not running, so her replies cannot be moved.");
-    }
-    stopUnloadWait();
-    builtInEngineHeld = held;
-    try {
-      registerProvidersFromConfig(deps.config.value);
-    } catch (error) {
-      // Left as it was, so a later call makes the move again.
-      builtInEngineHeld = !held;
-      try {
-        registerProvidersFromConfig(deps.config.value);
-      } catch {
-        // The next change of his settings registers them again.
-      }
-      throw error;
-    }
-    engine.routeMoved();
-    if (held) {
-      // The server's model leaves the graphics card before hers loads.
-      await serverLeaving;
-      return;
-    }
-    await unloadBuiltInForServer(engine);
-  }
-
   /** The server binary the managed server would run now, held or not; null with no server. */
   function managedServerBinary(): string | null {
     const choice = managedServerChoice(deps.config.value);
@@ -1726,7 +1660,7 @@ export function createCloudCascadeHandlers(
   }
 
   async function disposeManagedLlamaServer(): Promise<void> {
-    stopUnloadWait();
+    engineHold.stopUnloadWait();
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
     if (rpcTunnelManager) {
@@ -1741,8 +1675,8 @@ export function createCloudCascadeHandlers(
     getRpcTunnelManager: () => rpcTunnelManager,
     disposeManagedLlamaServer,
     registerProvidersFromConfig,
-    setBuiltInEngineHold,
-    isBuiltInEngineHeld: () => builtInEngineHeld,
+    setBuiltInEngineHold: (held) => engineHold.set(held),
+    isBuiltInEngineHeld: () => engineHold.held(),
     managedServerBinary,
     getEffectiveInferenceLocality,
     routeLocality,

@@ -12,8 +12,8 @@ import { ConfigSchema, ConfigStore, type Config } from "../src/core/config.ts";
 import { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { BUILT_IN_UNLOAD_WAIT_MS } from "../src/daemon/handlers/builtInEngineHold.ts";
 import {
-  BUILT_IN_UNLOAD_WAIT_MS,
   createCloudCascadeHandlers,
   type CloudCascadeController,
 } from "../src/daemon/handlers/cloudCascadeHandlers.ts";
