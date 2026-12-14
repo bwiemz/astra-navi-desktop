@@ -65,6 +65,8 @@ export interface DesktopIpcDeps {
     path?: string;
   }): void;
   onMicHotplugState?(state: MicHotplugState): void;
+  /** Forgets the fast voice memory ("make that fifteen"): he has typed the brain a turn. */
+  clearFastFollowUps?(): void;
   attachedClient?(): AttachedDaemonClient | null;
   workspaceDir?: string;
   privateDirs?: readonly string[];
@@ -133,6 +135,8 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     const bounded = text.slice(0, 20_000);
     const localBrain = deps.brain();
     if (localBrain) {
+      // A preview is not his turn, so it leaves the memory. Attached, the daemon clears its own.
+      if (deps.clearFastFollowUps && !localBrain.isDryRunMode()) deps.clearFastFollowUps();
       localBrain.send(bounded);
       return;
     }
