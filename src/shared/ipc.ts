@@ -212,6 +212,22 @@ export type Mood = (typeof MOODS)[number];
 
 export type PermissionDecision = "allow" | "allow-session" | "deny";
 
+/** What a voice-side "hold for his words" request answers (phase 8B-1). */
+export type HoldForWordsResult = "held" | "interrupted" | "none";
+/** What the listener is doing while a hold is open. */
+export type HoldListenerState = "busy" | "idle" | "called";
+/** How the voice side releases a hold. */
+export type VoiceHoldRelease = "words" | "no-words" | "not-for-her" | "answered-here";
+/** Every way a hold can end. */
+export type HoldEnd =
+  | VoiceHoldRelease
+  | "limit"
+  | "cap"
+  | "link-closed"
+  | "edit"
+  | "aborted"
+  | "turn-ended";
+
 export interface PermissionRequest {
   id: string;
   /** Plain question shown to the user, e.g. "Run this command?" */
@@ -238,6 +254,7 @@ export type BrainEvent =
   /** `initiated` is true when she is speaking first, about something that happened. */
   /** `away` is true when the message came from one of the user's other devices. */
   /** `correction` is true when she is putting right a reply of her own, not telling of an event. */
+  /** `reply` names this reply segment, so her voice and the window agree on what went unspoken. */
   | {
       type: "status";
       state: "thinking";
@@ -245,6 +262,7 @@ export type BrainEvent =
       initiated: boolean;
       away?: boolean;
       correction?: boolean;
+      reply?: string;
     }
   /** Getting her language model ready: fetching it the first time, then loading it. */
   | {
@@ -260,11 +278,14 @@ export type BrainEvent =
   | { type: "activity"; label: string }
   | { type: "permission"; request: PermissionRequest }
   /** `allowed` is how the question really ended, whatever was pressed in the window. */
-  | { type: "permission-resolved"; id: string; allowed: boolean }
+  | { type: "permission-resolved"; id: string; allowed: boolean; reason?: "spoke-over" }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
+  /** Her work paused while his words are made out (8B-1), and how that pause ended. */
+  | { type: "hold"; state: "held" }
+  | { type: "hold"; state: "settled"; how: HoldEnd }
   | { type: "error"; message: string };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
@@ -304,6 +325,8 @@ export type VoiceEvent =
     }
   /** Stop talking now and drop anything queued (optional smooth crossfade abort in ms). */
   | { type: "stop"; fadeOutMs?: number }
+  /** Her speech for this reply (the `reply` of its `status thinking`) was dropped before its end. */
+  | { type: "unspoken"; reply: string }
   | { type: "error"; message: string };
 
 export interface AvatarReactionEvent {
@@ -552,6 +575,8 @@ export interface Presence {
   activeGrants?: number;
   /** True when the active conversation context carries untrusted screen/outside text (`T-1`). */
   contextTainted?: boolean;
+  /** True when the window's brain runs in her daemon, which the desktop is attached to. */
+  attached?: boolean;
   senses: Senses;
 }
 

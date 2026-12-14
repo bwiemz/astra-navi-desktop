@@ -473,6 +473,11 @@ export interface ExecuteWorkflowOptions {
   /** Stops the run: checked before every step and repair, and handed to the step being run. */
   signal?: AbortSignal;
   /**
+   * Awaited before every step and every repair attempt, before the stop check. A hold for his
+   * words waits here: the step in flight finishes, and none starts until this resolves.
+   */
+  beforeStep?: (index: number) => Promise<void>;
+  /**
    * First step to run (0-based). Without `resumeFrom` what the earlier steps read is not known,
    * so a run that starts past step 0 is judged as having read outside text and seen the screen.
    */
@@ -3952,7 +3957,8 @@ export class WorkflowRunner {
         saveCheckpoint();
         continue;
       }
-      // Nothing new starts once the run has been told to stop.
+      // Nothing new starts once the run has been told to stop, or while a hold waits for his words.
+      await options.beforeStep?.(idx);
       if (signal?.aborted) return stopped(idx);
 
       const firstTry = await this.runSingleStep(
@@ -4041,6 +4047,7 @@ export class WorkflowRunner {
       // is stopped now, what that call did may have partly happened.
       let reachedTool = firstTry.reachedTool === true;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        await options.beforeStep?.(idx);
         if (signal?.aborted) return stopped(idx, undefined, reachedTool);
         llmCalls += 1;
         try {

@@ -1111,6 +1111,34 @@ body[data-fixed="true"] .log {
   margin: 8px 0 2px;
 }
 
+/*
+  Her speech for this reply was dropped before its end. A fact about her voice, not a mismatch,
+  so it stays quieter than a caution: a small level meter whose first bars are lit in her pink
+  and whose last are dim, a voice that stopped partway, then the words in muted text. The meter
+  is decoration only (no content, so nothing is read or copied); the words carry the meaning.
+*/
+.not-read-aloud {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 0;
+  color: var(--nebula);
+  font-size: 0.8em;
+}
+
+.not-read-aloud::before {
+  --unsaid: color-mix(in srgb, var(--nebula-dim) 45%, transparent);
+  content: "";
+  flex: none;
+  width: 11px;
+  height: 9px;
+  background:
+    linear-gradient(var(--aurora), var(--aurora)) 0 100% / 2px 4px no-repeat,
+    linear-gradient(var(--aurora), var(--aurora)) 3px 100% / 2px 9px no-repeat,
+    linear-gradient(var(--unsaid), var(--unsaid)) 6px 100% / 2px 6px no-repeat,
+    linear-gradient(var(--unsaid), var(--unsaid)) 9px 100% / 2px 3px no-repeat;
+}
+
 .log-meta {
   display: flex;
   align-items: center;

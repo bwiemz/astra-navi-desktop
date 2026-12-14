@@ -343,6 +343,11 @@ export class SentenceSplitter {
     this.emittedFirstClause = false;
   }
 
+  /** Whether part of a sentence is still waiting for its end. */
+  get holdsText(): boolean {
+    return this.pending.trim() !== "";
+  }
+
   private collect(raw: string, into: string[]): void {
     // Track code fences across sentences, so a block of code is skipped as a whole.
     const fences = raw.split("```").length - 1;
@@ -659,5 +664,10 @@ export class DualLanguageSegmenter {
 
   get hasStructuredPairs(): boolean {
     return this.sawTaggedPair;
+  }
+
+  /** Whether part of a pair is still waiting for its end. */
+  get holdsText(): boolean {
+    return this.buffer.trim() !== "";
   }
 }

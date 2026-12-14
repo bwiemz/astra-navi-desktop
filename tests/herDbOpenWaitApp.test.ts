@@ -5,9 +5,10 @@ import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { recoverEncryptedStoreAccess } from "../src/core/keyRecovery.ts";
-import { LAYOUT_VERSION } from "../src/core/store.ts";
+import { HerStore, LAYOUT_VERSION } from "../src/core/store.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon, HER_STORE_WAIT_NOTICE } from "../src/daemon/runtime.ts";
 import { memoryKeyring, PROBE } from "./helpers/zpDataDir.ts";
 
@@ -244,6 +245,42 @@ describe("the app waits for her.db without stopping its thread", () => {
     expect(store?.vacuumOwed()).toBe(false);
     expect(backupsIn(dataDir)).toHaveLength(1);
     expect(notices).toHaveLength(1);
+  }, 180_000);
+
+  it("checks her key once however many tries it waits, so no later try reads a copy of her.db", async () => {
+    // While another program reads her.db, what bringing it forward wrote stays in the side file,
+    // and checking her key with the side file full reads a copy of the whole file. Done at every
+    // try, that held the thread for over two seconds on a busy Windows machine.
+    const { dataDir } = await olderDataDir();
+    const { release } = readHerDb(dataDir);
+    const encryptedStore = new EncryptedStore({ dataDir, passphrase: FIXTURE_PASSPHRASE });
+    const keyChecks = vi.spyOn(encryptedStore, "verifyKeyAccess");
+    // Every try that gets as far as the vacuum asks whether it is owed.
+    const vacuumLooks = vi.spyOn(HerStore.prototype, "vacuumOwed");
+    cleanups.push(() => vacuumLooks.mockRestore());
+    let settled = false;
+    const opening = HerStore.open(
+      join(dataDir, "her.db"),
+      { encryptedStore },
+      { tryMs: 100, pauseMs: 25 },
+    ).finally(() => {
+      settled = true;
+    });
+    opening.catch(() => undefined);
+    // However the test ends, the reader lets go and what was opened is closed.
+    cleanups.push(async () => {
+      release();
+      (await opening.catch(() => null))?.close();
+    });
+
+    await until(() => vacuumLooks.mock.calls.length >= 4 || settled, 60_000, "four tries");
+    expect(settled).toBe(false);
+    expect(keyChecks).toHaveBeenCalledTimes(1);
+
+    release();
+    const store = await opening;
+    expect(store.vacuumOwed()).toBe(false);
+    expect(keyChecks).toHaveBeenCalledTimes(1);
   }, 180_000);
 
   it("gives up with the named error after the limit, having written nothing while it waited", async () => {

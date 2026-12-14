@@ -1,3 +1,5 @@
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -1134,7 +1136,14 @@ describe("Round 3 vision catalog integrity, pairing precision, migration, flags,
       idleUnloadMs: 140,
     });
     expect(await idleRaceSidecar.describeImage(png, { mode: "screen" })).toBe("boot-1");
-    await new Promise((r) => setTimeout(r, 60)); // child 1 has exited
+    // Child 1 exits by itself 25 ms after answering. Wait for that exit, not for a time: on a
+    // loaded runner it comes later, and a request sent first reaches the dying child and fails
+    // with "read ECONNRESET". The sidecar's own exit handler runs first, so it has let child 1 go.
+    const child1 = (idleRaceSidecar as unknown as { child: ChildProcess | null }).child;
+    if (child1 && child1.exitCode === null && child1.signalCode === null) {
+      await once(child1, "exit");
+    }
+    expect(idleRaceSidecar.status().running).toBe(false);
     expect(await idleRaceSidecar.describeImage(png, { mode: "screen" })).toBe("boot-2");
     await idleRaceSidecar.dispose();
 
