@@ -59,7 +59,9 @@ export const ExpressiveGpuTtsConfigSchema = z.object({
   enabled: z.boolean().default(false),
   userConsented: z.boolean().default(false),
   mode: z.enum(["off", "local-gpu", "lan-pinned"]).default("off"),
-  engine: z.enum(["qwen3-tts", "kokoro-gpu", "openai-audio-wav"]).default("qwen3-tts"),
+  engine: z
+    .enum(["qwen3-tts", "kokoro-gpu", "chatterbox-turbo", "openai-audio-wav"])
+    .default("qwen3-tts"),
   provider: z.string().max(80).default("qwen3-tts"),
   endpointUrl: z.string().max(300).default(""),
   endpointPath: z.string().max(160).optional(),
@@ -153,6 +155,14 @@ export const ConfigSchema = z.object({
           binaryPath: z.string().max(300).default(""),
           port: z.number().int().min(0).max(65535).default(0),
           enableMtp: z.boolean().default(false),
+          speculativeMode: z.enum(["none", "mtp", "eagle3", "external_draft"]).optional(),
+          draftModelPath: z.string().max(400).optional(),
+          preferTurboQuant: z.boolean().optional(),
+          preferExpectedAttention: z.boolean().optional(),
+          asymmetricKv: z.boolean().optional(),
+          kvCacheKeyPrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
+          kvCacheValuePrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
+          enableHiddenStateProbe: z.boolean().optional(),
           cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
           parallelSlots: z.number().int().min(1).max(8).default(1),
           rpcTunnels: z
@@ -220,6 +230,12 @@ export const ConfigSchema = z.object({
       speak: z.enum(["when-spoken-to", "always", "never"]).default("when-spoken-to"),
       /** Optional `>= 16 GB` local / pinned-LAN Expressive GPU TTS (default-OFF, R-2 consent-gated). */
       expressiveGpuTts: ExpressiveGpuTtsConfigSchema.optional(),
+      /** Opt-in streaming voice cascade (`MoonshineV2StreamingGate` + software AEC3 + read-only prefetch; off by default). */
+      streamingCascade: z.boolean().optional(),
+      /** Opt-in taint-guarded local Omni Audio Ear routing (`omniAudioInput.ts`, WhisperInject-defended; off by default). */
+      omniAudioEar: z.boolean().optional(),
+      /** Opt-in full-duplex Talker-Reasoner spoken turn orchestrator (preserves MCP10 & OutcomeLedger; off by default). */
+      talkerReasoner: z.boolean().optional(),
     })
     .prefault({}),
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */
@@ -1069,6 +1085,45 @@ export const ConfigSchema = z.object({
     })
     .nullable()
     .default(null),
+  /**
+   * Opt-in Strict Verified Mode & Conformal Abstention (`H2.4`):
+   * Strictly OFF by default (`enabled: false`) so default inference has 0 extra latency or VRAM overhead.
+   */
+  strictVerifiedMode: z
+    .object({
+      enabled: z.boolean().default(false),
+      conformalAlpha: z.number().min(0.01).max(0.5).default(0.1),
+      enableHiddenStateProbe: z.boolean().default(false),
+      calibrationPath: z.string().max(400).default(""),
+      hiddenStateProbeUrl: z.string().max(240).default(""),
+    })
+    .prefault({}),
+  /**
+   * Opt-in Overnight Self-Distillation Fine-Tuning (SDFT) QLoRA adaptation (`H2.2`):
+   * Strictly OFF by default (`enabled: false`); runs ONLY when away, on AC power, idle, no game active,
+   * GPU cool, and SA-4 taint-clean, with Ed25519 signing and 1-click atomic rollback.
+   */
+  sdft: z
+    .object({
+      enabled: z.boolean().default(false),
+      minSamples: z.number().int().min(10).max(5000).default(50),
+      minIdleMinutes: z.number().int().min(5).max(720).default(30),
+      maxGpuTempC: z.number().int().min(40).max(95).default(72),
+      pythonPath: z.string().max(300).default(""),
+      trainerScriptPath: z.string().max(300).default(""),
+    })
+    .prefault({}),
+  /**
+   * Embodied 3D stage settings (`H1.4c` / `H2.3b`):
+   * - `oculesicsGaze`: 0-VRAM procedural eye/head/blink oculesics with 0 Hz idle settle (default on).
+   * - `neuralFaceGesture`: opt-in GPU Audio2Face-3D / StreamingCoSpeechGesture adapters (default off).
+   */
+  stage: z
+    .object({
+      oculesicsGaze: z.boolean().default(true),
+      neuralFaceGesture: z.boolean().default(false),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

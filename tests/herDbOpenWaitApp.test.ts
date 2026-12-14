@@ -283,6 +283,42 @@ describe("the app waits for her.db without stopping its thread", () => {
     expect(keyChecks).toHaveBeenCalledTimes(1);
   }, 180_000);
 
+  it("counts its limit from the try that first finds her.db held, so a slow first try still says she is waiting", async () => {
+    // The first try does her own work before it waits: her key, a look at the older file, a copy
+    // of it. Counted from before that, on a busy Windows machine it took a short limit's whole
+    // length, and she gave up held "for longer than" a limit she had not waited, having said
+    // nothing. Here her key check alone takes three times the limit, however fast the machine.
+    const { dataDir } = await olderDataDir();
+    holdHerDb(dataDir);
+    const encryptedStore = new EncryptedStore({ dataDir, passphrase: FIXTURE_PASSPHRASE });
+    const limitMs = 300;
+    const checkKey = encryptedStore.verifyKeyAccess.bind(encryptedStore);
+    vi.spyOn(encryptedStore, "verifyKeyAccess").mockImplementation(() => {
+      const until = performance.now() + 3 * limitMs;
+      while (performance.now() < until) {
+        // Her own work, on the thread, slow.
+      }
+      return checkKey();
+    });
+    let waiting = 0;
+    const failure = await HerStore.open(
+      join(dataDir, "her.db"),
+      { encryptedStore, openWaitMs: limitMs },
+      { onWaiting: () => (waiting += 1) },
+    ).then(
+      (store) => {
+        store.close();
+        return null;
+      },
+      (error: unknown) => error,
+    );
+    expect(waiting).toBe(1);
+    expect(failure).toMatchObject({
+      name: "HerStoreHeldError",
+      message: expect.stringContaining("for longer than 300 ms") as unknown,
+    });
+  }, 60_000);
+
   it("gives up with the named error after the limit, having written nothing while it waited", async () => {
     const { root, dataDir } = await olderDataDir();
     holdHerDb(dataDir);

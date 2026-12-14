@@ -180,10 +180,12 @@ export interface CausalDryRunnerDeps {
     step: GuiDryRunStep,
     context: { profileDir: string; plan: HeadlessKwinDryRunPlan },
   ) => Promise<{ ok: boolean; output: string }>;
-  /** H3 Seam 1: Optional predictive world-model adapter queried before CoW dry-run execution. */
+  /** H3 Seam 1: Optional predictive world-model adapter queried before CoW dry-run execution (defaults to `DeterministicCoWWorldModelAdapter`). */
   worldModelAdapter?: PredictiveWorldModelAdapter;
   /** H3 Seam 1: Optional durable secret-scrubbed trajectory store persisted via `writeFileDurably`. */
   trajectoryLog?: ActionTrajectoryLogStore;
+  /** H3 Seam 1: Optional file path used to auto-create an `ActionTrajectoryLogStore` when `trajectoryLog` is omitted. */
+  trajectoryLogPath?: string;
   home?: string;
   privateDirs?: readonly string[];
   maxFiles?: number;
@@ -2506,10 +2508,36 @@ export function buildHeadlessKwinDryRunPlan(options: {
 
 export class CausalDryRunner {
   private readonly deps: CausalDryRunnerDeps;
+  private readonly worldModelAdapter: PredictiveWorldModelAdapter;
+  private readonly trajectoryLog: ActionTrajectoryLogStore | null;
+  private readonly recentTrajectories: ActionTrajectoryRecord[] = [];
   private bwrapSupportPromise: Promise<boolean> | null = null;
 
   constructor(deps: CausalDryRunnerDeps = {}) {
     this.deps = deps;
+    this.worldModelAdapter = deps.worldModelAdapter ?? new DeterministicCoWWorldModelAdapter();
+    this.trajectoryLog =
+      deps.trajectoryLog ??
+      (deps.trajectoryLogPath?.trim()
+        ? new ActionTrajectoryLogStore({ filePath: deps.trajectoryLogPath.trim() })
+        : null);
+  }
+
+  /** H3 Seam 1: Returns the active predictive world-model adapter (`DeterministicCoWWorldModelAdapter` by default). */
+  getWorldModelAdapter(): PredictiveWorldModelAdapter {
+    return this.worldModelAdapter;
+  }
+
+  /** H3 Seam 1: Returns recent secret-scrubbed transition trajectory records observed during dry-runs. */
+  getRecentTrajectories(): readonly ActionTrajectoryRecord[] {
+    return [...this.recentTrajectories];
+  }
+
+  private recordTrajectory(record: ActionTrajectoryRecord): void {
+    this.recentTrajectories.push(record);
+    if (this.recentTrajectories.length > 100) {
+      this.recentTrajectories.splice(0, this.recentTrajectories.length - 100);
+    }
   }
 
   private nowIso(): string {
@@ -2709,13 +2737,11 @@ export class CausalDryRunner {
         isolatedOnly,
       };
       const preA11yDigest = computePreA11yDigest(preState);
-      const worldModelPrediction = this.deps.worldModelAdapter
-        ? await this.deps.worldModelAdapter.predictTransition({
-            preA11yDigest,
-            actionAst,
-            targetDir: resolvedTarget,
-          })
-        : undefined;
+      const worldModelPrediction = await this.worldModelAdapter.predictTransition({
+        preA11yDigest,
+        actionAst,
+        targetDir: resolvedTarget,
+      });
       const trajectoryRecord = buildScrubbedTrajectoryRecord({
         preState,
         actionAst,
@@ -2735,11 +2761,10 @@ export class CausalDryRunner {
         now: this.deps.now,
       });
       finalResult.trajectoryRecord = trajectoryRecord;
-      if (worldModelPrediction) {
-        finalResult.worldModelPrediction = worldModelPrediction;
-      }
-      await this.deps.worldModelAdapter?.observeOutcome?.(trajectoryRecord);
-      await this.deps.trajectoryLog?.append(trajectoryRecord);
+      finalResult.worldModelPrediction = worldModelPrediction;
+      this.recordTrajectory(trajectoryRecord);
+      await this.worldModelAdapter.observeOutcome?.(trajectoryRecord);
+      await this.trajectoryLog?.append(trajectoryRecord);
       return finalResult;
     } finally {
       if (usedBackend === "btrfs" || usedBackend === "zfs") {
@@ -2846,13 +2871,11 @@ export class CausalDryRunner {
         height: request.height ?? 720,
       };
       const guiPreDigest = computePreA11yDigest(guiPreState);
-      const guiPrediction = this.deps.worldModelAdapter
-        ? await this.deps.worldModelAdapter.predictTransition({
-            preA11yDigest: guiPreDigest,
-            actionAst: guiAst,
-            targetDir: finalResult.targetDir,
-          })
-        : undefined;
+      const guiPrediction = await this.worldModelAdapter.predictTransition({
+        preA11yDigest: guiPreDigest,
+        actionAst: guiAst,
+        targetDir: finalResult.targetDir,
+      });
       const guiTrajectory = buildScrubbedTrajectoryRecord({
         preState: guiPreState,
         actionAst: guiAst,
@@ -2872,11 +2895,10 @@ export class CausalDryRunner {
         now: this.deps.now,
       });
       finalResult.trajectoryRecord = guiTrajectory;
-      if (guiPrediction) {
-        finalResult.worldModelPrediction = guiPrediction;
-      }
-      await this.deps.worldModelAdapter?.observeOutcome?.(guiTrajectory);
-      await this.deps.trajectoryLog?.append(guiTrajectory);
+      finalResult.worldModelPrediction = guiPrediction;
+      this.recordTrajectory(guiTrajectory);
+      await this.worldModelAdapter.observeOutcome?.(guiTrajectory);
+      await this.trajectoryLog?.append(guiTrajectory);
       return finalResult;
     } finally {
       await rm(tempBase, { recursive: true, force: true }).catch(() => undefined);

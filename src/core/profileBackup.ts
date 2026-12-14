@@ -283,6 +283,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "voice-timers.enc",
   "sdft-epochs.enc",
   "sdft-signing-key.enc",
+  "skill-evolution-ledger.enc",
+  "skill-evolution-signing-key.enc",
 ]);
 /**
  * The same, for files named after what they hold: each recorded workflow

@@ -15,10 +15,13 @@ import type {
   ModelFraming,
   PastExchange,
   PerchTelemetry,
+  PeripheralCueSignal,
   PickedMotionClip,
   PluginSandboxPlatformSummary,
   Presence,
+  SharedAttentionGazeSignal,
   SnapshotCapturedEvent,
+  StageEmbodimentConfig,
   StagePresenceEnums,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -263,6 +266,19 @@ const bridge: AichanBridge = {
   reportReachGeometry: (geometry: StageReachGeometry) =>
     ipcRenderer.send("stage:reach-geometry", geometry),
   reportUiOpenState: (state: StageUiOpenState) => ipcRenderer.send("stage:ui-open-state", state),
+  onPeripheralCue: (listener) => {
+    ipcRenderer.on("stage:peripheral-cue", (_event, cue: PeripheralCueSignal) => listener(cue));
+  },
+  onSharedAttentionGaze: (listener) => {
+    ipcRenderer.on("stage:shared-attention-gaze", (_event, signal: SharedAttentionGazeSignal) =>
+      listener(signal),
+    );
+  },
+  onStageEmbodimentConfig: (listener) => {
+    ipcRenderer.on("stage:embodiment-config", (_event, cfg: StageEmbodimentConfig) =>
+      listener(cfg),
+    );
+  },
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

@@ -7,6 +7,7 @@ import type {
 import type { DoctorReport } from "../../../core/doctorFix.ts";
 import type {
   CallHushingState,
+  ExpressiveGpuTtsEngine,
   ExpressiveGpuTtsMode,
   ExpressiveGpuTtsStatus,
   LiveRoomCalibrationView,
@@ -504,6 +505,23 @@ function mountVoiceSectionPanel(
   }
   modeLabel.append(modeSelect);
 
+  const engineLabel = makeEl("label", "cc-phase1-toggle");
+  engineLabel.append(makeEl("span", undefined, "Engine: "));
+  const engineSelect = makeEl("select");
+  engineSelect.id = "voice-expressive-engine";
+  const engines: readonly { value: ExpressiveGpuTtsEngine; label: string }[] = [
+    { value: "qwen3-tts", label: "Qwen3-TTS-0.6B (Apache-2.0 Expressive GPU)" },
+    { value: "chatterbox-turbo", label: "Chatterbox Turbo (MIT Opt-In Expressive GPU)" },
+    { value: "kokoro-gpu", label: "Kokoro GPU (Apache-2.0)" },
+    { value: "openai-audio-wav", label: "OpenAI-Compatible Audio Endpoint" },
+  ];
+  for (const e of engines) {
+    const opt = makeEl("option", undefined, e.label);
+    opt.value = e.value;
+    engineSelect.append(opt);
+  }
+  engineLabel.append(engineSelect);
+
   const consentLabel = makeEl("label", "cc-phase1-toggle");
   const consentInput = makeEl("input");
   consentInput.type = "checkbox";
@@ -547,7 +565,7 @@ function mountVoiceSectionPanel(
   const clearTokenSpan = makeEl("span", undefined, "Clear saved auth token on save");
   clearTokenLabel.append(clearTokenInput, clearTokenSpan);
 
-  fieldsWrap.append(consentLabel, endpointLabel, pinLabel, tokenLabel, clearTokenLabel);
+  fieldsWrap.append(engineLabel, consentLabel, endpointLabel, pinLabel, tokenLabel, clearTokenLabel);
 
   const gpuActions = makeEl("div", "cc-phase1-actions");
   const saveGpuBtn = makeEl("button", undefined, "Save Expressive Voice");
@@ -603,6 +621,7 @@ function mountVoiceSectionPanel(
       return;
     }
     modeSelect.value = saved.mode;
+    engineSelect.value = saved.engine ?? "qwen3-tts";
     consentInput.checked = saved.userConsented;
     endpointInput.value = saved.endpointUrl;
     pinInput.value = saved.pinnedCertSha256;
@@ -692,6 +711,7 @@ function mountVoiceSectionPanel(
   };
 
   modeSelect.addEventListener("change", onDraftChange);
+  engineSelect.addEventListener("change", onDraftChange);
   consentInput.addEventListener("change", onDraftChange);
   endpointInput.addEventListener("input", onDraftChange);
   pinInput.addEventListener("input", onDraftChange);
@@ -796,6 +816,7 @@ function mountVoiceSectionPanel(
           enabled: mode !== "off",
           userConsented: consentInput.checked,
           mode,
+          engine: (engineSelect.value as ExpressiveGpuTtsEngine) || "qwen3-tts",
           endpointUrl: endpointInput.value.trim(),
           pinnedCertSha256: pinInput.value.trim(),
           ...(tokenVal.length > 0 ? { authToken: tokenVal } : {}),

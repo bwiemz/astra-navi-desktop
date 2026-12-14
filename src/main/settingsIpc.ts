@@ -134,6 +134,7 @@ import {
   type ConnectorsSyncIpcHandle,
 } from "./settingsHandlers/connectorsSyncIpc.ts";
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
+import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
 import {
@@ -824,6 +825,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         return {
           provider: inf.provider,
           preset: inf.preset,
+          localEngine: inf.localEngine ?? "auto",
           baseUrl: inf.baseUrl,
           model: inf.model,
           hasApiKey: inf.apiKey.trim().length > 0,
@@ -833,6 +835,24 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           label: loc.label,
         };
       })(),
+      voiceStreamingCascade: config.value.voice.streamingCascade === true,
+      voiceOmniAudioEar: config.value.voice.omniAudioEar === true,
+      voiceTalkerReasoner: config.value.voice.talkerReasoner === true,
+      stageOculesicsGaze: config.value.stage.oculesicsGaze !== false,
+      stageNeuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+      strictVerifiedMode: {
+        enabled: config.value.strictVerifiedMode.enabled === true,
+        conformalAlpha: config.value.strictVerifiedMode.conformalAlpha,
+        enableHiddenStateProbe: config.value.strictVerifiedMode.enableHiddenStateProbe === true,
+        calibrationPath: config.value.strictVerifiedMode.calibrationPath,
+        hiddenStateProbeUrl: config.value.strictVerifiedMode.hiddenStateProbeUrl,
+      },
+      sdft: {
+        enabled: config.value.sdft.enabled === true,
+        minSamples: config.value.sdft.minSamples,
+        minIdleMinutes: config.value.sdft.minIdleMinutes,
+        maxGpuTempC: config.value.sdft.maxGpuTempC,
+      },
       canAskPassword,
       onboardingComplete: config.value.onboardingComplete,
       advancedSettings: config.value.advancedSettings,
@@ -1189,6 +1209,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             ...config.value.inference,
             ...(patch.inference.provider !== undefined ? { provider: patch.inference.provider } : {}),
             ...(patch.inference.preset !== undefined ? { preset: patch.inference.preset } : {}),
+            ...(patch.inference.localEngine !== undefined
+              ? { localEngine: patch.inference.localEngine }
+              : {}),
             baseUrl: nextBaseUrl,
             ...(patch.inference.model !== undefined ? { model: patch.inference.model.trim() } : {}),
             apiKey: nextApiKey,
@@ -1204,6 +1227,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     const inferenceActuallyChanged =
       nextInference !== undefined &&
       (nextInference.provider !== prevInference.provider ||
+        nextInference.localEngine !== prevInference.localEngine ||
         (nextInference.provider === "openai-compatible" &&
           (nextInference.baseUrl !== prevInference.baseUrl ||
             nextInference.model !== prevInference.model ||
@@ -1329,6 +1353,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         voice.expressiveGpuTts,
         patch.expressiveGpuTts,
       );
+    }
+    if (patch.voiceStreamingCascade !== undefined) {
+      voice.streamingCascade = patch.voiceStreamingCascade;
+    }
+    if (patch.voiceOmniAudioEar !== undefined) {
+      voice.omniAudioEar = patch.voiceOmniAudioEar;
+    }
+    if (patch.voiceTalkerReasoner !== undefined) {
+      voice.talkerReasoner = patch.voiceTalkerReasoner;
     }
     const sightChanged =
       patch.lookWithoutAsking !== undefined ||
@@ -1666,6 +1699,35 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
+      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined
+        ? {
+            stage: {
+              ...config.value.stage,
+              ...(patch.stageOculesicsGaze !== undefined
+                ? { oculesicsGaze: patch.stageOculesicsGaze }
+                : {}),
+              ...(patch.stageNeuralFaceGesture !== undefined
+                ? { neuralFaceGesture: patch.stageNeuralFaceGesture }
+                : {}),
+            },
+          }
+        : {}),
+      ...(patch.strictVerifiedMode !== undefined
+        ? {
+            strictVerifiedMode: {
+              ...config.value.strictVerifiedMode,
+              ...patch.strictVerifiedMode,
+            },
+          }
+        : {}),
+      ...(patch.sdft !== undefined
+        ? {
+            sdft: {
+              ...config.value.sdft,
+              ...patch.sdft,
+            },
+          }
+        : {}),
       ...(patch.searxngUrl !== undefined ||
       patch.braveApiKey !== undefined ||
       patch.braveMonthlyLimit !== undefined
@@ -1705,7 +1767,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       deps.chooseLean(patch.leanMemory);
     }
     if (patch.alwaysListening !== undefined) deps.sendToWindow("ui:listen", patch.alwaysListening);
-    if (patch.speed !== undefined) await deps.createVoice();
+    if (
+      patch.speed !== undefined ||
+      patch.voiceStreamingCascade !== undefined ||
+      patch.voiceOmniAudioEar !== undefined ||
+      patch.voiceTalkerReasoner !== undefined
+    ) {
+      await deps.createVoice();
+    }
     if (patch.handsOff !== undefined) {
       connectorsSyncHandle?.notifyHandsOff(patch.handsOff === true);
       await deps.setHandsOff(patch.handsOff);
@@ -1770,9 +1839,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.webcamPresence !== undefined ||
       patch.hologramMode !== undefined ||
       patch.windowPerching !== undefined ||
-      patch.goWhereSheWorks !== undefined
+      patch.goWhereSheWorks !== undefined ||
+      patch.stageOculesicsGaze !== undefined ||
+      patch.stageNeuralFaceGesture !== undefined
     ) {
       deps.applyStageOptions?.();
+      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined) {
+        deps.sendToWindow("stage:embodiment-config", {
+          oculesicsGaze: config.value.stage.oculesicsGaze !== false,
+          neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+        });
+      }
+    }
+    if (patch.sdft !== undefined) {
+      deps.onDreamingChanged?.();
     }
     if (patch.liveSubtitles !== undefined) {
       deps.onLiveSubtitlesChanged?.();
@@ -2556,6 +2636,18 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       dataDir: deps.dataDir,
       bundledRootDir: () => resolveBundledRoot(app.getAppPath()),
       stageContextYield: avatarStudioStageYield,
+    });
+
+    registerEvolutionSettingsIpc({
+      config,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
+      sealedDataDir: () => deps.dataDir?.() || dataDir(),
+      encryptedStore: deps.encryptedStore,
+      memoryStore: deps.memoryStore,
+      mcpHub: deps.mcpHub,
+      attachedClient: deps.attachedClient,
     });
   }
 

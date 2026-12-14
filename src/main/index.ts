@@ -440,6 +440,21 @@ function syncHologramWindowTracker(): void {
       exclusionPolicy: () => daemon?.getMemoryStore()?.getExclusionPolicy() ?? null,
       onDirection: (dir) => {
         sendToWindow("stage:active-window-dir", dir);
+        if (config.value.handsOff || screenLocked) {
+          sendToWindow("stage:shared-attention-gaze", null);
+          return;
+        }
+        sendToWindow(
+          "stage:shared-attention-gaze",
+          dir
+            ? {
+                targetKind: "active_window",
+                dx: dir.dx,
+                dy: dir.dy,
+                confidence: 0.8,
+              }
+            : null,
+        );
       },
     });
   }
@@ -565,6 +580,101 @@ function sendCompanionStateEnums(): void {
   const enums = daemon?.getCompanionState()?.toStagePresenceEnums();
   if (!enums) return;
   sendToWindow("stage:companion-state-enums", enums);
+}
+
+interface MainStageEmbodimentConfig {
+  oculesicsGaze: boolean;
+  neuralFaceGesture: boolean;
+}
+
+function readStageEmbodimentConfig(): MainStageEmbodimentConfig {
+  const rawStage = (config.value as unknown as Record<string, unknown>)["stage"];
+  const rec =
+    typeof rawStage === "object" && rawStage !== null ? (rawStage as Record<string, unknown>) : null;
+  return {
+    oculesicsGaze: rec?.["oculesicsGaze"] !== false,
+    neuralFaceGesture: rec?.["neuralFaceGesture"] === true,
+  };
+}
+
+function sanitizeMainPeripheralCue(raw: unknown): {
+  thoughtId: string;
+  cue: "head_tilt" | "brow_raise" | "terminal_glance" | "hologram_tint";
+  targetHint: "none" | "viewer" | "active_window" | "terminal";
+  intensity: number;
+  atMs: number;
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const cue = rec["cue"];
+  const targetHint = rec["targetHint"];
+  if (
+    cue !== "head_tilt" &&
+    cue !== "brow_raise" &&
+    cue !== "terminal_glance" &&
+    cue !== "hologram_tint"
+  ) {
+    return null;
+  }
+  const safeTarget: "none" | "viewer" | "active_window" | "terminal" =
+    targetHint === "viewer" || targetHint === "active_window" || targetHint === "terminal"
+      ? targetHint
+      : "none";
+  const intensity =
+    typeof rec["intensity"] === "number" && Number.isFinite(rec["intensity"])
+      ? Math.max(0.1, Math.min(1, rec["intensity"]))
+      : 0.5;
+  return {
+    thoughtId: typeof rec["thoughtId"] === "string" ? rec["thoughtId"].slice(0, 80) : "",
+    cue,
+    targetHint: safeTarget,
+    intensity,
+    atMs: typeof rec["atMs"] === "number" && Number.isFinite(rec["atMs"]) ? rec["atMs"] : Date.now(),
+  };
+}
+
+function sanitizeMainSharedAttentionGaze(raw: unknown): {
+  targetKind: "none" | "viewer" | "active_window" | "text_caret" | "failing_terminal";
+  dx: number;
+  dy: number;
+  confidence: number;
+  holdSec?: number;
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const kind = rec["targetKind"];
+  if (
+    kind !== "none" &&
+    kind !== "viewer" &&
+    kind !== "active_window" &&
+    kind !== "text_caret" &&
+    kind !== "failing_terminal"
+  ) {
+    return null;
+  }
+  const dx =
+    typeof rec["dx"] === "number" && Number.isFinite(rec["dx"])
+      ? Math.max(-1, Math.min(1, rec["dx"]))
+      : 0;
+  const dy =
+    typeof rec["dy"] === "number" && Number.isFinite(rec["dy"])
+      ? Math.max(-1, Math.min(1, rec["dy"]))
+      : 0;
+  const confidence =
+    typeof rec["confidence"] === "number" && Number.isFinite(rec["confidence"])
+      ? Math.max(0, Math.min(1, rec["confidence"]))
+      : 0.8;
+  const holdSec =
+    typeof rec["holdSec"] === "number" && Number.isFinite(rec["holdSec"])
+      ? Math.max(0.35, Math.min(3.0, rec["holdSec"]))
+      : undefined;
+  return {
+    targetKind: kind,
+    dx,
+    dy,
+    confidence,
+    ...(holdSec !== undefined ? { holdSec } : {}),
+  };
 }
 
 function sendStageMissionUpdate(pinned: PinnedMissionView | null): void {
@@ -1139,7 +1249,8 @@ function appState(showNotice: boolean): AppState {
       }),
     brainDownloading,
     stageCrop: stage?.cropState() ?? null,
-  };
+    ...({ stageEmbodiment: readStageEmbodimentConfig() } as Record<string, unknown>),
+  } as AppState;
 }
 
 /** The stage's page, or null when the stage is gone or its page is destroyed. */
@@ -1756,6 +1867,32 @@ const voice = createVoiceController({
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
+  onSpatialCaptured: (ctx) => {
+    if (!ctx || config.value.handsOff || screenLocked) return;
+    const stageBounds =
+      windowPerchController?.getLiveStageBounds() ??
+      (mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null);
+    if (!stageBounds) return;
+    const binder = daemon?.getSpatialBinder();
+    if (!binder) return;
+    const gazeSignal = binder.toGeometryOnlyGazeSignal(ctx, stageBounds);
+    if (gazeSignal.targetKind !== "none") {
+      sendToWindow("stage:shared-attention-gaze", gazeSignal);
+    }
+  },
+  speculativePrefetchExecutors: {
+    active_window_context: async () => daemon?.getSharedAttention()?.getState().current ?? null,
+    calendar_read: async () => {
+      if (!agenda) return [];
+      const now = new Date();
+      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1;
+      return agenda.between(now, new Date(end)).catch(() => []);
+    },
+    memory_recall: async ({ query }) =>
+      daemon?.getEpisodicGraph()?.queryEpisodes({ query, limit: 4 }) ?? [],
+  },
+  getActiveBrainModelId: () =>
+    config.value.inference.managedLlamaServer?.modelId || config.value.brain,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
   fastFollowUps: () => daemon?.getFastFollowUps() ?? null,
   clearAttachedFollowUps: () => {
@@ -2567,6 +2704,9 @@ function refreshPluginSandboxTelemetry(): void {
 function syncHandsOffConsumers(off: boolean): void {
   settings.notifyHandsOff(off);
   void coachOverlayWindow?.setHandsOff(off).catch(() => undefined);
+  if (off) {
+    sendToWindow("stage:shared-attention-gaze", null);
+  }
   if (vmcBridge && (off || vmcBridge.getStatus().handsOff !== off)) {
     void vmcBridge.setHandsOff(off).catch(() => undefined);
   }
@@ -3233,6 +3373,29 @@ async function main(): Promise<void> {
           settings.sendWindowsAgentStatus(status);
           sendToWindow("stage:windows-agent-telemetry", status);
         },
+        ...({
+          onPeripheralCue: (cue: unknown) => {
+            if (config.value.handsOff || screenLocked) return;
+            const clean = sanitizeMainPeripheralCue(cue);
+            if (clean) sendToWindow("stage:peripheral-cue", clean);
+          },
+          onSharedAttentionGaze: (signal: unknown) => {
+            if (config.value.handsOff || screenLocked) {
+              sendToWindow("stage:shared-attention-gaze", null);
+              return;
+            }
+            const clean = sanitizeMainSharedAttentionGaze(signal);
+            sendToWindow("stage:shared-attention-gaze", clean);
+          },
+          onStageEmbodimentChanged: (cfg: unknown) => {
+            if (!cfg || typeof cfg !== "object") return;
+            const rec = cfg as Record<string, unknown>;
+            sendToWindow("stage:embodiment-config", {
+              oculesicsGaze: rec["oculesicsGaze"] !== false,
+              neuralFaceGesture: rec["neuralFaceGesture"] === true,
+            });
+          },
+        } as Record<string, unknown>),
       },
     });
 
@@ -3351,6 +3514,23 @@ async function main(): Promise<void> {
         settings.sendCustomBrainDownloadProgress(ev.params as CustomBrainDownloadProgressView);
       } else if (ev.event === "stage:reaction" && ev.params && typeof ev.params === "object") {
         sendToWindow("stage:reaction", ev.params);
+      } else if (ev.event === "proactivity:peripheral-cue") {
+        if (!config.value.handsOff && !screenLocked) {
+          const clean = sanitizeMainPeripheralCue(ev.params);
+          if (clean) sendToWindow("stage:peripheral-cue", clean);
+        }
+      } else if (ev.event === "shared-attention:gaze") {
+        if (config.value.handsOff || screenLocked) {
+          sendToWindow("stage:shared-attention-gaze", null);
+        } else {
+          sendToWindow("stage:shared-attention-gaze", sanitizeMainSharedAttentionGaze(ev.params));
+        }
+      } else if (ev.event === "stage:embodiment-config" && ev.params && typeof ev.params === "object") {
+        const rec = ev.params as Record<string, unknown>;
+        sendToWindow("stage:embodiment-config", {
+          oculesicsGaze: rec["oculesicsGaze"] !== false,
+          neuralFaceGesture: rec["neuralFaceGesture"] === true,
+        });
       } else if (ev.event === "coach:step") {
         const payload = ev.params as CoachOverlayPayload | null;
         if (payload && payload.active) {

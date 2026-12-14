@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, hostname, totalmem } from "node:os";
@@ -1552,6 +1552,19 @@ export interface ManagedLlamaServerConfig {
   speculativeMode?: SpeculativeDecodingMode;
   /** Opt-in loopback-only custom `llama.cpp` hidden-state / Lookback Lens probe flag (`--enable-hidden-state-probe`). */
   enableHiddenStateProbe?: boolean;
+  /** Verified active SDFT LoRA GGUF adapter path passed via `--lora <path>`. */
+  loraPath?: string | null;
+  /** Optional 64-hex SHA-256 digest of `loraPath` verified fail-closed before passing `--lora`. */
+  loraSha256?: string | null;
+  /** Optional LoRA scale override (default standard `1.0` via `--lora`). */
+  loraScale?: number | null;
+}
+
+export interface ResolvedManagedLoraSpec {
+  adapterPath: string;
+  adapterSha256?: string | null;
+  epochId?: string | null;
+  scale?: number | null;
 }
 
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
@@ -1597,6 +1610,11 @@ export interface ManagedLlamaServerStatus {
   staticBasePrefixCacheActive?: boolean;
   staticBasePrefixFileName?: string | null;
   asymmetricKvActive?: boolean;
+  activeLoraPath?: string | null;
+  turboQuantActive?: boolean;
+  expectedAttentionActive?: boolean;
+  eagle3Enabled?: boolean;
+  hiddenStateProbeEnabled?: boolean;
   rpcEndpoints?: readonly string[];
   activeTurns?: number;
   lastError: string | null;
@@ -1654,6 +1672,11 @@ export interface ManagedLlamaServerBackendOptions {
   probeBuildNumber?: (binaryPath: string) => Promise<number | null>;
   /** Optional `LlamaRpcTunnelManager` bound to this backend for `--rpc` validation & instant kill-switch on `stop()` / `onPrivacyBoundary()`. */
   rpcTunnelManager?: LlamaRpcTunnelManager;
+  /** Optional async/sync resolver supplying the active Ed25519-verified SDFT LoRA GGUF adapter path. */
+  resolveActiveLora?: () =>
+    | Promise<ResolvedManagedLoraSpec | null>
+    | ResolvedManagedLoraSpec
+    | null;
   fetchImpl?: typeof fetch;
   spawnImpl?: ManagedLlamaSpawnFn;
   allocatePort?: () => Promise<number>;
@@ -1707,6 +1730,8 @@ export interface LlamaServerCapabilities {
   supportsSpecDraftNMax?: boolean;
   /** Probed `--enable-hidden-state-probe` custom loopback SEP/Lookback Lens endpoint support. */
   supportsHiddenStateProbe?: boolean;
+  /** Probed `--lora` GGUF adapter flag support. */
+  supportsLora?: boolean;
   /** Probed `--rpc` multi-GPU RPC flag support. */
   supportsRpc?: boolean;
 }
@@ -1773,6 +1798,7 @@ export function parseLlamaServerHelpOutput(
     supportsEagle3: kvSpecCaps.supportsEagle3,
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
     supportsHiddenStateProbe: kvSpecCaps.supportsHiddenStateProbe,
+    supportsLora: hasHelpFlag(helpText, "--lora"),
     supportsRpc: hasHelpFlag(helpText, "--rpc"),
   };
 }
@@ -1805,6 +1831,7 @@ function unprobedFallbackCapabilities(binaryPath: string, mtimeMs: number): Llam
     supportsCacheTypeV: false,
     supportsFlashAttn: false,
     supportsAsymmetricKv: false,
+    supportsLora: true,
     supportsRpc: false,
   };
 }
@@ -2398,6 +2425,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   expectedAttentionActive: boolean;
   eagle3Enabled: boolean;
   hiddenStateProbeEnabled: boolean;
+  activeLoraPath: string | null;
 } {
   const cfg = input.config;
   const licenseCheck = checkOmniInferenceModelLicense(
@@ -2421,8 +2449,12 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     fileName: cfg.modelMeta?.fileName ?? catalogMeta?.fileName ?? cfg.modelPath,
     label: cfg.modelMeta?.label ?? catalogMeta?.label ?? cfg.modelId ?? "",
   };
+  const wantsMtp =
+    cfg.speculativeMode === "none"
+      ? false
+      : cfg.enableMtp === true || cfg.speculativeMode === "mtp";
   const mtpResolved = resolveMtpLaunchConfig(resolvedModelMeta, {
-    enabled: cfg.enableMtp,
+    enabled: wantsMtp,
     draftTokens: cfg.mtpDraftTokens,
     flashAttentionSafe: flashAttention,
     preferQuantizedMainKv: (cfg.kvCachePrecision ?? "q8_0") !== "f16",
@@ -2488,7 +2520,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   let baseArgs = buildLlamaCpp10Args({
     modelPath: cfg.modelPath,
     contextSize: effectiveContextSize,
-    draftModelPath: mtpResolved.enabled ? null : (cfg.draftModelPath ?? null),
+    draftModelPath:
+      mtpResolved.enabled || cfg.speculativeMode === "none" ? null : (cfg.draftModelPath ?? null),
     ...(mtpResolved.enabled
       ? {
           mtpDraftTokens: mtpResolved.mtpDraftTokens,
@@ -2572,6 +2605,28 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     cfg.enableHiddenStateProbe === true && caps?.supportsHiddenStateProbe === true;
   if (hiddenStateProbeEnabled) {
     args.push("--enable-hidden-state-probe");
+  }
+
+  // H2.2 Verified active SDFT LoRA GGUF adapter (`--lora <path>`), capability-gated & flag-injection-safe.
+  const rawLoraPath = cfg.loraPath?.trim() || null;
+  let activeLoraPath: string | null = null;
+  if (rawLoraPath) {
+    if (rawLoraPath.includes("\0") || rawLoraPath.startsWith("-")) {
+      throw new Error("Refused llama-server --lora: invalid adapter path.");
+    }
+    const loraSupported = caps === null ? true : caps.supportsLora !== false;
+    if (loraSupported) {
+      const scale =
+        typeof cfg.loraScale === "number" && Number.isFinite(cfg.loraScale) && cfg.loraScale > 0
+          ? cfg.loraScale
+          : null;
+      if (scale !== null && Math.abs(scale - 1) > 1e-6) {
+        args.push("--lora-scaled", rawLoraPath, String(scale));
+      } else {
+        args.push("--lora", rawLoraPath);
+      }
+      activeLoraPath = rawLoraPath;
+    }
   }
 
   const mmprojPath = cfg.mmprojPath?.trim() || null;
@@ -2744,6 +2799,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     expectedAttentionActive: negotiatedKv.expectedAttentionActive,
     eagle3Enabled: eagle3Resolved?.activeMode === "eagle3",
     hiddenStateProbeEnabled,
+    activeLoraPath,
   };
 }
 
@@ -2767,6 +2823,59 @@ async function allocateLoopbackPort(): Promise<number> {
 function redactToken(text: string, token: string | null): string {
   if (!token) return text;
   return text.split(token).join("[hidden]");
+}
+
+async function computeFileSha256Hex(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", rejectHash);
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+}
+
+async function verifyManagedLoraFile(
+  rawPath: string,
+  expectedSha256?: string | null,
+): Promise<
+  | { ok: true; resolvedPath: string; actualSha256: string | null }
+  | { ok: false; reason: string }
+> {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.startsWith("-")) {
+    return { ok: false, reason: "Refused SDFT LoRA adapter: invalid file path." };
+  }
+  const resolvedPath = resolve(trimmed);
+  try {
+    const st = statSync(resolvedPath);
+    if (!st.isFile() || st.size <= 0) {
+      return {
+        ok: false,
+        reason: `Refused SDFT LoRA adapter: "${basename(resolvedPath)}" is not a non-empty regular file.`,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: `Refused SDFT LoRA adapter: "${basename(resolvedPath)}" does not exist on disk.`,
+    };
+  }
+  const normalizedExpected = expectedSha256?.trim().toLowerCase() || null;
+  if (normalizedExpected) {
+    if (!/^[0-9a-f]{64}$/.test(normalizedExpected)) {
+      return { ok: false, reason: "Refused SDFT LoRA adapter: invalid expected SHA-256 digest." };
+    }
+    const actualSha256 = await computeFileSha256Hex(resolvedPath);
+    if (actualSha256 !== normalizedExpected) {
+      return {
+        ok: false,
+        reason: `Refused SDFT LoRA adapter "${basename(resolvedPath)}": SHA-256 mismatch (expected ${normalizedExpected.slice(0, 12)}, got ${actualSha256.slice(0, 12)}).`,
+      };
+    }
+    return { ok: true, resolvedPath, actualSha256 };
+  }
+  return { ok: true, resolvedPath, actualSha256: null };
 }
 
 export interface TokenLogprobEntry {
@@ -2816,6 +2925,15 @@ export function resolveManagedLlamaAutoConfig(input: {
   const modelPath = configuredModel || fallbackModel || null;
   const binaryPath = (input.configuredBinaryPath ?? "").trim() || (input.discoveredBinaryPath ?? "").trim() || null;
 
+  if (input.localEngine === "node-llama-cpp") {
+    return {
+      useManagedLlama: false,
+      reason: "Local engine pinned to node-llama-cpp.",
+      resolvedBinaryPath: binaryPath,
+      resolvedModelPath: modelPath,
+    };
+  }
+
   if (input.managedEnabled === true) {
     if (!modelPath) {
       return {
@@ -2833,10 +2951,10 @@ export function resolveManagedLlamaAutoConfig(input: {
     };
   }
 
-  if (input.localEngine === "node-llama-cpp" || input.managedEnabled === false) {
+  if (input.localEngine === undefined && input.managedEnabled === false) {
     return {
       useManagedLlama: false,
-      reason: "Local engine pinned to node-llama-cpp.",
+      reason: "Managed llama-server explicitly disabled in config; using built-in node-llama-cpp.",
       resolvedBinaryPath: binaryPath,
       resolvedModelPath: modelPath,
     };
@@ -2865,6 +2983,89 @@ export function resolveManagedLlamaAutoConfig(input: {
     resolvedBinaryPath: binaryPath,
     resolvedModelPath: modelPath,
   };
+}
+
+const VALID_KV_PRECISIONS: ReadonlySet<string> = new Set(["f16", "f8_e4m3", "q8_0", "q4_0"]);
+const VALID_SPEC_MODES: ReadonlySet<string> = new Set(["none", "mtp", "eagle3", "external_draft"]);
+
+/**
+ * Extracts optional H2.2 KV-compression, speculative decoding (MTP/EAGLE-3), and hidden-state
+ * probe fields from a config object safely across additive schema versions.
+ */
+export function extractExtendedManagedLlamaConfig(
+  rawManagedCfg: unknown,
+  rawStrictVerifiedCfg?: unknown,
+): Partial<
+  Pick<
+    ManagedLlamaServerConfig,
+    | "speculativeMode"
+    | "draftModelPath"
+    | "preferTurboQuant"
+    | "preferExpectedAttention"
+    | "asymmetricKv"
+    | "kvCacheKeyPrecision"
+    | "kvCacheValuePrecision"
+    | "enableHiddenStateProbe"
+  >
+> {
+  const out: Partial<
+    Pick<
+      ManagedLlamaServerConfig,
+      | "speculativeMode"
+      | "draftModelPath"
+      | "preferTurboQuant"
+      | "preferExpectedAttention"
+      | "asymmetricKv"
+      | "kvCacheKeyPrecision"
+      | "kvCacheValuePrecision"
+      | "enableHiddenStateProbe"
+    >
+  > = {};
+  const rec =
+    rawManagedCfg && typeof rawManagedCfg === "object" && !Array.isArray(rawManagedCfg)
+      ? (rawManagedCfg as Record<string, unknown>)
+      : null;
+  const strictRec =
+    rawStrictVerifiedCfg &&
+    typeof rawStrictVerifiedCfg === "object" &&
+    !Array.isArray(rawStrictVerifiedCfg)
+      ? (rawStrictVerifiedCfg as Record<string, unknown>)
+      : null;
+  if (rec) {
+    const rawSpec = typeof rec["speculativeMode"] === "string" ? rec["speculativeMode"].trim() : "";
+    const normSpec = rawSpec === "draft" ? "external_draft" : rawSpec;
+    if (VALID_SPEC_MODES.has(normSpec)) {
+      out.speculativeMode = normSpec as SpeculativeDecodingMode;
+    }
+    if (typeof rec["draftModelPath"] === "string" && rec["draftModelPath"].trim()) {
+      out.draftModelPath = rec["draftModelPath"].trim();
+    }
+    if (typeof rec["preferTurboQuant"] === "boolean") {
+      out.preferTurboQuant = rec["preferTurboQuant"];
+    }
+    if (typeof rec["preferExpectedAttention"] === "boolean") {
+      out.preferExpectedAttention = rec["preferExpectedAttention"];
+    }
+    if (typeof rec["asymmetricKv"] === "boolean") {
+      out.asymmetricKv = rec["asymmetricKv"];
+    }
+    const rawK =
+      typeof rec["kvCacheKeyPrecision"] === "string" ? rec["kvCacheKeyPrecision"].trim() : "";
+    if (VALID_KV_PRECISIONS.has(rawK)) {
+      out.kvCacheKeyPrecision = rawK as LlamaCliKvPrecision;
+    }
+    const rawV =
+      typeof rec["kvCacheValuePrecision"] === "string" ? rec["kvCacheValuePrecision"].trim() : "";
+    if (VALID_KV_PRECISIONS.has(rawV)) {
+      out.kvCacheValuePrecision = rawV as LlamaCliKvPrecision;
+    }
+  }
+  const probeFlag =
+    rec?.["enableHiddenStateProbe"] === true || strictRec?.["enableHiddenStateProbe"] === true;
+  if (probeFlag || rec?.["enableHiddenStateProbe"] === false) {
+    out.enableHiddenStateProbe = probeFlag;
+  }
+  return out;
 }
 
 interface WireMessage extends WireContextMessage {
@@ -3038,6 +3239,10 @@ class ManagedLlamaChatSession implements ChatSessionLike {
 
   getContextFoldStats(): ContextFoldStats {
     return this.foldTracker.getStats();
+  }
+
+  getLoopbackProbeClientConfig(): { baseUrl: string; fetchImpl: typeof fetch } | null {
+    return this.backend.createLoopbackProbeClientConfig();
   }
 
   getChatHistory(): ChatHistoryItem[] {
@@ -3495,6 +3700,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningStaticBasePrefixCacheActive = false;
   private runningStaticBasePrefixFileName: string | null = null;
   private runningAsymmetricKvActive = false;
+  private runningLoraPath: string | null = null;
+  private runningTurboQuantActive = false;
+  private runningExpectedAttentionActive = false;
+  private runningEagle3Enabled = false;
+  private runningHiddenStateProbeEnabled = false;
   private runningRpcEndpoints: string[] = [];
   private lastStaticSlotCacheDir: string | null = null;
   private lastStaticSlotModelPath: string | null = null;
@@ -3623,10 +3833,50 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       staticBasePrefixFileName:
         this.conn?.staticBasePrefixFileName ?? this.runningStaticBasePrefixFileName,
       asymmetricKvActive: this.runningAsymmetricKvActive,
+      activeLoraPath: this.runningLoraPath,
+      turboQuantActive: this.runningTurboQuantActive,
+      expectedAttentionActive: this.runningExpectedAttentionActive,
+      eagle3Enabled: this.runningEagle3Enabled,
+      hiddenStateProbeEnabled: this.runningHiddenStateProbeEnabled,
       rpcEndpoints: [...this.runningRpcEndpoints],
       activeTurns: this.activeTurns,
       lastError: this.lastError,
     };
+  }
+
+  /** Returns the verified active SDFT LoRA GGUF path currently loaded by `llama-server` (or `null`). */
+  getActiveLoraPath(): string | null {
+    return this.runningLoraPath;
+  }
+
+  /**
+   * Returns a loopback-only probe client configuration whose wrapped `fetchImpl` injects the
+   * private per-launch bearer token strictly for `${conn.baseUrl}/v1/probe/hidden-state`
+   * without ever exposing the raw bearer token outside `ManagedLlamaServerBackend`.
+   */
+  createLoopbackProbeClientConfig(): { baseUrl: string; fetchImpl: typeof fetch } | null {
+    const conn = this.conn;
+    if (!conn || !this.child) return null;
+    const allowedUrl = `${conn.baseUrl}/v1/probe/hidden-state`;
+    const apiKey = conn.apiKey;
+    const baseFetch = this.fetchImpl;
+    const probeFetch: typeof fetch = (input, init) => {
+      const targetUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (targetUrl !== allowedUrl && !targetUrl.startsWith(`${allowedUrl}?`)) {
+        return Promise.reject(
+          new Error(`Refused probe request outside loopback hidden-state endpoint: ${targetUrl}`),
+        );
+      }
+      const headers = new Headers(init?.headers);
+      headers.set("Authorization", `Bearer ${apiKey}`);
+      return baseFetch(input, { ...init, headers });
+    };
+    return { baseUrl: conn.baseUrl, fetchImpl: probeFetch };
   }
 
   readyWithoutDownload(): boolean {
@@ -3795,6 +4045,41 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error(`Configured mmproj file does not exist: ${mmprojPath}`);
     }
 
+    // Resolve and cryptographically verify any active SDFT LoRA GGUF adapter before computing desiredKey.
+    let resolvedLoraPath: string | null = null;
+    let resolvedLoraSha256: string | null = null;
+    let resolvedLoraScale: number | null = cfg.loraScale ?? null;
+    let loraRejectReason: string | null = null;
+    let candidateLoraPath = cfg.loraPath?.trim() || null;
+    let candidateLoraSha256 = cfg.loraSha256?.trim().toLowerCase() || null;
+    if (!candidateLoraPath && this.opts.resolveActiveLora) {
+      try {
+        const resolved = await this.opts.resolveActiveLora();
+        if (resolved?.adapterPath?.trim()) {
+          candidateLoraPath = resolved.adapterPath.trim();
+          candidateLoraSha256 = resolved.adapterSha256?.trim().toLowerCase() || null;
+          if (typeof resolved.scale === "number" && Number.isFinite(resolved.scale)) {
+            resolvedLoraScale = resolved.scale;
+          }
+        }
+      } catch {
+        // Vault locked or no active epoch: fall back cleanly to base model weights.
+        candidateLoraPath = null;
+        candidateLoraSha256 = null;
+      }
+    }
+    if (candidateLoraPath) {
+      const loraCheck = await verifyManagedLoraFile(candidateLoraPath, candidateLoraSha256);
+      if (loraCheck.ok) {
+        resolvedLoraPath = loraCheck.resolvedPath;
+        resolvedLoraSha256 = loraCheck.actualSha256;
+      } else {
+        // Fail-closed on missing/tampered adapter: never crash chat, fall back to base weights.
+        loraRejectReason = loraCheck.reason;
+        this.lastError = loraCheck.reason;
+      }
+    }
+
     const rawGpuBusy = this.opts.gpuBusy?.() === true;
     // During the 3–5 s GameWatch yield cooldown, keep GPU yielded (`-ngl 0`) so rapid Alt-Tab
     // bounces never thrash multi-GB GPU weight loads.
@@ -3807,15 +4092,23 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       binaryPath,
       modelPath,
       mmprojPath,
+      loraPath: resolvedLoraPath,
+      loraSha256: resolvedLoraSha256,
+      loraScale: resolvedLoraScale,
       contextSize: cfg.contextSize ?? 16_384,
       gpuLayers: desiredGpuLayers,
       flashAttention: cfg.flashAttention !== false,
       asymmetricKv: cfg.asymmetricKv ?? null,
+      preferTurboQuant: cfg.preferTurboQuant === true,
+      preferExpectedAttention: cfg.preferExpectedAttention === true,
       kvCachePrecision: cfg.kvCachePrecision ?? "q8_0",
       kvCacheKeyPrecision: cfg.kvCacheKeyPrecision ?? null,
       kvCacheValuePrecision: cfg.kvCacheValuePrecision ?? null,
       enableMtp: cfg.enableMtp ?? false,
+      speculativeMode: cfg.speculativeMode ?? null,
+      draftModelPath: cfg.draftModelPath ?? null,
       mtpDraftTokens: cfg.mtpDraftTokens ?? 0,
+      enableHiddenStateProbe: cfg.enableHiddenStateProbe === true,
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
       cacheRamMb: cfg.cacheRamMb ?? resolveDefaultCacheRamMb(hostRamBytes),
@@ -3922,7 +4215,13 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       }
 
       const built = buildManagedLlamaServerArgs({
-        config: { ...cfg, modelPath, mmprojPath },
+        config: {
+          ...cfg,
+          modelPath,
+          mmprojPath,
+          loraPath: resolvedLoraPath,
+          loraScale: resolvedLoraScale,
+        },
         port,
         apiKey,
         gpuBusy,
@@ -3956,6 +4255,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningStaticBasePrefixCacheActive = built.staticBasePrefixCacheActive;
       this.runningStaticBasePrefixFileName = built.staticBasePrefixFileName;
       this.runningAsymmetricKvActive = built.asymmetricKvActive;
+      this.runningLoraPath = built.activeLoraPath;
+      this.runningTurboQuantActive = built.turboQuantActive;
+      this.runningExpectedAttentionActive = built.expectedAttentionActive;
+      this.runningEagle3Enabled = built.eagle3Enabled;
+      this.runningHiddenStateProbeEnabled = built.hiddenStateProbeEnabled;
       this.runningRpcEndpoints = [...built.rpcEndpoints];
       if (built.staticBasePrefixCacheActive) {
         this.lastStaticSlotModelPath = modelPath;
@@ -4017,7 +4321,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         };
         this.conn = conn;
         this.runningKey = desiredKey;
-        this.lastError = null;
+        this.lastError = loraRejectReason;
         this.registerResourceSlot({
           modelPath,
           mmprojPath,
@@ -4066,6 +4370,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.child = null;
     this.conn = null;
     this.runningKey = null;
+    this.runningLoraPath = null;
+    this.runningHiddenStateProbeEnabled = false;
     void this.opts.resourceGovernor?.releaseSlot("llm");
   }
 
