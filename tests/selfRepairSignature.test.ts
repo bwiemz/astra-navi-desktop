@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { PinnedDigestMismatchError } from "../src/core/pinnedDigest.ts";
 import { partLabel, partPhrase, targetKey, toolPhrase } from "../src/core/selfRepair/labels.ts";
@@ -91,6 +93,37 @@ describe("classifyError", () => {
     expect(classifyError(new TypeError("x"))).toBe("programming");
     expect(classifyError(new ReferenceError("x"))).toBe("programming");
     expect(classifyError(new RangeError("x"))).toBe("programming");
+  });
+
+  it("a fetch to a server that is gone is a refused connection, not a fault in her code", async () => {
+    // A loopback port that was just free: nothing listens there now.
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const refused = await fetch(`http://127.0.0.1:${port}/health`).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(TypeError);
+    expect(classifyError(refused)).toBe("econnrefused");
+  });
+
+  it("reads a fetch failure's code from its cause, and never calls one a programming error", () => {
+    const failed = (code: string): TypeError =>
+      new TypeError("fetch failed", { cause: Object.assign(new Error("x"), { code }) });
+    expect(classifyError(failed("ECONNREFUSED"))).toBe("econnrefused");
+    expect(classifyError(failed("ETIMEDOUT"))).toBe("timeout");
+    expect(classifyError(failed("UND_ERR_CONNECT_TIMEOUT"))).toBe("timeout");
+    expect(classifyError(failed("UND_ERR_HEADERS_TIMEOUT"))).toBe("timeout");
+    // The server went away mid-answer: no class says more than "other", and it is not her code.
+    expect(classifyError(failed("UND_ERR_SOCKET"))).toBe("other");
+    expect(classifyError(new TypeError("fetch failed"))).toBe("other");
+    // The error's own code still wins over its cause's.
+    const both = Object.assign(new Error("x", { cause: { code: "ETIMEDOUT" } }), {
+      code: "ENOENT",
+    });
+    expect(classifyError(both)).toBe("enoent");
   });
 });
 
@@ -206,6 +239,14 @@ describe("ownCodeFrame", () => {
     const win = "C:\\Program Files\\Astra Navi\\resources\\app.asar\\out\\";
     const winFault = fail(`TypeError: x\n    at f (${win}main\\index.js:12:5)`);
     expect(ownCodeFrame(winFault, win)).toBeNull();
+  });
+
+  it("a fetch that could not reach its server is never a fault in her code, wherever it was thrown", () => {
+    const e = fail(
+      "TypeError: fetch failed\n    at f (/repo/src/core/llamaServerBackend.ts:40:5)",
+      () => new TypeError("fetch failed"),
+    );
+    expect(ownCodeFrame(e, "/repo/src", false)).toBeNull();
   });
 
   it("knows a packaged root only by its app.asar", () => {

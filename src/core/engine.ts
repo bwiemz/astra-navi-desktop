@@ -15,6 +15,11 @@ import type {
   Token,
   TokenBias,
 } from "node-llama-cpp";
+import {
+  BrainNeedsGraphicsCardError,
+  cpuWeightCheckFor,
+  type CpuWeightCheck,
+} from "./cpuWeightGuard.ts";
 import type { WordLogitBiasCarrier } from "./llamaServerBackend.ts";
 
 type NodeLlamaCppModule = typeof NodeLlamaCpp;
@@ -277,6 +282,9 @@ function tuned(adapter: string | null): { lora?: { adapters: { filePath: string 
 /** True when model/context allocation failed due to tight VRAM or memory constraints. */
 export function isVramMemoryError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+  // Not started because too much would stay on the processor: with a card, a smaller working
+  // space may put more of it there; without one, nothing will.
+  if (error instanceof BrainNeedsGraphicsCardError) return error.reason === "gpu-busy";
   // node-llama-cpp's InsufficientMemoryError sets no `name`, so its class is read as well.
   if (error.name === "InsufficientMemoryError") return true;
   if (error.constructor.name === "InsufficientMemoryError") return true;
@@ -390,6 +398,12 @@ export interface FallbackLoadOptions {
   freeVramBytes: number | null;
   adapter: string | null;
   processorOnly?: { threads: number };
+  /**
+   * Run before each load with the options it is given: throws instead of starting a load that
+   * would crash an Electron process (see cpuWeightGuard.ts). Absent where no load can: outside
+   * Electron, and with a CUDA or Vulkan build.
+   */
+  checkCpuWeights?: CpuWeightCheck;
   /** Active compute backend (`cuda` / `rocm` / `vulkan` / `metal` / `cpu`). */
   computeBackend?: ComputeBackend;
   /** False when Vulkan preflight determined Flash Attention is unavailable/dropped. */
@@ -429,15 +443,13 @@ export async function loadModelAndContextWithFallback<M extends LoadableModel<un
     let model: M | null = null;
     try {
       const requestFlash = useLeanKv && opts.allowLeanKv && allowQuantizedKvValue;
-      model = await loader.loadModel({
+      const modelOptions: LlamaModelOptions = {
         modelPath: opts.modelPath,
         gpuLayers,
-        defaultContextFlashAttention: !allowQuantizedKvValue
-          ? false
-          : requestFlash
-            ? true
-            : "auto",
-      });
+        defaultContextFlashAttention: !allowQuantizedKvValue ? false : requestFlash ? true : "auto",
+      };
+      await opts.checkCpuWeights?.(modelOptions);
+      model = await loader.loadModel(modelOptions);
       const canUseQ8Kv = requestFlash && model.flashAttentionSupported;
       const context = (await model.createContext({
         contextSize: { min: minContext, max: maxContext },
@@ -3546,6 +3558,11 @@ export class LocalEngine {
     if (adapter !== null) chosen = { ...chosen, label: `${chosen.label}, tuned` };
 
     options.onStatus({ stage: "loading", label: chosen.label });
+    // In the app, without a CUDA or Vulkan card, a load that runs too much on the processor would
+    // crash it outright.
+    const checkCpuWeights = await cpuWeightCheckFor(llamaMod, llama, chosen.path, {
+      freeVramBytes: card?.free ?? null,
+    });
     const { model, context, cpuFallback, flashAttentionFallback } =
       await loadModelAndContextWithFallback(llama, {
       modelPath: chosen.path,
@@ -3555,6 +3572,7 @@ export class LocalEngine {
       freeVramBytes: card?.free ?? null,
       adapter,
       processorOnly: options.processorOnly,
+      ...(checkCpuWeights ? { checkCpuWeights } : {}),
       computeBackend: detectedBackend,
       ...(vulkanFaSupported !== undefined
         ? { vulkanFlashAttentionSupported: vulkanFaSupported }

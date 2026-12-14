@@ -860,14 +860,16 @@ describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-6)", () =
     expect(mainSrc.slice(syncFnIdx, syncFnIdx + 260)).toContain("settings.notifyHandsOff(off)");
 
     const sleepIdx = mainSrc.indexOf("const onPowerSleepOrLock =");
+    // The attached client sends `screenLock.set` and keeps the daemon told across reconnects
+    // (tests/attachedScreenLock.test.ts).
     expect(mainSrc.slice(sleepIdx, sleepIdx + 950)).toContain(
-      'attachedClient.call("screenLock.set", { locked: true })',
+      "attachedClient.setScreenLocked(true)",
     );
 
     const wakeIdx = mainSrc.indexOf("const onPowerWakeOrUnlock =");
     const wakeSlice = mainSrc.slice(wakeIdx, wakeIdx + 600);
     expect(wakeSlice).toContain("settings.notifyVaultLocked(stillLocked)");
-    expect(wakeSlice).toContain('attachedClient.call("screenLock.set", { locked: false })');
+    expect(wakeSlice).toContain("attachedClient.setScreenLocked(false)");
   });
 
   it("ROUND-2 BLOCKER-1: masks, seals, rehydrates, and restores masked inference.managedLlamaServer.rpcTunnels[*].clientKeyPem (with and without id)", async () => {
