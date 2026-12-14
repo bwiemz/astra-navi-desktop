@@ -981,15 +981,64 @@ export async function runIsolatedWriteWorker(
     request.idempotencyKey?.trim() || `isolated-worker:${missionId}:${actionDigest.slice(0, 16)}`;
 
   let capturedResult: { mission: Mission; diffPreview: WorktreeDiffPreview | null } | null = null;
+  let settled = false;
   let resolveRun!: () => void;
   const runDone = new Promise<void>((resolvePromise) => {
     resolveRun = resolvePromise;
   });
+  const finishRun = (): void => {
+    if (!settled) {
+      settled = true;
+      resolveRun();
+    }
+  };
 
-  let jobId: string;
+  const pendingJobId = `iwjob-${randomBytes(6).toString("hex")}`;
+  let jobId: string = pendingJobId;
   let settledJob: Awaited<ReturnType<AgentQueueManager["get"]>> | undefined;
+  let abortedByCaller = false;
+  const unsubscribeQueue = queue.onEvent((ev) => {
+    if (ev.job.id !== jobId) return;
+    if (
+      ev.type === "done" ||
+      ev.type === "failed" ||
+      ev.type === "cancelled" ||
+      ev.type === "takeover" ||
+      ev.type === "waiting_approval"
+    ) {
+      finishRun();
+    }
+  });
+  const onCallerAbort = (): void => {
+    abortedByCaller = true;
+    services.missions.stop(missionId);
+    void queue.cancel(jobId).catch(() => undefined);
+    finishRun();
+  };
+  if (request.signal) {
+    if (request.signal.aborted) {
+      abortedByCaller = true;
+    } else {
+      request.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
   try {
+    if (abortedByCaller) {
+      return {
+        ok: false,
+        missionId,
+        jobId: null,
+        state: "stopped",
+        isolationMode: "refused",
+        bubblewrapUsed: false,
+        mergeBlockedUntilPcOnlyApproval: true,
+        output: "",
+        reason: "Isolated worker aborted before enqueue.",
+      };
+    }
     const job = await queue.enqueue({
+      id: pendingJobId,
       title: `Isolated worker: ${title}`,
       task: command,
       missionId,
@@ -1023,15 +1072,30 @@ export async function runIsolatedWriteWorker(
           return capturedResult.mission.output;
         } finally {
           ctx.signal.removeEventListener("abort", onJobAbort);
-          resolveRun();
+          finishRun();
         }
       },
     });
     jobId = job.id;
+    const immediate = await queue.get(job.id);
+    if (
+      immediate &&
+      (immediate.state === "done" ||
+        immediate.state === "failed" ||
+        immediate.state === "cancelled" ||
+        immediate.state === "takeover" ||
+        immediate.state === "waiting_approval")
+    ) {
+      finishRun();
+    }
     await runDone;
     await queue.flush();
     settledJob = await queue.get(job.id);
   } finally {
+    unsubscribeQueue();
+    if (request.signal) {
+      request.signal.removeEventListener("abort", onCallerAbort);
+    }
     if (ownsQueue) {
       await queue.dispose().catch(() => undefined);
     }
@@ -1039,16 +1103,28 @@ export async function runIsolatedWriteWorker(
   const res = capturedResult as { mission: Mission; diffPreview: WorktreeDiffPreview | null } | null;
 
   if (!res) {
+    const cancelledOrStopped =
+      abortedByCaller || settledJob?.state === "cancelled" || settledJob?.state === "takeover";
     return {
       ok: false,
       missionId,
       jobId,
-      state: "failed",
+      state: cancelledOrStopped ? "stopped" : "failed",
       isolationMode: "refused",
       bubblewrapUsed: false,
       mergeBlockedUntilPcOnlyApproval: true,
       output: "",
-      reason: settledJob?.error || "Isolated worker failed before returning mission outcome.",
+      reason:
+        settledJob?.error ||
+        (settledJob?.state === "cancelled"
+          ? "Isolated worker job was cancelled while queued."
+          : settledJob?.state === "takeover"
+            ? "Isolated worker job entered human takeover before completion."
+            : settledJob?.state === "waiting_approval"
+              ? "Isolated worker job is waiting for approval."
+              : abortedByCaller
+                ? "Isolated worker job was aborted."
+                : "Isolated worker failed before returning mission outcome."),
     };
   }
 

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
@@ -173,6 +174,20 @@ function isNonGitRepoError(error: unknown): boolean {
   return /not a valid git repository|not inside a git working tree/i.test(msg);
 }
 
+function buildMinimalBubblewrapEnv(execCwd: string): NodeJS.ProcessEnv {
+  return withGitSafetySettings({
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    LANG: process.env["LANG"] ?? "C.UTF-8",
+    LC_ALL: process.env["LC_ALL"] ?? "C.UTF-8",
+    TERM: "dumb",
+    HOME: "/tmp",
+    TMPDIR: "/tmp",
+    TEMP: "/tmp",
+    TMP: "/tmp",
+    PWD: execCwd,
+  });
+}
+
 function runCommandInWorktreeBubblewrap(
   bwrapBinary: string,
   command: string,
@@ -183,8 +198,10 @@ function runCommandInWorktreeBubblewrap(
   if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
     return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
   }
-  const bwrapArgs = [
+  const bwrapArgs: string[] = [
     "--unshare-net",
+    "--unshare-pid",
+    "--new-session",
     "--die-with-parent",
     "--ro-bind",
     "/",
@@ -195,6 +212,14 @@ function runCommandInWorktreeBubblewrap(
     "/proc",
     "--tmpfs",
     "/tmp",
+  ];
+  if (existsSync("/home")) {
+    bwrapArgs.push("--tmpfs", "/home");
+  }
+  if (existsSync("/root")) {
+    bwrapArgs.push("--tmpfs", "/root");
+  }
+  bwrapArgs.push(
     "--bind",
     execCwd,
     execCwd,
@@ -204,14 +229,14 @@ function runCommandInWorktreeBubblewrap(
     "/bin/sh",
     "-c",
     command,
-  ];
+  );
   return new Promise<CommandResult>((resolvePromise) => {
     execFile(
       bwrapBinary,
       bwrapArgs,
       {
         cwd: execCwd,
-        env: withGitSafetySettings(process.env),
+        env: buildMinimalBubblewrapEnv(execCwd),
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         encoding: "utf8",

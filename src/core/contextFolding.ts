@@ -1048,7 +1048,7 @@ export function splitStaticSystemPrefix(systemPrompt: string): StaticSystemSplit
   }
 
   const staticPrefix = staticLines.join("\n").replace(/\n+$/, "");
-  const dynamicTail = `[Session context]\n${relocatedLines.join("\n")}`;
+  const dynamicTail = `[Session context] ${relocatedLines.join(" | ")}`;
   return {
     staticPrefix,
     dynamicTail,
@@ -1125,6 +1125,13 @@ function longestCommonPrefixLength(a: string, b: string): number {
 export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpecLike> {
   private readonly sessionToolOrder: string[] = [];
   private readonly sessionToolsByName = new Map<string, TTool>();
+  /**
+   * Append-only per-user-turn session-context pin map (`userTurnOrdinal -> dynamicTail`).
+   * Keeps earlier user turns (`0..N-1`) 100% byte-identical across multi-turn conversations
+   * so moving session context never invalidates KV prefixes retroactively!
+   */
+  private readonly pinnedTailByUserOrdinal = new Map<number, string>();
+  private lastPinnedTail: string | null = null;
   private lastPrefixFingerprint: string | null = null;
   private lastPromptSerialization: string | null = null;
   private totalSteps = 0;
@@ -1139,6 +1146,8 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
   reset(): void {
     this.sessionToolOrder.length = 0;
     this.sessionToolsByName.clear();
+    this.pinnedTailByUserOrdinal.clear();
+    this.lastPinnedTail = null;
     this.lastPrefixFingerprint = null;
     this.lastPromptSerialization = null;
     this.totalSteps = 0;
@@ -1207,10 +1216,23 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
         .filter((t): t is TTool => t !== undefined);
     }
 
-    // 2. Relocate volatile dynamic lines out of `messages[0]` (system) onto the newest user turn.
+    // 2. Relocate volatile dynamic lines out of `messages[0]` (system) with append-only
+    //    per-user-turn pinning so earlier turns `1..N-1` stay 100% byte-identical across turns.
     const stabilizedMessages: TMsg[] = input.messages.map((m) => structuredClone(m));
     let staticSystemContent = "";
     let relocatedCount = 0;
+
+    const appendTailToMessage = (candidate: TMsg, tail: string): void => {
+      if (typeof candidate.content === "string") {
+        if (!candidate.content.includes(tail)) {
+          candidate.content = `${candidate.content}\n\n${tail}`;
+        }
+      } else if (Array.isArray(candidate.content)) {
+        const parts = [...candidate.content];
+        parts.push({ type: "text", text: `\n${tail}` });
+        candidate.content = parts;
+      }
+    };
 
     const firstMsg = stabilizedMessages[0];
     if (firstMsg && firstMsg.role === "system" && typeof firstMsg.content === "string") {
@@ -1221,31 +1243,48 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
         relocatedCount = split.relocatedLines.length;
         this.dynamicLinesRelocated += relocatedCount;
 
-        // Attach dynamic tail cleanly onto the newest user message (never breaking role alternation).
-        let attached = false;
-        for (let i = stabilizedMessages.length - 1; i >= 1; i -= 1) {
-          const candidate = stabilizedMessages[i];
-          if (candidate?.role !== "user") continue;
-          if (typeof candidate.content === "string") {
-            if (!candidate.content.includes(split.dynamicTail)) {
-              candidate.content = `${candidate.content}\n\n${split.dynamicTail}`;
-            }
-            attached = true;
-            break;
-          }
-          if (Array.isArray(candidate.content)) {
-            const parts = [...candidate.content];
-            parts.push({ type: "text", text: `\n${split.dynamicTail}` });
-            candidate.content = parts;
-            attached = true;
-            break;
+        const userIndices: number[] = [];
+        for (let i = 1; i < stabilizedMessages.length; i += 1) {
+          if (stabilizedMessages[i]?.role === "user") {
+            userIndices.push(i);
           }
         }
-        if (!attached) {
+
+        if (userIndices.length === 0) {
           stabilizedMessages.push({
             role: "user",
             content: split.dynamicTail,
           } as TMsg);
+          this.lastPinnedTail = split.dynamicTail;
+        } else {
+          // Re-apply every previously pinned tail to its exact historical user turn
+          // so earlier messages NEVER mutate retroactively on subsequent turns!
+          let currentTailAlreadyPresent = false;
+          for (let ord = 0; ord < userIndices.length; ord += 1) {
+            const pinned = this.pinnedTailByUserOrdinal.get(ord);
+            const msgIdx = userIndices[ord];
+            const msg = msgIdx !== undefined ? stabilizedMessages[msgIdx] : undefined;
+            if (pinned && msg) {
+              appendTailToMessage(msg, pinned);
+              if (pinned === split.dynamicTail) {
+                currentTailAlreadyPresent = true;
+              }
+            }
+          }
+
+          // Only pin the current dynamic tail onto the newest user turn when it is
+          // new/changed (or was evicted) and that user turn has not already been frozen.
+          const newestOrd = userIndices.length - 1;
+          const newestIdx = userIndices[newestOrd];
+          const newestMsg = newestIdx !== undefined ? stabilizedMessages[newestIdx] : undefined;
+          const needsNewPin =
+            !currentTailAlreadyPresent &&
+            (this.lastPinnedTail !== split.dynamicTail || this.pinnedTailByUserOrdinal.size === 0);
+          if (needsNewPin && newestMsg && !this.pinnedTailByUserOrdinal.has(newestOrd)) {
+            appendTailToMessage(newestMsg, split.dynamicTail);
+            this.pinnedTailByUserOrdinal.set(newestOrd, split.dynamicTail);
+            this.lastPinnedTail = split.dynamicTail;
+          }
         }
       }
     }

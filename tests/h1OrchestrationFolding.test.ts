@@ -46,6 +46,7 @@ import {
 } from "../src/core/llamaServerBackend.ts";
 import { MissionExecutorLeaseManager } from "../src/core/missionLease.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
+import { MoodStream } from "../src/core/moodStream.ts";
 import { MAX_CONCURRENT_SUBWORKERS, MAX_SUBWORKER_TOOL_CALLS } from "../src/core/missionSubWorkers.ts";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import {
@@ -465,6 +466,40 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
       expect(escapeProbe.bubblewrapUsed).toBe(true);
       expect(existsSync(join(repoDir, "bwrap-escape.txt"))).toBe(false);
       await missions.cleanupWorktree(escapeId, { reason: "test-probe-cleanup" });
+
+      // Live bwrap env-scrub, $HOME masking, and PID-namespace isolation probe (verifier finding #1).
+      const prevSecret = process.env["ASTRA_NAVI_PASSPHRASE"];
+      process.env["ASTRA_NAVI_PASSPHRASE"] = "super-secret-passphrase-999";
+      const envId = "iw-bwrap-env-home-pid";
+      try {
+        const envLease = await leaseManager.acquireLease(envId, 1);
+        const envProbe = await runIsolatedWriteWorker(
+          { missions, agentQueue: queue, leaseGuard: leaseManager, requireActiveLease: true, workspaceDir: repoDir },
+          {
+            missionId: envId,
+            title: "Probe bwrap env scrub, home mask, and pid namespace",
+            command:
+              'printf "ENV_VAL=%s|HOME_CNT=%s|PIDS=%s\\n" "${ASTRA_NAVI_PASSPHRASE:-NONE}" "$(ls -A /home 2>/dev/null | wc -l)" "$(ls /proc | grep -cE \'^[0-9]+$\')" | tee probe-out.txt',
+            cwd: repoDir,
+            leaseEpoch: envLease.epoch,
+            useBubblewrap: true,
+            requireBubblewrap: true,
+          },
+        );
+        expect(envProbe.ok).toBe(true);
+        expect(envProbe.bubblewrapUsed).toBe(true);
+        const probeFile = join(envProbe.worktree?.worktreePath ?? "", "probe-out.txt");
+        const rawProbe = readFileSync(probeFile, "utf8");
+        expect(rawProbe).toContain("ENV_VAL=NONE");
+        expect(rawProbe).not.toContain("super-secret-passphrase-999");
+        expect(rawProbe).toContain("HOME_CNT=0");
+        const pidMatch = /PIDS=(\d+)/.exec(rawProbe);
+        expect(Number(pidMatch?.[1] ?? 999)).toBeLessThan(20);
+      } finally {
+        if (prevSecret === undefined) delete process.env["ASTRA_NAVI_PASSPHRASE"];
+        else process.env["ASTRA_NAVI_PASSPHRASE"] = prevSecret;
+        await missions.cleanupWorktree(envId, { reason: "test-env-probe-cleanup" });
+      }
     }
     expect(runRes.mergeBlockedUntilPcOnlyApproval).toBe(true);
     expect(runRes.worktree?.branch).toBe(`astra/mission-${missionId}`);
@@ -511,6 +546,54 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
     );
     expect(handsOffRes.ok).toBe(false);
     expect(handsOffRes.reason).toMatch(/Hands off/i);
+
+    // 4. Shared queue cancellation while queued MUST resolve promptly instead of hanging (verifier finding #2).
+    safetyState.handsOff = false;
+    const singleSlotQueue = new AgentQueueManager({ maxConcurrency: 1 });
+    let releaseBlocker!: () => void;
+    const blockerReady = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    const blockerJob = await singleSlotQueue.enqueue({
+      title: "Blocker job",
+      task: "hold slot",
+      run: async () => {
+        await blockerReady;
+        return "done";
+      },
+    });
+    const cancelId = "iw-cancel-queued";
+    const cancelLease = await leaseManager.acquireLease(cancelId, 1);
+    const queuedPromise = runIsolatedWriteWorker(
+      { missions, agentQueue: singleSlotQueue, leaseGuard: leaseManager, requireActiveLease: true, workspaceDir: repoDir },
+      {
+        missionId: cancelId,
+        title: "Queued worker to cancel",
+        command: "echo should-not-run",
+        cwd: repoDir,
+        leaseEpoch: cancelLease.epoch,
+        useBubblewrap: false,
+      },
+    );
+    // Cancel the queued isolated worker job while blocker holds the only slot.
+    let targetJobId: string | null = null;
+    for (let tries = 0; tries < 20 && !targetJobId; tries += 1) {
+      const jobs = await singleSlotQueue.list();
+      const found = jobs.find((j) => j.id !== blockerJob.id && j.missionId === cancelId);
+      if (found) targetJobId = found.id;
+      else await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(targetJobId).toBeTruthy();
+    if (targetJobId) {
+      await singleSlotQueue.cancel(targetJobId);
+    }
+    const cancelledRes = await queuedPromise;
+    expect(cancelledRes.ok).toBe(false);
+    expect(cancelledRes.state).toBe("stopped");
+    expect(cancelledRes.reason).toMatch(/cancel/i);
+    releaseBlocker();
+    await singleSlotQueue.flush();
+    await singleSlotQueue.dispose();
   });
 
   it("wires all 7 orchestration RPCs and auto-registers plan-consensus hook in createAgencyMissionHandlers", async () => {
@@ -526,13 +609,17 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
       workspaceDir: repoDir,
     });
     cleanups.push(() => isolatedWorkspace.dispose());
+    const rpcSafety: MissionSafetyState = { handsOff: false, locked: false, away: false };
     const missions = new MissionControl(repoDir, () => undefined, {
       isolatedWorkspace,
       vramTier: "16gb",
       workspaceDir: repoDir,
+      getSafetyState: () => rpcSafety,
     });
     cleanups.push(() => missions.stopAll());
 
+    const sharedDaemonQueue = new AgentQueueManager({ maxConcurrency: 2 });
+    cleanups.push(() => sharedDaemonQueue.dispose());
     const turnHooks = new TurnHookPipeline();
     const handlers = createAgencyMissionHandlers({
       config,
@@ -552,6 +639,7 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
       getReach: () => null,
       getBoard: () => null,
       getMissions: () => missions,
+      getAgentQueue: () => sharedDaemonQueue,
       getApprovalDesk: () => null,
       getMissionInbox: () => null,
       getGuidedCoach: () => null,
@@ -627,6 +715,9 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
     );
     expect(spawnRpc.ok).toBe(true);
     expect(spawnRpc.diffPreview.untrackedFiles).toContain("rpc.txt");
+    // Verify mission.isolatedWorker.spawn ran through the shared daemon AgentQueueManager (verifier finding #4).
+    const daemonJobs = await sharedDaemonQueue.list();
+    expect(daemonJobs.some((j) => j.missionId === "rpc-iw-1" && j.state === "done")).toBe(true);
 
     const diffRpc = await callRpc<{ ok: boolean; preview: { hasChanges: boolean; diffDigest: string } }>(
       "mission.isolatedWorker.diff",
@@ -703,6 +794,21 @@ describe("H1.3a Isolated Write Workers: git worktree + bwrap + lease + AgentQueu
       }),
     ).rejects.toThrow(/Hands off/i);
     await config.update({ handsOff: false });
+
+    // Vault-locked fail-closed check on both spawnScout and isolatedWorker.spawn (verifier finding #4).
+    rpcSafety.locked = true;
+    await expect(
+      callRpc("mission.subworkers.spawnScout", {
+        tasks: [{ title: "Locked", tool: "list_files", input: { path: "." } }],
+      }),
+    ).rejects.toThrow(/vault is locked/i);
+    await expect(
+      callRpc("mission.isolatedWorker.spawn", {
+        title: "Locked",
+        command: "echo hi",
+      }),
+    ).rejects.toThrow(/vault is locked/i);
+    rpcSafety.locked = false;
   });
 });
 
@@ -986,6 +1092,56 @@ describe("H1.3a Manus Static KV Prefix Preservation & Prompt Byte-Identity", () 
       allowTools: true,
     });
     expect(toolFree.tools).toEqual([]);
+
+    // 4b. Multi-turn append-only KV prefix immutability + MoodStream [Session context] stripping (verifier finding #3).
+    const mtStabilizer = new SessionKvPrefixStabilizer();
+    const sysWithDate = `${defaultPrompt}`;
+    const t1 = mtStabilizer.stabilize({
+      messages: [
+        { role: "system", content: sysWithDate },
+        { role: "user", content: "First question" },
+      ],
+      tools: [tB],
+      allowTools: true,
+    });
+    const t2 = mtStabilizer.stabilize({
+      messages: [
+        { role: "system", content: sysWithDate },
+        { role: "user", content: "First question" },
+        { role: "assistant", content: "First answer" },
+        { role: "user", content: "Second question" },
+      ],
+      tools: [tB],
+      allowTools: true,
+    });
+    const t3 = mtStabilizer.stabilize({
+      messages: [
+        { role: "system", content: sysWithDate },
+        { role: "user", content: "First question" },
+        { role: "assistant", content: "First answer" },
+        { role: "user", content: "Second question" },
+        { role: "assistant", content: "Second answer" },
+        { role: "user", content: "Third question" },
+      ],
+      tools: [tB],
+      allowTools: true,
+    });
+    expect(t1.messages[0]).toEqual(t2.messages[0]);
+    expect(t1.messages[1]).toEqual(t2.messages[1]);
+    expect(t2.messages[1]).toEqual(t3.messages[1]);
+    expect(t2.messages[3]).toEqual(t3.messages[3]);
+    expect(t2.stepReuseRatio).toBeGreaterThanOrEqual(0.8);
+    expect(t3.stepReuseRatio).toBeGreaterThanOrEqual(0.8);
+
+    // MoodStream must strip echoed `[Session context]` lines and inline markers cleanly.
+    let emitted = "";
+    const stream = new MoodStream({ text: (d) => { emitted += d; }, mood: () => undefined });
+    stream.push("All done.\n[Session context] Today is 2026-12-14 | This is day 1 since you came aboard.\nNext line [Session context] clean.");
+    stream.flush();
+    expect(emitted).not.toContain("[Session context]");
+    expect(emitted).not.toContain("Today is 2026-12-14");
+    expect(emitted).toContain("All done.");
+    expect(emitted).toContain("Next line");
 
     // 5. Live loopback ManagedLlamaChatSession test verifying >=80% KV prefix reuse across multi-step + multi-turn!
     const dir = makeTempDir("astra-kv-llama-");

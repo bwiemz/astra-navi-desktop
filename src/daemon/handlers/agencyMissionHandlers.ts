@@ -3,6 +3,10 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import {
+  getDefaultWorkspaceWorkflowRuntime,
+  type AgentQueueManager,
+} from "../../core/agentQueueCore.ts";
+import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
 } from "../../core/antiCheatGuard.ts";
@@ -105,6 +109,7 @@ export interface AgencyMissionHandlerDeps {
   getReach: () => Reach | null;
   getBoard: () => MissionBoard | null;
   getMissions: () => MissionControl | null;
+  getAgentQueue?: () => AgentQueueManager | null;
   getApprovalDesk: () => ApprovalDesk | null;
   getMissionInbox: () => MissionInboxStore | null;
   getGuidedCoach: () => GuidedCoach | null;
@@ -1282,6 +1287,13 @@ export function createAgencyMissionHandlers(
         }
         const missions = deps.getMissions();
         if (!missions) throw new Error("MissionControl is not initialized.");
+        const safety = missions.getEffectiveSafetyState();
+        if (safety.handsOff) {
+          throw new Error('Refused spawnScout: "Hands off the controls" is enabled.');
+        }
+        if (safety.locked) {
+          throw new Error("Refused spawnScout: vault is locked.");
+        }
         const rawTasks = Array.isArray(params["tasks"]) ? params["tasks"] : [];
         const tasks: ScoutTaskSpec[] = rawTasks
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
@@ -1390,6 +1402,13 @@ export function createAgencyMissionHandlers(
         }
         const missions = deps.getMissions();
         if (!missions) throw new Error("MissionControl is not initialized.");
+        const safety = missions.getEffectiveSafetyState();
+        if (safety.handsOff) {
+          throw new Error('Refused isolatedWorker.spawn: "Hands off the controls" is enabled.');
+        }
+        if (safety.locked) {
+          throw new Error("Refused isolatedWorker.spawn: vault is locked.");
+        }
         const title = typeof params["title"] === "string" ? params["title"].trim() : "";
         const command = typeof params["command"] === "string" ? params["command"].trim() : "";
         if (!title || !command) {
@@ -1417,9 +1436,12 @@ export function createAgencyMissionHandlers(
           }
           cwd = requested;
         }
+        const agentQueue =
+          deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
         return runIsolatedWriteWorker(
           {
             missions,
+            agentQueue,
             leaseGuard: missions.getLeaseGuard(),
             requireActiveLease: params["requireActiveLease"] === true,
             workspaceDir: baseWorkspace,
