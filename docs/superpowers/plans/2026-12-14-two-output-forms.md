@@ -130,15 +130,21 @@ export const WRITTEN_OUT_LINE = "I've written it out for you.";
 
 **Files:**
 
-- Modify: `src/core/voice/speaker.ts` (`beginReply` ~301, `endReply` ~308, `push` ~313, `discardRest` ~441)
+- Modify: `src/core/voice/speaker.ts` (`beginReply` ~301, `endReply` ~308, `push` ~313, `discardRest` ~441);
+  `src/core/voice/speechText.ts` (`SentenceSplitter` ~294: the `insideBlock` getter)
 - Test: `tests/speakerShownBlocks.test.ts` (new; run doc counts `--write`)
 
 **Interfaces:**
 
 - Consumes: `splitCodeBlocks` (Task 1).
-- Produces: `Speaker.writtenLineDue(): boolean`. It is true when the current reply (id not null, not discarded) has at
-  least one block and its outside text has no letter or digit. `onUnspoken` is now also called at `endReply` for a
-  reply with a block, at most once per id.
+- Produces:
+  - `Speaker.writtenLineDue(): boolean`. It is true when the current reply (id not null, not discarded) has at least
+    one block and its outside text has no letter or digit.
+  - `Speaker.pushWrittenOutLine(): void`. It queues `WRITTEN_OUT_LINE` on the reply's own speech (never `say`). If the
+    reply left a fence open, it first ends that block, because `SentenceSplitter.collect` keeps `insideCode` across
+    pushes and drops fence-less text while inside (G20, 5f0faf).
+  - `SentenceSplitter.insideBlock: boolean` (a getter on `insideCode`).
+  - `onUnspoken` is now also called at `endReply` for a reply with a block, at most once per id.
 
 - [ ] **Step 1: Write the failing tests:**
   - `"a spoken reply with a block is marked once, at its end"`: `beginReply("r1")`, push
@@ -149,10 +155,15 @@ export const WRITTEN_OUT_LINE = "I've written it out for you.";
   - `"the written-out line is due only for a block-only reply"`: `"```\nx\n```"` → `writtenLineDue()` true;
     `"Run this: ```\nx\n```"` → false; after `discardRest()` → false.
   - `"an unclosed fence counts as a block"`: `"Here:\n```\nnpm test"` → marked.
+  - `"the written-out line is spoken after an unclosed fence"` (5f0faf): `beginReply("r5")`, push `"```\nnpm test"`,
+    `pushWrittenOutLine()`, `end()` → the synthesized sentences are exactly `[WRITTEN_OUT_LINE]` ("npm test" is not
+    spoken). After a closed fence `"```\nx\n```"` it is the same.
 - [ ] **Step 2: Run** `npx vitest run tests/speakerShownBlocks.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - `beginReply` keeps the id in a private `markId`, resets `marked = false` and resets the reply's text.
   - `push` appends to that text while `currentReply !== null`.
+  - `pushWrittenOutLine` pushes `"\n```\n" + WRITTEN_OUT_LINE` when `splitter.insideBlock`, otherwise
+    `" " + WRITTEN_OUT_LINE`.
   - One private `reportUnspoken()` is used by `endReply` (block present) and by `discardRest`, so a reply is marked once.
     It takes its id from `markId`, because `discardRest` clears `currentReply`.
 - [ ] **Step 4: Run** the new file, `tests/speakerPause.test.ts` and `tests/voiceInterruptionSpeech.test.ts`.
@@ -245,7 +256,11 @@ export class ReadBackMemory {
 
 - [ ] **Step 1: Write the failing tests:**
   - `"a block-only spoken reply says the written-out line through its own speech"`: a spoken reply `"```\nx\n```"` ends
-    → the speaker gets `WRITTEN_OUT_LINE` pushed before `end()` (spy on `push`/`end` order). `say` is not called.
+    → `speaker.pushWrittenOutLine()` is called before `end()` (spy on the order). `say` is not called.
+  - `"an unclosed fence still gets the written-out line"` (5f0faf): a spoken reply `"```\nnpm test"` ends → the line is
+    spoken.
+  - `"stop before the reply ends means no written-out line"` (5f0faf): "stop" while the block-only reply streams, then
+    `reply-end` → nothing is spoken.
   - `"held, it waits; discarded, it is never said and the reply is marked once"` (V3, S1, 63c502): the same reply ends
     while the brain is held → nothing is spoken until release. On `link-closed` → not spoken, and exactly one
     `unspoken`.
@@ -258,8 +273,8 @@ export class ReadBackMemory {
   - `"stop cuts the reader"` (S2): "stop" during the read-out → speech stops at once.
   - `"the reader leaves the follow-up memory alone"` (S2): a spy on `clearAttachedFollowUps` and on the embedded
     follow-ups' `clear` → not called, in both modes.
-  - `"a fast command is never read back"` (S2): "read me the timer" parses as a fast command first → the fast path
-    answers.
+  - `"read me the timer goes to the model"` (5f0faf): neither `parseFastVoiceCommand` nor `readBackAsk` takes it, so it
+    reaches the brain. No utterance today is taken by both, so the order has no test of its own.
   - `"refused while the PC is locked"`: `isScreenLocked` true → nothing is spoken, and the route is `answered-here`.
   - `"nothing bound goes to the model"`: no prior block → "read me the exact error" reaches the brain.
   - `"after 120 s it goes to the model"`: step the clock past `120_000` → it reaches the brain.
@@ -269,7 +284,7 @@ export class ReadBackMemory {
   - **Feeding the memory:** `ReadBackMemory` is fed in `onBrainEvent` for every reply (spoken or typed):
     `beginReply` on a `status` with `reply`, `noteText` on `text`, and `endReply` on `reply-end`.
   - **The written-out line:** at `reply-end`, inside `if (speakThisReply)` and before `speaker.end()`, call
-    `speaker.push(" " + WRITTEN_OUT_LINE)` when `speaker.writtenLineDue()`.
+    `speaker.pushWrittenOutLine()` when `speaker.writtenLineDue()`.
   - **The reader:** it goes after the fast path, guarded by `parsedFast === null`.
     - Locked → `answeredWithoutBrain(said, "answered-here")` and nothing else.
     - Otherwise, when `lineFor` is not null:
@@ -591,7 +606,8 @@ onIdeClientsChanged(listener: () => void): () => void;
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement.** Main awaits `issue` before forwarding a `detail` event to the window. The voice side gets
       the stripped items too. `root` is canonicalized with `canonicalizeWorkspaceDir` and passed as `extraRoots` only while
-      the live `approvedRoots()` still holds it, at `canOpen` and at `open`. In attached mode desktop main has no
+      the live `approvedRoots()` (each canonicalized) still holds it, at `issue`, at `canOpen` and at `open` (adbb97,
+      5f0faf). In attached mode desktop main has no
       build watch, so `approvedRoots` is `() => []`: a build card outside her workspace shows no jump (fails closed;
       named as a limit in Task 13's CHANGELOG).
 - [ ] **Step 4: Run** the new file, the IPC tests and typecheck. Expected: PASS.
