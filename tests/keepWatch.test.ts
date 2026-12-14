@@ -11,6 +11,7 @@ import {
   type PolicyContext,
 } from "../src/core/permissions.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
+import type { ActiveVoiceTimer } from "../src/core/fastVoiceCommands.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
 import { StandingOrders, type Reading } from "../src/core/standingOrders.ts";
 
@@ -309,5 +310,53 @@ describe("the keep_watch tool", () => {
     expect(await tool(TOOLS.reminders)({ cancel: "" })).toBe(
       "No reminders or standing orders are set.",
     );
+  });
+});
+
+describe("the reminders tool and running voice timers", () => {
+  const timer = (id: string, label: string): ActiveVoiceTimer => ({
+    id,
+    label,
+    durationMs: 10 * 60_000,
+    createdAt: "2026-12-13T10:00:00.000Z",
+    expiresAt: "2026-12-13T10:10:00.000Z",
+  });
+  const reminders = (active: ActiveVoiceTimer[]): ((input: unknown) => Promise<string>) => {
+    const host: ToolHost = {
+      policy: () => context,
+      memory: undefined as never,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      ask: () => Promise.resolve(true),
+      step: () => 1,
+    };
+    const tools = createShipTools(host, {
+      reminders: { list: () => [], cancel: () => Promise.resolve(false) } as never,
+      missions: undefined as never,
+      deckLogFile: "/tmp/unused-log.md",
+      timers: { listActive: () => active, remainingMsOf: () => 4 * 60_000 },
+    });
+    return tools[TOOLS.reminders]?.handler as (input: unknown) => Promise<string>;
+  };
+
+  it("the reminders list shows voice timers without ids", async () => {
+    // A timer set with no name carries the label "timer", as the voice timer manager gives it.
+    const listed = await reminders([timer("tmr-abc123", "pasta"), timer("tmr-def456", "timer")])({
+      cancel: "",
+    });
+    expect(listed).toContain("Voice timer (pasta): 4 minutes left (change or cancel it by voice)");
+    expect(listed).toContain("Voice timer: 4 minutes left (change or cancel it by voice)");
+    expect(listed).not.toContain("Voice timer (timer)");
+    expect(listed).not.toContain("tmr-");
+  });
+
+  it("no reminders is said only when no voice timers either", async () => {
+    const withTimer = await reminders([timer("tmr-abc123", "pasta")])({ cancel: "" });
+    expect(withTimer).not.toContain("No reminders or standing orders are set.");
+    expect(await reminders([])({ cancel: "" })).toBe("No reminders or standing orders are set.");
   });
 });

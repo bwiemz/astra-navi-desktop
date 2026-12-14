@@ -579,7 +579,9 @@ export function changesSomething(toolName: string, input: unknown): boolean {
     case TOOLS.remote:
       return remoteChangesSomething(input);
     case TOOLS.reminders:
-      return stringField(input, "cancel") !== null;
+      return (
+        stringField(input, "cancel") !== null || (stringField(input, "move") ?? "").trim() !== ""
+      );
     case TOOLS.agenda:
       return action === "add" || action === "remove";
     case TOOLS.missions:
@@ -1926,7 +1928,12 @@ async function evaluateRuleVerdict(
             : "External MCP tool descriptions are loaded on this turn, so check this is something you want.",
         };
       }
-      const undo = stringField(input, "cancel") ?? stringField(input, "stop");
+      // Local models send an empty cancel beside a real move, so move is read on its own.
+      const undo =
+        stringField(input, "cancel") ||
+        stringField(input, "stop") ||
+        (stringField(input, "move") ?? "").trim() ||
+        null;
       if (!undo || (!effectiveContext.readOutsideText && !effectiveContext.mcpSchemasOffered)) {
         return { decision: "allow" };
       }

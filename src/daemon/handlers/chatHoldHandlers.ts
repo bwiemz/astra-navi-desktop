@@ -40,6 +40,12 @@ export interface ChatSendInput {
   pointerContext?: SpatialContext | string;
   /** Once aborted, the turn is not begun (stopping a begun one is `Brain.cancelTask`). */
   signal?: AbortSignal;
+  /**
+   * Set by the held path only, never read from the wire: the fast path already had these words,
+   * so the queued path does not try them again. One try per utterance: the first try's miss has
+   * already dropped her open "which one?", and a second would read the memory again.
+   */
+  fastPathTried?: boolean;
 }
 
 export interface ChatSendResult {
@@ -68,6 +74,8 @@ export interface ChatHoldHandlerDeps {
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
     },
   ): Promise<FastVoiceCommandResult>;
+  /** Forgets her last fast timer action: his words are handed to the brain (not on a dry run). */
+  clearFastFollowUps?: () => void;
 }
 
 export interface ChatHoldController {
@@ -217,9 +225,11 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
       }
       // The hold may have ended while the fast path was asked (its limit, its cap, another
       // client's release): then these words are a message of their own, and queue as one.
-      if (!brain.isHeldForWords()) return deps.sendChat(input, emit);
+      if (!brain.isHeldForWords()) return deps.sendChat({ ...input, fastPathTried: true }, emit);
     }
     const words = withPointerText(text, input.pointerContext, deps.getSpatialBinder());
+    // His words go to her held work, so a "make that fifteen" after them is not about her timer.
+    if (!dryRun) deps.clearFastFollowUps?.();
     // Asked in the same tick as the send, so it is the settle the send makes.
     const outcome = brain.holdSettleFor(words);
     const taken = brain.send(words, {
