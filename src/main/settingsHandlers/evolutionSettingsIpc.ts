@@ -15,7 +15,11 @@ import type { McpHub } from "../../core/mcpClient.ts";
 import { McpLockfileStore, mcpLockfilePath } from "../../core/mcpLockfile.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import { exportMemoryBundle } from "../../core/memoryExport.ts";
-import { SdftEpochManager, type SignedNeuralEpochManifest } from "../../core/sdftEpochManager.ts";
+import {
+  SdftEpochManager,
+  hashAdapterFile,
+  type SignedNeuralEpochManifest,
+} from "../../core/sdftEpochManager.ts";
 import type { SkillEvolutionAdmissionController } from "../../core/skillEvolution.ts";
 import type {
   AutobiographicalMemoryBridgeView,
@@ -136,7 +140,11 @@ export function registerEvolutionSettingsIpc(deps: EvolutionSettingsIpcDeps): vo
       encryptedStore: enc,
     });
     const [active, epochs] = await Promise.all([mgr.getActiveEpoch(), mgr.listEpochs()]);
-    const adapterExists = Boolean(active?.adapterPath && existsSync(active.adapterPath));
+    let activeAdapterVerified = false;
+    if (active?.adapterPath && existsSync(active.adapterPath)) {
+      const digest = await hashAdapterFile(active.adapterPath).catch(() => null);
+      activeAdapterVerified = digest !== null && digest === active.adapterSha256;
+    }
     return {
       enabled: cfg.enabled === true,
       running: false,
@@ -144,8 +152,8 @@ export function registerEvolutionSettingsIpc(deps: EvolutionSettingsIpcDeps): vo
       minIdleMinutes: cfg.minIdleMinutes,
       maxGpuTempC: cfg.maxGpuTempC,
       activeEpochId: active?.epochId ?? null,
-      activeAdapterPath: active?.adapterPath ?? null,
-      activeAdapterVerified: Boolean(active && adapterExists),
+      activeAdapterPath: activeAdapterVerified && active ? active.adapterPath : null,
+      activeAdapterVerified,
       epochCount: epochs.length,
       epochs: epochs.map(mapEpochSummary),
       lastCheck: null,
@@ -351,6 +359,17 @@ export function registerEvolutionSettingsIpc(deps: EvolutionSettingsIpcDeps): vo
   ipcMain.handle("settings:conformal-status", async (event): Promise<ConformalStatusBridgeView> => {
     assertSettingsWindow(event);
     const cfg = config.value.strictVerifiedMode;
+    if (deps.isDataLocked()) {
+      return {
+        enabled: cfg.enabled === true,
+        conformalAlpha: cfg.conformalAlpha,
+        enableHiddenStateProbe: cfg.enableHiddenStateProbe === true,
+        calibrationPath: "",
+        hiddenStateProbeUrl: cfg.hiddenStateProbeUrl.trim(),
+        calibrationLoaded: false,
+        profiles: [],
+      };
+    }
     const calPath = cfg.calibrationPath.trim();
     const store = new ConformalCalibrationStore({
       filePath: calPath && existsSync(calPath) ? calPath : null,

@@ -1743,7 +1743,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       deps.chooseLean(patch.leanMemory);
     }
     if (patch.alwaysListening !== undefined) deps.sendToWindow("ui:listen", patch.alwaysListening);
-    if (patch.speed !== undefined) await deps.createVoice();
+    if (
+      patch.speed !== undefined ||
+      patch.voiceStreamingCascade !== undefined ||
+      patch.voiceOmniAudioEar !== undefined ||
+      patch.voiceTalkerReasoner !== undefined
+    ) {
+      await deps.createVoice();
+    }
     if (patch.handsOff !== undefined) {
       connectorsSyncHandle?.notifyHandsOff(patch.handsOff === true);
       await deps.setHandsOff(patch.handsOff);

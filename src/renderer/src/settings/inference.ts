@@ -110,11 +110,6 @@ export function wireInferenceBackend(save: (patch: SettingsPatch) => Promise<boo
     void save({ inference: patch });
   });
 
-  localEngineEl?.addEventListener("change", () => {
-    const localEngine = localEngineEl.value as LocalEnginePreference;
-    void save({ inference: { localEngine } });
-  });
-
   urlInput.addEventListener("change", () => {
     void save({ inference: { baseUrl: urlInput.value.trim() } });
   });

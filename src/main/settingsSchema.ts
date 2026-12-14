@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import { LANGUAGE_CODES } from "../core/languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
@@ -221,7 +222,13 @@ export const SettingsPatchSchema = z
         conformalAlpha: z.number().min(0.01).max(0.5),
         enableHiddenStateProbe: z.boolean(),
         calibrationPath: z.string().max(400),
-        hiddenStateProbeUrl: z.string().max(240),
+        hiddenStateProbeUrl: z
+          .string()
+          .max(240)
+          .refine((val) => val.trim() === "" || isLoopbackProbeUrl(val.trim()), {
+            message:
+              "Hidden-state probe URL must be empty or a loopback http(s) URL without credentials.",
+          }),
       })
       .partial()
       .strict(),

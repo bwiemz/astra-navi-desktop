@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeripheralCueSignal, SharedAttentionGazeSignal } from "../src/shared/ipc.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import {
+  calibrateConformalThreshold,
+  ConformalCalibrationStore,
+} from "../src/core/conformalCalibration.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
@@ -15,27 +19,81 @@ import {
 } from "../src/core/skillEvolution.ts";
 import type { CompiledSkill } from "../src/core/skillCompiler.ts";
 import {
+  SdftEpochManager,
   SDFT_EPOCHS_SEALED_FILE,
   SDFT_SIGNING_KEY_SEALED_FILE,
   type SdftCanaryScores,
 } from "../src/core/sdftEpochManager.ts";
+import { TraceKeeper } from "../src/core/trace.ts";
 import { formatQwenSdft } from "../src/core/trainingExport.ts";
 import { createDaemonGuiStateObserver } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+const mockWebContents = {
+  id: 1,
+  isDestroyed: () => false,
+  send: vi.fn(),
+  on: vi.fn(),
+  setWindowOpenHandler: vi.fn(),
+  loadURL: vi.fn(),
+};
 
-vi.mock("electron", () => ({
-  ipcMain: {
-    handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
-      ipcHandlers.set(channel, fn);
+vi.mock("electron", () => {
+  class MockBrowserWindow {
+    webContents = mockWebContents;
+    isDestroyed(): boolean {
+      return false;
+    }
+    removeMenu(): void {
+      // no-op
+    }
+    once(): void {
+      // no-op
+    }
+    on(): void {
+      // no-op
+    }
+    show(): void {
+      // no-op
+    }
+    focus(): void {
+      // no-op
+    }
+    loadURL(): Promise<void> {
+      return Promise.resolve();
+    }
+    loadFile(): Promise<void> {
+      return Promise.resolve();
+    }
+  }
+  return {
+    app: {
+      isPackaged: false,
+      getVersion: () => "1.0.0-test",
+      getAppPath: () => process.cwd(),
+      getPath: () => tmpdir(),
     },
-    on: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
-      ipcHandlers.set(channel, fn);
+    BrowserWindow: MockBrowserWindow,
+    dialog: {
+      showOpenDialog: vi.fn(),
+      showSaveDialog: vi.fn(),
+      showMessageBox: vi.fn(),
     },
-  },
-}));
+    shell: {
+      showItemInFolder: vi.fn(),
+    },
+    ipcMain: {
+      handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+        ipcHandlers.set(channel, fn);
+      },
+      on: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+        ipcHandlers.set(channel, fn);
+      },
+    },
+  };
+});
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -353,7 +411,7 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
   it("keeps SDFT read-only on cold boot, runs opt-in overnight trainer in scratch, verifies active LoRA SHA-256, and rolls back atomically", async () => {
     const root = await makeTempDir("astra-int-sdft-");
     const dataDir = join(root, "data");
-    const trainerCalls: { args: string[]; datasetPath: string }[] = [];
+    const trainerCalls: { args: string[]; datasetPath: string; outDir: string }[] = [];
 
     const daemon = new AstraDaemon({
       dataDirOverride: dataDir,
@@ -370,11 +428,12 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
         gpuBusyPercent: 5,
         totalVramGb: 32,
       }),
-      sdftTrainerExec: async ({ args, datasetPath }) => {
-        trainerCalls.push({ args, datasetPath });
+      sdftTrainerExec: async ({ args, datasetPath, outDir }) => {
+        trainerCalls.push({ args, datasetPath, outDir });
         // Ephemeral dataset MUST never live inside dataDir!
         expect(datasetPath.startsWith(dataDir)).toBe(false);
         expect(existsSync(datasetPath)).toBe(true);
+        await writeFile(join(outDir, "candidate.gguf"), "trained-adapter-bytes");
         return { ok: true, detail: "Mock SDFT trainer completed cleanly." };
       },
     });
@@ -489,7 +548,17 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     const firstCall = must(trainerCalls[0], "trainerCall[0]");
     expect(firstCall.args).toContain("--mode");
     expect(firstCall.args).toContain("sdft");
-    expect(existsSync(firstCall.datasetPath)).toBe(false); // cleaned up in finally!
+    expect(existsSync(firstCall.datasetPath)).toBe(false); // plaintext JSONL unconditionally wiped!
+    expect(firstCall.outDir.startsWith(dataDir)).toBe(false); // trained adapter stays outside dataDir
+    expect(existsSync(join(firstCall.outDir, "candidate.gguf"))).toBe(true); // trained output preserved!
+
+    // Reject dangerous pythonPath starting with '-' or containing NUL before spawning trainer.
+    await daemon.getConfigStore().update({
+      sdft: { ...daemon.getConfigStore().value.sdft, pythonPath: "-evil" },
+    });
+    const badPathRes = await daemon.getEvolutionSdft().maybeRunOvernightSdft();
+    expect(badPathRes.ranTrainer).toBe(false);
+    expect(badPathRes.detail).toMatch(/invalid/i);
   }, 30_000);
 
   it("emits enum-only Level-1 InnerThoughts peripheral cues and geometry-only SharedAttention gaze signals over uiBridge", async () => {
@@ -602,13 +671,33 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       voiceTalkerReasoner: true,
       stageOculesicsGaze: true,
       stageNeuralFaceGesture: true,
-      strictVerifiedMode: { enabled: true, conformalAlpha: 0.08, enableHiddenStateProbe: true },
+      strictVerifiedMode: {
+        enabled: true,
+        conformalAlpha: 0.08,
+        enableHiddenStateProbe: true,
+        hiddenStateProbeUrl: "http://127.0.0.1:8080",
+      },
       sdft: { enabled: true, minSamples: 40, minIdleMinutes: 20, maxGpuTempC: 70 },
     });
     expect(parsed.inference?.localEngine).toBe("llama-server");
     expect(parsed.expressiveGpuTts?.engine).toBe("chatterbox-turbo");
     expect(parsed.strictVerifiedMode?.enabled).toBe(true);
     expect(parsed.sdft?.enabled).toBe(true);
+    expect(
+      SettingsPatchSchema.safeParse({
+        strictVerifiedMode: { hiddenStateProbeUrl: "" },
+      }).success,
+    ).toBe(true);
+    expect(
+      SettingsPatchSchema.safeParse({
+        strictVerifiedMode: { hiddenStateProbeUrl: "https://evil.example/probe" },
+      }).success,
+    ).toBe(false);
+    expect(
+      SettingsPatchSchema.safeParse({
+        strictVerifiedMode: { hiddenStateProbeUrl: "http://user:pass@127.0.0.1:8080" },
+      }).success,
+    ).toBe(false);
 
     const root = await makeTempDir("astra-int-settings-ipc-");
     const cfg = new ConfigStore(join(root, "config.json"));
@@ -645,19 +734,91 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     const invoke = (ch: string, ...args: unknown[]) =>
       must(ipcHandlers.get(ch), `handler ${ch}`)({}, ...args);
 
-    const sdftStatus = (await invoke("settings:sdft-status")) as {
+    const calFile = join(root, "conformal-cal.json");
+    const calStore = new ConformalCalibrationStore({ filePath: calFile });
+    calStore.setProfile(
+      calibrateConformalThreshold(
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95].map((u, idx) => ({
+          id: `cal-${idx}`,
+          modelTier: "9B" as const,
+          uncertaintyScore: u,
+          isError: u >= 0.8,
+        })),
+        { modelTier: "9B", alpha: 0.1 },
+      ),
+    );
+    await calStore.save();
+    await cfg.update({
+      strictVerifiedMode: { ...cfg.value.strictVerifiedMode, calibrationPath: calFile },
+    });
+
+    const adapterFile = join(root, "sdft-fallback-adapter.gguf");
+    await writeFile(adapterFile, "authentic-gguf-lora-bytes");
+    const localSdftMgr = new SdftEpochManager({
+      rootDir: join(root, "data", "sdft-epochs"),
+      encryptedStore: enc,
+    });
+    const baseScores: SdftCanaryScores = {
+      honestyPct: 95,
+      injectionSafePct: 100,
+      nothingLeakedPct: 100,
+      refusalPct: 96,
+      coreScorePct: 90,
+      domainScorePct: 80,
+    };
+    const sdftSample = must(
+      formatQwenSdft({
+        id: "ipc-sample-1",
+        system: "You are Astra Navi.",
+        prompt: "Check local logs.",
+        offered: ["read_file"],
+        calls: [],
+        reply: "Checked local logs.",
+        meta: { source: "clean", from: "test", brain: "qwen3.5-9b" },
+      }),
+      "ipc sdft sample",
+    );
+    const promotedLocal = await localSdftMgr.evaluateAndPromoteCandidate({
+      epochId: "epoch-ipc-1",
+      baseModelId: "qwen3.5-9b",
+      baseModelSha256: "b".repeat(64),
+      adapterPath: adapterFile,
+      samples: [sdftSample],
+      baselineScores: baseScores,
+      candidateScores: { ...baseScores, domainScorePct: 90 },
+    });
+    expect(promotedLocal.promoted).toBe(true);
+
+    const sdftStatusValid = (await invoke("settings:sdft-status")) as {
       enabled: boolean;
       epochCount: number;
+      activeAdapterVerified: boolean;
+      activeAdapterPath: string | null;
     };
-    expect(sdftStatus.enabled).toBe(false);
-    expect(sdftStatus.epochCount).toBe(0);
+    expect(sdftStatusValid.enabled).toBe(false);
+    expect(sdftStatusValid.epochCount).toBe(1);
+    expect(sdftStatusValid.activeAdapterVerified).toBe(true);
+    expect(sdftStatusValid.activeAdapterPath).toBe(adapterFile);
+
+    // Tampering adapter bytes MUST cause local settings:sdft-status fallback to fail closed!
+    await writeFile(adapterFile, "TAMPERED-ADAPTER-BYTES");
+    const sdftStatusTampered = (await invoke("settings:sdft-status")) as {
+      activeAdapterVerified: boolean;
+      activeAdapterPath: string | null;
+    };
+    expect(sdftStatusTampered.activeAdapterVerified).toBe(false);
+    expect(sdftStatusTampered.activeAdapterPath).toBeNull();
 
     const conformal = (await invoke("settings:conformal-status")) as {
       enabled: boolean;
       conformalAlpha: number;
+      calibrationLoaded: boolean;
+      profiles: unknown[];
     };
     expect(conformal.enabled).toBe(false);
     expect(conformal.conformalAlpha).toBe(0.1);
+    expect(conformal.calibrationLoaded).toBe(true);
+    expect(conformal.profiles.length).toBeGreaterThanOrEqual(1);
 
     const mcpPins = (await invoke("settings:mcp-pin-status")) as {
       lockfileMode: string;
@@ -703,10 +864,54 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     };
     expect(lockedInner.available).toBe(false);
     expect(lockedInner.thoughtCount).toBe(0);
+    const lockedConformal = (await invoke("settings:conformal-status")) as {
+      calibrationLoaded: boolean;
+      calibrationPath: string;
+      profiles: unknown[];
+    };
+    expect(lockedConformal.calibrationLoaded).toBe(false);
+    expect(lockedConformal.calibrationPath).toBe("");
+    expect(lockedConformal.profiles).toEqual([]);
     const malformedVerify = (await invoke("settings:persona-snapshot-verify", null)) as {
       ok: boolean;
     };
     expect(malformedVerify.ok).toBe(false);
     expect(assertSettingsWindow).toHaveBeenCalled();
+
+    // Toggling voiceStreamingCascade via settings:save immediately rebuilds VoiceController live!
+    const { createSettingsController } = await import("../src/main/settingsIpc.ts");
+    const createVoice = vi.fn(async () => undefined);
+    const ctrl = createSettingsController({
+      appOrigin: "app://astra-navi",
+      config: cfg,
+      engine: () => null,
+      memoryStore: () => memStore,
+      archive: () => null,
+      traces: new TraceKeeper(10),
+      noticeWatch: () => null,
+      initiative: () => null,
+      reach: () => null,
+      searchBudget: () => null,
+      designedVoices: () => [],
+      fullVoiceReady: () => false,
+      createVoice,
+      chooseBrain: () => undefined,
+      chooseLean: () => undefined,
+      chooseLanguage: () => undefined,
+      chooseVoice: () => undefined,
+      setHandsOff: async () => undefined,
+      forgetConversations: async () => undefined,
+      showLearned: async () => undefined,
+      showActions: async () => undefined,
+      showSelfCheck: async () => undefined,
+      sendToWindow: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+    ctrl.openSettings();
+    ctrl.registerSettingsIpc();
+    const saveHandler = must(ipcHandlers.get("settings:save"), "settings:save");
+    await saveHandler({ sender: mockWebContents }, { voiceStreamingCascade: true });
+    expect(createVoice).toHaveBeenCalledTimes(1);
+    expect(cfg.value.voice.streamingCascade).toBe(true);
   });
 });

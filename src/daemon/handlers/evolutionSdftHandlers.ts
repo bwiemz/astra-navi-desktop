@@ -534,6 +534,24 @@ export function createEvolutionSdftController(
       const scriptPath = cfg.trainerScriptPath.trim() || join(deps.appRoot, "train", "lora.py");
       const pythonPath = cfg.pythonPath.trim() || (process.platform === "win32" ? "python" : "python3");
       const baseModelDir = deps.config.value.inference.managedLlamaServer?.modelPath?.trim() ?? "";
+      const isSafeExecPath = (value: string): boolean =>
+        value.length > 0 && !value.includes("\0") && !value.startsWith("-");
+
+      if (!isSafeExecPath(pythonPath) || !isSafeExecPath(scriptPath)) {
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: false,
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath,
+          detail: "Refused overnight SDFT: invalid trainer or Python executable path.",
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      }
 
       if (!deps.trainerExec && (!existsSync(scriptPath) || !baseModelDir || !existsSync(baseModelDir))) {
         const res: SdftOvernightRunResult = {
@@ -556,6 +574,7 @@ export function createEvolutionSdftController(
       const datasetPath = join(runDir, "sdft-clean.jsonl");
       const outDir = join(runDir, "adapter-out");
       await mkdir(outDir, { recursive: true, mode: 0o700 });
+      let trainerSucceeded = false;
       try {
         const jsonl = extracted.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
         await writeFileDurably(datasetPath, jsonl);
@@ -579,6 +598,7 @@ export function createEvolutionSdftController(
           await execFileAsync(pythonPath, args, { timeout: 60 * 60_000, maxBuffer: 4 * 1024 * 1024 });
           execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
         }
+        trainerSucceeded = execResult.ok;
         const res: SdftOvernightRunResult = {
           attempted: true,
           ranTrainer: execResult.ok,
@@ -593,7 +613,12 @@ export function createEvolutionSdftController(
         lastSdftCheck = res;
         return res;
       } finally {
-        await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+        // Always delete the ephemeral plaintext dataset JSONL; keep trained `outDir` under scratch
+        // only when training succeeded so downstream canary verification & promotion can read it.
+        await rm(datasetPath, { force: true }).catch(() => undefined);
+        if (!trainerSucceeded) {
+          await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+        }
       }
     } finally {
       sdftRunning = false;
