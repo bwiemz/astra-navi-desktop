@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
-import { ConfigStore } from "../src/core/config.ts";
+import { ConfigStore, type Config } from "../src/core/config.ts";
 import { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import { parseFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
@@ -72,6 +72,8 @@ interface VoiceOptions {
   /** Where she runs: in this process (the default), or in her daemon this desktop attaches to. */
   mode?: Mode;
   isScreenLocked?: () => boolean;
+  /** When she speaks her replies; every reply by default. */
+  speak?: Config["voice"]["speak"];
 }
 
 interface TwoFormsVoice {
@@ -108,7 +110,12 @@ async function twoFormsVoice(options: VoiceOptions = {}): Promise<TwoFormsVoice>
   cleanups.push(() => config.whenSaved());
   await config.update({
     handsOff: false,
-    voice: { ...config.value.voice, needsName: false, alwaysListening: false, speak: "always" },
+    voice: {
+      ...config.value.voice,
+      needsName: false,
+      alwaysListening: false,
+      speak: options.speak ?? "always",
+    },
   });
   // Noon, so no late-night prosody depends on when the test runs.
   let nowAt = new Date(2026, 11, 14, 12, 0, 0).getTime();
@@ -438,6 +445,8 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
   it(
     "the reader stops and marks a reply still speaking",
     async () => {
+      // A reply with a block is marked once at its end (`endReply`): this checks that the reader
+      // adds no second mark, and that it cuts what is left before the read-out starts.
       const v = await twoFormsVoice();
       begins(v, "r1");
       brain(v, { type: "text", delta: `${S1} ${S2} ${S3}` });
@@ -560,6 +569,25 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
       expect(discard).not.toHaveBeenCalled();
       expect(stopsSince(v, mark)).toBe(0);
       expect(spokenSince(v, mark)).toEqual([]);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "a typed reply's block is read out by voice",
+    async () => {
+      const v = await twoFormsVoice({ speak: "when-spoken-to" });
+      // His typed message: her reply is shown, and not spoken.
+      brain(v, { type: "status", state: "thinking", spoken: false, initiated: false, reply: "r1" });
+      brain(v, { type: "text", delta: BLOCK_ONLY });
+      brain(v, { type: "reply-end" });
+      await flush();
+      expect(spokenSince(v, 0)).toEqual([]);
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
+
+      await vi.waitFor(() => expect(spokenSince(v, mark)).toEqual(["x"]), WAIT);
     },
     testLimit(20_000),
   );
