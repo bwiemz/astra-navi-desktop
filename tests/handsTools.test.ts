@@ -970,6 +970,64 @@ describe("pressing a control", () => {
       });
     });
 
+    describe("RB63: a press by number that finds nothing never clicks a Set-of-Mark target of that number", () => {
+      // Shown in full: Bold 1, Italic 2, Underline 3. Set-of-Mark target 3 is another numbering.
+      const rows = [
+        { kind: "button", name: "Bold" },
+        { kind: "button", name: "Italic" },
+        { kind: "button", name: "Underline" },
+      ];
+      const MARK_AT = { x: 0.4, y: 0.2 };
+      function markThree(label: string): void {
+        rememberSomMarks("{kate}", [
+          {
+            id: 3,
+            source: "control",
+            kind: "button",
+            label,
+            near: label,
+            box: { x: 690, y: 90, width: 40, height: 20 },
+            center: MARK_AT,
+          },
+        ]);
+      }
+      afterEach(() => {
+        rememberSomMarks("{kate}", []);
+      });
+
+      it("says the number is gone from the window, and clicks no mark, on a bare number", async () => {
+        const { operate, hands, findOnScreen } = rig();
+        helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        markThree("Spell check");
+        // The control has gone since the list was shown.
+        hands.press.mockRejectedValue(new NoSuchControl("NOMATCH"));
+        expect(await operate({ action: "press", window: "kate", which: 3 })).toBe(
+          "No control matches: number 3 from the last list is no longer in that window. List its controls again.",
+        );
+        expect(hands.pointer).not.toHaveBeenCalled();
+        expect(findOnScreen).not.toHaveBeenCalled();
+      });
+
+      it("looks for the name alone, never mark 3, on a name and a number", async () => {
+        const { operate, hands, findOnScreen } = rig();
+        helperLike(hands, rows);
+        await operate({ action: "controls", window: "kate" });
+        markThree("Underline");
+        hands.press.mockRejectedValue(new NoSuchControl("NOMATCH"));
+        findOnScreen.mockResolvedValue([{ line: "Underline", x: 0.25, y: 0.5 }]);
+        await operate({ action: "press", window: "kate", name: "Underline", which: 3 });
+        expect(hands.press).toHaveBeenCalledWith(
+          { pid: 4242, title: "notes.txt — Kate" },
+          { name: "Underline", which: 3 },
+        );
+        expect(findOnScreen).toHaveBeenCalledWith("Underline", undefined);
+        expect(hands.pointer).not.toHaveBeenCalledWith(MARK_AT.x, MARK_AT.y, expect.anything());
+        // The one place the words are written is clicked, as a press by name would click it.
+        expect(hands.pointer).toHaveBeenCalledWith(0.25, 0.5, { button: "left", clicks: 1 });
+      });
+    });
+
     it("keeps no rect from the helper's own choices, which are not converted to screen space", async () => {
       desk.rehearsing.mockReturnValue(true);
       const log = presenceLog();
