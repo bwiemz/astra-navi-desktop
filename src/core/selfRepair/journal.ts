@@ -15,6 +15,12 @@ export type AttemptResult = "verified" | "failed" | "crashed" | "interrupted" | 
 export type JobOutcome = "fixed" | "worked_around" | "gave_up" | "cancelled" | "needs_code_fix";
 export type JournalHost = "daemon" | "desktop";
 
+/**
+ * A job that began within 10 minutes of the same part's last fix carries the run of fixes so far:
+ * its tries, how many times it worked, and when the first of those jobs began (R-M, I2).
+ */
+export type CarriedRun = { attempts: number; fixes: number; since: number };
+
 export type JournalRecord =
   | {
       t: "job-start";
@@ -23,6 +29,7 @@ export type JournalRecord =
       signature: FailureSignature;
       hintKind: string;
       host: JournalHost;
+      carried?: CarriedRun;
       at: number;
     }
   | { t: "attempt-start"; jobId: string; n: number; fix: string; waitMs: number; at: number }
@@ -77,6 +84,8 @@ export type RepairJob = {
   detail?: string;
   /** A second give-up within 24 h: say nothing new about it. */
   quiet?: boolean;
+  /** The run of fixes this job follows on from, when the part broke again soon after one. */
+  carried?: CarriedRun;
 };
 
 export type RecoveredAttempt = { jobId: string; n: number; result: "crashed" | "interrupted" };
@@ -106,6 +115,13 @@ const recordSchema: z.ZodType<JournalRecord> = z.discriminatedUnion("t", [
     signature: signatureSchema,
     hintKind: z.string(),
     host: hostSchema,
+    carried: z
+      .object({
+        attempts: z.number().int().min(0),
+        fixes: z.number().int().min(0),
+        since: at,
+      })
+      .optional(),
     at,
   }),
   z.object({
@@ -261,6 +277,7 @@ function fold(records: JournalRecord[]): Fold {
           attempts: [],
           outcome: null,
           fixThatWorked: null,
+          ...(record.carried === undefined ? {} : { carried: record.carried }),
         };
         jobById.set(record.jobId, job);
         jobs.push(job);

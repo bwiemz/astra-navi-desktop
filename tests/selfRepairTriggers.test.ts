@@ -11,6 +11,7 @@ import {
   type RepairTarget,
   type SupervisorOptions,
 } from "../src/core/selfRepair/supervisor.ts";
+import { spokenReport, summaryRow } from "../src/core/selfRepair/report.ts";
 import type { RepairChangedEvent } from "../src/shared/repairEvents.ts";
 
 class FakeJournal implements RepairJournalLike {
@@ -974,16 +975,32 @@ describe("fix round 1", () => {
   });
 
   it("flapping follows a worked_around job and hits the total limit", async () => {
-    const { sup, clock, journal } = setup({ maxAttempts: () => 3 });
+    const { sup, clock, journal, outcomes } = setup({ maxAttempts: () => 3 });
     const t = makeTarget(MCP_A, (x) => [recFix(x, "w", { workaround: true })]);
     sup.addTarget(t);
+    const firstStart = clock.now();
     expect(await sup.runJob("mcp:a", sigA, "x")).toBe("worked_around");
     await clock.advance(MIN);
     await sup.runJob("mcp:a", sigA, "x");
     await clock.advance(MIN);
     await sup.runJob("mcp:a", sigA, "x");
     expect(journal.of("attempt-start").map((r) => r.n)).toEqual([1, 2, 3]);
+    await clock.advance(5 * MIN);
     expect(await sup.runJob("mcp:a", sigA, "x")).toBe("gave_up");
+
+    // The give-up speaks for the whole run, never "I tried 0 fixes over 1 minute" (I2).
+    const gaveUp = outcomes.at(-1);
+    expect(gaveUp?.attempts).toEqual([]);
+    expect(gaveUp?.carried).toEqual({ attempts: 3, fixes: 3, since: firstStart });
+    expect(journal.of("job-start").at(-1)?.carried).toEqual(gaveUp?.carried);
+    const spoken = spokenReport(gaveUp as RepairJob, "the a connection");
+    expect(spoken).toBe(
+      "I couldn't keep the a connection working: I got it working 3 times in 7 minutes, and it keeps breaking (3 tries in all). The details are in the repair log.",
+    );
+    expect(spoken).not.toMatch(/\b0 fixes\b/);
+    expect(summaryRow(gaveUp as RepairJob, "A", clock.now())).toMatch(
+      /gave up at \d\d:\d\d after 3 tries in all; it kept breaking after each fix$/,
+    );
   });
 
   it("retry clears the quiet memory, so his try-again give-up is spoken", async () => {

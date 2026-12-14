@@ -127,6 +127,15 @@ describe("RepairJournal folding", () => {
     expect(job?.attempts[0]?.result).toBeNull();
   });
 
+  it("keeps a flapping job's carried run, so a report read back from the log has the totals", async () => {
+    const { journal } = await makeJournal();
+    const carried = { attempts: 3, fixes: 3, since: 7 };
+    await put(journal, [hostStart("daemon"), { ...jobStart("j1"), carried } as JournalRecord]);
+    const [job] = await journal.jobs();
+    expect(job?.carried).toEqual(carried);
+    expect(parseJournalRecord({ ...jobStart("j2"), carried: { attempts: -1 } })).toBeNull();
+  });
+
   it("scrubs a token from detail before it reaches the file", async () => {
     const { dir, journal } = await makeJournal();
     const token = "AIzaSyA1234567890abcdefghijklmnopqrstuv";

@@ -121,15 +121,27 @@ export function codeFixAside(job: RepairJob, phrase: string): string {
   return `[repairs] ${spokenReport(job, phrase)}`;
 }
 
+/** Every try of the run a job belongs to: those carried from the jobs before it, and its own. */
+export function totalTries(job: RepairJob): number {
+  return (job.carried?.attempts ?? 0) + job.attempts.length;
+}
+
+/** Whole minutes, at least one, from the run's first start (or the job's) to its end. */
+function runMinutes(job: RepairJob): number {
+  const since = job.carried?.since ?? job.startedAt;
+  return Math.max(1, Math.round(((job.endedAt ?? job.startedAt) - since) / 60000));
+}
+
 export function spokenReport(job: RepairJob, phrase: string): string {
   const verb = verbsFor(job.fixThatWorked).active;
   switch (job.outcome) {
     case "gave_up": {
-      const minutes = Math.max(
-        1,
-        Math.round(((job.endedAt ?? job.startedAt) - job.startedAt) / 60000),
-      );
-      return `I couldn't get ${phrase} working again: I tried ${plural(job.attempts.length, "fix", "fixes")} over ${plural(minutes, "minute", "minutes")}. The details are in the repair log.`;
+      const minutes = plural(runMinutes(job), "minute", "minutes");
+      // A part that kept breaking soon after each fix: the whole run, not this job's own share.
+      if (job.carried !== undefined) {
+        return `I couldn't keep ${phrase} working: I got it working ${plural(job.carried.fixes, "time", "times")} in ${minutes}, and it keeps breaking (${plural(totalTries(job), "try", "tries")} in all). The details are in the repair log.`;
+      }
+      return `I couldn't get ${phrase} working again: I tried ${plural(job.attempts.length, "fix", "fixes")} over ${minutes}. The details are in the repair log.`;
     }
     case "needs_code_fix":
       return `${upperFirst(phrase)} hit a bug in my own code, and I can't fix code yet. The details are in the repair log.`;
@@ -159,13 +171,16 @@ export function summaryRow(job: RepairJob, label: string, now: number, maxAttemp
     case "worked_around":
       return `${label}: worked around ${when}, ${tries}`;
     case "gave_up":
-      return `${label}: gave up ${when} after ${tries}`;
+      return job.carried === undefined
+        ? `${label}: gave up ${when} after ${tries}`
+        : `${label}: gave up ${when} after ${plural(totalTries(job), "try", "tries")} in all; it kept breaking after each fix`;
     case "cancelled":
       return `${label}: stopped ${when} after ${tries}`;
     case "needs_code_fix":
       return `${label}: needs a code fix, found ${when}`;
     case null:
-      return `${label}: repairing, try ${Math.max(1, n)} of ${maxAttempts}`;
+      // The limit counts the whole run's tries.
+      return `${label}: repairing, try ${Math.max(1, totalTries(job))} of ${maxAttempts}`;
   }
 }
 
@@ -225,6 +240,11 @@ export function plainReport(job: RepairJob, label: string, maxAttempts = 10): st
     const extra = a.verify ? (a.verify.detail ?? a.verify.what) : "";
     lines.push(
       `- ${hhmm(a.startedAt)} ${a.fix}: ${a.result ?? "running"}${extra ? ` (${extra})` : ""}`,
+    );
+  }
+  if (job.carried) {
+    lines.push(
+      `Before this: got it working ${plural(job.carried.fixes, "time", "times")} since ${hhmm(job.carried.since)}, in ${plural(job.carried.attempts, "try", "tries")}.`,
     );
   }
   if (job.detail) lines.push(`Detail: ${job.detail}`);

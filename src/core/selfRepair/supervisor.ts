@@ -13,6 +13,7 @@ import type { RepairClock } from "./clock.ts";
 import { AsyncMutex, waitUntil } from "./gates.ts";
 import type {
   AttemptResult,
+  CarriedRun,
   JobOutcome,
   RepairAttempt,
   RepairJob,
@@ -167,8 +168,8 @@ export class RepairSupervisor {
   /** Targets whose one safe-mode job is already recorded; cleared when safe mode reads off. */
   private readonly safeLatched = new Set<string>();
   private lastSafe: boolean | null = null;
-  /** Key -> when its job last ended fixed, and the total attempts so far. */
-  private readonly lastFixed = new Map<string, { at: number; attempts: number }>();
+  /** Key -> when its job last ended fixed, and the run of fixes so far (tries, fixes, start). */
+  private readonly lastFixed = new Map<string, CarriedRun & { at: number }>();
   private readonly ownCodeSeen = new Map<string, number>();
   private readonly jobs: RepairJob[] = [];
 
@@ -574,9 +575,19 @@ export class RepairSupervisor {
   ): Promise<JobOutcome> {
     const { journal, clock, host } = this.opts;
     const kind: RepairTargetKind = target.id.kind;
+    const key = targetKey(target.id);
+    // A break soon after a fix is the same trouble coming back: its attempts keep counting, and
+    // the report speaks for the whole run (R-M, I2).
+    const prior = this.lastFixed.get(key);
+    this.lastFixed.delete(key);
+    const carried: CarriedRun | undefined =
+      prior !== undefined && clock.now() - prior.at <= FLAP_WINDOW_MS
+        ? { attempts: prior.attempts, fixes: prior.fixes, since: prior.since }
+        : undefined;
+    const base = carried?.attempts ?? 0;
     const job: RepairJob = {
       id: randomUUID(),
-      target: targetKey(target.id),
+      target: key,
       signature,
       hintKind,
       host,
@@ -585,14 +596,9 @@ export class RepairSupervisor {
       attempts: [],
       outcome: null,
       fixThatWorked: null,
+      ...(carried === undefined ? {} : { carried }),
     };
     this.remember(job);
-    const key = job.target;
-    // A break soon after a fix is the same trouble coming back: its attempts keep counting.
-    const prior = this.lastFixed.get(key);
-    const base =
-      prior !== undefined && clock.now() - prior.at <= FLAP_WINDOW_MS ? prior.attempts : 0;
-    this.lastFixed.delete(key);
     // Uses the last good limit, never a fresh (possibly remote, possibly failing) read.
     const event = (phase: RepairPhase, attempt: number): void => {
       this.emit({ jobId: job.id, kind, phase, attempt, maxAttempts: this.lastLimit });
@@ -615,7 +621,12 @@ export class RepairSupervisor {
         this.lastGaveUp.set(key, job.endedAt);
         this.givenUp.set(key, job.endedAt);
       } else if (outcome === "fixed" || outcome === "worked_around") {
-        this.lastFixed.set(key, { at: job.endedAt, attempts: base + job.attempts.length });
+        this.lastFixed.set(key, {
+          at: job.endedAt,
+          attempts: base + job.attempts.length,
+          fixes: (carried?.fixes ?? 0) + 1,
+          since: carried?.since ?? job.startedAt,
+        });
       }
       if (started) {
         try {
@@ -649,6 +660,7 @@ export class RepairSupervisor {
         signature,
         hintKind,
         host,
+        ...(carried === undefined ? {} : { carried }),
         at: job.startedAt,
       });
     } catch (error) {
