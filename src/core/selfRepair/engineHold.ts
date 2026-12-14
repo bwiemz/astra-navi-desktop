@@ -94,6 +94,11 @@ export class EngineHoldStore {
     });
   }
 
+  /** Lets the hold go for this run only, keeping what is kept: a start that could not switch. */
+  dropForThisRun(): void {
+    this.held = null;
+  }
+
   /** Lets the hold go: his Retry, his engine or brain setting, or a server found changed. */
   end(): Promise<void> {
     return this.queue(async () => {

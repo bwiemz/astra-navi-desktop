@@ -309,20 +309,38 @@ export function registerSelfRepairSubsystem(
   const canHoldEngine = (): boolean =>
     daemon.setBuiltInEngineHold !== undefined && daemon.managedServerBinary !== undefined;
 
+  /** A hold being made: from its switch until it is kept, the server is away on purpose. */
+  let holding = false;
+
   const holdEngine = async (): Promise<void> => {
     const binary = daemon.managedServerBinary?.() ?? null;
-    if (binary === null || daemon.setBuiltInEngineHold === undefined) {
-      throw new Error(NO_SERVER_TO_HOLD);
+    const switchTo = daemon.setBuiltInEngineHold;
+    if (binary === null || switchTo === undefined) throw new Error(NO_SERVER_TO_HOLD);
+    const settingsBefore = engineSettings();
+    holding = true;
+    try {
+      await switchTo(true);
+      await engineHolds.hold(binary, clock.now());
+    } catch (error) {
+      // Never routed to the built-in engine with no hold to end it: back to the server.
+      await switchTo(false).catch(() => undefined);
+      throw error;
+    } finally {
+      holding = false;
     }
-    await daemon.setBuiltInEngineHold(true);
-    await engineHolds.hold(binary, clock.now());
+    // His brain or engine settings changed while this held: his choice comes back, and the step
+    // finds the hold gone and works nothing around.
+    if (engineSettings() !== settingsBefore) await releaseEngineHold();
   };
 
-  /** Lets the hold go, so her replies go back to the server: his Retry or his settings. */
+  /**
+   * Lets the hold go, so her replies go back to the server: his Retry or his settings. The switch
+   * back comes first: if it fails, the hold stays, and the next try lets it go.
+   */
   const releaseEngineHold = async (): Promise<void> => {
     if (engineHolds.current() === null) return;
-    await engineHolds.end();
     await daemon.setBuiltInEngineHold?.(false);
+    await engineHolds.end();
   };
 
   const engineHold: EngineHoldLike = {
@@ -472,7 +490,7 @@ export function registerSelfRepairSubsystem(
     const { inference } = config.value;
     // Her replies from an outside or other server are not hers to repair.
     if (inference.provider !== "local" || daemon.getEngine() === null) return "none";
-    const held = engineHolds.current() !== null;
+    const held = engineHolds.current() !== null || holding;
     // Held to the built-in engine (G23): her replies come from the in-process model.
     if (withHold && held) return "in-process";
     // With the managed server set up, her replies come from it, not the in-process model. A
@@ -512,6 +530,12 @@ export function registerSelfRepairSubsystem(
   const reconcile = (): void => {
     if (!started || stopped) return;
     if (!enabled()) {
+      // Turned off: a workaround of hers ends with them, and his chosen engine answers again.
+      if (engineHolds.current() !== null) {
+        void releaseEngineHold().catch((error: unknown) => {
+          console.warn("[self-repair] the engine hold did not let go:", errorText(error));
+        });
+      }
       if (!active) return;
       active = false;
       supervisor.stopPolling();
@@ -555,15 +579,28 @@ export function registerSelfRepairSubsystem(
    */
   const holdAgainAtStart = async (): Promise<void> => {
     if (!canHoldEngine()) return;
+    // Repairs turned off: no workaround of theirs stays on, now or at a later start.
+    if (!enabled()) {
+      await engineHolds.end();
+      return;
+    }
+    let found: Awaited<ReturnType<EngineHoldStore["loadAtStart"]>>;
     try {
-      const found = await engineHolds.loadAtStart(daemon.managedServerBinary?.() ?? null);
-      if (found !== "held") return;
+      found = await engineHolds.loadAtStart(daemon.managedServerBinary?.() ?? null);
+    } catch (error) {
+      console.warn("[self-repair] the kept engine hold could not be read:", errorText(error));
+      return;
+    }
+    if (found !== "held") return;
+    try {
       await daemon.setBuiltInEngineHold?.(true);
       console.info(STILL_HELD_LINE);
     } catch (error) {
-      // Her replies then go to the server, as with no hold: at worst one failed turn.
+      // Her replies then go to the server for this run, as with no hold: at worst one failed
+      // turn. The kept hold stays for the next start.
       console.warn("[self-repair] the engine hold was not taken up again:", errorText(error));
-      await engineHolds.end().catch(() => undefined);
+      engineHolds.dropForThisRun();
+      await daemon.setBuiltInEngineHold?.(false).catch(() => undefined);
     }
   };
 

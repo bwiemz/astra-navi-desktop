@@ -7,6 +7,7 @@ import {
   fingerprintsMatch,
   readServerFingerprint,
   SERVER_FINGERPRINT_MAX_FILES,
+  SERVER_FINGERPRINT_MAX_FOLDERS,
 } from "../src/core/selfRepair/serverFingerprint.ts";
 
 const dirs: string[] = [];
@@ -103,6 +104,46 @@ describe("readServerFingerprint", () => {
     const { dir, bin } = await serverFolder();
     for (let i = 0; i < SERVER_FINGERPRINT_MAX_FILES; i++)
       await writeFile(join(dir, `libextra${String(i)}.so`), "x");
+    expect(
+      await readServerFingerprint(bin, { runVersion: versionSays(OLLAMA_VERSION).run }),
+    ).toBeNull();
+  });
+});
+
+describe("readServerFingerprint, an install's bin and lib", () => {
+  it("reads llama.cpp's own libraries from the lib folder beside bin, and only those", async () => {
+    const root = await mkdtemp(join(tmpdir(), "repair-fingerprint-install-"));
+    dirs.push(root);
+    await mkdir(join(root, "bin"));
+    await mkdir(join(root, "lib"));
+    const bin = join(root, "bin", "llama-server");
+    await writeFile(bin, "server");
+    await writeFile(join(root, "lib", "libllama.so"), "llama");
+    await writeFile(join(root, "lib", "libggml-cuda.so"), "cuda");
+    await writeFile(join(root, "lib", "libz.so.1"), "someone else's");
+    const { run } = versionSays(OLLAMA_VERSION);
+    const before = await readServerFingerprint(bin, { runVersion: run });
+    expect(before?.files.map((f) => f.name)).toEqual([
+      "llama-server",
+      "../lib/libggml-cuda.so",
+      "../lib/libllama.so",
+    ]);
+
+    await writeFile(join(root, "lib", "libllama.so"), "a newer llama");
+    expect(fingerprintsMatch(before, await readServerFingerprint(bin, { runVersion: run }))).toBe(
+      false,
+    );
+    await writeFile(join(root, "lib", "libz.so.1"), "changed, and none of hers");
+    const now = await readServerFingerprint(bin, { runVersion: run });
+    expect(fingerprintsMatch(now, await readServerFingerprint(bin, { runVersion: run }))).toBe(
+      true,
+    );
+  });
+
+  it("is unreadable in a folder with more folders than a server's (a home folder)", async () => {
+    const { dir, bin } = await serverFolder();
+    for (let i = 0; i < SERVER_FINGERPRINT_MAX_FOLDERS; i++)
+      await mkdir(join(dir, `f${String(i)}`));
     expect(
       await readServerFingerprint(bin, { runVersion: versionSays(OLLAMA_VERSION).run }),
     ).toBeNull();

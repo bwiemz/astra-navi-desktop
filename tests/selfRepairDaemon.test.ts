@@ -842,6 +842,108 @@ describe("which brain is hers to repair", () => {
       expect(jobs.at(-1)?.attempts[0]?.fix).toBe("restart-llama-server");
     });
 
+    it("a switch back that fails keeps the hold, so his next Retry lets it go", async () => {
+      const { rig, managed } = await heldRig();
+      await rig.start();
+      await workAround(rig);
+      let failures = 1;
+      rig.state.holdFails = (held) => !held && failures-- > 0;
+      await expect(rig.rpc("repair.retry", { target: "brain" })).rejects.toThrow(/failed/);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeDefined();
+      expect(rig.state.managed).toBeNull();
+      await rig.rpc("repair.retry", { target: "brain" });
+      expect(rig.state.holdCalls).toEqual([true, false, false]);
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+
+    it("a hold that can't be kept switches her back to the server, and works nothing around", async () => {
+      const { rig, managed } = await heldRig();
+      rig.state.readServerPrint = () => Promise.reject(new Error("the disk went away"));
+      await rig.start();
+      const ended = nextEvent(rig, (e) => e.kind === "brain" && e.phase === "gave_up");
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await settle(rig, ended);
+      expect(rig.state.holdCalls.slice(0, 2)).toEqual([true, false]);
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+
+    it("a change of his settings while the hold is made lets it go: nothing is worked around", async () => {
+      const { rig, managed } = await heldRig();
+      let reading: () => void = () => undefined;
+      const read = new Promise<void>((resolve) => {
+        reading = resolve;
+      });
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      rig.state.readServerPrint = async () => {
+        reading();
+        await gate;
+        return rig.state.serverPrint;
+      };
+      await rig.start();
+      const ended = nextEvent(
+        rig,
+        (e) => e.kind === "brain" && (e.phase === "gave_up" || e.phase === "worked_around"),
+      );
+      rig.handle.hint({ kind: "turn-error", errorClass: "load" });
+      await driveUntil(rig, read);
+      await rig.config.update({ brain: "small" });
+      release();
+      rig.state.readServerPrint = null;
+      expect((await settle(rig, ended)).phase).not.toBe("worked_around");
+      expect(rig.state.managed).toBe(managed);
+      expect(((await rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+    });
+
+    it("self-repair turned off ends the hold, and a start with it off forgets a kept one", async () => {
+      const first = await heldRig();
+      await first.rig.start();
+      await workAround(first.rig);
+      await first.rig.stop();
+
+      const off = await heldRig(first.rig);
+      await off.rig.config.update({ selfRepair: { enabled: false, maxAttempts: 3 } });
+      await off.rig.start();
+      expect(off.rig.state.holdCalls).toEqual([]);
+      expect(off.rig.state.managed).toBe(off.managed);
+      await off.rig.stop();
+
+      // Back on: the kept hold was forgotten, so the server is tried.
+      const on = await heldRig(first.rig);
+      await on.rig.start();
+      expect(on.rig.state.holdCalls).toEqual([]);
+
+      const live = await heldRig();
+      await live.rig.start();
+      await workAround(live.rig);
+      await live.rig.config.update({ selfRepair: { enabled: false, maxAttempts: 3 } });
+      await vi.waitFor(() => expect(live.rig.state.holdCalls).toEqual([true, false]));
+      expect(live.rig.state.managed).toBe(live.managed);
+    });
+
+    it("a start that can't switch is on the server for that run, and keeps the hold for the next", async () => {
+      const first = await heldRig();
+      await first.rig.start();
+      await workAround(first.rig);
+      await first.rig.stop();
+
+      const failing = await heldRig(first.rig);
+      failing.rig.state.holdFails = (held) => held;
+      await failing.rig.start();
+      expect(failing.rig.state.holdCalls).toEqual([true, false]);
+      expect(((await failing.rig.rpc("repair.list")) as Listed).engineHold).toBeUndefined();
+      await failing.rig.stop();
+
+      const next = await heldRig(first.rig);
+      await next.rig.start();
+      expect(next.rig.state.holdCalls).toEqual([true]);
+      expect(((await next.rig.rpc("repair.list")) as Listed).engineHold).toBeDefined();
+    });
+
     it("a change of his engine settings ends the hold", async () => {
       const { rig } = await heldRig();
       await rig.start();

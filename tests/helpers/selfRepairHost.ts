@@ -166,6 +166,10 @@ export type Rig = {
     /** The server binary auto would pick now, and what it reads as (null: unreadable). */
     serverBinary: string | null;
     serverPrint: ServerFingerprint | null;
+    /** When set and true for a call, that `setBuiltInEngineHold` is noted, then throws. */
+    holdFails: ((held: boolean) => boolean) | null;
+    /** When set, reads the server in place of `serverPrint` (to hold it, or to throw). */
+    readServerPrint: (() => Promise<ServerFingerprint | null>) | null;
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
@@ -247,6 +251,8 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     holdCalls: [],
     serverBinary: "/opt/llama/llama-server",
     serverPrint: { version: "version: 1", files: [] },
+    holdFails: null,
+    readServerPrint: null,
   };
   let managedWhileHeld: ManagedServerForRepair | null = null;
   const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
@@ -254,6 +260,11 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
       ? {
           setBuiltInEngineHold: (held) => {
             state.holdCalls.push(held);
+            if (state.holdFails?.(held) === true) {
+              return Promise.reject(
+                new Error(`the switch to ${held ? "built-in" : "server"} failed`),
+              );
+            }
             if (held && state.managed !== null) {
               managedWhileHeld = state.managed;
               state.managed = null;
@@ -343,7 +354,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     caution: (text) => cautions.push(text),
     onChanged: (event) => changes.push(event),
     clock,
-    readServerFingerprint: () => Promise.resolve(state.serverPrint),
+    readServerFingerprint: () => state.readServerPrint?.() ?? Promise.resolve(state.serverPrint),
   });
   if (hooks === null) throw new Error("the self-repair subsystem did not register");
   const registered: SubsystemLifecycleHooks = hooks;

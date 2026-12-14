@@ -14,11 +14,15 @@ import type { ExecFileVersionFn } from "../llamaRpcTunnel.ts";
 
 /** More files than this and the reading is unreadable: never a fingerprint that left some out. */
 export const SERVER_FINGERPRINT_MAX_FILES = 256;
+/** More folders than this inside the binary's own, and it is no server's folder (a home folder). */
+export const SERVER_FINGERPRINT_MAX_FOLDERS = 32;
 
 const VERSION_TIMEOUT_MS = 5_000;
 const VERSION_MAX_BUFFER = 256 * 1024;
 const VERSION_MAX_CHARS = 200;
 const LIBRARY = /^lib.+\.so(?:\..+)?$|\.dll$|\.dylib$/i;
+/** llama.cpp's own libraries, the only ones read from a shared `lib` folder beside `bin`. */
+const LLAMA_LIBRARY = /^lib(?:ggml|llama|mtmd)/i;
 
 export interface FingerprintFile {
   /** Relative to the server's own folder, with `/` between folders, the binary first. */
@@ -84,23 +88,44 @@ export function fingerprintsMatch(
   });
 }
 
-/** The libraries in `folder` and in each folder directly inside it, by name; null past the limit. */
+/**
+ * The libraries in `folder` and in each folder directly inside it, and llama.cpp's own in a `lib`
+ * or `lib64` folder beside it (an install's `bin/llama-server` with `lib/libllama.so`), by name;
+ * null past either limit.
+ */
 async function librariesIn(folder: string, binaryName: string): Promise<FingerprintFile[] | null> {
   const found: FingerprintFile[] = [];
   const add = async (path: string, name: string): Promise<boolean> => {
     found.push(await fileEntry(path, name));
     return found.length <= SERVER_FINGERPRINT_MAX_FILES;
   };
+  let folders = 0;
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     const path = join(folder, entry.name);
     // Into real folders only, one deep: never through a link to somewhere else.
     if (entry.isDirectory()) {
+      if (++folders > SERVER_FINGERPRINT_MAX_FOLDERS) return null;
       for (const inner of await readdir(path, { withFileTypes: true })) {
         if (inner.isDirectory() || !LIBRARY.test(inner.name)) continue;
         if (!(await add(join(path, inner.name), `${entry.name}/${inner.name}`))) return null;
       }
     } else if (entry.name !== binaryName && LIBRARY.test(entry.name)) {
       if (!(await add(path, entry.name))) return null;
+    }
+  }
+  for (const beside of ["lib", "lib64"]) {
+    const path = join(dirname(folder), beside);
+    if (path === folder) continue;
+    let names: string[];
+    try {
+      names = await readdir(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    for (const name of names) {
+      if (!LIBRARY.test(name) || !LLAMA_LIBRARY.test(name)) continue;
+      if (!(await add(join(path, name), `../${beside}/${name}`))) return null;
     }
   }
   return found.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
