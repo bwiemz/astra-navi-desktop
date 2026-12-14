@@ -26,6 +26,7 @@ import { isNetworkPath } from "./pathIdentity.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import { isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import { windowsEnvValue, windowsSystemRoot } from "./windowsPrograms.ts";
 
 type ToolName = (typeof TOOLS)[keyof typeof TOOLS];
 
@@ -80,15 +81,39 @@ const PYTHON_UNIX_CANDIDATES = [
   "/opt/homebrew/bin/python3",
 ] as const;
 
+function isSafeWindowsLocalRoot(raw: string | undefined): string | null {
+  const clean = raw?.trim() ?? "";
+  if (
+    !clean ||
+    !/^[A-Za-z]:[\\/]/.test(clean) ||
+    clean.includes("\0") ||
+    clean.split(/[\\/]/).includes("..") ||
+    isNetworkPath(clean, "win32") ||
+    /[\\/]WindowsApps(?:[\\/]|$)/i.test(clean)
+  ) {
+    return null;
+  }
+  return clean;
+}
+
 function isVerifiedExecutableFile(candidate: string): boolean {
   const clean = candidate.trim();
-  if (!clean || !isAbsolute(clean) || isNetworkPath(clean) || /[\0\r\n]/.test(clean)) {
+  if (
+    !clean ||
+    !isAbsolute(clean) ||
+    isNetworkPath(clean) ||
+    /[\0\r\n]/.test(clean) ||
+    (process.platform === "win32" && /[\\/]WindowsApps(?:[\\/]|$)/i.test(clean))
+  ) {
     return false;
   }
   try {
     const st = statSync(clean);
     if (!st.isFile()) return false;
-    if (process.platform !== "win32") {
+    if (process.platform === "win32") {
+      // Reject 0-byte WindowsApps AppExecLink aliases.
+      if (st.size <= 0) return false;
+    } else {
       accessSync(clean, fsConstants.X_OK);
     }
     return true;
@@ -109,8 +134,22 @@ export function resolveVerifiedRlmBwrapBinary(explicitPath?: string): string | n
   return null;
 }
 
+function compareDescVersionNames(a: string, b: string): number {
+  const pa = a.replace(/^Python/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^Python/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
 /** Resolves a verified absolute `python3` binary path without bare-name spawning. */
-export function resolveVerifiedRlmPythonBinary(explicitPath?: string): string | null {
+export function resolveVerifiedRlmPythonBinary(
+  explicitPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
   if (explicitPath) {
     return isVerifiedExecutableFile(explicitPath) ? explicitPath.trim() : null;
   }
@@ -120,24 +159,81 @@ export function resolveVerifiedRlmPythonBinary(explicitPath?: string): string | 
     }
     return null;
   }
-  // Windows: check explicit absolute locations under LocalAppData / ProgramFiles only.
-  const localAppData = process.env["LOCALAPPDATA"] ?? "";
-  const programFiles = process.env["ProgramFiles"] ?? "";
+
+  // 1. Explicit runner/installer pythonLocation env var (e.g. GitHub Actions setup-python).
+  const pyLocation = isSafeWindowsLocalRoot(windowsEnvValue(env, "pythonLocation"));
+  if (pyLocation) {
+    const candidate = join(pyLocation, "python.exe");
+    if (isVerifiedExecutableFile(candidate)) return candidate;
+  }
+
+  // 2. Standard system/user Python3xx roots (LocalAppData, ProgramFiles, SystemDrive).
+  const localAppData = isSafeWindowsLocalRoot(windowsEnvValue(env, "LOCALAPPDATA"));
+  const programFiles = isSafeWindowsLocalRoot(windowsEnvValue(env, "ProgramFiles"));
+  const programFilesX86 = isSafeWindowsLocalRoot(windowsEnvValue(env, "ProgramFiles(x86)"));
+  const rawSystemDrive = windowsEnvValue(env, "SystemDrive")?.trim() ?? "C:";
+  const systemDriveRoot = /^[A-Za-z]:$/.test(rawSystemDrive) ? `${rawSystemDrive}\\` : null;
   const roots = [
     localAppData ? join(localAppData, "Programs", "Python") : "",
-    programFiles,
+    programFiles ?? "",
+    programFilesX86 ?? "",
+    systemDriveRoot ?? "",
   ].filter(Boolean);
   for (const root of roots) {
     try {
-      for (const entry of readdirSync(root, { withFileTypes: true })) {
-        if (!entry.isDirectory() || !/^Python3\d+$/i.test(entry.name)) continue;
-        const candidate = join(root, entry.name, "python.exe");
+      const pyDirs = readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^Python3\d+$/i.test(entry.name))
+        .map((entry) => entry.name)
+        .sort(compareDescVersionNames);
+      for (const dirName of pyDirs) {
+        const candidate = join(root, dirName, "python.exe");
         if (isVerifiedExecutableFile(candidate)) return candidate;
       }
     } catch {
       // Ignore missing installation roots.
     }
   }
+
+  // 3. CI hostedtoolcache layout (e.g. C:\hostedtoolcache\windows\Python\<ver>\<arch>\python.exe).
+  const toolsDir =
+    isSafeWindowsLocalRoot(windowsEnvValue(env, "AGENT_TOOLSDIRECTORY")) ??
+    (systemDriveRoot ? join(systemDriveRoot, "hostedtoolcache") : null);
+  if (toolsDir) {
+    const pyCacheRoot = join(toolsDir, "windows", "Python");
+    try {
+      const versions = readdirSync(pyCacheRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^3\.\d+/.test(entry.name))
+        .map((entry) => entry.name)
+        .sort(compareDescVersionNames);
+      for (const ver of versions) {
+        for (const arch of ["x64", "arm64", "x86", ""]) {
+          const candidate = arch
+            ? join(pyCacheRoot, ver, arch, "python.exe")
+            : join(pyCacheRoot, ver, "python.exe");
+          if (isVerifiedExecutableFile(candidate)) return candidate;
+        }
+      }
+    } catch {
+      // Ignore missing hostedtoolcache root.
+    }
+  }
+
+  // 4. Verified absolute local-drive PATH entries (excluding CWD, TEMP/TMP, WindowsApps, UNC).
+  const rawPath = windowsEnvValue(env, "PATH") ?? "";
+  const cwdLower = resolve(process.cwd()).toLowerCase();
+  const tempRoots = [tmpdir(), windowsEnvValue(env, "TEMP") ?? "", windowsEnvValue(env, "TMP") ?? ""]
+    .filter(Boolean)
+    .map((p) => resolve(p).toLowerCase());
+  for (const rawEntry of rawPath.split(";")) {
+    const dir = isSafeWindowsLocalRoot(rawEntry.replace(/^"|"$/g, ""));
+    if (!dir) continue;
+    const dirLower = resolve(dir).toLowerCase();
+    if (dirLower === cwdLower) continue;
+    if (tempRoots.some((t) => dirLower === t || dirLower.startsWith(`${t}\\`))) continue;
+    const candidate = join(dir, "python.exe");
+    if (isVerifiedExecutableFile(candidate)) return candidate;
+  }
+
   return null;
 }
 
@@ -557,14 +653,21 @@ def _apply_limits(memory_mb, cpu_seconds):
 
 def _install_audit_and_fallback_guards(allowed_read_paths, scratch_dir, strict_fallback):
     # Immutable C-level PEP 578 sys.addaudithook (cannot be removed or monkey-patched from Python).
-    allowed_real = {os.path.realpath(p) for p in allowed_read_paths}
-    scratch_real = os.path.realpath(scratch_dir)
+    def _norm(p):
+        return os.path.normcase(os.path.realpath(p))
+
+    allowed_real = {_norm(p) for p in allowed_read_paths}
+    scratch_real = _norm(scratch_dir)
+    exe_dir = os.path.dirname(os.path.realpath(sys.executable)) if sys.executable else ""
     stdlib_prefixes = tuple(
         sorted(
             {
-                os.path.realpath(p)
-                for p in list(sys.path) + [sys.prefix, sys.base_prefix, sys.exec_prefix]
-                if isinstance(p, str) and p and os.path.isdir(p) and os.path.realpath(p) not in ("/", "/tmp")
+                _norm(p)
+                for p in list(sys.path) + [sys.prefix, sys.base_prefix, sys.exec_prefix, exe_dir]
+                if isinstance(p, str)
+                and p
+                and os.path.isdir(p)
+                and _norm(p) not in (_norm("/"), _norm("/tmp"))
             }
         )
     )
@@ -577,13 +680,14 @@ def _install_audit_and_fallback_guards(allowed_read_paths, scratch_dir, strict_f
     )
 
     def _in_dir(target, root):
-        return target == root or target.startswith(root + os.sep)
+        root_clean = root.rstrip("\\\\/")
+        return target == root_clean or target.startswith(root_clean + os.sep)
 
     def _resolve_candidate(raw_path):
         raw = os.fsdecode(raw_path)
         abs_p = os.path.abspath(raw)
-        real_p = os.path.realpath(abs_p)
-        parent_real = os.path.realpath(os.path.dirname(abs_p))
+        real_p = _norm(abs_p)
+        parent_real = _norm(os.path.dirname(abs_p))
         return raw, real_p, parent_real
 
     _ALWAYS_BLOCKED_EVENTS = {
@@ -998,7 +1102,7 @@ function defaultExtractiveSubQuery(req: RlmSubQueryRequest): string {
 }
 
 function buildCleanPythonEnv(scratchDir: string): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     PATH: process.platform === "win32" ? "" : "/usr/bin:/bin",
     HOME: scratchDir,
     TMPDIR: scratchDir,
@@ -1008,9 +1112,19 @@ function buildCleanPythonEnv(scratchDir: string): NodeJS.ProcessEnv {
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONHASHSEED: "0",
     PYTHONIOENCODING: "utf-8",
+    PYTHONUTF8: "1",
     LC_ALL: "C.UTF-8",
     LANG: "C.UTF-8",
   };
+  if (process.platform === "win32") {
+    try {
+      // Required by Windows CPython for CRT DLL resolution & CryptGenRandom initialization.
+      env["SystemRoot"] = windowsSystemRoot();
+    } catch {
+      // Ignore if SystemRoot is absent/invalid; child fails closed.
+    }
+  }
+  return env;
 }
 
 /**

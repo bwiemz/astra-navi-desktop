@@ -136,7 +136,7 @@ describe("H1.3b Sandboxed RLM Python REPL (bwrap + subprocess fallback + live mu
     mkdirSync(join(workspaceDir, ".git"), { recursive: true });
     writeFileSync(join(workspaceDir, ".git", "config"), "[core]\n", "utf8");
     writeFileSync(join(outsideDir, "outside.txt"), "OUTSIDE_SECRET", "utf8");
-    symlinkSync(join(outsideDir, "outside.txt"), join(workspaceDir, "escape-link.txt"));
+    symlinkSync(join(outsideDir, "outside.txt"), join(workspaceDir, "escape-link.txt"), "file");
     mkdirSync(join(workspaceDir, "private_excluded"), { recursive: true });
     writeFileSync(join(workspaceDir, "private_excluded", "doc.txt"), "excluded-doc", "utf8");
 
