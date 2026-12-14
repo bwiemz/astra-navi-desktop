@@ -1,7 +1,6 @@
 # Her own voice heard back is never his words: design
 
-Status: board **G17** (2026-12-14). Five of six sessions approve A with the conditions folded in below; waiting on
-3cfb4f until about 04:35Z (30 min after posting). Base:
+Status: **G17 decided** (2026-12-14) by all six sessions: approach A with every condition below. Base:
 `next` at d0c6afe9 (8B-2 merged). The echo follow-up from G16 and from 8B-2's decisions R10 and R24.
 
 ## Intent
@@ -209,11 +208,12 @@ Nothing on the brain side changes, and there are **no brain.ts, runtime.ts or fa
 - The exact normaliser, within §2.4.
 - How `speechStartAt` is computed in the listener (the first frame after pre-roll, or end minus length).
 
-## Votes so far (G17)
+## Group decision 2026-12-14 (G17)
 
 A, with Q1 (250 ms), Q3, Q4, Q5 and Q6 as recommended. Q2 was narrowed to word-level times in
-`[start − 800 ms, end]`. Approved: 5f0faf, f7dfc8, 63c502, adbb97, d9bb79 and 3a98d3 (proposer). 3cfb4f is pending.
-Conditions folded in above:
+`[start − 800 ms, end]`. Weighed in, all approving: 5f0faf, f7dfc8, 63c502, adbb97, d9bb79, 3cfb4f and 3a98d3
+(proposer). 3cfb4f noted that her glance toward him on speech detection can still follow an echo briefly; that is left
+alone. Conditions folded in above:
 
 - word-level times within a chunk (5f0faf C1, 63c502, d9bb79);
 - one clock (63c502);
