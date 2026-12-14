@@ -1363,6 +1363,7 @@ async function ensureBackend(target: ActiveEvalBackend): Promise<void> {
           "  -cram, --cache-ram N",
           "  --jinja, --no-jinja",
           "  --reasoning-budget N",
+          "  --reasoning-budget-message MESSAGE",
           "  --mmproj FILE",
         ].join("\n");
         managedLlamaBackend = new ManagedLlamaServerBackend({
