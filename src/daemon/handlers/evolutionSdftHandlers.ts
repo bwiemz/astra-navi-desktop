@@ -1,0 +1,860 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../../core/a2aTransport.ts";
+import { capturePersonaVoiceSnapshot } from "../../core/autobiographicalMemory.ts";
+import type { CalmProactivityFabricHandle } from "../../core/calmProactivityFabric.ts";
+import type { ConfigStore } from "../../core/config.ts";
+import { writeFileDurably } from "../../core/durableFile.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import type { LocalEngine } from "../../core/engine.ts";
+import type { Fleet } from "../../core/fleet.ts";
+import type { GameWatch } from "../../core/gameWatch.ts";
+import type { MemoryStore } from "../../core/memory.ts";
+import type { MemoryDreamer } from "../../core/memoryDreamer.ts";
+import { exportMemoryBundle } from "../../core/memoryExport.ts";
+import type { MissionInboxStore } from "../../core/missionInbox.ts";
+import type { DurableMission, MissionStep, StepVerdict } from "../../core/missionPlan.ts";
+import type { OsContextEventBus } from "../../core/osEventBus.ts";
+import { stationDir } from "../../core/paths.ts";
+import type { PlatformAdapter } from "../../core/platform/adapter.ts";
+import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
+import { sealLegacyStationFiles } from "../../core/station.ts";
+import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
+import {
+  buildSdftTrainArgs,
+  canRunOvernightSdft,
+  hashAdapterFile,
+  type SdftEpochManager,
+  type SdftGateDecision,
+  type SignedNeuralEpochManifest,
+} from "../../core/sdftEpochManager.ts";
+import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
+import {
+  PostMissionSkillDistiller,
+  SkillEvolutionAdmissionController,
+} from "../../core/skillEvolution.ts";
+import type {
+  SleepTimeDistillerFn,
+  SleepTimeDistillerRawOutput,
+} from "../../core/sleepTimeDreaming.ts";
+import type { TraceKeeper } from "../../core/trace.ts";
+import { extractSdftData, type SdftExample } from "../../core/trainingExport.ts";
+import { createSkillEvolutionTurnHook, type TurnHook } from "../../core/turnHooks.ts";
+import type { DaemonRpcHandler } from "../ipcServer.ts";
+
+const execFileAsync = promisify(execFile);
+
+const SLEEP_TIME_DISTILL_SYSTEM_PROMPT =
+  "You distill strictly grounded user facts, preferences, and verified troubleshooting lessons from the owner's own local turns (English, Japanese, or Chinese). " +
+  'Return ONLY strict JSON matching {"triples":[{"field":"...","value":"...","kind":"fact|preference|profile","confidence":0.85}],"lessons":[{"topic":"...","problemSummary":"...","resolutionSteps":"...","confidence":0.85}]}. ' +
+  "Never invent information not explicitly present in the provided turns. If nothing clear is present, return {\"triples\":[],\"lessons\":[]}.";
+
+export interface SdftOvernightWindowProbe {
+  userIdleMinutes?: number;
+  onAcPower?: boolean;
+  gameActive?: boolean;
+  conversationActive?: boolean;
+  gpuTempC?: number | null;
+  gpuBusyPercent?: number | null;
+  totalVramGb?: number;
+}
+
+export interface SdftOvernightRunResult {
+  attempted: boolean;
+  ranTrainer: boolean;
+  gate: SdftGateDecision;
+  cleanSampleCount: number;
+  skippedTaintedCount: number;
+  activeEpochId: string | null;
+  activeAdapterPath: string | null;
+  detail: string;
+  checkedAt: string;
+}
+
+export interface SdftOvernightStatusSnapshot {
+  enabled: boolean;
+  running: boolean;
+  minSamples: number;
+  minIdleMinutes: number;
+  maxGpuTempC: number;
+  activeEpoch: SignedNeuralEpochManifest | null;
+  activeAdapterPath: string | null;
+  activeAdapterVerified: boolean;
+  epochCount: number;
+  epochs: readonly SignedNeuralEpochManifest[];
+  lastCheck: SdftOvernightRunResult | null;
+}
+
+export interface SdftOvernightTrainerExec {
+  (input: {
+    pythonPath: string;
+    args: string[];
+    datasetPath: string;
+    outDir: string;
+    samples: readonly SdftExample[];
+  }): Promise<{ ok: boolean; detail: string }>;
+}
+
+export interface EvolutionSdftHandlerDeps {
+  dataPath: string;
+  appRoot: string;
+  config: ConfigStore;
+  getEncryptedStore: () => EncryptedStore | null;
+  getCompiledSkills: () => CompiledSkillStore | null;
+  getSdftEpochManager: () => SdftEpochManager;
+  getEngine: () => LocalEngine | null;
+  getGameWatch: () => GameWatch | null;
+  getOsEventBus: () => OsContextEventBus | null;
+  getPlatformAdapter: () => PlatformAdapter | null;
+  getResourceGovernor: () => ResourceGovernor | null;
+  getTraces: () => TraceKeeper;
+  getMemoryDreamer: () => MemoryDreamer | null;
+  getCalmFabric?: () => CalmProactivityFabricHandle | null;
+  getMemoryStore?: () => MemoryStore | null;
+  getScratchDir: () => string | null;
+  getSystemPrompt: () => string;
+  isLocked: () => boolean;
+  isConversationActive: () => boolean;
+  probeOvernightWindow?: () => Promise<SdftOvernightWindowProbe>;
+  trainerExec?: SdftOvernightTrainerExec;
+  now?: () => Date;
+}
+
+export interface EvolutionSdftController {
+  /** Initializes/loads the shared sealed SkillEvolution controller & distiller (zero boot writes). */
+  initSkillEvolution(): Promise<{
+    controller: SkillEvolutionAdmissionController | null;
+    distiller: PostMissionSkillDistiller | null;
+  }>;
+  getSkillEvolutionController(): SkillEvolutionAdmissionController | null;
+  getSkillDistiller(): PostMissionSkillDistiller | null;
+  getSdftEpochManager(): SdftEpochManager;
+  /** Creates the `TurnHookPipeline` hook feeding clean owner tool turns into `PostMissionSkillDistiller`. */
+  createSkillTurnHook(): TurnHook;
+  /** Creates a strictly local-only `SleepTimeDistillerFn` backed by `engine.sideQuestion`. */
+  createLocalSleepTimeDistiller(): SleepTimeDistillerFn;
+  /** Evaluates overnight SDFT gates & runs opt-in SDFT training when all safety/hardware checks pass. */
+  maybeRunOvernightSdft(options?: { forceCheck?: boolean }): Promise<SdftOvernightRunResult>;
+  /** Returns the verified, Ed25519-signed, SHA-256-checked active LoRA path (or null fail-closed). */
+  getActiveVerifiedLoraPath(): Promise<string | null>;
+  /** Returns combined opt-in SDFT overnight configuration, gate status, and signed epoch history. */
+  getSdftOvernightStatus(): Promise<SdftOvernightStatusSnapshot>;
+  /** Clears cached references cleanly on daemon stop / vault lock. */
+  reset(): void;
+  buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Malformed model JSON fails closed.
+  }
+  return null;
+}
+
+export function createEvolutionSdftController(
+  deps: EvolutionSdftHandlerDeps,
+): EvolutionSdftController {
+  const now = deps.now ?? (() => new Date());
+  let skillController: SkillEvolutionAdmissionController | null = null;
+  let skillDistiller: PostMissionSkillDistiller | null = null;
+  let skillStoreRef: CompiledSkillStore | null = null;
+  let skillEncRef: EncryptedStore | null = null;
+  let sdftRunning = false;
+  let lastSdftCheck: SdftOvernightRunResult | null = null;
+
+  function ensureSkillEvolutionInstances(): {
+    controller: SkillEvolutionAdmissionController | null;
+    distiller: PostMissionSkillDistiller | null;
+  } {
+    const store = deps.getCompiledSkills();
+    if (!store) return { controller: null, distiller: null };
+    const enc = deps.getEncryptedStore();
+    if (!skillController || skillStoreRef !== store || skillEncRef !== enc) {
+      skillStoreRef = store;
+      skillEncRef = enc;
+      skillController = new SkillEvolutionAdmissionController({
+        store,
+        ledgerPath: join(deps.dataPath, "skill-evolution-ledger.json"),
+        signingKeyPath: join(deps.dataPath, "skill-evolution-signing-key.json"),
+        ...(enc ? { encryptedStore: enc } : {}),
+        now,
+      });
+      skillDistiller = new PostMissionSkillDistiller({
+        store,
+        controller: skillController,
+        now,
+      });
+    }
+    return { controller: skillController, distiller: skillDistiller };
+  }
+
+  async function initSkillEvolution(): Promise<{
+    controller: SkillEvolutionAdmissionController | null;
+    distiller: PostMissionSkillDistiller | null;
+  }> {
+    const instances = ensureSkillEvolutionInstances();
+    if (instances.controller) {
+      await instances.controller.load();
+    }
+    return instances;
+  }
+
+  function createSkillTurnHook(): TurnHook {
+    const lazyDistillerProxy = {
+      observeTrajectory: (...args: Parameters<PostMissionSkillDistiller["observeTrajectory"]>) => {
+        const distiller = ensureSkillEvolutionInstances().distiller;
+        if (!distiller) {
+          return Promise.resolve({
+            recorded: false,
+            synthesized: false,
+            admitted: false,
+            reason: "CompiledSkillStore is unavailable.",
+          });
+        }
+        return distiller.observeTrajectory(...args);
+      },
+    } as PostMissionSkillDistiller;
+
+    return createSkillEvolutionTurnHook(lazyDistillerProxy, {
+      isEnabled: () =>
+        !deps.config.value.handsOff &&
+        !deps.isLocked() &&
+        deps.getCompiledSkills() !== null,
+      now,
+    });
+  }
+
+  function createLocalSleepTimeDistiller(): SleepTimeDistillerFn {
+    return async (cleanTurns): Promise<SleepTimeDistillerRawOutput | null> => {
+      if (cleanTurns.length === 0) return null;
+      if (deps.config.value.handsOff || deps.isLocked()) return null;
+      const engine = deps.getEngine();
+      if (!engine || !engine.isLoaded()) return null;
+      const locality = engine.effectiveLocality();
+      if (locality.leavesMachine || !engine.isLocalModelLoaded()) return null;
+
+      const body = cleanTurns
+        .slice(-6)
+        .map(
+          (t, i) =>
+            `[Turn ${i + 1} | ${t.language} | ${t.at}]\nUser: ${t.said.slice(0, 320)}\nAssistant: ${t.reply.slice(0, 320)}`,
+        )
+        .join("\n\n");
+
+      try {
+        const raw = await engine.sideQuestion(SLEEP_TIME_DISTILL_SYSTEM_PROMPT, body);
+        if (!raw) return null;
+        const parsed = parseJsonObjectFromText(raw);
+        if (!parsed) return null;
+        const triplesRaw = Array.isArray(parsed["triples"]) ? parsed["triples"] : [];
+        const lessonsRaw = Array.isArray(parsed["lessons"]) ? parsed["lessons"] : [];
+        const triples: NonNullable<SleepTimeDistillerRawOutput["triples"]> = [];
+        for (const item of triplesRaw.slice(0, 8)) {
+          if (typeof item !== "object" || item === null) continue;
+          const rec = item as Record<string, unknown>;
+          if (typeof rec["field"] !== "string" || typeof rec["value"] !== "string") continue;
+          const kind =
+            rec["kind"] === "fact" || rec["kind"] === "preference" || rec["kind"] === "profile"
+              ? rec["kind"]
+              : undefined;
+          const confidence =
+            typeof rec["confidence"] === "number" && Number.isFinite(rec["confidence"])
+              ? rec["confidence"]
+              : undefined;
+          triples.push({
+            field: rec["field"],
+            value: rec["value"],
+            ...(kind ? { kind } : {}),
+            ...(confidence !== undefined ? { confidence } : {}),
+          });
+        }
+        const lessons: NonNullable<SleepTimeDistillerRawOutput["lessons"]> = [];
+        for (const item of lessonsRaw.slice(0, 6)) {
+          if (typeof item !== "object" || item === null) continue;
+          const rec = item as Record<string, unknown>;
+          if (
+            typeof rec["topic"] !== "string" ||
+            typeof rec["problemSummary"] !== "string" ||
+            typeof rec["resolutionSteps"] !== "string"
+          ) {
+            continue;
+          }
+          const confidence =
+            typeof rec["confidence"] === "number" && Number.isFinite(rec["confidence"])
+              ? rec["confidence"]
+              : undefined;
+          lessons.push({
+            topic: rec["topic"],
+            problemSummary: rec["problemSummary"],
+            resolutionSteps: rec["resolutionSteps"],
+            ...(confidence !== undefined ? { confidence } : {}),
+          });
+        }
+        return { triples, lessons };
+      } catch {
+        return null;
+      }
+    };
+  }
+
+  async function getActiveVerifiedLoraPath(): Promise<string | null> {
+    if (deps.isLocked() || deps.config.value.handsOff) return null;
+    try {
+      const mgr = deps.getSdftEpochManager();
+      const active = await mgr.getActiveEpoch();
+      if (!active || !active.adapterPath || !existsSync(active.adapterPath)) return null;
+      const digest = await hashAdapterFile(active.adapterPath);
+      if (digest !== active.adapterSha256) return null;
+      return active.adapterPath;
+    } catch {
+      return null;
+    }
+  }
+
+  async function collectOvernightWindowState(): Promise<{
+    userIdleMinutes: number;
+    onAcPower: boolean;
+    gameActive: boolean;
+    conversationActive: boolean;
+    gpuTempC: number | null;
+    gpuBusyPercent: number | null;
+    totalVramGb: number;
+  }> {
+    const probe = deps.probeOvernightWindow ? await deps.probeOvernightWindow() : {};
+    const busSnap = deps.getOsEventBus()?.current();
+    const idleMinutes =
+      probe.userIdleMinutes ?? (busSnap ? Math.floor((busSnap.idleSeconds ?? 0) / 60) : 0);
+    const gameActive =
+      probe.gameActive ?? (deps.getGameWatch()?.current()?.game ?? null) !== null;
+    const conversationActive = probe.conversationActive ?? deps.isConversationActive();
+    let totalVramGb = probe.totalVramGb ?? 0;
+    let gpuBusyPercent: number | null = probe.gpuBusyPercent ?? null;
+    const gpuTempC: number | null = probe.gpuTempC ?? null;
+
+    if (totalVramGb <= 0) {
+      const govSnap = deps.getResourceGovernor()?.getSnapshot();
+      if (govSnap && govSnap.totalVramBytes > 0) {
+        totalVramGb = govSnap.totalVramBytes / GIB;
+      } else {
+        const known = deps.getEngine()?.knownTotalVramBytes() ?? null;
+        if (known && known > 0) totalVramGb = known / GIB;
+      }
+    }
+    if (gpuBusyPercent === null) {
+      const vramStatus = await deps
+        .getPlatformAdapter()
+        ?.gameDetector.gpuVramStatus?.()
+        .catch(() => null);
+      if (vramStatus && typeof vramStatus.utilizationPercent === "number") {
+        gpuBusyPercent = vramStatus.utilizationPercent;
+      }
+      if (totalVramGb <= 0 && vramStatus && vramStatus.totalBytes > 0) {
+        totalVramGb = vramStatus.totalBytes / GIB;
+      }
+    }
+
+    return {
+      userIdleMinutes: idleMinutes,
+      onAcPower: probe.onAcPower ?? true,
+      gameActive,
+      conversationActive,
+      gpuTempC,
+      gpuBusyPercent,
+      totalVramGb,
+    };
+  }
+
+  async function maybeRunOvernightSdft(
+    options: { forceCheck?: boolean } = {},
+  ): Promise<SdftOvernightRunResult> {
+    const checkedAt = now().toISOString();
+    const cfg = deps.config.value.sdft;
+    if (deps.isLocked()) {
+      const gate = canRunOvernightSdft({
+        enabled: cfg.enabled === true,
+        handsOff: true,
+        userAway: false,
+        gameActive: false,
+        onAcPower: true,
+        totalVramGb: 0,
+        taintCleanSampleCount: 0,
+        minSamples: cfg.minSamples,
+      });
+      return {
+        attempted: false,
+        ranTrainer: false,
+        gate,
+        cleanSampleCount: 0,
+        skippedTaintedCount: 0,
+        activeEpochId: null,
+        activeAdapterPath: null,
+        detail: "Refused overnight SDFT: encrypted storage or screen is locked.",
+        checkedAt,
+      };
+    }
+
+    if (!cfg.enabled && !options.forceCheck) {
+      const gate = canRunOvernightSdft({
+        enabled: false,
+        userAway: false,
+        gameActive: false,
+        onAcPower: true,
+        totalVramGb: 0,
+        taintCleanSampleCount: 0,
+        minSamples: cfg.minSamples,
+      });
+      return {
+        attempted: false,
+        ranTrainer: false,
+        gate,
+        cleanSampleCount: 0,
+        skippedTaintedCount: 0,
+        activeEpochId: null,
+        activeAdapterPath: null,
+        detail: gate.reason,
+        checkedAt,
+      };
+    }
+
+    if (sdftRunning) {
+      return (
+        lastSdftCheck ?? {
+          attempted: false,
+          ranTrainer: false,
+          gate: {
+            allowed: false,
+            reason: "An overnight SDFT check is already running.",
+            failedChecks: ["already running"],
+          },
+          cleanSampleCount: 0,
+          skippedTaintedCount: 0,
+          activeEpochId: null,
+          activeAdapterPath: null,
+          detail: "An overnight SDFT check is already running.",
+          checkedAt,
+        }
+      );
+    }
+
+    sdftRunning = true;
+    try {
+      const engine = deps.getEngine();
+      const leavesMachine = engine ? engine.effectiveLocality().leavesMachine : false;
+      const win = await collectOvernightWindowState();
+      const traces = deps.getTraces().list();
+      const extracted = extractSdftData(traces, {
+        from: "daemon-overnight-sdft",
+        systemPrompt: deps.getSystemPrompt(),
+        strictExternalToolBan: true,
+      });
+
+      const gate = canRunOvernightSdft({
+        enabled: cfg.enabled === true,
+        localOnly: !leavesMachine,
+        inferenceLocalityLeavesMachine: leavesMachine,
+        handsOff: deps.config.value.handsOff === true || deps.isLocked(),
+        userAway: win.userIdleMinutes >= cfg.minIdleMinutes,
+        gameActive: win.gameActive,
+        conversationActive: win.conversationActive,
+        onAcPower: win.onAcPower,
+        totalVramGb: win.totalVramGb,
+        gpuTempC: win.gpuTempC,
+        gpuBusyPercent: win.gpuBusyPercent,
+        taintCleanSampleCount: extracted.examples.length,
+        minSamples: cfg.minSamples,
+      });
+      if (
+        typeof win.gpuTempC === "number" &&
+        Number.isFinite(win.gpuTempC) &&
+        win.gpuTempC > cfg.maxGpuTempC
+      ) {
+        const msg = `GPU temperature ${win.gpuTempC}°C exceeds configured ${cfg.maxGpuTempC}°C cap`;
+        if (!gate.failedChecks.some((c) => c.includes("GPU temperature"))) {
+          gate.failedChecks.push(msg);
+          gate.allowed = false;
+          gate.reason = `Refused overnight SDFT: ${gate.failedChecks.join("; ")}.`;
+        }
+      }
+
+      const activeAdapterPath = await getActiveVerifiedLoraPath();
+      let activeEpochId: string | null = null;
+      try {
+        activeEpochId = (await deps.getSdftEpochManager().getActiveEpoch())?.epochId ?? null;
+      } catch {
+        activeEpochId = null;
+      }
+
+      if (!gate.allowed) {
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: false,
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath,
+          detail: gate.reason,
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      }
+
+      // Write ephemeral SDFT dataset strictly inside scratch (NEVER dataDir -> zero-plaintext invariant).
+      const scratchRoot = deps.getScratchDir();
+      if (!scratchRoot) {
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: false,
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath,
+          detail: "Scratch directory unavailable for ephemeral SDFT dataset export.",
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      }
+
+      const scriptPath = cfg.trainerScriptPath.trim() || join(deps.appRoot, "train", "lora.py");
+      const pythonPath = cfg.pythonPath.trim() || (process.platform === "win32" ? "python" : "python3");
+      const baseModelDir = deps.config.value.inference.managedLlamaServer?.modelPath?.trim() ?? "";
+
+      if (!deps.trainerExec && (!existsSync(scriptPath) || !baseModelDir || !existsSync(baseModelDir))) {
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: false,
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath,
+          detail:
+            "All overnight SDFT gates passed; waiting for local base model directory & train/lora.py configuration.",
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      }
+
+      const runDir = join(scratchRoot, `sdft-run-${Date.now()}`);
+      const datasetPath = join(runDir, "sdft-clean.jsonl");
+      const outDir = join(runDir, "adapter-out");
+      await mkdir(outDir, { recursive: true, mode: 0o700 });
+      try {
+        const jsonl = extracted.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
+        await writeFileDurably(datasetPath, jsonl);
+        const args = buildSdftTrainArgs({
+          scriptPath,
+          baseModelDir: baseModelDir || runDir,
+          datasetPath,
+          outDir,
+          totalVramGb: win.totalVramGb,
+        });
+        let execResult: { ok: boolean; detail: string };
+        if (deps.trainerExec) {
+          execResult = await deps.trainerExec({
+            pythonPath,
+            args,
+            datasetPath,
+            outDir,
+            samples: extracted.examples,
+          });
+        } else {
+          await execFileAsync(pythonPath, args, { timeout: 60 * 60_000, maxBuffer: 4 * 1024 * 1024 });
+          execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
+        }
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: execResult.ok,
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath: await getActiveVerifiedLoraPath(),
+          detail: execResult.detail,
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      } finally {
+        await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    } finally {
+      sdftRunning = false;
+    }
+  }
+
+  async function getSdftOvernightStatus(): Promise<SdftOvernightStatusSnapshot> {
+    const cfg = deps.config.value.sdft;
+    if (deps.isLocked()) {
+      return {
+        enabled: cfg.enabled === true,
+        running: sdftRunning,
+        minSamples: cfg.minSamples,
+        minIdleMinutes: cfg.minIdleMinutes,
+        maxGpuTempC: cfg.maxGpuTempC,
+        activeEpoch: null,
+        activeAdapterPath: null,
+        activeAdapterVerified: false,
+        epochCount: 0,
+        epochs: [],
+        lastCheck: lastSdftCheck,
+      };
+    }
+    try {
+      const mgr = deps.getSdftEpochManager();
+      const [activeEpoch, epochs, verifiedPath] = await Promise.all([
+        mgr.getActiveEpoch(),
+        mgr.listEpochs(),
+        getActiveVerifiedLoraPath(),
+      ]);
+      return {
+        enabled: cfg.enabled === true,
+        running: sdftRunning,
+        minSamples: cfg.minSamples,
+        minIdleMinutes: cfg.minIdleMinutes,
+        maxGpuTempC: cfg.maxGpuTempC,
+        activeEpoch,
+        activeAdapterPath: verifiedPath,
+        activeAdapterVerified: verifiedPath !== null,
+        epochCount: epochs.length,
+        epochs,
+        lastCheck: lastSdftCheck,
+      };
+    } catch {
+      return {
+        enabled: cfg.enabled === true,
+        running: sdftRunning,
+        minSamples: cfg.minSamples,
+        minIdleMinutes: cfg.minIdleMinutes,
+        maxGpuTempC: cfg.maxGpuTempC,
+        activeEpoch: null,
+        activeAdapterPath: null,
+        activeAdapterVerified: false,
+        epochCount: 0,
+        epochs: [],
+        lastCheck: lastSdftCheck,
+      };
+    }
+  }
+
+  function reset(): void {
+    skillController = null;
+    skillDistiller = null;
+    skillStoreRef = null;
+    skillEncRef = null;
+    sdftRunning = false;
+  }
+
+  function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
+    return {
+      "sdft.overnightStatus": async () => await getSdftOvernightStatus(),
+      "sdft.runOvernight": async (params) =>
+        await maybeRunOvernightSdft({ forceCheck: params["forceCheck"] === true }),
+      "sdft.activeLoraPath": async () => ({
+        adapterPath: await getActiveVerifiedLoraPath(),
+      }),
+      "skill.evolution.resume": () => {
+        if (deps.isLocked()) {
+          throw new Error("Encrypted storage is locked; cannot resume skill auto-synthesis.");
+        }
+        const ctrl = ensureSkillEvolutionInstances().controller;
+        if (!ctrl) {
+          throw new Error("Skill evolution admission controller is not initialized.");
+        }
+        ctrl.resumeAutoSynthesis();
+        return { ok: true, controller: ctrl.status() };
+      },
+      "proactivity.innerThoughts.status": (params) => {
+        if (deps.isLocked()) {
+          return { available: false, thoughts: [] };
+        }
+        const fabric = deps.getCalmFabric?.() ?? null;
+        if (!fabric) {
+          return { available: false, thoughts: [] };
+        }
+        const rawLimit = params["limit"];
+        const limit =
+          typeof rawLimit === "number" && Number.isFinite(rawLimit)
+            ? Math.max(1, Math.min(50, Math.trunc(rawLimit)))
+            : 15;
+        const thoughts = fabric.listInnerThoughts(limit).map((t) => ({
+          id: t.id,
+          category: t.category,
+          level: t.level,
+          channel: t.channel,
+          status: t.status,
+          rationale: t.rationale,
+          createdAtMs: t.createdAtMs,
+        }));
+        return { available: true, thoughts };
+      },
+      "memory.personaSnapshot.capture": () => {
+        if (deps.isLocked()) {
+          throw new Error("Encrypted storage is locked; cannot capture persona snapshot.");
+        }
+        const cfg = deps.config.value;
+        const snapshot = capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          pinned: true,
+        });
+        return { snapshot };
+      },
+      "memory.autobiographical.export": async () => {
+        if (deps.isLocked()) {
+          throw new Error("Encrypted storage is locked; cannot export autobiographical memory.");
+        }
+        const memStore = deps.getMemoryStore?.() ?? null;
+        if (!memStore) {
+          throw new Error("Memory store is not initialized in this daemon.");
+        }
+        const cfg = deps.config.value;
+        const persona = capturePersonaVoiceSnapshot({
+          character: cfg.character,
+          voice: {
+            engine: cfg.voice.engine,
+            voiceDesign: cfg.voice.design,
+            speed: cfg.voice.speed,
+          },
+          language: cfg.language,
+          pinned: true,
+        });
+        return await exportMemoryBundle({
+          dataDir: deps.dataPath,
+          format: "jsonld",
+          memoryStore: memStore,
+          encryptedStore: deps.getEncryptedStore() ?? undefined,
+          includeAutobiographicalLayers: true,
+          personaVoiceSnapshot: persona,
+        });
+      },
+    };
+  }
+
+  return {
+    initSkillEvolution,
+    getSkillEvolutionController: () => ensureSkillEvolutionInstances().controller,
+    getSkillDistiller: () => ensureSkillEvolutionInstances().distiller,
+    getSdftEpochManager: () => deps.getSdftEpochManager(),
+    createSkillTurnHook,
+    createLocalSleepTimeDistiller,
+    maybeRunOvernightSdft,
+    getActiveVerifiedLoraPath,
+    getSdftOvernightStatus,
+    reset,
+    buildRpcHandlers,
+  };
+}
+
+/** Seals legacy plaintext workflow, station, SSH fleet, and A2A replay nonce files on daemon startup. */
+export async function sealLegacyKeysAndState(
+  dataPath: string,
+  enc: EncryptedStore,
+  fleet: Fleet,
+): Promise<void> {
+  const steps: [string, () => Promise<void> | void][] = [
+    ["The recorded workflows", () => sealLegacyWorkflowFiles(dataPath, enc)],
+    ["The station's files", () => sealLegacyStationFiles(stationDir(dataPath), enc)],
+    ["Her SSH keys", () => fleet.sealLegacy()],
+    ["The A2A replay nonces", () => void readSealedNoncesSync(enc, join(dataPath, LEGACY_NONCES_FILE))],
+  ];
+  for (const [what, step] of steps) {
+    try {
+      await step();
+    } catch (error) {
+      console.warn(
+        `[daemon] ${what} an older version left readable could not be sealed:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+}
+
+/** Mirrors pending bounded (<= 2) hybrid recovery proposals into `MissionInboxStore` with fail-closed `pcOnly` gating. */
+export function mirrorPendingMissionRecoveryToInbox(
+  mission: DurableMission,
+  inbox: MissionInboxStore | null,
+  judgeStep: (step: MissionStep) => Promise<StepVerdict>,
+): void {
+  if (mission.state !== "blocked" || !inbox) return;
+  for (const step of mission.steps) {
+    const pending = step.pendingRecovery;
+    if (!pending || pending.status !== "pending") continue;
+    const proposedKind = pending.proposed.kind;
+    const proposedToolName = pending.proposed.toolCall?.tool ?? proposedKind;
+    const candidate: MissionStep = {
+      ...structuredClone(step),
+      kind: pending.proposed.kind,
+      command: pending.proposed.command,
+      ...(pending.proposed.toolCall ? { toolCall: structuredClone(pending.proposed.toolCall) } : {}),
+      state: "waiting",
+      tried: 0,
+      approved: null,
+      finishedAt: null,
+    };
+    if (!pending.proposed.toolCall) {
+      delete candidate.toolCall;
+    }
+    const rawSummary = (pending.rationale || pending.diff || "").trim();
+    const proposedStepTitle =
+      rawSummary && rawSummary.toLowerCase() !== step.title.trim().toLowerCase()
+        ? rawSummary.slice(0, 120)
+        : `Revised: ${step.title}`.slice(0, 120);
+    void (async () => {
+      let verdictSensitive: boolean;
+      try {
+        const verdict = await judgeStep(candidate);
+        verdictSensitive =
+          verdict.decision === "refuse" ||
+          (verdict.decision === "ask" && verdict.sensitive === true);
+      } catch {
+        verdictSensitive = true;
+      }
+      const isSensitiveStep =
+        verdictSensitive ||
+        proposedKind === "operate" ||
+        proposedKind === "mcp" ||
+        (proposedKind === "browser" && proposedToolName.toLowerCase() !== "read");
+      const isPcOnly = !mission.pinnedToDevices || isSensitiveStep;
+      await inbox.proposeHybridRecovery({
+        proposalId: pending.id,
+        missionId: mission.id,
+        missionTitle: mission.title,
+        stepNumber: pending.stepIndex + 1,
+        totalSteps: mission.steps.length,
+        failedStepTitle: step.title,
+        failureReason: pending.failureReason,
+        proposedStepTitle,
+        proposedToolName,
+        proposedCommandPreview: pending.proposed.command,
+        recoveryAttempt: pending.attempt,
+        maxAttempts: 2,
+        sensitive: isSensitiveStep,
+        pcOnly: isPcOnly,
+        createdAt: pending.createdAt,
+      });
+    })().catch(() => undefined);
+  }
+}

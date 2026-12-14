@@ -203,9 +203,34 @@ export const SettingsPatchSchema = z
       .object({
         provider: z.enum(["local", "openai-compatible"]),
         preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS),
+        localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]),
         baseUrl: z.string().max(300),
         model: z.string().max(200),
         apiKey: z.string().max(400),
+      })
+      .partial()
+      .strict(),
+    voiceStreamingCascade: z.boolean(),
+    voiceOmniAudioEar: z.boolean(),
+    voiceTalkerReasoner: z.boolean(),
+    stageOculesicsGaze: z.boolean(),
+    stageNeuralFaceGesture: z.boolean(),
+    strictVerifiedMode: z
+      .object({
+        enabled: z.boolean(),
+        conformalAlpha: z.number().min(0.01).max(0.5),
+        enableHiddenStateProbe: z.boolean(),
+        calibrationPath: z.string().max(400),
+        hiddenStateProbeUrl: z.string().max(240),
+      })
+      .partial()
+      .strict(),
+    sdft: z
+      .object({
+        enabled: z.boolean(),
+        minSamples: z.number().int().min(10).max(5000),
+        minIdleMinutes: z.number().int().min(5).max(720),
+        maxGpuTempC: z.number().int().min(40).max(95),
       })
       .partial()
       .strict(),
@@ -353,7 +378,9 @@ export const SettingsPatchSchema = z
         enabled: z.boolean().optional(),
         userConsented: z.boolean().optional(),
         mode: z.enum(["off", "local-gpu", "lan-pinned", "local_gpu", "pinned_lan_https"]).optional(),
-        engine: z.enum(["qwen3-tts", "kokoro-gpu", "openai-audio-wav"]).optional(),
+        engine: z
+          .enum(["qwen3-tts", "kokoro-gpu", "chatterbox-turbo", "openai-audio-wav"])
+          .optional(),
         endpointUrl: z.string().max(400).optional(),
         pinnedCertSha256: z.string().max(128).optional(),
         authToken: z.string().max(512).optional(),

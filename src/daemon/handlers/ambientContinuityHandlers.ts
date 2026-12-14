@@ -19,6 +19,8 @@ import type { Config } from "../../core/config.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { Reach } from "../../core/reach.ts";
+import type { SharedAttentionGazeSignal, SharedAttentionGazeTargetKind } from "../../shared/ipc.ts";
+import type { SharedAttentionState } from "../../shared/sharedAttention.ts";
 import {
   AsyncLongBuildTracker,
   type AsyncLongBuildTrackerOptions,
@@ -532,3 +534,37 @@ export function createAmbientContinuityController(
 }
 
 export type { WatchPresenceState };
+
+/**
+ * Pure geometry-and-enum-only projection from `SharedAttentionState` to a
+ * `SharedAttentionGazeSignal` (`H1.4c`). Strips all window titles, URLs, file paths,
+ * and app names so the 60 FPS stage oculesics controller receives strictly safe geometry.
+ */
+export function deriveSharedAttentionGazeSignal(
+  state: SharedAttentionState | null | undefined,
+  options: {
+    handsOff?: boolean;
+    locked?: boolean;
+    direction?: { dx: number; dy: number } | null;
+  } = {},
+): SharedAttentionGazeSignal {
+  if (options.handsOff === true || options.locked === true || !state?.current) {
+    return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+  }
+  const current = state.current;
+  let targetKind: SharedAttentionGazeTargetKind = "active_window";
+  if (current.kind === "ide_selection" || current.kind === "ide_file") {
+    targetKind = "text_caret";
+  }
+  const clamp = (n: number): number =>
+    Number.isFinite(n) ? Math.max(-1, Math.min(1, n)) : 0;
+  const dx = options.direction ? clamp(options.direction.dx) : -0.35;
+  const dy = options.direction ? clamp(options.direction.dy) : 0.08;
+  return {
+    targetKind,
+    dx,
+    dy,
+    confidence: current.pinned ? 0.95 : 0.78,
+    holdSec: current.pinned ? 1.8 : 1.2,
+  };
+}

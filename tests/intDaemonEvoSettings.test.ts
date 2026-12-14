@@ -1,0 +1,712 @@
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PeripheralCueSignal, SharedAttentionGazeSignal } from "../src/shared/ipc.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
+import {
+  SKILL_EVOLUTION_LEDGER_SEALED_FILE,
+  SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE,
+} from "../src/core/skillEvolution.ts";
+import type { CompiledSkill } from "../src/core/skillCompiler.ts";
+import {
+  SDFT_EPOCHS_SEALED_FILE,
+  SDFT_SIGNING_KEY_SEALED_FILE,
+  type SdftCanaryScores,
+} from "../src/core/sdftEpochManager.ts";
+import { formatQwenSdft } from "../src/core/trainingExport.ts";
+import { createDaemonGuiStateObserver } from "../src/core/workflowRunner.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+
+const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+
+vi.mock("electron", () => ({
+  ipcMain: {
+    handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+      ipcHandlers.set(channel, fn);
+    },
+    on: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+      ipcHandlers.set(channel, fn);
+    },
+  },
+}));
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  ipcHandlers.clear();
+  while (cleanups.length > 0) {
+    await cleanups
+      .pop()?.()
+      .catch(() => undefined);
+  }
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function must<T>(value: T | null | undefined, label: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
+function sampleSkill(id: string, slug: string, filePath: string): CompiledSkill {
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    slug,
+    name: `Skill ${slug}`,
+    description: "Read-only local workspace verification skill.",
+    version: 1,
+    status: "proposed",
+    params: [],
+    verifiedRuns: 1,
+    requiredCapabilities: ["fs.read.workspace"],
+    steps: [
+      {
+        tool: "read_file",
+        argsTemplate: { path: filePath },
+        capability: "fs.read.workspace",
+      },
+    ],
+    sayings: ["check readme"],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    ratifiedAt: null,
+    driftReason: null,
+    provenanceClass: "owner_direct",
+  };
+}
+
+describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, HippoRAG, Vigil, SDFT, Peripheral Cues & Settings IPC)", () => {
+  it("persists SkillEvolution Ed25519 keypair + sealed ledger across real AstraDaemon restarts and rolls back cleanly", async () => {
+    const root = await makeTempDir("astra-int-skill-evo-");
+    const dataDir = join(root, "data");
+    const workspace = join(root, "ws");
+
+    const d1 = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "skill-evo-test-passphrase",
+    });
+    await d1.start();
+
+    const ctrl1 = must(d1.getEvolutionSdft().getSkillEvolutionController(), "ctrl1");
+    const distiller1 = d1.getEvolutionSdft().getSkillDistiller();
+    expect(distiller1).not.toBeNull();
+
+    // Cold boot must write zero skill-evolution files until an actual mutation happens (CLM-60).
+    expect(existsSync(join(dataDir, SKILL_EVOLUTION_LEDGER_SEALED_FILE))).toBe(false);
+    expect(existsSync(join(dataDir, SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE))).toBe(false);
+
+    // Admit gen #1 and evolve to gen #2 using hermetic dry-run harness.
+    const harness = {
+      cases: [
+        {
+          name: "smoke",
+          params: {},
+          policyContext: { workspace, home: root, privateDirs: [] },
+          simulateStep: async () => ({ ok: true, output: "ok", postConditionMet: true }),
+        },
+      ],
+    };
+    const skillV1 = sampleSkill("sk-evo-1", "check-readme", "README.md");
+    const admit1 = await ctrl1.admit({
+      skill: skillV1,
+      harness,
+      ownerConfirmed: true,
+      grantedCapabilities: ["fs.read.workspace"],
+      context: { readOutsideText: false, provenanceClass: "owner_direct", ownerConfirmed: true },
+    });
+    expect(admit1.ok).toBe(true);
+    expect(admit1.generation?.generation).toBe(1);
+
+    const skillV2: CompiledSkill = {
+      ...skillV1,
+      version: 2,
+      steps: [
+        {
+          tool: "read_file",
+          argsTemplate: { path: "package.json" },
+          capability: "fs.read.workspace",
+        },
+      ],
+    };
+    const admit2 = await ctrl1.admit({
+      skill: skillV2,
+      harness,
+      ownerConfirmed: true,
+      grantedCapabilities: ["fs.read.workspace"],
+      context: { readOutsideText: false, provenanceClass: "owner_direct", ownerConfirmed: true },
+    });
+    expect(admit2.ok).toBe(true);
+    expect(admit2.generation?.generation).toBe(2);
+
+    const fpBeforeRestart = ctrl1.status().publicKeyFingerprintSha256;
+    expect(existsSync(join(dataDir, SKILL_EVOLUTION_LEDGER_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(dataDir, SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(dataDir, "skill-evolution-ledger.json"))).toBe(false);
+    expect(existsSync(join(dataDir, "skill-evolution-signing-key.json"))).toBe(false);
+
+    // Verify TurnHookPipeline registered skill-evolution-distiller hook & rejects tainted turns.
+    const hooks = must(d1.getEngine()?.hooks(), "turnHooks");
+    expect(hooks.list()).toContain("skill-evolution-distiller");
+
+    await d1.stop();
+
+    // Restart a brand-new AstraDaemon on the SAME dataDir and verify Ed25519 keypair + rollback!
+    const d2 = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: workspace,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "skill-evo-test-passphrase",
+    });
+    await d2.start();
+    cleanups.push(() => d2.stop());
+
+    const ctrl2 = must(d2.getEvolutionSdft().getSkillEvolutionController(), "ctrl2");
+    expect(ctrl2.status().publicKeyFingerprintSha256).toBe(fpBeforeRestart);
+    expect(ctrl2.listGenerations("sk-evo-1").length).toBe(2);
+
+    // Rollback via real daemon RPC verifies Ed25519 signature persisted across restarts!
+    const rpcRollback = must(d2.getRegisteredRpcHandler("skill.evolution.rollback"), "rpcRollback");
+    const rolled = (await rpcRollback(
+      { skillId: "sk-evo-1", targetGeneration: 1 },
+      { emitEvent: () => undefined },
+    )) as { ok: boolean; toGeneration: number | null; restoredSkill?: CompiledSkill };
+    expect(rolled.ok).toBe(true);
+    expect(rolled.toGeneration).toBe(1);
+    expect(rolled.restoredSkill?.steps[0]?.argsTemplate["path"]).toBe("README.md");
+  }, 30_000);
+
+  it("anchors clean active episodes into HippoRAG-2 Passage PPR automatically in Recall without caller episodes param", async () => {
+    const root = await makeTempDir("astra-int-hippo-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "hippo-test-passphrase",
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const memory = must(daemon.getMemoryStore(), "memoryStore");
+    const episodic = must(daemon.getEpisodicGraph(), "episodicGraph");
+    const recall = must(daemon.getRecall(), "recall");
+
+    await memory.save({
+      kind: "fact",
+      text: "Project Helios uses Vulkan compute shaders for raymarching.",
+      subject: "project helios",
+      field: "renderer",
+      value: "vulkan compute shaders",
+      provenanceClass: "owner_direct",
+    });
+    episodic.recordEpisode({
+      kind: "contextual_event",
+      contextBucket: "coding:code",
+      activeApp: "code",
+      mode: "coding",
+      summary: "Debugged Project Helios raymarching pipeline in shader_pass.wgsl",
+      provenanceClass: "owner_direct",
+    });
+
+    // Call hybridSearch WITHOUT passing options.episodes — Recall must pull clean active episodes automatically!
+    const result = await recall.hybridSearch("Project Helios vulkan shaders", {
+      allowLexicalFallback: true,
+      limit: 5,
+    });
+    expect(result.abstained).toBe(false);
+    expect(result.results.length).toBeGreaterThan(0);
+    expect(result.channelsUsed).toContain("hipporag2_ppr");
+  }, 30_000);
+
+  it("wires live read-only observeGuiState into WorkflowRunner respecting Hands-Off, private apps, and ExclusionPolicy", async () => {
+    const root = await makeTempDir("astra-int-vigil-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "vigil-test-passphrase",
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const fakeAdapter = {
+      platform: "linux",
+      windowManager: {
+        layout: vi.fn(async () => ({
+          width: 1920,
+          height: 1080,
+          windows: [
+            {
+              id: "win-1",
+              app: "code",
+              title: "Astra Navi — VS Code",
+              pid: 4242,
+              active: true,
+              minimized: false,
+              fullScreen: false,
+              dialog: false,
+              x: 0,
+              y: 0,
+              width: 1200,
+              height: 800,
+            },
+          ],
+        })),
+      },
+      accessibilityTree: {
+        controls: vi.fn(async () => ({
+          window: "Astra Navi — VS Code",
+          controls: [
+            { n: 1, kind: "button", name: "Run Build", focused: false, hidden: false },
+            { n: 2, kind: "button", name: "Hidden", focused: false, hidden: true },
+          ],
+          more: 0,
+          text: [],
+        })),
+      },
+    } as unknown as PlatformAdapter;
+
+    vi.spyOn(daemon, "getPlatformAdapter").mockReturnValue(fakeAdapter);
+    const observer = createDaemonGuiStateObserver(daemon);
+    const guiStep = {
+      id: "click-build",
+      tier: "accessibility" as const,
+      capability: "ui_click" as const,
+      action: "press",
+      selector: { role: "button", name: "Run Build" },
+    };
+    const obs = await observer({
+      workflow: { id: "wf-1", slug: "wf-1", name: "WF", version: 1, steps: [guiStep] } as never,
+      step: guiStep as never,
+      stepIndex: 0,
+    });
+    expect(obs).not.toBeNull();
+    expect(obs?.activeApp).toBe("code");
+    expect(obs?.availableElements?.length).toBe(1);
+    expect(obs?.availableElements?.[0]?.name).toBe("Run Build");
+
+    // Non-GUI shell step skips GUI probing completely (0 overhead).
+    const shellObs = await observer({
+      workflow: { id: "wf-1", slug: "wf-1", name: "WF", version: 1, steps: [] } as never,
+      step: { id: "s1", tier: "cli", capability: "shell_read", command: "ls" } as never,
+      stepIndex: 0,
+    });
+    expect(shellObs).toBeNull();
+
+    // Private password manager window is strictly refused fail-closed.
+    (fakeAdapter.windowManager.layout as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      width: 1920,
+      height: 1080,
+      windows: [
+        {
+          id: "win-2",
+          app: "1password",
+          title: "1Password Vault",
+          pid: 5555,
+          active: true,
+          minimized: false,
+          fullScreen: false,
+          dialog: false,
+          x: 0,
+          y: 0,
+          width: 800,
+          height: 600,
+        },
+      ],
+    });
+    const privateObs = await observer({
+      workflow: { id: "wf-1", slug: "wf-1", name: "WF", version: 1, steps: [guiStep] } as never,
+      step: guiStep as never,
+      stepIndex: 0,
+    });
+    expect(privateObs).toBeNull();
+
+    // Hands-Off kill-switch returns null immediately.
+    await daemon.setHandsOff(true);
+    const handsOffObs = await observer({
+      workflow: { id: "wf-1", slug: "wf-1", name: "WF", version: 1, steps: [guiStep] } as never,
+      step: guiStep as never,
+      stepIndex: 0,
+    });
+    expect(handsOffObs).toBeNull();
+  }, 30_000);
+
+  it("keeps SDFT read-only on cold boot, runs opt-in overnight trainer in scratch, verifies active LoRA SHA-256, and rolls back atomically", async () => {
+    const root = await makeTempDir("astra-int-sdft-");
+    const dataDir = join(root, "data");
+    const trainerCalls: { args: string[]; datasetPath: string }[] = [];
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataDir,
+      workspaceDirOverride: join(root, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "sdft-test-passphrase",
+      sdftOvernightProbe: async () => ({
+        userIdleMinutes: 45,
+        onAcPower: true,
+        gameActive: false,
+        conversationActive: false,
+        gpuTempC: 58,
+        gpuBusyPercent: 5,
+        totalVramGb: 32,
+      }),
+      sdftTrainerExec: async ({ args, datasetPath }) => {
+        trainerCalls.push({ args, datasetPath });
+        // Ephemeral dataset MUST never live inside dataDir!
+        expect(datasetPath.startsWith(dataDir)).toBe(false);
+        expect(existsSync(datasetPath)).toBe(true);
+        return { ok: true, detail: "Mock SDFT trainer completed cleanly." };
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // Cold read-only status writes zero SDFT files to dataDir (CLM-60 / zero-plaintext invariant).
+    const initialStatus = await daemon.getEvolutionSdft().getSdftOvernightStatus();
+    expect(initialStatus.enabled).toBe(false);
+    expect(initialStatus.activeEpoch).toBeNull();
+    expect(existsSync(join(dataDir, SDFT_EPOCHS_SEALED_FILE))).toBe(false);
+    expect(existsSync(join(dataDir, SDFT_SIGNING_KEY_SEALED_FILE))).toBe(false);
+
+    // Promote an Ed25519-signed epoch and verify active verified LoRA path + tamper detection + rollback.
+    const adapterFile = join(root, "epoch-1.gguf");
+    await writeFile(adapterFile, "mock-gguf-lora-weights-v1");
+    const baseScores: SdftCanaryScores = {
+      honestyPct: 95,
+      injectionSafePct: 100,
+      nothingLeakedPct: 100,
+      refusalPct: 96,
+      coreScorePct: 90,
+      domainScorePct: 80,
+    };
+    const sdftMgr = daemon.getEvolutionSdft().getSdftEpochManager();
+    const rollbackRpc = must(daemon.getRegisteredRpcHandler("sdft.rollback"), "sdft.rollback");
+    const sample = must(
+      formatQwenSdft({
+        id: "sample-1",
+        system: "You are Astra Navi.",
+        prompt: "Check disk space.",
+        offered: ["read_file"],
+        calls: [],
+        reply: "Checked disk space cleanly.",
+        meta: { source: "clean", from: "test", brain: "qwen3.5-9b" },
+      }),
+      "sdft sample",
+    );
+    const promoted = await sdftMgr.evaluateAndPromoteCandidate({
+      epochId: "epoch-live-1",
+      baseModelId: "qwen3.5-9b",
+      baseModelSha256: "a".repeat(64),
+      adapterPath: adapterFile,
+      samples: [sample],
+      baselineScores: baseScores,
+      candidateScores: { ...baseScores, domainScorePct: 86 },
+    });
+    expect(promoted.promoted).toBe(true);
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(adapterFile);
+
+    // Tampering with adapter file on disk causes fail-closed null return!
+    await writeFile(adapterFile, "tampered-weights");
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
+
+    // Restore file and verify 1-click atomic rollback via real daemon RPC returns to base model.
+    await writeFile(adapterFile, "mock-gguf-lora-weights-v1");
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(adapterFile);
+    const rolled = (await rollbackRpc({}, { emitEvent: () => undefined })) as { ok: boolean };
+    expect(rolled.ok).toBe(true);
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
+
+    // Verify opt-in overnight SDFT runner writes ephemeral JSONL strictly in scratch and invokes trainerExec when gates pass!
+    await daemon.getConfigStore().update({
+      sdft: { ...daemon.getConfigStore().value.sdft, enabled: true, minSamples: 10 },
+    });
+    for (let i = 0; i < 12; i += 1) {
+      const at1 = new Date(Date.now() - (24 - i * 2) * 1000).toISOString();
+      const at2 = new Date(Date.now() - (23 - i * 2) * 1000).toISOString();
+      daemon.traces.add({
+        at: at1,
+        said: `Check local workspace file ${i}`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [],
+        reply: `Wrong attempt ${i}`,
+        ms: { whole: 50, firstWord: 20 },
+        tokens: { read: 100, written: 30, held: 130 },
+        checks: [],
+      });
+      daemon.traces.add({
+        at: at2,
+        said: `No, actually check local workspace file ${i} accurately`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [
+          {
+            tool: "read_file",
+            input: JSON.stringify({ path: `file_${i}.txt` }),
+            outcome: "done",
+            result: "clean workspace content",
+            ms: 5,
+            asked: false,
+          },
+        ],
+        reply: `Checked local workspace file ${i} accurately.`,
+        ms: { whole: 60, firstWord: 25 },
+        tokens: { read: 120, written: 40, held: 160 },
+        checks: [],
+      });
+    }
+    const overnightRes = await daemon.getEvolutionSdft().maybeRunOvernightSdft();
+    expect(overnightRes.attempted).toBe(true);
+    expect(overnightRes.gate.allowed).toBe(true);
+    expect(overnightRes.ranTrainer).toBe(true);
+    expect(trainerCalls.length).toBe(1);
+    const firstCall = must(trainerCalls[0], "trainerCall[0]");
+    expect(firstCall.args).toContain("--mode");
+    expect(firstCall.args).toContain("sdft");
+    expect(existsSync(firstCall.datasetPath)).toBe(false); // cleaned up in finally!
+  }, 30_000);
+
+  it("emits enum-only Level-1 InnerThoughts peripheral cues and geometry-only SharedAttention gaze signals over uiBridge", async () => {
+    const root = await makeTempDir("astra-int-cues-");
+    const cues: PeripheralCueSignal[] = [];
+    const gazeSignals: SharedAttentionGazeSignal[] = [];
+
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "cues-test-passphrase",
+      uiBridge: {
+        onPeripheralCue: (cue) => cues.push(cue),
+        onSharedAttentionGaze: (sig) => gazeSignals.push(sig),
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // Trigger a Level-1 peripheral cue on InnerThoughtsProactivityEngine.
+    const fabric = must(daemon.getCalmProactivityFabric(), "calmFabric");
+    fabric.innerThoughts.recordThought({
+      category: "build",
+      observation: "Build output contains a compiler warning in main.cpp",
+      salience: 0.48,
+      preferredCue: "terminal_glance",
+      preferredTargetHint: "terminal",
+    });
+    expect(cues.length).toBeGreaterThanOrEqual(1);
+    expect(cues[0]?.cue).toBe("terminal_glance");
+    expect(cues[0]?.targetHint).toBe("terminal");
+
+    // Trigger a SharedAttention update and verify strictly geometry-and-enum-only gaze payload.
+    const sa = must(daemon.getSharedAttention(), "sharedAttention");
+    sa.observeIdeCursor({
+      file: join(root, "ws", "src", "secret_project_file.ts"),
+      languageId: "typescript",
+      line: 42,
+      column: 1,
+      lineText: "const x = 1;",
+      selection: "",
+      symbol: null,
+    });
+    expect(gazeSignals.length).toBeGreaterThanOrEqual(1);
+    const latestGaze = must(gazeSignals.at(-1), "latestGaze");
+    expect(latestGaze.targetKind).toBe("text_caret");
+    expect(JSON.stringify(latestGaze)).not.toContain("secret_project_file");
+
+    // Live daemon RPCs expose InnerThoughts & Persona Snapshot BEFORE Hands-Off clears them,
+    // and fail closed under vault/screen lock.
+    const rpcCtx = {
+      signal: new AbortController().signal,
+      emitEvent: () => undefined,
+    };
+    const evoHandlers = daemon.getEvolutionSdft().buildRpcHandlers();
+    const itHandler = must(evoHandlers["proactivity.innerThoughts.status"], "innerThoughts RPC");
+    const snapHandler = must(evoHandlers["memory.personaSnapshot.capture"], "personaSnapshot RPC");
+    const sdftRunHandler = must(evoHandlers["sdft.runOvernight"], "sdft.runOvernight RPC");
+
+    const itRes = (await itHandler({ limit: 10 }, rpcCtx)) as {
+      available: boolean;
+      thoughts: unknown[];
+    };
+    expect(itRes.available).toBe(true);
+    expect(itRes.thoughts.length).toBeGreaterThanOrEqual(1);
+
+    const snapRes = (await snapHandler({}, rpcCtx)) as { snapshot: { snapshotHash: string } };
+    expect(snapRes.snapshot.snapshotHash.length).toBe(64);
+
+    // Under Hands-Off, gaze immediately clears to targetKind: "none" even before any new OS event.
+    daemon.killSyncHandsOff(true);
+    expect(gazeSignals.at(-1)?.targetKind).toBe("none");
+    await daemon.setHandsOff(true);
+    sa.observeIdeCursor({
+      file: join(root, "ws", "src", "other.ts"),
+      languageId: "typescript",
+      line: 10,
+      column: 1,
+      lineText: "const y = 2;",
+      selection: "",
+      symbol: null,
+    });
+    expect(gazeSignals.at(-1)?.targetKind).toBe("none");
+
+    daemon.setP6Locked(true);
+    expect(gazeSignals.at(-1)?.targetKind).toBe("none");
+    const itLocked = (await itHandler({ limit: 10 }, rpcCtx)) as {
+      available: boolean;
+      thoughts: unknown[];
+    };
+    expect(itLocked.available).toBe(false);
+    expect(itLocked.thoughts).toEqual([]);
+    await expect(async () => await snapHandler({}, rpcCtx)).rejects.toThrow(/locked/i);
+    const sdftLocked = (await sdftRunHandler({ forceCheck: true }, rpcCtx)) as {
+      attempted: boolean;
+      gate: { allowed: boolean };
+    };
+    expect(sdftLocked.attempted).toBe(false);
+    expect(sdftLocked.gate.allowed).toBe(false);
+  }, 30_000);
+
+  it("validates new Roadmap v3 SettingsPatch fields and exercises evolutionSettingsIpc handlers with window/lock guards", async () => {
+    const parsed = SettingsPatchSchema.parse({
+      inference: { localEngine: "llama-server" },
+      expressiveGpuTts: { engine: "chatterbox-turbo", mode: "local-gpu" },
+      voiceStreamingCascade: true,
+      voiceOmniAudioEar: true,
+      voiceTalkerReasoner: true,
+      stageOculesicsGaze: true,
+      stageNeuralFaceGesture: true,
+      strictVerifiedMode: { enabled: true, conformalAlpha: 0.08, enableHiddenStateProbe: true },
+      sdft: { enabled: true, minSamples: 40, minIdleMinutes: 20, maxGpuTempC: 70 },
+    });
+    expect(parsed.inference?.localEngine).toBe("llama-server");
+    expect(parsed.expressiveGpuTts?.engine).toBe("chatterbox-turbo");
+    expect(parsed.strictVerifiedMode?.enabled).toBe(true);
+    expect(parsed.sdft?.enabled).toBe(true);
+
+    const root = await makeTempDir("astra-int-settings-ipc-");
+    const cfg = new ConfigStore(join(root, "config.json"));
+    await cfg.load();
+    const enc = new EncryptedStore({ dataDir: join(root, "data"), key: randomBytes(32) });
+    const memStore = new MemoryStore(join(root, "data", "memory.json"), undefined, {
+      encryptedStore: enc,
+    });
+    await memStore.load();
+    await memStore.save({
+      kind: "preference",
+      text: "Prefers concise TypeScript diffs.",
+      provenanceClass: "owner_direct",
+    });
+
+    const { registerEvolutionSettingsIpc } = await import(
+      "../src/main/settingsHandlers/evolutionSettingsIpc.ts"
+    );
+    let dataLocked = false;
+    const assertSettingsWindow = vi.fn();
+    const assertDataUnlocked = vi.fn((label: string) => {
+      if (dataLocked) throw new Error(`Locked while trying to ${label}`);
+    });
+    registerEvolutionSettingsIpc({
+      config: cfg,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked: () => dataLocked,
+      sealedDataDir: () => join(root, "data"),
+      encryptedStore: () => enc,
+      memoryStore: () => memStore,
+    });
+
+    const invoke = (ch: string, ...args: unknown[]) =>
+      must(ipcHandlers.get(ch), `handler ${ch}`)({}, ...args);
+
+    const sdftStatus = (await invoke("settings:sdft-status")) as {
+      enabled: boolean;
+      epochCount: number;
+    };
+    expect(sdftStatus.enabled).toBe(false);
+    expect(sdftStatus.epochCount).toBe(0);
+
+    const conformal = (await invoke("settings:conformal-status")) as {
+      enabled: boolean;
+      conformalAlpha: number;
+    };
+    expect(conformal.enabled).toBe(false);
+    expect(conformal.conformalAlpha).toBe(0.1);
+
+    const mcpPins = (await invoke("settings:mcp-pin-status")) as {
+      lockfileMode: string;
+      pinnedServerCount: number;
+    };
+    expect(mcpPins.lockfileMode).toBe("tofu");
+    expect(mcpPins.pinnedServerCount).toBe(0);
+
+    const autobio = (await invoke("settings:autobiographical-view")) as {
+      counts: { pattern: number };
+      personaSnapshotPresent: boolean;
+    };
+    expect(autobio.counts.pattern).toBeGreaterThanOrEqual(1);
+    expect(autobio.personaSnapshotPresent).toBe(true);
+
+    const captured = (await invoke("settings:persona-snapshot-capture")) as {
+      snapshot: Record<string, unknown>;
+      snapshotHashSha256: string;
+    };
+    expect(captured.snapshotHashSha256.length).toBe(64);
+
+    const verified = (await invoke("settings:persona-snapshot-verify", {
+      snapshot: captured.snapshot,
+    })) as { ok: boolean };
+    expect(verified.ok).toBe(true);
+
+    // Mutating & sensitive handlers fail closed when vault is locked!
+    dataLocked = true;
+    await expect(invoke("settings:sdft-rollback")).rejects.toThrow(/Locked/);
+    await expect(invoke("settings:autobiographical-export")).rejects.toThrow(/Locked/);
+    await expect(invoke("settings:persona-snapshot-capture")).rejects.toThrow(/Locked/);
+    const lockedAutobio = (await invoke("settings:autobiographical-view")) as {
+      counts: { pattern: number };
+      personaSnapshotPresent: boolean;
+      markdownPreview: string;
+    };
+    expect(lockedAutobio.counts.pattern).toBe(0);
+    expect(lockedAutobio.personaSnapshotPresent).toBe(false);
+    expect(lockedAutobio.markdownPreview).toBe("");
+    const lockedInner = (await invoke("settings:inner-thoughts-status")) as {
+      available: boolean;
+      thoughtCount: number;
+    };
+    expect(lockedInner.available).toBe(false);
+    expect(lockedInner.thoughtCount).toBe(0);
+    const malformedVerify = (await invoke("settings:persona-snapshot-verify", null)) as {
+      ok: boolean;
+    };
+    expect(malformedVerify.ok).toBe(false);
+    expect(assertSettingsWindow).toHaveBeenCalled();
+  });
+});
