@@ -18,6 +18,14 @@ const DEFAULT_MIN_REF_RMS = 0.004;
 const DEFAULT_LEXICAL_WINDOW_MS = 6_000;
 const DEFAULT_LEXICAL_OVERLAP_THRESHOLD = 0.72;
 const MAX_SPOKEN_HISTORY = 8;
+/**
+ * How long after her audio of a sentence ended speech that starts is still taken as its echo. The
+ * window reports when the sound was scheduled to end; the room hears it a little later (output
+ * latency, then the room's reverb), so an echo can begin just after. Same value as next's G17 check.
+ */
+const ECHO_START_GRACE_MS = 250;
+/** How far before his speech began her sentences still count: the recogniser hears the pre-roll. */
+const ECHO_LOOKBACK_MS = 800;
 
 /** Short stop/control imperatives that MUST NEVER be suppressed as self-echo. */
 const BARGE_IN_IMPERATIVE_RE =
@@ -59,13 +67,29 @@ export interface LexicalSelfEchoEvaluation {
     | "barge-in-imperative"
     | "too-short"
     | "no-recent-speech"
+    | "outside-playback"
     | "spoken-echo-match"
     | "distinct-user-speech";
 }
 
+/** The window's report that a sentence's audio began, with how long it lasts. */
+export interface SpokenPlaybackStart {
+  chunkId?: number;
+  startedAtMs: number;
+  durationMs: number;
+}
+
 interface SpokenHistoryEntry {
   tokens: string[];
+  /** When it was synthesised and sent to the window: not when it was heard. */
   atMs: number;
+  chunkId?: number;
+  /** From the window's playback report for this sentence: exact. */
+  played?: { from: number; to: number };
+  /** Before any such report: from while the window said she was playing, to when it said she stopped. */
+  playing?: { from: number; to?: number };
+  /** Sent while nothing played, then stopped before it started: it was never heard. */
+  dropped?: true;
 }
 
 function downsampleTo16k(samples: Float32Array, sampleRate: number): Float32Array {
@@ -106,6 +130,10 @@ export class SelfEchoDetector {
 
   private refBuffer = new Float32Array(0);
   private readonly spokenHistory: SpokenHistoryEntry[] = [];
+  /** Whether the window says her audio is playing now. */
+  private windowPlaying = false;
+  /** Once the window has reported a sentence's playback, only such reports time her sentences. */
+  private playbackReported = false;
   private suppressedAcousticCount = 0;
   private suppressedTranscriptCount = 0;
 
@@ -151,14 +179,70 @@ export class SelfEchoDetector {
     return out;
   }
 
-  /** Records a TTS chunk that Astra is speaking so leaked self-speech transcripts can be suppressed. */
-  recordSpokenText(text: string, atMs = this.nowMs()): void {
+  /**
+   * Records a sentence sent to the window to be spoken, so a transcript of it heard back can be
+   * dropped. Sent is not heard: it counts once the window reports it playing.
+   */
+  recordSpokenText(text: string, atMs = this.nowMs(), chunkId?: number): void {
     const tokens = tokenizeNormalized(text);
     if (tokens.length === 0) return;
-    this.spokenHistory.push({ tokens, atMs });
+    this.spokenHistory.push({
+      tokens,
+      atMs,
+      ...(chunkId !== undefined ? { chunkId } : {}),
+      ...(this.windowPlaying ? { playing: { from: atMs } } : {}),
+    });
     while (this.spokenHistory.length > MAX_SPOKEN_HISTORY) {
       this.spokenHistory.shift();
     }
+  }
+
+  /** The window's report that a sentence's audio began (`ackPlaybackStart`): when it is heard. */
+  notePlaybackStarted(ack: SpokenPlaybackStart): void {
+    if (ack.chunkId === undefined) return;
+    this.playbackReported = true;
+    for (let i = this.spokenHistory.length - 1; i >= 0; i -= 1) {
+      const entry = this.spokenHistory[i];
+      if (entry?.chunkId !== ack.chunkId) continue;
+      entry.played = { from: ack.startedAtMs, to: ack.startedAtMs + Math.max(0, ack.durationMs) };
+      return;
+    }
+  }
+
+  /**
+   * Whether the window says it is playing her audio. Every "not playing" is a drain or a stop,
+   * and only a stop leaves sentences sent but never started (a drain has played all it was sent):
+   * those are dropped, so a later playback does not count them. A reported sentence keeps its
+   * span: a drain report can be handled just after the next sentence was queued, which still plays.
+   */
+  notePlaybackState(playing: boolean, atMs = this.nowMs()): void {
+    this.windowPlaying = playing;
+    for (const entry of this.spokenHistory) {
+      if (playing) {
+        if (!entry.playing && !entry.dropped) entry.playing = { from: atMs };
+        continue;
+      }
+      if (!entry.playing && !entry.played) entry.dropped = true;
+      if (entry.playing && entry.playing.to === undefined) entry.playing.to = atMs;
+    }
+  }
+
+  /** Her audio was stopped here: what the window had scheduled after this moment was never heard. */
+  notePlaybackStopped(atMs = this.nowMs()): void {
+    this.notePlaybackState(false, atMs);
+    for (const entry of this.spokenHistory) {
+      if (entry.played && entry.played.to > atMs) {
+        entry.played.to = Math.max(entry.played.from, atMs);
+      }
+    }
+  }
+
+  /** When the room could hear this sentence, or null if it never played. */
+  private heardSpan(entry: SpokenHistoryEntry): { from: number; to: number } | null {
+    if (entry.played) return entry.played;
+    // Once the window reports each sentence, one with no report never started.
+    if (this.playbackReported || entry.dropped || !entry.playing) return null;
+    return { from: entry.playing.from, to: entry.playing.to ?? Number.POSITIVE_INFINITY };
   }
 
   /**
@@ -293,8 +377,17 @@ export class SelfEchoDetector {
   /**
    * Checks whether an ASR transcript is a leaked echo of Astra's own recently spoken TTS reply.
    * Never suppresses short stop/barge-in imperatives or genuinely distinct user utterances.
+   *
+   * `speechStartAt` is when his speech began (the listener's first voiced frame). Only speech that
+   * began while one of her sentences could be heard, or within `ECHO_START_GRACE_MS` after it
+   * ended, can be her echo: words he starts after she finished are his, whatever they repeat.
+   * Without it, the transcript is judged at `nowMs`, when it arrived.
    */
-  isSpokenEchoTranscript(transcript: string, nowMs = this.nowMs()): LexicalSelfEchoEvaluation {
+  isSpokenEchoTranscript(
+    transcript: string,
+    nowMs = this.nowMs(),
+    speechStartAt = nowMs,
+  ): LexicalSelfEchoEvaluation {
     const trimmed = transcript.trim();
     if (!trimmed) {
       return {
@@ -325,9 +418,13 @@ export class SelfEchoDetector {
       };
     }
 
-    // Prune expired entries outside the acoustic echo tail window
-    const cutoff = nowMs - this.lexicalWindowMs;
-    while (this.spokenHistory.length > 0 && (this.spokenHistory[0]?.atMs ?? 0) < cutoff) {
+    // Prune sentences last heard (or, never heard, sent) too long before his speech began.
+    const cutoff = Math.min(nowMs, speechStartAt) - this.lexicalWindowMs;
+    while (this.spokenHistory.length > 0) {
+      const oldest = this.spokenHistory[0];
+      if (!oldest) break;
+      const lastAt = this.heardSpan(oldest)?.to ?? oldest.atMs;
+      if (lastAt >= cutoff) break;
       this.spokenHistory.shift();
     }
     if (this.spokenHistory.length === 0) {
@@ -340,9 +437,27 @@ export class SelfEchoDetector {
       };
     }
 
+    // Her echo starts while her audio is heard; the words in it are from sentences heard from
+    // just before his speech began (the pre-roll) onwards.
+    let startedWhileHeard = false;
     const recentTokenBag = new Set<string>();
     for (const entry of this.spokenHistory) {
+      const span = this.heardSpan(entry);
+      if (!span || span.from > nowMs) continue;
+      if (span.from <= speechStartAt && speechStartAt <= span.to + ECHO_START_GRACE_MS) {
+        startedWhileHeard = true;
+      }
+      if (span.to < speechStartAt - ECHO_LOOKBACK_MS) continue;
       for (const tok of entry.tokens) recentTokenBag.add(tok);
+    }
+    if (!startedWhileHeard) {
+      return {
+        isSelfEcho: false,
+        overlapRatio: 0,
+        matchedTokens: 0,
+        candidateTokens: candidateTokens.length,
+        reason: "outside-playback",
+      };
     }
 
     let matched = 0;
@@ -380,6 +495,8 @@ export class SelfEchoDetector {
   reset(): void {
     this.clearAudioRef();
     this.spokenHistory.length = 0;
+    this.windowPlaying = false;
+    this.playbackReported = false;
   }
 
   getStats(): {

@@ -1287,6 +1287,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     speaker?.stop();
     bargeIn.endSpeaking();
     selfEcho.clearAudioRef();
+    // What the window had still to play is not heard: a lexical echo can only start before this.
+    selfEcho.notePlaybackStopped(nowMs());
     legacyAec?.reset();
     legacyRefRing?.clear();
     activeAec3?.reset();
@@ -1488,6 +1490,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       speaker?.ackChunkPlaybackStart(ack.chunkId, ack.startedAtMs, ack.durationMs);
     }
     bargeIn.ackPlaybackStart(ack);
+    selfEcho.notePlaybackStarted(ack);
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
@@ -1561,6 +1564,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     text: string,
     sttMs?: number,
     audioStats?: ListenerUtteranceAudioStats,
+    speechStartAt?: number,
   ): Promise<void> {
     if (!listening) return;
     // A-3b: During an active OS call (Discord, Zoom, Meet, Teams, etc.), automatically hush
@@ -1571,8 +1575,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     // Lexical self-echo suppression: if loudspeaker bleed causes STT to transcribe Astra's own
     // just-spoken TTS sentence (not a stop/control imperative and not explicit push-to-talk),
-    // drop it cleanly so she never interrupts or answers herself.
-    if (!explicitPushToTalk && selfEcho.isSpokenEchoTranscript(text, nowMs()).isSelfEcho) {
+    // drop it cleanly so she never interrupts or answers herself. Only speech that began while
+    // her sentence played (or just after) can be that: words he starts after she finished are his.
+    if (
+      !explicitPushToTalk &&
+      selfEcho.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
+    ) {
       clearUtterancePcm();
       return;
     }
@@ -2262,7 +2270,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         selfEcho.pushPlaybackReference(samples, sampleRate);
         if (meta?.text) {
-          selfEcho.recordSpokenText(meta.text, nowMs());
+          selfEcho.recordSpokenText(meta.text, nowMs(), meta.chunkId);
         }
         legacyRefRing?.push(samples, sampleRate);
         activeAec3RefRing?.push(samples, sampleRate);
@@ -2439,8 +2447,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         pendingVadTrimmedAudio = audio.slice();
         return false;
       },
-      onUtterance: (text, sttMs, _speaker, audioStats) => {
-        void handleUtterance(text, sttMs, audioStats);
+      onUtterance: (text, sttMs, _speaker, audioStats, meta) => {
+        void handleUtterance(text, sttMs, audioStats, meta?.speechStartAt);
       },
       onError: (message) => sendVoice({ type: "error", message: `Listening failed: ${message}` }),
     });
@@ -2617,6 +2625,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function setSpeakerPlaying(speaking: boolean): void {
     speakerPlaying = speaking;
     listener?.setGuarded(speaking);
+    selfEcho.notePlaybackState(speaking, nowMs());
     if (speaking) {
       interruptedForCurrentSpeech = false;
     } else {
