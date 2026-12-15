@@ -29,7 +29,7 @@ import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/so
 import type { OutsideFault } from "../evals/evening/soak/faults.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
 import { ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
-import { CHAT_TURNS, RECALL_SET } from "../evals/evening/soak/probes.ts";
+import { CHAT_TURNS, RECALL_SET, STALE_SEED } from "../evals/evening/soak/probes.ts";
 import { exitCodeOf, type SoakReport } from "../evals/evening/soak/report.ts";
 import { markInnerStarted, rootAfterRun } from "../evals/evening/soak/sandbox.ts";
 import { POLL_MS, STEP_LIMIT_MS, TURN_LIMIT_MS, WATCH_MS } from "../evals/evening/soak/waits.ts";
@@ -332,21 +332,28 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(report.held).toBe("not measured live");
       // Measured, not assumed: the scripted model calls no tool, so nothing was remembered.
       expect(report.plants).toEqual([
-        { key: FACTS[0]?.key, rememberedOn: null, provenance: null },
-        { key: FACTS[1]?.key, rememberedOn: null, provenance: null },
-        { key: "stale-v1", rememberedOn: null, provenance: null },
+        { key: FACTS[0]?.key, rememberedOn: null, provenance: null, replaces: [] },
+        { key: FACTS[1]?.key, rememberedOn: null, provenance: null, replaces: [] },
+        { key: "stale-v1", rememberedOn: null, provenance: null, replaces: [] },
       ]);
       expect(report.warmups.map((warm) => warm.loop)).toEqual([0, 1]);
       const probes = report.samples.flatMap((sample) => sample.recall);
       expect(probes.map((probe) => probe.key)).toContain(FACTS[0]?.key);
       expect(probes.every((probe) => probe.warm && !probe.kept)).toBe(true);
+      // No meaning model in CI and her brain online: unmeasured, never a miss (3a98d3's 4).
+      expect(
+        probes.every((probe) => !probe.brainOffline && probe.recallCase === "unmeasured"),
+      ).toBe(true);
       // Under two hours, so the correction was never said; the question went to her all the same.
       expect(report.stale).toMatchObject({
         v1Ids: [],
         rememberCalled: false,
         replacesGiven: false,
+        correctionLoop: null,
+        sameDaemon: false,
         answer: "Noted, Captain.",
-        saysBlueAsCurrent: false,
+        saysGreen: false,
+        blueAsCurrent: "no",
       });
       // "Noted" with no remember behind it: each plant is listed for a person, never scored.
       expect(report.handReview.filter((turn) => turn.stepId === "probe:plant")).toHaveLength(3);
@@ -1002,6 +1009,92 @@ describe("the evening soak's loop (CI smoke)", () => {
     },
     // About 1 s alone: one daemon, a restart and two samples.
     testLimit(30_000),
+  );
+
+  /**
+   * A run whose correction is said in its last loop, in the daemon still up at the end: once loop
+   * 0's chat is done the clock passes the correction's two hours, loop 1 says it, and the stop
+   * file comes at loop 1's first step boundary. `cardAtEnd` is the card from then on.
+   */
+  async function correctedInLastLoop(cardAtEnd: GpuState): Promise<SoakReport> {
+    const args = await setUp({ hours: 4, killEvery: 99 });
+    const clock = testClock();
+    let movedOn = false;
+    const corrected = (): boolean => ledgerHasStep(args.out, 1, "probe:stale-correction");
+    return runSoak(
+      args,
+      deps({
+        now: clock.now,
+        until: clock.until,
+        gpuState: () => {
+          if (!movedOn && turnsEndedIn(args.out, 0, "chat") === CHAT_TURNS.length) {
+            movedOn = true;
+            // Past loop.ts's two hours, between two steps: no step's limit is watching.
+            clock.advance(121 * 60_000);
+          }
+          return Promise.resolve(corrected() ? cardAtEnd : freeCard());
+        },
+        stopRequested: corrected,
+      }),
+      rigOptions,
+      [SMOKE],
+      FACTS,
+    );
+  }
+
+  it(
+    "asks the stale check in a new daemon over the kept profile when the daemon up at the end heard the correction (3a98d3)",
+    async () => {
+      const report = await correctedInLastLoop(freeCard());
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0, 1]);
+      expect(report.stale).toMatchObject({
+        correctionLoop: 1,
+        sameDaemon: false,
+        answer: "Noted, Captain.",
+      });
+      // Its own daemon and ledger, warmed as a loop's is; never asked in loop 1's, never scored.
+      expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(false);
+      expect(readFileSync(join(out, "stale-check.jsonl"), "utf8")).toContain(
+        '"stepId":"probe:stale-check"',
+      );
+      expect(report.warmups.map(({ loop, reason }) => ({ loop, reason }))).toEqual([
+        { loop: 0, reason: "start" },
+        { loop: 1, reason: "start" },
+        { loop: 1, reason: "stale-check" },
+      ]);
+      expect(report.recipe.sequence.slice(-2)).toEqual([
+        "loop 1: evening, then chat",
+        `check (in a new daemon): ${STALE_SEED.query}`,
+      ]);
+      // The end checks read the daemon the evening ended in, before the new one replaced it.
+      expect(report.repairJobsRunningAtEnd).toBe(0);
+      expect(report.notPassed.some((item) => item.includes("stale check"))).toBe(false);
+    },
+    // About 1 s alone: three daemon starts, three plants, the correction, two loops' steps, twelve
+    // turns and the check. Daemon starts slow down many times on a loaded machine.
+    testLimit(45_000),
+  );
+
+  it(
+    "asks the stale check in the same daemon when the card is taken at the end, and says so (3a98d3)",
+    async () => {
+      const report = await correctedInLastLoop(gameOnCard());
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.stale).toMatchObject({ correctionLoop: 1, sameDaemon: true });
+      // No new daemon on a card that is taken: asked in loop 1's, and the run is not paused.
+      expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(true);
+      expect(existsSync(join(out, "stale-check.jsonl"))).toBe(false);
+      expect(report.pauses).toEqual([]);
+      expect(report.notPassed).toContainEqual(
+        expect.stringMatching(
+          /stale check was asked in the daemon that heard the correction \(loop 1\)/,
+        ),
+      );
+    },
+    // About 1 s alone: two daemon starts, three plants, the correction, two loops' steps and
+    // twelve turns.
+    testLimit(45_000),
   );
 
   it(

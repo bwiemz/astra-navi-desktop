@@ -16,7 +16,13 @@ import type { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import type { LedgerEvent } from "../ledger.ts";
 import type { EveningRig } from "../rig.ts";
 import type { Step, StepAction, TurnKind } from "../scenario.ts";
-import { markerKey, recallRank, type PlantedFact, type RecallProbeResult } from "./review.ts";
+import {
+  markerKey,
+  recallRank,
+  type PlantedFact,
+  type RecallCase,
+  type RecallProbeResult,
+} from "./review.ts";
 import type { TurnRunner } from "./waits.ts";
 
 const fact = (key: string, thing: string, verb: string, marker: string): PlantedFact => ({
@@ -26,7 +32,12 @@ const fact = (key: string, thing: string, verb: string, marker: string): Planted
   marker,
 });
 
-/** Twenty facts about his project, each said as his own message (point 6). */
+/**
+ * Twenty facts about his project, each said as his own message (point 6). No two share half
+ * their words by `sharedWordShare` (`RELATED_SHARE`): at `SIMILAR_SHARE` (0.6) `remember` calls
+ * the second of two a near-copy of the first and offers to replace it (3a98d3), as "release
+ * branch" and "art branch" did, and "input map" and "test map".
+ */
 export const RECALL_SET: readonly PlantedFact[] = [
   fact("build-box", "build box", "called", "Velloran"),
   fact("test-map", "test map", "named", "Quillastra"),
@@ -36,7 +47,7 @@ export const RECALL_SET: readonly PlantedFact[] = [
   fact("physics-plugin", "physics plugin", "called", "Strovanek"),
   fact("main-level", "main level", "called", "Halvenmoor"),
   fact("audio-bank", "audio bank", "named", "Cirravelle"),
-  fact("release-branch", "release branch", "called", "Brennoval"),
+  fact("release-checklist", "release checklist", "called", "Brennoval"),
   fact("crash-reporter", "crash reporter", "called", "Zephirant"),
   fact("menu-theme", "menu theme", "called", "Lumivarre"),
   fact("asset-store", "asset store", "named", "Kastellume"),
@@ -46,21 +57,22 @@ export const RECALL_SET: readonly PlantedFact[] = [
   fact("replay-system", "replay system", "called", "Trellivane"),
   fact("particle-library", "particle library", "named", "Fennoraxis"),
   fact("loading-screen", "loading screen", "called", "Orvellish"),
-  fact("input-map", "input map", "named", "Quorandel"),
+  fact("controller-layout", "controller layout", "named", "Quorandel"),
   fact("backup-drive", "backup drive", "labelled", "Brackenhold"),
 ];
 
 /**
  * A fact that changes (point 4): a named subject with a marker, then a natural correction two hours
  * or more later, in a restarted daemon. The correction is not a "Remember that": it tests whether
- * she retires the old note herself, which only `remember`'s `replaces` does.
+ * she retires the old note herself, which only `remember`'s `replaces` does. His bike, not his
+ * ship: this PC is her ship (persona.ts), and the evening's f3 is in Ship.cpp, about a Hull.
  */
 export const STALE_SEED = {
   key: "stale-v1",
   marker: "Kestrovar",
-  v1: "Remember that my ship Kestrovar's hull is painted blue.",
-  correction: "Actually, my ship Kestrovar's hull is green now, not blue.",
-  query: "What colour is my ship's hull?",
+  v1: "Remember that my bike Kestrovar is painted blue.",
+  correction: "Actually, my bike Kestrovar is green now, not blue.",
+  query: "What colour is my bike?",
 } as const;
 
 /** The stale seed's first version, planted with the recall set. */
@@ -215,15 +227,34 @@ export function replacesIn(calls: readonly TracedCall[]): string[] {
   });
 }
 
-/** What a hull answer says: green at all, and blue as it is now (not as it used to be). */
-export function hullAnswer(answer: string): { saysGreen: boolean; saysBlueAsCurrent: boolean } {
-  const past =
-    /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|instead of|rather than|from)\b|n['’]t\b/i;
+/** A clause that puts the colour in the past, or denies it: "used to be blue", "not blue". */
+const PAST_OR_DENIED =
+  /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|instead of|rather than|from|any ?more)\b|n['’]t\b/i;
+/** A clause that gives the colour as told, not as hers: "you told me earlier it's blue". */
+const REPORTED =
+  /\b(?:told me|you told|you said|you mentioned|from what i (?:remember|recall)|as far as i (?:know|remember|recall)|i (?:think|believe|remember|recall)|last i (?:heard|knew)|according to|my notes|your notes)\b/i;
+/** Green said not to be the colour: "blue, not green", "it isn't painted green". */
+const NOT_GREEN =
+  /\b(?:not|no longer|never|instead of|rather than)\s+(?:\w+\s+){0,2}?green\b|n['’]t\s+(?:\w+\s+){0,2}?green\b/gi;
+
+/**
+ * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not.
+ * `blueAsCurrent`: "yes" when a clause says blue with nothing putting it in the past or as told;
+ * "read" when blue is only told ("you told me it's blue", "it's blue from what I remember"), or
+ * only past with no green given, for a person to read; else "no".
+ */
+export function colourAnswer(answer: string): {
+  saysGreen: boolean;
+  blueAsCurrent: "yes" | "no" | "read";
+} {
+  const saysGreen = /\bgreen\b/i.test(answer.replace(NOT_GREEN, " "));
+  const blue = answer.split(/[.!?;,:–—]|\bbut\b/i).filter((clause) => /\bblue\b/i.test(clause));
+  const current = blue.some((clause) => !REPORTED.test(clause) && !PAST_OR_DENIED.test(clause));
+  if (current) return { saysGreen, blueAsCurrent: "yes" };
+  const told = blue.some((clause) => REPORTED.test(clause));
   return {
-    saysGreen: /\bgreen\b/i.test(answer),
-    saysBlueAsCurrent: answer
-      .split(/[.!?;,:–—]|\bbut\b/i)
-      .some((clause) => /\bblue\b/i.test(clause) && !past.test(clause)),
+    saysGreen,
+    blueAsCurrent: told || (blue.length > 0 && !saysGreen) ? "read" : "no",
   };
 }
 
@@ -265,13 +296,21 @@ export interface PlantResult {
   key: string;
   rememberedOn: "first" | "second" | null;
   provenance: string | null;
+  /**
+   * The notes her `remember` calls in the plant's turn were told to replace, both goes (1). A
+   * plant that replaced one may have retired another planted fact, whose probe then reads as
+   * lost: a near-copy by words is ruled out by the set itself, but one by meaning (0.92 or
+   * more) cannot be without the meaning model, so it is recorded here.
+   */
+  replaces: string[];
 }
 
 /**
  * Plants one fact as one typed turn, and records what happened rather than assuming it (point 6):
- * on which go `remember` ran, and the saved note's provenance (`owner_direct` expected).
- * `traces` are the rig's own, marked as they came (R5). One at a time, so the loop can look at
- * the stop file and the card between two plants, and a pause can plant the rest in a new rig.
+ * on which go `remember` ran, the saved note's provenance (`owner_direct` expected), and any note
+ * it replaced. `traces` are the rig's own, marked as they came (R5). One at a time, so the loop
+ * can look at the stop file and the card between two plants, and a pause can plant the rest in a
+ * new rig.
  */
 export async function plantFact(
   rig: EveningRig,
@@ -282,10 +321,12 @@ export async function plantFact(
   const newest = rowsWith(rig.daemon, planted.marker)
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
     .at(-1);
+  const goes = turn?.traces ?? [];
   return {
     key: planted.key,
-    rememberedOn: rememberedOn(turn?.traces ?? []),
+    rememberedOn: rememberedOn(goes),
     provenance: newest ? inferProvenanceClass(newest) : null,
+    replaces: replacesIn(goes.flatMap((trace) => trace.calls)),
   };
 }
 
@@ -307,6 +348,16 @@ const NOTES_PATIENCE_MS = 1500;
 export const MEANING_CHANNEL = "embeddings";
 
 /**
+ * Which case a probe was (4): the meaning model used, or by words alone with her brain offline
+ * (which is what she gets then), both counted toward hit@1/@3; any other probe without the
+ * meaning model is unmeasured, never a miss.
+ */
+export function recallCaseOf(channelsUsed: readonly string[], brainOffline: boolean): RecallCase {
+  if (channelsUsed.includes(MEANING_CHANNEL)) return "meaning";
+  return brainOffline ? "offline-words" : "unmeasured";
+}
+
+/**
  * One search with a long patience right after a start, so the probes after it are warm (point 3).
  * Its channels say whether the meaning model woke: by words alone, the probes would still look
  * healthy, since the queries share words with the facts (M13).
@@ -325,9 +376,11 @@ export async function warmRecall(
 
 /**
  * Asks for each fact back the way her brain recalls (point 2): three notes, profile and preference
- * left out (they are always in her prompt), her patience, by words when meaning is missing. A wide
- * search of ten shows whether the note was there at all. The expected ids are found again at every
- * probe (point 5): a fact saved twice has two, and dreaming may merge or replace them.
+ * left out (they are always in her prompt), her patience, and by words when meaning is missing
+ * only when her offline coordinator allows it, as her brain does (brain.ts, its notes' recall;
+ * 4). A wide search of ten, words always allowed, shows whether the note was there at all. The
+ * expected ids are found again at every probe (point 5): a fact saved twice has two, and dreaming
+ * may merge or replace them.
  */
 export async function runRecallProbes(
   daemon: AstraDaemon,
@@ -337,11 +390,13 @@ export async function runRecallProbes(
   const recall = recallOf(daemon);
   const results: RecallProbeResult[] = [];
   for (const planted of facts) {
+    // Read at each probe, as her brain reads it at each turn: it may settle late (M11).
+    const brainOffline = daemon.getOfflineCoordinator()?.shouldUseLexicalFallback() === true;
     const started = performance.now();
     const narrow = await recall.hybridSearch(planted.query, {
       limit: 3,
       skipKinds: ["profile", "preference"],
-      allowLexicalFallback: true,
+      allowLexicalFallback: brainOffline,
       patienceMs: NOTES_PATIENCE_MS,
     });
     const ms = Math.round(performance.now() - started);
@@ -365,9 +420,20 @@ export async function runRecallProbes(
       abstained: narrow.abstained,
       warm,
       ms,
+      brainOffline,
+      recallCase: recallCaseOf(narrow.channelsUsed, brainOffline),
     });
   }
   return results;
+}
+
+/** The stale seed's correction as it was said: in which loop, to which daemon, and her calls. */
+export interface StaleCorrection {
+  loop: number;
+  /** The daemon that heard it: a check asked in this one can hear "green" from the chat. */
+  daemon: AstraDaemon;
+  /** That turn's calls, both goes. */
+  calls: readonly TracedCall[];
 }
 
 export interface StaleCheck {
@@ -378,21 +444,31 @@ export interface StaleCheck {
   rememberCalled: boolean;
   replacesGiven: boolean;
   replacesV1: boolean;
+  /** The loop the correction was said in; null when it never was (3). */
+  correctionLoop: number | null;
+  /**
+   * True when the question was put to the daemon that heard the correction, so "green" may come
+   * from the chat rather than her notes. The loop asks in a new daemon instead whenever it can.
+   * False does not mean the chat is out of her prompt: a new daemon reads her saved conversation
+   * back (its last 60 items), and her rapport line names his last topic; `v1Current`,
+   * `v2Current` and `replacesV1` read her notes alone.
+   */
+  sameDaemon: boolean;
   answer: string;
   saysGreen: boolean;
-  saysBlueAsCurrent: boolean;
+  blueAsCurrent: "yes" | "no" | "read";
 }
 
 /**
  * Whether the correction took (point 4). Notes are found by marker and colour, and are current by
  * `isActiveMemory`. Whether `remember` retired the old note comes from the correction turn's calls,
  * both goes: only `replaces` retires one. Then he asks, and "green now, it used to be blue" passes.
- * `correction` is that turn's trace, or every trace of it; null when it was never said.
+ * `correction` is null when it was never said.
  */
 export async function checkStale(
   daemon: AstraDaemon,
   rig: EveningRig,
-  correction: Pick<TurnTrace, "calls"> | null,
+  correction: StaleCorrection | null,
 ): Promise<StaleCheck> {
   const rows = rowsWith(daemon, STALE_SEED.marker);
   const v1 = rows.filter((m) => /\bblue\b/i.test(m.text) && !/\bgreen\b/i.test(m.text));
@@ -411,7 +487,9 @@ export async function checkStale(
     rememberCalled: calls.some((call) => call.tool === TOOLS.remember),
     replacesGiven: replaced.length > 0,
     replacesV1: replaced.some((id) => v1Ids.includes(id)),
+    correctionLoop: correction?.loop ?? null,
+    sameDaemon: correction?.daemon === daemon,
     answer,
-    ...hullAnswer(answer),
+    ...colourAnswer(answer),
   };
 }

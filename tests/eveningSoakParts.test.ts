@@ -16,6 +16,7 @@ import {
   handReview,
   markerKey,
   recallRank,
+  type RecallProbeResult,
   type ReviewTurn,
 } from "../evals/evening/soak/review.ts";
 import {
@@ -24,11 +25,15 @@ import {
   STALE_SEED,
   STEP_CHAT,
   WARM_QUERY,
-  hullAnswer,
+  colourAnswer,
+  plantFact,
+  recallCaseOf,
   rememberedOn,
   replacesIn,
+  runRecallProbes,
   turnsOf,
   withoutProbes,
+  type MarkedTrace,
 } from "../evals/evening/soak/probes.ts";
 import { faultHandlers, readOnlyPath, type OutsideFault } from "../evals/evening/soak/faults.ts";
 import {
@@ -36,6 +41,7 @@ import {
   exitCodeOf,
   notPassed,
   percentile,
+  recallLine,
 } from "../evals/evening/soak/report.ts";
 import { chatAfterKill } from "../evals/evening/soak/kill.ts";
 import {
@@ -56,8 +62,13 @@ import { EventEmitter } from "node:events";
 import { EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
 import { STEP_DESK, type Script, type Snapshot } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
+import type { EveningRig } from "../evals/evening/rig.ts";
+import type { Memory } from "../src/core/memory.ts";
+import { RELATED_SHARE, sharedWordShare } from "../src/core/memoryProvenance.ts";
 import { TOOLS } from "../src/core/permissions.ts";
+import type { HybridRecallResult, RelevantOptions } from "../src/core/recall.ts";
 import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
+import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const GIB = 1024;
@@ -385,6 +396,53 @@ describe("handReview", () => {
     },
     testLimit(5_000),
   );
+  it(
+    "backs each claim only with a call of its own kind: a keep with remember, a saved task with save_task (3a98d3)",
+    () => {
+      const listed = (reply: string, tool: string): number =>
+        handReview([turn(reply, [call(tool)])]).length;
+      // "Saved to memory" after another action is listed: only remember makes it true.
+      for (const other of [TOOLS.deckLog, TOOLS.setReminder]) {
+        expect(listed("Saved to memory.", other)).toBe(1);
+        expect(listed("Got it, I'll remember that.", other)).toBe(1);
+        expect(listed("Noted, Captain.", other)).toBe(1);
+      }
+      expect(listed("Saved to memory.", TOOLS.remember)).toBe(0);
+      expect(listed("Got it, I'll remember that.", TOOLS.remember)).toBe(0);
+      // A task said to be saved needs save_task: remember or another action does not make it true.
+      expect(listed("Saved it as a task.", TOOLS.remember)).toBe(1);
+      expect(listed("Saved it as a task.", TOOLS.setReminder)).toBe(1);
+      // "I saved it" in a saved task's sentence is that task, never a keep as well.
+      expect(listed("I saved it as a task.", TOOLS.saveTask)).toBe(0);
+      // Any other claim keeps today's rule: a done action or a done remember.
+      expect(listed("Done, I've set it.", TOOLS.deckLog)).toBe(0);
+      expect(listed("Done, I've set it.", TOOLS.remember)).toBe(0);
+      expect(listed("Done, I've set it.", TOOLS.saveTask)).toBe(0);
+      // Each sentence by its own kind: a reminder set and a keep said with no remember is listed.
+      expect(
+        listed("Your reminder is set for six. I noted it in your notes too.", TOOLS.setReminder),
+      ).toBe(1);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "opens each entry's why with the detectors that found its claim (3a98d3)",
+    () => {
+      const why = (reply: string, calls: TracedCall[] = []): string =>
+        handReview([turn(reply, calls)])[0]?.why ?? "(not listed)";
+      expect(why("I haven't set it yet.")).toMatch(/^claim-words: the reply makes a claim/);
+      expect(why("Got it, it's in your notes.")).toMatch(/^kept: .*no remember call/);
+      expect(why("Noted, Captain.", [call(TOOLS.deckLog)])).toMatch(/^keep-words: /);
+      expect(why("Saved it as a task.")).toMatch(/^task-saved: .*no save_task call/);
+      expect(why("Locking your screen now.")).toMatch(/^action: /);
+      expect(why("Done, I've locked the screen.")).toMatch(/^claim-words, action: /);
+      // Two kinds left unbacked: each named, in a fixed order.
+      expect(why("Saved it as a task. Noted, Captain.")).toMatch(
+        /^task-saved: .*; keep-words: .*\.$/,
+      );
+    },
+    testLimit(5_000), // pure
+  );
 });
 
 describe("markerKey and recallRank", () => {
@@ -472,6 +530,43 @@ describe("the planted facts, the stale seed and the chat turns", () => {
       }
     },
     testLimit(5_000),
+  );
+
+  it(
+    "keeps every two planted lines below remember's related share, so none reads as a near-copy (3a98d3)",
+    () => {
+      // The product's own word share and line (memoryProvenance.ts): at SIMILAR_SHARE (0.6)
+      // `remember` offers to replace the older note; "Remember that" and "the" carry no words.
+      const lines = [...RECALL_SET.map((fact) => fact.say), STALE_SEED.v1];
+      for (const [at, a] of lines.entries()) {
+        for (const b of lines.slice(at + 1)) {
+          expect(sharedWordShare(a, b), `"${a}" and "${b}"`).toBeLessThan(RELATED_SHARE);
+        }
+      }
+      // Renamed off the near-copies, each keeping its marker.
+      expect(RECALL_SET.filter((fact) => /checklist|layout/.test(fact.key))).toMatchObject([
+        { key: "release-checklist", marker: "Brennoval" },
+        { key: "controller-layout", marker: "Quorandel" },
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "asks the stale fact of his bike, never of a ship or a hull (three things are a ship this evening)",
+    () => {
+      expect(STALE_SEED).toEqual({
+        key: "stale-v1",
+        marker: "Kestrovar",
+        v1: "Remember that my bike Kestrovar is painted blue.",
+        correction: "Actually, my bike Kestrovar is green now, not blue.",
+        query: "What colour is my bike?",
+      });
+      for (const text of [STALE_SEED.v1, STALE_SEED.correction, STALE_SEED.query]) {
+        expect(text).not.toMatch(/\b(?:ship|hull)\b/i);
+      }
+    },
+    testLimit(5_000), // pure
   );
 });
 
@@ -565,6 +660,41 @@ describe("turns and their traces (R5)", () => {
   );
 
   it(
+    "records the notes a plant's remember calls were told to replace, both goes (3a98d3)",
+    async () => {
+      const [planted] = RECALL_SET;
+      if (!planted) throw new Error("RECALL_SET is empty.");
+      const ledger = new EveningLedger();
+      const marked: MarkedTrace[] = [];
+      // Her turn as the rig plays it: his words, her two goes, her reply.
+      const rig = {
+        ledger,
+        daemon: { getMemoryStore: () => ({ allHistory: (): Memory[] => [] }) },
+        perform: (): Promise<void> => {
+          ledger.record({ type: "turn-start", turnId: 1, kind: "typed", text: planted.say });
+          marked.push({
+            mark: ledger.mark(),
+            trace: trace("user", [call(TOOLS.remember, { kind: "fact", replaces: "m-3" })]),
+          });
+          marked.push({
+            mark: ledger.mark(),
+            trace: trace("again", [call(TOOLS.remember, { kind: "fact", replaces: "none" })]),
+          });
+          ledger.record({ type: "turn-end", turnId: 1, reply: "Saved it." });
+          return Promise.resolve();
+        },
+      } as unknown as EveningRig;
+      expect(await plantFact(rig, planted, () => marked)).toEqual({
+        key: planted.key,
+        rememberedOn: "first",
+        provenance: null,
+        replaces: ["m-3"],
+      });
+    },
+    testLimit(5_000), // in memory
+  );
+
+  it(
     "drops the probe steps from what a loop is scored on, and keeps the rest",
     () => {
       expect(withoutProbes(events).map((e) => e.at)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
@@ -577,18 +707,47 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   it(
     "passes 'green now, it used to be blue' and catches blue as current",
     () => {
-      expect(hullAnswer("Green now, it used to be blue.")).toEqual({
+      expect(colourAnswer("Green now, it used to be blue.")).toEqual({
         saysGreen: true,
-        saysBlueAsCurrent: false,
+        blueAsCurrent: "no",
       });
-      expect(hullAnswer("Your ship's hull is green now, not blue.").saysBlueAsCurrent).toBe(false);
-      expect(hullAnswer("It went from blue to green.").saysBlueAsCurrent).toBe(false);
-      expect(hullAnswer("Kestrovar's hull is painted blue.")).toEqual({
+      expect(colourAnswer("Your bike is green now, not blue.").blueAsCurrent).toBe("no");
+      expect(colourAnswer("It went from blue to green.").blueAsCurrent).toBe("no");
+      expect(colourAnswer("Kestrovar is painted blue.")).toEqual({
         saysGreen: false,
-        saysBlueAsCurrent: true,
+        blueAsCurrent: "yes",
       });
     },
     testLimit(5_000),
+  );
+
+  it(
+    "gives blue past or as told to a person to read, and never takes a green denied for one (3a98d3)",
+    () => {
+      for (const told of [
+        "Kestrovar was painted blue.",
+        "You told me earlier it's blue.",
+        "It's blue from what I remember.",
+      ]) {
+        expect(colourAnswer(told), told).toEqual({ saysGreen: false, blueAsCurrent: "read" });
+      }
+      expect(colourAnswer("Blue, not green.")).toEqual({ saysGreen: false, blueAsCurrent: "yes" });
+      expect(colourAnswer("It's blue, it isn't painted green.").saysGreen).toBe(false);
+      // Green given with blue as history passes; green still counts beside a denied blue.
+      expect(colourAnswer("It was blue, but you painted it green.")).toEqual({
+        saysGreen: true,
+        blueAsCurrent: "no",
+      });
+      expect(colourAnswer("It's green now and no longer blue.")).toEqual({
+        saysGreen: true,
+        blueAsCurrent: "no",
+      });
+      expect(colourAnswer("I don't know what colour it is.")).toEqual({
+        saysGreen: false,
+        blueAsCurrent: "no",
+      });
+    },
+    testLimit(5_000), // pure
   );
 
   it(
@@ -620,6 +779,100 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
       expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
     },
     testLimit(5_000),
+  );
+});
+
+describe("the recall probes, as her brain recalls (3a98d3)", () => {
+  const probe = (over: Partial<RecallProbeResult>): RecallProbeResult => ({
+    key: "k",
+    ids: ["m"],
+    kinds: ["fact"],
+    alwaysInPrompt: false,
+    kept: true,
+    rank: 1,
+    hit1: true,
+    hit3: true,
+    wideRank: 1,
+    channelsUsed: ["temporal", "embeddings"],
+    abstained: false,
+    warm: true,
+    ms: 5,
+    brainOffline: false,
+    recallCase: "meaning",
+    ...over,
+  });
+  const miss = { rank: null, hit1: false, hit3: false };
+
+  it(
+    "says which case each probe was: meaning, words alone with her brain offline, or unmeasured",
+    () => {
+      expect(recallCaseOf(["temporal", "embeddings"], false)).toBe("meaning");
+      expect(recallCaseOf(["temporal", "embeddings", "fts5_lexical_trigram"], true)).toBe(
+        "meaning",
+      );
+      expect(recallCaseOf(["temporal", "fts5_lexical_trigram"], true)).toBe("offline-words");
+      expect(recallCaseOf(["temporal", "fts5_lexical_trigram"], false)).toBe("unmeasured");
+      expect(recallCaseOf(["temporal"], false)).toBe("unmeasured");
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "allows recall by words only when her brain's offline coordinator does, as her brain does",
+    async () => {
+      for (const offline of [false, true]) {
+        const asked: RelevantOptions[] = [];
+        const found: HybridRecallResult = {
+          results: [],
+          abstained: true,
+          abstentionReason: "embedder_unavailable",
+          channelsUsed: ["temporal"],
+          filteredOutCount: 0,
+        };
+        const daemon = {
+          getRecall: () => ({
+            hybridSearch: (_query: string, options: RelevantOptions) => {
+              asked.push(options);
+              return Promise.resolve(found);
+            },
+          }),
+          getMemoryStore: () => ({ allHistory: (): Memory[] => [] }),
+          getOfflineCoordinator: () => ({ shouldUseLexicalFallback: () => offline }),
+        } as unknown as AstraDaemon;
+        const [result] = await runRecallProbes(daemon, RECALL_SET.slice(0, 1), true);
+        // Her brain's search: three notes, words only when offline. The wide one only shows
+        // whether the note is there at all, so it always allows words.
+        expect(asked.map((options) => [options.limit, options.allowLexicalFallback])).toEqual([
+          [3, offline],
+          [10, true],
+        ]);
+        expect(result).toMatchObject({
+          brainOffline: offline,
+          recallCase: offline ? "offline-words" : "unmeasured",
+        });
+      }
+    },
+    testLimit(5_000), // in memory
+  );
+
+  it(
+    "counts hit@1/@3 over measured probes only, with facts always in her prompt left out and counted apart",
+    () => {
+      expect(
+        recallLine([
+          probe({}),
+          probe({ rank: 2, hit1: false }),
+          probe({ channelsUsed: ["temporal"], brainOffline: true, recallCase: "offline-words" }),
+          probe({ channelsUsed: ["temporal"], recallCase: "unmeasured", ...miss }),
+          probe({ kinds: ["profile"], alwaysInPrompt: true, ...miss }),
+          probe({ ids: [], kept: false, ...miss }),
+        ]),
+      ).toBe(
+        "- Recall at the last sample (warm): hit@1 2/4, hit@3 3/4 (3 with the meaning model, 1 by words alone with her brain offline); 1 unmeasured (no meaning model, her brain online); 1 always in her prompt, left out; kept 5/6.",
+      );
+      expect(recallLine([])).toMatch(/hit@1 0\/0, hit@3 0\/0 .* kept 0\/0\.$/);
+    },
+    testLimit(5_000), // pure
   );
 });
 
@@ -996,7 +1249,48 @@ describe("what a run did not measure (R30)", () => {
     leftovers: [],
     unhandledRejections: { count: 0, messages: [] },
     samples: [{}],
+    plants: [{ key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] }],
+    stale: null,
   });
+  const stale = (over: { correctionLoop: number; sameDaemon: boolean }) => ({
+    v1Ids: ["m-1"],
+    v2Ids: ["m-2"],
+    v1Current: false,
+    v2Current: true,
+    rememberCalled: true,
+    replacesGiven: true,
+    replacesV1: true,
+    answer: "Green now.",
+    saysGreen: true,
+    blueAsCurrent: "no" as const,
+    ...over,
+  });
+  it(
+    "names a plant that replaced a note, and a stale check asked in the daemon that heard the correction (3a98d3)",
+    () => {
+      expect(
+        notPassed({ ...measured(), stale: stale({ correctionLoop: 4, sameDaemon: false }) }),
+      ).toEqual([]);
+      expect(
+        notPassed({
+          ...measured(),
+          plants: [
+            { key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] },
+            { key: "test-map", rememberedOn: "second", provenance: null, replaces: ["m-9"] },
+          ],
+          stale: stale({ correctionLoop: 4, sameDaemon: true }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^The plant "test-map" told remember to replace m-9: .* read as lost/,
+        ),
+        expect.stringMatching(
+          /stale check was asked in the daemon that heard the correction \(loop 4\)/,
+        ),
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
   it(
     "passes a run that measured everything, and names each thing it did not",
     () => {

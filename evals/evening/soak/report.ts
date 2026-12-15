@@ -19,7 +19,7 @@ import {
   type PlantResult,
   type StaleCheck,
 } from "./probes.ts";
-import { handReview } from "./review.ts";
+import { handReview, type RecallCase, type RecallProbeResult } from "./review.ts";
 import type { Sample } from "./sample.ts";
 
 interface Percentiles {
@@ -54,7 +54,11 @@ export interface SoakReport {
     label: "background priority, shared GPU";
   };
   samples: Sample[];
-  /** Null when no daemon was up at the end (it ended inside a pause) or the run failed first. */
+  /**
+   * Null when no daemon was up at the end (it ended inside a pause) or the run failed first. When
+   * the daemon up at the end is the one that heard the correction, the check is asked in a new one
+   * over the kept profile (3); `sameDaemon` says when that could not be done.
+   */
   stale: StaleCheck | null;
   /**
    * `pid` is null when no llama-server of this run's own was found to kill. `goneMs`: from the
@@ -89,10 +93,16 @@ export interface SoakReport {
   awayRepairLines: string[];
   plants: PlantResult[];
   /**
-   * Each start's first recall, and again after the scenario's own restart (I4): the meaning model
-   * cold, so this is the cold recall time. Without the meaning channel recall ran by words (M13).
+   * Each start's first recall, and again after the scenario's own restart (I4), and in the new
+   * daemon the stale check is asked in (3): the meaning model cold, so this is the cold recall
+   * time. Without the meaning channel recall ran by words (M13).
    */
-  warmups: { loop: number; reason: "start" | "restart"; ms: number; channelsUsed: string[] }[];
+  warmups: {
+    loop: number;
+    reason: "start" | "restart" | "stale-check";
+    ms: number;
+    channelsUsed: string[];
+  }[];
   scheduled: {
     what: "dreaming.run";
     at: string;
@@ -136,6 +146,8 @@ export function notPassed(
     | "pauses"
     | "leftovers"
     | "unhandledRejections"
+    | "plants"
+    | "stale"
   > & { samples: readonly unknown[] },
 ): string[] {
   const items: string[] = [];
@@ -158,7 +170,7 @@ export function notPassed(
   const byWords = report.warmups.filter((warm) => !warm.channelsUsed.includes(MEANING_CHANNEL));
   if (byWords.length > 0) {
     items.push(
-      `${byWords.length} recall warm-up(s) had no meaning channel (loops ${[...new Set(byWords.map((warm) => warm.loop))].join(", ")}): recall ran by words alone there, which makes the probes look healthier than they are.`,
+      `${byWords.length} recall warm-up(s) had no meaning channel (loops ${[...new Set(byWords.map((warm) => warm.loop))].join(", ")}): recall ran by words alone there, so the probes after it may be unmeasured (each says which case it was).`,
     );
   }
   if (report.pauses.length > 0) {
@@ -172,6 +184,17 @@ export function notPassed(
   if (report.unhandledRejections.count > 0) {
     items.push(
       `${report.unhandledRejections.count} unhandled rejection(s) during the run (soak.jsonl lists them).`,
+    );
+  }
+  for (const plant of report.plants) {
+    if (plant.replaces.length === 0) continue;
+    items.push(
+      `The plant "${plant.key}" told remember to replace ${plant.replaces.join(", ")}: it may have retired another planted fact, whose probe would then read as lost.`,
+    );
+  }
+  if (report.stale?.sameDaemon === true) {
+    items.push(
+      `The stale check was asked in the daemon that heard the correction (loop ${report.stale.correctionLoop ?? "?"}), as no new one could be started: her answer may come from the chat, not her notes.`,
     );
   }
   return items;
@@ -271,12 +294,32 @@ async function writeWhole(path: string, text: string): Promise<void> {
 const fmt = (value: number | null, unit = ""): string =>
   value === null ? "n/a" : `${Math.round(value)}${unit}`;
 
+/**
+ * The recall line of benchmarks.md, for one sample's probes. hit@1/@3 count only the probes that
+ * measured her recall: the meaning model used, or words alone with her brain offline (4). Facts
+ * always in her prompt are never a miss, so they are left out and counted apart (7), and the
+ * unmeasured ones are named. `kept` is over every probe: whether the note was there at all.
+ */
+export function recallLine(recall: readonly RecallProbeResult[]): string {
+  const asked = recall.filter((probe) => !probe.alwaysInPrompt);
+  const counted = asked.filter((probe) => probe.recallCase !== "unmeasured");
+  const share = (hits: number): string => `${hits}/${counted.length}`;
+  const inCase = (which: RecallCase): number =>
+    counted.filter((probe) => probe.recallCase === which).length;
+  return [
+    `- Recall at the last sample (warm): hit@1 ${share(counted.filter((r) => r.hit1).length)},`,
+    `hit@3 ${share(counted.filter((r) => r.hit3).length)}`,
+    `(${inCase("meaning")} with the meaning model, ${inCase("offline-words")} by words alone with her brain offline);`,
+    `${asked.length - counted.length} unmeasured (no meaning model, her brain online);`,
+    `${recall.length - asked.length} always in her prompt, left out;`,
+    `kept ${recall.filter((r) => r.kept).length}/${recall.length}.`,
+  ].join(" ");
+}
+
 function benchmarks(report: SoakReport): string {
   const passed = report.loops.filter((loop) => loop.gate.passed).length;
   const first = report.samples[0];
   const last = report.samples.at(-1);
-  const recall = last?.recall ?? [];
-  const share = (hits: number): string => `${hits}/${recall.length}`;
   const recovered = report.kills.flatMap((kill) =>
     kill.recoveredMs === null ? [] : [kill.recoveredMs],
   );
@@ -289,7 +332,7 @@ function benchmarks(report: SoakReport): string {
     `- Loops: ${report.loops.length}, ${passed} passed the gate.`,
     `- First written word: p50 ${fmt(word.p50, " ms")}, p95 ${fmt(word.p95, " ms")} (${report.latency.label}).`,
     `- Whole reply: p50 ${fmt(whole.p50, " ms")}, p95 ${fmt(whole.p95, " ms")}.`,
-    `- Recall at the last sample (warm): hit@1 ${share(recall.filter((r) => r.hit1).length)}, hit@3 ${share(recall.filter((r) => r.hit3).length)}, kept ${share(recall.filter((r) => r.kept).length)}.`,
+    recallLine(last?.recall ?? []),
     `- Cold recall after a start: p50 ${fmt(
       percentile(
         report.warmups.map((w) => w.ms),
