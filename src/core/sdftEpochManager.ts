@@ -9,12 +9,13 @@ import {
 } from "node:crypto";
 import {
   constants as fsConstants,
+  createReadStream,
   existsSync,
   readdirSync,
   realpathSync,
   statSync,
 } from "node:fs";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { writeFileDurably } from "./durableFile.ts";
@@ -310,6 +311,8 @@ export interface UnsignedNeuralEpochManifest {
   mode: "sdft";
   baseModelId: string;
   baseModelSha256: string;
+  /** Optional basename of the exact local base GGUF bound to this epoch (cryptographically signed). */
+  baseModelFilename?: string;
   adapterPath: string;
   adapterSha256: string;
   sampleCount: number;
@@ -335,10 +338,308 @@ export interface SignedNeuralEpochManifest extends UnsignedNeuralEpochManifest {
   signatureBase64: string;
 }
 
+export interface VerifyNeuralEpochManifestOptions {
+  /** Expected 64-hex SHA-256 content hash of the currently active base model GGUF. */
+  expectedBaseModelSha256?: string | null;
+  /** Optional expected base model identifier bound to the adapter. */
+  expectedBaseModelId?: string | null;
+  /** Optional expected base model GGUF filename bound to the adapter. */
+  expectedBaseModelFilename?: string | null;
+}
+
+export interface NeuralEpochVerificationResult {
+  valid: boolean;
+  reason?: string;
+}
+
+export interface ActiveEpochBaseModelQuery extends VerifyNeuralEpochManifestOptions {
+  /** Optional local base GGUF path; computes verified streaming SHA-256 automatically when supplied. */
+  baseModelPath?: string | null;
+}
+
+export interface ActiveEpochBaseModelCheck {
+  epoch: SignedNeuralEpochManifest | null;
+  compatible: boolean;
+  incompatibleReason: string | null;
+  activeBaseModelSha256: string | null;
+  storedActiveEpochId: string | null;
+}
+
+export type SdftRollbackOptions = ActiveEpochBaseModelQuery;
+
+export interface ResolvedConfiguredSdftBaseModel {
+  configured: boolean;
+  modelPath: string | null;
+  modelId: string | null;
+  modelFilename: string | null;
+}
+
 export interface NeuralEpochKeyPair {
   publicKeyPem: string;
   privateKeyPem: string;
   keyFingerprintSha256: string;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MAX_BASE_MODEL_HASH_CACHE_ENTRIES = 64;
+const verifiedBaseModelSha256Cache = new Map<string, string>();
+
+/** Clears the in-memory `(realPath, ino, size, mtimeNs, ctimeNs) -> sha256` base-model hash cache. */
+export function clearVerifiedBaseModelSha256Cache(): void {
+  verifiedBaseModelSha256Cache.clear();
+}
+
+/**
+ * Computes the cryptographic SHA-256 content digest of a base model file on disk via streaming I/O
+ * (safe for multi-GB GGUF weights) and caches the result keyed by `(realPath, ino, size, mtimeNs,
+ * ctimeNs)` so repeated checks are sub-millisecond while any file change invalidates immediately.
+ */
+export async function computeVerifiedBaseModelSha256(filePath: string): Promise<string> {
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("Base model path must be a non-empty string without NUL bytes.");
+  }
+  const abs = resolve(trimmed);
+  const real = await realpath(abs).catch(() => abs);
+  const st = await stat(real, { bigint: true });
+  if (!st.isFile() || st.size <= 0n) {
+    throw new Error(`Base model path "${basename(real)}" is not a non-empty regular file.`);
+  }
+  const cacheKey = `${real}|${st.ino.toString()}|${st.size.toString()}|${st.mtimeNs.toString()}|${st.ctimeNs.toString()}`;
+  const cached = verifiedBaseModelSha256Cache.get(cacheKey);
+  if (cached) {
+    verifiedBaseModelSha256Cache.delete(cacheKey);
+    verifiedBaseModelSha256Cache.set(cacheKey, cached);
+    return cached;
+  }
+  const digest = await new Promise<string>((resolveHash, rejectHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(real, { highWaterMark: 1024 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", rejectHash);
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+  verifiedBaseModelSha256Cache.set(cacheKey, digest);
+  while (verifiedBaseModelSha256Cache.size > MAX_BASE_MODEL_HASH_CACHE_ENTRIES) {
+    const oldest = verifiedBaseModelSha256Cache.keys().next().value;
+    if (!oldest) break;
+    verifiedBaseModelSha256Cache.delete(oldest);
+  }
+  return digest;
+}
+
+/** Fail-closed wrapper around `computeVerifiedBaseModelSha256` returning `null` if unreadable. */
+export async function tryComputeVerifiedBaseModelSha256(filePath: string): Promise<string | null> {
+  try {
+    return await computeVerifiedBaseModelSha256(filePath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the active configured local base model GGUF path/ID from daemon config so startup,
+ * hot model switches, `sdft.status`, and `sdft.rollback` all bind against one consistent base model.
+ */
+export function resolveConfiguredSdftBaseModel(input: {
+  managedModelPath?: string | null;
+  managedModelId?: string | null;
+  brain?: string | null;
+  brainModelFileName?: string | null;
+  modelsDirPath?: string | null;
+  customBrainModels?: readonly { id: string; localPath?: string }[];
+}): ResolvedConfiguredSdftBaseModel {
+  const isSpecificModelId = (raw: string | null | undefined): string | null => {
+    const clean = raw?.trim() ?? "";
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    if (lower === "auto" || lower === "local-llama") return null;
+    return clean;
+  };
+  const explicitManagedId = isSpecificModelId(input.managedModelId);
+  const managedPath = input.managedModelPath?.trim() ?? "";
+  if (managedPath) {
+    const resolved = resolve(managedPath);
+    return {
+      configured: true,
+      modelPath: resolved,
+      modelId: explicitManagedId,
+      modelFilename: basename(resolved),
+    };
+  }
+  const brain = input.brain?.trim() ?? "";
+  if (brain && brain.toLowerCase() !== "auto") {
+    if (input.brainModelFileName && input.modelsDirPath) {
+      const resolved = resolve(join(input.modelsDirPath, input.brainModelFileName));
+      return {
+        configured: true,
+        modelPath: resolved,
+        modelId: explicitManagedId,
+        modelFilename: basename(resolved),
+      };
+    }
+    if (brain.startsWith("custom:")) {
+      const customId = brain.slice("custom:".length).trim();
+      const entry = input.customBrainModels?.find((m) => m.id === customId);
+      const localPath = entry?.localPath?.trim();
+      if (localPath) {
+        const resolved = resolve(localPath);
+        return {
+          configured: true,
+          modelPath: resolved,
+          modelId: explicitManagedId,
+          modelFilename: basename(resolved),
+        };
+      }
+      return {
+        configured: true,
+        modelPath: null,
+        modelId: customId || explicitManagedId,
+        modelFilename: null,
+      };
+    }
+    if (brain.toLowerCase().endsWith(".gguf")) {
+      const resolved = resolve(brain);
+      return {
+        configured: true,
+        modelPath: resolved,
+        modelId: explicitManagedId,
+        modelFilename: basename(resolved),
+      };
+    }
+    return {
+      configured: true,
+      modelPath: null,
+      modelId: explicitManagedId ?? brain,
+      modelFilename: null,
+    };
+  }
+  if (explicitManagedId) {
+    return {
+      configured: true,
+      modelPath: null,
+      modelId: explicitManagedId,
+      modelFilename: null,
+    };
+  }
+  return {
+    configured: false,
+    modelPath: null,
+    modelId: null,
+    modelFilename: null,
+  };
+}
+
+/** Resolves the verified active LoRA spec bound to the active base model (fails closed to `null` on mismatch). */
+export async function resolveSdftLoraSpecForBaseModel(input: {
+  manager: SdftEpochManager;
+  base: ResolvedConfiguredSdftBaseModel;
+  overrideModelPath?: string | null;
+  overrideBaseModelSha256?: string | null;
+}): Promise<{
+  adapterPath: string;
+  adapterSha256: string;
+  baseModelSha256: string;
+  baseModelId: string;
+  epochId: string;
+} | null> {
+  const basePath = input.overrideModelPath?.trim() || input.base.modelPath;
+  const baseSha =
+    input.overrideBaseModelSha256?.trim() ||
+    (basePath ? await tryComputeVerifiedBaseModelSha256(basePath) : null);
+  if (!baseSha) return null;
+  const active = await input.manager.getActiveEpochForBaseModel({
+    expectedBaseModelSha256: baseSha,
+    ...(input.base.modelId ? { expectedBaseModelId: input.base.modelId } : {}),
+  });
+  if (!active?.adapterPath) return null;
+  return {
+    adapterPath: active.adapterPath,
+    adapterSha256: active.adapterSha256,
+    baseModelSha256: active.baseModelSha256,
+    baseModelId: active.baseModelId,
+    epochId: active.epochId,
+  };
+}
+
+/** Builds the `sdft.status` RPC snapshot checking active base-model hash compatibility fail-closed. */
+export async function buildSdftStatusForBaseModel(
+  manager: SdftEpochManager,
+  base: ResolvedConfiguredSdftBaseModel,
+): Promise<{
+  optInDefault: false;
+  activeEpochId: string | null;
+  activeEpoch: SignedNeuralEpochManifest | null;
+  activeBaseModelSha256: string | null;
+  adapterCompatible: boolean;
+  adapterIncompatibleReason: string | null;
+  epochCount: number;
+  epochs: readonly SignedNeuralEpochManifest[];
+}> {
+  const epochs = await manager.listEpochs();
+  if (base.configured) {
+    const check = await manager.checkActiveEpochForBaseModel({
+      ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+      ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+    });
+    return {
+      optInDefault: false,
+      activeEpochId: check.epoch?.epochId ?? null,
+      activeEpoch: check.epoch,
+      activeBaseModelSha256: check.activeBaseModelSha256,
+      adapterCompatible: check.compatible,
+      adapterIncompatibleReason: check.incompatibleReason,
+      epochCount: epochs.length,
+      epochs,
+    };
+  }
+  const active = await manager.getActiveEpoch();
+  return {
+    optInDefault: false,
+    activeEpochId: active?.epochId ?? null,
+    activeEpoch: active,
+    activeBaseModelSha256: null,
+    adapterCompatible: true,
+    adapterIncompatibleReason: null,
+    epochCount: epochs.length,
+    epochs,
+  };
+}
+
+/** Executes `sdft.rollback` enforcing active base-model hash compatibility (stock `null` always allowed). */
+export async function rollbackSdftEpochForBaseModel(input: {
+  manager: SdftEpochManager;
+  base: ResolvedConfiguredSdftBaseModel;
+  params: Record<string, unknown>;
+}): Promise<{ ok: boolean; activeEpochId: string | null; reason: string }> {
+  const { params, base } = input;
+  const target =
+    params["epochId"] === null
+      ? null
+      : typeof params["epochId"] === "string" && params["epochId"].trim()
+        ? params["epochId"].trim()
+        : undefined;
+  const expSha =
+    typeof params["expectedBaseModelSha256"] === "string" && params["expectedBaseModelSha256"].trim()
+      ? params["expectedBaseModelSha256"].trim()
+      : undefined;
+  const expId =
+    typeof params["expectedBaseModelId"] === "string" && params["expectedBaseModelId"].trim()
+      ? params["expectedBaseModelId"].trim()
+      : undefined;
+  const opts: SdftRollbackOptions | undefined =
+    expSha || expId
+      ? {
+          ...(expSha ? { expectedBaseModelSha256: expSha } : {}),
+          ...(expId ? { expectedBaseModelId: expId } : {}),
+        }
+      : base.configured
+        ? {
+            ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+            ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+          }
+        : undefined;
+  return await input.manager.rollback(target, opts);
 }
 
 /** Generates a local Ed25519 key pair for signing immutable SDFT epoch manifests. */
@@ -350,7 +651,8 @@ export function generateNeuralEpochKeyPair(): NeuralEpochKeyPair {
   return { publicKeyPem, privateKeyPem, keyFingerprintSha256 };
 }
 
-function canonicalEpochPayload(manifest: UnsignedNeuralEpochManifest): string {
+/** Builds the canonical JSON payload signed with Ed25519 (binding base model SHA-256, ID, filename, adapter, and canary scores). */
+export function canonicalManifestPayload(manifest: UnsignedNeuralEpochManifest): string {
   const ordered: UnsignedNeuralEpochManifest = {
     version: manifest.version,
     epochId: manifest.epochId,
@@ -359,6 +661,9 @@ function canonicalEpochPayload(manifest: UnsignedNeuralEpochManifest): string {
     mode: manifest.mode,
     baseModelId: manifest.baseModelId,
     baseModelSha256: manifest.baseModelSha256,
+    ...(manifest.baseModelFilename !== undefined
+      ? { baseModelFilename: manifest.baseModelFilename }
+      : {}),
     adapterPath: manifest.adapterPath,
     adapterSha256: manifest.adapterSha256,
     sampleCount: manifest.sampleCount,
@@ -396,7 +701,7 @@ export function signNeuralEpochManifest(
   manifest: UnsignedNeuralEpochManifest,
   keyPair: NeuralEpochKeyPair,
 ): SignedNeuralEpochManifest {
-  const payload = Buffer.from(canonicalEpochPayload(manifest), "utf8");
+  const payload = Buffer.from(canonicalManifestPayload(manifest), "utf8");
   const sig = cryptoSign(null, payload, createPrivateKey(keyPair.privateKeyPem));
   return {
     ...manifest,
@@ -405,17 +710,56 @@ export function signNeuralEpochManifest(
   };
 }
 
-/** Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key (fail-closed). */
-export function verifyNeuralEpochManifest(
+/**
+ * Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key and optional
+ * active base-model binding (`expectedBaseModelSha256`, `expectedBaseModelId`,
+ * `expectedBaseModelFilename`), returning a structured fail-closed verdict with reason.
+ */
+export function verifyNeuralEpochManifestDetailed(
   manifest: SignedNeuralEpochManifest,
   publicKeyPem: string,
-): boolean {
-  if (!manifest || manifest.version !== 1 || manifest.mode !== "sdft") return false;
-  if (manifest.status === "rejected" || manifest.taintCleanVerified !== true) return false;
-  if (manifest.measuredExternally === false) return false;
-  if (!manifest.signatureBase64 || !manifest.adapterSha256 || !manifest.baseModelSha256) return false;
+  options?: VerifyNeuralEpochManifestOptions,
+): NeuralEpochVerificationResult {
+  if (!manifest || manifest.version !== 1 || manifest.mode !== "sdft") {
+    return { valid: false, reason: "Invalid SDFT neural epoch manifest version or mode." };
+  }
+  if (manifest.status === "rejected" || manifest.taintCleanVerified !== true) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest is rejected or not SA-4 taint-clean.",
+    };
+  }
+  if (manifest.measuredExternally === false) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest was not independently measured.",
+    };
+  }
+  if (!manifest.signatureBase64 || !manifest.adapterSha256) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest is missing Ed25519 signature or adapterSha256.",
+    };
+  }
+  const manifestBaseSha =
+    typeof manifest.baseModelSha256 === "string"
+      ? manifest.baseModelSha256.trim().toLowerCase()
+      : "";
+  if (!manifestBaseSha || !SHA256_HEX_RE.test(manifestBaseSha)) {
+    return {
+      valid: false,
+      reason:
+        "SDFT base model hash mismatch: manifest is missing a valid 64-hex baseModelSha256.",
+    };
+  }
   const expectedFp = createHash("sha256").update(publicKeyPem).digest("hex");
-  if (manifest.keyFingerprintSha256 !== expectedFp) return false;
+  if (manifest.keyFingerprintSha256 !== expectedFp) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest key fingerprint mismatch.",
+    };
+  }
+  let signatureOk: boolean;
   try {
     const unsigned: UnsignedNeuralEpochManifest = {
       version: manifest.version,
@@ -425,6 +769,9 @@ export function verifyNeuralEpochManifest(
       mode: manifest.mode,
       baseModelId: manifest.baseModelId,
       baseModelSha256: manifest.baseModelSha256,
+      ...(manifest.baseModelFilename !== undefined
+        ? { baseModelFilename: manifest.baseModelFilename }
+        : {}),
       adapterPath: manifest.adapterPath,
       adapterSha256: manifest.adapterSha256,
       sampleCount: manifest.sampleCount,
@@ -444,12 +791,98 @@ export function verifyNeuralEpochManifest(
       ...(manifest.heldOutIds !== undefined ? { heldOutIds: manifest.heldOutIds } : {}),
       status: manifest.status,
     };
-    const payload = Buffer.from(canonicalEpochPayload(unsigned), "utf8");
+    const payload = Buffer.from(canonicalManifestPayload(unsigned), "utf8");
     const sig = Buffer.from(manifest.signatureBase64, "base64");
-    return cryptoVerify(null, payload, createPublicKey(publicKeyPem), sig);
+    signatureOk = cryptoVerify(null, payload, createPublicKey(publicKeyPem), sig);
   } catch {
-    return false;
+    signatureOk = false;
   }
+  if (!signatureOk) {
+    return {
+      valid: false,
+      reason: `Ed25519 signature verification failed for epoch "${manifest.epochId}".`,
+    };
+  }
+
+  if (options?.expectedBaseModelSha256 !== undefined) {
+    const expectedSha =
+      typeof options.expectedBaseModelSha256 === "string"
+        ? options.expectedBaseModelSha256.trim().toLowerCase()
+        : "";
+    if (!expectedSha || !SHA256_HEX_RE.test(expectedSha)) {
+      return {
+        valid: false,
+        reason:
+          "SDFT base model hash mismatch: expected active base model SHA-256 is missing or invalid.",
+      };
+    }
+    if (manifestBaseSha !== expectedSha) {
+      return {
+        valid: false,
+        reason: `SDFT base model hash mismatch: epoch "${manifest.epochId}" is bound to ${manifestBaseSha.slice(0, 12)} (${manifest.baseModelId}), not expected base model ${expectedSha.slice(0, 12)}.`,
+      };
+    }
+  }
+
+  if (options?.expectedBaseModelId !== undefined) {
+    const expectedId =
+      typeof options.expectedBaseModelId === "string"
+        ? options.expectedBaseModelId.trim()
+        : "";
+    const manifestId =
+      typeof manifest.baseModelId === "string" ? manifest.baseModelId.trim() : "";
+    if (!expectedId || !manifestId || manifestId.toLowerCase() !== expectedId.toLowerCase()) {
+      return {
+        valid: false,
+        reason: `SDFT base model ID mismatch: epoch "${manifest.epochId}" is bound to "${manifestId || "unknown"}", not "${expectedId || "unknown"}".`,
+      };
+    }
+  }
+
+  if (options?.expectedBaseModelFilename !== undefined) {
+    const expectedFilename =
+      typeof options.expectedBaseModelFilename === "string"
+        ? options.expectedBaseModelFilename.trim()
+        : "";
+    const manifestFilename =
+      typeof manifest.baseModelFilename === "string" ? manifest.baseModelFilename.trim() : "";
+    if (
+      !expectedFilename ||
+      !manifestFilename ||
+      manifestFilename.toLowerCase() !== expectedFilename.toLowerCase()
+    ) {
+      return {
+        valid: false,
+        reason: `SDFT base model filename mismatch: epoch "${manifest.epochId}" is bound to "${manifestFilename || "unknown"}", not "${expectedFilename || "unknown"}".`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key (fail-closed).
+ * - Without `options`: returns `boolean` (backward-compatible signature check).
+ * - With `options` (`expectedBaseModelSha256` / `expectedBaseModelId` / `expectedBaseModelFilename`):
+ *   returns `{ valid: boolean; reason?: string }` and fails closed on any base-model mismatch.
+ */
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+): boolean;
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+  options: VerifyNeuralEpochManifestOptions,
+): NeuralEpochVerificationResult;
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+  options?: VerifyNeuralEpochManifestOptions,
+): boolean | NeuralEpochVerificationResult {
+  const verdict = verifyNeuralEpochManifestDetailed(manifest, publicKeyPem, options);
+  return options === undefined ? verdict.valid : verdict;
 }
 
 /** Computes SHA-256 hex digest of an adapter file on disk. */
@@ -1215,6 +1648,145 @@ export class SdftEpochManager {
     return found;
   }
 
+  private async resolveBaseModelQuery(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<
+    | { ok: true; options: VerifyNeuralEpochManifestOptions; resolvedSha: string | null }
+    | { ok: false; reason: string; resolvedSha: string | null }
+  > {
+    const hasSha = query.expectedBaseModelSha256 !== undefined;
+    const hasPath = query.baseModelPath !== undefined && query.baseModelPath !== null;
+    const hasId = query.expectedBaseModelId !== undefined;
+    const hasFilename = query.expectedBaseModelFilename !== undefined;
+    if (!hasSha && !hasPath && !hasId && !hasFilename) {
+      return {
+        ok: false,
+        reason:
+          "SDFT base model hash mismatch: active base model binding (baseModelPath or expectedBaseModelSha256) was not supplied.",
+        resolvedSha: null,
+      };
+    }
+
+    let resolvedSha: string | null = null;
+    if (hasPath) {
+      const pathStr = query.baseModelPath?.trim() ?? "";
+      if (!pathStr) {
+        return {
+          ok: false,
+          reason: "SDFT base model hash mismatch: active base model path is empty.",
+          resolvedSha: null,
+        };
+      }
+      const computed = await tryComputeVerifiedBaseModelSha256(pathStr);
+      if (!computed) {
+        return {
+          ok: false,
+          reason: `SDFT base model hash mismatch: active base model "${basename(pathStr)}" could not be read or hashed on disk.`,
+          resolvedSha: null,
+        };
+      }
+      resolvedSha = computed;
+    }
+
+    if (hasSha) {
+      const explicitSha =
+        typeof query.expectedBaseModelSha256 === "string"
+          ? query.expectedBaseModelSha256.trim().toLowerCase()
+          : "";
+      if (!explicitSha || !SHA256_HEX_RE.test(explicitSha)) {
+        return {
+          ok: false,
+          reason:
+            "SDFT base model hash mismatch: expectedBaseModelSha256 is missing or not a valid 64-hex SHA-256.",
+          resolvedSha,
+        };
+      }
+      if (resolvedSha && resolvedSha !== explicitSha) {
+        return {
+          ok: false,
+          reason: `SDFT base model hash mismatch: supplied expectedBaseModelSha256 (${explicitSha.slice(0, 12)}) differs from base model file hash (${resolvedSha.slice(0, 12)}).`,
+          resolvedSha,
+        };
+      }
+      resolvedSha = explicitSha;
+    }
+
+    const options: VerifyNeuralEpochManifestOptions = {
+      ...(resolvedSha !== null ? { expectedBaseModelSha256: resolvedSha } : {}),
+      ...(hasId ? { expectedBaseModelId: query.expectedBaseModelId } : {}),
+      ...(hasFilename ? { expectedBaseModelFilename: query.expectedBaseModelFilename } : {}),
+    };
+    return { ok: true, options, resolvedSha };
+  }
+
+  /**
+   * Verifies the currently active epoch against the active base model's verified content SHA-256
+   * (and optional ID/filename), returning both the matched epoch and any explicit incompatibility reason.
+   */
+  async checkActiveEpochForBaseModel(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<ActiveEpochBaseModelCheck> {
+    const kp = await this.loadReadOnly();
+    const resolvedQuery = await this.resolveBaseModelQuery(query);
+    if (!kp || !this.state.activeEpochId) {
+      return {
+        epoch: null,
+        compatible: true,
+        incompatibleReason: null,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: null,
+      };
+    }
+    const found = this.state.epochs.find((e) => e.epochId === this.state.activeEpochId) ?? null;
+    if (!found) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason: `Active SDFT epoch "${this.state.activeEpochId}" not found in registry.`,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: this.state.activeEpochId,
+      };
+    }
+    if (!resolvedQuery.ok) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason: resolvedQuery.reason,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: found.epochId,
+      };
+    }
+    const verdict = verifyNeuralEpochManifest(found, kp.publicKeyPem, resolvedQuery.options);
+    if (!verdict.valid) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason:
+          verdict.reason ?? "Active SDFT adapter is incompatible with the configured base model.",
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: found.epochId,
+      };
+    }
+    return {
+      epoch: found,
+      compatible: true,
+      incompatibleReason: null,
+      activeBaseModelSha256: resolvedQuery.resolvedSha,
+      storedActiveEpochId: found.epochId,
+    };
+  }
+
+  /**
+   * Returns the active signed epoch ONLY when it cryptographically matches the active base model's
+   * verified SHA-256 (and optional ID/filename); fails closed to `null` on any mismatch.
+   */
+  async getActiveEpochForBaseModel(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<SignedNeuralEpochManifest | null> {
+    const check = await this.checkActiveEpochForBaseModel(query);
+    return check.epoch;
+  }
+
   /**
    * Records a candidate SDFT epoch, verifies genuine independent baseline-vs-candidate `--lora`
    * measurement (`liveEvaluation` with `measuredExternally === true` and matching cryptographic
@@ -1228,7 +1800,11 @@ export class SdftEpochManager {
   async evaluateAndPromoteCandidate(input: {
     epochId: string;
     baseModelId: string;
-    baseModelSha256: string;
+    baseModelSha256?: string;
+    /** Optional local base GGUF path; when supplied, computes and verifies streaming content SHA-256. */
+    baseModelPath?: string;
+    /** Optional base model GGUF filename cryptographically signed into the manifest. */
+    baseModelFilename?: string;
     adapterPath: string;
     samples: readonly SdftExample[];
     baselineScores?: SdftCanaryScores;
@@ -1258,6 +1834,33 @@ export class SdftEpochManager {
     const taintCleanVerified =
       input.samples.length > 0 && input.samples.every((s) => s.taintCleanVerified === true);
     const sampleIds = input.samples.map((s) => s.id);
+
+    const baseModelBindingFailures: string[] = [];
+    let effectiveBaseModelSha256 =
+      typeof input.baseModelSha256 === "string" ? input.baseModelSha256.trim().toLowerCase() : "";
+    let effectiveBaseModelFilename = input.baseModelFilename?.trim() || undefined;
+    if (input.baseModelPath?.trim()) {
+      const resolvedBasePath = resolve(input.baseModelPath.trim());
+      if (!effectiveBaseModelFilename) {
+        effectiveBaseModelFilename = basename(resolvedBasePath);
+      }
+      try {
+        const computedBaseSha = await computeVerifiedBaseModelSha256(resolvedBasePath);
+        if (effectiveBaseModelSha256 && effectiveBaseModelSha256 !== computedBaseSha) {
+          baseModelBindingFailures.push(
+            `supplied baseModelSha256 (${effectiveBaseModelSha256.slice(0, 12)}) does not match verified base model content hash (${computedBaseSha.slice(0, 12)})`,
+          );
+        }
+        effectiveBaseModelSha256 = computedBaseSha;
+      } catch (err) {
+        baseModelBindingFailures.push(
+          `failed to verify baseModelPath SHA-256: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (!effectiveBaseModelSha256 || !SHA256_HEX_RE.test(effectiveBaseModelSha256)) {
+      baseModelBindingFailures.push("missing or invalid 64-hex baseModelSha256");
+    }
 
     const resolvedAdapter = resolve(input.adapterPath);
     let candidateBytes: Buffer | null = null;
@@ -1339,7 +1942,7 @@ export class SdftEpochManager {
       requireMeasuredEvaluation: true,
     });
 
-    const extraFailures: string[] = [];
+    const extraFailures: string[] = [...baseModelBindingFailures];
     if (!hasAdapter) {
       extraFailures.push(adapterReadFailure ?? "adapter file missing on disk");
     }
@@ -1437,7 +2040,8 @@ export class SdftEpochManager {
       createdAtIso: this.now().toISOString(),
       mode: "sdft",
       baseModelId: input.baseModelId,
-      baseModelSha256: input.baseModelSha256,
+      baseModelSha256: effectiveBaseModelSha256,
+      ...(effectiveBaseModelFilename ? { baseModelFilename: effectiveBaseModelFilename } : {}),
       adapterPath: finalAdapterPath,
       adapterSha256: finalAdapterSha256,
       sampleCount: input.samples.length,
@@ -1490,10 +2094,13 @@ export class SdftEpochManager {
 
   /**
    * 1-click atomic rollback to a previously signed epoch (or parent epoch when `targetEpochId` is omitted).
-   * Fails closed on rejected/tainted epochs and verifies both the Ed25519 manifest signature AND
-   * the on-disk adapter SHA-256 before switching.
+   * Fails closed on rejected/tainted epochs, verifies the Ed25519 manifest signature, verifies
+   * base-model SHA-256/ID compatibility when supplied, and verifies on-disk adapter SHA-256 before switching.
    */
-  async rollback(targetEpochId?: string | null): Promise<{
+  async rollback(
+    targetEpochId?: string | null,
+    options?: SdftRollbackOptions,
+  ): Promise<{
     ok: boolean;
     activeEpochId: string | null;
     reason: string;
@@ -1530,7 +2137,30 @@ export class SdftEpochManager {
         reason: `Refused rollback: epoch "${desiredId}" is rejected or not SA-4 taint-clean.`,
       };
     }
-    if (!verifyNeuralEpochManifest(target, kp.publicKeyPem)) {
+    if (
+      options &&
+      (options.expectedBaseModelSha256 !== undefined ||
+        options.baseModelPath !== undefined ||
+        options.expectedBaseModelId !== undefined ||
+        options.expectedBaseModelFilename !== undefined)
+    ) {
+      const resolvedQuery = await this.resolveBaseModelQuery(options);
+      if (!resolvedQuery.ok) {
+        return {
+          ok: false,
+          activeEpochId: this.state.activeEpochId,
+          reason: `Refused rollback: ${resolvedQuery.reason}`,
+        };
+      }
+      const verdict = verifyNeuralEpochManifest(target, kp.publicKeyPem, resolvedQuery.options);
+      if (!verdict.valid) {
+        return {
+          ok: false,
+          activeEpochId: this.state.activeEpochId,
+          reason: `Refused rollback: ${verdict.reason ?? `base model compatibility or signature verification failed for epoch "${desiredId}".`}`,
+        };
+      }
+    } else if (!verifyNeuralEpochManifest(target, kp.publicKeyPem)) {
       return {
         ok: false,
         activeEpochId: this.state.activeEpochId,

@@ -1,8 +1,10 @@
-import { appendFile, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { appendFile, mkdir, mkdtemp, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   inferBuildJobKind,
@@ -17,6 +19,10 @@ import {
 import type { Initiative, ShipEvent } from "../src/core/initiative.ts";
 import type { Mission } from "../src/core/missions.ts";
 import { ProactiveTuningEngine, type ProactiveEmission } from "../src/core/proactiveTuning.ts";
+import {
+  ProjectWatchLedger,
+  resolveBuildLogBranchProvenance,
+} from "../src/core/projectWatchLedger.ts";
 import { SharedAttention } from "../src/core/sharedAttention.ts";
 import {
   AsyncLongBuildTracker,
@@ -39,6 +45,7 @@ vi.mock("../src/core/mdns.ts", () => ({
 }));
 
 const cleanups: Array<() => Promise<void>> = [];
+const execFileAsync = promisify(execFile);
 
 afterEach(async () => {
   while (cleanups.length > 0) {
@@ -1200,4 +1207,183 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
     },
     testLimit(30_000),
   );
+
+  it("resolves offline branch provenance cleanly without reflog (historical_mismatch) and enforces standalone monotonic + AsyncLongBuildTracker partial-success guards", async () => {
+    const root = await makeTempDir("astra-p1-3-unit-");
+    const projDir = join(root, "OrionGame");
+    const logsDir = join(projDir, "Saved", "Logs");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projDir, ".git", "refs", "heads"), { recursive: true });
+    await writeFile(join(projDir, "OrionGame.uproject"), '{"FileVersion":3}', "utf8");
+    await writeFile(join(projDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(join(projDir, ".git", "refs", "heads", "main"), "a".repeat(40) + "\n", "utf8");
+
+    // 1. No `.git/logs/HEAD` reflog AND `.git/HEAD` updated AFTER the log -> `historical_mismatch`, NEVER `"main"`!
+    const nowSec = Math.floor(Date.now() / 1000);
+    await utimes(join(projDir, ".git", "HEAD"), nowSec, nowSec);
+    const provenanceNoReflog = resolveBuildLogBranchProvenance({
+      projectDir: projDir,
+      logText: "Building OrionGameServer...\nResult: Failed\n",
+      logTimestampMs: (nowSec - 60) * 1000,
+    });
+    expect(provenanceNoReflog.branch).toBeNull();
+    expect(provenanceNoReflog.currentHeadBranch).toBe("main");
+    expect(provenanceNoReflog.branchAttribution).toBe("historical_mismatch");
+    expect(provenanceNoReflog.mismatchedWithHead).toBe(true);
+
+    // 2. AsyncLongBuildTracker suppresses all-clear on Editor success while Server is failing in ProjectWatchLedger
+    //    AND refuses to reopen newer succeeded Server build with an older failed revision!
+    const ledger = new ProjectWatchLedger(join(root, "ledger.json"));
+    await ledger.recordBuild({
+      canonicalPath: projDir,
+      displayName: "OrionGame",
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 5,
+      logTimestampMs: (nowSec + 10) * 1000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/Replication.cpp",
+        line: 91,
+        message: "undeclared identifier 'NetTick'",
+      },
+    });
+    const trackerUpdates: LongBuildCompanionUpdate[] = [];
+    const tracker = new AsyncLongBuildTracker({
+      projectWatchLedger: ledger,
+      now: () => (nowSec + 20) * 1000,
+      onCompanionProgress: (u) => trackerUpdates.push(u),
+    });
+    tracker.startBuild({
+      buildId: "ed-1",
+      tool: "unreal",
+      projectName: "OrionGame",
+      workspace: projDir,
+      targetName: "Editor",
+      branch: "main",
+    });
+    const editorDone = tracker.finishBuild("ed-1", { ok: true, exitCode: 0 });
+    expect(editorDone?.allClearSuppressed).toBe(true);
+    expect(editorDone?.cardTitle).toMatch(/partial: Editor succeeded \(Server still failing\)/i);
+    expect(editorDone?.cardSummary).toMatch(/Editor succeeded; Server still failing at .*Replication\.cpp:91/i);
+    expect(editorDone?.watchLine).toMatch(/Partial \(Server RED\)/i);
+
+    // Server succeeds at rev 6 -> then late rev 4 failure in AsyncLongBuildTracker MUST NOT emit a reopening failure!
+    await ledger.recordBuild({
+      canonicalPath: projDir,
+      displayName: "OrionGame",
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 6,
+      logTimestampMs: (nowSec + 30) * 1000,
+      branch: "main",
+    });
+    const updatesBeforeStale = trackerUpdates.length;
+    tracker.startBuild({
+      buildId: "srv-stale",
+      tool: "unreal",
+      projectName: "OrionGame",
+      workspace: projDir,
+      targetName: "Server",
+      branch: "main",
+      buildRevision: 4,
+    });
+    const updatesAfterStart = trackerUpdates.length;
+    expect(updatesAfterStart).toBe(updatesBeforeStale + 1);
+    tracker.finishBuild("srv-stale", { ok: false, exitCode: 1, summary: "stale server failure" });
+    // Rejected by ledger monotonicity -> NO reopening failure emitted to companion!
+    expect(trackerUpdates.length).toBe(updatesAfterStart);
+    await ledger.flush();
+    expect(ledger.getSelectedProject()?.targets["Server"]?.status).toBe("succeeded");
+
+    // 3. UniversalBuildWatcher records honest `"rejected"` when notifier declines, NEVER `"delivered"`.
+    const watcherEvents: Array<{ status?: string; delivered?: boolean; allClearSuppressed?: boolean }> = [];
+    const uni = new UniversalBuildWatcher({
+      projectWatchLedger: ledger,
+      allowedWorkspaces: [projDir],
+      notify: () => ({ status: "rejected", delivered: false, reason: "user denied notification permission" }),
+      onEvent: (ev) =>
+        watcherEvents.push({
+          status: ev.notificationDeliveryStatus,
+          delivered: ev.delivered,
+          allClearSuppressed: ev.allClearSuppressed,
+        }),
+    });
+    uni.pinJob({
+      id: "uni-server-job",
+      label: "OrionGame",
+      kind: "unreal",
+      workspaceDir: projDir,
+      targetName: "Server",
+      branch: "main",
+    });
+    const res = uni.recordExitResult("uni-server-job", {
+      exitCode: 1,
+      output: "Source/OrionGame/Server/Net.cpp(12): error C2065: 'BadVar': undeclared",
+      buildRevision: 7,
+      logTimestampMs: (nowSec + 40) * 1000,
+      branch: "main",
+    });
+    expect(res.ignored).toBe(false);
+    expect(watcherEvents[0]?.status).toBe("rejected");
+    expect(watcherEvents[0]?.delivered).toBe(false);
+
+    // 4. Standalone UnrealBuildWatcher (without ledger): older failed log NEVER reopens newer green log!
+    const greenLog = join(logsDir, "UBT-Server-New.log");
+    await writeFile(greenLog, "Building OrionGameServer...\nResult: Succeeded\n", "utf8");
+    await utimes(greenLog, nowSec + 50, nowSec + 50);
+    const standaloneEvents: UnrealWatchedBuildEvent[] = [];
+    const standaloneWatcher = await watchNextBuild({
+      projectPath: join(projDir, "OrionGame.uproject"),
+      pollIntervalMs: 60_000,
+      branch: "main",
+      onBuildDetected: (ev) => standaloneEvents.push(ev),
+    });
+    cleanups.push(async () => standaloneWatcher.stop());
+
+    const olderFailedLog = join(logsDir, "UBT-Server-Old.log");
+    await writeFile(
+      olderFailedLog,
+      "Building OrionGameServer...\nSource/OrionGame/Server/Old.cpp(4): error C2065: 'Old': undeclared\nResult: Failed\n",
+      "utf8",
+    );
+    await utimes(olderFailedLog, nowSec + 20, nowSec + 20);
+    await standaloneWatcher.checkNow();
+    expect(standaloneEvents).toEqual([]);
+
+    // 5. Real `git init` + `git checkout -b` reflog verification: offline failure on `feature/broken`
+    //    written before real `git checkout -b main` MUST attribute to `feature/broken`, NEVER `main`!
+    const realGitRepo = await makeTempDir("astra-p1-3-real-git-");
+    const realLogsDir = join(realGitRepo, "Saved", "Logs");
+    await mkdir(realLogsDir, { recursive: true });
+    await writeFile(join(realGitRepo, "OrionReal.uproject"), '{"FileVersion":3}', "utf8");
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test Dev",
+      GIT_AUTHOR_EMAIL: "dev@example.invalid",
+      GIT_COMMITTER_NAME: "Test Dev",
+      GIT_COMMITTER_EMAIL: "dev@example.invalid",
+    };
+    await execFileAsync("git", ["init", "-b", "feature/broken"], { cwd: realGitRepo, env: gitEnv });
+    await execFileAsync("git", ["add", "OrionReal.uproject"], { cwd: realGitRepo, env: gitEnv });
+    await execFileAsync("git", ["commit", "-m", "initial"], { cwd: realGitRepo, env: gitEnv });
+    const realLog = join(realLogsDir, "UBT-Server.log");
+    await writeFile(
+      realLog,
+      "Building OrionRealServer...\nSource/OrionReal/Server/Net.cpp:42:5: error: undeclared 'X'\nResult: Failed\n",
+      "utf8",
+    );
+    const oldSec = Math.floor(Date.now() / 1000) - 30;
+    await utimes(realLog, oldSec, oldSec);
+    await execFileAsync("git", ["checkout", "-b", "main"], { cwd: realGitRepo, env: gitEnv });
+
+    const realProv = resolveBuildLogBranchProvenance({
+      projectDir: realGitRepo,
+      logTimestampMs: oldSec * 1000,
+    });
+    expect(realProv.branch).toBe("feature/broken");
+    expect(realProv.currentHeadBranch).toBe("main");
+    expect(realProv.branchAttribution).toBe("git_reflog");
+    expect(realProv.mismatchedWithHead).toBe(true);
+  }, testLimit(30_000));
 });
