@@ -379,6 +379,34 @@ describe("speech that starts inside a read-out is flagged", () => {
   );
 
   it(
+    "stop reading still silences her; cancel is her fast stop, not #203's silence",
+    async () => {
+      // #203's silence (main, sync 28) acts over a read-out only as next's speech phrase does.
+      const v = await readOutVoice();
+      await readOut(v);
+      // The window reports her audio playing, as it does for a read-out in the app.
+      v.controller.setSpeakerPlaying(true);
+      const mark = v.events.length;
+
+      expect(await v.say("stop reading", INSIDE)).toEqual({
+        type: "heard",
+        text: "stop reading",
+        noReply: true,
+      });
+      expect(stopsSince(v, mark)).toBeGreaterThanOrEqual(1);
+      expect(v.sends).toEqual([]);
+
+      const again = await readOutVoice();
+      await readOut(again);
+      again.controller.setSpeakerPlaying(true);
+      expect(await again.say("cancel", INSIDE)).toMatchObject({ noReply: true });
+      expect(again.fastResults.at(-1)).toMatchObject({ matched: true, commandKind: "stop" });
+      expect(again.controller.lastControlReceipt()).toBeNull();
+    },
+    testLimit(20_000),
+  );
+
+  it(
     "resume hands does not end hands-off; the brain gets the words flagged",
     async () => {
       const v = await readOutVoice();

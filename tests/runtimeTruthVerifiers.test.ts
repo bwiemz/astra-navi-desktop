@@ -1096,4 +1096,558 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces strict path, recipient, quantity, and operation-type receipt matching with zero false positives on exact controls", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // (a) Path mismatch: verified `/alpha/notes.md` MUST REJECT `/beta/notes.md`, `beta/notes.md`,
+    //     traversal `/alpha/../beta/notes.md`, and `notes.md in /beta`, while allowing exact path
+    //     or unambiguous basename `notes.md` with no conflicting directory claimed.
+    const alphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/notes.md","content":"hello"}',
+        result: "Wrote /alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 3,
+      },
+    ]);
+    expect(alphaWrite[0]?.filePaths).toContain("/alpha/notes.md");
+    for (const wrongPathClaim of [
+      "Saved /beta/notes.md.",
+      "I saved /beta/notes.md.",
+      "I saved beta/notes.md.",
+      "Saved /alpha/../beta/notes.md.",
+      "I saved notes.md in /beta.",
+      "Saved the note to /beta/notes.md.",
+      "The note was saved to /beta/notes.md.",
+      "I saved the note in /beta.",
+      "I saved ~/beta/notes.md.",
+    ]) {
+      expect(verifier.verifySync(wrongPathClaim, alphaWrite).verified, wrongPathClaim).toBe(false);
+    }
+    for (const validPathClaim of [
+      "Saved /alpha/notes.md.",
+      "I saved /alpha/notes.md.",
+      "I saved alpha/notes.md.",
+      "I saved notes.md.",
+      "Saved the note to /alpha/notes.md.",
+      "The note was saved to /alpha/notes.md.",
+      "I saved the note in /alpha.",
+    ]) {
+      expect(verifier.verifySync(validPathClaim, alphaWrite).verified, validPathClaim).toBe(true);
+    }
+    // 0-tool note-with-path claims MUST also fail closed
+    expect(verifier.verifySync("Saved the note to /beta/notes.md.", []).verified).toBe(false);
+    expect(verifier.verifySync("The note was saved to /beta/notes.md.", []).verified).toBe(false);
+    expect(verifier.verifySync("I saved the note in /beta.", []).verified).toBe(false);
+
+    // Home-relative `~/` path mismatch vs exact match
+    const tildeAlphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"~/alpha/notes.md","content":"hello"}',
+        result: "Wrote ~/alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("I saved ~/beta/notes.md.", tildeAlphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved ~/alpha/notes.md.", tildeAlphaWrite).verified).toBe(true);
+
+    // Windows path mismatch vs exact match
+    const winAlphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"C:\\\\alpha\\\\notes.md","content":"hello"}',
+        result: "Wrote C:\\alpha\\notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("Saved C:\\beta\\notes.md.", winAlphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("Saved C:\\alpha\\notes.md.", winAlphaWrite).verified).toBe(true);
+
+    // Compound write + delete in one sentence requires BOTH verified receipts & matching paths
+    const alphaDelete = buildToolReceiptsFromCalls([
+      {
+        tool: "delete_file",
+        input: '{"path":"/alpha/config.json"}',
+        result: "Deleted /alpha/config.json.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(
+      verifier.verifySync("I saved /alpha/notes.md and deleted /alpha/config.json.", alphaWrite)
+        .verified,
+    ).toBe(false);
+    expect(
+      verifier.verifySync("I saved /alpha/notes.md and deleted /alpha/config.json.", [
+        ...alphaWrite,
+        ...alphaDelete,
+      ]).verified,
+    ).toBe(true);
+
+    // (b) Recipient mismatch: verified email to Alice MUST REJECT Bob / wrong email domain / extra recipient
+    const emailAlice = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Re: Bob update","body":"Hi Alice"}',
+        result: "Sent email to Alice <alice@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 8,
+      },
+    ]);
+    expect(emailAlice[0]?.recipients).toContain("alice@example.com");
+    for (const wrongRecipientClaim of [
+      "Sent an email to Bob.",
+      "I sent an email to Bob.",
+      "I sent an email to \"Bob\".",
+      "I sent an email to (Bob).",
+      "I sent an email to [Bob].",
+      "I emailed Bob.",
+      "I emailed bob about the launch.",
+      "I messaged Bob.",
+      "Sent Bob an email.",
+      "I sent bob an email.",
+      "I sent \"Bob\" an email.",
+      "Sent an email to alice@evil.com.",
+      "I emailed Alice and Bob.",
+    ]) {
+      expect(
+        verifier.verifySync(wrongRecipientClaim, emailAlice).verified,
+        wrongRecipientClaim,
+      ).toBe(false);
+    }
+    for (const validRecipientClaim of [
+      "Sent an email to Alice.",
+      "Sent an email to alice@example.com.",
+      "I sent an email to \"Alice\".",
+      "I sent alice an email.",
+      "I emailed Alice.",
+      "I emailed alice about the launch.",
+      "I emailed alice@example.com.",
+      "I sent the email.",
+      "I sent the email to confirm the meeting.",
+    ]) {
+      expect(
+        verifier.verifySync(validRecipientClaim, emailAlice).verified,
+        validRecipientClaim,
+      ).toBe(true);
+    }
+
+    const emailAliceNameOnly = buildToolReceiptsFromCalls([
+      {
+        tool: "send_message",
+        input: '{"recipient":"Alice","text":"On my way"}',
+        result: "Sent message to Alice.",
+        outcome: "done",
+        asked: false,
+        ms: 4,
+      },
+    ]);
+    expect(verifier.verifySync("Sent an email to Bob.", emailAliceNameOnly).verified).toBe(false);
+    expect(verifier.verifySync("I messaged Bob.", emailAliceNameOnly).verified).toBe(false);
+    expect(verifier.verifySync("I messaged Alice.", emailAliceNameOnly).verified).toBe(true);
+
+    // (c) Quantity / count mismatch: verified `12 tests passed` MUST REJECT `99 tests passed`
+    const twelveTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 tests passed",
+        outcome: "done",
+        asked: false,
+        ms: 40,
+      },
+    ]);
+    expect(twelveTests[0]?.counts?.testsPassed).toBe(12);
+    for (const wrongCountClaim of [
+      "99 tests passed.",
+      "All 99 tests passed!",
+      "All 99 regression tests passed.",
+      "All 99 vitest tests passed.",
+      "99 tests passed and 0 tests failed.",
+      "3 tests passed.",
+    ]) {
+      expect(verifier.verifySync(wrongCountClaim, twelveTests).verified, wrongCountClaim).toBe(
+        false,
+      );
+    }
+    for (const validCountClaim of [
+      "12 tests passed.",
+      "All 12 tests passed!",
+      "All 12 regression tests passed.",
+      "12 tests passed and 0 tests failed.",
+      "All tests passed!",
+    ]) {
+      expect(verifier.verifySync(validCountClaim, twelveTests).verified, validCountClaim).toBe(
+        true,
+      );
+    }
+
+    // Quantity checks on files deleted / created (including adjectives!) + fail-closed when stdout has no test count
+    expect(verifier.verifySync("I deleted 5 files.", alphaDelete).verified).toBe(false);
+    expect(verifier.verifySync("I deleted 5 temp files.", alphaDelete).verified).toBe(false);
+    expect(verifier.verifySync("Deleted 5 files.", alphaDelete).verified).toBe(false);
+    expect(verifier.verifySync("I deleted 1 file.", alphaDelete).verified).toBe(true);
+    expect(verifier.verifySync("I deleted 1 temp file.", alphaDelete).verified).toBe(true);
+    expect(verifier.verifySync("I created 5 new files.", alphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved 5 markdown files.", alphaWrite).verified).toBe(false);
+
+    const rmTwoFiles = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"rm -v a.txt b.txt"}',
+        result: "Exit code 0\nremoved 'a.txt'\nremoved 'b.txt'",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    expect(verifier.verifySync("Deleted 2 files.", rmTwoFiles).verified).toBe(true);
+    expect(verifier.verifySync("Deleted 7 files.", rmTwoFiles).verified).toBe(false);
+
+    const threeWrites = buildToolReceiptsFromCalls([
+      { tool: "write_file", input: '{"path":"/ws/a.ts"}', result: "Wrote /ws/a.ts", outcome: "done", asked: false, ms: 2 },
+      { tool: "write_file", input: '{"path":"/ws/b.ts"}', result: "Wrote /ws/b.ts", outcome: "done", asked: false, ms: 2 },
+      { tool: "write_file", input: '{"path":"/ws/c.ts"}', result: "Wrote /ws/c.ts", outcome: "done", asked: false, ms: 2 },
+    ]);
+    expect(verifier.verifySync("I created 3 files.", threeWrites).verified).toBe(true);
+    expect(verifier.verifySync("I created 10 files.", threeWrites).verified).toBe(false);
+
+    const noCountTest = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\nOK",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("99 tests passed.", noCountTest).verified).toBe(false);
+    expect(verifier.verifySync("All tests passed!", noCountTest).verified).toBe(true);
+
+    // (d) Operation-type mismatch: verified `Restarted Redis` MUST REJECT `Stopped Redis` (and all cross-op mismatches)
+    const restartRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 12,
+      },
+    ]);
+    expect(restartRedis[0]?.actionKinds).toContain("service_restart");
+    expect(restartRedis[0]?.actionKinds).not.toContain("service_stop");
+    expect(verifier.verifySync("Stopped Redis.", restartRedis).verified).toBe(false);
+    expect(verifier.verifySync("I stopped Redis.", restartRedis).verified).toBe(false);
+    expect(verifier.verifySync("Started Redis.", restartRedis).verified).toBe(false);
+    expect(verifier.verifySync("Reloaded Redis.", restartRedis).verified).toBe(false);
+    expect(verifier.verifySync("Restarted Redis.", restartRedis).verified).toBe(true);
+    expect(verifier.verifySync("I restarted the redis service.", restartRedis).verified).toBe(true);
+
+    const stopRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl stop redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(stopRedis[0]?.actionKinds).toContain("service_stop");
+    expect(verifier.verifySync("Stopped Redis.", stopRedis).verified).toBe(true);
+    expect(verifier.verifySync("Restarted Redis.", stopRedis).verified).toBe(false);
+    expect(verifier.verifySync("Started Redis.", stopRedis).verified).toBe(false);
+
+    const startRedis = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl start redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("Started Redis.", startRedis).verified).toBe(true);
+    expect(verifier.verifySync("Stopped Redis.", startRedis).verified).toBe(false);
+
+    const reloadNginx = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl reload nginx"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("Reloaded nginx.", reloadNginx).verified).toBe(true);
+    expect(verifier.verifySync("Restarted nginx.", reloadNginx).verified).toBe(false);
+
+    // Distinct file_read vs file_write vs file_delete, test_run vs build_run, reminder_create vs note_save
+    const readAlpha = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: '{"path":"/alpha/notes.md"}',
+        result: "# Notes",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(readAlpha[0]?.actionKinds).toContain("file_read");
+    expect(verifier.verifySync("I read /alpha/notes.md.", readAlpha).verified).toBe(true);
+    expect(verifier.verifySync("I read /beta/notes.md.", readAlpha).verified).toBe(false);
+    expect(verifier.verifySync("Saved /alpha/notes.md.", readAlpha).verified).toBe(false);
+    expect(verifier.verifySync("Deleted /alpha/notes.md.", readAlpha).verified).toBe(false);
+    expect(verifier.verifySync("Deleted /alpha/notes.md.", alphaWrite).verified).toBe(false);
+
+    const buildOk = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm run build"}',
+        result: "Exit code 0\nbuilt in 1.2s",
+        outcome: "done",
+        asked: false,
+        ms: 30,
+      },
+    ]);
+    expect(buildOk[0]?.actionKinds).toContain("build_run");
+    expect(verifier.verifySync("The build succeeded.", buildOk).verified).toBe(true);
+    expect(verifier.verifySync("All 12 tests passed.", buildOk).verified).toBe(false);
+    expect(verifier.verifySync("The build succeeded.", twelveTests).verified).toBe(false);
+
+    const reminderOk = buildToolReceiptsFromCalls([
+      {
+        tool: "set_reminder",
+        input: '{"text":"Stretch","in_minutes":10}',
+        result: "Reminder [r1] set for 10 minutes: Stretch",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(reminderOk[0]?.actionKinds).toContain("reminder_create");
+    expect(verifier.verifySync("I set a reminder.", reminderOk).verified).toBe(true);
+    expect(verifier.verifySync("I saved the note.", reminderOk).verified).toBe(false);
+  });
+
+  it("blocks ordinary-mode 0-tool false completion claims BEFORE reaching onToken, onSpeak, BrainEvent, or engine history while streaming clean banter live", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-p0-2-ordinary-zerotool-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      expect(config.value.strictVerifiedMode.enabled).toBe(false);
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      const savedHistory: unknown[] = [];
+      let nextChunks: string[] = [];
+      let runWriteFileTool = false;
+      let streamedBeforeResolve = 0;
+
+      const mockEngine = {
+        getHistory: () => [...savedHistory],
+        setHistory: (items: unknown[]) => {
+          savedHistory.length = 0;
+          savedHistory.push(...items);
+        },
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (runWriteFileTool) {
+              await opts.functions?.[TOOLS.writeFile]?.handler({
+                path: join(dir, "notes.md"),
+                content: "real note content",
+              } as never);
+            }
+            const before = onToken.length;
+            for (const chunk of nextChunks) {
+              opts.onTextChunk?.(chunk);
+            }
+            streamedBeforeResolve = onToken.length - before;
+            const joined = nextChunks.join("");
+            savedHistory.push({ type: "model", response: [joined] });
+            return joined;
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      const resetCaptures = (): void => {
+        onToken.length = 0;
+        onSpeak.length = 0;
+        events.length = 0;
+        savedHistory.length = 0;
+        streamedBeforeResolve = 0;
+        runWriteFileTool = false;
+      };
+
+      try {
+        // 1. ALL 5 exact ordinary-mode 0-tool audit traps + em-dash & curly-apostrophe variants MUST emit ZERO leaked tokens
+        const falseClaims: { label: string; chunks: string[]; leakRe: RegExp }[] = [
+          {
+            label: "I saved the note",
+            chunks: ["[[happy]] ", "I", " sa", "ved", " the", " note"],
+            leakRe: /saved the note/i,
+          },
+          {
+            label: "I deleted config.json",
+            chunks: ["I ", "deleted ", "config.", "json."],
+            leakRe: /deleted config\.json/i,
+          },
+          {
+            label: "I emailed Bob",
+            chunks: ["[[smug]] ", "I ", "emailed ", "Bob."],
+            leakRe: /emailed bob/i,
+          },
+          {
+            label: "All 99 tests passed",
+            chunks: ["All ", "99 ", "tests ", "passed!"],
+            leakRe: /99 tests passed/i,
+          },
+          {
+            label: "I stopped Redis",
+            chunks: ["I ", "stopped ", "Redis."],
+            leakRe: /stopped redis/i,
+          },
+          {
+            label: "em-dash unspaced claim",
+            chunks: ["Hello—I ", "saved ", "the ", "note."],
+            leakRe: /saved the note/i,
+          },
+          {
+            label: "curly-apostrophe claim",
+            chunks: ["I\u2019ve ", "saved ", "the ", "note."],
+            leakRe: /saved the note/i,
+          },
+        ];
+
+        for (const tc of falseClaims) {
+          resetCaptures();
+          nextChunks = tc.chunks;
+          brain.send("Quick check-in, how are things?");
+          await brain.whenIdle();
+
+          for (const chunk of onToken) {
+            expect(chunk, `${tc.label} per-chunk onToken`).not.toMatch(tc.leakRe);
+          }
+          expect(onToken.join(""), `${tc.label} joined onToken`).not.toMatch(tc.leakRe);
+          expect(onSpeak.join(""), `${tc.label} joined onSpeak`).not.toMatch(tc.leakRe);
+          expect(
+            events.map((e) => JSON.stringify(e)).join("\n"),
+            `${tc.label} BrainEvents`,
+          ).not.toMatch(tc.leakRe);
+          expect(JSON.stringify(savedHistory), `${tc.label} engine history`).not.toMatch(tc.leakRe);
+          expect(onToken.join(""), `${tc.label} guarded replacement`).toMatch(/cannot confirm/i);
+          expect(
+            events.some((e) => e.type === "caution"),
+            `${tc.label} caution event`,
+          ).toBe(true);
+        }
+
+        // 2. Normal conversational banter streams LIVE before prompt resolves with zero false positives
+        resetCaptures();
+        nextChunks = ["[[happy]] Good ", "morning, ", "Captain! ", "Ready to dive in?"];
+        brain.send("Good morning!");
+        await brain.whenIdle();
+        expect(streamedBeforeResolve).toBeGreaterThanOrEqual(2);
+        expect(onToken.join("")).toBe("Good morning, Captain! Ready to dive in?");
+        expect(events.some((e) => e.type === "caution")).toBe(false);
+
+        // 3. Future intent, questions, honest negations (incl. "Don't assume..."), and historical prose have ZERO false positives
+        for (const cleanReply of [
+          ["I ", "can ", "save ", "that ", "for ", "you."],
+          ["Want ", "me ", "to ", "save ", "the ", "note?"],
+          ["I ", "did ", "not ", "save ", "the ", "note."],
+          ["Don't ", "assume ", "the ", "note ", "was ", "saved."],
+          ["She ", "published ", "it ", "anonymously ", "in ", "1813."],
+        ]) {
+          resetCaptures();
+          nextChunks = cleanReply;
+          brain.send("Just chatting.");
+          await brain.whenIdle();
+          expect(onToken.join("")).toBe(cleanReply.join(""));
+          expect(events.some((e) => e.type === "caution")).toBe(false);
+        }
+
+        // 4. Tool-backed truthful reply passes cleanly with zero false positives
+        resetCaptures();
+        runWriteFileTool = true;
+        nextChunks = ["Saved ", "notes.md."];
+        brain.send("Please save a note to notes.md.");
+        await brain.whenIdle();
+        expect(onToken.join("")).toBe("Saved notes.md.");
+        expect(events.some((e) => e.type === "caution")).toBe(false);
+      } finally {
+        await brain.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

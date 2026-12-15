@@ -4,6 +4,7 @@ import type { UniversalBuildWatcher } from "../../core/buildWatcher.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
+import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import {
   ProjectWatchLedger,
   type ProjectBuildError,
@@ -13,11 +14,26 @@ import {
   type ProjectWatchRetireAlertResult,
 } from "../../core/projectWatchLedger.ts";
 import {
+  discoverUnrealProjectsInRoots,
+  type SharedAttention,
+} from "../../core/sharedAttention.ts";
+import {
   parseUnrealBuildLog,
   type AsyncLongBuildTracker,
+  type DiagnoseRedBuildContext,
   type UnrealBuildWatcher,
+  type UnrealRedBuildDiagnosis,
+  type WatchNextBuildOptions,
 } from "../../core/unrealBuildWatch.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+
+export type DaemonUnrealDiagnoseOptions = Omit<
+  DiagnoseRedBuildContext,
+  "sharedAttention" | "proactiveEngine"
+> & {
+  sharedAttention?: SharedAttention;
+  proactiveEngine?: ProactiveTuningEngine;
+};
 
 export interface BuildWatchHandlersDeps {
   dataPath: string;
@@ -27,6 +43,9 @@ export interface BuildWatchHandlersDeps {
   getMissionInbox: () => MissionInboxStore | null;
   getInitiative: () => Initiative | null;
   getIpcServer: () => DaemonIpcServer | null;
+  getSharedAttention?: () => SharedAttention | null;
+  getWorkspaceDir?: () => string;
+  runCompanionDiagnose?: (options: DaemonUnrealDiagnoseOptions) => Promise<UnrealRedBuildDiagnosis>;
   unrealBuildWatchers: Map<string, UnrealBuildWatcher>;
   getCalmBuildWatcher: () => UniversalBuildWatcher | null;
   getLongBuildTracker: () => AsyncLongBuildTracker;
@@ -36,6 +55,7 @@ export interface BuildWatchHandlers {
   getLedger(): ProjectWatchLedger | null;
   ensureLedger(): ProjectWatchLedger;
   start(): Promise<void>;
+  diagnoseUnrealRedBuild(options?: DaemonUnrealDiagnoseOptions): Promise<UnrealRedBuildDiagnosis>;
   onGameTransition(active: boolean): Promise<ProjectWatchGameSummary | null>;
   onHandsOff(off: boolean): void;
   stop(): Promise<void>;
@@ -200,6 +220,117 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     deps.getCalmBuildWatcher()?.attachProjectWatchLedger(activeLedger);
   };
 
+  const discoverUniqueUproject = (dirPath: string): string | null => {
+    if (!dirPath) return null;
+    if (dirPath.toLowerCase().endsWith(".uproject")) return dirPath;
+    try {
+      const found = discoverUnrealProjectsInRoots([dirPath]);
+      return found.length === 1 ? (found[0] ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const diagnoseUnrealRedBuild = async (
+    options: DaemonUnrealDiagnoseOptions = {},
+  ): Promise<UnrealRedBuildDiagnosis> => {
+    const runner = deps.runCompanionDiagnose;
+    if (!runner) {
+      return {
+        ok: false,
+        status: "unknown",
+        project: null,
+        firstError: null,
+        attentionSummary: "Unreal build diagnosis is not wired in this daemon.",
+        summary: "Unreal build diagnosis is unavailable.",
+        reason: "diagnosis_unavailable",
+      };
+    }
+
+    const activeLedger = ensureLedger();
+    if (!deps.isLocked()) {
+      await activeLedger.ensureLoaded();
+    }
+    const ledgerToAttach =
+      options.projectWatchLedger ?? (!deps.isLocked() ? activeLedger : undefined);
+
+    let effectiveProjectPath = options.projectPath;
+    if (!effectiveProjectPath && !deps.isLocked()) {
+      const selected = activeLedger.getSelectedProject();
+      if (selected?.canonicalPath) {
+        const discovered = discoverUniqueUproject(selected.canonicalPath);
+        if (discovered) {
+          effectiveProjectPath = discovered;
+        }
+      }
+    }
+
+    let effectiveAllowedWorkspaces = options.allowedWorkspaces;
+    if (!effectiveAllowedWorkspaces) {
+      const roots = new Set<string>();
+      const ws = deps.getWorkspaceDir?.();
+      if (ws) roots.add(ws);
+      if (!deps.isLocked()) {
+        for (const tracked of activeLedger.list().projects) {
+          if (tracked.canonicalPath) roots.add(tracked.canonicalPath);
+        }
+      }
+      if (roots.size > 0) {
+        effectiveAllowedWorkspaces = [...roots];
+      }
+    }
+
+    const userOnNextBuild = options.onNextBuild;
+    const wrappedOnNextBuild: WatchNextBuildOptions["onBuildDetected"] = (event) => {
+      if (event.ledgerResult?.accepted) {
+        const lr = event.ledgerResult;
+        deps.getIpcServer()?.broadcastEvent("projectWatch:changed", {
+          action: "watchEvent",
+          projectId: lr.project?.projectId ?? null,
+          targetName: lr.targetName,
+          status: lr.target?.status ?? null,
+          heldDuringGame: lr.heldDuringGame,
+          retiredNow: lr.retiredNow,
+        });
+        if (lr.retiredNow && lr.retiredAlertId && lr.project) {
+          deps.getIpcServer()?.broadcastEvent("projectWatch:alertRetired", {
+            alertId: lr.retiredAlertId,
+            projectId: lr.project.projectId,
+            targetName: lr.targetName,
+            displayName: lr.project.displayName,
+            outcome: lr.target?.outcome ?? `${lr.targetName ?? "Build"} passed`,
+          });
+        }
+      }
+      userOnNextBuild?.(event);
+    };
+
+    const effectiveWatchNext =
+      deps.isHandsOff() ? false : options.watchNext;
+
+    const diagnosis = await runner({
+      ...options,
+      ...(effectiveProjectPath ? { projectPath: effectiveProjectPath } : {}),
+      ...(effectiveAllowedWorkspaces ? { allowedWorkspaces: effectiveAllowedWorkspaces } : {}),
+      ...(ledgerToAttach ? { projectWatchLedger: ledgerToAttach } : {}),
+      ...(effectiveWatchNext !== undefined ? { watchNext: effectiveWatchNext } : {}),
+      onNextBuild: wrappedOnNextBuild,
+    });
+
+    if (diagnosis.ledgerResult?.accepted) {
+      const lr = diagnosis.ledgerResult;
+      deps.getIpcServer()?.broadcastEvent("projectWatch:changed", {
+        action: "diagnoseBuild",
+        projectId: lr.project?.projectId ?? null,
+        targetName: lr.targetName,
+        status: lr.target?.status ?? null,
+        heldDuringGame: lr.heldDuringGame,
+        retiredNow: lr.retiredNow,
+      });
+    }
+    return diagnosis;
+  };
+
   const onGameTransition = async (active: boolean): Promise<ProjectWatchGameSummary | null> => {
     const activeLedger = ensureLedger();
     activeLedger.setGameModeActive(active);
@@ -249,6 +380,58 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     verifiedRetiredAlertIds.clear();
   };
 
+  const handleUnrealDiagnoseRpc: DaemonRpcHandler = async (params) => {
+    if (deps.isLocked()) {
+      throw new Error("Encrypted storage is locked; cannot diagnose Unreal build.");
+    }
+    const watchNext = deps.isHandsOff()
+      ? false
+      : typeof params["watchNext"] === "boolean"
+        ? params["watchNext"]
+        : undefined;
+    const diag = await diagnoseUnrealRedBuild({
+      ...(parseOptionalString(params["utterance"])
+        ? { utterance: parseOptionalString(params["utterance"]) }
+        : {}),
+      ...(parseOptionalString(params["projectPath"])
+        ? { projectPath: parseOptionalString(params["projectPath"]) }
+        : {}),
+      ...(parseOptionalString(params["logPath"])
+        ? { logPath: parseOptionalString(params["logPath"]) }
+        : {}),
+      ...(parseOptionalString(params["targetName"])
+        ? { targetName: parseOptionalString(params["targetName"]) }
+        : {}),
+      ...(parseOptionalString(params["branch"])
+        ? { branch: parseOptionalString(params["branch"]) }
+        : {}),
+      ...(parseOptionalString(params["commitSha"])
+        ? { commitSha: parseOptionalString(params["commitSha"]) }
+        : {}),
+      ...(parseOptionalFiniteInt(params["buildRevision"]) !== undefined
+        ? { buildRevision: parseOptionalFiniteInt(params["buildRevision"]) }
+        : {}),
+      ...(parseOptionalFiniteInt(params["pollIntervalMs"]) !== undefined
+        ? { pollIntervalMs: parseOptionalFiniteInt(params["pollIntervalMs"]) }
+        : {}),
+      ...(watchNext !== undefined ? { watchNext } : {}),
+    });
+    return {
+      ok: diag.ok,
+      status: diag.status,
+      project: diag.project,
+      targetName: diag.targetName ?? null,
+      logFile: diag.logFile ?? null,
+      firstError: diag.firstError,
+      ledgerResult: diag.ledgerResult ?? null,
+      attentionSummary: diag.attentionSummary,
+      summary: diag.summary,
+      watcherActive: Boolean(diag.watcher?.active),
+      ...(diag.reason ? { reason: diag.reason } : {}),
+      ...(diag.ambiguity ? { ambiguity: diag.ambiguity } : {}),
+    };
+  };
+
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
     "projectWatch.list": async () => {
       const activeLedger = ensureLedger();
@@ -287,12 +470,61 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           : {}),
       });
       if (res.ok) {
+        if (res.project?.canonicalPath) {
+          const uproject = discoverUniqueUproject(res.project.canonicalPath);
+          if (uproject) {
+            deps
+              .getSharedAttention?.()
+              ?.setUnrealBuildContext({ projectPath: uproject }, { forceUpdatePin: true });
+          }
+        }
         deps.getIpcServer()?.broadcastEvent("projectWatch:changed", {
           action: "select",
           projectId: res.selectedProjectId,
         });
       }
       return res;
+    },
+
+    "unreal.diagnose": handleUnrealDiagnoseRpc,
+
+    "buildWatch.diagnose": handleUnrealDiagnoseRpc,
+
+    "buildWatch.checkNow": async (params) => {
+      if (deps.isLocked()) {
+        throw new Error("Encrypted storage is locked; cannot poll Unreal build watchers.");
+      }
+      if (deps.isHandsOff()) {
+        return { ok: true, checkedWatchers: 0, events: [] };
+      }
+      const filterPath = parseOptionalString(params["projectPath"])?.trim() ?? "";
+      const events: Array<{
+        project: UnrealRedBuildDiagnosis["project"];
+        logFile: string;
+        targetName: string | null;
+        status: string;
+        firstError: UnrealRedBuildDiagnosis["firstError"];
+        ledgerResult: ProjectWatchRecordBuildResult | null;
+      }> = [];
+      let checkedWatchers = 0;
+      for (const [projPath, watcher] of deps.unrealBuildWatchers.entries()) {
+        if (filterPath && projPath !== filterPath && watcher.projectInfo.projectDir !== filterPath) {
+          continue;
+        }
+        checkedWatchers += 1;
+        const detected = await watcher.checkNow();
+        for (const ev of detected) {
+          events.push({
+            project: ev.project,
+            logFile: ev.logFile,
+            targetName: ev.targetName ?? null,
+            status: ev.parseResult.status,
+            firstError: ev.parseResult.firstError,
+            ledgerResult: ev.ledgerResult ?? null,
+          });
+        }
+      }
+      return { ok: true, checkedWatchers, events };
     },
 
     "projectWatch.recordBuild": async (params) => {
@@ -572,6 +804,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     getLedger: () => ledger,
     ensureLedger,
     start,
+    diagnoseUnrealRedBuild,
     onGameTransition,
     onHandsOff,
     stop,

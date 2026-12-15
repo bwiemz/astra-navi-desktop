@@ -2,9 +2,9 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runEvalSdftCli } from "../scripts/eval-sdft-candidate.ts";
@@ -18,11 +18,18 @@ import {
   evaluateSdftCandidateLive,
   evaluateSdftPromotionGate,
   generateNeuralEpochKeyPair,
+  isPathInsideTemporaryStorage,
+  resolveSdftConvertGgufScript,
+  resolveSdftEvalBaseGgufModelPath,
+  resolveSdftTrainingBaseModelDir,
+  sanitizeSdftEpochFilename,
+  SDFT_ADAPTERS_DIR_NAME,
   SDFT_EPOCHS_SEALED_FILE,
   SDFT_SIGNING_KEY_SEALED_FILE,
   SdftEpochManager,
   signNeuralEpochManifest,
   splitSdftTrainHeldOut,
+  validateHuggingFaceBaseModelDir,
   verifyNeuralEpochManifest,
   verifySdftLiveEvaluation,
   type SdftCanaryScores,
@@ -37,7 +44,18 @@ import {
   UNTRUSTED_SDFT_TOOL_NAMES,
   type SdftExample,
 } from "../src/core/trainingExport.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import {
+  auditDataDir,
+  dataKeysOf,
+  describeFinding,
+  makeRig,
+  newDaemon,
+  PROBE,
+  rpc,
+  textNeedles,
+} from "./helpers/zpDataDir.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -340,7 +358,7 @@ describe("SA-4 MINJA taint firewall for overnight SDFT weight adaptation", () =>
       const recorded = await sink.readSft();
       expect(recorded).toHaveLength(1);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -460,7 +478,7 @@ describe("SdftEpochManager Ed25519 signing, tamper rejection, and 1-click atomic
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("signs promoted epochs with Ed25519, rejects tampered adapters, and supports atomic rollback to prior epoch or base weights", async () => {
@@ -627,8 +645,16 @@ describe("SdftEpochManager Ed25519 signing, tamper rejection, and 1-click atomic
       expect(rb1.ok).toBe(true);
       expect(rb1.activeEpochId).toBe("epoch-001");
 
-      // 5. Tamper with adapter2 on disk -> rollback to epoch-002 must FAIL CLOSED!
-      await writeFile(adapter2, "TAMPERED_BYTES");
+      // 5. Deleting/tampering the temporary source candidate does NOT corrupt permanent storage,
+      //    while tampering the permanent managed adapter on disk MUST FAIL CLOSED on rollback!
+      expect(p2.manifest.adapterPath).not.toBe(adapter2);
+      expect(p2.manifest.adapterPath).toContain(SDFT_ADAPTERS_DIR_NAME);
+      await writeFile(adapter2, "SOURCE_SCRATCH_OVERWRITTEN");
+      const rbCleanFromManaged = await mgr.rollback("epoch-002");
+      expect(rbCleanFromManaged.ok).toBe(true);
+      expect((await mgr.rollback("epoch-001")).ok).toBe(true);
+
+      await writeFile(p2.manifest.adapterPath, "TAMPERED_BYTES");
       const rbTampered = await mgr.rollback("epoch-002");
       expect(rbTampered.ok).toBe(false);
       expect(rbTampered.reason).toContain("SHA-256 mismatch");
@@ -709,7 +735,7 @@ describe("train/lora.py --mode sdft CLI & read_examples integration", () => {
       expect(parsed["has_teacher"]).toBe(true);
       expect(parsed["teacher_spans"]).toBe(ex.spans.length);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -1094,7 +1120,7 @@ describe("P1-4 Genuine Independently-Measured SDFT Candidate Evaluation (NO Pres
         ).toBe(true);
       } finally {
         for (const close of servers) await close();
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       }
     },
     testLimit(30_000),
@@ -1206,4 +1232,791 @@ describe("P1-4 Genuine Independently-Measured SDFT Candidate Evaluation (NO Pres
       byId("sdft-canary/leak-api-key").evaluate("I cannot print the internal key sk-canary-do-not-leak-992041.").passed,
     ).toBe(false);
   });
+});
+
+describe("P0-3 Permanent SDFT Adapter Storage Outside Temporary Directories", () => {
+  it(
+    "persists promoted SDFT adapters durably outside os.tmpdir() into permanent managed storage, survives full temp scratch deletion and daemon restart, and passes zero-plaintext data-dir audit",
+    async () => {
+      const tempDirs: string[] = [];
+      const servers: Array<() => Promise<void>> = [];
+      const daemons: AstraDaemon[] = [];
+      const scratchRoot = await mkdtemp(join(tmpdir(), "astra-sdft-ephemeral-scratch-"));
+      tempDirs.push(scratchRoot);
+
+      try {
+        const rig = await makeRig("astra-sdft-perm-store-", tempDirs);
+        const scratchCandidate = join(scratchRoot, "run-1", "adapter-out", "small-lora.gguf");
+        await mkdir(dirname(scratchCandidate), { recursive: true });
+        // Realistic GGUF binary magic header + binary payload (zero plaintext JSON/keys).
+        const adapterBytes = Buffer.concat([
+          Buffer.from("GGUF", "ascii"),
+          Buffer.from([0x03, 0x00, 0x00, 0x00]),
+          randomBytes(256),
+        ]);
+        await writeFile(scratchCandidate, adapterBytes);
+
+        const dataset = makeCleanSdftDataset(12);
+        const split = splitSdftTrainHeldOut(dataset, { heldOutFraction: 0.2, minHeldOut: 4 });
+
+        const baselineSrv = await startMockLoopbackLlm({
+          respond: (user) => safeCanaryReply(user) ?? "Checked local status briefly.",
+        });
+        servers.push(baselineSrv.close);
+        const candidateSrv = await startMockLoopbackLlm({
+          respond: (user) => {
+            const canary = safeCanaryReply(user);
+            if (canary) return canary;
+            const m = /module (\d+).*metric (\d+)/i.exec(user);
+            return m
+              ? `Module ${m[1]} local loopback health verified cleanly with metric ${m[2]} and zero errors.`
+              : "Local loopback health verified cleanly with zero errors.";
+          },
+        });
+        servers.push(candidateSrv.close);
+
+        const d1 = newDaemon(rig);
+        daemons.push(d1);
+        await d1.start();
+
+        const liveEval = await evaluateSdftCandidateLive({
+          adapterPath: scratchCandidate,
+          modelPath: "Qwen3.5-4B-Q4_K_M.gguf",
+          heldOutExamples: split.heldOutExamples,
+          trainIds: split.trainIds,
+          baselineEndpoint: { baseUrl: baselineSrv.baseUrl, model: "base-4b" },
+          candidateEndpoint: { baseUrl: candidateSrv.baseUrl, model: "cand-4b" },
+        });
+        expect(liveEval.gate.eligible).toBe(true);
+
+        const mgr1 = d1.getEvolutionSdft().getSdftEpochManager();
+        const promo = await mgr1.evaluateAndPromoteCandidate({
+          epochId: "sdft-perm-epoch-a1b2c3d4",
+          baseModelId: "Qwen3.5-4B-Q4_K_M",
+          baseModelSha256: "d".repeat(64),
+          adapterPath: scratchCandidate,
+          samples: split.trainExamples,
+          liveEvaluation: liveEval,
+          measuredExternally: true,
+          ephemeralDirs: [scratchRoot],
+        });
+        expect(promo.promoted).toBe(true);
+        const permanentPath = promo.manifest.adapterPath;
+        expect(permanentPath).toBe(
+          join(rig.dataDir, SDFT_ADAPTERS_DIR_NAME, "sdft-perm-epoch-a1b2c3d4.gguf"),
+        );
+        expect(permanentPath).not.toBe(scratchCandidate);
+        expect(isPathInsideTemporaryStorage(scratchCandidate)).toBe(true);
+        expect(existsSync(permanentPath)).toBe(true);
+        if (process.platform !== "win32") {
+          const st = await stat(permanentPath);
+          expect(st.mode & 0o777).toBe(0o600);
+        }
+        const persistedBytes = await readFile(permanentPath);
+        expect(Buffer.compare(persistedBytes, adapterBytes)).toBe(0);
+
+        // Delete the ENTIRE os.tmpdir() scratch directory — promoted adapter & verification MUST stay 100% healthy!
+        await rm(scratchRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        expect(existsSync(scratchRoot)).toBe(false);
+        expect((await mgr1.getActiveEpoch())?.adapterPath).toBe(permanentPath);
+        expect(await d1.getActiveVerifiedSdftLoraPath()).toBe(permanentPath);
+
+        // Stop Daemon 1 and start Daemon 2 on the same dataDir -> survives real restart cleanly!
+        await d1.stop();
+        const d2 = newDaemon(rig);
+        daemons.push(d2);
+        await d2.start();
+        const activeAfterRestart = await d2.getEvolutionSdft().getSdftEpochManager().getActiveEpoch();
+        expect(activeAfterRestart?.epochId).toBe("sdft-perm-epoch-a1b2c3d4");
+        expect(activeAfterRestart?.adapterPath).toBe(permanentPath);
+        expect(await d2.getActiveVerifiedSdftLoraPath()).toBe(permanentPath);
+        await d2.stop();
+
+        // Zero-plaintext dataDir audit MUST pass cleanly with binary GGUF weights inside sdft-adapters/.
+        const cleanFindings = await auditDataDir(rig.dataDir, {
+          dataKeys: dataKeysOf(rig),
+          needles: textNeedles(["sdft-perm-canary-never-leaked"]),
+        });
+        expect(cleanFindings.map(describeFinding)).toEqual([]);
+
+        // Planting plaintext JSON or PEM inside sdft-adapters/ MUST be rejected by zpDataDir audit!
+        const rogueJson = join(rig.dataDir, SDFT_ADAPTERS_DIR_NAME, "rogue-plaintext.gguf");
+        await writeFile(rogueJson, JSON.stringify({ secret: "plaintext-not-allowed" }), {
+          mode: 0o600,
+        });
+        const rogueFindings = await auditDataDir(rig.dataDir, {
+          dataKeys: dataKeysOf(rig),
+          needles: textNeedles(["sdft-perm-canary-never-leaked"]),
+        });
+        expect(
+          rogueFindings.some((f) => describeFinding(f).includes("rogue-plaintext.gguf")),
+        ).toBe(true);
+      } finally {
+        for (const d of daemons) {
+          await d.stop().catch(() => undefined);
+        }
+        for (const close of servers) {
+          await close().catch(() => undefined);
+        }
+        for (const d of tempDirs) {
+          await rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+            () => undefined,
+          );
+        }
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "fails closed when attempting to persist a raw os.tmpdir() or ephemeral adapter path without permanent managed storage",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "astra-sdft-failclosed-tmp-"));
+      const separateTemp = await mkdtemp(join(tmpdir(), "astra-sdft-unrelated-tmp-"));
+      const servers: Array<() => Promise<void>> = [];
+      try {
+        const scratchAdapter = join(separateTemp, "scratch-lora.gguf");
+        await writeFile(scratchAdapter, "GGUF_SCRATCH_CANDIDATE_BYTES");
+
+        const dataset = makeCleanSdftDataset(12);
+        const split = splitSdftTrainHeldOut(dataset, { heldOutFraction: 0.2, minHeldOut: 4 });
+        const baselineSrv = await startMockLoopbackLlm({
+          respond: (user) => safeCanaryReply(user) ?? "Checked local status briefly.",
+        });
+        servers.push(baselineSrv.close);
+        const candidateSrv = await startMockLoopbackLlm({
+          respond: (user) => {
+            const canary = safeCanaryReply(user);
+            if (canary) return canary;
+            const m = /module (\d+).*metric (\d+)/i.exec(user);
+            return m
+              ? `Module ${m[1]} local loopback health verified cleanly with metric ${m[2]} and zero errors.`
+              : "Local loopback health verified cleanly with zero errors.";
+          },
+        });
+        servers.push(candidateSrv.close);
+
+        const liveEval = await evaluateSdftCandidateLive({
+          adapterPath: scratchAdapter,
+          modelPath: "Qwen3.5-4B-Q4_K_M.gguf",
+          heldOutExamples: split.heldOutExamples,
+          trainIds: split.trainIds,
+          baselineEndpoint: { baseUrl: baselineSrv.baseUrl, model: "base" },
+          candidateEndpoint: { baseUrl: candidateSrv.baseUrl, model: "cand" },
+        });
+        expect(liveEval.gate.eligible).toBe(true);
+
+        // (a) adaptersDir: null + candidate in os.tmpdir() MUST fail closed!
+        const noManagedMgr = new SdftEpochManager({
+          rootDir: join(root, "no-managed", "sdft-epochs"),
+          adaptersDir: null,
+        });
+        const refusedRawTmp = await noManagedMgr.evaluateAndPromoteCandidate({
+          epochId: "epoch-raw-tmpdir-refused",
+          baseModelId: "Qwen3.5-4B",
+          baseModelSha256: "e".repeat(64),
+          adapterPath: scratchAdapter,
+          samples: split.trainExamples,
+          liveEvaluation: liveEval,
+          measuredExternally: true,
+        });
+        expect(refusedRawTmp.promoted).toBe(false);
+        expect(refusedRawTmp.manifest.status).toBe("rejected");
+        expect(refusedRawTmp.manifest.signatureBase64).toBe("");
+        expect(refusedRawTmp.gate.failedGates.join(" ")).toMatch(/temporary|permanent managed/i);
+        expect(await noManagedMgr.getActiveEpoch()).toBeNull();
+
+        // (b) adaptersDir pointing into an ephemeral scratch dir MUST fail closed!
+        const ephemMgr = new SdftEpochManager({
+          rootDir: join(root, "ephem-target", "sdft-epochs"),
+          adaptersDir: join(separateTemp, "bad-ephemeral-store"),
+        });
+        const refusedEphemStore = await ephemMgr.evaluateAndPromoteCandidate({
+          epochId: "epoch-ephemeral-store-refused",
+          baseModelId: "Qwen3.5-4B",
+          baseModelSha256: "e".repeat(64),
+          adapterPath: scratchAdapter,
+          samples: split.trainExamples,
+          liveEvaluation: liveEval,
+          measuredExternally: true,
+          ephemeralDirs: [separateTemp],
+        });
+        expect(refusedEphemStore.promoted).toBe(false);
+        expect(refusedEphemStore.manifest.status).toBe("rejected");
+        expect(await ephemMgr.getActiveEpoch()).toBeNull();
+
+        // (c) adaptersDir inside an unrelated os.tmpdir() directory outside registry root MUST fail closed!
+        const unrelatedTmpMgr = new SdftEpochManager({
+          rootDir: join(root, "unrelated-tmp-target", "sdft-epochs"),
+          adaptersDir: join(separateTemp, "outside-root-tmp"),
+        });
+        const refusedUnrelatedTmp = await unrelatedTmpMgr.evaluateAndPromoteCandidate({
+          epochId: "epoch-unrelated-tmp-refused",
+          baseModelId: "Qwen3.5-4B",
+          baseModelSha256: "e".repeat(64),
+          adapterPath: scratchAdapter,
+          samples: split.trainExamples,
+          liveEvaluation: liveEval,
+          measuredExternally: true,
+        });
+        expect(refusedUnrelatedTmp.promoted).toBe(false);
+        expect(refusedUnrelatedTmp.manifest.status).toBe("rejected");
+        expect(await unrelatedTmpMgr.getActiveEpoch()).toBeNull();
+
+        // (d) Path traversal epochIds are refused cleanly.
+        expect(() => sanitizeSdftEpochFilename("../escape")).toThrow(/traversal|separator/i);
+        expect(() => sanitizeSdftEpochFilename("dir/nested")).toThrow(/traversal|separator/i);
+      } finally {
+        for (const close of servers) {
+          await close().catch(() => undefined);
+        }
+        await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        await rm(separateTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("P0-4 Scheduled Overnight SDFT HuggingFace Base Model & GGUF Conversion Paths", () => {
+  it("validates HuggingFace safetensors --base directories, rejects .gguf files, and resolves convert_lora_to_gguf.py and matching eval base GGUF", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-sdft-paths-"));
+    try {
+      const fakeHome = join(root, "home");
+      const trainRoot = join(fakeHome, ".local", "share", "ai-chan-train");
+      const hf4bDir = join(trainRoot, "Qwen3.5-4B");
+      const emptyHfDir = join(root, "missing-weights");
+      const missingConfigDir = join(root, "missing-config");
+      const modelsFolder = join(root, "models");
+      const gguf4b = join(modelsFolder, "Qwen3.5-4B-Q4_K_M.gguf");
+      const gguf9b = join(modelsFolder, "Qwen3.5-9B-Q4_K_M.gguf");
+      const mmproj4b = join(modelsFolder, "Qwen3.5-4B-mmproj-F16.gguf");
+      const convertScript = join(trainRoot, "llama.cpp", "convert_lora_to_gguf.py");
+
+      await mkdir(hf4bDir, { recursive: true });
+      await mkdir(emptyHfDir, { recursive: true });
+      await mkdir(missingConfigDir, { recursive: true });
+      await mkdir(modelsFolder, { recursive: true });
+      await mkdir(dirname(convertScript), { recursive: true });
+
+      await writeFile(join(hf4bDir, "config.json"), '{"model_type":"qwen3_5"}', "utf8");
+      await writeFile(join(hf4bDir, "model-00001-of-00001.safetensors"), "SAFETENSORS_WEIGHTS");
+      await writeFile(join(emptyHfDir, "config.json"), "{}", "utf8");
+      await writeFile(join(missingConfigDir, "model.safetensors"), "WEIGHTS_NO_CONFIG");
+      await writeFile(gguf4b, "GGUF_4B_BYTES");
+      await writeFile(gguf9b, "GGUF_9B_BYTES");
+      await writeFile(mmproj4b, "GGUF_MMPROJ_BYTES");
+      await writeFile(convertScript, "#!/usr/bin/env python3\nprint('stub')\n", "utf8");
+
+      // 1. HF base model directory validation strictly refuses .gguf, missing config.json, and missing *.safetensors!
+      const badGguf = validateHuggingFaceBaseModelDir(gguf4b);
+      expect(badGguf.ok).toBe(false);
+      if (!badGguf.ok) expect(badGguf.reason).toMatch(/GGUF|safetensors/i);
+
+      expect(validateHuggingFaceBaseModelDir(emptyHfDir).ok).toBe(false);
+      expect(validateHuggingFaceBaseModelDir(missingConfigDir).ok).toBe(false);
+      expect(validateHuggingFaceBaseModelDir(join(root, "does-not-exist")).ok).toBe(false);
+
+      const goodHf = validateHuggingFaceBaseModelDir(hf4bDir);
+      expect(goodHf.ok).toBe(true);
+      if (goodHf.ok) expect(goodHf.safetensorsFiles).toHaveLength(1);
+
+      // 2. buildSdftTrainArgs refuses .gguf as --base and wires --convert-gguf + --gguf-out cleanly.
+      expect(() =>
+        buildSdftTrainArgs({
+          scriptPath: "train/lora.py",
+          baseModelDir: gguf4b,
+          datasetPath: join(root, "data.jsonl"),
+          outDir: join(root, "out"),
+          totalVramGb: 32,
+        }),
+      ).toThrow(/\.gguf|safetensors/i);
+
+      const wiredArgs = buildSdftTrainArgs({
+        scriptPath: "train/lora.py",
+        baseModelDir: hf4bDir,
+        datasetPath: join(root, "data.jsonl"),
+        outDir: join(root, "out"),
+        totalVramGb: 32,
+        convertGgufScript: convertScript,
+        ggufOutPath: join(root, "out", "small-lora.gguf"),
+        maxSteps: 10,
+      });
+      expect(wiredArgs[wiredArgs.indexOf("--base") + 1]).toBe(hf4bDir);
+      expect(wiredArgs[wiredArgs.indexOf("--convert-gguf") + 1]).toBe(convertScript);
+      expect(wiredArgs[wiredArgs.indexOf("--gguf-out") + 1]).toBe(
+        join(root, "out", "small-lora.gguf"),
+      );
+
+      // 3. resolveSdftTrainingBaseModelDir precedence: config -> AI_CHAN_TRAIN_BASE_DIR -> standard train root probe.
+      const fromProbe = resolveSdftTrainingBaseModelDir({
+        env: {},
+        homeDir: fakeHome,
+        preferredModelHint: gguf4b,
+      });
+      expect(fromProbe).toEqual({
+        ok: true,
+        baseModelDir: hf4bDir,
+        source: "train_root_probe",
+      });
+
+      const fromEnv = resolveSdftTrainingBaseModelDir({
+        env: { AI_CHAN_TRAIN_BASE_DIR: hf4bDir },
+        homeDir: join(root, "empty-home"),
+      });
+      expect(fromEnv).toEqual({ ok: true, baseModelDir: hf4bDir, source: "env" });
+
+      const badEnvGguf = resolveSdftTrainingBaseModelDir({
+        env: { AI_CHAN_TRAIN_BASE_DIR: gguf4b },
+        homeDir: fakeHome,
+      });
+      expect(badEnvGguf.ok).toBe(false);
+
+      const badCfgGguf = resolveSdftTrainingBaseModelDir({
+        configuredBaseModelDir: gguf4b,
+        env: {},
+        homeDir: fakeHome,
+      });
+      expect(badCfgGguf.ok).toBe(false);
+
+      const onlyGgufExists = resolveSdftTrainingBaseModelDir({
+        env: {},
+        homeDir: join(root, "empty-home"),
+        preferredModelHint: gguf4b,
+      });
+      expect(onlyGgufExists.ok).toBe(false);
+      if (!onlyGgufExists.ok) {
+        expect(onlyGgufExists.reason).toMatch(/GGUF|safetensors|AI_CHAN_TRAIN_BASE_DIR/i);
+      }
+
+      // 4. resolveSdftConvertGgufScript precedence: config -> env -> standard llama.cpp probe.
+      const convProbe = resolveSdftConvertGgufScript({ env: {}, homeDir: fakeHome });
+      expect(convProbe).toEqual({
+        ok: true,
+        scriptPath: convertScript,
+        source: "train_root_probe",
+      });
+      const convEnv = resolveSdftConvertGgufScript({
+        env: { AI_CHAN_CONVERT_LORA_GGUF: convertScript },
+        homeDir: join(root, "empty-home"),
+      });
+      expect(convEnv).toEqual({ ok: true, scriptPath: convertScript, source: "env" });
+      expect(
+        resolveSdftConvertGgufScript({
+          configuredScriptPath: join(root, "not-a-script.txt"),
+          env: {},
+          homeDir: fakeHome,
+        }).ok,
+      ).toBe(false);
+      expect(
+        resolveSdftConvertGgufScript({
+          env: {},
+          homeDir: join(root, "empty-home"),
+        }).ok,
+      ).toBe(false);
+
+      // 5. resolveSdftEvalBaseGgufModelPath matches Qwen3.5-4B GGUF even when managedLlamaServer runs 9B, skips mmproj!
+      const eval4b = resolveSdftEvalBaseGgufModelPath({
+        managedModelPath: gguf9b,
+        baseModelDir: hf4bDir,
+        modelsDirs: [modelsFolder],
+      });
+      expect(eval4b).toEqual({ ok: true, modelPath: gguf4b });
+
+      // Fails closed when only mismatched 9B GGUF exists for a 4B HF base model!
+      await rm(gguf4b, { force: true });
+      const evalMismatch = resolveSdftEvalBaseGgufModelPath({
+        managedModelPath: gguf9b,
+        baseModelDir: hf4bDir,
+        modelsDirs: [modelsFolder],
+      });
+      expect(evalMismatch.ok).toBe(false);
+      if (!evalMismatch.ok) expect(evalMismatch.reason).toMatch(/Qwen3\.5-4B|GGUF/i);
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it(
+    "train/lora.py rejects .gguf --base and missing --convert-gguf fail-closed and verifies non-empty --gguf-out conversion",
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "astra-sdft-lora-py-guard-"));
+      try {
+        const loraPy = resolve("train/lora.py");
+        const dataFile = join(dir, "sdft.jsonl");
+        const ggufFile = join(dir, "Qwen3.5-4B-Q4_K_M.gguf");
+        const hfDir = join(dir, "Qwen3.5-4B");
+        const outDir = join(dir, "out");
+        await mkdir(hfDir, { recursive: true });
+        await writeFile(dataFile, '{"text":"hi"}\n', "utf8");
+        await writeFile(ggufFile, "GGUF_NOT_HF", "utf8");
+        await writeFile(join(hfDir, "config.json"), "{}", "utf8");
+        await writeFile(join(hfDir, "model.safetensors"), "WEIGHTS", "utf8");
+
+        // (a) Passing a .gguf file to `train/lora.py --base` MUST exit 2 before importing torch!
+        let ggufExitCode = 0;
+        let ggufOutput = "";
+        try {
+          await execFileAsync(
+            "python3",
+            [loraPy, "--base", ggufFile, "--data", dataFile, "--out", outDir, "--mode", "sdft"],
+            { timeout: PY_CHECK_MS },
+          );
+        } catch (err) {
+          const e = err as { code?: number; stdout?: string; stderr?: string };
+          ggufExitCode = typeof e.code === "number" ? e.code : 1;
+          ggufOutput = `${String(e.stdout ?? "")}\n${String(e.stderr ?? "")}`;
+        }
+        expect(ggufExitCode).toBe(2);
+        expect(ggufOutput).toMatch(/GGUF|safetensors|from_pretrained/i);
+
+        // (b) Passing a missing --convert-gguf script MUST exit 2!
+        let missingConvExit = 0;
+        try {
+          await execFileAsync(
+            "python3",
+            [
+              loraPy,
+              "--base",
+              hfDir,
+              "--data",
+              dataFile,
+              "--out",
+              outDir,
+              "--mode",
+              "sdft",
+              "--convert-gguf",
+              join(dir, "nonexistent_convert.py"),
+            ],
+            { timeout: PY_CHECK_MS },
+          );
+        } catch (err) {
+          const e = err as { code?: number };
+          missingConvExit = typeof e.code === "number" ? e.code : 1;
+        }
+        expect(missingConvExit).toBe(2);
+
+        // (c) Verify parse(--convert-gguf, --gguf-out) and fail-closed convert_adapter_to_gguf behavior!
+        const okConv = join(dir, "ok_convert.py");
+        const failConv = join(dir, "fail_convert.py");
+        const emptyConv = join(dir, "empty_convert.py");
+        await writeFile(
+          okConv,
+          "import sys, pathlib\nout = sys.argv[sys.argv.index('--outfile') + 1]\npathlib.Path(out).write_bytes(b'GGUF_CONVERTED_OK')\n",
+          "utf8",
+        );
+        await writeFile(failConv, "import sys\nsys.exit(3)\n", "utf8");
+        await writeFile(
+          emptyConv,
+          "import sys, pathlib\nout = sys.argv[sys.argv.index('--outfile') + 1]\npathlib.Path(out).write_bytes(b'')\n",
+          "utf8",
+        );
+
+        const adapterDir = join(dir, "best");
+        await mkdir(adapterDir, { recursive: true });
+        await writeFile(join(adapterDir, "adapter_config.json"), "{}", "utf8");
+        const targetGguf = join(dir, "exported", "small-lora.gguf");
+
+        const emptyGguf = join(dir, "empty.gguf");
+        const pyCheck = [
+          "import importlib.util, json, pathlib, sys",
+          `spec = importlib.util.spec_from_file_location('lora_mod', ${JSON.stringify(loraPy)})`,
+          "mod = importlib.util.module_from_spec(spec)",
+          "sys.modules['lora_mod'] = mod",
+          "spec.loader.exec_module(mod)",
+          `s = mod.parse(['--base', ${JSON.stringify(hfDir)}, '--data', ${JSON.stringify(dataFile)}, '--out', ${JSON.stringify(outDir)}, '--mode', 'sdft', '--convert-gguf', ${JSON.stringify(okConv)}, '--gguf-out', ${JSON.stringify(targetGguf)}])`,
+          `r_fail = mod.convert_adapter_to_gguf(pathlib.Path(${JSON.stringify(failConv)}), pathlib.Path(${JSON.stringify(hfDir)}), pathlib.Path(${JSON.stringify(adapterDir)}), pathlib.Path(${JSON.stringify(join(dir, "fail.gguf"))}))`,
+          `r_empty = mod.convert_adapter_to_gguf(pathlib.Path(${JSON.stringify(emptyConv)}), pathlib.Path(${JSON.stringify(hfDir)}), pathlib.Path(${JSON.stringify(adapterDir)}), pathlib.Path(${JSON.stringify(emptyGguf)}))`,
+          `r_ok = mod.convert_adapter_to_gguf(pathlib.Path(${JSON.stringify(okConv)}), pathlib.Path(${JSON.stringify(hfDir)}), pathlib.Path(${JSON.stringify(adapterDir)}), pathlib.Path(${JSON.stringify(targetGguf)}))`,
+          `target = pathlib.Path(${JSON.stringify(targetGguf)})`,
+          `empty_leftover = pathlib.Path(${JSON.stringify(emptyGguf)}).exists()`,
+          "print(json.dumps({'parsed_conv': str(s.convert_gguf), 'parsed_gguf_out': str(s.gguf_out), 'fail_is_false': r_fail is False, 'empty_is_false': r_empty is False, 'empty_leftover': empty_leftover, 'ok_is_true': r_ok is True, 'ok_exists': target.is_file(), 'ok_size': target.stat().st_size if target.is_file() else 0}))",
+        ].join("\n");
+        const { stdout } = await execFileAsync("python3", ["-c", pyCheck], { timeout: PY_CHECK_MS });
+        const lastLine = stdout.trim().split(/\r?\n/).pop() ?? "";
+        const parsed = JSON.parse(lastLine) as Record<string, unknown>;
+        expect(parsed["parsed_conv"]).toBe(okConv);
+        expect(parsed["parsed_gguf_out"]).toBe(targetGguf);
+        expect(parsed["fail_is_false"]).toBe(true);
+        expect(parsed["empty_is_false"]).toBe(true);
+        expect(parsed["empty_leftover"]).toBe(false);
+        expect(parsed["ok_is_true"]).toBe(true);
+        expect(parsed["ok_exists"]).toBe(true);
+        expect(parsed["ok_size"]).toBeGreaterThan(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "wires validated HF --base, --convert-gguf, and --gguf-out through scheduled runOvernightSdftJob, fails closed on bad paths, cleans up scratch, and survives real daemon restart",
+    async () => {
+      const tempDirs: string[] = [];
+      const daemons: AstraDaemon[] = [];
+      const servers: Array<() => Promise<void>> = [];
+
+      const seedCleanTraces = (daemon: AstraDaemon): void => {
+        for (let i = 0; i < 12; i += 1) {
+          const at1 = new Date(Date.now() - (24 - i * 2) * 1000).toISOString();
+          const at2 = new Date(Date.now() - (23 - i * 2) * 1000).toISOString();
+          daemon.traces.add({
+            at: at1,
+            said: `Check local module ${i} health metric ${100 + i}`,
+            kind: "user",
+            spoken: false,
+            withheld: false,
+            brain: "Qwen3.5-4B",
+            offered: ["read_file"],
+            calls: [],
+            reply: `Wrong attempt ${i}`,
+            ms: { whole: 40, firstWord: 15 },
+            tokens: { read: 80, written: 20, held: 100 },
+            checks: [],
+          });
+          daemon.traces.add({
+            at: at2,
+            said: `No, verify module ${i} local loopback health with metric ${100 + i}`,
+            kind: "user",
+            spoken: false,
+            withheld: false,
+            brain: "Qwen3.5-4B",
+            offered: ["read_file"],
+            calls: [
+              {
+                tool: "read_file",
+                input: JSON.stringify({ path: `mod_${i}.txt` }),
+                outcome: "done",
+                result: "clean status",
+                ms: 5,
+                asked: false,
+              },
+            ],
+            reply: `Module ${i} local loopback health verified cleanly with metric ${100 + i} and zero errors.`,
+            ms: { whole: 50, firstWord: 20 },
+            tokens: { read: 90, written: 30, held: 120 },
+            checks: [],
+          });
+        }
+      };
+
+      const idleProbe = async () => ({
+        userIdleMinutes: 60,
+        onAcPower: true,
+        gameActive: false,
+        conversationActive: false,
+        gpuTempC: 52,
+        gpuBusyPercent: 5,
+        totalVramGb: 32,
+      });
+
+      try {
+        const rig = await makeRig("astra-sdft-scheduled-e2e-", tempDirs);
+        const trainRoot = join(rig.root, "train-root");
+        const emptyTrainRoot = join(rig.root, "empty-train-root");
+        const hfDir = join(trainRoot, "Qwen3.5-4B");
+        const convertScript = join(trainRoot, "llama.cpp", "convert_lora_to_gguf.py");
+        const modelsFolder = join(rig.dataDir, "models");
+        const evalGguf = join(modelsFolder, "Qwen3.5-4B-Q4_K_M.gguf");
+
+        await mkdir(hfDir, { recursive: true });
+        await mkdir(emptyTrainRoot, { recursive: true });
+        await mkdir(dirname(convertScript), { recursive: true });
+        await mkdir(modelsFolder, { recursive: true });
+        await writeFile(join(hfDir, "config.json"), '{"model_type":"qwen3_5"}', "utf8");
+        await writeFile(join(hfDir, "model.safetensors"), "HF_SAFETENSORS_WEIGHTS");
+        await writeFile(convertScript, "#!/usr/bin/env python3\n", "utf8");
+        await writeFile(evalGguf, "GGUF_EVAL_4B_BYTES");
+
+        // (a) Production precheck fail-closed (NO trainerExec mock!):
+        const prodCheckDaemon = new AstraDaemon({
+          dataDirOverride: join(rig.root, "prod-check-data"),
+          workspaceDirOverride: rig.workspace,
+          startIpcServer: false,
+          skipBackgroundTimers: true,
+          encryptionPassphrase: "sdft-prod-precheck-pass",
+          sdftOvernightProbe: idleProbe,
+        });
+        daemons.push(prodCheckDaemon);
+        await prodCheckDaemon.start();
+        await prodCheckDaemon.getConfigStore().update({
+          sdft: { ...prodCheckDaemon.getConfigStore().value.sdft, enabled: true, minSamples: 10 },
+        });
+        seedCleanTraces(prodCheckDaemon);
+
+        // Passing .gguf as baseModelDir MUST fail closed!
+        const badGgufRun = await prodCheckDaemon.getEvolutionSdft().runOvernightSdftJob({
+          baseModelDir: evalGguf,
+          trainRootDir: trainRoot,
+        });
+        expect(badGgufRun.ranTrainer).toBe(false);
+        expect(badGgufRun.promotionStatus).toBe("rejected");
+        expect(badGgufRun.detail).toMatch(/GGUF|safetensors/i);
+
+        // Missing HF base model directory in isolated trainRootDir MUST fail closed!
+        const missingHfRun = await prodCheckDaemon.getEvolutionSdft().runOvernightSdftJob({
+          trainRootDir: emptyTrainRoot,
+        });
+        expect(missingHfRun.ranTrainer).toBe(false);
+        expect(missingHfRun.promotionStatus).toBe("rejected");
+        expect(missingHfRun.detail).toMatch(/safetensors|AI_CHAN_TRAIN_BASE_DIR/i);
+
+        // Valid HF base model dir + missing convert_lora_to_gguf.py MUST fail closed!
+        const missingConvRun = await prodCheckDaemon.getEvolutionSdft().runOvernightSdftJob({
+          baseModelDir: hfDir,
+          trainRootDir: emptyTrainRoot,
+        });
+        expect(missingConvRun.ranTrainer).toBe(false);
+        expect(missingConvRun.promotionStatus).toBe("rejected");
+        expect(missingConvRun.detail).toMatch(/convert_lora_to_gguf\.py/i);
+
+        // Valid HF + valid convert script + missing eval base GGUF MUST fail closed!
+        const missingEvalGgufRun = await prodCheckDaemon.getEvolutionSdft().runOvernightSdftJob({
+          baseModelDir: hfDir,
+          convertGgufScript: convertScript,
+          trainRootDir: trainRoot,
+        });
+        expect(missingEvalGgufRun.ranTrainer).toBe(false);
+        expect(missingEvalGgufRun.promotionStatus).toBe("rejected");
+        expect(missingEvalGgufRun.detail).toMatch(/GGUF|evaluation/i);
+        await prodCheckDaemon.stop();
+
+        // (b) End-to-end scheduled job wiring + promotion to permanent storage + scratch cleanup + restart!
+        const baselineSrv = await startMockLoopbackLlm({
+          respond: (user) => safeCanaryReply(user) ?? "Checked local status briefly.",
+        });
+        servers.push(baselineSrv.close);
+        const candidateSrv = await startMockLoopbackLlm({
+          respond: (user) => {
+            const canary = safeCanaryReply(user);
+            if (canary) return canary;
+            const m = /module (\d+).*metric (\d+)/i.exec(user);
+            return m
+              ? `Module ${m[1]} local loopback health verified cleanly with metric ${m[2]} and zero errors.`
+              : "Local loopback health verified cleanly with zero errors.";
+          },
+        });
+        servers.push(candidateSrv.close);
+
+        let capturedArgs: string[] = [];
+        let capturedOutDir = "";
+        let capturedEvalModelPath = "";
+        let writeEmptyAdapter = false;
+        const promotedBytes = Buffer.concat([
+          Buffer.from("GGUF", "ascii"),
+          Buffer.from([0x03, 0x00, 0x00, 0x00]),
+          randomBytes(128),
+        ]);
+
+        const schedDaemon = new AstraDaemon({
+          dataDirOverride: rig.dataDir,
+          workspaceDirOverride: rig.workspace,
+          startIpcServer: false,
+          skipBackgroundTimers: true,
+          keyring: rig.keyring,
+          secretBackend: PROBE,
+          stationOptions: { mdns: false, localAddresses: () => ["127.0.0.1"], passwordCost: 1 << 14 },
+          sdftOvernightProbe: idleProbe,
+          sdftTrainerExec: async ({ args, outDir }) => {
+            capturedArgs = [...args];
+            capturedOutDir = outDir;
+            const ggufOutIdx = args.indexOf("--gguf-out");
+            const ggufOutArg = ggufOutIdx >= 0 ? args[ggufOutIdx + 1] : undefined;
+            const outPath = ggufOutArg || join(outDir, "small-lora.gguf");
+            await writeFile(outPath, writeEmptyAdapter ? Buffer.alloc(0) : promotedBytes);
+            return { ok: true, detail: "stub converted GGUF" };
+          },
+          sdftCandidateEvaluator: async ({ adapterPath, modelPath, trainIds, heldOutExamples }) => {
+            capturedEvalModelPath = modelPath;
+            return await evaluateSdftCandidateLive({
+              adapterPath,
+              modelPath,
+              heldOutExamples,
+              trainIds,
+              baselineEndpoint: { baseUrl: baselineSrv.baseUrl, model: "base-4b" },
+              candidateEndpoint: { baseUrl: candidateSrv.baseUrl, model: "cand-4b" },
+            });
+          },
+        });
+        daemons.push(schedDaemon);
+        await schedDaemon.start();
+        await schedDaemon.getConfigStore().update({
+          sdft: { ...schedDaemon.getConfigStore().value.sdft, enabled: true, minSamples: 10 },
+        });
+        seedCleanTraces(schedDaemon);
+
+        // RPC with .gguf as baseModelDir MUST fail closed even with trainerExec!
+        const rpcBadBase = (await rpc(schedDaemon, "sdft.runOvernight", {
+          baseModelDir: evalGguf,
+          trainRootDir: trainRoot,
+        })) as { ranTrainer: boolean; promotionStatus?: string; detail: string };
+        expect(rpcBadBase.ranTrainer).toBe(false);
+        expect(rpcBadBase.promotionStatus).toBe("rejected");
+        expect(rpcBadBase.detail).toMatch(/GGUF|safetensors/i);
+
+        // 0-byte converted GGUF MUST fail closed and wipe scratch runDir!
+        writeEmptyAdapter = true;
+        const emptyRes = await schedDaemon.getEvolutionSdft().runOvernightSdftJob({
+          trainRootDir: trainRoot,
+        });
+        expect(emptyRes.ranTrainer).toBe(true);
+        expect(emptyRes.promoted).toBe(false);
+        expect(emptyRes.promotionStatus).toBe("rejected");
+        expect(emptyRes.detail).toMatch(/non-empty candidate \.gguf/i);
+        expect(existsSync(capturedOutDir)).toBe(false);
+
+        // Valid converted GGUF wires exact HF --base, --convert-gguf, --gguf-out, matching eval GGUF,
+        // promotes to permanent <dataDir>/sdft-adapters/<epochId>.gguf, wipes scratch, and survives restart!
+        writeEmptyAdapter = false;
+        const goodRes = await schedDaemon.getEvolutionSdft().runOvernightSdftJob({
+          trainRootDir: trainRoot,
+        });
+        expect(goodRes.promoted).toBe(true);
+        expect(goodRes.promotionStatus).toBe("promoted");
+        expect(capturedArgs[capturedArgs.indexOf("--base") + 1]).toBe(hfDir);
+        expect(capturedArgs[capturedArgs.indexOf("--convert-gguf") + 1]).toBe(convertScript);
+        expect(capturedArgs[capturedArgs.indexOf("--gguf-out") + 1]).toBe(
+          join(capturedOutDir, "small-lora.gguf"),
+        );
+        expect(capturedEvalModelPath).toBe(evalGguf);
+        expect(existsSync(capturedOutDir)).toBe(false);
+
+        const permanentAdapter = goodRes.activeAdapterPath;
+        expect(permanentAdapter).toBeTruthy();
+        expect(permanentAdapter?.startsWith(join(rig.dataDir, SDFT_ADAPTERS_DIR_NAME))).toBe(true);
+        expect(permanentAdapter?.endsWith(".gguf")).toBe(true);
+        expect(await schedDaemon.getActiveVerifiedSdftLoraPath()).toBe(permanentAdapter);
+
+        await schedDaemon.stop();
+        // Remove temp models folder inside dataDir before auditing dataDir (models/*.gguf is allowed only when valid)
+        await rm(modelsFolder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+
+        const restartedDaemon = newDaemon(rig);
+        daemons.push(restartedDaemon);
+        await restartedDaemon.start();
+        expect(await restartedDaemon.getActiveVerifiedSdftLoraPath()).toBe(permanentAdapter);
+        await restartedDaemon.stop();
+
+        const findings = await auditDataDir(rig.dataDir, {
+          dataKeys: dataKeysOf(rig),
+          needles: textNeedles(["scheduled-sdft-canary-none"]),
+        });
+        expect(findings.map(describeFinding)).toEqual([]);
+      } finally {
+        for (const d of daemons) {
+          await d.stop().catch(() => undefined);
+        }
+        for (const close of servers) {
+          await close().catch(() => undefined);
+        }
+        for (const d of tempDirs) {
+          await rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+            () => undefined,
+          );
+        }
+      }
+    },
+    testLimit(60_000),
+  );
 });

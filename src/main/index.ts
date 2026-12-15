@@ -92,6 +92,7 @@ import {
   type PerchTelemetry,
   type Presence,
   type WebcamPauseReason,
+  type StageNeuralAnimationTelemetry,
   type WebcamPresenceStatus,
   type WindowLayout,
   WINDOW_COMPACT,
@@ -604,6 +605,8 @@ interface MainStageEmbodimentConfig {
   gpuVramGb: number;
   gpuFreeVramGb: number | null;
   gpuName: string | null;
+  audio2FaceEndpointUrl: string;
+  gestureEndpointUrl: string;
 }
 
 interface CachedStageGpuTelemetry {
@@ -614,6 +617,7 @@ interface CachedStageGpuTelemetry {
 
 let cachedStageGpuTelemetry: CachedStageGpuTelemetry | null = null;
 let stageGpuProbePromise: Promise<void> | null = null;
+let latestStageNeuralTelemetry: StageNeuralAnimationTelemetry | null = null;
 
 function resolveStageGpuTelemetry(): CachedStageGpuTelemetry {
   const GIB = 1024 ** 3;
@@ -655,6 +659,7 @@ function ensureStageGpuTelemetryProbed(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         sendToWindow("stage:embodiment-config", readStageEmbodimentConfig());
       }
+      settings.sendNeuralAnimationStatus(getStageNeuralAnimationStatus());
     })
     .catch(() => {
       // Leave cachedStageGpuTelemetry null on transient probe error; never fabricate VRAM.
@@ -667,12 +672,26 @@ function ensureStageGpuTelemetryProbed(): void {
 function readStageEmbodimentConfig(overrides?: {
   oculesicsGaze?: boolean;
   neuralFaceGesture?: boolean;
+  audio2FaceEndpointUrl?: string;
+  gestureEndpointUrl?: string;
 }): MainStageEmbodimentConfig {
   ensureStageGpuTelemetryProbed();
   const rawStage = (config.value as unknown as Record<string, unknown>)["stage"];
   const rec =
     typeof rawStage === "object" && rawStage !== null ? (rawStage as Record<string, unknown>) : null;
   const gpu = resolveStageGpuTelemetry();
+  const rawA2f =
+    overrides?.audio2FaceEndpointUrl !== undefined
+      ? overrides.audio2FaceEndpointUrl
+      : typeof rec?.["audio2faceEndpoint"] === "string"
+        ? rec["audio2faceEndpoint"]
+        : "";
+  const rawGlsm =
+    overrides?.gestureEndpointUrl !== undefined
+      ? overrides.gestureEndpointUrl
+      : typeof rec?.["gestureLsmEndpoint"] === "string"
+        ? rec["gestureLsmEndpoint"]
+        : "";
   return {
     oculesicsGaze:
       overrides?.oculesicsGaze !== undefined
@@ -685,6 +704,62 @@ function readStageEmbodimentConfig(overrides?: {
     gpuVramGb: gpu.gpuVramGb,
     gpuFreeVramGb: gpu.gpuFreeVramGb,
     gpuName: gpu.gpuName,
+    audio2FaceEndpointUrl: rawA2f.trim(),
+    gestureEndpointUrl: rawGlsm.trim(),
+  };
+}
+
+function getStageNeuralAnimationStatus(): StageNeuralAnimationTelemetry {
+  const emb = readStageEmbodimentConfig();
+  const live = latestStageNeuralTelemetry;
+  const enabled = emb.neuralFaceGesture === true;
+  if (
+    live &&
+    live.enabled === enabled &&
+    live.audio2faceEndpoint === emb.audio2FaceEndpointUrl &&
+    live.gestureLsmEndpoint === emb.gestureEndpointUrl
+  ) {
+    return {
+      ...live,
+      gpuVramGb: live.gpuVramGb > 0 ? live.gpuVramGb : emb.gpuVramGb,
+      gpuFreeVramGb: live.gpuFreeVramGb ?? emb.gpuFreeVramGb,
+      gpuName: live.gpuName ?? emb.gpuName,
+    };
+  }
+  const eligible = enabled && emb.gpuVramGb >= 16 && !config.value.handsOff && !fullscreenGameActive;
+  const faceProvider = !eligible
+    ? "heuristic-zero-vram"
+    : emb.audio2FaceEndpointUrl
+      ? "loopback-neural"
+      : "audio-dsp-arkit52";
+  const gestureProvider = !eligible
+    ? "heuristic-zero-vram"
+    : emb.gestureEndpointUrl
+      ? "loopback-neural"
+      : "prosody-smplx-stream";
+  const reason = !enabled
+    ? "Opt-in neural face & gesture adapters are off (0-VRAM heuristics active)."
+    : config.value.handsOff
+      ? "Hands-Off active; yielding neural avatar adapter to 0-VRAM heuristics."
+      : fullscreenGameActive
+        ? "Game Mode active; yielding GPU VRAM to game and using 0-VRAM heuristics."
+        : emb.gpuVramGb < 16
+          ? `Requires >= 16 GB VRAM (detected ${emb.gpuVramGb.toFixed(1)} GB); using 0-VRAM heuristics.`
+          : `Ready (${emb.gpuVramGb.toFixed(1)} GB VRAM).`;
+  return {
+    enabled,
+    gpuVramGb: emb.gpuVramGb,
+    gpuFreeVramGb: emb.gpuFreeVramGb,
+    gpuName: emb.gpuName,
+    eligible,
+    reason,
+    faceProvider,
+    faceFramesProcessed: live?.faceFramesProcessed ?? 0,
+    gestureProvider,
+    gestureFramesProcessed: live?.gestureFramesProcessed ?? 0,
+    audio2faceEndpoint: emb.audio2FaceEndpointUrl,
+    gestureLsmEndpoint: emb.gestureEndpointUrl,
+    updatedAtMs: live?.updatedAtMs ?? Date.now(),
   };
 }
 
@@ -2049,6 +2124,7 @@ const voice = createVoiceController({
   // He talked over her (8B-1): her brain holds its work until his words are known; attached,
   // her daemon's brain does.
   ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
+  controlSeparation: () => controlSeparation,
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -2159,6 +2235,7 @@ const settings = createSettingsController({
   applyHotkeys,
   applyStageOptions,
   getStageEmbodimentConfig: () => readStageEmbodimentConfig(),
+  getNeuralAnimationStatus: () => getStageNeuralAnimationStatus(),
   // She is stopped for good and her data folder frozen before a restore replaces anything
   // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
@@ -2864,7 +2941,7 @@ function toldStopped(): void {
 
 const controlSeparation = new ControlSeparationController({
   stopTtsAudio: () => {
-    voice.stopSpeaking();
+    voice.stopSpeaking({ preserveActiveTurn: true });
   },
   agentQueue: () => daemon?.getAgentQueue() ?? null,
   bindingRegistry: () => daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null,
@@ -3580,6 +3657,12 @@ async function main(): Promise<void> {
               readStageEmbodimentConfig({
                 oculesicsGaze: rec["oculesicsGaze"] !== false,
                 neuralFaceGesture: rec["neuralFaceGesture"] === true,
+                ...(typeof rec["audio2FaceEndpointUrl"] === "string"
+                  ? { audio2FaceEndpointUrl: rec["audio2FaceEndpointUrl"] }
+                  : {}),
+                ...(typeof rec["gestureEndpointUrl"] === "string"
+                  ? { gestureEndpointUrl: rec["gestureEndpointUrl"] }
+                  : {}),
               }),
             );
           },
@@ -3725,6 +3808,12 @@ async function main(): Promise<void> {
           readStageEmbodimentConfig({
             oculesicsGaze: rec["oculesicsGaze"] !== false,
             neuralFaceGesture: rec["neuralFaceGesture"] === true,
+            ...(typeof rec["audio2FaceEndpointUrl"] === "string"
+              ? { audio2FaceEndpointUrl: rec["audio2FaceEndpointUrl"] }
+              : {}),
+            ...(typeof rec["gestureEndpointUrl"] === "string"
+              ? { gestureEndpointUrl: rec["gestureEndpointUrl"] }
+              : {}),
           }),
         );
       } else if (ev.event === "coach:step") {
@@ -4118,6 +4207,10 @@ async function main(): Promise<void> {
         pauseReason,
       };
       settings.sendWebcamStatus(webcamStatus);
+    },
+    onNeuralTelemetry: (telemetry) => {
+      latestStageNeuralTelemetry = telemetry;
+      settings.sendNeuralAnimationStatus(getStageNeuralAnimationStatus());
     },
     coachAction: async (action) => {
       const coach = daemon?.getGuidedCoach();

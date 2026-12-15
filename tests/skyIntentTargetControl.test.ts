@@ -1359,4 +1359,46 @@ describe("Deliverable 3: Strict 3-Way Control Separation & InterruptionHold", ()
     expect(hoRes.revokedBindings).toContain(bindingForHandsOff.bindingId);
     expect(registry.get(bindingForHandsOff.bindingId)?.status).toBe("revoked");
   });
+
+  it("P1-3: classifies compound silence_voice phrases ('Stop reading, keep working', 'Stop talking and keep going') and guards negated cancel directives ('Don't stop everything', 'never cancel')", () => {
+    // Compound silence directives -> strictly silence_voice (preserve passive watch & active jobs!)
+    for (const phrase of [
+      "Stop reading, keep working",
+      "Stop reading out loud and keep working",
+      "Stop talking and keep going",
+      "Stop speaking, keep working",
+      "Stop narrating and keep watching",
+      "Don't read out loud, keep working",
+      "Work quietly please",
+    ]) {
+      const classified = classifyControlCommand(phrase);
+      expect(classified?.kind, phrase).toBe("silence_voice");
+      expect(classified?.preservePassiveWatch, phrase).toBe(true);
+      expect(classified?.alsoSilenceVoice, phrase).toBe(true);
+    }
+
+    // Compound pointer takeover -> pointer_takeover (preserve passive watch, also silence voice)
+    const takeover = classifyControlCommand("Leave my mouse alone and keep watching quietly");
+    expect(takeover?.kind).toBe("pointer_takeover");
+    expect(takeover?.preservePassiveWatch).toBe(true);
+    expect(takeover?.alsoSilenceVoice).toBe(true);
+
+    // Negated cancel directives -> strictly null ("none"), NEVER cancel_task!
+    for (const negated of [
+      "Don't stop everything",
+      "do not stop",
+      "do not stop everything",
+      "never cancel",
+      "never cancel the task",
+      "please don't stop everything",
+      "please do not cancel all tasks",
+      "Don't stop talking",
+    ]) {
+      expect(classifyControlCommand(negated), negated).toBeNull();
+    }
+
+    // Positive cancel directives still classify cleanly as cancel_task
+    expect(classifyControlCommand("Stop everything")?.kind).toBe("cancel_task");
+    expect(classifyControlCommand("Please cancel all tasks")?.kind).toBe("cancel_task");
+  });
 });

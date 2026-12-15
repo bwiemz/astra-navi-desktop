@@ -291,6 +291,10 @@ export function createSightCoworkHandlers(
           ...(maxFrames !== undefined ? { maxFrames } : {}),
           scope,
           ...(tiled ? { tiled } : {}),
+          sampleFrame: sight.createProductionCoWorkingFrameSampler({
+            getWindowMeta: () => getCurrentWindowMeta(),
+            getPermittedRegion: () => sight.getCoWorkingStatus().scope.permittedRegion,
+          }),
           readAccessibility: async ({ frame }) => {
             const hands = deps.getReach()?.handsServices.hands;
             if (!hands || !targetPid) return null;
@@ -311,6 +315,7 @@ export function createSightCoworkHandlers(
           skipApps: () => deps.config.value.sight.watchSkip,
           getActiveWindowMeta: () => getCurrentWindowMeta(),
           onObservation: (obs) => {
+            if (deps.isLocked() || deps.config.value.handsOff === true) return;
             recentObservations.push(sanitizeObservation(obs));
             if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
               recentObservations.shift();

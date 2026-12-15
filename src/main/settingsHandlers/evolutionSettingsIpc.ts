@@ -31,6 +31,7 @@ import type {
   SdftEpochSummaryView,
   SdftStatusBridgeView,
   SkillEvolutionStatusBridgeView,
+  StageNeuralAnimationTelemetry,
 } from "../../shared/settings.ts";
 import type {
   SdftOvernightRunResult,
@@ -55,6 +56,7 @@ export interface EvolutionSettingsIpcDeps {
     reason?: string;
   }>;
   innerThoughtsStatus?: (limit?: number) => InnerThoughtsStatusBridgeView;
+  getNeuralAnimationStatus?: () => StageNeuralAnimationTelemetry;
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
@@ -739,6 +741,35 @@ export function registerEvolutionSettingsIpc(deps: EvolutionSettingsIpcDeps): vo
         thoughtCount: 0,
         pendingBreakpointCount: 0,
         recentThoughts: [],
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "settings:neural-animation-status",
+    async (event): Promise<StageNeuralAnimationTelemetry> => {
+      assertSettingsWindow(event);
+      if (deps.getNeuralAnimationStatus) {
+        return deps.getNeuralAnimationStatus();
+      }
+      const st = config.value.stage;
+      const enabled = st.neuralFaceGesture === true;
+      return {
+        enabled,
+        gpuVramGb: 0,
+        gpuFreeVramGb: null,
+        gpuName: null,
+        eligible: false,
+        reason: enabled
+          ? "Waiting for desktop 3D stage telemetry and GPU VRAM probe."
+          : "Opt-in neural face & gesture adapters are off (0-VRAM heuristics active).",
+        faceProvider: "heuristic-zero-vram",
+        faceFramesProcessed: 0,
+        gestureProvider: "heuristic-zero-vram",
+        gestureFramesProcessed: 0,
+        audio2faceEndpoint: st.audio2faceEndpoint ?? "",
+        gestureLsmEndpoint: st.gestureLsmEndpoint ?? "",
+        updatedAtMs: Date.now(),
       };
     },
   );

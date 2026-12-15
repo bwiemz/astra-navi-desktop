@@ -51,6 +51,7 @@ import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
 import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
+import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
@@ -285,6 +286,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "voice-timers.enc",
   "sdft-epochs.enc",
   "sdft-signing-key.enc",
+  SDFT_ADAPTERS_DIR_NAME,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
 ]);

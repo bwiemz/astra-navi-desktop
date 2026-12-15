@@ -198,13 +198,24 @@ const CANCEL_TASK_RE =
   /\b(?:stop\s+everything|cancel\s+everything|abort\s+everything|kill\s+everything|cancel\s+all\s+(?:tasks|jobs|work)|stop\s+all\s+(?:tasks|jobs|work)|cancel\s+(?:the\s+)?(?:task|job)|abort\s+(?:the\s+)?(?:task|job))\b/i;
 
 const POINTER_TAKEOVER_RE =
-  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don'?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|my\s+mouse|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|it)|pointer\s+takeover)\b/i;
+  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|my\s+mouse|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|it)|pointer\s+takeover)\b/i;
 
 const SILENCE_VOICE_RE =
-  /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+talking|stop\s+speaking|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
+  /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|quit\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet|work\s+quietly|keep\s+(?:working|going|watching)\s+quietly)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
+
+const DONT_SPEAK_SILENCE_RE =
+  /\b(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate)(?:\s+(?:out\s+loud|aloud))?\b/i;
 
 const KEEP_WATCHING_RE =
-  /\b(?:keep\s+watching|watch\s+quietly|keep\s+monitoring|while\s+i\s+play|keep\s+tracking)\b/i;
+  /\b(?:keep\s+watching|watch\s+quietly|keep\s+monitoring|while\s+i\s+play|keep\s+tracking|keep\s+working|keep\s+going)\b/i;
+
+const NEGATION_BEFORE_VERB_RE =
+  /(?:^|[\s,;:.!?])(?:please\s+)?(?:don['’]?t|do\s+not|never|not\s+to|no\s+need\s+to|shouldn['’]?t|should\s+not|won['’]?t|will\s+not)\s+(?:please\s+)?$/i;
+
+function isNegatedAt(text: string, matchIndex: number): boolean {
+  const prefix = text.slice(0, Math.max(0, matchIndex));
+  return NEGATION_BEFORE_VERB_RE.test(prefix);
+}
 
 function sanitizeText(value: string | undefined, maxChars = 180): string {
   if (!value) return "";
@@ -216,9 +227,12 @@ function sanitizeText(value: string | undefined, maxChars = 180): string {
  * `silence_voice`, `pointer_takeover`, or `cancel_task` (or `null` for ordinary conversation).
  *
  * Precedence prevents destructive over-cancellation:
+ * - Negated directives (`"Don't stop everything"`, `"do not stop"`, `"never cancel"`,
+ *   `"please don't stop everything"`) -> `null` (NEVER `cancel_task`!).
  * - `"Actually, leave my mouse alone and keep watching quietly while I play."` -> `pointer_takeover`
  *   (with `preservePassiveWatch: true`, `alsoSilenceVoice: true`), NEVER `cancel_task`!
- * - `"be quiet"` / `"shh"` -> `silence_voice`, NEVER `cancel_task`!
+ * - `"be quiet"` / `"shh"` / `"Stop reading, keep working"` / `"Stop talking and keep going"` ->
+ *   `silence_voice`, NEVER `cancel_task`!
  * - `"stop everything"` / `"cancel all tasks"` -> `cancel_task`.
  */
 export function classifyControlCommand(utterance: string): ClassifiedControlCommand | null {
@@ -226,7 +240,7 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   if (!clean) return null;
 
   const cancelMatch = CANCEL_TASK_RE.exec(clean);
-  if (cancelMatch) {
+  if (cancelMatch && !isNegatedAt(clean, cancelMatch.index)) {
     return {
       kind: "cancel_task",
       preservePassiveWatch: false,
@@ -238,7 +252,11 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   const takeoverMatch = POINTER_TAKEOVER_RE.exec(clean);
   if (takeoverMatch) {
     const keepWatching = KEEP_WATCHING_RE.test(clean);
-    const quietHint = SILENCE_VOICE_RE.test(clean) || /\bquietly\b/i.test(clean);
+    const silenceHit = SILENCE_VOICE_RE.exec(clean);
+    const quietHint =
+      (silenceHit !== null && !isNegatedAt(clean, silenceHit.index)) ||
+      DONT_SPEAK_SILENCE_RE.test(clean) ||
+      /\bquietly\b/i.test(clean);
     return {
       kind: "pointer_takeover",
       preservePassiveWatch: keepWatching || true,
@@ -248,12 +266,22 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   }
 
   const silenceMatch = SILENCE_VOICE_RE.exec(clean);
-  if (silenceMatch) {
+  if (silenceMatch && !isNegatedAt(clean, silenceMatch.index)) {
     return {
       kind: "silence_voice",
       preservePassiveWatch: true,
       alsoSilenceVoice: true,
       matchedPhrase: silenceMatch[0],
+    };
+  }
+
+  const dontSpeakMatch = DONT_SPEAK_SILENCE_RE.exec(clean);
+  if (dontSpeakMatch) {
+    return {
+      kind: "silence_voice",
+      preservePassiveWatch: true,
+      alsoSilenceVoice: true,
+      matchedPhrase: dontSpeakMatch[0],
     };
   }
 

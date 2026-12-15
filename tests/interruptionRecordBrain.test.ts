@@ -202,12 +202,46 @@ describe("the record of the answer he cut in on", () => {
     await rig.brain.dispose();
   });
 
-  it("a false \"I've saved it\" in an earlier segment's said text does not appear as done", async () => {
+  it('a false "Astra has noted it" in an earlier segment\'s said text does not appear as done', async () => {
     const rig = await scriptedBrain(dir, { budgets: false, holdTimers: fakeHoldTimers() });
     const held = deferred();
     rig.script.reply = async (prompt, turn) => {
       if (turn === 1) {
-        // Nothing done behind it, for a plain request: she is sent back with tools.
+        // Nothing done behind it, for a plain request: she is sent back with tools. #201's
+        // sentence gate lets this wording out (it replaces "I've saved it", next test), so the
+        // false claim reaches what she had said. That is a gap in its verifier: if it is closed,
+        // this times out (no send-back), so pick a wording it misses or fold this into the next.
+        prompt.say("[[happy]] Astra has noted it, Captain.");
+        return;
+      }
+      if (turn === 2) {
+        held.resolve();
+        await whenAborted(prompt.signal);
+        return;
+      }
+      prompt.say("[[happy]] Dee it is, Captain.");
+    };
+    rig.brain.send("Remember that my sister is called Dana.");
+    await held.promise;
+    expect(rig.prompts[1]?.text).toContain("you did not call the tool for it");
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send("no, call her Dee");
+    await rig.brain.whenIdle();
+
+    const record = recordOf(rig.prompts.at(-1)?.text);
+    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}"Astra has noted it, Captain."`);
+    expect(lineStarting(record, "Done")).toBe(`${DONE_LABEL} nothing yet`);
+    expect(record).not.toContain("- remember");
+    expect(rig.memory.all()).toHaveLength(0);
+    await rig.brain.dispose();
+  });
+
+  it("a false \"I've saved it\" #201's gate replaces is not shown; the record has the guard's line, nothing done", async () => {
+    const rig = await scriptedBrain(dir, { budgets: false, holdTimers: fakeHoldTimers() });
+    const held = deferred();
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // #201's sentence gate holds this back and puts the guard's line in its place.
         prompt.say("[[happy]] I've saved it to your notes, Captain.");
         return;
       }
@@ -226,8 +260,13 @@ describe("the record of the answer he cut in on", () => {
     await rig.brain.whenIdle();
 
     const record = recordOf(rig.prompts.at(-1)?.text);
+    const shown = rig.events
+      .filter((event): event is Extract<BrainEvent, { type: "text" }> => event.type === "text")
+      .map((event) => event.delta)
+      .join("");
+    expect(shown).not.toContain("I've saved it");
     expect(lineStarting(record, SAID_LABEL)).toBe(
-      `${SAID_LABEL}"I've saved it to your notes, Captain."`,
+      `${SAID_LABEL}"I cannot confirm that action was completed — no matching tool was executed."`,
     );
     expect(lineStarting(record, "Done")).toBe(`${DONE_LABEL} nothing yet`);
     expect(record).not.toContain("- remember");
@@ -455,7 +494,9 @@ describe("the record of the answer he cut in on", () => {
     const ready = deferred();
     rig.script.reply = async (prompt, turn) => {
       if (turn === 1) {
-        prompt.say("[[happy]] The backup is done, Captain.");
+        // Mid-reply, as a model is: the stop is followed by more, so #201's sentence gate lets
+        // the sentence out (a stop at the end of what has come so far waits for what follows).
+        prompt.say("[[happy]] The backup is done, Captain. And");
         ready.resolve();
         await whenAborted(prompt.signal);
         return;
@@ -481,6 +522,35 @@ describe("the record of the answer he cut in on", () => {
     const backup = rig.memory.all().find((m) => m.text === "the backup is done");
     expect(port?.provenanceClass).toBe("owner_direct");
     expect(backup?.provenanceClass).toBe("agent_inferred");
+    await rig.brain.dispose();
+  });
+
+  it("a sentence #201's gate still held when he cut in is not in what she had said", async () => {
+    const rig = await scriptedBrain(dir, { holdTimers: fakeHoldTimers() });
+    const ready = deferred();
+    rig.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // A stop at the end of what has come so far waits for what follows: nothing went out
+        // ("The" is not one of the greeting words the gate lets out as they come).
+        prompt.say("[[happy]] The backup is done, Captain.");
+        ready.resolve();
+        await whenAborted(prompt.signal);
+        return;
+      }
+      prompt.say("[[happy]] Leaving them, Captain.");
+    };
+    rig.brain.send("tidy my downloads", { spoken: true });
+    await ready.promise;
+    expect(rig.brain.holdForWords()).toBe("held");
+    rig.brain.send("no, leave them", { spoken: true });
+    await rig.brain.whenIdle();
+
+    const shown = rig.events
+      .filter((event): event is Extract<BrainEvent, { type: "text" }> => event.type === "text")
+      .map((event) => event.delta)
+      .join("");
+    expect(shown).not.toContain("The backup is done");
+    expect(lineStarting(recordOf(rig.prompts.at(-1)?.text), SAID_LABEL)).toBe(`${SAID_LABEL}""`);
     await rig.brain.dispose();
   });
 
@@ -567,7 +637,8 @@ describe("the record of the answer he cut in on", () => {
     const ready = deferred();
     rig.script.reply = async (prompt, turn) => {
       if (turn === 1) {
-        prompt.say("[[thinking]] The Cargo guide says to run the release build.");
+        // Mid-reply, so #201's sentence gate lets the finished sentence out (see above).
+        prompt.say("[[thinking]] The Cargo guide says to run the release build. It");
         ready.resolve();
         await whenAborted(prompt.signal);
         return;

@@ -24,6 +24,7 @@ import type {
   SharedAttentionGazeSignal,
   SnapshotCapturedEvent,
   StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
   StagePresenceEnums,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -289,6 +290,8 @@ const bridge: AichanBridge = {
     ipcRenderer.on("ide-bridge:clients-changed", heard);
     return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
   },
+  reportNeuralTelemetry: (telemetry: StageNeuralAnimationTelemetry) =>
+    ipcRenderer.send("stage:neural-telemetry", telemetry),
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

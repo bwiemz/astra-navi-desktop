@@ -47,7 +47,11 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    if (dir) {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+        () => undefined,
+      );
+    }
   }
 });
 
@@ -1125,5 +1129,195 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
       (o) => o.id === `pw-retired:${daemonAlertId}`,
     );
     expect(inboxOutcomes).toHaveLength(1);
+  }, 60_000);
+
+  it("automatically records Server failure and Editor success in ProjectWatchLedger via ordinary daemon diagnosis and watch flows (zero manual ledger arg, persists across restart)", async () => {
+    const rig = await makeRig("astra-sky-ordinary-daemon-", tempDirs);
+    const projectDir = join(rig.workspace, "OrionGame");
+    const srcServerDir = join(projectDir, "Source", "OrionGame", "Server");
+    const logsDir = join(projectDir, "Saved", "Logs");
+    await mkdir(srcServerDir, { recursive: true });
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projectDir, ".git", "refs", "heads"), { recursive: true });
+    await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(
+      join(projectDir, ".git", "refs", "heads", "main"),
+      "abcdef0123456789abcdef0123456789abcdef01\n",
+      "utf8",
+    );
+
+    const uprojectPath = join(projectDir, "OrionGame.uproject");
+    const serverCpp = join(srcServerDir, "CombatAuthority.cpp");
+    await writeFile(uprojectPath, '{"FileVersion":3,"EngineAssociation":"5.5"}', "utf8");
+    await writeFile(
+      serverCpp,
+      Array.from({ length: 140 }, (_, i) => `// line ${i + 1}`).join("\n") + "\n",
+      "utf8",
+    );
+
+    const serverLog = join(logsDir, "UBT-Server.log");
+    await writeFile(
+      serverLog,
+      [
+        "Running UnrealBuildTool: dotnet UnrealBuildTool.dll OrionGameServer Linux Development",
+        "Building OrionGameServer...",
+        "Building 4 actions with 16 processes...",
+        `${serverCpp}:128:9: error: use of undeclared identifier 'LagCompMs'`,
+        "ERROR: Failed to produce item: Binaries/Linux/OrionGameServer",
+        "Result: Failed (OtherCompilationError)",
+        "Total execution time: 3.12 seconds",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. Boot ordinary Daemon 1 and select the Unreal project via RPC.
+    const d1 = newDaemon(rig);
+    cleanups.push(() => d1.stop());
+    await d1.start();
+
+    const selected = (await rpc(d1, "projectWatch.select", {
+      canonicalPath: uprojectPath,
+      branch: "main",
+      commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+      selectedTarget: "Server",
+    })) as ProjectWatchSelectResult;
+    expect(selected.ok).toBe(true);
+    const projectId = selected.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    // 2. Diagnose Server build failure through ordinary daemon call (NO manual projectWatchLedger or projectPath arg!).
+    const diag = await d1.diagnoseUnrealRedBuild({
+      utterance: "what failed?",
+      watchNext: true,
+      pollIntervalMs: 60_000,
+    });
+    expect(diag.ok).toBe(true);
+    expect(diag.status).toBe("red");
+    expect(diag.targetName).toBe("Server");
+    expect(diag.firstError?.line).toBe(128);
+    expect(diag.ledgerResult?.accepted).toBe(true);
+    expect(diag.watcher?.active).toBe(true);
+
+    // Verify Server failure was AUTOMATICALLY recorded in projectWatch.list!
+    const afterDiag = (await rpc(d1, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const projAfterDiag = afterDiag.projects.find((p) => p.projectId === projectId);
+    expect(projAfterDiag?.targets["Server"]?.status).toBe("failed");
+    expect(projAfterDiag?.targets["Server"]?.firstError?.file).toBe(
+      "Source/OrionGame/Server/CombatAuthority.cpp",
+    );
+    expect(projAfterDiag?.targets["Server"]?.firstError?.line).toBe(128);
+    expect(projAfterDiag?.targets["Server"]?.alertRetired).toBe(false);
+
+    // 3. Observe a subsequent Editor build success via ordinary daemon buildWatch.checkNow RPC.
+    const editorLog = join(logsDir, "UBT-Editor.log");
+    await writeFile(
+      editorLog,
+      [
+        "Running UnrealBuildTool: dotnet UnrealBuildTool.dll OrionGameEditor Linux Development",
+        "Building OrionGameEditor...",
+        "Building 2 actions with 16 processes...",
+        "Result: Succeeded",
+        "Total execution time: 2.04 seconds",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const futureSec1 = Math.floor(Date.now() / 1000) + 15;
+    await utimes(editorLog, futureSec1, futureSec1);
+
+    const checkEditor = (await rpc(d1, "buildWatch.checkNow", {})) as {
+      ok: boolean;
+      checkedWatchers: number;
+      events: Array<{ targetName: string | null; status: string }>;
+    };
+    expect(checkEditor.ok).toBe(true);
+    expect(checkEditor.checkedWatchers).toBe(1);
+    expect(checkEditor.events).toHaveLength(1);
+    expect(checkEditor.events[0]).toMatchObject({ targetName: "Editor", status: "green" });
+
+    // 4. Query projectWatch.list -> BOTH Server [failed + file:line] AND Editor [succeeded] are recorded!
+    const afterEditor = (await rpc(d1, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const projAfterEditor = afterEditor.projects.find((p) => p.projectId === projectId);
+    expect(projAfterEditor?.targets["Server"]?.status).toBe("failed");
+    expect(projAfterEditor?.targets["Server"]?.firstError?.file).toBe(
+      "Source/OrionGame/Server/CombatAuthority.cpp",
+    );
+    expect(projAfterEditor?.targets["Server"]?.firstError?.line).toBe(128);
+    expect(projAfterEditor?.targets["Server"]?.alertRetired).toBe(false);
+    expect(projAfterEditor?.targets["Editor"]?.status).toBe("succeeded");
+    expect(projAfterEditor?.targets["Editor"]?.firstError).toBeNull();
+
+    // Also verify ordinary `unreal.diagnose` RPC updates the ledger automatically.
+    const rpcDiag = (await rpc(d1, "unreal.diagnose", {
+      logPath: serverLog,
+      watchNext: false,
+    })) as { ok: boolean; status: string; targetName: string };
+    expect(rpcDiag.ok).toBe(true);
+    expect(rpcDiag.status).toBe("red");
+    expect(rpcDiag.targetName).toBe("Server");
+
+    // 5. Stop Daemon 1 and start Daemon 2 on the same dataDir -> BOTH targets survive real restart!
+    await d1.stop();
+    const d2 = newDaemon(rig);
+    cleanups.push(() => d2.stop());
+    await d2.start();
+
+    const afterRestart = (await rpc(d2, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const projAfterRestart = afterRestart.projects.find((p) => p.projectId === projectId);
+    expect(afterRestart.selectedProjectId).toBe(projectId);
+    expect(projAfterRestart?.targets["Server"]?.status).toBe("failed");
+    expect(projAfterRestart?.targets["Server"]?.firstError?.file).toBe(
+      "Source/OrionGame/Server/CombatAuthority.cpp",
+    );
+    expect(projAfterRestart?.targets["Server"]?.firstError?.line).toBe(128);
+    expect(projAfterRestart?.targets["Editor"]?.status).toBe("succeeded");
+
+    // 6. Start watcher via ordinary `buildWatch.diagnose` RPC, then observe a clean Server retry -> retires alert!
+    const rpcWatch = (await rpc(d2, "buildWatch.diagnose", {
+      logPath: serverLog,
+      watchNext: true,
+      pollIntervalMs: 60_000,
+    })) as { ok: boolean; watcherActive: boolean };
+    expect(rpcWatch.ok).toBe(true);
+    expect(rpcWatch.watcherActive).toBe(true);
+
+    await writeFile(
+      serverLog,
+      [
+        "Building OrionGameServer...",
+        "Building 1 actions with 16 processes...",
+        "Result: Succeeded",
+        "Total execution time: 1.42 seconds",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const futureSec2 = Math.floor(Date.now() / 1000) + 30;
+    await utimes(serverLog, futureSec2, futureSec2);
+
+    const checkRetry = (await rpc(d2, "buildWatch.checkNow", {})) as {
+      ok: boolean;
+      checkedWatchers: number;
+      events: Array<{ targetName: string | null; status: string }>;
+    };
+    expect(checkRetry.ok).toBe(true);
+    expect(checkRetry.checkedWatchers).toBe(1);
+    expect(checkRetry.events).toHaveLength(1);
+    expect(checkRetry.events[0]).toMatchObject({ targetName: "Server", status: "green" });
+
+    const afterCleanRetry = (await rpc(d2, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const projFinal = afterCleanRetry.projects.find((p) => p.projectId === projectId);
+    expect(projFinal?.targets["Server"]?.status).toBe("succeeded");
+    expect(projFinal?.targets["Server"]?.alertRetired).toBe(true);
+    expect(projFinal?.targets["Server"]?.firstError).toBeNull();
+    expect(projFinal?.targets["Editor"]?.status).toBe("succeeded");
+
+    // Hands-Off prevents starting new watchers on `buildWatch.diagnose`.
+    await d2.setHandsOff(true);
+    const handsOffDiag = (await rpc(d2, "buildWatch.diagnose", {
+      watchNext: true,
+    })) as { ok: boolean; watcherActive: boolean };
+    expect(handsOffDiag.watcherActive).toBe(false);
   }, 60_000);
 });
