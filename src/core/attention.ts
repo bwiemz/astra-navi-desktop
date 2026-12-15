@@ -105,6 +105,24 @@ export interface DigestItem {
   stale?: true;
 }
 
+/** The newest known result of one build lineage, as saved: `[lineageKey, result]`. */
+export type LineageEntry = [
+  string,
+  { sequence: number; outcome: BuildLineage["outcome"]; id: string },
+];
+
+/** What the arbiter holds for later, as saved across a restart (see `heldState()`). */
+export interface ArbiterHeldState {
+  /** The state a return to the desk is judged from. */
+  baseline: AttentionState | null;
+  /** Where the user came back from, while what waited has not been told yet. */
+  returnFrom: AttentionState | null;
+  /** The newest known result of each build lineage, oldest first. */
+  lineages: LineageEntry[];
+  /** Queued items in queue order. Stale ones are left out: they are never told. */
+  items: DigestItem[];
+}
+
 export type RouteAction =
   | "deliver_desktop"
   | "overlay_non_intrusive"
@@ -443,7 +461,7 @@ function normalizeCategoryKey(category: string): string {
 }
 
 /** Identity of a build lineage, or null when any part of it is missing and it must not merge. */
-function lineageKey(lineage: BuildLineage | undefined): string | null {
+export function lineageKey(lineage: BuildLineage | undefined): string | null {
   if (!lineage) return null;
   const parts = [lineage.workspace, lineage.branch, lineage.target, lineage.run].map((part) =>
     typeof part === "string" ? part.trim() : "",
@@ -507,6 +525,15 @@ export class AttentionArbiter {
    * before the short wait is up cancels the flush; this keeps the return for the next idle.
    */
   private pendingReturnFrom: AttentionState | null = null;
+  /** Ids of restored items still in the digest. While any is, only a known reading is a return. */
+  private readonly restoredIds = new Set<string>();
+  /** Whether the latest observation's game and lock readings both really answered. */
+  private lastObservationKnown = false;
+  private readonly heldListeners = new Set<() => void>();
+  /** Goes up at every change to the digest or the lineages, so that the change can be told. */
+  private heldEdits = 0;
+  /** How many `withHeld` calls are under way: only the outermost tells the listeners. */
+  private heldDepth = 0;
   private focusFlushTimer: NodeJS.Timeout | null = null;
   private busUnsubscribe: (() => void) | null = null;
 
@@ -725,6 +752,120 @@ export class AttentionArbiter {
     }
   }
 
+  /** What is held for later, to be saved across a restart. Stale entries are left out. */
+  heldState(): ArbiterHeldState {
+    return {
+      baseline: this.observedState,
+      returnFrom: this.pendingReturnFrom,
+      lineages: [...this.lineageLatest].map(([key, latest]): LineageEntry => [key, { ...latest }]),
+      items: this.digest
+        .filter((entry) => !entry.stale)
+        .map((entry) => ({
+          ...entry,
+          ...(entry.buildLineage ? { buildLineage: { ...entry.buildLineage } } : {}),
+        })),
+    };
+  }
+
+  /**
+   * Puts back what `heldState()` gave before a restart. Never flushes, never arms: restored items
+   * are told by the next return, and only once an idle reading is a known one. A baseline already
+   * observed and a lineage's newer result already known are kept. Returns the restored ids that
+   * are in the digest afterwards (a repeated id is queued once; the cap lets the oldest go).
+   */
+  restoreHeld(state: {
+    baseline: AttentionState | null;
+    returnFrom: AttentionState | null;
+    lineages: LineageEntry[];
+    items: Omit<DigestItem, "stale">[];
+  }): string[] {
+    return this.withHeld(() => {
+      if (this.observedState === null) this.observedState = state.baseline;
+      if (state.returnFrom !== null) this.pendingReturnFrom = state.returnFrom;
+      for (const [key, latest] of state.lineages) {
+        const known = this.lineageLatest.get(key);
+        if (known && known.sequence > latest.sequence) continue;
+        this.rememberLineage(key, { ...latest });
+      }
+      for (const item of state.items) {
+        this.pushDigest({
+          id: item.id,
+          kind: item.kind,
+          urgency: item.urgency,
+          text: item.text,
+          plain: item.plain,
+          at: item.queuedAt,
+          ...(item.buildLineage ? { buildLineage: item.buildLineage } : {}),
+        });
+        if (this.digest.some((entry) => entry.id === item.id && !entry.stale)) {
+          this.restoredIds.add(item.id);
+        }
+      }
+      return [...new Set(state.items.map((item) => item.id))].filter((id) =>
+        this.restoredIds.has(id),
+      );
+    });
+  }
+
+  /**
+   * Sets the return to tell from to `from` when none is pending: for items held in a game that
+   * may have ended while she was down. Only a state a return is told from counts. It arms
+   * nothing; the next known idle does.
+   */
+  armReturn(from: AttentionState): void {
+    if (RETURN_FLUSH_LEADS[from] === undefined) return;
+    this.withHeld(() => {
+      if (this.pendingReturnFrom === null) this.pendingReturnFrom = from;
+    });
+  }
+
+  /** Registers a listener told after each change to `heldState()`; returns its unsubscribe. */
+  onHeldChanged(listener: () => void): () => void {
+    this.heldListeners.add(listener);
+    return () => {
+      this.heldListeners.delete(listener);
+    };
+  }
+
+  /** Empties the digest, the pending return and the restored ids; cancels the flush. Lineages stay. */
+  clearHeld(): void {
+    this.withHeld(() => {
+      this.cancelPendingAutoFlush();
+      if (this.digest.length > 0) {
+        this.digest.splice(0);
+        this.heldEdits += 1;
+      }
+      this.pendingReturnFrom = null;
+      this.restoredIds.clear();
+    });
+  }
+
+  /** Runs `change`, then tells the held listeners once if what `heldState()` reports moved. */
+  private withHeld<T>(change: () => T): T {
+    const edits = this.heldEdits;
+    const baseline = this.observedState;
+    const returnFrom = this.pendingReturnFrom;
+    this.heldDepth += 1;
+    try {
+      return change();
+    } finally {
+      this.heldDepth -= 1;
+      const moved =
+        this.heldEdits !== edits ||
+        this.observedState !== baseline ||
+        this.pendingReturnFrom !== returnFrom;
+      if (this.heldDepth === 0 && moved) {
+        for (const listener of this.heldListeners) {
+          try {
+            listener();
+          } catch {
+            // Isolate listener errors.
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Observes a fresh `AttentionSignals` sample and tracks `deep_focus -> idle_at_desk`
    * transitions, scheduling an auto-flush of queued low-urgency digests after `focusFlushDelayMs`
@@ -735,7 +876,7 @@ export class AttentionArbiter {
     previousState: AttentionState | null;
     autoFlushScheduled: boolean;
   } {
-    const result = this.processSignals(signals);
+    const result = this.withHeld(() => this.processSignals(signals));
     for (const listener of this.observedListeners) {
       try {
         listener(result.state);
@@ -760,7 +901,15 @@ export class AttentionArbiter {
    * line about this same result must carry this same `id`.
    */
   noteBuildResult(lineage: BuildLineage, id: string): void {
-    this.noteLineage({ id, kind: "build_result", urgency: "digestible", text: "", buildLineage: lineage });
+    this.withHeld(() =>
+      this.noteLineage({
+        id,
+        kind: "build_result",
+        urgency: "digestible",
+        text: "",
+        buildLineage: lineage,
+      }),
+    );
   }
 
   private processSignals(signals: AttentionSignals): {
@@ -771,6 +920,13 @@ export class AttentionArbiter {
     const previousState = this.observedState;
     const state = deriveAttentionState(signals);
     this.lastState = state;
+    this.lastObservationKnown = signals.gameKnown === true && signals.lockKnown === true;
+    // A probe that fails reads as "no game" and "unlocked", so after a restart an idle reading
+    // that did not really answer is not a return: restored items wait for a known one.
+    if (state === "idle_at_desk" && this.restoredIds.size > 0 && !this.lastObservationKnown) {
+      this.cancelPendingAutoFlush();
+      return { state, previousState, autoFlushScheduled: false };
+    }
     this.noteReturnBaseline(state, true);
 
     if (state !== "idle_at_desk") {
@@ -794,23 +950,7 @@ export class AttentionArbiter {
       const fromState: AttentionState = returnFrom;
       this.pendingReturnFrom = fromState;
       this.focusFlushTimer = setTimeout(() => {
-        this.focusFlushTimer = null;
-        this.pendingReturnFrom = null;
-        if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
-        const flushed = this.flushDigest(lead);
-        if (flushed.count === 0) return;
-        const event: AutoFlushDigestEvent = {
-          ...flushed,
-          fromState,
-          toState: "idle_at_desk",
-        };
-        for (const listener of this.autoFlushListeners) {
-          try {
-            listener(event);
-          } catch {
-            // Isolate listener errors.
-          }
-        }
+        this.withHeld(() => this.tellReturn(fromState, lead));
       }, this.focusFlushDelayMs);
       this.focusFlushTimer.unref();
       return { state, previousState, autoFlushScheduled: true };
@@ -821,6 +961,29 @@ export class AttentionArbiter {
       previousState,
       autoFlushScheduled: this.focusFlushTimer !== null,
     };
+  }
+
+  /** The return flush once its short wait is up: tells what waited if he is still at the desk. */
+  private tellReturn(fromState: AttentionState, lead: string): void {
+    this.focusFlushTimer = null;
+    // Restored items are told only on a known reading; until one comes the return stays pending.
+    if (this.restoredIds.size > 0 && !this.lastObservationKnown) return;
+    this.pendingReturnFrom = null;
+    if (this.lastState !== "idle_at_desk" || this.digest.length === 0) return;
+    const flushed = this.flushDigest(lead);
+    if (flushed.count === 0) return;
+    const event: AutoFlushDigestEvent = {
+      ...flushed,
+      fromState,
+      toState: "idle_at_desk",
+    };
+    for (const listener of this.autoFlushListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate listener errors.
+      }
+    }
   }
 
   /** Subscribes this arbiter to a shared `OsContextEventBus` so transitions auto-flush digests. */
@@ -907,13 +1070,19 @@ export class AttentionArbiter {
       return true;
     }
     if (this.digest.some((entry) => entry.id === item.id)) return false;
+    this.rememberLineage(key, { sequence, outcome, id: item.id });
+    return false;
+  }
+
+  /** Records a lineage's newest known result; past the cap the oldest lineage is forgotten. */
+  private rememberLineage(key: string, latest: LineageEntry[1]): void {
     this.lineageLatest.delete(key);
-    this.lineageLatest.set(key, { sequence, outcome, id: item.id });
+    this.lineageLatest.set(key, latest);
+    this.heldEdits += 1;
     if (this.lineageLatest.size > MAX_TRACKED_LINEAGES) {
       const oldest = this.lineageLatest.keys().next().value;
       if (oldest !== undefined) this.lineageLatest.delete(oldest);
     }
-    return false;
   }
 
   /**
@@ -921,7 +1090,7 @@ export class AttentionArbiter {
    * hooked up), so it is told with the digest instead of being lost.
    */
   holdInDigest(item: AttentionItem): void {
-    this.pushDigest(item);
+    this.withHeld(() => this.pushDigest(item));
   }
 
   /**
@@ -954,13 +1123,19 @@ export class AttentionArbiter {
       ...(item.buildLineage ? { buildLineage: { ...item.buildLineage } } : {}),
       ...(stale ? { stale: true as const } : {}),
     });
+    this.heldEdits += 1;
     if (this.digest.length > this.maxDigest) {
-      this.digest.shift();
+      const dropped = this.digest.shift();
+      if (dropped) this.restoredIds.delete(dropped.id);
     }
   }
 
   /** Deterministically decides delivery channel and GPU wake policy for an outbound item. */
   route(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
+    return this.withHeld(() => this.routeItem(item, signals));
+  }
+
+  private routeItem(item: AttentionItem, signals: AttentionSignals): AttentionRouteDecision {
     const state = deriveAttentionState(signals);
     this.lastState = state;
     this.noteReturnBaseline(state, false);
@@ -1193,7 +1368,17 @@ export class AttentionArbiter {
    * history is kept whole; `summary` is empty when nothing in it is still news.
    */
   flushDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
+    return this.withHeld(() => this.drainDigest(lead));
+  }
+
+  private drainDigest(lead: string | undefined): {
+    count: number;
+    summary: string;
+    items: DigestItem[];
+  } {
     const items = this.digest.splice(0);
+    this.restoredIds.clear();
+    if (items.length > 0) this.heldEdits += 1;
     // What waited has been told, so a later idle is not a return to announce.
     this.pendingReturnFrom = null;
     if (items.length === 0) {
