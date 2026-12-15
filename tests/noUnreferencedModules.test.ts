@@ -9,7 +9,6 @@ import {
   REPO_ROOT,
   valueImportCycles,
 } from "./helpers/moduleGraph.ts";
-import { hostToolRequired } from "./helpers/hostTools.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -205,14 +204,19 @@ describe("architecture ceilings checked alongside the module graph", () => {
   );
 
   const outDir = join(REPO_ROOT, "out");
-  // Skipped without a build on a developer's machine. In CI on Linux the unit suite runs after
-  // `npm run build`, so a missing out/ there means the steps run in the wrong order: it fails.
-  it.skipIf(!existsSync(join(outDir, "main")) && !hostToolRequired())(
+  // Skipped without a build: on a developer's machine, and in release.yml, whose package-linux
+  // runs `npm run check` before `npm run build`. ci.yml's unit job builds first and says so with
+  // ASTRA_TEST_REQUIRE_BUILD_OUTPUT=1; there a missing out/ means the steps run in the wrong
+  // order, so it fails instead of skipping. That is where this is enforced: a release is tagged
+  // on a main commit whose ci.yml run already checked that commit's build. "CI on Linux" alone
+  // is not the signal: it failed every Linux release job (v1.0.0-beta.2).
+  const buildOutputRequired = process.env["ASTRA_TEST_REQUIRE_BUILD_OUTPUT"] === "1";
+  it.skipIf(!existsSync(join(outDir, "main")) && !buildOutputRequired)(
     "build output: 0 preload chunks and 0 top-level static ML/sharp imports in out/main and out/chunks (skipped: no out/ build; run `npm run build` first)",
     () => {
       expect(
         existsSync(join(outDir, "main")),
-        "no out/ build: in CI on Linux, `npm run build` runs before the unit suite",
+        "no out/ build, but ASTRA_TEST_REQUIRE_BUILD_OUTPUT=1 says `npm run build` ran before the tests",
       ).toBe(true);
       expect(existsSync(join(outDir, "preload", "chunks"))).toBe(false);
       const heavyStatic = new RegExp(
@@ -235,4 +239,21 @@ describe("architecture ceilings checked alongside the module graph", () => {
       expect(offenders).toEqual([]);
     },
   );
+
+  // Without the flag the check above skips in CI too, so losing it (or the build before the
+  // tests) would turn the check off silently. This pins both in ci.yml's Linux unit job.
+  it("ci.yml's verify-linux-unit builds before its tests and asks for the build-output check", () => {
+    const ci = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    const jobStart = ci.indexOf("\n  verify-linux-unit:\n");
+    expect(jobStart, "ci.yml has no verify-linux-unit job").toBeGreaterThan(-1);
+    const nextJob = ci.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
+    const job = nextJob === -1 ? ci.slice(jobStart) : ci.slice(jobStart, jobStart + 1 + nextJob);
+    const build = job.indexOf("- run: npm run build\n");
+    const tests = job.indexOf("run: npm run test:offline -- unit");
+    expect(build, "verify-linux-unit no longer runs `npm run build`").toBeGreaterThan(-1);
+    expect(tests, "verify-linux-unit no longer runs the unit suite").toBeGreaterThan(-1);
+    expect(build, "`npm run build` must come before the unit suite").toBeLessThan(tests);
+    const testStep = job.slice(job.lastIndexOf("\n      - ", tests), tests);
+    expect(testStep).toMatch(/\n {10}ASTRA_TEST_REQUIRE_BUILD_OUTPUT: "1"\n/);
+  });
 });

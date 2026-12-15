@@ -222,12 +222,14 @@ jobs:
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
 
       - run: npm ci
-      # Before the tests: tests/noUnreferencedModules.test.ts checks the build output, and in CI on
-      # Linux it fails rather than skips without one.
+      # Before the tests: tests/noUnreferencedModules.test.ts checks the build output. With
+      # ASTRA_TEST_REQUIRE_BUILD_OUTPUT=1 below it fails rather than skips without one; that test
+      # file also checks this job builds first and sets it.
       - run: npm run build
       - name: Run unit tests, part ${{ matrix.shard }} of 3, with no route beyond this machine
         env:
           ASTRA_NAVI_OFFLINE_NETNS: sudo
+          ASTRA_TEST_REQUIRE_BUILD_OUTPUT: "1"
         run: npm run test:offline -- unit --shard=${{ matrix.shard }}/3
 
   verify-windows:
