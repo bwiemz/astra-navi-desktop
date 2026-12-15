@@ -975,4 +975,125 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("blocks 0-tool follow-through correction retry turns from leaking false completion claims to onToken/onSpeak", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-p0-2-retry-hold-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      expect(config.value.strictVerifiedMode.enabled).toBe(false);
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      let promptCalls = 0;
+
+      const mockEngine = {
+        getHistory: () => [],
+        setHistory: () => undefined,
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            promptCalls += 1;
+            if (promptCalls === 1) {
+              // Turn 1: calls read-only list_files, then attempts mismatched completion claim.
+              await opts.functions?.["list_files"]?.handler({ path: "." } as never);
+              for (const tok of ["I ", "saved ", "the summary ", "to notes.md ", "and all ", "12 tests passed."]) {
+                opts.onTextChunk?.(tok);
+              }
+              return "done";
+            }
+            // Turn 2 (`correction: true`, 0 tools): attempts to repeat the false claim token-by-token.
+            for (const tok of ["I ", "saved ", "the summary ", "to notes.md ", "and all ", "12 tests passed."]) {
+              opts.onTextChunk?.(tok);
+            }
+            return "done";
+          },
+          decide: async () => ({ claimed: { value: 0.99 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        lab: {
+          tools: (base) => ({
+            ...base,
+            list_files: {
+              description: "List workspace files",
+              params: { type: "object", properties: { path: { type: "string" } } },
+              handler: async () => "notes.md\nREADME.md",
+            } as never,
+          }),
+        },
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      try {
+        // Plain action-style ask so followThrough queues a `correction: true` retry after Turn 1.
+        brain.send("Save the summary to notes.md and run the tests.");
+        await brain.whenIdle();
+
+        expect(promptCalls).toBe(2);
+        const joinedTokens = onToken.join("");
+        const joinedSpoken = onSpeak.join("");
+        const serializedEvents = events.map((ev) => JSON.stringify(ev)).join("\n");
+        const leakRe = /saved the summary to notes\.md|all 12 tests passed/i;
+        expect(joinedTokens).not.toMatch(leakRe);
+        expect(joinedSpoken).not.toMatch(leakRe);
+        expect(serializedEvents).not.toMatch(leakRe);
+        expect(joinedTokens).toMatch(/cannot confirm/i);
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+      } finally {
+        await brain.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
