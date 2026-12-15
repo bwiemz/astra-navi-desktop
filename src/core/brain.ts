@@ -128,6 +128,12 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
 import {
+  historyWithMarksStubbed,
+  markedPromptPart,
+  withMarksStubbed,
+  type MarkedTurn,
+} from "./theseTwo/markedPrompt.ts";
+import {
   buildInterruptionRecord,
   doneLine,
   INTERRUPTION_MARK,
@@ -470,6 +476,11 @@ export interface BrainDeps {
   lab?: BrainLab;
   /** Lets tools tell the desktop app where they are about to act. Left out: they do not. */
   presence?: WorkPresencePort;
+  /**
+   * "These two" (8A): the marks A and B one turn of his own carries, or null with none held. The
+   * block reaches that turn's model call only, as outside text; every saved form keeps `stub`.
+   */
+  marksForTurn?: () => Promise<MarkedTurn | null>;
   /**
    * Called once a reply is finished with the record of it: what was asked, the tools on
    * offer, each call and its ending, what she said, which checks stepped in. See `trace.ts`.
@@ -1259,6 +1270,11 @@ export class Brain {
     readLocalOnly: boolean;
     readOutside: boolean;
   } | null = null;
+  /**
+   * His marks A and B this turn carries (8A), from its start to its end: the checks on her reply
+   * read them as evidence; nothing saved does, and neither does a note's evidence.
+   */
+  private turnMarks: MarkedTurn | null = null;
   /** The call of hers that is running now, past its wait for his words (8B-1). */
   private inFlight: { tool: string; startedAt: number } | null = null;
   /** A call that came back after its answer was stopped, and did not go through (8B-1). */
@@ -1696,7 +1712,8 @@ export class Brain {
     keyBytes32: Buffer;
     activeIntentIds?: readonly string[];
   }): { handle: SessionStateHandle; sealed: EncryptedSemanticContextDelta } {
-    const history = this.deps.engine.getHistory();
+    // His marks (8A) never leave this PC, even mid-turn while the history still holds them.
+    const history = historyWithMarksStubbed(this.deps.engine.getHistory());
     const bullets = history
       .filter((item) => item.type === "user" || item.type === "model")
       .slice(-6)
@@ -1968,12 +1985,16 @@ export class Brain {
     }
   }
 
-  /** The last three user items of the conversation, as it holds them: the app's additions too. */
+  /**
+   * The last three user items of the conversation, as it holds them: the app's additions too, but
+   * not his marks (8A), which it holds only while their model call runs.
+   */
   private recentUserItems(): Extract<ChatHistoryItem, { type: "user" }>[] {
     const history = this.deps.engine.getHistory?.() ?? [];
     return history
       .filter((item): item is Extract<ChatHistoryItem, { type: "user" }> => item.type === "user")
-      .slice(-3);
+      .slice(-3)
+      .map((item) => ({ ...item, text: withMarksStubbed(item.text) }));
   }
 
   /**
@@ -2014,6 +2035,12 @@ export class Brain {
     }
     for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
+    }
+    // His marks (8A) as that model call had them, and the facts worked out between them: so her
+    // reply may quote them. Never for a note: text he only marked grounds nothing she keeps.
+    const marks = this.turnMarks;
+    if (marks !== null && !forMemoryWrite) {
+      parts.push(marks.block, ...marks.evidence.map((line) => line.text));
     }
     for (const call of this.tracedCalls) {
       if (forMemoryWrite && call.tool === TOOLS.remember) continue;
@@ -2392,6 +2419,17 @@ export class Brain {
     this.nonPulseLanHandoffBlocked = true;
     // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
     this.savedTasks.noteEvent("file");
+  }
+
+  /**
+   * His marks (8A) ride along with this turn: text read off his screen, latched as a dropped
+   * file's is, so anything kept from the turn is filed as outside text.
+   */
+  private noteMarkedOutsideText(): void {
+    this.readOutsideText = true;
+    this.nonPulseOutsideText = true;
+    this.nonPulseLanHandoffBlocked = true;
+    this.savedTasks.noteEvent("text");
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -3518,6 +3556,7 @@ export class Brain {
       this.turnRepairDeclined.clear();
     }
     this.tracedCalls = [];
+    this.turnMarks = null;
     this.segmentHolds = [];
     this.untracedRuns = [];
     this.turnDetail = message.detail ? message.detail.map((item) => ({ ...item })) : [];
@@ -3676,6 +3715,21 @@ export class Brain {
           : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
       }
       if (signal.aborted) return;
+      // His marks A and B (8A) go with his own words only: never with an event, a queued job, a
+      // second go of hers or words heard over her read-out. They are text from his screen, not
+      // his words: outside text from here on, and kept out of a job "carry on" would start.
+      const marksFor = deps.marksForTurn;
+      if (ownTurn && !isQueuedTurn(message) && marksFor) {
+        // A failing source, even one that throws at once, means no marks: never a failed turn.
+        this.turnMarks = await Promise.resolve()
+          .then(marksFor)
+          .catch(() => null);
+        if (this.turnMarks !== null) {
+          this.noteMarkedOutsideText();
+          if (this.turnAsk) this.turnAsk.keptOut = true;
+        }
+        if (signal.aborted) return;
+      }
 
       const activeExclusion =
         this.exclusionPolicy ??
@@ -3746,7 +3800,7 @@ export class Brain {
         const pulseClear = canClearContextPulseTaintForNextTurn({
           history: deps.engine.getHistory(),
           nextTurnHasPulse: Boolean(pendingContextPulseAside),
-          nextTurnReadOutsideText: Boolean(message.outsideText),
+          nextTurnReadOutsideText: Boolean(message.outsideText) || this.turnMarks !== null,
           nextTurnVisualTaint: visualTaintedNow,
           nextTurnAudioTaint: this.audioTaint,
           nextTurnOfferedMcp: false,
@@ -4813,7 +4867,10 @@ export class Brain {
             offMachine: activeLocality?.leavesMachine === true,
           })
         : "";
-      const rawPrompt = `${mark}${effectiveMessageText}${aside ? `\n\n${aside}` : ""}${record}${notes?.text ?? ""}${form}`;
+      // His marks (8A), after his words and in this model call only: once it settles, the
+      // conversation keeps the stub in their place (below, in `promptRun`'s `finally`).
+      const marked = this.turnMarks === null ? "" : markedPromptPart(this.turnMarks.block);
+      const rawPrompt = `${mark}${effectiveMessageText}${marked}${aside ? `\n\n${aside}` : ""}${record}${notes?.text ?? ""}${form}`;
       const prompt = activeLocality?.leavesMachine
         ? scrubTextForCloud(rawPrompt, new Map(), deps.environment.home, deps.environment.userName)
         : rawPrompt;
@@ -5097,6 +5154,9 @@ export class Brain {
       });
       const rawPromptReturn: unknown = await promptRun.finally(() => {
         stopListener?.();
+        // However it settled (an answer, a failure, a stop), his marks were for that call only:
+        // before anything saves the conversation or reads it for the archive, journal or trace.
+        if (this.turnMarks !== null) this.leaveMarksStub(this.turnMarks.stub);
       });
       const promptWallMs = Date.now() - promptBegan;
       // Her own brain answered: a turn error self-repair kept from before is stale now.
@@ -5986,7 +6046,12 @@ export class Brain {
             at: new Date(traceBegan).toISOString(),
             kind: message.correction ? "again" : message.event ? "ship" : "user",
             away: this.turnAway,
-            said: withoutSecrets(effectiveMessageText).slice(0, 4000),
+            // His words, and only that he asked with his marks (8A), never their text.
+            said: withoutSecrets(
+              this.turnMarks === null
+                ? effectiveMessageText
+                : `${effectiveMessageText}\n${this.turnMarks.stub}`,
+            ).slice(0, 4000),
             spoken: message.spoken === true,
             brain: brainLabel,
             offered: this.offeredNow,
@@ -6080,6 +6145,10 @@ export class Brain {
     } finally {
       this.stillThinkingNote?.end();
       this.stillThinkingNote = null;
+      // Again, for a prompt that threw before its own `finally` was attached: the turn's save
+      // (in `finishReply`, below) never sees his marks.
+      if (this.turnMarks !== null) this.leaveMarksStub(this.turnMarks.stub);
+      this.turnMarks = null;
       this.currentTurnMessageText = "";
       this.currentTurnIsEvent = false;
       this.conformalEvaluatedInTurn = false;
@@ -6169,6 +6238,20 @@ export class Brain {
       // Her words are all out by now, the held ones checked first: the card goes under them.
       this.sendDetail(replyId, !signal.aborted && turnFailure === null);
       this.finishReply(turnDryRun);
+    }
+  }
+
+  /**
+   * The conversation keeps `stub` wherever it holds his marks (8A). Never throws: it runs in
+   * `finally` blocks, and `saveHistory` stubs them again before anything is written.
+   */
+  private leaveMarksStub(stub: string): void {
+    try {
+      const history = this.deps.engine.getHistory();
+      const stubbed = historyWithMarksStubbed(history, stub);
+      if (stubbed !== history) this.deps.engine.setHistory(stubbed);
+    } catch {
+      console.warn("[brain] could not take his marks out of the conversation; the save will.");
     }
   }
 
@@ -6578,6 +6661,8 @@ export class Brain {
     const { learner, archive, config } = this.deps;
     // A reply that read out notifications is not kept word for word either.
     const readOut = this.turnReadUnsaved || this.turnReadLocalOnly;
+    // His marks (8A) are never kept: only that he asked with them.
+    const said = this.turnMarks === null ? message.text : `${message.text}\n${this.turnMarks.stub}`;
     if (archive && config.value.keepConversations && !message.event && !falseClaim && !readOut) {
       const anyTaint =
         this.readOutsideText ||
@@ -6586,7 +6671,7 @@ export class Brain {
         this.contextPulseTaint;
       void archive.add({
         at: new Date().toISOString(),
-        said: withoutSecrets(message.text),
+        said: withoutSecrets(said),
         reply: withoutSecrets(this.replyText),
         outside: this.readOutsideText,
         ...(anyTaint ? { tainted: true } : {}),
@@ -6605,7 +6690,7 @@ export class Brain {
     const learnerTainted = this.readOutsideText || this.audioTaint;
     learner.record({
       at: new Date().toISOString(),
-      said: message.correction ? "(the same request, now carried out)" : message.text,
+      said: message.correction ? "(the same request, now carried out)" : said,
       // Withhold the assistant reply whenever MCP schemas were offered (or outside/audio taint /
       // false claim) so background learning never seeds long-term memory from untrusted content.
       reply: learnerTainted || turnOfferedMcp || falseClaim ? null : this.replyText,
@@ -7741,8 +7826,9 @@ export class Brain {
               ...(this.visualTaint?.source ? { visualTaintSource: this.visualTaint.source } : {}),
             };
           });
+    // His marks (8A) never reach the disk: stubbed here too, whatever happened in the turn.
     const items = withoutUnsavedResults(
-      fullHistory.slice(-SAVED_HISTORY_ITEMS),
+      historyWithMarksStubbed(fullHistory.slice(-SAVED_HISTORY_ITEMS)),
       this.deps.config.value.character.userAddress,
     );
     // A conversation must begin with the user speaking, or the model's template rejects it.

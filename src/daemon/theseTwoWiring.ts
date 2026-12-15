@@ -40,6 +40,7 @@ import {
   klipperCurrentItem,
   type ClipboardSource,
 } from "../core/theseTwo/clipboardMark.ts";
+import { markedPairBlock, marksStub, type MarkedTurn } from "../core/theseTwo/markedPrompt.ts";
 import { MarkStore, staleQuestion, type Label, type MarkOrigin } from "../core/theseTwo/marks.ts";
 import { pairEvidence, rolesOf, type PairEvidenceDeps } from "../core/theseTwo/pairEvidence.ts";
 import type { FileAnchor, LogAnchor, Mark } from "../core/theseTwo/types.ts";
@@ -208,6 +209,34 @@ export class TheseTwoWiring {
       if (which === "both") this.clipboard.clear();
       this.store.forget(which, "asked");
       return this.refresh(null);
+    });
+  }
+
+  /**
+   * His marks for one turn of his own (spec §7), or null with none to send: none held, every one
+   * held hidden now, her stop, or a lock. Re-checked first, by the same refresh a capture runs,
+   * so a moved mark is asked about once in the view's notice and the block shows each mark as it
+   * is now. The block is for that turn's model call only; its saved forms keep `stub`.
+   */
+  marksForTurn(): Promise<MarkedTurn | null> {
+    return this.serial(async () => {
+      if (this.stopped || this.deps.locked()) return null;
+      let evidence: readonly EvidenceLine[] = [];
+      try {
+        await this.refresh(null);
+        evidence = this.evidence;
+      } catch {
+        // Not re-checked: the marks go as they were taken, with no facts between them.
+      }
+      // Counts as using them; a mark hidden now is left out (and then so is the evidence).
+      const marks = this.store.forTurn();
+      if (marks.length === 0) return null;
+      const facts = marks.length === 2 ? evidence : [];
+      return {
+        block: markedPairBlock(marks, facts),
+        stub: marksStub(marks.map((mark) => mark.label)),
+        evidence: facts,
+      };
     });
   }
 

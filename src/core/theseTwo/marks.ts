@@ -61,7 +61,7 @@ function grouped(n: number): string {
 }
 
 /** "main", "commit 3f2a91c" for a detached head, or null. */
-function branchShown(branch: string | null): string | null {
+export function branchShown(branch: string | null): string | null {
   if (branch === null) return null;
   return branch.startsWith("detached:")
     ? `commit ${branch.slice("detached:".length, "detached:".length + 7)}`

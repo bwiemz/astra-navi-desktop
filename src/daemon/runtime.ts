@@ -3804,6 +3804,7 @@ export class AstraDaemon {
       workflowRecorder: () => this.workflowRecorder ?? undefined,
       workflowRunner: () => this.workflowRunner ?? undefined,
       contextPulse: () => this.contextPulse ?? undefined,
+      marksForTurn: () => this.theseTwo.marksForTurn(), // 8A: that call only, history keeps a stub
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {

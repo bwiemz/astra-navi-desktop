@@ -1,8 +1,9 @@
 import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { expect, vi } from "vitest";
 import type { ActionLog } from "../../src/core/actionLog.ts";
 import type { ToolHost } from "../../src/core/agentTools.ts";
-import { Brain } from "../../src/core/brain.ts";
+import { Brain, type BrainDeps } from "../../src/core/brain.ts";
 import { ConfigStore } from "../../src/core/config.ts";
 import type { SemanticContextPulse } from "../../src/core/contextPulse.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
@@ -52,6 +53,8 @@ export interface ScriptedBrain {
   memory: MemoryStore;
   /** The task id of each `setActiveTask` call the engine was given, in order. */
   activeTasks: string[];
+  /** The conversation the engine holds, with `history: true`; empty and unused otherwise. */
+  history: ChatHistoryItem[];
 }
 
 /** What each brain made in the running test emitted, and what its scripts threw. */
@@ -78,6 +81,13 @@ export async function scriptedBrain(
     onEmit?: (event: BrainEvent) => void;
     /** The engine's turn hooks: none by default. */
     hooks?: TurnHookPipeline;
+    /**
+     * The engine keeps the conversation as node-llama-cpp's session does: each prompt adds his
+     * item as sent and her reply after it, even when the prompt is stopped or fails.
+     */
+    history?: boolean;
+    /** More of the brain's deps (a learner, an archive, a span verifier...). */
+    deps?: Partial<Omit<BrainDeps, "config" | "memory" | "environment" | "engine" | "emit">>;
   } = {},
 ): Promise<ScriptedBrain> {
   const budgets = options.budgets ?? true;
@@ -89,6 +99,7 @@ export async function scriptedBrain(
   const traces: TurnTrace[] = [];
   const hosts: ToolHost[] = [];
   const activeTasks: string[] = [];
+  const history: ChatHistoryItem[] = [];
   const clock = { t: 1_000 };
   const thrown: unknown[] = [];
   watched.push({ events, thrown });
@@ -122,14 +133,19 @@ export async function scriptedBrain(
           },
         };
       }
+      let said = "";
       const prompt = {
         text,
         functions,
-        say: opts.onTextChunk,
+        say: (words: string) => {
+          said += words;
+          opts.onTextChunk(words);
+        },
         signal: opts.signal,
         abortedAtStart: opts.signal.aborted,
       };
       prompts.push(prompt);
+      if (options.history) history.push({ type: "user", text });
       try {
         await script.reply(prompt, prompts.length);
       } catch (error) {
@@ -137,6 +153,8 @@ export async function scriptedBrain(
           thrown.push(error);
           throw error;
         }
+      } finally {
+        if (options.history) history.push({ type: "model", response: [said] });
       }
       return "";
     },
@@ -144,7 +162,10 @@ export async function scriptedBrain(
   };
   const engine = new Proxy(
     {
-      getHistory: () => [],
+      getHistory: () => (options.history ? [...history] : []),
+      setHistory: (items: ChatHistoryItem[]) => {
+        if (options.history) history.splice(0, history.length, ...items);
+      },
       session: () => Promise.resolve(session),
       meter: () => null,
       brainInfo: () =>
@@ -196,6 +217,7 @@ export async function scriptedBrain(
     // run on the real clock, which the test's jumps never reach, and pass unseen.
     budgetClock: { now: () => clock.t, wallNow: () => clock.t },
     ...(budgets ? { turnBudgets: DEFAULT_TURN_BUDGETS } : {}),
+    ...options.deps,
   });
   return {
     brain,
@@ -209,5 +231,6 @@ export async function scriptedBrain(
     script,
     memory,
     activeTasks,
+    history,
   };
 }

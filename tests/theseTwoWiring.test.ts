@@ -13,6 +13,7 @@ import {
 } from "../src/core/theseTwo/capture";
 import type { FileAnchor, LogAnchor, Mark } from "../src/core/theseTwo/types";
 import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
+import { MARKS_STUB, markedPairBlock } from "../src/core/theseTwo/markedPrompt";
 import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers";
 import { KEEP_HOLDER, latestBuildAtFor, selectionLines } from "../src/daemon/theseTwoWiring";
 import type { MarksView } from "../src/shared/ipc";
@@ -296,6 +297,91 @@ describe("re-checking after each change", () => {
     const one = await r.wiring.forget("B");
     expect(one.evidence).toEqual([]);
     expect(r.wiring.list().evidence).toEqual([]);
+  });
+});
+
+describe("the marks his turn carries", () => {
+  it("with no mark held there is nothing to send", async () => {
+    const r = wiringRig();
+    expect(await r.wiring.marksForTurn()).toBeNull();
+  });
+
+  it("re-checks first: a moved mark is asked about once and sent as it is now", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    r.recheckAnswer.A = {
+      stale: { moved: { from: 118, to: 130 } },
+      anchor: { ...FILE_ANCHOR, branch: "feature/ammo" },
+    };
+    const first = await r.wiring.marksForTurn();
+    expect(r.rechecked).toEqual(["A"]);
+    const said = r.views().map((view) => view.notice);
+    expect(said).toEqual(["A moved from line 118 to 130. Use the new place?"]);
+    const now = r.wiring.store.get("A");
+    expect(now?.anchor).toEqual({ ...FILE_ANCHOR, branch: "feature/ammo" });
+    expect(first).toEqual({
+      block: markedPairBlock(now ? [now] : [], []),
+      stub: "[asked with mark A]",
+      evidence: [],
+    });
+    expect(first?.block).toContain('stale="moved from line 118 to 130 since it was marked"');
+
+    // The next turn re-checks again, and does not ask again.
+    await r.wiring.marksForTurn();
+    expect(r.rechecked).toEqual(["A", "A"]);
+    expect(r.views().filter((view) => view.notice !== null)).toHaveLength(1);
+  });
+
+  it("both marks go with the facts between them, and the stub names both", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) { UE_LOG(LogShooter, Warning); }"));
+    const turn = await r.wiring.marksForTurn();
+    const view = r.wiring.list();
+    expect(view.evidence.length).toBeGreaterThan(0);
+    expect(turn?.evidence).toEqual(view.evidence);
+    expect(turn?.stub).toBe(MARKS_STUB);
+    expect(turn?.block).toBe(markedPairBlock(r.wiring.store.all(), view.evidence));
+  });
+
+  it("a mark hidden now is left out, and so are the facts", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", LOG_ANCHOR, "CanaryHiddenLogLine"), {
+      origin: { app: "org.kde.konsole", title: "t" },
+    });
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"), {
+      origin: { app: "code", title: "t" },
+    });
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    const turn = await r.wiring.marksForTurn();
+    expect(turn?.stub).toBe("[asked with mark B]");
+    expect(turn?.evidence).toEqual([]);
+    expect(turn?.block).not.toContain("CanaryHiddenLogLine");
+    expect(turn?.block).not.toContain("<evidence");
+    expect(r.rechecked).toEqual(["B"]);
+  });
+
+  it("a turn keeps the marks from going idle", async () => {
+    const r = wiringRig({ idleMs: 1_000 });
+    r.wiring.store.put(markOf("A", null, "kept alive"));
+    r.clock.now += 900;
+    expect(await r.wiring.marksForTurn()).not.toBeNull();
+    r.clock.now += 900;
+    expect(r.wiring.store.get("A")).not.toBeNull();
+  });
+
+  it("nothing is sent while locked, or after her stop", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", null, "not while locked"));
+    r.lock.locked = true;
+    expect(await r.wiring.marksForTurn()).toBeNull();
+    expect(r.rechecked).toEqual([]);
+    r.lock.locked = false;
+    expect(await r.wiring.marksForTurn()).not.toBeNull();
+    r.wiring.stop();
+    expect(await r.wiring.marksForTurn()).toBeNull();
   });
 });
 

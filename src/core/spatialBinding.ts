@@ -320,7 +320,8 @@ function defaultRunner(
   });
 }
 
-function escapeXmlAttr(value: string): string {
+/** Escapes untrusted text for an XML attribute or body; also used for 8A's marked pair. */
+export function escapeXmlAttr(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll('"', "&quot;")
