@@ -569,6 +569,11 @@ export class StoriesStore {
     return isProjectExcludedNow(this.exclusionPolicy, record.match.root);
   }
 
+  /** Whether this project is excluded right now, by the live policy: asked afresh at each call. */
+  excludesProject(root: string): boolean {
+    return isProjectExcludedNow(this.exclusionPolicy, root);
+  }
+
   /**
    * Saves a story from a held draft and his two text fields. The goal is his (`owner_direct`)
    * only when, cleaned, it differs from the cleaned prefill; omitted, empty or equal, it is the

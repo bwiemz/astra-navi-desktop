@@ -43,6 +43,8 @@ export interface WatchNotificationDeliveryRecord {
   reason?: string;
   tellKey?: string;
   tellReason?: "failure" | "green_again" | "end" | "source_lost";
+  /** The saved story a told failure card called back (C1 shared stories): its id, never its words. */
+  storyId?: string;
   recordedAt: string;
 }
 
@@ -137,6 +139,7 @@ const NotificationDeliveryRecordSchema = z.object({
   reason: z.string().optional(),
   tellKey: z.string().optional(),
   tellReason: z.enum(["failure", "green_again", "end", "source_lost"]).optional(),
+  storyId: z.string().optional(),
   recordedAt: z.string(),
 });
 
@@ -267,6 +270,7 @@ export function sanitizeNotificationDelivery(
     ...(record.reason !== undefined ? { reason: record.reason } : {}),
     ...(record.tellKey !== undefined ? { tellKey: record.tellKey } : {}),
     ...(record.tellReason !== undefined ? { tellReason: record.tellReason } : {}),
+    ...(record.storyId !== undefined ? { storyId: record.storyId } : {}),
     recordedAt: record.recordedAt,
   };
 }

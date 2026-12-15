@@ -184,6 +184,8 @@ import { type DiagnoseRedBuildContext, type UnrealBuildWatcher, type UnrealRedBu
 import { tidyDeviceName } from "../core/station.ts";
 import { findAlerts, readShipStatus } from "../core/status.ts";
 import type { HerStore } from "../core/store.ts";
+import { StoriesStore } from "../core/storiesStore.ts";
+import { StoryOffers, type Stories } from "../core/storyOffers.ts";
 import type { MemorySyncBridge } from "../core/sync/memorySyncBridge.ts";
 import type { SyncPairing } from "../core/sync/syncPairing.ts";
 import { forShow, TraceKeeper, type TurnTrace } from "../core/trace.ts";
@@ -374,6 +376,7 @@ export class AstraDaemon {
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
+  private stories: Stories | null = null;
   private ritualsTimer: NodeJS.Timeout | null = null;
   private ideBridgeServer: IdeBridgeServer | null = null;
   private ideBridgeRedaction: IdeBridgeRedactionConfig | null = null;
@@ -721,6 +724,7 @@ export class AstraDaemon {
       getWorkspace: () => this.getWorkspaceDir(),
       getIdeBridgeServer: () => this.ideBridgeServer,
       showNotice: (text) => this.showNotice(text),
+      getStories: () => this.getStories(),
       overrides: this.options.buildWatchOverrides,
     });
     this.voiceAudio = createVoiceAudioHandlers({
@@ -1079,6 +1083,9 @@ export class AstraDaemon {
   }
   getDailyRituals(): DailyRitualsManager | null {
     return this.dailyRituals;
+  }
+  getStories(): Stories | null {
+    return this.stories;
   }
   getIdeBridgeServer(): IdeBridgeServer | null {
     return this.ideBridgeServer;
@@ -2757,6 +2764,10 @@ export class AstraDaemon {
       },
     });
     await this.dailyRituals.load();
+    const storiesFile = join(this.dataPath, "stories.json");
+    const storiesStore = new StoriesStore(storiesFile, { encryptedStore, exclusionPolicy });
+    this.stories = { store: storiesStore, offers: new StoryOffers() };
+    await storiesStore.load();
     // The recall model is fetched only once the user allows it; until then notes are found
     // by their words, and a copy already on disk is still used.
     const embedder = new LocalEmbedder(join(modelsDir(this.dataPath), "speech"), {

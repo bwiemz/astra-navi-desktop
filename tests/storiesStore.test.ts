@@ -367,6 +367,21 @@ describe("StoriesStore", () => {
     expect(rig.store.line(id)).toContain(FIX);
   });
 
+  it("excludesProject asks the live policy at each call (R17)", async () => {
+    const rig = await makeRig();
+    expect(rig.store.excludesProject(rig.root)).toBe(false);
+
+    // A folder above the project, named bare, covers it (R7).
+    const rule = rig.policy.addRule({ paths: [join(rig.root, "..")] });
+    expect(rig.store.excludesProject(rig.root)).toBe(true);
+
+    rig.policy.removeRule(rule.id);
+    expect(rig.store.excludesProject(rig.root)).toBe(false);
+
+    const noPolicy = new StoriesStore(join(rig.dir, "other.json"), { encryptedStore: rig.enc });
+    expect(noPolicy.excludesProject(rig.root)).toBe(false);
+  });
+
   it("listForSettings has no root and hides excluded projects", async () => {
     const rig = await makeRig();
     const otherRoot = join(rig.root, "..", "Sidequest");

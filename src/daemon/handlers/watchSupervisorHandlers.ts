@@ -30,6 +30,7 @@ import type { BuildNotificationDispatcher } from "../../core/projectWatchLedger.
 import type { Reach } from "../../core/reach.ts";
 import type { BuildWatchService } from "../../core/shipTools.ts";
 import { isPcOnlyApprovalCard } from "../../core/station.ts";
+import type { Stories } from "../../core/storyOffers.ts";
 import { ubtLogCandidates } from "../../core/ubtLog.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
@@ -74,6 +75,8 @@ export interface WatchSupervisorHandlerDeps {
   notify?: BuildNotificationDispatcher;
   /** Optional observer invoked with every honest notification delivery record. */
   onNotificationDelivery?: (watchId: string, record: WatchNotificationDeliveryRecord) => void;
+  /** The saved stories and their offers (C1): asked at each tell, never kept. */
+  getStories?: () => Stories | null;
   overrides?: BuildWatchOverrides;
 }
 
@@ -165,6 +168,7 @@ export function createWatchSupervisorHandlers(
       ...(deps.onNotificationDelivery
         ? { onNotificationDelivery: deps.onNotificationDelivery }
         : {}),
+      ...(deps.getStories ? { stories: deps.getStories } : {}),
       // Reach is made after the build watch starts, so it is read at each call.
       phone: {
         reachable: () => {
