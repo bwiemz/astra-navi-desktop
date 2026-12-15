@@ -2006,7 +2006,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
 
-    sendVoice({ type: "heard", text: said });
+    // Whether she may answer his words here herself (opt-in `voice.talkerReasoner`). Then the
+    // window is told of them only once she knows: as answered here when she answers them, so it
+    // waits for no reply from the brain, and as plain words when they go to the brain after all.
+    // Told before, it keeps them waiting for a reply that never comes, and captions the next
+    // reply, typed or spoken, with them.
+    const talkerAtStart = ensureTalkerReasoner();
+    const autoIntent =
+      talkerAtStart.orchestrator &&
+      talkerAtStart.eligibility.allowed &&
+      !isDryRun &&
+      !isHandsOff &&
+      !isLocked &&
+      !pendingApproval
+        ? detectDelegatableSpokenIntent(said)
+        : null;
+    if (!autoIntent) sendVoice({ type: "heard", text: said });
     // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
     if (activePrefetcher && !isHandsOff && !isLocked) {
       const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
@@ -2040,10 +2055,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
-      const autoIntent =
-        !isDryRun && !isHandsOff && !isLocked && !pendingApproval
-          ? detectDelegatableSpokenIntent(said)
-          : null;
       const started = talkerState.orchestrator.beginTurn({
         turnId,
         ...(autoIntent ? { backchannelText: autoIntent.backchannelText } : {}),
@@ -2085,6 +2096,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             talkerState.orchestrator.completeTurn(turnId);
             activeTalkerTurnId = null;
           }
+          answeredWithoutBrain(said);
           scrubAudioBuffer(capturedPcm);
           return;
         }
@@ -2118,11 +2130,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             talkerState.orchestrator.completeTurn(turnId);
             activeTalkerTurnId = null;
           }
+          answeredWithoutBrain(said);
           scrubAudioBuffer(capturedPcm);
           return;
         }
       }
     }
+    // She did not answer them here (her tool failed, or the auto-answer went off meanwhile):
+    // they go to the brain, which will reply.
+    if (autoIntent) sendVoice({ type: "heard", text: said });
 
     // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
     // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
