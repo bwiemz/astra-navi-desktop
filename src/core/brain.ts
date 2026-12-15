@@ -478,6 +478,8 @@ interface QueuedMessage {
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
   lookup?: boolean;
+  /** A second attempt at something she said she had kept for him, with no `remember` behind it. */
+  keep?: boolean;
   /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
@@ -4066,7 +4068,7 @@ export class Brain {
       // (see `followThrough.ts`), and what that calls for is carried out in order.
       // Skipped when Strict Verified Mode already safely abstained before emission.
       const { followUps, falseClaim: checkFalseClaim } = conformalAbstained
-        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean } }[], falseClaim: true }
+        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean; keep?: boolean } }[], falseClaim: true }
         : await checkReply({
             message,
             reply: this.replyText,
@@ -4188,6 +4190,7 @@ export class Brain {
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
+            ...(followUp.correction.keep ? { keep: true } : {}),
             ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
             ...(message.ticket ? { ticket: message.ticket } : {}),
             ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
