@@ -31,7 +31,7 @@ import {
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
-import { HOLD_CALLED_LIMIT_MS } from "../core/interruptionHold.ts";
+import { HOLD_CALLED_LIMIT_MS } from "../core/talkOverHold.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { createOmniAudioEnvelope, isOmniAudioCapableModel } from "../core/llamaServerBackend.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";

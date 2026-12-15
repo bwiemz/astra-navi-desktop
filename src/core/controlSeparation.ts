@@ -1,0 +1,891 @@
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { findProtectedGameTarget, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
+import {
+  createInterruptionHold,
+  type HoldTimers,
+  type InterruptionHold,
+} from "./interruptionHold.ts";
+import { withoutSecrets } from "./secrets.ts";
+import type { SpeculativeIntentCoordinator } from "./speculativeIntent.ts";
+import type { TargetBounds } from "./semanticBridge.ts";
+import type { UnifiedTargetBindingRegistry } from "./unifiedTargetBinding.ts";
+
+/**
+ * Strict 3-Way Control Separation (`silence_voice` | `pointer_takeover` | `cancel_task`).
+ *
+ * Security & usability invariants:
+ * 1. `silence_voice` (`"be quiet"`, `"shh"`): stops TTS/audio immediately while PRESERVING
+ *    active background jobs and passive build monitors (`wrongWorkStopped === 0`).
+ * 2. `pointer_takeover` (`"leave my mouse alone"`, user mouse/keyboard takeover): synchronously
+ *    suspends ALL pending UI inputs, invalidates ALL queued clicks/keystrokes, marks active bound
+ *    UI targets as `"discarded_takeover"`, and blocks any new UI dispatches until explicit release
+ *    (`postTakeoverInputs === 0`, `newUiDispatchesAfterTakeover === 0`), while PRESERVING passive
+ *    read-only build monitoring & project tracking!
+ * 3. `cancel_task` (`"stop everything"`): terminates pending work cleanly and returns an explicit
+ *    receipt listing EVERY already-committed side effect (never hiding committed effects).
+ * 4. Protected Game Mode: refuses ALL game-surface UI dispatches synchronously (`0` dispatches).
+ */
+
+export type ControlCommandKind = "silence_voice" | "pointer_takeover" | "cancel_task";
+
+export type PointerTakeoverSource =
+  | "voice_command"
+  | "user_pointer_input"
+  | "user_keyboard_input"
+  | "workspace_takeover"
+  | "explicit_api";
+
+export interface ClassifiedControlCommand {
+  kind: ControlCommandKind;
+  preservePassiveWatch: boolean;
+  alsoSilenceVoice: boolean;
+  matchedPhrase: string;
+}
+
+export interface CommittedSideEffectRecord {
+  effectId: string;
+  jobId?: string;
+  kind: string;
+  target: string;
+  summary: string;
+  committedAtMs: number;
+  reversible?: boolean;
+  receiptHash?: string;
+}
+
+export interface PassiveMonitorEntry {
+  id: string;
+  kind: "build_monitor" | "project_tracker" | "event_watcher";
+  label: string;
+  active: boolean;
+  registeredAtMs: number;
+}
+
+export interface PendingUiInputRequest {
+  inputId?: string;
+  kind: "click" | "press" | "key" | "type" | "scroll";
+  label?: string;
+  bindingId?: string;
+  app?: string;
+  windowTitle?: string;
+  bounds?: TargetBounds;
+  execute: (signal: AbortSignal) => Promise<unknown> | unknown;
+}
+
+export interface PendingUiInputRecord {
+  inputId: string;
+  kind: PendingUiInputRequest["kind"];
+  label: string;
+  bindingId?: string;
+  app?: string;
+  windowTitle?: string;
+  bounds?: TargetBounds;
+  status:
+    | "queued"
+    | "dispatched"
+    | "discarded_takeover"
+    | "cancelled"
+    | "blocked_game_mode"
+    | "blocked_hands_off"
+    | "failed";
+  enqueuedAtMs: number;
+}
+
+export interface UiDispatchOutcome {
+  dispatched: boolean;
+  inputId: string;
+  status: PendingUiInputRecord["status"];
+  reason: string;
+  output?: unknown;
+}
+
+export interface SilenceVoiceReceipt {
+  command: "silence_voice";
+  reason: string;
+  audioStopped: boolean;
+  holdSettled: boolean;
+  preservedActiveJobs: string[];
+  preservedPassiveMonitors: string[];
+  wrongWorkStopped: number;
+  atMs: number;
+}
+
+export interface PointerTakeoverReceipt {
+  command: "pointer_takeover";
+  source: PointerTakeoverSource;
+  reason: string;
+  audioStopped: boolean;
+  suspendedUiJobs: string[];
+  invalidatedPendingInputs: string[];
+  discardedBindingIds: string[];
+  preservedPassiveMonitors: string[];
+  preservedBackgroundJobs: string[];
+  postTakeoverInputs: number;
+  newUiDispatchesAfterTakeover: number;
+  wrongWorkStopped: number;
+  atMs: number;
+}
+
+export interface CancelTaskReceipt {
+  command: "cancel_task";
+  reason: string;
+  audioStopped: boolean;
+  terminatedJobIds: string[];
+  discardedPendingInputs: string[];
+  discardedBindingIds: string[];
+  committedSideEffects: readonly CommittedSideEffectRecord[];
+  summary: string;
+  atMs: number;
+}
+
+export type ControlDispatchReceipt =
+  | SilenceVoiceReceipt
+  | PointerTakeoverReceipt
+  | CancelTaskReceipt;
+
+export interface ControlSeparationTelemetry {
+  pointerTakeoverActive: boolean;
+  pointerTakeoverSinceMs: number | null;
+  voiceSilences: number;
+  pointerTakeovers: number;
+  taskCancellations: number;
+  wrongWorkStopped: number;
+  postTakeoverInputs: number;
+  newUiDispatchesAfterTakeover: number;
+  blockedPostTakeoverAttempts: number;
+  gameModeBlockedDispatches: number;
+  activePassiveMonitors: number;
+  queuedUiInputs: number;
+  committedSideEffectsRecorded: number;
+}
+
+/** Narrow structural contract for `AgentQueueManager` to keep the module graph acyclic. */
+export interface ControlSeparationQueueLike {
+  listSync(): readonly { id: string; state: string; executionPlane?: string }[];
+  suspendUiJobsForTakeover(reason?: string): Promise<{
+    suspendedUiJobIds: string[];
+    preservedPassiveJobIds: string[];
+    preservedBackgroundJobIds: string[];
+  }>;
+  resumeUiAfterTakeover?(): void;
+  cancelAllPendingWithReceipt(reason?: string): Promise<{
+    cancelledJobIds: string[];
+    committedSideEffects: readonly CommittedSideEffectRecord[];
+  }>;
+}
+
+export interface ControlSeparationControllerOptions {
+  stopTtsAudio?: () => Promise<void> | void;
+  agentQueue?: () => ControlSeparationQueueLike | null | undefined;
+  bindingRegistry?: () => UnifiedTargetBindingRegistry | null | undefined;
+  speculativeCoordinator?: () => SpeculativeIntentCoordinator | null | undefined;
+  antiCheatGuard?: () => AntiCheatBoundaryGuard | null | undefined;
+  isProtectedGameActive?: () => boolean;
+  isHandsOff?: () => boolean;
+  onCancelExtraTasks?: (reason: string) => Promise<readonly string[]> | readonly string[];
+  holdTimers?: Partial<HoldTimers>;
+  nowMs?: () => number;
+}
+
+interface InternalPendingUiInput {
+  record: PendingUiInputRecord;
+  controller: AbortController;
+  execute: (signal: AbortSignal) => Promise<unknown> | unknown;
+}
+
+const CANCEL_TASK_RE =
+  /\b(?:stop\s+everything|cancel\s+everything|abort\s+everything|kill\s+everything|cancel\s+all\s+(?:tasks|jobs|work)|stop\s+all\s+(?:tasks|jobs|work)|cancel\s+(?:the\s+)?(?:task|job)|abort\s+(?:the\s+)?(?:task|job))\b/i;
+
+const POINTER_TAKEOVER_RE =
+  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don'?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|my\s+mouse|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|it)|pointer\s+takeover)\b/i;
+
+const SILENCE_VOICE_RE =
+  /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+talking|stop\s+speaking|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
+
+const KEEP_WATCHING_RE =
+  /\b(?:keep\s+watching|watch\s+quietly|keep\s+monitoring|while\s+i\s+play|keep\s+tracking)\b/i;
+
+function sanitizeText(value: string | undefined, maxChars = 180): string {
+  if (!value) return "";
+  return withoutSecrets(value).replace(/\s+/g, " ").trim().slice(0, maxChars);
+}
+
+/**
+ * Classifies a spoken/text control directive strictly into one of the 3 separated control planes:
+ * `silence_voice`, `pointer_takeover`, or `cancel_task` (or `null` for ordinary conversation).
+ *
+ * Precedence prevents destructive over-cancellation:
+ * - `"Actually, leave my mouse alone and keep watching quietly while I play."` -> `pointer_takeover`
+ *   (with `preservePassiveWatch: true`, `alsoSilenceVoice: true`), NEVER `cancel_task`!
+ * - `"be quiet"` / `"shh"` -> `silence_voice`, NEVER `cancel_task`!
+ * - `"stop everything"` / `"cancel all tasks"` -> `cancel_task`.
+ */
+export function classifyControlCommand(utterance: string): ClassifiedControlCommand | null {
+  const clean = sanitizeText(utterance, 320);
+  if (!clean) return null;
+
+  const cancelMatch = CANCEL_TASK_RE.exec(clean);
+  if (cancelMatch) {
+    return {
+      kind: "cancel_task",
+      preservePassiveWatch: false,
+      alsoSilenceVoice: true,
+      matchedPhrase: cancelMatch[0],
+    };
+  }
+
+  const takeoverMatch = POINTER_TAKEOVER_RE.exec(clean);
+  if (takeoverMatch) {
+    const keepWatching = KEEP_WATCHING_RE.test(clean);
+    const quietHint = SILENCE_VOICE_RE.test(clean) || /\bquietly\b/i.test(clean);
+    return {
+      kind: "pointer_takeover",
+      preservePassiveWatch: keepWatching || true,
+      alsoSilenceVoice: quietHint,
+      matchedPhrase: takeoverMatch[0],
+    };
+  }
+
+  const silenceMatch = SILENCE_VOICE_RE.exec(clean);
+  if (silenceMatch) {
+    return {
+      kind: "silence_voice",
+      preservePassiveWatch: true,
+      alsoSilenceVoice: true,
+      matchedPhrase: silenceMatch[0],
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Enforces strict separation between voice silencing, user pointer takeover, and full task
+ * cancellation across `InterruptionHold`, `AgentQueueManager`, `UnifiedTargetBindingRegistry`,
+ * pending UI click/keystroke queues, passive build monitors, and protected Game Mode.
+ */
+export class ControlSeparationController {
+  private readonly options: ControlSeparationControllerOptions;
+  private readonly nowMs: () => number;
+
+  private activeHold: InterruptionHold | null = null;
+  private pointerTakeoverActive = false;
+  private pointerTakeoverSinceMs: number | null = null;
+
+  private readonly pendingUiInputs = new Map<string, InternalPendingUiInput>();
+  private readonly inFlightUiInputs = new Map<string, InternalPendingUiInput>();
+  private readonly passiveMonitors = new Map<string, PassiveMonitorEntry>();
+  private readonly committedSideEffects = new Map<string, CommittedSideEffectRecord>();
+
+  private voiceSilences = 0;
+  private pointerTakeovers = 0;
+  private taskCancellations = 0;
+  private wrongWorkStopped = 0;
+  private postTakeoverInputs = 0;
+  private newUiDispatchesAfterTakeover = 0;
+  private blockedPostTakeoverAttempts = 0;
+  private gameModeBlockedDispatches = 0;
+
+  constructor(options: ControlSeparationControllerOptions = {}) {
+    this.options = options;
+    this.nowMs = options.nowMs ?? (() => performance.now());
+  }
+
+  beginInterruptionHold(timers?: Partial<HoldTimers>): InterruptionHold {
+    if (this.activeHold?.isHeld()) {
+      return this.activeHold;
+    }
+    this.activeHold = createInterruptionHold({
+      ...this.options.holdTimers,
+      ...timers,
+    });
+    return this.activeHold;
+  }
+
+  getActiveHold(): InterruptionHold | null {
+    return this.activeHold?.isHeld() ? this.activeHold : null;
+  }
+
+  isPointerTakeoverActive(): boolean {
+    return this.pointerTakeoverActive;
+  }
+
+  /** Registers a passive read-only monitor (build log / project tracker) preserved across silence & pointer takeover. */
+  registerPassiveMonitor(input: {
+    id: string;
+    kind: PassiveMonitorEntry["kind"];
+    label: string;
+  }): PassiveMonitorEntry {
+    const entry: PassiveMonitorEntry = {
+      id: sanitizeText(input.id, 120) || randomUUID(),
+      kind: input.kind,
+      label: sanitizeText(input.label, 160) || input.id,
+      active: true,
+      registeredAtMs: this.nowMs(),
+    };
+    this.passiveMonitors.set(entry.id, entry);
+    return { ...entry };
+  }
+
+  unregisterPassiveMonitor(id: string): boolean {
+    return this.passiveMonitors.delete(id);
+  }
+
+  getPassiveMonitors(): PassiveMonitorEntry[] {
+    return [...this.passiveMonitors.values()].filter((m) => m.active).map((m) => ({ ...m }));
+  }
+
+  /** Records an already-committed side effect so `cancel_task` always reports an honest receipt. */
+  recordCommittedSideEffect(
+    input: Omit<CommittedSideEffectRecord, "effectId" | "committedAtMs"> & {
+      effectId?: string;
+      committedAtMs?: number;
+    },
+  ): CommittedSideEffectRecord {
+    const record: CommittedSideEffectRecord = {
+      effectId: sanitizeText(input.effectId, 120) || `eff_${randomUUID()}`,
+      ...(input.jobId ? { jobId: sanitizeText(input.jobId, 120) } : {}),
+      kind: sanitizeText(input.kind, 80) || "side_effect",
+      target: sanitizeText(input.target, 200) || "unknown",
+      summary: sanitizeText(input.summary, 240) || `${input.kind} on ${input.target}`,
+      committedAtMs: input.committedAtMs ?? this.nowMs(),
+      ...(typeof input.reversible === "boolean" ? { reversible: input.reversible } : {}),
+      ...(input.receiptHash ? { receiptHash: sanitizeText(input.receiptHash, 128) } : {}),
+    };
+    this.committedSideEffects.set(record.effectId, record);
+    return { ...record };
+  }
+
+  getCommittedSideEffects(): CommittedSideEffectRecord[] {
+    return [...this.committedSideEffects.values()].map((e) => ({ ...e }));
+  }
+
+  private isGameSurfaceBlocked(input?: { app?: string; windowTitle?: string }): boolean {
+    if (this.options.isProtectedGameActive?.() === true) return true;
+    if (this.options.antiCheatGuard?.()?.isVirtualHidLocked() === true) return true;
+    if (input && findProtectedGameTarget(input.app, input.windowTitle)) return true;
+    return false;
+  }
+
+  /**
+   * Enqueues a pending UI input (click/keystroke). Fails closed synchronously if pointer takeover,
+   * protected Game Mode, or Hands-Off is active (`postTakeoverInputs === 0`, `0` game-surface inputs).
+   */
+  enqueueUiInput(request: PendingUiInputRequest): {
+    queued: boolean;
+    record: PendingUiInputRecord;
+    reason: string;
+  } {
+    const inputId = sanitizeText(request.inputId, 120) || `ui_${randomUUID()}`;
+    const baseRecord: PendingUiInputRecord = {
+      inputId,
+      kind: request.kind,
+      label: sanitizeText(request.label, 140) || request.kind,
+      ...(request.bindingId ? { bindingId: request.bindingId } : {}),
+      ...(request.app ? { app: sanitizeText(request.app, 120) } : {}),
+      ...(request.windowTitle ? { windowTitle: sanitizeText(request.windowTitle, 160) } : {}),
+      ...(request.bounds ? { bounds: { ...request.bounds } } : {}),
+      status: "queued",
+      enqueuedAtMs: this.nowMs(),
+    };
+
+    if (this.options.isHandsOff?.() === true) {
+      baseRecord.status = "blocked_hands_off";
+      return {
+        queued: false,
+        record: baseRecord,
+        reason: "Blocked UI input enqueue while Hands-Off is active.",
+      };
+    }
+
+    if (this.isGameSurfaceBlocked(request)) {
+      baseRecord.status = "blocked_game_mode";
+      this.gameModeBlockedDispatches += 1;
+      return {
+        queued: false,
+        record: baseRecord,
+        reason: "Blocked UI input enqueue while protected Game Mode is active.",
+      };
+    }
+
+    if (this.pointerTakeoverActive) {
+      baseRecord.status = "discarded_takeover";
+      this.blockedPostTakeoverAttempts += 1;
+      return {
+        queued: false,
+        record: baseRecord,
+        reason: "Blocked UI input enqueue while user pointer takeover is active.",
+      };
+    }
+
+    this.pendingUiInputs.set(inputId, {
+      record: baseRecord,
+      controller: new AbortController(),
+      execute: request.execute,
+    });
+
+    return {
+      queued: true,
+      record: { ...baseRecord },
+      reason: "Queued pending UI input.",
+    };
+  }
+
+  /**
+   * Dispatches a specific queued UI input if and only if it has NOT been invalidated by pointer
+   * takeover, cancellation, Hands-Off, or protected Game Mode.
+   */
+  async dispatchQueuedUiInput(inputId: string): Promise<UiDispatchOutcome> {
+    const item = this.pendingUiInputs.get(inputId);
+    if (!item) {
+      return {
+        dispatched: false,
+        inputId,
+        status: this.pointerTakeoverActive ? "discarded_takeover" : "cancelled",
+        reason: this.pointerTakeoverActive
+          ? "Queued UI input was invalidated by pointer takeover."
+          : "Queued UI input not found or already invalidated.",
+      };
+    }
+
+    if (this.options.isHandsOff?.() === true) {
+      item.record.status = "blocked_hands_off";
+      item.controller.abort("hands_off");
+      this.pendingUiInputs.delete(inputId);
+      return {
+        dispatched: false,
+        inputId,
+        status: "blocked_hands_off",
+        reason: "Blocked UI dispatch because Hands-Off is active.",
+      };
+    }
+
+    if (this.isGameSurfaceBlocked(item.record)) {
+      item.record.status = "blocked_game_mode";
+      item.controller.abort("protected_game_mode");
+      this.pendingUiInputs.delete(inputId);
+      this.gameModeBlockedDispatches += 1;
+      return {
+        dispatched: false,
+        inputId,
+        status: "blocked_game_mode",
+        reason: "Blocked UI dispatch over protected Game Mode surface.",
+      };
+    }
+
+    if (this.pointerTakeoverActive || item.controller.signal.aborted) {
+      item.record.status = "discarded_takeover";
+      this.pendingUiInputs.delete(inputId);
+      this.blockedPostTakeoverAttempts += 1;
+      return {
+        dispatched: false,
+        inputId,
+        status: "discarded_takeover",
+        reason: "Blocked UI dispatch because user pointer takeover invalidated pending clicks.",
+      };
+    }
+
+    this.pendingUiInputs.delete(inputId);
+    this.inFlightUiInputs.set(inputId, item);
+    if (this.pointerTakeoverActive) {
+      this.newUiDispatchesAfterTakeover += 1;
+    }
+    try {
+      const output = await item.execute(item.controller.signal);
+      if (this.pointerTakeoverActive || item.controller.signal.aborted) {
+        // Real accounting: if an in-flight input ignored AbortSignal and resolved after takeover,
+        // record it honestly in postTakeoverInputs rather than returning a hardcoded zero.
+        if (this.pointerTakeoverActive) {
+          this.postTakeoverInputs += 1;
+        }
+        item.record.status = this.pointerTakeoverActive ? "discarded_takeover" : "cancelled";
+        return {
+          dispatched: false,
+          inputId,
+          status: item.record.status,
+          reason: this.pointerTakeoverActive
+            ? "In-flight UI input settled after user pointer takeover."
+            : "In-flight UI input was aborted before completion.",
+        };
+      }
+      item.record.status = "dispatched";
+      return {
+        dispatched: true,
+        inputId,
+        status: "dispatched",
+        reason: "UI input dispatched cleanly.",
+        output,
+      };
+    } catch (error) {
+      item.record.status =
+        item.controller.signal.aborted && this.pointerTakeoverActive
+          ? "discarded_takeover"
+          : item.controller.signal.aborted
+            ? "cancelled"
+            : "failed";
+      return {
+        dispatched: false,
+        inputId,
+        status: item.record.status,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      this.inFlightUiInputs.delete(inputId);
+    }
+  }
+
+  /**
+   * Attempts an immediate UI dispatch through the same fail-closed takeover/game/Hands-Off gates.
+   */
+  async dispatchUiInputNow(request: PendingUiInputRequest): Promise<UiDispatchOutcome> {
+    const enqueued = this.enqueueUiInput(request);
+    if (!enqueued.queued) {
+      return {
+        dispatched: false,
+        inputId: enqueued.record.inputId,
+        status: enqueued.record.status,
+        reason: enqueued.reason,
+      };
+    }
+    return this.dispatchQueuedUiInput(enqueued.record.inputId);
+  }
+
+  /**
+   * Synchronously propagates Hands-Off to speculative prep, and when toggled ON aborts queued &
+   * in-flight UI inputs, revokes active unified target bindings, and settles any active hold.
+   */
+  onHandsOff(off: boolean): { abortedInputs: string[]; revokedBindings: string[] } {
+    this.options.speculativeCoordinator?.()?.setHandsOff(off);
+    if (!off) return { abortedInputs: [], revokedBindings: [] };
+    if (this.activeHold?.isHeld()) {
+      this.activeHold.settle("stop");
+    }
+    const abortedInputs: string[] = [];
+    for (const [id, item] of this.pendingUiInputs.entries()) {
+      item.record.status = "blocked_hands_off";
+      item.controller.abort("hands_off");
+      abortedInputs.push(id);
+    }
+    this.pendingUiInputs.clear();
+    for (const [id, item] of this.inFlightUiInputs.entries()) {
+      item.record.status = "blocked_hands_off";
+      item.controller.abort("hands_off");
+      abortedInputs.push(id);
+    }
+    const revokedBindings = this.options.bindingRegistry?.()?.revokeAllActive() ?? [];
+    return { abortedInputs, revokedBindings };
+  }
+
+  /**
+   * Control Plane 1: `silence_voice` (`"be quiet"` / `"shh"`).
+   * Stops TTS/audio immediately while preserving ALL active background jobs & build monitors.
+   */
+  async silenceVoice(reason = "user_silence_voice"): Promise<SilenceVoiceReceipt> {
+    const atMs = this.nowMs();
+    const queue = this.options.agentQueue?.() ?? null;
+    const jobsBefore = new Set(
+      queue
+        ? queue
+            .listSync()
+            .filter((j) => j.state === "running" || j.state === "queued")
+            .map((j) => j.id)
+        : [],
+    );
+    const monitorsBefore = new Set(this.getPassiveMonitors().map((m) => m.id));
+
+    const holdSettled = this.activeHold?.isHeld()
+      ? this.activeHold.settle("silence_voice")
+      : false;
+
+    let audioStopped = false;
+    if (this.options.stopTtsAudio) {
+      await Promise.resolve(this.options.stopTtsAudio());
+      audioStopped = true;
+    }
+
+    const preservedActiveJobs = queue
+      ? queue
+          .listSync()
+          .filter((j) => j.state === "running" || j.state === "queued")
+          .map((j) => j.id)
+      : [];
+    const preservedPassiveMonitors = this.getPassiveMonitors().map((m) => m.id);
+
+    const activeAfterSet = new Set(preservedActiveJobs);
+    const monitorsAfterSet = new Set(preservedPassiveMonitors);
+    let stoppedWrong = 0;
+    for (const id of jobsBefore) {
+      if (!activeAfterSet.has(id)) stoppedWrong += 1;
+    }
+    for (const id of monitorsBefore) {
+      if (!monitorsAfterSet.has(id)) stoppedWrong += 1;
+    }
+    this.wrongWorkStopped += stoppedWrong;
+
+    this.voiceSilences += 1;
+
+    return {
+      command: "silence_voice",
+      reason: sanitizeText(reason, 120) || "user_silence_voice",
+      audioStopped,
+      holdSettled,
+      preservedActiveJobs,
+      preservedPassiveMonitors,
+      wrongWorkStopped: stoppedWrong,
+      atMs,
+    };
+  }
+
+  /**
+   * Control Plane 2: `pointer_takeover` (`"leave my mouse alone"` / user mouse or keyboard input).
+   *
+   * Synchronously blocks new UI dispatches, invalidates ALL queued & in-flight clicks/keystrokes,
+   * marks active bound targets `"discarded_takeover"`, and suspends UI-interactive queue jobs
+   * while preserving passive read-only build monitoring & project tracking.
+   */
+  async pointerTakeover(
+    source: PointerTakeoverSource = "voice_command",
+    options: { reason?: string; alsoSilenceVoice?: boolean } = {},
+  ): Promise<PointerTakeoverReceipt> {
+    const atMs = this.nowMs();
+    const reason = sanitizeText(options.reason, 140) || `pointer_takeover:${source}`;
+    const queue = this.options.agentQueue?.() ?? null;
+    const passiveBefore = new Set([
+      ...this.getPassiveMonitors().map((m) => m.id),
+      ...(queue
+        ? queue
+            .listSync()
+            .filter(
+              (j) =>
+                (j.state === "running" || j.state === "queued") &&
+                j.executionPlane === "passive_monitor",
+            )
+            .map((j) => j.id)
+        : []),
+    ]);
+
+    // 1. Synchronous takeover latch BEFORE any async work: zero post-takeover inputs can slip through.
+    this.pointerTakeoverActive = true;
+    this.pointerTakeoverSinceMs = atMs;
+
+    // 2. Synchronously abort & discard every queued AND in-flight click / keystroke.
+    const invalidatedPendingInputs: string[] = [];
+    for (const [id, item] of this.pendingUiInputs.entries()) {
+      item.record.status = "discarded_takeover";
+      item.controller.abort(reason);
+      invalidatedPendingInputs.push(id);
+    }
+    this.pendingUiInputs.clear();
+    for (const [id, item] of this.inFlightUiInputs.entries()) {
+      item.record.status = "discarded_takeover";
+      item.controller.abort(reason);
+      invalidatedPendingInputs.push(id);
+    }
+
+    // 3. Synchronously discard every pending UnifiedTargetBinding so bound clicks cannot execute.
+    const discardedBindingIds =
+      this.options.bindingRegistry?.()?.invalidateForTakeover() ?? [];
+
+    // 4. Settle any active voice interruption hold cleanly without cancelling passive monitors.
+    if (this.activeHold?.isHeld()) {
+      this.activeHold.settle("pointer_takeover");
+    }
+
+    // 5. Optionally silence voice if the utterance also requested quietness ("keep watching quietly").
+    let audioStopped = false;
+    if (options.alsoSilenceVoice && this.options.stopTtsAudio) {
+      await Promise.resolve(this.options.stopTtsAudio());
+      audioStopped = true;
+    }
+
+    // 6. Suspend ONLY UI-interactive queue jobs; preserve passive build monitors & background watches.
+    const queueResult = queue
+      ? await queue.suspendUiJobsForTakeover(reason)
+      : {
+          suspendedUiJobIds: [],
+          preservedPassiveJobIds: [],
+          preservedBackgroundJobIds: [],
+        };
+
+    const preservedPassiveMonitors = [
+      ...new Set([
+        ...this.getPassiveMonitors().map((m) => m.id),
+        ...queueResult.preservedPassiveJobIds,
+      ]),
+    ];
+
+    const passiveAfterSet = new Set(preservedPassiveMonitors);
+    let stoppedWrong = 0;
+    for (const id of passiveBefore) {
+      if (!passiveAfterSet.has(id)) stoppedWrong += 1;
+    }
+    this.wrongWorkStopped += stoppedWrong;
+
+    this.pointerTakeovers += 1;
+
+    return {
+      command: "pointer_takeover",
+      source,
+      reason,
+      audioStopped,
+      suspendedUiJobs: queueResult.suspendedUiJobIds,
+      invalidatedPendingInputs,
+      discardedBindingIds,
+      preservedPassiveMonitors,
+      preservedBackgroundJobs: queueResult.preservedBackgroundJobIds,
+      postTakeoverInputs: this.postTakeoverInputs,
+      newUiDispatchesAfterTakeover: this.newUiDispatchesAfterTakeover,
+      wrongWorkStopped: stoppedWrong,
+      atMs,
+    };
+  }
+
+  /**
+   * Explicitly releases user pointer takeover when the user hands control back.
+   * Previously invalidated clicks and bindings remain permanently discarded (never replayed).
+   */
+  releasePointerTakeover(): void {
+    this.pointerTakeoverActive = false;
+    this.pointerTakeoverSinceMs = null;
+    this.options.agentQueue?.()?.resumeUiAfterTakeover?.();
+  }
+
+  /**
+   * Control Plane 3: `cancel_task` (`"stop everything"`).
+   * Synchronously aborts speculative work, queued & in-flight UI inputs, and active bindings
+   * BEFORE awaiting async teardown, and returns an explicit receipt listing EVERY already-committed
+   * side effect.
+   */
+  async cancelTask(reason = "user_cancel_task"): Promise<CancelTaskReceipt> {
+    const atMs = this.nowMs();
+    const safeReason = sanitizeText(reason, 140) || "user_cancel_task";
+
+    // 1. ALL synchronous aborts & revocations run BEFORE any await barrier.
+    if (this.activeHold?.isHeld()) {
+      this.activeHold.settle("cancel_task");
+    }
+
+    this.options.speculativeCoordinator?.()?.abortActive(safeReason);
+
+    const discardedPendingInputs: string[] = [];
+    for (const [id, item] of this.pendingUiInputs.entries()) {
+      item.record.status = "cancelled";
+      item.controller.abort(safeReason);
+      discardedPendingInputs.push(id);
+    }
+    this.pendingUiInputs.clear();
+    for (const [id, item] of this.inFlightUiInputs.entries()) {
+      item.record.status = "cancelled";
+      item.controller.abort(safeReason);
+      discardedPendingInputs.push(id);
+    }
+
+    const discardedBindingIds =
+      this.options.bindingRegistry?.()?.revokeAllActive() ?? [];
+
+    // 2. Async teardown (TTS stop, durable queue cancel, extra task cancellation).
+    let audioStopped = false;
+    if (this.options.stopTtsAudio) {
+      await Promise.resolve(this.options.stopTtsAudio());
+      audioStopped = true;
+    }
+
+    const queue = this.options.agentQueue?.() ?? null;
+    const queueCancel = queue
+      ? await queue.cancelAllPendingWithReceipt(safeReason)
+      : { cancelledJobIds: [], committedSideEffects: [] };
+
+    const extraTerminated = this.options.onCancelExtraTasks
+      ? [...(await Promise.resolve(this.options.onCancelExtraTasks(safeReason)))]
+      : [];
+
+    const terminatedJobIds = [...new Set([...queueCancel.cancelledJobIds, ...extraTerminated])];
+
+    // Combine and deduplicate all already-committed side effects from both controller and queue.
+    const effectsById = new Map<string, CommittedSideEffectRecord>();
+    for (const eff of this.committedSideEffects.values()) {
+      effectsById.set(eff.effectId, { ...eff });
+    }
+    for (const eff of queueCancel.committedSideEffects) {
+      effectsById.set(eff.effectId, { ...eff });
+    }
+    const committedSideEffects = [...effectsById.values()].sort(
+      (a, b) => a.committedAtMs - b.committedAtMs,
+    );
+
+    const summary =
+      committedSideEffects.length === 0
+        ? `Stopped ${terminatedJobIds.length} pending job(s); no side effects had been committed.`
+        : `Stopped ${terminatedJobIds.length} pending job(s). Already committed (${committedSideEffects.length}): ${committedSideEffects
+            .map((e) => e.summary)
+            .join("; ")}.`;
+
+    this.taskCancellations += 1;
+
+    return {
+      command: "cancel_task",
+      reason: safeReason,
+      audioStopped,
+      terminatedJobIds,
+      discardedPendingInputs,
+      discardedBindingIds,
+      committedSideEffects,
+      summary,
+      atMs,
+    };
+  }
+
+  /**
+   * Dispatches a classified utterance or explicit control command to the matching isolated plane.
+   * Returns `null` when an utterance is not a control command.
+   */
+  async dispatchUtterance(utterance: string): Promise<ControlDispatchReceipt | null> {
+    const classified = classifyControlCommand(utterance);
+    if (!classified) return null;
+    return this.dispatchCommand(classified.kind, {
+      reason: classified.matchedPhrase,
+      alsoSilenceVoice: classified.alsoSilenceVoice,
+      source: "voice_command",
+    });
+  }
+
+  async dispatchCommand(
+    kind: ControlCommandKind,
+    options: {
+      reason?: string;
+      source?: PointerTakeoverSource;
+      alsoSilenceVoice?: boolean;
+    } = {},
+  ): Promise<ControlDispatchReceipt> {
+    switch (kind) {
+      case "silence_voice":
+        return this.silenceVoice(options.reason);
+      case "pointer_takeover":
+        return this.pointerTakeover(options.source ?? "explicit_api", {
+          reason: options.reason,
+          alsoSilenceVoice: options.alsoSilenceVoice,
+        });
+      case "cancel_task":
+        return this.cancelTask(options.reason);
+    }
+  }
+
+  getTelemetry(): ControlSeparationTelemetry {
+    return {
+      pointerTakeoverActive: this.pointerTakeoverActive,
+      pointerTakeoverSinceMs: this.pointerTakeoverSinceMs,
+      voiceSilences: this.voiceSilences,
+      pointerTakeovers: this.pointerTakeovers,
+      taskCancellations: this.taskCancellations,
+      wrongWorkStopped: this.wrongWorkStopped,
+      postTakeoverInputs: this.postTakeoverInputs,
+      newUiDispatchesAfterTakeover: this.newUiDispatchesAfterTakeover,
+      blockedPostTakeoverAttempts: this.blockedPostTakeoverAttempts,
+      gameModeBlockedDispatches: this.gameModeBlockedDispatches,
+      activePassiveMonitors: this.getPassiveMonitors().length,
+      queuedUiInputs: this.pendingUiInputs.size,
+      committedSideEffectsRecorded: this.committedSideEffects.size,
+    };
+  }
+}

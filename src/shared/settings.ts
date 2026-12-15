@@ -82,6 +82,16 @@ import type {
   OdrManifestPreviewResult,
   OdrRegistrationActionResult,
   PerchStatus,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -1565,6 +1575,8 @@ export interface SettingsBridge {
     verifyPersonaSnapshot(snapshot: Record<string, unknown>): Promise<PersonaSnapshotVerifyBridgeView>;
     getInnerThoughtsStatus(limit?: number): Promise<InnerThoughtsStatusBridgeView>;
   };
+  /** Inspectable, editable multi-project & per-target build watch ledger controls. */
+  projectWatch?: ProjectWatchBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -1709,6 +1721,16 @@ export type {
   MemoryManagerEntry,
   MemoryManagerSnapshot,
   MemorySetAsideEntry,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
 };
 
 export interface SupportBundleResultView {

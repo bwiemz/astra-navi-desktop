@@ -20,6 +20,12 @@ import {
 } from "./privacyDefaults.ts";
 import type { ToolSequenceGuard } from "./riskRules.ts";
 import type { McpCallResult, McpHub } from "./mcpClient.ts";
+import {
+  reResolveUnifiedTargetBinding,
+  type ReResolveUnifiedBindingOptions,
+  type ReResolveUnifiedBindingResult,
+  type UnifiedTargetBinding,
+} from "./unifiedTargetBinding.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -209,6 +215,21 @@ export class SemanticResolver {
       reason: lastError || "All resolution tiers failed.",
       trace,
     };
+  }
+
+  /**
+   * Re-resolves a canonical `UnifiedTargetBinding` fresh through strict `PRIORITY_TIERS` order
+   * (`os_api -> connector_mcp -> accessibility -> screenshot`), verifying window/control identity,
+   * permissions, revisions, and safe layout drift without ever reusing stale coordinates.
+   */
+  async resolveUnifiedBinding(
+    binding: UnifiedTargetBinding,
+    options: Omit<ReResolveUnifiedBindingOptions, "resolver">,
+  ): Promise<ReResolveUnifiedBindingResult> {
+    return reResolveUnifiedTargetBinding(binding, {
+      ...options,
+      resolver: this,
+    });
   }
 }
 

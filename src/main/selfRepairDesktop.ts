@@ -5,7 +5,7 @@
  * one writer, and it checks every record the desktop sends.
  */
 import { z } from "zod";
-import { HOLD_CAP_MS } from "../core/interruptionHold.ts";
+import { HOLD_CAP_MS } from "../core/talkOverHold.ts";
 import { createRealClock, realClock, type RepairClock } from "../core/selfRepair/clock.ts";
 import { RepairCallLate, withRepairDeadline } from "../core/selfRepair/deadline.ts";
 import type { JournalRecord, RepairJob } from "../core/selfRepair/journal.ts";
