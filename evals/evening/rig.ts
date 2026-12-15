@@ -250,6 +250,17 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
 
   async function prepare(made: AstraDaemon): Promise<void> {
     await made.start();
+    // A test daemon's poll must not read his real desktop: VS Code in front reads as deep focus,
+    // and a meeting app's sound as a call, so the return digest would never come. Stubbed at every
+    // boot, before anything polls, so a restarted daemon is kept off it too (as
+    // tests/continuityUxDaemon.test.ts stubs it).
+    const adapter = made.getPlatformAdapter();
+    if (adapter) {
+      adapter.windowManager.layout = () =>
+        Promise.resolve({ windows: [], width: 1920, height: 1080 });
+      adapter.audioLoopback.listStreams = () => Promise.resolve([]);
+      adapter.gameDetector.activeFullscreenGame = () => Promise.resolve(null);
+    }
     if (model) {
       await made.getConfigStore().update({
         inference: {
