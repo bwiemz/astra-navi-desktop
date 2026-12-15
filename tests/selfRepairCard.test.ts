@@ -62,7 +62,13 @@ type DomNode = {
   open?: boolean;
 };
 type Container = DomNode & { replaceChildren(...nodes: unknown[]): void };
-type ButtonNode = DomNode & { disabled: boolean; click(): void };
+type ClickListener = (event: object) => void;
+type ButtonNode = DomNode & {
+  disabled: boolean;
+  click(): void;
+  addEventListener(type: "click", listener: ClickListener, options: { capture: true }): void;
+  removeEventListener(type: "click", listener: ClickListener, options: { capture: true }): void;
+};
 /** The card's code-fix buttons, as the Workbench page wires them (`RepairLogActions`). */
 type CodeFixActions = {
   onCodeFixApply(jobId: string, digest: string): void;
@@ -595,8 +601,60 @@ const button = (node: DomNode, label: string): ButtonNode => {
   if (found === undefined) throw new Error(`no ${label} button`);
   return found;
 };
+/**
+ * His own press. happy-dom has no `isTrusted`, so the click is marked trusted as it reaches the
+ * button, before the card's listener, the way Chromium marks a real press. Page code cannot do
+ * this in Chromium, where `isTrusted` is an unforgeable own property of every event (R65).
+ */
+const press = (b: ButtonNode): void => {
+  const mark: ClickListener = (event) => {
+    Object.defineProperty(event, "isTrusted", { value: true });
+  };
+  b.addEventListener("click", mark, { capture: true });
+  try {
+    b.click();
+  } finally {
+    b.removeEventListener("click", mark, { capture: true });
+  }
+};
 
 describe("her code fixes on the Repair log card (part 3)", () => {
+  it("ignores a click no hand made, on every card button; only his own press counts (close round 2, R65)", async () => {
+    const { document, container } = newPage();
+    const actions = spyActions();
+    const applied = fix({
+      id: "applied1",
+      state: "applied",
+      summary: "Code fix for web search: applied",
+      applied: { branch: BRANCH, detachedHead: false },
+    });
+    const working = fix({ id: "working1", state: "working", summary: "Code fix: working" });
+    const gaveUp = fix({ id: "gaveup1", state: "gave_up", summary: "Code fix: gave up" });
+    await renderRepairLog(container, fixesView([fix(), applied, working, gaveUp]), actions);
+    // The near-variant the re-check found: a line elsewhere on the page clicks the drawn Apply.
+    (container.querySelector("details[data-part='fix'] .btn-primary") as ButtonNode).click();
+    const row = fixRow(container);
+    button(row, "Apply").click();
+    const win = document.defaultView as unknown as {
+      MouseEvent: new (t: string, o: object) => object;
+    };
+    (button(row, "Apply") as unknown as { dispatchEvent(e: object): void }).dispatchEvent(
+      new win.MouseEvent("click", { bubbles: true }),
+    );
+    button(row, "Discard").click();
+    button(row, "Not now").click();
+    button(fixRow(container, "applied1"), "Undo").click();
+    button(fixRow(container, "applied1"), "Restart now").click();
+    button(fixRow(container, "working1"), "Stop").click();
+    button(fixRow(container, "gaveup1"), "Try again").click();
+    for (const [name, spy] of Object.entries(actions)) expect(spy, name).not.toHaveBeenCalled();
+    for (const b of buttonsOf(container)) expect(b.disabled, b.textContent ?? "").toBe(false);
+    expect(row.querySelector("details[data-part='fix']")?.open).toBe(true);
+
+    press(button(row, "Apply"));
+    expect(actions.onCodeFixApply).toHaveBeenCalledWith("fix1abcd", DIGEST);
+  });
+
   it("a ready code fix shows the diff as text, the test, the note, the checks and Apply/Not now/Discard", async () => {
     const { container } = newPage();
     const actions = spyActions();
@@ -627,14 +685,14 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     expect(labelsOf(row)).toEqual(["Apply", "Not now", "Discard"]);
 
     // Apply sends back the digest of the fix this row shows; one press only.
-    button(row, "Apply").click();
-    button(row, "Apply").click();
+    press(button(row, "Apply"));
+    press(button(row, "Apply"));
     expect(actions.onCodeFixApply).toHaveBeenCalledTimes(1);
     expect(actions.onCodeFixApply).toHaveBeenCalledWith("fix1abcd", DIGEST);
     for (const b of buttonsOf(row)) expect(b.disabled).toBe(true);
 
     await renderRepairLog(container, fixesView([fix()]), actions);
-    button(fixRow(container), "Discard").click();
+    press(button(fixRow(container), "Discard"));
     expect(actions.onCodeFixDiscard).toHaveBeenCalledWith("fix1abcd");
   });
 
@@ -664,10 +722,10 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     // The diff waited for his OK; once applied it is not drawn again.
     expect(row.querySelector("pre")).toBeNull();
     expect(labelsOf(row)).toEqual(["Undo", "Restart now"]);
-    button(row, "Undo").click();
+    press(button(row, "Undo"));
     expect(actions.onCodeFixUndo).toHaveBeenCalledWith("fix1abcd");
     await renderRepairLog(container, fixesView([applied]), actions);
-    button(fixRow(container), "Restart now").click();
+    press(button(fixRow(container), "Restart now"));
     expect(actions.onCodeFixRestart).toHaveBeenCalledTimes(1);
 
     // On a branch, no note; attached to a separate daemon, no Restart now.
@@ -879,8 +937,8 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     expect(labelsOf(fixRow(container, "stopped1"))).toEqual([]);
     expect(container.textContent).toContain("She waits until you're away.");
 
-    button(fixRow(container, "working1"), "Stop").click();
-    button(fixRow(container, "gaveup1"), "Try again").click();
+    press(button(fixRow(container, "working1"), "Stop"));
+    press(button(fixRow(container, "gaveup1"), "Try again"));
     expect(actions.onCodeFixStop).toHaveBeenCalledWith("working1");
     expect(actions.onCodeFixTryAgain).toHaveBeenCalledWith("gaveup1");
   });
@@ -943,7 +1001,7 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     const body = (): DomNode | null =>
       fixRow(container, "notnow01").querySelector("details[data-part='fix']");
     expect(body()?.open).toBe(true);
-    button(fixRow(container, "notnow01"), "Not now").click();
+    press(button(fixRow(container, "notnow01"), "Not now"));
     expect(body()?.open).toBe(false);
     // Folded, not gone: the summary row stays, and his OK is still one click away.
     expect(fixRow(container, "notnow01").querySelector(".list-row-top strong")?.textContent).toBe(

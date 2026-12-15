@@ -130,6 +130,8 @@ export const FENCES: {
     "mc:code-fix-stop",
     "mc:code-fix-try-again",
     "mc:code-fix-restart",
+    // The one way main can make a press the page counts as his (R65): the card ignores any other.
+    "sendInputEvent",
     // His Hands-Off kill switch: the voice parser and every switch case on its command (T3-97).
     "hands_off",
   ],

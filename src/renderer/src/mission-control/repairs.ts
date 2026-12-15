@@ -161,6 +161,16 @@ function textBlock(part: string, label: string, text: string): HTMLElement[] {
   return [el("div", "muted", label), pre];
 }
 
+/**
+ * Only his own press counts (R65). A click a script makes, by `element.click()`, `dispatchEvent`
+ * or a page script main runs, has `isTrusted` false, and Chromium lets no page script change it:
+ * it is an unforgeable own property of each event. So no code outside this fenced file can press
+ * Apply, Undo, Restart now or any other button here for him.
+ */
+function pressedByHand(event: Event): boolean {
+  return event.isTrusted === true;
+}
+
 /** A row's button; `pageOnly` for one that sends nothing (Not now). */
 type Button = { label: string; className?: string; act: () => void; pageOnly?: boolean };
 
@@ -174,7 +184,8 @@ function buttonRow(buttons: Button[]): HTMLElement {
   for (const { label, className, act, pageOnly } of buttons) {
     const b = el("button", className, label);
     b.type = "button";
-    b.addEventListener("click", () => {
+    b.addEventListener("click", (event) => {
+      if (!pressedByHand(event)) return;
       if (pageOnly !== true) for (const other of made) other.disabled = true;
       act();
     });
@@ -365,7 +376,8 @@ function engineHoldNotice(line: string, onRetry: (() => void) | undefined): HTML
   if (onRetry) {
     const retry = el("button", "btn-primary", "Retry her server");
     retry.type = "button";
-    retry.addEventListener("click", () => {
+    retry.addEventListener("click", (event) => {
+      if (!pressedByHand(event)) return;
       retry.disabled = true;
       onRetry();
     });

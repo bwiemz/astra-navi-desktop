@@ -1526,6 +1526,20 @@ describe("her own approval path is fenced (C1)", () => {
     }
   });
 
+  it("refuses main sending input into a window, the one press the card would count (close round 2, R65)", () => {
+    expect(FENCES.guardedWords).toContain("sendInputEvent");
+    const at =
+      "      void deps.mainContents()?.executeJavaScript(\"document.getElementById('mic').click()\", true);";
+    const reasons = checkReal(
+      "src/main/debugAids.ts",
+      at,
+      `${at}\n      deps.mainContents()?.sendInputEvent({ type: "mouseDown", x: 10, y: 10 });`,
+    );
+    expect(reasons).toEqual([
+      "An edit in src/main/debugAids.ts removes or adds a line with sendInputEvent, which is guarded.",
+    ]);
+  });
+
   it("matches a dotted guarded word as written, its dots not standing for any character", () => {
     const root = mkdtempSync(join(tmpdir(), "fences-dotted-"));
     try {

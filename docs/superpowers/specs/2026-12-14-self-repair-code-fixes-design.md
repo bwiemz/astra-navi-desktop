@@ -615,6 +615,11 @@ Rulings made during the build that change what this spec says, one line each:
   (`"repair.codeFix." + "apply"`), a template with a substitution, a computed key (`repairActions["onCodeFix" + x]`),
   or a loop over every action (`Object.values(repairActions)`). The backstop is the same: his OK on the diff he is
   shown.
+- **The card counts only a press the browser marks trusted (R65), and a deny-list cannot see every way to make
+  one.** A script's `click()` or `dispatchEvent` is ignored, and `sendInputEvent` is a guarded word. Input sent
+  through the window's debugger (`webContents.debugger` with CDP `Input.dispatchMouseEvent` or
+  `Input.dispatchKeyEvent`), a name built at run time, or page code that patches the event machinery before the
+  card draws (`EventTarget.prototype`, a Proxy around the event) is not caught. The backstop is his OK on the diff.
 - **Her test may import a `src/` helper that writes files or runs git**, for example `runGit` in
   `src/core/selfRepair/codeFix/git.ts`. That reaches what the test-text checks refuse by name, and it is inherent to
   a deny-list. The backstop is his reading of her test in the diff before his OK.
