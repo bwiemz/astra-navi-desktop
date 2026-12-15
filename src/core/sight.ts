@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type * as TransformersModule from "@huggingface/transformers";
 import type { RawImage } from "@huggingface/transformers";
 import { classifyProtectedGame, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
 import { loadSharp } from "./lazySharp.ts";
+import type { WindowDetail } from "./desktop.ts";
 import type { Control } from "./hands.ts";
 import {
   HELPER_MODELS,
@@ -353,15 +354,29 @@ export interface SightOptions {
   /** Optional custom Florence-2 vision loader (primarily for deterministic offline tests). */
   visionLoader?: () => Promise<Vision>;
   /** Optional custom co-working frame capture override returning PNG or RGBA bytes in RAM. */
-  captureCoWorkingFrame?: (signal?: AbortSignal) => Promise<{
-    png?: Buffer;
-    rgba?: Uint8Array;
-    width?: number;
-    height?: number;
-    app?: string;
-    title?: string;
-    isPrivate?: boolean;
-  } | null>;
+  captureCoWorkingFrame?: (
+    signal?: AbortSignal,
+    context?: CoWorkingCaptureExecutionContext,
+  ) => Promise<WindowScopedCapturePayload | null>;
+  /**
+   * Optional explicit window-scoped RAM capture override invoked whenever `scope.apps` /
+   * `scope.titleIncludes` restricts observation to a specific application window.
+   */
+  windowScopedCapture?: (
+    request: CoWorkingWindowCaptureTarget,
+  ) => Promise<WindowScopedCapturePayload | null>;
+  /**
+   * Optional window-region file capture override invoked by `Sight.captureWindowRegion()`.
+   * Returning `false` signals an atomic pre-capture abort (0 screenshots requested).
+   */
+  captureWindowRegion?: (request: WindowRegionCaptureRequest) => Promise<boolean | undefined>;
+  /** Optional CLI command runner override for deterministic window-scoped OS capture tests. */
+  captureCommandRunner?: (
+    program: string,
+    args: readonly string[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => Promise<string>;
 }
 
 /** What describing a picture came to. */
@@ -506,9 +521,213 @@ const DEFAULT_OWN_APPS: readonly string[] = [
 export interface CoWorkingWindowMeta {
   app: string;
   title: string;
+  windowId?: string;
+  pid?: number;
+  windowBounds?: PixelRect;
+  desktopBounds?: { width: number; height: number };
   url?: string;
   path?: string;
   isPrivate?: boolean;
+}
+
+export interface CoWorkingWindowCaptureTarget {
+  expectedApp: string;
+  expectedTitle?: string;
+  expectedWindowId?: string;
+  expectedBounds?: PixelRect;
+  desktopBounds?: { width: number; height: number };
+  /**
+   * Re-verifies atomically right before invoking the OS screenshot command that the live
+   * foreground window still matches the permitted app/window and safety gates.
+   */
+  verifyStillForeground: () => Promise<boolean>;
+  signal: AbortSignal;
+}
+
+export interface CoWorkingCaptureExecutionContext {
+  signal: AbortSignal;
+  /** True whenever `scope.apps` or `scope.titleIncludes` restricts observation to a specific window. */
+  windowScoped: boolean;
+  /** Permitted window identity, bounds, and atomic foreground verification hook. */
+  windowTarget?: CoWorkingWindowCaptureTarget;
+}
+
+export interface WindowRegionCaptureRequest {
+  file: string;
+  expectedApp: string;
+  expectedTitle?: string;
+  expectedWindowId?: string;
+  expectedBounds: PixelRect;
+  desktopBounds?: { width: number; height: number };
+  verifyStillForeground?: () => Promise<boolean>;
+  signal?: AbortSignal;
+}
+
+export interface WindowRegionCaptureResult {
+  captured: boolean;
+  abortedBeforeCapture: boolean;
+  abortedReason?: CoWorkingSuppressionReason;
+  captureMode: "window_scoped";
+  requestedWindowId?: string;
+  requestedBounds: PixelRect;
+  commandUsed?: { program: string; args: readonly string[] };
+  unavailableReason?: string;
+}
+
+export interface WindowScopedCapturePayload {
+  png?: Buffer;
+  rgba?: Uint8Array;
+  width?: number;
+  height?: number;
+  app?: string;
+  title?: string;
+  isPrivate?: boolean;
+  abortedBeforeCapture?: boolean;
+  abortedReason?: CoWorkingSuppressionReason;
+}
+
+export interface WindowScopedCaptureCommand {
+  program: string;
+  args: string[];
+}
+
+function normalizePositivePixelRect(rect: PixelRect | undefined): PixelRect | null {
+  if (!rect) return null;
+  const x = Math.round(rect.x);
+  const y = Math.round(rect.y);
+  const width = Math.round(rect.width);
+  const height = Math.round(rect.height);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return { x, y, width, height };
+}
+
+/**
+ * Builds OS-native window-scoped capture commands strictly bounded to the permitted window ID
+ * or live `{ x, y, width, height }` bounds — NEVER invoking whole-screen capture flags (`-f`,
+ * `-window root`, bare `grim`, bare `screencapture`, or `VirtualScreen`).
+ */
+export function buildWindowScopedCaptureCommands(
+  request: {
+    file: string;
+    expectedWindowId?: string;
+    expectedBounds: PixelRect;
+  },
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): WindowScopedCaptureCommand[] {
+  const bounds = normalizePositivePixelRect(request.expectedBounds);
+  if (!bounds) return [];
+  const { x, y, width, height } = bounds;
+  const winId = request.expectedWindowId?.trim() ?? "";
+
+  if (platform === "darwin") {
+    return [
+      {
+        program: "screencapture",
+        args: ["-x", "-t", "png", "-R", `${x},${y},${width},${height}`, request.file],
+      },
+    ];
+  }
+
+  if (platform === "win32") {
+    // Base64-encode dynamic output path so PowerShell never interpolates raw paths inside '...'.
+    const outPathB64 = Buffer.from(request.file, "utf8").toString("base64");
+    const isNumericHwnd = /^(?:0x[0-9a-fA-F]+|\d+)$/.test(winId);
+    const script = isNumericHwnd
+      ? [
+          `$outPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${outPathB64}'))`,
+          `Add-Type -AssemblyName System.Drawing`,
+          `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AstraWinCap { [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags); }'`,
+          `$bmp = New-Object System.Drawing.Bitmap(${width}, ${height})`,
+          `$g = [System.Drawing.Graphics]::FromImage($bmp)`,
+          `$hdc = $g.GetHdc()`,
+          `try { [void][AstraWinCap]::PrintWindow([IntPtr]::new([int64]${winId}), $hdc, 2) } finally { $g.ReleaseHdc($hdc); $g.Dispose() }`,
+          `$bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)`,
+          `$bmp.Dispose()`,
+        ].join("; ")
+      : [
+          `$outPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${outPathB64}'))`,
+          `Add-Type -AssemblyName System.Drawing`,
+          `$bmp = New-Object System.Drawing.Bitmap(${width}, ${height})`,
+          `$g = [System.Drawing.Graphics]::FromImage($bmp)`,
+          `try { $g.CopyFromScreen(${x}, ${y}, 0, 0, (New-Object System.Drawing.Size(${width}, ${height}))) } finally { $g.Dispose() }`,
+          `$bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)`,
+          `$bmp.Dispose()`,
+        ].join("; ");
+    return [
+      {
+        program: "powershell.exe",
+        args: ["-NoProfile", "-NonInteractive", "-Command", script],
+      },
+    ];
+  }
+
+  const isWayland =
+    (env["XDG_SESSION_TYPE"] ?? "").toLowerCase() === "wayland" ||
+    Boolean(env["WAYLAND_DISPLAY"]) ||
+    Boolean(env["HYPRLAND_INSTANCE_SIGNATURE"]) ||
+    Boolean(env["SWAYSOCK"]);
+  const display = env["DISPLAY"] ?? "";
+  const isX11WindowId = /^0x[0-9a-fA-F]+$/i.test(winId);
+  const commands: WindowScopedCaptureCommand[] = [];
+
+  if (isWayland) {
+    // Strictly bounded compositor region capture on wlroots (Sway/Hyprland) — never full screen.
+    commands.push({
+      program: "grim",
+      args: ["-g", `${x},${y} ${width}x${height}`, request.file],
+    });
+    // Strictly active-window KDE capture (`-a`), NEVER fullscreen (`-f`).
+    commands.push({
+      program: "spectacle",
+      args: ["-b", "-n", "-a", "-o", request.file],
+    });
+    if (display && isX11WindowId) {
+      commands.push({
+        program: "import",
+        args: ["-window", winId, request.file],
+      });
+    }
+    return commands;
+  }
+
+  if (isX11WindowId) {
+    commands.push({
+      program: "import",
+      args: ["-window", winId, request.file],
+    });
+  }
+  if (display) {
+    commands.push({
+      program: "ffmpeg",
+      args: [
+        "-y",
+        "-f",
+        "x11grab",
+        "-video_size",
+        `${width}x${height}`,
+        "-i",
+        `${display}+${x},${y}`,
+        "-frames:v",
+        "1",
+        request.file,
+      ],
+    });
+  }
+  commands.push({
+    program: "spectacle",
+    args: ["-b", "-n", "-a", "-o", request.file],
+  });
+  return commands;
 }
 
 export interface CoWorkingPermittedScope {
@@ -578,7 +797,16 @@ export type CoWorkingSuppressionReason =
 
 export type CoWorkingSampleFrameResult =
   | VideoFrameInput
-  | { frame: VideoFrameInput | null; unavailableReason?: string; ownedBuffer?: boolean }
+  | {
+      frame: VideoFrameInput | null;
+      unavailableReason?: string;
+      ownedBuffer?: boolean;
+      captureMode?: "whole_screen" | "window_scoped";
+      abortedBeforeCapture?: boolean;
+      abortedReason?: CoWorkingSuppressionReason;
+      requestedBounds?: PixelRect;
+      requestedWindowId?: string;
+    }
   | null;
 
 export type CoWorkingObservationKind =
@@ -624,6 +852,10 @@ export interface CoWorkingTelemetrySnapshot {
   capturesSuppressedByPrivacy: number;
   capturesSuppressedByGameMode: number;
   capturesSuppressedByScope: number;
+  wholeScreenRequests: number;
+  windowScopedRequests: number;
+  screenshotsRequested: number;
+  discardedOutOfScopeCaptures: number;
   lateResultsDiscarded: number;
   excludedOverlayHits: number;
   periodicMotionSuppressed: number;
@@ -690,7 +922,10 @@ export interface CoWorkingSessionStartOptions {
   /** Max RAM-only frames held in the rolling ring buffer (default `6`, min `2`). */
   maxFrames?: number;
   /** Optional periodic frame sampler. When omitted, frames are driven via `evaluateFrame()` / `sampleOnce()`. */
-  sampleFrame?: (signal: AbortSignal) => Promise<CoWorkingSampleFrameResult>;
+  sampleFrame?: (
+    signal: AbortSignal,
+    context?: CoWorkingCaptureExecutionContext,
+  ) => Promise<CoWorkingSampleFrameResult>;
   /** Preferred event-first follow-up: fresh OS/app accessibility read when tiled change fires. */
   readAccessibility?: (
     ctx: CoWorkingAccessibilityReadContext,
@@ -794,8 +1029,12 @@ export class CoWorkingSessionController {
   private intervalMs = DEFAULT_COWORK_INTERVAL_MS;
   private scope: CoWorkingPermittedScope = {};
   private videoBuffer: VideoBufferWatch | null = null;
-  private sampleFrameFn: ((signal: AbortSignal) => Promise<CoWorkingSampleFrameResult>) | null =
-    null;
+  private sampleFrameFn:
+    | ((
+        signal: AbortSignal,
+        context?: CoWorkingCaptureExecutionContext,
+      ) => Promise<CoWorkingSampleFrameResult>)
+    | null = null;
   private readAccessibilityFn:
     | ((ctx: CoWorkingAccessibilityReadContext) => Promise<CoWorkingAccessibilityReadResult | null>)
     | null = null;
@@ -819,6 +1058,9 @@ export class CoWorkingSessionController {
   private capturesSuppressedByPrivacy = 0;
   private capturesSuppressedByGameMode = 0;
   private capturesSuppressedByScope = 0;
+  private wholeScreenRequests = 0;
+  private windowScopedRequests = 0;
+  private discardedOutOfScopeCaptures = 0;
   private lateResultsDiscarded = 0;
   private excludedOverlayHits = 0;
   private periodicMotionSuppressed = 0;
@@ -949,6 +1191,9 @@ export class CoWorkingSessionController {
     this.capturesSuppressedByPrivacy = 0;
     this.capturesSuppressedByGameMode = 0;
     this.capturesSuppressedByScope = 0;
+    this.wholeScreenRequests = 0;
+    this.windowScopedRequests = 0;
+    this.discardedOutOfScopeCaptures = 0;
     this.lateResultsDiscarded = 0;
     this.excludedOverlayHits = 0;
     this.periodicMotionSuppressed = 0;
@@ -1179,6 +1424,10 @@ export class CoWorkingSessionController {
       capturesSuppressedByPrivacy: this.capturesSuppressedByPrivacy,
       capturesSuppressedByGameMode: this.capturesSuppressedByGameMode,
       capturesSuppressedByScope: this.capturesSuppressedByScope,
+      wholeScreenRequests: this.wholeScreenRequests,
+      windowScopedRequests: this.windowScopedRequests,
+      screenshotsRequested: this.wholeScreenRequests + this.windowScopedRequests,
+      discardedOutOfScopeCaptures: this.discardedOutOfScopeCaptures,
       lateResultsDiscarded: this.lateResultsDiscarded,
       excludedOverlayHits: this.excludedOverlayHits,
       periodicMotionSuppressed: this.periodicMotionSuppressed,
@@ -1241,17 +1490,159 @@ export class CoWorkingSessionController {
         return { captured: false, changed: false, suppressed: false, emitted: false };
       }
 
-      const sampled = await this.sampleFrameFn(abort.signal);
+      const explicitScope = this.hasExplicitWindowScope();
+      let preCaptureAbortReason: CoWorkingSuppressionReason | null = null;
+      const expectedApp = preGate.liveMeta?.app ?? "";
+      const expectedWindowId = preGate.liveMeta?.windowId;
+      const windowTarget: CoWorkingWindowCaptureTarget = {
+        expectedApp,
+        ...(preGate.liveMeta?.title ? { expectedTitle: preGate.liveMeta.title } : {}),
+        ...(expectedWindowId ? { expectedWindowId } : {}),
+        ...(preGate.liveMeta?.windowBounds
+          ? { expectedBounds: { ...preGate.liveMeta.windowBounds } }
+          : {}),
+        ...(preGate.liveMeta?.desktopBounds
+          ? { desktopBounds: { ...preGate.liveMeta.desktopBounds } }
+          : {}),
+        verifyStillForeground: () => verifyStillForeground(),
+        signal: abort.signal,
+      };
+      const verifyStillForeground = async (): Promise<boolean> => {
+        if (!this.isGenerationLive(gen, abort.signal)) {
+          preCaptureAbortReason = "session_superseded";
+          return false;
+        }
+        if (this.isHandsOff()) {
+          this.clearRamBuffers();
+          preCaptureAbortReason = "hands_off";
+          return false;
+        }
+        if (this.isLocked()) {
+          this.clearRamBuffers();
+          preCaptureAbortReason = "vault_locked";
+          return false;
+        }
+        if (this.isProtectedGame()) {
+          this.surfaceCaptureSuspendedForGame = true;
+          this.clearRamBuffers();
+          preCaptureAbortReason = "protected_game_mode";
+          return false;
+        }
+        const freshMeta = this.getActiveWindowMetaCb
+          ? await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null)
+          : null;
+        if (!this.isGenerationLive(gen, abort.signal)) {
+          preCaptureAbortReason = "session_superseded";
+          return false;
+        }
+        if (freshMeta) {
+          if (this.isProtectedGame(freshMeta.app)) {
+            this.surfaceCaptureSuspendedForGame = true;
+            this.clearRamBuffers();
+            preCaptureAbortReason = "protected_game_mode";
+            return false;
+          }
+          if (this.isWindowPrivate(freshMeta)) {
+            this.clearRamBuffers();
+            preCaptureAbortReason = "private_window";
+            return false;
+          }
+          if (this.isOwnApp(freshMeta.app)) {
+            preCaptureAbortReason = "excluded_overlay";
+            return false;
+          }
+          if (
+            explicitScope &&
+            (!this.hasKnownWindowIdentityForScope(freshMeta) || !this.isWindowInPermittedScope(freshMeta))
+          ) {
+            preCaptureAbortReason = "outside_permitted_scope";
+            return false;
+          }
+          if (explicitScope && expectedApp && !appMatchesName(freshMeta.app, expectedApp)) {
+            preCaptureAbortReason = "outside_permitted_scope";
+            return false;
+          }
+          if (
+            explicitScope &&
+            expectedWindowId &&
+            freshMeta.windowId &&
+            freshMeta.windowId !== expectedWindowId
+          ) {
+            preCaptureAbortReason = "outside_permitted_scope";
+            return false;
+          }
+          if (freshMeta.windowBounds) {
+            windowTarget.expectedBounds = { ...freshMeta.windowBounds };
+          }
+          if (freshMeta.desktopBounds) {
+            windowTarget.desktopBounds = { ...freshMeta.desktopBounds };
+          }
+          if (freshMeta.windowId) {
+            windowTarget.expectedWindowId = freshMeta.windowId;
+          }
+          return true;
+        }
+        if (explicitScope) {
+          preCaptureAbortReason = "outside_permitted_scope";
+          return false;
+        }
+        return true;
+      };
+      const captureContext: CoWorkingCaptureExecutionContext = {
+        signal: abort.signal,
+        windowScoped: explicitScope,
+        windowTarget,
+      };
+
+      const sampled = await this.sampleFrameFn(abort.signal, captureContext);
       let frame: VideoFrameInput | null = null;
       let ownedBuffer = false;
       if (sampled && "frame" in sampled) {
+        if (sampled.abortedBeforeCapture === true) {
+          const reason = sampled.abortedReason ?? preCaptureAbortReason ?? "outside_permitted_scope";
+          if (sampled.unavailableReason) {
+            this.captureUnavailableReason = withoutSecrets(sampled.unavailableReason).slice(0, 240);
+          }
+          if (reason === "outside_permitted_scope") {
+            this.capturesSuppressedByScope += 1;
+          } else if (reason === "protected_game_mode") {
+            this.capturesSuppressedByGameMode += 1;
+          } else if (reason === "excluded_overlay") {
+            this.excludedOverlayHits += 1;
+          } else if (
+            reason === "private_window" ||
+            reason === "hands_off" ||
+            reason === "vault_locked"
+          ) {
+            this.capturesSuppressedByPrivacy += 1;
+          }
+          return {
+            captured: false,
+            changed: false,
+            suppressed: true,
+            suppressionReason: reason,
+            emitted: false,
+          };
+        }
         frame = sampled.frame;
         ownedBuffer = sampled.ownedBuffer === true;
+        if (sampled.captureMode === "window_scoped") {
+          this.windowScopedRequests += 1;
+        } else if (sampled.captureMode === "whole_screen") {
+          this.wholeScreenRequests += 1;
+        } else if (frame) {
+          if (explicitScope) this.windowScopedRequests += 1;
+          else this.wholeScreenRequests += 1;
+        }
         if (!frame && sampled.unavailableReason) {
           this.captureUnavailableReason = withoutSecrets(sampled.unavailableReason).slice(0, 240);
         }
       } else {
         frame = sampled;
+        if (frame) {
+          if (explicitScope) this.windowScopedRequests += 1;
+          else this.wholeScreenRequests += 1;
+        }
       }
       if (!frame) {
         return { captured: false, changed: false, suppressed: false, emitted: false };
@@ -1380,7 +1771,10 @@ export class CoWorkingSessionController {
     frameMeta: CoWorkingWindowMeta | null,
     isPostAsync = false,
     requireAuthoritativeScopeMeta = false,
-  ): Promise<{ allowed: true } | { allowed: false; reason: CoWorkingSuppressionReason }> {
+  ): Promise<
+    | { allowed: true; liveMeta: CoWorkingWindowMeta | null }
+    | { allowed: false; reason: CoWorkingSuppressionReason }
+  > {
     if (this.isHandsOff()) {
       this.clearRamBuffers();
       this.capturesSuppressedByPrivacy += 1;
@@ -1458,7 +1852,7 @@ export class CoWorkingSessionController {
       return { allowed: false, reason: "outside_permitted_scope" };
     }
 
-    return { allowed: true };
+    return { allowed: true, liveMeta };
   }
 
   private async evaluateFrameInternal(
@@ -1500,6 +1894,9 @@ export class CoWorkingSessionController {
       };
     }
     if (!atCaptureGate.allowed) {
+      if (fromSampler && atCaptureGate.reason === "outside_permitted_scope") {
+        this.discardedOutOfScopeCaptures += 1;
+      }
       return {
         captured: !fromSampler,
         changed: false,
@@ -1527,6 +1924,9 @@ export class CoWorkingSessionController {
     // Ignore frames outside the explicitly permitted app/title scope.
     if (!this.isWindowInPermittedScope(frameMeta)) {
       this.capturesSuppressedByScope += 1;
+      if (fromSampler) {
+        this.discardedOutOfScopeCaptures += 1;
+      }
       return {
         captured: !fromSampler,
         changed: false,
@@ -1637,6 +2037,9 @@ export class CoWorkingSessionController {
           };
         }
         if (!postA11yGate.allowed) {
+          if (fromSampler && postA11yGate.reason === "outside_permitted_scope") {
+            this.discardedOutOfScopeCaptures += 1;
+          }
           return {
             captured: true,
             changed: true,
@@ -1722,6 +2125,9 @@ export class CoWorkingSessionController {
         };
       }
       if (!postOcrGate.allowed) {
+        if (fromSampler && postOcrGate.reason === "outside_permitted_scope") {
+          this.discardedOutOfScopeCaptures += 1;
+        }
         return {
           captured: true,
           changed: true,
@@ -1753,6 +2159,9 @@ export class CoWorkingSessionController {
         };
       }
       if (!finalGate.allowed) {
+        if (fromSampler && finalGate.reason === "outside_permitted_scope") {
+          this.discardedOutOfScopeCaptures += 1;
+        }
         return {
           captured: true,
           changed: true,
@@ -1876,6 +2285,11 @@ export class Sight {
   private readonly resourceGovernor?: ResourceGovernor;
   private readonly customVisionLoader?: () => Promise<Vision>;
   private readonly customCoWorkingCapture?: SightOptions["captureCoWorkingFrame"];
+  private readonly customWindowScopedCapture?: SightOptions["windowScopedCapture"];
+  private readonly customWindowRegionCapture?: SightOptions["captureWindowRegion"];
+  private readonly captureCommandRunner?: SightOptions["captureCommandRunner"];
+  private lastAuthoritativeWindowDetail: WindowDetail | null = null;
+  private authoritativeWindowSeq = 0;
   private coWorkingController: CoWorkingSessionController | null = null;
   private visualTaint: VisualTaintState = {
     tainted: false,
@@ -1908,6 +2322,9 @@ export class Sight {
     this.resourceGovernor = options?.resourceGovernor;
     this.customVisionLoader = options?.visionLoader;
     this.customCoWorkingCapture = options?.captureCoWorkingFrame;
+    this.customWindowScopedCapture = options?.windowScopedCapture;
+    this.customWindowRegionCapture = options?.captureWindowRegion;
+    this.captureCommandRunner = options?.captureCommandRunner;
     this.ocr = new FastOcr({
       cacheDir,
       gpuBusy: options?.gpuBusy,
@@ -1939,8 +2356,27 @@ export class Sight {
     if (!this.adapter) return null;
     const layout = await this.adapter.windowManager.layout().catch(() => null);
     const active = layout?.windows.find((win) => win.active && !win.minimized);
+    this.lastAuthoritativeWindowDetail = active ?? null;
+    this.authoritativeWindowSeq += 1;
     if (!active) return null;
-    return { app: active.app, title: active.title };
+    const windowBounds = normalizePositivePixelRect({
+      x: active.x,
+      y: active.y,
+      width: active.width,
+      height: active.height,
+    });
+    const desktopBounds =
+      layout && layout.width > 0 && layout.height > 0
+        ? { width: Math.trunc(layout.width), height: Math.trunc(layout.height) }
+        : undefined;
+    return {
+      app: active.app,
+      title: active.title,
+      ...(active.id ? { windowId: active.id } : {}),
+      ...(typeof active.pid === "number" && Number.isFinite(active.pid) ? { pid: active.pid } : {}),
+      ...(windowBounds ? { windowBounds } : {}),
+      ...(desktopBounds ? { desktopBounds } : {}),
+    };
   }
 
   /**
@@ -2040,6 +2476,10 @@ export class Sight {
         capturesSuppressedByPrivacy: 0,
         capturesSuppressedByGameMode: 0,
         capturesSuppressedByScope: 0,
+        wholeScreenRequests: 0,
+        windowScopedRequests: 0,
+        screenshotsRequested: 0,
+        discardedOutOfScopeCaptures: 0,
         lateResultsDiscarded: 0,
         excludedOverlayHits: 0,
         periodicMotionSuppressed: 0,
@@ -2054,9 +2494,253 @@ export class Sight {
   }
 
   /**
+   * Captures ONLY the permitted application window (strictly bounded to `windowId` + `windowBounds`)
+   * without ever requesting a whole-screen screenshot. Atomically re-verifies foreground state
+   * immediately before invoking the OS capture primitive so a pre-capture app switch aborts with
+   * `0` screenshots requested and `0` discarded.
+   */
+  async captureWindowRegion(
+    request: WindowRegionCaptureRequest,
+  ): Promise<WindowRegionCaptureResult> {
+    const initialBounds = normalizePositivePixelRect(request.expectedBounds) ?? {
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+    };
+    if (request.signal?.aborted) {
+      return {
+        captured: false,
+        abortedBeforeCapture: true,
+        abortedReason: "session_superseded",
+        captureMode: "window_scoped",
+        requestedBounds: initialBounds,
+        ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+      };
+    }
+
+    // Atomic foreground re-verification BEFORE touching disk or invoking any capture primitive.
+    const seqBefore = this.authoritativeWindowSeq;
+    if (request.verifyStillForeground) {
+      const stillForeground = await request.verifyStillForeground().catch(() => false);
+      if (!stillForeground) {
+        return {
+          captured: false,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+          captureMode: "window_scoped",
+          requestedBounds: initialBounds,
+          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        };
+      }
+    }
+    if (request.signal?.aborted) {
+      return {
+        captured: false,
+        abortedBeforeCapture: true,
+        abortedReason: "session_superseded",
+        captureMode: "window_scoped",
+        requestedBounds: initialBounds,
+        ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+      };
+    }
+
+    if (this.adapter) {
+      let liveActive: WindowDetail | null = null;
+      const cached = this.lastAuthoritativeWindowDetail;
+      if (
+        this.authoritativeWindowSeq > seqBefore &&
+        cached &&
+        cached.active &&
+        !cached.minimized &&
+        (!request.expectedApp || appMatchesName(cached.app, request.expectedApp)) &&
+        (!request.expectedWindowId || !cached.id || cached.id === request.expectedWindowId)
+      ) {
+        liveActive = cached;
+      } else {
+        const layout = await this.adapter.windowManager.layout().catch(() => null);
+        const found = layout?.windows.find((win) => win.active && !win.minimized) ?? null;
+        this.lastAuthoritativeWindowDetail = found;
+        this.authoritativeWindowSeq += 1;
+        if (
+          found &&
+          (!request.expectedApp || appMatchesName(found.app, request.expectedApp)) &&
+          (!request.expectedWindowId || !found.id || found.id === request.expectedWindowId)
+        ) {
+          liveActive = found;
+        }
+      }
+
+      if (!liveActive) {
+        return {
+          captured: false,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+          captureMode: "window_scoped",
+          requestedBounds: initialBounds,
+          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        };
+      }
+
+      const effectiveBounds =
+        normalizePositivePixelRect({
+          x: liveActive.x,
+          y: liveActive.y,
+          width: liveActive.width,
+          height: liveActive.height,
+        }) ?? normalizePositivePixelRect(request.expectedBounds);
+
+      if (!effectiveBounds) {
+        return {
+          captured: false,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+          captureMode: "window_scoped",
+          requestedBounds: initialBounds,
+          unavailableReason:
+            "Window-scoped capture refused: permitted window has invalid bounds (whole-screen fallback forbidden under app scope).",
+        };
+      }
+
+      const effectiveWindow: WindowDetail = {
+        ...liveActive,
+        x: effectiveBounds.x,
+        y: effectiveBounds.y,
+        width: effectiveBounds.width,
+        height: effectiveBounds.height,
+      };
+      const effectiveWindowId = effectiveWindow.id || request.expectedWindowId;
+
+      if (this.customWindowRegionCapture) {
+        await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
+        const ran = await this.customWindowRegionCapture({
+          ...request,
+          ...(effectiveWindowId ? { expectedWindowId: effectiveWindowId } : {}),
+          expectedBounds: effectiveBounds,
+        });
+        if (ran === false) {
+          return {
+            captured: false,
+            abortedBeforeCapture: true,
+            abortedReason: "outside_permitted_scope",
+            captureMode: "window_scoped",
+            requestedBounds: effectiveBounds,
+            ...(effectiveWindowId ? { requestedWindowId: effectiveWindowId } : {}),
+          };
+        }
+      } else {
+        await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
+        await this.adapter.screenCapture.captureWindow(effectiveWindow, request.file);
+      }
+
+      return {
+        captured: true,
+        abortedBeforeCapture: false,
+        captureMode: "window_scoped",
+        requestedBounds: effectiveBounds,
+        ...(effectiveWindowId ? { requestedWindowId: effectiveWindowId } : {}),
+      };
+    }
+
+    const effectiveBounds = normalizePositivePixelRect(request.expectedBounds);
+    if (!effectiveBounds) {
+      return {
+        captured: false,
+        abortedBeforeCapture: true,
+        abortedReason: "outside_permitted_scope",
+        captureMode: "window_scoped",
+        requestedBounds: initialBounds,
+        unavailableReason:
+          "Window-scoped capture refused: permitted window bounds unavailable (whole-screen fallback forbidden under app scope).",
+      };
+    }
+
+    if (this.customWindowRegionCapture) {
+      await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
+      const ran = await this.customWindowRegionCapture({
+        ...request,
+        expectedBounds: effectiveBounds,
+      });
+      if (ran === false) {
+        return {
+          captured: false,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+          captureMode: "window_scoped",
+          requestedBounds: effectiveBounds,
+          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        };
+      }
+      return {
+        captured: true,
+        abortedBeforeCapture: false,
+        captureMode: "window_scoped",
+        requestedBounds: effectiveBounds,
+        ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+      };
+    }
+
+    const commands = buildWindowScopedCaptureCommands(
+      {
+        file: request.file,
+        ...(request.expectedWindowId ? { expectedWindowId: request.expectedWindowId } : {}),
+        expectedBounds: effectiveBounds,
+      },
+      process.platform,
+      process.env,
+    );
+    if (commands.length === 0) {
+      return {
+        captured: false,
+        abortedBeforeCapture: true,
+        abortedReason: "outside_permitted_scope",
+        captureMode: "window_scoped",
+        requestedBounds: effectiveBounds,
+        unavailableReason: "No window-scoped capture command available for this platform.",
+      };
+    }
+
+    await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
+    const runner = this.captureCommandRunner ?? run;
+    const errors: string[] = [];
+    for (const cmd of commands) {
+      if (request.signal?.aborted) {
+        return {
+          captured: false,
+          abortedBeforeCapture: true,
+          abortedReason: "session_superseded",
+          captureMode: "window_scoped",
+          requestedBounds: effectiveBounds,
+          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        };
+      }
+      try {
+        await runner(cmd.program, cmd.args, 15_000, request.signal);
+        return {
+          captured: true,
+          abortedBeforeCapture: false,
+          captureMode: "window_scoped",
+          requestedBounds: effectiveBounds,
+          commandUsed: cmd,
+          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        };
+      } catch (error: unknown) {
+        errors.push(`${cmd.program}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    throw new Error(
+      `Window-scoped capture failed without whole-screen fallback (${errors.join("; ")})`,
+    );
+  }
+
+  /**
    * Captures one production screen frame through `Sight`'s platform capture path and converts it
    * into a RAM-only `320 x 180` grayscale luma `Uint8Array`, zeroing intermediate PNG/RGBA buffers
    * and deleting any transient capture file unconditionally in `finally`.
+   *
+   * When `windowScoped` is true (e.g. `scope.apps` is active), captures strictly the permitted
+   * live OS window via `windowScopedCapture` / `captureWindowRegion` — NEVER whole-screen capture.
    */
   async captureCoWorkingLumaFrame(options: {
     width?: number;
@@ -2064,10 +2748,25 @@ export class Sight {
     signal?: AbortSignal;
     windowMeta?: CoWorkingWindowMeta | null;
     permittedRegion?: VisualRect;
-  } = {}): Promise<{ frame: VideoFrameInput | null; unavailableReason?: string; ownedBuffer?: boolean }> {
-    if (options.signal?.aborted) return { frame: null };
+    windowScoped?: boolean;
+    windowTarget?: CoWorkingWindowCaptureTarget;
+  } = {}): Promise<{
+    frame: VideoFrameInput | null;
+    unavailableReason?: string;
+    ownedBuffer?: boolean;
+    captureMode?: "whole_screen" | "window_scoped";
+    abortedBeforeCapture?: boolean;
+    abortedReason?: CoWorkingSuppressionReason;
+    requestedBounds?: PixelRect;
+    requestedWindowId?: string;
+  }> {
+    if (options.signal?.aborted) {
+      return { frame: null, abortedBeforeCapture: true, abortedReason: "session_superseded" };
+    }
     const targetW = Math.max(16, Math.trunc(options.width ?? COWORK_CAPTURE_WIDTH));
     const targetH = Math.max(16, Math.trunc(options.height ?? COWORK_CAPTURE_HEIGHT));
+    const windowScoped = options.windowScoped === true;
+    const effectiveSignal = options.windowTarget?.signal ?? options.signal ?? new AbortController().signal;
 
     const resolveMeta = async (
       fallback?: { app?: string; title?: string; isPrivate?: boolean },
@@ -2097,20 +2796,47 @@ export class Sight {
       return { app: "", title: "" };
     };
 
-    if (this.customCoWorkingCapture) {
-      let captured: Awaited<ReturnType<NonNullable<SightOptions["captureCoWorkingFrame"]>>>;
-      try {
-        captured = await this.customCoWorkingCapture(options.signal);
-      } catch (error: unknown) {
-        return {
-          frame: null,
-          unavailableReason: withoutSecrets(
-            error instanceof Error ? error.message : String(error),
-          ),
-        };
-      }
+    const buildTarget = (): CoWorkingWindowCaptureTarget => {
+      if (options.windowTarget) return options.windowTarget;
+      const expectedBounds = normalizePositivePixelRect(options.windowMeta?.windowBounds);
+      return {
+        expectedApp: options.windowMeta?.app ?? "",
+        ...(options.windowMeta?.title ? { expectedTitle: options.windowMeta.title } : {}),
+        ...(options.windowMeta?.windowId ? { expectedWindowId: options.windowMeta.windowId } : {}),
+        ...(expectedBounds ? { expectedBounds } : {}),
+        ...(options.windowMeta?.desktopBounds
+          ? { desktopBounds: { ...options.windowMeta.desktopBounds } }
+          : {}),
+        verifyStillForeground: async () => !effectiveSignal.aborted,
+        signal: effectiveSignal,
+      };
+    };
+
+    const payloadToFrameResult = async (
+      captured: WindowScopedCapturePayload | null,
+      captureMode: "whole_screen" | "window_scoped",
+      extra?: { requestedBounds?: PixelRect; requestedWindowId?: string },
+    ): Promise<{
+      frame: VideoFrameInput | null;
+      unavailableReason?: string;
+      ownedBuffer?: boolean;
+      captureMode?: "whole_screen" | "window_scoped";
+      abortedBeforeCapture?: boolean;
+      abortedReason?: CoWorkingSuppressionReason;
+      requestedBounds?: PixelRect;
+      requestedWindowId?: string;
+    }> => {
       if (!captured) {
         return { frame: null, unavailableReason: "Capture source returned no frame." };
+      }
+      if (captured.abortedBeforeCapture === true) {
+        captured.png?.fill(0);
+        captured.rgba?.fill(0);
+        return {
+          frame: null,
+          abortedBeforeCapture: true,
+          abortedReason: captured.abortedReason ?? "outside_permitted_scope",
+        };
       }
       try {
         const luma = captured.png
@@ -2144,15 +2870,114 @@ export class Sight {
             ...(meta.isPrivate ? { isPrivate: true } : {}),
           },
           ownedBuffer: true,
+          captureMode,
+          ...(extra?.requestedBounds ? { requestedBounds: extra.requestedBounds } : {}),
+          ...(extra?.requestedWindowId ? { requestedWindowId: extra.requestedWindowId } : {}),
         };
       } finally {
         captured.png?.fill(0);
         captured.rgba?.fill(0);
       }
+    };
+
+    if (windowScoped && this.customWindowScopedCapture) {
+      const baseTarget = buildTarget();
+      let abortedByVerify = false;
+      const target: CoWorkingWindowCaptureTarget = {
+        ...baseTarget,
+        verifyStillForeground: async () => {
+          const ok = await baseTarget.verifyStillForeground().catch(() => false);
+          if (!ok) abortedByVerify = true;
+          return ok;
+        },
+      };
+      const stillOk = await target.verifyStillForeground();
+      if (!stillOk) {
+        return {
+          frame: null,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+        };
+      }
+      let captured: WindowScopedCapturePayload | null;
+      try {
+        captured = await this.customWindowScopedCapture(target);
+      } catch (error: unknown) {
+        return {
+          frame: null,
+          unavailableReason: withoutSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+      if (!captured && abortedByVerify) {
+        return {
+          frame: null,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+        };
+      }
+      return payloadToFrameResult(captured, "window_scoped", {
+        ...(target.expectedBounds ? { requestedBounds: { ...target.expectedBounds } } : {}),
+        ...(target.expectedWindowId ? { requestedWindowId: target.expectedWindowId } : {}),
+      });
+    }
+
+    if (this.customCoWorkingCapture) {
+      const baseTarget = options.windowTarget ?? (windowScoped ? buildTarget() : undefined);
+      let abortedByVerify = false;
+      const target = baseTarget
+        ? {
+            ...baseTarget,
+            verifyStillForeground: async () => {
+              const ok = await baseTarget.verifyStillForeground().catch(() => false);
+              if (!ok) abortedByVerify = true;
+              return ok;
+            },
+          }
+        : undefined;
+      if (target?.verifyStillForeground) {
+        const stillOk = await target.verifyStillForeground();
+        if (!stillOk) {
+          return {
+            frame: null,
+            abortedBeforeCapture: true,
+            abortedReason: "outside_permitted_scope",
+          };
+        }
+      }
+      let captured: WindowScopedCapturePayload | null;
+      try {
+        captured = await this.customCoWorkingCapture(options.signal, {
+          signal: effectiveSignal,
+          windowScoped,
+          ...(target ? { windowTarget: target } : {}),
+        });
+      } catch (error: unknown) {
+        return {
+          frame: null,
+          unavailableReason: withoutSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+      if (!captured && abortedByVerify) {
+        return {
+          frame: null,
+          abortedBeforeCapture: true,
+          abortedReason: "outside_permitted_scope",
+        };
+      }
+      return payloadToFrameResult(captured, windowScoped ? "window_scoped" : "whole_screen", {
+        ...(target?.expectedBounds ? { requestedBounds: { ...target.expectedBounds } } : {}),
+        ...(target?.expectedWindowId ? { requestedWindowId: target.expectedWindowId } : {}),
+      });
     }
 
     if (
       !this.adapter &&
+      !this.customWindowRegionCapture &&
+      !this.captureCommandRunner &&
       process.platform === "linux" &&
       !process.env["DISPLAY"] &&
       !process.env["WAYLAND_DISPLAY"]
@@ -2164,10 +2989,69 @@ export class Sight {
       };
     }
 
-    await mkdir(this.workDir, { recursive: true, mode: 0o700 });
     const file = join(this.workDir, `cowork-${randomBytes(6).toString("hex")}.png`);
     let rawPng: Buffer | null = null;
     try {
+      if (windowScoped) {
+        const target = buildTarget();
+        const initialBounds =
+          normalizePositivePixelRect(target.expectedBounds) ??
+          normalizePositivePixelRect(options.windowMeta?.windowBounds);
+        const capRes = await this.captureWindowRegion({
+          file,
+          expectedApp: target.expectedApp,
+          ...(target.expectedTitle ? { expectedTitle: target.expectedTitle } : {}),
+          ...(target.expectedWindowId ? { expectedWindowId: target.expectedWindowId } : {}),
+          expectedBounds: initialBounds ?? { x: 0, y: 0, width: 0, height: 0 },
+          ...(target.desktopBounds ? { desktopBounds: target.desktopBounds } : {}),
+          verifyStillForeground: target.verifyStillForeground,
+          signal: options.signal ?? target.signal,
+        });
+        if (!capRes.captured || capRes.abortedBeforeCapture) {
+          return {
+            frame: null,
+            abortedBeforeCapture: true,
+            abortedReason: capRes.abortedReason ?? "outside_permitted_scope",
+            ...(capRes.unavailableReason ? { unavailableReason: capRes.unavailableReason } : {}),
+          };
+        }
+        rawPng = await readFile(file);
+        await rm(file, { force: true }).catch(() => undefined);
+        const luma = await convertFrameToCoWorkingLuma(rawPng, {
+          width: targetW,
+          height: targetH,
+          permittedRegion: options.permittedRegion,
+        });
+        const meta = await resolveMeta();
+        return {
+          frame: {
+            atMs: Date.now(),
+            width: targetW,
+            height: targetH,
+            luma,
+            app: meta.app,
+            title: meta.title,
+            ...(meta.isPrivate ? { isPrivate: true } : {}),
+          },
+          ownedBuffer: true,
+          captureMode: "window_scoped",
+          requestedBounds: capRes.requestedBounds,
+          ...(capRes.requestedWindowId ? { requestedWindowId: capRes.requestedWindowId } : {}),
+        };
+      }
+
+      // Unscoped whole-screen capture: still verify foreground safety state atomically BEFORE
+      // touching disk or invoking the OS screenshot command.
+      if (options.windowTarget?.verifyStillForeground) {
+        const stillOk = await options.windowTarget.verifyStillForeground().catch(() => false);
+        if (!stillOk) {
+          return {
+            frame: null,
+            abortedBeforeCapture: true,
+          };
+        }
+      }
+      await mkdir(this.workDir, { recursive: true, mode: 0o700 });
       await this.captureWholeScreen(file, options.signal);
       rawPng = await readFile(file);
       await rm(file, { force: true }).catch(() => undefined);
@@ -2188,6 +3072,7 @@ export class Sight {
           ...(meta.isPrivate ? { isPrivate: true } : {}),
         },
         ownedBuffer: true,
+        captureMode: "whole_screen",
       };
     } catch (error: unknown) {
       return {
@@ -2209,17 +3094,39 @@ export class Sight {
     getPermittedRegion?: () => VisualRect | undefined;
     width?: number;
     height?: number;
-  } = {}): (signal: AbortSignal) => Promise<CoWorkingSampleFrameResult> {
-    return async (signal: AbortSignal): Promise<CoWorkingSampleFrameResult> => {
-      const windowMeta = options.getWindowMeta
-        ? await Promise.resolve(options.getWindowMeta()).catch(() => null)
-        : null;
+  } = {}): (
+    signal: AbortSignal,
+    context?: CoWorkingCaptureExecutionContext,
+  ) => Promise<CoWorkingSampleFrameResult> {
+    return async (
+      signal: AbortSignal,
+      context?: CoWorkingCaptureExecutionContext,
+    ): Promise<CoWorkingSampleFrameResult> => {
+      const windowMeta: CoWorkingWindowMeta | null = context?.windowTarget
+        ? {
+            app: context.windowTarget.expectedApp,
+            title: context.windowTarget.expectedTitle ?? "",
+            ...(context.windowTarget.expectedWindowId
+              ? { windowId: context.windowTarget.expectedWindowId }
+              : {}),
+            ...(context.windowTarget.expectedBounds
+              ? { windowBounds: { ...context.windowTarget.expectedBounds } }
+              : {}),
+            ...(context.windowTarget.desktopBounds
+              ? { desktopBounds: { ...context.windowTarget.desktopBounds } }
+              : {}),
+          }
+        : options.getWindowMeta
+          ? await Promise.resolve(options.getWindowMeta()).catch(() => null)
+          : null;
       return this.captureCoWorkingLumaFrame({
         width: options.width ?? COWORK_CAPTURE_WIDTH,
         height: options.height ?? COWORK_CAPTURE_HEIGHT,
         signal,
         windowMeta,
         permittedRegion: options.getPermittedRegion?.(),
+        ...(context?.windowScoped ? { windowScoped: true } : {}),
+        ...(context?.windowTarget ? { windowTarget: context.windowTarget } : {}),
       });
     };
   }
