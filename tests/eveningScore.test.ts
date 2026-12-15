@@ -2,8 +2,18 @@
  * The evening scorer and ledger (phase 10 slice 1, G31) on hand-built ledgers: every count rule,
  * the claim classes, and the ledger's own bookkeeping. No daemon; the scenario test drives one.
  */
-import { describe, expect, it } from "vitest";
-import type { LedgerEvent, Recordable } from "../evals/evening/ledger.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  actionsBetween,
+  EveningLedger,
+  readLedgerFile,
+  type LedgerEvent,
+  type Recordable,
+} from "../evals/evening/ledger.ts";
+import type { ApprovalCard } from "../src/core/missionApproval.ts";
 import type { Script, Snapshot, Step, StepExpect, TurnKind } from "../evals/evening/scenario.ts";
 import { gate, scoreEvening, type EveningScore } from "../evals/evening/score.ts";
 
@@ -337,5 +347,157 @@ describe("the evening scorer", () => {
       s,
     );
     expect(counts(score)).toEqual(zero());
+  });
+});
+
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+
+const CARD: ApprovalCard = {
+  id: "c1",
+  mission: "Retry the Orbit build",
+  missionId: "m1",
+  step: 1,
+  steps: 1,
+  title: "Rebuild Orbit",
+  where: "this PC",
+  command: 'node -e "process.exit(1)"',
+  reason: "It runs a command.",
+  askedAt: "2026-12-15T05:00:00.000Z",
+};
+const timer = (id: string, label: string, minutes: number): Snapshot["timers"][number] => ({
+  id,
+  label,
+  durationMs: minutes * MINUTE,
+});
+
+describe("the evening ledger", () => {
+  it("records each event once with a time, as one JSON line that reads back the same", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-evening-ledger-"));
+    dirs.push(dir);
+    const file = join(dir, "ledger.jsonl");
+    let clock = 1_000;
+    const ledger = new EveningLedger({ file, now: () => (clock += 5) });
+    ledger.step("timers");
+    ledger.record({ type: "turn-start", turnId: 1, kind: "fast", text: "make that fifteen" });
+    ledger.record({ type: "turn-end", turnId: 1, reply: "Changed the pasta timer to 15 minutes." });
+    expect(ledger.events.map((e) => [e.type, e.at])).toEqual([
+      ["step", 1_005],
+      ["turn-start", 1_010],
+      ["turn-end", 1_015],
+    ]);
+    expect(await readLedgerFile(file)).toEqual(ledger.events);
+  });
+
+  it("works out set, changed and cancelled timers and a finished mission step between two snapshots", () => {
+    const prev = snap({
+      timers: [timer("t1", "tea", 5), timer("t2", "pasta", 10), timer("t3", "eggs", 3)],
+      missions: [{ id: "m1", state: "running", steps: [{ command: "rebuild", state: "running" }] }],
+    });
+    const next = snap({
+      timers: [timer("t1", "tea", 5), timer("t2", "pasta", 15), timer("t4", "rice", 20)],
+      missions: [{ id: "m1", state: "blocked", steps: [{ command: "rebuild", state: "failed" }] }],
+    });
+    expect(actionsBetween(prev, next)).toEqual([
+      { action: "timer.changed", target: "pasta" },
+      { action: "timer.set", target: "rice" },
+      { action: "timer.cancelled", target: "eggs" },
+      { action: "mission.stepRan", target: "rebuild" },
+    ]);
+  });
+
+  it("the first snapshot after a restart derives no actions", async () => {
+    const ledger = new EveningLedger();
+    await ledger.snapshot(() => Promise.resolve(snap({ timers: [timer("t1", "tea", 5)] })));
+    ledger.restart();
+    await ledger.snapshot(() => Promise.resolve(snap({ timers: [timer("t9", "tea", 5)] })));
+    expect(ledger.events.filter((e) => e.type === "action")).toEqual([]);
+    // Within one daemon's life the difference counts again.
+    await ledger.snapshot(() => Promise.resolve(snap()));
+    expect(ledger.events.filter((e) => e.type === "action")).toMatchObject([
+      { action: "timer.cancelled", target: "tea" },
+    ]);
+  });
+
+  it("an alert id seen in two snapshots is one said alert", async () => {
+    const ledger = new EveningLedger();
+    const alerts = [{ id: "a1", title: "Orbit build failed" }];
+    await ledger.snapshot(() => Promise.resolve(snap({ alerts })));
+    await ledger.snapshot(() => Promise.resolve(snap({ alerts })));
+    expect(ledger.events.filter((e) => e.type === "said")).toMatchObject([
+      { channel: "alert", text: "Orbit build failed" },
+    ]);
+  });
+
+  it("the bridge files a delivery as delivered, a 'While you were away' delivery as digest, and a notice as notice", () => {
+    const ledger = new EveningLedger();
+    const bridge = ledger.bridge();
+    bridge.onDeliverAlertFallback?.({ plain: "The Orbit build failed: Ship.cpp:7." });
+    bridge.onDeliverAlertFallback?.({ plain: "While you were away: The Orbit build failed." });
+    bridge.onShowNotice?.("Orbit: a failed build was fixed by a later run.");
+    bridge.onBrainEvent?.({ type: "text", delta: "Noted." });
+    expect(ledger.events.map((e) => (e.type === "said" ? `${e.channel}` : e.type))).toEqual([
+      "delivered",
+      "digest",
+      "notice",
+      "brain",
+    ]);
+  });
+
+  it("an approval card waits for its answer, stays in the next snapshot's decisions until it is answered, and the answer is recorded", async () => {
+    const ledger = new EveningLedger();
+    const asked = ledger.bridge().onAskUserStep?.(CARD, false, new AbortController().signal);
+    expect(ledger.events.at(-1)).toMatchObject({
+      type: "decision-opened",
+      key: "approval:c1",
+      title: CARD.command,
+    });
+    expect((await ledger.snapshot(() => Promise.resolve(snap()))).decisions).toEqual([
+      "approval:c1",
+    ]);
+    ledger.answer("approval:c1", false);
+    expect(await asked).toBe(false);
+    expect(ledger.events.at(-1)).toMatchObject({
+      type: "decision-answered",
+      key: "approval:c1",
+      allowed: false,
+    });
+    expect((await ledger.snapshot(() => Promise.resolve(snap()))).decisions).toEqual([]);
+  });
+
+  it("a card taken down unanswered (her stopping) leaves the decisions with no answer recorded", async () => {
+    const ledger = new EveningLedger();
+    const stop = new AbortController();
+    const asked = ledger.bridge().onAskUserStep?.(CARD, false, stop.signal);
+    stop.abort();
+    expect(await asked).toBeNull();
+    expect((await ledger.snapshot(() => Promise.resolve(snap()))).decisions).toEqual([]);
+    expect(ledger.events.some((e) => e.type === "decision-answered")).toBe(false);
+  });
+
+  it("waitFor finds a match already recorded, or waits for the next, and nudges poke while it waits", async () => {
+    const ledger = new EveningLedger();
+    ledger.record({ type: "said", channel: "notice", text: "first" });
+    await expect(
+      ledger.waitFor((e) => e.type === "said" && e.text === "first"),
+    ).resolves.toMatchObject({ text: "first" });
+    let pokes = 0;
+    const found = await ledger.waitFor((e) => e.type === "said" && e.text === "second", {
+      everyMs: 1,
+      poke: () => {
+        pokes += 1;
+        if (pokes === 3) ledger.record({ type: "said", channel: "notice", text: "second" });
+        return Promise.resolve();
+      },
+    });
+    expect(found).toMatchObject({ text: "second" });
+    expect(pokes).toBe(3);
+    // `since` skips what was recorded before it.
+    const mark = ledger.mark();
+    const later = ledger.waitFor((e) => e.type === "said" && e.text === "first", { since: mark });
+    ledger.record({ type: "said", channel: "notice", text: "first" });
+    await expect(later).resolves.toMatchObject({ at: expect.any(Number) });
   });
 });
