@@ -38,10 +38,13 @@ interface Segment {
   cutAt?: number;
   /** Set when this was outside text she read out, not her own wording. */
   outsideText?: true;
+  /** What the voice said when a say-as respelled `text`; heard words may match either. */
+  alsoSaid?: string;
 }
 
 interface Pending {
   text: string;
+  alsoSaid?: string;
   durationMs: number;
   sentAt: number;
   outsideText?: true;
@@ -126,10 +129,10 @@ function segmentEnd(seg: Segment): number {
 }
 
 /** Each word's start time: the segment start plus the share of its characters before the word. */
-function segmentWords(seg: Segment): TimedWord[] {
-  const total = Math.max(1, seg.text.length);
+function segmentWords(seg: Segment, text: string = seg.text): TimedWord[] {
+  const total = Math.max(1, text.length);
   const words: TimedWord[] = [];
-  for (const { word, offset } of scanWords(seg.text)) {
+  for (const { word, offset } of scanWords(text)) {
     const at = seg.start + (offset / total) * seg.durationMs;
     if (seg.cutAt !== undefined && at >= seg.cutAt) continue;
     words.push({ word, at });
@@ -164,11 +167,14 @@ export class SelfEcho {
     chunkId: number,
     text: string,
     durationMs: number,
-    options: { outsideText?: boolean } = {},
+    options: { outsideText?: boolean; alsoSaid?: string } = {},
   ): void {
     this.prune();
     this.pending.set(chunkId, {
       text,
+      ...(options.alsoSaid !== undefined && options.alsoSaid !== text
+        ? { alsoSaid: options.alsoSaid }
+        : {}),
       durationMs,
       sentAt: this.now(),
       ...(options.outsideText === true ? { outsideText: true as const } : {}),
@@ -201,7 +207,10 @@ export class SelfEcho {
     if (id === undefined && ack.chunkId === undefined && ack.text !== undefined) {
       const wanted = echoWords(ack.text).join(" ");
       for (const [pid, p] of this.pending) {
-        if (echoWords(p.text).join(" ") === wanted) {
+        if (
+          echoWords(p.text).join(" ") === wanted ||
+          (p.alsoSaid !== undefined && echoWords(p.alsoSaid).join(" ") === wanted)
+        ) {
           id = pid;
           break;
         }
@@ -215,6 +224,7 @@ export class SelfEcho {
       text: chunk.text,
       start: startedAt,
       durationMs: ack.durationMs ?? chunk.durationMs,
+      ...(chunk.alsoSaid !== undefined ? { alsoSaid: chunk.alsoSaid } : {}),
       ...(chunk.outsideText ? { outsideText: true as const } : {}),
     });
   }
@@ -254,11 +264,25 @@ export class SelfEcho {
     );
     if (!audible) return false;
 
-    const hers = this.segments
-      .flatMap(segmentWords)
-      .filter((w) => w.at >= speechStartAt - LOOKBACK_MS && w.at <= endAt)
-      .sort((a, b) => a.at - b.at)
-      .map((w) => w.word);
+    // Her words as shown, and (when a say-as respelled some) as the voice said them: each is
+    // judged alone, by the same rule, never mixed.
+    const wordLists = [(seg: Segment) => segmentWords(seg)];
+    if (this.segments.some((seg) => seg.alsoSaid !== undefined)) {
+      wordLists.push((seg) => segmentWords(seg, seg.alsoSaid ?? seg.text));
+    }
+    return wordLists.some((wordsOf) =>
+      this.matchesHers(
+        spoken,
+        this.segments
+          .flatMap(wordsOf)
+          .filter((w) => w.at >= speechStartAt - LOOKBACK_MS && w.at <= endAt)
+          .sort((a, b) => a.at - b.at)
+          .map((w) => w.word),
+      ),
+    );
+  }
+
+  private matchesHers(spoken: readonly string[], hers: readonly string[]): boolean {
     const need = Math.ceil(MATCH_SHARE * spoken.length);
     const stretch = Math.floor(STRETCH_FACTOR * spoken.length);
     // A longer stretch never matches fewer words, so the full-length window at each start covers

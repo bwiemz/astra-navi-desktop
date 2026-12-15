@@ -9,6 +9,7 @@ import {
 import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
+import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
 import type { ProsodyHints, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
 import {
@@ -118,11 +119,21 @@ export interface SpeakerAudioMeta {
   subtitleLanguage?: LanguageCode;
   /** Set when a `say` marked this text as outside text, so the echo check can tell. */
   outsideText?: true;
+  /**
+   * What the voice was really asked to say, when a taught say-as respelled `text` ("N S L" for
+   * "NSL"). Present only when it differs; `text` stays the display form.
+   */
+  sayText?: string;
 }
 
 export interface SpeakerOptions {
   backend: VoiceBackend;
   language: LanguageCode;
+  /**
+   * The words he taught, read at each sentence. A term with a say-as is respelled for the voice
+   * only; what is shown, recorded or reported keeps the term.
+   */
+  vocabulary?: () => readonly VocabularyEntry[];
   /**
    * Enable incremental first-clause flush mode so Clause 0 begins TTS synthesis at the first
    * natural pause while the LLM is still streaming (default `true`).
@@ -606,6 +617,8 @@ export class Speaker {
     samples: Float32Array;
     sampleRate: number;
     chunkText: string;
+    /** What the voice said when that is not `chunkText`; the mouth follows the sound. */
+    voiceText?: string;
     language: LanguageCode;
     cues?: ExpressiveCueFrame[];
     prosodyCues?: readonly ExpressiveCueFrame[];
@@ -634,7 +647,7 @@ export class Speaker {
         : extractExpressiveCues(params.samples, sampleRate);
     const rawVisemes = params.partialPcm
       ? audioToFormantVisemes(params.samples, sampleRate)
-      : textToVisemes(chunkText, rawDurationMs, language, {
+      : textToVisemes(params.voiceText ?? chunkText, rawDurationMs, language, {
           samples: params.samples,
           sampleRate,
           cues: baseCues,
@@ -679,6 +692,7 @@ export class Speaker {
       cues,
       chunkId,
       isStreamingChunk: params.isStreamingChunk,
+      ...(params.voiceText !== undefined ? { sayText: params.voiceText } : {}),
       ...(params.gainScale !== undefined ? { gainScale: params.gainScale } : {}),
       ...(params.speedScale !== undefined ? { speedScale: params.speedScale } : {}),
       ...(params.gestureHints && params.gestureHints.length > 0
@@ -769,6 +783,12 @@ export class Speaker {
             prosodyPlan.trailingPauseMs + Math.max(0, inlinePauseMs),
           );
 
+          // What the voice is asked to say: his taught say-as applied after any translation, in
+          // the language this sentence is spoken in. An untouched sentence takes the old path.
+          const entries = this.options.vocabulary?.() ?? [];
+          const voiceText =
+            entries.length > 0 ? sayAsFor(spokenText, entries, item.spokenLanguage) : spokenText;
+
           let subtitleEmitted = false;
           const emitSubtitleOnce = (): void => {
             if (subtitleEmitted) return;
@@ -789,7 +809,10 @@ export class Speaker {
           };
 
           const began = Date.now();
-          if (typeof this.options.backend.synthesizeStream === "function") {
+          if (
+            voiceText === spokenText &&
+            typeof this.options.backend.synthesizeStream === "function"
+          ) {
             let chunkCount = 0;
             let firstChunkReported = false;
             for await (const chunk of this.options.backend.synthesizeStream(
@@ -827,7 +850,8 @@ export class Speaker {
               chunkCount += 1;
             }
           } else {
-            const audio = await this.options.backend.synthesize(spokenText, item.spokenLanguage);
+            // A respelled sentence is made whole, so its display text and voice text stay paired.
+            const audio = await this.options.backend.synthesize(voiceText, item.spokenLanguage);
             const ms = Date.now() - began;
             if (generation !== this.generation) continue;
             this.options.onSynthesized?.(ms);
@@ -837,6 +861,7 @@ export class Speaker {
               samples: audio.samples,
               sampleRate: audio.sampleRate,
               chunkText: spokenText,
+              ...(voiceText !== spokenText ? { voiceText } : {}),
               language: item.spokenLanguage,
               prosodyCues: prosodyPlan.cues,
               gestureHints: prosodyPlan.gestureHints,

@@ -3058,6 +3058,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       getProsody: currentProsody,
       getCompanionState: deps.companionState,
       getUserVocalTone: () => lastUserVocalTone,
+      // Read at each sentence, so a word he just taught applies to the next one she says.
+      vocabulary: () => deps.config.value.voice.vocabulary,
       onAudio: (samples, sampleRate, meta) => {
         noteVoiceOk();
         // Cancel any pending activity/cold-KV filler timer & trigger 25 ms crossfade abort if a
@@ -3075,6 +3077,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (meta?.text) {
           selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId);
         }
+        // The voice may have said it another way ("N S L"): the microphone hears that form too.
+        if (meta?.sayText) {
+          selfEchoDetector.recordSpokenText(meta.sayText, nowMs(), meta.chunkId);
+        }
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.chunkId !== undefined && meta.text) {
           // A read-out's chunk stays marked as outside text, so speech over it can be told.
@@ -3082,7 +3088,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             meta.chunkId,
             meta.text,
             durationMs,
-            meta.outsideText ? { outsideText: true } : {},
+            {
+              ...(meta.outsideText ? { outsideText: true } : {}),
+              ...(meta.sayText ? { alsoSaid: meta.sayText } : {}),
+            },
           );
         }
         activeAec3RefRing?.push(samples, sampleRate);

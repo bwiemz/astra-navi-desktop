@@ -201,11 +201,16 @@ export class SelfEchoDetector {
   notePlaybackStarted(ack: SpokenPlaybackStart): void {
     if (ack.chunkId === undefined) return;
     this.playbackReported = true;
+    let found = false;
     for (let i = this.spokenHistory.length - 1; i >= 0; i -= 1) {
       const entry = this.spokenHistory[i];
-      if (entry?.chunkId !== ack.chunkId) continue;
+      if (entry?.chunkId !== ack.chunkId) {
+        if (found) return;
+        continue;
+      }
       entry.played = { from: ack.startedAtMs, to: ack.startedAtMs + Math.max(0, ack.durationMs) };
-      return;
+      // A respelled chunk is recorded twice, side by side (as shown, as said): both are played.
+      found = true;
     }
   }
 

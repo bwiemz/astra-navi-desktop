@@ -167,8 +167,11 @@ const heardEvents = (v: Voice): Extract<VoiceEvent, { type: "heard" }>[] =>
 const stops = (v: Voice): number => v.events.filter((e) => e.type === "stop").length;
 
 /** Her chunk plays from T0 for 3 s; `outsideText` marks it as read-out of outside text. */
-function herChunkPlays(v: Voice, text: string, outsideText: boolean): void {
-  v.selfEcho.noteSent(1, text, 3_000, { outsideText });
+function herChunkPlays(v: Voice, text: string, outsideText: boolean, alsoSaid?: string): void {
+  v.selfEcho.noteSent(1, text, 3_000, {
+    outsideText,
+    ...(alsoSaid === undefined ? {} : { alsoSaid }),
+  });
   v.selfEcho.ack({ chunkId: 1, startedAtMs: T0, durationMs: 3_000 });
 }
 
@@ -276,6 +279,23 @@ describe("her own voice is never corrected, and echo checks ask about both forms
     v.say("tell me more about the second option", 20_000);
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
     expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("drops her own line heard back as the voice said it, when her chunk holds both texts", async () => {
+    const v = await voiceWith([nsl]);
+    herChunkPlays(v, "NSL is green", false, "N S L is green");
+    v.say("N S L is green", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("sends the voice-text words when her chunk holds only the display text (control)", async () => {
+    const v = await voiceWith([nsl]);
+    herChunkPlays(v, "NSL is green", false);
+    v.say("N S L is green", 500, 2_500);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("N S L is green");
   });
 
   it("sends the same words when the entry is not there (control)", async () => {

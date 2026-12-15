@@ -150,3 +150,18 @@ describe("a lexical echo counts only when his speech began while her matching au
     });
   });
 });
+
+describe("a respelled line is recorded under both forms and both are timed by the playback report", () => {
+  it("drops her voice text heard back while it plays, and keeps it after it ended", () => {
+    const detector = new SelfEchoDetector();
+    detector.recordSpokenText("NSL is green and the build is done", 900, 1);
+    detector.recordSpokenText("N S L is green and the build is done", 900, 1);
+    detector.notePlaybackState(true, 1000);
+    detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 1000, durationMs: 2000 });
+    detector.notePlaybackState(false, 3000);
+    const heard = "N S L is green and the build is done";
+
+    expect(detector.isSpokenEchoTranscript(heard, 3600, 2000).isSelfEcho).toBe(true);
+    expect(detector.isSpokenEchoTranscript(heard, 4600, 4000).isSelfEcho).toBe(false);
+  });
+});
