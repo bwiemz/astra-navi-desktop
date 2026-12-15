@@ -105,7 +105,8 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
       ? {}
       : {
           spatialBinder: {
-            capture: async () => ({ capturedAtMs: T0, stale: false }),
+            // handleUtterance judges freshness against the real clock, not the test's T0.
+            capture: async () => ({ capturedAtMs: Date.now(), stale: false }),
             formatForPrompt: () => rig.pointer,
           } as unknown as SpatialContextBinder,
         }),
@@ -146,9 +147,9 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
     events,
     opened,
     clock,
-    /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
     /** The listener hears his speech begin, as it does before each utterance. */
     speechStarts: () => listener.options.onSpeechStart?.(),
+    /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
     say: (text: string, startAt = 0, lastsMs = 600) => {
       clock.now = T0 + startAt + lastsMs;
       listener.options.onUtterance(text, 120, null, undefined, {
