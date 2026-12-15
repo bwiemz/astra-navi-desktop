@@ -143,10 +143,25 @@ describe("helpLevels", () => {
     expect(r.shape).toBe("guided");
   });
 
-  it("ceiling: attempt 2 is never quiet even when a step earned quiet", () => {
-    // attempt 2 with one done attempt: earned is at most hint anyway; the ceiling is hint
+  it("attempt 2 gives hint", () => {
+    // The ceiling never binds through helpLevels: a step cannot earn more than one
+    // level per done attempt, so earned is always at or above the ceiling's help.
     const r = helpLevels(lesson([att("done", "passed")]));
-    expect(Object.values(r.levels)).not.toContain("quiet");
+    expect(Object.values(r.levels)).toEqual(["hint", "hint"]);
+  });
+
+  it("help asked without show-again holds that step at hint on attempt 3", () => {
+    const r = helpLevels(
+      lesson([att("done", "passed", [], [], 100), att("done", "passed", ["a"], [], 200)]),
+    );
+    expect(r.attemptNumber).toBe(3);
+    expect(r.levels).toEqual({ a: "hint", b: "quiet" });
+    expect(r.shape).toBe("guided");
+  });
+
+  it("an attempt starting one ms after the edit is walked", () => {
+    const r = helpLevels(lesson([att("done", "passed", [], [], 151)], ["a", "b"], { a: 150 }));
+    expect(r.levels).toEqual({ a: "hint", b: "hint" });
   });
 
   it("ceiling at attempt 3 does not lift a full step", () => {
