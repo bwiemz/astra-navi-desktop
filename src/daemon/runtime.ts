@@ -790,6 +790,7 @@ export class AstraDaemon {
       getSemanticBridgeStack: () => this.semanticBridgeStack,
       getIdeBridgeServer: () => this.ideBridgeServer,
       getReach: () => this.reach,
+      isPointerTakenOver: () => this.pointerTakenOver,
       getBoard: () => this.board,
       getMissions: () => this.missions,
       getApprovalDesk: () => this.approvalDesk,

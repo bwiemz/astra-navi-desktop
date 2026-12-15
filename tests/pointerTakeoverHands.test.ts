@@ -19,13 +19,20 @@ import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { Hands } from "../src/core/hands.ts";
 import { createHandsTools } from "../src/core/handsTools.ts";
 import { MemoryStore } from "../src/core/memory.ts";
-import { TOOLS, worksHisDesktop } from "../src/core/permissions.ts";
+import type { MissionStep } from "../src/core/missionPlan.ts";
+import { stepFingerprint } from "../src/core/missionRules.ts";
+import { TOOLS, ToolSequenceGuard, worksHisDesktop } from "../src/core/permissions.ts";
+import type { Reach } from "../src/core/reach.ts";
 import { Recall } from "../src/core/recall.ts";
 import type { McpSemanticBridge } from "../src/core/semanticBridge.ts";
 import { HerStore } from "../src/core/store.ts";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
 import { createDaemonWorkflowStepExecutor } from "../src/core/workflowRunner.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
+import {
+  createAgencyMissionHandlers,
+  type AgencyMissionController,
+} from "../src/daemon/handlers/agencyMissionHandlers.ts";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
@@ -569,6 +576,132 @@ describe("her daemon holds his takeover", () => {
       });
       expect(res.ok).toBe(false);
       expect(JSON.stringify(res)).toContain("has taken the mouse and keyboard back");
+    },
+    testLimit(30_000),
+  );
+});
+
+/** A mission step that presses keys in his programs, already given his yes. */
+function approvedPressStep(): MissionStep {
+  const step: MissionStep = {
+    title: "Save the file",
+    where: "here",
+    whereName: "this PC",
+    kind: "operate",
+    command: 'operate press keys="ctrl+s"',
+    toolCall: { kind: "operate", tool: "press", args: { keys: "ctrl+s" } },
+    state: "running",
+    retries: 0,
+    tried: 0,
+    output: "",
+    approved: null,
+    finishedAt: null,
+  };
+  const print = stepFingerprint(step, []);
+  return { ...step, approved: { at: new Date().toISOString(), by: { from: "pc" }, print } };
+}
+
+/** Her mission steps, with her hands in programs switched on and a stand-in for his keyboard. */
+async function missionSteps(takenOver: { value: boolean }) {
+  const config = makeConfigStore();
+  await config.update({ hands: { ...config.value.hands, inPrograms: true } });
+  const keys = vi.fn(async () => undefined);
+  const reach = { hands: { keys } } as unknown as Reach;
+  const steps = createAgencyMissionHandlers({
+    config,
+    getWorkspaceDir: () => SCRIPTS,
+    getHomeDir: () => SCRIPTS,
+    getPrivateDirs: () => [],
+    getBrain: () => null,
+    getEngine: () => null,
+    getModelRouter: () => null,
+    getOfflineCoordinator: () => null,
+    getGameWatch: () => null,
+    getAntiCheatGuard: () => null,
+    getMcpHub: () => null,
+    getBackgroundBrowserHands: () => null,
+    getSemanticBridgeStack: () => null,
+    getIdeBridgeServer: () => null,
+    getReach: () => reach,
+    getBoard: () => null,
+    getMissions: () => null,
+    getApprovalDesk: () => null,
+    getMissionInbox: () => null,
+    getGuidedCoach: () => null,
+    getTacticalOfficer: () => null,
+    getTacticalOfficerStatus: () => ({}) as never,
+    syncTacticalOfficerFromConfig: async () => ({}) as never,
+    getWindowsAgentPlatform: () => null,
+    getWindowsAgentPlatformStatus: () => ({}) as never,
+    syncWindowsAgentPlatformFromConfig: async () => ({}) as never,
+    getIpcServer: () => null,
+    deferRemoteMcpWhileOffline: async () => undefined,
+    sendChat: async () => ({ reply: "" }),
+    sequenceGuard: new ToolSequenceGuard(),
+    syncingRecoveryIds: new Set(),
+    isPointerTakenOver: () => takenOver.value,
+  });
+  return { steps, keys };
+}
+
+describe("her missions, while he has the mouse", () => {
+  it("a step that would press his keys is refused before he is asked, and is asked about once he lets go", async () => {
+    const takenOver = { value: true };
+    const { steps } = await missionSteps(takenOver);
+
+    const held = await steps.judgeHybridMissionStep(approvedPressStep());
+    expect(held.decision).toBe("refuse");
+    expect(JSON.stringify(held)).toContain("taken the mouse and keyboard back");
+
+    takenOver.value = false;
+    expect((await steps.judgeHybridMissionStep(approvedPressStep())).decision).toBe("ask");
+  });
+
+  it("a mission already running when he takes the mouse does not press his keys, even with his yes", async () => {
+    const takenOver = { value: true };
+    const { steps, keys } = await missionSteps(takenOver);
+
+    const held = await steps.runHybridMissionStep(
+      approvedPressStep(),
+      new AbortController().signal,
+    );
+    expect(held.ok).toBe(false);
+    expect(held.output).toContain("taken the mouse and keyboard back");
+    expect(keys).not.toHaveBeenCalled();
+
+    // Once he has let go, the same step with the same yes presses the keys.
+    takenOver.value = false;
+    const freed = await steps.runHybridMissionStep(
+      approvedPressStep(),
+      new AbortController().signal,
+    );
+    expect(freed.ok).toBe(true);
+    expect(keys).toHaveBeenCalledWith(["ctrl", "s"], 1, undefined);
+  });
+
+  it(
+    "her daemon's missions read the takeover her daemon holds",
+    async () => {
+      const { daemon, rpc } = await startDaemon();
+      const steps = (daemon as unknown as { agencyMission: AgencyMissionController }).agencyMission;
+      await rpc("pointerTakeover.set", { active: true });
+
+      const judged = await steps.judgeHybridMissionStep(approvedPressStep());
+      expect(judged.decision).toBe("refuse");
+      expect(JSON.stringify(judged)).toContain("taken the mouse and keyboard back");
+      const ran = await steps.runHybridMissionStep(
+        approvedPressStep(),
+        new AbortController().signal,
+      );
+      expect(ran.output).toContain("taken the mouse and keyboard back");
+
+      // Let go, the step goes on to its own reasons (this daemon has no hands to press with).
+      await rpc("pointerTakeover.set", { active: false });
+      const freed = await steps.runHybridMissionStep(
+        approvedPressStep(),
+        new AbortController().signal,
+      );
+      expect(freed.output).not.toContain("taken the mouse and keyboard back");
     },
     testLimit(30_000),
   );
