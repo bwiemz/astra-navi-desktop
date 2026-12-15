@@ -554,7 +554,7 @@ async function until(cond: () => Promise<boolean>, what: string): Promise<void> 
 
 type TryCall = { input: Parameters<typeof runTry>[0]; deps: Parameters<typeof runTry>[1] };
 
-function harness(r: Repo) {
+function harness(r: Repo, extra: Partial<CodeFixDeps> = {}) {
   const dataDir = join(r.root, "data");
   mkdirSync(dataDir, { recursive: true });
   const file = join(dataDir, "codeFixes.jsonl");
@@ -565,14 +565,33 @@ function harness(r: Repo) {
   const script: TryOutcome[] = [];
   /** Record kinds whose write fails, as a full disk would make it. */
   const failOn = new Set<string>();
+  /** Record kinds after whose write the service's next journal read waits for `release()`. */
+  const holdAfter = new Set<string>();
+  let hold: Promise<void> | null = null;
+  let release = (): void => undefined;
+  let holding = false;
   const deps: CodeFixDeps = {
     journal: {
       append: async (record) => {
         if (failOn.has(record.t)) throw new Error("disk full");
         await journal.append(record);
         events.push(record.t);
+        if (holdAfter.has(record.t)) {
+          hold = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
       },
-      jobs: () => journal.jobs(),
+      jobs: async () => {
+        const gate = hold;
+        if (gate !== null) {
+          hold = null;
+          holding = true;
+          await gate;
+          holding = false;
+        }
+        return journal.jobs();
+      },
     },
     env: {
       checkoutRoot: r.checkout,
@@ -597,6 +616,7 @@ function harness(r: Repo) {
     onChanged: () => undefined,
     onReady: () => undefined,
     onGaveUp: () => undefined,
+    ...extra,
   };
   const service = new CodeFixService(deps);
   services.push(service);
@@ -608,9 +628,40 @@ function harness(r: Repo) {
     runs,
     script,
     failOn,
+    holdAfter,
+    /** True while a held read is waiting. */
+    holding: () => holding,
+    release: () => {
+      release();
+    },
     /** The journal as a fresh process reads it. */
     onDisk: () => new CodeFixJournal(file).jobs(),
   };
+}
+
+type Harness = ReturnType<typeof harness>;
+
+/**
+ * Seeds a ready fix and moves his HEAD so his first OK re-makes it, then runs the replay with its
+ * `cf-ready` held: the fix is ready on disk while the try has not yet let go of the job. Returns
+ * the remade fix. The caller releases the hold.
+ */
+async function replayHeldAtReady(r: Repo, h: Harness): Promise<ReadyFix> {
+  const ready = makeReady(r.checkout);
+  await seed(h.file, "job1", ready);
+  await h.service.start();
+  put(r.checkout, "src/core/calc.ts", `${CALC}export const unit = 1;\n`);
+  commitAll(r.checkout, "his own work");
+  expect(await h.service.apply("job1", req(ready), CLEAN)).toMatchObject({ kind: "remake" });
+  const remade = makeReady(r.checkout, {
+    change: (c) => put(c, "src/core/calc.ts", `${FIXED}export const unit = 1;\n`),
+  });
+  h.holdAfter.add("cf-ready");
+  h.script.push({ kind: "passed", ready: remade });
+  await h.clock.advance(CHECK_MS);
+  await until(async () => h.holding(), "the replay held after its ready write");
+  expect((await h.onDisk())[0]?.state).toBe("ready");
+  return remade;
 }
 
 describe("the service's apply and undo", () => {
@@ -789,6 +840,62 @@ describe("the service's apply and undo", () => {
       expect(readFileSync(join(r.checkout, "src/core/calc.ts"), "utf8")).toBe(
         `${FIXED}export const unit = 1;\n`,
       );
+    },
+    testLimit(30_000),
+  );
+
+  it.skipIf(!onLinux)(
+    "his OK on a fix whose try has not yet let go of it waits for the try, then applies",
+    async () => {
+      const r = makeRepo();
+      const h = harness(r);
+      const remade = await replayHeldAtReady(r, h);
+      try {
+        const answer = h.service.apply("job1", req(remade), CLEAN);
+        // While the try holds the job, his OK waits: it is not refused "working on it".
+        const early = await Promise.race([
+          answer,
+          new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 100)),
+        ]);
+        expect(early).toBe("waiting");
+        h.release();
+        expect(await answer).toMatchObject({ kind: "applied", branch: "astra/fix-job1" });
+      } finally {
+        h.release();
+      }
+      expect(readFileSync(join(r.checkout, "src/core/calc.ts"), "utf8")).toBe(
+        `${FIXED}export const unit = 1;\n`,
+      );
+      expect((await h.onDisk())[0]?.state).toBe("applied");
+    },
+    testLimit(30_000),
+  );
+
+  it.skipIf(!onLinux)(
+    "his OK is still refused as 'working on it' when the try does not let go of the fix in time",
+    async () => {
+      const r = makeRepo();
+      let announced = 0;
+      const h = harness(r, {
+        letGoMs: 200,
+        onReady: () => {
+          announced += 1;
+        },
+      });
+      const remade = await replayHeldAtReady(r, h);
+      const before = snapshot(r.checkout);
+      try {
+        expect(await h.service.apply("job1", req(remade), CLEAN)).toEqual({
+          kind: "refused",
+          reason: "She is working on this fix right now.",
+        });
+        expect(snapshot(r.checkout)).toBe(before);
+      } finally {
+        h.release();
+      }
+      // The try lets go in the same turn as it tells of the fix; after that, the same OK applies.
+      await until(async () => announced === 1, "the replay's fix told");
+      expect(await h.service.apply("job1", req(remade), CLEAN)).toMatchObject({ kind: "applied" });
     },
     testLimit(30_000),
   );

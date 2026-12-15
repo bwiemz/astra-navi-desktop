@@ -64,6 +64,11 @@ const NOT_READY = "This fix is not waiting for your OK any more.";
 const NOT_APPLIED = "There is no applied fix here to undo.";
 const SERVICE_STOPPED = "Her code fixes have stopped, so she won't change your folder now.";
 const TRY_RUNNING = "She is working on this fix right now.";
+/**
+ * How long his OK on a ready fix waits for the try that made it to let go of the job. That try
+ * writes `cf-ready` and then still reads the journal back before it lets go; its own work is done.
+ */
+const LET_GO_MS = 10_000;
 const NO_NEW_BASE =
   "Your folder has moved on, but she could not read where it is now, so she didn't change anything.";
 
@@ -91,6 +96,7 @@ export type CodeFixDeps = {
    */
   notRunning?: (job: CodeFixJob) => boolean;
   /** Test seams. */
+  letGoMs?: number;
   runTry?: typeof realRunTry;
   startBrain?: (candidate: FixBrainCandidate) => Promise<FixBrain>;
   loadTs?: (checkoutRoot: string) => TsApi | null;
@@ -121,6 +127,24 @@ function newJobId(now: number): string {
 
 function isPending(job: CodeFixJob): boolean {
   return job.state === "queued" || job.state === "working";
+}
+
+/**
+ * True once `done` settles, false if `ms` pass first. Real time, not the repair clock: what it
+ * waits on is file I/O, which no clock schedules.
+ */
+async function settlesWithin(done: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(false);
+    }, ms);
+  });
+  try {
+    return await Promise.race([done.then(() => true as const), late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class CodeFixService {
@@ -324,10 +348,23 @@ export class CodeFixService {
 
   private async applyJob(id: string, req: ApplyRequest, pc: PcState): Promise<ApplyResult> {
     if (this.stopped) return { kind: "refused", reason: SERVICE_STOPPED };
-    const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+    let job = (await this.deps.journal.jobs()).find((j) => j.id === id);
     if (job?.state !== "ready" || job.ready === null) return { kind: "refused", reason: NOT_READY };
-    // A ready job has no try running; this holds even if that ever changes.
-    if (this.running?.jobId === id) return { kind: "refused", reason: TRY_RUNNING };
+    // The try that made the fix writes it ready before it lets go of the job, and his OK can land
+    // in between, on the card it just showed. That try's records are all written: wait it out.
+    const run = this.running;
+    if (run?.jobId === id) {
+      if (!(await settlesWithin(run.done, this.deps.letGoMs ?? LET_GO_MS))) {
+        return { kind: "refused", reason: TRY_RUNNING };
+      }
+      if (this.stopped) return { kind: "refused", reason: SERVICE_STOPPED };
+      job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+      if (job?.state !== "ready" || job.ready === null) {
+        return { kind: "refused", reason: NOT_READY };
+      }
+      // A ready job is never picked for a try, so none can have started since; refuse if one has.
+      if (this.running?.jobId === id) return { kind: "refused", reason: TRY_RUNNING };
+    }
     const refusal = applyRefusal(req, pc, job.ready);
     if (refusal !== null) return { kind: "refused", reason: refusal };
     const { deps } = this;
