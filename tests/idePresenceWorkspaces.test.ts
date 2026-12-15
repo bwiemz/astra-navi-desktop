@@ -18,7 +18,11 @@ import { ConfigStore } from "../src/core/config.ts";
 import type { DesktopLayout } from "../src/core/desktop.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
-import { IdeBridgeServer, type RemoteWorkspaceMapping } from "../src/core/ideBridge.ts";
+import {
+  canonicalizeEachOnce,
+  IdeBridgeServer,
+  type RemoteWorkspaceMapping,
+} from "../src/core/ideBridge.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
@@ -207,12 +211,16 @@ describe("listPresenceClients: what each IDE has open, for her presence only", (
     await mkdir(real);
     const link = join(dir, "link-to-real");
     await symlink(real, link);
+    // A link to the root resolves to the root, which would match every path.
+    const toRoot = join(dir, "link-to-root");
+    await symlink("/", toRoot);
     const file = join(dir, "a-file.txt");
     await writeFile(file, "x");
     const bridge = await startBridge(dir);
 
     await connectIde(dir, [
       "/",
+      toRoot,
       "relative/proj",
       join(dir, "missing"),
       file,
@@ -248,10 +256,13 @@ describe("listPresenceClients: what each IDE has open, for her presence only", (
 
   it("maps a remote folder through his own remote map to its local copy", async () => {
     const dir = await tempDir("astra-ide-presence-remote-");
+    const own = join(dir, "her-workspace");
     const mirror = join(dir, "mirror");
+    await mkdir(own);
     await mkdir(join(mirror, "proj"), { recursive: true });
     const bridge = await startBridge(dir, {
-      allowedWorkspaces: [join(dir)],
+      // As in the app: her own folder is the only allowed root, and the mirror is outside it.
+      allowedWorkspaces: [own],
       remoteWorkspaceMap: [
         { remoteAuthority: "ssh-remote+box", remoteRoot: "/home/dev", localRoot: mirror },
       ],
@@ -267,6 +278,7 @@ describe("listPresenceClients: what each IDE has open, for her presence only", (
         [join(mirror, "proj")],
       ]),
     );
+    expect(bridge.listClients().map((c) => c.workspaces)).toEqual([[]]);
   });
 
   it("hands out copies: changing what it returned changes nothing inside", async () => {
@@ -281,6 +293,36 @@ describe("listPresenceClients: what each IDE has open, for her presence only", (
     (first?.workspaces as string[]).push("/somewhere/else");
 
     expect(bridge.listPresenceClients()[0]?.workspaces).toEqual([project]);
+  });
+});
+
+describe("canonicalizeEachOnce: one disk lookup per folder for both lists", () => {
+  it("answers a folder from its first lookup, even after the disk changed", async () => {
+    const dir = await tempDir("astra-ide-presence-once-");
+    const folder = join(dir, "proj");
+    await mkdir(folder);
+    const canonicalize = canonicalizeEachOnce();
+    expect(canonicalize(folder)).toBe(folder);
+    await rm(folder, { recursive: true });
+    // Looked up again it would throw: the answer comes from the first lookup.
+    expect(canonicalize(folder)).toBe(folder);
+    expect(() => canonicalizeEachOnce()(folder)).toThrow();
+  });
+
+  it("fails a folder again the way it failed first, without looking a second time", async () => {
+    const dir = await tempDir("astra-ide-presence-once-fail-");
+    const folder = join(dir, "later");
+    const canonicalize = canonicalizeEachOnce();
+    let first: unknown;
+    try {
+      canonicalize(folder);
+    } catch (error) {
+      first = error;
+    }
+    expect(first).toBeInstanceOf(Error);
+    await mkdir(folder);
+    expect(() => canonicalize(folder)).toThrow(first as Error);
+    expect(canonicalizeEachOnce()(folder)).toBe(folder);
   });
 });
 

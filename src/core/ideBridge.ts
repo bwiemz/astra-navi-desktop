@@ -608,6 +608,28 @@ export function canonicalizeWorkspaceDir(workspaceDir: string): string {
   return canon.path;
 }
 
+/**
+ * `canonicalizeWorkspaceDir` that looks each folder up on disk once: one message's folders feed
+ * both the allowed list and her presence list, and a slow network folder blocks the event loop.
+ * A folder that failed fails the same way again.
+ */
+export function canonicalizeEachOnce(): (dir: string) => string {
+  const seen = new Map<string, { canon: string } | { error: unknown }>();
+  return (dir) => {
+    let found = seen.get(dir);
+    if (!found) {
+      try {
+        found = { canon: canonicalizeWorkspaceDir(dir) };
+      } catch (error) {
+        found = { error };
+      }
+      seen.set(dir, found);
+    }
+    if ("error" in found) throw found.error;
+    return found.canon;
+  };
+}
+
 // ---------- Opt-In VS Code Remote-SSH / WSL Workspace URI Mapping (Fail-Closed) ----------
 
 const VSCODE_REMOTE_SCHEME_RE = /^vscode-remote:\/\//i;
@@ -4176,7 +4198,10 @@ export class IdeBridgeServer {
     }
   }
 
-  private sanitizeWorkspaceList(raw: unknown): string[] {
+  private sanitizeWorkspaceList(
+    raw: unknown,
+    canonicalize: (dir: string) => string = canonicalizeWorkspaceDir,
+  ): string[] {
     if (!Array.isArray(raw)) return [];
     const configured = this.getConfiguredAllowedWorkspaces();
     // When no allowedWorkspaces are configured and connected IDE workspaces are disabled (default),
@@ -4198,7 +4223,7 @@ export class IdeBridgeServer {
         : trimmedItem;
       if (!resolvedItem) continue;
       try {
-        const canon = canonicalizeWorkspaceDir(resolvedItem);
+        const canon = canonicalize(resolvedItem);
         // Whenever allowedWorkspaces is configured (non-empty), strictly intersect so a connected
         // IDE can NEVER widen the allowlist to `/` or `$HOME`.
         if (configured.length > 0 && !configured.some((root) => isPathInsideWorkspace(canon, root))) {
@@ -4219,7 +4244,10 @@ export class IdeBridgeServer {
    * `sanitizeWorkspaceList` it does not intersect with the allowed roots, so it must never feed
    * a permission: the worst a false entry can do is send her avatar to an IDE window.
    */
-  private presenceWorkspaceList(raw: unknown): string[] {
+  private presenceWorkspaceList(
+    raw: unknown,
+    canonicalize: (dir: string) => string = canonicalizeWorkspaceDir,
+  ): string[] {
     if (!Array.isArray(raw)) return [];
     const valid = new Set<string>();
     for (const item of raw) {
@@ -4231,7 +4259,7 @@ export class IdeBridgeServer {
         : trimmedItem;
       if (!localItem) continue;
       try {
-        const canon = canonicalizeWorkspaceDir(localItem);
+        const canon = canonicalize(localItem);
         if (parse(canon).root === canon) continue;
         valid.add(canon);
       } catch {
@@ -4376,8 +4404,9 @@ export class IdeBridgeServer {
         if (typeof params["protocolVersion"] === "number") {
           session.protocolVersion = params["protocolVersion"];
         }
-        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
-        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"]);
+        const canonicalize = canonicalizeEachOnce();
+        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"], canonicalize);
+        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"], canonicalize);
         session.capabilities.clear();
         if (Array.isArray(params["capabilities"])) {
           for (const cap of params["capabilities"]) {
@@ -4399,8 +4428,9 @@ export class IdeBridgeServer {
         break;
       }
       case "ide/workspacesChanged": {
-        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
-        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"]);
+        const canonicalize = canonicalizeEachOnce();
+        session.workspaces = this.sanitizeWorkspaceList(params["workspaces"], canonicalize);
+        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"], canonicalize);
         break;
       }
       case "ide/diagnosticsChanged":
