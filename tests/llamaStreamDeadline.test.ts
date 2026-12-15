@@ -573,11 +573,14 @@ type FakePromptOptions = {
 
 /**
  * One turn of her brain on a stand-in engine whose prompt is `prompt`; what she emitted. `at`, if
- * given, gets the clock's time of each event, in step with them.
+ * given, gets the clock's time of each event, in step with them; `traced` gets how many events
+ * there were when the reply's record was made, after the checks that read it and before the
+ * turn is over.
  */
 async function brainTurn(
   prompt: (text: string, options: FakePromptOptions) => Promise<string>,
   at?: number[],
+  traced?: (eventsSoFar: number) => void,
 ): Promise<BrainEvent[]> {
   const dir = await mkdtemp(join(tmpdir(), "astra-stream-deadline-brain-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -620,6 +623,7 @@ async function brainTurn(
       events.push(event);
       at?.push(Date.now());
     },
+    ...(traced ? { onTrace: () => traced(events.length) } : {}),
   });
   try {
     expect(brain.send("what is two plus three?")).toBe(true);
@@ -698,16 +702,24 @@ describe("her brain during a long read", () => {
   });
 
   it("ends the wait for a reply with no words once the read is over", async () => {
-    const events = await brainTurn((_text, options) => {
-      read(options, 0, 0);
-      read(options, 8_000, 51_400);
-      return Promise.resolve("");
-    });
+    let tracedAt = -1;
+    const events = await brainTurn(
+      (_text, options) => {
+        read(options, 0, 0);
+        read(options, 8_000, 51_400);
+        return Promise.resolve("");
+      },
+      undefined,
+      (eventsSoFar) => {
+        tracedAt = eventsSoFar;
+      },
+    );
     const waits = events.filter((event) => event.type === "waiting");
     expect(waits.at(-1)).toEqual({ type: "waiting", label: null, progress: null });
-    // Before the turn is over, not left to whatever ends it.
-    expect(events.at(-1)?.type).toBe("status");
-    expect(events.at(-2)).toEqual({ type: "waiting", label: null, progress: null });
+    // Before the checks that read the reply (one may ask her brain again), not at the turn's end.
+    const over = events.findIndex((event) => event.type === "waiting" && event.label === null);
+    expect(tracedAt).toBeGreaterThan(-1);
+    expect(over).toBeLessThan(tracedAt);
   });
 
   it("ends the wait when the read fails, before the error is shown", async () => {
