@@ -1946,14 +1946,25 @@ describe("P0-4 Scheduled Overnight SDFT HuggingFace Base Model & GGUF Conversion
         });
         seedCleanTraces(schedDaemon);
 
-        // RPC with .gguf as baseModelDir MUST fail closed even with trainerExec!
-        const rpcBadBase = (await rpc(schedDaemon, "sdft.runOvernight", {
+        // The RPC takes no paths at all: a caller naming one is refused before any work.
+        const rpcWithPaths = (await rpc(schedDaemon, "sdft.runOvernight", {
           baseModelDir: evalGguf,
           trainRootDir: trainRoot,
-        })) as { ranTrainer: boolean; promotionStatus?: string; detail: string };
-        expect(rpcBadBase.ranTrainer).toBe(false);
-        expect(rpcBadBase.promotionStatus).toBe("rejected");
-        expect(rpcBadBase.detail).toMatch(/GGUF|safetensors/i);
+        })) as { attempted: boolean; ranTrainer: boolean; detail: string };
+        expect(rpcWithPaths.attempted).toBe(false);
+        expect(rpcWithPaths.ranTrainer).toBe(false);
+        expect(rpcWithPaths.detail).toMatch(/takes no paths \(trainRootDir, baseModelDir\)/);
+        expect(capturedArgs).toEqual([]);
+
+        // A .gguf as baseModelDir MUST fail closed even with trainerExec!
+        const badBaseWithExec = await schedDaemon.getEvolutionSdft().runOvernightSdftJob({
+          baseModelDir: evalGguf,
+          trainRootDir: trainRoot,
+        });
+        expect(badBaseWithExec.ranTrainer).toBe(false);
+        expect(badBaseWithExec.promotionStatus).toBe("rejected");
+        expect(badBaseWithExec.detail).toMatch(/GGUF|safetensors/i);
+        expect(capturedArgs).toEqual([]);
 
         // 0-byte converted GGUF MUST fail closed and wipe scratch runDir!
         writeEmptyAdapter = true;
