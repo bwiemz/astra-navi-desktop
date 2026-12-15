@@ -1,0 +1,103 @@
+import { describe, expect, it } from "vitest";
+import { errorSignature, formatDuration, storyLine, whenWords } from "../src/core/stories.ts";
+
+const NOW = new Date("2026-12-16T12:00:00Z");
+
+describe("errorSignature", () => {
+  it("same error at another line has the same signature", () => {
+    const a = errorSignature({ file: "Inv.cpp", text: "C2065 'Foo': undeclared identifier (142)" });
+    const b = errorSignature({ file: "Inv.cpp", text: "C2065 'Foo': undeclared identifier (9)" });
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
+  });
+
+  it("same error under another absolute path has the same signature", () => {
+    const a = errorSignature({
+      file: "C:\\One\\Source\\Inv.cpp",
+      text: "cannot open C:\\One\\Source\\Inv.h",
+    });
+    const b = errorSignature({
+      file: "D:/Two/Source/Inv.cpp",
+      text: "cannot open D:/Two/Source/Inv.h",
+    });
+    expect(a).toBe(b);
+  });
+
+  it("run numbers in the message don't change the signature", () => {
+    const a = errorSignature({ file: "a.cpp", text: "build 12 failed after 340 ms" });
+    const b = errorSignature({ file: "a.cpp", text: "build 13 failed after 91 ms" });
+    expect(a).toBe(b);
+  });
+
+  it("TS2304 'Foo' and 'Bar' in the same file differ", () => {
+    const a = errorSignature({ file: "a.ts", text: "TS2304 Cannot find name 'Foo'" });
+    const b = errorSignature({ file: "a.ts", text: "TS2304 Cannot find name 'Bar'" });
+    expect(a).not.toBe(b);
+  });
+
+  it("same message in another file differs", () => {
+    const a = errorSignature({ file: "a.cpp", text: "C2065 'Foo': undeclared identifier" });
+    const b = errorSignature({ file: "b.cpp", text: "C2065 'Foo': undeclared identifier" });
+    expect(a).not.toBe(b);
+  });
+
+  it("uses item.code when the text has none", () => {
+    const sig = errorSignature({
+      code: "C2065",
+      file: "Inventory.cpp",
+      text: "'FInventorySlot': undeclared identifier",
+    });
+    expect(sig?.startsWith("C2065|inventory.cpp|")).toBe(true);
+  });
+
+  it("signature without code keeps quoted identifiers", () => {
+    const sig = errorSignature({ file: "a.cpp", text: "no member named 'Bar' in `Baz`" });
+    expect(sig).toContain("'bar'".replaceAll("'", "")); // lower-cased identifier kept
+    expect(sig).toContain("baz");
+    expect(sig?.startsWith("|a.cpp|")).toBe(true);
+  });
+
+  it("all-empty item gives null", () => {
+    expect(errorSignature({ text: "" })).toBeNull();
+    expect(errorSignature({ text: "  42  " })).toBeNull();
+  });
+});
+
+describe("the callback line", () => {
+  const base = {
+    savedAt: "2026-12-15T12:00:00Z",
+    evidence: { branch: "feat/ui" },
+    hard: { redForMs: 40 * 60_000 },
+  };
+
+  it("line with fix words quotes them", () => {
+    expect(storyLine({ ...base, fix: "forward-declared X" }, NOW)).toBe(
+      `You've hit this before (Dec 15, feat/ui). What got it passing, in your words: "forward-declared X"`,
+    );
+  });
+
+  it("line without fix says it wasn't recorded and lists no steps", () => {
+    const line = storyLine({ ...base, fix: null }, NOW);
+    expect(line).toContain("What fixed it wasn't recorded.");
+    expect(line).toContain("it passed 40 minutes later");
+    expect(line).not.toMatch(/because|fixed by|switched/);
+  });
+});
+
+describe("formatDuration", () => {
+  it("rounds to whole minutes, hours or days", () => {
+    expect(formatDuration(10_000)).toBe("a minute");
+    expect(formatDuration(60_000)).toBe("1 minute");
+    expect(formatDuration(40 * 60_000)).toBe("40 minutes");
+    expect(formatDuration(60 * 60_000)).toBe("1 hour");
+    expect(formatDuration(2 * 3_600_000)).toBe("2 hours");
+    expect(formatDuration(24 * 3_600_000)).toBe("1 day");
+    expect(formatDuration(3 * 86_400_000)).toBe("3 days");
+  });
+});
+
+describe("whenWords", () => {
+  it("names the project and target", () => {
+    expect(whenWords("Resonant", "Editor")).toContain("Resonant");
+  });
+});

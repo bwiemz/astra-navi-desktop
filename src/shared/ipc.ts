@@ -269,11 +269,19 @@ export interface DetailItem {
   root?: string;
   /** Added by desktop main for the renderer. */
   jumpId?: string;
+  /** The compiler's own code (MSVC's `C2065`), which the build parser takes out of the text. */
+  code?: string;
+  /** The failure this item belonged to has since passed; it no longer counts as a held error. */
+  resolved?: true;
+  /** The story offer this card carries, when one was made. */
+  offerId?: string;
+  /** The saved story this card calls back, when one matched. */
+  storyId?: string;
 }
 
-/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one). */
+/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one) or resolved. */
 export function cardHoldsError(items: readonly DetailItem[]): boolean {
-  return items.some((item) => item.severity !== "warning");
+  return items.some((item) => item.severity !== "warning" && item.resolved !== true);
 }
 
 /** For each jump id asked about: the editor that would open it now, or null. */

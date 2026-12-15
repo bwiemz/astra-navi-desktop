@@ -53,6 +53,7 @@ export function detailFromUnrealError(e: UnrealBuildError, root?: string): Detai
   return {
     source: "build",
     ...(file ? { file } : {}),
+    ...(e.code ? { code: e.code } : {}),
     line: e.line,
     column: e.column,
     text: clean(e.message),

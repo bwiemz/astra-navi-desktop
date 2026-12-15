@@ -64,6 +64,10 @@ export function shownItem(item: DetailItem): DetailItem {
   if (item.line !== undefined) shown.line = item.line;
   if (item.column !== undefined) shown.column = item.column;
   if (item.severity !== undefined) shown.severity = item.severity;
+  if (item.code !== undefined) shown.code = item.code;
+  if (item.resolved !== undefined) shown.resolved = item.resolved;
+  if (item.offerId !== undefined) shown.offerId = item.offerId;
+  if (item.storyId !== undefined) shown.storyId = item.storyId;
   return shown;
 }
 

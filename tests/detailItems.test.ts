@@ -7,7 +7,7 @@ import {
 } from "../src/core/detailItems.ts";
 import type { IdeDiagnostic } from "../src/core/ideBridge.ts";
 import { parseUnrealBuildLog, type UnrealBuildError } from "../src/core/unrealBuildWatch.ts";
-import type { DetailItem } from "../src/shared/ipc.ts";
+import { cardHoldsError, type DetailItem } from "../src/shared/ipc.ts";
 
 function unrealError(over: Partial<UnrealBuildError> = {}): UnrealBuildError {
   return {
@@ -210,5 +210,16 @@ describe("detail items", () => {
 
   it("small lists pass through with nothing more", () => {
     expect(capDetail([])).toEqual({ items: [], more: 0 });
+  });
+
+  it("detailFromUnrealError copies the error code", () => {
+    expect(detailFromUnrealError(unrealError({ code: "C2065" })).code).toBe("C2065");
+    expect(detailFromUnrealError(unrealError())).not.toHaveProperty("code");
+  });
+
+  it("a card of resolved items holds no error", () => {
+    const item: DetailItem = { source: "build", text: "x", severity: "error", resolved: true };
+    expect(cardHoldsError([item])).toBe(false);
+    expect(cardHoldsError([item, { source: "build", text: "y", severity: "error" }])).toBe(true);
   });
 });
