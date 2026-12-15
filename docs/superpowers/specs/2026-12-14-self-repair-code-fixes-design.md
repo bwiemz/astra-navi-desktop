@@ -585,6 +585,24 @@ Rulings made during the build that change what this spec says, one line each:
   remote principal.
 - **The dreaming guard:** dreaming skips a tick while she is fixing her code. It is in
   `src/daemon/handlers/syncConnectorsHandlers.ts`.
+- **R57:** the brain child turns Qwen's thinking off. A Qwen3.5 model otherwise writes its whole grammar-bound answer
+  inside a thought, and the reply comes back empty.
+- **R58:** a failed try's feedback carries her own test and edits from that try. The temperature starts at 0 and
+  steps 0.2 warmer each counted try, up to 0.6, so a later try can give a different answer.
+- **C1:** her own approval path is fenced. The paths list adds `src/daemon/selfRepairCodeFix.ts`,
+  `src/core/ownCodeRoot.ts`, `src/renderer/src/mission-control/repairs.ts`, `src/main/codeFixRestart.ts` and
+  `src/core/a2aPolicyEngine.ts`. The declarations list adds `codeFixViewSchema`, `readCodeFixList` and
+  `codeFixCardView` in `src/main/missionControlIpc.ts`. The guarded words add `applyCodeFix`, `undoCodeFix` and
+  `restartAfterCodeFix`, and `hands_off` joins them for the voice hold (T3-97).
+- **I1:** a replay of a fix already made is not counted as a try, so it never uses up the job's tries.
+- **I2:** a crash that comes back while its fix is applied but not yet in use joins that job. It does not start a new
+  one, and her part 2 aside says the fix is waiting for her next start.
+- **I3:** a fix may not add a comment that turns a check off: `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`,
+  `eslint-disable`, an inline eslint rule setting, or `prettier-ignore`. A file may keep those it has.
+- **I4:** the host reads files from the sandbox only as plain files, never through a link and never from a pipe,
+  and no more than 8 MiB.
+- **R59:** `ASTRA_NAVI_NO_CODE_FIXES=1` turns code fixes off for one run. Part 2 keeps working.
+- **R61:** her brief marks the line that threw, and each try asks the brain with its own random seed.
 
 ## 11. Known limits
 
@@ -594,6 +612,8 @@ Rulings made during the build that change what this spec says, one line each:
 - **The 30 s git time limit on Apply's fast-forward** can leave a partly updated tree if git is killed mid-checkout.
 - **`inEffect` trusts a bundle's mtime** to tell whether the code she runs holds an applied fix.
 - **Linux only** (D11).
+- **Restart now builds into the live `out/` while she runs from it,** so a failed build can leave `out/`
+  half-replaced.
 - **Her small brains did not produce a fix in the live run** (2026-12-15, after R57 and R58). The bug was planted
   in a throwaway clone: `formatNumber` read `.length` of an undefined fraction for every whole number. Qwen3.5 4B and
   Qwen3.5 9B each had 10 tries, and the child answered valid JSON every time. Neither wrote a test that reproduced

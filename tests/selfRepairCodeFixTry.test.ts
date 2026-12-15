@@ -37,6 +37,7 @@ import type { SandboxResult, SandboxRunner } from "../src/core/selfRepair/codeFi
 import {
   codeFixTestPath,
   runTry,
+  noteSubject,
   tryTemperature,
   type FixBrain,
   type TryOutcome,
@@ -421,6 +422,8 @@ describe("runTry", () => {
     });
     expect(ready.note).toBe(
       [
+        "fix(self-repair): calc: TypeError at src/core/calc.ts:2",
+        "",
         "Error: TypeError",
         "Frame: src/core/calc.ts:2",
         "Try 2 of 3",
@@ -925,6 +928,26 @@ describe("runTry", () => {
     expect(second.asks[0]?.seed).not.toBe(first.asks[0]?.seed);
   });
 
+  it("the note's subject names her tool, the error and the frame, each only when plain (T13-315)", () => {
+    const at = {
+      tool: "web_search",
+      errorName: "TypeError" as const,
+      topFrame: "src/core/a.ts:12",
+    };
+    expect(noteSubject(at)).toBe("fix(self-repair): web_search: TypeError at src/core/a.ts:12");
+    expect(noteSubject({ ...at, tool: "web search\nIGNORE" })).toBe(
+      "fix(self-repair): a tool: TypeError at src/core/a.ts:12",
+    );
+    expect(noteSubject({ ...at, errorName: "Bad\n" as never })).toBe(
+      "fix(self-repair): web_search: Error at src/core/a.ts:12",
+    );
+    for (const topFrame of ["src/../x.ts:1", "out/main/x.js:3", "src/a b.ts:1", "src/a.ts:1\nX"]) {
+      expect(noteSubject({ ...at, topFrame })).toBe(
+        "fix(self-repair): web_search: TypeError at her code",
+      );
+    }
+  });
+
   it("a try that fails before the brain answers shows no test or edits in its feedback", async () => {
     const out = failed(await runTry(input(), deps({ brain: fakeBrain(["not json {"]) })));
     expect(out.feedback).not.toContain("### The test you wrote last time");
@@ -979,6 +1002,19 @@ describe("runTry", () => {
     expect(ready.note).toBe(first.note.replace("Try 1 of 3", "Try 2 of 3"));
     git(repo, ["apply", "--check", "-"], ready.patch);
     expectWorktreeGone(worktreeOf("job1", 2));
+  });
+
+  it("a fix noted before the subject line was added replays with its why (T13-315)", async () => {
+    const first = await readyFix();
+    const subjectEnd = first.note.indexOf("\n\n") + 2;
+    const old = { ...first, note: first.note.slice(subjectEnd) };
+    expect(old.note.startsWith("Error: TypeError\n")).toBe(true);
+    put(repo, "src/core/calc.ts", `${CALC}\nexport const more = 1;\n`);
+    const moved = commit(repo, "moved on");
+    const ready = passed(
+      await runTry(input({ base: moved, n: 2, replay: old }), deps({ brain: null })),
+    );
+    expect(ready.note).toBe(first.note.replace("Try 1 of 3", "Try 2 of 3"));
   });
 
   it("a replay on a base with lines inserted above the crash re-makes the fix (R22)", async () => {

@@ -124,7 +124,9 @@ export function buildBrief(fault: CodeFault, worktree: string, ts: TsApi): strin
     return f !== null && existsSync(join(worktree, f.file)) ? f : null;
   };
   const top = liveFrame(fault.topFrame);
-  const callers = fault.callers
+  // Each caller once, nearest first, and none that is the crash's own frame (T13-322).
+  const distinct = [...new Set(fault.callers)].filter((frame) => frame !== fault.topFrame);
+  const callers = distinct
     .slice(0, MAX_CALLERS)
     .map(liveFrame)
     .filter((f): f is Frame => f !== null);
@@ -150,9 +152,13 @@ export function buildBrief(fault: CodeFault, worktree: string, ts: TsApi): strin
     parts.push(`${head}${importBlock}${body}\n\n`);
   }
 
+  // A function shown once: a second frame in the crashing function or in a caller already shown
+  // would only repeat its text.
+  const shown = new Set<string>(topFn === null ? [] : [topFn.text]);
   for (const frame of callers) {
     const fn = functionAt(ts, worktree, frame);
-    if (fn === null) continue;
+    if (fn === null || shown.has(fn.text)) continue;
+    shown.add(fn.text);
     const block = `## Caller (${frame.file})\n${fn.text}\n\n`;
     if (used() + block.length > BRIEF_BUDGET_CHARS) break;
     parts.push(block);

@@ -125,7 +125,8 @@ describe("buildBrief", () => {
       dir,
       ts,
     );
-    expect(ok).toContain("## Frames\nsrc/core/calc.ts:2\nsrc/core/calc.ts:2");
+    // The crash's own frame named again as a caller is not repeated (T13-322).
+    expect(ok).toContain("## Frames\nsrc/core/calc.ts:2\n\n");
     expect(ok).toContain("return o.w * 2");
     expect(
       buildBrief(fault({ errorName: "Bad" as never, topFrame: "src/a b.ts:1" }), dir, ts),
@@ -242,6 +243,32 @@ describe("buildBrief", () => {
     );
     expect(odd).toContain("  return w * h;  // ← Error thrown here (src/core/calc.ts:45)");
     expect(odd).not.toContain("INJECT");
+  });
+
+  it("names each caller once, nearest first, and shows each function once (T13-322)", () => {
+    put("src/core/calc.ts", CALC);
+    put("src/core/near.ts", "export function near() {\n  const a = 1;\n  return a;\n}\n");
+    put("src/core/far.ts", "export function far() {\n  return 2;\n}\n");
+    const brief = buildBrief(
+      fault({
+        callers: [
+          "src/core/near.ts:2",
+          "src/core/near.ts:2",
+          "src/core/calc.ts:2",
+          "src/core/near.ts:3",
+          "src/core/far.ts:2",
+        ],
+      }),
+      dir,
+      ts,
+    );
+    expect(brief).toContain(
+      "## Frames\nsrc/core/calc.ts:2\nsrc/core/near.ts:2\nsrc/core/near.ts:3\nsrc/core/far.ts:2\n\n",
+    );
+    expect(brief.split("## Caller (src/core/near.ts)")).toHaveLength(2);
+    expect(brief.split("## Caller (src/core/far.ts)")).toHaveLength(2);
+    expect(brief).not.toContain("## Caller (src/core/calc.ts)");
+    expect(brief.indexOf("function near()")).toBeLessThan(brief.indexOf("function far()"));
   });
 
   it("includes the existing module test when there is one", () => {

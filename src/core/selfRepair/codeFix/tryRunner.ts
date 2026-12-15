@@ -28,6 +28,7 @@ import { applyEdit, checkEdits, type Edit } from "./fences.ts";
 import { addDetachedWorktree, removeWorktree, runGit, type GitResult } from "./git.ts";
 import { readSandboxFile, SANDBOX_SCRATCH_DIRS, type SandboxRunner } from "./sandbox.ts";
 import { newSwallowingCatches, type TsApi } from "./tsParser.ts";
+import { ERROR_NAMES } from "../signature.ts";
 import type { BaseStamp, CodeFault, CodeFixEnv, FixBrain, ReadyFix, TryStage } from "./types.ts";
 
 export type { FixBrain } from "./types.ts";
@@ -579,8 +580,29 @@ function touchedLines(diff: string): number[] {
   return lines;
 }
 
+/** The note's first line starts so; `whyOf` tells a note with this subject from one without. */
+const NOTE_SUBJECT_HEAD = "fix(self-repair): ";
+const KNOWN_ERRORS: ReadonlySet<string> = new Set(ERROR_NAMES);
+
+/**
+ * The note's subject, the fix commit's first line (T13-315): her tool, the error and the frame,
+ * each only when it has a plain shape, so no outside text reaches his history.
+ */
+export function noteSubject(fault: Pick<CodeFault, "tool" | "errorName" | "topFrame">): string {
+  const tool = /^[A-Za-z0-9_.-]{1,64}$/.test(fault.tool) ? fault.tool : "a tool";
+  const error = KNOWN_ERRORS.has(fault.errorName) ? fault.errorName : "Error";
+  const frame =
+    /^src\/[A-Za-z0-9_./-]{1,200}:\d{1,7}$/.test(fault.topFrame) &&
+    !fault.topFrame.split("/").includes("..")
+      ? fault.topFrame
+      : "her code";
+  return `${NOTE_SUBJECT_HEAD}${tool}: ${error} at ${frame}`;
+}
+
 function makeNote(input: TryInput, checks: readonly CheckName[], why: string): string {
   return [
+    noteSubject(input.fault),
+    "",
     `Error: ${oneLine(input.fault.errorName)}`,
     `Frame: ${oneLine(input.fault.topFrame)}`,
     `Try ${input.n} of ${input.limit}`,
@@ -590,9 +612,14 @@ function makeNote(input: TryInput, checks: readonly CheckName[], why: string): s
   ].join("\n");
 }
 
-/** The brain's `why` in a note `makeNote` made: everything after the first blank line. */
+/**
+ * The brain's `why` in a note `makeNote` made: everything after the blank line that ends the fixed
+ * lines. A note from before the subject line (T13-315) has no subject and one blank line less.
+ */
 function whyOf(note: string): string {
-  const at = note.indexOf("\n\n");
+  const fixedFrom = note.startsWith(NOTE_SUBJECT_HEAD) ? note.indexOf("\n\n") + 2 : 0;
+  if (fixedFrom === 1) return "";
+  const at = note.indexOf("\n\n", fixedFrom);
   return at === -1 ? "" : note.slice(at + 2);
 }
 
