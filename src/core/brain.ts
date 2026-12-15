@@ -629,6 +629,8 @@ interface QueuedMessage {
   audioTaint?: boolean;
   /** He may have been heard over her read-out: see `SendOptions.overReadOut`. */
   overReadOut?: boolean;
+  /** His words without the ones he taught: see `SendOptions.heardRaw`. Never in her prompt. */
+  heardRaw?: string;
   /** From a surface that draws the detail card: see `SendOptions.showsCards`. */
   showsCards?: boolean;
   /**
@@ -1108,6 +1110,18 @@ function keptForFollowUp(
     // The surface he used decides, for her second go at his message as for her first.
     ...(message.showsCards === true ? { showsCards: true } : {}),
   };
+}
+
+/**
+ * The words the checks that act without the model read: his raw words when the words he taught
+ * changed them, else the message text. On an audio-tainted turn the text is the quarantine
+ * wrapper, which those checks never match, and `heardRaw` is only for the record (R6).
+ */
+function wordsForRawChecks(
+  text: string,
+  options: Pick<SendOptions, "heardRaw" | "audioTaint">,
+): string {
+  return options.audioTaint === true || options.heardRaw === undefined ? text : options.heardRaw;
 }
 
 /** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
@@ -2282,6 +2296,7 @@ export class Brain {
       ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.overReadOut === true ? { overReadOut: true } : {}),
+      ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
       ...(options.showsCards === true ? { showsCards: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
       seq: (this.sent += 1),
@@ -2321,10 +2336,10 @@ export class Brain {
    */
   holdSettleFor(
     text: string,
-    options: Pick<SendOptions, "taskId"> = {},
+    options: Pick<SendOptions, "taskId" | "heardRaw" | "audioTaint"> = {},
   ): "released" | "edit" | null {
     if (!this.wordsHold?.isHeld() || isQueuedTurn(options)) return null;
-    const trimmed = text.trim();
+    const trimmed = wordsForRawChecks(text, options).trim();
     // Files he attached are part of what he means: they are never dropped as a release.
     if (carriesFiles(trimmed)) return "edit";
     // Her whole name, as the voice side reads "stop reading": "Astra Navi, keep going" counts.
@@ -5985,6 +6000,9 @@ export class Brain {
             kind: message.correction ? "again" : message.event ? "ship" : "user",
             away: this.turnAway,
             said: withoutSecrets(effectiveMessageText).slice(0, 4000),
+            ...(message.heardRaw !== undefined
+              ? { heardRaw: withoutSecrets(message.heardRaw).slice(0, 4000) }
+              : {}),
             spoken: message.spoken === true,
             brain: brainLabel,
             offered: this.offeredNow,
@@ -6996,9 +7014,9 @@ export class Brain {
       dryRun ||
       this.offerClock() - offer.endedAt > OFFER_LAPSE_MS ||
       // His words alone: cutting in on the offer line, or pointing as he says "do it", adds text.
-      !matchesCarryOn(ownerWordsOf(message.text), this.herName()) ||
+      !matchesCarryOn(ownerWordsOf(wordsForRawChecks(message.text, message)), this.herName()) ||
       // Files sent with it are for her to read: the job would go on without them.
-      carriesFiles(message.text)
+      carriesFiles(wordsForRawChecks(message.text, message))
     ) {
       return false;
     }

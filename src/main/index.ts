@@ -2040,6 +2040,7 @@ const voice = createVoiceController({
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
           ...(opts.overReadOut ? { overReadOut: true } : {}),
+          ...(opts.heardRaw !== undefined ? { heardRaw: opts.heardRaw } : {}),
           // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
           showsCards: true,
         },
