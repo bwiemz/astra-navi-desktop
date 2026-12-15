@@ -434,9 +434,12 @@ export interface RollbackOutcome {
 export const SKILL_EVOLUTION_LEDGER_SEALED_FILE = "skill-evolution-ledger.enc" as const;
 export const SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE = "skill-evolution-signing-key.enc" as const;
 
-/** Why synthesis starts paused when her saved ledger is there but cannot be read. */
-const LEDGER_UNREADABLE_PAUSE_REASON =
-  "The saved evolution ledger could not be read, so it was kept aside";
+/**
+ * Why synthesis starts paused when her saved ledger is there but cannot be read. A sealed
+ * ledger is moved aside at the next save; a plain one (her test rigs) is not.
+ */
+const LEDGER_UNREADABLE_PAUSE_REASON = "The saved evolution ledger could not be read";
+const LEDGER_KEPT_ASIDE_PAUSE_REASON = `${LEDGER_UNREADABLE_PAUSE_REASON}, so it was kept aside`;
 
 /**
  * Her skill-evolution signing key is there but does not hold a key. No new key is made over it,
@@ -532,8 +535,9 @@ export class SkillEvolutionAdmissionController {
     this.now = options.now ?? (() => new Date());
   }
 
-  get publicKeyPem(): string {
-    return this.keyPair.publicKeyPem;
+  /** Her public key, or null while her key file is refused: the unsaved fresh one is not hers. */
+  get publicKeyPem(): string | null {
+    return this.unreadableKey ? null : this.keyPair.publicKeyPem;
   }
 
   get isAutoSynthesisPaused(): boolean {
@@ -565,17 +569,19 @@ export class SkillEvolutionAdmissionController {
   status(): {
     autoSynthesisPaused: boolean;
     pauseReason: string | null;
-    keyId: string;
-    publicKeyFingerprintSha256: string;
+    keyId: string | null;
+    publicKeyFingerprintSha256: string | null;
     generationCount: number;
     activeSkills: number;
     recentEvents: readonly SkillAdmissionEvent[];
   } {
+    // While her key file is refused no key is shown: the unsaved fresh one is not hers.
+    const shownKey = this.unreadableKey ? null : this.keyPair;
     return {
       autoSynthesisPaused: this.autoSynthesisPaused,
       pauseReason: this.pauseReason,
-      keyId: this.keyPair.keyId,
-      publicKeyFingerprintSha256: this.keyPair.publicKeyFingerprintSha256,
+      keyId: shownKey?.keyId ?? null,
+      publicKeyFingerprintSha256: shownKey?.publicKeyFingerprintSha256 ?? null,
       generationCount: this.generations.length,
       activeSkills: this.store.list().filter((s) => s.status === "active").length,
       recentEvents: this.listEvents(20),
@@ -632,11 +638,15 @@ export class SkillEvolutionAdmissionController {
     }
     if (this.ledgerPath) {
       let text: string | null = null;
+      let unreadable = false;
       try {
         text = this.sealed ? await this.sealed.read() : await readFile(this.ledgerPath, "utf8");
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
           console.warn("[skillEvolution] could not load evolution ledger:", err);
+          // A sealed ledger that does not open is moved aside at the next save by its own
+          // document, so nothing more is marked here.
+          unreadable = true;
         }
       }
       if (text) {
@@ -654,12 +664,18 @@ export class SkillEvolutionAdmissionController {
           this.autoSynthesisPaused = parsed.autoSynthesisPaused === true;
           this.pauseReason = typeof parsed.pauseReason === "string" ? parsed.pauseReason : null;
         } else {
-          // A ledger she cannot read is kept aside, not written over, and never lifts a pause
-          // it may hold: synthesis starts paused until he resumes it.
+          // A sealed ledger she cannot read is kept aside, not written over.
           this.sealed?.keepAsideOnNextWrite();
-          this.autoSynthesisPaused = true;
-          this.pauseReason = LEDGER_UNREADABLE_PAUSE_REASON;
+          unreadable = true;
         }
+      }
+      if (unreadable) {
+        // A ledger she cannot read never lifts a pause it may hold: synthesis starts paused
+        // until he resumes it.
+        this.autoSynthesisPaused = true;
+        this.pauseReason = this.sealed
+          ? LEDGER_KEPT_ASIDE_PAUSE_REASON
+          : LEDGER_UNREADABLE_PAUSE_REASON;
       }
     }
     if (this.unreadableKey) throw this.unreadableKey;

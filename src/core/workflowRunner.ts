@@ -1877,15 +1877,15 @@ function stoppedReason(signal: AbortSignal): string {
 }
 
 /**
- * A stored signing key pair, or null when there is no key file. Text that is there but does not
- * hold a key throws `WorkflowSigningKeyUnreadableError` naming `fileName`: a new key is never
- * made over it.
+ * A stored signing key pair, or null when there is no key file or it is empty (there is nothing
+ * to lose). Text that is there but does not hold a key throws `WorkflowSigningKeyUnreadableError`
+ * naming `fileName`: a new key is never made over it.
  */
 function parseSigningKeyPair(
   text: string | null,
   fileName: string,
 ): { publicKeyPem: string; privateKeyPem: string } | null {
-  if (text === null) return null;
+  if (text === null || text === "") return null;
   let raw: { publicKeyPem?: unknown; privateKeyPem?: unknown } | null;
   try {
     raw = JSON.parse(text) as { publicKeyPem?: unknown; privateKeyPem?: unknown } | null;

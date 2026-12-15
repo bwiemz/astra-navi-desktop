@@ -171,6 +171,15 @@ describe("skill evolution signing key that won't parse", () => {
     },
   );
 
+  it("skill evolution key: a refused key shows no key as hers", async () => {
+    await put(SKILL_KEY, "{not json");
+    const controller = makeController(rig.enc, rig.dir);
+    await expect(controller.load()).rejects.toBeInstanceOf(SkillEvolutionKeyUnreadableError);
+    // The fresh key made when the controller was built was never saved: it is not hers.
+    expect(controller.status()).toMatchObject({ keyId: null, publicKeyFingerprintSha256: null });
+    expect(controller.publicKeyPem).toBeNull();
+  });
+
   it("skill evolution key: a ledger beside a refused key is still read, so its pause holds", async () => {
     await put(SKILL_KEY, "{not json");
     await put(LEDGER, ledgerText(1, true, "Canary regression (earlier)"));
@@ -252,7 +261,7 @@ describe("skill evolution ledger that won't parse", () => {
       const controller = makeController(rig.enc, rig.dir);
       await controller.load();
       expect(controller.isAutoSynthesisPaused).toBe(true);
-      expect(controller.currentPauseReason).toMatch(/could not be read/);
+      expect(controller.currentPauseReason).toMatch(/could not be read, so it was kept aside/);
 
       await controller.admit(unconfirmedRequest());
       expectKeptAsideOnce(rig.dir, LEDGER, original);
@@ -288,13 +297,50 @@ describe("skill evolution ledger that won't parse", () => {
     expectKeptAsideOnce(rig.dir, LEDGER, original);
   });
 
-  it("skill evolution ledger: a plain ledger that won't parse starts paused too", async () => {
+  it("skill evolution ledger: a ledger that won't open starts paused, and is kept aside at the next save", async () => {
+    await put(LEDGER, ledgerText(1, false, null));
+    const damaged = bytesOf(join(rig.dir, LEDGER));
+    damaged[damaged.length - 1] = (damaged[damaged.length - 1] ?? 0) ^ 0xff;
+    await writeFile(join(rig.dir, LEDGER), damaged);
+
+    const controller = makeController(rig.enc, rig.dir);
+    await controller.load();
+    expect(controller.isAutoSynthesisPaused).toBe(true);
+    expect(controller.currentPauseReason).toMatch(/could not be read, so it was kept aside/);
+
+    await controller.admit(unconfirmedRequest());
+    expectKeptAsideOnce(rig.dir, LEDGER, damaged);
+    expect(savedLedger().autoSynthesisPaused).toBe(true);
+    await controller.admit(unconfirmedRequest());
+    expectKeptAsideOnce(rig.dir, LEDGER, damaged);
+  });
+
+  it("skill evolution ledger: a missing ledger starts unpaused, as before", async () => {
+    const controller = makeController(rig.enc, rig.dir);
+    await controller.load();
+    expect(controller.isAutoSynthesisPaused).toBe(false);
+    expect(controller.currentPauseReason).toBeNull();
+  });
+
+  it("skill evolution ledger: a plain ledger that won't parse starts paused too, and is not said to be kept aside", async () => {
     const dir = join(rig.dir, "plain");
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, "skill-evolution-ledger.json"), "{not json");
     const controller = makeController(null, dir);
     await controller.load();
     expect(controller.isAutoSynthesisPaused).toBe(true);
+    expect(controller.currentPauseReason).toMatch(/could not be read/);
+    expect(controller.currentPauseReason).not.toMatch(/kept aside/);
+  });
+
+  it("skill evolution ledger: a plain ledger that cannot be read starts paused", async () => {
+    const dir = join(rig.dir, "plain");
+    // A folder where the ledger file should be: reading it fails, and not because it is missing.
+    await mkdir(join(dir, "skill-evolution-ledger.json"), { recursive: true });
+    const controller = makeController(null, dir);
+    await controller.load();
+    expect(controller.isAutoSynthesisPaused).toBe(true);
+    expect(controller.currentPauseReason).not.toMatch(/kept aside/);
   });
 
   it("skill evolution ledger: a ledger that parses is never set aside, and its pause reads as saved", async () => {
@@ -408,6 +454,14 @@ describe("workflow signing key that won't parse", () => {
     expect(bundle.signerPublicKeyPem).toBe(pair.publicKey);
     expect(bytesOf(join(rig.dir, WORKFLOW_KEY)).equals(original)).toBe(true);
     expect(asideCopies(rig.dir, WORKFLOW_KEY)).toEqual([]);
+  });
+
+  it("workflow key: an empty key file has nothing to lose, and a key is made as before", async () => {
+    await put(WORKFLOW_KEY, "");
+    const { runner, id } = await runnerWithWorkflow(rig.dir, rig.enc);
+    const bundle = JSON.parse(await runner.exportWorkflow(id)) as { signerPublicKeyPem: string };
+    const saved = JSON.parse(liveText(WORKFLOW_KEY)) as { publicKeyPem: string };
+    expect(saved.publicKeyPem).toBe(bundle.signerPublicKeyPem);
   });
 
   it("workflow key: with no key yet, one is made and saved as before", async () => {

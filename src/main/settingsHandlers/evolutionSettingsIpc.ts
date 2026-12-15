@@ -170,16 +170,16 @@ export function registerEvolutionSettingsIpc(deps: EvolutionSettingsIpcDeps): vo
           controller?: {
             autoSynthesisPaused: boolean;
             pauseReason: string | null;
-            keyId: string;
-            publicKeyFingerprintSha256: string;
+            keyId: string | null;
+            publicKeyFingerprintSha256: string | null;
             generationCount: number;
             activeSkills: number;
           } | null;
           status?: {
             autoSynthesisPaused: boolean;
             pauseReason: string | null;
-            keyId: string;
-            publicKeyFingerprintSha256: string;
+            keyId: string | null;
+            publicKeyFingerprintSha256: string | null;
             generationCount: number;
             activeSkills: number;
           } | null;
