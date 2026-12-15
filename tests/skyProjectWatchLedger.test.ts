@@ -1320,4 +1320,401 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     })) as { ok: boolean; watcherActive: boolean };
     expect(handsOffDiag.watcherActive).toBe(false);
   }, 60_000);
+
+  it("enforces all 4 P1-3 build-monitoring consistency guarantees via ordinary daemon diagnosis (no false all-clear on Editor green, no stale failure reopen, honest offline branch attribution, honest rejected/suppressed notification delivery)", async () => {
+    const rig = await makeRig("astra-p1-3-build-consistency-", tempDirs);
+    const projectDir = join(rig.workspace, "OrionGame");
+    const srcServerDir = join(projectDir, "Source", "OrionGame", "Server");
+    const logsDir = join(projectDir, "Saved", "Logs");
+    await mkdir(srcServerDir, { recursive: true });
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projectDir, ".git", "refs", "heads"), { recursive: true });
+    await mkdir(join(projectDir, ".git", "logs"), { recursive: true });
+
+    const headShaMain = "1111111111111111111111111111111111111111";
+    const headShaFeat = "2222222222222222222222222222222222222222";
+    await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(join(projectDir, ".git", "refs", "heads", "main"), `${headShaMain}\n`, "utf8");
+    await writeFile(
+      join(projectDir, ".git", "refs", "heads", "feature-broken"),
+      `${headShaFeat}\n`,
+      "utf8",
+    );
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Reflog: initially on feature-broken, switched to main at (nowSec - 30).
+    await writeFile(
+      join(projectDir, ".git", "logs", "HEAD"),
+      [
+        `${"0".repeat(40)} ${headShaFeat} Dev <dev@local> ${nowSec - 300} +0000\tcommit (initial): init`,
+        `${headShaFeat} ${headShaMain} Dev <dev@local> ${nowSec - 30} +0000\tcheckout: moving from feature-broken to main`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(join(projectDir, ".git", "HEAD"), nowSec - 30, nowSec - 30);
+
+    const uprojectPath = join(projectDir, "OrionGame.uproject");
+    const serverCpp = join(srcServerDir, "CombatAuthority.cpp");
+    await writeFile(uprojectPath, '{"FileVersion":3,"EngineAssociation":"5.5"}', "utf8");
+    await writeFile(
+      serverCpp,
+      Array.from({ length: 140 }, (_, i) => `// line ${i + 1}`).join("\n") + "\n",
+      "utf8",
+    );
+
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    const selected = (await rpc(daemon, "projectWatch.select", {
+      canonicalPath: uprojectPath,
+      branch: "main",
+      commitSha: headShaMain,
+      selectedTarget: "Server",
+    })) as ProjectWatchSelectResult;
+    expect(selected.ok).toBe(true);
+    const projectId = selected.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    // --- 3. Offline build failure written on `feature-broken` BEFORE checkout to `main` MUST NEVER be attributed to `main`! ---
+    const offlinePreSwitchLog = join(logsDir, "UBT-Server-Offline.log");
+    await writeFile(
+      offlinePreSwitchLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:88:4: error: use of undeclared identifier 'OldBranchSymbol'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(offlinePreSwitchLog, nowSec - 120, nowSec - 120);
+
+    const offlineDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: offlinePreSwitchLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      status: string;
+      branch: string | null;
+      currentHeadBranch: string | null;
+      branchAttribution: string;
+      branchMismatched: boolean;
+      reason?: string;
+      summary: string;
+      notificationDeliveryStatus: string;
+      delivered: boolean;
+      ledgerResult: ProjectWatchRecordBuildResult | null;
+    };
+    expect(offlineDiag.ok).toBe(false);
+    expect(offlineDiag.status).toBe("unknown");
+    expect(offlineDiag.branch).toBe("feature-broken");
+    expect(offlineDiag.currentHeadBranch).toBe("main");
+    expect(offlineDiag.branchAttribution).toBe("git_reflog");
+    expect(offlineDiag.branchMismatched).toBe(true);
+    expect(offlineDiag.reason).toBe("historical_branch_mismatch");
+    expect(offlineDiag.summary).toContain("feature-broken");
+    expect(offlineDiag.summary).toMatch(/not attributed to current branch "main"/i);
+    expect(offlineDiag.ledgerResult?.accepted).toBe(false);
+    expect(offlineDiag.ledgerResult?.reason).toBe("branch_mismatch");
+    expect(offlineDiag.notificationDeliveryStatus).toBe("suppressed");
+    expect(offlineDiag.delivered).toBe(false);
+
+    // Verify `main` target state in ProjectWatchLedger was NOT polluted by the offline `feature-broken` failure!
+    const afterOffline = (await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    expect(afterOffline.projects.find((p) => p.projectId === projectId)?.targets["Server"]).toBeUndefined();
+
+    // Also verify log-header metadata (`Branch: release/old-netcode`) overrides HEAD and refuses misattribution!
+    const metaLog = join(logsDir, "UBT-Server-Meta.log");
+    await writeFile(
+      metaLog,
+      [
+        "Git Branch: release/old-netcode",
+        "Building OrionGameServer...",
+        `${serverCpp}:72:2: error: use of undeclared identifier 'ReleaseFlag'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(metaLog, nowSec - 5, nowSec - 5);
+    const metaDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: metaLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      branch: string | null;
+      branchAttribution: string;
+      branchMismatched: boolean;
+      reason?: string;
+    };
+    expect(metaDiag.ok).toBe(false);
+    expect(metaDiag.branch).toBe("release/old-netcode");
+    expect(metaDiag.branchAttribution).toBe("log_metadata");
+    expect(metaDiag.branchMismatched).toBe(true);
+    expect(metaDiag.reason).toBe("historical_branch_mismatch");
+
+    // --- 1. Editor success NEVER announces all-clear while Server remains broken! ---
+    const serverFailLog = join(logsDir, "UBT-Server.log");
+    await writeFile(
+      serverFailLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:128:9: error: use of undeclared identifier 'LagCompMs'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(serverFailLog, nowSec + 10, nowSec + 10);
+
+    const serverRedDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: serverFailLog,
+      buildRevision: 10,
+      watchNext: true,
+      pollIntervalMs: 60_000,
+    });
+    expect(serverRedDiag.ok).toBe(true);
+    expect(serverRedDiag.status).toBe("red");
+    expect(serverRedDiag.branch).toBe("main");
+    expect(serverRedDiag.branchAttribution).toBe("current_head");
+
+    // Editor succeeds while Server is still failed -> BOTH watcher AND direct `unreal.diagnose` MUST suppress all-clear!
+    const editorGreenLog = join(logsDir, "UBT-Editor.log");
+    await writeFile(
+      editorGreenLog,
+      [
+        "Building OrionGameEditor...",
+        "Building 2 actions with 16 processes...",
+        "Result: Succeeded",
+        "Total execution time: 1.50 seconds",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(editorGreenLog, nowSec + 20, nowSec + 20);
+
+    const checkEditor = (await rpc(daemon, "buildWatch.checkNow", {})) as {
+      ok: boolean;
+      events: Array<{
+        targetName: string | null;
+        status: string;
+        allClearSuppressed: boolean;
+        summary: string | null;
+        unresolvedSiblingFailures: Array<{ targetName: string; fileLine: string | null }>;
+      }>;
+    };
+    expect(checkEditor.events).toHaveLength(1);
+    expect(checkEditor.events[0]?.targetName).toBe("Editor");
+    expect(checkEditor.events[0]?.allClearSuppressed).toBe(true);
+    expect(checkEditor.events[0]?.summary).toMatch(/Editor succeeded; Server still failing at .*CombatAuthority\.cpp:128/i);
+    expect(checkEditor.events[0]?.summary).not.toMatch(/succeeded cleanly|all clear/i);
+    expect(checkEditor.events[0]?.unresolvedSiblingFailures[0]?.targetName).toBe("Server");
+    expect(checkEditor.events[0]?.unresolvedSiblingFailures[0]?.fileLine).toContain("CombatAuthority.cpp:128");
+
+    const editorDirectDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: editorGreenLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      status: string;
+      allClearSuppressed: boolean;
+      summary: string;
+      unresolvedSiblingFailures: Array<{ targetName: string; fileLine: string | null }>;
+    };
+    expect(editorDirectDiag.allClearSuppressed).toBe(true);
+    expect(editorDirectDiag.summary).toMatch(/Editor succeeded; Server still failing at .*CombatAuthority\.cpp:128/i);
+    expect(editorDirectDiag.summary).not.toMatch(/succeeded cleanly/i);
+    // MissionInbox MUST NOT claim the project build is completed/green while Server is broken!
+    const inboxTask = daemon
+      .getMissionInbox()
+      ?.snapshot()
+      .items.find((i) => i.taskId === "unreal-build:OrionGame");
+    expect(inboxTask?.status).toBe("failed");
+    expect(inboxTask?.progress).toMatch(/Editor succeeded; Server still failing/i);
+
+    // --- 2. Older failure NEVER reopens a newer successful build! ---
+    const serverGreenLog = join(logsDir, "UBT-Server-Green.log");
+    await writeFile(
+      serverGreenLog,
+      [
+        "Building OrionGameServer...",
+        "Result: Succeeded",
+        "Total execution time: 1.10 seconds",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(serverGreenLog, nowSec + 40, nowSec + 40);
+
+    const serverGreenDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: serverGreenLog,
+      buildRevision: 20,
+      watchNext: false,
+    })) as { ok: boolean; status: string; allClearSuppressed: boolean };
+    expect(serverGreenDiag.ok).toBe(true);
+    expect(serverGreenDiag.status).toBe("green");
+    expect(serverGreenDiag.allClearSuppressed).toBe(false);
+
+    // Late/older failed Server log (older mtime nowSec+10 < nowSec+40) via ordinary daemon diagnosis MUST be rejected!
+    const lateOldTsDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: serverFailLog,
+      watchNext: false,
+    })) as {
+      ok: boolean;
+      status: string;
+      staleRejected: boolean;
+      reason?: string;
+      ledgerResult: ProjectWatchRecordBuildResult | null;
+    };
+    expect(lateOldTsDiag.ok).toBe(false);
+    expect(lateOldTsDiag.status).toBe("unknown");
+    expect(lateOldTsDiag.staleRejected).toBe(true);
+    expect(lateOldTsDiag.reason).toBe("stale_log_timestamp");
+    expect(lateOldTsDiag.ledgerResult?.accepted).toBe(false);
+
+    // Same-timestamp failed Server log (no higher revision) MUST ALSO be rejected and never reopen succeeded!
+    const sameTsFailLog = join(logsDir, "UBT-Server-SameTsFail.log");
+    await writeFile(
+      sameTsFailLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:128:9: error: use of undeclared identifier 'SameTsRace'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(sameTsFailLog, nowSec + 40, nowSec + 40);
+    const sameTsDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: sameTsFailLog,
+      watchNext: false,
+    })) as { ok: boolean; status: string; staleRejected: boolean; reason?: string };
+    expect(sameTsDiag.ok).toBe(false);
+    expect(sameTsDiag.status).toBe("unknown");
+    expect(sameTsDiag.staleRejected).toBe(true);
+    expect(sameTsDiag.reason).toBe("stale_log_timestamp");
+
+    // Lower buildRevision (19 < 20) even with newer mtime MUST ALSO be rejected!
+    await utimes(sameTsFailLog, nowSec + 60, nowSec + 60);
+    const lowerRevDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: sameTsFailLog,
+      buildRevision: 19,
+      watchNext: false,
+    })) as { ok: boolean; status: string; staleRejected: boolean; reason?: string };
+    expect(lowerRevDiag.ok).toBe(false);
+    expect(lowerRevDiag.staleRejected).toBe(true);
+    expect(lowerRevDiag.reason).toBe("stale_build_revision");
+
+    // Server target MUST still be cleanly succeeded!
+    const listAfterStale = (await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const serverAfterStale = listAfterStale.projects.find((p) => p.projectId === projectId)?.targets["Server"];
+    expect(serverAfterStale?.status).toBe("succeeded");
+    expect(serverAfterStale?.firstError).toBeNull();
+
+    // --- 4. Rejected / suppressed notifications NEVER recorded as delivered! ---
+    const newerFailLog = join(logsDir, "UBT-Server-NewFail.log");
+    await writeFile(
+      newerFailLog,
+      [
+        "Building OrionGameServer...",
+        `${serverCpp}:131:4: error: use of undeclared identifier 'NewRegression'`,
+        "Result: Failed (OtherCompilationError)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await utimes(newerFailLog, nowSec + 80, nowSec + 80);
+
+    // 4a. Notifier callback returning `false` -> recorded as `"rejected"`, `delivered: false`!
+    const rejectedBoolDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => false,
+    });
+    expect(rejectedBoolDiag.notificationDeliveryStatus).toBe("rejected");
+    expect(rejectedBoolDiag.delivered).toBe(false);
+    const afterRejectedBool = (await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    const srvAfterRejectedBool = afterRejectedBool.projects.find((p) => p.projectId === projectId)?.targets["Server"];
+    expect(srvAfterRejectedBool?.notificationDeliveryStatus).toBe("rejected");
+    expect(srvAfterRejectedBool?.notificationDelivered).toBe(false);
+
+    // 4b. Notifier throwing permission error -> `"rejected"`, `delivered: false`!
+    const rejectedThrowDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => {
+        throw new Error("Notification permission refused by OS");
+      },
+    });
+    expect(rejectedThrowDiag.notificationDeliveryStatus).toBe("rejected");
+    expect(rejectedThrowDiag.delivered).toBe(false);
+    expect(rejectedThrowDiag.notificationDeliveryReason).toMatch(/permission refused/i);
+
+    // 4c. DND active -> `"suppressed"`, `delivered: false` (notifier NOT even called)!
+    let dndNotifyCalled = false;
+    await daemon.getConfigStore().update({ doNotDisturb: true });
+    const dndDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => {
+        dndNotifyCalled = true;
+        return true;
+      },
+    });
+    expect(dndNotifyCalled).toBe(false);
+    expect(dndDiag.notificationDeliveryStatus).toBe("suppressed");
+    expect(dndDiag.delivered).toBe(false);
+    await daemon.getConfigStore().update({ doNotDisturb: false });
+
+    // 4d. Hands-Off active -> `"suppressed"`, `delivered: false`!
+    await daemon.setHandsOff(true);
+    const handsOffNotifyDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => true,
+    });
+    expect(handsOffNotifyDiag.notificationDeliveryStatus).toBe("suppressed");
+    expect(handsOffNotifyDiag.delivered).toBe(false);
+    await daemon.setHandsOff(false);
+
+    // 4e. Game Mode active -> `"suppressed"`, `delivered: false`!
+    await daemon.getAmbientContinuity().onGameTransition(true);
+    const gameModeDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => true,
+    });
+    expect(gameModeDiag.notificationDeliveryStatus).toBe("suppressed");
+    expect(gameModeDiag.delivered).toBe(false);
+    await daemon.getAmbientContinuity().onGameTransition(false);
+
+    // 4f. Contradictory RPC attempt to record `status: "delivered"` with `delivered: false` coerces to `"rejected"`!
+    const coerced = (await rpc(daemon, "projectWatch.recordNotificationDelivery", {
+      projectId,
+      targetName: "Server",
+      status: "delivered",
+      delivered: false,
+      reason: "user dismissed permission prompt",
+    })) as { ok: boolean; notificationDeliveryStatus: string; delivered: boolean };
+    expect(coerced.ok).toBe(true);
+    expect(coerced.notificationDeliveryStatus).toBe("rejected");
+    expect(coerced.delivered).toBe(false);
+
+    // 4g. Accepted delivery -> `"delivered"`, `delivered: true`!
+    const acceptedDiag = await daemon.diagnoseUnrealRedBuild({
+      logPath: newerFailLog,
+      buildRevision: 25,
+      watchNext: false,
+      notify: async () => ({ delivered: true, status: "delivered" }),
+    });
+    expect(acceptedDiag.notificationDeliveryStatus).toBe("delivered");
+    expect(acceptedDiag.delivered).toBe(true);
+  }, 60_000);
 });

@@ -1901,6 +1901,7 @@ const voice = createVoiceController({
       return setHandsOff(enabled);
     },
   },
+  holdHands,
   sendToWindow: (channel, ...args) => {
     if (channel === "voice:event" && args[0] && typeof args[0] === "object") {
       const ev = args[0] as { type?: string; state?: string };
@@ -2716,7 +2717,22 @@ const controlSeparation = new ControlSeparationController({
   isProtectedGameActive: () =>
     fullscreenGameActive || Boolean(daemon?.getAntiCheatGuard()?.isVirtualHidLocked()),
   isHandsOff: () => config.value.handsOff,
+  releaseHands: () => holdHands(false),
 });
+
+/**
+ * His takeover ("leave my mouse alone") held in her daemon, or let go ("resume hands"): in this
+ * process, or over the link when attached. True when her daemon now holds it as asked.
+ */
+async function holdHands(held: boolean): Promise<boolean> {
+  if (attachedMode && attachedClient) {
+    const answer = await attachedClient.setPointerTakeover(held);
+    return answer.ok && answer.takenOver === held;
+  }
+  if (!daemon) return false;
+  const answer = daemon.setPointerTakeover(held);
+  return answer.ok && answer.takenOver === held;
+}
 
 function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
   if (!payload || !payload.active || !payload.targetRect || !payload.targetVerified) {

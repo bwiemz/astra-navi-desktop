@@ -232,6 +232,11 @@ export interface PolicyContext {
   /** The user has taken her hands off the controls: she may look things up, and nothing else. */
   handsOff?: boolean;
   /**
+   * He has taken his mouse and keyboard back ("leave my mouse alone"): nothing she does may work
+   * them or his windows until he says "resume hands". She may still look, watch and answer.
+   */
+  pointerTakenOver?: boolean;
+  /**
    * Folders holding her own settings, memory and records, wherever they have been put.
    * Reading or writing inside them is treated like any other private place.
    */
@@ -562,6 +567,27 @@ export function missionWantsUnpin(input: unknown): boolean {
 export function missionNote(input: unknown): string | null {
   const note = (stringField(input, "note") ?? "").trim();
   return note === "" ? null : note;
+}
+
+/**
+ * Whether a call works his mouse, keyboard or windows: what a takeover ("leave my mouse alone")
+ * holds back. Listing a window's controls, or the windows, only looks.
+ */
+export function worksHisDesktop(toolName: string, input: unknown): boolean {
+  const action = stringField(input, "action");
+  switch (toolName) {
+    case TOOLS.operate:
+      return action !== "controls";
+    case TOOLS.windows:
+      return action !== "list";
+    case TOOLS.arrangeWindows:
+    case TOOLS.openApp:
+    case TOOLS.open:
+    case TOOLS.lockScreen:
+      return true;
+    default:
+      return false;
+  }
 }
 
 export function changesSomething(toolName: string, input: unknown): boolean {

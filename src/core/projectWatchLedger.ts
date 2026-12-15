@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { resolveCanonicalPathSync } from "./ideBridge.ts";
@@ -51,6 +51,63 @@ export type ProjectTargetBuildStatus =
   | "succeeded"
   | "cancelled";
 
+export type BuildBranchAttribution =
+  | "explicit"
+  | "log_metadata"
+  | "git_reflog"
+  | "current_head"
+  | "historical_mismatch"
+  | "unknown";
+
+export interface BuildBranchProvenance {
+  /** Attributed branch name for this log, or `null` when unknown / historical mismatch. */
+  branch: string | null;
+  /** Commit SHA attributed to this log when known, or `null`. */
+  commitSha: string | null;
+  /** Current active git HEAD branch (for mismatch comparison), or `null`. */
+  currentHeadBranch: string | null;
+  /** Current active git HEAD commit SHA, or `null`. */
+  currentHeadCommitSha: string | null;
+  /** Provenance source used to resolve branch attribution. */
+  branchAttribution: BuildBranchAttribution;
+  /** True when the log belongs to a different branch than current HEAD or predates checkout. */
+  mismatchedWithHead: boolean;
+  /** Human-readable explanation when mismatched or indeterminate. */
+  reason?: string;
+}
+
+export type BuildNotificationDeliveryStatus =
+  | "delivered"
+  | "rejected"
+  | "suppressed"
+  | "not_attempted";
+
+export interface BuildNotificationDeliveryRecord {
+  notificationDeliveryStatus: BuildNotificationDeliveryStatus;
+  delivered: boolean;
+  reason?: string;
+  recordedAtMs: number;
+}
+
+export type BuildNotificationDispatchOutcome =
+  | boolean
+  | {
+      delivered?: boolean;
+      status?: "delivered" | "sent" | "rejected" | "declined" | "suppressed" | "failed";
+      reason?: string;
+    };
+
+export type BuildNotificationDispatcher = (payload: {
+  projectId?: string;
+  projectName: string;
+  targetName: string;
+  status: string;
+  title: string;
+  summary: string;
+  alertId?: string | null;
+  branch?: string | null;
+}) => Promise<BuildNotificationDispatchOutcome> | BuildNotificationDispatchOutcome;
+
 export interface ProjectBuildError {
   file: string;
   line: number;
@@ -73,6 +130,10 @@ export interface ProjectTargetState {
   lastRetiredRevision?: number;
   lastRetiredTimestampMs?: number;
   heldDuringGame?: boolean;
+  branchAttribution?: BuildBranchAttribution;
+  notificationDeliveryStatus?: BuildNotificationDeliveryStatus;
+  notificationDelivered?: boolean;
+  notificationDeliveryReason?: string;
 }
 
 export interface WatchedProjectRecord {
@@ -132,6 +193,8 @@ export interface ProjectWatchRecordBuildInput {
   logTimestampMs?: number;
   branch?: string;
   commitSha?: string;
+  branchAttribution?: BuildBranchAttribution;
+  historicalBranchMismatch?: boolean;
   firstError?: ProjectBuildError | null;
   outcome?: string;
   alertId?: string;
@@ -174,6 +237,14 @@ export interface ProjectWatchRecordBuildResult {
   duplicate: boolean;
   duplicateRetirementSuppressed: boolean;
   duplicateOperations: number;
+  /** True when this target succeeded while at least one sibling target on the same project remains failed. */
+  allClearSuppressed?: boolean;
+  /** Unresolved failing sibling targets on the same project preventing an all-clear summary. */
+  unresolvedSiblingFailures?: ProjectWatchUnresolvedFailure[];
+  /** Honest notification delivery status (`"rejected"` / `"suppressed"` never recorded as `"delivered"`). */
+  notificationDeliveryStatus?: BuildNotificationDeliveryStatus;
+  delivered?: boolean;
+  notificationDeliveryReason?: string;
   candidates?: ProjectAmbiguousCandidate[];
 }
 
@@ -263,6 +334,9 @@ export interface ProjectWatchGameSummary {
     buildRevision: number;
   }>;
   summaryText: string;
+  notificationDeliveryStatus?: BuildNotificationDeliveryStatus;
+  delivered?: boolean;
+  notificationDeliveryReason?: string;
 }
 
 export interface ProjectWatchListSnapshot {
@@ -401,6 +475,140 @@ export function deriveProjectId(canonicalPath: string, displayName?: string): st
   return `proj-${base || "project"}-${hash}`;
 }
 
+const VALID_BRANCH_ATTRIBUTIONS = new Set<BuildBranchAttribution>([
+  "explicit",
+  "log_metadata",
+  "git_reflog",
+  "current_head",
+  "historical_mismatch",
+  "unknown",
+]);
+
+const VALID_DELIVERY_STATUSES = new Set<BuildNotificationDeliveryStatus>([
+  "delivered",
+  "rejected",
+  "suppressed",
+  "not_attempted",
+]);
+
+/**
+ * Normalizes a build notification dispatch result/error or suppression reason into an honest
+ * `BuildNotificationDeliveryRecord`. Rejected, declined, suppressed, or thrown outcomes ALWAYS
+ * produce `delivered: false` and `notificationDeliveryStatus: "rejected" | "suppressed"` — NEVER `"delivered"`.
+ */
+export function normalizeBuildNotificationOutcome(
+  outcome: BuildNotificationDispatchOutcome | Error | null | undefined,
+  options?: { suppressedReason?: string; nowMs?: number },
+): BuildNotificationDeliveryRecord {
+  const recordedAtMs = options?.nowMs ?? Date.now();
+  if (options?.suppressedReason) {
+    return {
+      notificationDeliveryStatus: "suppressed",
+      delivered: false,
+      reason: scrubText(options.suppressedReason, MAX_OUTCOME_CHARS),
+      recordedAtMs,
+    };
+  }
+  if (outcome instanceof Error) {
+    return {
+      notificationDeliveryStatus: "rejected",
+      delivered: false,
+      reason: scrubText(outcome.message || "Notification delivery rejected", MAX_OUTCOME_CHARS),
+      recordedAtMs,
+    };
+  }
+  if (outcome === undefined || outcome === null) {
+    return {
+      notificationDeliveryStatus: "not_attempted",
+      delivered: false,
+      recordedAtMs,
+    };
+  }
+  if (typeof outcome === "boolean") {
+    return outcome
+      ? { notificationDeliveryStatus: "delivered", delivered: true, recordedAtMs }
+      : {
+          notificationDeliveryStatus: "rejected",
+          delivered: false,
+          reason: "Notification callback returned false (rejected/declined).",
+          recordedAtMs,
+        };
+  }
+  const status = outcome.status;
+  const reason = outcome.reason ? scrubText(outcome.reason, MAX_OUTCOME_CHARS) : undefined;
+  if (status === "suppressed") {
+    return {
+      notificationDeliveryStatus: "suppressed",
+      delivered: false,
+      ...(reason ? { reason } : { reason: "Notification suppressed." }),
+      recordedAtMs,
+    };
+  }
+  if (
+    outcome.delivered === false ||
+    status === "rejected" ||
+    status === "declined" ||
+    status === "failed"
+  ) {
+    return {
+      notificationDeliveryStatus: "rejected",
+      delivered: false,
+      ...(reason ? { reason } : { reason: `Notification ${status ?? "rejected"}.` }),
+      recordedAtMs,
+    };
+  }
+  if (outcome.delivered === true || status === "delivered" || status === "sent") {
+    return {
+      notificationDeliveryStatus: "delivered",
+      delivered: true,
+      ...(reason ? { reason } : {}),
+      recordedAtMs,
+    };
+  }
+  return {
+    notificationDeliveryStatus: "rejected",
+    delivered: false,
+    reason: reason ?? "Notification outcome did not confirm delivery.",
+    recordedAtMs,
+  };
+}
+
+/** Formats an honest partial-success message when one target succeeds while sibling targets remain failed. */
+export function formatPartialTargetSuccessSummary(
+  projectName: string,
+  succeededTargetName: string,
+  unresolvedSiblings: readonly ProjectWatchUnresolvedFailure[],
+): string {
+  const details = unresolvedSiblings.map((f) => {
+    const loc = f.fileLine ? ` at ${f.fileLine}` : "";
+    const msg = f.firstError?.message ? ` (${f.firstError.message})` : "";
+    return `${f.targetName} still failing${loc}${msg}`;
+  });
+  return scrubText(
+    `${projectName} ${succeededTargetName} succeeded; ${details.join("; ")} (all-clear suppressed).`,
+    MAX_OUTCOME_CHARS * 2,
+  );
+}
+
+function resolveGitDirSync(projectDir: string): string | null {
+  try {
+    const gitEntry = join(projectDir, ".git");
+    if (!existsSync(gitEntry)) return null;
+    try {
+      const maybeFile = readFileSync(gitEntry, "utf8").slice(0, 1024).trim();
+      const m = /^gitdir:\s*(.+)$/i.exec(maybeFile);
+      if (m?.[1]) {
+        return resolve(projectDir, m[1].trim());
+      }
+    } catch {
+      // Directory `.git` throws EISDIR on readFileSync; use `gitEntry` directly.
+    }
+    return gitEntry;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Best-effort pure-fs `.git/HEAD` reader (zero shell spawn, strictly bounded).
  * Detects the active git branch and commit SHA inside `projectDir` when present.
@@ -410,19 +618,8 @@ export function readGitHeadContextSync(projectDir: string): {
   commitSha?: string;
 } {
   try {
-    const gitEntry = join(projectDir, ".git");
-    if (!existsSync(gitEntry)) return {};
-    let gitDir = gitEntry;
-    // Handle git worktrees / submodules where `.git` is a `gitdir: <path>` file.
-    try {
-      const maybeFile = readFileSync(gitEntry, "utf8").slice(0, 1024).trim();
-      const m = /^gitdir:\s*(.+)$/i.exec(maybeFile);
-      if (m?.[1]) {
-        gitDir = resolve(projectDir, m[1].trim());
-      }
-    } catch {
-      // Directory `.git` throws EISDIR on readFileSync; use `gitEntry` directly.
-    }
+    const gitDir = resolveGitDirSync(projectDir);
+    if (!gitDir) return {};
     const headFile = join(gitDir, "HEAD");
     if (!existsSync(headFile)) return {};
     const head = readFileSync(headFile, "utf8").slice(0, 512).trim();
@@ -449,6 +646,312 @@ export function readGitHeadContextSync(projectDir: string): {
   } catch {
     return {};
   }
+}
+
+const VALID_GIT_BRANCH_TOKEN_RE = /^[A-Za-z0-9._/@+-]{1,120}$/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const ZERO_SHA = "0".repeat(40);
+const MAX_REFLOG_TAIL_BYTES = 256 * 1024;
+
+/** Extracts explicit branch/commit metadata lines from a build log header/body when present. */
+export function extractBuildLogBranchMetadata(logText?: string): {
+  branch?: string;
+  commitSha?: string;
+} {
+  if (!logText || !logText.trim()) return {};
+  const lines = logText.split(/\r?\n/);
+  // Inspect leading header lines and trailing segment lines cleanly without scanning megabytes.
+  const sampled =
+    lines.length <= 200 ? lines : [...lines.slice(0, 80), ...lines.slice(-120)];
+  let branch: string | undefined;
+  let commitSha: string | undefined;
+  for (const raw of sampled) {
+    const line = raw
+      .replace(/^\s*\[\d{4}\.\d{2}\.\d{2}-\d{2}\.\d{2}\.\d{2}:\d{3}\]\[\s*\d+\]/, "")
+      .replace(/^\s*Log[A-Za-z0-9_]+:\s*(?:(?:Display|Warning|Error|Verbose):\s*)?/, "")
+      .trim();
+    if (!line) continue;
+    const branchMatch =
+      /^(?:(?:Git|SCM|Source|Build)\s+)?Branch\s*[:=]\s*["']?([A-Za-z0-9._/@+-]{1,120})["']?(?:\s|$)/i.exec(
+        line,
+      ) ??
+      /\b(?:GitBranch|git_branch)\s*[:=]\s*["']?([A-Za-z0-9._/@+-]{1,120})["']?/i.exec(line) ??
+      /\[branch=([A-Za-z0-9._/@+-]{1,120})\]/i.exec(line);
+    if (branchMatch?.[1]) {
+      const candidate = branchMatch[1].replace(/^refs\/heads\//i, "").trim();
+      if (candidate && VALID_GIT_BRANCH_TOKEN_RE.test(candidate)) {
+        branch = scrubText(candidate, MAX_BRANCH_CHARS);
+      }
+    }
+    const shaMatch =
+      /^(?:(?:Git|SCM)\s+)?(?:Commit|CommitSha|Revision)\s*[:=]\s*["']?([0-9a-f]{7,40})["']?(?:\s|$)/i.exec(
+        line,
+      ) ?? /\b(?:GitCommit|git_commit|commit_sha)\s*[:=]\s*["']?([0-9a-f]{7,40})["']?/i.exec(line);
+    if (shaMatch?.[1]) {
+      commitSha = shaMatch[1].toLowerCase();
+    }
+  }
+  return {
+    ...(branch ? { branch } : {}),
+    ...(commitSha ? { commitSha } : {}),
+  };
+}
+
+interface ParsedGitReflogEntry {
+  oldSha: string;
+  newSha: string;
+  timestampSec: number;
+  message: string;
+  checkoutFrom?: string;
+  checkoutTo?: string;
+}
+
+function parseGitHeadReflogSync(gitDir: string): ParsedGitReflogEntry[] {
+  try {
+    const reflogPath = join(gitDir, "logs", "HEAD");
+    if (!existsSync(reflogPath)) return [];
+    const raw = readFileSync(reflogPath, "utf8");
+    const bounded = raw.length > MAX_REFLOG_TAIL_BYTES ? raw.slice(-MAX_REFLOG_TAIL_BYTES) : raw;
+    const entries: ParsedGitReflogEntry[] = [];
+    for (const line of bounded.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const tabIdx = line.indexOf("\t");
+      if (tabIdx < 0) continue;
+      const meta = line.slice(0, tabIdx).trim();
+      const message = line.slice(tabIdx + 1).trim();
+      const metaMatch = /^([0-9a-f]{40})\s+([0-9a-f]{40})\s+.+?\s+(\d{9,12})\s+[+-]\d{4}$/i.exec(
+        meta,
+      );
+      if (!metaMatch?.[1] || !metaMatch[2] || !metaMatch[3]) continue;
+      const timestampSec = Number.parseInt(metaMatch[3], 10);
+      if (!Number.isFinite(timestampSec)) continue;
+      const checkoutMatch = /^checkout:\s+moving\s+from\s+(\S+)\s+to\s+(\S+)/i.exec(message);
+      const checkoutFrom = checkoutMatch?.[1]?.replace(/^refs\/heads\//i, "");
+      const checkoutTo = checkoutMatch?.[2]?.replace(/^refs\/heads\//i, "");
+      entries.push({
+        oldSha: metaMatch[1].toLowerCase(),
+        newSha: metaMatch[2].toLowerCase(),
+        timestampSec,
+        message,
+        ...(checkoutFrom ? { checkoutFrom } : {}),
+        ...(checkoutTo ? { checkoutTo } : {}),
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolves honest branch provenance for an offline or live build log without blindly stamping
+ * the currently checked-out `.git/HEAD` onto a historical pre-switch build log:
+ * 1. Explicit caller branch (when supplied),
+ * 2. Explicit build log header/metadata (`Branch:`, `GitBranch=`, `[branch=...]`),
+ * 3. Pure-fs `.git/logs/HEAD` reflog timestamps matched against `logTimestampMs` (+ millisecond
+ *    `.git/HEAD` mtime tie-breaker for same-second branch switches),
+ * 4. Fails closed to `branchAttribution: "historical_mismatch"` / `"unknown"` (with `branch: null`
+ *    and `mismatchedWithHead: true`) whenever active `HEAD` was checked out after the log was
+ *    written and the original branch cannot be verified.
+ */
+export function resolveBuildLogBranchProvenance(input: {
+  projectDir: string;
+  logText?: string;
+  logTimestampMs: number;
+  explicitBranch?: string;
+  explicitCommitSha?: string;
+}): BuildBranchProvenance {
+  const gitHead = readGitHeadContextSync(input.projectDir);
+  const currentHeadBranch = gitHead.branch ?? null;
+  const currentHeadCommitSha = gitHead.commitSha ?? null;
+
+  const explicitBranch = input.explicitBranch?.trim()
+    ? scrubText(input.explicitBranch, MAX_BRANCH_CHARS)
+    : null;
+  const explicitCommitSha = input.explicitCommitSha?.trim()
+    ? scrubCommitSha(input.explicitCommitSha)
+    : null;
+  if (explicitBranch) {
+    const mismatchedWithHead = Boolean(currentHeadBranch && explicitBranch !== currentHeadBranch);
+    return {
+      branch: explicitBranch,
+      commitSha: explicitCommitSha ?? (mismatchedWithHead ? null : currentHeadCommitSha),
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "explicit",
+      mismatchedWithHead,
+      ...(mismatchedWithHead
+        ? {
+            reason: `Build log explicitly attributed to branch "${explicitBranch}" while current HEAD is "${currentHeadBranch}".`,
+          }
+        : {}),
+    };
+  }
+
+  // 1. Build log metadata / header
+  const logMeta = extractBuildLogBranchMetadata(input.logText);
+  if (logMeta.branch) {
+    const mismatchedWithHead = Boolean(currentHeadBranch && logMeta.branch !== currentHeadBranch);
+    return {
+      branch: logMeta.branch,
+      commitSha:
+        explicitCommitSha ??
+        logMeta.commitSha ??
+        (mismatchedWithHead ? null : currentHeadCommitSha),
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "log_metadata",
+      mismatchedWithHead,
+      ...(mismatchedWithHead
+        ? {
+            reason: `Build log metadata attributes failure to branch "${logMeta.branch}" (not current HEAD "${currentHeadBranch}").`,
+          }
+        : {}),
+    };
+  }
+
+  const gitDir = resolveGitDirSync(input.projectDir);
+  if (!gitDir || !currentHeadBranch) {
+    return {
+      branch: null,
+      commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "unknown",
+      mismatchedWithHead: false,
+      reason: "No git repository HEAD metadata found for this build log.",
+    };
+  }
+
+  const headMtimeMs = (() => {
+    try {
+      return statSync(join(gitDir, "HEAD")).mtimeMs;
+    } catch {
+      return 0;
+    }
+  })();
+
+  // 2. Parse `.git/logs/HEAD` reflog against the log's timestamp
+  const logSec = Math.floor(input.logTimestampMs / 1000);
+  const headUpdatedAfterLog =
+    headMtimeMs > 0 && Math.trunc(headMtimeMs) > Math.trunc(input.logTimestampMs);
+  const reflog = parseGitHeadReflogSync(gitDir);
+  const checkouts = reflog.filter((e) => e.checkoutFrom && e.checkoutTo);
+  if (checkouts.length > 0) {
+    const sameSecCheckouts = checkouts.filter((e) => e.timestampSec === logSec);
+    const strictlyAfterCheckouts = checkouts.filter((e) => e.timestampSec > logSec);
+    if (
+      strictlyAfterCheckouts.length === 0 &&
+      sameSecCheckouts.length > 1 &&
+      headUpdatedAfterLog
+    ) {
+      return {
+        branch: null,
+        commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        reason: `Multiple git checkouts occurred within the same second as this build log before active HEAD "${currentHeadBranch}"; original branch cannot be uniquely determined.`,
+      };
+    }
+
+    let firstCheckoutAfterLog: ParsedGitReflogEntry | null = null;
+    for (let i = 0; i < checkouts.length; i += 1) {
+      const entry = checkouts[i];
+      if (!entry) continue;
+      const isLast = i === checkouts.length - 1;
+      const strictlyAfterSec = entry.timestampSec > logSec;
+      const sameSecAfterByMtime =
+        isLast && entry.timestampSec === logSec && headUpdatedAfterLog;
+      if (strictlyAfterSec || sameSecAfterByMtime) {
+        firstCheckoutAfterLog = entry;
+        break;
+      }
+    }
+
+    if (firstCheckoutAfterLog) {
+      const fromBranch = firstCheckoutAfterLog.checkoutFrom ?? "";
+      const historicalSha =
+        firstCheckoutAfterLog.oldSha && firstCheckoutAfterLog.oldSha !== ZERO_SHA
+          ? firstCheckoutAfterLog.oldSha
+          : null;
+      if (
+        fromBranch &&
+        !FULL_SHA_RE.test(fromBranch) &&
+        VALID_GIT_BRANCH_TOKEN_RE.test(fromBranch)
+      ) {
+        const cleanFrom = scrubText(fromBranch, MAX_BRANCH_CHARS);
+        const mismatchedWithHead = cleanFrom !== currentHeadBranch;
+        return {
+          branch: cleanFrom,
+          commitSha: explicitCommitSha ?? logMeta.commitSha ?? historicalSha,
+          currentHeadBranch,
+          currentHeadCommitSha,
+          branchAttribution: "git_reflog",
+          mismatchedWithHead,
+          ...(mismatchedWithHead
+            ? {
+                reason: `Build log predates git checkout to "${currentHeadBranch}"; reflog attributes it to branch "${cleanFrom}".`,
+              }
+            : {}),
+        };
+      }
+      return {
+        branch: null,
+        commitSha: explicitCommitSha ?? logMeta.commitSha ?? historicalSha,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        reason: `Build log predates git checkout to "${currentHeadBranch}" and original branch could not be determined.`,
+      };
+    }
+
+    const latestCheckout = checkouts[checkouts.length - 1];
+    if (latestCheckout?.checkoutTo && latestCheckout.checkoutTo !== currentHeadBranch) {
+      return {
+        branch: null,
+        commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+        currentHeadBranch,
+        currentHeadCommitSha,
+        branchAttribution: "historical_mismatch",
+        mismatchedWithHead: true,
+        reason: `Current HEAD "${currentHeadBranch}" does not match latest reflog checkout "${latestCheckout.checkoutTo}".`,
+      };
+    }
+    return {
+      branch: currentHeadBranch,
+      commitSha: explicitCommitSha ?? logMeta.commitSha ?? currentHeadCommitSha,
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "current_head",
+      mismatchedWithHead: false,
+    };
+  }
+
+  // 3. No reflog checkout entries: if `.git/HEAD` was checked out / modified AFTER the log was
+  //    written, refuse to blindly stamp current HEAD onto the historical log!
+  if (headUpdatedAfterLog) {
+    return {
+      branch: null,
+      commitSha: explicitCommitSha ?? logMeta.commitSha ?? null,
+      currentHeadBranch,
+      currentHeadCommitSha,
+      branchAttribution: "historical_mismatch",
+      mismatchedWithHead: true,
+      reason: `Build log predates active git HEAD update ("${currentHeadBranch}"); original branch is unknown and not attributed to "${currentHeadBranch}".`,
+    };
+  }
+
+  return {
+    branch: currentHeadBranch,
+    commitSha: explicitCommitSha ?? logMeta.commitSha ?? currentHeadCommitSha,
+    currentHeadBranch,
+    currentHeadCommitSha,
+    branchAttribution: "current_head",
+    mismatchedWithHead: false,
+  };
 }
 
 function sanitizeBuildError(err: ProjectBuildError | null | undefined): ProjectBuildError | null {
@@ -668,6 +1171,26 @@ function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedge
               ? Math.trunc(tObj["lastRetiredTimestampMs"])
               : undefined;
 
+          const rawAttr = tObj["branchAttribution"] as BuildBranchAttribution | undefined;
+          const branchAttribution =
+            rawAttr && VALID_BRANCH_ATTRIBUTIONS.has(rawAttr) ? rawAttr : undefined;
+          const rawDeliveryStatus = tObj["notificationDeliveryStatus"] as
+            | BuildNotificationDeliveryStatus
+            | undefined;
+          const notificationDeliveryStatus =
+            rawDeliveryStatus && VALID_DELIVERY_STATUSES.has(rawDeliveryStatus)
+              ? rawDeliveryStatus
+              : undefined;
+          const notificationDelivered =
+            typeof tObj["notificationDelivered"] === "boolean"
+              ? notificationDeliveryStatus === "delivered" && tObj["notificationDelivered"]
+              : undefined;
+          const notificationDeliveryReason =
+            typeof tObj["notificationDeliveryReason"] === "string" &&
+            tObj["notificationDeliveryReason"].trim()
+              ? scrubText(tObj["notificationDeliveryReason"], MAX_OUTCOME_CHARS)
+              : undefined;
+
           targets[targetKey] = {
             status,
             buildRevision,
@@ -682,6 +1205,10 @@ function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedge
             ...(lastRetiredRevision !== undefined ? { lastRetiredRevision } : {}),
             ...(lastRetiredTimestampMs !== undefined ? { lastRetiredTimestampMs } : {}),
             ...(tObj["heldDuringGame"] === true ? { heldDuringGame: true } : {}),
+            ...(branchAttribution ? { branchAttribution } : {}),
+            ...(notificationDeliveryStatus ? { notificationDeliveryStatus } : {}),
+            ...(notificationDelivered !== undefined ? { notificationDelivered } : {}),
+            ...(notificationDeliveryReason ? { notificationDeliveryReason } : {}),
           };
         }
       }
@@ -851,6 +1378,8 @@ export class ProjectWatchLedger {
     buildRevision?: number;
     logTimestampMs?: number;
     branch?: string;
+    branchAttribution?: BuildBranchAttribution;
+    historicalBranchMismatch?: boolean;
     alertId?: string;
   }): {
     accepted: boolean;
@@ -859,6 +1388,9 @@ export class ProjectWatchLedger {
   } {
     if (this.isLockedFn()) {
       return { accepted: false, reason: "vault_locked", heldQuietInGame: false };
+    }
+    if (input.historicalBranchMismatch === true || input.branchAttribution === "historical_mismatch") {
+      return { accepted: false, reason: "branch_mismatch", heldQuietInGame: false };
     }
     const cleanTargetRaw = sanitizeTargetName(input.targetName ?? "");
     if (!cleanTargetRaw) {
@@ -933,6 +1465,15 @@ export class ProjectWatchLedger {
       ) {
         return { accepted: false, reason: "stale_log_timestamp", heldQuietInGame };
       }
+      // Strict monotonic guard: a failure without a strictly newer timestamp/revision NEVER reopens a succeeded build!
+      if (existing.status === "succeeded" && input.status === "failed") {
+        if (incomingRevision !== undefined && incomingRevision <= existing.buildRevision) {
+          return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
+        }
+        if (incomingTs <= existing.logTimestampMs) {
+          return { accepted: false, reason: "stale_log_timestamp", heldQuietInGame };
+        }
+      }
       if (incomingRevision === existing.buildRevision) {
         if (existing.status === "succeeded" && input.status === "failed") {
           return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
@@ -943,6 +1484,128 @@ export class ProjectWatchLedger {
       }
     }
     return { accepted: true, heldQuietInGame };
+  }
+
+  /**
+   * Returns all currently unresolved failing targets for a project, optionally excluding one
+   * target (e.g., excluding `"Editor"` when checking whether `"Server"` is still broken).
+   */
+  getUnresolvedSiblingFailures(input: {
+    projectId?: string;
+    canonicalPath?: string;
+    displayName?: string;
+    excludeTargetName?: string;
+    branch?: string;
+  }): ProjectWatchUnresolvedFailure[] {
+    if (this.isLockedFn()) return [];
+    const resolved = this.resolveExistingOrAmbiguous(input);
+    if (resolved.status !== "found") return [];
+    const proj = resolved.project;
+    if (input.branch && proj.branch && scrubText(input.branch, MAX_BRANCH_CHARS) !== proj.branch) {
+      return [];
+    }
+    const excludedLower = input.excludeTargetName?.trim().toLowerCase() ?? "";
+    const out: ProjectWatchUnresolvedFailure[] = [];
+    for (const [targetName, target] of Object.entries(proj.targets)) {
+      if (excludedLower && targetName.toLowerCase() === excludedLower) continue;
+      if (target.status === "failed" && !target.alertRetired) {
+        out.push({
+          projectId: proj.projectId,
+          displayName: proj.displayName,
+          canonicalPath: proj.canonicalPath,
+          branch: proj.branch,
+          commitSha: proj.commitSha,
+          targetName,
+          buildRevision: target.buildRevision,
+          logTimestampMs: target.logTimestampMs,
+          firstError: target.firstError ? { ...target.firstError } : null,
+          fileLine: formatErrorFileLine(target.firstError),
+          alertId: target.alertId,
+          outcome: target.outcome,
+          heldDuringGame: target.heldDuringGame === true,
+          updatedAtMs: target.updatedAtMs,
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Records honest notification delivery status for a tracked target (`"delivered"`, `"rejected"`,
+   * `"suppressed"`, or `"not_attempted"`). Strictly refuses to record `"delivered"` when
+   * `delivered === false` or the status is rejected/suppressed.
+   */
+  async recordNotificationDelivery(input: {
+    projectId?: string;
+    canonicalPath?: string;
+    displayName?: string;
+    targetName: string;
+    status: BuildNotificationDeliveryStatus;
+    delivered: boolean;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    notificationDeliveryStatus: BuildNotificationDeliveryStatus;
+    delivered: boolean;
+    reason?: string;
+  }> {
+    // Enforce honesty invariant even if a caller passes contradictory fields.
+    const honestStatus: BuildNotificationDeliveryStatus =
+      input.status === "suppressed"
+        ? "suppressed"
+        : input.status === "not_attempted"
+          ? "not_attempted"
+          : input.status === "rejected" || input.delivered !== true
+            ? "rejected"
+            : "delivered";
+    const honestDelivered = honestStatus === "delivered" && input.delivered === true;
+    const cleanReason = input.reason ? scrubText(input.reason, MAX_OUTCOME_CHARS) : undefined;
+    if (this.isLockedFn()) {
+      return {
+        ok: false,
+        notificationDeliveryStatus: honestStatus,
+        delivered: honestDelivered,
+        reason: "vault_locked",
+      };
+    }
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
+    const resolved = this.resolveExistingOrAmbiguous(input);
+    if (resolved.status !== "found") {
+      return {
+        ok: false,
+        notificationDeliveryStatus: honestStatus,
+        delivered: honestDelivered,
+        reason: "project_not_found",
+      };
+    }
+    const targetKey = resolveTargetKey(resolved.project.targets, input.targetName);
+    const target = targetKey ? getOwnTarget(resolved.project.targets, targetKey) : null;
+    if (!target) {
+      return {
+        ok: false,
+        notificationDeliveryStatus: honestStatus,
+        delivered: honestDelivered,
+        reason: "target_not_found",
+      };
+    }
+    target.notificationDeliveryStatus = honestStatus;
+    target.notificationDelivered = honestDelivered;
+    if (cleanReason) {
+      target.notificationDeliveryReason = cleanReason;
+    } else {
+      delete target.notificationDeliveryReason;
+    }
+    target.updatedAtMs = this.nowFn();
+    resolved.project.updatedAtMs = target.updatedAtMs;
+    await this.persist();
+    return {
+      ok: true,
+      notificationDeliveryStatus: honestStatus,
+      delivered: honestDelivered,
+      ...(cleanReason ? { reason: cleanReason } : {}),
+    };
   }
 
   async flush(): Promise<void> {
@@ -1312,11 +1975,16 @@ export class ProjectWatchLedger {
       duplicate: extra.duplicate ?? false,
       duplicateRetirementSuppressed: extra.duplicateRetirementSuppressed ?? false,
       duplicateOperations: 0,
+      notificationDeliveryStatus: "suppressed",
+      delivered: false,
       ...(extra.candidates ? { candidates: extra.candidates } : {}),
     });
 
     if (this.isLockedFn()) {
       return emptyReject("vault_locked");
+    }
+    if (input.historicalBranchMismatch === true || input.branchAttribution === "historical_mismatch") {
+      return emptyReject("branch_mismatch");
     }
     if (!this.loaded) {
       await this.load().catch(() => undefined);
@@ -1500,6 +2168,27 @@ export class ProjectWatchLedger {
           alreadyRetired: existing.alertRetired,
         });
       }
+      // Strict monotonic guard: a failure without a strictly newer revision/timestamp NEVER reopens a succeeded target!
+      if (existing.status === "succeeded" && status === "failed") {
+        if (incomingRevision !== undefined && incomingRevision <= existing.buildRevision) {
+          return emptyReject("stale_build_revision", {
+            project: cloneProject(project),
+            targetName: targetKey,
+            target: cloneTarget(existing),
+            alertId: existing.alertId,
+            alreadyRetired: existing.alertRetired,
+          });
+        }
+        if (incomingTs <= existing.logTimestampMs) {
+          return emptyReject("stale_log_timestamp", {
+            project: cloneProject(project),
+            targetName: targetKey,
+            target: cloneTarget(existing),
+            alertId: existing.alertId,
+            alreadyRetired: existing.alertRetired,
+          });
+        }
+      }
     }
 
     const effectiveRevision =
@@ -1641,6 +2330,17 @@ export class ProjectWatchLedger {
       }
     }
 
+    const initialDeliveryStatus: BuildNotificationDeliveryStatus =
+      announcementAction === "held_quiet_in_game"
+        ? "suppressed"
+        : announcementAction === "silent"
+          ? "not_attempted"
+          : "not_attempted";
+    const initialDeliveryReason =
+      announcementAction === "held_quiet_in_game"
+        ? "Held quietly during protected Game Mode."
+        : undefined;
+
     const nextTarget: ProjectTargetState = {
       status,
       buildRevision: effectiveRevision,
@@ -1655,11 +2355,24 @@ export class ProjectWatchLedger {
       ...(lastRetiredRevision !== undefined ? { lastRetiredRevision } : {}),
       ...(lastRetiredTimestampMs !== undefined ? { lastRetiredTimestampMs } : {}),
       ...(heldDuringGame ? { heldDuringGame: true } : {}),
+      ...(input.branchAttribution ? { branchAttribution: input.branchAttribution } : {}),
+      notificationDeliveryStatus: initialDeliveryStatus,
+      notificationDelivered: false,
+      ...(initialDeliveryReason ? { notificationDeliveryReason: initialDeliveryReason } : {}),
     };
 
     project.targets[targetKey] = nextTarget;
     project.updatedAtMs = now;
     await this.persist();
+
+    const unresolvedSiblingFailures =
+      status === "succeeded"
+        ? this.getUnresolvedSiblingFailures({
+            projectId: project.projectId,
+            excludeTargetName: targetKey,
+          })
+        : [];
+    const allClearSuppressed = status === "succeeded" && unresolvedSiblingFailures.length > 0;
 
     return {
       accepted: true,
@@ -1675,6 +2388,10 @@ export class ProjectWatchLedger {
       duplicate: false,
       duplicateRetirementSuppressed,
       duplicateOperations: 0,
+      ...(allClearSuppressed ? { allClearSuppressed: true, unresolvedSiblingFailures } : {}),
+      notificationDeliveryStatus: initialDeliveryStatus,
+      delivered: false,
+      ...(initialDeliveryReason ? { notificationDeliveryReason: initialDeliveryReason } : {}),
     };
   }
 

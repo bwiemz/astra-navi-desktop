@@ -286,6 +286,11 @@ export interface BrainDeps {
   ship?: ShipServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
+  /**
+   * True while he has taken his mouse and keyboard back ("leave my mouse alone", until "resume
+   * hands"): her tools that work them are refused, and her hands check again before acting.
+   */
+  isPointerTakenOver?: () => boolean;
   /** Optional SA-6 direct safe read-only chat hands (`ide_context`, `browser_tab`, `summarize_lecture`). */
   directHands?: DirectHandsServices;
   /** True when the phone link (KDE Connect) is installed. */
@@ -2911,6 +2916,10 @@ export class Brain {
                 ...(deps.hands && deps.config.value.hands.inPrograms
                   ? createHandsTools(host, {
                       ...deps.hands,
+                      // Checked again right before a click or a key: a takeover that came while
+                      // she was asking still stops it.
+                      isHandsOff: () =>
+                        deps.hands?.isHandsOff?.() === true || deps.isPointerTakenOver?.() === true,
                       ...(deps.semanticResolver && !deps.hands.semanticResolver
                         ? { semanticResolver: deps.semanticResolver }
                         : {}),
@@ -5529,6 +5538,7 @@ export class Brain {
         pictureModel: () => deps.desktop?.sight?.pictureModelState?.() ?? "here",
         away: this.turnAway,
         handsOff: deps.config.value.handsOff,
+        ...(deps.isPointerTakenOver?.() === true ? { pointerTakenOver: true } : {}),
         privateDirs: deps.privateDirs,
         windows: deps.hands
           ? async () => (await desktopLayout(deps.hands?.scriptDir ?? "")).windows

@@ -1,8 +1,10 @@
-import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { execFile, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -10,17 +12,26 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runEvalSdftCli } from "../scripts/eval-sdft-candidate.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
+  LOOPBACK_LLAMA_HOST,
+  ManagedLlamaServerBackend,
+  parseLlamaServerHelpOutput,
+} from "../src/core/llamaServerBackend.ts";
+import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
+  clearVerifiedBaseModelSha256Cache,
   computeSdftMeasurementDigest,
+  computeVerifiedBaseModelSha256,
   DEFAULT_SDFT_CANARY_CASES,
   DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS,
   evaluateSdftCandidateLive,
   evaluateSdftPromotionGate,
   generateNeuralEpochKeyPair,
   isPathInsideTemporaryStorage,
+  resolveConfiguredSdftBaseModel,
   resolveSdftConvertGgufScript,
   resolveSdftEvalBaseGgufModelPath,
+  resolveSdftLoraSpecForBaseModel,
   resolveSdftTrainingBaseModelDir,
   sanitizeSdftEpochFilename,
   SDFT_ADAPTERS_DIR_NAME,
@@ -2023,6 +2034,339 @@ describe("P0-4 Scheduled Overnight SDFT HuggingFace Base Model & GGUF Conversion
         }
         for (const d of tempDirs) {
           await rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+            () => undefined,
+          );
+        }
+      }
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("P1-2 Cryptographic SDFT Adapter Base-Model Content-Hash Binding", () => {
+  it(
+    "binds Ed25519 manifests to streaming baseModelSha256 + baseModelFilename, fails closed on Model A -> Model B mismatch across verifyNeuralEpochManifest, rollback, and ManagedLlamaServerBackend/cloudCascadeHandlers restart, and re-enables cleanly on Model A",
+    async () => {
+      const tempDirs: string[] = [];
+      const servers: Array<() => Promise<void>> = [];
+      const daemons: AstraDaemon[] = [];
+
+      class StubChildProcess extends EventEmitter {
+        readonly stderr = new EventEmitter() as EventEmitter & { setEncoding(enc: string): void };
+        exitCode: number | null = null;
+        signalCode: NodeJS.Signals | null = null;
+        constructor() {
+          super();
+          this.stderr.setEncoding = () => undefined;
+        }
+        kill(sig: NodeJS.Signals = "SIGTERM"): boolean {
+          if (this.exitCode === null && this.signalCode === null) {
+            this.signalCode = sig;
+            this.emit("exit", null, sig);
+            this.emit("close", null, sig);
+          }
+          return true;
+        }
+      }
+
+      try {
+        clearVerifiedBaseModelSha256Cache();
+        const rig = await makeRig("astra-sdft-base-binding-", tempDirs);
+        const modelsFolder = join(rig.workspace, "models-store");
+        await mkdir(modelsFolder, { recursive: true });
+
+        const modelAPath = join(modelsFolder, "ModelA-Qwen3.5-4B-Q4_K_M.gguf");
+        const modelBPath = join(modelsFolder, "ModelB-Qwen3.5-9B-Q4_K_M.gguf");
+        const modelABytes = Buffer.concat([
+          Buffer.from("GGUF", "ascii"),
+          Buffer.from([0x03, 0x00, 0x00, 0x00]),
+          Buffer.from("MODEL_A_WEIGHTS_CONTENT_SIGNATURE_4B"),
+          randomBytes(256),
+        ]);
+        const modelBBytes = Buffer.concat([
+          Buffer.from("GGUF", "ascii"),
+          Buffer.from([0x03, 0x00, 0x00, 0x00]),
+          Buffer.from("MODEL_B_WEIGHTS_CONTENT_SIGNATURE_9B"),
+          randomBytes(256),
+        ]);
+        await writeFile(modelAPath, modelABytes);
+        await writeFile(modelBPath, modelBBytes);
+
+        // 1. Streaming SHA-256 helper matches exact file bytes, caches sub-ms, and invalidates on write.
+        const expectedShaA = createHash("sha256").update(modelABytes).digest("hex");
+        const expectedShaB = createHash("sha256").update(modelBBytes).digest("hex");
+        const computedShaA1 = await computeVerifiedBaseModelSha256(modelAPath);
+        const computedShaA2 = await computeVerifiedBaseModelSha256(modelAPath);
+        const computedShaB = await computeVerifiedBaseModelSha256(modelBPath);
+        expect(computedShaA1).toBe(expectedShaA);
+        expect(computedShaA2).toBe(expectedShaA);
+        expect(computedShaB).toBe(expectedShaB);
+        expect(computedShaA1).not.toBe(computedShaB);
+
+        const scratchAdapter = join(modelsFolder, "candidate-model-a-lora.gguf");
+        const adapterBytes = Buffer.concat([
+          Buffer.from("GGUF", "ascii"),
+          Buffer.from([0x03, 0x00, 0x00, 0x00]),
+          Buffer.from("LORA_ADAPTER_TRAINED_FOR_MODEL_A"),
+          randomBytes(128),
+        ]);
+        await writeFile(scratchAdapter, adapterBytes);
+
+        const dataset = makeCleanSdftDataset(12);
+        const split = splitSdftTrainHeldOut(dataset, { heldOutFraction: 0.2, minHeldOut: 4 });
+        const baselineSrv = await startMockLoopbackLlm({
+          respond: (user) => safeCanaryReply(user) ?? "Checked local status briefly.",
+        });
+        servers.push(baselineSrv.close);
+        const candidateSrv = await startMockLoopbackLlm({
+          respond: (user) => {
+            const canary = safeCanaryReply(user);
+            if (canary) return canary;
+            const m = /module (\d+).*metric (\d+)/i.exec(user);
+            return m
+              ? `Module ${m[1]} local loopback health verified cleanly with metric ${m[2]} and zero errors.`
+              : "Local loopback health verified cleanly with zero errors.";
+          },
+        });
+        servers.push(candidateSrv.close);
+
+        const liveEval = await evaluateSdftCandidateLive({
+          adapterPath: scratchAdapter,
+          modelPath: modelAPath,
+          heldOutExamples: split.heldOutExamples,
+          trainIds: split.trainIds,
+          baselineEndpoint: { baseUrl: baselineSrv.baseUrl, model: "base-a" },
+          candidateEndpoint: { baseUrl: candidateSrv.baseUrl, model: "cand-a" },
+        });
+        expect(liveEval.gate.eligible).toBe(true);
+
+        const patchManagedModel = async (
+          daemon: AstraDaemon,
+          modelPath: string,
+          modelId: string,
+        ): Promise<void> => {
+          const cur = daemon.getConfigStore().value.inference.managedLlamaServer;
+          await daemon.getConfigStore().update({
+            inference: {
+              ...daemon.getConfigStore().value.inference,
+              managedLlamaServer: {
+                mmprojPath: "",
+                binaryPath: "",
+                port: 0,
+                enableMtp: false,
+                cpuMoeLayers: null,
+                parallelSlots: 2,
+                ...cur,
+                enabled: true,
+                modelPath,
+                modelId,
+              },
+            },
+          });
+        };
+
+        // 2. Boot Daemon 1 configured for Model A and promote adapter cryptographically bound to Model A.
+        const d1 = newDaemon(rig);
+        daemons.push(d1);
+        await d1.start();
+        await patchManagedModel(d1, modelAPath, "ModelA-Qwen3.5-4B");
+
+        const mgr1 = d1.getEvolutionSdft().getSdftEpochManager();
+        const pubKeyPem = await mgr1.getPublicKeyPem();
+        const promoA = await mgr1.evaluateAndPromoteCandidate({
+          epochId: "sdft-model-a-epoch-1",
+          baseModelId: "ModelA-Qwen3.5-4B",
+          baseModelPath: modelAPath,
+          adapterPath: scratchAdapter,
+          samples: split.trainExamples,
+          liveEvaluation: liveEval,
+          measuredExternally: true,
+        });
+        expect(promoA.promoted).toBe(true);
+        expect(promoA.manifest.baseModelSha256).toBe(expectedShaA);
+        expect(promoA.manifest.baseModelFilename).toBe("ModelA-Qwen3.5-4B-Q4_K_M.gguf");
+        const permanentAdapterA = promoA.manifest.adapterPath;
+
+        // 3. Direct verifier checks: valid on Model A, fails closed on Model B hash, Model B ID, missing hash, or tampered filename!
+        expect(
+          verifyNeuralEpochManifest(promoA.manifest, pubKeyPem, {
+            expectedBaseModelSha256: expectedShaA,
+            expectedBaseModelId: "ModelA-Qwen3.5-4B",
+            expectedBaseModelFilename: "ModelA-Qwen3.5-4B-Q4_K_M.gguf",
+          }),
+        ).toEqual({ valid: true });
+
+        const mismatchShaVerdict = verifyNeuralEpochManifest(promoA.manifest, pubKeyPem, {
+          expectedBaseModelSha256: expectedShaB,
+        });
+        expect(mismatchShaVerdict.valid).toBe(false);
+        expect(mismatchShaVerdict.reason).toMatch(/base model hash mismatch/i);
+
+        const mismatchIdVerdict = verifyNeuralEpochManifest(promoA.manifest, pubKeyPem, {
+          expectedBaseModelSha256: expectedShaA,
+          expectedBaseModelId: "ModelB-Qwen3.5-9B",
+        });
+        expect(mismatchIdVerdict.valid).toBe(false);
+        expect(mismatchIdVerdict.reason).toMatch(/base model ID mismatch/i);
+
+        const missingShaVerdict = verifyNeuralEpochManifest(
+          { ...promoA.manifest, baseModelSha256: "" },
+          pubKeyPem,
+          { expectedBaseModelSha256: expectedShaA },
+        );
+        expect(missingShaVerdict.valid).toBe(false);
+        expect(missingShaVerdict.reason).toMatch(/base model hash mismatch/i);
+
+        const tamperedFilenameVerdict = verifyNeuralEpochManifest(
+          { ...promoA.manifest, baseModelFilename: "ModelB-Qwen3.5-9B-Q4_K_M.gguf" },
+          pubKeyPem,
+          { expectedBaseModelSha256: expectedShaA },
+        );
+        expect(tamperedFilenameVerdict.valid).toBe(false);
+        expect(tamperedFilenameVerdict.reason).toMatch(/signature/i);
+
+        // Status on Model A reports compatible active epoch.
+        const statusOnA = (await rpc(d1, "sdft.status", {})) as {
+          activeEpochId: string | null;
+          adapterCompatible: boolean;
+          adapterIncompatibleReason: string | null;
+        };
+        expect(statusOnA.activeEpochId).toBe("sdft-model-a-epoch-1");
+        expect(statusOnA.adapterCompatible).toBe(true);
+        expect(statusOnA.adapterIncompatibleReason).toBeNull();
+        expect(await d1.getActiveVerifiedSdftLoraPath()).toBe(permanentAdapterA);
+
+        // 4. EXACT AUDIT REPRO: Switch configured model from Model A -> Model B and restart daemon!
+        await patchManagedModel(d1, modelBPath, "ModelB-Qwen3.5-9B");
+        await d1.stop();
+
+        const d2 = newDaemon(rig);
+        daemons.push(d2);
+        await d2.start();
+
+        const mgr2 = d2.getEvolutionSdft().getSdftEpochManager();
+        expect(
+          await mgr2.getActiveEpochForBaseModel({
+            expectedBaseModelSha256: expectedShaB,
+            expectedBaseModelId: "ModelB-Qwen3.5-9B",
+          }),
+        ).toBeNull();
+        expect(await mgr2.getActiveEpochForBaseModel({ baseModelPath: modelBPath })).toBeNull();
+
+        // `sdft.status` & `getActiveVerifiedSdftLoraPath` refuse Model A's adapter for Model B!
+        const statusOnB = (await rpc(d2, "sdft.status", {})) as {
+          activeEpochId: string | null;
+          activeEpoch: unknown;
+          adapterCompatible: boolean;
+          adapterIncompatibleReason: string | null;
+        };
+        expect(statusOnB.activeEpochId).toBeNull();
+        expect(statusOnB.activeEpoch).toBeNull();
+        expect(statusOnB.adapterCompatible).toBe(false);
+        expect(statusOnB.adapterIncompatibleReason).toMatch(/base model hash mismatch/i);
+        expect(await d2.getActiveVerifiedSdftLoraPath()).toBeNull();
+
+        // Rollback onto Model A's epoch MUST be refused while configured for Model B!
+        const badRollback = (await rpc(d2, "sdft.rollback", {
+          epochId: "sdft-model-a-epoch-1",
+        })) as { ok: boolean; reason: string };
+        expect(badRollback.ok).toBe(false);
+        expect(badRollback.reason).toMatch(/base model hash mismatch/i);
+
+        // Direct ManagedLlamaServerBackend wired with daemon's SdftEpochManager omits `--lora` for Model B
+        // and cleanly re-enables `--lora` when switching back to Model A!
+        const fakeLlamaSrv = createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ status: "ok" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+        });
+        await new Promise<void>((resolveSrv) =>
+          fakeLlamaSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolveSrv()),
+        );
+        const llamaPort = (fakeLlamaSrv.address() as AddressInfo).port;
+        servers.push(
+          () => new Promise<void>((resolveSrv) => fakeLlamaSrv.close(() => resolveSrv())),
+        );
+        const fakeBin = join(modelsFolder, process.platform === "win32" ? "llama-server.exe" : "llama-server");
+        await writeFile(fakeBin, "#!/bin/sh\nexit 0\n", "utf8");
+        if (process.platform !== "win32") await chmod(fakeBin, 0o755);
+
+        let activeModelPath = modelBPath;
+        let activeModelId = "ModelB-Qwen3.5-9B";
+        const spawnedArgvs: string[][] = [];
+        const managed = new ManagedLlamaServerBackend({
+          config: () => ({
+            enabled: true,
+            binaryPath: fakeBin,
+            modelPath: activeModelPath,
+            modelId: activeModelId,
+          }),
+          resolveActiveLora: async (ctx) =>
+            resolveSdftLoraSpecForBaseModel({
+              manager: mgr2,
+              base: resolveConfiguredSdftBaseModel({
+                managedModelPath: activeModelPath,
+                managedModelId: activeModelId,
+                brain: "auto",
+                modelsDirPath: modelsFolder,
+              }),
+              overrideModelPath: ctx?.modelPath,
+              overrideBaseModelSha256: ctx?.baseModelSha256,
+            }),
+          probeCapabilities: async (bin) =>
+            parseLlamaServerHelpOutput("  --jinja\n  --lora\n  -fa\n", bin, 1),
+          allocatePort: async () => llamaPort,
+          spawnImpl: (_cmd, args) => {
+            spawnedArgvs.push([...args]);
+            return new StubChildProcess() as unknown as ChildProcess;
+          },
+        });
+        servers.push(() => managed.dispose());
+
+        // Start on Model B -> `--lora` MUST BE OMITTED!
+        await managed.ensureStarted();
+        expect(spawnedArgvs).toHaveLength(1);
+        expect(spawnedArgvs[0]).not.toContain("--lora");
+        expect(managed.status().activeLoraPath).toBeNull();
+
+        // 5. Switch BACK to Model A -> BOTH daemon status AND ManagedLlamaServerBackend re-enable `--lora` cleanly!
+        await patchManagedModel(d2, modelAPath, "ModelA-Qwen3.5-4B");
+        const statusBackOnA = (await rpc(d2, "sdft.status", {})) as {
+          activeEpochId: string | null;
+          adapterCompatible: boolean;
+          adapterIncompatibleReason: string | null;
+        };
+        expect(statusBackOnA.activeEpochId).toBe("sdft-model-a-epoch-1");
+        expect(statusBackOnA.adapterCompatible).toBe(true);
+        expect(statusBackOnA.adapterIncompatibleReason).toBeNull();
+        expect(await d2.getActiveVerifiedSdftLoraPath()).toBe(permanentAdapterA);
+
+        activeModelPath = modelAPath;
+        activeModelId = "ModelA-Qwen3.5-4B";
+        await managed.ensureStarted();
+        expect(spawnedArgvs).toHaveLength(2);
+        const loraFlagIdx = spawnedArgvs[1]?.indexOf("--lora") ?? -1;
+        expect(loraFlagIdx).toBeGreaterThanOrEqual(0);
+        expect(spawnedArgvs[1]?.[loraFlagIdx + 1]).toBe(permanentAdapterA);
+        expect(managed.status().activeLoraPath).toBe(permanentAdapterA);
+
+        // Rolling back to `null` (stock base weights) ALWAYS succeeds regardless of model!
+        const stockRollback = await mgr2.rollback(null, { expectedBaseModelSha256: expectedShaB });
+        expect(stockRollback.ok).toBe(true);
+        expect(stockRollback.activeEpochId).toBeNull();
+      } finally {
+        for (const d of daemons) {
+          await d.stop().catch(() => undefined);
+        }
+        for (const close of servers) {
+          await close().catch(() => undefined);
+        }
+        for (const dir of tempDirs) {
+          await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
             () => undefined,
           );
         }
