@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AccessibilitySwitch } from "../src/core/accessibilitySwitch.ts";
 import { HandsRefusal, NoSuchControl, SeveralControls, type Hands } from "../src/core/hands.ts";
 import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { MacOsPlatformAdapter, parseMacOsWindowsObject } from "../src/core/platform/macos.ts";
@@ -1061,5 +1062,99 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
       "testMacAccessibilityLayoutPrivacyRedactionAndKeyPointerValidation",
     );
     expect(swiftTests).toContain("testServerAccessibilityAndInputRpcsDispatchAndUnescapedJson");
+  });
+});
+
+describe("LinuxPlatformAdapter holds the accessibility switch for the native helper", () => {
+  function nativeAdapter(withOwner: boolean): {
+    adapter: LinuxPlatformAdapter;
+    log: string[];
+    hold: ReturnType<typeof vi.fn>;
+    release: ReturnType<typeof vi.fn>;
+  } {
+    const log: string[] = [];
+    const release = vi.fn(() => {
+      log.push("release");
+    });
+    const hold = vi.fn((holder: string) => {
+      log.push(`hold ${holder}`);
+      return Promise.resolve(release);
+    });
+    const sup = createMockAnhfSupervisor(
+      "linux",
+      "/opt/astra/hands/linux-hands",
+      (method) => {
+        log.push(`native ${method}`);
+        if (method === "controls") {
+          return { ok: true, result: { window: "Editor", controls: [], more: 0, text: [] } };
+        }
+        if (method === "press") return { ok: true, result: { kind: "button", name: "Save" } };
+        if (method === "fill") return { ok: true, result: { field: "Name", now: "x" } };
+        return { ok: true, result: { rested: true } };
+      },
+      [],
+    );
+    const adapter = new LinuxPlatformAdapter({
+      scriptDir: "/tmp/s",
+      hands: {
+        hasAntiCheatGuard: () => false,
+        setAntiCheatGuard: () => undefined,
+        rest: vi.fn(async () => undefined),
+        dispose: vi.fn(async () => undefined),
+      } as unknown as Hands,
+      nativeSubstrate: sup,
+      env: {},
+      ...(withOwner ? { accessibilitySwitch: { hold } as unknown as AccessibilitySwitch } : {}),
+    });
+    return { adapter, log, hold, release };
+  }
+  const TARGET = { pid: 4242, title: "Editor" };
+
+  it("takes the hold before the native controls call, and press and fill reuse that one hold", async () => {
+    const { adapter, log, hold } = nativeAdapter(true);
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      await adapter.accessibilityTree.press(TARGET, { name: "Save" });
+      await adapter.accessibilityTree.fill(TARGET, { name: "Name" }, "x");
+      expect(log.slice(0, 2)).toEqual(["hold adapter-native", "native controls"]);
+      expect(hold).toHaveBeenCalledTimes(1);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("rest() releases the hold once, and dispose() releases a hold that is still held", async () => {
+    const { adapter, hold, release } = nativeAdapter(true);
+    await adapter.accessibilityTree.controls(TARGET);
+    await adapter.rest();
+    await adapter.rest();
+    expect(release).toHaveBeenCalledTimes(1);
+    await adapter.accessibilityTree.controls(TARGET);
+    expect(hold).toHaveBeenCalledTimes(2);
+    adapter.dispose();
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes no hold without an owner", async () => {
+    const { adapter, log } = nativeAdapter(false);
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(log).toEqual(["native controls"]);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it("goes on to the native call when the hold fails", async () => {
+    const { adapter, log, hold } = nativeAdapter(true);
+    hold.mockRejectedValueOnce(new Error("bus gone"));
+    try {
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(log).toContain("native controls");
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(hold).toHaveBeenCalledTimes(2);
+    } finally {
+      adapter.dispose();
+    }
   });
 });

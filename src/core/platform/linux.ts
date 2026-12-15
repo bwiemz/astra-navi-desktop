@@ -261,6 +261,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly runner: LinuxCommandRunner;
   private readonly env: NodeJS.ProcessEnv;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
+  private readonly accessibilitySwitch: AccessibilitySwitch | null;
+  /** Our hold on the switch while controls go to the native helper. */
+  private nativeHold: (() => void) | null = null;
   private readonly pasteSettleMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clipboardReadFn: () => Promise<string>;
@@ -277,6 +280,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     this.env = options.env ?? process.env;
     this.runner = options.runner ?? defaultRunner;
     this.antiCheatGuard = options.antiCheatGuard ?? null;
+    this.accessibilitySwitch = options.accessibilitySwitch ?? null;
     this.pasteSettleMs = Math.max(
       0,
       Math.min(2_000, options.pasteSettleMs ?? DEFAULT_LINUX_PASTE_SETTLE_MS),
@@ -453,6 +457,23 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     return "python";
   }
 
+  /** Holds the switch for the native helper, once, until rest() or dispose(). A failed hold is let pass. */
+  private async holdForNative(): Promise<void> {
+    const owner = this.accessibilitySwitch;
+    if (!owner || this.nativeHold) return;
+    try {
+      this.nativeHold = await owner.hold("adapter-native");
+    } catch {
+      this.nativeHold = null;
+    }
+  }
+
+  private releaseNativeHold(): void {
+    const release = this.nativeHold;
+    this.nativeHold = null;
+    release?.();
+  }
+
   private usableNativeA11y(): NativeSubstrateSupervisor | null {
     const sup = this.a11ySubstrate;
     if (!sup) return null;
@@ -514,6 +535,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   async rest(): Promise<void> {
+    this.releaseNativeHold();
     if (this.ownsHands) {
       await this.hands.rest();
     }
@@ -524,6 +546,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   dispose(): void {
+    this.releaseNativeHold();
     if (this.ownsHands) {
       void this.hands.dispose().catch(() => undefined);
     }
@@ -545,6 +568,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       }
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("controls", {
             pid: target.pid,
@@ -580,6 +604,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.assertHidAllowed("press", target.app, target.title);
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("press", {
             pid: target.pid,
@@ -605,6 +630,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.assertHidAllowed("fill", target.app, target.title);
       const sup = this.usableNativeA11y();
       if (sup) {
+        await this.holdForNative();
         try {
           const raw = await sup.call<Record<string, unknown>>("fill", {
             pid: target.pid,

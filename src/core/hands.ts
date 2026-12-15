@@ -466,7 +466,8 @@ export class Hands {
   private async holdSwitch(): Promise<void> {
     const owner = this.options.accessibilitySwitch;
     if (!owner) return;
-    for (;;) {
+    // One retry: a helper that dies again during its hold is the helper's failure, not ours to chase.
+    for (let attempt = 0; attempt < 2; attempt++) {
       this.ensure();
       this.switchHold ??= owner.hold(this.holderName);
       const pending = this.switchHold;
@@ -479,6 +480,7 @@ export class Hands {
       // The helper died while the hold was pending: fail() released it, so take it for the new one.
       if (this.switchHold === pending || this.disposed) return;
     }
+    throw new Error("Her hands stopped unexpectedly.");
   }
 
   private releaseSwitchHold(): void {

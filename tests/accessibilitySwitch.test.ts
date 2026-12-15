@@ -95,6 +95,18 @@ describe("the one owner of the accessibility switch", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("the switch is left on when a screen reader started while we held it", async () => {
+    const state = { enabled: false, screenReader: false };
+    const bus = fakeBus(state);
+    const owned = owner(bus);
+    const release = await owned.hold("hands");
+    state.screenReader = true;
+    release();
+    await owned.settled();
+    expect(bus.writes).toEqual([true]);
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("a marker is written while the switch is on by us and removed when it goes off", async () => {
     const bus = fakeBus({ enabled: false, screenReader: false });
     const owned = owner(bus);

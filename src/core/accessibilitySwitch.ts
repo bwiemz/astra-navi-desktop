@@ -131,7 +131,9 @@ export class AccessibilitySwitch {
     if (this.held.length > 0 || !this.weTurnedItOn) return;
     this.weTurnedItOn = false;
     try {
-      await this.bus.write(false);
+      // A screen reader that started while we held the switch needs it left on.
+      const { screenReader } = await this.bus.read();
+      if (!screenReader) await this.bus.write(false);
     } finally {
       await rm(this.markerFile, { force: true });
     }

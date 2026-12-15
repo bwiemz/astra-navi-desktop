@@ -17,9 +17,14 @@ import {
 // The one program the client runs by itself: busctl, to put the desktop's accessibility
 // switch back when the helper could not. Stood in for, so the real switch is never touched.
 // spawn is watched, not stood in for: it starts the helper itself unless a test gives `start`.
-const ran = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn() }));
+const ran = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  spawn: vi.fn(),
+  realSpawn: undefined as unknown as typeof ChildProcessModule.spawn,
+}));
 vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof ChildProcessModule>();
+  ran.realSpawn = real.spawn;
   ran.spawn.mockImplementation(real.spawn);
   return { ...real, execFile: ran.execFile, spawn: ran.spawn };
 });
@@ -746,6 +751,11 @@ describe("her hands and the owner of the accessibility switch", () => {
   beforeEach(() => {
     ran.execFile.mockReset();
   });
+  afterEach(() => {
+    // A queued one-off stand-in must not outlive a test that failed before using it.
+    ran.spawn.mockReset();
+    ran.spawn.mockImplementation(ran.realSpawn);
+  });
 
   it("the owner turns the switch on before a controls request goes out, whatever helper runs", async () => {
     const log: string[] = [];
@@ -765,82 +775,113 @@ describe("her hands and the owner of the accessibility switch", () => {
     await hands.dispose();
   });
 
-  it("takes the hold again for the helper that replaces one that died while the hold was pending", async () => {
-    const log: string[] = [];
-    const resolvers: (() => void)[] = [];
-    const release = vi.fn(() => {
-      log.push("release");
-    });
-    const hold = vi.fn((holder: string) => {
-      log.push(`hold ${holder}`);
-      return new Promise<() => void>((resolve) => {
-        resolvers.push(() => {
-          log.push(`held ${holder}`);
-          resolve(release);
+  it.runIf(process.platform === "linux")(
+    "takes the hold again for the helper that replaces one that died while the hold was pending",
+    async () => {
+      const log: string[] = [];
+      const resolvers: (() => void)[] = [];
+      const release = vi.fn(() => {
+        log.push("release");
+      });
+      const hold = vi.fn((holder: string) => {
+        log.push(`hold ${holder}`);
+        return new Promise<() => void>((resolve) => {
+          resolvers.push(() => {
+            log.push(`held ${holder}`);
+            resolve(release);
+          });
         });
       });
-    });
-    const { hands, helpers } = setup(undefined, { hold } as unknown as AccessibilitySwitch);
-    void hands.abilities().catch(() => undefined);
-    await flush();
-    const first = helpers[0];
-    const controlling = hands.controls(TARGET).catch(() => undefined);
-    await flush();
-    expect(hold).toHaveBeenCalledTimes(1);
-    first?.emit("exit", 1); // dies while the first hold is still being taken
-    resolvers[0]?.();
-    await flush();
-    expect(hold).toHaveBeenCalledTimes(2);
-    expect(release).toHaveBeenCalledTimes(1);
-    const second = helpers[1];
-    expect(second).toBeDefined();
-    if (second) {
-      second.auto = () => {
+      const { hands, helpers } = setup(undefined, { hold } as unknown as AccessibilitySwitch);
+      void hands.abilities().catch(() => undefined);
+      await flush();
+      const first = helpers[0];
+      const controlling = hands.controls(TARGET).catch(() => undefined);
+      await flush();
+      expect(hold).toHaveBeenCalledTimes(1);
+      first?.emit("exit", 1); // dies while the first hold is still being taken
+      resolvers[0]?.();
+      await flush();
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(release).toHaveBeenCalledTimes(1);
+      const second = helpers[1];
+      expect(second).toBeDefined();
+      if (second) {
+        second.auto = () => {
+          log.push("controls written");
+          return { ok: true, controls: [], more: 0, text: [] };
+        };
+      }
+      resolvers[1]?.();
+      await controlling;
+      const name = hold.mock.calls[0]?.[0] as string;
+      expect(hold.mock.calls[1]?.[0]).toBe(name);
+      expect(log.lastIndexOf(`held ${name}`)).toBeGreaterThan(-1);
+      expect(log.indexOf("controls written")).toBeGreaterThan(log.lastIndexOf(`held ${name}`));
+      expect(release).toHaveBeenCalledTimes(1);
+      await hands.dispose();
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "the owner turns the switch on before a controls request goes out on the native helper",
+    async () => {
+      const log: string[] = [];
+      const { owner } = fakeOwner(log);
+      const native = new FakeHelper();
+      native.auto = () => {
         log.push("controls written");
         return { ok: true, controls: [], more: 0, text: [] };
       };
-    }
-    resolvers[1]?.();
-    await controlling;
-    const name = hold.mock.calls[0]?.[0] as string;
-    expect(hold.mock.calls[1]?.[0]).toBe(name);
-    expect(log.lastIndexOf(`held ${name}`)).toBeGreaterThan(-1);
-    expect(log.indexOf("controls written")).toBeGreaterThan(log.lastIndexOf(`held ${name}`));
-    expect(release).toHaveBeenCalledTimes(1);
-    await hands.dispose();
-  });
+      ran.spawn.mockClear();
+      ran.spawn.mockImplementationOnce(() => native);
+      const hands = new Hands({
+        script: "/opt/ai-chan/hands/hands.py",
+        accessibilitySwitch: owner,
+      });
+      // The probe is what picks the native helper; it is set so no real binary is needed.
+      (hands as unknown as { cachedProbe: unknown }).cachedProbe = {
+        hasPython: true,
+        hasScript: true,
+        nativeBin: "/opt/ai-chan/hands/linux-hands",
+        hasXdotool: false,
+        hasWtype: false,
+        forcePython: false,
+        preferNative: true,
+      };
+      await hands.controls(TARGET);
+      expect(log).toEqual([expect.stringMatching(/^hold hands:\d+$/), "controls written"]);
+      expect(ran.spawn.mock.calls[0]?.[0]).toBe("/opt/ai-chan/hands/linux-hands");
+      const options = ran.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+      expect(options?.env?.["ASTRA_NAVI_A11Y_SWITCH_OWNED"]).toBe("1");
+      await hands.dispose();
+    },
+  );
 
-  it("the owner turns the switch on before a controls request goes out on the native helper", async () => {
-    const log: string[] = [];
-    const { owner } = fakeOwner(log);
-    const native = new FakeHelper();
-    native.auto = () => {
-      log.push("controls written");
-      return { ok: true, controls: [], more: 0, text: [] };
-    };
-    ran.spawn.mockClear();
-    ran.spawn.mockImplementationOnce(() => native);
-    const hands = new Hands({
-      script: "/opt/ai-chan/hands/hands.py",
-      accessibilitySwitch: owner,
-    });
-    // The probe is what picks the native helper; it is set so no real binary is needed.
-    (hands as unknown as { cachedProbe: unknown }).cachedProbe = {
-      hasPython: true,
-      hasScript: true,
-      nativeBin: "/opt/ai-chan/hands/linux-hands",
-      hasXdotool: false,
-      hasWtype: false,
-      forcePython: false,
-      preferNative: true,
-    };
-    await hands.controls(TARGET);
-    expect(log).toEqual([expect.stringMatching(/^hold hands:\d+$/), "controls written"]);
-    expect(ran.spawn.mock.calls[0]?.[0]).toBe("/opt/ai-chan/hands/linux-hands");
-    const options = ran.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
-    expect(options?.env?.["ASTRA_NAVI_A11Y_SWITCH_OWNED"]).toBe("1");
-    await hands.dispose();
-  });
+  it.runIf(process.platform === "linux")(
+    "a helper that keeps dying during its hold fails the call instead of looping",
+    async () => {
+      const { owner, hold, release } = fakeOwner();
+      let spawned = 0;
+      const hands = new Hands({
+        script: "/opt/ai-chan/hands/hands.py",
+        accessibilitySwitch: owner,
+        start: () => {
+          spawned++;
+          const helper = new FakeHelper();
+          setImmediate(() => helper.emit("exit", 1));
+          return helper as unknown as ChildProcessWithoutNullStreams;
+        },
+      });
+      const failure = await hands.controls(TARGET).catch((error: unknown) => error);
+      await flush();
+      expect(failure).toEqual(new Error("Her hands stopped unexpectedly."));
+      expect(spawned).toBeLessThanOrEqual(2);
+      expect(hold.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(release).toHaveBeenCalledTimes(hold.mock.calls.length);
+      await hands.dispose();
+    },
+  );
 
   it("following windows takes no hold", async () => {
     const { owner, hold } = fakeOwner();
@@ -884,21 +925,24 @@ describe("her hands and the owner of the accessibility switch", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
-  it("the helper is told the owner holds the switch", async () => {
-    for (const withOwner of [true, false]) {
-      ran.spawn.mockClear();
-      ran.spawn.mockImplementationOnce(() => new FakeHelper());
-      const hands = new Hands({
-        script: "/opt/ai-chan/hands/hands.py",
-        ...(withOwner ? { accessibilitySwitch: fakeOwner().owner } : {}),
-      });
-      void hands.abilities().catch(() => undefined);
-      await flush();
-      const options = ran.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
-      expect(options?.env?.["ASTRA_NAVI_A11Y_SWITCH_OWNED"]).toBe(withOwner ? "1" : undefined);
-      await hands.dispose();
-    }
-  });
+  it.runIf(process.platform === "linux")(
+    "the helper is told the owner holds the switch",
+    async () => {
+      for (const withOwner of [true, false]) {
+        ran.spawn.mockClear();
+        ran.spawn.mockImplementationOnce(() => new FakeHelper());
+        const hands = new Hands({
+          script: "/opt/ai-chan/hands/hands.py",
+          ...(withOwner ? { accessibilitySwitch: fakeOwner().owner } : {}),
+        });
+        void hands.abilities().catch(() => undefined);
+        await flush();
+        const options = ran.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+        expect(options?.env?.["ASTRA_NAVI_A11Y_SWITCH_OWNED"]).toBe(withOwner ? "1" : undefined);
+        await hands.dispose();
+      }
+    },
+  );
 });
 
 describe("her hands on Windows without the Windows adapter", () => {
