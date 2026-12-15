@@ -700,6 +700,7 @@ export class Audio2Face3DAdapter {
       patch.inferenceEndpointUrl !== prevUrl
     ) {
       this.consecutiveFailures = 0;
+      this.framesProcessed = 0;
       const loopback = createLoopbackAudio2FaceProvider(
         patch.inferenceEndpointUrl,
         this.fetchImpl,
@@ -891,7 +892,9 @@ export class Audio2Face3DAdapter {
       ? "heuristic-zero-vram"
       : this.latestFrameSource !== "heuristic-zero-vram"
         ? this.latestFrameSource
-        : this.configuredProviderSource;
+        : this.infer && this.consecutiveFailures > 0
+          ? "heuristic-zero-vram"
+          : this.configuredProviderSource;
     return {
       ...eligibility,
       profileId: AUDIO2FACE_3D_PROFILE.id,
@@ -1243,6 +1246,7 @@ export class StreamingCoSpeechGestureAdapter {
       patch.inferenceEndpointUrl !== prevUrl
     ) {
       this.consecutiveFailures = 0;
+      this.framesProcessed = 0;
       const loopback = createLoopbackCoSpeechGestureProvider(
         patch.inferenceEndpointUrl,
         this.engine,
@@ -1362,6 +1366,8 @@ export class StreamingCoSpeechGestureAdapter {
       return this.pushPoseDeltaFrame(frame, this.configuredProviderSource);
     } catch {
       this.consecutiveFailures += 1;
+      this.hasNeuralFrame = false;
+      this.latestFrameSource = "heuristic-zero-vram";
       return false;
     }
   }
@@ -1389,7 +1395,9 @@ export class StreamingCoSpeechGestureAdapter {
       ? "heuristic-zero-vram"
       : this.latestFrameSource !== "heuristic-zero-vram"
         ? this.latestFrameSource
-        : this.configuredProviderSource;
+        : this.infer && this.consecutiveFailures > 0
+          ? "heuristic-zero-vram"
+          : this.configuredProviderSource;
     return {
       ...eligibility,
       engine: this.engine,
