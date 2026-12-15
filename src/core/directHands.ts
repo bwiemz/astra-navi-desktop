@@ -239,7 +239,7 @@ function cardFileOf(file: string): string {
   }
 }
 
-function defaultReadOnlyGitExec(
+export function defaultReadOnlyGitExec(
   args: readonly string[],
   cwd: string,
   signal?: AbortSignal,

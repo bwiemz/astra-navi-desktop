@@ -1,0 +1,132 @@
+/**
+ * Read-only git questions: where a repo is, what its head is, where a fixed string sits, and when
+ * some lines last changed. Args arrays only, never a shell; every helper answers null, false or
+ * empty when git fails (outside a repo, timeout, no match) and never throws. Nothing is logged.
+ */
+import { defaultReadOnlyGitExec } from "./directHands";
+
+export type GitExec = (
+  args: readonly string[],
+  cwd: string,
+  signal?: AbortSignal,
+) => Promise<{ stdout: string; stderr: string }>;
+
+const DEFAULT_MAX_HITS = 20;
+const ZERO_SHA = /^0+$/;
+
+function exitCodeOf(error: unknown): number | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "number" ? code : null;
+}
+
+export async function gitRepoRoot(
+  dir: string,
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<string | null> {
+  try {
+    const { stdout } = await exec(["rev-parse", "--show-toplevel"], dir);
+    const root = stdout.trim();
+    return root.length > 0 ? root : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The short sha of HEAD, or null (not a repo, or no commit yet). */
+export async function gitHead(
+  repo: string,
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<string | null> {
+  try {
+    const { stdout } = await exec(["rev-parse", "--short", "HEAD"], repo);
+    const sha = stdout.trim();
+    return sha.length > 0 ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Where a fixed string (not a pattern) occurs; file paths are relative to the repo root. */
+export async function gitGrepFixed(
+  repo: string,
+  needle: string,
+  opts: { rev?: "HEAD"; maxHits?: number } = {},
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<{ file: string; line: number }[]> {
+  const maxHits = opts.maxHits ?? DEFAULT_MAX_HITS;
+  if (needle.length === 0 || maxHits <= 0) return [];
+  const args = ["grep", "-F", "-n", "-I", "-z", "--no-color", "-e", needle];
+  if (opts.rev === "HEAD") args.push("HEAD");
+  args.push("--");
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(args, repo));
+  } catch {
+    return []; // exit 1 is "no match"; anything else is not worth a guess
+  }
+  const hits: { file: string; line: number }[] = [];
+  for (const row of stdout.split("\n")) {
+    // With -z the file name ends at a NUL, so a ':' in the name cannot confuse the split.
+    const nul = row.indexOf("\0");
+    if (nul <= 0) continue;
+    let file = row.slice(0, nul);
+    if (opts.rev === "HEAD" && file.startsWith("HEAD:")) file = file.slice("HEAD:".length);
+    const line = Number.parseInt(row.slice(nul + 1), 10);
+    if (!Number.isInteger(line) || line < 1) continue;
+    hits.push({ file, line });
+    if (hits.length >= maxHits) break;
+  }
+  return hits;
+}
+
+/** True when the file differs from HEAD (staged or not). False outside a repo. */
+export async function gitFileUncommitted(
+  repo: string,
+  file: string,
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<boolean> {
+  try {
+    await exec(["diff", "--quiet", "HEAD", "--", file], repo);
+    return false;
+  } catch (error) {
+    return exitCodeOf(error) === 1;
+  }
+}
+
+/**
+ * When the lines start..end (1-based, inclusive) were last committed, in milliseconds since the
+ * epoch, and whether any of them is not committed yet. Uncommitted lines never count toward the time.
+ */
+export async function gitLinesChanged(
+  repo: string,
+  file: string,
+  start: number,
+  end: number,
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<{ newestCommitAt: number | null; uncommitted: boolean }> {
+  const none = { newestCommitAt: null, uncommitted: false };
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) return none;
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(["blame", "--porcelain", "-L", `${start},${end}`, "--", file], repo));
+  } catch {
+    return none;
+  }
+  let uncommitted = false;
+  let newest: number | null = null;
+  let current: string | null = null;
+  for (const row of stdout.split("\n")) {
+    const header = /^([0-9a-f]{40,64}) \d+ \d+/.exec(row);
+    if (header) {
+      current = header[1] ?? null;
+      if (current !== null && ZERO_SHA.test(current)) uncommitted = true;
+      continue;
+    }
+    const time = /^committer-time (\d+)$/.exec(row);
+    if (time && current !== null && !ZERO_SHA.test(current)) {
+      const ms = Number(time[1]) * 1000;
+      if (newest === null || ms > newest) newest = ms;
+    }
+  }
+  return { newestCommitAt: newest, uncommitted };
+}
