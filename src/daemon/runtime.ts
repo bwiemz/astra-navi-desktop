@@ -1827,12 +1827,12 @@ export class AstraDaemon {
       brain.interrupt();
       await brain.whenIdle();
     }
+    await this.heldForLater?.forget();
     await this.archive?.clear();
     this.handoffContinuity?.clearThread();
     this.traces.clear();
     this.awayTraces.clear();
     await Promise.all([this.traceFile.clear(), this.trainingSink.clear()]);
-    await this.heldForLater?.forget();
   }
 
   /**
