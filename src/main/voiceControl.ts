@@ -120,6 +120,7 @@ import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
 import { echoWords, SelfEcho } from "../core/voice/selfEchoWords.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
@@ -810,6 +811,8 @@ export interface VoiceControllerDeps {
       vocalToneConfidence?: number;
       /** His speech started while she read text aloud: the words may be that text heard back. */
       overReadOut?: true;
+      /** His words as the recognizer wrote them, when the words he taught changed them. */
+      heardRaw?: string;
       /** Spoken at the PC, whose window draws the detail card (8B-3b). */
       showsCards?: true;
     },
@@ -949,6 +952,8 @@ export interface VoiceControllerDeps {
     vocalToneConfidence?: number;
     /** His speech started while she read text aloud: the words may be that text heard back. */
     overReadOut?: true;
+    /** His words as the recognizer wrote them, when the words he taught changed them. */
+    heardRaw?: string;
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
   talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
@@ -1229,6 +1234,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const nowMs = (): number => nowDate().getTime();
   const readBack = deps.readBack ?? new ReadBackMemory({ now: nowMs });
   const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
+  // Read at each utterance, so a word he just taught applies to the next one.
+  const vocabularyNow = (): readonly VocabularyEntry[] => deps.config.value.voice.vocabulary;
+  const languageNow = (): string => deps.config.value.language;
+  /** His words as the words he taught would write them, when that differs: for echo checks only. */
+  const correctedEchoCopy = (text: string): string | null => {
+    const fixed = correctTranscript(text, vocabularyNow(), languageNow());
+    return fixed.changed ? fixed.text : null;
+  };
   const resolveResourceGovernor = (): ResourceGovernor | null =>
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
@@ -2020,7 +2033,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return notForHer();
     }
     // Her own voice heard back through the mic is not his: dropped before anything routes it.
-    if (selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+    // Her display text may be what the recognizer wrote as the words he taught, so an echo on
+    // either form is an echo. The corrected copy is for these two checks only.
+    const echoCopy = correctedEchoCopy(text);
+    if (
+      selfEcho.isEcho(text, speechStartAt, speechEndAt) ||
+      (echoCopy !== null && selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt))
+    ) {
       console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
       return notForHer();
@@ -2031,7 +2050,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // her sentence played (or just after) can be that: words he starts after she finished are his.
     if (
       !explicitPushToTalk &&
-      selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
+      (selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho ||
+        (echoCopy !== null &&
+          selfEchoDetector.isSpokenEchoTranscript(echoCopy, nowMs(), speechStartAt).isSelfEcho))
     ) {
       return notForHer();
     }
@@ -2499,7 +2520,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const barge = lastBargeInSnapshot;
     lastBargeInSnapshot = null;
 
-    let promptText = said;
+    // The words he taught, in place of what the recognizer wrote: for the brain and the log only.
+    // `said` stays raw, so no gate above or below reads the corrected text. Over a read-out the
+    // words may be hers, so they are never corrected.
+    const fixed = overReadOut ? null : correctTranscript(said, vocabularyNow(), languageNow());
+    const heardFixed = fixed?.changed === true ? fixed : null;
+    let promptText = heardFixed?.text ?? said;
     if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
       // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
       const heard = barge.heardText.replace(/\s+/g, " ");
@@ -2539,7 +2565,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       !overReadOut
         ? detectDelegatableSpokenIntent(said)
         : null;
-    if (!autoIntent) sendVoice({ type: "heard", text: said });
+    const heardLine = (): VoiceEvent =>
+      heardFixed === null
+        ? { type: "heard", text: said }
+        : { type: "heard", text: heardFixed.text, raw: said };
+    if (!autoIntent) sendVoice(heardLine());
     // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
     if (activePrefetcher && !isHandsOff && !isLocked) {
       const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
@@ -2559,6 +2589,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
       ...(overReadOut ? { overReadOut: true as const } : {}),
+      ...(heardFixed === null ? {} : { heardRaw: said }),
       // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
       showsCards: true as const,
     };
@@ -2667,7 +2698,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     // She did not answer them here (her tool failed, or the auto-answer went off meanwhile):
     // they go to the brain, which will reply.
-    if (autoIntent) sendVoice({ type: "heard", text: said });
+    if (autoIntent) sendVoice(heardLine());
 
     // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
     // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
@@ -2737,6 +2768,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 vocalTone: spokenOpts.vocalTone,
                 vocalToneConfidence: spokenOpts.vocalToneConfidence,
                 ...(overReadOut ? { overReadOut: true as const } : {}),
+                ...(heardFixed === null ? {} : { heardRaw: said }),
               });
             }
             if (!localBrain) {

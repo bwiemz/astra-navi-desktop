@@ -547,6 +547,12 @@ body[data-mood="sad"] {
   color: var(--aurora);
 }
 
+/* What the recognizer wrote, shown quietly after the words he taught that replaced it. */
+.heard-raw {
+  color: var(--nebula-dim);
+  font-size: 0.85em;
+}
+
 /* In the conversation panel what was said is a message of its own, as it will be in the list. */
 .log-live .heard {
   align-self: flex-end;

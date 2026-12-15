@@ -1,0 +1,266 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { VocabularyEntry } from "../src/core/vocabulary.ts";
+import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
+import { createVoiceController } from "../src/main/voiceControl.ts";
+import type { VoiceEvent } from "../src/shared/ipc.ts";
+
+vi.mock("electron", () => ({
+  app: { getAppPath: () => process.cwd() },
+}));
+
+/**
+ * The words he taught correct what the recognizer wrote, for the brain and the log only (D1):
+ * every gate still reads the raw words, her own read-out is never corrected, and the echo checks
+ * ask about both forms.
+ */
+
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+const T0 = 1_800_000_000_000;
+const RAW = "what's open on en es el";
+const FIXED = "what's open on NSL";
+
+interface Sent {
+  text: string;
+  options: { heardRaw?: string; overReadOut?: boolean };
+}
+
+interface ListenerInternal {
+  warm: () => Promise<void>;
+  options: {
+    onUtterance: (
+      text: string,
+      sttMs?: number,
+      speaker?: null,
+      audioStats?: undefined,
+      meta?: { speechStartAt?: number; speechEndAt?: number },
+    ) => void;
+  };
+}
+
+function entry(
+  fields: Partial<VocabularyEntry> & { term: string; heardAs: string[] },
+): VocabularyEntry {
+  return { id: fields.term, addedBy: "settings", addedAt: "2026-12-15T00:00:00.000Z", ...fields };
+}
+
+const nsl = entry({ term: "NSL", heardAs: ["en es el"], sayAs: "N S L" });
+
+async function voiceWith(vocabulary: VocabularyEntry[]) {
+  const dir = await mkdtemp(join(tmpdir(), "astra-vocabulary-voice-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+  const config = new ConfigStore(join(dir, "config.json"));
+  await config.load();
+  cleanups.push(() => config.whenSaved());
+  await config.update({
+    voice: { ...config.value.voice, needsName: false, alwaysListening: false, speak: "always" },
+  });
+  await config.setVocabulary(vocabulary);
+  const clock = { now: T0 };
+  const selfEcho = new SelfEcho({ now: () => clock.now });
+  const sends: Sent[] = [];
+  const events: VoiceEvent[] = [];
+  const opened: string[] = [];
+  const brain = {
+    send: (text: string, options: Sent["options"] = {}) => {
+      sends.push({ text, options });
+    },
+    isDryRunMode: () => false,
+    interrupt: () => undefined,
+    standingPolicy: () => ({ workspace: dir, handsOff: false }),
+  } as unknown as Brain;
+  const controller = createVoiceController({
+    config,
+    mainWindow: () => null,
+    brain: () => brain,
+    sendToWindow: (_channel, event) => events.push(event as VoiceEvent),
+    interruptBrain: () => undefined,
+    rebuildTrayMenu: () => undefined,
+    now: () => new Date(clock.now),
+    selfEcho,
+    fastVoice: {
+      listApps: async () => [
+        { id: "firefox", name: "Firefox", description: "Web browser", keywords: ["firefox"] },
+      ],
+      openApp: async (id) => {
+        opened.push(id);
+        return { id, name: "Firefox", description: "Web browser", keywords: [] };
+      },
+      checkAppPermission: () => ({ decision: "allow" }),
+    },
+    createBackendOverride: () => ({
+      label: "mock-voice",
+      supports: () => true,
+      warm: async () => undefined,
+      synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
+      rest: async () => undefined,
+      dispose: async () => undefined,
+    }),
+  });
+  cleanups.push(() => controller.dispose());
+  await controller.createVoice();
+  const listener = controller.listener() as unknown as ListenerInternal;
+  listener.warm = async () => undefined;
+  controller.setListening(true);
+  await vi.waitFor(() => expect(controller.listening()).toBe(true));
+  return {
+    controller,
+    selfEcho,
+    sends,
+    events,
+    opened,
+    clock,
+    /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
+    say: (text: string, startAt = 0, lastsMs = 600) => {
+      clock.now = T0 + startAt + lastsMs;
+      listener.options.onUtterance(text, 120, null, undefined, {
+        speechStartAt: T0 + startAt,
+        speechEndAt: T0 + startAt + lastsMs,
+      });
+    },
+  };
+}
+
+type Voice = Awaited<ReturnType<typeof voiceWith>>;
+
+const heardEvents = (v: Voice): Extract<VoiceEvent, { type: "heard" }>[] =>
+  v.events.filter((e): e is Extract<VoiceEvent, { type: "heard" }> => e.type === "heard");
+const stops = (v: Voice): number => v.events.filter((e) => e.type === "stop").length;
+
+/** Her chunk plays from T0 for 3 s; `outsideText` marks it as read-out of outside text. */
+function herChunkPlays(v: Voice, text: string, outsideText: boolean): void {
+  v.selfEcho.noteSent(1, text, 3_000, { outsideText });
+  v.selfEcho.ack({ chunkId: 1, startedAtMs: T0, durationMs: 3_000 });
+}
+
+describe("the brain gets the words he taught", () => {
+  it("corrects his words and tells the brain and the window what the recognizer wrote", async () => {
+    const v = await voiceWith([nsl]);
+    v.say(RAW);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe(FIXED);
+    expect(v.sends[0]?.options.heardRaw).toBe(RAW);
+    expect(heardEvents(v)).toContainEqual({ type: "heard", text: FIXED, raw: RAW });
+  });
+
+  it("sends no heardRaw and no raw when no entry hits", async () => {
+    const v = await voiceWith([nsl]);
+    v.say("what is the weather today");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("what is the weather today");
+    expect(v.sends[0]?.options).not.toHaveProperty("heardRaw");
+    expect(heardEvents(v)).toEqual([{ type: "heard", text: "what is the weather today" }]);
+  });
+
+  it("never turns an address entry that got past the guard into his words", async () => {
+    const v = await voiceWith([
+      entry({ term: "https://intranet.example/x", heardAs: ["the intranet page"] }),
+    ]);
+    v.say("open the intranet page");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("open the intranet page");
+    expect(v.sends[0]?.options).not.toHaveProperty("heardRaw");
+  });
+});
+
+describe("every gate reads the raw words", () => {
+  it('still stops her on "stop" when an entry hears it as something else', async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["stop"] })]);
+    v.say("stop");
+    await vi.waitFor(() =>
+      expect(heardEvents(v)).toContainEqual({ type: "heard", text: "stop", noReply: true }),
+    );
+    expect(stops(v)).toBeGreaterThanOrEqual(1);
+    expect(v.sends).toHaveLength(0);
+  });
+
+  it('does not stop her when an entry corrects other words to "stop"', async () => {
+    const v = await voiceWith([entry({ term: "stop", heardAs: ["en es el"] })]);
+    v.say("en es el");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "stop", options: { heardRaw: "en es el" } });
+    expect(heardEvents(v).some((e) => e.noReply === true)).toBe(false);
+  });
+
+  it('still hears "stop reading" when an entry would change it', async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["stop reading"] })]);
+    v.controller.setSpeakerPlaying(true);
+    v.say("stop reading");
+    await vi.waitFor(() =>
+      expect(heardEvents(v)).toContainEqual({ type: "heard", text: "stop reading", noReply: true }),
+    );
+    expect(v.sends).toHaveLength(0);
+  });
+
+  it('does not take corrected words for "stop reading"', async () => {
+    const v = await voiceWith([entry({ term: "stop reading", heardAs: ["en es el"] })]);
+    v.controller.setSpeakerPlaying(true);
+    v.say("en es el");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("stop reading");
+  });
+
+  it("answers a fast command raw and leaves its heard line without a raw", async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["open firefox"] })]);
+    v.say("open firefox");
+    await vi.waitFor(() => expect(v.opened).toEqual(["firefox"]));
+    expect(v.sends).toHaveLength(0);
+    const line = heardEvents(v).find((e) => e.text === "open firefox");
+    expect(line).toBeDefined();
+    expect(line).not.toHaveProperty("raw");
+  });
+
+  it("does not run a fast command on corrected words", async () => {
+    const v = await voiceWith([entry({ term: "open firefox", heardAs: ["en es el"] })]);
+    v.say("en es el");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("open firefox");
+    expect(v.opened).toEqual([]);
+  });
+});
+
+describe("her own voice is never corrected, and echo checks ask about both forms", () => {
+  it("sends words begun over a read-out uncorrected, with no heardRaw", async () => {
+    const v = await voiceWith([nsl]);
+    herChunkPlays(v, "NSL is green", true);
+    v.say("en es el", 1_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "en es el", options: { overReadOut: true } });
+    expect(v.sends[0]?.options).not.toHaveProperty("heardRaw");
+    expect(heardEvents(v)).toContainEqual({ type: "heard", text: "en es el" });
+  });
+
+  it("drops the recognizer's spelling of her own line once corrected it matches", async () => {
+    const v = await voiceWith([nsl]);
+    herChunkPlays(v, "NSL is green", false);
+    v.say("en es el is green", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("sends the same words when the entry is not there (control)", async () => {
+    const v = await voiceWith([]);
+    herChunkPlays(v, "NSL is green", false);
+    v.say("en es el is green", 500, 2_500);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("en es el is green");
+  });
+
+  it("corrects words inside the echo window that are not hers", async () => {
+    const v = await voiceWith([nsl]);
+    herChunkPlays(v, "the build is green", false);
+    v.say(RAW, 1_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: FIXED, options: { heardRaw: RAW } });
+  });
+});

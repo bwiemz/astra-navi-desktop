@@ -567,6 +567,8 @@ export interface SendOptions {
    * his words and has no tools. This only ever takes trust away.
    */
   overReadOut?: boolean;
+  /** His words as the recognizer wrote them, when the words he taught changed them. */
+  heardRaw?: string;
   /**
    * Sent from a surface that draws the detail card (the desktop window, typed or spoken at the
    * PC): a tool result that made one tells the model it is on his screen (`DETAIL_SHOWN_NOTE`).

@@ -842,9 +842,16 @@ function heardLine(said: string | null, origin: Origin): string | null {
   return origin.kind === "away" && origin.from !== null ? `${origin.from}: ${said}` : said;
 }
 
-function setHeard(text: string | null): void {
+function setHeard(text: string | null, raw?: string): void {
   heard.hidden = text === null;
   heard.textContent = text ?? ""; // the page's style puts "You said:" before it in the balloon
+  if (text !== null && raw !== undefined) {
+    // What the recognizer wrote, when the words he taught changed it. Text only, never markup.
+    const note = document.createElement("span");
+    note.className = "heard-raw";
+    note.textContent = ` heard as "${raw}"`;
+    heard.append(note);
+  }
   if (text !== null) showBalloon();
 }
 
@@ -2520,7 +2527,7 @@ function onVoiceEvent(event: VoiceEvent): void {
       userAttention.addressed();
       break;
     case "heard": {
-      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);
+      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
       // Her name alone gets no reply, so it waits for none.
       if (event.noReply === true) {
         stage?.triggerEventReaction("wake-word");
