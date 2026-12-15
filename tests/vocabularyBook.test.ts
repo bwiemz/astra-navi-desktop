@@ -1,6 +1,7 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore, type Config } from "../src/core/config.ts";
 import type { VocabularyEntry } from "../src/core/vocabulary.ts";
@@ -81,7 +82,7 @@ describe("the words she knows: who can change them", () => {
       const store = await makeStore();
       await expect(
         addVocabularyEntry(store, { term: "Foo", heardAs: ["hey astra"] }, NAMES),
-      ).rejects.toThrow();
+      ).rejects.toThrow("That holds her name. Leave her name out.");
       expect(store.value.voice.vocabulary).toEqual([]);
     });
 
@@ -123,11 +124,12 @@ describe("the words she knows: who can change them", () => {
       expect(store.value.voice.vocabulary).toEqual([entry]);
     });
 
-    it("keeps the list when the settings save carries only a speed", async () => {
+    it("keeps a word added after the settings page took its copy of the voice", async () => {
       const store = await makeStore();
+      const stale = { ...store.value.voice };
       const entry = await addVocabularyEntry(store, { term: "NSL", heardAs: ["en es el"] }, NAMES);
-      const voice = { ...store.value.voice, speed: 0.9 };
-      await store.update({ voice });
+      await store.update({ voice: { ...stale, speed: 0.9 } });
+      expect(store.value.voice.speed).toBe(0.9);
       expect(store.value.voice.vocabulary).toEqual([entry]);
     });
 
@@ -163,5 +165,29 @@ describe("the words she knows: who can change them", () => {
       expect(store.applyRemoteSnapshot(snapshot)).toBe(true);
       expect(store.value.voice.vocabulary).toEqual([FORGED]);
     });
+  });
+});
+
+describe("who may call setVocabulary", () => {
+  const SRC = resolve(import.meta.dirname, "..", "src");
+  const ALLOWED = new Set([
+    resolve(SRC, "core", "vocabularyBook.ts"),
+    resolve(SRC, "core", "config.ts"),
+  ]);
+
+  function sourceFiles(dir: string): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) return sourceFiles(full);
+      return /\.(ts|tsx|mts|cts)$/.test(entry.name) ? [full] : [];
+    });
+  }
+
+  it("is called only from vocabularyBook.ts (and defined in config.ts)", () => {
+    const callers = sourceFiles(SRC)
+      .filter((file) => !ALLOWED.has(file))
+      .filter((file) => readFileSync(file, "utf8").includes(".setVocabulary("))
+      .map((file) => relative(SRC, file));
+    expect(callers).toEqual([]);
   });
 });

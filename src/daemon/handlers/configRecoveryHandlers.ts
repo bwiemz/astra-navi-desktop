@@ -6,7 +6,6 @@ import {
   restoreMaskedSecretArgs,
 } from "../../core/configSecrets.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
-import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
 import { moveLegacyExports } from "../../core/exportFiles.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../../core/ideBridge.ts";
 import { shouldPromptRecoveryKey } from "../../core/keyRecovery.ts";
@@ -18,6 +17,7 @@ import {
   removeLegacyTransientFolders,
   type LeftBehind,
 } from "../../core/transientDirs.ts";
+import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 export function restoreMaskedConfigPatch(

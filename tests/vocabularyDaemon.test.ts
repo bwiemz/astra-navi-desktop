@@ -82,6 +82,15 @@ describe("the daemon calls that change the words she knows", () => {
     expect(config.value.voice.vocabulary).toEqual([]);
   });
 
+  it("takes her name from the daemon's own config", async () => {
+    const { call, config } = await setup();
+    await config.update({ character: { ...config.value.character, displayName: "Kira" } });
+    await expect(call("vocabulary.add", { term: "Foo", heardAs: ["hey kira"] })).rejects.toThrow(
+      "That holds her name. Leave her name out.",
+    );
+    expect(config.value.voice.vocabulary).toEqual([]);
+  });
+
   it("refuses params of the wrong kind", async () => {
     const { call } = await setup();
     await expect(call("vocabulary.add", { term: 3, heardAs: ["a"] })).rejects.toThrow();
