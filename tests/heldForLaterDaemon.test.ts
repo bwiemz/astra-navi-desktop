@@ -175,7 +175,7 @@ describe("what she holds for later, in the daemon", () => {
     async () => {
       const root = await tempRoot();
       const data = join(root, "data");
-      const { daemon, stop } = await boot(root);
+      const { daemon, stop, told } = await boot(root);
       await holdOneForLater(daemon);
       const { initiative, arbiter } = partsOf(daemon);
       // Held for do-not-disturb: Initiative's own held queue.
@@ -202,6 +202,16 @@ describe("what she holds for later, in the daemon", () => {
       expect(arbiter.queuedDigest()).toEqual([]);
       expect(initiative.heldCount).toBe(0);
       expect(initiative.heldState()).toEqual({ digestMarks: [], records: [], tellingFrom: null });
+
+      // The next return tells nothing: do-not-disturb goes off, and he is back with a sure reading.
+      await daemon.getConfigStore().update({ doNotDisturb: false });
+      initiative.release();
+      arbiter.observeSignals(SURE_IDLE);
+      expect(arbiter.hasPendingAutoFlush()).toBe(false);
+      for (let n = 0; n < 5; n += 1) await new Promise((resolve) => setImmediate(resolve));
+      expect(told).not.toHaveBeenCalled();
+      expect(initiative.recentProactiveDeliveries()).toEqual([]);
+
       // No write still under way brings it back: a clean stop leaves no document.
       await stop();
       expect(existsSync(document)).toBe(false);

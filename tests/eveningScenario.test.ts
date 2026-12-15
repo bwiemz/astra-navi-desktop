@@ -498,6 +498,8 @@ describe("an evening with Astra, held across a restart (G44, CI)", () => {
   it(
     "restart inside the 15 s window: told once, after the restart",
     async () => {
+      // The watch the test above set up on this rig; made here when this test runs alone.
+      if ((await rig().snapshot()).watches.length === 0) await rig().runStep(STEP_WATCH);
       const from = rig().ledger.mark();
       const step: Step = {
         ...STEP_DESK,

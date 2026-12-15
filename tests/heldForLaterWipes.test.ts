@@ -12,7 +12,11 @@ import {
 } from "../src/core/heldForLaterFiles.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import { exportMemoryBundle } from "../src/core/memoryExport.ts";
-import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
+import {
+  exportProfileBackup,
+  importProfileBackup,
+  inspectProfileBackup,
+} from "../src/core/profileBackup.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 
@@ -91,15 +95,27 @@ describe("what she holds for later, in the wipes and exports", () => {
     expect(moved.movedFiles).not.toContain(other);
   });
 
-  it("a profile restore takes held-for-later.enc out with the old profile", async () => {
+  it("a profile backup leaves held-for-later.enc out, and a restore takes it out with the old profile", async () => {
     const dir = await makeDir();
     const store = new EncryptedStore({ dataDir: dir, key: Buffer.alloc(32, 0x32) });
     await store.writeEncrypted("config.enc", JSON.stringify({ v: 1 }));
-    const archive = join(await makeDir(), "profile.anprof");
-    await exportProfileBackup(dir, archive, { passphrase: PASSPHRASE, encryptedStore: store });
-
-    // Held after the backup was made: not part of the profile the backup holds.
+    // Held before the backup is made: a backup still names nothing of it (spec §6a).
     await seedHeld(dir, store);
+    const archive = join(await makeDir(), "profile.anprof");
+    const exported = await exportProfileBackup(dir, archive, {
+      passphrase: PASSPHRASE,
+      encryptedStore: store,
+    });
+    const inspected = await inspectProfileBackup(archive, { passphrase: PASSPHRASE });
+    for (const summary of [exported, inspected]) {
+      const names = [
+        ...summary.files.map((file) => file.name),
+        ...(summary.skipped ?? []).map((file) => file.name),
+      ];
+      expect(names).toContain("config.enc");
+      expect(names.filter((name) => name.includes("held-for-later"))).toEqual([]);
+    }
+
     const restored = await importProfileBackup(archive, dir, {
       passphrase: PASSPHRASE,
       targetEncryptedStore: store,
@@ -114,6 +130,9 @@ describe("what she holds for later, in the wipes and exports", () => {
     await seedHeld(dir, store);
     expect(existsSync(join(dir, HELD_FOR_LATER_FILE))).toBe(true);
 
+    // The support bundle is built from named fields and is given no data folder: there is no path
+    // by which a file of hers gets in. This half pins that shape, so a field that one day reads a
+    // file, or a data folder handed in, would show here.
     const support = JSON.stringify(
       buildRedactedSupportBundle({
         appVersion: "1.0.0-rc.1",
