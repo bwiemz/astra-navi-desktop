@@ -254,14 +254,18 @@ her read-out, G26). Until he answers, she reasons from the text as taken and say
 void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does the owner turn it on, remember
   "on by us", and wait 1.2 s for programs to wake (hands.py's current wait). The release of the last hold turns it
   off only if it was on by us. A hold whose holder dies is released by its owner's cleanup.
-- **Holders:** each `Hands` instance holds from its first request that needs accessibility (the requests whose
-  hands.py handlers call `prepare()`) until its `rest()` or its helper's death, which is when the switch is on
-  today. Following windows (`followWindows` / `watch`) doesn't need the switch and doesn't hold it. reach.ts and
-  the Linux platform adapter each build a `Hands` today, and each `hands.py` keeps its own `enabled_by_us`, so one
-  can switch it off under the other: the owner fixes that too. The helper is started with
-  `ASTRA_NAVI_A11Y_SWITCH_OWNED=1`, under which `hands.py` no longer sets or clears the switch itself. The native
-  `linux-hands` helper never touches the switch and doesn't take part. "These two" holds while its setting is on,
-  and for the length of one capture when it is off.
+- **Holders:** a `Hands` instance holds from its first request that needs accessibility (`controls`, `press`,
+  `fill`: the hands.py handlers that call `prepare()`) until its `rest()` or its helper's death, which is when the
+  switch is on today. Following windows (`followWindows` / `watch`) doesn't need the switch and doesn't hold it. The
+  hold is taken in `Hands` (TypeScript) whatever helper runs behind it, so the native `linux-hands` helper (RB64)
+  is covered without changes of its own. The helper is started with `ASTRA_NAVI_A11Y_SWITCH_OWNED=1`, under which
+  `hands.py` no longer sets or clears the switch itself. "These two" holds while its setting is on, and for the
+  length of one capture when it is off.
+- **Today there is one writer, and there would be two.** reach.ts and the Linux platform adapter each build a
+  `Hands`, but Reach's is given the daemon's adapter, so every accessibility request goes through the adapter's
+  one `hands.py`; Reach's own helper only follows windows. With "these two" a second user of the switch arrives,
+  which is why the owner is needed (checked on main and next, 2026-12-15; G42's first post said the bug was live
+  today, which was wrong).
 - **The setting:** `theseTwo.keepAccessibilityOn`, **off by default**, never turned on by her. Its text names the
   cost measured by the plan's Task 1 (idle and busy, Firefox, Konsole, plasmashell and KWin) and what it buys:
   "Lets Astra read what you select in Firefox and Konsole when you mark it. Programs use a little more memory and
@@ -315,6 +319,11 @@ void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does
   - a mark stale or unanchored: **neutral**, saying what it can't check.
 - **Out of scope:** reading Unreal assets (`.uasset` files, the asset registry) to tie a Blueprint to its C++
   parent. Only what the text, the anchors, git and the logs give is used.
+- **Her answer's checks see the marks.** The span verifier scores factual sentences (paths, numbers with units)
+  against `buildTurnEvidenceText`, which holds his message text, recent items and tool results, but not the marks,
+  since they are not in his text. For that turn's reply checks (not `forMemoryWrite`), the evidence also gets the
+  marks as sent to the model and the `pairEvidence` facts. Test: `a reply quoting mark A's line raises no caution`.
+  The plan also states what the sync verifier and the memory-write gate do with a sentence drawn from a mark.
 - **The prompt** asks her to answer in plain words with what speaks for and against the link, citing A and B by
   label, and to say plainly when the facts can't decide it. Her answer goes through the usual guards.
 
