@@ -1,5 +1,13 @@
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import {
   type Step,
@@ -273,5 +281,114 @@ describe("her window: how each step really ended", () => {
       ]);
     },
     testLimit(30_000),
+  );
+});
+
+// ---------- her brain: an end that comes after its reply is over ----------
+
+type ToolFunction = { handler(input: unknown): Promise<string> };
+
+describe("her brain: the end of a tool left running when its reply ended", () => {
+  let dir: string | null = null;
+  let brain: Brain | null = null;
+  afterEach(async () => {
+    await brain?.dispose();
+    brain = null;
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = null;
+  });
+
+  it(
+    "is not sent while a step of the next reply is running",
+    async () => {
+      dir = await mkdtemp(join(tmpdir(), "astra-step-ends-"));
+      const events: BrainEvent[] = [];
+      let onPrompt: (functions: Record<string, ToolFunction>) => Promise<void> | void = () =>
+        undefined;
+      const session = {
+        prompt: async (
+          _text: string,
+          options: { functions: Record<string, ToolFunction>; onTextChunk(chunk: string): void },
+        ): Promise<string> => {
+          // A turn's script runs on its first prompt only; any later prompt just answers.
+          const script = onPrompt;
+          onPrompt = () => undefined;
+          await script(options.functions);
+          const reply = "[[neutral]] Done.";
+          options.onTextChunk(reply);
+          return reply;
+        },
+        decide: () => Promise.resolve({ claimed: { value: 0 } }),
+      };
+      // Everything else her brain asks of the engine is a no-op.
+      const engine = new Proxy(
+        { getHistory: () => [], session: () => Promise.resolve(session) } as Record<
+          string,
+          unknown
+        >,
+        {
+          get: (target, key: string) =>
+            key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+        },
+      );
+      const environment: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: join(dir, "workspace"),
+        osName: "Linux",
+        desktop: "KDE Plasma",
+        commands: new Set(),
+      };
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      // Each forgetting waits until the test lets it finish.
+      const finish: ((found: boolean) => void)[] = [];
+      vi.spyOn(memory, "forget").mockImplementation(
+        () => new Promise<boolean>((resolve) => finish.push(resolve)),
+      );
+      brain = new Brain({
+        config: new ConfigStore(join(dir, "config.json")),
+        memory,
+        environment,
+        engine: engine as unknown as LocalEngine,
+        historyFile: join(dir, "conversation.json"),
+        emit: (event) => events.push(event),
+      });
+      const forget = (functions: Record<string, ToolFunction>): ToolFunction => {
+        const tool = functions[TOOLS.forget];
+        if (!tool) throw new Error("forget was not handed over");
+        return tool;
+      };
+
+      // The first reply ends with its tool still running, as a model backend that stops on a
+      // stopped reply without waiting for the tool would leave it.
+      let leftRunning: Promise<string> | null = null;
+      onPrompt = (functions) => {
+        leftRunning = forget(functions).handler({ id: "no-such-memory" });
+      };
+      brain.send("forget no-such-memory");
+      await brain.whenIdle();
+      expect(finish).toHaveLength(1);
+
+      // In the next reply a step is running when the old tool ends, having done nothing.
+      onPrompt = async (functions) => {
+        const running = forget(functions).handler({ id: "m-1" });
+        await vi.waitFor(() => expect(finish).toHaveLength(2));
+        finish[0]?.(false);
+        expect(await leftRunning).toBe("No memory has the id no-such-memory.");
+        finish[1]?.(true);
+        expect(await running).toBe("Forgot m-1.");
+      };
+      brain.send("forget m-1");
+      await brain.whenIdle();
+
+      const lastStep = events.findLastIndex((event) => event.type === "activity");
+      expect(events[lastStep]).toEqual({ type: "activity", label: "Forgetting that" });
+      // Only the running step's own end follows it: the old tool's "did nothing" is not taken
+      // for the new step's.
+      expect(events.slice(lastStep).filter((event) => event.type === "activity-ended")).toEqual([
+        { type: "activity-ended", ok: true },
+      ]);
+    },
+    testLimit(20_000),
   );
 });

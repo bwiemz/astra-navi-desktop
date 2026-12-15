@@ -259,7 +259,8 @@ export type BrainEvent =
   /**
    * The tool behind the last `activity` has ended: `ok` false when it did nothing ("No control
    * matches", "Nothing was clicked", "That failed"), as the tool gate judges it. Sent once per
-   * call that began; the steps of skills and workflows, and progress notes, never get one.
+   * call whose step was shown, and only while its reply is still running; the steps of skills
+   * and workflows, and progress notes, never get one.
    */
   | { type: "activity-ended"; ok: boolean }
   /**

@@ -5480,8 +5480,10 @@ export class Brain {
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     const mcp = deps.mcp;
-    // True from a tool's `activity` until its end is sent: an end goes only to a step shown.
-    let stepShown = false;
+    // The reply a tool's step was shown in, until its end is sent. An end goes only to a step
+    // shown, and only while that reply is still the one running: a tool left running when its
+    // reply was stopped must not mark a step of the next reply.
+    let stepShownIn: AbortController | null = null;
     return {
       policy: () => ({
         workspace: deps.environment.workspace,
@@ -5708,9 +5710,10 @@ export class Brain {
       finished: (record) => {
         // The trail's step for this call says how it ended: a tool that did nothing is not
         // shown as done. A call that never began showed no step, so it sends nothing.
-        if (record.started && stepShown) {
-          stepShown = false;
-          deps.emit({ type: "activity-ended", ok: record.ok });
+        if (record.started && stepShownIn !== null) {
+          const sameReply = stepShownIn === this.abort;
+          stepShownIn = null;
+          if (sameReply) deps.emit({ type: "activity-ended", ok: record.ok });
         }
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
@@ -5742,7 +5745,7 @@ export class Brain {
         if (!this.currentTurnIsEvent) {
           this.moodStream.beginVerificationHold();
         }
-        stepShown = true;
+        stepShownIn = this.abort;
         deps.emit({ type: "activity", label });
       },
       // A question raised by a message from another device is not shown on the PC, where
