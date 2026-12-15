@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -46,6 +47,7 @@ import {
 } from "../src/core/permissions.ts";
 import { describeRequest } from "../src/core/requestWords.ts";
 import { findSshTools, requireSshd, shouldRunRealSsh, sshdRequired } from "./helpers/sshd.ts";
+import { childrenStillRunning } from "./helpers/testHome.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const proxmox: Machine = {
@@ -796,6 +798,31 @@ function freePort(): Promise<number> {
   });
 }
 
+/**
+ * Stops the test SSH server and waits until it has gone. A kill alone returns at once, and under
+ * load the server was still running when the file ended. Killed outright after 2 s; gives up at 5 s.
+ */
+async function stopServer(server: ChildProcess): Promise<void> {
+  if (server.pid === undefined || server.exitCode !== null || server.signalCode !== null) return;
+  const gone = once(server, "exit");
+  server.kill("SIGTERM");
+  const outright = setTimeout(() => server.kill("SIGKILL"), 2_000);
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      gone,
+      new Promise<never>((_, reject) => {
+        giveUp = setTimeout(() => {
+          reject(new Error(`The test SSH server (pid ${String(server.pid)}) did not exit.`));
+        }, 5_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(outright);
+    clearTimeout(giveUp);
+  }
+}
+
 describe.skipIf(!runRealSsh)("reaching a real machine over SSH", () => {
   let base = "";
   let server: ChildProcess | null = null;
@@ -878,8 +905,13 @@ describe.skipIf(!runRealSsh)("reaching a real machine over SSH", () => {
   }, testLimit(30_000));
 
   afterAll(async () => {
-    server?.kill();
-    await rm(base, { recursive: true, force: true });
+    try {
+      if (server) await stopServer(server);
+      // Nothing this file started is still running once its server has gone.
+      expect(childrenStillRunning().map((child) => `${child.pid} ${child.spawnfile}`)).toEqual([]);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 
   it("signs in only once its fingerprint is confirmed and her key has been let in", async () => {
