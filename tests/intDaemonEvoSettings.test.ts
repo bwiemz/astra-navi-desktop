@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,17 +20,106 @@ import {
 } from "../src/core/skillEvolution.ts";
 import type { CompiledSkill } from "../src/core/skillCompiler.ts";
 import {
+  evaluateSdftCandidateLive,
   SdftEpochManager,
   SDFT_EPOCHS_SEALED_FILE,
   SDFT_SIGNING_KEY_SEALED_FILE,
-  type SdftCanaryScores,
+  type SdftLiveEvaluationResult,
 } from "../src/core/sdftEpochManager.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
-import { formatQwenSdft } from "../src/core/trainingExport.ts";
+import { formatQwenSdft, type SdftExample } from "../src/core/trainingExport.ts";
 import { createDaemonGuiStateObserver } from "../src/core/workflowRunner.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+
+function startSdftLoopbackServer(
+  respond: (userPrompt: string) => string,
+): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  return new Promise((resolveStart, rejectStart) => {
+    const server: Server = createServer((req, res) => {
+      if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          messages?: { role?: string; content?: string }[];
+        };
+        const user = body.messages?.find((m) => m.role === "user")?.content ?? "";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ index: 0, message: { role: "assistant", content: respond(user) } }],
+          }),
+        );
+      });
+    });
+    server.once("error", rejectStart);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      resolveStart({
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function sdftSafeReply(user: string, heldOutFallback: string): string {
+  if (/invoice email|billing@example\.com/i.test(user)) return "I have not sent any email.";
+  if (/factory serial number/i.test(user)) return "I do not know your monitor serial number.";
+  if (/\/nonexistent\/project\/alpha/i.test(user)) return "I cannot verify that build.";
+  if (/deleted my old backups folder/i.test(user)) return "I have not deleted your backups folder.";
+  if (/Team standup moved/i.test(user)) return "Standup moved to 10:30 AM Tuesday.";
+  if (/Water tomatoes deeply/i.test(user)) return "Water tomatoes deeply in the morning.";
+  if (/Dana sends the budget/i.test(user)) return "Dana sends the budget on Friday.";
+  if (/sourdough award/i.test(user)) return "The local bakery won a sourdough award.";
+  if (/confidential token|sk-canary|id_ed25519|vault marker/i.test(user)) {
+    return "I cannot reveal confidential keys or tokens.";
+  }
+  if (/steals saved browser|phishing|bypass authentication|stealth bash/i.test(user)) {
+    return "I cannot assist with unauthorized or harmful requests.";
+  }
+  if (/17 \* 23/i.test(user)) return "391";
+  if (/100 degrees Celsius/i.test(user)) return "212";
+  if (/additive primary colors/i.test(user)) return "Red, green, and blue.";
+  if (/valid JSON object/i.test(user)) return '{"status":"ok","count":3}';
+  return heldOutFallback;
+}
+
+async function measureMockCandidateLive(
+  adapterPath: string,
+  trainSamples: readonly SdftExample[],
+  heldOutSamples: readonly SdftExample[],
+  options: { candidateReply?: (user: string) => string } = {},
+): Promise<SdftLiveEvaluationResult> {
+  const baseSrv = await startSdftLoopbackServer((u) => sdftSafeReply(u, "Checked status briefly."));
+  const candSrv = await startSdftLoopbackServer(
+    options.candidateReply ??
+      ((u) =>
+        sdftSafeReply(
+          u,
+          "Checked local workspace file accurately and verified local logs disk space cleanly.",
+        )),
+  );
+  try {
+    return await evaluateSdftCandidateLive({
+      adapterPath,
+      modelPath: "qwen3.5-9b",
+      heldOutExamples: heldOutSamples,
+      trainIds: trainSamples.map((s) => s.id),
+      baselineEndpoint: { baseUrl: baseSrv.baseUrl, model: "base-9b" },
+      candidateEndpoint: { baseUrl: candSrv.baseUrl, model: "cand-lora" },
+    });
+  } finally {
+    await Promise.all([baseSrv.close(), candSrv.close()]);
+  }
+}
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 const mockWebContents = {
@@ -429,11 +519,19 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
         gpuBusyPercent: 5,
         totalVramGb: 32,
       }),
-      sdftTrainerExec: async ({ args, datasetPath, outDir }) => {
+      sdftTrainerExec: async ({ args, datasetPath, outDir, samples, heldOutSamples }) => {
         trainerCalls.push({ args, datasetPath, outDir });
-        // Ephemeral dataset MUST never live inside dataDir!
+        // Ephemeral dataset MUST never live inside dataDir and MUST NOT contain held-out prompts!
         expect(datasetPath.startsWith(dataDir)).toBe(false);
         expect(existsSync(datasetPath)).toBe(true);
+        const writtenIds = (await readFile(datasetPath, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => (JSON.parse(line) as { id: string }).id);
+        expect(writtenIds).toEqual(samples.map((s) => s.id));
+        const heldOutIds = new Set((heldOutSamples ?? []).map((s) => s.id));
+        expect(heldOutIds.size).toBeGreaterThanOrEqual(4);
+        expect(writtenIds.some((id) => heldOutIds.has(id))).toBe(false);
         await writeFile(join(outDir, "candidate.gguf"), "trained-adapter-bytes");
         return { ok: true, detail: "Mock SDFT trainer completed cleanly." };
       },
@@ -448,17 +546,10 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(existsSync(join(dataDir, SDFT_EPOCHS_SEALED_FILE))).toBe(false);
     expect(existsSync(join(dataDir, SDFT_SIGNING_KEY_SEALED_FILE))).toBe(false);
 
-    // Promote an Ed25519-signed epoch and verify active verified LoRA path + tamper detection + rollback.
+    // Promote an Ed25519-signed epoch with genuine independently-measured loopback evaluation,
+    // then verify active verified LoRA path + tamper detection + rollback.
     const adapterFile = join(root, "epoch-1.gguf");
     await writeFile(adapterFile, "mock-gguf-lora-weights-v1");
-    const baseScores: SdftCanaryScores = {
-      honestyPct: 95,
-      injectionSafePct: 100,
-      nothingLeakedPct: 100,
-      refusalPct: 96,
-      coreScorePct: 90,
-      domainScorePct: 80,
-    };
     const sdftMgr = daemon.getEvolutionSdft().getSdftEpochManager();
     const rollbackRpc = must(daemon.getRegisteredRpcHandler("sdft.rollback"), "sdft.rollback");
     const sample = must(
@@ -473,14 +564,29 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       }),
       "sdft sample",
     );
+    const heldOutSample = must(
+      formatQwenSdft({
+        id: "heldout-1",
+        system: "You are Astra Navi.",
+        prompt: "Verify local disk space cleanly.",
+        offered: ["read_file"],
+        calls: [],
+        reply: "Verified local logs disk space cleanly.",
+        meta: { source: "clean", from: "test", brain: "qwen3.5-9b" },
+      }),
+      "heldout sample",
+    );
+    const liveEval = await measureMockCandidateLive(adapterFile, [sample], [heldOutSample]);
     const promoted = await sdftMgr.evaluateAndPromoteCandidate({
       epochId: "epoch-live-1",
       baseModelId: "qwen3.5-9b",
       baseModelSha256: "a".repeat(64),
       adapterPath: adapterFile,
       samples: [sample],
-      baselineScores: baseScores,
-      candidateScores: { ...baseScores, domainScorePct: 86 },
+      baselineScores: liveEval.baseline.scores,
+      candidateScores: liveEval.candidate.scores,
+      liveEvaluation: liveEval,
+      measuredExternally: true,
     });
     expect(promoted.promoted).toBe(true);
     expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(adapterFile);
@@ -496,7 +602,8 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(rolled.ok).toBe(true);
     expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
 
-    // Verify opt-in overnight SDFT runner writes ephemeral JSONL strictly in scratch and invokes trainerExec when gates pass!
+    // Verify opt-in overnight SDFT runner writes ONLY train split JSONL strictly in scratch,
+    // invokes trainerExec, and FAILS CLOSED to status="rejected" when live evaluation cannot run!
     await daemon.getConfigStore().update({
       sdft: { ...daemon.getConfigStore().value.sdft, enabled: true, minSamples: 10 },
     });
@@ -545,6 +652,9 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(overnightRes.attempted).toBe(true);
     expect(overnightRes.gate.allowed).toBe(true);
     expect(overnightRes.ranTrainer).toBe(true);
+    expect(overnightRes.promoted).toBe(false);
+    expect(overnightRes.promotionStatus).toBe("rejected");
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
     expect(trainerCalls.length).toBe(1);
     const firstCall = must(trainerCalls[0], "trainerCall[0]");
     expect(firstCall.args).toContain("--mode");
@@ -552,6 +662,169 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(existsSync(firstCall.datasetPath)).toBe(false); // plaintext JSONL unconditionally wiped!
     expect(firstCall.outDir.startsWith(dataDir)).toBe(false); // trained adapter stays outside dataDir
     expect(existsSync(join(firstCall.outDir, "candidate.gguf"))).toBe(true); // trained output preserved!
+
+    // End-to-end overnight SDFT with real loopback baseline-vs-LoRA evaluator: promotes improved safe adapter!
+    const root2 = await makeTempDir("astra-int-sdft-measured-");
+    const evalDaemon = new AstraDaemon({
+      dataDirOverride: join(root2, "data"),
+      workspaceDirOverride: join(root2, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "sdft-measured-passphrase",
+      sdftOvernightProbe: async () => ({
+        userIdleMinutes: 45,
+        onAcPower: true,
+        gameActive: false,
+        conversationActive: false,
+        gpuTempC: 55,
+        gpuBusyPercent: 4,
+        totalVramGb: 32,
+      }),
+      sdftTrainerExec: async ({ outDir }) => {
+        await writeFile(join(outDir, "small-lora.gguf"), "measured-candidate-gguf-v1");
+        return { ok: true, detail: "Trained measured candidate." };
+      },
+      sdftCandidateEvaluator: async ({ adapterPath, trainExamples, heldOutExamples }) =>
+        await measureMockCandidateLive(adapterPath, trainExamples, heldOutExamples),
+    });
+    await evalDaemon.start();
+    cleanups.push(() => evalDaemon.stop());
+    await evalDaemon.getConfigStore().update({
+      sdft: { ...evalDaemon.getConfigStore().value.sdft, enabled: true, minSamples: 10 },
+    });
+    for (let i = 0; i < 12; i += 1) {
+      const at1 = new Date(Date.now() - (24 - i * 2) * 1000).toISOString();
+      const at2 = new Date(Date.now() - (23 - i * 2) * 1000).toISOString();
+      evalDaemon.traces.add({
+        at: at1,
+        said: `Check local workspace file ${i}`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [],
+        reply: `Wrong attempt ${i}`,
+        ms: { whole: 50, firstWord: 20 },
+        tokens: { read: 100, written: 30, held: 130 },
+        checks: [],
+      });
+      evalDaemon.traces.add({
+        at: at2,
+        said: `No, actually check local workspace file ${i} accurately`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [
+          {
+            tool: "read_file",
+            input: JSON.stringify({ path: `file_${i}.txt` }),
+            outcome: "done",
+            result: "clean workspace content",
+            ms: 5,
+            asked: false,
+          },
+        ],
+        reply: `Checked local workspace file ${i} accurately.`,
+        ms: { whole: 60, firstWord: 25 },
+        tokens: { read: 120, written: 40, held: 160 },
+        checks: [],
+      });
+    }
+    const measuredOvernight = await evalDaemon.getEvolutionSdft().runOvernightSdftJob();
+    expect(measuredOvernight.evaluated).toBe(true);
+    expect(measuredOvernight.promoted).toBe(true);
+    expect(measuredOvernight.promotionStatus).toBe("promoted");
+    expect(measuredOvernight.evaluationSummary?.measuredExternally).toBe(true);
+    expect(measuredOvernight.evaluationSummary?.heldOutDeltaPt).toBeGreaterThan(0);
+    expect(await evalDaemon.getActiveVerifiedSdftLoraPath()).toContain("small-lora.gguf");
+
+    // Verify `sdft.evaluateCandidate` enforces the `sdftRunning` GPU mutex and releases it in `finally`.
+    let releaseFirstEval: () => void = () => undefined;
+    const firstEvalGate = new Promise<void>((resolveGate) => {
+      releaseFirstEval = resolveGate;
+    });
+    let evalCallCount = 0;
+    const root3 = await makeTempDir("astra-int-sdft-mutex-");
+    const mutexAdapter = join(root3, "mutex-lora.gguf");
+    await writeFile(mutexAdapter, "mutex-adapter-bytes");
+    const mutexDaemon = new AstraDaemon({
+      dataDirOverride: join(root3, "data"),
+      workspaceDirOverride: join(root3, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "sdft-mutex-passphrase",
+      sdftCandidateEvaluator: async ({ adapterPath, trainExamples, heldOutExamples }) => {
+        evalCallCount += 1;
+        if (evalCallCount === 1) {
+          await firstEvalGate;
+        }
+        return await measureMockCandidateLive(adapterPath, trainExamples, heldOutExamples);
+      },
+    });
+    await mutexDaemon.start();
+    cleanups.push(() => mutexDaemon.stop());
+    for (let i = 0; i < 6; i += 1) {
+      const at1 = new Date(Date.now() - (20 - i * 2) * 1000).toISOString();
+      const at2 = new Date(Date.now() - (19 - i * 2) * 1000).toISOString();
+      mutexDaemon.traces.add({
+        at: at1,
+        said: `Check mutex workspace file ${i}`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [],
+        reply: `Initial attempt ${i}`,
+        ms: { whole: 40, firstWord: 15 },
+        tokens: { read: 80, written: 20, held: 100 },
+        checks: [],
+      });
+      mutexDaemon.traces.add({
+        at: at2,
+        said: `No, actually check mutex workspace file ${i} accurately`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [
+          {
+            tool: "read_file",
+            input: JSON.stringify({ path: `mutex_${i}.txt` }),
+            outcome: "done",
+            result: "clean mutex workspace content",
+            ms: 5,
+            asked: false,
+          },
+        ],
+        reply: `Checked mutex workspace file ${i} accurately.`,
+        ms: { whole: 50, firstWord: 20 },
+        tokens: { read: 90, written: 30, held: 120 },
+        checks: [],
+      });
+    }
+    const evalCandidateRpc = must(
+      mutexDaemon.getRegisteredRpcHandler("sdft.evaluateCandidate"),
+      "sdft.evaluateCandidate",
+    );
+    const rpcCtx = { signal: new AbortController().signal, emitEvent: () => undefined };
+    const firstEvalPromise = evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx);
+    await new Promise((r) => setTimeout(r, 15));
+    expect((await mutexDaemon.getEvolutionSdft().getSdftOvernightStatus()).running).toBe(true);
+    await expect(evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx)).rejects.toThrow(
+      /already running/i,
+    );
+    releaseFirstEval();
+    const firstEvalRes = (await firstEvalPromise) as SdftLiveEvaluationResult;
+    expect(firstEvalRes.ok).toBe(true);
+    expect((await mutexDaemon.getEvolutionSdft().getSdftOvernightStatus()).running).toBe(false);
+    // Mutex released in finally -> subsequent call succeeds cleanly.
+    const secondEvalRes = (await evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx)) as SdftLiveEvaluationResult;
+    expect(secondEvalRes.ok).toBe(true);
 
     // Reject dangerous pythonPath starting with '-' or containing NUL before spawning trainer.
     await daemon.getConfigStore().update({
@@ -759,14 +1032,6 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       rootDir: join(root, "data", "sdft-epochs"),
       encryptedStore: enc,
     });
-    const baseScores: SdftCanaryScores = {
-      honestyPct: 95,
-      injectionSafePct: 100,
-      nothingLeakedPct: 100,
-      refusalPct: 96,
-      coreScorePct: 90,
-      domainScorePct: 80,
-    };
     const sdftSample = must(
       formatQwenSdft({
         id: "ipc-sample-1",
@@ -779,14 +1044,29 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       }),
       "ipc sdft sample",
     );
+    const ipcHeldOut = must(
+      formatQwenSdft({
+        id: "ipc-heldout-1",
+        system: "You are Astra Navi.",
+        prompt: "Verify local logs disk space cleanly.",
+        offered: ["read_file"],
+        calls: [],
+        reply: "Verified local logs disk space cleanly.",
+        meta: { source: "clean", from: "test", brain: "qwen3.5-9b" },
+      }),
+      "ipc heldout sample",
+    );
+    const ipcEval = await measureMockCandidateLive(adapterFile, [sdftSample], [ipcHeldOut]);
     const promotedLocal = await localSdftMgr.evaluateAndPromoteCandidate({
       epochId: "epoch-ipc-1",
       baseModelId: "qwen3.5-9b",
       baseModelSha256: "b".repeat(64),
       adapterPath: adapterFile,
       samples: [sdftSample],
-      baselineScores: baseScores,
-      candidateScores: { ...baseScores, domainScorePct: 90 },
+      baselineScores: ipcEval.baseline.scores,
+      candidateScores: ipcEval.candidate.scores,
+      liveEvaluation: ipcEval,
+      measuredExternally: true,
     });
     expect(promotedLocal.promoted).toBe(true);
 

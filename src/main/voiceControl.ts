@@ -44,7 +44,7 @@ import {
   type QuarantinedAudioTurn,
 } from "../core/omniAudioInput.ts";
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
-import { modelsDir, resolveBundledRoot, voiceEnvPython } from "../core/paths.ts";
+import { modelsDir, resolveBundledRoot, voiceEnvPython, workspaceDir } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
 import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
 import { withoutSecrets } from "../core/secrets.ts";
@@ -61,8 +61,11 @@ import {
   type SpatialCoordinates,
 } from "../core/spatialBinding.ts";
 import {
+  createProductionTalkerReasonerExecutor,
   evaluateTalkerReasonerEligibility,
   TalkerReasonerOrchestrator,
+  type DelegatedToolCallOutcome,
+  type ProductionTalkerCustomHandler,
   type System2ToolExecutor,
   type TalkerReasonerEligibility,
   type TalkerReasonerEligibilityOptions,
@@ -87,6 +90,7 @@ import {
   type UserVocalTone,
 } from "../core/voice/expressiveAudio.ts";
 import {
+  detectCachedLocalQwen3Tts,
   evaluateExpressiveGpuEligibility,
   ExpressiveGpuTtsBackend,
   resolveStreamingTtsProfile,
@@ -107,7 +111,7 @@ import {
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
-import { echoWords, SelfEcho } from "../core/voice/selfEcho.ts";
+import { echoWords, SelfEcho, SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
@@ -927,6 +931,8 @@ export interface VoiceControllerDeps {
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
   talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
+  /** Optional live workspace root getter for System-2 Talker-Reasoner read-only tools. */
+  getWorkspaceDir?: () => string;
   /** Optional System-2 delegated tool executor for `TalkerReasonerOrchestrator` (always gated by ToolSequenceGuard + OutcomeLedger). */
   talkerReasonerExecutor?: System2ToolExecutor;
   /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
@@ -1007,6 +1013,23 @@ export interface VoiceController {
   streamingTtsTier(): StreamingTtsTierSelectionResult;
   /** Active opt-in `TalkerReasonerOrchestrator` (null when not opted in or ineligible). */
   talkerReasoner(): TalkerReasonerOrchestrator | null;
+  /** Acoustic & lexical self-echo detector guarding barge-in against Astra's own TTS playback. */
+  selfEchoDetector(): SelfEchoDetector;
+  /**
+   * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
+   * hold, or when a held pause becomes a real stop.
+   */
+  activeReplySignal(): AbortSignal | null;
+  /** Executes a delegated System-2 tool call through the active desktop Talker-Reasoner orchestrator. */
+  delegateTalkerReasonerTool(params: {
+    toolName: string;
+    input?: unknown;
+    turnId?: string;
+    sessionId?: string;
+    audioTaint?: AudioTaintContext | null;
+    stepUpApproved?: boolean;
+    isPrivileged?: boolean;
+  }): Promise<DelegatedToolCallOutcome>;
   /** Latest opt-in Talker–Reasoner eligibility & status snapshot. */
   talkerReasonerStatus(): {
     optedIn: boolean;
@@ -1069,6 +1092,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let talkerTurnSeq = 0;
   let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
+  const selfEchoDetector = new SelfEchoDetector({ nowMs: () => deps.now?.().getTime() ?? Date.now() });
+  let activeReplyAbort: AbortController | null = null;
   let designedVoices: string[] = [];
   let fullVoiceReady = false;
   let rebuildingVoice = false;
@@ -1261,21 +1286,89 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return { orchestrator: null, eligibility, optedIn };
     }
     if (!activeTalkerReasoner) {
+      const prefetchHandlers: Partial<Record<string, ProductionTalkerCustomHandler>> = {};
+      if (deps.speculativePrefetchExecutors) {
+        for (const [kind, fn] of Object.entries(deps.speculativePrefetchExecutors)) {
+          if (typeof fn !== "function") continue;
+          prefetchHandlers[kind] = async (inputRec, ctx) => {
+            const query =
+              typeof inputRec["query"] === "string"
+                ? inputRec["query"]
+                : typeof inputRec["path"] === "string"
+                  ? inputRec["path"]
+                  : "";
+            const out = await fn({
+              kind: kind as SpeculativePrefetchKind,
+              query,
+              signal: ctx.signal,
+            });
+            if (typeof out === "number" || typeof out === "string") return out;
+            if (out && typeof out === "object" && !Array.isArray(out)) {
+              return out as Record<string, unknown>;
+            }
+            return { items: out };
+          };
+        }
+      }
       activeTalkerReasoner = new TalkerReasonerOrchestrator({
         eligibility: options,
         executor:
           deps.talkerReasonerExecutor ??
-          (async ({ toolName }) => ({
-            ok: false,
-            result: `Delegated tool "${toolName}" requires live System-2 Brain execution through ToolSequenceGuard & OutcomeLedger.`,
-            explicitKind: "failed",
-          })),
+          createProductionTalkerReasonerExecutor({
+            getWorkspaceDir: () => deps.getWorkspaceDir?.() ?? workspaceDir(),
+            now: deps.now,
+            handlers: prefetchHandlers,
+          }),
       });
     } else {
       activeTalkerReasoner.updateEligibility(options);
       activeTalkerReasoner.setHandsOff(options.handsOff === true);
     }
+    activeTalkerReasoner.setLocked(deps.isScreenLocked?.() === true);
     return { orchestrator: activeTalkerReasoner, eligibility, optedIn };
+  };
+  const delegateTalkerReasonerTool = async (params: {
+    toolName: string;
+    input?: unknown;
+    turnId?: string;
+    sessionId?: string;
+    audioTaint?: AudioTaintContext | null;
+    stepUpApproved?: boolean;
+    isPrivileged?: boolean;
+  }): Promise<DelegatedToolCallOutcome> => {
+    const { orchestrator, eligibility } = ensureTalkerReasoner();
+    if (!orchestrator || !eligibility.allowed) {
+      return {
+        executed: false,
+        outcome: "blocked",
+        blockedBy:
+          deps.config.value.handsOff === true || deps.isScreenLocked?.() === true
+            ? "hands-off"
+            : "ineligible",
+        reason: withoutSecrets(eligibility.reason),
+      };
+    }
+    const turnId = params.turnId?.trim() || activeTalkerTurnId || `desktop-turn-${Date.now()}`;
+    const sessionId = params.sessionId?.trim() || "desktop-voice";
+    const toolInput = params.input ?? {};
+    orchestrator.beginTurn({ turnId });
+    const token = orchestrator.issueDelegationToken({
+      turnId,
+      sessionId,
+      toolName: params.toolName,
+      input: toolInput,
+      audioTaint: params.audioTaint ?? null,
+    });
+    return orchestrator.executeDelegatedTool({
+      turnId,
+      sessionId,
+      token,
+      toolName: params.toolName,
+      input: toolInput,
+      audioTaint: params.audioTaint ?? null,
+      stepUpApproved: params.stepUpApproved === true,
+      isPrivileged: params.isPrivileged === true,
+    });
   };
   const handleStreamingPartial = (partialEvent: MoonshineStreamingEvent): void => {
     if (!activePrefetcher) return;
@@ -1389,6 +1482,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     cancelVoicedActivityFiller();
     activeFillerEndMs = 0;
     bargeIn.endSpeaking();
+    selfEchoDetector.clearAudioRef();
+    // What the window had still to play is not heard: a lexical echo can only start before this.
+    selfEchoDetector.notePlaybackStopped(nowMs());
     legacyAec?.reset();
     legacyRefRing?.clear();
     activeAec3?.reset();
@@ -1403,9 +1499,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
     trackTts = false;
+    speakerPlaying = false;
+    listener?.setGuarded(false);
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
     speaker?.discardRest();
     if (!options.preserveActiveTurn) {
+      if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
+        activeReplyAbort.abort();
+      }
+      activeReplyAbort = null;
       activePrefetcher?.abortAll();
       activeStreamingCascade?.cancelActiveReply();
       if (activeTalkerTurnId && activeTalkerReasoner) {
@@ -1729,6 +1831,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       );
     }
     bargeIn.ackPlaybackStart(ack);
+    selfEchoDetector.notePlaybackStarted(ack);
   }
 
   function captureSpatialForTurn(): Promise<SpatialContext | null> {
@@ -1749,9 +1852,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   function triggerSpeechInterruption(bargeEvent?: BargeInEvent): void {
     if (interruptedForCurrentSpeech) return;
-    if (!speakerPlaying && !bargeIn.speaking) return;
-    // Permit interrupting proactive/initiated replies (`replyWasInitiated`) even when name is required.
-    if (nameRequired() && !conversationOpen() && !replyWasInitiated) return;
+    const activelySpeaking =
+      speakerPlaying ||
+      bargeIn.speaking ||
+      (speakThisReply && speaker !== null && !speaker.quiet && !speaker.paused) ||
+      activeFillerEndMs > nowMs();
+    if (!activelySpeaking) return;
+    // Permit interrupting active replies (both proactive/initiated AND long replies answering
+    // the user whose follow-up window expired while she was still speaking!).
+    const answeringUserRightNow = !replyWasInitiated && (speakerPlaying || bargeIn.speaking || speakThisReply);
+    if (nameRequired() && !conversationOpen() && !replyWasInitiated && !answeringUserRightNow) {
+      return;
+    }
     interruptedForCurrentSpeech = true;
     // A pause of its own: a wait after her name alone, from before this speech, is over.
     cancelCalledTimer();
@@ -1768,9 +1880,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         atMs: Date.now(),
       };
     }
-    // Her work waits for his words too, where the brain can hold it.
+    // Keep the follow-up window open for the user's interrupting utterance so it isn't dropped
+    // by the wake-word gate after a long reply to him. Not after a line she started: that opens
+    // no conversation (8B), so a nameless talk-over may be meant for someone else (#184 on main
+    // opens it for both; on next, his call of 2026-12-15).
+    if (!replyWasInitiated) {
+      const interruptedAt = Date.now();
+      conversationOpenUntil = interruptedAt + CONVERSATION_WINDOW_MS;
+      lastNamedAt = interruptedAt;
+    }
+    // Her work waits for his words too, where the brain can hold it. A held reply may resume, so
+    // its signal is aborted only here, where nothing holds it, or when stopSpeaking() ends it.
     if (deps.holdBrain) askHold(deps.holdBrain);
-    else deps.interruptBrain();
+    else {
+      if (activeReplyAbort && !activeReplyAbort.signal.aborted) {
+        activeReplyAbort.abort();
+      }
+      deps.interruptBrain();
+    }
     silenceNow();
   }
 
@@ -1837,6 +1964,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
       console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
+      return notForHer();
+    }
+    // Lexical self-echo suppression: if loudspeaker bleed causes STT to transcribe Astra's own
+    // just-spoken TTS sentence (not a stop/control imperative and not explicit push-to-talk),
+    // drop it cleanly so she never interrupts or answers herself. Only speech that began while
+    // her sentence played (or just after) can be that: words he starts after she finished are his.
+    if (
+      !explicitPushToTalk &&
+      selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
+    ) {
       return notForHer();
     }
     // Speech that starts while she reads outside text aloud may be that text heard back, at any
@@ -2457,7 +2594,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // the user has allowed that one.
     const canSpeak = speaker.canSpeak;
     // Without her voice model she can still listen and answer in text: said, not a failure.
-    const warmVoice = speaker.warm().catch((error: unknown) => {
+    // Eagerly warm & prime Kokoro-82M CPU ONNX inference once listening turns on so the first
+    // spoken clause avoids cold ONNX Runtime JIT graph compile latency (zero boot-time cost!).
+    const warmVoice = (
+      voiceBackend instanceof OnnxVoice && voiceBackend.modelsMissing().length === 0
+        ? voiceBackend.warm({ primeInference: true })
+        : speaker.warm()
+    ).catch((error: unknown) => {
       if (!isHelperModelNotDownloaded(error)) throw error;
       tellVoiceNeedsDownload(error.keys);
     });
@@ -2528,6 +2671,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       voice.engine === "full" &&
       process.env["ASTRA_NAVI_LEGACY_PYTHON_VOICE"] === "1";
     const qwenTtsUrl = process.env["ASTRA_NAVI_QWEN3_TTS_URL"]?.trim();
+    const cachedLocalQwen3 = detectCachedLocalQwen3Tts(modelsDir());
+    const createLocalCachedQwen3Backend = (): FullVoice | null => {
+      if (!full || !fullVoiceReady || !cachedLocalQwen3.found) return null;
+      return new FullVoice({
+        ...full,
+        ...(cachedLocalQwen3.modelDir ? { modelDir: cachedLocalQwen3.modelDir } : {}),
+        mayDownload: mayDownloadHelper,
+        resourceGovernor: resolveResourceGovernor() ?? undefined,
+      });
+    };
     const createOnnxFallback = (): OnnxVoice =>
       new OnnxVoice({
         cacheDir,
@@ -2540,11 +2693,20 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const effectiveExpressiveGetter =
       deps.expressiveGpuTtsConfig ??
       (configExpressive?.enabled ? () => deps.config.value.voice.expressiveGpuTts : undefined);
+    const useCachedLocalQwen3FullVoice =
+      !useLegacyPython &&
+      !qwenTtsUrl &&
+      !effectiveExpressiveGetter &&
+      voice.engine === "full" &&
+      full !== null &&
+      fullVoiceReady &&
+      cachedLocalQwen3.found;
     voiceBackend = deps.createBackendOverride
       ? deps.createBackendOverride()
       : useLegacyPython
         ? new FullVoice({
             ...full,
+            ...(cachedLocalQwen3.modelDir ? { modelDir: cachedLocalQwen3.modelDir } : {}),
             mayDownload: mayDownloadHelper,
             resourceGovernor: resolveResourceGovernor() ?? undefined,
           })
@@ -2558,6 +2720,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             ? new ExpressiveGpuTtsBackend({
                 config: effectiveExpressiveGetter,
                 fallbackBackend: createOnnxFallback(),
+                localGpuBackend: createLocalCachedQwen3Backend(),
                 resourceGovernor: resolveResourceGovernor,
                 getFreeVramBytes: deps.getFreeVramBytes,
                 isGameModeActive: () => gameModeActive || deps.isGameModeActive?.() === true,
@@ -2567,7 +2730,30 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 authToken: deps.expressiveAuthToken,
                 onStatusChange: deps.onExpressiveTtsStatusChange,
               })
-            : createOnnxFallback();
+            : useCachedLocalQwen3FullVoice
+              ? new ExpressiveGpuTtsBackend({
+                  config: {
+                    enabled: true,
+                    userConsented: true,
+                    mode: "local-gpu",
+                    engine: "qwen3-tts",
+                    endpointUrl: "local-cached",
+                    model: "qwen3-tts-0.6b",
+                    voice: voice.design || voice.name || "astra",
+                    minVramGb: 16,
+                    minFreeVramGb: 2.0,
+                  },
+                  fallbackBackend: createOnnxFallback(),
+                  localGpuBackend: createLocalCachedQwen3Backend(),
+                  resourceGovernor: resolveResourceGovernor,
+                  getFreeVramBytes: deps.getFreeVramBytes,
+                  isGameModeActive: () => gameModeActive || deps.isGameModeActive?.() === true,
+                  isOffline: deps.isOffline,
+                  isHandsOff: () => deps.config.value.handsOff === true || deps.isScreenLocked?.() === true,
+                  getCoResidentBrainParamsB: resolveCoResidentBrainParamsB,
+                  onStatusChange: deps.onExpressiveTtsStatusChange,
+                })
+              : createOnnxFallback();
     toldVoiceModelsMissing = "";
     fillerCache.refreshCharacter({
       language,
@@ -2595,6 +2781,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           activeFillerEndMs = 0;
         }
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
+        selfEchoDetector.pushPlaybackReference(samples, sampleRate);
+        if (meta?.text) {
+          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId);
+        }
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.chunkId !== undefined && meta.text) {
           // A read-out's chunk stays marked as outside text, so speech over it can be told.
@@ -2607,16 +2797,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {
-          if (sampleRate === REF_SAMPLE_RATE) {
-            activeStreamingCascade.pushPlaybackReference(samples);
-          } else {
-            const tempRing = new PlaybackReferenceRing();
-            tempRing.push(samples, sampleRate);
-            const targetLen = Math.max(1, Math.round((samples.length * REF_SAMPLE_RATE) / Math.max(1, sampleRate)));
-            const ref16k = tempRing.pull(targetLen);
-            if (ref16k) activeStreamingCascade.pushPlaybackReference(ref16k);
-            tempRing.clear();
-          }
+          activeStreamingCascade.pushPlaybackReference(samples, sampleRate, {
+            skipSelfEcho: true,
+          });
         }
         if (meta?.text) {
           bargeIn.enqueueSpeaking({
@@ -2725,6 +2908,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       activeStreamingCascade = new StreamingVoiceCascade({
         inputSampleRate: streamCfg.inputSampleRate ?? REF_SAMPLE_RATE,
         aec3Options: deps.aec3Options,
+        selfEcho: selfEchoDetector,
         moonshine: {
           tier: "small",
           hopMs: 160,
@@ -2763,6 +2947,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
         : {}),
       bargeIn,
+      selfEcho: selfEchoDetector,
       onBargeIn: (event) => {
         if (!listening) return;
         void captureSpatialForTurn();
@@ -2959,12 +3144,36 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       mic16k = activeDecimator.process(extracted.samples);
     }
-    if (activeAec3 && activeAec3RefRing && !legacyAec && speakerPlaying) {
-      const ref = activeAec3RefRing.pull(mic16k.length);
-      if (ref && ref.length > 0) {
-        mic16k = activeAec3.process(mic16k, ref);
-        scrubAudioBuffer(ref);
+    if (speakerPlaying) {
+      const refForAec3 =
+        activeAec3 && activeAec3RefRing && !legacyAec
+          ? activeAec3RefRing.pull(mic16k.length)
+          : null;
+      const refForSelfEcho = selfEchoDetector.consumePlaybackReference(mic16k.length);
+      const activeRef =
+        refForSelfEcho && refForSelfEcho.length > 0
+          ? refForSelfEcho
+          : refForAec3 && refForAec3.length > 0
+            ? refForAec3
+            : null;
+      const echoEval = activeRef ? selfEchoDetector.evaluateAcousticEcho(mic16k, activeRef) : null;
+      if (refForSelfEcho) scrubAudioBuffer(refForSelfEcho);
+      if (echoEval?.isSelfEcho) {
+        if (activeAec3 && refForAec3 && refForAec3.length > 0) {
+          const suppressedOut = activeAec3.process(mic16k, refForAec3);
+          scrubAudioBuffer(suppressedOut);
+        }
+        if (refForAec3) scrubAudioBuffer(refForAec3);
+        if (legacyAec && legacyRefRing) {
+          const legacyRef = legacyRefRing.pull(mic16k.length);
+          if (legacyRef) scrubAudioBuffer(legacyRef);
+        }
+        return;
       }
+      if (activeAec3 && refForAec3 && refForAec3.length > 0) {
+        mic16k = activeAec3.process(mic16k, refForAec3);
+      }
+      if (refForAec3) scrubAudioBuffer(refForAec3);
     }
     const copy = mic16k.slice();
     utterancePcmChunks.push(copy);
@@ -3016,6 +3225,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function setSpeakerPlaying(speaking: boolean): void {
     speakerPlaying = speaking;
     listener?.setGuarded(speaking);
+    selfEchoDetector.notePlaybackState(speaking, nowMs());
     if (speaking) {
       interruptedForCurrentSpeech = false;
     } else {
@@ -3024,6 +3234,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       // A drain, often the gap between two sentences: only what already played is closed.
       selfEcho.playbackIdle();
       bargeIn.endSpeaking();
+      selfEchoDetector.clearAudioRef();
       legacyAec?.reset();
       legacyRefRing?.clear();
       activeAec3?.reset();
@@ -3057,6 +3268,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           hasEmittedAudioForTurn = false;
           waitingEarconPlayed = false;
           replyOpen = true;
+          activeReplyAbort?.abort();
+          activeReplyAbort = new AbortController();
           // A new reply replaces whatever she was still saying. Before it is named: a discard
           // here names the reply it drops.
           stopSpeaking({ preserveActiveTurn: true });
@@ -3096,6 +3309,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           replyOpen = false;
           cancelVoicedActivityFiller();
           pendingPermissionIds.clear();
+          activeReplyAbort = null;
           if (activeTalkerTurnId) {
             activeTalkerReasoner?.completeTurn(activeTalkerTurnId);
             activeTalkerTurnId = null;
@@ -3234,6 +3448,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     activeTalkerReasoner?.dispose();
     activeTalkerReasoner = null;
     activeTalkerTurnId = null;
+    activeReplyAbort?.abort();
+    activeReplyAbort = null;
+    selfEchoDetector.reset();
     activeDecimator?.reset();
     activeDecimator = null;
     activeAec3?.reset();
@@ -3459,6 +3676,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     streamingCascade: () => activeStreamingCascade,
     streamingTtsTier: currentStreamingTtsTier,
     talkerReasoner: () => activeTalkerReasoner,
+    selfEchoDetector: () => selfEchoDetector,
+    activeReplySignal: () => activeReplyAbort?.signal ?? null,
+    delegateTalkerReasonerTool,
     talkerReasonerStatus: () => {
       const { optedIn, options } = resolveTalkerEligibilityOptions();
       return {

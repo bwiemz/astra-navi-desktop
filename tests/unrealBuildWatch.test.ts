@@ -1,23 +1,41 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  inferBuildJobKind,
+  parseBuildLogOutput,
+  UniversalBuildWatcher,
+} from "../src/core/buildWatcher.ts";
 import {
   resolveCanonicalPathSync,
   type IdeOpenLocationQuery,
   type IdeOpenLocationResponse,
 } from "../src/core/ideBridge.ts";
+import type { Initiative, ShipEvent } from "../src/core/initiative.ts";
+import type { Mission } from "../src/core/missions.ts";
 import { ProactiveTuningEngine, type ProactiveEmission } from "../src/core/proactiveTuning.ts";
 import { SharedAttention } from "../src/core/sharedAttention.ts";
 import {
+  AsyncLongBuildTracker,
   detectActiveUnrealProject,
   diagnoseRedBuild,
   parseUnrealBuildLog,
   resolveActiveUnrealProject,
   watchNextBuild,
+  type LongBuildCompanionUpdate,
   type UnrealBuildWatcher,
   type UnrealWatchedBuildEvent,
 } from "../src/core/unrealBuildWatch.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+// Keep Station silent on mDNS during daemon/phone build-watch tests.
+vi.mock("../src/core/mdns.ts", () => ({
+  startMdnsAdvertiser: () => Promise.resolve({ close: () => Promise.resolve() }),
+}));
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -556,4 +574,648 @@ describe("UnrealBuildWatcher.checkNow", () => {
     await first;
     expect(events).toHaveLength(1);
   });
+});
+
+function freeBuildWatchPort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const probe = createServer();
+    probe.once("error", rejectPort);
+    probe.listen(0, "127.0.0.1", () => {
+      const bound = probe.address();
+      const port = typeof bound === "object" && bound ? bound.port : 0;
+      probe.close(() => resolvePort(port));
+    });
+  });
+}
+
+function httpsJsonBuildWatch(
+  port: number,
+  path: string,
+  options: { method?: string; token?: string; session?: string; body?: unknown } = {},
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const payload = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+  return new Promise((resolveReq, rejectReq) => {
+    const req = httpsRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: options.method ?? "GET",
+        rejectUnauthorized: false,
+        agent: false,
+        headers: {
+          ...(payload !== undefined
+            ? {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(payload, "utf8"),
+              }
+            : {}),
+          ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+          ...(options.session ? { "X-Session": options.session } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          let json: Record<string, unknown> = {};
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          } catch {
+            // ignore non-JSON
+          }
+          resolveReq({ status: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.on("error", rejectReq);
+    req.end(payload);
+  });
+}
+
+function openPhoneBuildSse(
+  port: number,
+  token: string,
+  session: string,
+): { events: Record<string, unknown>[]; ready: Promise<void>; close: () => void } {
+  const events: Record<string, unknown>[] = [];
+  let resolveReady: (() => void) | null = null;
+  const ready = new Promise<void>((r) => {
+    resolveReady = r;
+  });
+  const req = httpsRequest(
+    {
+      host: "127.0.0.1",
+      port,
+      path: "/events",
+      method: "GET",
+      rejectUnauthorized: false,
+      agent: false,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Session": session,
+      },
+    },
+    (res) => {
+      res.on("error", () => undefined);
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        buf += chunk;
+        let idx = buf.indexOf("\n\n");
+        while (idx !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data: ")) {
+              try {
+                const parsed = JSON.parse(line.slice(6)) as Record<string, unknown>;
+                events.push(parsed);
+                if (parsed["type"] === "hello") {
+                  resolveReady?.();
+                  resolveReady = null;
+                }
+              } catch {
+                // ignore malformed line
+              }
+            }
+          }
+          idx = buf.indexOf("\n\n");
+        }
+      });
+    },
+  );
+  req.on("error", () => undefined);
+  req.end();
+  return { events, ready, close: () => req.destroy() };
+}
+
+function stubDaemonDesktopProbes(daemon: AstraDaemon): void {
+  const adapter = daemon.getPlatformAdapter() as unknown as {
+    windowManager?: { layout: () => Promise<unknown> };
+    gameDetector?: { activeFullscreenGame: () => Promise<unknown> };
+    audioLoopback?: { listStreams: () => Promise<unknown> };
+  } | null;
+  if (!adapter) return;
+  if (adapter.windowManager) {
+    adapter.windowManager.layout = () => Promise.resolve({ width: 1920, height: 1080, windows: [] });
+  }
+  if (adapter.gameDetector) {
+    adapter.gameDetector.activeFullscreenGame = () => Promise.resolve(null);
+  }
+  if (adapter.audioLoopback) {
+    adapter.audioLoopback.listStreams = () => Promise.resolve([]);
+  }
+}
+
+describe("P1-5 Build-Monitoring Regression Suite", () => {
+  it("parses first relevant root-cause error across Unreal, TypeScript, Vitest, Cargo, CMake, and Python/Pytest", () => {
+    const ueOut = [
+      "Building ResonantHorizonEditor...",
+      "/opt/UnrealEngine/Engine/Source/Runtime/Core/Public/Templates/SharedPointer.h:88:12: error: cascading template error",
+      "Source/ResonantHorizon/Combat/PlayerHealth.cpp(42,15): error C2065: 'MaxShield': undeclared identifier",
+      "ERROR: Failed to produce item: Binaries/Win64/UnrealEditor-ResonantHorizon.dll",
+      "BUILD FAILED",
+    ].join("\n");
+    expect(inferBuildJobKind("UnrealBuildTool ResonantHorizonEditor")).toBe("unreal");
+    expect(parseBuildLogOutput(ueOut, "unreal", 1).firstError).toMatchObject({
+      file: "Source/ResonantHorizon/Combat/PlayerHealth.cpp",
+      line: 42,
+      column: 15,
+      code: "C2065",
+    });
+
+    const tscParen = parseBuildLogOutput(
+      "src/core/router.ts(18,7): error TS2322: Type 'number' is not assignable to type 'string'.\n",
+      "npm",
+      2,
+    );
+    expect(tscParen.firstError).toMatchObject({
+      file: "src/core/router.ts",
+      line: 18,
+      column: 7,
+      code: "TS2322",
+    });
+    const tscColon = parseBuildLogOutput(
+      "src/core/router.ts:27:11 - error TS2345: Argument of type 'null' is not assignable.\n",
+      "npm",
+      2,
+    );
+    expect(tscColon.firstError).toMatchObject({
+      file: "src/core/router.ts",
+      line: 27,
+      column: 11,
+      code: "TS2345",
+    });
+
+    const vitestLog = [
+      " FAIL  tests/unrealBuildWatch.test.ts > suite > verifies single completion",
+      "AssertionError: expected 2 to be 1",
+      " ❯ tests/unrealBuildWatch.test.ts:142:21",
+    ].join("\n");
+    expect(parseBuildLogOutput(vitestLog, "npm", 1).firstError).toMatchObject({
+      file: "tests/unrealBuildWatch.test.ts",
+      line: 142,
+      column: 21,
+    });
+
+    const cargoLog = [
+      "   Compiling astra-host v0.2.0",
+      "error[E0308]: mismatched types",
+      "  --> src/sandbox.rs:94:18",
+      "error: aborting due to 1 previous error",
+    ].join("\n");
+    expect(parseBuildLogOutput(cargoLog, "cargo", 101).firstError).toMatchObject({
+      file: "src/sandbox.rs",
+      line: 94,
+      column: 18,
+      code: "E0308",
+    });
+
+    const cmakeLog = [
+      "-- Configuring project CoreEngine",
+      "CMake Error at CMakeLists.txt:42 (target_link_libraries):",
+      "  Cannot specify link libraries for target 'Engine' which is not built.",
+      "-- Configuring incomplete, errors occurred!",
+    ].join("\n");
+    expect(parseBuildLogOutput(cmakeLog, "generic", 1).firstError).toMatchObject({
+      file: "CMakeLists.txt",
+      line: 42,
+      code: "CMAKE",
+    });
+
+    const pyTraceback = [
+      "Traceback (most recent call last):",
+      '  File "train/lora.py", line 183, in load_dataset',
+      "    raise ValueError('empty SDFT dataset')",
+      "ValueError: empty SDFT dataset",
+    ].join("\n");
+    expect(parseBuildLogOutput(pyTraceback, "pytest", 1).firstError).toMatchObject({
+      file: "train/lora.py",
+      line: 183,
+    });
+    expect(parseBuildLogOutput(pyTraceback, "pytest", 1).firstError?.message).toContain("ValueError");
+
+    const pytestShort = "tests/test_sync.py:77: AssertionError: expected 200";
+    expect(parseBuildLogOutput(pytestShort, "pytest", 1).firstError).toMatchObject({
+      file: "tests/test_sync.py",
+      line: 77,
+    });
+  });
+
+  it("deduplicates terminal build completions in AsyncLongBuildTracker across streaming markers and repeated finishBuild calls", () => {
+    const updates: LongBuildCompanionUpdate[] = [];
+    const tracker = new AsyncLongBuildTracker({
+      onCompanionProgress: (u) => updates.push(u),
+    });
+
+    tracker.startBuild({ buildId: "dedup-ok", tool: "unreal", projectName: "Orbit" });
+    tracker.ingestOutputLine("dedup-ok", "[1/2] Compile Player.cpp");
+    tracker.ingestOutputLine("dedup-ok", "[2/2] Link OrbitEditor");
+    const term1 = tracker.ingestOutputLine("dedup-ok", "Result: Succeeded");
+    const term2 = tracker.ingestOutputLine("dedup-ok", "Total execution time: 3.21 seconds");
+    const fin1 = tracker.finishBuild("dedup-ok", { ok: true, exitCode: 0 });
+    const fin2 = tracker.finishBuild("dedup-ok", { ok: true, exitCode: 0 });
+
+    expect(term1?.status).toBe("succeeded");
+    expect(term2).toBeNull();
+    expect(fin1).toBeNull();
+    expect(fin2).toBeNull();
+    expect(updates.filter((u) => u.buildId === "dedup-ok" && u.status === "succeeded")).toHaveLength(1);
+
+    tracker.startBuild({ buildId: "dedup-red", tool: "npm", projectName: "WebApp" });
+    tracker.ingestOutputLine("dedup-red", "src/app.ts(12,5): error TS2322: Type mismatch");
+    const red1 = tracker.ingestOutputLine("dedup-red", "Result: Failed");
+    const red2 = tracker.ingestOutputLine("dedup-red", "BUILD FAILED");
+    const redFin = tracker.finishBuild("dedup-red", { ok: false, exitCode: 1 });
+    expect(red1?.status).toBe("failed");
+    expect(red1?.firstError).toMatchObject({ line: 12, column: 5, code: "TS2322" });
+    expect(red2).toBeNull();
+    expect(redFin).toBeNull();
+    expect(updates.filter((u) => u.buildId === "dedup-red" && u.status === "failed")).toHaveLength(1);
+
+    tracker.startBuild({ buildId: "false-green", tool: "cmake", projectName: "Core" });
+    tracker.ingestOutputLine("false-green", "BUILD SUCCESSFUL");
+    const failClosed = tracker.finishBuild("false-green", {
+      ok: false,
+      exitCode: 2,
+      summary: "Post-build packaging step exited with code 2",
+    });
+    expect(failClosed?.status).toBe("failed");
+    expect(tracker.getBuild("false-green")?.status).toBe("failed");
+  });
+
+  it(
+    "streams tracked build to paired Phone SSE with EXACTLY ONE completed frame and ONE verified outcome, and reconciles orphaned running builds cleanly across daemon restart",
+    async () => {
+      const root = await makeTempDir("astra-bw-phone-restart-");
+      const dataDir = join(root, "data");
+      const wsDir = join(root, "ws");
+      await mkdir(wsDir, { recursive: true });
+      const pass = "build-watch-continuity-passphrase";
+
+      const daemon1 = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: wsDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: pass,
+      });
+      await daemon1.start();
+      let daemon1Stopped = false;
+      cleanups.push(async () => {
+        if (!daemon1Stopped) await daemon1.stop();
+      });
+
+      const port = await freeBuildWatchPort();
+      await daemon1.getConfigStore().update({
+        devices: { ...daemon1.getConfigStore().value.devices, stationPort: port },
+      });
+      const reach = daemon1.getReach();
+      if (!reach) throw new Error("Expected daemon Reach");
+      await reach.setStation(true);
+      const station = reach.station;
+      if (!station) throw new Error("Expected running Station");
+      await station.setAccount("captain", "correct-horse-battery-staple");
+      const { code } = station.beginPairing();
+      const paired = await httpsJsonBuildWatch(port, "/pair", {
+        method: "POST",
+        body: { code, name: "Owner Phone" },
+      });
+      const token = String(paired.json["token"] ?? "");
+      const signed = await httpsJsonBuildWatch(port, "/sign-in", {
+        method: "POST",
+        token,
+        body: { username: "captain", password: "correct-horse-battery-staple" },
+      });
+      const session = String(signed.json["session"] ?? "");
+
+      const sse = openPhoneBuildSse(port, token, session);
+      cleanups.push(async () => sse.close());
+      await sse.ready;
+
+      const tracker = daemon1.getLongBuildTracker();
+      tracker.startBuild({
+        buildId: "ue-phone-1",
+        tool: "unreal",
+        projectName: "ResonantHorizon",
+        workspace: wsDir,
+      });
+      tracker.ingestOutputLine("ue-phone-1", "[1/2] Compile Player.cpp");
+      tracker.ingestOutputLine("ue-phone-1", "Result: Succeeded");
+      tracker.ingestOutputLine("ue-phone-1", "Total execution time: 2.04 seconds");
+      tracker.finishBuild("ue-phone-1", { ok: true, exitCode: 0 });
+      tracker.finishBuild("ue-phone-1", { ok: true, exitCode: 0 });
+
+      await daemon1.getAmbientContinuity().flushBuildInboxSync();
+      await daemon1.getMissionInbox()?.flush();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const completedFrames = sse.events.filter((ev) => {
+        if (ev["type"] !== "mission-inbox") return false;
+        const inbox = ev["inbox"] as { items?: Array<{ taskId?: string; status?: string }> } | undefined;
+        return inbox?.items?.some((i) => i.taskId === "build:ue-phone-1" && i.status === "completed");
+      });
+      expect(completedFrames).toHaveLength(1);
+
+      const desktopItem = daemon1
+        .getMissionInbox()
+        ?.snapshot()
+        .items.find((i) => i.taskId === "build:ue-phone-1");
+      expect(desktopItem?.status).toBe("completed");
+      expect(desktopItem?.verifiedOutcomes).toHaveLength(1);
+      expect(desktopItem?.verifiedOutcomes[0]?.id).toBe("build-verified:ue-phone-1");
+
+      const phoneInbox = await httpsJsonBuildWatch(port, "/api/mission/inbox", { token, session });
+      expect(phoneInbox.status).toBe(200);
+      const phoneSnap = (phoneInbox.json["inbox"] ?? phoneInbox.json) as {
+        items?: Array<{ taskId?: string; status?: string; verifiedOutcomes?: Array<{ id?: string }> }>;
+      };
+      const phoneItem = phoneSnap?.items?.find((i) => i.taskId === "build:ue-phone-1");
+      expect(phoneItem?.status).toBe("completed");
+      expect(phoneItem?.verifiedOutcomes).toHaveLength(1);
+      expect(phoneItem?.verifiedOutcomes?.[0]?.id).toBe("build-verified:ue-phone-1");
+
+      await daemon1.getMissionInbox()?.upsertTask({
+        taskId: "build:crashed-build",
+        title: "CMake Build: 35% (CoreLib)",
+        summary: "Building CoreLib",
+        status: "running",
+        progress: "35%",
+        source: "mission",
+      });
+      await daemon1.getMissionInbox()?.flush();
+      sse.close();
+      await daemon1.stop();
+      daemon1Stopped = true;
+
+      const daemon2 = new AstraDaemon({
+        dataDirOverride: dataDir,
+        workspaceDirOverride: wsDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: pass,
+      });
+      await daemon2.start();
+      cleanups.push(() => daemon2.stop());
+
+      const snapAfterRestart = daemon2.getMissionInbox()?.snapshot();
+      const crashedItem = snapAfterRestart?.items.find((i) => i.taskId === "build:crashed-build");
+      expect(crashedItem?.status).toBe("stopped");
+      expect(crashedItem?.progress).toContain("Interrupted by daemon restart");
+      expect(crashedItem?.verifiedOutcomes).toHaveLength(0);
+
+      const survivedCompleted = snapAfterRestart?.items.find((i) => i.taskId === "build:ue-phone-1");
+      expect(survivedCompleted?.status).toBe("completed");
+      expect(survivedCompleted?.verifiedOutcomes).toHaveLength(1);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "emits exactly ONE Initiative notification on MissionControl completion (no double-raise) and deduplicates repeated mission IDs",
+    async () => {
+      const root = await makeTempDir("astra-bw-mission-single-");
+      const daemon = new AstraDaemon({
+        dataDirOverride: join(root, "data"),
+        workspaceDirOverride: join(root, "ws"),
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: "mission-single-pass",
+      });
+      await daemon.start();
+      stubDaemonDesktopProbes(daemon);
+      cleanups.push(() => daemon.stop());
+
+      const initiative = daemon.getInitiative();
+      const missions = daemon.getMissions();
+      const fabric = daemon.getCalmProactivityFabric();
+      if (!initiative || !missions || !fabric) {
+        throw new Error("Expected initiative, missions, and calmFabric");
+      }
+
+      const raisedEvents: ShipEvent[] = [];
+      const origRaise = initiative.raise.bind(initiative);
+      initiative.raise = (ev: ShipEvent) => {
+        raisedEvents.push(ev);
+        return origRaise(ev);
+      };
+
+      const nodeBin = JSON.stringify(process.execPath);
+      const started = missions.start(
+        "Cargo build check",
+        `${nodeBin} -e "console.log('error[E0308]: mismatched types\\n  --> src/lib.rs:9:4'); process.exit(1)"`,
+      );
+      await missions.waitForMission(started.id);
+
+      const missionEvents = raisedEvents.filter((e) => e.kind === "mission");
+      expect(missionEvents).toHaveLength(1);
+      expect(missionEvents[0]?.outsideText).toBe(true);
+      expect(missionEvents[0]?.plain).toContain("lib.rs:9:4");
+
+      const finishedMission: Mission = {
+        ...started,
+        state: "failed",
+        finishedAt: new Date().toISOString(),
+        output: "error[E0308]: mismatched types\n  --> src/lib.rs:9:4",
+      };
+      const dupRes = fabric.buildWatcher.observeMission(finishedMission);
+      expect(dupRes.ignored).toBe(true);
+      expect(dupRes.reason).toBe("duplicate-mission-id");
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "detects freshly overwritten Unreal build logs at line 0, suppresses trailing appends, resists deleted pinned logs, and tears down cleanly on Hands-Off",
+    async () => {
+      const root = await makeTempDir("astra-bw-overwrite-handsoff-");
+      const projDir = join(root, "OrbitProj");
+      const srcDir = join(projDir, "Source", "OrbitProj");
+      const logsDir = join(projDir, "Saved", "Logs");
+      await mkdir(srcDir, { recursive: true });
+      await mkdir(logsDir, { recursive: true });
+
+      const projPath = join(projDir, "OrbitProj.uproject");
+      const cppPath = join(srcDir, "Thruster.cpp");
+      const logFile = join(logsDir, "OrbitProj.log");
+      await writeFile(projPath, '{"FileVersion": 3}\n', "utf8");
+      await writeFile(cppPath, "// Thruster\n", "utf8");
+      await writeFile(
+        logFile,
+        [
+          "Building OrbitProjEditor...",
+          `${cppPath}:10:5: error: use of undeclared identifier 'Alpha'`,
+          "Result: Failed (OtherCompilationError)",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const events: UnrealWatchedBuildEvent[] = [];
+      const watcher = await watchNextBuild({
+        projectPath: projPath,
+        pollIntervalMs: 60_000,
+        onBuildDetected: (ev) => events.push(ev),
+      });
+      cleanups.push(async () => watcher.stop());
+
+      await appendFile(logFile, "Total execution time: 1.99 seconds\n", "utf8");
+      await watcher.checkNow();
+      expect(events).toHaveLength(0);
+
+      await writeFile(
+        logFile,
+        [
+          "Building OrbitProjEditor...",
+          `${cppPath}:22:9: error: use of undeclared identifier 'BetaShieldMaxCapacityOverride'`,
+          "Result: Failed (OtherCompilationError)",
+          "Total execution time: 2.55 seconds",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await watcher.checkNow();
+      expect(events).toHaveLength(1);
+      expect(events[0]?.parseResult.firstError?.line).toBe(22);
+      expect(events[0]?.parseResult.firstError?.message).toContain("BetaShieldMaxCapacityOverride");
+
+      watcher.stop();
+      expect(watcher.active).toBe(false);
+      await appendFile(logFile, "Building OrbitProjEditor...\nResult: Succeeded\n", "utf8");
+      await watcher.checkNow();
+      expect(events).toHaveLength(1);
+
+      const pinnedLog = join(projDir, "cargo.log");
+      await writeFile(pinnedLog, "Finished dev [unoptimized] target(s) in 0.9s\n", "utf8");
+      const raised: ShipEvent[] = [];
+      const fakeInit = {
+        raise: (ev: ShipEvent) => {
+          raised.push(ev);
+          return true;
+        },
+      } as unknown as Initiative;
+
+      const uWatcher1 = new UniversalBuildWatcher({
+        initiative: fakeInit,
+        allowedWorkspaces: [projDir],
+      });
+      uWatcher1.pinJob({
+        id: "cargo-pinned",
+        label: "Cargo Watch",
+        kind: "cargo",
+        logFile: pinnedLog,
+        notifyOnInitialGreen: true,
+      });
+      expect(uWatcher1.startPolling("cargo-pinned", 5_000)).toBe(true);
+      expect(uWatcher1.activePollTimerCount()).toBe(1);
+
+      const firstPoll = await uWatcher1.pollPinnedLog("cargo-pinned");
+      expect(firstPoll.ignored).toBe(false);
+      expect(raised).toHaveLength(1);
+
+      const snapshot = uWatcher1.exportSnapshot();
+      uWatcher1.dispose();
+      expect(uWatcher1.activePollTimerCount()).toBe(0);
+
+      const uWatcher2 = new UniversalBuildWatcher({
+        initiative: fakeInit,
+        allowedWorkspaces: [projDir],
+      });
+      uWatcher2.hydrateSnapshot(snapshot);
+      const afterRestartPoll = await uWatcher2.pollPinnedLog("cargo-pinned");
+      expect(afterRestartPoll.ignored).toBe(true);
+      expect(afterRestartPoll.reason).toBe("unchanged");
+      expect(raised).toHaveLength(1);
+
+      await unlink(pinnedLog);
+      const missingRes = await uWatcher2.pollPinnedLog("cargo-pinned");
+      expect(missingRes.ignored).toBe(true);
+      expect(missingRes.reason).toBe("log-unreadable");
+      uWatcher2.dispose();
+
+      const daemon = new AstraDaemon({
+        dataDirOverride: join(root, "daemon-data"),
+        workspaceDirOverride: projDir,
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+        encryptionPassphrase: "handsoff-buildwatch-pass",
+      });
+      await daemon.start();
+      stubDaemonDesktopProbes(daemon);
+      cleanups.push(() => daemon.stop());
+
+      await writeFile(
+        logFile,
+        [
+          "Building OrbitProjEditor...",
+          `${cppPath}:10:5: error: use of undeclared identifier 'Gamma'`,
+          "Result: Failed (OtherCompilationError)",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const diag = await daemon.diagnoseUnrealRedBuild({
+        projectPath: projPath,
+        watchNext: true,
+        pollIntervalMs: 50,
+      });
+      expect(diag.watcher?.active).toBe(true);
+
+      const daemonBuildWatcher = daemon.getCalmProactivityFabric()?.buildWatcher;
+      if (!daemonBuildWatcher) throw new Error("Expected calmFabric.buildWatcher");
+      const resumedLog = join(projDir, "resumed-cargo.log");
+      await writeFile(resumedLog, "Finished dev [unoptimized] target(s) in 0.4s\n", "utf8");
+      daemonBuildWatcher.pinJob({
+        id: "handsoff-resume-job",
+        label: "HandsOff Resume Cargo",
+        kind: "cargo",
+        logFile: resumedLog,
+        notifyOnInitialGreen: true,
+      });
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(1);
+
+      await daemon.setHandsOff(true);
+      expect(diag.watcher?.active).toBe(false);
+      expect(daemonBuildWatcher.isPaused()).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(0);
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(false);
+      expect((await daemonBuildWatcher.pollPinnedLog("handsoff-resume-job")).reason).toBe(
+        "watcher-paused",
+      );
+      expect(
+        daemonBuildWatcher.observeMission({
+          id: "m-paused-1",
+          title: "Paused Cargo",
+          command: "cargo build",
+          state: "failed",
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          output: "error[E0308]: mismatched types\n  --> src/main.rs:5:2",
+        }).reason,
+      ).toBe("watcher-paused");
+
+      // Toggling Hands-Off back OFF resumes buildWatcher cleanly without daemon restart!
+      await daemon.setHandsOff(false);
+      expect(daemonBuildWatcher.isPaused()).toBe(false);
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(1);
+      const resumedPoll = await daemonBuildWatcher.pollPinnedLog("handsoff-resume-job");
+      expect(resumedPoll.ignored).toBe(false);
+      const resumedMission = daemonBuildWatcher.observeMission({
+        id: "m-resumed-1",
+        title: "Resumed Cargo",
+        command: "cargo build",
+        state: "failed",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        output: "error[E0308]: mismatched types\n  --> src/main.rs:8:4",
+      });
+      expect(resumedMission.ignored).toBe(false);
+      expect(resumedMission.event?.firstError?.line).toBe(8);
+      daemonBuildWatcher.stopPolling("handsoff-resume-job");
+    },
+    testLimit(30_000),
+  );
 });

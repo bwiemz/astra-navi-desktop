@@ -174,6 +174,45 @@ describe("an attached desktop whose link to the daemon dropped", () => {
   );
 
   it(
+    "hears what the daemon announces while running the very call that reconnects it",
+    async () => {
+      // A call whose work the daemon announces as it runs, as a hold or a status change is: the
+      // broadcast goes out before the answer. It also says whether, by then, the daemon could
+      // put a question to the desktop.
+      const daemon = await daemonAt(await tempDir(), (server) => ({
+        announce: () => {
+          server().broadcastEvent("status:changed", { by: "announce" });
+          return { ok: true, desktopTakesQuestions: server().hasReverseRpcClient() };
+        },
+      }));
+      let ipc: DaemonIpcClient | undefined;
+      const client = new AttachedDaemonClient({
+        socketPath: daemon.socketPath,
+        tokenFile: daemon.tokenFile,
+        createClient: (options) => (ipc = new DaemonIpcClient(options)),
+      });
+      cleanups.push(() => client.detach());
+      await client.connectAndVerify();
+      const heard: string[] = [];
+      client.onEvent((event) => heard.push(event.event));
+
+      await daemon.restart();
+      await settled(() => expect(ipc?.isConnected()).toBe(false));
+
+      // The call that opens the new connection is itself the one the daemon announces. The
+      // subscription has to be on the new connection before the daemon runs it, or that
+      // broadcast goes to nobody: the window never hears of a hold or a status change.
+      await expect(client.call("announce")).resolves.toEqual({
+        ok: true,
+        desktopTakesQuestions: true,
+      });
+      // The broadcast was written before the answer, so by now it has arrived, or never will.
+      expect(heard).toContain("status:changed");
+    },
+    testLimit(15_000),
+  );
+
+  it(
     "sets nothing up again once it has detached",
     async () => {
       const daemon = await daemonAt(await tempDir());
@@ -365,15 +404,33 @@ describe("an attached desktop held for his words when its link drops", () => {
       await daemon.restart();
       await settled(() => expect(drops()).toBe(1));
 
-      // His talking over her is the call that opens the link again. Its frame was already
-      // queued, so the daemon holds her (and says so) before the desktop subscribes again,
-      // and only the answer tells the desktop that she is held.
+      // His talking over her is the call that opens the link again. The desktop subscribes
+      // again ahead of it, so it hears the daemon hold her, as well as the answer.
       await expect(client.holdChat()).resolves.toBe("held");
       await settled(() => expect(daemon.server().getBackpressureStats().activeSubscribers).toBe(1));
-      expect(brainEvents).toEqual([]);
+      expect(brainEvents).toEqual([HELD]);
 
       await daemon.restart();
       await settled(() => expect(drops()).toBe(2));
+
+      expect(brainEvents).toEqual([HELD, settledBy("link-closed")]);
+    },
+    testLimit(15_000),
+  );
+
+  it(
+    "ends the hold here when only the answer said she was held",
+    async () => {
+      // A hold the daemon did not announce (or whose broadcast was dropped): the answer alone
+      // tells the desktop she is held.
+      const { daemon, client, brainEvents, drops } = await heldDesktop(() => ({
+        "chat.hold": () => ({ result: "held" }),
+      }));
+      await expect(client.holdChat()).resolves.toBe("held");
+      expect(brainEvents).toEqual([]);
+
+      await daemon.restart();
+      await settled(() => expect(drops()).toBe(1));
 
       expect(brainEvents).toEqual([settledBy("link-closed")]);
     },

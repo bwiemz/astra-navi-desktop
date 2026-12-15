@@ -504,6 +504,7 @@ export function attachCalmProactivityFabric(
       });
     },
     dispose() {
+      buildWatcher.dispose();
       innerThoughts.clear();
       while (cleanups.length > 0) {
         cleanups.pop()?.();

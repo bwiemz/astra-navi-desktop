@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { access, constants } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import { isVoiceEnvReady } from "../bootstrap.ts";
@@ -23,6 +24,8 @@ export interface FullVoiceOptions {
   referenceText: string;
   /** Where the speech model's files are downloaded to. */
   modelCache: string;
+  /** Optional direct local directory containing cached `Qwen3-TTS-12Hz-0.6B-Base` weights. */
+  modelDir?: string;
   /** Stop the speech server after this long unused, to give its memory back. 0 never stops it. */
   idleStopMs: number;
   /**
@@ -118,6 +121,7 @@ export class FullVoice implements VoiceBackend {
 
   /** Qwen3-TTS, while it is neither on this computer nor allowed to be downloaded. */
   modelsMissing(): readonly HelperModelKey[] {
+    if (this.options.modelDir && existsSync(this.options.modelDir)) return [];
     const mayDownload = (this.options.mayDownload ?? NEVER_DOWNLOAD)("qwenTts");
     return mayDownload || helperModelOnDisk("qwenTts", this.options.modelCache) ? [] : ["qwenTts"];
   }
@@ -222,6 +226,9 @@ export class FullVoice implements VoiceBackend {
       options.python,
       [
         options.serverScript,
+        ...(options.modelDir && existsSync(options.modelDir)
+          ? ["--model", options.modelDir]
+          : []),
         "--reference",
         options.referenceAudio,
         "--reference-text",

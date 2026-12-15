@@ -264,6 +264,7 @@ import {
   mirrorPendingMissionRecoveryToInbox,
   openHerStoreWithAbort,
   type EvolutionSdftController,
+  type SdftOvernightCandidateEvaluator,
   type SdftOvernightTrainerExec,
   type SdftOvernightWindowProbe,
 } from "./handlers/evolutionSdftHandlers.ts";
@@ -316,6 +317,7 @@ import {
 } from "./handlers/voiceAudioHandlers.ts";
 
 import { daemonWorkPresence, type WorkPresenceUiBridge } from "./workPresence.ts";
+import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -469,6 +471,7 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   sdftOvernightProbe?: () => Promise<SdftOvernightWindowProbe>;
   sdftTrainerExec?: SdftOvernightTrainerExec;
+  sdftCandidateEvaluator?: SdftOvernightCandidateEvaluator;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
@@ -541,39 +544,6 @@ export const APP_HER_STORE_OPEN = { yielding: true } as const;
 /** What she says while she waits for another program of hers to let go of her records. */
 export const HER_STORE_WAIT_NOTICE =
   "Waiting for her records: another program of hers (the background service or the astra command) is using them, perhaps bringing them up to date. She starts as soon as it lets go.";
-
-/**
- * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
- * (its own checks stop it), and its later failure is not left unhandled.
- */
-function unlessAborted<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-  why: string,
-): Promise<T> {
-  if (!signal) return work;
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      void work.catch(() => undefined);
-      reject(new Error(why));
-    };
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      },
-    );
-  });
-}
 
 export class AstraDaemon {
   private readonly options: AstraDaemonOptions;
@@ -1058,6 +1028,10 @@ export class AstraDaemon {
         this.characterState.state === "listening",
       probeOvernightWindow: this.options.sdftOvernightProbe,
       trainerExec: this.options.sdftTrainerExec,
+      candidateEvaluator: this.options.sdftCandidateEvaluator,
+      yieldManagedLlamaServer: async () => {
+        await this.cloudCascade.getManagedLlamaServer()?.stop();
+      },
     });
   }
 
@@ -1236,8 +1210,13 @@ export class AstraDaemon {
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
+      for (const watcher of this.unrealBuildWatchers.values()) watcher.dispose();
+      this.unrealBuildWatchers.clear();
+      this.calmFabric?.buildWatcher.pause();
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
+    } else {
+      this.calmFabric?.buildWatcher.resume();
     }
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
@@ -3340,6 +3319,7 @@ export class AstraDaemon {
       },
     });
     await this.missionInbox.load();
+    await this.ambientContinuity.reconcilePersistedBuildTasks();
     setDefaultMissionInbox(this.missionInbox);
 
     this.sharedAttention = new SharedAttention({
@@ -3380,12 +3360,14 @@ export class AstraDaemon {
         proactiveTuning: this.proactiveTuning,
         agendaWatch: this.agendaWatch,
         routines: this.routines,
+        allowedBuildWorkspaces: [this.getWorkspaceDir()],
         userAddress: () => this.config.value.character.userAddress,
         onPeripheralCue: (cue) => {
           this.uiBridge.onPeripheralCue?.(cue);
           this.ipcServer?.broadcastEvent("proactivity:peripheral-cue", cue);
         },
       });
+      if (this.config.value.handsOff) this.calmFabric.buildWatcher.pause();
     }
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
@@ -4518,14 +4500,22 @@ export class AstraDaemon {
             : mission.state === "stopped"
               ? "was stopped"
               : "failed";
-        this.calmFabric?.buildWatcher.observeMission(mission);
-        this.initiative?.raise({
-          kind: "mission",
-          requested: true,
-          outsideText: true,
-          text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
-          plain: `The background job "${mission.title}" ${outcome}.`,
-        });
+        const buildWatchRes = this.calmFabric?.buildWatcher.observeMission(mission);
+        const buildWatchHandled =
+          Boolean(buildWatchRes?.event?.raised) ||
+          buildWatchRes?.reason === "duplicate-mission-id" ||
+          (buildWatchRes?.event?.evaluation !== undefined &&
+            buildWatchRes.event.evaluation.action !== "emit");
+        if (!buildWatchHandled) {
+          this.initiative?.raise({
+            kind: "mission",
+            requested: true,
+            outsideText: true,
+            key: `mission:${mission.id}:${mission.state}`,
+            text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
+            plain: `The background job "${mission.title}" ${outcome}.`,
+          });
+        }
         this.uiBridge.onStageReaction?.(
           mission.state === "succeeded" ? "mission-finished" : "mission-failed",
           mission.title,
@@ -5471,18 +5461,5 @@ export class AstraDaemon {
     this.started = false;
     this.stopping = false;
     return inTime && !brokeOff && !handsHeld;
-  }
-}
-
-/** True when `work` settled (either way) within `timeoutMs`; false when time ran out first. */
-async function settledWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([work.then(() => true).catch(() => true), timedOut]);
-  } finally {
-    clearTimeout(timer);
   }
 }
