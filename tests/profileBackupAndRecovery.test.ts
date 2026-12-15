@@ -75,7 +75,7 @@ function makeMemoryKeyring(): KeyringSecretBackend & { map: Map<string, Buffer> 
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -385,6 +385,15 @@ describe("Mandatory Passphrase .anprof Profile Backup Hardening (F12)", () => {
     expect(restored.restoredFiles).toEqual(
       expect.arrayContaining(["memory.enc", "her.db"]),
     );
+    // Permanent binary SDFT adapter directory stays preserved across profile restore (like models/).
+    const sdftAdaptersDir = join(dataDirB, "sdft-adapters");
+    await mkdir(sdftAdaptersDir, { recursive: true });
+    await writeFile(join(sdftAdaptersDir, "epoch-keep.gguf"), "GGUF_KEPT_ON_RESTORE");
+    await importProfileBackup(archivePath, dataDirB, {
+      passphrase: "portable-transfer-pass",
+      targetEncryptedStore: encB,
+    });
+    expect(existsSync(join(sdftAdaptersDir, "epoch-keep.gguf"))).toBe(true);
 
     const dbB = new HerStore(join(dataDirB, "her.db"), { encryptedStore: encB });
     const memB = new MemoryStore(join(dataDirB, "memory.json"), dbB, { encryptedStore: encB });

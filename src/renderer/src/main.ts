@@ -2428,6 +2428,18 @@ function onVoiceEvent(event: VoiceEvent): void {
       if (event.samples.length > 0 && typeof stage?.feedNeuralAudioChunk === "function") {
         void stage.feedNeuralAudioChunk(event.samples, event.sampleRate);
       }
+      if (event.samples.length > 0 && typeof stage?.feedNeuralSpeechProsody === "function") {
+        let sumSq = 0;
+        const stride = Math.max(1, Math.floor(event.samples.length / 256));
+        let count = 0;
+        for (let i = 0; i < event.samples.length; i += stride) {
+          const s = event.samples[i] ?? 0;
+          sumSq += s * s;
+          count += 1;
+        }
+        const level = count > 0 ? Math.min(1, Math.sqrt(sumSq / count) * 4.2) : 0.4;
+        void stage.feedNeuralSpeechProsody({ speakingLevel: Math.max(0.15, level) });
+      }
       if (scheduled && ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))) {
         if (typeof stage?.enqueueVisemeChunk === "function") {
           stage.enqueueVisemeChunk({
@@ -3453,6 +3465,12 @@ async function start(): Promise<void> {
       }
       reportWebcamStatus(status);
     });
+    stage.onNeuralTelemetryChange?.((telemetry) => {
+      window.aichan.reportNeuralTelemetry?.(telemetry);
+    });
+    if (typeof stage.getNeuralAnimationTelemetry === "function") {
+      window.aichan.reportNeuralTelemetry?.(stage.getNeuralAnimationTelemetry());
+    }
     stage.setOnMotionClipEnded(() => {
       const stopClipBtn = document.getElementById("emote-stop-clip") as HTMLButtonElement | null;
       const statusEl = document.getElementById("emote-status");

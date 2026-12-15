@@ -4,6 +4,7 @@ import {
   herShortName,
   isSpeechPhrase,
   isWorkPhrase,
+  opensWithPhrase,
 } from "../src/shared/interruptionPhrases";
 
 describe("interruption phrases", () => {
@@ -160,5 +161,45 @@ describe("interruption phrases", () => {
     expect(herShortName({ displayName: "Kira Moon" })).toBe("Kira Moon");
     expect(herShortName({ displayName: "Kira Moon", untrusted: true })).toBe("Astra");
     expect(herShortName({})).toBe("Astra");
+  });
+
+  it("a phrase opens his words only at the front, after her name, please and just, and as whole words", () => {
+    for (const words of [
+      "Stop talking and keep going",
+      "Stop reading, keep working.",
+      "stop talking",
+      "Stop talking!",
+      "Astra, stop talking and keep going",
+      "please just stop talking; keep going",
+    ]) {
+      expect(
+        opensWithPhrase(
+          words,
+          words.toLowerCase().includes("reading") ? "Stop reading" : "stop talking",
+          "Astra Navi",
+        ),
+        words,
+      ).toBe(true);
+    }
+    expect(opensWithPhrase("Kira, stop talking and keep going", "stop talking", "Kira Moon")).toBe(
+      true,
+    );
+    for (const [words, herName] of [
+      // A name that is not hers is words, not a command: an untrusted import's resolves to the default.
+      ["Kira, stop reading", "Astra Navi"],
+      ["can you stop talking about that", "Astra Navi"],
+      ["stop talkingheads", "Astra Navi"],
+      ["", "Astra Navi"],
+    ] as const) {
+      expect(
+        opensWithPhrase(
+          words,
+          words.includes("reading") ? "stop reading" : "stop talking",
+          herName,
+        ),
+        words,
+      ).toBe(false);
+    }
+    expect(opensWithPhrase("stop talking", "", "Astra Navi")).toBe(false);
   });
 });

@@ -839,7 +839,8 @@ describe("a repair aside an answer took but never said", () => {
   it("an answer that got words out before it was stopped is not given it again", async () => {
     const sink = new RecordingSink();
     sink.aside = ASIDE;
-    const model = stoppable("look it up", "[[happy]] Sure, one moment.");
+    // Mid-reply: the stop is followed by more, so #201's sentence gate lets the sentence out.
+    const model = stoppable("look it up", "[[happy]] Sure, one moment. Let");
     const rig = await brainRig(model.reply, { sink });
     expect(rig.brain.send("look it up")).toBe(true);
     await model.began;
@@ -849,6 +850,26 @@ describe("a repair aside an answer took but never said", () => {
     expect(rig.prompts).toHaveLength(2);
     expect(count(rig.prompts[0]?.text ?? "", ASIDE)).toBe(1);
     expect(rig.prompts[1]?.text).not.toContain("[repairs]");
+  });
+
+  it("an answer whose words #201's gate still held when it was stopped gives it to his next turn", async () => {
+    const sink = new RecordingSink();
+    sink.aside = ASIDE;
+    // A stop at the end of what has come so far waits for what follows: no word went out
+    // ("Sure" is not one of the greeting words the gate lets out as they come).
+    const model = stoppable("look it up", "[[happy]] Sure, one moment.");
+    const rig = await brainRig(model.reply, { sink });
+    expect(rig.brain.send("look it up")).toBe(true);
+    await model.began;
+    rig.brain.interrupt();
+    await rig.brain.whenIdle();
+    await said(rig, "never mind, hello");
+    await said(rig, "and now?");
+    const texts = rig.prompts.map((p) => p.text);
+    expect(texts).toHaveLength(3);
+    expect(count(texts[0] ?? "", ASIDE)).toBe(1);
+    expect(count(texts[1] ?? "", ASIDE)).toBe(1);
+    expect(texts[2]).not.toContain("[repairs]");
   });
 
   it("waits through a turn of her own; a fresh aside waiting too goes in its place", async () => {
