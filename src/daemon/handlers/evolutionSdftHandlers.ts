@@ -49,6 +49,7 @@ import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
 import {
   PostMissionSkillDistiller,
   SkillEvolutionAdmissionController,
+  SkillEvolutionKeyUnreadableError,
 } from "../../core/skillEvolution.ts";
 import type {
   SleepTimeDistillerFn,
@@ -414,7 +415,14 @@ export function createEvolutionSdftController(
   }> {
     const instances = ensureSkillEvolutionInstances();
     if (instances.controller) {
-      await instances.controller.load();
+      try {
+        await instances.controller.load();
+      } catch (error) {
+        // Her signing key is there but holds no key. The controller now refuses every save
+        // and signature, so skill evolution stays off and the rest of her start goes on.
+        if (!(error instanceof SkillEvolutionKeyUnreadableError)) throw error;
+        console.warn(`[skillEvolution] ${error.message}`);
+      }
     }
     return instances;
   }
