@@ -220,34 +220,66 @@ export function pickTarget(
   return front;
 }
 
-/** The names behind the numbers she was last shown, per window, so a number can be put into words. */
-const listedNames = new Map<string, Map<number, { kind: string; name: string }>>();
+/** Where a listed control was on screen: geometry only, kept in the daemon's memory. */
+export interface ListedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
-/** Records the numbered list she was just given for a window. */
+/** One entry of a numbered list she was shown. */
+export interface ListedControl {
+  kind: string;
+  name: string;
+  /** Where the list said it was, so a press by number can be shown there without a new listing. */
+  rect?: ListedRect;
+}
+
+/**
+ * RB59: the names behind the numbers of the last list she was shown, and the window it was for, so
+ * a number can be put into words. One list, not one per window: every platform's helper keeps one
+ * numbered list per program and each listing, of any window, replaces it, so a number can only
+ * still mean what she was shown while hers is the last list made.
+ */
+let lastListed: { windowId: string; controls: Map<number, ListedControl> } | null = null;
+
+/** Records the numbered list she was just given for a window, in place of any earlier one. */
 export function rememberListed(
   windowId: string,
-  controls: readonly { n: number; kind: string; name: string }[],
+  controls: readonly { n: number; kind: string; name: string; rect?: ListedRect }[],
 ): void {
-  listedNames.set(windowId, new Map(controls.map((c) => [c.n, { kind: c.kind, name: c.name }])));
-  if (listedNames.size > 20) listedNames.delete(listedNames.keys().next().value ?? "");
+  lastListed = {
+    windowId,
+    controls: new Map(
+      controls.map(({ n, kind, name, rect }) => [
+        n,
+        {
+          kind,
+          name,
+          // Numbers copied: nothing else rides along.
+          ...(rect
+            ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
+            : {}),
+        },
+      ]),
+    ),
+  };
 }
 
 /**
  * RB56, RB59: a window was listed without her being shown the result. The helper numbers each
  * listing afresh and keeps only the last one, whatever window it was of, so the numbers she holds
  * no longer stand for what she was shown: they are forgotten, and a step by number asks her to list
- * again. Every window's list goes, since the helper's one list now belongs to none of them.
+ * again.
  */
 export function forgetListed(): void {
-  listedNames.clear();
+  lastListed = null;
 }
 
-/** What a number in the last list for this window stands for, if anything. */
-export function listedControl(
-  windowId: string,
-  which: number,
-): { kind: string; name: string } | undefined {
-  return listedNames.get(windowId)?.get(which);
+/** What a number in the last list she was shown stands for, if that list was for this window. */
+export function listedControl(windowId: string, which: number): ListedControl | undefined {
+  return lastListed?.windowId === windowId ? lastListed.controls.get(which) : undefined;
 }
 
 const SOM_TTL_MS = 90_000;

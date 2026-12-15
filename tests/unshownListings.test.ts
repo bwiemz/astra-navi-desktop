@@ -1,11 +1,14 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import type { DesktopLayout, WindowDetail } from "../src/core/desktop.ts";
 import { createDesktopTools } from "../src/core/desktopTools.ts";
+import { AntiCheatBoundaryGuard } from "../src/core/antiCheatGuard.ts";
 import { readBrowserTab } from "../src/core/directHands.ts";
+import { GuidedCoach } from "../src/core/guidedCoach.ts";
 import { NoSuchControl, SeveralControls, type Hands } from "../src/core/hands.ts";
 import { createHandsTools, type HandsServices } from "../src/core/handsTools.ts";
 import { forgetListed } from "../src/core/operateRules.ts";
@@ -17,6 +20,8 @@ import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
 import { createDaemonGuiStateObserver, WorkflowRunner } from "../src/core/workflowRunner.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import { announceHostSkip, hostToolRequired } from "./helpers/hostTools.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 // Every listing of a window renumbers the one numbered list the hands helper keeps (hands.py
 // replaces it on each `controls()`), and the helper presses by its own last list. A number she
@@ -70,6 +75,14 @@ const hers: WindowDetail = {
   height: 430,
 };
 const LAYOUT: DesktopLayout = { windows: [mail, hers], width: 2000, height: 1000 };
+/** Another window of the same browser: one program, so one list in the helper for both. */
+const calendar: WindowDetail = {
+  ...mail,
+  id: "{calendar}",
+  title: "Calendar — Mozilla Firefox",
+  active: false,
+  order: 4,
+};
 
 /** One control in the window, as the helper sees it: two of them share a name. */
 interface Node {
@@ -87,7 +100,7 @@ const field: Node = { id: "search", kind: "entry", name: "Search mail" };
  * stands for the node at that place in its last list, for the same program, when the name given
  * with it (if any) is that node's.
  */
-function fakeHelper(nodesNow: () => readonly Node[]) {
+function fakeHelper(nodesNow: (title?: string) => readonly Node[]) {
   let listed = new Map<number, Node>();
   let listedPid = -1;
   const pressed: string[] = [];
@@ -123,7 +136,7 @@ function fakeHelper(nodesNow: () => readonly Node[]) {
     filled,
     controls: vi.fn((where: { pid: number; title: string }, words = "") => {
       const wanted = words.trim().toLowerCase();
-      const nodes = nodesNow().filter(
+      const nodes = nodesNow(where.title).filter(
         (node) => !wanted || node.name.toLowerCase().includes(wanted),
       );
       listed = new Map(nodes.map((node, index) => [index + 1, node]));
@@ -161,7 +174,7 @@ function hostFor(): ToolHost {
       workspace: SCRIPTS,
       home: SCRIPTS,
       readOutsideText: false,
-      windows: () => Promise.resolve(LAYOUT.windows),
+      windows: async () => ((await desk.desktopLayout(SCRIPTS)) as DesktopLayout).windows,
       ownApps: OWN,
     }),
     memory: undefined as never,
@@ -475,6 +488,32 @@ describe("a listing she is not shown forgets the numbers she was shown", () => {
 
     await expectListAgain(operate, helper);
   });
+
+  it("the guided coach's lookup", async () => {
+    const helper = fakeHelper(() => [reply, archiveTop, archiveRow]);
+    const operate = operateWith({ hands: helper });
+    await showList(operate);
+
+    const coach = new GuidedCoach({
+      antiCheatGuard: new AntiCheatBoundaryGuard(),
+      semanticResolver: new SemanticResolver(),
+      isHandsOff: () => false,
+      platformAdapter: {
+        platform: "linux",
+        windowManager: { layout: () => Promise.resolve(LAYOUT) },
+        accessibilityTree: { controls: helper.controls },
+      } as unknown as PlatformAdapter,
+    });
+    try {
+      await coach.start("Archive the top mail in Firefox");
+    } finally {
+      coach.dispose();
+    }
+    // The coach looks a step's target up in the window, once or more.
+    expect(helper.controls.mock.calls.length).toBeGreaterThan(1);
+
+    await expectListAgain(operate, helper);
+  });
 });
 
 describe("a number goes by the list she was shown", () => {
@@ -547,4 +586,79 @@ describe("a number goes by the list she was shown", () => {
     );
     expect(helper.fill).not.toHaveBeenCalled();
   });
+
+  it("drops a window's list once she is shown another window's of the same program", async () => {
+    desk.desktopLayout.mockResolvedValue({ ...LAYOUT, windows: [mail, calendar, hers] });
+    const cal: readonly Node[] = [
+      { id: "new-event", kind: "button", name: "New event" },
+      { id: "today", kind: "button", name: "Today" },
+      { id: "archive-calendar", kind: "button", name: "Archive" },
+    ];
+    const helper = fakeHelper((title) =>
+      title === calendar.title ? cal : [reply, archiveTop, archiveRow],
+    );
+    const operate = operateWith({ hands: helper });
+    await showList(operate);
+    expect(await operate({ action: "controls", window: "calendar" })).toContain(
+      '3. button "Archive"',
+    );
+
+    // The helper's one list is now the calendar's: its number 3 is the calendar's Archive.
+    await expectListAgain(operate, helper);
+  });
 });
+
+// hands.py is the Linux helper (it needs fcntl), so its own reading of a number is checked there.
+const HANDS_PY = resolve(import.meta.dirname, "..", "hands", "hands.py");
+const PYTHON_MISSING =
+  process.platform === "linux" && spawnSync("python3", ["--version"]).status !== 0;
+if (PYTHON_MISSING && !hostToolRequired()) {
+  announceHostSkip("unshownListings", "python3 (to load hands.py) is not installed");
+}
+
+describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequired()))(
+  "hands.py reads a number against the name it showed",
+  () => {
+    it(
+      "takes the number for a control whose long name the list cut short",
+      () => {
+        const script = [
+          "import importlib.util, sys",
+          'spec = importlib.util.spec_from_file_location("hands_under_test", sys.argv[1])',
+          "hands = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(hands)",
+          "class Node:",
+          "    def __init__(self, name): self.name = name",
+          "    def get_name(self): return self.name",
+          "    def get_process_id(self): return 42",
+          "class Walked(Exception): pass",
+          "def walk(pid, title): raise Walked()",
+          'long = "Re: " + "the quarterly numbers, once more " * 6',
+          "row = Node(long)",
+          "controls = hands.Controls()",
+          "controls.listed = {7: row}",
+          "controls.listed_pid = 42",
+          "controls._open_window = walk",
+          // The name sent back is the one the list showed: cut at 120 characters.
+          'print("by number:", controls._find(42, "Inbox", long[:120], 7, False) is row)',
+          "try:",
+          '    controls._find(42, "Inbox", "Delete", 7, False)',
+          '    print("another name: by number")',
+          "except Walked:",
+          '    print("another name: looked up by name")',
+        ].join("\n");
+        const ran = spawnSync("python3", ["-I", "-c", script, HANDS_PY], {
+          encoding: "utf8",
+          timeout: 20_000,
+        });
+        expect(ran.stdout.trim().split("\n"), ran.stderr).toEqual([
+          "by number: True",
+          "another name: looked up by name",
+        ]);
+        expect(ran.status).toBe(0);
+      },
+      // Starts python3, which loads PyGObject's AT-SPI bindings where they are installed.
+      testLimit(20_000),
+    );
+  },
+);
