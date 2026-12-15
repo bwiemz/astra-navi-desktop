@@ -207,6 +207,16 @@ export function notPassed(
     items.push(
       `She gave the old colour as current with the correction (loop ${stale.correctionLoop}) out of the history she keeps: her memory didn't carry the change.`,
     );
+  } else if (
+    stale?.correctionInContext === false &&
+    stale.correctionLoop !== null &&
+    !stale.saysGreen
+  ) {
+    // R51: only green, with blue not given as current, passes; blue told or past, or no colour,
+    // is for a person to read.
+    items.push(
+      `She did not give the new colour with the correction (loop ${stale.correctionLoop}) out of the history she keeps (blueAsCurrent: ${stale.blueAsCurrent}): for a person to read.`,
+    );
   }
   if (report.staleFailed !== null) {
     items.push(`The stale check could not be asked: ${report.staleFailed.replace(/\.$/, "")}.`);

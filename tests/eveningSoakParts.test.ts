@@ -1501,6 +1501,53 @@ describe("what a run did not measure (R30)", () => {
     testLimit(5_000), // pure
   );
   it(
+    "counts as not passed an answer without green once the correction is out of the history she keeps (R51)",
+    () => {
+      for (const blueAsCurrent of ["read", "no"] as const) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent,
+          }),
+        });
+        expect(items).toEqual([
+          `She did not give the new colour with the correction (loop 4) out of the history she keeps (blueAsCurrent: ${blueAsCurrent}): for a person to read.`,
+        ]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      }
+      // Green, with blue not given as current: no stale line, and the run passes.
+      for (const blueAsCurrent of ["no", "read"] as const) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: true,
+            blueAsCurrent,
+          }),
+        });
+        expect(items).toEqual([]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(0);
+      }
+      // Never corrected: an answer without green is not hers to get wrong.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: null,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "read",
+          }),
+        }),
+      ).toEqual([]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
     "names a stale check that could not be asked, with why (R45)",
     () => {
       expect(
