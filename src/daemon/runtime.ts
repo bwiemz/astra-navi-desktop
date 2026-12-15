@@ -5071,12 +5071,13 @@ export class AstraDaemon {
     // takes. Last in the closing below, a closing that ran past its time on a busy Windows PC
     // returned from stop() with that worker still running. If they cannot be let go, the stop
     // says it did not finish, but the rest of her still closes: her database left open as well
-    // would be worse.
+    // would be worse. Their helper leaving (Linux) is waited for last, within the stop's time.
     const hands = this.platformAdapter;
     this.platformAdapter = null;
     let handsHeld = false;
+    let handsGone: void | Promise<void> = undefined;
     try {
-      hands?.dispose?.();
+      handsGone = hands?.dispose?.();
     } catch (error) {
       handsHeld = true;
       this.uiBridge.onError?.("daemon:stop:hands", error);
@@ -5219,7 +5220,7 @@ export class AstraDaemon {
       this.mcpHub = null;
       this.mcpLockfileStore = null;
       // Hands a start still under way made after the stop began (let go above otherwise).
-      this.platformAdapter?.dispose?.();
+      const lateHandsGone = this.platformAdapter?.dispose?.();
       this.platformAdapter = null;
       await this.searchBudget?.flush().catch(() => undefined);
       await this.tacticalOfficer?.stop().catch(() => undefined);
@@ -5250,6 +5251,7 @@ export class AstraDaemon {
       this.encryptedStore = null;
       await voiceClosed;
       await earsClosed;
+      await Promise.all([handsGone, lateHandsGone]);
     })();
 
     let brokeOff = false;

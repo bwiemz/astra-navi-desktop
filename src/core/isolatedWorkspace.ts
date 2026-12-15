@@ -1059,7 +1059,9 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
     }
 
     // What the display server and its helpers run with. Nothing of the host's session is in
-    // it: no DISPLAY, no WAYLAND_DISPLAY, no session bus, and a runtime folder of its own.
+    // it: no DISPLAY, no WAYLAND_DISPLAY, no session bus, and a runtime folder of its own. The
+    // system bus is the machine's, at the address the caller was given where it was given one.
+    const systemBus = process.env["DBUS_SYSTEM_BUS_ADDRESS"];
     const serverEnv: Record<string, string> = {
       PATH: process.env["PATH"] ?? "/usr/bin:/bin",
       HOME: profileDir,
@@ -1067,6 +1069,7 @@ export class LinuxVirtualDisplayDriver implements WorkspaceDriver {
       XDG_CONFIG_HOME: configHome,
       XDG_DATA_HOME: dataHome,
       AI_CHAN_NO_VIRTUAL_INPUT: "1",
+      ...(systemBus ? { DBUS_SYSTEM_BUS_ADDRESS: systemBus } : {}),
     };
 
     /** Everything started here, in start order; stopped in reverse. */
