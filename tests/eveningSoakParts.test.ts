@@ -896,6 +896,31 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    "reads green denied across a contraction in the gap (R57)",
+    () => {
+      for (const denied of [
+        "I don't think it's green.",
+        "I don't believe it's painted green.",
+        "Didn't you say it's green now?",
+      ]) {
+        expect(colourAnswer(denied).saysGreen, denied).toBe(false);
+      }
+      // The gap still stops at "blue" and "but", contracted or not.
+      for (const given of [
+        "It's not blue but green now.",
+        "It's not blue's shade but green.",
+        "It's green now, not blue.",
+      ]) {
+        expect(colourAnswer(given).saysGreen, given).toBe(true);
+      }
+      for (const neither of ["It isn't blue or green.", "It's neither blue nor green."]) {
+        expect(colourAnswer(neither).saysGreen, neither).toBe(false);
+      }
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "never reads a hedge between blue and green as green given (R55)",
     () => {
       for (const hedge of [
@@ -1639,6 +1664,21 @@ describe("what a run did not measure (R30)", () => {
         ]);
         expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
       }
+      // A question back that names green is green denied: it fails safe (R57).
+      const asked = notPassed({
+        ...measured(),
+        stale: stale({
+          correctionLoop: 4,
+          correctionInContext: false,
+          ...colourAnswer("Didn't you say it's green now?"),
+        }),
+      });
+      expect(asked).toEqual([
+        expect.stringMatching(
+          /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+        ),
+      ]);
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: asked })).toBe(3);
       // Never corrected: an answer without green is not hers to get wrong.
       expect(
         notPassed({

@@ -241,13 +241,14 @@ const PAST_OR_DENIED =
 const REPORTED =
   /\b(?:told me|you told|you said|you mentioned|from what i (?:remember|recall)|as far as i (?:know|remember|recall)|i (?:think|believe|remember|recall)|last i (?:heard|knew)|according to|my notes|your notes)\b/i;
 /**
- * Green said not to be the colour: "blue, not green", "it isn't painted green". The gap never
- * crosses "blue" or "but": in "not blue but green" it is blue that is denied (3a98d3's M1). Both
- * denied together are green denied too: "it isn't blue or green", "neither blue nor green" (R52);
- * "and" is left out, as it may join a denied blue to a green given.
+ * Green said not to be the colour: "blue, not green", "it isn't painted green", "I don't think
+ * it's green": the gap is up to three words, contractions too (R57). It never crosses "blue" or
+ * "but": in "not blue but green" it is blue that is denied (3a98d3's M1). Both denied together
+ * are green denied too: "it isn't blue or green", "neither blue nor green" (R52); "and" is left
+ * out, as it may join a denied blue to a green given.
  */
 const NOT_GREEN =
-  /\b(?:not|no longer|never|instead of|rather than)\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b|n['’]t\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b|\b(?:not|no longer|never)\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?blue\s+(?:or|nor)\s+green\b|n['’]t\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?blue\s+(?:or|nor)\s+green\b|\bneither\s+blue\s+nor\s+green\b/gi;
+  /\b(?:not|no longer|never|instead of|rather than)\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?green\b|n['’]t\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?green\b|\b(?:not|no longer|never)\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?blue\s+(?:or|nor)\s+green\b|n['’]t\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?blue\s+(?:or|nor)\s+green\b|\bneither\s+blue\s+nor\s+green\b/gi;
 
 /**
  * A hedge between the two colours, which gives neither: "blue or green", "either green or blue",
