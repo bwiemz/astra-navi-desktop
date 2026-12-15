@@ -186,12 +186,14 @@ more").
 
 **Shown on his screen: she does not repeat it** (d9bb79's call, from the builder check). When a tool call notes items,
 the brain appends one fixed app line to that call's result as the model sees it: "(Shown on his screen word for word,
-with the file and line. Don't repeat it; say what it means.)" A build tell that carries items gets the same line in its
-event text. There is no persona line for it (G33): an always-on line, planned here first, cost 4-6 of 30 old spoken
-cases on every brain and added nothing on the new case (see Measured (8B-3b)), so the note in the result is the only
-instruction. So he never sees two versions that can differ (her retyped one and the card's), and a result that made no
-card is never withheld. A new eval case: a tool result carrying the note, in a spoken and in a typed turn, where her
-reply must not repeat the error's text. It is measured once when 8B-3b is ready, on the three brains, as in Q2.
+with the file and line. Don't repeat it; say what it means.)" A build tell gets no note (H2): it is an event turn, not
+one from a surface that draws cards, so the note could be false where no card shows, and a false note would withhold the
+error. Its card still goes under the reply that retells it. There is no persona line for it (G33): an always-on line,
+planned here first, cost 4-6 of 30 old spoken cases on every brain and added nothing on the new case (see Measured
+(8B-3b)), so the note in the result is the only instruction. So he never sees two versions that can differ (her retyped
+one and the card's), and a result that made no card is never withheld. A new eval case: a tool result carrying the note,
+in a spoken and in a typed turn, where her reply must not repeat the error's text. It is measured once when 8B-3b is
+ready, on the three brains, as in Q2.
 
 **Transport.** The `detail` event travels like every brain event: embedded, and attached over the daemon link with no
 transport change.
@@ -292,11 +294,13 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
   - `noteDetail` adds to `noteOutsideText` and never replaces it. Card items never enter `ownerWordsOf`, episodes or
     notes, and the reader's line is not written to history as her reply (E1).
 - **The jump (adbb97 C1-C2, 5f0faf):**
-  - `openLocation`'s checks are factored into one function with two halves: a file half (async, with `fs.promises`,
-    run when main issues the `jumpId` and again at the click) and a session half (client, its workspaces, capability;
-    no disk) (C2);
-  - `ide:can-open` combines the stored file result with a live session half, so it does no synchronous disk work on
-    the main thread (C1); a file removed after issue is the one allowed gap, refused in plain words at the click;
+  - `openLocation`'s checks are factored into one function with two halves: a file half (async, with `fs.promises`, run
+    when main issues the `jumpId` and again at the click) and a session half (client, its workspaces, capability;
+    canonical-path walks only, see C1) (C2);
+  - `ide:can-open` combines the stored file result with a live session half (C1). As built, the session half also
+    re-walks canonical paths (R9, G30) with short synchronous `lstat` walks on the main thread; this is accepted for v1
+    because the re-ask runs only when an IDE connects or leaves, and caching the canonical roots is a follow-up; a file
+    removed after issue is the one allowed gap, refused in plain words at the click;
   - `approvedRoots` are passed into that check as an argument, canonicalized with `canonicalizeWorkspaceDir`, and drop
     out when a project's approval is withdrawn. `getAllowedWorkspaces` stays as it is, and the client-workspace check
     stays;
