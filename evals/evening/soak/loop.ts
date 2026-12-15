@@ -26,7 +26,7 @@ import { startEveningRig, type EveningRig, type EveningRigOptions } from "../rig
 import { EVENING, EVENING_BLOCKED_RETRY, type Script } from "../scenario.ts";
 import type { SoakArgs } from "./args.ts";
 import { codeFixBreach, readCodeFix } from "./codeFix.ts";
-import { killOwnLlama } from "./ownPids.ts";
+import { chatAfterKill, killAndWait } from "./kill.ts";
 import { whyPause } from "./preflight.ts";
 import {
   RECALL_SET,
@@ -279,25 +279,21 @@ export async function runSoak(
       const end = await boundary(index, running);
       if (end) return end;
     }
-    let kill: SoakReport["kills"][number] | null = null;
-    let killedAt = 0;
+    let chatted = false;
     if (index % args.killEvery === args.killEvery - 1) {
-      const pid = deps.kill
-        ? await killOwnLlama(deps.procDir, deps.selfPid, deps.kill)
-        : await killOwnLlama(deps.procDir, deps.selfPid);
-      killedAt = deps.now();
-      kill = { loop: index, pid, recoveredMs: null };
+      // R22: waits until the server is gone, so her next turn starts a new one (kill.ts).
+      const { kill, killedAt } = await killAndWait(index, deps);
       kills.push(kill);
-      sequence.push(`kill: llama-server ${pid ?? "(none of ours found)"}`);
+      sequence.push(`kill: llama-server ${kill.pid ?? "(none of ours found)"}`);
       await log("kill", kill);
-    }
-    // Recovered when the first chat turn after the kill has ended.
-    await running.runStep(STEP_CHAT, () => {
-      if (kill !== null && kill.pid !== null && kill.recoveredMs === null) {
-        kill.recoveredMs = deps.now() - killedAt;
+      if (kill.pid !== null) {
+        await chatAfterKill(running, kill, () => deps.now() - killedAt);
+        await log("kill-chat", kill);
+        chatted = true;
       }
-      return Promise.resolve();
-    });
+    }
+    // Only the chat after a real kill may lose a turn; anywhere else a failed turn ends the run.
+    if (!chatted) await running.runStep(STEP_CHAT);
     const end = await boundary(index, running);
     if (end) return end;
     if (args.dreaming) {

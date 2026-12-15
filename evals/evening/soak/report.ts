@@ -44,8 +44,20 @@ export interface SoakReport {
   samples: Sample[];
   /** Null when no daemon was up at the end (it ended inside a pause) or the run failed first. */
   stale: StaleCheck | null;
-  /** `pid` is null when no llama-server of this run's own was found to kill. */
-  kills: { loop: number; pid: number | null; recoveredMs: number | null }[];
+  /**
+   * `pid` is null when no llama-server of this run's own was found to kill. `goneMs`: from the
+   * kill until its /proc entry went (reaped, so her backend has seen it exit); null when nothing
+   * was killed or it was still there after 30 s. `failedTurns`: the chat turns after the kill
+   * that failed, by their place in the chat step from 0 (R22). `recoveredMs`: from the kill to
+   * the first of those turns that completed; null when none did.
+   */
+  kills: {
+    loop: number;
+    pid: number | null;
+    goneMs: number | null;
+    recoveredMs: number | null;
+    failedTurns: { turn: number; error: string }[];
+  }[];
   pauses: { from: string; to: string | null; reason: string }[];
   /** Over-lists on purpose: a list for a person to read, where a missed turn costs more. */
   handReview: ReturnType<typeof handReview>;
@@ -191,7 +203,7 @@ function benchmarks(report: SoakReport): string {
     )}.`,
     `- Root: ${fmt(first?.rootBytes ?? null)} to ${fmt(last?.rootBytes ?? null)} bytes; her.db ${fmt(first?.herDbBytes ?? null)} to ${fmt(last?.herDbBytes ?? null)} bytes.`,
     `- Node RSS: ${fmt(first?.rssMb.node ?? null, " MB")} to ${fmt(last?.rssMb.node ?? null, " MB")}.`,
-    `- Kills: ${report.kills.length}, recovered ${recovered.length}, slowest ${fmt(recovered.length > 0 ? Math.max(...recovered) : null, " ms")}.`,
+    `- Kills: ${report.kills.length}, recovered ${recovered.length}, slowest ${fmt(recovered.length > 0 ? Math.max(...recovered) : null, " ms")}; turns lost after a kill: ${report.kills.reduce((sum, kill) => sum + kill.failedTurns.length, 0)}.`,
     `- Pauses: ${report.pauses.length}. Hand review: ${report.handReview.length} turns.`,
     "",
   ].join("\n");

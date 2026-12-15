@@ -1,16 +1,18 @@
 /**
  * The live evening soak's loop, run for real on a scripted-model daemon (phase 10 slice 2): two
  * short loops ended by the stop file, a game and then Unreal on the card, the size cap, and
- * dreaming, and a code fix found applied (R20). Only the in-process daemon and its scripted model
- * are real. The proc tree (pid 10 is this run's llama-server), the card, the waits and the stop
- * file are stand-ins, and the kill only records: nothing is ever killed.
+ * dreaming, a code fix found applied (R20), and a chat turn lost to the kill (R22). Only the
+ * in-process daemon and its scripted model are real. The proc tree (pid 10 is this run's
+ * llama-server), the card, the waits and the stop file are stand-ins, and the kill only records
+ * and takes pid 10 out of the fake tree: nothing is ever killed.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { readLedgerFile } from "../evals/evening/ledger.ts";
+import { readLedgerFile, type EveningLedger } from "../evals/evening/ledger.ts";
+import type { ScriptedModel } from "../evals/evening/rig.ts";
 import { EVENING, STEP_TIMERS, type Script } from "../evals/evening/scenario.ts";
 import type { SoakArgs } from "../evals/evening/soak/args.ts";
 import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/soak/loop.ts";
@@ -106,11 +108,7 @@ describe("the evening soak's loop (CI smoke)", () => {
     process.env["ASTRA_NAVI_NO_CODE_FIXES"] = "1";
     process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
     proc = await mkdtemp(join(tmpdir(), "astra-proc-"));
-    const own = join(proc, "10");
-    await mkdir(own, { recursive: true });
-    await writeFile(join(own, "comm"), "llama-server\n");
-    await writeFile(join(own, "stat"), `10 (llama-server) S ${SELF} 10 10 0 -1\n`);
-  }, testLimit(10_000)); // a few small files in a temp folder
+  }, testLimit(10_000)); // one temp folder
 
   afterEach(async () => {
     // runSoak has stopped every daemon it started by the time it returns or throws.
@@ -130,6 +128,11 @@ describe("the evening soak's loop (CI smoke)", () => {
   }, testLimit(10_000)); // removing a temp folder
 
   async function setUp(over: Partial<SoakArgs> = {}): Promise<SoakArgs> {
+    // Pid 10, this run's llama-server, back in the fake tree: a kill takes it out.
+    const own = join(proc, "10");
+    await mkdir(own, { recursive: true });
+    await writeFile(join(own, "comm"), "llama-server\n");
+    await writeFile(join(own, "stat"), `10 (llama-server) S ${SELF} 10 10 0 -1\n`);
     out = await mkdtemp(join(tmpdir(), "astra-evening-soak-"));
     return {
       go: true,
@@ -170,6 +173,14 @@ describe("the evening soak's loop (CI smoke)", () => {
     };
   }
 
+  /** Records the pid and takes it out of the fake tree, as the reaped process leaves /proc. */
+  function recordingKill(killed: number[]): (pid: number) => void {
+    return (pid) => {
+      killed.push(pid);
+      rmSync(join(proc, String(pid)), { recursive: true, force: true });
+    };
+  }
+
   it(
     "plays two loops, kills its own llama-server once, and stops at the stop file with a full report",
     async () => {
@@ -180,9 +191,7 @@ describe("the evening soak's loop (CI smoke)", () => {
         deps({
           // The stop file appears once loop 1 has taken its first sample.
           stopRequested: () => loggedSampleLoops(args.out).includes(1),
-          kill: (pid) => {
-            killed.push(pid);
-          },
+          kill: recordingKill(killed),
         }),
         rigOptions,
         [SMOKE],
@@ -197,7 +206,15 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(report.samples.length).toBeGreaterThanOrEqual(2);
       expect(new Set(report.samples.map((sample) => sample.loop))).toEqual(new Set([0, 1]));
       expect(killed).toEqual([10]);
-      expect(report.kills).toEqual([{ loop: 1, pid: 10, recoveredMs: expect.any(Number) }]);
+      expect(report.kills).toEqual([
+        {
+          loop: 1,
+          pid: 10,
+          goneMs: expect.any(Number),
+          recoveredMs: expect.any(Number),
+          failedTurns: [],
+        },
+      ]);
       expect(report.codeFix).toEqual({ eligible: false, applied: 0, appliedIds: [] });
       expect(report.repairJobsRunningAtEnd).toBe(0);
       expect(report.phone).toBe("not driven");
@@ -430,6 +447,113 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(onDisk.loops.map((loop) => loop.index)).toEqual([0]);
     },
     // Under 1 s alone: one daemon, one step and one sample.
+    testLimit(30_000),
+  );
+
+  /**
+   * The scripted model, except that her next turn once `armed()` says so is refused, as a closed
+   * port is: the turn that reaches the server going down. `fired()` says whether it happened.
+   */
+  function failingOnce(armed: (ledger: EveningLedger) => boolean): {
+    model: (ledger: EveningLedger) => ScriptedModel;
+    fired: () => boolean;
+  } {
+    let fired = false;
+    const model = (ledger: EveningLedger): ScriptedModel => {
+      const own = scriptedModel(ledger);
+      return {
+        queue: own.queue,
+        fetchImpl: (input, init) => {
+          const body = typeof init?.body === "string" ? init.body : "";
+          const herTurn = /"stream":true/.test(body) && body.includes("You are Astra");
+          if (!fired && herTurn && armed(ledger)) {
+            fired = true;
+            return Promise.reject(new TypeError("fetch failed"));
+          }
+          return own.fetchImpl(input, init);
+        },
+      };
+    };
+    return { model, fired: () => fired };
+  }
+
+  it(
+    "counts a chat turn lost to the kill on that kill, and goes on with the next (R22)",
+    async () => {
+      const args = await setUp({ killEvery: 1 });
+      const killed: number[] = [];
+      let failNextTurn = false;
+      const failing = failingOnce(() => failNextTurn);
+      const record = recordingKill(killed);
+      const report = await runSoak(
+        args,
+        deps({
+          stopRequested: () => existsSync(join(args.out, "loop-0.jsonl")),
+          kill: (pid) => {
+            record(pid);
+            failNextTurn = true;
+          },
+        }),
+        () => ({ ...rigOptions(), scriptedModel: failing.model }),
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(killed).toEqual([10]);
+      expect(failing.fired()).toBe(true);
+      expect(report.kills).toEqual([
+        {
+          loop: 0,
+          pid: 10,
+          goneMs: expect.any(Number),
+          recoveredMs: expect.any(Number),
+          failedTurns: [{ turn: 0, error: expect.any(String) }],
+        },
+      ]);
+      expect(report.kills[0]?.failedTurns[0]?.error).not.toBe("");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+      expect(report.loops[0]?.gate.passed, JSON.stringify(report.loops[0]?.gate.reasons)).toBe(
+        true,
+      );
+      expect(report.repairJobsRunningAtEnd).toBe(0);
+      // The lost turn is closed with no reply, so every chat turn after it is scored as its own.
+      const loop0 = await readLedgerFile(join(args.out, "loop-0.jsonl"));
+      const chatFrom = loop0.findIndex((e) => e.type === "step" && e.stepId === "chat");
+      const chat = loop0.slice(chatFrom).filter((e) => e.type === "turn-end");
+      expect(chat.map((e) => (e.type === "turn-end" ? e.reply : null)).slice(0, 2)).toEqual([
+        "",
+        expect.stringMatching(/\S/),
+      ]);
+      expect(chat.length).toBeGreaterThanOrEqual(12);
+    },
+    // About 1 s alone: one daemon, one loop with its twelve chat turns.
+    testLimit(30_000),
+  );
+
+  it(
+    "still ends the run on a chat turn that fails in a loop with no kill (R22)",
+    async () => {
+      // Loop 0 of every 2 kills nothing: its chat is played by runStep, as every other step is.
+      const args = await setUp({ killEvery: 2 });
+      const inChat = (ledger: EveningLedger): boolean =>
+        ledger.events.some((e) => e.type === "step" && e.stepId === "chat");
+      const failing = failingOnce(inChat);
+      await expect(
+        runSoak(
+          args,
+          deps({}),
+          () => ({ ...rigOptions(), scriptedModel: failing.model }),
+          [SMOKE],
+          FACTS,
+        ),
+      ).rejects.toThrow(/fetch failed/);
+      expect(failing.fired()).toBe(true);
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("error");
+      expect(onDisk.error).toMatch(/fetch failed/);
+      expect(onDisk.kills).toEqual([]);
+    },
+    // Under 1 s alone: one daemon, one loop that ends at its first chat turn.
     testLimit(30_000),
   );
 });

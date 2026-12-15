@@ -30,6 +30,7 @@ import {
   withoutProbes,
 } from "../evals/evening/soak/probes.ts";
 import { awayRepairLines, percentile } from "../evals/evening/soak/report.ts";
+import { GONE_POLL_MS, untilGone } from "../evals/evening/soak/waits.ts";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
 import { STEP_DESK, type Script } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
@@ -567,6 +568,58 @@ describe("the soak's code-fix guard (R20)", () => {
       expect(() => readCodeFix({ jobs: [] })).toThrow(/eligible/);
       expect(() => readCodeFix({ eligible: false })).toThrow(/jobs/);
       expect(() => readCodeFix({ eligible: false, jobs: [{ state: "applied" }] })).toThrow(/id/);
+    },
+    testLimit(5_000),
+  );
+});
+
+describe("waiting for a killed server to be gone (R22)", () => {
+  /** A run clock that `until` moves on, as the live one does by sleeping. */
+  function fakeClock(): {
+    deps: { now: () => number; until: (ms: number) => Promise<void> };
+    waits: number[];
+  } {
+    let at = 1_000;
+    const waits: number[] = [];
+    return {
+      deps: {
+        now: () => at,
+        until: (ms) => {
+          waits.push(ms);
+          at = Math.max(at, ms);
+          return Promise.resolve();
+        },
+      },
+      waits,
+    };
+  }
+
+  it(
+    "says 0 when it is gone already, without waiting",
+    async () => {
+      const { deps, waits } = fakeClock();
+      expect(await untilGone(() => true, deps, 30_000)).toBe(0);
+      expect(waits).toEqual([]);
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "says how long it took when it goes while looked at",
+    async () => {
+      const { deps } = fakeClock();
+      let looks = 0;
+      expect(await untilGone(() => (looks += 1) > 3, deps, 30_000)).toBe(3 * GONE_POLL_MS);
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "says null at the limit, and never waits past it",
+    async () => {
+      const { deps, waits } = fakeClock();
+      expect(await untilGone(() => false, deps, 30_000)).toBeNull();
+      expect(Math.max(...waits)).toBe(1_000 + 30_000);
     },
     testLimit(5_000),
   );

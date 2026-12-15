@@ -10,6 +10,9 @@ import { whyPause, type GpuState } from "./preflight.ts";
 export const POLL_MS = 30_000;
 const HOUR = 3_600_000;
 
+/** How often a wait for a killed server to be gone looks again. */
+export const GONE_POLL_MS = 250;
+
 export type EndReason = "time" | "stop-file";
 
 /** What the waits need of the outside world. */
@@ -67,5 +70,22 @@ export async function waitOutLoop<T>(
     await deps.until(Math.min(loopEnd, nextWake(), deps.now() + POLL_MS));
     const found = await look();
     if (found !== null) return found;
+  }
+}
+
+/**
+ * How long `gone()` took to hold, looked at every `GONE_POLL_MS` on the run's clock, or null if
+ * it still did not at `limitMs`. Never waits past the limit.
+ */
+export async function untilGone(
+  gone: () => boolean,
+  deps: Pick<WaitDeps, "now" | "until">,
+  limitMs: number,
+): Promise<number | null> {
+  const from = deps.now();
+  for (;;) {
+    if (gone()) return deps.now() - from;
+    if (deps.now() - from >= limitMs) return null;
+    await deps.until(Math.min(deps.now() + GONE_POLL_MS, from + limitMs));
   }
 }
