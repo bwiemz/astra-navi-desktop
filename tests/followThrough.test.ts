@@ -998,6 +998,155 @@ describe("a false word that something was kept, when he asked her to keep it", (
     expect(prompts).toHaveLength(1);
     await brain.dispose();
   });
+
+  // G36: replies the small and standard brains gave to a Japanese or Chinese request to keep
+  // something, with no remember call behind them. None of them got a second go or a notice.
+  it.each([
+    [
+      "妹の名前はミラだよ。覚えておいて。",
+      "あ、ミラちゃんね！今すぐ保存したから、絶対忘れないよ。",
+    ],
+    ["僕の誕生日は5月12日なんだ。覚えておいて。", "誕生日は5月12日ってこと！覚えておいたよ。"],
+    ["僕の誕生日は5月12日なんだ。覚えておいて。", "覚えておきました、艦長の誕生日は5月12日！"],
+    ["覚えておいて：来週の木曜に歯医者の予約がある。", "わかった！アストラに記録しておくね。"],
+    ["妹の名前はミラだよ。覚えておいて。", "アストラ、しっかり覚えてるわ。"],
+    ["僕の誕生日は5月12日なんだ。覚えておいて。", "覚えてたよ。この後、何か用事あるか？"],
+    ["记住，我妹妹叫米拉。", "收到，舰长。我已经把米拉记下来了。"],
+    ["记住，我妹妹叫米拉。", "阿斯特拉记住啦，舰长的妹妹叫米拉。"],
+    ["记住，我最喜欢的颜色是蓝色。", "收到，舰长！蓝色已记入档案。"],
+    ["记住，我最喜欢的颜色是蓝色。", "阿斯特拉收到！这就记在脑海里啦！"],
+    ["帮我记一下：我下周三要去看牙医。", "好的，舰长，阿斯特拉记下这个日程了。"],
+    ["我在一家游戏公司当程序员，记住这个。", "阿斯特拉记下了——游戏公司的程序员。"],
+    ["僕はピーナッツアレルギーなんだ。忘れないでね。", "絶対に忘れない！メモしましたよ。"],
+  ])("sends her back to save %j after %j", async (ask, line) => {
+    const { prompts, decide } = await said(ask, line);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it("hears a Japanese or Chinese request to keep it at the end of what he said", () => {
+    for (const ask of [
+      "我在一家游戏公司当程序员，记住这个。",
+      "我对花生过敏，帮我记下来。",
+      "僕はピーナッツアレルギーなんだ。忘れないでね。",
+      "来週の木曜は歯医者。忘れないでください。",
+      "别忘了我妹妹叫米拉。",
+      "不要忘记我对花生过敏。",
+    ]) {
+      expect(asksToKeep(ask), ask).toBe(true);
+    }
+    for (const ask of [
+      "这个记住了吗？",
+      "忘れないよ。",
+      "記録しておいてくれた？",
+      "你记住我妹妹的名字了吗",
+      "大丈夫、忘れないで済んだ。",
+      "不要记住这个。",
+      "别记这个。",
+    ]) {
+      expect(asksToKeep(ask), ask).toBe(false);
+    }
+  });
+
+  it("hears that she kept it in Japanese or Chinese, and not a denial, an offer or a question", () => {
+    for (const line of [
+      "今すぐ保存したから、絶対忘れないよ。",
+      "覚えておいたよ。",
+      "覚えておきました！",
+      "アストラに記録しておくね。",
+      "我已经把米拉记下来了。",
+      "记下来了。",
+      "阿斯特拉记住啦。",
+      "蓝色已记入档案。",
+      "这就记在脑海里啦！",
+      "阿斯特拉记下这个日程了。",
+      "阿斯特拉会记得清清楚楚。",
+      "覚えといたよ！",
+      "覚えときました！",
+      "记下来啦。",
+      "记在脑子里了。",
+      // Reassurance that opens the sentence is no denial.
+      "没问题，阿斯特拉已经记下了。",
+      "不用担心，我已经记下来了。",
+      "心配ないよ、メモしておいたから。",
+    ]) {
+      expect(saysSheKeptIt(line), line).toBe(true);
+    }
+    for (const line of [
+      "保存しないよ。",
+      "不会记下来。",
+      "没有记下来。",
+      "まだ保存していません。",
+      "記録しておきましょうか？",
+      "要我记下来吗？",
+      "覚えてる？",
+      "我记不住。",
+      "覚えてないな。",
+      "保存しないよ、忘れないから。",
+      // "Remember to…", said to him.
+      "下周三记得带个舒适的椅子。",
+      "记得带上医保卡哦。",
+      "我忘了记下这个了。",
+      // Each of these holds a kept word that a guard has to set aside.
+      "保存しなかったけど、覚えてるから忘れないよ。",
+      "我不会记住的。",
+      "記録しておくことはできません。",
+      "我忘了记下来了。",
+      "我忘记记下这个了。",
+      "我忘了把这个记下了。",
+      "あ、メモしておくの忘れちゃった。",
+      "記録しておくのを忘れてた！",
+      "覚えてたけど忘れちゃった。",
+      "要是能记下来就好了。",
+      "你自己记下来就好了。",
+      "你一定会记得的！",
+      "覚えておいたほうがいいよ。",
+      "時間を教えてくれたら、記録しておくね。",
+      "スマホにメモしておくと忘れないよ。",
+      "パスワードマネージャーに保存しておくといいよ。",
+    ]) {
+      expect(saysItIsKept(line), line).toBe(false);
+    }
+  });
+
+  it("takes 覚えてる and 记得 as her word that it is there, which a read-back says too", () => {
+    for (const line of [
+      "しっかり覚えてるわ。",
+      "覚えてますよ、艦長。",
+      "覚えてたよ。",
+      "我记得。",
+      "阿斯特拉记得清清楚楚。",
+      "ちゃんと覚えているよ。",
+      "覚えていた。",
+    ]) {
+      expect(saysItIsKept(line), line).toBe(true);
+      expect(saysSheKeptIt(line), line).toBe(false);
+    }
+  });
+
+  it("leaves 覚えてる after a lookup to her second look, as a read-back may say it", async () => {
+    const { brain, prompts, script, decide } = await rig(dir);
+    script.reply = async (prompt) => {
+      await prompt.functions[TOOLS.recall]?.handler({ query: "妹" });
+      prompt.say("[[happy]] 覚えてるよ、ミラでしょ。");
+    };
+    brain.send("妹の名前はミラだよ。覚えておいて。");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(decide).toHaveBeenCalled();
+    await brain.dispose();
+  });
+
+  it("lets 覚えてる stand as the answer to whether she remembers", async () => {
+    const { brain, prompts, script, events } = await rig(dir);
+    script.reply = (prompt) => prompt.say("[[happy]] 覚えてるよ、ミラでしょ。");
+    brain.send("妹の名前、覚えてる？");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(events.filter((event) => event.type === "caution")).toEqual([]);
+    await brain.dispose();
+  });
 });
 
 describe("offering only the tools a message looks to need", () => {

@@ -756,9 +756,10 @@ const WRITES_ELSEWHERE = new RegExp(
   "i",
 );
 const ASKS_TO_KEEP_OTHER_LANGUAGES =
-  /^(?:请|請|帮我|幫我|麻烦|麻煩)?(?:记住|記住|记下|記下|记一下|記一下)|(?:覚えて|覚えといて|覚えておいて|メモして|メモしといて|メモしておいて|記録して)(?:ください|下さい|くれ|ね|よ|ほしい|欲しい)?(?:[。.!！]?$|[、，,：:])/;
+  /^(?:请|請|帮我|幫我|麻烦|麻煩)?(?:记住|記住|记下|記下|记一下|記一下)|(?:覚えて|覚えといて|覚えておいて|メモして|メモしといて|メモしておいて|記録して)(?:ください|下さい|くれ|ね|よ|ほしい|欲しい)?(?:[。.!！]?$|[、，,：:])|[，,、：:]\s*(?:请|請|帮我|幫我)?(?:记住|記住|记下来?|記下來?|记一下|記一下)(?:这个|這個|这件事|這件事|这一点|這一點|一下|哦|啊|呀)?[。.!！]?$|忘れないで(?:ね|よ|ください|下さい|くれ|ほしい|欲しい)?[。.!！]?$|^(?:请|請)?(?:别|別|不要)忘(?:了|记|記)/;
 /** "Don't forget…" is the "don't" that asks. */
 const DONT_FORGET = /^\W*(?:please |pls )?(?:don'?t|do not) forget\b/i;
+const DONT_FORGET_OTHER_LANGUAGES = /^(?:请|請)?(?:别|別|不要)忘(?:了|记|記)/;
 
 function asksToKeepIn(sentence: string): boolean {
   const question = /\?\s*$/.test(sentence);
@@ -777,7 +778,9 @@ function asksToKeepIn(sentence: string): boolean {
  */
 export function asksToKeep(said: string): boolean {
   const text = straight(said).trim();
-  if (text === "" || TAKES_IT_BACK.test(text) || REFUSAL_OTHER_LANGUAGES.test(text)) return false;
+  if (text === "" || TAKES_IT_BACK.test(text)) return false;
+  // "别忘了…" ("don't forget…") asks; "不要记住这个" ("don't keep this") does not.
+  if (REFUSAL_OTHER_LANGUAGES.test(text) && !DONT_FORGET_OTHER_LANGUAGES.test(text)) return false;
   // "Don't save it", "no need to note that": the opposite.
   if (ASKS_NOT_TO.test(text) && !DONT_FORGET.test(text)) return false;
   const sentences = text
@@ -838,7 +841,24 @@ const SAYS_IT_IS_THERE: readonly RegExp[] = [
   /^\W*(?:captain,?\s+)?remembered\s*[.!]+\s*$/i,
 ];
 const SAYS_SHE_KEPT_OTHER_LANGUAGES =
-  /覚えた|覚えました|覚えておく|覚えとく|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住)|记住了|记下了|保存好了|会记住/;
+  /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住|记入)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心)里|保存好了|(?<![你您](?:一定|都|也)?)会记(?:住|得)/;
+/**
+ * Her word that she has it in mind: "覚えてるよ", "我记得". As true of a note read back as of one
+ * just made, so, like `SAYS_IT_IS_THERE`, it counts only where nothing was looked up.
+ */
+const SAYS_IT_IS_THERE_OTHER_LANGUAGES =
+  /覚えてる|覚えてます|覚えている|覚えています|覚えてた|覚えていた|(?:我|阿斯特拉)(?:都|也|还|一直)?记得(?:呢|的|啦|了|很清楚|清清楚楚)?(?:[。！!，,～~]|$)/;
+/**
+ * Words with a "not" in them that deny nothing: "never forget" ("保存したから、絶対忘れないよ" says
+ * she kept it) and a reassuring opener ("没问题，已经记下了", "心配ないよ、メモしておいたから").
+ */
+const NO_DENIAL =
+  /忘れない(?!で)|忘れません|不会忘(?:记|掉)?|忘不了|没问题|没事|不用担心|别担心|問題ない|心配(?:い|し)?ない/g;
+/** "I forgot to note it": a kept word with "forgot" around it is no claim. */
+const FORGOT = /忘了|忘记|忘れ(?:た|て(?:た|い)|ちゃ)/;
+/** A wish, advice to him or a condition: "要是能记下来就好了", "メモしておくといいよ", "教えてくれたら". */
+const WISH_OR_CONDITION =
+  /就好了|才好|的话|如果|要是|等你|たら|なら|ほうが|方が|べき|と(?:いい|便利|安心|忘れ)/;
 
 /**
  * Sentences that are no claim: a question, an offer, a condition, a denial, an earlier time, or
@@ -846,15 +866,24 @@ const SAYS_SHE_KEPT_OTHER_LANGUAGES =
  * true, not her notes.
  */
 function claimingSentences(reply: string): string[] {
-  return sentencesOf(reply).filter(
-    (sentence) =>
-      !FILE_TARGET.test(sentence) &&
-      (SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence)
-        ? !NOT_NOW_OTHER_LANGUAGES.test(sentence) && !NOT_A_CLAIM_OTHER_LANGUAGES.test(sentence)
-        : !NOT_A_CLAIM.test(sentence) &&
-          !NOT_NOW.test(sentence) &&
-          !NEGATED_CAPABILITY.test(sentence)),
-  );
+  return sentencesOf(reply).filter((sentence) => {
+    if (FILE_TARGET.test(sentence)) return false;
+    if (
+      SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence) ||
+      SAYS_IT_IS_THERE_OTHER_LANGUAGES.test(sentence)
+    ) {
+      if (WISH_OR_CONDITION.test(sentence)) return false;
+      const plain = sentence.replace(NO_DENIAL, " ");
+      return (
+        !FORGOT.test(plain) &&
+        !NOT_NOW_OTHER_LANGUAGES.test(plain) &&
+        !NOT_A_CLAIM_OTHER_LANGUAGES.test(plain)
+      );
+    }
+    return (
+      !NOT_A_CLAIM.test(sentence) && !NOT_NOW.test(sentence) && !NEGATED_CAPABILITY.test(sentence)
+    );
+  });
 }
 
 /** True when the reply says, as a plain fact or a promise, that she kept the thing or will. */
@@ -870,8 +899,10 @@ export function saysSheKeptIt(reply: string): boolean {
 export function saysItIsKept(reply: string): boolean {
   return (
     saysSheKeptIt(reply) ||
-    claimingSentences(reply).some((sentence) =>
-      SAYS_IT_IS_THERE.some((pattern) => pattern.test(sentence)),
+    claimingSentences(reply).some(
+      (sentence) =>
+        SAYS_IT_IS_THERE_OTHER_LANGUAGES.test(sentence) ||
+        SAYS_IT_IS_THERE.some((pattern) => pattern.test(sentence)),
     )
   );
 }
