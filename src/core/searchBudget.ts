@@ -59,8 +59,19 @@ export class SearchBudget {
     try {
       const text = await this.document.read();
       if (text === null) return;
-      const parsed: unknown = JSON.parse(text);
-      if (isCount(parsed)) this.count = parsed;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+      if (isCount(parsed)) {
+        this.count = parsed;
+      } else {
+        // It opened but is not a count she can read: she starts this month at none, and the
+        // next save keeps his copy beside the new one.
+        this.document.keepAsideOnNextWrite();
+      }
     } catch (error) {
       console.warn("[search] the count of searches could not be read:", error);
     }
