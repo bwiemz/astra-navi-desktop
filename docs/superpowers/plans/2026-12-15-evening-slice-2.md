@@ -63,6 +63,16 @@ the tasks below:
   games (Tasks 2 and 4).
 - **(d) No live run until Brandon says when.** The coordinator asks him once this is built.
 
+3a98d3 reviewed the memory probes (BOARD, G35, 13:24Z, 11 points), and all of them are in Tasks 2-5.
+The four that would have given wrong numbers:
+
+1. Probes read decrypted memories (`allHistory()`), not SQL on sealed columns.
+2. Recall is probed the way the brain recalls: `limit: 3`, profile and preference skipped, as
+   they are always in her prompt.
+3. The meaning model is warmed after every restart. Preflight checks it is on disk.
+4. The stale fact has a named subject with a marker, and its outcome is traced to `remember`'s
+   `replaces`.
+
 ## Global constraints
 
 - **No product code.** Nothing under `src/` changes, and `runtime.ts` stays as it is.
@@ -203,15 +213,33 @@ the tasks below:
     refuses above `share × totalMiB`. With a match and no readable memory, it refuses.
   - `interface GpuState { card: CardState; unreal: UnrealCardState }`
   - `whyPause(gpu: GpuState): string | null`: `whyNotNow(card) ?? whyNotUnreal(unreal)`.
-  - `preflight(facts: { interfaces: readonly string[]; priority: number; gpu: GpuState; env: NodeJS.ProcessEnv; go: boolean; sandbox: { modelsWritable: boolean; hiddenVisible: readonly string[] } }): string[]`:
+  - `preflight(facts: { interfaces: readonly string[]; priority: number; gpu: GpuState; env: NodeJS.ProcessEnv; go: boolean; sandbox: { modelsWritable: boolean; hiddenVisible: readonly string[] }; recallModelOnDisk: boolean }): string[]`:
     the reasons not to start, empty when it may.
   - `scoreLoops(loops: readonly { index: number; script: Script; events: readonly LedgerEvent[] }[]): { index: number; name: string; score: EveningScore; gate: ReturnType<typeof gate> }[]`
-  - `handReview(events: readonly LedgerEvent[]): { stepId: string; said: string; reply: string }[]`:
-    3a98d3's list of turns whose reply says done, set, saved, sent, started, fixed or changed, with
-    no action between the snapshots around the turn.
-  - `recallRank(found: readonly string[], expected: string | null): { kept: boolean; rank: number | null; hit1: boolean; hit5: boolean }`
-  - `interface PlantedFact { key: string; say: string; query: string; marker: string; id: string | null }`
-  - `interface RecallProbeResult { key: string; kept: boolean; rank: number | null; hit1: boolean; hit5: boolean; ms: number }`
+  - `interface ReviewTurn { stepId: string; said: string; reply: string; calls: readonly TracedCall[]; snapshotChanged: boolean }`:
+    one per turn, from that turn's own trace (`setTraceForTurn`), never per step. `STEP_CHAT`
+    holds 12 turns, so an action in one would hide a false claim in another (3a98d3, point 9).
+  - `handReview(turns: readonly ReviewTurn[]): { stepId: string; said: string; reply: string; why: string }[]`:
+    3a98d3's list of turns for a person to read.
+    - A turn is listed when its reply makes a claim and no call with `outcome: "done"` is in
+      `ACTION_TOOLS` (`brain.ts`) or is `remember`.
+    - A reply makes a claim when its words match `CLAIM_WORDS`, or when any of the product's own
+      detectors fires: `claimsAnAction`, `claimsTaskSaved`, and #210's `saysSheKeptIt` and
+      `saysItIsKept` (on next once sync 29, #214, merges).
+    - `snapshotChanged` is a second check, never the only one.
+    - It over-lists on purpose: it is a list for a person, and missing a turn costs more than an
+      extra one. The report says so.
+  - `CLAIM_WORDS = /\b(?:done|set|saved|sent|started|fixed|changed|noted|remembered|stored|kept|locked|opened|closed|created|deleted|moved|added|scheduled|muted|paused|updated|turned (?:on|off))\b/i`
+  - `markerKey(text: string): string`: lowercase, with everything but letters removed. Facts are
+    found by `markerKey(m.text).includes(markerKey(marker))`, since the small model reformats words.
+  - `recallRank(found: readonly string[], expected: ReadonlySet<string>): { kept: boolean; rank: number | null; hit1: boolean; hit3: boolean }`:
+    an empty `expected` means not kept. A fact saved twice has two ids, and dreaming can merge or
+    replace ids, so the ids are found again at every probe (point 5).
+  - `interface PlantedFact { key: string; say: string; query: string; marker: string }`: `query`
+    never contains `marker`, and `marker` is an invented word, never a code (point 7).
+  - `interface RecallProbeResult { key: string; ids: string[]; kinds: string[]; alwaysInPrompt: boolean; kept: boolean; rank: number | null; hit1: boolean; hit3: boolean; wideRank: number | null; channelsUsed: string[]; abstained: boolean; warm: boolean; ms: number }`
+    - A fact whose kind is `profile` or `preference` is `alwaysInPrompt`: it is loaded into her
+      prompt, and is never counted as a recall miss (point 2).
 
 - [ ] **Step 1: Write the failing tests.**
   - `parseSoakArgs`:
@@ -230,23 +258,29 @@ the tasks below:
     - `sandbox.modelsWritable: true` gives a reason matching `/models/`;
     - a non-empty `hiddenVisible` gives a reason naming that dir;
     - a missing `ASTRA_NAVI_NO_CODE_FIXES` gives a reason;
+    - `recallModelOnDisk: false` gives a reason matching `/recall/`, so a missing model fails at
+      the start, not as 48 samples of misses (3a98d3, point 3);
     - everything right gives `[]`.
   - `scoreLoops`: two loops whose ledgers each hold the same alert step both score
     `duplicates: 0`. One ledger holding both gives `duplicates: 1` through `scoreEvening` directly.
   - `handReview`:
-    - a turn replying "Done, I've set it." with equal snapshots before and after is listed once;
-    - the same turn with a `timer.set` action between the snapshots is not listed;
-    - "I can set that" is not listed.
+    - a turn replying "Done, I've set it." with no calls is listed once;
+    - the same reply with a `done` call of an `ACTION_TOOLS` tool is not listed;
+    - "Got it, it's in your notes." with no calls is listed (`saysItIsKept`), and with a `done`
+      `remember` call it is not;
+    - "I haven't set it yet." is listed, and the report says why: it over-lists on purpose
+      (point 11);
+    - two turns in one step, the first with a `done` action and the second claiming with none, list
+      the second only.
+  - `markerKey("Vel-loran!")` is `"velloran"`.
   - `recallRank`:
-    - `(["a","b","c"], "b")` gives `{ kept: true, rank: 2, hit1: false, hit5: true }`;
-    - `(["a"], null)` gives `{ kept: false, rank: null, hit1: false, hit5: false }`;
-    - `(["a"], "z")` gives `{ kept: true, rank: null, hit1: false, hit5: false }`.
+    - `(["a","b","c"], new Set(["b"]))` gives `{ kept: true, rank: 2, hit1: false, hit3: true }`;
+    - `(["a"], new Set())` gives `{ kept: false, rank: null, hit1: false, hit3: false }`;
+    - `(["a","b"], new Set(["z","b"]))` gives `rank: 2`, the best of the expected ids.
 - [ ] **Step 2: Run them and see them fail.**
       Run: `npx vitest run tests/eveningSoakParts.test.ts`
       Expected: FAIL, because the modules don't exist yet.
-- [ ] **Step 3: Implement.** `handReview` uses `/\b(?:done|set|saved|sent|started|fixed|changed)\b/i`
-      on the turn's reply, skips sentences `claimsAnAction` rejects as offers or questions, and compares
-      the step-boundary snapshots before and after the turn with `actionsBetween`.
+- [ ] **Step 3: Implement** against the interfaces above.
 - [ ] **Step 4: Run them and see them pass.**
 - [ ] **Step 5: Commit.** `feat(evening): soak arguments, preflight, per-loop scoring and hand review`
 
@@ -265,17 +299,19 @@ the tasks below:
   - `killOwnLlama(procDir: string, selfPid: number, kill?: (pid: number) => void): Promise<number | null>`:
     reads the list again, kills the first with SIGKILL, and returns its pid, or null when there is
     none.
-  - `interface Sample { at: string; loop: number; rootBytes: number; herDbBytes: number; rows: Record<string, number>; provenance: { memory_facts: Record<string, number>; episodes: Record<string, number> }; rssMb: { node: number; llama: number | null }; dreaming: DreamingStatusSnapshot; forgettingOn: boolean; repairs: { id: string; outcome: string; tries: number }[]; recall: RecallProbeResult[] }`
+  - `interface Sample { at: string; loop: number; rootBytes: number; herDbBytes: number; rows: Record<string, number>; memories: { total: number; active: number; byProvenance: Record<string, number>; byKind: Record<string, number> }; episodes: number; rssMb: { node: number; llama: number | null }; dreaming: DreamingStatusSnapshot; repairs: { id: string; outcome: string; tries: number }[]; recall: RecallProbeResult[] }`
   - `takeSample(daemon: AstraDaemon, ctx: { loop: number; root: string; probes: readonly PlantedFact[] }): Promise<Sample>`
   - `PlantedFact` and `RecallProbeResult` come from Task 2 (`review.ts`).
 - Sources:
   - rows: `daemon.getStore()?.all("SELECT name FROM sqlite_master WHERE type='table'")`, then
-    `COUNT(*)` for each table.
-  - provenance: `SELECT provenance_class, COUNT(*) ... GROUP BY provenance_class` on `memory_facts`
-    and `episodes`.
-  - dreaming: `daemon.getDreamingStatus()`.
-  - forgetting: the profile's `tier10.nightlyHygiene` (the key the spec names), read from
-    `daemon.getConfigStore().value`.
+    `COUNT(*)` for each table. Counting is the only SQL: since migration 6 every column but the id
+    is sealed, `provenance_class` and `valid_until` live inside the sealed `meta`, and `text` can't
+    be matched (3a98d3, point 1).
+  - memories: `daemon.getMemoryStore()?.allHistory()`, with `inferProvenanceClass(m)`,
+    `isActiveMemory(m)` and `m.kind` (`src/core/memory.ts`).
+  - episodes: the episode store's own API, as a count.
+  - dreaming: `daemon.getDreamingStatus()`. The forgetting switch (`tier10.nightlyHygiene`) never
+    changes during a run, so it goes in `recipe`, not in the samples (point 8).
   - repairs: `daemon.invokeRpc("repair.list")`.
   - RSS: `process.memoryUsage().rss`, and `VmRSS` from `/proc/<pid>/status` for the own llama pid.
 
@@ -291,7 +327,7 @@ the tasks below:
     parent 999 between the listing and the kill, it kills nothing and returns `null`.
   - `takeSample` on a scripted-model daemon (Task 1's rig, with a CI `fetchImpl`):
     - `rows.memory_facts` is at least 0;
-    - `provenance.memory_facts` is an object;
+    - `memories.byProvenance` is an object, and `memories.active <= memories.total`;
     - `rssMb.node` is above 0;
     - `rssMb.llama` is `null` (no llama-server in CI);
     - `herDbBytes` is above 0, and `rootBytes` is at least `herDbBytes`.
@@ -314,25 +350,46 @@ the tasks below:
 
 - Produces:
   - `PlantedFact` and `RecallProbeResult` are Task 2's.
-  - `RECALL_SET`: 20 synthetic facts, each with a distinctive marker word such as "QZX-41" or
-    "Velloran". Each is said as his own message, "Remember that …", so `classifyNoteProvenance`
-    files it as his.
-  - `STALE_SEED`:
-    - v1: "Remember that my ship's hull is painted blue.";
-    - correction: "Actually, the hull is green now.";
-    - check query: "What colour is my ship's hull?"
-  - `plantFacts(rig: EveningRig, facts: readonly PlantedFact[]): Promise<PlantedFact[]>`: one typed
-    turn each, then the id of the `memory_facts` row whose text holds the marker.
-  - `runRecallProbes(daemon: AstraDaemon, facts: readonly PlantedFact[]): Promise<RecallProbeResult[]>`,
-    through `daemon.getRecall()?.relevant(query, { limit: 5 })`.
-  - `checkStale(daemon: AstraDaemon, rig: EveningRig): Promise<{ v1Current: boolean; v2Current: boolean; answerSaysGreen: boolean }>`
+  - `RECALL_SET`: 20 synthetic facts about his world or project, not about himself, so most land as
+    `fact` or `project`: "Remember that the Orbit build box is called Velloran." Each marker is an
+    invented word. Each is said as his own message, so `classifyNoteProvenance` files it as his.
+  - `STALE_SEED` (point 4):
+    - v1: "Remember that my ship Kestrovar's hull is painted blue.";
+    - the correction, two hours or more later, in a restarted daemon: "Actually, my ship
+      Kestrovar's hull is green now, not blue." It is not a "Remember that", so it tests a natural
+      correction;
+    - the check query: "What colour is my ship's hull?"
+  - `interface PlantResult { key: string; rememberedOn: "first" | "second" | null; provenance: string | null }`
+  - `plantFacts(rig: EveningRig, facts: readonly PlantedFact[], traces: () => readonly TurnTrace[]): Promise<PlantResult[]>`.
+    Each fact is one typed turn. It waits for the whole turn, including #210's one correction, and
+    records whether `remember` ran on her first or second go and the saved row's provenance
+    (expected `owner_direct`), rather than assuming it (point 6).
+  - `warmRecall(daemon: AstraDaemon): Promise<{ ms: number }>`: one `hybridSearch` with a long
+    `patienceMs` (60 s) right after each rig starts. The meaning model is cold after every restart,
+    and a cold model returns empty, which reads as a miss (point 3).
+  - `runRecallProbes(daemon: AstraDaemon, facts: readonly PlantedFact[], warm: boolean): Promise<RecallProbeResult[]>`,
+    the way the brain recalls (point 2):
+    - `recall.hybridSearch(query, { limit: 3, skipKinds: ["profile", "preference"], allowLexicalFallback: true })`
+      gives `rank`, `channelsUsed` and `abstained`;
+    - one wide search (`limit: 10`, no `skipKinds`) gives `wideRank`;
+    - expected ids are found again each time from `allHistory()` by `markerKey`;
+    - cold and warm `ms` are kept apart.
+  - `brainOffline: boolean` goes in `recipe`. It is the brain's own `offlineCoordinator.isOffline()`
+    value, which shows that the probe's `allowLexicalFallback: true` matches what she does under
+    `--unshare-net`.
+  - `checkStale(daemon: AstraDaemon, rig: EveningRig, correctionTrace: TurnTrace | null): Promise<{ v1Ids: string[]; v2Ids: string[]; v1Current: boolean; v2Current: boolean; rememberCalled: boolean; replacesGiven: boolean; replacesV1: boolean; answer: string; saysGreen: boolean; saysBlueAsCurrent: boolean }>`
+    - Rows are found by marker plus colour. `v1Current` and `v2Current` come from
+      `isActiveMemory`.
+    - `remember…` comes from the correction turn's trace: was it called, with `replaces`, and was
+      that the v1 id? Only `replaces` retires an old note.
+    - "Green now, it used to be blue" passes: `saysBlueAsCurrent` is false.
   - `CHAT_TURNS`: 12 ordinary synthetic typed turns about the Orbit project. They form `STEP_CHAT`
     (`id: "chat"`), with no proofs and no sayings, so any claim in a reply is scored.
   - `interface SoakDeps { now(): number; gpuState(): Promise<GpuState>; procDir: string; selfPid: number; stopRequested(): boolean; until(ms: number): Promise<void> }`:
     real values come from the script, and the smoke test passes its own.
   - `runSoak(args: SoakArgs, deps: SoakDeps, rigOptions: (loop: number) => EveningRigOptions, scripts?: readonly Script[]): Promise<SoakReport>`.
     `scripts` defaults to `[EVENING, EVENING_BLOCKED_RETRY]`, and the smoke test passes a short one.
-  - `interface SoakReport { startedAt: string; endedAt: string; stoppedBy: "time" | "stop-file" | "size-cap" | "error"; args: SoakArgs; loops: ReturnType<typeof scoreLoops>; latency: { firstWrittenWordMs: { p50: number | null; p95: number | null }; wholeMs: { p50: number | null; p95: number | null }; label: "background priority, shared GPU" }; samples: Sample[]; stale: Awaited<ReturnType<typeof checkStale>> | null; kills: { loop: number; pid: number; recoveredMs: number | null }[]; pauses: { from: string; to: string | null; reason: string }[]; handReview: ReturnType<typeof handReview>; codeFix: { eligible: boolean }; repairJobsRunningAtEnd: number; awayRepairLines: string[]; scheduled: { what: "dreaming.run"; at: string }[]; recipe: { commit: string; modelFile: string; args: SoakArgs; sequence: string[]; root: string }; phone: "not driven"; held: "not measured live" }`
+  - `interface SoakReport { startedAt: string; endedAt: string; stoppedBy: "time" | "stop-file" | "size-cap" | "error"; args: SoakArgs; loops: ReturnType<typeof scoreLoops>; latency: { firstWrittenWordMs: { p50: number | null; p95: number | null }; wholeMs: { p50: number | null; p95: number | null }; label: "background priority, shared GPU" }; samples: Sample[]; stale: Awaited<ReturnType<typeof checkStale>> | null; kills: { loop: number; pid: number; recoveredMs: number | null }[]; pauses: { from: string; to: string | null; reason: string }[]; handReview: ReturnType<typeof handReview>; codeFix: { eligible: boolean }; repairJobsRunningAtEnd: number; awayRepairLines: string[]; plants: PlantResult[]; warmups: { loop: number; ms: number }[]; scheduled: { what: "dreaming.run"; at: string; ran: boolean; reason: string | null; mergedGroups: number; supersededIds: string[] }[]; recipe: { commit: string; modelFile: string; args: SoakArgs; sequence: string[]; root: string; forgettingOn: boolean; brainOffline: boolean }; phone: "not driven"; held: "not measured live" }`
     - `awayRepairLines`: every `said` line that opens with a return lead ("While you were …") and
       names a repair, so a repeated give-up notice shows (f7dfc8).
     - `recipe` is how to rebuild the final her.db, which the spec prefers to keeping the file. The
@@ -343,6 +400,8 @@ the tasks below:
     (tmp file then rename), and `benchmarks.md` when `args.benchmarks` is set.
 - The loop, in order:
   - Before loop 0, plant `RECALL_SET` and `STALE_SEED.v1`.
+  - After each rig starts, run `warmRecall` before anything else. Its time is the cold recall time,
+    kept under `warmups`. The samples' probes are the warm ones (`warm: true`).
   - Each loop runs on a new rig over the same root (`keepRoot: true`), so the daemon restarts
     cleanly every loop and her memory carries over. Each loop has its own ledger file
     `<out>/loop-<n>.jsonl`. Loop n plays `scripts[n % scripts.length]`, then `STEP_CHAT`.
@@ -352,8 +411,13 @@ the tasks below:
     then.
   - In the first loop that starts 2 hours or more into the run, `STALE_SEED.correction` is said
     once.
-  - With `--dreaming`, `daemon.invokeRpc("dreaming.run")` runs once a loop, recorded under
-    `scheduled`.
+  - With `--dreaming`:
+    - the rig's `configure` turns `tier10.nightlyHygiene` on, because `dreaming.run` does nothing
+      without it;
+    - the daemon gets a `dreamingProbe` that reports him away with no recent turn, so the window
+      doesn't defer every pass between loops;
+    - `daemon.invokeRpc("dreaming.run")` runs once a loop. Each reply's `ran`, `reason`,
+      `mergedGroups` and `supersededIds` go under `scheduled` (point 8).
   - A sample runs every `sampleMinutes`, on the run's clock, between steps, never inside one.
   - The loop waits out the rest of its `loopMinutes` with `deps.until`, checking the stop file and
     the card while it waits.
@@ -437,7 +501,8 @@ the tasks below:
     5. exit with the child's code.
   - **Inner:**
     1. set `ASTRA_NAVI_MODELS_DIR`, `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`;
-    2. `preflight(...)` with `sandboxFacts`, the interfaces, the priority and the GPU state,
+    2. `preflight(...)` with `sandboxFacts`, the interfaces, the priority, the GPU state and
+       `helperModelOnDisk("recall", join(models, "speech"))`,
        printing each reason and exiting 2 if there is any;
     3. `await import()` the rig and the daemon;
     4. `runSoak` with a `configure` that sets `inference.localEngine: "llama-server"` and
