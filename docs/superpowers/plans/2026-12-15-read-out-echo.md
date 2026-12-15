@@ -31,6 +31,9 @@ the decided choices.
 - Tag only `speakReadOut`. Her other `say()` lines and `writtenOutLineFor` are never tagged.
 - **No real timers or sleeps in any new test.** Use plain-number times on the injected clock (`BASE + ms`), and wait
   on an event, never on time.
+- **Every "never called" or "no timer" check is asserted only after an event proving the utterance was handled**
+  (63c502): the flagged send, the stop, or the `[voice]` route log. An assertion made before the handler has run
+  passes for nothing.
 - **Prettier: format only your own lines.** Many files on next are not Prettier-clean. Never run `--write` on a whole
   existing file. A new file may be formatted whole.
 - **Throwaway daemon or CLI runs** (none are expected) set `ASTRA_NAVI_NO_OS_KEYRING=1`.
@@ -280,6 +283,10 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
   - **The client.** The attached client's chat.send payload carries `overReadOut: true` when it is given, and
     leaves it out otherwise.
   - Test at the handler and client level with stand-ins, never over a real pipe (adbb97).
+  - Use the attached client's `createClient` seam (attachedClient.ts ~315) for the payload test.
+  - If `sendChat` needs a real `DaemonRuntime`, pass `principal` in its options. Otherwise
+    `resolveLocalIpcPrincipal()` runs `whoami.exe` synchronously on Windows (runtime.ts ~1684, ~3723). Give that test
+    a `testLimit` with a reason, and set `ASTRA_NAVI_NO_OS_KEYRING=1`.
 - [ ] **Step 2: Run** `npx vitest run tests/chatHoldHandlers.test.ts tests/readOutEchoDaemon.test.ts`. Expected:
       FAIL.
 - [ ] **Step 3: Implement.**
@@ -311,7 +318,9 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
 - [ ] **Step 3:** Run the related suites in chunks. Every test file named in Tasks 1-6, plus anything that
       `git grep -l` finds importing `selfEcho`, `speaker`, `fastVoiceCommands`, `chatHoldHandlers` or `voiceControl`.
       Expected: all pass.
-- [ ] **Step 4:** Run the full suite once (`npx vitest run`). Expected: all pass. A failure outside these files is
+- [ ] **Step 4:** Run the full suite once (`npx vitest run --maxWorkers=6`; the default worker count here caused
+      this round's load flakes). Expected: all pass. Four new test files take the count from 769 to 773; whoever
+      lands second into next recounts. A failure outside these files is
       checked alone and against a control before it is blamed on this change.
 - [ ] **Step 5: Mutation checks.** Undo each protection in turn, run its test and watch it fail, then restore, and
       check the restore with `git diff --exit-code`:
