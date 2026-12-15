@@ -25,6 +25,8 @@ import type {
 } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { VocabularyEntry } from "../core/vocabulary.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
@@ -220,6 +222,8 @@ export interface SettingsView {
   alwaysListening: boolean;
   needsName: boolean;
   otherNames: string[];
+  /** The words she knows, as he taught them: read-only here. Change them with the vocabulary calls. */
+  vocabulary: VocabularyEntry[];
   lookWithoutAsking: boolean;
   handsOff: boolean;
   keepConversations: boolean;
@@ -1168,6 +1172,12 @@ export interface SettingsBridge {
   hardwareProfile(force?: boolean): Promise<HardwareRecommendationView>;
   /** Reads a bundled voice sample wav as a base64 data URI, or null if missing. */
   previewVoice(name: string): Promise<string | null>;
+  /** Teaches her a word; refuses with the reason on the page. Returns the view holding it. */
+  addVocabulary(candidate: VocabularyCandidate): Promise<SettingsView>;
+  /** Makes her forget a word he taught, by id. */
+  forgetVocabulary(id: string): Promise<SettingsView>;
+  /** Her saying a taught word (Listen), as a WAV data address; null when no voice is loaded. */
+  sayVocabulary(id: string): Promise<string | null>;
   /** Switches to (and triggers download/load of) a brain tier from the onboarding wizard. */
   downloadBrain(tier: string): Promise<SettingsView>;
   /** The user's yes to fetching the recall model from Hugging Face; starts the download. */

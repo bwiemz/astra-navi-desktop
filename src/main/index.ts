@@ -2198,6 +2198,7 @@ const settings = createSettingsController({
         : Promise.resolve(false),
   searchBudget: () => daemon?.getSearchBudget() ?? null,
   designedVoices: () => voice.designedVoices(),
+  sayWord: (shown, voiceText) => voice.sayWord(shown, voiceText),
   fullVoiceReady: () => voice.fullVoiceReady(),
   createVoice: () => voice.createVoice(),
   chooseBrain,

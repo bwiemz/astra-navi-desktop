@@ -118,6 +118,7 @@ import {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
+import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
@@ -1063,6 +1064,12 @@ export interface VoiceController {
   /** Acoustic & lexical self-echo detector guarding barge-in against Astra's own TTS playback. */
   selfEchoDetector(): SelfEchoDetector;
   /**
+   * Makes a clip of her saying `voiceText` for Settings to play ("Listen"), as a WAV data address,
+   * and notes `shown` and `voiceText` as her own line for the clip's length. Null when no voice
+   * is loaded or it cannot speak her language.
+   */
+  sayWord(shown: string, voiceText: string): Promise<string | null>;
+  /**
    * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
    * hold, or when a held pause becomes a real stop.
    */
@@ -1894,6 +1901,28 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       ...(clip.variantId ? { fillerVariantId: clip.variantId } : {}),
     });
     return true;
+  }
+
+  /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
+  let listenChunkId = 0;
+
+  async function sayWord(shown: string, voiceText: string): Promise<string | null> {
+    const backend = voiceBackend;
+    const { language } = deps.config.value;
+    if (backend === null || !backend.supports(language)) return null;
+    const { samples, sampleRate } = await backend.synthesize(voiceText, language);
+    if (samples.length === 0 || sampleRate <= 0) return null;
+    // The page plays this through the speakers the mic hears: note it as her own line, under an id
+    // her Speaker never uses, so no other line of hers is re-timed.
+    listenChunkId -= 1;
+    const chunkId = listenChunkId;
+    const durationMs = (samples.length / sampleRate) * 1000;
+    const startedAtMs = nowMs();
+    selfEchoDetector.recordSpokenText(shown, startedAtMs, chunkId, voiceText);
+    selfEchoDetector.notePlaybackStarted({ chunkId, startedAtMs, durationMs });
+    selfEcho.noteSent(chunkId, shown, durationMs, { alsoSaid: voiceText });
+    selfEcho.ack({ chunkId, startedAtMs, durationMs, phase: "started" });
+    return `data:audio/wav;base64,${wavFromPcm16le(floatToPcm16le(samples), sampleRate).toString("base64")}`;
   }
 
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
@@ -3976,6 +4005,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     streamingTtsTier: currentStreamingTtsTier,
     talkerReasoner: () => activeTalkerReasoner,
     selfEchoDetector: () => selfEchoDetector,
+    sayWord,
     activeReplySignal: () => activeReplyAbort?.signal ?? null,
     delegateTalkerReasonerTool,
     lastTalkerDelegation: () => (lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null),

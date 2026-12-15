@@ -136,6 +136,7 @@ import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
+import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
   buildExpressiveGpuTtsSettingsView,
@@ -185,6 +186,8 @@ export interface SettingsIpcDeps {
   board?(): MissionBoard | null;
   searchBudget(): SearchBudget | null;
   designedVoices(): string[];
+  /** Her saying a word as a WAV data address (Listen). Absent in tests that never hear it. */
+  sayWord?(shown: string, voiceText: string): Promise<string | null>;
   fullVoiceReady(): boolean;
   createVoice(): Promise<void>;
   chooseBrain(choice: string): void;
@@ -685,6 +688,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       alwaysListening: voice.alwaysListening,
       needsName: voice.needsName,
       otherNames: voice.otherNames,
+      vocabulary: [...voice.vocabulary],
       lookWithoutAsking: config.value.sight.withoutAsking,
       handsOff: config.value.handsOff,
       keepConversations: config.value.keepConversations,
@@ -2444,6 +2448,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       callHushingState: deps.callHushingState,
       expressiveTtsStatus: deps.expressiveTtsStatus,
       dataDir: deps.dataDir,
+    });
+
+    registerVocabularyIpc({
+      config,
+      assertSettingsWindow,
+      isDataLocked,
+      settingsView,
+      attachedClient: deps.attachedClient,
+      sayWord: deps.sayWord,
     });
 
     registerCompanionSoulIpc({

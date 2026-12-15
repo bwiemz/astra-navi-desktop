@@ -448,3 +448,59 @@ describe("a command routed to the daemon is never corrected", () => {
     expect(v.sends[0]?.text).toBe(FIXED);
   });
 });
+
+describe("sayWord, the Listen clip", () => {
+  it("returns a WAV data address", async () => {
+    const v = await voiceWith([nsl]);
+    const clip = await v.controller.sayWord("NSL", "N S L");
+    expect(clip).toMatch(/^data:audio\/wav;base64,/);
+  });
+
+  it("returns null when the voice cannot speak her language", async () => {
+    const v = await voiceWith([nsl]);
+    const backend = v.controller.voiceBackend();
+    expect(backend).not.toBeNull();
+    if (backend) backend.supports = () => false;
+    expect(await v.controller.sayWord("NSL", "N S L")).toBeNull();
+  });
+
+  it("takes the voice's words for her own while the clip plays", async () => {
+    const v = await voiceWith([nsl]);
+    await v.controller.sayWord("NSL", "N S L");
+    // The mock clip lasts 1 s from T0.
+    v.say("N S L", 100, 400);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("does not take the same words for hers after the clip and its tail (control)", async () => {
+    const v = await voiceWith([nsl]);
+    await v.controller.sayWord("NSL", "N S L");
+    v.say("en es el", 15_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "NSL", options: { heardRaw: "en es el" } });
+  });
+
+  it("numbers its clips apart from her own chunks and leaves her chunk 1 as it was", async () => {
+    const v = await voiceWith([nsl]);
+    const chunk = await sheSays(v, "the build is green");
+    expect(chunk.chunkId).toBe(1);
+    const detector = v.controller.selfEchoDetector();
+    const heardAt = T0 + 500;
+    expect(
+      detector.isSpokenEchoTranscript("the build is green", T0 + 1_000, heardAt).isSelfEcho,
+    ).toBe(true);
+    // The clip is made well after her line ended; her chunk 1 must keep its own window.
+    v.clock.now = T0 + 60_000;
+    await v.controller.sayWord("NSL", "N S L");
+    await v.controller.sayWord("NSL", "N S L");
+    expect(
+      detector.isSpokenEchoTranscript("the build is green", T0 + 1_000, heardAt).isSelfEcho,
+    ).toBe(true);
+    const clipIds = v.events
+      .filter((e) => e.type === "audio")
+      .map((e) => (e as AudioEvent).chunkId);
+    expect(clipIds).toEqual([1]);
+  });
+});
