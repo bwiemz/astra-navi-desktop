@@ -3,11 +3,18 @@
  * folders are empty, the models and the checkout are read-only, and only loopback exists.
  */
 import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { hiddenDirs, sandboxArgs, sandboxFacts } from "../evals/evening/soak/sandbox.ts";
+import {
+  hiddenDirs,
+  innerSetup,
+  sandboxArgs,
+  sandboxFacts,
+  soakChildEnv,
+} from "../evals/evening/soak/sandbox.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const bwrapAvailable =
@@ -122,6 +129,18 @@ describe.skipIf(!bwrapAvailable)("the soak's sandbox (bwrap)", () => {
   ); // starts bwrap and node
 
   it(
+    "empties a runtime folder passed as hidden (R25)",
+    () => {
+      const runtime = join(base, "run");
+      mkdirSync(runtime);
+      writeFileSync(join(runtime, "bus"), "socket");
+      const seen = inSandbox({ models, hide: [runtime], args: [models, runtime, "", ""] });
+      expect(seen["data"]).toEqual([]);
+    },
+    testLimit(30_000), // starts bwrap and node
+  );
+
+  it(
     "makes the checkout read-only but keeps --out inside it writable (R21)",
     async () => {
       const repo = join(base, "repo");
@@ -214,4 +233,100 @@ describe("sandboxFacts and hiddenDirs", () => {
     },
     testLimit(10_000),
   ); // a few mkdirs and listings
+});
+
+describe("the soak's environment checks", () => {
+  let base = "";
+  beforeAll(async () => {
+    base = await mkdtemp(join(tmpdir(), "astra-inner-"));
+  }, testLimit(10_000)); // makes one temp folder
+  afterAll(async () => {
+    await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }, testLimit(10_000)); // removes one temp folder
+
+  it(
+    "finds a real data folder even when EVENING_SOAK_HIDDEN says there is none",
+    async () => {
+      const share = join(base, "share");
+      const data = join(share, "astra-navi");
+      const models = join(base, "models");
+      await mkdir(data, { recursive: true });
+      await mkdir(models);
+      await writeFile(join(data, "secret.txt"), "s");
+      const env: NodeJS.ProcessEnv = {
+        XDG_DATA_HOME: share,
+        XDG_CONFIG_HOME: join(base, "none"),
+        EVENING_SOAK_MODELS: models,
+        EVENING_SOAK_HIDDEN: "[]",
+      };
+      const setup = await innerSetup(env, join(base, "home"), models);
+      expect(setup.reasons).toEqual([]);
+      expect(setup.hidden).toEqual([data]);
+      expect((await sandboxFacts(setup.models, setup.hidden)).hiddenVisible).toEqual([data]);
+    },
+    testLimit(10_000), // a few small writes and listings
+  );
+
+  it(
+    "refuses an empty, relative, other or malformed models/hidden setting",
+    async () => {
+      const home = join(base, "home");
+      const good = { EVENING_SOAK_MODELS: "/m", EVENING_SOAK_HIDDEN: "[]" };
+      expect((await innerSetup(good, home, "/m")).reasons).toEqual([]);
+      for (const bad of ["", "models", "/elsewhere"]) {
+        const setup = await innerSetup({ ...good, EVENING_SOAK_MODELS: bad }, home, "/m");
+        expect(setup.reasons).toHaveLength(1);
+        expect(setup.models).toBe("/m");
+      }
+      for (const bad of ["nonsense", '{"a":1}', '["relative"]', "[1]", ""]) {
+        const setup = await innerSetup({ ...good, EVENING_SOAK_HIDDEN: bad }, home, "/m");
+        expect(setup.reasons).toHaveLength(1);
+      }
+    },
+    testLimit(10_000), // pure checks
+  );
+
+  it(
+    "reports the runtime folder as hidden",
+    async () => {
+      const runtime = join(base, "runtime");
+      await mkdir(runtime);
+      const found = await hiddenDirs({ XDG_RUNTIME_DIR: runtime }, join(base, "nohome"));
+      expect(found).toEqual([runtime]);
+    },
+    testLimit(10_000), // one mkdir and listing
+  );
+
+  it(
+    "gives the child no socket pointers but keeps the soak's own variables",
+    () => {
+      const env = soakChildEnv(
+        {
+          DBUS_SESSION_BUS_ADDRESS: "a",
+          SSH_AUTH_SOCK: "b",
+          SSH_AGENT_PID: "c",
+          WAYLAND_DISPLAY: "d",
+          DISPLAY: "e",
+          PATH: "/bin",
+        },
+        "/m",
+        ["/h"],
+      );
+      for (const name of [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+      ]) {
+        expect(env[name]).toBeUndefined();
+      }
+      expect(env["PATH"]).toBe("/bin");
+      expect(env["EVENING_SOAK_INNER"]).toBe("1");
+      expect(env["EVENING_SOAK_MODELS"]).toBe("/m");
+      expect(env["EVENING_SOAK_HIDDEN"]).toBe('["/h"]');
+      expect(env["UV_THREADPOOL_SIZE"]).toBe("2");
+    },
+    testLimit(5_000), // pure
+  );
 });

@@ -5,7 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -29,6 +29,9 @@ export async function hiddenDirs(env: NodeJS.ProcessEnv, home: string): Promise<
     const dir = join(dataHome, name);
     if (await exists(dir)) found.push(dir);
   }
+  // The session's sockets (D-Bus, secret service, ssh-agent, display) live here (R25).
+  const runtime = env["XDG_RUNTIME_DIR"];
+  if (runtime && isAbsolute(runtime) && (await exists(runtime))) found.push(runtime);
   let entries: string[] = [];
   try {
     entries = await readdir(configHome);
@@ -106,4 +109,71 @@ export async function sandboxFacts(
     }
   }
   return { modelsWritable, hiddenVisible };
+}
+
+/** Variables that point at sockets the sandbox must not hand on (R25). */
+const DROPPED_ENV = [
+  "DBUS_SESSION_BUS_ADDRESS",
+  "SSH_AUTH_SOCK",
+  "SSH_AGENT_PID",
+  "WAYLAND_DISPLAY",
+  "DISPLAY",
+] as const;
+
+/** The environment of the sandboxed child: the caller's, without socket pointers, plus ours. */
+export function soakChildEnv(
+  base: NodeJS.ProcessEnv,
+  models: string,
+  hide: readonly string[],
+): NodeJS.ProcessEnv {
+  const kept = Object.entries(base).filter(
+    ([name]) => !(DROPPED_ENV as readonly string[]).includes(name),
+  );
+  return {
+    ...Object.fromEntries(kept),
+    EVENING_SOAK_INNER: "1",
+    EVENING_SOAK_MODELS: models,
+    EVENING_SOAK_HIDDEN: JSON.stringify(hide),
+    UV_THREADPOOL_SIZE: "2",
+  };
+}
+
+/**
+ * What the inner takes from its environment, checked: the models path must be the outer's own
+ * answer (`expectedModels`), and the hidden list is the env's union what is found here, so a
+ * hand-made `EVENING_SOAK_HIDDEN` cannot make the hidden check empty.
+ */
+export async function innerSetup(
+  env: NodeJS.ProcessEnv,
+  home: string,
+  expectedModels: string,
+): Promise<{ models: string; hidden: string[]; reasons: string[] }> {
+  const reasons: string[] = [];
+  const given = env["EVENING_SOAK_MODELS"] ?? "";
+  if (given === "" || !isAbsolute(given)) {
+    reasons.push(
+      "EVENING_SOAK_MODELS is empty or not an absolute path: the soak must be started by its outer step.",
+    );
+  } else if (resolve(given) !== resolve(expectedModels)) {
+    reasons.push(
+      `EVENING_SOAK_MODELS (${given}) is not this machine's models folder (${expectedModels}).`,
+    );
+  }
+  let listed: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(env["EVENING_SOAK_HIDDEN"] ?? "");
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((dir): dir is string => typeof dir === "string" && isAbsolute(dir))
+    ) {
+      throw new Error("not a list of absolute paths");
+    }
+    listed = parsed;
+  } catch {
+    reasons.push(
+      "EVENING_SOAK_HIDDEN is not a list of absolute paths: the soak must be started by its outer step.",
+    );
+  }
+  const hidden = [...new Set([...listed, ...(await hiddenDirs(env, home))])];
+  return { models: reasons.length > 0 ? expectedModels : given, hidden, reasons };
 }

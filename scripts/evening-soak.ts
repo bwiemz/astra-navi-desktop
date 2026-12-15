@@ -25,7 +25,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseSoakArgs, type SoakArgs } from "../evals/evening/soak/args.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
-import { hiddenDirs, sandboxArgs, sandboxFacts } from "../evals/evening/soak/sandbox.ts";
+import {
+  hiddenDirs,
+  innerSetup,
+  sandboxArgs,
+  sandboxFacts,
+  soakChildEnv,
+} from "../evals/evening/soak/sandbox.ts";
 
 const run = promisify(execFile);
 const thisFile = fileURLToPath(import.meta.url);
@@ -102,13 +108,7 @@ async function outer(argv: string[]): Promise<number> {
     }),
     {
       stdio: "inherit",
-      env: {
-        ...process.env,
-        EVENING_SOAK_INNER: "1",
-        EVENING_SOAK_MODELS: models,
-        EVENING_SOAK_HIDDEN: JSON.stringify(hide),
-        UV_THREADPOOL_SIZE: "2",
-      },
+      env: soakChildEnv(process.env, models, hide),
     },
   );
   stopOnSignal(resolve(args.stopFile));
@@ -140,8 +140,13 @@ async function smi(field: string): Promise<number[] | null> {
 }
 
 async function inner(argv: string[]): Promise<number> {
-  const models = process.env["EVENING_SOAK_MODELS"] ?? "";
-  const hidden = JSON.parse(process.env["EVENING_SOAK_HIDDEN"] ?? "[]") as string[];
+  // The outer's own answer, before the environment below changes it; the env's copy is checked.
+  const { modelsDir } = await import("../src/core/paths.ts");
+  const {
+    models,
+    hidden,
+    reasons: envReasons,
+  } = await innerSetup(process.env, homedir(), modelsDir());
   process.env["ASTRA_NAVI_MODELS_DIR"] = models;
   process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
   process.env["ASTRA_NAVI_NO_CODE_FIXES"] = "1";
@@ -214,15 +219,18 @@ async function inner(argv: string[]): Promise<number> {
     }
   }
 
-  const reasons = preflight({
-    interfaces: Object.keys(networkInterfaces()),
-    priority: getPriority(),
-    gpu: await gpuState(true),
-    env: process.env,
-    go: args.go,
-    sandbox: await sandboxFacts(models, hidden),
-    recallModelOnDisk: helperModelOnDisk("recall", join(models, "speech")),
-  });
+  const reasons = [
+    ...envReasons,
+    ...preflight({
+      interfaces: Object.keys(networkInterfaces()),
+      priority: getPriority(),
+      gpu: await gpuState(true),
+      env: process.env,
+      go: args.go,
+      sandbox: await sandboxFacts(models, hidden),
+      recallModelOnDisk: helperModelOnDisk("recall", join(models, "speech")),
+    }),
+  ];
   if (reasons.length > 0) {
     console.error("The soak will not start:");
     for (const reason of reasons) console.error(`- ${reason}`);
