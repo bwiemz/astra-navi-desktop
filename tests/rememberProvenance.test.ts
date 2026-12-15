@@ -414,6 +414,37 @@ describe("remember tells his words from her reading", () => {
     }
   });
 
+  it.each([
+    ["an unknown id", () => "abc12345"],
+    ["a bracketed real id", (oldId: string) => `[${oldId}]`],
+  ])("after a local-only read, %s still gets Not replaced (G36)", async (_name, pick) => {
+    let reply = "";
+    let oldId = "";
+    const { brain, memory, dispose } = await brainWithScript(
+      async (tools) => {
+        await tools[TOOLS.searchConnectors]?.handler({ query: "sister" });
+        reply = String(
+          await tools[TOOLS.remember]?.handler({
+            kind: "profile",
+            text: SISTER_MIRA,
+            replaces: pick(oldId),
+          }),
+        );
+        return "Noted.";
+      },
+      { connectors: true },
+    );
+    try {
+      oldId = await seedTold(memory, SISTER_MIA);
+      expect(brain.send("Check my email for my sister's name and remember it")).toBe(true);
+      await brain.whenIdle();
+      expect(reply).toContain("Not replaced");
+      expect(memory.get(oldId)?.validUntil ?? null).toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
   it("after a local-only read, a placeholder replaces gets no Not replaced suffix (R26)", async () => {
     let reply = "";
     const { brain, dispose } = await brainWithScript(
@@ -561,13 +592,169 @@ describe("remember on a route that leaves this machine shows no other note", () 
     },
   );
 
-  it("a real-looking unknown replaces id is still refused (R26)", async () => {
+  // G36: an id that names no note (made up, or one she forgot this turn) is dropped. Refused, the
+  // small brain retried the same call until the loop guard stopped it, and his words were lost.
+  it("an unknown replaces id saves the note as new and says nothing was replaced (G36)", async () => {
     const { memory, call, dispose } = await rememberOn(false);
     try {
       const text = "Captain is allergic to peanuts.";
       const reply = await call({ kind: "preference", text, replaces: "abc12345" });
-      expect(reply).toBe("Nothing was changed: there is no note with that id.");
-      expect(memory.allHistory().some((m) => m.text === text)).toBe(false);
+      expect(reply.startsWith("Saved")).toBe(true);
+      expect(reply).toContain('Nothing was replaced: no note has the id "abc12345"');
+      expect(memory.all().some((m) => m.text === text)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("an unknown id beside a similar note names the real one and replaces nothing (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["my sister is Mira, not Mia"]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: "dark mode" });
+      expect(reply).toContain('Nothing was replaced: no note has the id "dark mode"');
+      expect(reply).toContain(`replaces: "${oldId}"`);
+      expect(memory.all().some((m) => m.id === oldId)).toBe(true);
+      expect(memory.all().some((m) => m.text === SISTER_MIRA)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("the id of a note she forgot this turn saves the correction as a new note (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["my sister is Mira, not Mia"]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      await memory.forget(oldId);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      expect(reply.startsWith("Saved")).toBe(true);
+      expect(reply).toContain(`no note has the id "${oldId}"`);
+      expect(memory.all().map((m) => m.text)).toEqual([SISTER_MIRA]);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("an id copied with the brackets her notes show it in corrects that note (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["my sister is Mira, not Mia"]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: ` [${oldId}] ` });
+      expect(reply.startsWith("Corrected:")).toBe(true);
+      expect(memory.all().some((m) => m.id === oldId)).toBe(false);
+      expect(memory.all().some((m) => m.text === SISTER_MIRA)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("brackets around an id that names no note match nothing (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["my sister is Mira, not Mia"]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      const reply = await call({ kind: "profile", text: SISTER_MIRA, replaces: "[abc12345]" });
+      expect(reply).toContain('Nothing was replaced: no note has the id "[abc12345]"');
+      expect(memory.all().some((m) => m.id === oldId)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a note that is here but set aside is still refused, not saved anew (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["my sister is Mira, not Mia"]);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      const before = memory.allHistory().length;
+      const reply = await call({
+        kind: "profile",
+        text: "Captain's sister is named Mila",
+        replaces: oldId,
+      });
+      expect(reply).toBe("Nothing was changed: that note was set aside or is waiting for review.");
+      expect(memory.allHistory().length).toBe(before);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a note held for review is still refused by its id, not saved anew (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false);
+    try {
+      const oldId = await seedTold(memory, SISTER_MIA);
+      // He said nothing about the name, so this correction is only her guess: it is held.
+      await call({ kind: "profile", text: SISTER_MIRA, replaces: oldId });
+      const held = memory.allHistory().find((m) => m.heldForReview === true);
+      expect(held).toBeDefined();
+      const before = memory.allHistory().length;
+      const reply = await call({
+        kind: "profile",
+        text: "Captain's sister is named Mila",
+        replaces: held?.id ?? "",
+      });
+      expect(reply).toBe("Nothing was changed: that note was set aside or is waiting for review.");
+      expect(memory.allHistory().length).toBe(before);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("the same text sent again with the same unknown id says it was not added twice (G36)", async () => {
+    const { call, dispose } = await rememberOn(false);
+    try {
+      const input = {
+        kind: "preference",
+        text: "Captain is allergic to peanuts.",
+        replaces: "abc12345",
+      };
+      await call(input);
+      const again = await call(input);
+      expect(again.startsWith("Already knew that")).toBe(true);
+      expect(again).toContain('Nothing was replaced: no note has the id "abc12345".');
+      expect(again).not.toContain("new note");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("one of his rules is still refused by its id, not saved beside it (G36)", async () => {
+    const { memory, call, dispose } = await rememberOn(false, ["files can go to the server"]);
+    try {
+      const rule = await memory.addOwnerRule("Never send local files to remote servers.", {
+        actor: "human_owner",
+        ownerConfirmed: true,
+      });
+      const before = memory.allHistory().length;
+      const reply = await call({
+        kind: "preference",
+        text: "Captain lets files go to remote servers.",
+        replaces: rule.id,
+      });
+      expect(reply).toBe(
+        "Nothing was changed: that is one of Captain's rules; only Captain can change it.",
+      );
+      expect(memory.allHistory().length).toBe(before);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("a made-up id is not echoed at any length (G36)", async () => {
+    const { call, dispose } = await rememberOn(false);
+    try {
+      const reply = await call({
+        kind: "preference",
+        text: "Captain is allergic to peanuts.",
+        replaces: `peanut\n${"x".repeat(200)}`,
+      });
+      expect(reply).not.toContain("x".repeat(41));
+      expect(reply).not.toContain("\n");
+      const split = await call({
+        kind: "fact",
+        text: "Captain's bike has a slow puncture.",
+        replaces: `${"a".repeat(39)}😀bbb`,
+      });
+      expect(split).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
     } finally {
       await dispose();
     }
@@ -632,9 +819,6 @@ describe("remember on a route that leaves this machine shows no other note", () 
       const miaId = await seedTold(memory, SISTER_MIA);
       const nurseId = await seedTold(memory, "Captain works as a night nurse");
       const before = memory.allHistory().length;
-      expect(await call({ kind: "profile", text: SISTER_MIRA, replaces: "nope" })).toBe(
-        "Nothing was changed: there is no note with that id.",
-      );
       expect(await call({ kind: "profile", text: SISTER_MIRA, replaces: nurseId })).toBe(
         "Nothing was changed: that note is about something else; check the id.",
       );
