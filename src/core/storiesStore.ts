@@ -35,6 +35,9 @@ export const STORIES_FULL_REASON = "Delete a story first.";
 export const STORIES_LOCKED_REASON = "Unlock to save.";
 export const STORIES_POISONED_REASON =
   "Those words can't be saved: they hold a hidden instruction, hidden characters or a secret.";
+/** A draft with nothing to match a later error by: no project folder, target or signature. */
+export const STORIES_UNMATCHABLE_REASON =
+  "This story can't be saved: there is no error to know it by.";
 /** What settings shows for a record that would not parse (D-7). */
 export const UNREADABLE_STORY_TEXT = "This story couldn't be read.";
 
@@ -240,8 +243,23 @@ function cleanFile(file: string): string {
   return clean(shown, FILE_MAX);
 }
 
+/**
+ * An absolute path in an error's text: a drive path (`C:\…`, `C:/…`), a UNC path (`\\server\…`),
+ * or a POSIX one of two segments or more (`/home/…`). Not one inside a word, a URL (`https://…`) or
+ * a relative path (`./a`, `src/a`).
+ */
+const ABSOLUTE_PATH_TOKEN = /(?<![\w/\\:.~-])(?:[A-Za-z]:[\\/]|\\\\|\/)[^\s'"`]*/g;
+
+/** No absolute path is stored but the match root: each one in the text keeps its base name. */
+function withoutAbsolutePaths(text: string): string {
+  return text.replace(ABSOLUTE_PATH_TOKEN, (token) => {
+    const segments = token.split(/[\\/]/).filter((segment) => segment !== "");
+    return segments.length < 2 ? token : (segments.at(-1) ?? token);
+  });
+}
+
 function cleanItem(item: StoryErrorItem): StoryErrorItem | null {
-  const text = clean(item.text, ITEM_TEXT_MAX);
+  const text = clean(withoutAbsolutePaths(item.text), ITEM_TEXT_MAX);
   if (text === "") return null;
   const code = item.code === undefined ? "" : clean(item.code, CODE_MAX);
   const file = item.file === undefined ? "" : cleanFile(item.file);
@@ -384,6 +402,8 @@ export class StoriesStore {
   private loaded = false;
   /** False while the sealed copy is there and does not open: nothing is answered or written. */
   private readable = false;
+  /** The load under way, shared by every caller: two loads never race each other. */
+  private loading: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(plainFile: string, options: StoriesStoreOptions = {}) {
@@ -396,12 +416,37 @@ export class StoriesStore {
    * Reads the file. One that does not open leaves the store unreadable (every answer empty,
    * every write refused). One that opens but does not parse, or has another version, is read
    * as empty and kept aside at the next write (D-6), never written over.
+   *
+   * A load already under way is shared, and the file is read only once every write handed over
+   * has landed, so a load never takes back a story just saved.
    */
-  async load(): Promise<void> {
-    let text: string | null;
-    try {
-      text = await this.doc.read();
-    } catch {
+  load(): Promise<void> {
+    this.loading ??= this.readSettled().finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  private async readSettled(): Promise<void> {
+    for (;;) {
+      const chain = this.writeChain;
+      await chain.catch(() => undefined);
+      let text: string | null = null;
+      let opened = true;
+      try {
+        text = await this.doc.read();
+      } catch {
+        opened = false;
+      }
+      // A write handed over while reading: read again once it has landed.
+      if (chain !== this.writeChain) continue;
+      this.apply(opened, text);
+      return;
+    }
+  }
+
+  private apply(opened: boolean, text: string | null): void {
+    if (!opened) {
       this.entries = [];
       this.extra = {};
       this.loaded = true;
@@ -451,8 +496,10 @@ export class StoriesStore {
     });
   }
 
+  /** Before a write: waits for a load under way, and tries the file again while it won't open. */
   private async ensureLoaded(): Promise<void> {
-    if (!this.loaded) await this.load();
+    while (this.loading) await this.loading;
+    if (!this.canRead()) await this.load();
   }
 
   /** True once loaded from a file that opened (or no file yet). */
@@ -460,14 +507,20 @@ export class StoriesStore {
     return this.loaded && this.readable;
   }
 
-  private persist(): Promise<void> {
+  private serialize(): string {
     const document = {
       version: 1,
       ...this.extra,
       stories: this.entries.map((entry) => (entry.kind === "story" ? entry.record : entry.raw)),
     };
-    const payload = `${JSON.stringify(document, null, 2)}\n`;
-    this.writeChain = this.writeChain.catch(() => undefined).then(() => this.doc.write(payload));
+    return `${JSON.stringify(document, null, 2)}\n`;
+  }
+
+  /** Queues a write of the store as it is when the write runs, not as it was when asked. */
+  private persist(): Promise<void> {
+    this.writeChain = this.writeChain
+      .catch(() => undefined)
+      .then(() => this.doc.write(this.serialize()));
     return this.writeChain;
   }
 
@@ -499,6 +552,13 @@ export class StoriesStore {
     await this.ensureLoaded();
     if (!this.canRead()) return { ok: false, reason: STORIES_LOCKED_REASON };
     if (this.entries.length >= MAX_STORIES) return { ok: false, reason: STORIES_FULL_REASON };
+    const target = draft.match.target.trim();
+    const signatures = [
+      ...new Set(draft.match.signatures.filter((signature) => signature.trim() !== "")),
+    ].slice(0, MAX_STORY_ITEMS);
+    if (draft.match.root.trim() === "" || target === "" || signatures.length === 0) {
+      return { ok: false, reason: STORIES_UNMATCHABLE_REASON };
+    }
     const sent = [draft.goal, his.goal ?? "", his.fix ?? ""];
     if (sent.some(poisoned)) return { ok: false, reason: STORIES_POISONED_REASON };
 
@@ -519,13 +579,7 @@ export class StoriesStore {
       fix: fix === "" ? null : fix,
       steps: cleanSteps(draft.steps),
       evidence: cleanEvidence(draft.evidence),
-      match: {
-        root: draft.match.root,
-        target: draft.match.target.trim(),
-        signatures: [
-          ...new Set(draft.match.signatures.filter((signature) => signature !== "")),
-        ].slice(0, MAX_STORY_ITEMS),
-      },
+      match: { root: draft.match.root, target, signatures },
       callbacksOff: false,
       callbacks: [],
       provenance: {
@@ -538,7 +592,15 @@ export class StoriesStore {
       },
     };
     this.entries.push({ kind: "story", record });
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (error) {
+      // He was told it failed: it must not be matched now, or written by the next save.
+      this.entries = this.entries.filter(
+        (entry) => entry.kind !== "story" || entry.record.id !== record.id,
+      );
+      throw error;
+    }
     return { ok: true, id: record.id };
   }
 
@@ -608,8 +670,9 @@ export class StoriesStore {
   }
 
   /**
-   * "Forget today": removes stories saved at or after `sinceMs`. An unreadable record goes too
-   * when its own `savedAt` says it is that recent.
+   * "Forget today": removes stories saved at or after `sinceMs`, and the callbacks noted since
+   * then on the stories that stay. An unreadable record goes too when its own `savedAt` says it
+   * is that recent. Answers how many stories were removed.
    */
   async forgetSince(sinceMs: number): Promise<number> {
     await this.ensureLoaded();
@@ -626,7 +689,17 @@ export class StoriesStore {
       return !(Number.isFinite(ms) && ms >= sinceMs);
     });
     const removed = before - this.entries.length;
-    if (removed > 0) await this.persist();
+    let droppedCallbacks = 0;
+    for (const entry of this.entries) {
+      if (entry.kind !== "story") continue;
+      const kept = entry.record.callbacks.filter((callback) => {
+        const ms = Date.parse(callback.at);
+        return !(Number.isFinite(ms) && ms >= sinceMs);
+      });
+      droppedCallbacks += entry.record.callbacks.length - kept.length;
+      entry.record.callbacks = kept;
+    }
+    if (removed > 0 || droppedCallbacks > 0) await this.persist();
     return removed;
   }
 

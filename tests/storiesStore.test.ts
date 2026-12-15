@@ -687,6 +687,172 @@ describe("StoriesStore", () => {
   });
 });
 
+/** A store over the rig's folder that has not been loaded yet. */
+function unloaded(rig: Rig): StoriesStore {
+  return new StoriesStore(join(rig.dir, "stories.json"), {
+    encryptedStore: rig.enc,
+    exclusionPolicy: rig.policy,
+    now: () => rig.clock.now,
+  });
+}
+
+describe("StoriesStore under load and failure (review round 1)", () => {
+  it("two first writes at once on an unloaded store both land", async () => {
+    const rig = await makeRig();
+    const existing = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    await rig.store.flush();
+
+    const fresh = unloaded(rig);
+    const [first, second] = await Promise.all([
+      addOk(fresh, draftFor(rig.root, { goal: "the first build" })),
+      addOk(fresh, draftFor(rig.root, { goal: "the second build" })),
+    ]);
+    await fresh.flush();
+    expect(fresh.get(first)?.goal).toBe("the first build");
+    expect(fresh.get(second)?.goal).toBe("the second build");
+
+    const reopened = await rig.reopen();
+    expect(reopened.get(existing)?.fix).toBe(FIX);
+    expect(reopened.get(first)?.goal).toBe("the first build");
+    expect(reopened.get(second)?.goal).toBe("the second build");
+  });
+
+  it("a load() asked for while a write is under way keeps that write", async () => {
+    const rig = await makeRig();
+    const pending = rig.store.add(draftFor(rig.root), { fix: FIX });
+    const reload = rig.store.load();
+    const result = await pending;
+    await reload;
+    if (!result.ok) throw new Error(result.reason);
+    expect(rig.store.get(result.id)?.fix).toBe(FIX);
+    // And the next write does not drop it from disk.
+    await addOk(rig.store, draftFor(rig.root));
+    await rig.store.flush();
+    expect((await rig.reopen()).get(result.id)?.fix).toBe(FIX);
+  });
+
+  it("a read that failed is tried again, and then the store serves and saves", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    await rig.store.flush();
+
+    // The first read does not open (as while her data is locked); the next one does.
+    vi.spyOn(rig.enc, "readEncrypted").mockRejectedValueOnce(new Error("the key is not there"));
+    const store = await rig.reopen();
+    expect(store.canRead()).toBe(false);
+    expect(store.get(id)).toBeNull();
+
+    const later = await addOk(
+      store,
+      draftFor(rig.root, { match: { root: rig.root, target: "Editor", signatures: [OTHER_SIG] } }),
+    );
+    expect(store.canRead()).toBe(true);
+    expect(store.get(id)?.fix).toBe(FIX);
+    expect(store.match({ root: rig.root, target: "Editor", signature: SIG })).toBe(id);
+    expect(store.match({ root: rig.root, target: "Editor", signature: OTHER_SIG })).toBe(later);
+    await store.flush();
+    expect(setAside(rig)).toEqual([]);
+    const reopened = await rig.reopen();
+    expect(reopened.get(id)?.fix).toBe(FIX);
+    expect(reopened.get(later)).not.toBeNull();
+  });
+
+  it("a save that could not be written is taken back out", async () => {
+    const rig = await makeRig();
+    const kept = await addOk(rig.store, draftFor(rig.root));
+    await rig.store.flush();
+
+    let held: string[] = [];
+    vi.spyOn(rig.enc, "writeEncrypted").mockImplementationOnce(async () => {
+      held = rig.store.listForSettings().map((row) => row.id);
+      throw new Error("the disk is full");
+    });
+    const otherMatch = { root: rig.root, target: "Editor", signatures: [OTHER_SIG] };
+    await expect(
+      rig.store.add(draftFor(rig.root, { match: otherMatch }), { fix: "words that were lost" }),
+    ).rejects.toThrow("the disk is full");
+    const lost = held.find((id) => id !== kept) ?? "";
+    expect(lost).not.toBe("");
+
+    expect(rig.store.get(lost)).toBeNull();
+    expect(rig.store.line(lost)).toBeNull();
+    expect(rig.store.match({ root: rig.root, target: "Editor", signature: OTHER_SIG })).toBeNull();
+    expect(rig.store.listForSettings().map((row) => row.id)).toEqual([kept]);
+
+    // The next good write does not bring it back.
+    const next = await addOk(rig.store, draftFor(rig.root));
+    await rig.store.flush();
+    const reopened = await rig.reopen();
+    expect(
+      reopened
+        .listForSettings()
+        .map((row) => row.id)
+        .sort(),
+    ).toEqual([kept, next].sort());
+    expect(JSON.stringify(await onDisk(rig))).not.toContain("words that were lost");
+  });
+
+  it("a draft with no root, no target or no signature is refused and nothing is written", async () => {
+    const rig = await makeRig();
+    const keys = [
+      { root: "  ", target: "Editor", signatures: [SIG] },
+      { root: rig.root, target: " ", signatures: [SIG] },
+      { root: rig.root, target: "Editor", signatures: [] },
+      { root: rig.root, target: "Editor", signatures: [""] },
+    ];
+    for (const match of keys) {
+      const result = await rig.store.add(draftFor(rig.root, { match }), { fix: FIX });
+      expect(result.ok, JSON.stringify(match)).toBe(false);
+      if (!result.ok) expect(result.reason).toMatch(/^[A-Z][^\n]{5,160}\.$/);
+    }
+    await rig.store.flush();
+    expect(existsSync(sealedPath(rig))).toBe(false);
+    expect(rig.store.listForSettings()).toEqual([]);
+  });
+
+  it("forgetSince also drops the day's callbacks from the stories it keeps", async () => {
+    const rig = await makeRig();
+    rig.clock.now = new Date("2026-12-14T12:00:00.000Z");
+    const older = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    rig.clock.now = new Date("2026-12-14T18:00:00.000Z");
+    await rig.store.noteCallback(older, { watchId: "watch-1", run: "run-before" });
+    rig.clock.now = new Date("2026-12-15T09:00:00.000Z");
+    await rig.store.noteCallback(older, { watchId: "watch-1", run: "run-today" });
+
+    expect(await rig.store.forgetSince(Date.parse("2026-12-15T00:00:00.000Z"))).toBe(0);
+    expect(mustGet(rig.store, older).callbacks.map((c) => c.run)).toEqual(["run-before"]);
+    await rig.store.flush();
+    expect(mustGet(await rig.reopen(), older).callbacks.map((c) => c.run)).toEqual(["run-before"]);
+    expect(JSON.stringify(await onDisk(rig))).not.toContain("run-today");
+  });
+
+  it("item text keeps only the base name of an absolute path", async () => {
+    const rig = await makeRig();
+    const id = await addOk(
+      rig.store,
+      draftFor(rig.root, {
+        items: [
+          { code: "LNK1104", text: "cannot open file 'C:\\Users\\x\\proj\\Lib\\foo.lib'" },
+          { text: "/home/x/proj/src/a.cpp" },
+          { text: "see \\\\buildbox\\share\\logs\\ubt.log and C:/Work/b.h(42): here" },
+          { text: "relative src/b.cpp, ./c.cpp, 12/15, /usr and https://example.com/a/b stay" },
+        ],
+      }),
+    );
+    expect(mustGet(rig.store, id).hard.items.map((item) => item.text)).toEqual([
+      "cannot open file 'foo.lib'",
+      "a.cpp",
+      "see ubt.log and b.h(42): here",
+      "relative src/b.cpp, ./c.cpp, 12/15, /usr and https://example.com/a/b stay",
+    ]);
+    await rig.store.flush();
+    const onDiskText = JSON.stringify(await onDisk(rig));
+    expect(onDiskText).not.toContain("Users");
+    expect(onDiskText).not.toContain("/home/x");
+    expect(onDiskText).not.toContain("buildbox");
+  });
+});
+
 describe("isProjectExcludedNow", () => {
   async function rigFolders(): Promise<{
     base: string;
