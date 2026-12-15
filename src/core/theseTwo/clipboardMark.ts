@@ -49,7 +49,9 @@ export function klipperCurrentItem(runner: DesktopRunner = run): ClipboardSource
 /** One token with no whitespace, long, and mixing at least three of lower, upper, digit, symbol. */
 export function looksLikePassword(text: string): boolean {
   if (text.length < MIN_PASSWORD_LENGTH || /\s/.test(text)) return false;
-  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(text));
+  const classes = [/\p{Ll}/u, /\p{Lu}/u, /\p{Nd}/u, /[^\p{L}\p{N}\s]/u].filter((re) =>
+    re.test(text),
+  );
   return classes.length >= 3;
 }
 

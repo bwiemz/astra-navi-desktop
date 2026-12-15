@@ -209,4 +209,11 @@ describe("looksLikePassword", () => {
   it("one space makes it not a password", () => {
     expect(looksLikePassword("aB3$aB3$ aB3$aB3$")).toBe(false);
   });
+  it("letters of any script are never symbols", () => {
+    expect(looksLikePassword("2024年のAIモデルについて説明して")).toBe(false);
+    expect(looksLikePassword("今天是2024年我们讨论人工智能模型的发展")).toBe(false);
+  });
+  it("a real mixed token is still password-like", () => {
+    expect(looksLikePassword("Zq8#vT2!mW9$kL4@")).toBe(true);
+  });
 });
