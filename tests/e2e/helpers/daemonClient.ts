@@ -16,6 +16,11 @@ export interface DaemonStartOptions {
   readonly startupTimeoutMs?: number;
   readonly skipBackgroundTimers?: boolean;
   readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+  /**
+   * In-process only: runs on the daemon once it has started, before a client connects (to give
+   * it a stand-in desktop, say). A subprocess daemon cannot be reached from here.
+   */
+  readonly afterStart?: (daemon: unknown) => void | Promise<void>;
 }
 
 export interface DaemonHandle {
@@ -309,6 +314,9 @@ export async function startDaemonClient(
   const framing: DaemonFraming = options.framing ?? ipcMod.IPC_FRAMING ?? "ndjson";
   const startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
   const mode = options.mode ?? "in-process";
+  if (options.afterStart && mode !== "in-process") {
+    throw new Error("afterStart needs an in-process daemon: a subprocess one cannot be reached.");
+  }
 
   let daemonInstance: DaemonInstanceLike | null = null;
   let daemonChild: ReturnType<typeof spawn> | null = null;
@@ -456,6 +464,13 @@ export async function startDaemonClient(
       }
       if (typeof daemonInstance.start === "function") {
         await daemonInstance.start();
+      }
+      try {
+        await options.afterStart?.(daemonInstance);
+      } catch (error) {
+        // Nothing else holds this daemon yet, so a failed hook must not leave it running.
+        await stop().catch(() => undefined);
+        throw error;
       }
     });
   }
