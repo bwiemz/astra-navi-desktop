@@ -500,6 +500,32 @@ describe("a bug in her own code", () => {
     await again.handle.whenReported();
     expect(again.raised).toEqual([]);
   });
+
+  it("a fix made again after Try again, whose alert a restart cut off, is raised once at start", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    // He was told of her first fix and discarded it; her second came just before a restart.
+    await seed(rig, [
+      queued("seed3"),
+      ready("seed3"),
+      { t: "cf-told", jobId: "seed3", at: START_MS - 29_000 },
+      { t: "cf-declined", jobId: "seed3", at: START_MS - 28_000 },
+      { t: "cf-try-again", jobId: "seed3", at: START_MS - 27_000 },
+      ready("seed3"),
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    expect(rig.raised).toEqual([alert("seed3", READY_WORDS)]);
+    expect((await onDisk(rig)).map((j) => [j.id, j.state, j.told])).toEqual([
+      ["seed3", "ready", true],
+    ]);
+
+    await rig.stop();
+    const again = await makeRig({ restartOf: rig, codeFix: f.seams });
+    await again.start();
+    await again.handle.whenReported();
+    expect(again.raised).toEqual([]);
+  });
 });
 
 describe("his OK, only at the PC", () => {

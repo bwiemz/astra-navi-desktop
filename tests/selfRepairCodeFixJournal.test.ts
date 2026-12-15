@@ -272,6 +272,56 @@ describe("code-fix journal and queue", () => {
     });
   });
 
+  it("told is for the outcome it follows: a fix made again after Try again or a re-make is untold (R47)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    const pass = (n: number, at: number): CodeFixRecord[] => [
+      { t: "cf-try-start", jobId: "job1", at, n, brain: "small" },
+      { t: "cf-try-end", jobId: "job1", at, n, result: "passed", stage: null, summary: null },
+      { t: "cf-ready", jobId: "job1", at, ready: READY },
+    ];
+    const reread = async () => (await new CodeFixJournal(file).jobs())[0];
+    await put(j, queued("job1", 1), ...pass(1, 2), { t: "cf-told", jobId: "job1", at: 3 });
+    expect(await reread()).toMatchObject({ state: "ready", told: true });
+
+    await put(
+      j,
+      { t: "cf-declined", jobId: "job1", at: 4 },
+      { t: "cf-try-again", jobId: "job1", at: 5 },
+      ...pass(2, 6),
+    );
+    expect(await reread()).toMatchObject({ state: "ready", told: false });
+
+    const newBase = { commit: "c".repeat(40), branch: null };
+    await put(
+      j,
+      { t: "cf-told", jobId: "job1", at: 7 },
+      { t: "cf-remake", jobId: "job1", at: 8, base: newBase },
+      ...pass(3, 9),
+    );
+    expect(await reread()).toMatchObject({ state: "ready", base: newBase, told: false });
+    await put(j, { t: "cf-told", jobId: "job1", at: 10 });
+    expect(await reread()).toMatchObject({ state: "ready", told: true });
+  });
+
+  it("a give-up after Try again is untold again, though he was told of the first (R47)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    const fail = (n: number, at: number): CodeFixRecord[] => [
+      { t: "cf-try-start", jobId: "job1", at, n, brain: "small" },
+      { t: "cf-try-end", jobId: "job1", at, n, result: "failed", stage: "patch", summary: null },
+    ];
+    const gaveUp: CodeFixRecord = { t: "cf-ended", jobId: "job1", at: 3, outcome: "gave_up" };
+    const reread = async () => (await new CodeFixJournal(file).jobs())[0];
+    await put(j, queued("job1", 1), ...fail(1, 2), gaveUp, { t: "cf-told", jobId: "job1", at: 4 });
+    expect(await reread()).toMatchObject({ state: "gave_up", told: true });
+
+    await put(j, { t: "cf-try-again", jobId: "job1", at: 5 }, ...fail(2, 6), { ...gaveUp, at: 7 });
+    expect(await reread()).toMatchObject({ state: "gave_up", told: false });
+    await put(j, { t: "cf-told", jobId: "job1", at: 8 });
+    expect(await reread()).toMatchObject({ state: "gave_up", told: true });
+  });
+
   it("ignores a move that makes no sense and a record for an unknown job", async () => {
     const file = await fileIn();
     const j = new CodeFixJournal(file);

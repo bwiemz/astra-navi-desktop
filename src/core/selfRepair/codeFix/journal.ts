@@ -220,6 +220,9 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
           job.state = "ready";
           job.ready = r.ready;
           job.remake = null;
+          // A `cf-told` is for the outcome it follows: a fix made again (after Try again or a
+          // re-make) is new to him, even when he was told of an earlier one (R47).
+          job.told = false;
         }
         break;
       case "cf-told":
@@ -265,6 +268,8 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
       case "cf-ended":
         if (open) {
           job.state = r.outcome;
+          // A give-up is new to him too, whatever he was told before it (R47).
+          if (r.outcome === "gave_up") job.told = false;
           job.remake = null;
           job.detail = r.detail ?? null;
           job.endedAt = r.at;
