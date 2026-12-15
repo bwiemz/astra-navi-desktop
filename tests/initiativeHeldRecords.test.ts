@@ -389,6 +389,9 @@ describe("Initiative's held-for-later records (G44)", () => {
     expect(before.digestMarks).toHaveLength(1);
     expect(r.arbiter.queuedCount).toBe(1);
 
+    // What he asked for waits beside the summary on its way.
+    r.initiative.raise({ kind: "briefing", requested: true, text: "The answer he asked for." });
+
     const changes = vi.fn();
     r.initiative.onHeldChanged(() => {
       throw new Error("a listener that fails");
@@ -400,10 +403,18 @@ describe("Initiative's held-for-later records (G44)", () => {
     expect(r.arbiter.queuedCount).toBe(0);
     expect(changes).toHaveBeenCalledTimes(1);
 
-    // A summary already on its way may still be told; nothing of it is kept.
+    // The summary on its way is forgotten with the rest: nothing of it is told or kept. What he
+    // asked for is still told.
     r.state.dnd = false;
     r.free();
     await vi.waitFor(() => expect(r.deliver).toHaveBeenCalledTimes(1));
+    expect(r.deliver.mock.calls[0]?.[0]).toBe("The answer he asked for.");
     expect(r.initiative.heldState().records).toEqual([]);
+    expect(r.initiative.heldCount).toBe(0);
+    expect(r.arbiter.queuedCount).toBe(0);
+    // Never told, so its key may be raised again.
+    expect(r.initiative.raise({ kind: "alert", requested: false, key: "a", text: "First." })).toBe(
+      true,
+    );
   });
 });

@@ -877,6 +877,39 @@ describe("HeldForLater (G44)", () => {
     for (const line of ours(warn)) expect(line).not.toContain(MARKER);
   });
 
+  it("forget() is not undone by a held summary still on its way to be told", async () => {
+    const dir = await makeDir();
+    const document = plainDocument(dir);
+    const world = await start(document, dir, { dnd: true });
+    world.initiative.raise({
+      kind: "alert",
+      requested: false,
+      outsideText: true,
+      text: `${MARKER} a page said so`,
+    });
+    expect(world.initiative.heldCount).toBe(1);
+    await vi.waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
+
+    // Do-not-disturb goes off: what was held is handed on as one telling, which waits for her to
+    // be free. Meanwhile he steps away, and asks her to forget.
+    world.busy();
+    world.state.dnd = false;
+    world.initiative.release();
+    world.state.signals = AWAY;
+    await world.owner.forget();
+    expect(existsSync(join(dir, HELD_FOR_LATER_PLAIN))).toBe(false);
+
+    // The telling goes nowhere: not into the digest for his return, not held again.
+    world.free();
+    await settle();
+    expect(world.arbiter.queuedCount).toBe(0);
+    expect(world.initiative.heldCount).toBe(0);
+    await world.owner.stop();
+    expect((await readDoc(document))?.items ?? []).toEqual([]);
+    expect(everyByte(dir)).not.toContain(MARKER);
+    expect(world.deliver).not.toHaveBeenCalled();
+  });
+
   it("forget() before attachInitiative drops what was still to be restored", async () => {
     const dir = await makeDir();
     const document = plainDocument(dir);

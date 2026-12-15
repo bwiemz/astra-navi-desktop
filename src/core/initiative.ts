@@ -1654,12 +1654,20 @@ export class Initiative {
 
   /**
    * Empties the held queue (not tactical), digest marks and in-flight records, and calls
-   * arbiter.clearHeld(). A summary already on its way may still be told, but nothing of it is kept.
+   * arbiter.clearHeld(). A telling of held things still waiting for her to be free (a summary of
+   * the held queue or of the digest) is dropped too: told, put back in the digest or held again,
+   * it would bring back what was forgotten. Tactical callouts and what he asked for still wait.
    * What is forgotten was never told, so, as in `hold`, it may be raised again.
    */
   forgetHeld(): void {
     this.withHeld(() => {
-      for (const event of this.held.splice(0)) {
+      const forgotten = this.held.splice(0);
+      for (const event of this.waiting.splice(0)) {
+        const tellsHeld = event.heldIds !== undefined || event.digestSummary === true;
+        if (tellsHeld && event.kind !== "tactical" && !event.requested) forgotten.push(event);
+        else this.waiting.push(event);
+      }
+      for (const event of forgotten) {
         for (const key of keysOf(event)) this.lastRaised.delete(key);
       }
       for (const marks of this.digestMarks.values()) {
