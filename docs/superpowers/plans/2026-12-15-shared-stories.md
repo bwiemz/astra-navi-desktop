@@ -112,7 +112,7 @@
 
 - Create: `src/core/storiesStore.ts`
 - Modify:
-  - `src/core/sealedFile.ts`: **no body of our own.** `SealedDocument.keepAsideOnNextWrite(): void` comes from 3a98d3's commit on `fix/sealed-unparsed-set-aside` (into main). If it isn't in `origin/next` yet, cherry-pick that commit byte for byte; the controller gives you its SHA. Call it after **each** failed parse (unknown version or bad JSON), because a read that decrypts clears the flag. It is a no-op when no sealed copy exists.
+  - `src/core/sealedFile.ts`: **do not modify.** `SealedDocument.keepAsideOnNextWrite(): void` is already on this branch, cherry-picked byte for byte from 3a98d3's 30c849d8 (commit 4ad855c7 here). Call it once after a failed parse (unknown version or bad JSON); the mark survives later reads, and only write() and remove() clear it. With no sealed copy on disk, the write just goes ahead.
   - `src/core/profileBackup.ts:123`: add `STORIES_SEALED_FILE` to `SEALED_SESSION_FILES`.
   - `src/core/supportBundle.ts:142-160`: add `"stories"` to the never-exported keys.
 - Test:
