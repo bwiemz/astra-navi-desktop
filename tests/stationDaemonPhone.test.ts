@@ -11,6 +11,7 @@ import type { PhoneRunner } from "../src/core/phone.ts";
 import { isWindowAllowlisted } from "../src/core/riskRules.ts";
 import type { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { pointerOffDesktop } from "./helpers/pointerOffDesktop.ts";
 
 // The Station the daemon builds advertises itself over multicast DNS; a test must not.
 vi.mock("../src/core/mdns.ts", () => ({
@@ -117,6 +118,8 @@ async function daemonStation(options: { phoneRunner?: PhoneRunner } = {}): Promi
   });
   daemons.push(daemon);
   await daemon.start();
+  // The phone's coach_start reads what is under the pointer: a stand-in, not this desktop.
+  pointerOffDesktop(daemon);
   const port = await freePort();
   const config = daemon.getConfigStore();
   await config.update({ devices: { ...config.value.devices, stationPort: port } });

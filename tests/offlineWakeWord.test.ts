@@ -130,11 +130,13 @@ describe("CLM-47: the wake word is checked on this computer", () => {
       },
       interruptBrain: () => undefined,
       rebuildTrayMenu: () => undefined,
-      getCursorPosition: async () => null,
+      getCursorPosition: async () => ({ x: 0, y: 0 }),
       // What is under the pointer is read with each utterance; this test is about the wake
-      // word, so the desktop is not asked (on KDE that is a call to the window manager).
+      // word, so the desktop is not asked (on KDE that is a call to the window manager). The
+      // pointer is a set spot with nothing there: given no position, the binder asks the
+      // desktop itself (xdotool, then X11 from Python).
       spatialBinder: new SpatialContextBinder({
-        getCursorPosition: async () => null,
+        getCursorPosition: async () => ({ x: 0, y: 0 }),
         getWindowAt: async () => null,
         getElementAtPoint: async () => null,
       }),

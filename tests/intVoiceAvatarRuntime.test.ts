@@ -1178,12 +1178,23 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       expect(passiveAborted).toBe(false);
       expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("running");
 
-      // 3. Negated & accidental PR #203 regression phrases -> strictly null, ZERO destructive action, forwarded to Brain!
+      // 3. Negated, accidental PR #203, & whole-utterance HP-1 conditional/deferred/UI-label phrases ->
+      // strictly null, ZERO destructive action, active job + mission keep running, forwarded to Brain!
       const benignQuestionsAndNegations = [
         "Don't stop everything",
         "Would switching branches cancel the job?",
         "What happens if I say stop everything?",
         "Why is my mouse lagging?",
+        // Exact HP-1 audit repros + opener variants
+        "Cancel the job if it fails",
+        "Cancel the job only if it fails",
+        "Stop everything after this build finishes",
+        "Cancel the job button is greyed out",
+        "Hey Astra, cancel the job only if it fails",
+        "Please stop everything after this build finishes",
+        "Actually, cancel the job button is greyed out",
+        "Cancel the job in 5 minutes",
+        "Stop everything once the tests finish",
       ];
       for (const [i, phrase] of benignQuestionsAndNegations.entries()) {
         listener.options.onUtterance(phrase);
@@ -1214,6 +1225,32 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       expect(passiveAborted).toBe(true);
       expect(brainInterrupts).toBe(1);
       expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("stopped");
+
+      // 6. Direct "Cancel the job" on a new running job + mission -> full cancel_task terminates it!
+      let secondJobAborted = false;
+      await inbox.upsertTask({
+        taskId: "mission-build-2",
+        title: "Build Client Target",
+        status: "running",
+        source: "desktop",
+      });
+      await queue.enqueue({
+        id: "job-bg-client",
+        title: "Compile Client target",
+        executionPlane: "background_job",
+        run: (ctx) =>
+          new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener("abort", () => {
+              secondJobAborted = true;
+              reject(new Error("aborted"));
+            });
+          }),
+      });
+      listener.options.onUtterance("Cancel the job");
+      await vi.waitFor(() => expect(sep.getTelemetry().taskCancellations).toBe(2));
+      expect(secondJobAborted).toBe(true);
+      expect(brainInterrupts).toBe(2);
+      expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-2")?.status).toBe("stopped");
     } finally {
       await controller.dispose();
       await queue.dispose();

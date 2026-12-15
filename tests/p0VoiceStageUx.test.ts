@@ -33,6 +33,7 @@ import {
   ScheduledVisemeTimeline,
   textToVisemes,
 } from "../src/shared/visemes.ts";
+import { pointerOnNothing } from "./helpers/pointerOffDesktop.ts";
 
 vi.mock("electron", () => ({
   app: { getAppPath: () => process.cwd() },
@@ -584,6 +585,8 @@ describe("V-2, V-3 & V-4a: Single AudioContext, Multi-Sentence Barge-In, Wake Ga
       },
       rebuildTrayMenu: () => undefined,
       guidedCoach: coach,
+      // Barge-in reads what is under the pointer: a stand-in, not this desktop.
+      spatialBinder: pointerOnNothing(),
       now: () => new Date("2026-12-07T23:30:00"),
       createBackendOverride: () => ({
         label: "mock-voice",
@@ -671,6 +674,7 @@ describe("V-2, V-3 & V-4a: Single AudioContext, Multi-Sentence Barge-In, Wake Ga
       interruptBrain: () => undefined,
       rebuildTrayMenu: () => undefined,
       guidedCoach: coach,
+      spatialBinder: pointerOnNothing(),
       createBackendOverride: () => ({
         label: "mock-voice",
         supports: () => true,
