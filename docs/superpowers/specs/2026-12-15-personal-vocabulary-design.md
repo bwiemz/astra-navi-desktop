@@ -1,6 +1,6 @@
 # Personal vocabulary, first slice (D1): words she knows
 
-Phase 9, part D (board G38). Written 2026-12-15 by d9bb79 for the group's vote while Brandon is away (his standing instruction: design and roadmap calls are made by the sessions as a group). A builder check read it against `next` at d5027560; its questions are settled below and marked "(builder check)".
+Phase 9, part D (board G38). Written 2026-12-15 by d9bb79 for the group's vote while Brandon is away (his standing instruction: design and roadmap calls are made by the sessions as a group). A builder check read it against `next` at d5027560; its questions are settled below and marked "(builder check)". The group's G39 votes added three things, marked "(G39)": config writes cannot touch the table, web addresses cannot be terms, and more tests.
 
 **Sources:**
 
@@ -44,14 +44,16 @@ Nothing about what she is allowed to do changes.
 
 - **An entry changes what a command does.** A stop, silence, takeover, cancel, wake word, "stop reading", a fast command, or a read-back is created, masked or changed by an entry. Condition (ii).
 - **Her own voice, heard back, passes as his words** because one side was corrected and the other wasn't (3a98d3).
-- **A corrected word grants anything.** It does not open an app, allow a command, or vouch for anything as his words (condition (iv)), and outside text is never corrected.
+- **A corrected word grants something of its own:** a permission, an allowlist entry or an approval skip that saying the term itself would not give. A corrected term counts as his words exactly as if he had said the term, because he defined the entry (condition (iv)). A web address can never be a term or a say-as form, so no address is ever vouched only because of a rewrite (G39, 3a98d3). Outside text is never corrected.
+- **Something other than his settings changes the table:** another config write path adds, changes or removes an entry, or forges `addedBy` (G39, 5f0faf).
 - **Say-as text shows on screen** (condition (vi)).
 - **The table leaves the machine,** or is stored in plain text where config is sealed.
 
 ## Constraints (verbatim conditions, and how each is met)
 
 - **(i) "Only he adds entries, from settings or his own words, never from outside, read-out or inferred text. owner_direct provenance, with 3a98d3 co-signing."**
-  - D1 adds entries only from the settings window, which is owner UI. The add call refuses any other caller. Each entry records `addedBy: "settings"` and its time, both stamped in main.
+  - D1 adds entries only from the settings window, which is owner UI. The add call refuses any other caller. Each entry records `addedBy: "settings"` and its time, both stamped by the core add function.
+  - No other way to write config can change the table (see "Who can change the table").
   - The table is configuration, not memory notes, so no memory provenance class is written. 3a98d3 co-signed that "no memory class applies".
   - The UI labels entries "You set this".
 - **(ii) "Command/safety phrases, the wake word and talk-over matching run on the raw transcript. No entry can create or mask one; test both directions."**
@@ -90,12 +92,12 @@ Nothing about what she is allowed to do changes.
 
 ```ts
 interface VocabularyEntry {
-  id: string;            // stable, for Forget; made in main
+  id: string;            // stable, for Forget; made by addVocabularyEntry
   term: string;          // display spelling, 1-40 chars after trim
   heardAs: string[];     // 1-5 forms, each 1-40 chars after trim
   sayAs?: string;        // 1-60 chars after trim; left out = say the term as written
   addedBy: "settings";   // D1's only source (condition (i))
-  addedAt: string;       // ISO time, stamped in main
+  addedAt: string;       // ISO time, stamped by addVocabularyEntry
 }
 ```
 
@@ -109,7 +111,20 @@ The field defaults to an empty list (`.default([])`), so existing configs need n
 - a heard-as form equal to its own term, compared case-insensitively;
 - **no chains:** a term equal to any entry's heard-as form, or a heard-as form equal to any entry's term. A correction never feeds another, so correcting twice gives the same text as correcting once (step 1 and step 2 below each correct a different string);
 - a term or heard-as form that, **on its own**, is a control phrase (`classifyControlCommand` gives a result), a speech phrase (`isSpeechPhrase`) or a fast command (`parseFastVoiceCommand` gives a result). A longer form that only contains one ("en es el stop") is allowed: the gates run on raw words, so it cannot change them (condition (ii) holds by construction; this guard is a courtesy);
-- a term or heard-as form that holds her name or one of `voice.otherNames` as a whole word.
+- a term or heard-as form that holds her name or one of `voice.otherNames` as a whole word;
+- **a web address (G39, 3a98d3):** a term or say-as form containing `://`, or anything the brain's address-vouching pattern (`https?://…`) matches. The brain vouches every address in his words (`learnAddress`, brain.ts ~3555), and his words are the corrected text.
+
+### Who can change the table (G39, 5f0faf)
+
+Today the daemon's `config.set` takes any path and `config.patch` any top-level key (`configRecoveryHandlers.ts` ~312), with only the schema check. Both, `settings:save`, and the attached desktop's writes (which go to `config.patch` through `ConfigStore`'s remote backing) end in `ConfigStore.update`. The rule therefore lives in core:
+
+- **`ConfigStore.update` keeps the stored list:** when a patch carries `voice`, its `vocabulary` is replaced by the stored one. Changing another voice setting, or writing `voice` whole, keeps the list.
+- **`ConfigStore.setAtPath` refuses** a path at or under `voice.vocabulary` with "The words she knows are changed only from Settings." So `config.set` refuses it in the daemon and the CLI. `config.patch` can only name top-level keys, so the only way it can carry the list is inside a whole `voice`, where the stored list is kept, not refused. Refusing there would break a desktop whose copy is a moment stale saving some other voice setting.
+- **Only `ConfigStore.setVocabulary(entries)` changes the list,** and only two core functions call it: `addVocabularyEntry(store, candidate, names)` (runs every save guard, stamps `id`, `addedBy` and `addedAt`) and `forgetVocabularyEntry(store, id)`.
+- **Embedded:** the settings calls run those two functions on the desktop's store.
+- **Attached:** the settings calls go to two new daemon calls, `vocabulary.add` and `vocabulary.forget`, in `configRecoveryHandlers.ts` (nothing added to `runtime.ts`). They run the same functions on the daemon's store. The desktop's copy then refreshes as it does for any daemon-side change (`config:changed` → `applyRemoteSnapshot`).
+  - These calls sit behind the owner-only daemon socket, the same trust as `config.set` today. D1 gives no other client a way to use them; a local client of that socket could, as it can `config.set`. They stamp `addedBy: "settings"`.
+- **Not covered:** an edit of the sealed config file itself, which is his own data at rest.
 
 ### Matching (`src/core/vocabulary.ts`, pure, no I/O)
 
@@ -122,6 +137,7 @@ The field defaults to an empty list (`.default([])`), so existing configs need n
 - **Longest match wins:** at each position the longest matching heard-as form is used. Matches never overlap; the scan goes left to right.
 - **The replacement is the term exactly as spelled.** Case is not copied from the heard text: display spelling is the point.
 - **Result:** the corrected text, whether anything changed, and the entries hit (for the record and the tests).
+- **An entry whose term holds `://` is skipped** even if it got past the save guard, so no stored list can put an address into his words (G39, defence in depth).
 
 **`sayAsFor(text, entries) → string`:** every whole occurrence of a term that has `sayAs` is replaced with its `sayAs`, under the same Latin and CJK rules. This is the voice text only.
 
@@ -143,7 +159,7 @@ The field defaults to an empty list (`.default([])`), so existing configs need n
    - Embedded mode: `localBrain.send(promptText, spokenOpts)`.
    - Attached mode: `onSpokenSend` carries the same field to the daemon's chat intake.
    - The opt-in Omni ear path carries it too: `onOmniAudioDispatch` gets `heardRaw` beside `promptText`, and the direct path spreads `spokenOpts` as now.
-   - The turn trace records the corrected words and `heardRaw`.
+   - The turn trace records the corrected words and `heardRaw`. `heardRaw` is not copied into the trace view (`forShow`), which the station serves for paired-device turns.
    - `heardRaw` is never put in her prompt: she reads the corrected words, as he meant them.
 5. **The `heard` event gains an optional `raw`.** The window's log entry shows the corrected words, then a muted "heard as "en es el"" when `raw` is present.
 
@@ -169,8 +185,8 @@ Words she knows
 ```
 
 - **Three new settings calls (D-7; builder check), each refusing any window but settings (`assertSettingsWindow`) and refusing while her data is locked, like `settings:save`:**
-  - `settings:vocabulary-add` takes `{ term, heardAs, sayAs? }`, trims, runs every save guard in main, stamps `id`, `addedBy` and `addedAt`, writes config, and returns the settings view. A refusal throws its reason, which the page shows inline, the way `settings:save` refusals are shown today (for example: "That's one of her stop words; it always keeps its meaning.").
-  - `settings:vocabulary-forget` takes `{ id }`, removes the entry at once, and returns the settings view.
+  - `settings:vocabulary-add` takes `{ term, heardAs, sayAs? }` and calls `addVocabularyEntry` (embedded) or the daemon's `vocabulary.add` (attached), which trims, runs every save guard, stamps `id`, `addedBy` and `addedAt`, and writes config. It returns the settings view. A refusal throws its reason, which the page shows inline, the way `settings:save` refusals are shown today (for example: "That's one of her stop words; it always keeps its meaning.").
+  - `settings:vocabulary-forget` takes `{ id }`, removes the entry at once through `forgetVocabularyEntry` (embedded) or `vocabulary.forget` (attached), and returns the settings view.
   - `settings:say-word` takes `{ id }` and asks voice control to say that entry: a new `VoiceController.sayWord(shown, voiceText)` makes the clip with her current voice engine (`voiceBackend().synthesize`), notes both texts as her line in the two echo references for the clip's length, and returns it as a WAV data address that the page plays. It answers `null` when no voice is loaded, and the page says so. (`settings:preview-voice` cannot be reused: it returns a bundled sample file for a voice name and makes nothing.) Nothing in voice cloning is touched.
   - The echo note matters: the page plays the clip through the same speakers the mic hears, so without it his always-listening mic could hear "N S L" and pass it on as his words.
 - The settings view gains a read-only `vocabulary` list.
@@ -209,7 +225,17 @@ Words she knows
 - **Say-as:**
   - it reaches the synthesizer, and not subtitles, the reply, the read-back or the `audio` event's text;
   - a respelled sentence on a streaming engine goes through `synthesize` whole; an untouched one still streams.
-- **Save guards:** each refusal (including chains and a name inside a form), the limits, and a call from a window other than settings.
+- **Save guards:** each refusal (including chains, a name inside a form, and a web address as term or say-as), the limits, and a call from a window other than settings.
+- **Who can change the table (G39):**
+  - `config.set` at `voice.vocabulary` and under it is refused, and so is `setAtPath` in core;
+  - `config.set voice` and `config.patch { voice }` carrying a different list keep the stored one;
+  - `settings:save` of another voice setting, and any `update` of `voice`, keep the list;
+  - the attached desktop's remote-backed update keeps it;
+  - `vocabulary.add` / `vocabulary.forget` run the guards and stamps in the daemon.
+- **Nothing leaves (G39):** the support bundle holds none of an entry's text, and the trace view `forShow` (served to the phone) holds no `heardRaw`.
+- **Addresses (G39):** an entry with a URL term, written past the guard, is not applied, so the address never reaches his words or `learnAddress`.
+- **Corrected but not hers (G39):** corrected words that match none of her lines, in either form, still reach the brain.
+- **Over a read-out with a term (G39, optional from 3a98d3):** her read-out holds a term; a one-word echo heard as its heard-as form during it is flagged `overReadOut`, is not corrected, and vouches nothing.
 - **Listen:** `sayWord` notes both texts in the echo references before it returns the clip, and returns `null` with no voice loaded.
 - **Settings page:** add, Listen and Forget, through the page.
 
@@ -221,8 +247,11 @@ Words she knows
 - **D-4, over-read-out words are not corrected.** They may be her own read-out of outside text (3a98d3: outside text is never corrected).
 - **D-5, the save guard on command phrases and names.** This goes beyond (ii)'s structural guarantee, so the page never lets him believe an entry changed a command.
 - **D-6, a respelled sentence is made whole (builder check).** Streaming engines split a sentence into pieces whose text the engine chooses. Mapping those pieces back to display text is fragile, and getting it wrong would show say-as text on screen (against (vi)) or break the echo references. **Cost:** on a streaming engine, a sentence holding a respelled term starts a little later, because it is made whole before it plays. Untouched sentences are unaffected.
-- **D-7, its own settings calls, not the settings patch (builder check).** A whole-list replace through `settings:save` would let a patch skip the guards and the main-side stamps. Separate calls follow the project-watch list, which has its own select and forget calls. **Cost if wrong:** two small handlers to fold into the patch later.
+- **D-7, its own settings calls, not the settings patch (builder check).** A whole-list replace through `settings:save` would let a patch skip the guards and the stamps. Separate calls follow the project-watch list, which has its own select and forget calls. **Cost if wrong:** two small handlers to fold into the patch later.
 - **D-8, no chains (builder check).** Step 1 corrects the raw text for the echo checks; step 3 corrects `said`, which can differ by the wake name. Refusing chains makes both corrections act the same way on the same words.
+
+- **D-9, config writes keep the table (G39, 5f0faf).** The rule is in `ConfigStore`, so every path through it is covered, embedded and attached. **Cost:** a tool that writes `voice` whole cannot set the list (by design).
+- **D-10, no web addresses (G39, 3a98d3).** Refusing addresses at save, and skipping them at match, keeps condition (iv) without touching the brain's turn intake. **Cost:** he cannot teach her to hear a spoken name as a link; that would be a later, asked-for feature.
 
 ## Left to the builder
 

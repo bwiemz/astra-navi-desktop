@@ -4,13 +4,13 @@
 
 **Goal:** He teaches her words in settings: his misheard spoken words are corrected to the term before her brain and window see them, and her voice says the term his way, with every command gate, echo check and permission left on the raw words.
 
-**Architecture:** A pure matching module (`src/core/vocabulary.ts`) and a save-guard module (`src/core/vocabularyGuards.ts`) feed three users: voiceControl (correction after the raw gates, echo checks on both forms), the Speaker (say-as on the synthesizer text only) and a new settings handler module (add, forget, Listen). The table is the sealed config field `voice.vocabulary`. `heardRaw` rides beside the corrected words to the brain and the turn trace, embedded and attached.
+**Architecture:** A pure matching module (`src/core/vocabulary.ts`) and a save-guard module (`src/core/vocabularyGuards.ts`) feed three users: voiceControl (correction after the raw gates, echo checks on both forms), the Speaker (say-as on the synthesizer text only) and a new settings handler module (add, forget, Listen). The table is the sealed config field `voice.vocabulary`, which only two core functions may change: `ConfigStore` keeps it through every other write (G39). `heardRaw` rides beside the corrected words to the brain and the turn trace, embedded and attached.
 
 **Tech Stack:** TypeScript (strict), zod, Electron IPC, Vitest, `Intl.Segmenter`.
 
-**Spec:** `docs/superpowers/specs/2026-12-15-personal-vocabulary-design.md` (commits 58f3d00a, efd42400). Read it first; it is the authority. Where this plan and the spec differ, the spec wins.
+**Spec:** `docs/superpowers/specs/2026-12-15-personal-vocabulary-design.md` (G39 votes folded in). Read it first; it is the authority. Where this plan and the spec differ, the spec wins.
 
-**Branch:** `feat/personal-vocabulary` from `origin/next`, in its own worktree. One PR into `next`. Build only after the group's vote on G39.
+**Branch:** `feat/personal-vocabulary`, started from `docs/personal-vocabulary` (origin/next d5027560 plus the spec and plan), in its own worktree. One PR into `next`, carrying the spec and plan. Voted in G39 by 5f0faf and 3a98d3, with their additions folded in.
 
 ## Global Constraints
 
@@ -19,7 +19,10 @@
 - No correction over a read-out (`overReadOut`), and never of screen, page, clipboard or read-out text (D-4, 3a98d3).
 - `heardRaw` is never put in her prompt.
 - Limits: term 1-40 chars, 1-5 heard-as forms of 1-40 chars, sayAs 1-60 chars (all after trim), at most 200 entries, no control characters or line breaks in any field.
-- Entries are only added by `settings:vocabulary-add` from the settings window; `id`, `addedBy: "settings"` and `addedAt` are stamped in main.
+- Entries are only added through `addVocabularyEntry` (core), reached from `settings:vocabulary-add` (embedded) or the daemon's `vocabulary.add` (attached); it stamps `id`, `addedBy: "settings"` and `addedAt`.
+- No other config write changes `voice.vocabulary`: `ConfigStore.update` keeps the stored list and `setAtPath` refuses the path (G39).
+- A web address is never a term or say-as, and `correctTranscript` skips an entry whose term holds `://` (G39).
+- `src/daemon/runtime.ts` is at 5,493 of 5,500 lines: the daemon calls go in `src/daemon/handlers/configRecoveryHandlers.ts`.
 - Do not touch `voiceCloneStudio.ts`, `voiceStudioPack.ts`, `setReferenceClip`, anything under `plugins/`, or `src/daemon/runtime.ts`.
 - `src/main/settingsIpc.ts` is at 2,751 of its 2,800-line ceiling: new handlers go in `src/main/settingsHandlers/vocabularyIpc.ts`, and settingsIpc.ts gains only the register call and deps.
 - Prettier only on your own lines (never `--write` a whole existing file; new files are fine).
@@ -30,7 +33,7 @@
 1. **A heard-as form with regex characters** ("c++", "node.js", "a+b") must match literally and only as a whole word. Test in Task 1.
 2. **Recognizer punctuation and case** ("En es el." , "EN ES EL, right?") corrects to "NSL." / "NSL, right?", keeping the punctuation; "en-es-el" (hyphens) does not match a space-separated form. Test in Task 1.
 3. **A bad stored vocabulary** (hand-edited, an entry missing `heardAs`, 300 entries) drops only the bad entries and the overflow; every other setting loads. Test in Task 2.
-4. **Translation changes the term** (dual language, the term is translated away): say-as simply does not apply and the sentence still streams. Test in Task 5.
+4. **Translation changes the term** (dual language, the term is translated away): say-as simply does not apply and the sentence still streams. Test in Task 6.
 5. **A form repeated or adjacent** ("en es el en es el") gives "NSL NSL", with no overlap and no second pass. Test in Task 1.
 
 ---
@@ -63,6 +66,7 @@
   - JA: entry heardAs `["東京"]` term `"トウキョウ"`: `"東京に行く"` → `"トウキョウに行く"`; `"東京都に行く"` unchanged
   - ZH: entry heardAs `["北京"]` term `"Beijing"`, language `"zh"`: `"我去北京"` → `"我去Beijing"`; `"北京大学"`: unchanged when the segmenter puts `北京大学` in one segment (assert whatever `Intl.Segmenter("zh")` gives for the boundary, built in the test, so the test pins the rule, not the dictionary)
   - no change: `{ text: same, changed: false, hits: [] }`
+  - an entry `{ term: "https://intranet.example/x", heardAs: ["the intranet page"] }` is skipped: `"open the intranet page"` unchanged (G39)
   - `sayAsFor("NSL is green", [nsl])` → `"N S L is green"`; `sayAsFor("NSLX is green", [nsl])` unchanged; an entry without `sayAs` leaves its term alone
   - `VocabularyEntrySchema` rejects: a 41-char term, 6 heard-as forms, a 61-char sayAs, a field with `"\n"`, an empty heard-as list
 
@@ -97,7 +101,8 @@
   - heard-as `"stop"` → exactly `"That's one of her stop words; it always keeps its meaning."`;
   - a form that is a speech phrase (`"stop reading"`); a form that `parseFastVoiceCommand` parses (`"open firefox"`);
   - a term or form holding her name as a whole word (`"hey astra"` with `herName: "Astra"`), and one of `otherNames`;
-  - a 201st entry; a field over its limit.
+  - a 201st entry; a field over its limit;
+  - a web address: term `"https://intranet.example/x"`, term `"ftp://x"`, sayAs `"see http://x"` (G39).
 
   It asserts `null` for `{ term: "NSL", heardAs: ["en es el"], sayAs: "N S L" }` and for `"en es el stop"` (a phrase only containing a stop word).
 
@@ -113,7 +118,54 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(voice): refuse vocabulary that could look like a command, a name or a chain (D1)"`
 
-### Task 3: Correction in voiceControl
+### Task 3: Who can change the table (G39)
+
+**Files:**
+
+- Modify: `src/core/config.ts`: `ConfigStore.update` (~1732), `ConfigStore.setAtPath` (~1710), new `ConfigStore.setVocabulary(entries: readonly VocabularyEntry[]): Promise<void>` (also on the `ConfigStore`-like interface at ~1357 if the remote-backed copy implements it)
+- Create: `src/core/vocabularyBook.ts`
+- Modify: `src/daemon/handlers/configRecoveryHandlers.ts`: `vocabulary.add`, `vocabulary.forget` in `buildRpcHandlers` (~302)
+- Test: `tests/vocabularyBook.test.ts`, `tests/vocabularyDaemon.test.ts` (patterns: `tests/configSealedStorage.test.ts`; `tests/desktopDaemonAttach.test.ts` for `config.set`/`config.patch`)
+
+**Interfaces:**
+
+- Consumes: `vocabularyRefusal`, `VocabularyCandidate` (Task 2).
+- Produces:
+  - `addVocabularyEntry(store: ConfigStore, candidate: VocabularyCandidate, names: { herName: string; otherNames: readonly string[] }, now?: () => Date): Promise<VocabularyEntry>`: throws the refusal reason, writes nothing on refusal.
+  - `forgetVocabularyEntry(store: ConfigStore, id: string): Promise<boolean>`.
+  - daemon calls `vocabulary.add` (params `{ term, heardAs, sayAs? }`, returns the entry) and `vocabulary.forget` (params `{ id }`, returns `{ forgotten: boolean }`); both broadcast `config:changed` with `{ keys: ["voice"] }`, as `config.patch` does (~367).
+
+- [ ] **Step 1: Write the failing tests.**
+  - `vocabularyBook`:
+    - add stamps a uuid `id`, `addedBy: "settings"` and the given time, and ignores those fields if the candidate carries them;
+    - a refused candidate throws the reason and leaves the list as it was;
+    - forget removes by id and returns `true`; an unknown id returns `false`.
+  - `ConfigStore`:
+    - `setAtPath("voice.vocabulary", [])` and `setAtPath("voice.vocabulary.0.term", "x")` throw exactly `"The words she knows are changed only from Settings."`;
+    - `setAtPath("voice", { ...voice, vocabulary: [forged] })` keeps the stored list;
+    - `update({ voice: { ...voice, speed: 1.2, vocabulary: [] } })` keeps the stored list and sets `speed`;
+    - with a remote backing, `update({ voice })` sends a patch whose `voice.vocabulary` is the stored list, not the given one.
+  - Daemon (`vocabularyDaemon`):
+    - `config.set` with path `voice.vocabulary` is refused;
+    - `config.patch { voice: { ...voice, vocabulary: [forged] } }` keeps the stored list;
+    - `vocabulary.add` with `heardAs: ["stop"]` throws the stop-word reason;
+    - `vocabulary.add` with `nsl` returns a stamped entry and broadcasts `config:changed`;
+    - `vocabulary.forget` removes it.
+  - `settings:save` with only `speed` keeps the list (in `tests/vocabularyBook.test.ts`, through `applySettings` if it is reachable, else through `ConfigStore.update` with the same patch it builds; say which in the report).
+
+- [ ] **Step 2: Run them to see them fail.** `npx vitest run tests/vocabularyBook.test.ts tests/vocabularyDaemon.test.ts`. Expected: FAIL.
+
+- [ ] **Step 3: Implement.**
+  - In `update`, when `patch.voice` is present, replace its `vocabulary` with `this.current.voice.vocabulary` before anything else (embedded and remote-backed alike).
+  - `setVocabulary` writes through the same internal path with the given list, and is the only way past that rule.
+  - `setAtPath` refuses the path prefix before parsing.
+  - The daemon calls take her name from `config.value.character.displayName` and `config.value.voice.otherNames`.
+
+- [ ] **Step 4: Run them to see them pass,** plus `npx vitest run tests/desktopDaemonAttach.test.ts tests/configSealed*.test.ts tests/p3ArchitectureBoundaries.test.ts`. Expected: PASS, and `wc -l src/daemon/runtime.ts` unchanged.
+
+- [ ] **Step 5: Commit.** `git commit -m "feat(config): only his settings change the words she knows, on every config path (D1, G39)"`
+
+### Task 4: Correction in voiceControl
 
 **Files:**
 
@@ -126,10 +178,10 @@
 
 **Interfaces:**
 
-- Consumes: `correctTranscript` (Task 1); `config.value.voice.vocabulary` (Task 2).
+- Consumes: `correctTranscript` (Task 1); `config.value.voice.vocabulary` (Task 2); `ConfigStore.setVocabulary` (Task 3).
 - Produces: `spokenOpts.heardRaw?: string`; `onOmniAudioDispatch({ …, heardRaw?: string })`; `VoiceEvent` `{ type: "heard"; text; raw?: string }`.
 
-- [ ] **Step 1: Write the failing tests.** Store `nsl` (Task 1) in config with `config.update` (tests may write config directly; the guards are the settings call's job). Then:
+- [ ] **Step 1: Write the failing tests.** Store `nsl` (Task 1) with `config.setVocabulary([nsl])` (Task 3; tests may write past the guards, which are the add call's job). Then:
   - utterance `"what's open on en es el"` → brain gets `"what's open on NSL"` with `opts.heardRaw === "what's open on en es el"`; a `heard` event `{ text: "what's open on NSL", raw: "what's open on en es el" }`;
   - no entry hit → no `heardRaw`, no `raw`;
   - gates on raw, both directions: with an entry `{ term: "hello", heardAs: ["stop"] }` written past the guard, `"stop"` still stops her (the same assertion `tests/lexicalEchoVoiceControl.test.ts` uses for a stop); with `{ term: "stop", heardAs: ["en es el"] }`, `"en es el"` reaches the brain as `"stop"` and does not stop her;
@@ -138,6 +190,9 @@
   - page: a `heard` event `{ text: "open on NSL", raw: "open on en es el" }` shows "open on NSL" and a muted `heard as "open on en es el"`; a `raw` of `"<b>x</b>"` shows as text; no `raw`, no note.
   - over a read-out (`selfEcho` noting an `outsideText` chunk, as `tests/readOutEchoVoiceControl.test.ts` does), `"en es el"` is sent uncorrected and without `heardRaw`;
   - echo on the corrected form: note her chunk `"NSL is green"` as played; the mic's `"en es el is green"` inside the echo window is dropped (brain not called). Without the entry it reaches the brain (control).
+  - corrected but not hers (G39, 5f0faf (c)): her played chunk `"the build is green"`; the mic's `"what's open on en es el"` inside the echo window reaches the brain as `"what's open on NSL"`;
+  - an address entry written past the guard (`term: "https://intranet.example/x"`, `heardAs: ["the intranet page"]`): `"open the intranet page"` reaches the brain unchanged, with no `heardRaw` (G39, 3a98d3);
+  - over a read-out with a term (G39, 3a98d3, optional): her `outsideText` chunk `"NSL is green"` playing; the mic's `"en es el"` during it is sent with `overReadOut: true`, uncorrected, no `heardRaw`;
   - Ruling (plan): the Omni dispatch's `heardRaw` is covered by its argument type, not a unit test. No test on `next` stands up the opt-in Omni ear, and building one is outside D1. If a cheap way appears while implementing, add the test.
 
 - [ ] **Step 2: Run them to see them fail.** `npx vitest run tests/vocabularyVoiceControl.test.ts`. Expected: FAIL on the corrected text and `heardRaw`.
@@ -148,7 +203,7 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(voice): correct his words to the terms he taught, after every raw gate (D1)"`
 
-### Task 4: `heardRaw` to the brain, the daemon and the trace
+### Task 5: `heardRaw` to the brain, the daemon and the trace
 
 **Files:**
 
@@ -161,12 +216,13 @@
 
 **Interfaces:**
 
-- Consumes: `spokenOpts.heardRaw` (Task 3).
+- Consumes: `spokenOpts.heardRaw` (Task 4).
 - Produces: `TurnTrace.heardRaw?: string`, stored through `withoutSecrets`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `brain.send("what's open on NSL", { spoken: true, heardRaw: "what's open on en es el" })`: the turn's trace has `said: "what's open on NSL"` and `heardRaw: "what's open on en es el"`, and the prompt the engine received contains `"NSL"` and does not contain `"en es el"`.
   - chatHoldHandlers: `chat.send` with `heardRaw` reaches `brain.send` options; a non-string `heardRaw` or one over 4,000 chars is dropped; the held-turn path keeps it.
+  - `forShow([traceWithHeardRaw])` holds no `heardRaw` key and no raw text (G39, 5f0faf (b): the station serves `forShow` for phone turns);
   - `tests/readOutEchoDaemon.test.ts` pattern, in `tests/vocabularyBrain.test.ts`: `client.sendChat({ text: "open on NSL", spoken: true, heardRaw: "open on en es el" })` puts `heardRaw` in the payload; without it, no key.
 
 - [ ] **Step 2: Run them to see them fail.** `npx vitest run tests/vocabularyBrain.test.ts tests/chatHoldHandlers.test.ts`. Expected: FAIL.
@@ -177,7 +233,7 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(voice): keep his raw words beside the corrected ones in the record, not in her prompt (D1)"`
 
-### Task 5: Say-as in the Speaker
+### Task 6: Say-as in the Speaker
 
 **Files:**
 
@@ -210,7 +266,7 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(voice): say his words his way, on the voice only (D1)"`
 
-### Task 6: Settings calls and Listen
+### Task 7: Settings calls and Listen
 
 **Files:**
 
@@ -218,23 +274,26 @@
 - Modify: `src/main/settingsIpc.ts`: register it beside `registerVoiceHardwareIpc` (~2430); `SettingsIpcDeps` gains `sayWord(shown: string, voiceText: string): Promise<string | null>`; `settingsView()` gains `vocabulary` (stay under 2,800 lines)
 - Modify: `src/main/voiceControl.ts`: `VoiceController.sayWord(shown: string, voiceText: string): Promise<string | null>`
 - Modify: `src/main/index.ts`: wire `sayWord: (shown, voiceText) => voice.sayWord(shown, voiceText)` where `designedVoices` is wired (~2199)
+- Test also: `tests/p3SupportBundleParity.test.ts` pattern for the bundle check, in `tests/vocabularyIpc.test.ts`
 - Modify: `src/shared/settings.ts`: `SettingsView.vocabulary: VocabularyEntry[]`; the settings API gains `addVocabulary(c: VocabularyCandidate): Promise<SettingsView>`, `forgetVocabulary(id: string): Promise<SettingsView>`, `sayVocabulary(id: string): Promise<string | null>`
 - Modify: `src/preload/settings.ts` (beside `previewVoice` ~284)
 - Test: `tests/vocabularyIpc.test.ts` (pattern: `tests/settingsIpcHandlers.test.ts`), add to `tests/vocabularyVoiceControl.test.ts`
 
 **Interfaces:**
 
-- Consumes: `vocabularyRefusal`, `VocabularyCandidate` (Task 2); `sayAsFor` is not needed here (Listen speaks `entry.sayAs ?? entry.term`).
+- Consumes: `VocabularyCandidate` (Task 2); `addVocabularyEntry`, `forgetVocabularyEntry` and the daemon calls `vocabulary.add` / `vocabulary.forget` (Task 3); `deps.attachedClient?.()` (settingsIpc.ts ~370, a generic `call`). Listen speaks `entry.sayAs ?? entry.term`.
 - Produces: channels `settings:vocabulary-add`, `settings:vocabulary-forget`, `settings:say-word`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `vocabularyIpc`:
-    - add stamps `id` (uuid), `addedBy: "settings"` and an ISO `addedAt`, ignores any of those fields the caller sends, and returns the view holding the entry;
+    - embedded, add runs `addVocabularyEntry` (the entry comes back stamped) and returns the view holding it;
+    - attached (a fake `attachedClient` recording `call`), add calls `call("vocabulary.add", { term, heardAs, sayAs })` and forget `call("vocabulary.forget", { id })`, and neither writes the desktop's config itself;
     - a refused candidate throws the guard's reason and writes nothing;
     - forget removes by id; an unknown id leaves config as it was;
     - each call from a non-settings window throws;
     - add and forget while data is locked throw `SETTINGS_LOCKED_NOTHING_SAVED`;
-    - say-word with an unknown id returns `null`; with a known id it calls `deps.sayWord("NSL", "N S L")`.
+    - say-word with an unknown id returns `null`; with a known id it calls `deps.sayWord("NSL", "N S L")`;
+    - the support bundle built from a config holding `{ term: "QZXTERM", heardAs: ["qzx heard"], sayAs: "QZX SAY" }` contains none of those three strings (G39, 5f0faf (b)).
   - voiceControl `sayWord`:
     - with the fake backend, it returns a string starting `data:audio/wav;base64,`;
     - right after, the mic's `"en es el is green"` and `"N S L"` inside the clip's length count as her echo;
@@ -248,7 +307,7 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(settings): add, forget and hear the words she knows (D1)"`
 
-### Task 7: The settings page
+### Task 8: The settings page
 
 **Files:**
 
@@ -258,7 +317,7 @@
 
 **Interfaces:**
 
-- Consumes: `SettingsView.vocabulary` and the three API calls (Task 6).
+- Consumes: `SettingsView.vocabulary` and the three API calls (Task 7).
 
 - [ ] **Step 1: Write the failing tests.**
   - a view with `nsl` shows a row with "NSL", "heard as: en es el", "say: N S L" and "You set this";
@@ -276,7 +335,7 @@
 
 - [ ] **Step 5: Commit.** `git commit -m "feat(settings): the Words she knows section (D1)"`
 
-### Task 8: The eval case, counts and the full check
+### Task 9: The eval case, counts and the full check
 
 **Files:**
 
