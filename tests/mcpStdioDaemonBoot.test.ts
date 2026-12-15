@@ -21,6 +21,12 @@ const LOOP_BLOCK_MS = 250;
  * (the boot reports of #246 and #248), and start finished a few seconds later.
  */
 const GUARD_FREE_MS = 15_000;
+/**
+ * The guard also runs out after this long by the clock, whatever the loop did: on a runner so
+ * starved that free time barely builds, a boot that is also hung still prints its report before
+ * the test's own 90 s limit (50 s, plus the 20 s the report waits for start, plus the stop).
+ */
+const GUARD_WALL_MS = 50_000;
 
 type SyncSpawn = "execFileSync" | "spawnSync" | "execSync";
 const SYNC_SPAWNS: readonly SyncSpawn[] = ["execFileSync", "spawnSync", "execSync"];
@@ -40,8 +46,8 @@ function watchBoot(): {
   now: () => number;
   /** Time the event loop has been free since the boot began: wall time less its blocks. */
   freeMs: () => number;
-  /** Resolves once the loop has been free for `ms` in all. */
-  untilFree: (ms: number) => Promise<"hung">;
+  /** Resolves once the loop has been free for `freeMs` in all, or `wallMs` has passed by the clock. */
+  untilFree: (freeMs: number, wallMs: number) => Promise<"hung">;
   report: (moments: Record<string, string>) => string;
   end: () => void;
 } {
@@ -95,7 +101,7 @@ function watchBoot(): {
 
   const blocks: { at: number; ms: number }[] = [];
   let free = 0;
-  let waiting: { ms: number; resolve: (hung: "hung") => void } | null = null;
+  let waiting: { freeMs: number; wallMs: number; resolve: (hung: "hung") => void } | null = null;
   let lastLook = performance.now();
   const look = setInterval(() => {
     const at = performance.now();
@@ -105,7 +111,7 @@ function watchBoot(): {
     // Only a tick's worth counts as free: anything later than that, the loop was held.
     free += Math.min(since, LOOP_TICK_MS);
     lastLook = at;
-    if (waiting && free >= waiting.ms) {
+    if (waiting && (free >= waiting.freeMs || at - startedAt >= waiting.wallMs)) {
       waiting.resolve("hung");
       waiting = null;
     }
@@ -115,9 +121,9 @@ function watchBoot(): {
   return {
     now,
     freeMs: () => Math.round(free),
-    untilFree: (ms) =>
+    untilFree: (freeMs, wallMs) =>
       new Promise<"hung">((resolve) => {
-        waiting = { ms, resolve };
+        waiting = { freeMs, wallMs, resolve };
       }),
     report: (moments) =>
       [
@@ -188,8 +194,8 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
     // passed, and 4.4 s and 11.6 s on busy runners, where a 3 s guard ran out without any hang.
     // A 15 s wall-clock guard ran out too (run 49259001511, then #246 and #248): their boot
     // reports showed about 12.8 s of it was the event loop blocked by her own synchronous start
-    // work, not a wait. So the guard counts only time the loop was free (GUARD_FREE_MS), and when
-    // it runs out, what her boot was doing is printed.
+    // work, not a wait. So the guard counts only time the loop was free (GUARD_FREE_MS, capped by
+    // the clock at GUARD_WALL_MS), and when it runs out, what her boot was doing is printed.
     const watch = watchBoot();
     const moments: Record<string, string> = {};
     let booted: "booted" | "hung" | undefined;
@@ -197,7 +203,7 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
       const starting = daemon.start();
       booted = await Promise.race([
         starting.then(() => "booted" as const),
-        watch.untilFree(GUARD_FREE_MS),
+        watch.untilFree(GUARD_FREE_MS, GUARD_WALL_MS),
       ]);
       if (booted === "hung") {
         moments["guard ran out"] =
@@ -236,8 +242,8 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
         watch.end();
       }
     }
-    // 90 s on every platform: room for the guard (15 s of free loop, more by the clock when her
-    // start blocks it), the 20 s the report waits for start after it and a slow stop, so a real
-    // hang fails on the guard's message, not on this limit.
+    // 90 s on every platform: room for the guard (15 s of free loop, at most 50 s by the clock),
+    // the 20 s the report waits for start after it and a slow stop, so a real hang fails on the
+    // guard's message, not on this limit.
   }, 90_000);
 });
