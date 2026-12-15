@@ -1,0 +1,414 @@
+import type { ConfigStore } from "../../core/config.ts";
+import type { LocalEngine } from "../../core/engine.ts";
+import type {
+  TiledChangeOptions,
+  VideoFrameInput,
+  VisualRect,
+} from "../../core/multimodal.ts";
+import type { Reach } from "../../core/reach.ts";
+import { withoutSecrets } from "../../core/secrets.ts";
+import type { SharedAttention } from "../../core/sharedAttention.ts";
+import type {
+  CoWorkingExternalEvent,
+  CoWorkingObservation,
+  CoWorkingPermittedScope,
+  CoWorkingSessionController,
+  CoWorkingWindowMeta,
+  Sight,
+} from "../../core/sight.ts";
+import type { DaemonRpcHandler } from "../ipcServer.ts";
+
+const MAX_RPC_FRAME_PIXELS = 1920 * 1080;
+const MAX_RECENT_OBSERVATIONS = 20;
+
+export interface SightCoworkHandlerDeps {
+  config: ConfigStore;
+  getReach: () => Reach | null;
+  getEngine: () => LocalEngine | null;
+  getSharedAttention: () => SharedAttention | null;
+  isLocked: () => boolean;
+}
+
+function parseVisualRect(raw: unknown): VisualRect | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const x = typeof obj["x"] === "number" && Number.isFinite(obj["x"]) ? obj["x"] : Number.NaN;
+  const y = typeof obj["y"] === "number" && Number.isFinite(obj["y"]) ? obj["y"] : Number.NaN;
+  const width =
+    typeof obj["width"] === "number" && Number.isFinite(obj["width"]) ? obj["width"] : Number.NaN;
+  const height =
+    typeof obj["height"] === "number" && Number.isFinite(obj["height"])
+      ? obj["height"]
+      : Number.NaN;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const units =
+    obj["units"] === "normalized" || obj["units"] === "pixels" ? obj["units"] : undefined;
+  return { x, y, width, height, ...(units ? { units } : {}) };
+}
+
+function parseVisualRectList(raw: unknown): VisualRect[] {
+  if (!Array.isArray(raw)) return [];
+  const out: VisualRect[] = [];
+  for (const item of raw) {
+    const parsed = parseVisualRect(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+function parseStringList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .filter((item): item is string => typeof item === "string")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return out.length > 0 ? out : undefined;
+}
+
+function parseScope(raw: unknown): CoWorkingPermittedScope {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const apps = parseStringList(obj["apps"]);
+  const titleIncludes = parseStringList(obj["titleIncludes"]);
+  const ownApps = parseStringList(obj["ownApps"]);
+  const permittedRegion = parseVisualRect(obj["permittedRegion"]);
+  const excludeRects = parseVisualRectList(obj["excludeRects"]);
+  return {
+    ...(apps ? { apps } : {}),
+    ...(titleIncludes ? { titleIncludes } : {}),
+    ...(ownApps ? { ownApps } : {}),
+    ...(permittedRegion ? { permittedRegion } : {}),
+    ...(excludeRects.length > 0 ? { excludeRects } : {}),
+  };
+}
+
+function parseTiledOptions(
+  raw: unknown,
+): Omit<TiledChangeOptions, "excludeRects" | "permittedRegion"> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Omit<TiledChangeOptions, "excludeRects" | "permittedRegion"> = {};
+  if (typeof obj["tileWidth"] === "number" && Number.isFinite(obj["tileWidth"])) {
+    out.tileWidth = Math.max(1, Math.trunc(obj["tileWidth"]));
+  }
+  if (typeof obj["tileHeight"] === "number" && Number.isFinite(obj["tileHeight"])) {
+    out.tileHeight = Math.max(1, Math.trunc(obj["tileHeight"]));
+  }
+  if (typeof obj["tileCols"] === "number" && Number.isFinite(obj["tileCols"])) {
+    out.tileCols = Math.max(1, Math.trunc(obj["tileCols"]));
+  }
+  if (typeof obj["tileRows"] === "number" && Number.isFinite(obj["tileRows"])) {
+    out.tileRows = Math.max(1, Math.trunc(obj["tileRows"]));
+  }
+  if (
+    typeof obj["tileChangeThreshold"] === "number" &&
+    Number.isFinite(obj["tileChangeThreshold"])
+  ) {
+    out.tileChangeThreshold = Math.max(0, Math.min(1, obj["tileChangeThreshold"]));
+  }
+  if (typeof obj["minAdjacentTiles"] === "number" && Number.isFinite(obj["minAdjacentTiles"])) {
+    out.minAdjacentTiles = Math.max(1, Math.trunc(obj["minAdjacentTiles"]));
+  }
+  if (obj["connectivity"] === 4 || obj["connectivity"] === 8) {
+    out.connectivity = obj["connectivity"];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function decodeLuma(params: Record<string, unknown>, expectedLen: number): Uint8Array {
+  if (typeof params["lumaBase64"] === "string" && params["lumaBase64"].length > 0) {
+    const buf = Buffer.from(params["lumaBase64"], "base64");
+    if (buf.length !== expectedLen) {
+      throw new Error(
+        `Invalid lumaBase64 length: expected ${expectedLen} bytes, received ${buf.length}.`,
+      );
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  if (Array.isArray(params["luma"])) {
+    const arr = params["luma"];
+    if (arr.length !== expectedLen) {
+      throw new Error(`Invalid luma array length: expected ${expectedLen}, received ${arr.length}.`);
+    }
+    const out = new Uint8Array(expectedLen);
+    for (let i = 0; i < expectedLen; i += 1) {
+      const v = Number(arr[i]);
+      out[i] = Number.isFinite(v) ? Math.max(0, Math.min(255, Math.trunc(v))) : 0;
+    }
+    return out;
+  }
+  throw new Error('Frame input requires "lumaBase64" or numeric "luma" array.');
+}
+
+function sanitizeObservation(obs: CoWorkingObservation): CoWorkingObservation {
+  return {
+    ...obs,
+    text: withoutSecrets(obs.text),
+    title: withoutSecrets(obs.title),
+  };
+}
+
+/**
+ * Daemon RPC handlers for explicit foreground co-working sessions backed by `Sight`'s
+ * tiled visual change detector (`VideoBufferWatch` tiled mode) and `ResourceGovernor`.
+ *
+ * Strictly lazy: zero timers, zero captures, and zero allocations at daemon boot until
+ * `sight.cowork.start` is explicitly invoked.
+ */
+export function createSightCoworkHandlers(
+  deps: SightCoworkHandlerDeps,
+): Record<string, DaemonRpcHandler> {
+  const recentObservations: CoWorkingObservation[] = [];
+
+  const getSight = (): Sight | null => deps.getReach()?.handsServices.sight ?? null;
+
+  const assertUnlockedAndActive = (op: string): void => {
+    if (deps.config.value.handsOff === true) {
+      throw new Error(`Refused ${op}: "Hands off the controls" is enabled.`);
+    }
+    if (deps.isLocked()) {
+      throw new Error(`Refused ${op}: vault is locked.`);
+    }
+  };
+
+  const getCurrentWindowMeta = (): CoWorkingWindowMeta | null => {
+    const current = deps.getSharedAttention()?.getState().current;
+    if (!current) return null;
+    const rec = current as unknown as Record<string, unknown>;
+    return {
+      app: typeof rec["app"] === "string" ? rec["app"] : "",
+      title: typeof rec["title"] === "string" ? rec["title"] : "",
+    };
+  };
+
+  const ensureConfiguredController = (sight: Sight): CoWorkingSessionController => {
+    return sight.getCoWorkingController({
+      exclusionPolicy: () => deps.getEngine()?.getExclusionPolicy(),
+      antiCheatGuard: () => deps.getReach()?.handsServices.antiCheatGuard,
+      isHandsOff: () => deps.config.value.handsOff === true,
+      isLocked: () => deps.isLocked(),
+      skipApps: () => deps.config.value.sight.watchSkip,
+      getActiveWindowMeta: () => getCurrentWindowMeta(),
+      onObservation: (obs) => {
+        recentObservations.push(sanitizeObservation(obs));
+        if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
+          recentObservations.shift();
+        }
+      },
+    });
+  };
+
+  return {
+    "sight.cowork.start": async (params) => {
+      assertUnlockedAndActive("sight.cowork.start");
+      const sight = getSight();
+      if (!sight) {
+        throw new Error("Sight is not initialized on this daemon.");
+      }
+      recentObservations.length = 0;
+
+      const intervalMs =
+        typeof params["intervalMs"] === "number" && Number.isFinite(params["intervalMs"])
+          ? params["intervalMs"]
+          : undefined;
+      const maxFrames =
+        typeof params["maxFrames"] === "number" && Number.isFinite(params["maxFrames"])
+          ? params["maxFrames"]
+          : undefined;
+      const sessionId =
+        typeof params["sessionId"] === "string" && params["sessionId"].trim()
+          ? params["sessionId"].trim()
+          : undefined;
+      const scope = parseScope(params["scope"]);
+      const tiled = parseTiledOptions(params["tiled"]);
+      const targetPid =
+        typeof params["pid"] === "number" && Number.isInteger(params["pid"]) && params["pid"] > 0
+          ? params["pid"]
+          : null;
+
+      const status = sight.startCoWorkingSession(
+        {
+          ...(sessionId ? { sessionId } : {}),
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+          ...(maxFrames !== undefined ? { maxFrames } : {}),
+          scope,
+          ...(tiled ? { tiled } : {}),
+          readAccessibility: async ({ frame }) => {
+            const hands = deps.getReach()?.handsServices.hands;
+            if (!hands || !targetPid) return null;
+            const list = await hands
+              .controls({ pid: targetPid, title: frame.title, app: frame.app })
+              .catch(() => null);
+            if (!list) return null;
+            const summary = list.text.join("\n").trim();
+            if (!summary && list.controls.length === 0) return null;
+            return { text: summary, controls: list.controls, summary };
+          },
+        },
+        {
+          exclusionPolicy: () => deps.getEngine()?.getExclusionPolicy(),
+          antiCheatGuard: () => deps.getReach()?.handsServices.antiCheatGuard,
+          isHandsOff: () => deps.config.value.handsOff === true,
+          isLocked: () => deps.isLocked(),
+          skipApps: () => deps.config.value.sight.watchSkip,
+          getActiveWindowMeta: () => getCurrentWindowMeta(),
+          onObservation: (obs) => {
+            recentObservations.push(sanitizeObservation(obs));
+            if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
+              recentObservations.shift();
+            }
+          },
+        },
+      );
+
+      return {
+        ok: true,
+        status,
+        telemetry: sight.getCoWorkingTelemetry(),
+      };
+    },
+
+    "sight.cowork.stop": async (params) => {
+      const sight = getSight();
+      recentObservations.length = 0;
+      if (!sight) {
+        return { ok: true, telemetry: null };
+      }
+      const reason =
+        typeof params["reason"] === "string" && params["reason"].trim()
+          ? params["reason"].trim()
+          : "rpc-stop";
+      const telemetry = sight.stopCoWorkingSession(reason);
+      return {
+        ok: true,
+        status: sight.getCoWorkingStatus(),
+        telemetry,
+      };
+    },
+
+    "sight.cowork.status": async () => {
+      const sight = getSight();
+      if (!sight) {
+        return { available: false, status: null, telemetry: null, recentObservations: [] };
+      }
+      return {
+        available: true,
+        status: sight.getCoWorkingStatus(),
+        telemetry: sight.getCoWorkingTelemetry(),
+        recentObservations: [...recentObservations],
+      };
+    },
+
+    "sight.cowork.telemetry": async () => {
+      const sight = getSight();
+      return {
+        available: sight !== null,
+        telemetry: sight ? sight.getCoWorkingTelemetry() : null,
+      };
+    },
+
+    "sight.cowork.setExcludeRects": async (params) => {
+      assertUnlockedAndActive("sight.cowork.setExcludeRects");
+      const sight = getSight();
+      if (!sight) {
+        throw new Error("Sight is not initialized on this daemon.");
+      }
+      const rects = parseVisualRectList(params["excludeRects"]);
+      const controller = ensureConfiguredController(sight);
+      controller.setExcludeRects(rects);
+      return {
+        ok: true,
+        status: sight.getCoWorkingStatus(),
+      };
+    },
+
+    "sight.cowork.pushFrame": async (params) => {
+      assertUnlockedAndActive("sight.cowork.pushFrame");
+      const sight = getSight();
+      if (!sight) {
+        throw new Error("Sight is not initialized on this daemon.");
+      }
+      const width =
+        typeof params["width"] === "number" && Number.isFinite(params["width"])
+          ? Math.trunc(params["width"])
+          : 0;
+      const height =
+        typeof params["height"] === "number" && Number.isFinite(params["height"])
+          ? Math.trunc(params["height"])
+          : 0;
+      if (width <= 0 || height <= 0 || width * height > MAX_RPC_FRAME_PIXELS) {
+        throw new Error(
+          `Invalid frame dimensions ${width}x${height} (max ${MAX_RPC_FRAME_PIXELS} pixels).`,
+        );
+      }
+      const luma = decodeLuma(params, width * height);
+      const frame: VideoFrameInput = {
+        atMs:
+          typeof params["atMs"] === "number" && Number.isFinite(params["atMs"])
+            ? params["atMs"]
+            : Date.now(),
+        width,
+        height,
+        luma,
+        app: typeof params["app"] === "string" ? params["app"] : "",
+        title: typeof params["title"] === "string" ? params["title"] : "",
+        ...(params["isPrivate"] === true ? { isPrivate: true } : {}),
+      };
+      const controller = ensureConfiguredController(sight);
+      const outcome = await controller.evaluateFrame(frame);
+      // Zero transient RPC decode buffer immediately after evaluation.
+      luma.fill(0);
+      return {
+        ok: true,
+        outcome: {
+          ...outcome,
+          ...(outcome.observation
+            ? { observation: sanitizeObservation(outcome.observation) }
+            : {}),
+        },
+        telemetry: sight.getCoWorkingTelemetry(),
+      };
+    },
+
+    "sight.cowork.pushExternalEvent": async (params) => {
+      assertUnlockedAndActive("sight.cowork.pushExternalEvent");
+      const sight = getSight();
+      if (!sight) {
+        throw new Error("Sight is not initialized on this daemon.");
+      }
+      const kind =
+        params["kind"] === "build_log" ||
+        params["kind"] === "os_event" ||
+        params["kind"] === "app_event"
+          ? params["kind"]
+          : "app_event";
+      const source =
+        typeof params["source"] === "string" && params["source"].trim()
+          ? params["source"].trim()
+          : "external";
+      const summary = typeof params["summary"] === "string" ? params["summary"] : "";
+      const event: CoWorkingExternalEvent = {
+        kind,
+        source,
+        summary,
+        ...(typeof params["app"] === "string" ? { app: params["app"] } : {}),
+        ...(typeof params["title"] === "string" ? { title: params["title"] } : {}),
+        ...(typeof params["path"] === "string" ? { path: params["path"] } : {}),
+        ...(typeof params["url"] === "string" ? { url: params["url"] } : {}),
+        ...(typeof params["atMs"] === "number" && Number.isFinite(params["atMs"])
+          ? { atMs: params["atMs"] }
+          : {}),
+      };
+      const controller = ensureConfiguredController(sight);
+      const result = controller.pushExternalEvent(event);
+      return {
+        ok: result.accepted,
+        ...result,
+        ...(result.observation ? { observation: sanitizeObservation(result.observation) } : {}),
+        telemetry: sight.getCoWorkingTelemetry(),
+      };
+    },
+  };
+}

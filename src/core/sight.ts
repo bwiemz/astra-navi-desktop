@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type * as TransformersModule from "@huggingface/transformers";
 import type { RawImage } from "@huggingface/transformers";
+import { classifyProtectedGame, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
+import { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { loadFromVerifiedHub } from "./verifiedHub.ts";
 import { loadSharp } from "./lazySharp.ts";
 import type { Control } from "./hands.ts";
@@ -17,17 +19,34 @@ import {
   type MayDownloadHelper,
 } from "./helperModels.ts";
 import {
+  ESTIMATED_OCR_RAM_BYTES,
   FastOcr,
   findPhraseInBoxes,
+  type OcrBox,
   type OcrEngine,
   type TextSpot,
 } from "./ocr.ts";
 import {
+  DEFAULT_TILED_CHANGE_THRESHOLD,
+  DEFAULT_TILED_MIN_ADJACENT_TILES,
+  DEFAULT_TILED_TILE_HEIGHT,
+  DEFAULT_TILED_TILE_WIDTH,
+  resolveVisualRectToPixels,
   VideoBufferWatch,
+  type NormalizedRect,
+  type PixelRect,
+  type TiledChangeAnalysis,
+  type TiledChangeOptions,
   type VideoFrameInput,
   type VideoPushResult,
+  type VisualRect,
 } from "./multimodal.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import {
   DEFAULT_ONNX_IDLE_EVICT_MS,
   MIB,
@@ -388,10 +407,1116 @@ export function scaleHiDpiWindowCrop(
   };
 }
 
+export const DEFAULT_COWORK_INTERVAL_MS = 1500;
+export const MIN_COWORK_INTERVAL_MS = 250;
+const MAX_TELEMETRY_LATENCY_SAMPLES = 1000;
+const DEFAULT_OWN_APPS: readonly string[] = [
+  "astra navi",
+  "astra-navi",
+  "astranavi",
+  "ai-chan",
+  "aichan",
+];
+
+export interface CoWorkingWindowMeta {
+  app: string;
+  title: string;
+  url?: string;
+  path?: string;
+  isPrivate?: boolean;
+}
+
+export interface CoWorkingPermittedScope {
+  /** Allowed app names (case-insensitive normalized match). Empty/omitted = any non-private, non-game app. */
+  apps?: readonly string[];
+  /** Optional allowed window title substrings (case-insensitive). */
+  titleIncludes?: readonly string[];
+  /** Optional permitted capture region in pixel or normalized coords; outside motion is ignored. */
+  permittedRegion?: VisualRect;
+  /** Astra overlay / avatar exclusion rectangles masked out before tile scoring. */
+  excludeRects?: readonly VisualRect[];
+  /** App names belonging to Astra itself (never trigger self-alerts). */
+  ownApps?: readonly string[];
+}
+
+export interface CoWorkingAccessibilityReadContext {
+  frame: VideoFrameInput;
+  changedRegion: PixelRect | null;
+  changedRegionNormalized: NormalizedRect | null;
+  tiled: TiledChangeAnalysis | null;
+  signal: AbortSignal;
+}
+
+export interface CoWorkingAccessibilityReadResult {
+  text?: string;
+  controls?: readonly Control[];
+  summary?: string;
+}
+
+export interface CoWorkingCroppedOcrContext {
+  frame: VideoFrameInput;
+  crop: PixelRect | null;
+  cropNormalized: NormalizedRect | null;
+  tiled: TiledChangeAnalysis | null;
+  signal: AbortSignal;
+}
+
+export interface CoWorkingCroppedOcrResult {
+  text: string;
+  engine?: OcrEngine;
+  ms?: number;
+}
+
+export interface CoWorkingExternalEvent {
+  kind: "build_log" | "os_event" | "app_event";
+  source: string;
+  summary: string;
+  app?: string;
+  title?: string;
+  path?: string;
+  url?: string;
+  atMs?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export type CoWorkingSuppressionReason =
+  | "session_inactive"
+  | "session_superseded"
+  | "hands_off"
+  | "vault_locked"
+  | "private_window"
+  | "protected_game_mode"
+  | "excluded_overlay"
+  | "outside_permitted_scope"
+  | "governor_denied";
+
+export type CoWorkingObservationKind =
+  | "accessibility_read"
+  | "cropped_ocr"
+  | "tiled_signal"
+  | "external_event";
+
+export interface CoWorkingObservation {
+  sessionId: string;
+  atMs: number;
+  followUpKind: CoWorkingObservationKind;
+  app: string;
+  title: string;
+  text: string;
+  controls?: readonly Control[];
+  changedRegion: PixelRect | null;
+  changedRegionNormalized: NormalizedRect | null;
+  changeScore: number;
+  reactionLatencyMs: number;
+  outsideText: true;
+  visualTaintTripped: boolean;
+  externalEvent?: CoWorkingExternalEvent;
+}
+
+export interface CoWorkingTelemetrySnapshot {
+  sessionActive: boolean;
+  sessionId: string | null;
+  startedAtMs: number | null;
+  elapsedMs: number;
+  intervalMs: number;
+  surfaceCaptureSuspendedForGame: boolean;
+  framesEvaluated: number;
+  visualChangesFlagged: number;
+  observationsEmitted: number;
+  reactionLatencyMs: number[];
+  medianReactionLatencyMs: number | null;
+  p95ReactionLatencyMs: number | null;
+  capturesSuppressedByPrivacy: number;
+  capturesSuppressedByGameMode: number;
+  lateResultsDiscarded: number;
+  excludedOverlayHits: number;
+  a11yFollowUps: number;
+  ocrFollowUps: number;
+  /** Enforced invariant: co-working tiled detection NEVER issues automatic VLM calls. */
+  vlmCallsIssued: 0;
+  externalEventsProcessed: number;
+  governorDenials: number;
+}
+
+export interface CoWorkingSessionStatus {
+  active: boolean;
+  sessionId: string | null;
+  startedAtMs: number | null;
+  intervalMs: number;
+  scope: CoWorkingPermittedScope;
+  surfaceCaptureSuspendedForGame: boolean;
+  bufferedFrames: number;
+  lastStopReason?: string;
+}
+
+export interface CoWorkingSampleOutcome {
+  captured: boolean;
+  changed: boolean;
+  suppressed: boolean;
+  suppressionReason?: CoWorkingSuppressionReason;
+  discardedMidFlight?: boolean;
+  emitted: boolean;
+  observation?: CoWorkingObservation;
+  tiled?: TiledChangeAnalysis;
+}
+
+export interface CoWorkingControllerOptions {
+  resourceGovernor?: ResourceGovernor;
+  exclusionPolicy?: ExclusionPolicy | (() => ExclusionPolicy | null | undefined);
+  antiCheatGuard?: AntiCheatBoundaryGuard | (() => AntiCheatBoundaryGuard | null | undefined);
+  isHandsOff?: () => boolean;
+  isLocked?: () => boolean;
+  isProtectedGameActive?: () => boolean;
+  skipApps?: () => readonly string[];
+  getActiveWindowMeta?: () => Promise<CoWorkingWindowMeta | null> | CoWorkingWindowMeta | null;
+  onVisualCapture?: (target: VisualCaptureTarget) => { tainted: boolean };
+  onObservation?: (observation: CoWorkingObservation) => void;
+  /** Injectable high-resolution clock in ms for deterministic reaction latency measurements. */
+  nowMs?: () => number;
+  /** Injectable wall clock in epoch ms for timestamps. */
+  epochMs?: () => number;
+}
+
+export interface CoWorkingSessionStartOptions {
+  /** Optional caller-supplied session identifier; randomly generated when omitted. */
+  sessionId?: string;
+  /** Sampling cadence in ms (default `1500`, minimum `250`). */
+  intervalMs?: number;
+  /** Permitted app/title/region scope plus Astra overlay/avatar `excludeRects`. */
+  scope?: CoWorkingPermittedScope;
+  /** Optional custom tiled change-detection tuning (defaults: `16x15` tiles, `>= 0.20`, `>= 2` adjacent). */
+  tiled?: Omit<TiledChangeOptions, "excludeRects" | "permittedRegion">;
+  /** Max RAM-only frames held in the rolling ring buffer (default `6`, min `2`). */
+  maxFrames?: number;
+  /** Optional periodic frame sampler. When omitted, frames are driven via `evaluateFrame()` / `sampleOnce()`. */
+  sampleFrame?: (signal: AbortSignal) => Promise<VideoFrameInput | null>;
+  /** Preferred event-first follow-up: fresh OS/app accessibility read when tiled change fires. */
+  readAccessibility?: (
+    ctx: CoWorkingAccessibilityReadContext,
+  ) => Promise<CoWorkingAccessibilityReadResult | null>;
+  /** Secondary follow-up: cropped OCR strictly over the changed region when a11y is unavailable/empty. */
+  readCroppedOcr?: (ctx: CoWorkingCroppedOcrContext) => Promise<CoWorkingCroppedOcrResult | null>;
+  /** Optional per-session observation callback (in addition to controller-level `onObservation`). */
+  onObservation?: (observation: CoWorkingObservation) => void;
+}
+
+function normalizeAppToken(name: string): string {
+  return name.trim().toLowerCase().replace(/\.exe$/i, "");
+}
+
+function appMatchesName(candidate: string, allowed: string): boolean {
+  const c = normalizeAppToken(candidate);
+  const a = normalizeAppToken(allowed);
+  if (!c || !a) return false;
+  if (c === a) return true;
+  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor").
+  const cTail = c.split(".").at(-1) ?? c;
+  const aTail = a.split(".").at(-1) ?? a;
+  return cTail === aTail;
+}
+
+export function computeLatencyPercentile(
+  samples: readonly number[],
+  percentile: number,
+): number | null {
+  if (samples.length === 0) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  if (percentile === 50) {
+    const mid = Math.floor(sorted.length / 2);
+    const val =
+      sorted.length % 2 === 1
+        ? (sorted[mid] ?? 0)
+        : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+    return Number(val.toFixed(3));
+  }
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1),
+  );
+  return Number((sorted[idx] ?? 0).toFixed(3));
+}
+
+/**
+ * Explicit foreground co-working session controller built on `VideoBufferWatch` (tiled mode)
+ * and gated by `ResourceGovernor`, `ExclusionPolicy`, Hands-Off, vault lock, and protected
+ * Game Mode.
+ *
+ * Hard invariants:
+ * - Zero background activity until `startSession()` is explicitly invoked; zero idle inference.
+ * - Non-overlapping sampler honoring `1,500 ms` default / `250 ms` minimum cadence.
+ * - RAM-only pixel buffers zeroed immediately on `stopSession()`, eviction, or privacy/game trigger.
+ * - Double privacy/safety gate: checks private windows, Hands-Off, vault lock, and protected
+ *   Game Mode BOTH before capture AND again right before emitting any async observation result.
+ * - Protected Game Mode completely suspends surface capture (`0` captures / `0` VLM calls) while
+ *   continuing to process permitted external event streams (e.g., build logs).
+ * - Prefers OS/accessibility reads first, then ResourceGovernor-gated cropped OCR; NEVER issues
+ *   automatic full-screen VLM calls (`vlmCallsIssued === 0`).
+ */
+export class CoWorkingSessionController {
+  private readonly resourceGovernor?: ResourceGovernor;
+  private readonly exclusionPolicySource?:
+    | ExclusionPolicy
+    | (() => ExclusionPolicy | null | undefined);
+  private fallbackExclusionPolicy: ExclusionPolicy | null = null;
+  private readonly antiCheatGuardSource?:
+    | AntiCheatBoundaryGuard
+    | (() => AntiCheatBoundaryGuard | null | undefined);
+  private readonly isHandsOffCb?: () => boolean;
+  private readonly isLockedCb?: () => boolean;
+  private readonly isProtectedGameCb?: () => boolean;
+  private readonly skipAppsCb?: () => readonly string[];
+  private readonly getActiveWindowMetaCb?: () =>
+    | Promise<CoWorkingWindowMeta | null>
+    | CoWorkingWindowMeta
+    | null;
+  private readonly onVisualCaptureCb?: (target: VisualCaptureTarget) => { tainted: boolean };
+  private readonly onObservationCb?: (observation: CoWorkingObservation) => void;
+  private readonly nowMs: () => number;
+  private readonly epochMs: () => number;
+
+  private active = false;
+  private sessionId: string | null = null;
+  private sessionGeneration = 0;
+  private startedAtMs: number | null = null;
+  private lastElapsedMs = 0;
+  private lastStopReason: string | null = null;
+  private intervalMs = DEFAULT_COWORK_INTERVAL_MS;
+  private scope: CoWorkingPermittedScope = {};
+  private videoBuffer: VideoBufferWatch | null = null;
+  private sampleFrameFn: ((signal: AbortSignal) => Promise<VideoFrameInput | null>) | null = null;
+  private readAccessibilityFn:
+    | ((ctx: CoWorkingAccessibilityReadContext) => Promise<CoWorkingAccessibilityReadResult | null>)
+    | null = null;
+  private readCroppedOcrFn:
+    | ((ctx: CoWorkingCroppedOcrContext) => Promise<CoWorkingCroppedOcrResult | null>)
+    | null = null;
+  private sessionOnObservationCb: ((observation: CoWorkingObservation) => void) | null = null;
+
+  private timer: NodeJS.Timeout | null = null;
+  private inFlight = false;
+  private activeAbort: AbortController | null = null;
+
+  // Live telemetry counters
+  private surfaceCaptureSuspendedForGame = false;
+  private framesEvaluated = 0;
+  private visualChangesFlagged = 0;
+  private observationsEmitted = 0;
+  private reactionLatencyMsSamples: number[] = [];
+  private capturesSuppressedByPrivacy = 0;
+  private capturesSuppressedByGameMode = 0;
+  private lateResultsDiscarded = 0;
+  private excludedOverlayHits = 0;
+  private a11yFollowUps = 0;
+  private ocrFollowUps = 0;
+  private externalEventsProcessed = 0;
+  private governorDenials = 0;
+
+  constructor(options: CoWorkingControllerOptions = {}) {
+    this.resourceGovernor = options.resourceGovernor;
+    this.exclusionPolicySource = options.exclusionPolicy;
+    this.antiCheatGuardSource = options.antiCheatGuard;
+    this.isHandsOffCb = options.isHandsOff;
+    this.isLockedCb = options.isLocked;
+    this.isProtectedGameCb = options.isProtectedGameActive;
+    this.skipAppsCb = options.skipApps;
+    this.getActiveWindowMetaCb = options.getActiveWindowMeta;
+    this.onVisualCaptureCb = options.onVisualCapture;
+    this.onObservationCb = options.onObservation;
+    this.nowMs = options.nowMs ?? (() => performance.now());
+    this.epochMs = options.epochMs ?? (() => Date.now());
+  }
+
+  private resolveExclusionPolicy(): ExclusionPolicy {
+    const provided =
+      typeof this.exclusionPolicySource === "function"
+        ? this.exclusionPolicySource()
+        : this.exclusionPolicySource;
+    if (provided) return provided;
+    this.fallbackExclusionPolicy ??= new ExclusionPolicy();
+    return this.fallbackExclusionPolicy;
+  }
+
+  private resolveAntiCheatGuard(): AntiCheatBoundaryGuard | null {
+    const guard =
+      typeof this.antiCheatGuardSource === "function"
+        ? this.antiCheatGuardSource()
+        : this.antiCheatGuardSource;
+    return guard ?? null;
+  }
+
+  private isHandsOff(): boolean {
+    return this.isHandsOffCb?.() === true;
+  }
+
+  private isLocked(): boolean {
+    return this.isLockedCb?.() === true;
+  }
+
+  private isProtectedGame(targetApp?: string): boolean {
+    if (this.isProtectedGameCb?.() === true) return true;
+    const guard = this.resolveAntiCheatGuard();
+    if (guard?.isVirtualHidLocked() === true) return true;
+    if (targetApp && classifyProtectedGame(targetApp).protected) return true;
+    return false;
+  }
+
+  private isWindowPrivate(meta: CoWorkingWindowMeta): boolean {
+    if (meta.isPrivate === true) return true;
+    if (isPrivateAppName(meta.app)) return true;
+    if (isPrivateWindowTitle(meta.title) || isBankingWindowTitle(meta.title)) return true;
+    const skipList = this.skipAppsCb?.() ?? [];
+    if (skipList.some((skip) => appMatchesName(meta.app, skip))) return true;
+    const policy = this.resolveExclusionPolicy();
+    return policy.isExcluded({
+      app: meta.app,
+      title: meta.title,
+      ...(meta.url ? { url: meta.url } : {}),
+      ...(meta.path ? { path: meta.path } : {}),
+    });
+  }
+
+  private isOwnApp(app: string): boolean {
+    const own = this.scope.ownApps && this.scope.ownApps.length > 0
+      ? this.scope.ownApps
+      : DEFAULT_OWN_APPS;
+    return own.some((name) => appMatchesName(app, name));
+  }
+
+  private isWindowInPermittedScope(meta: CoWorkingWindowMeta): boolean {
+    const allowedApps = this.scope.apps;
+    if (allowedApps && allowedApps.length > 0) {
+      if (!allowedApps.some((allowed) => appMatchesName(meta.app, allowed))) {
+        return false;
+      }
+    }
+    const titleIncludes = this.scope.titleIncludes;
+    if (titleIncludes && titleIncludes.length > 0) {
+      const lowerTitle = meta.title.toLowerCase();
+      if (!titleIncludes.some((sub) => sub.trim() && lowerTitle.includes(sub.trim().toLowerCase()))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private resetTelemetry(): void {
+    this.lastElapsedMs = 0;
+    this.surfaceCaptureSuspendedForGame = this.isProtectedGame();
+    this.framesEvaluated = 0;
+    this.visualChangesFlagged = 0;
+    this.observationsEmitted = 0;
+    this.reactionLatencyMsSamples = [];
+    this.capturesSuppressedByPrivacy = 0;
+    this.capturesSuppressedByGameMode = 0;
+    this.lateResultsDiscarded = 0;
+    this.excludedOverlayHits = 0;
+    this.a11yFollowUps = 0;
+    this.ocrFollowUps = 0;
+    this.externalEventsProcessed = 0;
+    this.governorDenials = 0;
+  }
+
+  private recordReactionLatency(latencyMs: number): void {
+    const clean = Math.max(0, Number(latencyMs.toFixed(3)));
+    this.reactionLatencyMsSamples.push(clean);
+    if (this.reactionLatencyMsSamples.length > MAX_TELEMETRY_LATENCY_SAMPLES) {
+      this.reactionLatencyMsSamples.shift();
+    }
+  }
+
+  private clearRamBuffers(): void {
+    this.videoBuffer?.clear();
+  }
+
+  /**
+   * Starts an explicit foreground co-working session with tiled visual change detection,
+   * permitted scope, Astra overlay exclusion rects, and non-overlapping sampling cadence.
+   */
+  startSession(options: CoWorkingSessionStartOptions = {}): CoWorkingSessionStatus {
+    this.stopSession("restart");
+
+    this.sessionGeneration += 1;
+    this.active = true;
+    this.lastStopReason = null;
+    this.sessionId = options.sessionId?.trim() || `cowork-${randomUUID()}`;
+    this.startedAtMs = this.epochMs();
+    const rawInterval = options.intervalMs ?? DEFAULT_COWORK_INTERVAL_MS;
+    this.intervalMs = Number.isFinite(rawInterval)
+      ? Math.max(MIN_COWORK_INTERVAL_MS, Math.trunc(rawInterval))
+      : DEFAULT_COWORK_INTERVAL_MS;
+
+    const scope: CoWorkingPermittedScope = {
+      ...(options.scope?.apps ? { apps: [...options.scope.apps] } : {}),
+      ...(options.scope?.titleIncludes ? { titleIncludes: [...options.scope.titleIncludes] } : {}),
+      ...(options.scope?.permittedRegion
+        ? { permittedRegion: { ...options.scope.permittedRegion } }
+        : {}),
+      ...(options.scope?.excludeRects
+        ? { excludeRects: options.scope.excludeRects.map((r) => ({ ...r })) }
+        : {}),
+      ...(options.scope?.ownApps ? { ownApps: [...options.scope.ownApps] } : {}),
+    };
+    this.scope = scope;
+    this.sampleFrameFn = options.sampleFrame ?? null;
+    this.readAccessibilityFn = options.readAccessibility ?? null;
+    this.readCroppedOcrFn = options.readCroppedOcr ?? null;
+    this.sessionOnObservationCb = options.onObservation ?? null;
+
+    this.videoBuffer = new VideoBufferWatch({
+      maxFrames: Math.max(2, Math.trunc(options.maxFrames ?? 6)),
+      mode: "tiled",
+      clearOnPrivate: true,
+      tiled: {
+        tileWidth: options.tiled?.tileWidth ?? DEFAULT_TILED_TILE_WIDTH,
+        tileHeight: options.tiled?.tileHeight ?? DEFAULT_TILED_TILE_HEIGHT,
+        ...(options.tiled?.tileCols !== undefined ? { tileCols: options.tiled.tileCols } : {}),
+        ...(options.tiled?.tileRows !== undefined ? { tileRows: options.tiled.tileRows } : {}),
+        tileChangeThreshold:
+          options.tiled?.tileChangeThreshold ?? DEFAULT_TILED_CHANGE_THRESHOLD,
+        minAdjacentTiles: options.tiled?.minAdjacentTiles ?? DEFAULT_TILED_MIN_ADJACENT_TILES,
+        connectivity: options.tiled?.connectivity ?? 4,
+        ...(scope.excludeRects ? { excludeRects: scope.excludeRects } : {}),
+        ...(scope.permittedRegion ? { permittedRegion: scope.permittedRegion } : {}),
+      },
+    });
+
+    this.resetTelemetry();
+    this.resourceGovernor?.admitCoWorkingTiledDetectorSentinel();
+
+    if (this.sampleFrameFn) {
+      this.timer = setInterval(() => {
+        if (this.inFlight || !this.active) return;
+        void this.sampleOnce();
+      }, this.intervalMs);
+      this.timer.unref();
+    }
+
+    return this.getStatus();
+  }
+
+  /**
+   * Stops the active foreground co-working session immediately, aborts any in-flight follow-up,
+   * zeroes and discards all RAM frame buffers, and returns the final telemetry snapshot.
+   */
+  stopSession(reason = "stopped"): CoWorkingTelemetrySnapshot {
+    this.lastStopReason = reason;
+    if (this.startedAtMs !== null) {
+      this.lastElapsedMs = Math.max(0, this.epochMs() - this.startedAtMs);
+    }
+    this.sessionGeneration += 1;
+    this.active = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+    this.inFlight = false;
+    this.clearRamBuffers();
+    this.sampleFrameFn = null;
+    this.readAccessibilityFn = null;
+    this.readCroppedOcrFn = null;
+    this.sessionOnObservationCb = null;
+    const snap = this.getTelemetry();
+    this.videoBuffer = null;
+    this.sessionId = null;
+    this.startedAtMs = null;
+    return snap;
+  }
+
+  /** Dynamically updates Astra overlay / avatar exclusion rects on the live tiled detector. */
+  setExcludeRects(excludeRects: readonly VisualRect[]): void {
+    const copied = excludeRects.map((r) => ({ ...r }));
+    this.scope = { ...this.scope, excludeRects: copied };
+    this.videoBuffer?.setExcludeRects(copied);
+  }
+
+  /** Dynamically updates the permitted region of interest on the live tiled detector. */
+  setPermittedRegion(permittedRegion: VisualRect | undefined): void {
+    this.scope = {
+      ...this.scope,
+      ...(permittedRegion ? { permittedRegion: { ...permittedRegion } } : {}),
+    };
+    if (!permittedRegion) {
+      delete this.scope.permittedRegion;
+    }
+    this.videoBuffer?.setPermittedRegion(permittedRegion ? { ...permittedRegion } : undefined);
+  }
+
+  /**
+   * Immediately purges & zeroes RAM frame buffers and aborts any in-flight follow-up when
+   * Hands-Off, vault lock, private window, or Game Mode activates asynchronously.
+   */
+  notifySafetyStateChanged(): void {
+    if (this.isHandsOff() || this.isLocked() || this.isProtectedGame()) {
+      this.clearRamBuffers();
+      if (this.activeAbort) {
+        this.activeAbort.abort();
+        this.activeAbort = null;
+      }
+      if (this.isProtectedGame()) {
+        this.surfaceCaptureSuspendedForGame = true;
+      }
+    } else {
+      this.surfaceCaptureSuspendedForGame = false;
+    }
+  }
+
+  getStatus(): CoWorkingSessionStatus {
+    return {
+      active: this.active,
+      sessionId: this.sessionId,
+      startedAtMs: this.startedAtMs,
+      intervalMs: this.intervalMs,
+      scope: {
+        ...(this.scope.apps ? { apps: [...this.scope.apps] } : {}),
+        ...(this.scope.titleIncludes ? { titleIncludes: [...this.scope.titleIncludes] } : {}),
+        ...(this.scope.permittedRegion
+          ? { permittedRegion: { ...this.scope.permittedRegion } }
+          : {}),
+        ...(this.scope.excludeRects
+          ? { excludeRects: this.scope.excludeRects.map((r) => ({ ...r })) }
+          : {}),
+        ...(this.scope.ownApps ? { ownApps: [...this.scope.ownApps] } : {}),
+      },
+      surfaceCaptureSuspendedForGame: this.surfaceCaptureSuspendedForGame || this.isProtectedGame(),
+      bufferedFrames: this.videoBuffer?.size ?? 0,
+      ...(this.lastStopReason && !this.active ? { lastStopReason: this.lastStopReason } : {}),
+    };
+  }
+
+  getTelemetry(): CoWorkingTelemetrySnapshot {
+    const elapsedMs =
+      this.active && this.startedAtMs !== null
+        ? Math.max(0, this.epochMs() - this.startedAtMs)
+        : this.lastElapsedMs;
+    return {
+      sessionActive: this.active,
+      sessionId: this.sessionId,
+      startedAtMs: this.startedAtMs,
+      elapsedMs,
+      intervalMs: this.intervalMs,
+      surfaceCaptureSuspendedForGame: this.surfaceCaptureSuspendedForGame || this.isProtectedGame(),
+      framesEvaluated: this.framesEvaluated,
+      visualChangesFlagged: this.visualChangesFlagged,
+      observationsEmitted: this.observationsEmitted,
+      reactionLatencyMs: [...this.reactionLatencyMsSamples],
+      medianReactionLatencyMs: computeLatencyPercentile(this.reactionLatencyMsSamples, 50),
+      p95ReactionLatencyMs: computeLatencyPercentile(this.reactionLatencyMsSamples, 95),
+      capturesSuppressedByPrivacy: this.capturesSuppressedByPrivacy,
+      capturesSuppressedByGameMode: this.capturesSuppressedByGameMode,
+      lateResultsDiscarded: this.lateResultsDiscarded,
+      excludedOverlayHits: this.excludedOverlayHits,
+      a11yFollowUps: this.a11yFollowUps,
+      ocrFollowUps: this.ocrFollowUps,
+      vlmCallsIssued: 0,
+      externalEventsProcessed: this.externalEventsProcessed,
+      governorDenials: this.governorDenials,
+    };
+  }
+
+  /**
+   * Executes one non-overlapping capture + tiled change evaluation cycle.
+   * Checks Gate 1 (Hands-Off, vault lock, protected Game Mode, active window privacy/scope)
+   * BEFORE calling `sampleFrame()` so `0` captures ever occur on private or game surfaces.
+   */
+  async sampleOnce(): Promise<CoWorkingSampleOutcome> {
+    if (!this.active || !this.videoBuffer) {
+      return {
+        captured: false,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "session_inactive",
+        emitted: false,
+      };
+    }
+    if (this.inFlight) {
+      return { captured: false, changed: false, suppressed: false, emitted: false };
+    }
+    this.inFlight = true;
+    const gen = this.sessionGeneration;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    try {
+      // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, and active window privacy BEFORE sampling.
+      const preGate = await this.checkGate(null);
+      if (!preGate.allowed) {
+        return {
+          captured: false,
+          changed: false,
+          suppressed: true,
+          suppressionReason: preGate.reason,
+          emitted: false,
+        };
+      }
+      if (!this.sampleFrameFn) {
+        return { captured: false, changed: false, suppressed: false, emitted: false };
+      }
+
+      const frame = await this.sampleFrameFn(abort.signal);
+      if (!frame) {
+        return { captured: false, changed: false, suppressed: false, emitted: false };
+      }
+      if (!this.active || gen !== this.sessionGeneration || abort.signal.aborted) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+        return {
+          captured: true,
+          changed: false,
+          suppressed: true,
+          suppressionReason: "session_superseded",
+          discardedMidFlight: true,
+          emitted: false,
+        };
+      }
+      return await this.evaluateFrameInternal(frame, gen, abort.signal);
+    } catch {
+      return { captured: false, changed: false, suppressed: false, emitted: false };
+    } finally {
+      if (this.activeAbort === abort) {
+        this.activeAbort = null;
+      }
+      this.inFlight = false;
+    }
+  }
+
+  /**
+   * Evaluates a single RAM-only grayscale frame directly against the active co-working session's
+   * double privacy/game gate, tiled detector, and ResourceGovernor-gated follow-up pipeline.
+   */
+  async evaluateFrame(frame: VideoFrameInput): Promise<CoWorkingSampleOutcome> {
+    if (!this.active || !this.videoBuffer) {
+      return {
+        captured: false,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "session_inactive",
+        emitted: false,
+      };
+    }
+    const gen = this.sessionGeneration;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    try {
+      return await this.evaluateFrameInternal(frame, gen, abort.signal);
+    } finally {
+      if (this.activeAbort === abort) {
+        this.activeAbort = null;
+      }
+    }
+  }
+
+  /**
+   * Ingests a permitted external event stream (such as Unreal/TypeScript build logs or OS/app
+   * events). Continues cleanly while protected Game Mode suspends surface capture (`0` captures
+   * on the game surface), while still enforcing Hands-Off, vault lock, and `ExclusionPolicy`.
+   */
+  pushExternalEvent(event: CoWorkingExternalEvent): {
+    accepted: boolean;
+    suppressionReason?: CoWorkingSuppressionReason;
+    observation?: CoWorkingObservation;
+  } {
+    if (!this.active || !this.sessionId) {
+      return { accepted: false, suppressionReason: "session_inactive" };
+    }
+    const startedMs = this.nowMs();
+    if (this.isHandsOff()) {
+      this.capturesSuppressedByPrivacy += 1;
+      return { accepted: false, suppressionReason: "hands_off" };
+    }
+    if (this.isLocked()) {
+      this.capturesSuppressedByPrivacy += 1;
+      return { accepted: false, suppressionReason: "vault_locked" };
+    }
+    const policy = this.resolveExclusionPolicy();
+    const isExcluded =
+      (event.app && isPrivateAppName(event.app)) ||
+      (event.title && (isPrivateWindowTitle(event.title) || isBankingWindowTitle(event.title))) ||
+      policy.isExcluded({
+        ...(event.app ? { app: event.app } : {}),
+        ...(event.title ? { title: event.title } : {}),
+        ...(event.path ? { path: event.path } : {}),
+        ...(event.url ? { url: event.url } : {}),
+      });
+    if (isExcluded) {
+      this.capturesSuppressedByPrivacy += 1;
+      return { accepted: false, suppressionReason: "private_window" };
+    }
+
+    this.externalEventsProcessed += 1;
+    const latencyMs = Math.max(0, Number((this.nowMs() - startedMs).toFixed(3)));
+    this.recordReactionLatency(latencyMs);
+
+    const observation: CoWorkingObservation = {
+      sessionId: this.sessionId,
+      atMs: event.atMs ?? this.epochMs(),
+      followUpKind: "external_event",
+      app: event.app ?? event.source,
+      title: event.title ?? event.kind,
+      text: sanitizeVisualText(event.summary, MAX_TEXT_CHARS),
+      changedRegion: null,
+      changedRegionNormalized: null,
+      changeScore: 1,
+      reactionLatencyMs: latencyMs,
+      outsideText: true,
+      visualTaintTripped: false,
+      externalEvent: { ...event },
+    };
+    this.observationsEmitted += 1;
+    this.emitObservation(observation);
+    return { accepted: true, observation };
+  }
+
+  private async checkGate(
+    frameMeta: CoWorkingWindowMeta | null,
+    isPostAsync = false,
+  ): Promise<{ allowed: true } | { allowed: false; reason: CoWorkingSuppressionReason }> {
+    if (this.isHandsOff()) {
+      this.clearRamBuffers();
+      this.capturesSuppressedByPrivacy += 1;
+      if (isPostAsync) this.lateResultsDiscarded += 1;
+      return { allowed: false, reason: "hands_off" };
+    }
+    if (this.isLocked()) {
+      this.clearRamBuffers();
+      this.capturesSuppressedByPrivacy += 1;
+      if (isPostAsync) this.lateResultsDiscarded += 1;
+      return { allowed: false, reason: "vault_locked" };
+    }
+    if (this.isProtectedGame(frameMeta?.app)) {
+      this.surfaceCaptureSuspendedForGame = true;
+      this.clearRamBuffers();
+      this.capturesSuppressedByGameMode += 1;
+      if (isPostAsync) this.lateResultsDiscarded += 1;
+      return { allowed: false, reason: "protected_game_mode" };
+    }
+    this.surfaceCaptureSuspendedForGame = false;
+
+    if (frameMeta && this.isWindowPrivate(frameMeta)) {
+      this.clearRamBuffers();
+      this.capturesSuppressedByPrivacy += 1;
+      if (isPostAsync) this.lateResultsDiscarded += 1;
+      return { allowed: false, reason: "private_window" };
+    }
+
+    if (this.getActiveWindowMetaCb) {
+      const liveMeta = await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null);
+      if (liveMeta) {
+        if (this.isProtectedGame(liveMeta.app)) {
+          this.surfaceCaptureSuspendedForGame = true;
+          this.clearRamBuffers();
+          this.capturesSuppressedByGameMode += 1;
+          if (isPostAsync) this.lateResultsDiscarded += 1;
+          return { allowed: false, reason: "protected_game_mode" };
+        }
+        if (this.isWindowPrivate(liveMeta)) {
+          this.clearRamBuffers();
+          this.capturesSuppressedByPrivacy += 1;
+          if (isPostAsync) this.lateResultsDiscarded += 1;
+          return { allowed: false, reason: "private_window" };
+        }
+        if (!isPostAsync && !frameMeta) {
+          if (this.isOwnApp(liveMeta.app)) {
+            this.excludedOverlayHits += 1;
+            return { allowed: false, reason: "excluded_overlay" };
+          }
+          if (!this.isWindowInPermittedScope(liveMeta)) {
+            return { allowed: false, reason: "outside_permitted_scope" };
+          }
+        }
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  private async evaluateFrameInternal(
+    frame: VideoFrameInput,
+    gen: number,
+    signal: AbortSignal,
+  ): Promise<CoWorkingSampleOutcome> {
+    if (!this.active || !this.videoBuffer || !this.sessionId || gen !== this.sessionGeneration) {
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "session_superseded",
+        emitted: false,
+      };
+    }
+
+    const startedMs = this.nowMs();
+    const frameMeta: CoWorkingWindowMeta = {
+      app: frame.app,
+      title: frame.title,
+      ...(frame.isPrivate !== undefined ? { isPrivate: frame.isPrivate } : {}),
+    };
+
+    // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, and protected games.
+    const atCaptureGate = await this.checkGate(frameMeta, false);
+    if (!atCaptureGate.allowed) {
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: atCaptureGate.reason,
+        emitted: false,
+      };
+    }
+
+    // Never let Astra's own overlay window trigger self-alerts.
+    if (this.isOwnApp(frame.app)) {
+      this.excludedOverlayHits += 1;
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "excluded_overlay",
+        emitted: false,
+      };
+    }
+
+    // Ignore frames outside the explicitly permitted app/title scope.
+    if (!this.isWindowInPermittedScope(frameMeta)) {
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "outside_permitted_scope",
+        emitted: false,
+      };
+    }
+
+    this.framesEvaluated += 1;
+    const pushed = this.videoBuffer.pushFrame(frame);
+    if (pushed.droppedPrivate) {
+      this.capturesSuppressedByPrivacy += 1;
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "private_window",
+        emitted: false,
+      };
+    }
+    if (pushed.tiled?.excludedOverlaySuppressed) {
+      this.excludedOverlayHits += 1;
+    }
+    if (!pushed.changed) {
+      return {
+        captured: true,
+        changed: false,
+        suppressed: false,
+        emitted: false,
+        ...(pushed.tiled ? { tiled: pushed.tiled } : {}),
+      };
+    }
+
+    this.visualChangesFlagged += 1;
+    const tiled = pushed.tiled ?? null;
+    const changedRegion = tiled?.changedRegion ?? null;
+    const changedRegionNormalized = tiled?.changedRegionNormalized ?? null;
+
+    // Event-first follow-up: prefer OS/accessibility read first, then ResourceGovernor-gated cropped OCR.
+    let followUpKind: CoWorkingObservationKind = "tiled_signal";
+    let extractedText = "";
+    let extractedControls: readonly Control[] | undefined;
+
+    if (this.readAccessibilityFn) {
+      const a11yGate = this.resourceGovernor
+        ? this.resourceGovernor.evaluateCoWorkingVisionGate({
+            requestedKind: "accessibility_read",
+            sessionActive: this.active,
+            gameActive: this.isProtectedGame(frame.app),
+            handsOffOrLocked: this.isHandsOff() || this.isLocked(),
+            privateWindow: false,
+            idleDesktop: false,
+          })
+        : { allowed: true, effectiveKind: "accessibility_read" as const, device: "cpu" as const };
+
+      if (!a11yGate.allowed) {
+        this.governorDenials += 1;
+      } else {
+        const a11yResult = await this.readAccessibilityFn({
+          frame,
+          changedRegion,
+          changedRegionNormalized,
+          tiled,
+          signal,
+        });
+
+        // GATE 2 (On Async Result Return): re-verify session, privacy, Hands-Off, lock, and Game Mode!
+        if (!this.active || gen !== this.sessionGeneration || signal.aborted) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+          return {
+            captured: true,
+            changed: true,
+            suppressed: true,
+            suppressionReason: "session_superseded",
+            discardedMidFlight: true,
+            emitted: false,
+            ...(tiled ? { tiled } : {}),
+          };
+        }
+        const postA11yGate = await this.checkGate(frameMeta, true);
+        if (!postA11yGate.allowed) {
+          return {
+            captured: true,
+            changed: true,
+            suppressed: true,
+            suppressionReason: postA11yGate.reason,
+            discardedMidFlight: true,
+            emitted: false,
+            ...(tiled ? { tiled } : {}),
+          };
+        }
+
+        const candidateText = (a11yResult?.summary ?? a11yResult?.text ?? "").trim();
+        const hasControls = (a11yResult?.controls?.length ?? 0) > 0;
+        if (candidateText.length > 0 || hasControls) {
+          this.a11yFollowUps += 1;
+          followUpKind = "accessibility_read";
+          extractedText = candidateText;
+          extractedControls = a11yResult?.controls;
+        }
+      }
+    }
+
+    // Only fall back to cropped OCR when a11y was not configured or returned empty content.
+    if (followUpKind === "tiled_signal" && this.readCroppedOcrFn) {
+      const ocrGate = this.resourceGovernor
+        ? this.resourceGovernor.evaluateCoWorkingVisionGate({
+            requestedKind: "cropped_ocr",
+            sessionActive: this.active,
+            gameActive: this.isProtectedGame(frame.app),
+            handsOffOrLocked: this.isHandsOff() || this.isLocked(),
+            privateWindow: false,
+            idleDesktop: false,
+            estimatedRamBytes: ESTIMATED_OCR_RAM_BYTES,
+          })
+        : { allowed: true, effectiveKind: "cropped_ocr" as const, device: "cpu" as const };
+
+      if (!ocrGate.allowed) {
+        this.governorDenials += 1;
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: "governor_denied",
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
+
+      const ocrResult = await this.readCroppedOcrFn({
+        frame,
+        crop: changedRegion,
+        cropNormalized: changedRegionNormalized,
+        tiled,
+        signal,
+      });
+
+      // GATE 2 (On Async OCR Return): re-verify session, privacy, Hands-Off, lock, and Game Mode!
+      if (!this.active || gen !== this.sessionGeneration || signal.aborted) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: "session_superseded",
+          discardedMidFlight: true,
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
+      const postOcrGate = await this.checkGate(frameMeta, true);
+      if (!postOcrGate.allowed) {
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: postOcrGate.reason,
+          discardedMidFlight: true,
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
+
+      this.ocrFollowUps += 1;
+      followUpKind = "cropped_ocr";
+      extractedText = ocrResult?.text ?? "";
+    } else if (followUpKind === "tiled_signal") {
+      // Final pre-emission check even when no async follow-up was invoked.
+      const finalGate = await this.checkGate(frameMeta, true);
+      if (!finalGate.allowed) {
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: finalGate.reason,
+          discardedMidFlight: true,
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
+    }
+
+    const latch = this.onVisualCaptureCb
+      ? this.onVisualCaptureCb({ source: "video_frame", app: frame.app, title: frame.title })
+      : { tainted: true };
+    const latencyMs = Math.max(0, Number((this.nowMs() - startedMs).toFixed(3)));
+    this.recordReactionLatency(latencyMs);
+
+    const observation: CoWorkingObservation = {
+      sessionId: this.sessionId,
+      atMs: frame.atMs,
+      followUpKind,
+      app: frame.app,
+      title: frame.title,
+      text: sanitizeVisualText(extractedText, MAX_TEXT_CHARS),
+      ...(extractedControls ? { controls: extractedControls } : {}),
+      changedRegion,
+      changedRegionNormalized,
+      changeScore: pushed.changeScore,
+      reactionLatencyMs: latencyMs,
+      outsideText: true,
+      visualTaintTripped: latch.tainted,
+    };
+    this.observationsEmitted += 1;
+    this.emitObservation(observation);
+    return {
+      captured: true,
+      changed: true,
+      suppressed: false,
+      emitted: true,
+      observation,
+      ...(tiled ? { tiled } : {}),
+    };
+  }
+
+  private emitObservation(observation: CoWorkingObservation): void {
+    try {
+      this.sessionOnObservationCb?.(observation);
+    } catch {
+      // Isolate observer exceptions.
+    }
+    try {
+      this.onObservationCb?.(observation);
+    } catch {
+      // Isolate observer exceptions.
+    }
+  }
+}
+
 export class Sight {
   private readonly cacheDir: string;
   private readonly workDir: string;
   private readonly adapter?: PlatformAdapter;
+  private readonly gpuBusy?: () => boolean;
   private readonly visionSidecar?: VisionDescriber;
   private readonly visualGrounder?: HybridVisualGrounder;
   private readonly ocr: FastOcr;
@@ -402,6 +1527,7 @@ export class Sight {
   private readonly onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
   private readonly resourceGovernor?: ResourceGovernor;
   private readonly customVisionLoader?: () => Promise<Vision>;
+  private coWorkingController: CoWorkingSessionController | null = null;
   private visualTaint: VisualTaintState = {
     tainted: false,
     trippedAtMs: null,
@@ -423,6 +1549,7 @@ export class Sight {
     this.cacheDir = cacheDir;
     this.workDir = workDir;
     this.adapter = options?.adapter;
+    this.gpuBusy = options?.gpuBusy;
     this.visionSidecar = options?.visionSidecar;
     this.visualGrounder = options?.visualGrounder;
     this.safeWindowAllowlist = [...(options?.safeWindowAllowlist ?? DEFAULT_SAFE_WINDOW_ALLOWLIST)];
@@ -441,6 +1568,163 @@ export class Sight {
       changeThreshold: options?.videoChangeThreshold,
       onSignificantChange: options?.onVideoChange,
     });
+  }
+
+  /** Returns the attached `ResourceGovernor`, if configured on this `Sight` instance. */
+  getResourceGovernor(): ResourceGovernor | undefined {
+    return this.resourceGovernor;
+  }
+
+  /** Returns true when the configured `gpuBusy` predicate signals an active fullscreen game/3D workload. */
+  isGpuBusy(): boolean {
+    return this.gpuBusy?.() === true;
+  }
+
+  /**
+   * Creates an explicit foreground `CoWorkingSessionController` bound to this `Sight` instance's
+   * `ResourceGovernor`, `gpuBusy` game-mode predicate, and visual taint latch.
+   */
+  createCoWorkingSession(
+    options: CoWorkingControllerOptions = {},
+  ): CoWorkingSessionController {
+    return new CoWorkingSessionController({
+      ...options,
+      resourceGovernor: options.resourceGovernor ?? this.resourceGovernor,
+      isProtectedGameActive: () =>
+        this.isGpuBusy() || options.isProtectedGameActive?.() === true,
+      onVisualCapture: (target) => {
+        const res = this.noteVisualCapture(target);
+        options.onVisualCapture?.(target);
+        return res;
+      },
+    });
+  }
+
+  /** Lazily initializes and returns the primary `CoWorkingSessionController` on this `Sight`. */
+  getCoWorkingController(
+    options?: CoWorkingControllerOptions,
+  ): CoWorkingSessionController {
+    if (!this.coWorkingController) {
+      this.coWorkingController = this.createCoWorkingSession(options);
+    }
+    return this.coWorkingController;
+  }
+
+  /** Starts an explicit foreground co-working session on this `Sight` instance. */
+  startCoWorkingSession(
+    startOptions: CoWorkingSessionStartOptions = {},
+    controllerOptions?: CoWorkingControllerOptions,
+  ): CoWorkingSessionStatus {
+    if (controllerOptions) {
+      this.coWorkingController?.stopSession("reconfigure");
+      this.coWorkingController = this.createCoWorkingSession(controllerOptions);
+    }
+    return this.getCoWorkingController().startSession(startOptions);
+  }
+
+  /** Stops the active foreground co-working session and zeroes all RAM frame buffers. */
+  stopCoWorkingSession(reason = "stopped"): CoWorkingTelemetrySnapshot {
+    return this.getCoWorkingController().stopSession(reason);
+  }
+
+  /** Returns current foreground co-working session status (zero timers created when idle). */
+  getCoWorkingStatus(): CoWorkingSessionStatus {
+    if (!this.coWorkingController) {
+      return {
+        active: false,
+        sessionId: null,
+        startedAtMs: null,
+        intervalMs: DEFAULT_COWORK_INTERVAL_MS,
+        scope: {},
+        surfaceCaptureSuspendedForGame: this.isGpuBusy(),
+        bufferedFrames: 0,
+      };
+    }
+    return this.coWorkingController.getStatus();
+  }
+
+  /** Returns live telemetry for the foreground co-working session (zero timers created when idle). */
+  getCoWorkingTelemetry(): CoWorkingTelemetrySnapshot {
+    if (!this.coWorkingController) {
+      return {
+        sessionActive: false,
+        sessionId: null,
+        startedAtMs: null,
+        elapsedMs: 0,
+        intervalMs: DEFAULT_COWORK_INTERVAL_MS,
+        surfaceCaptureSuspendedForGame: this.isGpuBusy(),
+        framesEvaluated: 0,
+        visualChangesFlagged: 0,
+        observationsEmitted: 0,
+        reactionLatencyMs: [],
+        medianReactionLatencyMs: null,
+        p95ReactionLatencyMs: null,
+        capturesSuppressedByPrivacy: 0,
+        capturesSuppressedByGameMode: 0,
+        lateResultsDiscarded: 0,
+        excludedOverlayHits: 0,
+        a11yFollowUps: 0,
+        ocrFollowUps: 0,
+        vlmCallsIssued: 0,
+        externalEventsProcessed: 0,
+        governorDenials: 0,
+      };
+    }
+    return this.coWorkingController.getTelemetry();
+  }
+
+  /**
+   * RAM-only cropped OCR helper for co-working follow-up checks.
+   * Crops strictly in memory without writing frames to disk and sanitizes OCR output.
+   */
+  async recognizeCroppedImageBuffer(
+    imageBuf: Buffer,
+    options?: {
+      crop?: VisualRect;
+      signal?: AbortSignal;
+      app?: string;
+      title?: string;
+    },
+  ): Promise<{ text: string; boxes: OcrBox[]; engine: OcrEngine; ms: number }> {
+    const sharp = await loadSharp();
+    const meta = await sharp(imageBuf, { limitInputPixels: 25_000_000 }).metadata();
+    const width = meta.width ?? 0;
+    const height = meta.height ?? 0;
+    if (width <= 0 || height <= 0) {
+      return { text: "", boxes: [], engine: "tesseract", ms: 0 };
+    }
+    let workBuf = imageBuf;
+    let outW = width;
+    let outH = height;
+    if (options?.crop) {
+      const rect = resolveVisualRectToPixels(options.crop, width, height);
+      if (!rect || rect.width < 4 || rect.height < 4) {
+        return { text: "", boxes: [], engine: "tesseract", ms: 0 };
+      }
+      workBuf = await sharp(imageBuf, { limitInputPixels: 25_000_000 })
+        .extract({ left: rect.x, top: rect.y, width: rect.width, height: rect.height })
+        .png()
+        .toBuffer();
+      outW = rect.width;
+      outH = rect.height;
+    }
+    this.noteVisualCapture({
+      source: "video_frame",
+      ...(options?.app ? { app: options.app } : {}),
+      ...(options?.title ? { title: options.title } : {}),
+    });
+    const ocr = await this.ocr.recognize(workBuf, {
+      signal: options?.signal,
+      imageSize: { width: outW, height: outH },
+      background: true,
+      cropTopStrip: false,
+    });
+    return {
+      text: sanitizeVisualText(tidyRecognisedText(ocr.text), MAX_TEXT_CHARS),
+      boxes: ocr.boxes,
+      engine: ocr.engine,
+      ms: ocr.ms,
+    };
   }
 
   /**
@@ -1157,6 +2441,7 @@ export class Sight {
   /** Lets go of the vision and OCR models' memory. They load again when next needed. */
   async rest(): Promise<void> {
     this.stopVideoBufferLoop();
+    this.coWorkingController?.stopSession("sight-rest");
     if (this.restTimer) clearTimeout(this.restTimer);
     this.restTimer = null;
     if (this.busy > 0) return;
