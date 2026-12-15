@@ -37,6 +37,10 @@ import { electronBus, resetElectronBus } from "./helpers/electronStandIn.ts";
 import { requireLuajit, shouldRunLuajit } from "./helpers/luajit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+// Her iPhone link (ANCS) never reaches the user's real Bluetooth from here (see the helper).
+vi.mock("../src/core/ambientPresence.ts", async (importOriginal) =>
+  (await import("./helpers/ancsOffBluetooth.ts")).ancsOffBluetooth(await importOriginal()),
+);
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 

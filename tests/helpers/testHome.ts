@@ -386,6 +386,11 @@ function taskkillProgram(): string {
 const stillRunning = (child: ChildProcess): boolean =>
   child.exitCode === null && child.signalCode === null;
 
+/** The processes this test process started that still run, for a test of what a stop leaves. */
+export function childrenStillRunning(): ChildProcess[] {
+  return [...children].filter(stillRunning);
+}
+
 /**
  * Stops the processes this test process started that still run, on Windows with what each
  * started in turn (a CLI's daemon holds the home's files as much as the CLI does), and waits up
