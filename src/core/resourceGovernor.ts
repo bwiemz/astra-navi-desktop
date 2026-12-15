@@ -972,6 +972,39 @@ export interface VisionSpawnArbitrationDecision {
   reason: string;
 }
 
+export type CoWorkingFollowUpKind = "accessibility_read" | "cropped_ocr" | "full_vlm";
+
+export interface CoWorkingVisionGateRequest {
+  /** Follow-up escalation requested after a tiled visual change signal. */
+  requestedKind: CoWorkingFollowUpKind;
+  /** True only while an explicit foreground co-working session is active. */
+  sessionActive: boolean;
+  /** True when a protected / fullscreen game is active (hard-suspends surface capture & vision). */
+  gameActive: boolean;
+  /** True when Hands-Off or vault lock is active. */
+  handsOffOrLocked?: boolean;
+  /** True when the target window is private / excluded by ExclusionPolicy. */
+  privateWindow?: boolean;
+  /** True when the desktop is idle (forbids continuous idle inference). */
+  idleDesktop?: boolean;
+  /** Estimated host RAM bytes needed for cropped OCR when not already resident in `onnxPool`. */
+  estimatedRamBytes?: number;
+  /**
+   * True only when the user explicitly asked for a heavier VLM look.
+   * Automatic tiled-change escalations must NEVER invoke full-screen VLM inference.
+   */
+  explicitUserVlmRequest?: boolean;
+}
+
+export interface CoWorkingVisionGateDecision {
+  allowed: boolean;
+  effectiveKind: CoWorkingFollowUpKind | "none";
+  device: "cpu" | "denied";
+  requiresVramBytes: 0;
+  thermalState: ThermalVramState;
+  reason: string;
+}
+
 export interface ResourceGovernorProfileRecommendation {
   tier: VramBudgetTierId;
   source: "override" | "detected";
@@ -1885,6 +1918,175 @@ export class ResourceGovernor {
   /** Returns live telemetry for the explicit 0-VRAM `SentinelPlane`. */
   getSentinelPlaneSnapshot(): SentinelPlaneSnapshot {
     return this.sentinelPlane.snapshot();
+  }
+
+  /**
+   * Lazily admits the 0-VRAM tiled visual change detector onto `SentinelPlane` when an
+   * explicit foreground co-working session starts (never called on default cold boot).
+   */
+  admitCoWorkingTiledDetectorSentinel(): SentinelPlaneSnapshot {
+    this.sentinelPlane.registerWorkload({
+      id: "sight-tiled-cowork-detector",
+      label: "Sight Tiled Co-Working Change Detector (RAM-only)",
+      backend: "deterministic-cpu",
+      estimatedRamBytes: 4 * MIB,
+      requestedVramBytes: 0,
+    });
+    return this.sentinelPlane.snapshot();
+  }
+
+  /**
+   * Gates foreground co-working follow-up reads (`accessibility_read`, `cropped_ocr`, `full_vlm`)
+   * triggered by the tiled visual change detector.
+   *
+   * Hard invariants:
+   * - Never permits vision/OCR/capture during Hands-Off, vault lock, private windows, or
+   *   protected Game Mode (`0` game-surface captures/inference).
+   * - Never permits continuous idle desktop inference (requires explicit `sessionActive: true`
+   *   and `idleDesktop !== true`).
+   * - Forbids automatic full-screen VLM escalation from tiled visual change signals; prefers
+   *   0-VRAM OS accessibility reads first, then CPU-RAM-capped cropped OCR.
+   */
+  evaluateCoWorkingVisionGate(req: CoWorkingVisionGateRequest): CoWorkingVisionGateDecision {
+    const thermal = this.thermalPolicy.getDirective();
+
+    if (req.handsOffOrLocked) {
+      return {
+        allowed: false,
+        effectiveKind: "none",
+        device: "denied",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason: "Hands-Off or vault lock active: co-working visual follow-up denied.",
+      };
+    }
+
+    if (req.privateWindow) {
+      return {
+        allowed: false,
+        effectiveKind: "none",
+        device: "denied",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason: "Private or excluded window active: co-working visual follow-up denied.",
+      };
+    }
+
+    if (req.gameActive) {
+      return {
+        allowed: false,
+        effectiveKind: "none",
+        device: "denied",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason:
+          "Protected Game Mode active: surface capture and vision inference suspended; use permitted external event streams only.",
+      };
+    }
+
+    if (!req.sessionActive || req.idleDesktop) {
+      return {
+        allowed: false,
+        effectiveKind: "none",
+        device: "denied",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason:
+          "No active foreground co-working session (or desktop idle): continuous background vision inference is forbidden.",
+      };
+    }
+
+    if (req.requestedKind === "full_vlm") {
+      if (!req.explicitUserVlmRequest) {
+        return {
+          allowed: false,
+          effectiveKind: "none",
+          device: "denied",
+          requiresVramBytes: 0,
+          thermalState: thermal.state,
+          reason:
+            "Automatic full-screen VLM calls are forbidden on tiled visual changes; prefer accessibility read or cropped OCR.",
+        };
+      }
+      if (thermal.yieldAuxiliaryOnnxAndVision || thermal.pauseDreamingAndMissions) {
+        return {
+          allowed: false,
+          effectiveKind: "none",
+          device: "denied",
+          requiresVramBytes: 0,
+          thermalState: thermal.state,
+          reason: `GPU thermal/VRAM policy (${thermal.state}) forbids escalating co-working follow-up to full VLM.`,
+        };
+      }
+      return {
+        allowed: true,
+        effectiveKind: "full_vlm",
+        device: "cpu",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason: "Explicit user-requested VLM escalation permitted under ResourceGovernor control.",
+      };
+    }
+
+    if (req.requestedKind === "accessibility_read") {
+      return {
+        allowed: true,
+        effectiveKind: "accessibility_read",
+        device: "cpu",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason: "OS/accessibility read permitted (0 VRAM, 0 model RAM).",
+      };
+    }
+
+    // `cropped_ocr`: enforce thermal emergency pause and CPU RAM cap headroom.
+    if (thermal.pauseDreamingAndMissions) {
+      return {
+        allowed: false,
+        effectiveKind: "none",
+        device: "denied",
+        requiresVramBytes: 0,
+        thermalState: thermal.state,
+        reason:
+          "GPU/thermal emergency_pause active: deferring cropped OCR follow-up to protect host responsiveness.",
+      };
+    }
+
+    const ocrResident = this.onnxPool.list().some((s) => s.id === "ocr:ppocrv4");
+    const neededRamBytes = ocrResident
+      ? 0
+      : Math.max(0, Math.round(req.estimatedRamBytes ?? 180 * MIB));
+    if (neededRamBytes > 0) {
+      const cpuRamCapBytes = this.getCpuRamCapBytes();
+      const baselineRam = Math.max(this.rssBytes(), this.allocatedRamBytes());
+      let reclaimableRam = 0;
+      for (const s of this.onnxPool.list()) {
+        if (s.activeUsers === 0 && s.estimatedRamBytes > 0) reclaimableRam += s.estimatedRamBytes;
+      }
+      for (const s of this.slots.values()) {
+        if (s.evictable && s.priority < 50 && s.ramBytes > 0) reclaimableRam += s.ramBytes;
+      }
+      const availableRam = Math.max(0, cpuRamCapBytes - baselineRam + reclaimableRam);
+      if (neededRamBytes > availableRam) {
+        return {
+          allowed: false,
+          effectiveKind: "none",
+          device: "denied",
+          requiresVramBytes: 0,
+          thermalState: thermal.state,
+          reason: `CPU RAM cap (${(cpuRamCapBytes / GIB).toFixed(1)} GiB) lacks headroom for cropped OCR follow-up; prefer accessibility events.`,
+        };
+      }
+    }
+
+    return {
+      allowed: true,
+      effectiveKind: "cropped_ocr",
+      device: "cpu",
+      requiresVramBytes: 0,
+      thermalState: thermal.state,
+      reason: "Cropped OCR follow-up permitted on CPU (0 VRAM) within ResourceGovernor RAM cap.",
+    };
   }
 
   /**
