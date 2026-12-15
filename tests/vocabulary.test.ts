@@ -80,6 +80,11 @@ describe("correctTranscript", () => {
     expect(correctTranscript("北京", [part], "zh").changed).toBe(false);
   });
 
+  it("counts no hit where the text already equals the term", () => {
+    const e = entry({ term: "NSL", heardAs: ["nsl"] });
+    expect(correctTranscript("NSL", [e])).toEqual({ text: "NSL", changed: false, hits: [] });
+  });
+
   it("reports no change plainly", () => {
     expect(correctTranscript("nothing here", [nsl])).toEqual({
       text: "nothing here",
@@ -128,5 +133,16 @@ describe("VocabularyEntrySchema", () => {
     expect(bad({ heardAs: ["a\nb"] })).toBe(false);
     expect(bad({ sayAs: "a\nb" })).toBe(false);
     expect(bad({ heardAs: [] })).toBe(false);
+    expect(bad({ term: "a\u2028b" })).toBe(false);
+    expect(bad({ heardAs: ["a\u2029b"] })).toBe(false);
+  });
+  it("accepts values exactly at the limits", () => {
+    const good = (o: object) => VocabularyEntrySchema.safeParse({ ...ok, ...o }).success;
+    expect(good({ term: "x".repeat(40) })).toBe(true);
+    expect(good({ heardAs: ["a", "b", "c", "d", "e"] })).toBe(true);
+    expect(good({ sayAs: "x".repeat(60) })).toBe(true);
+  });
+  it("trims surrounding whitespace", () => {
+    expect(VocabularyEntrySchema.parse({ ...ok, term: "  NSL  " }).term).toBe("NSL");
   });
 });

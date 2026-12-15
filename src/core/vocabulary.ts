@@ -4,7 +4,7 @@ import { z } from "zod";
 export const MAX_VOCABULARY_ENTRIES = 200;
 
 // Control characters and line breaks are refused in every field.
-const noControl = (s: string): boolean => !/\p{Cc}/u.test(s);
+const noControl = (s: string): boolean => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(s);
 const field = (max: number) =>
   z.string().trim().min(1).max(max).refine(noControl, "No control characters or line breaks.");
 
@@ -113,7 +113,9 @@ export function correctTranscript(
   const spans = findSpans(text, pairs, language);
   if (spans.length === 0) return { text, changed: false, hits: [] };
   const out = rebuild(text, spans);
-  return { text: out, changed: out !== text, hits: [...new Set(spans.map((s) => s.entry))] };
+  // An entry is a hit only where its span really changed the text.
+  const changedSpans = spans.filter((s) => text.slice(s.start, s.end) !== s.replacement);
+  return { text: out, changed: out !== text, hits: [...new Set(changedSpans.map((s) => s.entry))] };
 }
 
 /** Respell terms for her voice only, using each entry's sayAs exactly as written. */
