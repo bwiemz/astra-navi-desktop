@@ -93,11 +93,43 @@ describe("vocabularyRefusal", () => {
     ).toBe(NAME);
   });
 
-  it('with her name "Kira Moon", refuses "kira" and lets "Astra" through (control)', () => {
-    const kira = { herName: herFullName({ displayName: "Kira Moon" }), otherNames: [] };
+  // Her wake gate answers to her built-in names whatever she is called, and to her name whole.
+  const kira = {
+    herName: herFullName({ displayName: "Kira Moon" }),
+    otherNames: [],
+    wakeName: "Kira Moon",
+  };
+
+  it('with her name "Kira Moon", refuses "kira", "Kira Moon" and a plain word gets through', () => {
     expect(vocabularyRefusal({ term: "Hello", heardAs: ["kira"] }, [], kira)).toBe(NAME);
-    expect(vocabularyRefusal({ term: "Hello", heardAs: ["astra"] }, [], kira)).toBeNull();
-    expect(vocabularyRefusal({ term: "Astra", heardAs: ["astro"] }, [], kira)).toBeNull();
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["kira moon"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Nova", heardAs: ["no va"] }, [], kira)).toBeNull();
+  });
+
+  it("refuses a form that opens with a name her wake gate answers to, whatever her name", () => {
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["astra"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Astra", heardAs: ["astro"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Navi", heardAs: ["astro navi"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["アストラ"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "NSL", heardAs: ["en es el"], sayAs: "星航" }, [], kira)).toBe(
+      NAME,
+    );
+    // Only the letters of a name, inside another word, are no name.
+    expect(vocabularyRefusal({ term: "Astral", heardAs: ["astrel"] }, [], kira)).toBeNull();
+  });
+
+  // The Listen window drops his words when they are a whole form: a read-back ask or a timer
+  // edit as a form would drop his real one said just after Listen.
+  it("refuses a read-back ask or a timer edit as a form or a say-as", () => {
+    expect(refusal({ term: "Komand", heardAs: ["read me the exact command"] })).toBe(COMMAND);
+    expect(refusal({ term: "Err", heardAs: ["er"], sayAs: "read me the error" })).toBe(COMMAND);
+    expect(refusal({ term: "Fiftene", heardAs: ["make that fifteen"] })).toBe(COMMAND);
+    expect(
+      refusal({ term: "Fiftene", heardAs: ["fifty knee"], sayAs: "fifteen minutes instead" }),
+    ).toBe(COMMAND);
+    // The bare words are no command.
+    expect(refusal({ term: "Komand", heardAs: ["command"] })).toBeNull();
+    expect(refusal({ term: "Fiftene", heardAs: ["fifteen"] })).toBeNull();
   });
 
   it("refuses a 201st entry", () => {
