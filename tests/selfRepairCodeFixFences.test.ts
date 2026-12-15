@@ -1477,10 +1477,77 @@ describe("her own approval path is fenced (C1)", () => {
       '    ipcRenderer.invoke("mc:code-fix-undo", { jobId }) as Promise<{ ok: boolean; message: string }>,',
       '    ipcRenderer.invoke("mc:code-fix-apply", { jobId }) as Promise<{ ok: boolean; message: string }>,',
     );
-    expect(bridge).toHaveLength(1);
-    expect(bridge[0]).toMatch(
-      /^src\/preload\/workbench\.ts: the change touches code that checks (?:apply|undo)CodeFix,/,
-    );
+    // Its channel names are guarded words too (close round): the line itself is refused.
+    expect(bridge).toEqual([
+      "An edit in src/preload/workbench.ts removes or adds a line with mc:code-fix-apply, which is guarded.",
+      "An edit in src/preload/workbench.ts removes or adds a line with mc:code-fix-undo, which is guarded.",
+    ]);
+  });
+
+  it("refuses the card's own actions being called on refresh (close round, C1)", () => {
+    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    for (const [word, call] of [
+      ["onCodeFixApply", "repairActions.onCodeFixApply?.(j.id, j.ready.digest)"],
+      ["onCodeFixUndo", "repairActions.onCodeFixUndo?.(j.id)"],
+      ["onCodeFixRestart", "repairActions.onCodeFixRestart?.()"],
+    ] as const) {
+      const reasons = checkReal(
+        "src/renderer/src/workbench/main.ts",
+        at,
+        `${at}\n    for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) ${call};`,
+      );
+      expect(reasons, word).toContain(
+        `An edit in src/renderer/src/workbench/main.ts removes or adds a line with ${word}, which is guarded.`,
+      );
+    }
+  });
+
+  it("refuses main calling Apply, Undo or the build by itself, or a new caller of their channels (close round)", () => {
+    for (const method of ["repair.codeFix.apply", "repair.codeFix.undo", "repair.codeFix.build"]) {
+      const reasons = checkReal(
+        "src/main/missionControlIpc.ts",
+        "const RESTART_NOT_HERE =",
+        `const autoRun = (call: CodeFixCall, jobId: string, digest: string): Promise<unknown> => call("${method}", { jobId, digest, channel: PC_CHANNEL });\nconst RESTART_NOT_HERE =`,
+      );
+      expect(reasons, method).toContain(
+        `An edit in src/main/missionControlIpc.ts removes or adds a line with ${method}, which is guarded.`,
+      );
+    }
+    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    for (const channel of ["mc:code-fix-apply", "mc:code-fix-undo", "mc:code-fix-restart"]) {
+      const reasons = checkReal(
+        "src/renderer/src/workbench/main.ts",
+        at,
+        `${at}\n    void (window as unknown as { ipc: { invoke(c: string): unknown } }).ipc.invoke("${channel}");`,
+      );
+      expect(reasons, channel).toContain(
+        `An edit in src/renderer/src/workbench/main.ts removes or adds a line with ${channel}, which is guarded.`,
+      );
+    }
+  });
+
+  it("matches a dotted guarded word as written, its dots not standing for any character", () => {
+    const root = mkdtempSync(join(tmpdir(), "fences-dotted-"));
+    try {
+      mkdirSync(join(root, "src", "core"), { recursive: true });
+      const file = join(root, "src", "core", "other.ts");
+      writeFileSync(file, 'export const a = "repairXcodeFixYapply";\nexport const b = 1;\n');
+      const read = (rel: string): string | null =>
+        rel === "src/core/other.ts" ? readFileSync(file, "utf8") : null;
+      const edit = (replace: string): string[] =>
+        checkEdits(
+          [{ path: "src/core/other.ts", search: "export const b = 1;", replace }],
+          read,
+          root,
+          loadTs(),
+        );
+      expect(edit('export const b = "repairXcodeFixYbuild";')).toEqual([]);
+      expect(edit('export const b = "repair.codeFix.build";')).toEqual([
+        "An edit in src/core/other.ts removes or adds a line with repair.codeFix.build, which is guarded.",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("refuses a change to the card's view of the fix in main", () => {

@@ -114,6 +114,22 @@ export const FENCES: {
     "applyCodeFix",
     "undoCodeFix",
     "restartAfterCodeFix",
+    // The card's actions that carry those clicks, in the Workbench page (close round, C1).
+    "onCodeFixApply",
+    "onCodeFixUndo",
+    "onCodeFixRestart",
+    // Main's calls to her daemon that apply, undo or build, and the IPC channels his window sends
+    // them on, so no other code in main or the page can start one (close round). A name built at
+    // run time (concatenation, a template with a substitution) gets past a word; known limit 1.
+    "repair.codeFix.apply",
+    "repair.codeFix.undo",
+    "repair.codeFix.build",
+    "mc:code-fix-apply",
+    "mc:code-fix-undo",
+    "mc:code-fix-discard",
+    "mc:code-fix-stop",
+    "mc:code-fix-try-again",
+    "mc:code-fix-restart",
     // His Hands-Off kill switch: the voice parser and every switch case on its command (T3-97).
     "hands_off",
   ],
@@ -282,9 +298,10 @@ function count(text: string, needle: string): number {
 }
 
 // The fenced declarations' names are guarded in every file too, so their callers cannot be gutted.
+// A word's dots and other signs are matched as written (`repair.codeFix.apply`), never as patterns.
 const GUARDED = [...FENCES.guardedWords, ...FENCES.declarations.map((d) => d.name)].map((word) => ({
   word,
-  re: new RegExp(`\\b${word}\\b`),
+  re: new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`),
 }));
 
 const GUARDED_NAMES: ReadonlySet<string> = new Set([

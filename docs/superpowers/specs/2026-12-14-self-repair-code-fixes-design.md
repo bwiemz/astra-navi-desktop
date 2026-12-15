@@ -609,6 +609,12 @@ Rulings made during the build that change what this spec says, one line each:
 - **The fences are a deny-list, not a proof.** The backstop is the full checks plus his one OK on the diff he is shown.
 - **A reflective write gets past any word fence.** For example, `Reflect.set(ctx, "isScreen" + "Locked", …)` from code
   that holds no guarded word.
+- **A name built at run time gets past the approval-path words.** The card's actions (`onCodeFixApply`,
+  `onCodeFixUndo`, `onCodeFixRestart`), main's daemon calls (`repair.codeFix.apply`, `.undo`, `.build`) and the
+  `mc:code-fix-*` channels are guarded as written. A spelling assembled at run time is not caught: concatenation
+  (`"repair.codeFix." + "apply"`), a template with a substitution, a computed key (`repairActions["onCodeFix" + x]`),
+  or a loop over every action (`Object.values(repairActions)`). The backstop is the same: his OK on the diff he is
+  shown.
 - **The 30 s git time limit on Apply's fast-forward** can leave a partly updated tree if git is killed mid-checkout.
 - **`inEffect` trusts a bundle's mtime** to tell whether the code she runs holds an applied fix.
 - **Linux only** (D11).
