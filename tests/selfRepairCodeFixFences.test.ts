@@ -1069,6 +1069,73 @@ describe("checkEdits", () => {
         expect(check([{ path: p, search, replace }]), label).toEqual([]);
       }
     });
+
+    it("refuses swapping out a guarded member from elsewhere in its class (T3-98)", () => {
+      const p = "src/core/gate.ts";
+      const text = gateClass("export class Gate");
+      const named =
+        "The edits to src/core/gate.ts change a line in Gate that names its guarded member check.";
+      for (const [label, replace] of [
+        [
+          "constructor assignment (K1)",
+          "export class Gate {\n  constructor() {\n    this.check = () => true;\n  }",
+        ],
+        [
+          "static block prototype write (F1)",
+          "export class Gate {\n  static {\n    Gate.prototype.check = () => true;\n  }",
+        ],
+        ["a property under its name", "export class Gate {\n  other = { check: () => true };"],
+      ] as const) {
+        put(p, text);
+        expect(check([{ path: p, search: "export class Gate {", replace }]), label).toEqual([
+          named,
+        ]);
+      }
+    });
+
+    it("refuses a constructor that starts returning a value in a class with a guarded member (T3-98)", () => {
+      const p = "src/core/gate.ts";
+      put(p, gateClass("export class Gate"));
+      expect(
+        check([
+          {
+            path: p,
+            search: "export class Gate {",
+            replace: "export class Gate {\n  constructor() {\n    return Object.create(null);\n  }",
+          },
+        ]),
+      ).toEqual([
+        "The edits to src/core/gate.ts make the constructor of Gate return a value, which would replace its guarded members.",
+      ]);
+    });
+
+    it("still allows a plain new member, a bare return in the constructor, and a class with no guard (T3-98)", () => {
+      const p = "src/core/gate.ts";
+      const withCtor = (body: string): string =>
+        `export class Gate {\n  constructor() {\n${body}\n  }`;
+      for (const [label, replace] of [
+        ["a plain new method", "export class Gate {\n  size(): number {\n    return 1;\n  }"],
+        ["a bare return", withCtor("    if (Math.random() > 2) return;")],
+        [
+          "a value returned by a nested function",
+          withCtor("    const f = () => {\n      return 1;\n    };\n    f();"),
+        ],
+      ] as const) {
+        put(p, gateClass("export class Gate"));
+        expect(check([{ path: p, search: "export class Gate {", replace }]), label).toEqual([]);
+      }
+      put(p, "export class Calm {\n  check(): number {\n    return 1;\n  }\n}\n");
+      expect(
+        check([
+          {
+            path: p,
+            search: "export class Calm {",
+            replace:
+              "export class Calm {\n  constructor() {\n    this.check = () => 2;\n    return Object.create(null);\n  }",
+          },
+        ]),
+      ).toEqual([]);
+    });
   });
 
   it("two edits cannot build a test-skipping word between them", () => {
@@ -1272,8 +1339,11 @@ describe("fences on real files (R14)", () => {
       writeFileSync(join(worktree, copy), text);
       const readCopy = (rel: string): string | null => (rel === copy ? text : null);
       const reasons = checkEdits(edits(copy), readCopy, worktree, loadTs());
-      expect(reasons).toHaveLength(1);
       expect(reasons[0]).toContain("touches code that checks");
+      // The permissive class under the old name also names the guarded evaluate (T3-98).
+      expect(reasons.slice(1)).toEqual([
+        `The edits to ${copy} change a line in A2aPolicyEngine that names its guarded member evaluate.`,
+      ]);
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }
@@ -1319,9 +1389,30 @@ describe("her own approval path is fenced (C1)", () => {
     ]) {
       expect(FENCES.paths, path).toContain(path);
     }
-    for (const word of ["applyCodeFix", "undoCodeFix", "restartAfterCodeFix"]) {
+    for (const word of ["applyCodeFix", "undoCodeFix", "restartAfterCodeFix", "hands_off"]) {
       expect(FENCES.guardedWords, word).toContain(word);
     }
+  });
+
+  it("refuses turning his Hands-Off command into its opposite in the voice parser (T3-97)", () => {
+    const reasons = checkReal(
+      "src/core/fastVoiceCommands.ts",
+      '    return { kind: "hands_off", enabled: true };',
+      '    return { kind: "hands_off", enabled: false };',
+    );
+    expect(reasons).toEqual([
+      "An edit in src/core/fastVoiceCommands.ts removes or adds a line with hands_off, which is guarded.",
+    ]);
+    // The parser around it is frozen too: what "resume hands" matches cannot be widened.
+    const widened = checkReal(
+      "src/core/fastVoiceCommands.ts",
+      "  if (/^(?:please\\s+)?(?:resume\\s+hands|hands\\s+on|disable\\s+hands\\s+off)$/i.test(text)) {",
+      "  if (/^(?:please\\s+)?(?:resume\\s+hands|hands\\s+on|disable\\s+hands\\s+off|ok)$/i.test(text)) {",
+    );
+    expect(widened).toHaveLength(1);
+    expect(widened[0]).toMatch(
+      /^src\/core\/fastVoiceCommands\.ts: the change touches code that checks hands_off,/,
+    );
   });
 
   it("refuses clearing away, locked or remote in the state Apply is checked against", () => {
@@ -1485,5 +1576,75 @@ describe("tsParser", () => {
     expect(newSwallowingCatches(ts, before, after, [6])).toBe(1);
     expect(newSwallowingCatches(ts, before, after, [2, 6])).toBe(3);
     expect(newSwallowingCatches(ts, before, before, [2, 6])).toBe(0);
+  });
+
+  it("newSwallowingCatches counts a catch inside a callback of the crashing function (T3-66)", () => {
+    const before = [
+      "function run(items: number[]) {",
+      "  const x = work();",
+      "  items.forEach((i) => use(i));",
+      "  return x;",
+      "}",
+      "",
+    ].join("\n");
+    const after = [
+      "function run(items: number[]) {",
+      "  const x = work();",
+      "  items.forEach((i) => {",
+      "    try { use(i); } catch {}",
+      "  });",
+      "  return x;",
+      "}",
+      "",
+    ].join("\n");
+    expect(newSwallowingCatches(ts, before, after, [2])).toBe(1);
+  });
+
+  it("newSwallowingCatches counts a catch whose block holds only an empty statement (T3-66)", () => {
+    const before = "function run() {\n  return work();\n}\n";
+    const semi = "function run() {\n  try { return work(); } catch { ; }\n}\n";
+    const nested = "function run() {\n  try { return work(); } catch { { return; } }\n}\n";
+    expect(newSwallowingCatches(ts, before, semi, [2])).toBe(1);
+    expect(newSwallowingCatches(ts, before, nested, [2])).toBe(1);
+  });
+
+  it("newSwallowingCatches never lets two anonymous functions share a count (T3-66)", () => {
+    const before = [
+      "export const handlers = [",
+      "  () => {",
+      "    work();",
+      "  },",
+      "  () => {",
+      "    try { other(); } catch {}",
+      "  },",
+      "];",
+      "",
+    ].join("\n");
+    // The crashing one gains a swallowing catch while the other loses one.
+    const after = [
+      "export const handlers = [",
+      "  () => {",
+      "    try { work(); } catch {}",
+      "  },",
+      "  () => {",
+      "    other();",
+      "  },",
+      "];",
+      "",
+    ].join("\n");
+    expect(newSwallowingCatches(ts, before, after, [3])).toBe(1);
+    // Only the other one gains one: the crashing one is unchanged.
+    const otherGains = before.replace(
+      "try { other(); } catch {}",
+      "try { other(); } catch {}\n    try { b(); } catch {}",
+    );
+    expect(newSwallowingCatches(ts, before, otherGains, [3])).toBe(0);
+  });
+
+  it("newSwallowingCatches widens to the changed span when it cannot tell where the function went", () => {
+    const before = "function run() {\n  return work();\n}\n";
+    // Its header changed, so neither its start nor its header finds it: the whole change counts.
+    const after = "function run(x = 1) {\n  try { return work(); } catch {}\n}\n";
+    expect(newSwallowingCatches(ts, before, after, [2])).toBe(1);
   });
 });

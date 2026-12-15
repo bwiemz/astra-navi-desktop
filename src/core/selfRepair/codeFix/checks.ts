@@ -5,7 +5,15 @@ import { findImportingTests } from "./importScan.ts";
 import { readSandboxFile, type SandboxResult, type SandboxRunner } from "./sandbox.ts";
 import type { CodeFault } from "./types.ts";
 
-export type CheckName = "new test" | "importing tests" | "typecheck" | "eslint" | "prettier";
+/** Every check a fix passes, in order; the code-fix journal's schema is built from this list. */
+export const CHECK_NAMES = [
+  "new test",
+  "importing tests",
+  "typecheck",
+  "eslint",
+  "prettier",
+] as const;
+export type CheckName = (typeof CHECK_NAMES)[number];
 export type CheckResult = { name: CheckName; ok: boolean; output: string };
 
 const OUTPUT_TAIL_CHARS = 4000;

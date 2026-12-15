@@ -4,6 +4,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { ERROR_NAMES } from "../signature.ts";
 import type { TsApi } from "./tsParser.ts";
 import { enclosingFunctionText, importsText } from "./tsParser.ts";
 import type { CodeFault, TryStage } from "./types.ts";
@@ -65,7 +66,7 @@ function functionAt(
   }
 }
 
-const ERROR_NAMES: ReadonlySet<string> = new Set(["TypeError", "ReferenceError", "RangeError"]);
+const KNOWN_ERRORS: ReadonlySet<string> = new Set(ERROR_NAMES);
 
 /**
  * The NAME in every safe shape may come from outside data, so it is kept only when it is a whole
@@ -129,7 +130,7 @@ export function buildBrief(fault: CodeFault, worktree: string, ts: TsApi): strin
     .filter((f): f is Frame => f !== null);
   const topFn = top === null ? null : functionAt(ts, worktree, top);
   const safe = nameKeysOnlyFrom(safeMessage(fault.message), topFn?.text ?? "");
-  const errorName = ERROR_NAMES.has(fault.errorName) ? fault.errorName : "Error";
+  const errorName = KNOWN_ERRORS.has(fault.errorName) ? fault.errorName : "Error";
   parts.push(`## Error\n${errorName}${safe === undefined ? "" : `: ${safe}`}\n\n`);
   const frames = [top, ...callers]
     .filter((f): f is Frame => f !== null)

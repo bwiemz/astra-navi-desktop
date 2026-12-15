@@ -2,6 +2,7 @@ import { mkdtemp, rm, appendFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CHECK_NAMES } from "../src/core/selfRepair/codeFix/checks.ts";
 import { CodeFixJournal, type CodeFixRecord } from "../src/core/selfRepair/codeFix/journal.ts";
 import {
   admit,
@@ -12,6 +13,7 @@ import {
   nextTryNumber,
 } from "../src/core/selfRepair/codeFix/queue.ts";
 import type { CodeFault, ReadyFix } from "../src/core/selfRepair/codeFix/types.ts";
+import { ERROR_NAMES } from "../src/core/selfRepair/signature.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -57,6 +59,23 @@ async function put(j: CodeFixJournal, ...rs: CodeFixRecord[]): Promise<void> {
 }
 
 describe("code-fix journal and queue", () => {
+  it("keeps every error name and check name the code knows, from the same lists (T7-172)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    for (const [i, errorName] of ERROR_NAMES.entries()) {
+      await put(j, queued(`e${i}`, 10 + i, fault(`src/e${i}.ts:1`, errorName)));
+    }
+    await put(j, {
+      t: "cf-ready",
+      jobId: "e0",
+      at: 20,
+      ready: { ...READY, checks: [...CHECK_NAMES] },
+    });
+    const jobs = await new CodeFixJournal(file).jobs();
+    expect(jobs.map((x) => x.fault.errorName)).toEqual([...ERROR_NAMES]);
+    expect(jobs[0]?.ready?.checks).toEqual([...CHECK_NAMES]);
+  });
+
   it("records round-trip and an invalid record is skipped", async () => {
     const file = await fileIn();
     const j = new CodeFixJournal(file);

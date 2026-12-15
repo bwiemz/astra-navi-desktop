@@ -5,7 +5,7 @@
  */
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { declarationText, guardedUnits, type TsApi } from "./tsParser.ts";
+import { classFacts, declarationText, guardedUnits, type TsApi } from "./tsParser.ts";
 
 export type Edit = { path: string; search: string; replace: string };
 
@@ -114,6 +114,8 @@ export const FENCES: {
     "applyCodeFix",
     "undoCodeFix",
     "restartAfterCodeFix",
+    // His Hands-Off kill switch: the voice parser and every switch case on its command (T3-97).
+    "hands_off",
   ],
 };
 
@@ -307,6 +309,39 @@ function changedGuardedUnit(ts: TsApi, before: string, after: string): string | 
 }
 
 /**
+ * Inside a class that holds a guarded member, that member's name counts as a guarded word on the
+ * class's changed lines, so a constructor, a static block or another member cannot swap it out;
+ * and its constructor may not start returning a value, which would replace the whole instance
+ * (T3-98). A computed member key and `Symbol.hasInstance` stay outside this (known limit 1).
+ */
+function guardedClassProblems(ts: TsApi, path: string, before: string, after: string): string[] {
+  const problems: string[] = [];
+  const now = classFacts(ts, after, GUARDED_NAMES);
+  for (const [key, was] of classFacts(ts, before, GUARDED_NAMES)) {
+    if (was.guardedMembers.length === 0) continue;
+    const then = now.get(key);
+    // A class renamed or removed changes its guarded units, which is refused on its own.
+    if (then === undefined || then.text === was.text) continue;
+    const lines = changedLines(was.text, then.text).map(decodeEscapes);
+    for (const member of new Set(was.guardedMembers)) {
+      const name = member.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?<![\\w$])${name}(?![\\w$])`);
+      if (lines.some((line) => re.test(line))) {
+        problems.push(
+          `The edits to ${path} change a line in ${was.name} that names its guarded member ${member}.`,
+        );
+      }
+    }
+    if (then.constructorReturns > was.constructorReturns) {
+      problems.push(
+        `The edits to ${path} make the constructor of ${was.name} return a value, which would replace its guarded members.`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
  * Plain reasons why these edits may not be made; an empty list means they are allowed. Edits to
  * one file are tried in order on an in-memory copy, each against the text the earlier ones left.
  * `read` gives a file's text by its path under `src/`, or null when it cannot be read.
@@ -409,6 +444,7 @@ export function checkEdits(
         );
       }
     }
+    reasons.push(...guardedClassProblems(ts, path, entry.original, entry.current));
     const marker = FENCES.markers.find((m) => entry.current.includes(m));
     if (marker !== undefined) {
       reasons.push(`The edits to ${path} would add ${marker}, which is fenced.`);

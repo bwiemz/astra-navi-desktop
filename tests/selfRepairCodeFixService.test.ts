@@ -969,6 +969,17 @@ describe("the code-fix service", () => {
     expect(t.events.filter((e) => e === "cf-told")).toHaveLength(2);
   });
 
+  it("a start whose first read fails can be tried again, and then works (T9-207)", async () => {
+    const t = await harness();
+    await t.journal.append({ t: "cf-queued", jobId: "j1", at: 1, fault: fault() });
+    t.h.duringNextRead = () => Promise.reject(new Error("disk said no"));
+    await expect(t.service.start()).rejects.toThrow("disk said no");
+    expect(t.service.jobs()).toEqual([]);
+    // Tried again, the start reads the log.
+    await t.service.start();
+    expect(t.service.jobs().map((j) => j.id)).toEqual(["j1"]);
+  });
+
   it("start removes what a crash left: the try folders and git's record of their worktrees", async () => {
     const t = await harness();
     git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");

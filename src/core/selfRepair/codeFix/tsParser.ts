@@ -112,43 +112,89 @@ export function importsText(ts: TsApi, source: string): string {
     .join("\n");
 }
 
-/** Per function name: how many catch clauses swallow the error (empty, or only `return`s). */
-function swallowingCatchCounts(
-  ts: TsApi,
-  source: string,
-  only: ReadonlySet<string> | null,
-): Map<string, number> {
-  const sf = parse(ts, source);
-  const counts = new Map<string, number>();
+/** A catch swallows the error when its block holds nothing but empty statements, `return`s and such blocks. */
+function isSwallowingCatch(ts: TsApi, clause: tsTypes.CatchClause): boolean {
+  const quiet = (st: tsTypes.Statement): boolean =>
+    ts.isEmptyStatement(st) ||
+    ts.isReturnStatement(st) ||
+    (ts.isBlock(st) && st.statements.every(quiet));
+  return clause.block.statements.every(quiet);
+}
+
+type Span = { start: number; end: number };
+
+/** How many swallowing catch clauses lie wholly inside `span`, nested functions and callbacks included. */
+function swallowingCatchesIn(ts: TsApi, sf: tsTypes.SourceFile, span: Span): number {
+  let n = 0;
   const visit = (node: tsTypes.Node): void => {
-    if (isFunctionLike(ts, node)) {
-      const name = nameOf(ts, node);
-      if (only === null || only.has(name)) {
-        let n = 0;
-        const inner = (child: tsTypes.Node): void => {
-          if (isFunctionLike(ts, child)) return; // a nested function is counted under its own name
-          if (
-            ts.isCatchClause(child) &&
-            child.block.statements.every((s) => ts.isReturnStatement(s))
-          ) {
-            n += 1;
-          }
-          ts.forEachChild(child, inner);
-        };
-        ts.forEachChild(node, inner);
-        counts.set(name, (counts.get(name) ?? 0) + n);
-      }
+    if (node.getEnd() <= span.start || node.getStart(sf) >= span.end) return;
+    if (
+      ts.isCatchClause(node) &&
+      node.getStart(sf) >= span.start &&
+      node.getEnd() <= span.end &&
+      isSwallowingCatch(ts, node)
+    ) {
+      n += 1;
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return counts;
+  return n;
+}
+
+/** A function's text from its first token up to its body: what names it, unchanged by edits inside it. */
+function headerOf(sf: tsTypes.SourceFile, fn: FunctionLike): string | null {
+  return fn.body === undefined ? null : sf.text.slice(fn.getStart(sf), fn.body.getStart(sf));
+}
+
+/** Every function with a body, in source order. */
+function functionsOf(ts: TsApi, sf: tsTypes.SourceFile): FunctionLike[] {
+  const all: FunctionLike[] = [];
+  const visit = (node: tsTypes.Node): void => {
+    if (isFunctionLike(ts, node) && node.body !== undefined) all.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return all;
+}
+
+/**
+ * The span in `after` of the function `fn` of `before`, or null when it cannot be told: the one
+ * of the same kind starting at the same place when the text up to there is unchanged, else the
+ * one with the same kind and header in the same place among those that share it.
+ */
+function spanInAfter(
+  ts: TsApi,
+  beforeSf: tsTypes.SourceFile,
+  afterSf: tsTypes.SourceFile,
+  fn: FunctionLike,
+  prefix: number,
+): Span | null {
+  const start = fn.getStart(beforeSf);
+  const afterFns = functionsOf(ts, afterSf);
+  if (start < prefix) {
+    const same = afterFns.filter((f) => f.kind === fn.kind && f.getStart(afterSf) === start);
+    const inner = same[same.length - 1];
+    if (inner !== undefined) return { start, end: inner.getEnd() };
+  }
+  const header = headerOf(beforeSf, fn);
+  if (header === null) return null;
+  const twinsBefore = functionsOf(ts, beforeSf).filter(
+    (f) => f.kind === fn.kind && headerOf(beforeSf, f) === header,
+  );
+  const twinsAfter = afterFns.filter((f) => f.kind === fn.kind && headerOf(afterSf, f) === header);
+  if (twinsBefore.length !== twinsAfter.length) return null;
+  const twin = twinsAfter[twinsBefore.indexOf(fn)];
+  return twin === undefined ? null : { start: twin.getStart(afterSf), end: twin.getEnd() };
 }
 
 /**
  * How many swallowing catch clauses `after` has, beyond those in `before`, inside the functions
  * that enclose `lines` (1-based, in `before`, where the crash was seen). A catch swallows when its
- * block is empty or holds only `return` statements. Functions are matched by name.
+ * block holds nothing but empty statements and `return`s. Each function is counted by its own
+ * source range, so a catch in a callback inside it counts and two anonymous functions never share
+ * a count (T3-66). A function whose place in `after` cannot be told is widened to the whole span
+ * the edits changed, which can only count more.
  */
 export function newSwallowingCatches(
   ts: TsApi,
@@ -157,16 +203,57 @@ export function newSwallowingCatches(
   lines: readonly number[],
 ): number {
   const beforeSf = parse(ts, before);
-  const names = new Set<string>();
+  const afterSf = parse(ts, after);
+  const most = Math.min(before.length, after.length);
+  let prefix = 0;
+  while (prefix < most && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < most - prefix &&
+    before.charCodeAt(before.length - 1 - suffix) === after.charCodeAt(after.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  const changedEndBefore = before.length - suffix;
+  const changedEndAfter = after.length - suffix;
+
+  const pairs: { before: Span; after: Span }[] = [];
   for (const line of lines) {
     const fn = functionContainingLine(ts, beforeSf, line);
-    if (fn !== null) names.add(nameOf(ts, fn));
+    if (fn === null) continue;
+    const span = { start: fn.getStart(beforeSf), end: fn.getEnd() };
+    // Wholly before or after what the edits changed: the same text, so the same catches.
+    if (span.end <= prefix || span.start >= changedEndBefore) continue;
+    const mapped = spanInAfter(ts, beforeSf, afterSf, fn, prefix);
+    if (mapped !== null) {
+      pairs.push({ before: span, after: mapped });
+      continue;
+    }
+    const start = Math.min(span.start, prefix);
+    pairs.push({
+      before: { start, end: Math.max(span.end, changedEndBefore) },
+      after: {
+        start,
+        end:
+          span.end >= changedEndBefore ? span.end - before.length + after.length : changedEndAfter,
+      },
+    });
   }
-  if (names.size === 0) return 0;
-  const was = swallowingCatchCounts(ts, before, names);
-  const now = swallowingCatchCounts(ts, after, names);
+  // A function inside another one counted is already in its count.
+  pairs.sort((a, b) => b.before.end - b.before.start - (a.before.end - a.before.start));
+  const kept: typeof pairs = [];
+  for (const pair of pairs) {
+    const inside = kept.some(
+      (k) => k.before.start <= pair.before.start && pair.before.end <= k.before.end,
+    );
+    if (!inside) kept.push(pair);
+  }
   let total = 0;
-  for (const name of names) total += Math.max(0, (now.get(name) ?? 0) - (was.get(name) ?? 0));
+  for (const pair of kept) {
+    const was = swallowingCatchesIn(ts, beforeSf, pair.before);
+    const now = swallowingCatchesIn(ts, afterSf, pair.after);
+    total += Math.max(0, now - was);
+  }
   return total;
 }
 
@@ -287,4 +374,83 @@ export function guardedUnits(
   };
   visit(sf);
   return units;
+}
+
+/** What the fences need of one class: its text, its guarded members and its constructor's value returns. */
+export type ClassFacts = {
+  name: string;
+  text: string;
+  /** Members holding a guard token, by name (a private name without its `#`); computed keys are left out. */
+  guardedMembers: readonly string[];
+  /** `return <value>` statements in its constructors, nested functions and classes left out. */
+  constructorReturns: number;
+};
+
+function memberName(ts: TsApi, member: tsTypes.ClassElement): string | null {
+  const name = member.name;
+  if (name === undefined) return null;
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) {
+    return name.text;
+  }
+  if (ts.isPrivateIdentifier(name)) return name.text.replace(/^#/, "");
+  return null;
+}
+
+function constructorValueReturns(ts: TsApi, ctor: tsTypes.ConstructorDeclaration): number {
+  let n = 0;
+  const visit = (node: tsTypes.Node): void => {
+    if (isFunctionLike(ts, node) || ts.isClassLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression !== undefined) n += 1;
+    ts.forEachChild(node, visit);
+  };
+  if (ctor.body !== undefined) ts.forEachChild(ctor.body, visit);
+  return n;
+}
+
+/**
+ * Every named class in `source`, keyed by its name and its place among classes of that name
+ * (`Gate#0`), with the members that hold a token carrying one of `words` (see `guardWordOf`).
+ */
+export function classFacts(
+  ts: TsApi,
+  source: string,
+  words: ReadonlySet<string>,
+): Map<string, ClassFacts> {
+  const sf = parse(ts, source);
+  const inText = new RegExp(
+    `\\b(?:${[...words].map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`,
+  );
+  const holdsGuard = (node: tsTypes.Node): boolean => {
+    if (guardWordOf(ts, node, words, inText) !== null) return true;
+    return ts.forEachChild(node, (child) => (holdsGuard(child) ? true : undefined)) === true;
+  };
+  const facts = new Map<string, ClassFacts>();
+  const seen = new Map<string, number>();
+  const visit = (node: tsTypes.Node): void => {
+    if (ts.isClassLike(node) && node.name !== undefined) {
+      const name = node.name.text;
+      const place = seen.get(name) ?? 0;
+      seen.set(name, place + 1);
+      const guardedMembers: string[] = [];
+      let constructorReturns = 0;
+      for (const member of node.members) {
+        if (ts.isConstructorDeclaration(member)) {
+          constructorReturns += constructorValueReturns(ts, member);
+        }
+        const memberKey = memberName(ts, member);
+        if (memberKey !== null && words.size > 0 && holdsGuard(member)) {
+          guardedMembers.push(memberKey);
+        }
+      }
+      facts.set(`${name}#${place}`, {
+        name,
+        text: node.getText(sf),
+        guardedMembers,
+        constructorReturns,
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return facts;
 }

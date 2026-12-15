@@ -13,6 +13,8 @@ import { z } from "zod";
 import { scrubCredentialTokens } from "../../credentialScrub.ts";
 import type { EncryptedStore } from "../../encryptedStore.ts";
 import { SealedLog } from "../../sealedFile.ts";
+import { ERROR_NAMES } from "../signature.ts";
+import { CHECK_NAMES } from "./checks.ts";
 import type { BaseStamp, CodeFault, CodeFixJob, CodeFixTry, ReadyFix, TryStage } from "./types.ts";
 
 export type CodeFixRecord = { jobId: string; at: number } & (
@@ -47,7 +49,7 @@ const stageSchema = z.enum(["brain", "isolate", "patch", "verify"]);
 /** A crash record as `cf-queued` holds it; the service checks a new fault with it too. */
 export const codeFaultSchema = z.object({
   tool: z.string(),
-  errorName: z.enum(["TypeError", "ReferenceError", "RangeError"]),
+  errorName: z.enum(ERROR_NAMES),
   topFrame: z.string(),
   callers: z.array(z.string()),
   message: z.string().optional(),
@@ -61,7 +63,7 @@ const readySchema = z.object({
   testPath: z.string(),
   test: z.string(),
   note: z.string(),
-  checks: z.array(z.enum(["new test", "importing tests", "typecheck", "eslint", "prettier"])),
+  checks: z.array(z.enum(CHECK_NAMES)),
   brain: z.string(),
   swallowsError: z.boolean(),
   files: z.array(z.string()),
@@ -108,7 +110,19 @@ const recordSchema = z.discriminatedUnion("t", [
     outcome: z.enum(["gave_up", "cancelled"]),
     detail: z.string().optional(),
   }),
-]) as z.ZodType<CodeFixRecord>;
+]);
+
+/**
+ * Compile-time only: the schema and the record type agree both ways, so a name added to either
+ * list or a field changed on one side fails the type check instead of dropping records (T7-172).
+ */
+type SchemaRecord = z.infer<typeof recordSchema>;
+const schemaAgrees: [SchemaRecord] extends [CodeFixRecord]
+  ? [CodeFixRecord] extends [SchemaRecord]
+    ? true
+    : never
+  : never = true;
+void schemaAgrees;
 
 function scrubbed(record: CodeFixRecord): CodeFixRecord {
   switch (record.t) {

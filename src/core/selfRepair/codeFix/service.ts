@@ -174,14 +174,21 @@ export class CodeFixService {
     if (this.starting || this.stopped) return;
     this.starting = true;
     try {
-      await rm(join(this.deps.scratchDir, "code-fix"), { recursive: true, force: true });
-    } catch {
-      // A folder that will not go is cleared again at the next start; the prune still runs.
+      try {
+        await rm(join(this.deps.scratchDir, "code-fix"), { recursive: true, force: true });
+      } catch {
+        // A folder that will not go is cleared again at the next start; the prune still runs.
+      }
+      await runGit(["worktree", "prune"], { cwd: this.deps.env.checkoutRoot });
+      if (this.stopped) return;
+      this.started = true;
+      await this.refresh();
+    } catch (error) {
+      // A start that failed may be tried again; left set, the next start would do nothing (T9-207).
+      this.started = false;
+      this.starting = false;
+      throw error;
     }
-    await runGit(["worktree", "prune"], { cwd: this.deps.env.checkoutRoot });
-    if (this.stopped) return;
-    this.started = true;
-    await this.refresh();
   }
 
   /** Ends everything: the running try (its end is written), the brain, every timer, the mark. */

@@ -156,7 +156,9 @@ export function isPackagedRoot(root: string): boolean {
   return /(?:^|\/)app\.asar(?:\/|$)/i.test(root.replaceAll("\\", "/"));
 }
 
-export type ErrorName = "TypeError" | "ReferenceError" | "RangeError";
+/** The errors that mean a bug in her own code; the code-fix journal's schema is built from this list. */
+export const ERROR_NAMES = ["TypeError", "ReferenceError", "RangeError"] as const;
+export type ErrorName = (typeof ERROR_NAMES)[number];
 
 /** One stack frame: an absolute path with 1-based line and column. */
 export type RawFrame = { path: string; line: number; column: number };
