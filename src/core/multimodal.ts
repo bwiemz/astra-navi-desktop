@@ -198,6 +198,88 @@ export class LocalSpeechToSpeechSession {
   }
 }
 
+export interface VisualRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /**
+   * Coordinate space of this rectangle.
+   * When omitted, rectangles contained within `[0, 1] x [0, 1]` are treated as normalized
+   * fractions of the frame dimensions; otherwise they are treated as pixel coordinates.
+   */
+  units?: "normalized" | "pixels";
+}
+
+export interface PixelRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ChangedTileScore {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  meanChange: number;
+}
+
+export interface TiledChangeOptions {
+  /** Tile width in pixels (default `16`). Ignored when `tileCols` is explicitly provided. */
+  tileWidth?: number;
+  /** Tile height in pixels (default `15`). Ignored when `tileRows` is explicitly provided. */
+  tileHeight?: number;
+  /** Optional explicit horizontal tile count (overrides `tileWidth`). */
+  tileCols?: number;
+  /** Optional explicit vertical tile count (overrides `tileHeight`). */
+  tileRows?: number;
+  /** Minimum per-tile mean absolute pixel change in `[0, 1]` (default `0.20`). */
+  tileChangeThreshold?: number;
+  /** Minimum connected cluster size of changed tiles required to flag (default `2`). */
+  minAdjacentTiles?: number;
+  /** Tile adjacency graph connectivity: `4` (orthogonal, default) or `8` (includes diagonals). */
+  connectivity?: 4 | 8;
+  /** Astra overlay / avatar exclusion rectangles masked out before tile scoring. */
+  excludeRects?: readonly VisualRect[];
+  /** Optional permitted region of interest; pixels outside are ignored before tile scoring. */
+  permittedRegion?: VisualRect;
+}
+
+export interface TiledChangeAnalysis {
+  changed: boolean;
+  /** Highest mean absolute pixel change across all tiles (after exclusion/ROI masking). */
+  maxTileChange: number;
+  /** Whole-frame mean absolute pixel change over unexcluded pixels in `[0, 1]`. */
+  globalChange: number;
+  tileCols: number;
+  tileRows: number;
+  /** Tiles whose unexcluded mean change met or exceeded `tileChangeThreshold`. */
+  changedTiles: ChangedTileScore[];
+  /** Size (in tiles) of the largest adjacent connected component of changed tiles. */
+  largestAdjacentCluster: number;
+  /** Bounding box (pixels) of all tiles in qualifying adjacent clusters, or `null`. */
+  changedRegion: PixelRect | null;
+  /** Normalized `[0, 1]` bounding box of qualifying adjacent clusters, or `null`. */
+  changedRegionNormalized: NormalizedRect | null;
+  /** True when meaningful pixel delta occurred inside `excludeRects` while no unexcluded change fired. */
+  excludedOverlaySuppressed: boolean;
+  /** Count of changed pixels (`|a - b| > 0`) masked out inside `excludeRects`. */
+  excludedChangedPixels: number;
+}
+
+export type VideoChangeDetectionMode = "global" | "tiled";
+
 export interface VideoFrameInput {
   atMs: number;
   width: number;
@@ -213,6 +295,83 @@ export interface VideoPushResult {
   droppedPrivate: boolean;
   changed: boolean;
   changeScore: number;
+  tiled?: TiledChangeAnalysis;
+}
+
+export interface VideoSignificantChangeEvent {
+  frame: VideoFrameInput;
+  changeScore: number;
+  tiled?: TiledChangeAnalysis;
+}
+
+export interface VideoBufferWatchOptions {
+  maxFrames?: number;
+  changeThreshold?: number;
+  /** Detection mode: `"global"` (legacy whole-frame mean delta) or `"tiled"` (region-aware). */
+  mode?: VideoChangeDetectionMode;
+  /** Configuration for `"tiled"` mode (`16x15` tiles, `>= 2` adjacent tiles `>= 0.20`, exclusion rects). */
+  tiled?: TiledChangeOptions;
+  /** When true, any private frame immediately zeroes and clears all buffered RAM frames. */
+  clearOnPrivate?: boolean;
+  onSignificantChange?: (event: VideoSignificantChangeEvent) => void;
+}
+
+export const DEFAULT_TILED_TILE_WIDTH = 16;
+export const DEFAULT_TILED_TILE_HEIGHT = 15;
+export const DEFAULT_TILED_CHANGE_THRESHOLD = 0.2;
+export const DEFAULT_TILED_MIN_ADJACENT_TILES = 2;
+
+/**
+ * Resolves a normalized (`[0, 1]`) or pixel rectangle into clamped integer pixel bounds
+ * within `[0, frameWidth] x [0, frameHeight]`. Returns `null` when empty or invalid.
+ */
+export function resolveVisualRectToPixels(
+  rect: VisualRect,
+  frameWidth: number,
+  frameHeight: number,
+): PixelRect | null {
+  if (
+    !Number.isFinite(frameWidth) ||
+    !Number.isFinite(frameHeight) ||
+    frameWidth <= 0 ||
+    frameHeight <= 0
+  ) {
+    return null;
+  }
+  const { x, y, width, height } = rect;
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const isNormalized =
+    rect.units === "normalized" ||
+    (rect.units !== "pixels" &&
+      x >= 0 &&
+      y >= 0 &&
+      x <= 1 &&
+      y <= 1 &&
+      width <= 1 &&
+      height <= 1 &&
+      x + width <= 1.0001 &&
+      y + height <= 1.0001);
+
+  const rawX0 = isNormalized ? Math.floor(x * frameWidth) : Math.floor(x);
+  const rawY0 = isNormalized ? Math.floor(y * frameHeight) : Math.floor(y);
+  const rawX1 = isNormalized ? Math.ceil((x + width) * frameWidth) : Math.ceil(x + width);
+  const rawY1 = isNormalized ? Math.ceil((y + height) * frameHeight) : Math.ceil(y + height);
+
+  const x0 = Math.max(0, Math.min(frameWidth, rawX0));
+  const y0 = Math.max(0, Math.min(frameHeight, rawY0));
+  const x1 = Math.max(0, Math.min(frameWidth, rawX1));
+  const y1 = Math.max(0, Math.min(frameHeight, rawY1));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
 /** Normalized Mean Absolute Difference in [0, 1] between two grayscale frames. */
@@ -226,27 +385,303 @@ export function frameDifference(a: Uint8Array, b: Uint8Array): number {
 }
 
 /**
+ * Region-aware tiled visual change detector over grayscale (`Uint8Array`) frames.
+ *
+ * Partitions frames into `16 x 15` pixel tiles by default (or explicit `tileCols x tileRows`),
+ * masks out Astra's own overlay/avatar `excludeRects` (and optional `permittedRegion`) before
+ * scoring, and flags when `>= 2` adjacent tiles each exhibit mean absolute pixel change `>= 0.20`.
+ * Operates strictly in RAM with zero disk persistence.
+ */
+export function analyzeTiledFrameChange(
+  prevLuma: Uint8Array,
+  nextLuma: Uint8Array,
+  width: number,
+  height: number,
+  options: TiledChangeOptions = {},
+): TiledChangeAnalysis {
+  const w = Math.max(0, Math.trunc(width));
+  const h = Math.max(0, Math.trunc(height));
+  const totalPixels = w * h;
+  if (w <= 0 || h <= 0 || prevLuma.length !== totalPixels || nextLuma.length !== totalPixels) {
+    // Fail closed on empty, invalid, or mismatched-dimension frames rather than firing false changes.
+    return {
+      changed: false,
+      maxTileChange: 0,
+      globalChange: 0,
+      tileCols: 0,
+      tileRows: 0,
+      changedTiles: [],
+      largestAdjacentCluster: 0,
+      changedRegion: null,
+      changedRegionNormalized: null,
+      excludedOverlaySuppressed: false,
+      excludedChangedPixels: 0,
+    };
+  }
+
+  const threshold = Math.max(
+    0,
+    Math.min(1, options.tileChangeThreshold ?? DEFAULT_TILED_CHANGE_THRESHOLD),
+  );
+  const minAdjacent = Math.max(1, Math.trunc(options.minAdjacentTiles ?? DEFAULT_TILED_MIN_ADJACENT_TILES));
+  const connectivity = options.connectivity === 8 ? 8 : 4;
+
+  // Build exclusion mask strictly in RAM when Astra overlay / avatar exclusion rects are provided.
+  const excludePixelRects: PixelRect[] = [];
+  for (const rect of options.excludeRects ?? []) {
+    const resolved = resolveVisualRectToPixels(rect, w, h);
+    if (resolved) excludePixelRects.push(resolved);
+  }
+  let excludedMask: Uint8Array | null = null;
+  if (excludePixelRects.length > 0) {
+    excludedMask = new Uint8Array(totalPixels);
+    for (const r of excludePixelRects) {
+      const yEnd = r.y + r.height;
+      const xEnd = r.x + r.width;
+      for (let y = r.y; y < yEnd; y += 1) {
+        const rowOffset = y * w;
+        excludedMask.fill(1, rowOffset + r.x, rowOffset + xEnd);
+      }
+    }
+  }
+
+  const hasPermittedSpec = options.permittedRegion !== undefined;
+  const permittedRect = options.permittedRegion
+    ? resolveVisualRectToPixels(options.permittedRegion, w, h)
+    : null;
+
+  // Compute tile column and row edges.
+  const colEdges: number[] = [0];
+  if (options.tileCols !== undefined && Number.isFinite(options.tileCols) && options.tileCols >= 1) {
+    const cols = Math.min(w, Math.max(1, Math.trunc(options.tileCols)));
+    for (let c = 1; c <= cols; c += 1) {
+      colEdges.push(Math.floor((c * w) / cols));
+    }
+  } else {
+    const tileW = Math.max(1, Math.trunc(options.tileWidth ?? DEFAULT_TILED_TILE_WIDTH));
+    for (let x = tileW; x < w; x += tileW) {
+      colEdges.push(x);
+    }
+    colEdges.push(w);
+  }
+
+  const rowEdges: number[] = [0];
+  if (options.tileRows !== undefined && Number.isFinite(options.tileRows) && options.tileRows >= 1) {
+    const rows = Math.min(h, Math.max(1, Math.trunc(options.tileRows)));
+    for (let r = 1; r <= rows; r += 1) {
+      rowEdges.push(Math.floor((r * h) / rows));
+    }
+  } else {
+    const tileH = Math.max(1, Math.trunc(options.tileHeight ?? DEFAULT_TILED_TILE_HEIGHT));
+    for (let y = tileH; y < h; y += tileH) {
+      rowEdges.push(y);
+    }
+    rowEdges.push(h);
+  }
+
+  const cols = colEdges.length - 1;
+  const rows = rowEdges.length - 1;
+  const activeGrid = new Uint8Array(rows * cols);
+  const tileScores = new Float64Array(rows * cols);
+  const changedTiles: ChangedTileScore[] = [];
+
+  let maxTileChange = 0;
+  let unexcludedDiffSum = 0;
+  let unexcludedPixelCount = 0;
+  let excludedChangedPixels = 0;
+  let excludedDiffSum = 0;
+
+  for (let r = 0; r < rows; r += 1) {
+    const y0 = rowEdges[r] ?? 0;
+    const y1 = rowEdges[r + 1] ?? h;
+    for (let c = 0; c < cols; c += 1) {
+      const x0 = colEdges[c] ?? 0;
+      const x1 = colEdges[c + 1] ?? w;
+      const tileArea = (x1 - x0) * (y1 - y0);
+      if (tileArea <= 0) continue;
+
+      let tileDiffSum = 0;
+      for (let y = y0; y < y1; y += 1) {
+        const rowOffset = y * w;
+        const rowInPermitted =
+          !hasPermittedSpec ||
+          (permittedRect !== null && y >= permittedRect.y && y < permittedRect.y + permittedRect.height);
+        for (let x = x0; x < x1; x += 1) {
+          const idx = rowOffset + x;
+          const diff = Math.abs((prevLuma[idx] ?? 0) - (nextLuma[idx] ?? 0));
+          if (excludedMask && excludedMask[idx] === 1) {
+            if (diff > 0) {
+              excludedChangedPixels += 1;
+              excludedDiffSum += diff;
+            }
+            continue;
+          }
+          if (
+            !rowInPermitted ||
+            (permittedRect !== null && (x < permittedRect.x || x >= permittedRect.x + permittedRect.width))
+          ) {
+            continue;
+          }
+          tileDiffSum += diff;
+          unexcludedDiffSum += diff;
+          unexcludedPixelCount += 1;
+        }
+      }
+
+      // Normalize by full tile area so partial exclusion borders cannot amplify tiny cursor slivers.
+      const meanChange = tileDiffSum / (tileArea * 255);
+      const cellIdx = r * cols + c;
+      tileScores[cellIdx] = meanChange;
+      if (meanChange > maxTileChange) maxTileChange = meanChange;
+      if (meanChange >= threshold) {
+        activeGrid[cellIdx] = 1;
+        changedTiles.push({
+          col: c,
+          row: r,
+          x: x0,
+          y: y0,
+          width: x1 - x0,
+          height: y1 - y0,
+          meanChange,
+        });
+      }
+    }
+  }
+
+  // Zero temporary mask buffer before release.
+  if (excludedMask) excludedMask.fill(0);
+
+  // Connected-component clustering over changed tiles.
+  const visited = new Uint8Array(rows * cols);
+  const dirs: readonly (readonly [number, number])[] =
+    connectivity === 8
+      ? [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+          [-1, -1],
+          [-1, 1],
+          [1, -1],
+          [1, 1],
+        ]
+      : [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ];
+
+  let largestAdjacentCluster = 0;
+  let minX = w;
+  let minY = h;
+  let maxX = 0;
+  let maxY = 0;
+  let hasQualifyingCluster = false;
+
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const startIdx = r * cols + c;
+      if (activeGrid[startIdx] !== 1 || visited[startIdx] === 1) continue;
+
+      const component: Array<{ r: number; c: number }> = [];
+      const queue: Array<{ r: number; c: number }> = [{ r, c }];
+      visited[startIdx] = 1;
+
+      while (queue.length > 0) {
+        const cur = queue.pop();
+        if (!cur) break;
+        component.push(cur);
+        for (const [dr, dc] of dirs) {
+          const nr = cur.r + dr;
+          const nc = cur.c + dc;
+          if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+          const nIdx = nr * cols + nc;
+          if (activeGrid[nIdx] === 1 && visited[nIdx] === 0) {
+            visited[nIdx] = 1;
+            queue.push({ r: nr, c: nc });
+          }
+        }
+      }
+
+      if (component.length > largestAdjacentCluster) {
+        largestAdjacentCluster = component.length;
+      }
+      if (component.length >= minAdjacent) {
+        hasQualifyingCluster = true;
+        for (const cell of component) {
+          const cx0 = colEdges[cell.c] ?? 0;
+          const cx1 = colEdges[cell.c + 1] ?? w;
+          const cy0 = rowEdges[cell.r] ?? 0;
+          const cy1 = rowEdges[cell.r + 1] ?? h;
+          if (cx0 < minX) minX = cx0;
+          if (cy0 < minY) minY = cy0;
+          if (cx1 > maxX) maxX = cx1;
+          if (cy1 > maxY) maxY = cy1;
+        }
+      }
+    }
+  }
+
+  const changedRegion: PixelRect | null =
+    hasQualifyingCluster && maxX > minX && maxY > minY
+      ? { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+      : null;
+
+  const changedRegionNormalized: NormalizedRect | null = changedRegion
+    ? {
+        x: Number((changedRegion.x / w).toFixed(4)),
+        y: Number((changedRegion.y / h).toFixed(4)),
+        width: Number((changedRegion.width / w).toFixed(4)),
+        height: Number((changedRegion.height / h).toFixed(4)),
+      }
+    : null;
+
+  const globalChange =
+    unexcludedPixelCount > 0 ? unexcludedDiffSum / (unexcludedPixelCount * 255) : 0;
+
+  // Detect meaningful motion strictly suppressed inside Astra's overlay / avatar exclusion rects.
+  const excludedOverlaySuppressed =
+    !hasQualifyingCluster && excludedChangedPixels > 0 && excludedDiffSum >= 255 * 8;
+
+  return {
+    changed: hasQualifyingCluster,
+    maxTileChange,
+    globalChange,
+    tileCols: cols,
+    tileRows: rows,
+    changedTiles,
+    largestAdjacentCluster,
+    changedRegion,
+    changedRegionNormalized,
+    excludedOverlaySuppressed,
+    excludedChangedPixels,
+  };
+}
+
+/**
  * In-memory bounded rolling frame ring buffer with scene-change detection.
  * Private/incognito/password-manager frames are dropped unconditionally and never buffered.
+ * Buffers live strictly in RAM and are zeroed upon eviction, `clear()`, or privacy trigger.
  */
 export class VideoBufferWatch {
   private readonly maxFrames: number;
   private readonly changeThreshold: number;
-  private readonly onSignificantChange?: (event: {
-    frame: VideoFrameInput;
-    changeScore: number;
-  }) => void;
+  private readonly mode: VideoChangeDetectionMode;
+  private readonly clearOnPrivate: boolean;
+  private tiledOptions: TiledChangeOptions;
+  private readonly onSignificantChange?: (event: VideoSignificantChangeEvent) => void;
   private readonly buffer: VideoFrameInput[] = [];
 
-  constructor(
-    options: {
-      maxFrames?: number;
-      changeThreshold?: number;
-      onSignificantChange?: (event: { frame: VideoFrameInput; changeScore: number }) => void;
-    } = {},
-  ) {
+  constructor(options: VideoBufferWatchOptions = {}) {
     this.maxFrames = Math.max(1, options.maxFrames ?? 12);
     this.changeThreshold = Math.max(0, Math.min(1, options.changeThreshold ?? 0.08));
+    this.mode = options.mode ?? "global";
+    this.clearOnPrivate = options.clearOnPrivate ?? false;
+    this.tiledOptions = {
+      ...(options.tiled ?? {}),
+      ...(options.tiled?.excludeRects ? { excludeRects: [...options.tiled.excludeRects] } : {}),
+    };
     this.onSignificantChange = options.onSignificantChange;
   }
 
@@ -254,13 +689,83 @@ export class VideoBufferWatch {
     return this.buffer.length;
   }
 
+  get detectionMode(): VideoChangeDetectionMode {
+    return this.mode;
+  }
+
+  /** Dynamically updates Astra overlay / avatar exclusion rects masked out before tile scoring. */
+  setExcludeRects(excludeRects: readonly VisualRect[]): void {
+    this.tiledOptions = {
+      ...this.tiledOptions,
+      excludeRects: [...excludeRects],
+    };
+  }
+
+  /** Returns a shallow copy of currently active overlay / avatar exclusion rectangles. */
+  getExcludeRects(): readonly VisualRect[] {
+    return [...(this.tiledOptions.excludeRects ?? [])];
+  }
+
+  /** Dynamically updates the permitted capture region of interest (undefined = full frame). */
+  setPermittedRegion(permittedRegion: VisualRect | undefined): void {
+    this.tiledOptions = {
+      ...this.tiledOptions,
+      permittedRegion,
+    };
+  }
+
   pushFrame(frame: VideoFrameInput): VideoPushResult {
     if (frame.isPrivate) {
+      if (this.clearOnPrivate) {
+        this.clear();
+      }
       return { buffered: false, droppedPrivate: true, changed: false, changeScore: 0 };
     }
     const prev = this.buffer.at(-1);
-    const changeScore = prev ? frameDifference(prev.luma, frame.luma) : 1;
-    const changed = changeScore >= this.changeThreshold;
+
+    let changed: boolean;
+    let changeScore: number;
+    let tiledAnalysis: TiledChangeAnalysis | undefined;
+
+    if (this.mode === "tiled") {
+      const validFrame =
+        Number.isFinite(frame.width) &&
+        Number.isFinite(frame.height) &&
+        frame.width > 0 &&
+        frame.height > 0 &&
+        frame.luma.length === Math.trunc(frame.width) * Math.trunc(frame.height);
+      if (!validFrame) {
+        return { buffered: false, droppedPrivate: false, changed: false, changeScore: 0 };
+      }
+      if (
+        prev &&
+        prev.width === frame.width &&
+        prev.height === frame.height &&
+        prev.luma.length === frame.width * frame.height
+      ) {
+        tiledAnalysis = analyzeTiledFrameChange(
+          prev.luma,
+          frame.luma,
+          frame.width,
+          frame.height,
+          this.tiledOptions,
+        );
+        changed = tiledAnalysis.changed;
+        changeScore = tiledAnalysis.maxTileChange;
+      } else if (prev) {
+        // Dimension change: zero prior incompatible frames and reset baseline fail-closed
+        // (never bypass excludeRects/permittedRegion via whole-frame fallback).
+        this.clear();
+        changed = false;
+        changeScore = 0;
+      } else {
+        changed = false;
+        changeScore = 0;
+      }
+    } else {
+      changeScore = prev ? frameDifference(prev.luma, frame.luma) : 1;
+      changed = changeScore >= this.changeThreshold;
+    }
 
     const stored: VideoFrameInput = {
       ...frame,
@@ -268,10 +773,24 @@ export class VideoBufferWatch {
     };
     this.buffer.push(stored);
     if (this.buffer.length > this.maxFrames) {
-      this.buffer.shift();
+      const evicted = this.buffer.shift();
+      evicted?.luma.fill(0);
     }
     if (changed && prev) {
-      this.onSignificantChange?.({ frame: stored, changeScore });
+      this.onSignificantChange?.(
+        tiledAnalysis
+          ? { frame: stored, changeScore, tiled: tiledAnalysis }
+          : { frame: stored, changeScore },
+      );
+    }
+    if (tiledAnalysis) {
+      return {
+        buffered: true,
+        droppedPrivate: false,
+        changed,
+        changeScore,
+        tiled: tiledAnalysis,
+      };
     }
     return { buffered: true, droppedPrivate: false, changed, changeScore };
   }
@@ -280,7 +799,11 @@ export class VideoBufferWatch {
     return this.buffer.slice(-Math.max(0, count));
   }
 
+  /** Zeroes every RAM pixel buffer before discarding all references. */
   clear(): void {
+    for (const frame of this.buffer) {
+      frame.luma.fill(0);
+    }
     this.buffer.length = 0;
   }
 }

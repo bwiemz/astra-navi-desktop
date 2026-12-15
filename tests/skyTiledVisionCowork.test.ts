@@ -1,0 +1,1221 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AntiCheatBoundaryGuard } from "../src/core/antiCheatGuard.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import {
+  analyzeTiledFrameChange,
+  resolveVisualRectToPixels,
+  VideoBufferWatch,
+  type VideoFrameInput,
+  type VisualRect,
+} from "../src/core/multimodal.ts";
+import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
+import {
+  CoWorkingSessionController,
+  DEFAULT_COWORK_INTERVAL_MS,
+  MAX_COWORK_RING_FRAMES,
+  MIN_COWORK_INTERVAL_MS,
+  Sight,
+  type CoWorkingObservation,
+  type CoWorkingWindowMeta,
+} from "../src/core/sight.ts";
+import { createSightCoworkHandlers } from "../src/daemon/handlers/sightCoworkHandlers.ts";
+
+const W = 320;
+const H = 180;
+
+function makeSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function makeSolidFrame(
+  lumaValue: number,
+  overrides: Partial<VideoFrameInput> = {},
+): VideoFrameInput {
+  return {
+    atMs: overrides.atMs ?? 1_700_000_000_000,
+    width: overrides.width ?? W,
+    height: overrides.height ?? H,
+    luma: new Uint8Array((overrides.width ?? W) * (overrides.height ?? H)).fill(lumaValue),
+    app: overrides.app ?? "UnrealEditor",
+    title: overrides.title ?? "HorizonGame - Unreal Editor",
+    ...(overrides.isPrivate !== undefined ? { isPrivate: overrides.isPrivate } : {}),
+  };
+}
+
+function drawRectOnLuma(
+  luma: Uint8Array,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  rw: number,
+  rh: number,
+  value: number,
+): void {
+  const xEnd = Math.min(width, x0 + rw);
+  const yEnd = Math.min(height, y0 + rh);
+  for (let y = Math.max(0, y0); y < yEnd; y += 1) {
+    const rowOffset = y * width;
+    for (let x = Math.max(0, x0); x < xEnd; x += 1) {
+      luma[rowOffset + x] = value;
+    }
+  }
+}
+
+function runSyntheticProbeRow(options: {
+  seed: number;
+  trials: number;
+  rectWidth: number;
+  rectHeight: number;
+  lumaValue: number;
+  mode: "global" | "tiled";
+  excludeRects?: readonly VisualRect[];
+  permittedRegion?: VisualRect;
+  constrainToRect?: { x: number; y: number; width: number; height: number };
+  connectivity?: 4 | 8;
+}): { flags: number; excludedHits: number } {
+  const rand = makeSeededRng(options.seed);
+  const baseline = new Uint8Array(W * H);
+  let flags = 0;
+  let excludedHits = 0;
+
+  const box = options.constrainToRect ?? { x: 0, y: 0, width: W, height: H };
+  const maxX = Math.max(box.x, box.x + box.width - options.rectWidth);
+  const maxY = Math.max(box.y, box.y + box.height - options.rectHeight);
+
+  for (let i = 0; i < options.trials; i += 1) {
+    const watch = new VideoBufferWatch({
+      maxFrames: 2,
+      mode: options.mode,
+      changeThreshold: 0.08,
+      tiled: {
+        tileWidth: 16,
+        tileHeight: 15,
+        tileChangeThreshold: 0.2,
+        minAdjacentTiles: 2,
+        connectivity: options.connectivity ?? 4,
+        ...(options.excludeRects ? { excludeRects: options.excludeRects } : {}),
+        ...(options.permittedRegion ? { permittedRegion: options.permittedRegion } : {}),
+      },
+    });
+    watch.pushFrame({
+      atMs: 1000,
+      width: W,
+      height: H,
+      luma: baseline,
+      app: "UnrealEditor",
+      title: "Output Log",
+    });
+
+    const next = new Uint8Array(W * H);
+    if (options.rectWidth > 0 && options.rectHeight > 0 && options.lumaValue > 0) {
+      const rx = box.x + Math.floor(rand() * (maxX - box.x + 1));
+      const ry = box.y + Math.floor(rand() * (maxY - box.y + 1));
+      drawRectOnLuma(next, W, H, rx, ry, options.rectWidth, options.rectHeight, options.lumaValue);
+    }
+
+    const res = watch.pushFrame({
+      atMs: 2500,
+      width: W,
+      height: H,
+      luma: next,
+      app: "UnrealEditor",
+      title: "Output Log",
+    });
+    if (res.changed) flags += 1;
+    if (res.tiled?.excludedOverlaySuppressed) excludedHits += 1;
+    watch.clear();
+  }
+  return { flags, excludedHits };
+}
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session", () => {
+  it("reproduces the 7-row synthetic 320x180 seeded-position probe and suppresses Astra overlay motion 0/100", () => {
+    // 1. No change: 0/100 (global and tiled)
+    expect(
+      runSyntheticProbeRow({
+        seed: 101,
+        trials: 100,
+        rectWidth: 0,
+        rectHeight: 0,
+        lumaValue: 0,
+        mode: "global",
+      }).flags,
+    ).toBe(0);
+    expect(
+      runSyntheticProbeRow({
+        seed: 101,
+        trials: 100,
+        rectWidth: 0,
+        rectHeight: 0,
+        lumaValue: 0,
+        mode: "tiled",
+      }).flags,
+    ).toBe(0);
+
+    // 2. 8x8 cursor-like block: 0/100 (global and tiled, both 4-conn and 8-conn)
+    expect(
+      runSyntheticProbeRow({
+        seed: 202,
+        trials: 100,
+        rectWidth: 8,
+        rectHeight: 8,
+        lumaValue: 255,
+        mode: "global",
+      }).flags,
+    ).toBe(0);
+    expect(
+      runSyntheticProbeRow({
+        seed: 202,
+        trials: 100,
+        rectWidth: 8,
+        rectHeight: 8,
+        lumaValue: 255,
+        mode: "tiled",
+        connectivity: 4,
+      }).flags,
+    ).toBe(0);
+    expect(
+      runSyntheticProbeRow({
+        seed: 202,
+        trials: 100,
+        rectWidth: 8,
+        rectHeight: 8,
+        lumaValue: 255,
+        mode: "tiled",
+        connectivity: 8,
+      }).flags,
+    ).toBe(0);
+
+    // 3. 40x10 bright status: global 0/100 vs tiled 100/100
+    expect(
+      runSyntheticProbeRow({
+        seed: 303,
+        trials: 100,
+        rectWidth: 40,
+        rectHeight: 10,
+        lumaValue: 255,
+        mode: "global",
+      }).flags,
+    ).toBe(0);
+    expect(
+      runSyntheticProbeRow({
+        seed: 303,
+        trials: 100,
+        rectWidth: 40,
+        rectHeight: 10,
+        lumaValue: 255,
+        mode: "tiled",
+      }).flags,
+    ).toBe(100);
+
+    // 4. 80x16 bright notification (2.22% of frame): global 0/100 vs tiled 100/100
+    expect(
+      runSyntheticProbeRow({
+        seed: 404,
+        trials: 100,
+        rectWidth: 80,
+        rectHeight: 16,
+        lumaValue: 255,
+        mode: "global",
+      }).flags,
+    ).toBe(0);
+    expect(
+      runSyntheticProbeRow({
+        seed: 404,
+        trials: 100,
+        rectWidth: 80,
+        rectHeight: 16,
+        lumaValue: 255,
+        mode: "tiled",
+      }).flags,
+    ).toBe(100);
+
+    // 5. 80x16 dim notification: global 0/100 vs tiled >= 50/100
+    expect(
+      runSyntheticProbeRow({
+        seed: 505,
+        trials: 100,
+        rectWidth: 80,
+        rectHeight: 16,
+        lumaValue: 68,
+        mode: "global",
+      }).flags,
+    ).toBe(0);
+    const dimTiled = runSyntheticProbeRow({
+      seed: 505,
+      trials: 100,
+      rectWidth: 80,
+      rectHeight: 16,
+      lumaValue: 68,
+      mode: "tiled",
+    });
+    expect(dimTiled.flags).toBeGreaterThanOrEqual(50);
+    expect(dimTiled.flags).toBeLessThan(100);
+
+    // 6. 160x36 large panel (10% of frame): global 100/100 and tiled 100/100
+    expect(
+      runSyntheticProbeRow({
+        seed: 606,
+        trials: 100,
+        rectWidth: 160,
+        rectHeight: 36,
+        lumaValue: 255,
+        mode: "global",
+      }).flags,
+    ).toBe(100);
+    expect(
+      runSyntheticProbeRow({
+        seed: 606,
+        trials: 100,
+        rectWidth: 160,
+        rectHeight: 36,
+        lumaValue: 255,
+        mode: "tiled",
+      }).flags,
+    ).toBe(100);
+
+    // 7. Unrelated 80x16 animation: 100/100 without region scope, 0/100 outside permittedRegion
+    expect(
+      runSyntheticProbeRow({
+        seed: 707,
+        trials: 100,
+        rectWidth: 80,
+        rectHeight: 16,
+        lumaValue: 255,
+        mode: "tiled",
+      }).flags,
+    ).toBe(100);
+    expect(
+      runSyntheticProbeRow({
+        seed: 707,
+        trials: 100,
+        rectWidth: 80,
+        rectHeight: 16,
+        lumaValue: 255,
+        mode: "tiled",
+        permittedRegion: { x: 0, y: 0, width: 160, height: 180, units: "pixels" },
+        constrainToRect: { x: 180, y: 0, width: 140, height: 180 },
+      }).flags,
+    ).toBe(0);
+
+    // 8. Astra overlay / avatar exclusion rects: 0/100 flags in BOTH pixel and normalized coords
+    const astraOverlayPixel: VisualRect = { x: 200, y: 80, width: 120, height: 100 };
+    const overlayPixelProbe = runSyntheticProbeRow({
+      seed: 808,
+      trials: 100,
+      rectWidth: 80,
+      rectHeight: 16,
+      lumaValue: 255,
+      mode: "tiled",
+      excludeRects: [astraOverlayPixel],
+      constrainToRect: { x: 200, y: 80, width: 120, height: 100 },
+    });
+    expect(overlayPixelProbe.flags).toBe(0);
+    expect(overlayPixelProbe.excludedHits).toBe(100);
+
+    const astraOverlayNormalized: VisualRect = {
+      x: 200 / W,
+      y: 80 / H,
+      width: 120 / W,
+      height: 100 / H,
+    };
+    const overlayNormProbe = runSyntheticProbeRow({
+      seed: 909,
+      trials: 100,
+      rectWidth: 80,
+      rectHeight: 16,
+      lumaValue: 255,
+      mode: "tiled",
+      excludeRects: [astraOverlayNormalized],
+      constrainToRect: { x: 200, y: 80, width: 120, height: 100 },
+    });
+    expect(overlayNormProbe.flags).toBe(0);
+    expect(overlayNormProbe.excludedHits).toBe(100);
+
+    // Simultaneous Astra overlay motion + real notification outside overlay still detects real notification
+    const base = new Uint8Array(W * H);
+    const combined = new Uint8Array(W * H);
+    drawRectOnLuma(combined, W, H, 220, 100, 80, 60, 255); // inside excluded Astra overlay
+    drawRectOnLuma(combined, W, H, 16, 15, 80, 16, 255); // real notification top-left
+    const analysis = analyzeTiledFrameChange(base, combined, W, H, {
+      excludeRects: [astraOverlayNormalized],
+    });
+    expect(analysis.changed).toBe(true);
+    expect(analysis.excludedChangedPixels).toBe(80 * 60);
+    expect(analysis.changedRegion).not.toBeNull();
+    expect((analysis.changedRegion?.x ?? 999) + (analysis.changedRegion?.width ?? 0)).toBeLessThanOrEqual(
+      112,
+    );
+    expect(resolveVisualRectToPixels(astraOverlayNormalized, W, H)).toEqual({
+      x: 200,
+      y: 80,
+      width: 120,
+      height: 100,
+    });
+  });
+
+  it("enforces RAM-only zero frame persistence and zeroes buffers on eviction, clear, privacy trigger, and stop", async () => {
+    const workDir = makeTempDir("astra-cowork-ram-");
+    const watch = new VideoBufferWatch({
+      maxFrames: 2,
+      mode: "tiled",
+      clearOnPrivate: true,
+    });
+
+    watch.pushFrame(makeSolidFrame(40, { atMs: 1000 }));
+    const firstStoredRef = watch.recent()[0]?.luma;
+    expect(firstStoredRef).toBeDefined();
+    expect(firstStoredRef?.[0]).toBe(40);
+
+    watch.pushFrame(makeSolidFrame(80, { atMs: 2000 }));
+    const secondStoredRef = watch.recent()[1]?.luma;
+    expect(secondStoredRef?.[0]).toBe(80);
+
+    // Evicting frame 1 must zero its RAM buffer immediately.
+    watch.pushFrame(makeSolidFrame(120, { atMs: 3000 }));
+    expect(watch.size).toBe(2);
+    expect(firstStoredRef?.every((b) => b === 0)).toBe(true);
+
+    // Privacy trigger with clearOnPrivate must zero and discard ALL buffered RAM frames.
+    const priv = watch.pushFrame(
+      makeSolidFrame(255, { atMs: 4000, app: "keepassxc", title: "Vault.kdbx", isPrivate: true }),
+    );
+    expect(priv.droppedPrivate).toBe(true);
+    expect(watch.size).toBe(0);
+    expect(secondStoredRef?.every((b) => b === 0)).toBe(true);
+
+    // Controller stopSession zeroes buffers and writes zero files into workDir.
+    const sight = new Sight(join(workDir, "cache"), workDir);
+    const controller = sight.createCoWorkingSession();
+    controller.startSession({ scope: { apps: ["UnrealEditor"] } });
+    await controller.evaluateFrame(makeSolidFrame(10, { atMs: 1000 }));
+    expect(controller.getStatus().bufferedFrames).toBe(1);
+    controller.stopSession("done");
+    expect(controller.getStatus().bufferedFrames).toBe(0);
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it("enforces explicit start/stop, 1500ms default / 250ms min non-overlapping sampler, a11y-first & ResourceGovernor-gated cropped OCR with 0 VLM calls", async () => {
+    const workDir = makeTempDir("astra-cowork-gov-");
+    let rssBytes = 2 * GIB;
+    const governor = new ResourceGovernor({
+      hardwareProfile: {
+        totalVramBytes: 16 * GIB,
+        freeVramBytes: 12 * GIB,
+        systemRamBytes: 16 * GIB,
+        unifiedMemory: false,
+        activeGameOrRender: false,
+      } as never,
+      rssBytes: () => rssBytes,
+    });
+
+    const vlmSpy = vi.fn(async () => "SHOULD NEVER BE CALLED");
+    const sight = new Sight(join(workDir, "cache"), workDir, {
+      resourceGovernor: governor,
+      visionSidecar: {
+        describeImage: vlmSpy,
+        dispose: async () => undefined,
+      } as never,
+    });
+
+    // Governor gate checks: automatic full_vlm, idle, inactive, game, lock, private all denied.
+    expect(
+      governor.evaluateCoWorkingVisionGate({
+        requestedKind: "full_vlm",
+        sessionActive: true,
+        gameActive: false,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      governor.evaluateCoWorkingVisionGate({
+        requestedKind: "cropped_ocr",
+        sessionActive: false,
+        gameActive: false,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      governor.evaluateCoWorkingVisionGate({
+        requestedKind: "cropped_ocr",
+        sessionActive: true,
+        gameActive: false,
+        idleDesktop: true,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      governor.evaluateCoWorkingVisionGate({
+        requestedKind: "accessibility_read",
+        sessionActive: true,
+        gameActive: true,
+      }).allowed,
+    ).toBe(false);
+    expect(
+      governor.evaluateCoWorkingVisionGate({
+        requestedKind: "accessibility_read",
+        sessionActive: true,
+        gameActive: false,
+        handsOffOrLocked: true,
+      }).allowed,
+    ).toBe(false);
+
+    // Default interval is 1500ms; below-250ms clamps to 250ms.
+    let clockMs = 100;
+    const observations: CoWorkingObservation[] = [];
+    const controller = sight.createCoWorkingSession({
+      nowMs: () => {
+        clockMs += 2.5;
+        return clockMs;
+      },
+      onObservation: (obs) => observations.push(obs),
+    });
+    expect(controller.getStatus().active).toBe(false);
+    expect(controller.getStatus().intervalMs).toBe(DEFAULT_COWORK_INTERVAL_MS);
+
+    let activeSamples = 0;
+    let maxConcurrentSamples = 0;
+    let sampleCount = 0;
+    const statusMin = controller.startSession({
+      intervalMs: 10, // must clamp to 250ms
+      scope: { apps: ["UnrealEditor"] },
+      sampleFrame: async () => {
+        activeSamples += 1;
+        maxConcurrentSamples = Math.max(maxConcurrentSamples, activeSamples);
+        sampleCount += 1;
+        await new Promise((r) => setTimeout(r, 310));
+        activeSamples -= 1;
+        return makeSolidFrame(0, { atMs: 1000 + sampleCount * 250 });
+      },
+    });
+    expect(statusMin.intervalMs).toBe(MIN_COWORK_INTERVAL_MS);
+    await new Promise((r) => setTimeout(r, 620));
+    controller.stopSession("cadence-checked");
+    expect(sampleCount).toBeGreaterThanOrEqual(1);
+    expect(maxConcurrentSamples).toBe(1);
+
+    // SentinelPlane admits tiled detector at strictly 0 VRAM.
+    const sentinelSnap = governor.getSentinelPlaneSnapshot();
+    const tiledSentinel = sentinelSnap.activeWorkloads.find(
+      (w) => w.id === "sight-tiled-cowork-detector",
+    );
+    expect(tiledSentinel).toBeDefined();
+    expect(sentinelSnap.vramBytesAllocated).toBe(0);
+    expect(tiledSentinel?.vramBytes).toBe(0);
+
+    // Event-first follow-up: prefers accessibility read before OCR; falls back to cropped OCR only when a11y is empty.
+    let a11yText: string | null = "Build failed: Server target (GameMode.cpp:42)";
+    const ocrCalls: Array<{ x: number; y: number; width: number; height: number } | null> = [];
+    controller.startSession({
+      scope: {
+        apps: ["UnrealEditor"],
+        excludeRects: [{ x: 240, y: 120, width: 80, height: 60 }],
+      },
+      readAccessibility: async () => (a11yText ? { text: a11yText, summary: a11yText } : null),
+      readCroppedOcr: async ({ crop }) => {
+        ocrCalls.push(crop);
+        return { text: "LNK2019 unresolved external symbol ServerMain", engine: "onnx-cpu", ms: 4 };
+      },
+    });
+
+    // Baseline frame
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 10_000 }));
+
+    // Frame with motion strictly inside excluded Astra overlay -> 0 follow-ups, excludedOverlayHits++
+    const overlayOnly = makeSolidFrame(0, { atMs: 11_500 });
+    drawRectOnLuma(overlayOnly.luma, W, H, 245, 125, 70, 50, 255);
+    const overlayRes = await controller.evaluateFrame(overlayOnly);
+    expect(overlayRes.changed).toBe(false);
+    expect(overlayRes.emitted).toBe(false);
+
+    // Frame with real 80x16 notification -> triggers accessibility read first (NOT OCR, NOT VLM)
+    const notif1 = makeSolidFrame(0, { atMs: 13_000 });
+    drawRectOnLuma(notif1.luma, W, H, 16, 15, 80, 16, 255);
+    const resA11y = await controller.evaluateFrame(notif1);
+    expect(resA11y.emitted).toBe(true);
+    expect(resA11y.observation?.followUpKind).toBe("accessibility_read");
+    expect(resA11y.observation?.text).toContain("Server target");
+    expect(ocrCalls).toHaveLength(0);
+
+    // Frame with real notification when a11y returns null -> falls back to cropped OCR on exact changed region
+    a11yText = null;
+    const notif2 = makeSolidFrame(0, { atMs: 14_500 });
+    drawRectOnLuma(notif2.luma, W, H, 32, 60, 80, 16, 255);
+    const resOcr = await controller.evaluateFrame(notif2);
+    expect(resOcr.emitted).toBe(true);
+    expect(resOcr.observation?.followUpKind).toBe("cropped_ocr");
+    expect(resOcr.observation?.text).toContain("ServerMain");
+    expect(ocrCalls).toHaveLength(1);
+    expect(ocrCalls[0]).not.toBeNull();
+    expect((ocrCalls[0]?.width ?? W)).toBeLessThan(W); // cropped, never full-screen
+
+    // Under CPU RAM cap pressure, ResourceGovernor denies cropped OCR cleanly.
+    rssBytes = 9 * GIB; // exceeds 8 GiB cap on 16 GiB host
+    const notif3 = makeSolidFrame(0, { atMs: 16_000 });
+    drawRectOnLuma(notif3.luma, W, H, 16, 120, 80, 16, 255);
+    const resDenied = await controller.evaluateFrame(notif3);
+    expect(resDenied.emitted).toBe(false);
+    expect(resDenied.suppressionReason).toBe("governor_denied");
+
+    const telemetry = controller.getTelemetry();
+    expect(telemetry.a11yFollowUps).toBe(1);
+    expect(telemetry.ocrFollowUps).toBe(1);
+    expect(telemetry.excludedOverlayHits).toBe(1);
+    expect(telemetry.governorDenials).toBe(1);
+    expect(telemetry.vlmCallsIssued).toBe(0);
+    expect(telemetry.reactionLatencyMs.length).toBe(2);
+    expect(telemetry.medianReactionLatencyMs).not.toBeNull();
+    expect(telemetry.p95ReactionLatencyMs).not.toBeNull();
+    expect(vlmSpy).not.toHaveBeenCalled();
+
+    controller.stopSession("done");
+  });
+
+  it("enforces double privacy/safety gate both before capture AND when async results return mid-flight", async () => {
+    const exclusionPolicy = new ExclusionPolicy({ apps: ["SecretTaxApp"] });
+    let handsOff = false;
+    let locked = false;
+    let gameActive = false;
+    let liveWindow: CoWorkingWindowMeta = { app: "UnrealEditor", title: "HorizonGame" };
+    let sampleFrameCalls = 0;
+    const emitted: CoWorkingObservation[] = [];
+
+    const controller = new CoWorkingSessionController({
+      exclusionPolicy,
+      isHandsOff: () => handsOff,
+      isLocked: () => locked,
+      isProtectedGameActive: () => gameActive,
+      getActiveWindowMeta: () => liveWindow,
+      onObservation: (obs) => emitted.push(obs),
+    });
+
+    // Gate 1 (Pre-Capture): private window, custom ExclusionPolicy app, Hands-Off, and vault lock
+    // MUST block BEFORE sampleFrame is ever called (0 captures!).
+    controller.startSession({
+      sampleFrame: async () => {
+        sampleFrameCalls += 1;
+        return makeSolidFrame(0);
+      },
+    });
+
+    liveWindow = { app: "firefox", title: "Bank Account - Private Browsing" };
+    expect((await controller.sampleOnce()).suppressionReason).toBe("private_window");
+    liveWindow = { app: "SecretTaxApp", title: "2026 Taxes" };
+    expect((await controller.sampleOnce()).suppressionReason).toBe("private_window");
+    liveWindow = { app: "UnrealEditor", title: "HorizonGame" };
+    handsOff = true;
+    expect((await controller.sampleOnce()).suppressionReason).toBe("hands_off");
+    handsOff = false;
+    locked = true;
+    expect((await controller.sampleOnce()).suppressionReason).toBe("vault_locked");
+    locked = false;
+    expect(sampleFrameCalls).toBe(0);
+    expect(controller.getTelemetry().capturesSuppressedByPrivacy).toBe(4);
+    controller.stopSession("gate1-done");
+
+    // Gate 2 (Post-Async Return): mid-flight state changes during async a11y/OCR MUST discard late results!
+    const scenarios: Array<{
+      name: string;
+      triggerMidFlight: () => void;
+      reset: () => void;
+      expectedReason: string;
+    }> = [
+      {
+        name: "private window opens mid-flight",
+        triggerMidFlight: () => {
+          liveWindow = { app: "bitwarden", title: "Bitwarden Vault" };
+        },
+        reset: () => {
+          liveWindow = { app: "UnrealEditor", title: "HorizonGame" };
+        },
+        expectedReason: "private_window",
+      },
+      {
+        name: "Hands-Off activates mid-flight",
+        triggerMidFlight: () => {
+          handsOff = true;
+        },
+        reset: () => {
+          handsOff = false;
+        },
+        expectedReason: "hands_off",
+      },
+      {
+        name: "vault locks mid-flight",
+        triggerMidFlight: () => {
+          locked = true;
+        },
+        reset: () => {
+          locked = false;
+        },
+        expectedReason: "vault_locked",
+      },
+      {
+        name: "protected Game Mode activates mid-flight",
+        triggerMidFlight: () => {
+          gameActive = true;
+        },
+        reset: () => {
+          gameActive = false;
+        },
+        expectedReason: "protected_game_mode",
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      let releaseFollowUp!: () => void;
+      const gatePromise = new Promise<void>((resolve) => {
+        releaseFollowUp = resolve;
+      });
+      emitted.length = 0;
+
+      controller.startSession({
+        scope: { apps: ["UnrealEditor"] },
+        readAccessibility: async () => {
+          await gatePromise;
+          return { text: "Stale result that must never escape" };
+        },
+      });
+      await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+      const changedFrame = makeSolidFrame(0, { atMs: 2500 });
+      drawRectOnLuma(changedFrame.luma, W, H, 16, 15, 80, 16, 255);
+
+      const pendingEval = controller.evaluateFrame(changedFrame);
+      // Wait a microtask so readAccessibility is in-flight, then flip state!
+      await new Promise((r) => setTimeout(r, 10));
+      scenario.triggerMidFlight();
+      releaseFollowUp();
+
+      const outcome = await pendingEval;
+      expect(outcome.emitted, scenario.name).toBe(false);
+      expect(outcome.discardedMidFlight, scenario.name).toBe(true);
+      expect(outcome.suppressionReason, scenario.name).toBe(scenario.expectedReason);
+      expect(emitted, scenario.name).toHaveLength(0);
+      expect(controller.getTelemetry().lateResultsDiscarded, scenario.name).toBe(1);
+      expect(controller.getStatus().bufferedFrames, scenario.name).toBe(0);
+
+      controller.stopSession("next");
+      scenario.reset();
+    }
+
+    // Mid-flight stopSession() during async cropped OCR must also discard late OCR result
+    let releaseOcr!: () => void;
+    const ocrGate = new Promise<void>((resolve) => {
+      releaseOcr = resolve;
+    });
+    emitted.length = 0;
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      readCroppedOcr: async () => {
+        await ocrGate;
+        return { text: "Late OCR result after session stop" };
+      },
+    });
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+    const changedOcrFrame = makeSolidFrame(0, { atMs: 2500 });
+    drawRectOnLuma(changedOcrFrame.luma, W, H, 16, 15, 80, 16, 255);
+    const pendingOcr = controller.evaluateFrame(changedOcrFrame);
+    await new Promise((r) => setTimeout(r, 10));
+    controller.stopSession("user-stopped-mid-flight");
+    releaseOcr();
+    const ocrOutcome = await pendingOcr;
+    expect(ocrOutcome.emitted).toBe(false);
+    expect(ocrOutcome.discardedMidFlight).toBe(true);
+    expect(ocrOutcome.suppressionReason).toBe("session_superseded");
+    expect(emitted).toHaveLength(0);
+  });
+
+  it("suspends surface capture completely during protected Game Mode (0 captures / 0 VLM) while yielding to permitted external build events", async () => {
+    const guard = new AntiCheatBoundaryGuard();
+    let sampleFrameCalls = 0;
+    const emitted: CoWorkingObservation[] = [];
+
+    const controller = new CoWorkingSessionController({
+      antiCheatGuard: guard,
+      onObservation: (obs) => emitted.push(obs),
+    });
+
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      sampleFrame: async () => {
+        sampleFrameCalls += 1;
+        return makeSolidFrame(200, { app: "Valorant", title: "VALORANT" });
+      },
+    });
+
+    // Activate protected game via AntiCheatBoundaryGuard
+    guard.enterGame("Valorant", { fullscreen: true });
+    const sampleRes = await controller.sampleOnce();
+    expect(sampleRes.captured).toBe(false);
+    expect(sampleRes.suppressionReason).toBe("protected_game_mode");
+    expect(sampleFrameCalls).toBe(0);
+
+    // Direct frame evaluation during protected game is also suppressed with 0 emissions
+    const directRes = await controller.evaluateFrame(makeSolidFrame(255, { app: "UnrealEditor" }));
+    expect(directRes.emitted).toBe(false);
+    expect(directRes.suppressionReason).toBe("protected_game_mode");
+
+    // Permitted external event stream (build logs) continues uninterrupted during Game Mode!
+    const buildEv = controller.pushExternalEvent({
+      kind: "build_log",
+      source: "unreal-ubt",
+      app: "UnrealBuildTool",
+      title: "Server target",
+      summary: "Server build failed at Source/Server/MatchSession.cpp:142",
+    });
+    expect(buildEv.accepted).toBe(true);
+    expect(buildEv.observation?.followUpKind).toBe("external_event");
+    expect(emitted).toHaveLength(1);
+
+    // Private external event is still rejected by ExclusionPolicy even in Game Mode.
+    const secretEv = controller.pushExternalEvent({
+      kind: "app_event",
+      source: "fs",
+      path: "/home/tester/.ssh/id_ed25519",
+      summary: "Private key modified",
+    });
+    expect(secretEv.accepted).toBe(false);
+    expect(secretEv.suppressionReason).toBe("private_window");
+
+    const tel = controller.getTelemetry();
+    expect(tel.surfaceCaptureSuspendedForGame).toBe(true);
+    expect(tel.capturesSuppressedByGameMode).toBe(2);
+    expect(tel.capturesSuppressedByPrivacy).toBe(1);
+    expect(tel.externalEventsProcessed).toBe(1);
+    expect(tel.vlmCallsIssued).toBe(0);
+    expect(sampleFrameCalls).toBe(0);
+
+    guard.exitGame();
+    controller.stopSession("done");
+  });
+
+  it("wires sight.cowork.* daemon RPC handlers cleanly with fail-closed Hands-Off & vault lock enforcement", async () => {
+    const dir = makeTempDir("astra-cowork-rpc-");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const governor = new ResourceGovernor();
+    const guard = new AntiCheatBoundaryGuard();
+    const sight = new Sight(join(dir, "cache"), join(dir, "work"), {
+      resourceGovernor: governor,
+    });
+    let locked = false;
+
+    const handlers = createSightCoworkHandlers({
+      config,
+      getReach: () =>
+        ({
+          handsServices: {
+            sight,
+            antiCheatGuard: guard,
+          },
+        }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => locked,
+    });
+
+    const rpcCtx = { emitEvent: () => undefined };
+
+    // Idle status creates zero timers / zero captures
+    const idleStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      available: boolean;
+      status: { active: boolean };
+    };
+    expect(idleStatus.available).toBe(true);
+    expect(idleStatus.status.active).toBe(false);
+
+    // Fail-closed under Hands-Off and vault lock
+    await config.update({ handsOff: true });
+    await expect(handlers["sight.cowork.start"]?.({}, rpcCtx)).rejects.toThrow(/Hands off/i);
+    await config.update({ handsOff: false });
+    locked = true;
+    await expect(handlers["sight.cowork.start"]?.({}, rpcCtx)).rejects.toThrow(/locked/i);
+    locked = false;
+
+    // Start explicit co-working session with Astra overlay exclusion rect
+    const started = (await handlers["sight.cowork.start"]?.(
+      {
+        intervalMs: 100, // clamped to 250ms
+        scope: {
+          apps: ["UnrealEditor"],
+          excludeRects: [{ x: 220, y: 100, width: 100, height: 80 }],
+        },
+      },
+      rpcCtx,
+    )) as { ok: boolean; status: { active: boolean; intervalMs: number } };
+    expect(started.ok).toBe(true);
+    expect(started.status.active).toBe(true);
+    expect(started.status.intervalMs).toBe(250);
+
+    // Push baseline frame
+    const baselineB64 = Buffer.from(new Uint8Array(W * H)).toString("base64");
+    await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: baselineB64,
+      },
+      rpcCtx,
+    );
+
+    // Push motion strictly inside excluded Astra overlay -> 0 alerts, excludedOverlayHits=1
+    const overlayFrame = new Uint8Array(W * H);
+    drawRectOnLuma(overlayFrame, W, H, 230, 110, 80, 50, 255);
+    const overlayPush = (await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(overlayFrame).toString("base64"),
+      },
+      rpcCtx,
+    )) as { outcome: { changed: boolean; emitted: boolean }; telemetry: { excludedOverlayHits: number } };
+    expect(overlayPush.outcome.changed).toBe(false);
+    expect(overlayPush.outcome.emitted).toBe(false);
+    expect(overlayPush.telemetry.excludedOverlayHits).toBe(1);
+
+    // Push real notification outside overlay -> emitted with reaction latency telemetry
+    const notifFrame = new Uint8Array(W * H);
+    drawRectOnLuma(notifFrame, W, H, 16, 15, 80, 16, 255);
+    const notifPush = (await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(notifFrame).toString("base64"),
+      },
+      rpcCtx,
+    )) as {
+      outcome: { changed: boolean; emitted: boolean };
+      telemetry: { observationsEmitted: number; vlmCallsIssued: number; reactionLatencyMs: number[] };
+    };
+    expect(notifPush.outcome.changed).toBe(true);
+    expect(notifPush.outcome.emitted).toBe(true);
+    expect(notifPush.telemetry.observationsEmitted).toBe(1);
+    expect(notifPush.telemetry.vlmCallsIssued).toBe(0);
+    expect(notifPush.telemetry.reactionLatencyMs).toHaveLength(1);
+
+    // Stop cleanly
+    const stopped = (await handlers["sight.cowork.stop"]?.({ reason: "test-done" }, rpcCtx)) as {
+      ok: boolean;
+      status: { active: boolean; bufferedFrames: number };
+    };
+    expect(stopped.ok).toBe(true);
+    expect(stopped.status.active).toBe(false);
+    expect(stopped.status.bufferedFrames).toBe(0);
+  });
+
+  it("hardens mid-flight stopSession races, locked status & externalEvent/control secret redaction, RPC caps, empty/resized fail-closed frames, and watchSkip parity", async () => {
+    // 1. Mid-flight stopSession() while getActiveWindowMeta is awaiting (at-capture AND post-async)
+    //    must never throw null-buffer TypeError or emit sessionId: null, and concurrent in-flight
+    //    aborts must ALL be aborted without clobbering each other.
+    let releaseMetaGate!: () => void;
+    let holdMeta = false;
+    const emitted: CoWorkingObservation[] = [];
+    const seenSignals: AbortSignal[] = [];
+
+    const controller = new CoWorkingSessionController({
+      getActiveWindowMeta: async () => {
+        if (holdMeta) {
+          await new Promise<void>((resolve) => {
+            releaseMetaGate = resolve;
+          });
+        }
+        return { app: "UnrealEditor", title: "HorizonGame" };
+      },
+      onObservation: (obs) => emitted.push(obs),
+    });
+
+    // Case 1a: stopSession() while atCaptureGate awaits getActiveWindowMeta
+    controller.startSession({
+      maxFrames: 999, // must clamp to MAX_COWORK_RING_FRAMES (60)
+      scope: { apps: ["UnrealEditor"] },
+    });
+    holdMeta = true;
+    const pendingAtCapture = controller.evaluateFrame(makeSolidFrame(10, { atMs: 1000 }));
+    await new Promise((r) => setTimeout(r, 10));
+    controller.stopSession("stop-during-at-capture-meta");
+    releaseMetaGate();
+    const resAtCapture = await pendingAtCapture;
+    expect(resAtCapture.emitted).toBe(false);
+    expect(resAtCapture.discardedMidFlight).toBe(true);
+    expect(resAtCapture.suppressionReason).toBe("session_superseded");
+    expect(emitted).toHaveLength(0);
+
+    // Case 1b: stopSession() while postA11yGate awaits getActiveWindowMeta
+    holdMeta = false;
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      readAccessibility: async ({ signal }) => {
+        seenSignals.push(signal);
+        holdMeta = true;
+        return { text: "Server build failed" };
+      },
+    });
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+    const changed = makeSolidFrame(0, { atMs: 2500 });
+    drawRectOnLuma(changed.luma, W, H, 16, 15, 80, 16, 255);
+    const pendingPostA11y = controller.evaluateFrame(changed);
+    await new Promise((r) => setTimeout(r, 10));
+    controller.stopSession("stop-during-post-a11y-meta");
+    releaseMetaGate();
+    const resPostA11y = await pendingPostA11y;
+    expect(resPostA11y.emitted).toBe(false);
+    expect(resPostA11y.discardedMidFlight).toBe(true);
+    expect(resPostA11y.suppressionReason).toBe("session_superseded");
+    expect(emitted).toHaveLength(0);
+
+    // Case 1c: concurrent sampleOnce() + evaluateFrame() both get aborted on stopSession()
+    holdMeta = false;
+    seenSignals.length = 0;
+    let releaseSample!: () => void;
+    let releaseEval!: () => void;
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      sampleFrame: async (signal) => {
+        seenSignals.push(signal);
+        await new Promise<void>((resolve) => {
+          releaseSample = resolve;
+        });
+        return makeSolidFrame(0, { atMs: 3000 });
+      },
+      readAccessibility: async ({ signal }) => {
+        seenSignals.push(signal);
+        await new Promise<void>((resolve) => {
+          releaseEval = resolve;
+        });
+        return { text: "late" };
+      },
+    });
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+    const samplePending = controller.sampleOnce();
+    const evalPending = controller.evaluateFrame(changed);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seenSignals.length).toBe(2);
+    controller.stopSession("abort-both");
+    expect(seenSignals[0]?.aborted).toBe(true);
+    expect(seenSignals[1]?.aborted).toBe(true);
+    releaseSample();
+    releaseEval();
+    await Promise.all([samplePending, evalPending]);
+
+    // Verify maxFrames cap (<= 60)
+    const capWatch = new VideoBufferWatch({ maxFrames: MAX_COWORK_RING_FRAMES, mode: "tiled" });
+    expect(MAX_COWORK_RING_FRAMES).toBe(60);
+    capWatch.clear();
+
+    // 2. Empty 0x0, mismatched-length, and resized frames fail closed (never bypass excludeRects)
+    const emptyAnalysis = analyzeTiledFrameChange(new Uint8Array(0), new Uint8Array(0), 0, 0);
+    expect(emptyAnalysis.changed).toBe(false);
+    expect(emptyAnalysis.maxTileChange).toBe(0);
+    expect(emptyAnalysis.globalChange).toBe(0);
+
+    const mismatchAnalysis = analyzeTiledFrameChange(
+      new Uint8Array(10).fill(0),
+      new Uint8Array(10).fill(255),
+      320,
+      180,
+    );
+    expect(mismatchAnalysis.changed).toBe(false);
+    expect(mismatchAnalysis.maxTileChange).toBe(0);
+
+    const tiledWatch = new VideoBufferWatch({
+      maxFrames: 4,
+      mode: "tiled",
+      tiled: { excludeRects: [{ x: 0, y: 0, width: 1, height: 1, units: "normalized" }] },
+    });
+    expect(
+      tiledWatch.pushFrame({
+        atMs: 1000,
+        width: 0,
+        height: 0,
+        luma: new Uint8Array(0),
+        app: "UnrealEditor",
+        title: "Empty",
+      }),
+    ).toEqual({ buffered: false, droppedPrivate: false, changed: false, changeScore: 0 });
+    tiledWatch.pushFrame(makeSolidFrame(0, { atMs: 1000, width: 320, height: 180 }));
+    // Dimension resize must reset baseline fail-closed instead of returning changed: true!
+    const resized = tiledWatch.pushFrame(makeSolidFrame(255, { atMs: 2000, width: 160, height: 90 }));
+    expect(resized.buffered).toBe(true);
+    expect(resized.changed).toBe(false);
+    expect(resized.changeScore).toBe(0);
+    expect(tiledWatch.size).toBe(1);
+    tiledWatch.clear();
+
+    // 3. pushExternalEvent honors watchSkip (`skipApps`) parity
+    const skipController = new CoWorkingSessionController({
+      skipApps: () => ["MyPrivateLedgerApp"],
+    });
+    skipController.startSession();
+    const skippedEv = skipController.pushExternalEvent({
+      kind: "app_event",
+      source: "desktop",
+      app: "MyPrivateLedgerApp",
+      summary: "Balance updated",
+    });
+    expect(skippedEv.accepted).toBe(false);
+    expect(skippedEv.suppressionReason).toBe("private_window");
+    skipController.stopSession("done");
+
+    // 4. RPC handler secret redaction on externalEvent + controls, locked status purge, & DoS caps
+    const dir = makeTempDir("astra-cowork-hardening-");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const sight = new Sight(join(dir, "cache"), join(dir, "work"));
+    let locked = false;
+    const fakeSecret = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+    const rpcCtx = { emitEvent: () => undefined };
+
+    const handlers = createSightCoworkHandlers({
+      config,
+      getReach: () =>
+        ({
+          handsServices: {
+            sight,
+            hands: {
+              controls: async () => ({
+                window: "UnrealEditor",
+                controls: [
+                  {
+                    n: 1,
+                    kind: "textbox",
+                    name: `API Key ${fakeSecret}`,
+                    value: `Bearer ${fakeSecret}`,
+                  },
+                ],
+                more: 0,
+                text: [`Output token ${fakeSecret}`],
+              }),
+            },
+          },
+        }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => locked,
+    });
+
+    await handlers["sight.cowork.start"]?.({ pid: 4242, scope: { apps: ["UnrealEditor"] } }, rpcCtx);
+
+    // Oversized lumaBase64 rejected BEFORE Buffer allocation
+    await expect(
+      handlers["sight.cowork.pushFrame"]?.(
+        {
+          width: 16,
+          height: 15,
+          app: "UnrealEditor",
+          title: "Log",
+          lumaBase64: "A".repeat(20_000),
+        },
+        rpcCtx,
+      ),
+    ).rejects.toThrow(/Oversized lumaBase64/i);
+
+    // >64 excludeRects rejected fail-closed
+    await expect(
+      handlers["sight.cowork.setExcludeRects"]?.(
+        {
+          excludeRects: Array.from({ length: 65 }, (_, i) => ({
+            x: i,
+            y: 0,
+            width: 1,
+            height: 1,
+            units: "pixels",
+          })),
+        },
+        rpcCtx,
+      ),
+    ).rejects.toThrow(/Too many exclusion rectangles/i);
+
+    // Secret in externalEvent summary/title/url/path must be scrubbed from observation & externalEvent
+    const extRes = (await handlers["sight.cowork.pushExternalEvent"]?.(
+      {
+        kind: "build_log",
+        source: "ubt",
+        app: "UnrealBuildTool",
+        title: `Build ${fakeSecret}`,
+        url: `https://ci.local/logs?token=${fakeSecret}`,
+        path: `/ws/build-${fakeSecret}.log`,
+        summary: `Upload failed with key ${fakeSecret}`,
+      },
+      rpcCtx,
+    )) as {
+      ok: boolean;
+      observation?: CoWorkingObservation;
+    };
+    expect(extRes.ok).toBe(true);
+    expect(JSON.stringify(extRes.observation)).not.toContain(fakeSecret);
+
+    // Secret in accessibility controls (name & value) must also be scrubbed
+    await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(new Uint8Array(W * H)).toString("base64"),
+      },
+      rpcCtx,
+    );
+    const notif = new Uint8Array(W * H);
+    drawRectOnLuma(notif, W, H, 16, 15, 80, 16, 255);
+    const ctrlRes = (await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(notif).toString("base64"),
+      },
+      rpcCtx,
+    )) as { outcome: { observation?: CoWorkingObservation } };
+    expect(ctrlRes.outcome.observation?.controls?.length).toBe(1);
+    expect(JSON.stringify(ctrlRes.outcome.observation)).not.toContain(fakeSecret);
+
+    // While unlocked, recentObservations is populated; once locked or Hands-Off, status returns [] and purges cache!
+    const unlockedStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+    };
+    expect(unlockedStatus.recentObservations.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(unlockedStatus.recentObservations)).not.toContain(fakeSecret);
+
+    locked = true;
+    const lockedStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+      status: { bufferedFrames: number };
+    };
+    expect(lockedStatus.recentObservations).toEqual([]);
+    expect(lockedStatus.status.bufferedFrames).toBe(0);
+
+    // Unlocking afterward does not resurrect purged observations
+    locked = false;
+    const postUnlockStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+    };
+    expect(postUnlockStatus.recentObservations).toEqual([]);
+
+    await handlers["sight.cowork.stop"]?.({}, rpcCtx);
+  });
+});
