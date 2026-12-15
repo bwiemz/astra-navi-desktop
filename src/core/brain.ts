@@ -3390,6 +3390,9 @@ export class Brain {
                 const tracedBefore = this.tracedCalls.length;
                 const callBegan = Date.now();
                 const result = await origHandler(params as never);
+                // A call whose handler writes no trace record still gets one, so the reply's
+                // receipts can back a true claim about it. Kept the way `traced` keeps a record:
+                // secrets taken out before the cut, a never-saved tool's result blank.
                 if (this.tracedCalls.length === tracedBefore) {
                   const resStr =
                     typeof result === "string"
@@ -3413,8 +3416,8 @@ export class Brain {
                   );
                   this.tracedCalls.push({
                     tool: toolName,
-                    input: clipForTrace(inpStr),
-                    result: clipForTrace(resStr),
+                    input: clipForTrace(withoutSecrets(inpStr)),
+                    result: NEVER_SAVED.has(toolName) ? "" : clipForTrace(withoutSecrets(resStr)),
                     outcome: failedPrefix ? "failed" : "done",
                     asked: false,
                     ms: Math.max(0, Date.now() - callBegan),
@@ -3812,11 +3815,11 @@ export class Brain {
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
-      // P0-1: In Strict Verified Mode, buffer ALL visible tokens and moods until post-generation
-      // conformal verification (+ KLE / probe) AND OutcomeLedger / CpuSpanVerifier complete so
-      // abstained/rejected text NEVER reaches UI or TTS (including follow-through corrections
-      // and multi-step auto-continuations).
-      if (!isNonCorrectionEvent && strictCfg.enabled) {
+      // P0-1 & P0-2: In Strict Verified Mode and on follow-through correction turns, buffer ALL
+      // visible tokens and moods until post-generation conformal verification (+ KLE / probe) AND
+      // OutcomeLedger / CpuSpanVerifier complete so abstained/rejected text NEVER reaches UI or
+      // TTS (including 0-tool follow-through retry turns and multi-step auto-continuations).
+      if (!isNonCorrectionEvent && (strictCfg.enabled || message.correction === true)) {
         this.moodStream.beginVerificationHold();
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
@@ -3889,6 +3892,10 @@ export class Brain {
           receivedTextChunk = true;
           if (!this.moodStream.isHoldingForVerification()) {
             this.openReply();
+          } else if (!this.replyOpen) {
+            // What `openReply` does first, for text held after a tool call (#183): a reply not
+            // yet open has no text, and the last turn's flag must not stop the empty-reply retry.
+            this.replyHasText = false;
           }
           this.moodStream.push(chunk);
         },

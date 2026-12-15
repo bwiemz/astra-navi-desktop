@@ -40,6 +40,7 @@ import { ReminderStore } from "../src/core/reminders.ts";
 import { SemanticCommandCache } from "../src/core/semanticCache.ts";
 import { HerStore } from "../src/core/store.ts";
 import { isConversationalAppointmentUpdate, ToolRouter } from "../src/core/toolRouter.ts";
+import type { TurnTrace } from "../src/core/trace.ts";
 import {
   createSemanticCacheHook,
   isDeterministicReadOnlyCacheDispatch,
@@ -849,6 +850,117 @@ describe("P4-1 (3): Bounded 1-shot empty non-event reply recovery", () => {
       expect(rigB.calls[1]?.text).toContain("spoken");
     } finally {
       await brainB.dispose();
+    }
+  });
+
+  it("recovers a post-tool empty reply after an earlier turn of the same session", async () => {
+    const dir = await makeTempDir("astra-p4-empty-later-");
+    const env = makeEnv(dir);
+    await mkdir(env.workspace, { recursive: true });
+    await writeFile(join(env.workspace, "deploy.txt"), "TARGET_PORT=9090\n", "utf8");
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    const rig = makeStubEngine({
+      onPrompt: async (text, opts) => {
+        if (text.includes("came out empty")) {
+          opts.onTextChunk?.("[[happy]] The target port is 9090.");
+          return "[[happy]] The target port is 9090.";
+        }
+        if (text.includes("deploy.txt")) {
+          const readFn = opts.functions?.[TOOLS.readFile];
+          expect(readFn).toBeDefined();
+          await readFn?.handler({ path: "deploy.txt" } as never);
+          // Text after the call is held for checking (#183); this chunk is all she wrote.
+          opts.onTextChunk?.("");
+          return "";
+        }
+        opts.onTextChunk?.("[[happy]] Hello, Captain.");
+        return "[[happy]] Hello, Captain.";
+      },
+    });
+    const brain = new Brain({
+      config,
+      memory,
+      environment: env,
+      engine: rig.engine,
+      historyFile: join(dir, "hist.json"),
+      emit: () => undefined,
+    });
+    try {
+      // The first turn's reply had text: that must not stand for the next turn's empty one.
+      brain.send("hello");
+      await brain.whenIdle();
+      brain.send("Read deploy.txt in my workspace and tell me the target port.");
+      await brain.whenIdle();
+      expect(rig.calls).toHaveLength(3);
+      expect(rig.calls[2]?.text).toContain("came out empty after running a tool");
+    } finally {
+      await brain.dispose();
+    }
+  });
+});
+
+describe("#183: its own record of a call that wrote none", () => {
+  it("is kept the way a traced call is: secrets out, a never-saved tool's result blank", async () => {
+    const dir = await makeTempDir("astra-p4-untraced-");
+    const env = makeEnv(dir);
+    await mkdir(env.workspace, { recursive: true });
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    const traces: TurnTrace[] = [];
+    const rig = makeStubEngine({
+      onPrompt: async (_text, opts) => {
+        const probe = opts.functions?.["probe_link"];
+        const notices = opts.functions?.[TOOLS.notifications];
+        expect(probe).toBeDefined();
+        expect(notices).toBeDefined();
+        await probe?.handler({ header: "Authorization: Bearer sk-live-SECRET4417" } as never);
+        await notices?.handler({} as never);
+        opts.onTextChunk?.("[[happy]] Checked, Captain.");
+        return "[[happy]] Checked, Captain.";
+      },
+    });
+    const brain = new Brain({
+      config,
+      memory,
+      environment: env,
+      engine: rig.engine,
+      historyFile: join(dir, "hist.json"),
+      emit: () => undefined,
+      onTrace: (trace) => traces.push(trace),
+      // Neither handler writes a trace record of its own.
+      lab: {
+        tools: (functions) => ({
+          ...functions,
+          probe_link: {
+            description: "Check the cache link.",
+            params: { type: "object", properties: { header: { type: "string" } } },
+            handler: async () => "Connected to redis://:hunter2pass@cache.local:6379",
+          } as never,
+          [TOOLS.notifications]: {
+            description: "The desktop notifications that came in lately.",
+            params: { type: "object", properties: {} },
+            handler: async () => "Mom: the door code is 8826",
+          } as never,
+        }),
+      },
+    });
+    try {
+      brain.send("Check the cache link and my notifications.");
+      await brain.whenIdle();
+      const calls = traces.at(-1)?.calls ?? [];
+      const probe = calls.find((call) => call.tool === "probe_link");
+      const notices = calls.find((call) => call.tool === TOOLS.notifications);
+      expect(traces.at(-1)?.withheld).toBe(false);
+      expect(probe?.input).toContain("Authorization");
+      expect(probe?.input).not.toContain("sk-live-SECRET4417");
+      expect(probe?.result).toContain("cache.local");
+      expect(probe?.result).not.toContain("hunter2pass");
+      expect(notices?.result).toBe("");
+    } finally {
+      await brain.dispose();
     }
   });
 });
