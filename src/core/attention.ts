@@ -161,7 +161,8 @@ export interface CategorySuppressionState {
   quietUntilMs: number | null;
 }
 
-const MAX_DIGEST_ITEMS = 40;
+/** The most items the digest holds by default; past it the oldest is let go. */
+export const MAX_DIGEST_ITEMS = 40;
 /** Build lineages whose newest result is remembered across flushes (oldest forgotten first). */
 const MAX_TRACKED_LINEAGES = 256;
 const MAX_LINEAGE_NAME_CHARS = 80;
