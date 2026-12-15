@@ -338,6 +338,80 @@ describe("code-fix journal and queue", () => {
     expect((await second.jobs())[0]?.tries[0]?.brain).toBe("large");
   });
 
+  it("a re-made job keeps the fix it replays until a try reaches a verdict (R30)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    const newBase = { commit: "c".repeat(40), branch: "main" };
+    const start = (n: number, at: number): CodeFixRecord => ({
+      t: "cf-try-start",
+      jobId: "job1",
+      at,
+      n,
+      brain: "small",
+    });
+    const end = (
+      n: number,
+      at: number,
+      result: "failed" | "passed" | "interrupted",
+    ): CodeFixRecord => ({
+      t: "cf-try-end",
+      jobId: "job1",
+      at,
+      n,
+      result,
+      stage: result === "failed" ? "patch" : null,
+      summary: null,
+    });
+    await put(j, queued("job1", 1), start(1, 2), end(1, 3, "passed"), {
+      t: "cf-ready",
+      jobId: "job1",
+      at: 4,
+      ready: READY,
+    });
+    expect((await j.jobs())[0]?.remake).toBeNull();
+    await put(j, { t: "cf-remake", jobId: "job1", at: 5, base: newBase });
+    let job = (await j.jobs())[0];
+    expect(job).toMatchObject({ state: "queued", base: newBase, ready: null, remake: READY });
+
+    // An interrupted replay is retried as a replay: the fix to replay is kept, and a reload keeps it.
+    await put(j, start(2, 6), end(2, 7, "interrupted"));
+    expect((await j.jobs())[0]?.remake).toEqual(READY);
+    await put(j, start(3, 8));
+    // A restart cuts try 3 off; the restarted instance carries on.
+    const restarted = new CodeFixJournal(file);
+    job = (await restarted.jobs())[0];
+    expect(job?.tries.at(-1)?.result).toBe("interrupted");
+    expect(job).toMatchObject({ state: "queued", remake: READY });
+
+    // A replay that failed is not replayed again: the next try is a normal one.
+    await put(restarted, start(4, 9), end(4, 10, "failed"));
+    job = (await restarted.jobs())[0];
+    expect(job).toMatchObject({ state: "queued", remake: null });
+    expect((await new CodeFixJournal(file).jobs())[0]?.remake).toBeNull();
+
+    // A replay that passed is cleared by its cf-ready.
+    const file2 = await fileIn();
+    const k = new CodeFixJournal(file2);
+    await put(
+      k,
+      queued("job1", 1),
+      { t: "cf-ready", jobId: "job1", at: 2, ready: READY },
+      { t: "cf-remake", jobId: "job1", at: 3, base: newBase },
+    );
+    expect((await k.jobs())[0]?.remake).toEqual(READY);
+    const remade = { ...READY, base: newBase };
+    await put(k, { t: "cf-ready", jobId: "job1", at: 4, ready: remade });
+    expect((await k.jobs())[0]).toMatchObject({ state: "ready", ready: remade, remake: null });
+
+    // A cf-ended clears it, and so does Try again.
+    await put(
+      k,
+      { t: "cf-remake", jobId: "job1", at: 5, base: newBase },
+      { t: "cf-ended", jobId: "job1", at: 6, outcome: "gave_up" },
+    );
+    expect((await k.jobs())[0]).toMatchObject({ state: "gave_up", remake: null });
+  });
+
   it("nextTryNumber is one past the highest, and Try again does not reuse numbers", async () => {
     const file = await fileIn();
     const j = new CodeFixJournal(file);

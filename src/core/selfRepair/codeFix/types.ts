@@ -88,6 +88,12 @@ export type CodeFixJob = {
   /** How many later faults of the same kind joined this job; the first fault is not counted. */
   joined: number;
   ready: ReadyFix | null;
+  /**
+   * The ready fix a re-make replays on the moved base (R30). Set by `cf-remake`; cleared by the
+   * first try after it that reaches a verdict, by `cf-ready`, `cf-try-again` and `cf-ended`. An
+   * interrupted replay keeps it, so it is retried as a replay.
+   */
+  remake: ReadyFix | null;
   applied: { commit: string; branch: string; detachedHead: boolean } | null;
   undone: { commit: string } | null;
   told: boolean;

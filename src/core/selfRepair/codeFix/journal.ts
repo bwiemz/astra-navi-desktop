@@ -154,6 +154,7 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         tries: [],
         joined: 0,
         ready: null,
+        remake: null,
         applied: null,
         undone: null,
         told: false,
@@ -207,6 +208,8 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         t.endedAt = r.at;
         t.stage = r.stage;
         t.summary = r.summary;
+        // A replay that reached a verdict is not replayed again (R30); an interrupted one is.
+        if (r.result !== "interrupted") job.remake = null;
         if (r.result !== "passed" && job.state === "working") job.state = "queued";
         break;
       }
@@ -214,6 +217,7 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         if (job.state === "queued" || job.state === "working") {
           job.state = "ready";
           job.ready = r.ready;
+          job.remake = null;
         }
         break;
       case "cf-told":
@@ -238,6 +242,7 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         if (job.state === "declined" || job.state === "gave_up") {
           job.state = "queued";
           job.ready = null;
+          job.remake = null;
           job.endedAt = null;
           job.detail = null;
           job.countFrom = job.tries.length;
@@ -245,14 +250,17 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         break;
       case "cf-remake":
         if (job.state === "ready") {
+          // The fix moves to `remake`, so the re-make can replay it on the new base (R30).
           job.state = "queued";
           job.base = r.base;
+          job.remake = job.ready;
           job.ready = null;
         }
         break;
       case "cf-ended":
         if (open) {
           job.state = r.outcome;
+          job.remake = null;
           job.detail = r.detail ?? null;
           job.endedAt = r.at;
         }
