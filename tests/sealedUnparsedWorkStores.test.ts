@@ -100,6 +100,7 @@ describe("compiled skills sealed file that won't parse", () => {
     const store = make();
     await store.load();
     expect(slugs(store)).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("[skillCompiler]"));
     await store.propose(skill("first-skill"));
     expectKeptAsideOnce(rig.dir, NAME, original);
     expect(JSON.parse(liveText(NAME)).skills).toHaveLength(1);

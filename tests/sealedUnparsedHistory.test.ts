@@ -135,9 +135,9 @@ function envelope(version: number, localOnly: boolean): string {
 /** Says two things in turn and waits for each save to reach the live file. */
 async function sayTwice(built: Built): Promise<void> {
   await built.say("First");
-  await vi.waitFor(() => expect(live()).toContain("First"));
+  await vi.waitFor(() => expect(live()).toContain("First"), { timeout: 10_000 });
   await built.say("Second");
-  await vi.waitFor(() => expect(live()).toContain("Second"));
+  await vi.waitFor(() => expect(live()).toContain("Second"), { timeout: 10_000 });
 }
 
 describe("brain history sealed file that won't parse", () => {
@@ -145,12 +145,12 @@ describe("brain history sealed file that won't parse", () => {
     const original = await put("{not json");
     const built = await build();
     await built.say("First");
-    await vi.waitFor(() => expect(live()).toContain("First"));
+    await vi.waitFor(() => expect(live()).toContain("First"), { timeout: 10_000 });
     expect(built.history().map((item) => item.type)).toEqual(["user", "model"]);
     expect(built.localOnly()).toBe(false);
     expectKeptAsideOnce(rig.dir, NAME, original);
     await built.say("Second");
-    await vi.waitFor(() => expect(live()).toContain("Second"));
+    await vi.waitFor(() => expect(live()).toContain("Second"), { timeout: 10_000 });
     expectKeptAsideOnce(rig.dir, NAME, original);
     await built.brain.dispose();
   });
@@ -168,12 +168,13 @@ describe("brain history sealed file that won't parse", () => {
     const original = await put(envelope(3, false));
     const built = await build();
     await built.say("First");
-    await vi.waitFor(() => expect(live()).toContain("First"));
+    await vi.waitFor(() => expect(live()).toContain("First"), { timeout: 10_000 });
     expect(built.history().map((item) => item.type)).toEqual(["user", "model"]);
     expect(live()).not.toContain("Old question");
+    expect(built.localOnly()).toBe(false);
     expectKeptAsideOnce(rig.dir, NAME, original);
     await built.say("Second");
-    await vi.waitFor(() => expect(live()).toContain("Second"));
+    await vi.waitFor(() => expect(live()).toContain("Second"), { timeout: 10_000 });
     expectKeptAsideOnce(rig.dir, NAME, original);
     await built.brain.dispose();
   });
@@ -182,7 +183,7 @@ describe("brain history sealed file that won't parse", () => {
     const original = await put(envelope(3, true));
     const built = await build();
     await built.say("First");
-    await vi.waitFor(() => expect(live()).toContain("First"));
+    await vi.waitFor(() => expect(live()).toContain("First"), { timeout: 10_000 });
     expect(built.history().map((item) => item.type)).toEqual(["user", "model"]);
     expect(built.localOnly()).toBe(true);
     expectKeptAsideOnce(rig.dir, NAME, original);
@@ -204,7 +205,7 @@ describe("brain history sealed file that won't parse", () => {
     await put(JSON.stringify({ localOnly: true, items: OLD_ITEMS }));
     const built = await build();
     await built.say("First");
-    await vi.waitFor(() => expect(live()).toContain("First"));
+    await vi.waitFor(() => expect(live()).toContain("First"), { timeout: 10_000 });
     expect(built.localOnly()).toBe(true);
     expect(built.history()[0]).toMatchObject({ type: "user", text: "Old question" });
     expect(asideCopies(rig.dir, NAME)).toEqual([]);

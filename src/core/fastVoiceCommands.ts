@@ -639,6 +639,9 @@ export class FastVoiceTimerManager {
           // It opened but is not a timer list she can read (damaged, or written by a newer
           // version): she starts with none, and the next save keeps his copy beside the new one.
           this.sealed?.keepAsideOnNextWrite();
+          console.warn(
+            "[fast-voice-timers] the saved timers could not be read; they are kept aside and she starts with none.",
+          );
         } else {
           const now = this.nowMs();
           // Keep unexpired timers; fire timers that expired within the last 5 minutes.

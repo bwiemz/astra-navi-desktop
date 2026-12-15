@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **A saved file she can open but can't read is kept, not written over.** When one of her sealed files decrypted but didn't parse (damaged, hand-edited, or written by a newer version of her), the store started empty and its next save replaced his file. Now that file is renamed to `<name>.unopened-<random>` before the save, a warning names it, and she starts from empty as before. Her two signing keys and the mission lease refuse instead: the error names the file and says to move it out of her data folder to start over, and nothing is written over it. The skill-evolution ledger starts paused when it can't be read, so a damaged file never lifts a safety pause.
+- **A saved file she can open but can't read is kept, not written over.** When one of her sealed files decrypted but didn't parse (damaged, hand-edited, or written by a newer version of her), the store started empty and its next save replaced his file. Now that file is renamed to `<name>.unopened-<random>` before the save, a warning names it, and she starts from empty as before. Her two signing keys and the mission lease refuse to load instead: the error names the file and says to move it out of her data folder to start over. The skill-evolution ledger starts paused when it can't be read, so a damaged file never lifts a safety pause.
 
 ## [1.0.0-beta.2] - 2026-12-15
 

@@ -402,6 +402,9 @@ export class Agenda {
         // It opened but is not a list she can read (damaged, or written by a newer version):
         // she starts empty, and the next save keeps his copy beside the new one.
         this.sealed?.keepAsideOnNextWrite();
+        console.warn(
+          "[agenda] her saved list could not be read; it is kept aside and she starts empty.",
+        );
       } else {
         written = parsed.data.entries.length;
         const oldest = this.now().getTime() - KEEP_OWN_MS;

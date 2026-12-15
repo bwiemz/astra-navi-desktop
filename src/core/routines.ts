@@ -111,6 +111,9 @@ export class RoutineWatch {
         // It opened but is not something she can read (damaged, or written by a newer
         // version): she starts with nothing noticed, and the next save keeps his copy aside.
         this.sealed?.keepAsideOnNextWrite();
+        console.warn(
+          "[routines] what was noticed so far could not be read; it is kept aside and she starts with nothing.",
+        );
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {

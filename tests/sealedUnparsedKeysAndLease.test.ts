@@ -180,6 +180,26 @@ describe("skill evolution signing key that won't parse", () => {
     expect(controller.publicKeyPem).toBeNull();
   });
 
+  it("skill evolution key: a refused key turns skill evolution off, and status says why", async () => {
+    await put(SKILL_KEY, "{not json");
+    const controller = makeController(rig.enc, rig.dir);
+    await expect(controller.load()).rejects.toBeInstanceOf(SkillEvolutionKeyUnreadableError);
+    expect(controller.isAutoSynthesisPaused).toBe(true);
+    expect(controller.status().autoSynthesisPaused).toBe(true);
+    expect(controller.status().pauseReason).toContain(SKILL_KEY);
+    expect(existsSync(join(rig.dir, LEDGER))).toBe(false);
+  });
+
+  it("skill evolution key: an unreadable ledger beside a refused key is not said to be kept aside", async () => {
+    await put(SKILL_KEY, "{not json");
+    await put(LEDGER, "{not json");
+    const controller = makeController(rig.enc, rig.dir);
+    await expect(controller.load()).rejects.toBeInstanceOf(SkillEvolutionKeyUnreadableError);
+    expect(controller.isAutoSynthesisPaused).toBe(true);
+    expect(controller.currentPauseReason).not.toContain("kept aside");
+    expect(asideCopies(rig.dir, LEDGER)).toEqual([]);
+  });
+
   it("skill evolution key: a ledger beside a refused key is still read, so its pause holds", async () => {
     await put(SKILL_KEY, "{not json");
     await put(LEDGER, ledgerText(1, true, "Canary regression (earlier)"));

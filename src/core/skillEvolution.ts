@@ -673,12 +673,24 @@ export class SkillEvolutionAdmissionController {
         // A ledger she cannot read never lifts a pause it may hold: synthesis starts paused
         // until he resumes it.
         this.autoSynthesisPaused = true;
-        this.pauseReason = this.sealed
-          ? LEDGER_KEPT_ASIDE_PAUSE_REASON
-          : LEDGER_UNREADABLE_PAUSE_REASON;
+        // With her key refused nothing is ever written, so nothing is moved aside either.
+        this.pauseReason =
+          this.sealed && !this.unreadableKey
+            ? LEDGER_KEPT_ASIDE_PAUSE_REASON
+            : LEDGER_UNREADABLE_PAUSE_REASON;
       }
     }
-    if (this.unreadableKey) throw this.unreadableKey;
+    if (this.unreadableKey) {
+      // Skill evolution really is off while her key is refused. A pause her ledger already
+      // holds keeps its own reason.
+      if (!this.autoSynthesisPaused) {
+        this.autoSynthesisPaused = true;
+        this.pauseReason =
+          "The signing key could not be read, so skill evolution is paused until " +
+          `"${this.sealedSigningKey?.sealedName ?? this.signingKeyPath}" is moved out of her data folder`;
+      }
+      throw this.unreadableKey;
+    }
   }
 
   /** Throws the key refusal from `load`, if there was one, before anything is saved or signed. */

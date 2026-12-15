@@ -58,6 +58,7 @@ describe("agenda sealed file that won't parse", () => {
     const original = await put(NAME, text);
     const agenda = make();
     expect(await titles(agenda)).toEqual([]);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("[agenda]"));
     await agenda.add("First", new Date(NOW.getTime() + DAY), null, false);
     expectKeptAsideOnce(rig.dir, NAME, original);
     expect(JSON.parse(liveText(NAME)).entries).toHaveLength(1);
@@ -170,6 +171,7 @@ describe("routines sealed file that won't parse", () => {
     const watch = make();
     await watch.load();
     expect(watch.wasOffered("old")).toBe(false);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("[routines]"));
     await watch.note("a", "First", NOW.toISOString());
     expectKeptAsideOnce(rig.dir, NAME, original);
     expect(seenIds()).toEqual(["a"]);
@@ -224,6 +226,7 @@ describe("fastVoice timers sealed file that won't parse", () => {
     await timers.start();
     try {
       expect(timers.listActive()).toEqual([]);
+      expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("[fast-voice-timers]"));
       timers.setTimer(600_000, "first");
       await timers.flush();
       expectKeptAsideOnce(rig.dir, NAME, original);
@@ -283,19 +286,19 @@ describe("searchBudget sealed file that won't parse", () => {
       () => NOW,
       rig.enc,
     );
-  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 50));
 
   it("searchBudget: a file that opens but won't parse is kept aside, and she starts empty", async () => {
     const original = await put(NAME, "{not json");
     const budget = make();
     await budget.load();
     expect(budget.status().used).toBe(0);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("[search]"));
     budget.take();
-    await settle();
+    await budget.flush();
     expectKeptAsideOnce(rig.dir, NAME, original);
     expect(JSON.parse(liveText(NAME))).toEqual({ month, used: 1 });
     budget.take();
-    await settle();
+    await budget.flush();
     expectKeptAsideOnce(rig.dir, NAME, original);
     expect(JSON.parse(liveText(NAME))).toEqual({ month, used: 2 });
   });
@@ -305,7 +308,7 @@ describe("searchBudget sealed file that won't parse", () => {
     await budget.load();
     expect(budget.status().used).toBe(0);
     budget.take();
-    await settle();
+    await budget.flush();
     expectKeptAsideOnce(rig.dir, NAME, original);
   });
   it("searchBudget: a file that parses is never set aside", async () => {
@@ -314,7 +317,7 @@ describe("searchBudget sealed file that won't parse", () => {
     await budget.load();
     expect(budget.status().used).toBe(4);
     budget.take();
-    await settle();
+    await budget.flush();
     expect(asideCopies(rig.dir, NAME)).toEqual([]);
     expect(JSON.parse(liveText(NAME))).toEqual({ month, used: 5 });
     expect(console.warn).not.toHaveBeenCalled();

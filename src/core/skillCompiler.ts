@@ -819,6 +819,9 @@ export class CompiledSkillStore {
         // It opened but is not something she can read (damaged, or written by a newer
         // version): she starts with no compiled skills, and the next save keeps his copy aside.
         this.sealed?.keepAsideOnNextWrite();
+        console.warn(
+          "[skillCompiler] the compiled skills could not be read; they are kept aside and she starts with none.",
+        );
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
