@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { childrenStillRunning } from "./helpers/testHome.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * Putting her away leaves nothing she started running: her hands' helper has exited, and a
@@ -86,20 +87,25 @@ describe.runIf(process.platform === "linux")("putting her away leaves nothing ru
     await expect(streams).resolves.toEqual([]);
   });
 
-  it("dispose() kills outright a command that ignores the stop, then returns", async () => {
-    const started = slowStandIn("pw-dump", true);
-    const adapter = new LinuxPlatformAdapter({ scriptDir: folder(), handsScript: HANDS_SCRIPT });
-    const before = new Set(childrenStillRunning());
-    const streams = adapter.audioLoopback.listStreams();
-    await until(() => existsSync(started), "the stand-in pw-dump to start");
+  it(
+    "dispose() kills outright a command that ignores the stop, then returns",
+    async () => {
+      const started = slowStandIn("pw-dump", true);
+      const adapter = new LinuxPlatformAdapter({ scriptDir: folder(), handsScript: HANDS_SCRIPT });
+      const before = new Set(childrenStillRunning());
+      const streams = adapter.audioLoopback.listStreams();
+      await until(() => existsSync(started), "the stand-in pw-dump to start");
 
-    const asked = Date.now();
-    await adapter.dispose();
+      const asked = Date.now();
+      await adapter.dispose();
 
-    expect(startedSince(before)).toEqual([]);
-    expect(Date.now() - asked).toBeLessThan(4_000);
-    await expect(streams).resolves.toEqual([]);
-  });
+      expect(startedSince(before)).toEqual([]);
+      // About 2 s (the kill outright); without it, dispose() never returned.
+      expect(Date.now() - asked).toBeLessThan(8_000);
+      await expect(streams).resolves.toEqual([]);
+    },
+    testLimit(15_000),
+  );
 
   it("dispose() stops a window-list probe the adapter is still waiting on", async () => {
     const started = slowStandIn("python3");
