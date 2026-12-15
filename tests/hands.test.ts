@@ -545,8 +545,10 @@ describe("her hands' helper", () => {
     const resting = hands.rest();
     await flush();
     await vi.advanceTimersByTimeAsync(2600);
-    await resting;
     expect(current().kill).toHaveBeenCalledWith("SIGKILL");
+    // Killed, it is waited for to go, at most half a second (this stand-in never says it went).
+    await vi.advanceTimersByTimeAsync(500);
+    await resting;
     expect(ran.execFile).toHaveBeenCalledTimes(1);
     expect(ran.execFile.mock.calls[0]?.slice(0, 2)).toEqual(SWITCH_OFF);
     vi.useRealTimers();
@@ -633,8 +635,14 @@ describe("her hands' helper", () => {
     await flush();
     expect(current().kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(2600);
-    await resting;
     expect(current().kill).toHaveBeenCalledWith("SIGKILL");
+    let rested = false;
+    void resting.then(() => (rested = true));
+    await flush();
+    expect(rested).toBe(false);
+    // Killed, it is waited for to go, at most half a second (this stand-in never says it went).
+    await vi.advanceTimersByTimeAsync(500);
+    await resting;
   });
 
   it("puts itself away after a quiet while", async () => {
