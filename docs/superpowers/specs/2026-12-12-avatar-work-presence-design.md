@@ -188,7 +188,10 @@ attached nothing is asked and nothing waits. Geometry only: no names, titles, id
   - **IDE work (his example).** File and command work inside a project an open IDE shows sends her
     to that IDE window, as `datapad`: `read_file`, `write_file`, `find_files` and `run_command`
     when the path (or the command's working folder) is inside a workspace folder of a connected
-    IDE client (`IdeConnectedClientView`, `src/core/ideBridge.ts` ~155), and `ide_context`. The
+    IDE client (`IdeConnectedClientView`, `src/core/ideBridge.ts` ~155), and `ide_context`.
+    (RB38, his yes on 2026-12-15: the folders come from `listPresenceClients()`, every folder the
+    IDE has open, because the allowed-roots list keeps only folders inside her own workspace by
+    default. That view grants nothing and feeds only this window match.) The
     client record has no window, so a new matcher (`src/core/ideWindowMatch.ts`) finds it in the
     layout: windows whose app class belongs to that IDE family (VS Code / Code-OSS / Cursor /
     VSCodium classes; `jetbrains-*`), preferring the one whose title contains the workspace

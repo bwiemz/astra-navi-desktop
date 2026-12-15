@@ -165,6 +165,12 @@ export interface IdeConnectedClientView {
   lastSeenAt: string;
 }
 
+/** What her presence may know of an IDE: its kind, its open folders, when it was last heard. */
+export type IdePresenceClientView = Pick<
+  IdeConnectedClientView,
+  "ide" | "workspaces" | "lastSeenAt"
+>;
+
 export interface IdeDiagnosticsQuery {
   workspace?: string;
   file?: string;
@@ -2483,6 +2489,11 @@ interface IdeClientSession {
   extensionVersion?: string;
   protocolVersion: number;
   workspaces: string[];
+  /**
+   * Every folder the IDE says it has open, unfiltered by the allowed roots: read only by
+   * `listPresenceClients()`, to pick the window her avatar goes to. It grants nothing.
+   */
+  presenceWorkspaces: string[];
   capabilities: Set<string>;
   connectedAt: string;
   lastSeenAt: string;
@@ -2926,6 +2937,20 @@ export class IdeBridgeServer {
       workspaces: [...s.workspaces],
       capabilities: [...s.capabilities],
       connectedAt: s.connectedAt,
+      lastSeenAt: s.lastSeenAt,
+    }));
+  }
+
+  /**
+   * Which IDE has which folders open, for her on-screen presence only: file work in one of these
+   * folders takes her avatar to that IDE's window. The folders are not filtered by the allowed
+   * roots and grant nothing. Never use them for a permission, a tool's workspace, a context
+   * answer, a log line, or anything sent out of this process.
+   */
+  listPresenceClients(): IdePresenceClientView[] {
+    return [...this.sessions.values()].map((s) => ({
+      ide: s.ide,
+      workspaces: [...s.presenceWorkspaces],
       lastSeenAt: s.lastSeenAt,
     }));
   }
@@ -4038,6 +4063,7 @@ export class IdeBridgeServer {
       ide: "unknown",
       protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
       workspaces: [],
+      presenceWorkspaces: [],
       capabilities: new Set<string>(),
       connectedAt: now,
       lastSeenAt: now,
@@ -4186,6 +4212,35 @@ export class IdeBridgeServer {
     return [...new Set(valid)];
   }
 
+  /**
+   * The IDE's folders for her presence: each must be an existing absolute folder (remote ones
+   * only through his own remote map), canonical, at most MAX_SESSION_WORKSPACES. A filesystem
+   * root is dropped, since a project is never one and it would match every path. Unlike
+   * `sanitizeWorkspaceList` it does not intersect with the allowed roots, so it must never feed
+   * a permission: the worst a false entry can do is send her avatar to an IDE window.
+   */
+  private presenceWorkspaceList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const valid = new Set<string>();
+    for (const item of raw) {
+      if (valid.size >= MAX_SESSION_WORKSPACES) break;
+      if (typeof item !== "string" || !item.trim()) continue;
+      const trimmedItem = item.trim();
+      const localItem = isVscodeRemoteUri(trimmedItem)
+        ? mapRemoteWorkspaceUri(trimmedItem, this.getRemoteWorkspaceMap())
+        : trimmedItem;
+      if (!localItem) continue;
+      try {
+        const canon = canonicalizeWorkspaceDir(localItem);
+        if (parse(canon).root === canon) continue;
+        valid.add(canon);
+      } catch {
+        // Not an existing absolute folder: nothing to look for.
+      }
+    }
+    return [...valid];
+  }
+
   private countSessionDiagnostics(session: IdeClientSession): number {
     let total = 0;
     for (const list of session.diagnosticsByFile.values()) {
@@ -4322,6 +4377,7 @@ export class IdeBridgeServer {
           session.protocolVersion = params["protocolVersion"];
         }
         session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
+        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"]);
         session.capabilities.clear();
         if (Array.isArray(params["capabilities"])) {
           for (const cap of params["capabilities"]) {
@@ -4344,6 +4400,7 @@ export class IdeBridgeServer {
       }
       case "ide/workspacesChanged": {
         session.workspaces = this.sanitizeWorkspaceList(params["workspaces"]);
+        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"]);
         break;
       }
       case "ide/diagnosticsChanged":
