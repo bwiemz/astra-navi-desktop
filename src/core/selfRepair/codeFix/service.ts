@@ -28,7 +28,7 @@ import {
 import { managedServerBrain, startChildBrain } from "./brainHost.ts";
 import { pickFixBrain, type FixBrainCandidate } from "./brainPick.ts";
 import { markCodeFixWorking } from "./busy.ts";
-import { headBranch, headCommit, runGit } from "./git.ts";
+import { headBranch, headCommit, removeWorktreesUnder } from "./git.ts";
 import { codeFaultSchema, type CodeFixJournal, type CodeFixRecord } from "./journal.ts";
 import { admit, countedTries, nextQueued, nextTryNumber } from "./queue.ts";
 import { createSandboxRunner, type SandboxRunner } from "./sandbox.ts";
@@ -148,8 +148,11 @@ export class CodeFixService {
   private running: Running | null = null;
   private admitting: Promise<void> = Promise.resolve();
   private readonly ops = new Set<Promise<unknown>>();
-  /** Apply, Undo and Discard of one job run one at a time; in memory only. */
-  private readonly jobLocks = new Map<string, Promise<void>>();
+  /**
+   * Apply, Undo and Discard run one at a time across the whole checkout, whatever their job: two
+   * of them on different jobs both move his HEAD or branches (T10-229). In memory only.
+   */
+  private checkoutLock: Promise<void> = Promise.resolve();
 
   constructor(deps: CodeFixDeps) {
     this.deps = deps;
@@ -174,12 +177,14 @@ export class CodeFixService {
     if (this.starting || this.stopped) return;
     this.starting = true;
     try {
+      const ownFolder = join(this.deps.scratchDir, "code-fix");
       try {
-        await rm(join(this.deps.scratchDir, "code-fix"), { recursive: true, force: true });
+        await rm(ownFolder, { recursive: true, force: true });
       } catch {
-        // A folder that will not go is cleared again at the next start; the prune still runs.
+        // A folder that will not go is cleared again at the next start; its entries still go.
       }
-      await runGit(["worktree", "prune"], { cwd: this.deps.env.checkoutRoot });
+      // Only her own worktree entries: a prune would drop his own whose folders are missing (T10-235).
+      await removeWorktreesUnder(this.deps.env.checkoutRoot, ownFolder);
       if (this.stopped) return;
       this.started = true;
       await this.refresh();
@@ -217,10 +222,10 @@ export class CodeFixService {
     return this.track(this.cancelJob(id));
   }
 
-  /** A ready fix he does not want. Waits for an Apply of the same job already under way. */
+  /** A ready fix he does not want. Waits for an Apply or Undo already under way. */
   discard(id: string): Promise<void> {
     return this.track(
-      this.underJobLock(id, async () => {
+      this.underCheckoutLock(async () => {
         if (this.stopped) return;
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
         if (job?.state !== "ready") return;
@@ -235,12 +240,12 @@ export class CodeFixService {
    * offered again; a refusal writes nothing.
    */
   apply(id: string, req: ApplyRequest, pc: PcState): Promise<ApplyResult> {
-    return this.track(this.underJobLock(id, () => this.applyJob(id, req, pc)));
+    return this.track(this.underCheckoutLock(() => this.applyJob(id, req, pc)));
   }
 
   /** Reverts an applied fix, under Apply's PC checks without the digest; `cf-undone` first. */
   undo(id: string, req: UndoRequest, pc: PcState): Promise<UndoResult> {
-    return this.track(this.underJobLock(id, () => this.undoJob(id, req, pc)));
+    return this.track(this.underCheckoutLock(() => this.undoJob(id, req, pc)));
   }
 
   /** A declined or given-up job goes back in the queue, its try count starting afresh. */
@@ -269,17 +274,13 @@ export class CodeFixService {
     );
   }
 
-  /** Runs `work` after every earlier locked step of the same job has settled. */
-  private underJobLock<T>(id: string, work: () => Promise<T>): Promise<T> {
-    const run = (this.jobLocks.get(id) ?? Promise.resolve()).then(work);
-    const settled = run.then(
+  /** Runs `work` after every earlier locked step, of any job, has settled. */
+  private underCheckoutLock<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.checkoutLock.then(work);
+    this.checkoutLock = run.then(
       () => undefined,
       () => undefined,
     );
-    this.jobLocks.set(id, settled);
-    void settled.then(() => {
-      if (this.jobLocks.get(id) === settled) this.jobLocks.delete(id);
-    });
     return run;
   }
 

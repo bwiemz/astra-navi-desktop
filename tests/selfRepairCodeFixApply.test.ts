@@ -1241,6 +1241,104 @@ describe("the binding rules", () => {
     testLimit(30_000),
   );
 
+  it(
+    "his click leaves his own worktree entries alone, even one whose folder is missing (T10-235)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      const his = join(r.root, "his-worktree");
+      git(r.checkout, "worktree", "add", "-q", "--detach", his);
+      rmSync(his, { recursive: true, force: true });
+      // A stale one of hers from an earlier crash goes; his stays.
+      const stale = join(r.scratch, "code-fix", "apply-job1");
+      mkdirSync(dirname(stale), { recursive: true });
+      git(r.checkout, "worktree", "add", "-q", "--detach", stale);
+      rmSync(stale, { recursive: true, force: true });
+      const applied = await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch);
+      expect(applied.kind).toBe("applied");
+      const listed = git(r.checkout, "worktree", "list", "--porcelain");
+      expect(listed).toContain(his);
+      expect(listed).not.toContain(stale);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a tag whose name looks like her branch's full ref does not stand in for her branch (T10-242)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      // `rev-parse refs/heads/astra/fix-job1` would find this tag as refs/tags/refs/heads/….
+      git(r.checkout, "tag", "refs/heads/astra/fix-job1", ready.base.commit);
+      const applied = await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch);
+      expect(applied).toMatchObject({ kind: "applied", branch: "astra/fix-job1" });
+      if (applied.kind !== "applied") return;
+      expect(
+        git(r.checkout, "show-ref", "--verify", "-s", "refs/heads/astra/fix-job1").trim(),
+      ).toBe(applied.commit);
+      expect(
+        git(r.checkout, "show-ref", "--verify", "-s", "refs/tags/refs/heads/astra/fix-job1").trim(),
+      ).toBe(ready.base.commit);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a symbolic ref at her branch's name is someone else's: refused, and the branch it points at stays (T10-241)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      // His branch holds what looks like her leftover; her branch's name points at it.
+      const his = herCommit(r.checkout, ready.base.commit);
+      git(r.checkout, "update-ref", "refs/heads/keep", his);
+      git(r.checkout, "symbolic-ref", "refs/heads/astra/fix-job1", "refs/heads/keep");
+      const before = snapshot(r.checkout);
+      expect(await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch)).toEqual({
+        kind: "refused",
+        reason:
+          "A branch named astra/fix-job1 is already in your folder, so she won't overwrite it.",
+      });
+      expect(snapshot(r.checkout)).toBe(before);
+      expect(git(r.checkout, "rev-parse", "refs/heads/keep").trim()).toBe(his);
+      // With his folder moved on, the same name is left alone too (no leftover is cleared).
+      put(r.checkout, "src/core/other.ts", "export const other = 7;\n");
+      commitAll(r.checkout, "his own work");
+      expect((await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch)).kind).toBe(
+        "remake",
+      );
+      expect(git(r.checkout, "rev-parse", "refs/heads/keep").trim()).toBe(his);
+      expect(git(r.checkout, "symbolic-ref", "refs/heads/astra/fix-job1").trim()).toBe(
+        "refs/heads/keep",
+      );
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a kept branch git will not remove after a failed fast-forward is said in the answer (T10-234)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      const lock = join(r.checkout, ".git", "refs", "heads", "astra", "fix-job1.lock");
+      const moved = await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch, {
+        beforeMerge: async () => {
+          put(r.checkout, "src/core/other.ts", "export const other = 9;\n");
+          commitAll(r.checkout, "his commit, made while she worked");
+          writeFileSync(lock, "");
+        },
+      });
+      unlinkSync(lock);
+      expect(moved).toEqual({
+        kind: "remake",
+        reason: expect.stringMatching(
+          / Git would not remove the branch astra\/fix-job1 she made for it, so it is still in your folder\.$/,
+        ),
+      });
+      expect(astraBranches(r.checkout)).toBe("refs/heads/astra/fix-job1");
+    },
+    testLimit(30_000),
+  );
+
   it("rule 8: applyRefusal gives one fixed sentence per reason, and counts safety.away as away", () => {
     const ready = makeReady(makeRepo().checkout);
     const ok = req(ready);

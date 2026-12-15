@@ -97,6 +97,8 @@ const branchFailed = (branch: string): string =>
   `Git would not make the branch ${branch}, so she didn't change anything.`;
 const leftoverStuck = (branch: string): string =>
   `Git would not remove ${branch}, left over from an earlier try at this fix, so she didn't change anything.`;
+const branchLeftBehind = (branch: string): string =>
+  `Git would not remove the branch ${branch} she made for it, so it is still in your folder.`;
 
 const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const TEST_PATH = /^tests\/selfRepairCodeFix\/[A-Za-z0-9_-]{1,64}\.test\.ts$/;
@@ -351,7 +353,13 @@ type KeptState =
   | { kind: "foreign" };
 
 async function keptState(root: string, branch: string, ready: ReadyFix): Promise<KeptState> {
-  const at = await runGit(["rev-parse", "-q", "--verify", `refs/heads/${branch}`], { cwd: root });
+  const ref = `refs/heads/${branch}`;
+  // A symbolic ref at her branch's name points at another ref, which a delete would take with it:
+  // never hers (T10-241). `symbolic-ref -q` gives 1 for a plain ref or none; anything else is unknown.
+  const sym = await runGit(["symbolic-ref", "-q", ref], { cwd: root });
+  if (sym.code !== 1) return { kind: "foreign" };
+  // Exactly that ref: `rev-parse` would guess its way to `refs/tags/refs/heads/…` (T10-242).
+  const at = await runGit(["show-ref", "--verify", "-s", ref], { cwd: root });
   if (at.code !== 0) return { kind: "none" };
   const commit = at.stdout.trim();
   if (!isCommitId(commit) || !(await isHers(root, commit, ready.base.commit))) {
@@ -388,9 +396,10 @@ async function settleBranch(
   if (state.kind === "inHead") return alreadyApplied(root, state.commit, branch);
   if (state.kind === "foreign") return "foreign";
   if (state.kind === "leftover") {
-    const gone = await runGit(["update-ref", "-d", `refs/heads/${branch}`, state.commit], {
-      cwd: root,
-    });
+    const gone = await runGit(
+      ["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, state.commit],
+      { cwd: root },
+    );
     if (gone.code !== 0) return refused(leftoverStuck(branch));
   }
   return null;
@@ -445,6 +454,38 @@ async function inHead(root: string, commit: string): Promise<boolean | null> {
   return r.code === 0 ? true : r.code === 1 ? false : null;
 }
 
+/** The fast-forward itself: HEAD checked again, then `merge --ff-only` to her commit. */
+async function mergeKept(
+  root: string,
+  ready: ReadyFix,
+  kept: Kept,
+  seams: ApplySeams,
+): Promise<ApplyResult> {
+  await seams.beforeMerge?.();
+  // HEAD may have moved, or his folder changed, while she made her commit.
+  if (await baseMoved(root, ready.base)) {
+    if ((await inHead(root, kept.commit)) !== true) return { kind: "remake", reason: REMAKE };
+    return await alreadyApplied(root, kept.commit, kept.branch);
+  }
+  const folder = await folderProblem(root, ready);
+  if (folder !== null) return refused(folder);
+  const ran = await runGit(
+    ["merge", "--ff-only", "--no-edit", "--no-autostash", "--quiet", kept.commit],
+    { cwd: root },
+  );
+  const merged = (await seams.afterMerge?.(ran)) ?? ran;
+  // A merge cut off after it moved HEAD (its time limit) still put her commit in his folder.
+  if (merged.code !== 0 && (await headCommit(root)) !== kept.commit) {
+    return refused(`${MERGE_REFUSED}${excerpt(merged.stderr || merged.stdout, root)}`);
+  }
+  return {
+    kind: "applied",
+    commit: kept.commit,
+    branch: kept.branch,
+    detachedHead: ready.base.branch === null,
+  };
+}
+
 /** His checkout moves to her commit, or nothing of his changes and the kept branch goes again. */
 async function fastForward(
   root: string,
@@ -452,40 +493,25 @@ async function fastForward(
   kept: Kept,
   seams: ApplySeams,
 ): Promise<ApplyResult> {
-  let applied = false;
+  let result: ApplyResult;
   try {
-    await seams.beforeMerge?.();
-    // HEAD may have moved, or his folder changed, while she made her commit.
-    if (await baseMoved(root, ready.base)) {
-      if ((await inHead(root, kept.commit)) !== true) return { kind: "remake", reason: REMAKE };
-      applied = true;
-      return await alreadyApplied(root, kept.commit, kept.branch);
-    }
-    const folder = await folderProblem(root, ready);
-    if (folder !== null) return refused(folder);
-    const ran = await runGit(
-      ["merge", "--ff-only", "--no-edit", "--no-autostash", "--quiet", kept.commit],
+    result = await mergeKept(root, ready, kept, seams);
+  } catch (error) {
+    result = refused(`${OWN_ERROR}${excerpt(messageOf(error), root)}`);
+  }
+  if (result.kind === "applied") return result;
+  // Not applied: the branch goes, only while it still holds her commit and only when her commit
+  // is not in HEAD's history (on a detached HEAD it may be her commit's only other name). A branch
+  // git will not remove is said, never left silently (T10-234).
+  if ((await inHead(root, kept.commit)) === false) {
+    const gone = await runGit(
+      ["update-ref", "--no-deref", "-d", `refs/heads/${kept.branch}`, kept.commit],
       { cwd: root },
     );
-    const merged = (await seams.afterMerge?.(ran)) ?? ran;
-    // A merge cut off after it moved HEAD (its time limit) still put her commit in his folder.
-    if (merged.code !== 0 && (await headCommit(root)) !== kept.commit) {
-      return refused(`${MERGE_REFUSED}${excerpt(merged.stderr || merged.stdout, root)}`);
-    }
-    applied = true;
-    return {
-      kind: "applied",
-      commit: kept.commit,
-      branch: kept.branch,
-      detachedHead: ready.base.branch === null,
-    };
-  } finally {
-    // Not applied: the branch goes, only while it still holds her commit and only when her commit
-    // is not in HEAD's history (on a detached HEAD it may be her commit's only other name).
-    if (!applied && (await inHead(root, kept.commit)) === false) {
-      await runGit(["update-ref", "-d", `refs/heads/${kept.branch}`, kept.commit], { cwd: root });
-    }
+    if (gone.code !== 0)
+      return { ...result, reason: `${result.reason} ${branchLeftBehind(kept.branch)}` };
   }
+  return result;
 }
 
 /**

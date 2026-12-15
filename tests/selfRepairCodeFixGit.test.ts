@@ -243,6 +243,56 @@ describe("codeFix git layer", () => {
     }
   });
 
+  it("runGit also drops an inherited GIT_COMMON_DIR and settings given through the environment (T10-233)", async () => {
+    const repo = makeRepo();
+    const elsewhere = makeRepo();
+    const keys = [
+      "GIT_COMMON_DIR",
+      "GIT_CONFIG_PARAMETERS",
+      "GIT_CONFIG_COUNT",
+      "GIT_CONFIG_KEY_0",
+      "GIT_CONFIG_VALUE_0",
+    ];
+    const wantGitDir = git(repo, "rev-parse", "--absolute-git-dir").trim();
+    const wantCommon = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env["GIT_COMMON_DIR"] = join(elsewhere, ".git");
+      process.env["GIT_CONFIG_PARAMETERS"] = "'alias.planted'='!echo params'";
+      process.env["GIT_CONFIG_COUNT"] = "1";
+      process.env["GIT_CONFIG_KEY_0"] = "alias.counted";
+      process.env["GIT_CONFIG_VALUE_0"] = "!echo counted";
+      const common = await runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+        cwd: repo,
+      });
+      expect(common.stdout.trim()).toBe(wantCommon);
+      expect((await runGit(["rev-parse", "--absolute-git-dir"], { cwd: repo })).stdout.trim()).toBe(
+        wantGitDir,
+      );
+      // Neither planted alias reaches git.
+      expect((await runGit(["planted"], { cwd: repo })).code).not.toBe(0);
+      expect((await runGit(["counted"], { cwd: repo })).code).not.toBe(0);
+      // Her own safety settings still go through GIT_CONFIG_COUNT.
+      const fsmonitor = await runGit(["config", "core.fsmonitor"], { cwd: repo });
+      expect(fsmonitor.stdout.trim()).toBe("false");
+      // A caller's own env still wins.
+      const own = await runGit(["counted"], {
+        cwd: repo,
+        env: {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "alias.counted",
+          GIT_CONFIG_VALUE_0: "!echo own",
+        },
+      });
+      expect(own.stdout.trim()).toBe("own");
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) Reflect.deleteProperty(process.env, k);
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it("runGit sets GIT_OPTIONAL_LOCKS=0 unless the caller overrides it (R32)", async () => {
     const repo = makeRepo();
     const show = ["-c", "alias.locks=!printenv GIT_OPTIONAL_LOCKS || echo unset", "locks"];

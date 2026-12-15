@@ -969,6 +969,32 @@ describe("the code-fix service", () => {
     expect(t.events.filter((e) => e === "cf-told")).toHaveLength(2);
   });
 
+  it("Apply, Undo and Discard wait for one another across jobs, not only within one (T10-229)", async () => {
+    const t = await harness();
+    await t.journal.append({ t: "cf-queued", jobId: "jobA", at: 1, fault: fault("src/a.ts:1") });
+    await t.journal.append({ t: "cf-queued", jobId: "jobB", at: 2, fault: fault("src/b.ts:2") });
+    await t.journal.append({ t: "cf-ready", jobId: "jobA", at: 3, ready: READY });
+    await t.journal.append({ t: "cf-ready", jobId: "jobB", at: 4, ready: READY });
+    let release = (): void => undefined;
+    let inFirst = false;
+    t.h.duringNextRead = () => {
+      inFirst = true;
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    };
+    const first = t.service.discard("jobA");
+    const second = t.service.discard("jobB");
+    await until(() => inFirst, "the first discard's read");
+    // Job B's discard waits for job A's, though they are different jobs.
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(t.h.events.filter((e) => e === "cf-declined")).toEqual([]);
+    release();
+    await Promise.all([first, second]);
+    const declined = (await t.onDisk()).filter((j) => j.state === "declined").map((j) => j.id);
+    expect(declined).toEqual(["jobA", "jobB"]);
+  });
+
   it("a start whose first read fails can be tried again, and then works (T9-207)", async () => {
     const t = await harness();
     await t.journal.append({ t: "cf-queued", jobId: "j1", at: 1, fault: fault() });
@@ -991,5 +1017,21 @@ describe("the code-fix service", () => {
     await t.service.start();
     expect(existsSync(join(t.scratchDir, "code-fix"))).toBe(false);
     expect(git(t.checkout, "worktree", "list", "--porcelain")).not.toContain(left);
+  });
+
+  it("start leaves his own worktree entries alone, even one whose folder is missing (T10-235)", async () => {
+    const t = await harness();
+    git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");
+    const his = join(t.otherDataDir, "his-worktree");
+    await mkdir(t.otherDataDir, { recursive: true });
+    git(t.checkout, "worktree", "add", "-q", "--detach", his);
+    await rm(his, { recursive: true, force: true });
+    const left = join(t.scratchDir, "code-fix", "job1-1");
+    await mkdir(join(t.scratchDir, "code-fix"), { recursive: true });
+    git(t.checkout, "worktree", "add", "-q", "--detach", left);
+    await t.service.start();
+    const listed = git(t.checkout, "worktree", "list", "--porcelain");
+    expect(listed).toContain(his);
+    expect(listed).not.toContain(left);
   });
 });

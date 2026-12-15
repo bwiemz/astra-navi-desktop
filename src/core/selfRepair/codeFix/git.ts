@@ -1,7 +1,8 @@
 /** The small git layer her own-code fixes use. Every call carries the safety flags and never throws on a git failure. */
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { isAbsolute, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { withGitSafetySettings } from "../../gitRepoSafety.ts";
 
 /** Same three flags as `missionWorktree.ts`: no fsmonitor, no hooks, no external transport. */
@@ -30,7 +31,19 @@ const INHERITED_LOCATION_VARS: ReadonlySet<string> = new Set([
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_CEILING_DIRECTORIES",
   "GIT_NAMESPACE",
+  // A linked worktree's shared repository, and settings given through the environment, which
+  // outrank the repository's own config (T10-233).
+  "GIT_COMMON_DIR",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
 ]);
+
+/** The numbered settings `GIT_CONFIG_COUNT` counts; dropped with it (T10-233). */
+const INHERITED_CONFIG_ENTRY = /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/;
+
+function inheritedLocationVar(key: string): boolean {
+  return INHERITED_LOCATION_VARS.has(key) || INHERITED_CONFIG_ENTRY.test(key);
+}
 
 /** A full commit id: 40 hex (SHA-1) or 64 (SHA-256), lowercase. */
 export const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -42,7 +55,7 @@ export function isCommitId(text: string): boolean {
 /** The process env without the location variables, git's optional locks off, then the caller's. */
 function gitEnv(own: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !INHERITED_LOCATION_VARS.has(key)),
+    Object.entries(process.env).filter(([key]) => !inheritedLocationVar(key)),
   );
   // A status or diff in his checkout never rewrites his index.
   env["GIT_OPTIONAL_LOCKS"] = "0";
@@ -170,10 +183,45 @@ export function isRemovableDir(repo: string, dir: string): boolean {
   return own !== target && !own.startsWith(`${target}${sep}`);
 }
 
-/** Removes a worktree and its registration. Best effort: it never throws. */
+/**
+ * Removes a worktree and its registration, and nothing else: never a `git worktree prune`, which
+ * would also drop his own entries whose folders are missing (T10-235). Best effort: it never throws.
+ */
 export async function removeWorktree(repo: string, dir: string): Promise<void> {
   if (!isRemovableDir(repo, dir)) return;
-  await runGit(["worktree", "remove", "--force", "--", dir], { cwd: repo }).catch(() => undefined);
+  const first = await runGit(["worktree", "remove", "--force", "--", dir], { cwd: repo }).catch(
+    () => null,
+  );
   await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  await runGit(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
+  // With its folder gone, git drops a registration it would not remove before.
+  if (first?.code !== 0) {
+    await runGit(["worktree", "remove", "--force", "--", dir], { cwd: repo }).catch(
+      () => undefined,
+    );
+  }
+}
+
+/**
+ * Removes every registered worktree of `repo` under the folder `under` (her own scratch folder),
+ * and no other (T10-235). Best effort: it never throws.
+ */
+export async function removeWorktreesUnder(repo: string, under: string): Promise<void> {
+  const listed = await runGit(["worktree", "list", "--porcelain", "-z"], { cwd: repo }).catch(
+    () => null,
+  );
+  if (listed?.code !== 0) return;
+  // Git may list a folder by its real path, so both spellings of hers count.
+  const roots = new Set([resolve(under)]);
+  try {
+    roots.add(join(realpathSync(dirname(resolve(under))), basename(under)));
+  } catch {
+    // Her scratch folder is gone too; its plain spelling is all there is.
+  }
+  for (const field of listed.stdout.split("\0")) {
+    if (!field.startsWith("worktree ")) continue;
+    const dir = field.slice("worktree ".length);
+    if ([...roots].some((root) => dir.startsWith(`${root}${sep}`))) {
+      await removeWorktree(repo, dir);
+    }
+  }
 }
