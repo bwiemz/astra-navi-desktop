@@ -1,0 +1,56 @@
+/** The shapes of a mark and where it is anchored (these-two spec §3). Nothing here is persisted. */
+
+/** A screen rectangle in pixels. */
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FileAnchor {
+  kind: "file";
+  path: string;
+  shownPath: string;
+  startLine: number;
+  endLine: number;
+  linesHash: string;
+  branch: string | null;
+  commit: string | null;
+  uncommitted: boolean;
+  unsaved: boolean | null;
+  documentVersion: number | null;
+  /** A selection of removed diff lines is anchored in HEAD. */
+  side: "new" | "removed";
+}
+
+export interface LogAnchor {
+  kind: "log";
+  path: string;
+  shownName: string;
+  line: number;
+  lineHash: string;
+  loggedAt: string | null;
+  frame: number | null;
+  category: string | null;
+  verbosity: "Error" | "Warning" | "Display" | "Log" | null;
+}
+
+export type StaleReason =
+  | { moved: { from: number; to: number } }
+  | { gone: true }
+  | { branch: { was: string; now: string } };
+
+export interface Mark {
+  label: "A" | "B";
+  route: "ide" | "atspi" | "clipboard";
+  /** Shown: "VS Code", "Konsole", "Firefox", "Unreal log"... */
+  source: string;
+  /** Redacted, at most 4,000 characters. */
+  text: string;
+  takenAt: number;
+  windowRect: Rect | null;
+  textRect: Rect | null;
+  anchor: FileAnchor | LogAnchor | null;
+  stale: StaleReason | null;
+}
