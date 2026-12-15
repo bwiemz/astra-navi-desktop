@@ -3075,24 +3075,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         selfEchoDetector.pushPlaybackReference(samples, sampleRate);
         if (meta?.text) {
-          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId);
-        }
-        // The voice may have said it another way ("N S L"): the microphone hears that form too.
-        if (meta?.sayText) {
-          selfEchoDetector.recordSpokenText(meta.sayText, nowMs(), meta.chunkId);
+          // The voice may have said it another way ("N S L"): the microphone hears that form too.
+          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId, meta.sayText);
         }
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.chunkId !== undefined && meta.text) {
           // A read-out's chunk stays marked as outside text, so speech over it can be told.
-          selfEcho.noteSent(
-            meta.chunkId,
-            meta.text,
-            durationMs,
-            {
-              ...(meta.outsideText ? { outsideText: true } : {}),
-              ...(meta.sayText ? { alsoSaid: meta.sayText } : {}),
-            },
-          );
+          selfEcho.noteSent(meta.chunkId, meta.text, durationMs, {
+            ...(meta.outsideText ? { outsideText: true } : {}),
+            ...(meta.sayText ? { alsoSaid: meta.sayText } : {}),
+          });
         }
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {

@@ -151,17 +151,62 @@ describe("a lexical echo counts only when his speech began while her matching au
   });
 });
 
-describe("a respelled line is recorded under both forms and both are timed by the playback report", () => {
-  it("drops her voice text heard back while it plays, and keeps it after it ended", () => {
+describe("a respelled line is one history entry judged under both forms (D1 say-as)", () => {
+  const SHOWN = "NSL is green";
+  const SAID = "N S L is green";
+
+  /** She says SHOWN (the voice says SAID), played from 1000 to 3000. */
+  function respelledPlaying(): SelfEchoDetector {
     const detector = new SelfEchoDetector();
-    detector.recordSpokenText("NSL is green and the build is done", 900, 1);
-    detector.recordSpokenText("N S L is green and the build is done", 900, 1);
+    detector.recordSpokenText(SHOWN, 900, 1, SAID);
     detector.notePlaybackState(true, 1000);
     detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 1000, durationMs: 2000 });
-    detector.notePlaybackState(false, 3000);
-    const heard = "N S L is green and the build is done";
+    return detector;
+  }
 
-    expect(detector.isSpokenEchoTranscript(heard, 3600, 2000).isSelfEcho).toBe(true);
-    expect(detector.isSpokenEchoTranscript(heard, 4600, 4000).isSelfEcho).toBe(false);
+  it("drops both the shown and the said form heard back while it plays", () => {
+    const detector = respelledPlaying();
+    expect(detector.isSpokenEchoTranscript(SHOWN, 2500, 1500).isSelfEcho).toBe(true);
+    expect(detector.isSpokenEchoTranscript(SAID, 2500, 1500).isSelfEcho).toBe(true);
+  });
+
+  it("keeps the same words once it has finished (control)", () => {
+    const detector = respelledPlaying();
+    detector.notePlaybackState(false, 3000);
+    expect(detector.isSpokenEchoTranscript(SAID, 4600, 4000).isSelfEcho).toBe(false);
+  });
+
+  it("does not take the said form for an echo of a line that was not respelled (control)", () => {
+    const detector = new SelfEchoDetector();
+    detector.recordSpokenText(SHOWN, 900, 1);
+    detector.notePlaybackState(true, 1000);
+    detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 1000, durationMs: 2000 });
+    expect(detector.isSpokenEchoTranscript(SAID, 2500, 1500).isSelfEcho).toBe(false);
+  });
+
+  it("does not mix the forms: the single letters of the said form are not added to her line", () => {
+    const detector = respelledPlaying();
+    // "N S L" alone is none of the shown words; mixing would let "n s l ..." match both bags.
+    expect(detector.isSpokenEchoTranscript("n s l and then", 2500, 1500).isSelfEcho).toBe(false);
+  });
+
+  it("takes one history slot", () => {
+    const detector = respelledPlaying();
+    expect(detector.getStats().trackedSpokenChunks).toBe(1);
+  });
+
+  it("does not re-time an old line when the voice is rebuilt and chunk ids start again at 1", () => {
+    const detector = new SelfEchoDetector();
+    detector.recordSpokenText("good morning how are you today", 0, 1);
+    detector.notePlaybackState(true, 0);
+    detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 0, durationMs: 2000 });
+    detector.notePlaybackState(false, 2000);
+    // A new Speaker: its first chunk is 1 again.
+    detector.recordSpokenText("the weather is nice outside", 59_000, 1);
+    detector.notePlaybackState(true, 60_000);
+    detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 60_000, durationMs: 2000 });
+    expect(detector.isSpokenEchoTranscript("how are you today", 63_000, 61_000).isSelfEcho).toBe(
+      false,
+    );
   });
 });

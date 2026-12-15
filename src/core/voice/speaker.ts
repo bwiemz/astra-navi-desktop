@@ -851,7 +851,38 @@ export class Speaker {
             }
           } else {
             // A respelled sentence is made whole, so its display text and voice text stay paired.
-            const audio = await this.options.backend.synthesize(voiceText, item.spokenLanguage);
+            let audio: { samples: Float32Array; sampleRate: number };
+            if (
+              voiceText !== spokenText &&
+              typeof this.options.backend.synthesizeStream === "function"
+            ) {
+              // A streaming engine applies her speed and mood only in the stream, so the
+              // respelled sentence is gathered from it, not made by `synthesize` without them.
+              const pieces: Float32Array[] = [];
+              let pieceRate = 0;
+              for await (const chunk of this.options.backend.synthesizeStream(
+                voiceText,
+                item.spokenLanguage,
+                prosody,
+              )) {
+                if (generation !== this.generation) break;
+                if (chunk.samples.length === 0) continue;
+                if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
+                  throw new Error("The voice changed its sample rate within one sentence.");
+                }
+                pieceRate = chunk.sampleRate;
+                pieces.push(chunk.samples);
+              }
+              const whole = new Float32Array(pieces.reduce((sum, p) => sum + p.length, 0));
+              let at = 0;
+              for (const piece of pieces) {
+                whole.set(piece, at);
+                at += piece.length;
+              }
+              audio = { samples: whole, sampleRate: pieceRate };
+            } else {
+              audio = await this.options.backend.synthesize(voiceText, item.spokenLanguage);
+            }
             const ms = Date.now() - began;
             if (generation !== this.generation) continue;
             this.options.onSynthesized?.(ms);

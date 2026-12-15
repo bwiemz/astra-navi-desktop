@@ -170,6 +170,29 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
 
 type Voice = Awaited<ReturnType<typeof voiceWith>>;
 
+type AudioEvent = Extract<VoiceEvent, { type: "audio" }>;
+
+/** She really speaks `line`; the window plays it from T0 for 3 s, as the renderer reports. */
+async function sheSays(v: Voice, line: string): Promise<AudioEvent & { chunkId: number }> {
+  v.clock.now = T0;
+  v.controller.speaker()?.say(line);
+  const chunk = await vi.waitFor(() => {
+    const audio = v.events.find(
+      (e): e is AudioEvent & { chunkId: number } => e.type === "audio" && e.chunkId !== undefined,
+    );
+    expect(audio).toBeDefined();
+    return audio as AudioEvent & { chunkId: number };
+  });
+  v.controller.setSpeakerPlaying(true);
+  v.controller.ackPlaybackStart({
+    chunkId: chunk.chunkId,
+    ...(chunk.text === undefined ? {} : { text: chunk.text }),
+    startedAtMs: T0,
+    durationMs: 3_000,
+  });
+  return chunk;
+}
+
 const heardEvents = (v: Voice): Extract<VoiceEvent, { type: "heard" }>[] =>
   v.events.filter((e): e is Extract<VoiceEvent, { type: "heard" }> => e.type === "heard");
 const stops = (v: Voice): number => v.events.filter((e) => e.type === "stop").length;
@@ -289,18 +312,65 @@ describe("her own voice is never corrected, and echo checks ask about both forms
     expect(v.sends[0]?.text).toBe("tell me more about the second option");
   });
 
-  it("drops her own line heard back as the voice said it, when her chunk holds both texts", async () => {
+  it("drops her spoken line heard back as the voice said it, and shows only the term", async () => {
     const v = await voiceWith([nsl]);
-    herChunkPlays(v, "NSL is green", false, "N S L is green");
+    const sayChunk = await sheSays(v, "NSL is green.");
+    expect(sayChunk.text).toBe("NSL is green.");
+    // Nothing the window is told, or that is reported, ever holds the respelling.
+    expect(JSON.stringify(v.events)).not.toContain("N S L");
+    const report = v.controller.speaker()?.pauseForBargeIn(T0 + 300);
+    expect(report?.fullText).toBe("NSL is green.");
     v.say("N S L is green", 500, 2_500);
     v.say("tell me more about the second option", 20_000);
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
     expect(v.sends[0]?.text).toBe("tell me more about the second option");
   });
 
-  it("sends the voice-text words when her chunk holds only the display text (control)", async () => {
+  it("the word-timed check knows the voice text of her chunk", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    cleanups.push(() => log.mockRestore());
     const v = await voiceWith([nsl]);
-    herChunkPlays(v, "NSL is green", false);
+    await sheSays(v, "NSL is green.");
+    v.say("N S L is green", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(log.mock.calls.some(([line]) => String(line).startsWith("[voice] self-echo"))).toBe(
+      true,
+    );
+  });
+
+  it("the lexical check knows the voice text of her sentence", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    cleanups.push(() => log.mockRestore());
+    const v = await voiceWith([nsl]);
+    await sheSays(v, "NSL is green.");
+    // Out of order, so only the lexical check (a bag of words) can take it for her line.
+    v.say("green is N S L", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("sends out-of-order words when no entry respelled her line (control)", async () => {
+    const v = await voiceWith([]);
+    await sheSays(v, "NSL is green.");
+    v.say("green is N S L", 500, 2_500);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("green is N S L");
+  });
+
+  it("drops her spoken line heard back as spelled, too", async () => {
+    const v = await voiceWith([nsl]);
+    await sheSays(v, "NSL is green.");
+    v.say("NSL is green", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("sends the voice-text words when no entry respelled her line (control)", async () => {
+    const v = await voiceWith([]);
+    await sheSays(v, "NSL is green.");
     v.say("N S L is green", 500, 2_500);
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
     expect(v.sends[0]?.text).toBe("N S L is green");

@@ -23,6 +23,10 @@ interface Rig {
   speaker: Speaker;
   synthesized: string[];
   streamed: string[];
+  /** The prosody each streamed text was asked with. */
+  prosodies: unknown[];
+  /** The samples of every piece of audio handed out. */
+  samples: Float32Array[];
   metas: SpeakerAudioMeta[];
   subtitles: { spokenText: string; subtitleText: string }[];
 }
@@ -32,10 +36,19 @@ function rig(
     vocabulary?: () => readonly VocabularyEntry[];
     dualLanguage?: SpeakerOptions["dualLanguage"];
     language?: SpeakerOptions["language"];
+    /** The engine can stream (default); false gives one that only makes whole sentences. */
+    streaming?: boolean;
+    /** Each streamed text comes out in two halves (with `gate` it always does). */
+    halves?: boolean;
+    /** Held after the first half of each streamed text until it settles. */
+    gate?: Promise<void>;
+    getProsody?: SpeakerOptions["getProsody"];
   } = {},
 ): Rig {
   const synthesized: string[] = [];
   const streamed: string[] = [];
+  const prosodies: unknown[] = [];
+  const samples: Float32Array[] = [];
   const metas: SpeakerAudioMeta[] = [];
   const subtitles: Rig["subtitles"] = [];
   const backend: VoiceBackend = {
@@ -46,16 +59,27 @@ function rig(
       synthesized.push(text);
       return { samples: new Float32Array(16_000), sampleRate: 16_000 };
     },
-    synthesizeStream: async function* (text) {
-      streamed.push(text);
-      yield { samples: new Float32Array(16_000), sampleRate: 16_000, chunkIndex: 0 };
-    },
     rest: async () => undefined,
     restIfIdle: async () => undefined,
     dispose: async () => undefined,
   };
+  if (options.streaming !== false) {
+    backend.synthesizeStream = async function* (text, _language, prosody) {
+      streamed.push(text);
+      prosodies.push(prosody);
+      yield {
+        samples: new Float32Array(options.halves || options.gate ? 8_000 : 16_000).fill(0.1),
+        sampleRate: 16_000,
+        chunkIndex: 0,
+      };
+      if (options.halves !== true && options.gate === undefined) return;
+      await options.gate;
+      yield { samples: new Float32Array(8_000).fill(0.2), sampleRate: 16_000, chunkIndex: 1 };
+    };
+  }
   const speaker = new Speaker({
     backend,
+    ...(options.getProsody ? { getProsody: options.getProsody } : {}),
     language: options.language ?? "en",
     ...(options.vocabulary ? { vocabulary: options.vocabulary } : {}),
     ...(options.dualLanguage
@@ -66,7 +90,8 @@ function rig(
           },
         }
       : {}),
-    onAudio: (_samples, _rate, meta) => {
+    onAudio: (audio, _rate, meta) => {
+      samples.push(audio);
       if (meta) metas.push(meta);
     },
     onBargeIn: () => undefined,
@@ -75,7 +100,7 @@ function rig(
       throw new Error(message);
     },
   });
-  return { speaker, synthesized, streamed, metas, subtitles };
+  return { speaker, synthesized, streamed, prosodies, samples, metas, subtitles };
 }
 
 async function say(r: Rig, text: string, pieces: number): Promise<void> {
@@ -86,12 +111,48 @@ async function say(r: Rig, text: string, pieces: number): Promise<void> {
 }
 
 describe("say-as on the voice", () => {
-  it("hands the voice the respelled sentence whole and keeps the term in what is shown", async () => {
-    const r = rig({ vocabulary: () => [nsl] });
+  it("asks a streaming voice for the respelled sentence once, with her prosody, as one chunk", async () => {
+    const prosody = { speedScale: 1.1, gainScale: 0.9 };
+    const r = rig({ vocabulary: () => [nsl], getProsody: () => prosody, halves: true });
+    await say(r, "NSL is green.", 1);
+    const control = rig({ vocabulary: () => [nsl], getProsody: () => prosody, halves: true });
+    await say(control, "The tea is ready.", 2);
+    expect(r.streamed).toEqual(["N S L is green."]);
+    expect(r.synthesized).toEqual([]);
+    expect(r.prosodies).toHaveLength(1);
+    expect(r.prosodies[0]).toEqual(control.prosodies[0]);
+    expect(r.prosodies[0]).toMatchObject({ speedScale: 1.1 });
+    expect(r.metas).toHaveLength(1);
+    expect(r.metas[0]?.text).toBe("NSL is green.");
+    expect(r.metas[0]?.sayText).toBe("N S L is green.");
+    expect(r.metas[0]?.isStreamingChunk).toBe(false);
+    // Both halves of the stream, joined in order.
+    const joined = r.samples[0];
+    expect(joined?.length).toBe(16_000);
+    expect(joined?.[0]).toBeCloseTo(0.1);
+    expect(joined?.[15_999]).toBeCloseTo(0.2);
+  });
+
+  it("emits nothing when she is stopped while the respelled sentence is gathered", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const r = rig({ vocabulary: () => [nsl], gate });
+    r.speaker.push("NSL is green.");
+    r.speaker.end();
+    await vi.waitFor(() => expect(r.streamed).toHaveLength(1), WAIT);
+    r.speaker.stop();
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(r.metas).toEqual([]);
+  });
+
+  it("makes the respelled sentence whole on a voice that cannot stream", async () => {
+    const r = rig({ vocabulary: () => [nsl], streaming: false });
     await say(r, "NSL is green.", 1);
     expect(r.synthesized).toEqual(["N S L is green."]);
     expect(r.streamed).toEqual([]);
-    expect(r.metas[0]?.text).toBe("NSL is green.");
     expect(r.metas[0]?.sayText).toBe("N S L is green.");
   });
 
@@ -131,8 +192,8 @@ describe("say-as on the voice", () => {
     await say(r, "NSL is green.", 1);
     entries = [nsl];
     await say(r, "NSL is red.", 2);
-    expect(r.streamed).toEqual(["NSL is green."]);
-    expect(r.synthesized).toEqual(["N S L is red."]);
+    expect(r.streamed).toEqual(["NSL is green.", "N S L is red."]);
+    expect(r.synthesized).toEqual([]);
   });
 
   it("keeps the dual-language subtitle and meta.text on the term", async () => {
@@ -141,7 +202,7 @@ describe("say-as on the voice", () => {
       dualLanguage: { enabled: true, spokenLanguage: "en", subtitleLanguage: "ja" },
     });
     await say(r, "<speak>NSL is green.</speak><sub>NSL wa midori desu.</sub>", 1);
-    expect(r.synthesized).toEqual(["N S L is green."]);
+    expect(r.streamed).toEqual(["N S L is green."]);
     expect(r.subtitles).toHaveLength(1);
     expect(r.subtitles[0]?.spokenText).toBe("NSL is green.");
     expect(r.subtitles[0]?.subtitleText).toBe("NSL wa midori desu.");
@@ -182,7 +243,7 @@ describe("say-as on the voice", () => {
       },
     });
     await say(r, "NSL is green.", 1);
-    expect(r.synthesized).toEqual(["N S L wa midori desu."]);
+    expect(r.streamed).toEqual(["N S L wa midori desu."]);
     expect(r.metas[0]?.text).toBe("NSL wa midori desu.");
     expect(r.metas[0]?.sayText).toBe("N S L wa midori desu.");
   });
