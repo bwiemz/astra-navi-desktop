@@ -13,6 +13,7 @@ import {
   resolveVerifiedRlmPythonBinary,
   type RlmSandboxFsProbe,
 } from "../src/core/rlmPythonRepl.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -55,11 +56,21 @@ async function runReplTool(
   host: ToolHost,
   services: Parameters<typeof createRlmPythonReplTools>[1],
   code: string,
+  timeoutMs?: number,
 ): Promise<string> {
   const tool = createRlmPythonReplTools(host, services)[TOOLS.rlmPythonRepl];
   if (!tool) throw new Error("Expected the rlm_python_repl tool");
-  return String(await tool.handler({ code } as never));
+  const input = timeoutMs === undefined ? { code } : { code, timeout_ms: timeoutMs };
+  return String(await tool.handler(input as never));
 }
+
+/**
+ * The REPL's own run limit for a test that really starts Python. Its default (15 s) counts the
+ * interpreter's start, and the first Python on a busy Windows runner took longer than that (sync 34
+ * #248, 2026-12-15). Kept under Windows' 60 s test floor, so a run that really hangs still ends
+ * with the REPL's own "timed out" message rather than the test's.
+ */
+const COLD_PYTHON_REPL_MS = 45_000;
 
 const pythonBinary = resolveVerifiedRlmPythonBinary();
 const bwrapBinary = resolveVerifiedRlmBwrapBinary();
@@ -415,9 +426,11 @@ describe("RLM Python REPL chat tool", () => {
           ...(pythonBinary ? { pythonBinaryPath: pythonBinary } : {}),
         },
         "RESULT = 1",
+        COLD_PYTHON_REPL_MS,
       );
       expect(out).not.toContain("bubblewrap (bwrap) was required");
       expect(out).toContain("RLM Python REPL succeeded");
     },
+    testLimit(COLD_PYTHON_REPL_MS + 5_000),
   );
 });
