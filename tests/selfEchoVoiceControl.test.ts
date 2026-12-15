@@ -18,7 +18,7 @@ import {
   type FastVoiceCommandResult,
 } from "../src/core/fastVoiceCommands.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
-import { SelfEcho } from "../src/core/voice/selfEcho.ts";
+import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { createVoiceController, type VoiceControllerDeps } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
 import { testLimit } from "./helpers/testLimit.ts";

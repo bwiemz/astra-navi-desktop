@@ -26,7 +26,7 @@ import {
   STOPPED_FOR_WORDS,
 } from "../src/core/selfRepair/report.ts";
 import { GIVE_UP_LIFTS_MS } from "../src/core/selfRepair/supervisor.ts";
-import { echoWords, SelfEcho } from "../src/core/voice/selfEcho.ts";
+import { echoWords, SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 
 const GITHUB = chatPart({ kind: "mcp", serverId: "gh-1" }, (id) =>
   id === "gh-1" ? "GitHub MCP server" : undefined,
