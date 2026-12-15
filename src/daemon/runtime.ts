@@ -4877,6 +4877,7 @@ export class AstraDaemon {
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -4919,7 +4920,12 @@ export class AstraDaemon {
     if (params.spoken === true && params.fastPathTried !== true) {
       const fast = await answerFastVoiceFirst(
         (utterance, options) => this.handleFastVoiceUtterance(utterance, options),
-        { text, away: params.away === true, dryRun },
+        {
+          text,
+          away: params.away === true,
+          dryRun,
+          ...(params.overReadOut === true ? { overReadOut: true } : {}),
+        },
         onEvent,
       );
       if (fast) {
@@ -5108,7 +5114,10 @@ export class AstraDaemon {
       try {
         // His words go to the brain, so a "make that fifteen" after them is not about her timer. A
         // queued job's turn (`queue`, `queue:<id>`) is one the queue started, not his words now.
-        if (!dryRun && !isQueueTaskId(taskId)) this.fastFollowUps?.clear();
+        // Not for words heard over her read-out: they may be her own echo, so the memory stays.
+        if (!dryRun && !isQueueTaskId(taskId) && params.overReadOut !== true) {
+          this.fastFollowUps?.clear();
+        }
         const taken = brain.send(effectiveText, {
           spoken: params.spoken === true,
           ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),
@@ -5116,6 +5125,7 @@ export class AstraDaemon {
           Number.isFinite(params.vocalToneConfidence)
             ? { vocalToneConfidence: params.vocalToneConfidence }
             : {}),
+          ...(params.overReadOut === true ? { overReadOut: true } : {}),
           away: params.away === true,
           taskId,
           ticket,

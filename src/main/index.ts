@@ -1854,6 +1854,7 @@ const voice = createVoiceController({
           ...(opts.vocalToneConfidence !== undefined
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
+          ...(opts.overReadOut ? { overReadOut: true } : {}),
         },
         // Her cues for these words, but no sound for her lock-screen refusal while locked.
         forwardedCuePlayer(

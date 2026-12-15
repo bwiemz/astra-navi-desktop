@@ -29,6 +29,8 @@ export interface ChatSendInput {
   spoken?: boolean;
   vocalTone?: UserVocalTone;
   vocalToneConfidence?: number;
+  /** Heard while her read-out audio still played, so it may be her own echo: it may only stop, quiet or read. */
+  overReadOut?: boolean;
   away?: boolean;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -72,6 +74,7 @@ export interface ChatHoldHandlerDeps {
     options: {
       source: "voice" | "phone";
       dryRun: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
     },
   ): Promise<FastVoiceCommandResult>;
@@ -124,6 +127,7 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
     spoken: params["spoken"] === true,
     ...(vocalTone ? { vocalTone } : {}),
     ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
+    ...(params["overReadOut"] === true ? { overReadOut: true } : {}),
     away: params["away"] === true,
     dryRun: params["dryRun"] === true,
     cloudConsent: params["cloudConsent"] === true,
@@ -161,12 +165,13 @@ export function withPointerText(
  */
 export async function answerFastVoiceFirst(
   handleFast: ChatHoldHandlerDeps["handleFastVoiceUtterance"],
-  input: { text: string; away: boolean; dryRun: boolean },
+  input: { text: string; away: boolean; dryRun: boolean; overReadOut?: boolean },
   onEvent?: (event: string, params: unknown) => void,
 ): Promise<{ reply: string; dryRun: boolean } | null> {
   const fast = await handleFast(input.text, {
     source: input.away ? "phone" : "voice",
     dryRun: input.dryRun,
+    ...(input.overReadOut === true ? { overReadOut: true } : {}),
     onAudioFrame: (frame) => {
       onEvent?.("voice.audio", {
         earcon: frame.earcon,
@@ -208,7 +213,12 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
       const previewedStop = stop && dryRun;
       const fast = await answerFastVoiceFirst(
         (utterance, options) => deps.handleFastVoiceUtterance(utterance, options),
-        { text, away: input.away === true, dryRun },
+        {
+          text,
+          away: input.away === true,
+          dryRun,
+          ...(input.overReadOut === true ? { overReadOut: true } : {}),
+        },
         previewedStop
           ? (event, params) => {
               if (event !== "text") emit(event, params);
@@ -230,7 +240,8 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
     }
     const words = withPointerText(text, input.pointerContext, deps.getSpatialBinder());
     // His words go to her held work, so a "make that fifteen" after them is not about her timer.
-    if (!dryRun) deps.clearFastFollowUps?.();
+    // Not for words heard over her read-out: they may be her own echo, so the memory stays.
+    if (!dryRun && input.overReadOut !== true) deps.clearFastFollowUps?.();
     // Asked in the same tick as the send, so it is the settle the send makes.
     const outcome = brain.holdSettleFor(words);
     const taken = brain.send(words, {
@@ -239,6 +250,7 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
       ...(input.vocalToneConfidence !== undefined
         ? { vocalToneConfidence: input.vocalToneConfidence }
         : {}),
+      ...(input.overReadOut === true ? { overReadOut: true } : {}),
       away: input.away === true,
       ...(dryRun ? { dryRun: true } : {}),
       ...(input.cloudConsent === true ? { cloudConsent: true } : {}),
