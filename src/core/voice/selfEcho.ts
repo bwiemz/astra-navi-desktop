@@ -36,12 +36,15 @@ interface Segment {
   durationMs: number;
   /** Set when her audio was cut or drained here: nothing after it was played. */
   cutAt?: number;
+  /** Set when this was outside text she read out, not her own wording. */
+  outsideText?: true;
 }
 
 interface Pending {
   text: string;
   durationMs: number;
   sentAt: number;
+  outsideText?: true;
 }
 
 interface TimedWord {
@@ -157,9 +160,19 @@ export class SelfEcho {
   }
 
   /** A speaker chunk was sent for playback; it counts once acked. */
-  noteSent(chunkId: number, text: string, durationMs: number): void {
+  noteSent(
+    chunkId: number,
+    text: string,
+    durationMs: number,
+    options: { outsideText?: boolean } = {},
+  ): void {
     this.prune();
-    this.pending.set(chunkId, { text, durationMs, sentAt: this.now() });
+    this.pending.set(chunkId, {
+      text,
+      durationMs,
+      sentAt: this.now(),
+      ...(options.outsideText === true ? { outsideText: true as const } : {}),
+    });
   }
 
   /**
@@ -202,6 +215,7 @@ export class SelfEcho {
       text: chunk.text,
       start: startedAt,
       durationMs: ack.durationMs ?? chunk.durationMs,
+      ...(chunk.outsideText ? { outsideText: true as const } : {}),
     });
   }
 
@@ -253,6 +267,18 @@ export class SelfEcho {
       if (lcsLength(spoken, hers.slice(i, i + stretch)) >= need) return true;
     }
     return false;
+  }
+
+  /** True when speech starting at speechStartAt falls inside audio of hers that was outside text. */
+  startsInOutsideText(speechStartAt: number | undefined): boolean {
+    this.prune();
+    if (speechStartAt === undefined) return false;
+    return this.segments.some(
+      (seg) =>
+        seg.outsideText === true &&
+        seg.start <= speechStartAt &&
+        speechStartAt <= segmentEnd(seg) + START_GRACE_MS,
+    );
   }
 
   /** Clip started segments at now(). With `dropUnstarted`, segments that had not started go too. */
