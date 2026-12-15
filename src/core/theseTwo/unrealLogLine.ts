@@ -88,7 +88,7 @@ export function parseUnrealLogLine(line: string): UnrealLogLine | null {
 
 /** True for one line that parses with a `Log...` category: a log mark rather than code. */
 export function looksLikeUnrealLogLine(text: string): boolean {
-  const t = text.replace(/[\r\n]+$/, "");
+  const t = text.replace(/(?<![\r\n])[\r\n]+$/, "");
   if (t.trim() === "" || /[\r\n]/.test(t)) return false;
   const p = parseWith(t.trim(), "utc");
   return p?.category != null && /^Log\w+$/.test(p.category);

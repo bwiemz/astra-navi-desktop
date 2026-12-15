@@ -5,8 +5,8 @@
  * never the text; nothing here logs, since the clipboard is his.
  */
 import { createHash } from "node:crypto";
-import { run, type DesktopRunner } from "../desktop";
-import { withoutSecrets } from "../secrets";
+import { run, type DesktopRunner } from "../desktop.ts";
+import { withoutSecrets } from "../secrets.ts";
 
 export interface ClipboardSource {
   readCurrent(): Promise<string | null>;

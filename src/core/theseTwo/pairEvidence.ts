@@ -4,10 +4,10 @@
  * says. Evidence cites marks by label and shows file basenames only. Nothing here logs or writes.
  */
 import path from "node:path";
-import type { gitLinesChanged } from "../gitReadOnly";
-import { parseUnifiedDiffSelection } from "./anchor";
-import type { EvidenceLine, FileAnchor, LogAnchor, Mark } from "./types";
-import { parseUnrealLogLine } from "./unrealLogLine";
+import type { gitLinesChanged } from "../gitReadOnly.ts";
+import { parseUnifiedDiffSelection } from "./anchor.ts";
+import type { EvidenceLine, FileAnchor, LogAnchor, Mark } from "./types.ts";
+import { parseUnrealLogLine } from "./unrealLogLine.ts";
 
 export interface PairEvidenceDeps {
   linesChanged: typeof gitLinesChanged;

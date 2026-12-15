@@ -3,7 +3,7 @@
  * some lines last changed. Args arrays only, never a shell; every helper answers null, false or
  * empty when git fails (outside a repo, timeout, no match) and never throws. Nothing is logged.
  */
-import { defaultReadOnlyGitExec } from "./directHands";
+import { defaultReadOnlyGitExec } from "./directHands.ts";
 
 export type GitExec = (
   args: readonly string[],

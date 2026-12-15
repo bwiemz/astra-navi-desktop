@@ -6,22 +6,22 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { readGitBranch } from "../gitBranch";
+import { readGitBranch } from "../gitBranch.ts";
 import type {
   gitFileUncommitted,
   gitGrepFixed,
   gitHead,
   gitRepoRoot,
   gitShowHead,
-} from "../gitReadOnly";
-import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types";
+} from "../gitReadOnly.ts";
+import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types.ts";
 import {
   describeLogLine,
   findHashedLogLine,
   findLogLine,
   parseUnrealLogLine,
   type readLogLine,
-} from "./unrealLogLine";
+} from "./unrealLogLine.ts";
 
 export interface AnchorDeps {
   /** IDE folders, the active Unreal project dir and approved build-watch roots; deduped, first 3. */
@@ -63,7 +63,7 @@ export async function readBranchString(dir: string): Promise<string | null> {
 }
 
 function normaliseLine(line: string): string {
-  return line.replace(/\r/g, "").replace(/ +$/, "");
+  return line.replace(/\r/g, "").replace(/(?<! ) +$/, "");
 }
 
 /** sha256 of the lines with \r and trailing spaces removed, joined by "\n". */
