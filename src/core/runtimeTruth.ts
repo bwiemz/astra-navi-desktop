@@ -1297,7 +1297,12 @@ const NOTE_DELETE_CLAIM_RE = new RegExp(
 const SEND_GENERIC_OBJECT_PATTERN = String.raw`(?:it|that|this|them|those|everything|one|both|(?:the\s+|your\s+|my\s+|that\s+|this\s+|an?\s+)?(?:notes?|files?|documents?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|pdfs?|attachments?|invoices?|photos?|screenshots?|logs?|details|info)|${FILE_PATH_TOKEN_PATTERN})`;
 
 const MESSAGE_SEND_CLAIM_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|["'\`(\[<]*[A-Za-z][\w.-]*(?:\s+[A-Za-z][\w.-]*)?["'\`)\]>]*(?:\s+(?:and|,)\s+["'\`(\[<]*[A-Za-z][\w.-]*["'\`)\]>]*)*\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:the\s+|that\s+|your\s+|an?\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  "i",
+);
+
+const MESSAGE_SEND_INDIRECT_RE = new RegExp(
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:sent|delivered|dispatched|forwarded)\s+[^\n;!?]{1,120}?\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b`,
   "i",
 );
 
@@ -1582,9 +1587,9 @@ function extractClaimRecipients(sentence: string): string[] {
     });
   }
 
-  // 2. Indirect object(s): `Sent Bob an email`, `I sent Bob and Carol an email`, `I sent "Bob" a quick note`
+  // 2. Indirect object(s): `Sent Bob an email`, `I sent Alice, Bob, and Carol an email`, `I sent bob@example.com an email`
   const indirectRe =
-    /\b(?:sent|delivered|dispatched|forwarded)\s+([^\n;!?]{1,80}?)\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b/gi;
+    /\b(?:sent|delivered|dispatched|forwarded)\s+([^\n;!?]{1,120}?)\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b/gi;
   while ((m = indirectRe.exec(sentence)) !== null) {
     const phrase = m[1]?.trim() ?? "";
     if (!phrase) continue;
@@ -1692,7 +1697,7 @@ export interface AssertionClause {
 }
 
 const CLAUSE_CONTRASTIVE_AFTER_COMMA_RE =
-  /^(?:but|however|even\s+though|though|although|yet|so|while|whereas|except|instead|otherwise|not\b)/i;
+  /^(?:but|however|even\s+though|though|although|yet|so|while|whereas|except|instead|otherwise|unfortunately|sadly|regrettably|alas|actually|anyway|besides|meanwhile|plus|also|still|only|next|afterwards|nevertheless|nonetheless|not|never|no|none|nothing|unable|without|failed|failing|refused|declined|error)\b/i;
 
 const CLAUSE_CONTRASTIVE_NO_COMMA_RE =
   /^(?:but|however|even\s+though|although|whereas)\b|^though\s+(?:i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|it\b|that\b|this\b|we\b|you\b|they\b|all\b|\d|no\b|not\b|nothing\b|none\b)/i;
@@ -1701,7 +1706,14 @@ const CLAUSE_QUESTION_AFTER_COMMA_RE =
   /^(?:should|would|could|can|shall|will|may|might|do|does|did|don't|didn't|won't|wouldn't|can't|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|want\s+me\s+to|need\s+me\s+to|ready\s+to)\b|^(?:right|okay|ok|alright|huh|yes|no|cool|good)\s*[?？]/i;
 
 const CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE =
-  /^(?:is|are|was|were|have|has|had|what(?:'s)?|when(?:'s)?|where(?:'s)?|who(?:'s)?|why|how(?:'s)?|which|anything\s+else|sound\s+good|make\s+sense|fair\s+enough|all\s+good)\b/i;
+  /^(?:is|are|was|were|have|has|had|what(?:'s)?|when(?:'s)?|where(?:'s)?|who(?:'s)?|why|how(?:'s)?|which|you\b|your\b|let\s+me\b|please\b|mind\b|care\b|fancy\b|feel\s+like\b|maybe\b|perhaps\b|just\b|tell\s+me\b|thoughts?\b|anything\s+else|sound\s+good|make\s+sense|fair\s+enough|all\s+good)\b/i;
+
+// Recognizes comma-separated noun/recipient/file enumeration items inside a sentence ending in `?`
+// (e.g. `, Bob, and Carol`, `, and Carol`, `, bob@example.com the note`, `, b.md`) so declarative
+// trailing-question comma splices (`"I saved the note, you want me to send it?"`) split cleanly
+// without fragmenting multi-recipient or multi-file lists.
+const QUESTION_LIST_CONTINUATION_RE =
+  /^(?:and\s+(?![a-z]+\s+(?:i\b|you\b|we\b|they\b|it\b|the\b|a\b|an\b|to\b))["'`([<]*[@#]?[\w./\\@%+-]+["'`)\]>]*(?:\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|note|file)\b)?(?=$|[?？,.\s])|["'`([<]*[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}["'`)\]>]*|["'`([<]*[@#]?[A-Za-z0-9._\\/-]+["'`)\]>]*\s*,\s*(?:and\s+)?)/i;
 
 const CLAUSE_PAST_ACTION_VERBS =
   String.raw`(?:saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|restarted|reloaded|started|stopped|halted|killed|shut\s+down|sent|delivered|dispatched|posted|forwarded|emailed|messaged|texted|dmed|dm'd|slacked|scheduled|built|compiled|ran|executed|deployed|published|installed|forgotten|forgot|passed|succeeded|failed|fixed|repaired|resolved|stored|noted|logged|recorded|remembered|cleared)`;
@@ -1758,11 +1770,40 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
   while ((um = urlRe.exec(norm)) !== null) {
     urlRanges.push([um.index, um.index + um[0].length]);
   }
-  const insideUrl = (pos: number): boolean =>
-    urlRanges.some(([s, e]) => pos >= s && pos < e);
+  let urlIdx = 0;
+  const insideUrl = (pos: number): boolean => {
+    while (urlIdx < urlRanges.length && (urlRanges[urlIdx]?.[1] ?? 0) <= pos) {
+      urlIdx += 1;
+    }
+    const cur = urlRanges[urlIdx];
+    return cur !== undefined && pos >= cur[0] && pos < cur[1];
+  };
+
+  // Precompute matching `(` -> `)` and `（` -> `）` pairs in one O(n) stack pass so
+  // parenthetical clauses (`"I saved the note (couldn't send the email)."`) split in O(n)
+  // without ever splitting single-token parenthesized names/emails (`to (Bob)`).
+  const parenCloseMap = new Map<number, number>();
+  if (norm.includes("(") || norm.includes("（")) {
+    const asciiStack: number[] = [];
+    const cjkStack: number[] = [];
+    for (let k = 0; k < n; k += 1) {
+      const c = norm[k];
+      if (c === "(") asciiStack.push(k);
+      else if (c === ")" && asciiStack.length > 0) {
+        const openAt = asciiStack.pop();
+        if (openAt !== undefined) parenCloseMap.set(openAt, k);
+      } else if (c === "（") cjkStack.push(k);
+      else if (c === "）" && cjkStack.length > 0) {
+        const openAt = cjkStack.pop();
+        if (openAt !== undefined) parenCloseMap.set(openAt, k);
+      }
+    }
+  }
+  const splitCloseParens = new Set<number>();
 
   const rawBounds: { start: number; end: number }[] = [];
   let segStart = 0;
+  let lastNonWsChar = "";
 
   const pushClause = (rawEnd: number, nextStart: number): void => {
     let s = segStart;
@@ -1776,27 +1817,71 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
   };
 
   for (let i = 0; i < n; i += 1) {
-    if (insideUrl(i)) continue;
+    if (insideUrl(i)) {
+      if (!/\s/.test(norm[i] ?? "")) lastNonWsChar = norm[i] ?? "";
+      continue;
+    }
     const ch = norm[i] ?? "";
+
+    // 0. Closing paren of a split parenthetical clause.
+    if ((ch === ")" || ch === "）") && splitCloseParens.has(i)) {
+      pushClause(i, i + 1);
+      lastNonWsChar = ch;
+      continue;
+    }
+
+    // 0b. Opening paren of a multi-word or failure/question parenthetical clause
+    //     (never splitting single-token parenthesized recipient names/emails like `to (Bob)`).
+    if (ch === "(" || ch === "（") {
+      const closeAt = parenCloseMap.get(i);
+      const previewEnd = closeAt !== undefined ? Math.min(closeAt, i + 1 + 128) : Math.min(n, i + 1 + 128);
+      const inner = norm.slice(i + 1, previewEnd).trim();
+      const beforeStart = Math.max(segStart, i - 16);
+      const beforeParen = norm.slice(beforeStart, i);
+      const isRecipientParen =
+        /\bto\s+$/i.test(beforeParen) &&
+        closeAt !== undefined &&
+        !NEGATED_FAILURE_RE.test(inner) &&
+        !/[?？]$/.test(inner);
+      const isClauseParen =
+        inner.length > 0 &&
+        !isRecipientParen &&
+        (/\s/.test(inner) ||
+          /[\u3000-\u9fff\u3040-\u30ff]{3,}/.test(inner) ||
+          NEGATED_FAILURE_RE.test(inner) ||
+          /[?？]$/.test(inner));
+      if (isClauseParen) {
+        pushClause(i, i + 1);
+        if (closeAt !== undefined) splitCloseParens.add(closeAt);
+        lastNonWsChar = ch;
+        continue;
+      }
+    }
 
     // 1. Semicolons and em/en dashes are hard clause boundaries.
     if (ch === ";" || ch === "；" || ch === "—" || ch === "–") {
       pushClause(i, i + 1);
+      lastNonWsChar = ch;
       continue;
     }
 
-    // 2. Spaced double-hyphen ` -- ` (never splitting CLI flags like `--lora`).
-    if (
-      ch === "-" &&
-      i > 0 &&
-      norm[i + 1] === "-" &&
-      /\s/.test(norm[i - 1] ?? "") &&
-      i + 2 < n &&
-      /\s/.test(norm[i + 2] ?? "")
-    ) {
-      pushClause(i, i + 2);
-      i += 1;
-      continue;
+    // 2. Spaced ASCII dash ` - ` and double-hyphen ` -- ` (never splitting arithmetic `37 - 23`,
+    //    hyphenated words `dry-run`, or CLI flags `-rf` / `--lora`).
+    if (ch === "-" && i > 0 && /\s/.test(norm[i - 1] ?? "")) {
+      const isDouble = norm[i + 1] === "-" && i + 2 < n && /\s/.test(norm[i + 2] ?? "");
+      const isSingleSpaced = !isDouble && i + 1 < n && /\s/.test(norm[i + 1] ?? "");
+      if (isDouble || isSingleSpaced) {
+        let afterWs = isDouble ? i + 2 : i + 1;
+        while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+        const nextNonWs = afterWs < n ? (norm[afterWs] ?? "") : "";
+        const isArithmetic = isSingleSpaced && /\d/.test(lastNonWsChar) && /\d/.test(nextNonWs);
+        if (!isArithmetic) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+          lastNonWsChar = ch;
+          continue;
+        }
+      }
     }
 
     // 3. CJK clause commas (contrastive / question boundaries).
@@ -1808,6 +1893,7 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
         pushClause(i, afterWs);
         i = afterWs - 1;
       }
+      lastNonWsChar = ch;
       continue;
     }
     if (ch === "、") {
@@ -1819,6 +1905,7 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
         pushClause(i, afterWs);
         i = afterWs - 1;
       }
+      lastNonWsChar = ch;
       continue;
     }
 
@@ -1828,10 +1915,17 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
       while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
       if (afterWs < n) {
         const ahead = norm.slice(afterWs, afterWs + 96);
+        const beforeComma = norm.slice(segStart, i).trim();
+        const isDeclarativeTrailingQuestionSplice =
+          sentenceEndsQuestion &&
+          beforeComma.length > 0 &&
+          !INTERROGATIVE_CLAUSE_START_RE.test(beforeComma) &&
+          !QUESTION_LIST_CONTINUATION_RE.test(ahead);
         if (
           CLAUSE_CONTRASTIVE_AFTER_COMMA_RE.test(ahead) ||
           CLAUSE_QUESTION_AFTER_COMMA_RE.test(ahead) ||
           (sentenceEndsQuestion && CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE.test(ahead)) ||
+          isDeclarativeTrailingQuestionSplice ||
           CLAUSE_AFTER_COORD_RE.test(ahead) ||
           CLAUSE_OR_QUESTION_AFTER_COMMA_RE.test(ahead) ||
           CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE.test(ahead)
@@ -1840,6 +1934,7 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
           i = afterWs - 1;
         }
       }
+      lastNonWsChar = ch;
       continue;
     }
 
@@ -1866,6 +1961,11 @@ export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
           }
         }
       }
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      lastNonWsChar = ch;
     }
   }
 
@@ -1913,12 +2013,13 @@ function extractClauseCompletionClaims(
     claims.push({ kind: "reminder_create", targets: [] });
   }
   const hasExplicitSend = matchNotGuardedByPrefix(MESSAGE_SEND_CLAIM_RE, clause);
+  const hasIndirectSend = matchNotGuardedByPrefix(MESSAGE_SEND_INDIRECT_RE, clause);
   const hasPronounToSend = matchNotGuardedByPrefix(MESSAGE_SEND_PRONOUN_TO_RE, clause);
   const hasBarePronounSend = matchNotGuardedByPrefix(MESSAGE_SEND_BARE_PRONOUN_RE, clause);
-  if (hasExplicitSend || hasPronounToSend || hasBarePronounSend) {
+  if (hasExplicitSend || hasIndirectSend || hasPronounToSend || hasBarePronounSend) {
     const recipients = extractClaimRecipients(clause);
-    // For pronoun/generic `sent <obj> to ...`, require either an extracted recipient,
-    // an explicit message noun, or a bare actor `I sent it` claim (avoiding `sent output to /path`).
+    // For indirect-object or pronoun/generic `sent <obj> to ...`, require either an extracted
+    // recipient, an explicit message noun, or a bare actor `I sent it` claim (avoiding `sent output to /path`).
     if (hasExplicitSend || recipients.length > 0 || hasBarePronounSend) {
       claims.push({
         kind: "message_send",

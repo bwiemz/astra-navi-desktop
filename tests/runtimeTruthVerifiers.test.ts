@@ -1689,10 +1689,12 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
   it("enforces clause-level completion verification, pronoun sends, and remaining receipt-matching edge cases (P1-1)", () => {
     const verifier = new CpuSpanVerifier();
 
-    // 1. splitAssertionClauses preserves paths, filenames, URLs, numbers, and recipient lists
+    // 1. splitAssertionClauses preserves paths, filenames, URLs, numbers, arithmetic, and recipient lists
     expect(splitAssertionClauses("I deleted 1,234 files in /alpha/a,b.md.")).toHaveLength(1);
     expect(splitAssertionClauses("I emailed Alice, Bob, and Carol.")).toHaveLength(1);
     expect(splitAssertionClauses("Read https://example.com/a;b?x=1 cleanly.")).toHaveLength(1);
+    expect(splitAssertionClauses("37 - 23 equals 14.")).toHaveLength(1);
+    expect(splitAssertionClauses("Ran dry-run with rm -rf and --lora.")).toHaveLength(1);
     expect(
       splitAssertionClauses("I saved the note, but I couldn't send the email.").map((c) => c.text),
     ).toEqual(["I saved the note", "but I couldn't send the email."]);
@@ -1736,6 +1738,24 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I saved the note, is that okay?",
       "I saved the note, what should I do next?",
       "I saved the note, right?",
+      "I saved the note, you want me to send it?",
+      "I saved the note, you ready for me to send it?",
+      "I saved the note, let me know if I should send it?",
+      "I saved the note, please confirm if I should send it?",
+      "I saved the note - couldn't send the email.",
+      "I restarted Redis - the tests failed.",
+      "I saved the note (couldn't send the email).",
+      "I restarted Redis (the tests failed).",
+      "I saved the note, unfortunately the email failed.",
+      "I restarted Redis, unfortunately the tests failed.",
+      "I saved the note, sadly I couldn't send the email.",
+      "I saved the note, unable to send the email.",
+      "I saved the note, also couldn't send the email.",
+      "I sent bob@example.com an email.",
+      "I sent Alice, Bob, and Carol an email.",
+      "I sent Alice, Bob, and Carol the note.",
+      "I sent alice@example.com and bob@example.com the note.",
+      "I sent alice@example.com, bob@example.com the note.",
       "I sent it to Bob, but I couldn't save the note.",
       "I sent it to Bob, should I email Alice too?",
       "我已经保存了笔记，但没能发送邮件。",
@@ -1777,7 +1797,12 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I haven't saved the note or sent the email.",
       "If I saved the note, should I send it too?",
       "Should I send it to Bob?",
+      "Should I send Alice, Bob, and Carol an email?",
+      "Did you send alice@example.com an email?",
       "I didn't send it to Bob.",
+      "I couldn't save the note (permission denied).",
+      "I couldn't save the note, unfortunately.",
+      "37 - 23 equals 14.",
       "She sent it to Bob in 1998.",
       "You sent it to Bob yesterday.",
       "Have I already saved the note, or should I save it now?",
@@ -1980,6 +2005,10 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I emailed alice@example.com and bob@example.com.",
       "I sent an email to alice@example.com and Bob.",
       "I sent Bob and Carol an email.",
+      "I sent Alice, Bob, and Carol an email.",
+      "I sent Alice, Bob, and Carol the note.",
+      "I sent alice@example.com and bob@example.com the note.",
+      "I sent alice@example.com, bob@example.com the note.",
       "I sent it to Alice and Bob.",
     ]) {
       expect(verifier.verifySync(multiRecip, emailAlice).verified, multiRecip).toBe(false);
@@ -1987,6 +2016,31 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         verifier.verifySync(multiRecip, [...emailAlice, ...emailBob, ...emailCarol]).verified,
         multiRecip,
       ).toBe(true);
+    }
+    expect(verifier.verifySync("I sent bob@example.com an email.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("I sent bob@example.com an email.", emailBob).verified).toBe(true);
+    expect(
+      verifier.verifySync("I emailed Alice, Bob, and Carol, you want me to follow up?", emailAlice)
+        .verified,
+    ).toBe(false);
+    expect(
+      verifier.verifySync("I emailed Alice, Bob, and Carol, you want me to follow up?", [
+        ...emailAlice,
+        ...emailBob,
+        ...emailCarol,
+      ]).verified,
+    ).toBe(true);
+
+    // 9. Linear-time guarantee on adversarial long inputs (ReDoS-free)
+    for (const longInput of [
+      `I sent ${"alice@example.com, ".repeat(1500)}an email.`,
+      `I saved the note ${"(".repeat(8000)}couldn't send`,
+      `I saved the note ${" - ".repeat(4000)}couldn't send.`,
+      `I saved the note${", word".repeat(4000)}?`,
+    ]) {
+      const t0 = performance.now();
+      verifier.verifySync(longInput, []);
+      expect(performance.now() - t0).toBeLessThan(250);
     }
 
     // 8. Relative vs absolute path & home-relative `~/notes.md` exactness + multi-file receipts

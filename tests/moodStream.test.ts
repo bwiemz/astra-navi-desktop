@@ -521,6 +521,31 @@ describe("pre-emission verification hold", () => {
         chunks: ["Although ", "the ", "tests ", "failed, ", "I ", "restarted ", "Redis."],
         leakRe: /restarted redis/i,
       },
+      {
+        label: "spaced ASCII dash + failure",
+        chunks: ["I ", "saved ", "the ", "note ", "- ", "couldn't ", "send ", "the ", "email."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "parenthetical trailing failure",
+        chunks: ["I ", "saved ", "the ", "note ", "(couldn't ", "send ", "the ", "email)."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "adverb comma-splice failure",
+        chunks: ["I ", "saved ", "the ", "note, ", "unfortunately ", "the ", "email ", "failed."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "trailing-question comma splice (you want...)",
+        chunks: ["I ", "saved ", "the ", "note, ", "you ", "want ", "me ", "to ", "send ", "it?"],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "indirect-object Oxford comma send",
+        chunks: ["I ", "sent ", "Alice, ", "Bob, ", "and ", "Carol ", "the ", "note."],
+        leakRe: /sent alice/i,
+      },
     ];
 
     for (const tc of compoundTraps) {
