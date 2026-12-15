@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
-import { DaemonIpcClient, DaemonIpcServer, type DaemonIpcEvent } from "../src/daemon/ipcServer.ts";
+import {
+  DaemonIpcClient,
+  DaemonIpcServer,
+  type DaemonIpcEvent,
+  type DaemonRpcHandler,
+} from "../src/daemon/ipcServer.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -30,8 +35,14 @@ const HEALTHY = {
   subsystems: {},
 };
 
-/** A daemon's IPC server on `socketPath`, which can be restarted in place. */
-async function daemonAt(dir: string): Promise<{
+/**
+ * A daemon's IPC server on `socketPath`, which can be restarted in place. `more` adds handlers,
+ * given the server running when they are called.
+ */
+async function daemonAt(
+  dir: string,
+  more?: (server: () => DaemonIpcServer) => Record<string, DaemonRpcHandler>,
+): Promise<{
   socketPath: string;
   tokenFile: string;
   server: () => DaemonIpcServer;
@@ -43,7 +54,7 @@ async function daemonAt(dir: string): Promise<{
     new DaemonIpcServer({
       socketPath,
       tokenFile,
-      handlers: { health: () => HEALTHY, ping: () => ({ ok: true }) },
+      handlers: { health: () => HEALTHY, ping: () => ({ ok: true }), ...more?.(() => current) },
     });
   let current = make();
   await current.start();
@@ -134,6 +145,45 @@ describe("an attached desktop whose link to the daemon dropped", () => {
 
       daemon.server().broadcastEvent("mission:changed", { id: "m1" });
       await settled(() => expect(heard.map((event) => event.event)).toContain("mission:changed"));
+    },
+    testLimit(15_000),
+  );
+
+  it(
+    "hears what the daemon announces while running the very call that reconnects it",
+    async () => {
+      // A call whose work the daemon announces as it runs, as a hold or a status change is: the
+      // broadcast goes out before the answer. It also says whether, by then, the daemon could
+      // put a question to the desktop.
+      const daemon = await daemonAt(await tempDir(), (server) => ({
+        announce: () => {
+          server().broadcastEvent("status:changed", { by: "announce" });
+          return { ok: true, desktopTakesQuestions: server().hasReverseRpcClient() };
+        },
+      }));
+      let ipc: DaemonIpcClient | undefined;
+      const client = new AttachedDaemonClient({
+        socketPath: daemon.socketPath,
+        tokenFile: daemon.tokenFile,
+        createClient: (options) => (ipc = new DaemonIpcClient(options)),
+      });
+      cleanups.push(() => client.detach());
+      await client.connectAndVerify();
+      const heard: string[] = [];
+      client.onEvent((event) => heard.push(event.event));
+
+      await daemon.restart();
+      await settled(() => expect(ipc?.isConnected()).toBe(false));
+
+      // The call that opens the new connection is itself the one the daemon announces. The
+      // subscription has to be on the new connection before the daemon runs it, or that
+      // broadcast goes to nobody: the window never hears of a hold or a status change.
+      await expect(client.call("announce")).resolves.toEqual({
+        ok: true,
+        desktopTakesQuestions: true,
+      });
+      // The broadcast was written before the answer, so by now it has arrived, or never will.
+      expect(heard).toContain("status:changed");
     },
     testLimit(15_000),
   );

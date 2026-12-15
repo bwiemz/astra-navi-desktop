@@ -441,7 +441,7 @@ export class AttachedDaemonClient {
       }
 
       this.unsubscribeReconnect ??= this.ipc.onReconnect(() => {
-        void this.restoreConnectionState();
+        this.restoreConnectionState();
       });
 
       return rawHealth;
@@ -467,26 +467,32 @@ export class AttachedDaemonClient {
    * with the old connection, so both are set up again on this one. Otherwise every broadcast,
    * and every question meant for the desktop, would be lost for the rest of the app's life.
    * Before both, it is told the lock state the desktop last set (see `setScreenLocked`).
+   *
+   * All three are sent at once, none waiting for another's answer, so all three land ahead of
+   * the calls that waited for this connection. The daemon handles one connection's requests in
+   * the order they come, and takes a subscription or a hello as it reads it. So a waiting call
+   * runs as if unlocked if the lock state lands after it, and it cannot reach the desktop with
+   * a question if the hello lands after it. And whatever it broadcasts while it runs (a hold,
+   * a caution, a status change) goes to nobody if the subscription lands after it.
    */
-  private async restoreConnectionState(): Promise<void> {
+  private restoreConnectionState(): void {
     if (this.detached) return;
-    // Sent before anything is awaited, so it lands ahead of the calls that waited for this
-    // connection: a daemon that restarted starts out unlocked and would run them as if unlocked.
+    // A daemon that restarted starts out unlocked.
     this.resendScreenLock();
     if (this.verifyHandshake) {
-      try {
-        const rawHello = await this.ipc.call<unknown>(
-          "daemon.hello",
-          this.helloRequest() as unknown as Record<string, unknown>,
+      void this.ipc
+        .call<unknown>("daemon.hello", this.helloRequest() as unknown as Record<string, unknown>)
+        .then(
+          (rawHello) => {
+            if (isValidHelloPayload(rawHello)) this.cachedHello = rawHello;
+          },
+          // A daemon without daemon.hello, or the link dropped again: the subscription went anyway.
+          () => undefined,
         );
-        if (isValidHelloPayload(rawHello)) this.cachedHello = rawHello;
-      } catch {
-        // A daemon without daemon.hello, or the link dropped again: the subscription still goes.
-      }
     }
-    if (this.detached || !this.subscribed) return;
+    if (!this.subscribed) return;
     // Should this connection drop too, the next one runs this again.
-    await this.ipc.call("events.subscribe").catch(() => undefined);
+    void this.ipc.call("events.subscribe").catch(() => undefined);
   }
 
   /**
