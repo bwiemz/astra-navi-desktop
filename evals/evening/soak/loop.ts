@@ -280,6 +280,18 @@ export async function runSoak(
     await log("warm-up", entry);
   }
 
+  /**
+   * R29's report while the run goes on. A failed write is logged and the run goes on: the next
+   * one, or the final one, writes it whole; only the final write may fail the run (R35, N2).
+   */
+  async function writeRunning(): Promise<void> {
+    try {
+      await writeReport(args.out, reportNow("running", null));
+    } catch (error) {
+      await log("report-write-failed", { error: String(error) }).catch(() => undefined);
+    }
+  }
+
   /** R30: once she has answered, her brain must be on a llama-server of this run's own. */
   async function requireOwnServer(daemon: AstraDaemon): Promise<void> {
     if ((await ownLlamaPids(deps.procDir, deps.selfPid)).length > 0) return;
@@ -354,7 +366,7 @@ export async function runSoak(
     samples.push(sample);
     await log("sample", { sample });
     await limited("the code-fix check", TURN_LIMIT_MS, false, () => guardCodeFixes(daemon));
-    await writeReport(args.out, reportNow("running", null));
+    await writeRunning();
     nextSampleAt = deps.now() + args.sampleMinutes * MINUTE;
     return sample.rootBytes > args.maxRootGib * 2 ** 30 ? "size-cap" : null;
   }
@@ -540,7 +552,7 @@ export async function runSoak(
       await log("loop", { index });
       const outcome = await playLoop(index);
       // R29: what the loop measured is on disk before the next one starts.
-      await writeReport(args.out, reportNow("running", null));
+      await writeRunning();
       if (outcome === "paused" || outcome === null) continue;
       stoppedBy = outcome;
       break;

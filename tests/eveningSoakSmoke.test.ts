@@ -9,7 +9,7 @@
  * The run's clock is the test's own (`testClock`): the run sitting out a look at the card passes
  * at once, but a step's limit passes only when a test moves the clock.
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1109,6 +1109,37 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(onDisk.stoppedBy).toBe("read-only");
     },
     // Under 1 s alone: one daemon start, ended at its first sample.
+    testLimit(30_000),
+  );
+
+  it(
+    "goes on when a running report cannot be written, and writes the final one whole (R35, N2)",
+    async () => {
+      const args = await setUp();
+      // A folder where report.json goes: every write fails until the folder is gone.
+      const blocker = join(args.out, "report.json");
+      await mkdir(join(blocker, "in-the-way"), { recursive: true });
+      const report = await runSoak(
+        args,
+        deps({
+          stopRequested: () => {
+            if (!soakLogHas(args.out, "report-write-failed")) return false;
+            rmSync(blocker, { recursive: true, force: true });
+            return true;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.samples.length).toBeGreaterThanOrEqual(1);
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("stop-file");
+      // The failed write left no temporary file behind.
+      expect(readdirSync(args.out).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    },
+    // Under 1 s alone: one daemon start, ended after its first sample.
     testLimit(30_000),
   );
 });

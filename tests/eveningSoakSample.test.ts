@@ -10,7 +10,12 @@ import { EveningLedger } from "../evals/evening/ledger.ts";
 import { cardFor, startEveningRig, type EveningRig } from "../evals/evening/rig.ts";
 import { STUB_BUILD } from "../evals/evening/scenario.ts";
 import { headCommit } from "../evals/evening/soak/loop.ts";
-import { brainServer, killOwnLlama, ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
+import {
+  brainServer,
+  killEach,
+  killOwnLlama,
+  ownLlamaPids,
+} from "../evals/evening/soak/ownPids.ts";
 import { repairsOf, takeSample } from "../evals/evening/soak/sample.ts";
 import { descendants, innerPid } from "../evals/evening/soak/signals.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
@@ -110,6 +115,22 @@ describe("own llama-server pids", () => {
       await rm(join(proc, "14"), { recursive: true, force: true });
     },
     testLimit(10_000), // a few small reads
+  );
+});
+
+describe("killEach (R35, N5)", () => {
+  it(
+    "kills every pid even when one is already gone",
+    () => {
+      const killed: number[] = [];
+      const reached = killEach([10, 11, 12], (pid) => {
+        if (pid === 11) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+        killed.push(pid);
+      });
+      expect(killed).toEqual([10, 12]);
+      expect(reached).toEqual([10, 12]);
+    },
+    testLimit(5_000), // pure
   );
 });
 

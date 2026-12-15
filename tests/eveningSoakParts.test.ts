@@ -37,7 +37,14 @@ import {
   notPassed,
   percentile,
 } from "../evals/evening/soak/report.ts";
-import { stopRelay } from "../evals/evening/soak/signals.ts";
+import { chatAfterKill } from "../evals/evening/soak/kill.ts";
+import {
+  installStopRelay,
+  quietOnDeadTerminal,
+  RELAYED_SIGNALS,
+  stopRelay,
+  type RelayedSignal,
+} from "../evals/evening/soak/signals.ts";
 import {
   GONE_POLL_MS,
   StepCut,
@@ -45,8 +52,9 @@ import {
   untilGone,
   withinLimit,
 } from "../evals/evening/soak/waits.ts";
-import type { LedgerEvent } from "../evals/evening/ledger.ts";
-import { STEP_DESK, type Script } from "../evals/evening/scenario.ts";
+import { EventEmitter } from "node:events";
+import { EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
+import { STEP_DESK, type Script, type Snapshot } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
@@ -742,16 +750,131 @@ describe("the outer's two Ctrl-Cs (R27)", () => {
         terminate: (pid) => done.push(`SIGTERM ${pid}`),
         say: () => undefined,
       });
-      await relay();
+      await relay("SIGINT");
       expect(done).toEqual(["stop file"]);
-      await relay();
-      await relay();
+      await relay("SIGINT");
+      await relay("SIGTERM");
       expect(done).toEqual(["stop file", "SIGTERM 101", "SIGTERM 101"]);
       inner = null;
-      await relay();
+      await relay("SIGINT");
       expect(done).toHaveLength(3);
     },
     testLimit(5_000), // pure
+  );
+  it(
+    "on a closed terminal (SIGHUP) or Ctrl-\\ (SIGQUIT) writes the stop file and stops her at once (R35)",
+    async () => {
+      expect(RELAYED_SIGNALS).toEqual({
+        SIGINT: "ask",
+        SIGTERM: "ask",
+        SIGHUP: "now",
+        SIGQUIT: "now",
+      });
+      for (const signal of ["SIGHUP", "SIGQUIT"] as const) {
+        const done: string[] = [];
+        const relay = stopRelay({
+          writeStop: () => done.push("stop file"),
+          findInner: () => Promise.resolve(101),
+          terminate: (pid) => done.push(`SIGTERM ${pid}`),
+          say: () => undefined,
+        });
+        await relay(signal);
+        expect(done).toEqual(["stop file", "SIGTERM 101"]);
+      }
+      // After a first Ctrl-C, a hang-up stops her without writing the stop file again.
+      const done: string[] = [];
+      const relay = stopRelay({
+        writeStop: () => done.push("stop file"),
+        findInner: () => Promise.resolve(101),
+        terminate: (pid) => done.push(`SIGTERM ${pid}`),
+        say: () => undefined,
+      });
+      await relay("SIGINT");
+      await relay("SIGHUP");
+      expect(done).toEqual(["stop file", "SIGTERM 101"]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "installs the relay for all four signals, each told which one came",
+    async () => {
+      const target = new EventEmitter();
+      const seen: RelayedSignal[] = [];
+      installStopRelay(target, (signal) => {
+        seen.push(signal);
+        return Promise.resolve();
+      });
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
+        expect(target.listenerCount(signal)).toBe(1);
+        target.emit(signal);
+      }
+      await Promise.resolve();
+      expect(seen).toEqual(["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "outlives a write to a terminal that is gone, and passes on any other write error",
+    () => {
+      const stream = new EventEmitter();
+      quietOnDeadTerminal([stream]);
+      const failed = (code: string): Error => Object.assign(new Error(`write ${code}`), { code });
+      for (const code of ["EIO", "EPIPE"]) {
+        expect(() => stream.emit("error", failed(code))).not.toThrow();
+      }
+      expect(() => stream.emit("error", failed("EACCES"))).toThrow("write EACCES");
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("the chat after a kill (R35)", () => {
+  const runTurn = <T>(_what: string, turn: () => Promise<T>): Promise<T> => turn();
+  const freshKill = () => ({
+    loop: 1,
+    pid: 10,
+    skipped: null,
+    goneMs: 5,
+    recoveredMs: null,
+    failedTurns: [] as { turn: number; error: string }[],
+  });
+  it(
+    "counts a turn that fails on the kill, but ends the run on a write the sandbox refused (N4)",
+    async () => {
+      const ledger = new EveningLedger();
+      const empty: Snapshot = {
+        timers: [],
+        watches: [],
+        decisions: [],
+        missions: [],
+        alerts: [],
+        deliveries: [],
+      };
+      const snapshot = (): Promise<Snapshot> => Promise.resolve(empty);
+      const lost = freshKill();
+      await chatAfterKill(
+        { ledger, snapshot, perform: () => Promise.reject(new Error("fetch failed")) },
+        lost,
+        () => 1,
+        runTurn,
+      );
+      expect(lost.failedTurns.length).toBeGreaterThan(0);
+
+      const refused = Object.assign(new Error("EROFS: read-only file system, open '/h/.nv/x'"), {
+        code: "EROFS",
+      });
+      const ended = freshKill();
+      await expect(
+        chatAfterKill(
+          { ledger: new EveningLedger(), snapshot, perform: () => Promise.reject(refused) },
+          ended,
+          () => 1,
+          runTurn,
+        ),
+      ).rejects.toBe(refused);
+      expect(ended.failedTurns).toEqual([]);
+    },
+    testLimit(5_000), // in memory
   );
 });
 

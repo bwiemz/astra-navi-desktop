@@ -2,16 +2,38 @@
  * The live soak's sandbox (phase 10 slice 2, R32): the program runs under `bwrap` with the
  * machine's files visible and read-only (`--ro-bind / /`), the owner's own data, config, cache
  * and runtime folders emptied and read-only, and no network but loopback. Only the run's root
- * (`/tmp/astra-evening-soak-*`, R31) and its `--out` are writable, besides `/dev`, which the
- * graphics card needs. Inside, HOME, the XDG folders, the CUDA cache and TMPDIR point into the
- * root, so a write that would have gone to his home fails (EROFS) and ends the run instead.
+ * (`/tmp/astra-evening-soak-*`, R31) and its `--out` are writable, besides `/dev`, which stays
+ * the machine's own for the graphics card (`/dev/nvidia*`), so `/dev/shm`, `/dev/mqueue` and
+ * `/dev/hugepages` stay writable too (R38; a write there is RAM the size cap does not count).
+ * Inside, HOME, the XDG folders, the CUDA cache and TMPDIR point into the root, so a write that
+ * would have gone to his home fails (EROFS) and ends the run instead.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The run's root: made by the outer with `mkdtemp(ROOT_PREFIX)`, literally under /tmp (R31). */
 export const ROOT_PREFIX = "/tmp/astra-evening-soak-";
+
+/** Written by the inner into the root once it has started (R35, N7). */
+const INNER_STARTED = ".soak-inner-started";
+
+/** The inner marks the root as used: from here on the outer keeps it after the run. */
+export function markInnerStarted(root: string): void {
+  writeFileSync(join(root, INNER_STARTED), `${process.pid}\n`);
+}
+
+/**
+ * What the outer does with the root once the sandbox has closed: an inner that never marked it
+ * (bwrap failed to set up, or node failed before its first step) ran nothing, so the root goes
+ * and the exit is 2, "did not start", as for a preflight refusal. Otherwise it is kept.
+ */
+export function rootAfterRun(root: string, code: number): { remove: boolean; code: number } {
+  const started = existsSync(join(root, INNER_STARTED));
+  if (!started || code === 2) return { remove: true, code: 2 };
+  return { remove: false, code };
+}
 
 /** True when `path` is `dir` or inside it, by the paths as given. */
 export function within(dir: string, path: string): boolean {

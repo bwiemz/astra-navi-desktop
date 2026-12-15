@@ -15,20 +15,24 @@
  *
  * The first Ctrl-C (or SIGTERM to this script) writes the stop file and waits for the run to end.
  * A second sends SIGTERM to the sandboxed run, which stops her at once and still writes its
- * report. Killing this script outright (SIGKILL) takes the sandbox with it, but can leave her
- * llama-server running: look for it before starting Unreal.
+ * report. Closing the terminal, losing the ssh session (SIGHUP) or Ctrl-\ (SIGQUIT) does both at
+ * once, and this script stays to wait for her. Killing this script outright (SIGKILL) takes the
+ * sandbox with it, but can leave her llama-server running: look for it before starting Unreal.
+ * `pkill -f evening-soak` matches bwrap's command line too and can do the same: to stop the
+ * run, write the stop file or press Ctrl-C.
  *
  * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): the whole machine is
  * read-only there, his data, config, cache and runtime folders are empty, only loopback exists,
- * and only the run root and --out are writable (and /dev, for the card). Her profile lives in
+ * and only the run root and --out are writable (and /dev, which the card needs, so /dev/shm,
+ * /dev/mqueue and /dev/hugepages stay writable too). Her profile lives in
  * the run root, `/tmp/astra-evening-soak-*`, which is kept after the run for review: /tmp is in
  * RAM, so the end prints its size and the `rm -r` that removes it. The reports go to `--out`. A
  * write the sandbox refuses ends the run (`read-only`); it is never tried again with less.
  * Self-repair code fixes are switched off. `--out` must be new or empty.
  *
  * Exit codes: 0 the run measured everything; 1 an error; 2 it did not start (this dry run, a
- * preflight reason, a bad argument); 3 read the report before its numbers (a step given up, a
- * refused write, or anything on its not-passed list).
+ * preflight reason, a bad argument, a sandbox that could not be set up); 3 read the report before
+ * its numbers (a step given up, a refused write, or anything on its not-passed list).
  */
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -43,7 +47,9 @@ import type { GpuState } from "../evals/evening/soak/preflight.ts";
 import {
   hiddenDirs,
   innerSetup,
+  markInnerStarted,
   ROOT_PREFIX,
+  rootAfterRun,
   rootHome,
   sandboxArgs,
   sandboxFacts,
@@ -51,7 +57,12 @@ import {
   soakChildEnv,
   trappedIn,
 } from "../evals/evening/soak/sandbox.ts";
-import { innerPid, stopRelay } from "../evals/evening/soak/signals.ts";
+import {
+  innerPid,
+  installStopRelay,
+  quietOnDeadTerminal,
+  stopRelay,
+} from "../evals/evening/soak/signals.ts";
 
 const run = promisify(execFile);
 const thisFile = fileURLToPath(import.meta.url);
@@ -81,6 +92,8 @@ function writeStopFile(stopFile: string): boolean {
 }
 
 async function outer(argv: string[]): Promise<number> {
+  // A closed terminal must not end this step before the run it waits for (R35).
+  quietOnDeadTerminal([process.stdout, process.stderr]);
   const args = parseSoakArgs(argv);
   if ("error" in args) {
     console.error(args.error);
@@ -138,24 +151,27 @@ async function outer(argv: string[]): Promise<number> {
       process.kill(pid, "SIGTERM");
     },
     say: (line) => {
-      console.error(line);
+      try {
+        console.error(line);
+      } catch {
+        // the terminal is gone: the stop goes on without its line
+      }
     },
   });
-  const onSignal = (): void => {
-    void relay();
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-  const code = await new Promise<number>((done) => {
+  // SIGINT and SIGTERM ask; SIGHUP (the terminal closed) and SIGQUIT stop her at once (R35).
+  installStopRelay(process, relay);
+  const exit = await new Promise<number>((done) => {
     child.on("error", (error) => {
       console.error(`Could not start the sandbox: ${error.message}`);
       done(2);
     });
-    child.on("close", (exit) => done(exit ?? 1));
+    child.on("close", (status) => done(status ?? 1));
   });
-  if (code === 2) {
-    // It never started: there is no profile to keep.
+  const { remove, code } = rootAfterRun(root, exit);
+  if (remove) {
+    // It never started (a refusal, or a sandbox that could not be set up): nothing to keep.
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    if (exit !== 2) console.error(`The sandboxed run did not start (exit ${exit}).`);
     return code;
   }
   const { treeBytes } = await import("../evals/evening/soak/sample.ts");
@@ -184,6 +200,8 @@ async function smi(field: string): Promise<number[] | null> {
 }
 
 async function inner(argv: string[]): Promise<number> {
+  // The terminal may close under the run (the outer then stops her): a log line must not end it.
+  quietOnDeadTerminal([process.stdout, process.stderr]);
   // Before anything else, so a stop during the preflight is not lost: a signal writes the stop
   // file, and once she runs it stops her at once (the outer sends one on a second Ctrl-C, R27).
   const early = parseSoakArgs(argv);
@@ -197,8 +215,10 @@ async function inner(argv: string[]): Promise<number> {
       );
     });
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  // SIGHUP and SIGQUIT too: sent to it directly, their default would end it without a stop.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
+    process.on(signal, onSignal);
+  }
 
   // The outer's own answer, before the environment below changes it; the env's copy is checked.
   const { modelsDir } = await import("../src/core/paths.ts");
@@ -215,6 +235,8 @@ async function inner(argv: string[]): Promise<number> {
     for (const reason of envReasons) console.error(`- ${reason}`);
     return 2;
   }
+  // From here the root is the run's: the outer keeps it after the run (R35, N7).
+  markInnerStarted(root);
   // R32: her home, caches and temp files in the root; anything still aimed at his fails EROFS.
   Object.assign(process.env, await rootHome(root));
   process.env["ASTRA_NAVI_MODELS_DIR"] = models;
@@ -310,7 +332,7 @@ async function inner(argv: string[]): Promise<number> {
   const { runSoak } = await import("../evals/evening/soak/loop.ts");
   const { exitCodeOf } = await import("../evals/evening/soak/report.ts");
   const { faultHandlers } = await import("../evals/evening/soak/faults.ts");
-  const { ownLlamaPids } = await import("../evals/evening/soak/ownPids.ts");
+  const { killEach, ownLlamaPids } = await import("../evals/evening/soak/ownPids.ts");
   const stopFile = args.stopFile;
 
   /** The run itself, once started: the exception handler waits for its report. */
@@ -331,11 +353,11 @@ async function inner(argv: string[]): Promise<number> {
         await runDone.catch(() => undefined);
       };
     },
-    killLeftovers: async () => {
-      const left = await ownLlamaPids("/proc", process.pid);
-      for (const pid of left) process.kill(pid, "SIGKILL");
-      return left;
-    },
+    killLeftovers: async () =>
+      // One already gone (ESRCH) never skips the rest (R35, N5).
+      killEach(await ownLlamaPids("/proc", process.pid), (pid) => {
+        process.kill(pid, "SIGKILL");
+      }),
     wait: (ms) =>
       new Promise<void>((done) => {
         setTimeout(done, ms);

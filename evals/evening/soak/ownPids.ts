@@ -44,6 +44,23 @@ export async function ownLlamaPids(procDir: string, selfPid: number): Promise<nu
   return own;
 }
 
+/**
+ * Sends `kill` to each pid; one that fails (ESRCH: it ended meanwhile) never skips the rest
+ * (R35, N5). The pids it reached.
+ */
+export function killEach(pids: readonly number[], kill: (pid: number) => void): number[] {
+  const reached: number[] = [];
+  for (const pid of pids) {
+    try {
+      kill(pid);
+      reached.push(pid);
+    } catch {
+      // gone meanwhile, or no longer ours to signal: the next one is still killed
+    }
+  }
+  return reached;
+}
+
 /** A process's arguments, or [] when they cannot be read (it ended meanwhile). */
 async function argsOf(procDir: string, pid: number): Promise<string[]> {
   try {

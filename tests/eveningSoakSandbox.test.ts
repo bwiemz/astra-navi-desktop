@@ -12,7 +12,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   hiddenDirs,
   innerSetup,
+  markInnerStarted,
   ROOT_PREFIX,
+  rootAfterRun,
   rootHome,
   sandboxArgs,
   sandboxFacts,
@@ -448,6 +450,23 @@ describe("the soak's environment checks", () => {
       }
     },
     testLimit(10_000), // pure checks and a few lstats
+  );
+
+  it(
+    "removes a root no inner ever marked, as did not start, and keeps one it did (R35, N7)",
+    async () => {
+      const fresh = join(base, "fresh-root");
+      await mkdir(fresh);
+      // bwrap failed to set up (exit 1) before the inner ran: nothing to keep, exit 2.
+      expect(rootAfterRun(fresh, 1)).toEqual({ remove: true, code: 2 });
+      markInnerStarted(fresh);
+      expect(rootAfterRun(fresh, 0)).toEqual({ remove: false, code: 0 });
+      expect(rootAfterRun(fresh, 1)).toEqual({ remove: false, code: 1 });
+      expect(rootAfterRun(fresh, 3)).toEqual({ remove: false, code: 3 });
+      // A preflight refusal ran nothing either.
+      expect(rootAfterRun(fresh, 2)).toEqual({ remove: true, code: 2 });
+    },
+    testLimit(10_000), // a mkdir and a small write
   );
 
   it(

@@ -7,6 +7,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { EveningRig } from "../rig.ts";
+import { readOnlyPath } from "./faults.ts";
 import { killOwnLlama } from "./ownPids.ts";
 import { STEP_CHAT } from "./probes.ts";
 import type { SoakReport } from "./report.ts";
@@ -54,10 +55,11 @@ export async function killAndWait(
  * turn through the loop's runner. A turn that fails (it reached the server going down) is counted
  * on the kill and closed in the ledger with no reply, so the score reads the turns after it as
  * their own; the next turn goes on. Recovered at the first turn that completes. A cut, a pause or
- * the run's end is the loop's own stop, never a turn lost to the kill: it passes up.
+ * the run's end is the loop's own stop, and a write the sandbox refused ends the run: neither is a
+ * turn lost to the kill, so both pass up.
  */
 export async function chatAfterKill(
-  running: EveningRig,
+  running: Pick<EveningRig, "ledger" | "perform" | "snapshot">,
   kill: Kill,
   sinceKill: () => number,
   runTurn: TurnRunner,
@@ -70,7 +72,8 @@ export async function chatAfterKill(
       await runTurn(`chat turn ${turn} after the kill`, () => running.perform(action));
       kill.recoveredMs ??= sinceKill();
     } catch (error) {
-      if (error instanceof RunStop) throw error;
+      // A write the sandbox refused is no turn lost to the kill: it ends the run (R32, R35 N4).
+      if (error instanceof RunStop || readOnlyPath(error) !== null) throw error;
       kill.failedTurns.push({
         turn,
         error: error instanceof Error ? error.message : String(error),

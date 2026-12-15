@@ -4,7 +4,7 @@
  * the spec prefers to keeping the file; the model is not deterministic, so it gives the same
  * inputs, not the same bytes.
  */
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TurnTrace } from "../../../src/core/trace.ts";
 import type { LedgerEvent } from "../ledger.ts";
@@ -260,7 +260,12 @@ export function readPlayed(
 async function writeWhole(path: string, text: string): Promise<void> {
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile(tmp, text);
-  await rename(tmp, path);
+  try {
+    await rename(tmp, path);
+  } catch (error) {
+    await rm(tmp, { force: true });
+    throw error;
+  }
 }
 
 const fmt = (value: number | null, unit = ""): string =>
