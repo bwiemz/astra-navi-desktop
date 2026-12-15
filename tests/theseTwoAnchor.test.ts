@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
 import { readGitBranch } from "../src/core/gitBranch";
 import { gitFileUncommitted, gitGrepFixed, gitHead, gitRepoRoot } from "../src/core/gitReadOnly";
 import {
@@ -68,6 +69,7 @@ function deps(over: Partial<AnchorDeps> = {}): AnchorDeps {
       return "branch" in b ? b.branch : `detached:${b.detached}`;
     },
     readFile: readFileCapped,
+    readLogLine,
     git: {
       root: gitRepoRoot,
       head: gitHead,
@@ -366,6 +368,34 @@ describe("logs", () => {
     const a = await anchorLog(WARN, deps({ unrealProject: () => null }), { file, line: 2 });
     expect(a).toMatchObject({ line: 2, path: file, category: "LogShooter" });
   });
+
+  it(
+    "a log larger than 5 MB is anchored and re-checked",
+    async () => {
+      const filler = Array.from({ length: 60_000 }, (_, i) => {
+        const sec = String(i % 60).padStart(2, "0");
+        return `[2026.12.15-15.00.${sec}:000][${i % 999}]LogInit: Display: padding line number ${i} with some extra text to take space`;
+      });
+      writeFileSync(join(logsDir, "Shooter.log"), `${filler.join("\n")}\n${WARN}\n`);
+      expect(statSync(join(logsDir, "Shooter.log")).size).toBeGreaterThan(5 * 1024 * 1024);
+      const a = (await anchorLog(WARN, deps())) as LogAnchor;
+      expect(a).toMatchObject({ line: 60_001, category: "LogShooter" });
+      expect(a.lineHash).toBe(linesHash([WARN]));
+      const mark: Mark = {
+        label: "A",
+        route: "clipboard",
+        source: "Unreal log",
+        text: WARN,
+        takenAt: 0,
+        windowRect: null,
+        textRect: null,
+        anchor: a,
+        stale: null,
+      };
+      expect(await recheck(mark, deps())).toEqual({ stale: null });
+    },
+    testLimit(60_000),
+  );
 
   it(
     "a rotated log line is followed into the backup without asking",

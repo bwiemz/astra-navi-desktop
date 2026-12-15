@@ -1,11 +1,13 @@
 import { mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { testLimit } from "./helpers/testLimit";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   findLogLine,
   looksLikeUnrealLogLine,
   parseUnrealLogLine,
+  readLogLine,
 } from "../src/core/theseTwo/unrealLogLine";
 
 const WARN = "LogShooter: Warning: Ammo pool exhausted";
@@ -216,4 +218,22 @@ describe("findLogLine", () => {
       expect(r?.parsed.loggedAtMs).toBe(Date.UTC(y, mo, d, h, mi, s));
     });
   });
+});
+
+describe("readLogLine", () => {
+  it("returns the right line in a file bigger than one stream chunk, and null when missing", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rll-"));
+    try {
+      const file = path.join(dir, "big.log");
+      const lines = Array.from({ length: 50_000 }, (_, i) => `line ${i + 1} ${"x".repeat(80)}`);
+      writeFileSync(file, `\uFEFF${lines.join("\r\n")}\r\n`);
+      expect(await readLogLine(file, 1)).toBe(lines[0]);
+      expect(await readLogLine(file, 49_999)).toBe(lines[49_998]);
+      expect(await readLogLine(file, 50_001)).toBeNull();
+      expect(await readLogLine(file, 0)).toBeNull();
+      expect(await readLogLine(path.join(dir, "nope.log"), 1)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, testLimit(60_000));
 });

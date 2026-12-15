@@ -133,6 +133,26 @@ async function* readLines(file: string): AsyncGenerator<string | null> {
   else if (buf !== "") yield buf.replace(/\r$/, "");
 }
 
+/**
+ * The raw line at `lineNo` (1-based, numbered as findLogLine numbers them), or null when it is
+ * missing, too long or unreadable. Streams and stops there, so a log of any size is fine.
+ */
+export async function readLogLine(file: string, lineNo: number): Promise<string | null> {
+  if (!Number.isInteger(lineNo) || lineNo < 1) return null;
+  try {
+    let n = 0;
+    for await (const line of readLines(file)) {
+      n++;
+      if (n < lineNo) continue;
+      if (line === null) return null;
+      return n === 1 ? line.replace(/^\uFEFF/, "") : line;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 interface FileScan {
   count: number;
   lastLine: number;

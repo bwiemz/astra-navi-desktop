@@ -9,7 +9,7 @@ import path from "node:path";
 import { readGitBranch } from "../gitBranch";
 import type { gitFileUncommitted, gitGrepFixed, gitHead, gitRepoRoot } from "../gitReadOnly";
 import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types";
-import { findLogLine, parseUnrealLogLine } from "./unrealLogLine";
+import { findLogLine, parseUnrealLogLine, type readLogLine } from "./unrealLogLine";
 
 export interface AnchorDeps {
   /** IDE folders, the active Unreal project dir and approved build-watch roots; deduped, first 3. */
@@ -18,6 +18,8 @@ export interface AnchorDeps {
   /** "main" or "detached:<sha>". */
   readBranch(dir: string): Promise<string | null>;
   readFile(path: string): Promise<string>;
+  /** One line of a log, streamed with no size cap. */
+  readLogLine: typeof readLogLine;
   git: {
     root: typeof gitRepoRoot;
     head: typeof gitHead;
@@ -371,9 +373,8 @@ export async function anchorLog(
   const first = splitLines(text).find((l) => l.trim() !== "") ?? "";
   if (hint) {
     if (hint.line < 1) return null;
-    const lines = await tryRead(deps, hint.file);
-    const own = lines?.[hint.line - 1];
-    if (own === undefined) return null;
+    const own = await deps.readLogLine(hint.file, hint.line);
+    if (own === null) return null;
     return {
       kind: "log",
       path: hint.file,
@@ -394,9 +395,8 @@ async function anchorFromHit(
   file: string,
   line: number,
 ): Promise<LogAnchor | null> {
-  const lines = await tryRead(deps, file);
-  const own = lines?.[line - 1];
-  if (own === undefined) return null;
+  const own = await deps.readLogLine(file, line);
+  if (own === null) return null;
   return {
     kind: "log",
     path: file,
@@ -438,9 +438,8 @@ async function recheckLog(
   anchor: LogAnchor,
   deps: AnchorDeps,
 ): Promise<{ stale: StaleReason | null; followed?: LogAnchor }> {
-  const lines = await tryRead(deps, anchor.path);
-  const own = lines?.[anchor.line - 1];
-  if (own !== undefined && linesHash([own]) === anchor.lineHash) return { stale: null };
+  const own = await deps.readLogLine(anchor.path, anchor.line);
+  if (own !== null && linesHash([own]) === anchor.lineHash) return { stale: null };
   const project = deps.unrealProject();
   if (project === null) return { stale: { gone: true } };
   const first = splitLines(mark.text).find((l) => l.trim() !== "") ?? "";
