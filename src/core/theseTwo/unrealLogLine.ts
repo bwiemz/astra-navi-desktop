@@ -186,7 +186,7 @@ async function scanFile(file: string, matches: LineMatch): Promise<FileScan> {
         ).getTime();
     }
     if (firstStamp === null) firstStamp = STAMPED.exec(line);
-    const p = parseWith(line, "utc");
+    const p = parseWith(line.trim(), "utc");
     if (matches(line, p)) {
       count++;
       lastLine = n;
@@ -202,6 +202,14 @@ async function scanFile(file: string, matches: LineMatch): Promise<FileScan> {
   return { count, lastLine, lastRaw, base };
 }
 
+async function isRegularFile(file: string): Promise<boolean> {
+  try {
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 async function orderedLogs(logsDir: string, projectName: string): Promise<string[]> {
   let names: string[];
   try {
@@ -210,12 +218,15 @@ async function orderedLogs(logsDir: string, projectName: string): Promise<string
     return [];
   }
   const files: string[] = [];
-  if (names.includes(`${projectName}.log`)) files.push(path.join(logsDir, `${projectName}.log`));
+  const current = path.join(logsDir, `${projectName}.log`);
+  // A FIFO or device named like a log would block the stream reader: only regular files count.
+  if (names.includes(`${projectName}.log`) && (await isRegularFile(current))) files.push(current);
   const prefix = `${projectName}-backup-`;
   const backups: { file: string; when: number }[] = [];
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith(".log")) continue;
     const file = path.join(logsDir, name);
+    if (!(await isRegularFile(file))) continue;
     const m = BACKUP_NAME.exec(name);
     let when: number;
     if (m) {
@@ -266,7 +277,7 @@ export async function findLogLine(
     if (scan.count > 0 && best === null) best = { path: file, scan };
   }
   if (!best) return null;
-  const parsed = parseWith(best.scan.lastRaw, best.scan.base);
+  const parsed = parseWith(best.scan.lastRaw.trim(), best.scan.base);
   if (!parsed) return null;
   return { path: best.path, line: best.scan.lastLine, occurrences, parsed };
 }
@@ -308,7 +319,7 @@ export async function findHashedLogLine(
     if (scan.count > 0 && best === null) best = { path: file, scan };
   }
   if (!best) return null;
-  const parsed = parseWith(best.scan.lastRaw, best.scan.base);
+  const parsed = parseWith(best.scan.lastRaw.trim(), best.scan.base);
   if (!parsed) return null;
   return { path: best.path, line: best.scan.lastLine, occurrences, parsed };
 }
@@ -362,5 +373,5 @@ export async function describeLogLine(
     if (Math.abs(toMs("local", y, mo, d, h, mi, sec, 0) - headerMs) <= HEADER_AGREE_MS)
       base = "local";
   }
-  return { raw, parsed: parseWith(raw, base) };
+  return { raw, parsed: parseWith(raw.trim(), base) };
 }

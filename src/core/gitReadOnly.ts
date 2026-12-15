@@ -84,6 +84,20 @@ export async function gitGrepFixed(
   return hits;
 }
 
+/** A file's text as HEAD has it (path relative to the repo root), or null: no such file, too large, or git failing. */
+export async function gitShowHead(
+  repo: string,
+  file: string,
+  exec: GitExec = defaultReadOnlyGitExec,
+): Promise<string | null> {
+  try {
+    const { stdout } = await exec(["--no-optional-locks", "show", `HEAD:${file}`], repo);
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+
 /** A file git does not track counts as uncommitted. False outside a repo or on any failure. */
 async function isUntracked(repo: string, file: string, exec: GitExec): Promise<boolean> {
   try {

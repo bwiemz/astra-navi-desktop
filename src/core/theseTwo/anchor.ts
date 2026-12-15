@@ -4,10 +4,16 @@
  * nothing is written and nothing is logged, since the text and paths are his.
  */
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { readGitBranch } from "../gitBranch";
-import type { gitFileUncommitted, gitGrepFixed, gitHead, gitRepoRoot } from "../gitReadOnly";
+import type {
+  gitFileUncommitted,
+  gitGrepFixed,
+  gitHead,
+  gitRepoRoot,
+  gitShowHead,
+} from "../gitReadOnly";
 import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types";
 import {
   describeLogLine,
@@ -31,6 +37,7 @@ export interface AnchorDeps {
     head: typeof gitHead;
     grep: typeof gitGrepFixed;
     uncommitted: typeof gitFileUncommitted;
+    showHead: typeof gitShowHead;
   };
 }
 
@@ -300,18 +307,7 @@ async function anchorSelection(text: string, deps: AnchorDeps): Promise<FileAnch
   if (roots.length === 0) return null;
   const rawLines = text.split(/\r?\n/);
   while (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
-  if (!d.isDiff) return anchorByGrep(deps, roots, rawLines, false);
-  if (!d.headed) {
-    // Without a header the text may be plain (a YAML list, nested Markdown, `--` comments): it is
-    // tried as it stands first. A diff reading counts only when its window matches exactly.
-    const plain = await anchorByGrep(deps, roots, rawLines, true);
-    if (plain) return plain;
-    const asDiff =
-      d.newSide.length > 0
-        ? await anchorByGrep(deps, roots, d.newSide, true)
-        : await anchorRemoved(deps, roots, null, d.removed);
-    return asDiff ?? anchorByGrep(deps, roots, rawLines, false);
-  }
+  if (!d.headed) return anchorHeaderless(deps, roots, rawLines);
   if (d.newSide.length > 0) {
     if (d.file !== null && d.newStart !== null) {
       const wanted = linesHash(d.newSide);
@@ -323,10 +319,43 @@ async function anchorSelection(text: string, deps: AnchorDeps): Promise<FileAnch
         }
       }
     }
-    return anchorByGrep(deps, roots, d.newSide, false);
+    return anchorByGrep(deps, roots, d.newSide, "partial");
   }
   if (d.removed.length === 0) return null;
   return anchorRemoved(deps, roots, d.file, d.removed);
+}
+
+/**
+ * A selection without a diff header, first success wins: (1) as plain text, tolerating a cut-off
+ * first and last line; (2) when every line carries a diff marker, its new side must match a
+ * working-tree window exactly; (3) with removed lines, its old side must match a HEAD window
+ * exactly. Otherwise it stays unanchored.
+ */
+async function anchorHeaderless(
+  deps: AnchorDeps,
+  roots: readonly string[],
+  rawLines: readonly string[],
+): Promise<FileAnchor | null> {
+  const plain = await anchorByGrep(deps, roots, rawLines, "partial");
+  if (plain) return plain;
+  if (!rawLines.every((l) => l.trim() === "" || /^[+\- ]/.test(l))) return null;
+  const newSide: string[] = [];
+  const oldSide: string[] = [];
+  let removed = false;
+  for (const l of rawLines) {
+    const body = l.slice(1);
+    if (l.startsWith("+")) newSide.push(body);
+    else if (l.startsWith("-")) {
+      oldSide.push(body);
+      removed = true;
+    } else {
+      newSide.push(body);
+      oldSide.push(body);
+    }
+  }
+  const asNew = await anchorByGrep(deps, roots, newSide, "exact");
+  if (asNew) return asNew;
+  return removed ? anchorRemovedExact(deps, roots, oldSide) : null;
 }
 
 async function anchorFromHint(
@@ -366,12 +395,25 @@ async function anchorFromHint(
   };
 }
 
+/** The selection against a file window: whole lines in the middle, a cut-off first and last line allowed. */
+function partialMatches(win: readonly string[], sel: readonly string[]): boolean {
+  const n = sel.length;
+  return sel.every((raw, i) => {
+    const f = normaliseLine(win[i] ?? "");
+    const x = normaliseLine(raw);
+    if (n === 1) return f.includes(x.trim());
+    if (i === 0) return f.endsWith(x.trim());
+    if (i === n - 1) return f.trimStart().startsWith(x.trimStart());
+    return f === x;
+  });
+}
+
 async function anchorByGrep(
   deps: AnchorDeps,
   roots: readonly string[],
   selection: readonly string[],
-  /** Strict: even a single hit must have the whole selection at that place. */
-  strict: boolean,
+  /** "exact": the whole window must hash like the selection. "partial": see partialMatches. */
+  mode: "exact" | "partial",
 ): Promise<FileAnchor | null> {
   const idx = longestIndex(selection);
   if (idx < 0) return null;
@@ -383,24 +425,75 @@ async function anchorByGrep(
     if (hits.length >= GREP_CAP) return null;
     for (const hit of hits) candidates.push({ root: r, file: hit.file, start: hit.line - idx });
   }
-  if (candidates.length === 0) return null;
   const wanted = linesHash(selection);
   const confirmed: {
     c: (typeof candidates)[number];
     found: NonNullable<Awaited<ReturnType<typeof readInside>>>;
   }[] = [];
-  const only = candidates.length === 1 && !strict ? candidates[0] : undefined;
   for (const c of candidates) {
     if (c.start < 1) continue;
     const found = await readInside(deps, c.root, c.file);
     const win = found && windowAt(found.lines, c.start, selection.length);
-    if (found && win && (only !== undefined || linesHash(win) === wanted)) {
+    if (!found || !win) continue;
+    if (mode === "exact" ? linesHash(win) === wanted : partialMatches(win, selection)) {
       confirmed.push({ c, found });
     }
   }
   const picked = confirmed.length === 1 ? confirmed[0] : undefined;
   if (!picked) return null;
   return newFileAnchor(deps, picked.c.root, picked.found, picked.c.start, selection.length);
+}
+
+async function removedAnchor(
+  deps: AnchorDeps,
+  root: string,
+  file: string,
+  start: number,
+  lines: readonly string[],
+): Promise<FileAnchor | null> {
+  const abs = path.join(root, file);
+  if (outside(path.relative(root, abs))) return null;
+  const rev = await revision(deps, root, file, path.dirname(abs));
+  return {
+    kind: "file",
+    path: abs,
+    shownPath: toPosix(file),
+    startLine: start,
+    endLine: start + lines.length - 1,
+    linesHash: linesHash(lines),
+    ...rev,
+    unsaved: null,
+    documentVersion: null,
+    side: "removed",
+  };
+}
+
+/** The old side (context and removed lines) must be a whole window of a HEAD file; one match only. */
+async function anchorRemovedExact(
+  deps: AnchorDeps,
+  roots: readonly string[],
+  oldSide: readonly string[],
+): Promise<FileAnchor | null> {
+  const idx = longestIndex(oldSide);
+  if (idx < 0) return null;
+  const needle = (oldSide[idx] ?? "").trim();
+  const wanted = linesHash(oldSide);
+  const confirmed: { root: string; file: string; start: number }[] = [];
+  for (const r of roots) {
+    const hits = await deps.git.grep(r, needle, { rev: "HEAD", maxHits: GREP_CAP });
+    if (hits.length >= GREP_CAP) return null;
+    for (const h of hits) {
+      const start = h.line - idx;
+      if (start < 1) continue;
+      const text = await deps.git.showHead(r, h.file);
+      const win = text === null ? null : windowAt(splitLines(text), start, oldSide.length);
+      if (win !== null && linesHash(win) === wanted)
+        confirmed.push({ root: r, file: h.file, start });
+    }
+  }
+  const [only] = confirmed;
+  if (confirmed.length !== 1 || !only) return null;
+  return removedAnchor(deps, only.root, only.file, only.start, oldSide);
 }
 
 async function anchorRemoved(
@@ -425,21 +518,7 @@ async function anchorRemoved(
   if (hits.length !== 1 || !hit) return null;
   const start = hit.line - idx;
   if (start < 1) return null;
-  const abs = path.join(hit.root, hit.file);
-  if (outside(path.relative(hit.root, abs))) return null;
-  const rev = await revision(deps, hit.root, hit.file, path.dirname(abs));
-  return {
-    kind: "file",
-    path: abs,
-    shownPath: toPosix(hit.file),
-    startLine: start,
-    endLine: start + removed.length - 1,
-    linesHash: linesHash(removed),
-    ...rev,
-    unsaved: null,
-    documentVersion: null,
-    side: "removed",
-  };
+  return removedAnchor(deps, hit.root, hit.file, start, removed);
 }
 
 function logFields(line: string): Pick<LogAnchor, "loggedAt" | "frame" | "category" | "verbosity"> {
@@ -455,7 +534,36 @@ function logFields(line: string): Pick<LogAnchor, "loggedAt" | "frame" | "catego
 
 type LogProject = { projectName: string; projectDir: string; logsDir: string };
 
-/** A hinted or found log is used only if it really sits in the project's Saved/Logs and is a plain file. */
+/**
+ * A log's own project, read from where it really lives: `<project>/Saved/Logs/<file>`, with exactly
+ * one regular `*.uproject` in the project folder (its stem is the project name). Null when the
+ * file is not a regular file there. The active project plays no part.
+ */
+async function deriveLogProject(file: string): Promise<LogProject | null> {
+  try {
+    const realFile = await realpath(file);
+    if (!(await stat(realFile)).isFile()) return null;
+    const logsDir = path.dirname(realFile);
+    const savedDir = path.dirname(logsDir);
+    const same = (a: string, b: string): boolean =>
+      process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+    if (!same(path.basename(logsDir), "Logs") || !same(path.basename(savedDir), "Saved"))
+      return null;
+    const projectDir = path.dirname(savedDir);
+    const projects: string[] = [];
+    for (const name of await readdir(projectDir)) {
+      if (!name.toLowerCase().endsWith(".uproject")) continue;
+      if ((await stat(path.join(projectDir, name))).isFile()) projects.push(name);
+    }
+    const [only] = projects;
+    if (projects.length !== 1 || !only) return null;
+    return { projectName: only.slice(0, -".uproject".length), projectDir, logsDir };
+  } catch {
+    return null;
+  }
+}
+
+/** A log found by searching the active project's folder: its realpath must stay in that folder. */
 async function logFileOk(project: LogProject, file: string): Promise<boolean> {
   try {
     const realDir = await realpath(project.logsDir);
@@ -474,12 +582,15 @@ export async function anchorLog(
   hint?: { file: string; line: number },
 ): Promise<LogAnchor | null> {
   try {
+    if (hint && hint.line >= 1) {
+      const own = await deriveLogProject(hint.file);
+      if (own) {
+        const a = await anchorFromHit(deps, own, hint.file, hint.line, 1, null);
+        if (a) return a;
+      }
+    }
     const project = deps.unrealProject();
     if (project === null) return null;
-    if (hint && hint.line >= 1 && (await logFileOk(project, hint.file))) {
-      const a = await anchorFromHit(deps, project, hint.file, hint.line, 1, null);
-      if (a) return a;
-    }
     const first = splitLines(text).find((l) => l.trim() !== "") ?? "";
     const hit = await findLogLine(project.logsDir, project.projectName, first);
     return hit
@@ -533,7 +644,7 @@ function findMoved(lines: readonly string[], anchor: FileAnchor): number | null 
   return null;
 }
 
-type Rechecked = {
+export type Rechecked = {
   stale: StaleReason | null;
   followed?: LogAnchor;
   /** The anchor to store when anything in it changed (the input mark is never touched). */
@@ -566,12 +677,11 @@ async function recheckFile(anchor: FileAnchor, deps: AnchorDeps): Promise<Rechec
 }
 
 async function recheckLog(anchor: LogAnchor, deps: AnchorDeps): Promise<Rechecked> {
-  const project = deps.unrealProject();
-  if (project === null) return { stale: { gone: true } };
-  if (await logFileOk(project, anchor.path)) {
-    const own = await deps.readLogLine(anchor.path, anchor.line);
-    if (own !== null && linesHash([own]) === anchor.lineHash) return { stale: null };
-  }
+  // The log's own folder says which project it belongs to; "cannot tell" is not "gone".
+  const project = await deriveLogProject(anchor.path);
+  if (project === null) return { stale: null };
+  const own = await deps.readLogLine(anchor.path, anchor.line);
+  if (own !== null && linesHash([own]) === anchor.lineHash) return { stale: null };
   // Follow by the anchored line's own hash, never by the mark's text: a panel copy or a redacted
   // text differs from the file line, and a recurring warning at another time hashes differently.
   const hit = await findHashedLogLine(

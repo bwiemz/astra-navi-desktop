@@ -10,6 +10,7 @@ import {
   gitHead,
   gitLinesChanged,
   gitRepoRoot,
+  gitShowHead,
 } from "../src/core/gitReadOnly";
 
 let root = "";
@@ -93,6 +94,12 @@ describe("gitReadOnly", () => {
     ]);
     expect(await gitGrepFixed(repo, "THREE", { rev: "HEAD" })).toEqual([]);
     expect(await gitGrepFixed(repo, "THREE")).toEqual([{ file: "a.txt", line: 3 }]);
+  });
+
+  it("show head gives a file as HEAD has it, or null", async () => {
+    expect(await gitShowHead(repo, "clean.txt")).toBe("clean\n");
+    expect(await gitShowHead(repo, "untracked.txt")).toBeNull();
+    expect(await gitShowHead(plain, "a.txt")).toBeNull();
   });
 
   it("a file with an edit is uncommitted; a clean one is not", async () => {

@@ -14,7 +14,13 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
 import { readGitBranch } from "../src/core/gitBranch";
-import { gitFileUncommitted, gitGrepFixed, gitHead, gitRepoRoot } from "../src/core/gitReadOnly";
+import {
+  gitFileUncommitted,
+  gitGrepFixed,
+  gitHead,
+  gitRepoRoot,
+  gitShowHead,
+} from "../src/core/gitReadOnly";
 import {
   type AnchorDeps,
   anchorCode,
@@ -85,6 +91,7 @@ function deps(over: Partial<AnchorDeps> = {}): AnchorDeps {
       head: gitHead,
       grep: gitGrepFixed,
       uncommitted: gitFileUncommitted,
+      showHead: gitShowHead,
     },
     ...over,
   };
@@ -96,6 +103,7 @@ beforeAll(() => {
   logsDir = join(root, "Saved", "Logs");
   mkdirSync(repo);
   realRepo = realpathSync.native(repo);
+  writeFileSync(join(root, "Shooter.uproject"), "{}\n");
   mkdirSync(logsDir, { recursive: true });
   git(repo, "init", "-q", "-b", "main");
   writeFileSync(join(repo, "game.cpp"), `${SOURCE.join("\n")}\n`);
@@ -162,6 +170,7 @@ describe("anchorCode", () => {
             return gitGrepFixed(...a);
           },
           uncommitted: gitFileUncommitted,
+          showHead: gitShowHead,
         },
       });
       const text = [
@@ -372,13 +381,16 @@ describe("logs", () => {
     testLimit(30_000),
   );
 
-  it("no Unreal project gives null, even with a hint", async () => {
+  it("with no active project a hint into a derivable Saved/Logs still anchors; no hint gives null", async () => {
     const file = join(logsDir, "ide.log");
     writeFileSync(file, `${FILLER}\n${WARN}\n`);
-    expect(await anchorLog(WARN, deps({ unrealProject: () => null }))).toBeNull();
-    expect(
-      await anchorLog(WARN, deps({ unrealProject: () => null }), { file, line: 2 }),
-    ).toBeNull();
+    const none = deps({ unrealProject: () => null });
+    expect(await anchorLog(WARN, none)).toBeNull();
+    expect(await anchorLog(WARN, none, { file, line: 2 })).toMatchObject({
+      line: 2,
+      path: file,
+      category: "LogShooter",
+    });
     const a = await anchorLog(WARN, deps(), { file, line: 2 });
     expect(a).toMatchObject({ line: 2, path: file, category: "LogShooter" });
     rmSync(file);
@@ -810,6 +822,16 @@ describe("round 2: header-less non-diff text", () => {
 });
 
 describe("round 2: log follow, time base and hint confinement", () => {
+  // CI runs in UTC, where local and UTC readings coincide; a zone with an offset tells them apart.
+  const savedTz = process.env.TZ;
+  beforeAll(() => {
+    process.env.TZ = "Asia/Kolkata";
+  });
+  afterAll(() => {
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+  });
+
   const WARN = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Overlap handler missing";
   const OTHER = "[2026.12.15-17.30.00:001][  7]LogShooter: Warning: Overlap handler missing";
   const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
@@ -870,6 +892,7 @@ describe("round 2: log follow, time base and hint confinement", () => {
       );
       const local = (await anchorLog(PANEL, deps())) as LogAnchor;
       expect(local.loggedAtMs).toBe(new Date(2026, 11, 15, 16, 4, 33, 123).getTime());
+      expect(local.loggedAtMs).not.toBe(Date.UTC(2026, 11, 15, 16, 4, 33, 123));
       const hintLocal = await anchorLog(WARN, deps(), {
         file: join(logsDir, "Shooter.log"),
         line: 3,
@@ -915,6 +938,172 @@ describe("round 2: log follow, time base and hint confinement", () => {
           rmSync(fifo);
         }
       }
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 3: header-less selections", () => {
+  const add = (name: string, body: string[]): void => {
+    writeFileSync(join(repo, name), `${body.join("\n")}\n`);
+    git(repo, "add", name);
+  };
+  const drop = (name: string): void => git(repo, "rm", "-q", "-f", name);
+
+  it(
+    "a cut-off last line of YAML or `--` comments is plain text, side new",
+    async () => {
+      add("ci.yaml", [
+        "name: build",
+        "- name: checkout the sources",
+        "- name: compile the whole game",
+        "done: true",
+      ]);
+      add("q.sql", [
+        "BEGIN;",
+        "-- load every active customer",
+        "-- and their open orders",
+        "COMMIT;",
+      ]);
+      const yaml = await anchorCode("- name: checkout the sources\n- name: compile the wh", deps());
+      expect(yaml).toMatchObject({ shownPath: "ci.yaml", startLine: 2, endLine: 3, side: "new" });
+      const sql = await anchorCode("-- load every active customer\n-- and their open ord", deps());
+      expect(sql).toMatchObject({ shownPath: "q.sql", startLine: 2, endLine: 3, side: "new" });
+      drop("ci.yaml");
+      drop("q.sql");
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a header-less diff takes its new side from the working tree, not the removed lines",
+    async () => {
+      reset();
+      const text = [
+        "   int total = base + bonus;",
+        "-  int old = 1;",
+        "-  int older = 2;",
+        "+  return total * 2;",
+        " }",
+      ].join("\n");
+      const a = await anchorCode(text, deps());
+      expect(a).toMatchObject({ startLine: 4, endLine: 6, side: "new" });
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a header-less removed-only diff is anchored in HEAD by its whole old side, or not at all",
+    async () => {
+      writeFileSync(
+        join(repo, "old.cpp"),
+        "first kept line();\nlegacy cleanup routine call();\nlegacy second step();\nlast();\n",
+      );
+      git(repo, "add", "old.cpp");
+      git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "old");
+      writeFileSync(join(repo, "old.cpp"), "first kept line();\nlast();\n");
+      const a = await anchorCode("-legacy cleanup routine call();\n-legacy second step();", deps());
+      expect(a).toMatchObject({ side: "removed", shownPath: "old.cpp", startLine: 2, endLine: 3 });
+      const no = await anchorCode("-legacy cleanup routine call();\n-legacy third step();", deps());
+      expect(no).toBeNull();
+      git(repo, "rm", "-q", "-f", "old.cpp");
+      git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "drop old");
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("round 3: a log's own folder, FIFOs and indented lines", () => {
+  const WARN = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Overlap handler missing";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+  const mark = (anchor: LogAnchor | null): Mark => ({
+    label: "A",
+    route: "clipboard",
+    source: "Unreal log",
+    text: "x",
+    takenAt: 0,
+    windowRect: null,
+    textRect: null,
+    anchor,
+    stale: null,
+  });
+
+  it(
+    "an intact line is not gone when the active project is null or another project",
+    async () => {
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      const a = (await anchorLog(WARN, deps())) as LogAnchor;
+      const other = join(root, "Other");
+      mkdirSync(join(other, "Saved", "Logs"), { recursive: true });
+      const elsewhere = deps({
+        unrealProject: () => ({
+          projectName: "Other",
+          projectDir: other,
+          logsDir: join(other, "Saved", "Logs"),
+        }),
+      });
+      expect(await recheck(mark(a), deps({ unrealProject: () => null }))).toEqual({ stale: null });
+      expect(await recheck(mark(a), elsewhere)).toEqual({ stale: null });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a hint into a non-active project's Saved/Logs anchors; two .uproject files leave it unused",
+    async () => {
+      const proj = join(root, "Second");
+      const logs = join(proj, "Saved", "Logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(proj, "Second.uproject"), "{}\n");
+      const file = join(logs, "Second.log");
+      writeFileSync(file, `${FILL}\n${WARN}\n`);
+      expect(await anchorLog(WARN, deps(), { file, line: 2 })).toMatchObject({
+        line: 2,
+        path: file,
+      });
+      writeFileSync(join(proj, "Third.uproject"), "{}\n");
+      expect(await anchorLog("not a log line at all", deps(), { file, line: 2 })).toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a FIFO named like the current log does not hang the follow",
+    async () => {
+      const old = join(logsDir, "Shooter-backup-2026.12.15-16.00.00.log");
+      const newer = join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+      writeFileSync(old, `${FILL}\n${WARN}\n`);
+      const a = (await anchorLog(WARN, deps(), { file: old, line: 2 })) as LogAnchor;
+      writeFileSync(newer, `${FILL}\n${WARN}\n`);
+      writeFileSync(old, `${FILL}\n`);
+      rmSync(join(logsDir, "Shooter.log"), { force: true });
+      execFileSync("mkfifo", [join(logsDir, "Shooter.log")]);
+      try {
+        const r = await recheck(mark(a), deps());
+        expect(r.followed).toMatchObject({ path: newer, line: 2 });
+      } finally {
+        rmSync(join(logsDir, "Shooter.log"));
+        rmSync(old);
+        rmSync(newer);
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an indented continuation line hinted from the IDE is followed after rotation",
+    async () => {
+      const cont = "   LogShooter: Warning: indented detail of the overlap";
+      const file = join(logsDir, "Shooter.log");
+      writeFileSync(file, `${FILL}\n${cont}\n`);
+      const a = (await anchorLog(cont, deps(), { file, line: 2 })) as LogAnchor;
+      expect(a.category).toBe("LogShooter");
+      const backup = join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+      writeFileSync(backup, readFileSync(file));
+      writeFileSync(file, `${FILL}\n`);
+      const r = await recheck(mark(a), deps());
+      expect(r.followed).toMatchObject({ path: backup, line: 2 });
+      rmSync(backup);
     },
     testLimit(30_000),
   );
