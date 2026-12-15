@@ -1,0 +1,358 @@
+import { EventEmitter } from "node:events";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import type { spawn } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { handleRequest, type ChildModel } from "../src/core/selfRepair/codeFix/brainChild.ts";
+import {
+  BRAIN_CHILD_ENTRY,
+  managedServerBrain,
+  startChildBrain,
+} from "../src/core/selfRepair/codeFix/brainHost.ts";
+import {
+  CONTEXT_RESERVE_BYTES,
+  listFixBrainCandidates,
+  pickFixBrain,
+  type FixBrainCandidate,
+} from "../src/core/selfRepair/codeFix/brainPick.ts";
+import { REPO_ROOT } from "./helpers/moduleGraph.ts";
+
+const GIB = 1024 ** 3;
+const cand = (label: string, gib: number): FixBrainCandidate => ({
+  label,
+  path: `/m/${label}.gguf`,
+  sizeBytes: gib * GIB,
+});
+
+describe("pickFixBrain", () => {
+  it("takes the biggest that fits within free VRAM x 0.9 after overhead", () => {
+    const picked = pickFixBrain(
+      [cand("six", 6), cand("seventeen", 17), cand("twenty", 20)],
+      24 * GIB,
+    );
+    expect(picked?.label).toBe("seventeen");
+    // 17 GiB * 1.1 + 1.5 GiB reserve = 20.2 GiB <= 21.6 GiB; 20 GiB * 1.1 + 1.5 = 23.5 GiB is not.
+    expect(CONTEXT_RESERVE_BYTES).toBe(1.5 * GIB);
+  });
+
+  it("gives ties to the first in the list", () => {
+    expect(pickFixBrain([cand("a", 5), cand("b", 5)], 24 * GIB)?.label).toBe("a");
+  });
+
+  it("is null when nothing fits or VRAM is unknown", () => {
+    expect(pickFixBrain([cand("big", 20)], 8 * GIB)).toBeNull();
+    expect(pickFixBrain([cand("small", 1)], null)).toBeNull();
+    expect(pickFixBrain([], 24 * GIB)).toBeNull();
+  });
+});
+
+describe("listFixBrainCandidates", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("lists downloaded catalog brains and on-disk custom brains, never mmproj files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fixbrain-"));
+    dirs.push(dir);
+    // A sparse file: the right length for the catalog check, no real disk used.
+    const sparse = join(dir, "Qwen3.5-4B-Q4_K_M.gguf");
+    writeFileSync(sparse, "");
+    truncateSync(sparse, 2_740_937_888);
+    writeFileSync(join(dir, "Qwen3.5-9B-Q4_K_M.gguf"), "cut off download");
+    const custom = {
+      list: () => ({
+        activeCustomBrainId: null,
+        models: [
+          {
+            entry: {
+              id: "mine",
+              label: "Mine",
+              kind: "local-gguf",
+              localPath: "/c/mine.gguf",
+              sizeBytes: 7 * GIB,
+            },
+            onDisk: true,
+            missingShards: [],
+          },
+          {
+            entry: {
+              id: "gone",
+              label: "Gone",
+              kind: "local-gguf",
+              localPath: "/c/gone.gguf",
+              sizeBytes: 3 * GIB,
+            },
+            onDisk: false,
+            missingShards: ["gone.gguf"],
+          },
+          {
+            entry: {
+              id: "proj",
+              label: "Proj",
+              kind: "local-gguf",
+              localPath: "/c/x-mmproj-F16.gguf",
+              sizeBytes: GIB,
+            },
+            onDisk: true,
+            missingShards: [],
+          },
+          {
+            entry: { id: "srv", label: "Srv", kind: "enterprise-openai", sizeBytes: 0 },
+            onDisk: true,
+            missingShards: [],
+          },
+        ],
+      }),
+    } as unknown as Parameters<typeof listFixBrainCandidates>[1];
+    const found = listFixBrainCandidates(dir, custom);
+    expect(found.map((c) => c.label)).toEqual(["Small (Qwen3.5 4B)", "Mine"]);
+    expect(found[0]?.sizeBytes).toBe(2_740_937_888);
+    expect(found[1]).toEqual({ label: "Mine", path: "/c/mine.gguf", sizeBytes: 7 * GIB });
+  });
+});
+
+function fakeModel(impl?: ChildModel["complete"]): ChildModel {
+  return { complete: impl ?? (async () => '{"ok":true}') };
+}
+
+describe("handleRequest", () => {
+  it("answers with the fake model's JSON and reports errors per id", async () => {
+    const seen: unknown[] = [];
+    const model = fakeModel(async (req) => {
+      seen.push(req);
+      if (req.user === "boom") throw new Error("model fell over");
+      return '{"edits":[]}';
+    });
+    const ok = JSON.parse(
+      await handleRequest(
+        model,
+        JSON.stringify({
+          id: "1",
+          system: "s",
+          user: "u",
+          schema: { type: "object" },
+          maxTokens: 50,
+        }),
+      ),
+    ) as Record<string, unknown>;
+    expect(ok).toEqual({ id: "1", text: '{"edits":[]}' });
+    expect(seen[0]).toMatchObject({
+      system: "s",
+      user: "u",
+      maxTokens: 50,
+      schema: { type: "object" },
+    });
+    const bad = JSON.parse(
+      await handleRequest(
+        model,
+        JSON.stringify({ id: "2", system: "s", user: "boom", schema: {}, maxTokens: 5 }),
+      ),
+    ) as Record<string, unknown>;
+    expect(bad).toEqual({ id: "2", error: "model fell over" });
+    const junk = JSON.parse(await handleRequest(model, "not json")) as Record<string, unknown>;
+    expect(junk.error).toMatch(/bad request/);
+  });
+
+  it("stops generating on cancel and answers nothing for that id", async () => {
+    const controllers = new Map<string, AbortController>();
+    let sawAbort = false;
+    const model = fakeModel(
+      (req) =>
+        new Promise<string>((_resolve, reject) => {
+          req.signal.addEventListener("abort", () => {
+            sawAbort = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    );
+    const pending = handleRequest(
+      model,
+      JSON.stringify({ id: "7", system: "", user: "u", schema: {}, maxTokens: 5 }),
+      controllers,
+    );
+    expect(await handleRequest(model, JSON.stringify({ id: "7", cancel: true }), controllers)).toBe(
+      "",
+    );
+    expect(await pending).toBe("");
+    expect(sawAbort).toBe(true);
+    expect(controllers.size).toBe(0);
+  });
+
+  it("is safe to import: no model load, no stdin loop", () => {
+    expect(typeof handleRequest).toBe("function");
+  });
+});
+
+class FakeChild extends EventEmitter {
+  stdin = new PassThrough();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  killed: string[] = [];
+  autoExit = true;
+  kill(signal: string): boolean {
+    this.killed.push(signal);
+    if (this.autoExit || signal === "SIGKILL")
+      queueMicrotask(() => this.emit("exit", null, signal));
+    return true;
+  }
+}
+
+function startWith(child: FakeChild) {
+  const calls: unknown[][] = [];
+  const spawnImpl = ((...args: unknown[]) => {
+    calls.push(args);
+    return child;
+  }) as unknown as typeof spawn;
+  const lines: Record<string, unknown>[] = [];
+  let buf = "";
+  child.stdin.on("data", (d: Buffer) => {
+    buf += d.toString();
+    let i: number;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      lines.push(JSON.parse(buf.slice(0, i)) as Record<string, unknown>);
+      buf = buf.slice(i + 1);
+    }
+  });
+  const brain = startChildBrain({
+    nodeBinary: "/usr/bin/node",
+    checkoutRoot: "/repo",
+    candidate: cand("m", 5),
+    spawnImpl,
+  });
+  return { brain, calls, lines };
+}
+const tick = () => new Promise((r) => setTimeout(r, 5));
+const req = (signal = new AbortController().signal) => ({
+  system: "s",
+  user: "u",
+  schema: { type: "object" },
+  maxTokens: 9,
+  signal,
+});
+
+describe("startChildBrain", () => {
+  it("round-trips a request with a fake child process and kills it on stop", async () => {
+    const child = new FakeChild();
+    const { brain: p, calls, lines } = startWith(child);
+    const brain = await p;
+    expect(calls[0]?.[0]).toBe("/usr/bin/node");
+    expect(calls[0]?.[1]).toEqual([BRAIN_CHILD_ENTRY, "/m/m.gguf"]);
+    expect(calls[0]?.[2]).toMatchObject({ cwd: "/repo" });
+    expect(brain.label).toBe("m");
+    const answer = brain.ask(req());
+    await tick();
+    expect(lines[0]).toMatchObject({
+      system: "s",
+      user: "u",
+      maxTokens: 9,
+      schema: { type: "object" },
+    });
+    child.stdout.write("garbage line\n");
+    child.stdout.write(`${JSON.stringify({ id: "nope", text: "x" })}\n`);
+    child.stdout.write(`${JSON.stringify({ id: lines[0]?.id, text: '{"a":1}' })}\n`);
+    expect(await answer).toBe('{"a":1}');
+    await brain.stop();
+    expect(child.killed).toEqual(["SIGTERM"]);
+    await expect(brain.ask(req())).rejects.toThrow(/stopped|exited/);
+  });
+
+  it("sends cancel on abort and rejects with an AbortError at once", async () => {
+    const child = new FakeChild();
+    const { brain: p, lines } = startWith(child);
+    const brain = await p;
+    const ac = new AbortController();
+    const answer = brain.ask(req(ac.signal));
+    await tick();
+    ac.abort();
+    await expect(answer).rejects.toMatchObject({ name: "AbortError" });
+    await tick();
+    expect(lines[1]).toEqual({ id: lines[0]?.id, cancel: true });
+    await brain.stop();
+  });
+
+  it("rejects every pending and later request when the child dies, with its stderr tail", async () => {
+    const child = new FakeChild();
+    const { brain: p } = startWith(child);
+    const brain = await p;
+    const a = brain.ask(req());
+    const b = brain.ask(req());
+    child.stderr.write("CUDA out of memory\n");
+    await tick();
+    child.emit("exit", 1, null);
+    await expect(a).rejects.toThrow(/CUDA out of memory/);
+    await expect(b).rejects.toThrow(/exited/);
+    await expect(brain.ask(req())).rejects.toThrow(/exited/);
+  });
+
+  it("rejects a request whose reply line is over the cap", async () => {
+    const child = new FakeChild();
+    const { brain: p } = startWith(child);
+    const brain = await p;
+    const a = brain.ask(req());
+    child.stdout.write("x".repeat(1024 * 1024 + 10));
+    await expect(a).rejects.toThrow(/too large/);
+    await brain.stop();
+  });
+
+  it("kills with SIGKILL after 3 s when SIGTERM is ignored", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new FakeChild();
+      child.autoExit = false;
+      const { brain: p } = startWith(child);
+      const brain = await p;
+      const stopped = brain.stop();
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(child.killed).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(2);
+      await stopped;
+      expect(child.killed).toEqual(["SIGTERM", "SIGKILL"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("names a child entry that exists, and brainHost spawns that same constant", () => {
+    expect(existsSync(join(REPO_ROOT, BRAIN_CHILD_ENTRY))).toBe(true);
+    const host = readFileSync(join(REPO_ROOT, "src/core/selfRepair/codeFix/brainHost.ts"), "utf8");
+    expect(host).toMatch(/\[BRAIN_CHILD_ENTRY,/);
+  });
+});
+
+describe("managedServerBrain", () => {
+  it("passes the schema as responseSchema", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const brain = managedServerBrain(
+      {
+        complete: async (r) => {
+          seen.push(r as unknown as Record<string, unknown>);
+          return { text: '{"k":1}' };
+        },
+      },
+      "managed",
+    );
+    const schema = { type: "object" };
+    expect(await brain.ask({ ...req(), schema })).toBe('{"k":1}');
+    expect(seen[0]).toMatchObject({ responseSchema: schema, maxTokens: 9, systemPrompt: "s" });
+    expect(brain.label).toBe("managed");
+    await expect(brain.stop()).resolves.toBeUndefined();
+  });
+
+  it("rejects at once when the signal aborts", async () => {
+    const brain = managedServerBrain({ complete: () => new Promise(() => undefined) }, "managed");
+    const ac = new AbortController();
+    const p = brain.ask(req(ac.signal));
+    ac.abort();
+    await expect(p).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
