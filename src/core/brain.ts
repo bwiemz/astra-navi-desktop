@@ -5393,6 +5393,12 @@ export class Brain {
           event: true,
           correction: true,
           wrapUp: true,
+          // A folded keep correction keeps its standing: the same "Saved to your notes" said
+          // again in the wrap-up, which has no tools, then gets the notice. Not from
+          // `message.keep`: a second go that did call remember may say so truly here.
+          ...(followUps.some((followUp) => followUp.correction?.keep === true)
+            ? { keep: true }
+            : {}),
           ...keptForFollowUp(message),
         });
       }
