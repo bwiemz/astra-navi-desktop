@@ -1297,6 +1297,7 @@ describe("what a run did not measure (R30)", () => {
     samples: [{}],
     plants: [{ key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] }],
     stale: null,
+    staleFailed: null,
     loops: [{ index: 3 }, { index: 4 }],
   });
   const stale = (over: { correctionLoop: number | null; sameDaemon: boolean }) => ({
@@ -1344,6 +1345,24 @@ describe("what a run did not measure (R30)", () => {
           /^The plant "test-map" told remember to replace m-9: .* read as lost/,
         ),
         expect.stringMatching(advisory),
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "names a stale check that could not be asked, with why (R45)",
+    () => {
+      expect(
+        notPassed({
+          ...measured(),
+          staleFailed:
+            'the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike?".',
+        }),
+      ).toEqual([
+        'The stale check could not be asked: the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike?"; her notes for it were not read.',
+      ]);
+      expect(notPassed({ ...measured(), staleFailed: "her daemon closed" })).toEqual([
+        "The stale check could not be asked: her daemon closed; her notes for it were not read.",
       ]);
     },
     testLimit(5_000), // pure

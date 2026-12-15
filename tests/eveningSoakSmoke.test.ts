@@ -78,6 +78,7 @@ const REPORT_FIELDS: Record<keyof SoakReport, true> = {
   latency: true,
   samples: true,
   stale: true,
+  staleFailed: true,
   kills: true,
   pauses: true,
   handReview: true,
@@ -1078,6 +1079,78 @@ describe("the evening soak's loop (CI smoke)", () => {
     // About 1 s alone: two daemon starts, three plants, the correction, two loops' steps, twelve
     // turns and the check. Daemon starts slow down many times on a loaded machine.
     testLimit(45_000),
+  );
+
+  it(
+    "goes on to the end checks when the stale check is given up at its limit, keeping the run's own end (R45)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      const asked = deferred<true>();
+      // Read when her check's turn is ended: whether the end checks had read her daemon by then.
+      // (A cut that stopped her would race them, and they win it here, so this alone cannot tell.)
+      let readBeforeHerStop: boolean | null = null;
+      const run = runSoak(
+        args,
+        deps({
+          now: clock.now,
+          until: clock.until,
+          stopRequested: () => existsSync(join(args.out, "loop-0.jsonl")),
+        }),
+        () => ({
+          ...rigOptions(),
+          scriptedModel: (made: EveningLedger): ScriptedModel => {
+            const own = scriptedModel(made);
+            return {
+              queue: own.queue,
+              fetchImpl: (input, init) => {
+                const checking = made.events.some(
+                  (e) => e.type === "step" && e.stepId === "probe:stale-check",
+                );
+                if (!checking) return own.fetchImpl(input, init);
+                asked.resolve(true);
+                // Her model never answers the check; only the turn's own abort ends this.
+                return new Promise<Response>((_, reject) => {
+                  init?.signal?.addEventListener("abort", () => {
+                    const types = soakLogTypes(args.out);
+                    readBeforeHerStop ??=
+                      types.lastIndexOf("code-fix") > types.indexOf("stale-check-failed");
+                    reject(new Error("aborted"));
+                  });
+                });
+              },
+            };
+          },
+        }),
+        [SMOKE],
+        FACTS,
+      );
+      await asked.promise;
+      clock.advance(TURN_LIMIT_MS);
+      const report = await run;
+      // The stop file ended the run, not the check: no cut, no error.
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(report.stale).toBeNull();
+      expect(report.staleFailed).toMatch(
+        /^the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike\?"/,
+      );
+      // The end checks still read her daemon, after the check was given up.
+      const types = soakLogTypes(out);
+      expect(types.indexOf("stale-check-failed")).toBeGreaterThan(-1);
+      expect(types.lastIndexOf("code-fix")).toBeGreaterThan(types.indexOf("stale-check-failed"));
+      expect(report.codeFix).toEqual({ eligible: false, applied: 0, appliedIds: [] });
+      expect(report.repairJobsRunningAtEnd).toBe(0);
+      // Her check's turn was still open when they read her daemon: only the run's stop ended it.
+      expect(readBeforeHerStop).toBe(true);
+      expect(report.notPassed).toContainEqual(
+        expect.stringMatching(
+          /^The stale check could not be asked: the stale check did not finish within 5 minutes; .*; her notes for it were not read\.$/,
+        ),
+      );
+    },
+    // About 1 s alone: one daemon, two plants, one step and the check cut by the clock.
+    testLimit(30_000),
   );
 
   it(

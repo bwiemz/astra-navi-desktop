@@ -61,6 +61,11 @@ export interface SoakReport {
    */
   stale: StaleCheck | null;
   /**
+   * Why the stale check could not be asked: it failed, or was given up at its limit (R45). Null
+   * when it was asked, or when no daemon was up at the end to ask.
+   */
+  staleFailed: string | null;
+  /**
    * `pid` is null when no llama-server of this run's own was found to kill. `goneMs`: from the
    * kill until its /proc entry went (reaped, so her backend has seen it exit); null when nothing
    * was killed or it was still there after 30 s. `failedTurns`: the chat turns after the kill
@@ -142,6 +147,7 @@ export function notPassed(
     | "unhandledRejections"
     | "plants"
     | "stale"
+    | "staleFailed"
   > & { samples: readonly unknown[]; loops: readonly { index: number }[] },
 ): string[] {
   const items: string[] = [];
@@ -192,6 +198,11 @@ export function notPassed(
   if (correctionLoop !== null && correctionLoop === report.loops.at(-1)?.index) {
     items.push(
       `The stale correction was said in the last loop played (loop ${correctionLoop}): her answer may come from the chat, as a restarted daemon reloads its last 60 saved items, so "answer", "saysGreen" and "blueAsCurrent" are advisory; her notes ("v1Current", "v2Current", "replacesV1") are the measure.`,
+    );
+  }
+  if (report.staleFailed !== null) {
+    items.push(
+      `The stale check could not be asked: ${report.staleFailed.replace(/\.$/, "")}; her notes for it were not read.`,
     );
   }
   return items;

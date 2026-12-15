@@ -207,6 +207,7 @@ export async function runSoak(
   let plants: PlantResult[] = [];
   let correction = null as StaleCorrection | null;
   let stale = null as StaleCheck | null;
+  let staleFailed = null as string | null;
   let codeFix: SoakReport["codeFix"] = { eligible: null, applied: null, appliedIds: [] };
   let runningAtEnd = null as number | null;
   let firstRig = null as RecipeFacts | null;
@@ -412,6 +413,42 @@ export async function runSoak(
     return { running: started, scripted: base.scriptedModel !== undefined };
   }
 
+  /**
+   * The stale check, past the run's end: only its own limit cuts it. One that fails, or is given
+   * up at that limit, is recorded in `staleFailed` and the run goes on to the end checks with its
+   * own end reason (R45): the cut leaves her daemon up for them, and the run stops it after. A stop
+   * from outside, or a write the sandbox refused (R32), still ends the run as before.
+   */
+  async function askStale(running: EveningRig): Promise<StaleCheck | null> {
+    try {
+      const check = await withinLimit(
+        deps,
+        whyEnd,
+        {
+          name: "the stale check",
+          limitMs: TURN_LIMIT_MS,
+          watchEnd: false,
+          waitingOn: () => waitingOn(rig),
+        },
+        () => Promise.resolve(),
+        () => checkStale(running.daemon, running, correction),
+      );
+      sequence.push(`check: ${STALE_SEED.query}`);
+      await log("stale-check", {
+        correctionLoop: check.correctionLoop,
+        sameDaemon: check.sameDaemon,
+      });
+      return check;
+    } catch (error) {
+      const ownCut = error instanceof StepCut && error.by === "step-timeout";
+      const stop = stoppedNow || (error instanceof RunStop && !ownCut);
+      if (stop || readOnlyPath(error) !== null) throw error;
+      staleFailed = error instanceof Error ? error.message : String(error);
+      await log("stale-check-failed", { message: staleFailed });
+      return null;
+    }
+  }
+
   /** What the first daemon says of itself, for the recipe. */
   function describeFirst(daemon: AstraDaemon, scripted: boolean): void {
     const config = daemon.getConfigStore().value;
@@ -566,15 +603,7 @@ export async function runSoak(
     if (running) {
       // Asked in the daemon up at the end, whichever heard the correction (R43): no new daemon,
       // which would read the chat back anyway. Before the end checks, so they cover its turn.
-      const check = await limited("the stale check", TURN_LIMIT_MS, false, () =>
-        checkStale(running.daemon, running, correction),
-      );
-      stale = check;
-      sequence.push(`check: ${STALE_SEED.query}`);
-      await log("stale-check", {
-        correctionLoop: check.correctionLoop,
-        sameDaemon: check.sameDaemon,
-      });
+      stale = await askStale(running);
       await limited("the end checks", TURN_LIMIT_MS, false, async () => {
         await guardCodeFixes(running.daemon);
         runningAtEnd = runningOf(await running.daemon.invokeRpc("repair.list"));
@@ -637,6 +666,7 @@ export async function runSoak(
       ...readPlayed(played),
       samples,
       stale,
+      staleFailed,
       kills,
       pauses,
       codeFix,
