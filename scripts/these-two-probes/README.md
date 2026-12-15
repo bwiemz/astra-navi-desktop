@@ -13,6 +13,10 @@ test desktop (`scripts/test-desktop.sh`), never on the real one.
 - `run.sh`, `one.sh`, `one_page.sh` (`PAGE=` picks the fixture), `phase2b.sh`: the runs, with the switch on at the
   start or turned on later.
 - `cost.sh`: memory and processor time of each program idle with the switch off, then on.
+- `busy.sh`: the same while busy (`bigdiff_busy.html` scrolls and types every 50 ms; Konsole prints without pause),
+  also with `listen.py` (a selection and focus listener) running; the nested KWin and registry measured alone.
+- `focus.sh` with `focus_probe.py`: KWin raises KWrite, Firefox, meld and Konsole in turn while the probe prints
+  each program's ACTIVE frame and the focus events.
 - `diff.html` (selects the diff rows on load), `diff_late.html` (the same after 33 s), `bigdiff.html` (4,000 rows),
   `diff.txt`, `a.txt`, `b.txt`: fixtures.
 - `user.js`: Firefox profile preferences that block the network for the throwaway profile.

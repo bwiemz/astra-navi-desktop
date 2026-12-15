@@ -81,6 +81,27 @@ change; Firefox on a 4,000-line diff page 1,298 → 1,332 MB and 0.02 → 0.07 p
 and 0.26 s while a capture walked the whole page once. **Not measured yet:** the cost while he types or scrolls, and
 plasmashell's and KWin's share. Task 1 of the plan measures both before the setting's text is written (§6).
 
+**Measured for the plan (Task 1, test desktop, 2026-12-15).** Busy: the Firefox page scrolls and types into a box
+every 50 ms; Konsole prints without pause. Each row is 20 s; programs with their children; the nested KWin and the
+accessibility registry alone.
+
+| Busy, 20 s               | Switch off       | Switch on        | On, with a selection and focus listener |
+| ------------------------ | ---------------- | ---------------- | --------------------------------------- |
+| Firefox (4,000-row diff) | 1,321 MB, 0.44 s | 1,356 MB, 0.51 s | 1,375 MB, 0.50 s                        |
+| Konsole                  | 97 MB, 0.36 s    | 100 MB, 0.36 s   | 100 MB, 0.37 s                          |
+| KWin (nested)            | 512 MB, 0.23 s   | 512 MB, 0.24 s   | 512 MB, 0.23 s                          |
+| AT-SPI registry          | 6 MB, 0.00 s     | 6 MB, 0.00 s     | 6 MB, 0.00 s                            |
+| The listener itself      |                  |                  | 34 MB, 0.00 s                           |
+
+- With the switch on, Firefox holds about 35 MB more (about 55 MB with a listener) and the processor time doesn't
+  change measurably; Konsole about 3 MB; KWin and the registry nothing. An earlier run of the same script gave Firefox
+  0.69 → 0.67 s, so 0.1 s per 20 s is within noise.
+- plasmashell doesn't run in the test desktop, so its share is not measured; measuring it needs his real session.
+- **Finding the focused program:** the frame whose state is ACTIVE follows KWin's activation in KWrite, Konsole,
+  Firefox and meld, read once at the press with no listener; focus events arrive too. The plan uses the active frame.
+- **Klipper is not in the test desktop** (Plasma 6 runs it inside plasmashell): Task 14 uses a stand-in
+  `org.kde.klipper` service.
+
 Klipper answers `org.kde.klipper.klipper.getClipboardContents` over D-Bus without focus (no content was read).
 `readClipboard` (`src/core/desktop.ts`) already prefers it.
 
