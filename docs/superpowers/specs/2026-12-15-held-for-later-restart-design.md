@@ -148,8 +148,9 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
     keys: string[],                       // its told-ledger keys
     from: "digest" | "held",              // which hold it was in
     heldFor?: "dnd" | "game" | "threshold" // for "held": why Initiative held it
-  }],
-  leftOut: number }                       // dropped at a restore and not yet told (§5)
+  }] }
+  // With no items, baseline, returnFrom and lineages are saved empty, so state changes with
+  // nothing held write nothing.
 ```
 
 - **What is not saved:**
@@ -165,8 +166,17 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   the arbiter lets the item go (as `forgetLetGoDigestKeys` does now).
 - At a flush, the told summary carries the union of the flushed items' marks.
 - This is exact for every item. Today an item let go by overflow still marks the summary;
-  afterwards it no longer does. That is the only behaviour change while she runs, and it never
-  makes a told summary cleaner than its own items.
+  afterwards it no longer does. It never makes a told summary cleaner than its own items.
+- **Items with no record count as outside text.** Three producers put items in the digest
+  directly, without Initiative, so no record describes them:
+  - the build watch's quiet lines (`holdInDigest`);
+  - the agenda watch's heads-ups (`route`);
+  - the sound classifier's labels.
+
+  Their marks were never recorded. The agenda's heads-up is outside text when the calendar is not
+  his (`agendaWatch.ts:244`), and today a flush carrying one is told unmarked. That is a gap this
+  closes, while she runs and after a restore alike. It is the second change while she runs, and
+  it only ever marks more.
 
 ### 3. When it is written, and when an item leaves it
 
@@ -291,10 +301,17 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   phone's "what did I miss". They tell what is held, restored or not, as they do now. They are
   his own act, not a guess that he is back. `release()` still holds everything in a game
   (`quiet()`).
-- **Dropped items are not silent.** Items dropped as too old or as digest overflow at a restore are
-  logged with their count and kept as `leftOut` in the document until told. The next told summary
-  gets one last line: "N older updates were left out." (my call). The count then clears, so a
-  second restart before the return still tells it once.
+- **Dropped items are not silent.**
+  - Items dropped at a restore as too old, or as digest overflow, are logged by count.
+  - They become one more restored digest item, pushed last: "N older updates were left out."
+    (or "1 older update was left out."). Its id is `held-for-later:left-out`. It is not outside
+    text, and it has no keys.
+  - It is told with the next return's digest, as one more line, and it leaves the document like
+    any item.
+  - A second restart before the return adds that restart's count to the restored line, so there
+    is still one line, told once.
+  - (Settled while planning: this replaces a `leftOut` field appended to "the next summary". A
+    field had no summary to ride on when every restored item was dropped.)
 
 ### 6. Locked data, and a document that will not open
 
@@ -383,6 +400,12 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - a lock push, a lock probe answer and a `"screen-lock"` idle reading each give
     `lockKnown: true`; a `"desktop"` idle reading alone does not;
   - `GameWatch.answered()` is false before the first look and after a look whose detector threw.
+- **The group's lock test (5f0faf, after the fold-in):** an unknown lock state keeps restored
+  items waiting, and a lock or unlock push frees them. The bus's idle probe answers `"desktop"`,
+  and there is no lock probe. Then:
+  - idle observations for well past 15 s tell nothing;
+  - a `setScreenLocked(true)` push reads away;
+  - a `setScreenLocked(false)` push gives a known idle, which tells 15 s later.
 - **The group's test for (a):** with a slow or failing game detector at start, a restored
   `gaming` return waits. A bus with a detector that throws, then one that hangs, observes idle at
   the desk for well past 15 s, and nothing is told. Once the detector answers "no game", the flush
@@ -431,6 +454,18 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
     tests. The document stays out of the support bundle and `memory.export` (§6a, §8).
   - **(c)** It is never plainer than her conversation history, and the daemon cannot run
     without a store (§1).
+
+## Known limits (also for the PR body)
+
+- **Where she cannot read the lock herself, restored items wait for the desktop's next lock
+  report.** That covers X11 with xprintidle, macOS, and an embedded daemon on Windows before its
+  first lock event. The items are nothing lost; they wait for his next unlock, or on Windows for
+  the app's start reading. KDE and GNOME on Wayland read the lock from the start. Accepted by
+  5f0faf: never telling in the middle of a game is worth the wait.
+- **His own asks are not gated** (§5a).
+- **A restored build failure loses its error card** (Q4).
+- **The told ledger cannot see items without keys** (§4). Their double-telling window is one
+  sealed write.
 
 ## Open questions as posted (settled: my calls, unchallenged in the window)
 
