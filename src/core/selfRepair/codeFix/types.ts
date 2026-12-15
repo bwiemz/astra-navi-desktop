@@ -55,3 +55,48 @@ export type ReadyFix = {
   swallowsError: boolean;
   files: string[];
 };
+
+export type CodeFixState =
+  | "queued"
+  | "working"
+  | "ready"
+  | "applied"
+  | "declined"
+  | "gave_up"
+  | "cancelled";
+
+export type CodeFixTry = {
+  n: number;
+  brain: string;
+  startedAt: number;
+  /** Null while the try runs, and for a try cut off by a restart (no end record exists). */
+  endedAt: number | null;
+  /** Null only while the try is live in this process. */
+  result: "failed" | "passed" | "interrupted" | null;
+  stage: TryStage | null;
+  summary: string | null;
+};
+
+/** The folded view of one code-fix job, as the service and the card read it. */
+export type CodeFixJob = {
+  id: string;
+  fault: CodeFault;
+  /** `fault.base` until a re-make moves it. */
+  base: BaseStamp;
+  state: CodeFixState;
+  tries: CodeFixTry[];
+  /** How many later faults of the same kind joined this job; the first fault is not counted. */
+  joined: number;
+  ready: ReadyFix | null;
+  applied: { commit: string; branch: string; detachedHead: boolean } | null;
+  undone: { commit: string } | null;
+  told: boolean;
+  detail: string | null;
+  createdAt: number;
+  endedAt: number | null;
+  /**
+   * Index into `tries` where the count for the try limit starts: a "Try again" starts it afresh.
+   * 0 until then.
+   */
+  countFrom: number;
+};
