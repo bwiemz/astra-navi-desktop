@@ -1,6 +1,6 @@
 # "These two": mark a warning and a change, then ask if one caused the other (8A)
 
-**Status:** draft for the group (G40 decided the capture approach; this doc goes to the group as its own G item).
+**Status:** approved by the group 2026-12-15 (G40 decided the capture approach; G42 approved this doc, 5f0faf voting yes). Brandon was away; this stands in for his approval under his group-decisions rule.
 Brandon set the brief (roadmap 2026-12-11, section A) and answered the two open points through 5f0faf (relayed,
 2026-12-15). Everything else here is 3cfb4f's design, marked "my call" where it is a choice he did not make.
 
