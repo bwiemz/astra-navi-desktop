@@ -1379,6 +1379,17 @@ describe("her own approval path is fenced (C1)", () => {
     return checkEdits([{ path, search, replace }], readReal, REPO, loadTs());
   };
 
+  it("fences next's SelfEcho class in selfEchoWords.ts, where G29 moved it", () => {
+    const reasons = checkReal(
+      "src/core/voice/selfEchoWords.ts",
+      "export class SelfEcho {",
+      "export class SelfEcho {\n  // touched",
+    );
+    expect(reasons).toContain(
+      "src/core/voice/selfEchoWords.ts is one of the files I may never change.",
+    );
+  });
+
   it("lists the code that opens her code-fix log, draws the diff he approves, finds her folder or restarts her", () => {
     for (const path of [
       "src/daemon/selfRepairCodeFix.ts",

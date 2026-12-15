@@ -55,6 +55,8 @@ export const FENCES: {
     "src/core/requestWords.ts",
     // Outside text stays tainted.
     "src/core/voice/selfEcho.ts",
+    // G29 moved next's SelfEcho class here; it decides which heard words are her own.
+    "src/core/voice/selfEchoWords.ts",
     "src/core/contextPulseTaint.ts",
     // Who may talk to her.
     "src/daemon/ipcServer.ts",
