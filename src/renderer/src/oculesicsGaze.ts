@@ -160,6 +160,9 @@ export class OculesicsGazeController {
   private glanceRemainingSec = 0;
   private thinkingSideSign: 1 | -1 = 1;
 
+  // Another gaze holds her eyes (the stage's layered gaze): no aim of her own while set
+  private gazeHeld = false;
+
   // 3-tier critically damped gaze springs (eyes fastest -> head -> spine)
   private eyeYaw: Spring1D = { value: 0, velocity: 0 };
   private eyePitch: Spring1D = { value: 0, velocity: 0 };
@@ -225,6 +228,19 @@ export class OculesicsGazeController {
       this.viewerX = 0;
       this.viewerY = 0;
     }
+  }
+
+  /**
+   * Another gaze holds her eyes (the stage's layered gaze: her reaching hand, him while he speaks
+   * or types, a work look). While held she adds no aim of her own: no thinking aversion,
+   * rhetorical side-glance, viewer anchor or shared-attention glance (one that comes meanwhile
+   * runs out unseen). Blinks, micro-saccades, nods and the brow cue go on, and asleep is unchanged.
+   */
+  setGazeHeld(held: boolean): void {
+    const next = Boolean(held);
+    if (next === this.gazeHeld) return;
+    this.gazeHeld = next;
+    this.wakeFromIdleSettle();
   }
 
   /** Updates the normalized viewer head anchor (`[-1, 1]^2`) from webcam tracking or resets to neutral. */
@@ -361,7 +377,7 @@ export class OculesicsGazeController {
         goalPitchDeg = 8.2;
         activeTarget = "none";
       }
-    } else if (activeTarget !== "viewer" && this.glanceSignal) {
+    } else if (activeTarget !== "viewer" && this.glanceSignal && !this.gazeHeld) {
       // Physical glance toward active window, text caret, or failing build terminal
       const gain = activeTarget === "failing_terminal" ? 26 : activeTarget === "text_caret" ? 20 : 22;
       goalYawDeg = this.glanceSignal.dx * gain;
@@ -391,6 +407,14 @@ export class OculesicsGazeController {
       // Idle state: return gently toward neutral viewer anchor so springs settle cleanly to 0 Hz
       goalYawDeg = this.viewerX * 10;
       goalPitchDeg = this.viewerY * 6;
+    }
+
+    // Another gaze holds her eyes: none of the aims above, only what follows
+    if (this.gazeHeld && this.state !== "asleep") {
+      goalYawDeg = 0;
+      goalPitchDeg = 0;
+      mutualGazeLock = false;
+      activeTarget = "none";
     }
 
     // Decay listening micro-nod goal back to 0 cleanly
