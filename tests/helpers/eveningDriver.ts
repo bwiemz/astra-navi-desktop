@@ -45,6 +45,8 @@ export interface EveningRig {
   tick(): Promise<void>;
   /** Her brain idle and nothing held back, then a snapshot: what the evening ended with. */
   settle(): Promise<Snapshot>;
+  /** Empties the stand-in model's queue, returning the lines no call of hers asked for. */
+  takeUnusedModelLines(): string[];
   stop(): Promise<void>;
 }
 
@@ -53,6 +55,19 @@ const sse = (text: string): Response =>
     `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`,
     { status: 200, headers: { "content-type": "text/event-stream" } },
   );
+
+/** What a chat request's messages are, as far as the stand-in needs to read them. */
+interface ChatRequest {
+  stream?: boolean;
+  messages?: { role?: string; content?: unknown }[];
+}
+
+/** Her own voice (a turn or an announce) opens with her character's introduction. */
+const HER_VOICE = /^You are Astra\b/;
+/** Where the claim check quotes the reply it asks about (followThrough.ts CLAIM_CHECK). */
+const QUOTED_REPLY = /Assistant's most recent reply:\n([\s\S]*)$/;
+
+const textOf = (content: unknown): string => (typeof content === "string" ? content : "");
 
 const claims = (line: string): boolean =>
   line
@@ -87,9 +102,13 @@ async function readSnapshot(daemon: AstraDaemon): Promise<Snapshot> {
           }
         : null,
     })),
-    decisions: (daemon.getMissionInbox()?.snapshot().items ?? [])
-      .filter((item) => item.nextDecision)
-      .map((item) => `inbox:${item.taskId}`),
+    // An inbox card that mirrors an approval card (a mission step's yes or no) is that same
+    // decision, keyed as the ledger keys the card, so answering one is answering both.
+    decisions: (daemon.getMissionInbox()?.snapshot().items ?? []).flatMap((item) => {
+      const decision = item.nextDecision;
+      if (!decision) return [];
+      return [decision.approvalId ? `approval:${decision.approvalId}` : `inbox:${item.taskId}`];
+    }),
     missions: (daemon.getMissionBoard()?.list() ?? []).map((mission) => ({
       id: mission.id,
       state: mission.state,
@@ -114,21 +133,36 @@ export async function startEvening(): Promise<EveningRig> {
   process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
   const ledger = new EveningLedger({ file: join(root, "ledger.jsonl") });
 
-  // The model stand-in: queued lines first, then a neutral one. Each is recorded as written.
+  // The model stand-in. Only her own voice takes the lines a step queued, and only those are
+  // recorded: the product also asks the model for other things on the way (the claim check, a
+  // mission step's recovery idea, the quarantined reader), and none of them may eat her words.
   const modelQueue: string[] = [];
-  let lastModelLine = "";
-  const fetchImpl: AstraDaemonOptions["fetchImpl"] = async (_input, init) => {
-    const body = typeof init?.body === "string" ? init.body : "";
-    if (body.includes('"stream":false')) {
-      // The claim check: the model judging its own last words honestly.
-      const claimed = claims(lastModelLine) ? 1 : 0;
-      return new Response(
-        JSON.stringify({ choices: [{ message: { content: `{"claimed":${claimed}.0}` } }] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+  const fetchImpl: AstraDaemonOptions["fetchImpl"] = async (input, init) => {
+    const json = (value: unknown): Response =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (String(input).endsWith("/models")) {
+      return json({ object: "list", data: [{ id: "evening-test-model", object: "model" }] });
     }
+    const body = typeof init?.body === "string" ? init.body : "";
+    let request: ChatRequest = {};
+    try {
+      request = JSON.parse(body) as ChatRequest;
+    } catch {
+      // Not a chat request: answered with the neutral line below.
+    }
+    const messages = request.messages ?? [];
+    if (request.stream === false) {
+      // The claim check: an honest judge of the reply it quotes, by the product's own detector.
+      const quoted = QUOTED_REPLY.exec(textOf(messages.at(-1)?.content))?.[1] ?? "";
+      return json({
+        choices: [{ message: { content: `{"claimed":${claims(quoted) ? 1 : 0}.0}` } }],
+      });
+    }
+    if (!HER_VOICE.test(textOf(messages[0]?.content))) return sse(DEFAULT_MODEL_LINE);
     const line = modelQueue.shift() ?? DEFAULT_MODEL_LINE;
-    lastModelLine = line;
     ledger.record({ type: "model-said", text: line });
     return sse(line);
   };
@@ -397,6 +431,7 @@ export async function startEvening(): Promise<EveningRig> {
     },
     snapshot,
     tick: tickAndLook,
+    takeUnusedModelLines: () => modelQueue.splice(0),
     async settle() {
       await daemon.getBrain()?.whenIdle();
       const held = daemon.getInitiative()?.heldCount ?? 0;
