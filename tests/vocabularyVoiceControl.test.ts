@@ -188,6 +188,8 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
     opened,
     clock,
     timers,
+    /** Her fast memory: which timer a bare "make that fifteen" would change. */
+    followUps,
     /** The listener hears his speech begin, as it does before each utterance. */
     speechStarts: () => listener.options.onSpeechStart?.(),
     /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
@@ -587,7 +589,12 @@ const MASK_CASES: MaskCase[] = [
     rig: () => ({ timers: true }),
     before: async (v) => {
       v.say("set a 10 minute timer for pasta", -10_000);
-      await vi.waitFor(() => expect(v.timers?.listActive()).toHaveLength(1));
+      // The memory learns the timer after it is set (its outcome comes back first): until then
+      // "make that fifteen" is no command, and a slow machine can say it in between.
+      await vi.waitFor(() =>
+        expect(v.followUps?.read("make that fifteen", v.timers ?? null)).not.toBeNull(),
+      );
+      expect(v.timers?.listActive()).toHaveLength(1);
     },
     acted: (v) => {
       answeredHere(v, "make that fifteen");
