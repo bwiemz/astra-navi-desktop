@@ -274,7 +274,14 @@ describe("Settings: voice, senses and search keys", () => {
   });
 
   it("has 'Full frame rate on any refresh rate' off by default, right after Low-power 3D stage", async () => {
-    const settings = await open();
+    let stageTold = 0;
+    const settings = await open({
+      deps: () => ({
+        applyStageOptions: () => {
+          stageTold += 1;
+        },
+      }),
+    });
     const box = settings.input("stageFullFrameRate");
     expect(settings.isShown(box)).toBe(true);
     const row = box.closest("label");
@@ -288,6 +295,7 @@ describe("Settings: voice, senses and search keys", () => {
     await settings.settle();
     expect(settings.calls("settings:save").at(-1)?.args[0]).toEqual({ stageFullFrameRate: true });
     expect((await settings.savedConfig())["stageFullFrameRate"]).toBe(true);
+    expect(stageTold).toBe(1);
 
     // Low power on keeps the choice: the box stays enabled and checked.
     settings.click("lowPowerStage");

@@ -1486,6 +1486,9 @@ export class StrictFrameRateLimiter {
    * from now instead, so missed frames are skipped rather than drawn in a burst.
    */
   private shouldRenderAverage(nowMs: number, intervalMs: number): boolean {
+    // One frame per timestamp: after a late frame the next due time can sit within the slack of
+    // now, and a timestamp that went backwards must wait, as strict pacing makes it.
+    if (this.lastRenderedAtMs !== null && nowMs <= this.lastRenderedAtMs) return false;
     const dueMs = this.averageDueMs(intervalMs);
     if (nowMs < dueMs - AVERAGE_PACING_SLACK_MS) {
       this.nextDueMs = dueMs;

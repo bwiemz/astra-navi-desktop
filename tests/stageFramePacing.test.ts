@@ -153,6 +153,17 @@ describe("average pacing reaches the target on any refresh rate", () => {
     expect(lim.shouldRender(16.7, "lively")).toBe(false);
   });
 
+  it("does not draw twice for one timestamp after a frame late by nearly a whole interval", () => {
+    // Due at 16.7, drawn at 31.5: the next due time (33.3) is within the slack of now.
+    const lim = limiter("average");
+    expect(lim.shouldRender(0, "lively")).toBe(true);
+    expect(lim.shouldRender(31.5, "lively")).toBe(true);
+    expect(lim.shouldRender(31.5, "lively")).toBe(false);
+    // Nor for a timestamp that went backwards.
+    expect(lim.shouldRender(31.4, "lively")).toBe(false);
+    expect(lim.shouldRender(50, "lively")).toBe(true);
+  });
+
   it("skips after a stall instead of bursting: the 60 a second rate right after it", () => {
     const stalled = (t: number): boolean => t > 1000 && t < 1250;
     const times = drawTimes(limiter("average"), 144, "lively", { seconds: 3, skip: stalled });
@@ -312,7 +323,11 @@ async function stageLoopFps(
   let pending: { cb: (t: number) => void; askedAt: number } | null = null;
   // A request made inside a frame callback is answered at the next vsync, as in a browser.
   let inFrameAt = Number.NEGATIVE_INFINITY;
+  // The loop keeps at most one frame request or timer at a time; a second request while one is
+  // pending would be a leak, so it is counted and fails the run.
+  let overlapping = 0;
   (globalThis as Record<string, unknown>)["requestAnimationFrame"] = (cb: (t: number) => void) => {
+    if (pending !== null) overlapping += 1;
     pending = { cb, askedAt: Math.max(clock(), inFrameAt) };
     return 1;
   };
@@ -340,19 +355,20 @@ async function stageLoopFps(
       // Index the vsyncs: dividing a vsync time by the period can land a hair under its index.
       const vsync = (Math.floor(request.askedAt / period + 1e-6) + 1) * period;
       vi.advanceTimersByTime(Math.max(0, vsync - clock()));
-      // A sleep timer that fired meanwhile may have asked again; answer the newest request.
-      if (!Object.is(pending, request)) continue;
       pending = null;
       inFrameAt = vsync;
       request.cb(vsync);
       inFrameAt = Number.NEGATIVE_INFINITY;
     }
     // Skip the first second: the loop settles into its pace.
+    expect(overlapping, "frame requests made while one was pending").toBe(0);
     const steady = drawn.filter((t) => t >= 1000);
     return averageFps(steady);
   } finally {
     vi.useRealTimers();
     stage.dispose();
+    // Each run makes its own headless stage, so put the real globals back before the next one.
+    restoreGlobals();
   }
 }
 
@@ -404,7 +420,7 @@ describe("the real stage loop (headless stage, simulated display, fake timers)",
     },
   );
 
-  it.each([60, 120, 240])("idle at %d Hz is 20 either way", async (hz) => {
+  it.each([60, 120, 200, 240])("idle at %d Hz is 20 either way", async (hz) => {
     expect(await stageLoopFps(hz, idle(false))).toBeCloseTo(20, 0);
     expect(await stageLoopFps(hz, idle(true))).toBeCloseTo(20, 0);
   });
