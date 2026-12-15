@@ -210,10 +210,10 @@ export class SelfEchoDetector {
   }
 
   /**
-   * Whether the window is playing her audio. A stop cuts what was still to play: a sentence's
-   * scheduled end after this moment was never heard. Every "not playing" is a drain or a stop,
+   * Whether the window says it is playing her audio. Every "not playing" is a drain or a stop,
    * and only a stop leaves sentences sent but never started (a drain has played all it was sent):
-   * those are dropped, so a later playback does not count them.
+   * those are dropped, so a later playback does not count them. A reported sentence keeps its
+   * span: a drain report can be handled just after the next sentence was queued, which still plays.
    */
   notePlaybackState(playing: boolean, atMs = this.nowMs()): void {
     this.windowPlaying = playing;
@@ -224,6 +224,13 @@ export class SelfEchoDetector {
       }
       if (!entry.playing && !entry.played) entry.dropped = true;
       if (entry.playing && entry.playing.to === undefined) entry.playing.to = atMs;
+    }
+  }
+
+  /** Her audio was stopped here: what the window had scheduled after this moment was never heard. */
+  notePlaybackStopped(atMs = this.nowMs()): void {
+    this.notePlaybackState(false, atMs);
+    for (const entry of this.spokenHistory) {
       if (entry.played && entry.played.to > atMs) {
         entry.played.to = Math.max(entry.played.from, atMs);
       }

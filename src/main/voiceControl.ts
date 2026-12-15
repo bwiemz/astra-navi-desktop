@@ -1288,7 +1288,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     bargeIn.endSpeaking();
     selfEcho.clearAudioRef();
     // What the window had still to play is not heard: a lexical echo can only start before this.
-    selfEcho.notePlaybackState(false, nowMs());
+    selfEcho.notePlaybackStopped(nowMs());
     legacyAec?.reset();
     legacyRefRing?.clear();
     activeAec3?.reset();

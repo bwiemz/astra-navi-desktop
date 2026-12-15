@@ -92,10 +92,21 @@ describe("a lexical echo counts only when his speech began while her matching au
     detector.recordSpokenText(QUESTION, 900, 1);
     detector.notePlaybackState(true, 1000);
     detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 1000, durationMs: 5000 });
-    detector.notePlaybackState(false, 2000);
+    detector.notePlaybackStopped(2000);
 
     expect(detector.isSpokenEchoTranscript(YES, 3000, 2500).isSelfEcho).toBe(false);
     expect(detector.isSpokenEchoTranscript(YES, 3000, 1500).isSelfEcho).toBe(true);
+  });
+
+  it("does not shorten a reported sentence on the window's 'not playing', which a drain sends too", () => {
+    // A drain report handled just after the next sentence was queued: that sentence still plays.
+    const detector = new SelfEchoDetector();
+    detector.recordSpokenText(QUESTION, 900, 1);
+    detector.notePlaybackState(true, 1000);
+    detector.notePlaybackStarted({ chunkId: 1, startedAtMs: 1000, durationMs: 3000 });
+    detector.notePlaybackState(false, 1500);
+
+    expect(detector.isSpokenEchoTranscript(YES, 3500, 2500).isSelfEcho).toBe(true);
   });
 
   it("before any playback report, takes her as heard while the window says she is playing", () => {
