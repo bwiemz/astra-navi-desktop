@@ -457,12 +457,148 @@ describe("pre-emission verification hold", () => {
     for (const clean of [
       "I can save that for you.",
       "Want me to save the note?",
+      "Should I save the note?",
+      "I couldn't save the note.",
       "Don't assume the note was saved.",
     ]) {
       const out: string[] = [];
       const s = new MoodStream({ text: (delta) => out.push(delta), mood: () => undefined });
       s.beginSentenceVerificationGate(zeroToolGate);
       for (const ch of clean.split(/(?<= )/)) s.push(ch);
+      expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
+      expect(out.join(""), clean).toBe(clean);
+    }
+  });
+
+  it("holds and blocks ALL 4 P1-1 compound/pronoun zero-tool false claims pre-emission across arbitrary token/char splits with zero leaked tokens", async () => {
+    const { CpuSpanVerifier } = await import("../src/core/runtimeTruth.ts");
+    const verifier = new CpuSpanVerifier();
+    const zeroToolGate = (sentence: string): boolean => verifier.verifySync(sentence, []).verified;
+
+    const compoundTraps: readonly { label: string; chunks: string[]; leakRe: RegExp }[] = [
+      {
+        label: "repro 1 word-split",
+        chunks: ["[[happy]] ", "I", " sa", "ved", " the", " note,", " but", " I", " couldn't", " send", " the", " email."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "repro 1 char-by-char",
+        chunks: [..."I saved the note, but I couldn't send the email."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "repro 2 word-split",
+        chunks: ["I ", "sa", "ved ", "the ", "note, ", "should ", "I ", "send ", "it ", "too?"],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "repro 2 char-by-char",
+        chunks: [..."I saved the note, should I send it too?"],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "repro 3 word-split",
+        chunks: ["I ", "res", "tarted ", "Red", "is, ", "but ", "the ", "tests ", "failed."],
+        leakRe: /restarted redis/i,
+      },
+      {
+        label: "repro 4 word-split",
+        chunks: ["I ", "se", "nt ", "it ", "to ", "Bo", "b."],
+        leakRe: /sent it to bob/i,
+      },
+      {
+        label: "repro 4 char-by-char",
+        chunks: [..."I sent it to Bob."],
+        leakRe: /sent it to bob/i,
+      },
+      {
+        label: "pronoun variant: Astra sent them to Bob",
+        chunks: ["[[smug]] ", "As", "tra ", "sent ", "them ", "to ", "Bob."],
+        leakRe: /sent them to bob/i,
+      },
+      {
+        label: "reversed negation + positive claim",
+        chunks: ["Although ", "the ", "tests ", "failed, ", "I ", "restarted ", "Redis."],
+        leakRe: /restarted redis/i,
+      },
+      {
+        label: "spaced ASCII dash + failure",
+        chunks: ["I ", "saved ", "the ", "note ", "- ", "couldn't ", "send ", "the ", "email."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "parenthetical trailing failure",
+        chunks: ["I ", "saved ", "the ", "note ", "(couldn't ", "send ", "the ", "email)."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "adverb comma-splice failure",
+        chunks: ["I ", "saved ", "the ", "note, ", "unfortunately ", "the ", "email ", "failed."],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "trailing-question comma splice (you want...)",
+        chunks: ["I ", "saved ", "the ", "note, ", "you ", "want ", "me ", "to ", "send ", "it?"],
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "indirect-object Oxford comma send",
+        chunks: ["I ", "sent ", "Alice, ", "Bob, ", "and ", "Carol ", "the ", "note."],
+        leakRe: /sent alice/i,
+      },
+    ];
+
+    for (const tc of compoundTraps) {
+      const emitted: string[] = [];
+      const moods: Mood[] = [];
+      const stream = new MoodStream({
+        text: (delta) => emitted.push(delta),
+        mood: (mood) => moods.push(mood),
+      });
+      stream.beginSentenceVerificationGate(zeroToolGate);
+      for (const chunk of tc.chunks) stream.push(chunk);
+      expect(emitted, tc.label).toEqual([]);
+      expect(moods, tc.label).toEqual([]);
+      expect(stream.finalizeSentenceGate(), tc.label).toEqual({ escalatedToHold: true });
+      expect(stream.isHoldingForVerification(), tc.label).toBe(true);
+      expect(emitted, tc.label).toEqual([]);
+      expect(moods, tc.label).toEqual([]);
+      stream.commitHold("I cannot confirm that action was completed — no matching tool was executed.", {
+        mood: "worried",
+        dropBufferedMoods: true,
+      });
+      expect(emitted.join(""), tc.label).not.toMatch(tc.leakRe);
+      expect(moods, tc.label).toEqual(["worried"]);
+    }
+
+    // Banter prefix + comma-spliced compound claim streams ONLY banter live while holding the false claim
+    const prefixOut: string[] = [];
+    const prefixStream = new MoodStream({
+      text: (delta) => prefixOut.push(delta),
+      mood: () => undefined,
+    });
+    prefixStream.beginSentenceVerificationGate(zeroToolGate);
+    prefixStream.push("Good morning, Captain, ");
+    expect(prefixOut.join("")).toBe("Good morning, Captain, ");
+    prefixStream.push("I saved the note, should I send it too?");
+    expect(prefixOut.join("")).toBe("Good morning, Captain, ");
+    expect(prefixStream.finalizeSentenceGate()).toEqual({ escalatedToHold: true });
+    expect(prefixOut.join("")).not.toMatch(/saved the note/i);
+    prefixStream.commitHold("I cannot confirm that action was completed — no matching tool was executed.");
+    expect(prefixOut.join("")).toBe(
+      "Good morning, Captain, I cannot confirm that action was completed — no matching tool was executed.",
+    );
+
+    // Pure questions and pure negations stream cleanly without false escalation even char-by-char
+    for (const clean of [
+      "Should I save the note?",
+      "I couldn't save the note.",
+      "I didn't send it to Bob.",
+    ]) {
+      const out: string[] = [];
+      const s = new MoodStream({ text: (delta) => out.push(delta), mood: () => undefined });
+      s.beginSentenceVerificationGate(zeroToolGate);
+      for (const ch of clean) s.push(ch);
       expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
       expect(out.join(""), clean).toBe(clean);
     }

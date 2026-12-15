@@ -378,6 +378,11 @@ export interface BrainDeps {
   ship?: ShipServices;
   /** Her hands inside other programs. */
   hands?: HandsServices;
+  /**
+   * True while he has taken his mouse and keyboard back ("leave my mouse alone", until "resume
+   * hands"): her tools that work them are refused, and her hands check again before acting.
+   */
+  isPointerTakenOver?: () => boolean;
   /** Optional SA-6 direct safe read-only chat hands (`ide_context`, `browser_tab`, `summarize_lecture`). */
   directHands?: DirectHandsServices;
   /** True when the phone link (KDE Connect) is installed. */
@@ -1193,7 +1198,7 @@ export class Brain {
   private readonly moodStream: MoodStream;
   private readonly pendingPermissions = new Map<
     string,
-    (decision: PermissionDecision, why?: "spoke-over") => void
+    (decision: PermissionDecision, why?: "spoke-over" | "said-no") => void
   >();
   /**
    * Questions closed because he spoke over them. The gate reads this to tell that apart from
@@ -2645,7 +2650,9 @@ export class Brain {
   }
 
   answerPermission(id: string, decision: PermissionDecision): void {
-    this.pendingPermissions.get(id)?.(decision);
+    // Whoever calls this is answering for him (her window, another one, the daemon): a no
+    // here is his own, unlike the no a stopped reply makes for him.
+    this.pendingPermissions.get(id)?.(decision, decision === "deny" ? "said-no" : undefined);
   }
 
   /** Resolves once no reply is being written. */
@@ -3863,6 +3870,10 @@ export class Brain {
                 ...(deps.hands && deps.config.value.hands.inPrograms
                   ? createHandsTools(host, {
                       ...deps.hands,
+                      // Checked again right before a click or a key: a takeover that came while
+                      // she was asking still stops it.
+                      isHandsOff: () =>
+                        deps.hands?.isHandsOff?.() === true || deps.isPointerTakenOver?.() === true,
                       ...(deps.semanticResolver && !deps.hands.semanticResolver
                         ? { semanticResolver: deps.semanticResolver }
                         : {}),
@@ -4445,6 +4456,15 @@ export class Brain {
                     endedAt: Date.now(),
                   });
                   synthesized = true;
+                  if (!failedPrefix) {
+                    this.toolsDone += 1;
+                    if (
+                      ACTION_TOOLS.has(toolName) ||
+                      (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+                    ) {
+                      this.actionsRun += 1;
+                    }
+                  }
                 }
                 if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
                   this.turnEphemeralToolOutputs.push({
@@ -7064,6 +7084,10 @@ export class Brain {
     const turnStop = this.abort?.signal;
     const mcp = deps.mcp;
     const buildWatch = deps.ship?.buildWatch;
+    // The reply a tool's step was shown in, until its end is sent. An end goes only to a step
+    // shown, and only while that reply is still the one running: a tool left running when its
+    // reply was stopped must not mark a step of the next reply.
+    let stepShownIn: AbortController | null = null;
     return {
       policy: () => ({
         workspace: deps.environment.workspace,
@@ -7089,6 +7113,7 @@ export class Brain {
         pictureModel: () => deps.desktop?.sight?.pictureModelState?.() ?? "here",
         away: this.turnAway,
         handsOff: deps.config.value.handsOff,
+        ...(deps.isPointerTakenOver?.() === true ? { pointerTakenOver: true } : {}),
         privateDirs: deps.privateDirs,
         windows: deps.hands
           ? async () => (await desktopLayout(deps.hands?.scriptDir ?? "")).windows
@@ -7339,6 +7364,13 @@ export class Brain {
       },
       repairHint: (hint) => this.repairHint(hint, turnStop),
       finished: (record) => {
+        // The trail's step for this call says how it ended: a tool that did nothing is not
+        // shown as done. A call that never began showed no step, so it sends nothing.
+        if (record.started && stepShownIn !== null) {
+          const sameReply = stepShownIn === this.abort;
+          stepShownIn = null;
+          if (sameReply) deps.emit({ type: "activity-ended", ok: record.ok });
+        }
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
         // Back after his edit cut it off: it did nothing for the answer now being written.
@@ -7372,6 +7404,7 @@ export class Brain {
         if (!this.currentTurnIsEvent) {
           this.moodStream.beginVerificationHold();
         }
+        stepShownIn = this.abort;
         deps.emit({ type: "activity", label });
       },
       // A question raised by a message from another device is not shown on the PC, where
@@ -7503,19 +7536,25 @@ export class Brain {
 
     return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
-      const answer = (decision: PermissionDecision, why?: "spoke-over"): void => {
+      const answer = (decision: PermissionDecision, why?: "spoke-over" | "said-no"): void => {
         if (!this.pendingPermissions.delete(id)) return;
         signal.removeEventListener("abort", onAbort);
         // Anything that is not a clear yes is a no.
         const allowed = decision === "allow" || decision === "allow-session";
-        // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
+        // How it really ended goes with it: a yes clicked just as the reply was stopped is a no,
+        // and a no he gave is told from one her stopped reply made for him.
         const spokeOver = why === "spoke-over" && !allowed;
         if (spokeOver) this.spokenOver.add(request);
+        const saidNo = why === "said-no" && !allowed;
         this.deps.emit({
           type: "permission-resolved",
           id,
           allowed,
-          ...(spokeOver ? { reason: "spoke-over" as const } : {}),
+          ...(spokeOver
+            ? { reason: "spoke-over" as const }
+            : saidNo
+              ? { reason: "said-no" as const }
+              : {}),
         });
         if (decision === "allow-session" && keepForChat) this.allowedForChat.add(key);
         resolve(allowed ? decision : "deny");

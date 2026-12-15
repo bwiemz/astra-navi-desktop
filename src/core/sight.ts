@@ -623,6 +623,7 @@ export interface CoWorkingTelemetrySnapshot {
   p95ReactionLatencyMs: number | null;
   capturesSuppressedByPrivacy: number;
   capturesSuppressedByGameMode: number;
+  capturesSuppressedByScope: number;
   lateResultsDiscarded: number;
   excludedOverlayHits: number;
   periodicMotionSuppressed: number;
@@ -704,15 +705,25 @@ function normalizeAppToken(name: string): string {
   return name.trim().toLowerCase().replace(/\.exe$/i, "");
 }
 
+function collapseAppSeparators(token: string): string {
+  return token.replace(/[\s_-]+/g, "");
+}
+
 function appMatchesName(candidate: string, allowed: string): boolean {
   const c = normalizeAppToken(candidate);
   const a = normalizeAppToken(allowed);
   if (!c || !a) return false;
   if (c === a) return true;
-  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor").
+  const cCollapsed = collapseAppSeparators(c);
+  const aCollapsed = collapseAppSeparators(a);
+  if (cCollapsed && cCollapsed === aCollapsed) return true;
+  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor" / "Unreal Editor").
   const cTail = c.split(".").at(-1) ?? c;
   const aTail = a.split(".").at(-1) ?? a;
-  return cTail === aTail;
+  if (cTail === aTail) return true;
+  const cTailCollapsed = collapseAppSeparators(cTail);
+  const aTailCollapsed = collapseAppSeparators(aTail);
+  return Boolean(cTailCollapsed && cTailCollapsed === aTailCollapsed);
 }
 
 export function computeLatencyPercentile(
@@ -807,6 +818,7 @@ export class CoWorkingSessionController {
   private reactionLatencyMsSamples: number[] = [];
   private capturesSuppressedByPrivacy = 0;
   private capturesSuppressedByGameMode = 0;
+  private capturesSuppressedByScope = 0;
   private lateResultsDiscarded = 0;
   private excludedOverlayHits = 0;
   private periodicMotionSuppressed = 0;
@@ -888,6 +900,26 @@ export class CoWorkingSessionController {
     return own.some((name) => appMatchesName(app, name));
   }
 
+  private hasExplicitWindowScope(): boolean {
+    return (
+      (this.scope.apps !== undefined && this.scope.apps.length > 0) ||
+      (this.scope.titleIncludes !== undefined && this.scope.titleIncludes.length > 0)
+    );
+  }
+
+  private hasKnownWindowIdentityForScope(
+    meta: CoWorkingWindowMeta | null,
+  ): meta is CoWorkingWindowMeta {
+    if (!meta) return false;
+    if (this.scope.apps && this.scope.apps.length > 0 && !meta.app.trim()) {
+      return false;
+    }
+    if (this.scope.titleIncludes && this.scope.titleIncludes.length > 0 && !meta.title.trim()) {
+      return false;
+    }
+    return true;
+  }
+
   private isWindowInPermittedScope(meta: CoWorkingWindowMeta): boolean {
     const allowedApps = this.scope.apps;
     if (allowedApps && allowedApps.length > 0) {
@@ -916,6 +948,7 @@ export class CoWorkingSessionController {
     this.reactionLatencyMsSamples = [];
     this.capturesSuppressedByPrivacy = 0;
     this.capturesSuppressedByGameMode = 0;
+    this.capturesSuppressedByScope = 0;
     this.lateResultsDiscarded = 0;
     this.excludedOverlayHits = 0;
     this.periodicMotionSuppressed = 0;
@@ -1145,6 +1178,7 @@ export class CoWorkingSessionController {
       p95ReactionLatencyMs: computeLatencyPercentile(this.reactionLatencyMsSamples, 95),
       capturesSuppressedByPrivacy: this.capturesSuppressedByPrivacy,
       capturesSuppressedByGameMode: this.capturesSuppressedByGameMode,
+      capturesSuppressedByScope: this.capturesSuppressedByScope,
       lateResultsDiscarded: this.lateResultsDiscarded,
       excludedOverlayHits: this.excludedOverlayHits,
       periodicMotionSuppressed: this.periodicMotionSuppressed,
@@ -1179,8 +1213,9 @@ export class CoWorkingSessionController {
     const abort = new AbortController();
     this.activeAborts.add(abort);
     try {
-      // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, and active window privacy BEFORE sampling.
-      const preGate = await this.checkGate(null);
+      // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, privacy, and strict
+      // application-scoped foreground identity BEFORE sampling (fail closed on unknown app!).
+      const preGate = await this.checkGate(null, false, true);
       if (!this.isGenerationLive(gen, abort.signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1344,6 +1379,7 @@ export class CoWorkingSessionController {
   private async checkGate(
     frameMeta: CoWorkingWindowMeta | null,
     isPostAsync = false,
+    requireAuthoritativeScopeMeta = false,
   ): Promise<{ allowed: true } | { allowed: false; reason: CoWorkingSuppressionReason }> {
     if (this.isHandsOff()) {
       this.clearRamBuffers();
@@ -1373,32 +1409,53 @@ export class CoWorkingSessionController {
       return { allowed: false, reason: "private_window" };
     }
 
-    if (this.getActiveWindowMetaCb) {
-      const liveMeta = await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null);
-      if (liveMeta) {
-        if (this.isProtectedGame(liveMeta.app)) {
-          this.surfaceCaptureSuspendedForGame = true;
-          this.clearRamBuffers();
-          this.capturesSuppressedByGameMode += 1;
-          if (isPostAsync) this.lateResultsDiscarded += 1;
-          return { allowed: false, reason: "protected_game_mode" };
-        }
-        if (this.isWindowPrivate(liveMeta)) {
-          this.clearRamBuffers();
-          this.capturesSuppressedByPrivacy += 1;
-          if (isPostAsync) this.lateResultsDiscarded += 1;
-          return { allowed: false, reason: "private_window" };
-        }
-        if (!isPostAsync && !frameMeta) {
-          if (this.isOwnApp(liveMeta.app)) {
-            this.excludedOverlayHits += 1;
-            return { allowed: false, reason: "excluded_overlay" };
-          }
-          if (!this.isWindowInPermittedScope(liveMeta)) {
-            return { allowed: false, reason: "outside_permitted_scope" };
-          }
-        }
+    const explicitScope = this.hasExplicitWindowScope();
+    const liveMeta = this.getActiveWindowMetaCb
+      ? await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null)
+      : null;
+
+    if (liveMeta) {
+      if (this.isProtectedGame(liveMeta.app)) {
+        this.surfaceCaptureSuspendedForGame = true;
+        this.clearRamBuffers();
+        this.capturesSuppressedByGameMode += 1;
+        if (isPostAsync) this.lateResultsDiscarded += 1;
+        return { allowed: false, reason: "protected_game_mode" };
       }
+      if (this.isWindowPrivate(liveMeta)) {
+        this.clearRamBuffers();
+        this.capturesSuppressedByPrivacy += 1;
+        if (isPostAsync) this.lateResultsDiscarded += 1;
+        return { allowed: false, reason: "private_window" };
+      }
+      if (this.isOwnApp(liveMeta.app) && ((!isPostAsync && !frameMeta) || requireAuthoritativeScopeMeta)) {
+        this.excludedOverlayHits += 1;
+        if (isPostAsync) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+        }
+        return { allowed: false, reason: "excluded_overlay" };
+      }
+      if (
+        explicitScope &&
+        (!this.hasKnownWindowIdentityForScope(liveMeta) || !this.isWindowInPermittedScope(liveMeta))
+      ) {
+        if (isPostAsync || (frameMeta !== null && requireAuthoritativeScopeMeta)) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+        }
+        this.capturesSuppressedByScope += 1;
+        return { allowed: false, reason: "outside_permitted_scope" };
+      }
+    } else if (explicitScope && (!frameMeta || requireAuthoritativeScopeMeta)) {
+      // Fail closed when app/title capture scope is restricted and live foreground app identity
+      // is unknown — zero frames captured, zero buffers allocated!
+      if (isPostAsync || frameMeta !== null) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+      }
+      this.capturesSuppressedByScope += 1;
+      return { allowed: false, reason: "outside_permitted_scope" };
     }
 
     return { allowed: true };
@@ -1427,8 +1484,9 @@ export class CoWorkingSessionController {
       ...(frame.isPrivate !== undefined ? { isPrivate: frame.isPrivate } : {}),
     };
 
-    // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, and protected games.
-    const atCaptureGate = await this.checkGate(frameMeta, false);
+    // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, protected games,
+    // and mid-capture foreground app switches outside permitted scope BEFORE buffering!
+    const atCaptureGate = await this.checkGate(frameMeta, false, fromSampler);
     if (!this.isGenerationLive(gen, signal)) {
       this.clearRamBuffers();
       this.lateResultsDiscarded += 1;
@@ -1443,10 +1501,13 @@ export class CoWorkingSessionController {
     }
     if (!atCaptureGate.allowed) {
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: atCaptureGate.reason,
+        ...(fromSampler && atCaptureGate.reason === "outside_permitted_scope"
+          ? { discardedMidFlight: true }
+          : {}),
         emitted: false,
       };
     }
@@ -1455,7 +1516,7 @@ export class CoWorkingSessionController {
     if (this.isOwnApp(frame.app)) {
       this.excludedOverlayHits += 1;
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: "excluded_overlay",
@@ -1465,8 +1526,9 @@ export class CoWorkingSessionController {
 
     // Ignore frames outside the explicitly permitted app/title scope.
     if (!this.isWindowInPermittedScope(frameMeta)) {
+      this.capturesSuppressedByScope += 1;
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: "outside_permitted_scope",
@@ -1560,7 +1622,7 @@ export class CoWorkingSessionController {
             ...(tiled ? { tiled } : {}),
           };
         }
-        const postA11yGate = await this.checkGate(frameMeta, true);
+        const postA11yGate = await this.checkGate(frameMeta, true, fromSampler);
         if (!this.isGenerationLive(gen, signal)) {
           this.clearRamBuffers();
           this.lateResultsDiscarded += 1;
@@ -1645,7 +1707,7 @@ export class CoWorkingSessionController {
           ...(tiled ? { tiled } : {}),
         };
       }
-      const postOcrGate = await this.checkGate(frameMeta, true);
+      const postOcrGate = await this.checkGate(frameMeta, true, fromSampler);
       if (!this.isGenerationLive(gen, signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1676,7 +1738,7 @@ export class CoWorkingSessionController {
       extractedText = ocrResult?.text ?? "";
     } else if (followUpKind === "tiled_signal") {
       // Final pre-emission check even when no async follow-up was invoked.
-      const finalGate = await this.checkGate(frameMeta, true);
+      const finalGate = await this.checkGate(frameMeta, true, fromSampler);
       if (!this.isGenerationLive(gen, signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1869,14 +1931,34 @@ export class Sight {
   }
 
   /**
+   * Queries the authoritative live OS window manager for the currently active foreground window.
+   * Never falls back to pinned conversational targets (`SharedAttention` / `SpatialBinding`).
+   * Returns `null` when no live foreground window can be verified.
+   */
+  async getAuthoritativeForegroundWindowMeta(): Promise<CoWorkingWindowMeta | null> {
+    if (!this.adapter) return null;
+    const layout = await this.adapter.windowManager.layout().catch(() => null);
+    const active = layout?.windows.find((win) => win.active && !win.minimized);
+    if (!active) return null;
+    return { app: active.app, title: active.title };
+  }
+
+  /**
    * Creates an explicit foreground `CoWorkingSessionController` bound to this `Sight` instance's
-   * `ResourceGovernor`, `gpuBusy` game-mode predicate, and visual taint latch.
+   * `ResourceGovernor`, `gpuBusy` game-mode predicate, authoritative OS foreground window probe,
+   * and visual taint latch.
    */
   createCoWorkingSession(
     options: CoWorkingControllerOptions = {},
   ): CoWorkingSessionController {
+    const defaultGetActiveWindowMeta = this.adapter
+      ? () => this.getAuthoritativeForegroundWindowMeta()
+      : undefined;
     return new CoWorkingSessionController({
       ...options,
+      ...(!options.getActiveWindowMeta && defaultGetActiveWindowMeta
+        ? { getActiveWindowMeta: defaultGetActiveWindowMeta }
+        : {}),
       resourceGovernor: options.resourceGovernor ?? this.resourceGovernor,
       isProtectedGameActive: () =>
         this.isGpuBusy() || options.isProtectedGameActive?.() === true,
@@ -1957,6 +2039,7 @@ export class Sight {
         p95ReactionLatencyMs: null,
         capturesSuppressedByPrivacy: 0,
         capturesSuppressedByGameMode: 0,
+        capturesSuppressedByScope: 0,
         lateResultsDiscarded: 0,
         excludedOverlayHits: 0,
         periodicMotionSuppressed: 0,
@@ -1989,6 +2072,18 @@ export class Sight {
     const resolveMeta = async (
       fallback?: { app?: string; title?: string; isPrivate?: boolean },
     ): Promise<CoWorkingWindowMeta> => {
+      // Authoritative live OS foreground window ALWAYS takes precedence over caller-supplied
+      // or pinned metadata so a pinned SharedAttention target can never spoof foreground app identity.
+      if (this.adapter) {
+        const live = await this.getAuthoritativeForegroundWindowMeta();
+        if (live) {
+          return {
+            ...live,
+            ...(options.windowMeta?.isPrivate || fallback?.isPrivate ? { isPrivate: true } : {}),
+          };
+        }
+        return { app: "", title: "" };
+      }
       if (options.windowMeta && (options.windowMeta.app || options.windowMeta.title)) {
         return options.windowMeta;
       }
@@ -1998,13 +2093,6 @@ export class Sight {
           title: fallback.title ?? "",
           ...(fallback.isPrivate ? { isPrivate: true } : {}),
         };
-      }
-      if (this.adapter) {
-        const layout = await this.adapter.windowManager.layout().catch(() => null);
-        const active = layout?.windows.find((win) => win.active && !win.minimized);
-        if (active) {
-          return { app: active.app, title: active.title };
-        }
       }
       return { app: "", title: "" };
     };

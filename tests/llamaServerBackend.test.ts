@@ -787,4 +787,100 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     expect(seenRequests[0]?.body["return_progress"]).toBe(true);
     expect(seenRequests[0]?.body["logprobs"]).toBeUndefined();
   });
+
+  it("refuses to attach --lora when baseModelSha256 mismatches or is missing on an SDFT epoch, and re-enables --lora cleanly when switched back to the bound base model", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, process.platform === "win32" ? "llama-server.exe" : "llama-server");
+    const modelA = join(dir, "model-a.gguf");
+    const modelB = join(dir, "model-b.gguf");
+    const adapterA = join(dir, "adapter-a.gguf");
+    const modelABytes = Buffer.from("GGUF_MODEL_A_UNIQUE_CONTENT_BYTES_0001");
+    const modelBBytes = Buffer.from("GGUF_MODEL_B_DIFFERENT_CONTENT_BYTES_9999");
+    const adapterBytes = Buffer.from("GGUF_LORA_ADAPTER_A_WEIGHTS");
+    await writeFile(fakeBin, "#!/bin/sh\nexit 0\n");
+    await writeFile(modelA, modelABytes);
+    await writeFile(modelB, modelBBytes);
+    await writeFile(adapterA, adapterBytes);
+
+    const shaA = createHash("sha256").update(modelABytes).digest("hex");
+    const adapterSha = createHash("sha256").update(adapterBytes).digest("hex");
+
+    const httpSrv = createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const port = (httpSrv.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+
+    let currentModelPath = modelA;
+    let currentModelId = "ModelA-4B";
+    let omitBaseSha = false;
+    const spawnedArgs: string[][] = [];
+
+    // Intentionally simulate a stale resolver that ALWAYS returns Model A's adapter even after model switch:
+    // ManagedLlamaServerBackend MUST independently refuse `--lora` on hash mismatch or missing epoch binding!
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({
+        enabled: true,
+        binaryPath: fakeBin,
+        modelPath: currentModelPath,
+        modelId: currentModelId,
+      }),
+      resolveActiveLora: () => ({
+        adapterPath: adapterA,
+        adapterSha256: adapterSha,
+        ...(omitBaseSha ? {} : { baseModelSha256: shaA }),
+        baseModelId: "ModelA-4B",
+        epochId: "epoch-a-1",
+      }),
+      probeCapabilities: async (bin) =>
+        parseLlamaServerHelpOutput("  --jinja\n  --lora\n  -fa\n", bin, 1),
+      allocatePort: async () => port,
+      spawnImpl: (_cmd, args) => {
+        spawnedArgs.push([...args]);
+        return new FakeChildProcess() as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => backend.dispose());
+
+    // 1. Model A matches shaA -> `--lora` attached!
+    await backend.ensureStarted();
+    expect(spawnedArgs).toHaveLength(1);
+    expect(spawnedArgs[0]).toContain("--lora");
+    expect(backend.status().activeLoraPath).toBe(adapterA);
+    expect(backend.status().loraIncompatibleReason).toBeNull();
+
+    // 2. Switch to Model B -> backend refuses Model A's adapter even though resolver offered it!
+    currentModelPath = modelB;
+    currentModelId = "ModelB-9B";
+    await backend.ensureStarted();
+    expect(spawnedArgs).toHaveLength(2);
+    expect(spawnedArgs[1]).not.toContain("--lora");
+    expect(backend.status().activeLoraPath).toBeNull();
+    expect(backend.status().loraIncompatibleReason).toMatch(/base model hash mismatch/i);
+
+    // 3. Switch back to Model A with missing `baseModelSha256` on an SDFT epoch -> fails closed!
+    currentModelPath = modelA;
+    currentModelId = "ModelA-4B";
+    omitBaseSha = true;
+    await backend.ensureStarted();
+    expect(spawnedArgs).toHaveLength(3);
+    expect(spawnedArgs[2]).not.toContain("--lora");
+    expect(backend.status().activeLoraPath).toBeNull();
+    expect(backend.status().loraIncompatibleReason).toMatch(/missing or invalid verified baseModelSha256/i);
+
+    // 4. Restore valid `baseModelSha256: shaA` on Model A -> `--lora` cleanly re-enabled!
+    omitBaseSha = false;
+    await backend.ensureStarted();
+    expect(spawnedArgs).toHaveLength(4);
+    expect(spawnedArgs[3]).toContain("--lora");
+    expect(backend.status().activeLoraPath).toBe(adapterA);
+    expect(backend.status().loraIncompatibleReason).toBeNull();
+  });
 });

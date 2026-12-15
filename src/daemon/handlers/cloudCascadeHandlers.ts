@@ -59,7 +59,11 @@ import {
 } from "../../core/llamaServerBackend.ts";
 import { BRAIN_MODELS } from "../../core/models.ts";
 import {
+  buildSdftStatusForBaseModel,
   canRunOvernightSdft,
+  resolveConfiguredSdftBaseModel,
+  resolveSdftLoraSpecForBaseModel,
+  rollbackSdftEpochForBaseModel,
   SdftEpochManager,
   type SdftOvernightGateState,
 } from "../../core/sdftEpochManager.ts";
@@ -260,6 +264,20 @@ export function createCloudCascadeHandlers(
     }
     return sdftEpochManager;
   };
+  const resolveBase = () => {
+    const cfg = deps.config.value;
+    const managed = cfg.inference.managedLlamaServer;
+    const brainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
+    return resolveConfiguredSdftBaseModel({
+      managedModelPath: managed?.modelPath,
+      managedModelId: managed?.modelId,
+      brain: cfg.brain,
+      brainModelFileName: brainMeta?.fileName ?? null,
+      modelsDirPath: modelsDir(deps.dataPath),
+      customBrainModels: cfg.customBrain.models,
+    });
+  };
+
   const warnedUnusedBindingUrls = new Set<string>();
   let lastEffectiveConsentTarget = "";
   const hybridCallsOut: EffectiveInferenceLocality[] = [];
@@ -397,15 +415,14 @@ export function createCloudCascadeHandlers(
               dataDir: deps.dataPath,
             };
           },
-          resolveActiveLora: async () => {
+          resolveActiveLora: async (ctx) => {
             try {
-              const active = await getSdftEpochManager().getActiveEpoch();
-              if (!active?.adapterPath) return null;
-              return {
-                adapterPath: active.adapterPath,
-                adapterSha256: active.adapterSha256,
-                epochId: active.epochId,
-              };
+              return await resolveSdftLoraSpecForBaseModel({
+                manager: getSdftEpochManager(),
+                base: resolveBase(),
+                overrideModelPath: ctx?.modelPath,
+                overrideBaseModelSha256: ctx?.baseModelSha256,
+              });
             } catch {
               return null;
             }
@@ -1616,17 +1633,7 @@ export function createCloudCascadeHandlers(
           target: consentTarget || null,
         });
       },
-      "sdft.status": async () => {
-        const mgr = getSdftEpochManager();
-        const [active, epochs] = await Promise.all([mgr.getActiveEpoch(), mgr.listEpochs()]);
-        return {
-          optInDefault: false,
-          activeEpochId: active?.epochId ?? null,
-          activeEpoch: active,
-          epochCount: epochs.length,
-          epochs,
-        };
-      },
+      "sdft.status": () => buildSdftStatusForBaseModel(getSdftEpochManager(), resolveBase()),
       "sdft.evaluateGate": (params) => {
         const state: SdftOvernightGateState = {
           enabled: params["enabled"] === true,
@@ -1656,15 +1663,12 @@ export function createCloudCascadeHandlers(
         return canRunOvernightSdft(state);
       },
       "sdft.rollback": async (params) => {
-        const mgr = getSdftEpochManager();
-        const target =
-          params["epochId"] === null
-            ? null
-            : typeof params["epochId"] === "string" && params["epochId"].trim()
-              ? params["epochId"].trim()
-              : undefined;
-        const result = await mgr.rollback(target);
-        if (managedLlamaServer?.getActiveLoraPath()) {
+        const result = await rollbackSdftEpochForBaseModel({
+          manager: getSdftEpochManager(),
+          base: resolveBase(),
+          params,
+        });
+        if (result.ok && managedLlamaServer?.getActiveLoraPath()) {
           await managedLlamaServer.stop().catch(() => undefined);
         }
         return result;

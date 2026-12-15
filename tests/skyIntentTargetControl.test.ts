@@ -1401,4 +1401,84 @@ describe("Deliverable 3: Strict 3-Way Control Separation & InterruptionHold", ()
     expect(classifyControlCommand("Stop everything")?.kind).toBe("cancel_task");
     expect(classifyControlCommand("Please cancel all tasks")?.kind).toBe("cancel_task");
   });
+
+  it("P0-1: rejects accidental questions, hypotheticals, quoted mentions, and mouse diagnostics across a 35-phrase adversarial matrix while preserving valid imperatives", () => {
+    // 1. Confirmed PR #203 P0 regression repros + 30+ adversarial non-imperatives -> strictly null!
+    const mustReturnNull: readonly string[] = [
+      // Exact confirmed PR #203 regression repros
+      "Would switching branches cancel the job?",
+      "What happens if I say stop everything?",
+      "Why is my mouse lagging?",
+      "Don't stop everything",
+      // Question variants without trailing '?' (STT punctuation drop)
+      "Would switching branches cancel the job",
+      "What happens if I say stop everything",
+      "Why is my mouse lagging",
+      "How do I cancel the job",
+      "When should I stop everything",
+      "Where is my mouse cursor",
+      "Who told you to cancel the job",
+      "Should I stop everything before switching branches?",
+      "Is switching branches going to cancel the job?",
+      "Are you going to abort the task?",
+      "Do I need to cancel all tasks?",
+      "Does restarting cancel the job?",
+      "Did that abort the task?",
+      "Could switching branches cancel the job?",
+      "Will switching branches cancel the job",
+      "Can you explain what stop everything does?",
+      // Hypothetical / meta / quoted / reported mentions
+      "If I say stop everything, what gets stopped",
+      "When I say cancel the job, does it keep logs",
+      "Suppose I say leave my mouse alone",
+      "Imagine I say hands off my mouse",
+      'Testing the phrase "stop everything" for QA',
+      "The command 'cancel the job' stops background work",
+      "I accidentally said 'stop everything' earlier",
+      "He told me to cancel the job yesterday",
+      "She asked me to leave my mouse alone",
+      "Switching branches might cancel the job.",
+      "That button will abort the task.",
+      "Cancel the job if the build hangs",
+      "What happens if I say be quiet?",
+      "Why did you stop talking?",
+      // Mouse diagnostics & bare "my mouse" mentions (NEVER pointer_takeover!)
+      "My mouse is lagging badly today",
+      "My mouse feels slow in Unreal Editor",
+      "My mouse is broken and keeps disconnecting",
+      "My mouse cursor is stuck on the second monitor",
+      "My mouse battery is almost dead",
+      "Open my mouse settings",
+      "I've got it, thanks!",
+    ];
+
+    expect(mustReturnNull.length).toBeGreaterThanOrEqual(35);
+    for (const phrase of mustReturnNull) {
+      expect(classifyControlCommand(phrase), `must be null: ${phrase}`).toBeNull();
+    }
+
+    // 2. Valid direct imperatives MUST still match their exact separated control planes
+    const expectedMatches: ReadonlyArray<{ phrase: string; kind: "silence_voice" | "pointer_takeover" | "cancel_task" }> = [
+      { phrase: "Stop talking and keep going", kind: "silence_voice" },
+      { phrase: "Stop reading, keep working", kind: "silence_voice" },
+      { phrase: "Be quiet", kind: "silence_voice" },
+      { phrase: "Do not talk", kind: "silence_voice" },
+      { phrase: "Leave my mouse alone and keep watching quietly", kind: "pointer_takeover" },
+      { phrase: "Hands off my mouse", kind: "pointer_takeover" },
+      { phrase: "Let me take over", kind: "pointer_takeover" },
+      { phrase: "Don't touch my mouse", kind: "pointer_takeover" },
+      { phrase: "Do not touch my mouse", kind: "pointer_takeover" },
+      { phrase: "Stop moving my mouse", kind: "pointer_takeover" },
+      { phrase: "I'll take over", kind: "pointer_takeover" },
+      { phrase: "Stop everything", kind: "cancel_task" },
+      { phrase: "Cancel the job", kind: "cancel_task" },
+      { phrase: "Please cancel the job", kind: "cancel_task" },
+      { phrase: "Hey Astra, stop everything", kind: "cancel_task" },
+      { phrase: "Actually, abort the task", kind: "cancel_task" },
+    ];
+
+    for (const { phrase, kind } of expectedMatches) {
+      expect(classifyControlCommand(phrase)?.kind, `expected ${kind}: ${phrase}`).toBe(kind);
+    }
+  });
 });

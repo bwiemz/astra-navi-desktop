@@ -319,6 +319,7 @@ import {
 
 import { daemonWorkPresence, type WorkPresenceUiBridge } from "./workPresence.ts";
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
+import { PointerTakeover } from "./pointerTakeover.ts";
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -588,6 +589,8 @@ export class AstraDaemon {
   private episodicOsBusUnsub: (() => void) | null = null;
   private lastFocusCompanyActive = false;
   private screenLocked = false;
+  /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
+  private readonly takeover = new PointerTakeover(() => this.isLocked() || this.screenLocked);
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
@@ -807,6 +810,7 @@ export class AstraDaemon {
       getSemanticBridgeStack: () => this.semanticBridgeStack,
       getIdeBridgeServer: () => this.ideBridgeServer,
       getReach: () => this.reach,
+      isPointerTakenOver: () => this.takeover.takenOver,
       getBoard: () => this.board,
       getMissions: () => this.missions,
       getApprovalDesk: () => this.approvalDesk,
@@ -1000,14 +1004,14 @@ export class AstraDaemon {
       onBuildCompanionUpdate: (update) => {
         const status = update.inboxTask.status;
         this.calmFabric?.innerThoughts.observeBuildOutcome(
-          status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
+          status === "failed" || update.allClearSuppressed ? "failing" : status === "completed" ? "passing" : "running",
         );
       },
       onGameTransitionHook: (active) => this.buildWatch.onGameTransition(active),
     });
     this.buildWatch = createBuildWatchHandlers({
       dataPath: this.dataPath, getEncryptedStore: () => this.encryptedStore,
-      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true,
+      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true, isDoNotDisturb: () => this.config.value.doNotDisturb === true,
       getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
       getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
@@ -1665,6 +1669,14 @@ export class AstraDaemon {
   isLocked(): boolean {
     return this.lockedError !== null && this.encryptedStore === null;
   }
+  /** True while her tools that work his mouse, keyboard or windows are held back for him. */
+  isPointerTakenOver(): boolean {
+    return this.takeover.takenOver;
+  }
+  /** His takeover or its end ("resume hands"), which is refused behind the lock screen. */
+  setPointerTakeover(active: boolean): { ok: boolean; takenOver: boolean } {
+    return this.takeover.set(active);
+  }
   async startLockedIpcServer(): Promise<void> {
     if (this.options.startIpcServer === false) return;
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
@@ -1882,7 +1894,11 @@ export class AstraDaemon {
     await Promise.resolve(this.vmcBridge?.setHandsOff(off)).catch(() => undefined);
     await this.config.update({ handsOff: off });
     await this.tacticalOfficer?.syncGates().catch(() => undefined);
-    if (!off) return;
+    if (!off) {
+      // Her hands given back ("resume hands", from the desktop or the phone) end a takeover too.
+      this.takeover.release();
+      return;
+    }
     this.spatialBinder?.clearCursorPosition();
     this.brain?.interrupt();
     await this.guidedCoach?.stop().catch(() => undefined);
@@ -3921,6 +3937,7 @@ export class AstraDaemon {
         ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
+      isPointerTakenOver: () => this.takeover.takenOver,
       hands: this.reach.handsServices
         ? {
             ...this.reach.handsServices,
@@ -5194,6 +5211,8 @@ export class AstraDaemon {
         this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
       },
+      // "Leave my mouse alone" (true) and "resume hands" (false), said to the desktop app.
+      "pointerTakeover.set": (params) => this.setPointerTakeover(params["active"] === true),
       "screenLock.set": (params) => {
         const locked = params["locked"] === true;
         // What the bus holds, not the desktop's word alone: on Linux the bus reads the lock
