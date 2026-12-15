@@ -52,7 +52,7 @@ export const CHECKSUMS_SIGNATURE_CONTEXT = "astra-navi release checksums v1\n";
 
 const PEM_PRIVATE_KEY_HEADER_RE = /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const SINGLE_LINE_PRIVATE_KEY_PEM_RE =
-  /^(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)\s*([A-Za-z0-9+/=\s]+?)\s*(-----END [A-Z0-9 ]*PRIVATE KEY-----)$/;
+  /^(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)([A-Za-z0-9+/=\s]+)(-----END [A-Z0-9 ]*PRIVATE KEY-----)$/;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /**

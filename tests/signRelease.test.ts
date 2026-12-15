@@ -409,4 +409,60 @@ describe("sign-release PEM transport normalization & strict Ed25519 key checks",
       }
     }
   });
+
+  it("stays linear-time on pathological whitespace inputs and rejects non-Ed25519/NUL/corrupt keys in signBundledPlugins even without expectedPublicKeyPem", async () => {
+    const pathological = `-----BEGIN PRIVATE KEY-----${" ".repeat(50_000)}!`;
+    const started = performance.now();
+    const normalized = normalizePrivateKeyPem(pathological);
+    const elapsedMs = performance.now() - started;
+    expect(normalized).toContain("-----BEGIN PRIVATE KEY-----");
+    expect(elapsedMs).toBeLessThan(250);
+    expect(() => publicKeyPemOf(pathological)).toThrow(/The private key could not be read/);
+
+    const dir = await makeTempDir();
+    const pluginsDir = join(dir, "plugins");
+    const pluginDir = join(pluginsDir, "coding-companion");
+    await cp(join(repoRoot, "plugins", "coding-companion"), pluginDir, { recursive: true });
+    const sigPath = join(pluginDir, "manifest.sig");
+    const originalSig = await readFile(sigPath, "utf8");
+
+    const rsaPem = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" })
+      .toString();
+    const { privatePem } = makeEd25519KeyPair();
+
+    const rejectedCases: Array<[string, string, RegExp, string]> = [
+      [
+        "RSA key without expectedPublicKeyPem",
+        rsaPem,
+        /The private key is rsa, not Ed25519\./,
+        pemBody(rsaPem).slice(0, 32),
+      ],
+      [
+        "NUL-injected Ed25519 key without expectedPublicKeyPem",
+        `${privatePem}\0`,
+        /The private key could not be read/,
+        pemBody(privatePem),
+      ],
+      [
+        "corrupt PEM without expectedPublicKeyPem",
+        "-----BEGIN PRIVATE KEY-----\nCORRUPT_PLUGIN_SECRET\n-----END PRIVATE KEY-----\n",
+        /The private key could not be read/,
+        "CORRUPT_PLUGIN_SECRET",
+      ],
+    ];
+
+    for (const [label, badKey, expectedError, forbiddenFragment] of rejectedCases) {
+      let caught: Error | null = null;
+      try {
+        await signBundledPlugins(badKey, pluginsDir);
+      } catch (err) {
+        caught = err as Error;
+      }
+      expect(caught, label).not.toBeNull();
+      expect(caught?.message, label).toMatch(expectedError);
+      expect(caught?.message, label).not.toContain(forbiddenFragment);
+      expect(await readFile(sigPath, "utf8"), label).toBe(originalSig);
+    }
+  });
 });

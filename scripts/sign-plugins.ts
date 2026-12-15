@@ -21,7 +21,12 @@ import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   loadAndVerifyAllPlugins,
 } from "../src/core/pluginSigning.ts";
-import { assertKeyMatches, normalizePrivateKeyPem, readPrivateKeyFile } from "./sign-release.ts";
+import {
+  assertKeyMatches,
+  normalizePrivateKeyPem,
+  publicKeyPemOf,
+  readPrivateKeyFile,
+} from "./sign-release.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PLUGINS_DIR = join(ROOT, "plugins");
@@ -45,6 +50,8 @@ export async function signBundledPlugins(
   }
   if (options.expectedPublicKeyPem !== undefined) {
     assertKeyMatches(normalizedKeyPem, options.expectedPublicKeyPem);
+  } else {
+    publicKeyPemOf(normalizedKeyPem);
   }
   const entries = await readdir(pluginsDir, { withFileTypes: true });
   const dirs = entries
