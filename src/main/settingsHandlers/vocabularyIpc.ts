@@ -66,10 +66,12 @@ export function registerVocabularyIpc(deps: VocabularyIpcDeps): void {
       return viewWith([...others, entry]);
     }
     const { character, voice } = config.value;
-    // Her name as the voice gates read it: "Astra Navi" when none is set.
+    // Her name as the voice gates read it ("Astra Navi" when none is set), and as her wake gate
+    // is given it.
     await addVocabularyEntry(config, candidate, {
       herName: herFullName(character),
       otherNames: voice.otherNames,
+      wakeName: character.displayName,
     });
     return settingsView();
   });
