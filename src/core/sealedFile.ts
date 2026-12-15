@@ -90,6 +90,8 @@ export class SealedDocument {
   private readonly enc: EncryptedStore | null;
   /** The sealed copy was there but did not open: it is moved aside, never written over. */
   private unopened = false;
+  /** Its owner read it and could not use it (`keepAsideOnNextWrite`): moved aside the same way. */
+  private unread = false;
   private swept = false;
 
   /**
@@ -182,24 +184,25 @@ export class SealedDocument {
     notePlainCopyLeft(enc, this.plainFile);
   }
 
+  /**
+   * The copy on disk opened, but its owner could not use what it holds: the text did not
+   * parse, a newer version wrote it, or reading it dropped some of what it holds. What the
+   * owner writes next would replace it, so that write first moves it aside, as a copy that did
+   * not open is moved (see `write`): it is never written over or deleted. A later read does not
+   * undo this, as the owner's reading decides it and not the bytes opening; the next write or
+   * `remove` does. Nothing is moved when there is no copy.
+   */
+  keepAsideOnNextWrite(): void {
+    this.unread = true;
+  }
+
   /** Writes the document whole. A plain file at the plain name is not touched (see `read`). */
   async write(text: string): Promise<void> {
+    if (this.unopened) await this.moveAside("did not open");
+    else if (this.unread) await this.moveAside("could not be read");
     if (!this.enc) {
       await writePlainPrivate(this.plainFile, text);
       return;
-    }
-    if (this.unopened) {
-      // A list that would not open was read as empty: what is written now would replace it.
-      // It is kept instead, under a name no reader or key rotation takes for one of hers.
-      // (Named at random, not by the time: the name is readable to anyone holding the disk.)
-      const aside = `${this.sealedName}.unopened-${randomBytes(8).toString("hex")}`;
-      try {
-        await rename(join(this.enc.dataDir, this.sealedName), join(this.enc.dataDir, aside));
-        console.warn(`[sealed] "${this.sealedName}" did not open; it is kept as "${aside}".`);
-      } catch (error) {
-        if (!isMissing(error)) throw error;
-      }
-      this.unopened = false;
     }
     await this.sweep();
     await this.enc.writeEncrypted(this.sealedName, text);
@@ -249,7 +252,30 @@ export class SealedDocument {
     }
     await rm(`${this.plainFile}.tmp`, { force: true });
     this.unopened = false;
+    this.unread = false;
     return existed;
+  }
+
+  /**
+   * A list that would not open, or that its owner could not read, was read as empty: what is
+   * written now would replace it. It is kept instead, under a name no reader or key rotation
+   * takes for one of hers (`KEPT_ASIDE_NAME`). (Named at random, not by the time: the name is
+   * readable to anyone holding the disk.)
+   */
+  private async moveAside(why: string): Promise<void> {
+    const folder = this.enc ? this.enc.dataDir : dirname(this.plainFile);
+    const name = this.enc ? this.sealedName : basename(this.plainFile);
+    const aside = `${name}.unopened-${randomBytes(8).toString("hex")}`;
+    // A restore under way refuses the write that follows: the copy stays where it is too.
+    assertDataDirWritable(join(folder, name));
+    try {
+      await rename(join(folder, name), join(folder, aside));
+      console.warn(`[sealed] "${name}" ${why}; it is kept as "${aside}".`);
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+    this.unopened = false;
+    this.unread = false;
   }
 
   private async sweep(): Promise<void> {
