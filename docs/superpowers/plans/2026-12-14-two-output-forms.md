@@ -382,6 +382,17 @@ Branch `feat/two-forms-b` from `next` after 8B-3a has merged. **First merge `nex
 (self-repair) and #110 are likely on it. If #109 is in, her log entry is built in `src/renderer/src/logEntry.ts`
 (`herItem(words, caution, meta)`). If #101 is in, the balloon has `balloonHeld` / `releaseFold()`.
 
+**Re-checked against `next` 00f17d90 (d9bb79, 2026-12-15, board under the 8B-3b give-out; 5f0faf agreed).** Branched
+from 00f17d90, after sync 25. #101, #109, #110, #183, #185, #187, #188 and #190 are all in. What they change here is
+folded into Tasks 8, 10, 11, 12 and 13 below, each marked "(re-check)". In short:
+
+- Since #183, text she writes after a tool call is held until the turn's checks pass, then let out through
+  `openReply`. Since #188, a whole correction turn is held. A cut turn's held text is discarded. So `detail` goes out at
+  the end of the turn, after the held text, before `reply-end`, and a cut turn sends none.
+- #185 already sends every reader line through `speakReadOut` (`outsideText: true`).
+- #187 gave the bridge a presence-only folder list, which must never open a file.
+- G20 itself missed spec Q6: a spoken reply that carries a card gets the "Not read aloud" mark.
+
 ### Task 7: `DetailItem` and the items from each source
 
 **Files:**
@@ -477,10 +488,30 @@ export function capDetail(items: readonly DetailItem[]): { items: DetailItem[]; 
     one `detail` event with that turn's reply id. It gets no note, because event turns are not `showsCards` (spec, H2).
   - `"chat.send carries showsCards from the wire, and only as true"`: `parseChatSendParams({ text: "x", showsCards:
 "yes" })` → `showsCards: false`.
+  - (re-check) `"the card follows the held text, before reply-end"`: a tool notes items, then the model writes after it
+    (held by #183) → the events come in the order `text`… then `detail` then `reply-end`.
+  - (re-check) `"a cut turn sends no card"`: a tool notes items, then the turn is stopped before it ends → no `detail`
+    event at all.
+  - (re-check) `"a correction turn held by #188 and then cut sends no card"`: a correction turn (`correction: true`)
+    whose tool notes items is stopped → no `detail` event.
+  - (re-check) `"a card-only turn still opens its reply"`: a tool notes items and the model writes nothing → one
+    `reply-start`, the `detail`, then `reply-end`. #189's empty-reply retry is still queued after it.
+  - (re-check) `"a correction of a desktop turn keeps showsCards"`: a desktop turn whose follow-up queues a correction →
+    the correction's tool result also ends with `DETAIL_SHOWN_NOTE`. A build tell's turn still has none.
+  - (re-check) `"the note stays out of the receipts and the call record"`: the turn's receipts (`lastTurnReceipts`) and
+    #183/#189's call record hold the tool's words without `DETAIL_SHOWN_NOTE`.
 - [ ] **Step 2: Run** `npx vitest run tests/detailBrain.test.ts`. Expected: FAIL.
-- [ ] **Step 3: Implement.** The brain keeps the items for the reply being written and resets them at each new reply id.
-      It appends `"\n" + DETAIL_SHOWN_NOTE` to the result text of each call that noted items, after the tool's words,
-      when the turn's `showsCards` is true. It never calls or skips `noteOutsideText` for the tool.
+- [ ] **Step 3: Implement.** The brain keeps the items noted in the turn (from its `status: thinking` reply id; not per
+      `openReply`). It appends `"\n" + DETAIL_SHOWN_NOTE` to the result text of each call that noted items, after the
+      tool's words, when the turn's `showsCards` is true. It never calls or skips `noteOutsideText` for the tool.
+      (re-check):
+  - The `detail` event goes out where the turn finishes: after the held text has been verified and let out, and
+    before `finishReply`'s `reply-end`. If the turn wrote nothing, it calls `openReply()` first.
+  - A stopped turn (`signal.aborted`) drops its items and sends no `detail`.
+  - `showsCards` is added to `keptForFollowUp`, so a correction, wrap-up or retry of a desktop turn keeps it (spec H2:
+    the surface decides).
+  - The note goes only into the text the model reads. `tracedCalls`, the receipts and #183/#189's call record keep the
+    tool's own words.
 - [ ] **Step 4: Run** the new file, `tests/chatHoldHandlers*.test.ts`, `tests/brain*.test.ts` touching tool results,
       typecheck and eslint. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(two-forms): the brain carries a tool's exact words to the screen`.
@@ -549,9 +580,13 @@ onClientsChanged(listener: () => void): () => void;
   - `"the disk half does no sync filesystem work"` (C1): with `fs.lstatSync` and `fs.statSync` spied, `checkOpenFile`
     calls neither.
   - `"clients changed fires on hello and on clean-up"`.
+  - (re-check) `"a presence-only folder never opens a file"`: a client whose hello advertises a folder outside her
+    workspace, kept only in #187's presence list (`listPresenceClients`) → `openSessionFor` for a file in that folder
+    gives `ok: false`, and `openLocation` refuses as before.
 - [ ] **Step 2: Run** `npx vitest run tests/ideBridge.test.ts`. Expected: the new cases FAIL.
 - [ ] **Step 3: Implement.** Write an async twin of `resolveCanonicalPathSync` for the file half. `openLocation` runs the
-      two halves, then its RPC and response check, unchanged.
+      two halves, then its RPC and response check, unchanged. (re-check) The session half reads the session's permission
+      workspaces only, never #187's presence-only folders. #187's lines sit nearby: merge beside them.
 - [ ] **Step 4: Run** the file and `tests/ideBridge*.test.ts`. Expected: PASS.
 - [ ] **Step 5: Commit** `refactor(ide-bridge): one check in two halves, so "can open" matches "open"`.
 
@@ -561,7 +596,8 @@ onClientsChanged(listener: () => void): () => void;
 
 - Create: `src/main/detailJumps.ts`
 - Modify:
-  - `src/main/ideBridgeIpc.ts`: `ide:can-open` and `ide:open-location`, main window only;
+  - `src/main/ideBridgeIpc.ts`: `ide-bridge:can-open` and `ide-bridge:open-location`, main window only ((re-check):
+    the file's channels are all `ide-bridge:*`);
   - `src/main/index.ts`: brain-event fan-out, embedded ~2807 and attached ~3055, plus the clients-changed push;
   - `src/preload/index.ts` and `src/shared/ipc.ts` (`AichanBridge`);
   - `src/core/reach.ts`: drop `detail` events (~702-715);
@@ -607,7 +643,7 @@ onIdeClientsChanged(listener: () => void): () => void;
     `approvedRoots` stops listing it) → `canOpen` gives `null` and `open` refuses in plain words.
   - `"the oldest ids go past 200"`.
   - `"phone and station never get detail"`: `toStationEvent({ type: "detail", … })` → nothing forwarded.
-  - IPC (`tests/ideBridge.test.ts` IPC block, ~810): `ide:open-location` from another window is refused.
+  - IPC (`tests/ideBridge.test.ts` IPC block, ~810): `ide-bridge:open-location` from another window is refused.
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement.** Main awaits `issue` before forwarding a `detail` event to the window. The voice side gets
       the stripped items too. `root` is canonicalized with `canonicalizeWorkspaceDir` and passed as `extraRoots` only while
@@ -659,6 +695,7 @@ onIdeClientsChanged(listener: () => void): () => void;
   - `"a card that comes while she works away waits, and opens where she lands"` (3cfb4f), if #101 is in `next`: during
     a visit (a work-presence cue sets `workingAway`), a detail-only reply leaves `#balloon` hidden. After she lands
     home (`releaseFold()`) it is shown. If #101 is not in yet, whichever of the two lands second adds this test.
+    (re-check) #101 and #109 are both in: this test is in scope, and the entry is built through `logEntry.ts` `herItem`.
   - `"and 2 more"`: `more: 2` → a line "and 2 more".
 - [ ] **Step 2: Run** the file. Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -676,7 +713,10 @@ onIdeClientsChanged(listener: () => void): () => void;
 **Files:**
 
 - Modify:
-  - `src/main/voiceControl.ts`: `onBrainEvent` `detail` → `readBack.noteDetail(event.reply, event.items, event.more)`;
+  - `src/main/voiceControl.ts`: `onBrainEvent` `detail` → `readBack.noteDetail(event.reply, event.items, event.more)`,
+    and, for a reply being spoken, `speaker.noteCard(event.reply)` (re-check, spec Q6);
+  - `src/core/voice/speaker.ts` (re-check): `noteCard(reply: string): void` calls the existing once-per-id
+    `reportUnspoken()` when `reply` is the reply being spoken (`markId`), and does nothing otherwise;
   - `src/core/persona.ts`: one line, typed and spoken alike: "A tool result marked as shown on his screen is already
     there word for word: don't repeat it, say what it means.";
   - `evals/cases/character.ts` (a new case);
@@ -691,6 +731,21 @@ onIdeClientsChanged(listener: () => void): () => void;
   - voice: `"read me the exact error reads the card"`: a `detail` event then `reply-end`, then "read me the exact error"
     → `say` gets `"Inv.cpp, line 142. …"`.
   - voice: `"attached, a daemon detail reaches the reader"`: the same through the attached event path.
+  - (re-check) voice: `"a card read-out is marked as outside text"`: the `say` call for the card line carries
+    `{ outsideText: true }` (#185's `speakReadOut`).
+  - (re-check, Q6) speaker and voice: `"a spoken reply with a card is marked once"`: spoken reply + `detail` → one
+    `unspoken` for that id; a typed reply + `detail` → none; a reply with a block and a card → still one; a `detail` for
+    another id → none.
+  - (re-check, 5f0faf) voice: `"after a cut turn, the card before it is not read"`, in three forms. In each, reply A
+    ends with a card. Then:
+    - turn B starts (`status: thinking`, new id) and is cut with no `reply-end`;
+    - turn B opens, writes words, and ends with no card;
+    - turn B is a correction (`correction: true`) and is cut.
+
+    Then "read me the exact error" → `say` never gets A's line, and the words go to the brain. The PR names this as the
+    option taken: by G20 Q5 nothing is bound, so the model answers, from the tool's result left in her history
+    (`stopOnAbortSignal: true`) or by asking the tool again.
+
   - persona: the line is present in typed and spoken forms.
   - eval: the case `character/shown-error-not-repeated` exists. Its spoken and typed turns hold a tool result ending in
     `DETAIL_SHOWN_NOTE` and an error text, and its expect has `lacks: [/<the error text>/]`.
