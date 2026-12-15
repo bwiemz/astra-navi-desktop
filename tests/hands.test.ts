@@ -3,6 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AccessibilitySwitch } from "../src/core/accessibilitySwitch.ts";
 import {
   Hands,
   HandsRefusal,
@@ -82,7 +83,10 @@ class FakeHelper extends EventEmitter {
   }
 }
 
-function setup(restAfterMs?: number): {
+function setup(
+  restAfterMs?: number,
+  accessibilitySwitch?: AccessibilitySwitch,
+): {
   hands: Hands;
   helpers: FakeHelper[];
   started: { python: string; script: string }[];
@@ -93,6 +97,7 @@ function setup(restAfterMs?: number): {
   const hands = new Hands({
     script: "/opt/ai-chan/hands/hands.py",
     restAfterMs,
+    ...(accessibilitySwitch ? { accessibilitySwitch } : {}),
     start: (python, script) => {
       started.push({ python, script });
       const helper = new FakeHelper();
@@ -718,6 +723,104 @@ describe("her hands' helper", () => {
     await hands.unfollowWindows();
     await hands.rest();
     expect(helpers).toHaveLength(0);
+  });
+});
+
+/** A stand-in owner of the switch: records its holds and releases, and what happened in what order. */
+function fakeOwner(log: string[] = []): {
+  owner: AccessibilitySwitch;
+  hold: ReturnType<typeof vi.fn>;
+  release: ReturnType<typeof vi.fn>;
+} {
+  const release = vi.fn(() => {
+    log.push("release");
+  });
+  const hold = vi.fn((holder: string) => {
+    log.push(`hold ${holder}`);
+    return Promise.resolve(release);
+  });
+  return { owner: { hold } as unknown as AccessibilitySwitch, hold, release };
+}
+
+describe("her hands and the owner of the accessibility switch", () => {
+  beforeEach(() => {
+    ran.execFile.mockReset();
+  });
+
+  it("the owner turns the switch on before a controls request goes out, whatever helper runs", async () => {
+    const log: string[] = [];
+    const { owner, hold } = fakeOwner(log);
+    const { hands, current } = setup(undefined, owner);
+    void hands.abilities().catch(() => undefined);
+    await flush();
+    current().auto = () => {
+      log.push("controls written");
+      return { ok: true, controls: [], more: 0, text: [] };
+    };
+    await hands.controls(TARGET);
+    expect(log).toEqual([expect.stringMatching(/^hold hands:\d+$/), "controls written"]);
+    await hands.press(TARGET, { name: "Save" }).catch(() => undefined);
+    await hands.fill(TARGET, { name: "Name" }, "x").catch(() => undefined);
+    expect(hold).toHaveBeenCalledTimes(1); // one hold for the helper's whole run
+    await hands.dispose();
+  });
+
+  it("following windows takes no hold", async () => {
+    const { owner, hold } = fakeOwner();
+    const { hands, current } = setup(undefined, owner);
+    void hands.abilities().catch(() => undefined);
+    await flush();
+    current().auto = () => ({ ok: true, bus: "unix:x", path: "/p", interface: "i" });
+    await hands.followWindows(
+      () => undefined,
+      () => undefined,
+    );
+    expect(hold).not.toHaveBeenCalled();
+    await hands.dispose();
+  });
+
+  it("a dead helper's hold is released", async () => {
+    const { owner, release } = fakeOwner();
+    const { hands, current } = setup(undefined, owner);
+    void hands.abilities().catch(() => undefined);
+    await flush();
+    current().auto = () => ({ ok: true, controls: [], more: 0, text: [] });
+    await hands.controls(TARGET);
+    current().emit("exit", 1);
+    await flush();
+    expect(release).toHaveBeenCalledTimes(1);
+    // The owner puts the switch back; the client does not reach for busctl itself.
+    expect(ran.execFile).not.toHaveBeenCalled();
+    await hands.dispose();
+  });
+
+  it("rest releases the hold", async () => {
+    const { owner, release } = fakeOwner();
+    const { hands, current } = setup(undefined, owner);
+    void hands.abilities().catch(() => undefined);
+    await flush();
+    current().auto = () => ({ ok: true, controls: [], more: 0, text: [] });
+    await hands.controls(TARGET);
+    expect(release).not.toHaveBeenCalled();
+    await hands.rest();
+    await flush();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("the helper is told the owner holds the switch", async () => {
+    for (const withOwner of [true, false]) {
+      ran.spawn.mockClear();
+      ran.spawn.mockImplementationOnce(() => new FakeHelper());
+      const hands = new Hands({
+        script: "/opt/ai-chan/hands/hands.py",
+        ...(withOwner ? { accessibilitySwitch: fakeOwner().owner } : {}),
+      });
+      void hands.abilities().catch(() => undefined);
+      await flush();
+      const options = ran.spawn.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+      expect(options?.env?.["ASTRA_NAVI_A11Y_SWITCH_OWNED"]).toBe(withOwner ? "1" : undefined);
+      await hands.dispose();
+    }
   });
 });
 

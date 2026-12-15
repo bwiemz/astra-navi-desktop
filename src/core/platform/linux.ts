@@ -13,6 +13,7 @@ import {
   positionsUntrustworthy,
   withoutPositions,
 } from "../a11yScreenRects.ts";
+import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import { loadSharp } from "../lazySharp.ts";
 import {
   assertAntiCheatBoundary,
@@ -155,6 +156,8 @@ export interface LinuxPlatformAdapterOptions {
   portal?: XdgDesktopPortalAdapter;
   companionOverlay?: PlatformCompanionOverlay;
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  /** The one owner of the desktop's accessibility switch, for the Hands made here. */
+  accessibilitySwitch?: AccessibilitySwitch;
   runner?: LinuxCommandRunner;
   env?: NodeJS.ProcessEnv;
   /** Delay after `ctrl+v` before restoring prior clipboard (default 120 ms). */
@@ -305,6 +308,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       this.hands = new Hands({
         script: scriptPath,
         ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
+        ...(options.accessibilitySwitch
+          ? { accessibilitySwitch: options.accessibilitySwitch }
+          : {}),
       });
       this.ownsHands = true;
     }

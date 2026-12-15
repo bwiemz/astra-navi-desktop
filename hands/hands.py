@@ -356,6 +356,9 @@ class Controls:
         """Programs only describe their controls while the desktop says someone is reading."""
         if os.environ.get("AT_SPI_BUS_ADDRESS"):
             return
+        # The app holds the switch for the whole time this helper works, and puts it back itself.
+        if os.environ.get("ASTRA_NAVI_A11Y_SWITCH_OWNED"):
+            return
         # Without the switch, toolkits that are always on still work, so a failure here is let pass.
         with contextlib.suppress(Exception):
             status = self._status()
@@ -383,6 +386,8 @@ class Controls:
             )  # running programs wake their descriptions up on this signal
 
     def switch_off(self) -> None:
+        if os.environ.get("ASTRA_NAVI_A11Y_SWITCH_OWNED"):
+            return
         if not self.enabled_by_us:
             return
         with contextlib.suppress(Exception):

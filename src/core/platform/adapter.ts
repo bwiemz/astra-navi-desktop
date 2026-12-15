@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { AntiCheatBoundaryGuard } from "../antiCheatGuard.ts";
 import type { DesktopLayout, MediaAction, NowPlaying, WindowAction, WindowDetail } from "../desktop.ts";
+import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import type { ControlList, Hands, HandsAbilities } from "../hands.ts";
 import type { MonitorChild } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
@@ -125,6 +126,8 @@ export interface PlatformAdapterOptions {
   companionOverlay?: PlatformCompanionOverlay;
   antiCheatGuard?: AntiCheatBoundaryGuard;
   nativeSubstrate?: NativeSubstrateSupervisor | NativeSubstrateAdapterConfig;
+  /** The one owner of the desktop's accessibility switch (Linux hands hold it while they work). */
+  accessibilitySwitch?: AccessibilitySwitch;
 }
 
 export function createPlatformAdapter(options: PlatformAdapterOptions): PlatformAdapter {
@@ -151,6 +154,7 @@ export function createPlatformAdapter(options: PlatformAdapterOptions): Platform
     companionOverlay: options.companionOverlay,
     ...(options.antiCheatGuard ? { antiCheatGuard: options.antiCheatGuard } : {}),
     ...(options.nativeSubstrate ? { nativeSubstrate: options.nativeSubstrate } : {}),
+    ...(options.accessibilitySwitch ? { accessibilitySwitch: options.accessibilitySwitch } : {}),
   });
 }
 

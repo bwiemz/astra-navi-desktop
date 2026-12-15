@@ -152,6 +152,7 @@ import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import { type ProviderAdapter } from "../core/providers/index.ts";
 import { sealPreRestoreBackups } from "../core/profileBackup.ts";
 import { Reach, type ReachDeps } from "../core/reach.ts";
+import { AccessibilitySwitch, busctlSwitchBus } from "../core/accessibilitySwitch.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
@@ -611,6 +612,7 @@ export class AstraDaemon {
   private configuredWeatherPlaces: string[] = [];
   private compiledSkills: CompiledSkillStore | null = null;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
+  private accessibilitySwitch: AccessibilitySwitch | null = null;
   private platformAdapter: PlatformAdapter | null = null;
   private portal: XdgDesktopPortalAdapter | null = null;
   private dataRoutingPolicy: DataRoutingPolicy | null = null;
@@ -2653,6 +2655,12 @@ export class AstraDaemon {
 
     this.portal = new XdgDesktopPortalAdapter();
     this.antiCheatGuard = new AntiCheatBoundaryGuard();
+    // One owner of the accessibility switch; a marker from a run that died with it on is undone first.
+    this.accessibilitySwitch = new AccessibilitySwitch({
+      bus: busctlSwitchBus(),
+      markerFile: join(this.dataPath, "a11y-switch-ours"),
+    });
+    await this.accessibilitySwitch.recoverAfterCrash();
     this.platformAdapter = createPlatformAdapter({
       scriptDir: join(scratch, "scripts"),
       handsScript: join(this.bundledRoot, "hands", "hands.py"),
@@ -2660,6 +2668,7 @@ export class AstraDaemon {
       portal: this.portal,
       companionOverlay: this.uiBridge ? this.options.companionOverlay : undefined,
       antiCheatGuard: this.antiCheatGuard,
+      accessibilitySwitch: this.accessibilitySwitch,
     });
 
     this.dataRoutingPolicy = new DataRoutingPolicy({
