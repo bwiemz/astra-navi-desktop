@@ -1017,6 +1017,11 @@ export interface AichanBridge {
   onIdeClientsChanged(listener: () => void): () => void;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
   reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
+  /** Executes a strictly loopback-only, config-authoritative neural animation POST in Main (preserving strict renderer CSP). */
+  requestNeuralLoopback?(
+    kind: "audio2face" | "gesturelsm",
+    bodyJson: string,
+  ): Promise<{ ok: boolean; status: number; bodyJson: string }>;
 }
 
 export type ProjectWatchTargetStatus =

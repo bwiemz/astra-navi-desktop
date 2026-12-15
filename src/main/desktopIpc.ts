@@ -614,6 +614,52 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       updatedAtMs,
     });
   });
+
+  ipcMain.handle(
+    "stage:neural-loopback-infer",
+    async (
+      event,
+      kind: unknown,
+      bodyJson: unknown,
+    ): Promise<{ ok: boolean; status: number; bodyJson: string }> => {
+      if (!fromMainWindow(event)) {
+        throw new Error("Not allowed from here.");
+      }
+      if (config.value.handsOff === true || config.value.stage.neuralFaceGesture !== true) {
+        return { ok: false, status: 403, bodyJson: "" };
+      }
+      if (kind !== "audio2face" && kind !== "gesturelsm") {
+        return { ok: false, status: 400, bodyJson: "" };
+      }
+      if (typeof bodyJson !== "string" || bodyJson.length === 0 || bodyJson.length > 128 * 1024) {
+        return { ok: false, status: 413, bodyJson: "" };
+      }
+      const targetUrl =
+        kind === "audio2face"
+          ? config.value.stage.audio2faceEndpoint.trim()
+          : config.value.stage.gestureLsmEndpoint.trim();
+      if (!targetUrl || !isLoopbackProbeUrl(targetUrl)) {
+        return { ok: false, status: 400, bodyJson: "" };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1_500);
+      try {
+        const res = await globalThis.fetch(targetUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: bodyJson,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const text = (await res.text()).slice(0, 64 * 1024);
+        return { ok: res.ok, status: res.status, bodyJson: text };
+      } catch {
+        return { ok: false, status: 502, bodyJson: "" };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
   ipcMain.on("coach:action", (event, action: unknown) => {
     if (!fromMainWindow(event)) return;
     if (action === "prev" || action === "next" || action === "stop") {

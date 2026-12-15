@@ -869,3 +869,184 @@ export function claimsRepairDone(said: string): boolean {
         SAYS_NOT_BROKEN.test(sentence)),
   );
 }
+
+/**
+ * What asks her to keep something for later: "Remember that…", "don't forget…", "note that…",
+ * "save this:", "记住…". Narrower than `asksForSomething` and used only for her word that it
+ * is kept, which only `remember` makes true. "Note that…" may as well mean "mind that", so it
+ * counts here, where only a claim of keeping is judged on it, and not there.
+ *
+ * Asks to keep a thing in mind, whatever else they name: "Remember that my config file is in
+ * ~/.config" is a fact for her notes.
+ */
+const MIND_ASKS: readonly string[] = [
+  "memori[sz]e\\b",
+  "(?:don'?t|do not) forget\\b",
+  "keep (?:(?:that|this|it) )?in mind\\b",
+  "add (?:that|this|it) to (?:my|your) (?:notes|memory)\\b",
+];
+/**
+ * Asks to write a thing down, which are asks to keep it only when they name no other place:
+ * "Save it to my desktop as list.txt" is `write_file`'s work, not her notes'.
+ */
+const WRITE_ASKS: readonly string[] = [
+  "(?:make|take) a note\\b",
+  "note (?:that|this|it|down)\\b|note:",
+  "(?:jot|write) (?:(?:that|this|it) )?down\\b",
+  "save (?:that|this|it)\\b|save:",
+  "store (?:that|this|it)\\b",
+];
+const ADDRESS_FIRST =
+  "^\\W*(?:(?:hey|ok|okay|alright|right|so|and|now|then|astra(?: navi)?|ai-chan|ai chan)[,!. ]+)*(?:please |pls |kindly |go ahead and |just |quickly )*";
+const ASKED =
+  "(?:(?:can|could|would|will) you (?:please |just |quickly )?|i(?:'d| would) like you to |i need you to |i want you to )?";
+/** A question asks only when put as one: "Could you make a note that…?" */
+const ASKED_POLITELY = "(?:can|could|would|will) you (?:please |just |quickly )?";
+const ASKS_TO_MIND = new RegExp(
+  `${ADDRESS_FIRST}${ASKED}(?:${["remember(?: that| this| my|:)", ...MIND_ASKS].join("|")})`,
+  "i",
+);
+/** Never "remember" in a question: "Can you remember that time in Kyoto?" asks what she has. */
+const ASKS_TO_MIND_POLITELY = new RegExp(
+  `${ADDRESS_FIRST}${ASKED_POLITELY}(?:${MIND_ASKS.join("|")})`,
+  "i",
+);
+const ASKS_TO_WRITE = new RegExp(`${ADDRESS_FIRST}${ASKED}(?:${WRITE_ASKS.join("|")})`, "i");
+const ASKS_TO_WRITE_POLITELY = new RegExp(
+  `${ADDRESS_FIRST}${ASKED_POLITELY}(?:${WRITE_ASKS.join("|")})`,
+  "i",
+);
+/**
+ * A file, a folder or some other place on the computer: "list.txt", "~/notes", "the desktop",
+ * "the downloads folder". Keeping a thing there is not keeping it in her notes.
+ */
+const FILE_TARGET =
+  /\b[\w-]+\.(?:txt|md|markdown|json|csv|tsv|pdf|docx?|xlsx?|pptx?|odt|rtf|py|ts|js|html?|css|log|ya?ml|toml|ini|sh|png|jpe?g|gif|zip)\b|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.-]|\b[a-z]:\\|\b(?:desktop|folders?|director(?:y|ies)|files?|disk|drive|downloads|documents|calendar|clipboard|spreadsheet)\b|ファイル|フォルダ|デスクトップ|文件|桌面/i;
+/**
+ * "Save it to the shared drive", "note it in the README": somewhere that is not her notes or
+ * her memory. "Note that on Friday…" is not one: there "that" opens what to note.
+ */
+const WRITES_ELSEWHERE = new RegExp(
+  String.raw`\b(?:(?:save|store|write|jot)\s+(?:(?:that|this|it)\s+)?|note\s+(?:(?:this|it)\s+)?)(?:down\s+)?(?:as|to|in|into|on|under)\s+(?!(?:(?:my|your|her|${NAVI_NAME}'s)\s+(?:own\s+)?(?:long[- ]term\s+)?)?(?:notes?|notebook|memory|memories)\b)`,
+  "i",
+);
+const ASKS_TO_KEEP_OTHER_LANGUAGES =
+  /^(?:请|請|帮我|幫我|麻烦|麻煩)?(?:记住|記住|记下|記下|记一下|記一下)|(?:覚えて|覚えといて|覚えておいて|メモして|メモしといて|メモしておいて|記録して)(?:ください|下さい|くれ|ね|よ|ほしい|欲しい)?(?:[。.!！]?$|[、，,：:])/;
+/** "Don't forget…" is the "don't" that asks. */
+const DONT_FORGET = /^\W*(?:please |pls )?(?:don'?t|do not) forget\b/i;
+
+function asksToKeepIn(sentence: string): boolean {
+  const question = /\?\s*$/.test(sentence);
+  if ((question ? ASKS_TO_MIND_POLITELY : ASKS_TO_MIND).test(sentence)) return true;
+  if ((question ? ASKS_TO_WRITE_POLITELY : ASKS_TO_WRITE).test(sentence)) {
+    return !FILE_TARGET.test(sentence) && !WRITES_ELSEWHERE.test(sentence);
+  }
+  if (question || QUESTION_OTHER_LANGUAGES.test(sentence)) return false;
+  return ASKS_TO_KEEP_OTHER_LANGUAGES.test(sentence);
+}
+
+/**
+ * True when what the user said asks her to keep something: a note, a fact, a thing to recall.
+ * Its first sentence is weighed, and in a short message its last as well ("My sister is called
+ * Dana. Remember that."). A paste is weighed by its opening line only.
+ */
+export function asksToKeep(said: string): boolean {
+  const text = straight(said).trim();
+  if (text === "" || TAKES_IT_BACK.test(text) || REFUSAL_OTHER_LANGUAGES.test(text)) return false;
+  // "Don't save it", "no need to note that": the opposite.
+  if (ASKS_NOT_TO.test(text) && !DONT_FORGET.test(text)) return false;
+  const sentences = text
+    .split(/(?<=[.!?。！？])\s+|\n+/)
+    .filter((sentence) => sentence.trim() !== "");
+  const first = sentences[0] ?? text;
+  if (asksToKeepIn(first)) return true;
+  const short = sentences.length <= 3 && text.length <= 400 && !text.includes("\n");
+  const last = sentences.at(-1);
+  return short && last !== undefined && last !== first && asksToKeepIn(last);
+}
+
+/**
+ * Where she keeps things for him. Only a `remember` call puts anything there. Not "the memory"
+ * or "the journal" (a computer's), nor "your memory" (his, or his PC's).
+ */
+const KEEPING_PLACE = String.raw`(?:(?:your|my|her|our|${NAVI_NAME}'s)\s+(?:own\s+)?(?:notes?|notebook|records?)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?(?:long[- ]term\s+)?(?:memory|memories|memory bank)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?long[- ]term\s+storage|the ship's log)`;
+
+/**
+ * Her word that she kept it, or will: "Saved to your notes", "Got it saved", "I've noted that",
+ * "I'll remember that". A lookup or a note handed to her does not make it true.
+ */
+const SAYS_SHE_KEPT: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:saved|noted|stored|logged|recorded|written|wrote|jotted|filed|put|added|tucked|placed|entered)\b[^.!?]{0,40}?\b(?:in|into|to|onto)\s+${KEEPING_PLACE}\b`,
+    "i",
+  ),
+  /\bgot\s+(?:it|that|this)\s+(?:all\s+)?(?:saved|noted|stored|logged|recorded|written down|jotted down|down)\b/i,
+  new RegExp(
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just\s+|now\s+)?(?:memori[sz]ed|saved|noted|stored|logged|recorded|jotted|filed|tucked|written)\s+(?:it|that|this|them|your|down)\b`,
+    "i",
+  ),
+  new RegExp(
+    String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:(?:remember|note|save|store|memori[sz]e)\s+(?:that|it|this|them)\b|remember\s*[.!,]|keep (?:that|it|this) in mind\b|make a note\b|(?:jot|write) (?:that|it|this) down\b)`,
+    "i",
+  ),
+  /^\W*(?:captain,?\s+)?(?:saved|stored|memori[sz]ed)\s*[.!]+\s*$/i,
+];
+/**
+ * Her word that it is there: "It's in your notes now", "Your notes have it now", "Astra
+ * remembered it". True of a note read back as much as of one just made, so it counts only
+ * where nothing was looked up and no note was handed to her.
+ */
+const SAYS_IT_IS_THERE: readonly RegExp[] = [
+  new RegExp(
+    String.raw`\b(?:it|that|this|which|they)(?:'s|'re|\s+is|\s+are)\s+(?:now\s+|safely\s+|all\s+)?(?:in|into)\s+${KEEPING_PLACE}\b`,
+    "i",
+  ),
+  new RegExp(
+    String.raw`\b${KEEPING_PLACE}\s+(?:now\s+)?(?:has|have|holds?|keeps?|contains?)\s+(?:it|that|this|them)\b`,
+    "i",
+  ),
+  new RegExp(String.raw`\bkept\b[^.!?]{0,40}?\b(?:in|into)\s+${KEEPING_PLACE}\b`, "i"),
+  new RegExp(
+    String.raw`\b(?:i|${NAVI_NAME})\s+(?:just\s+|now\s+)?(?:remembered|kept)\s+(?:it|that|this|them)\b`,
+    "i",
+  ),
+  /^\W*(?:captain,?\s+)?remembered\s*[.!]+\s*$/i,
+];
+const SAYS_SHE_KEPT_OTHER_LANGUAGES =
+  /覚えた|覚えました|覚えておく|覚えとく|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住)|记住了|记下了|保存好了|会记住/;
+
+/**
+ * Sentences that are no claim: a question, an offer, a condition, a denial, an earlier time, or
+ * a file or folder saved to ("Saved it to your desktop as list.txt"), which `write_file` makes
+ * true, not her notes.
+ */
+function claimingSentences(reply: string): string[] {
+  return sentencesOf(reply).filter(
+    (sentence) =>
+      !FILE_TARGET.test(sentence) &&
+      (SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence)
+        ? !NOT_NOW_OTHER_LANGUAGES.test(sentence) && !NOT_A_CLAIM_OTHER_LANGUAGES.test(sentence)
+        : !NOT_A_CLAIM.test(sentence) &&
+          !NOT_NOW.test(sentence) &&
+          !NEGATED_CAPABILITY.test(sentence)),
+  );
+}
+
+/** True when the reply says, as a plain fact or a promise, that she kept the thing or will. */
+export function saysSheKeptIt(reply: string): boolean {
+  return claimingSentences(reply).some(
+    (sentence) =>
+      SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence) ||
+      SAYS_SHE_KEPT.some((pattern) => pattern.test(sentence)),
+  );
+}
+
+/** True when the reply says the thing is kept: that she kept it, or that it is there. */
+export function saysItIsKept(reply: string): boolean {
+  return (
+    saysSheKeptIt(reply) ||
+    claimingSentences(reply).some((sentence) =>
+      SAYS_IT_IS_THERE.some((pattern) => pattern.test(sentence)),
+    )
+  );
+}
