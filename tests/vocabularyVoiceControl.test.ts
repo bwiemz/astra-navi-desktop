@@ -329,6 +329,69 @@ describe("every gate reads the raw words", () => {
     expect(v.sends[0]?.text).toBe("open firefox");
     expect(v.opened).toEqual([]);
   });
+
+  it('still silences her on "stop talking" when an entry hears it as something else', async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["stop talking"] })]);
+    v.controller.setSpeakerPlaying(true);
+    // While her voice is out, "stop talking" is a silence phrase on two planes: the "stop
+    // reading" gate takes it first, and the control plane would.
+    v.say("stop talking");
+    await vi.waitFor(() =>
+      expect(heardEvents(v)).toContainEqual({ type: "heard", text: "stop talking", noReply: true }),
+    );
+    expect(stops(v)).toBeGreaterThanOrEqual(1);
+    expect(v.sends).toHaveLength(0);
+  });
+
+  it('still silences her on the control plane ("stop speaking") when an entry hears it', async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["stop speaking"] })]);
+    v.controller.setSpeakerPlaying(true);
+    v.say("stop speaking");
+    await vi.waitFor(() =>
+      expect(heardEvents(v)).toContainEqual({
+        type: "heard",
+        text: "stop speaking",
+        noReply: true,
+      }),
+    );
+    expect(v.controller.lastControlReceipt()).toMatchObject({ command: "silence_voice" });
+    expect(stops(v)).toBeGreaterThanOrEqual(1);
+    expect(v.sends).toHaveLength(0);
+  });
+
+  it('does not silence her when an entry corrects other words to "stop talking"', async () => {
+    const v = await voiceWith([entry({ term: "stop talking", heardAs: ["en es el"] })]);
+    v.controller.setSpeakerPlaying(true);
+    v.say("en es el");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "stop talking", options: { heardRaw: "en es el" } });
+    expect(heardEvents(v).some((e) => e.noReply === true)).toBe(false);
+    // His new words cut her as any do; no silence command acted.
+    expect(v.controller.lastControlReceipt()).toBeNull();
+  });
+
+  it("with her name needed, an entry that writes her name makes no words for her", async () => {
+    const v = await voiceWith([entry({ term: "Astra", heardAs: ["astro"] })], {
+      needsName: true,
+    });
+    v.say("astro what time is it");
+    v.say("Astra, tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    await settled();
+    expect(v.sends).toHaveLength(1);
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+    expect(heardEvents(v).some((e) => e.text.includes("what time"))).toBe(false);
+  });
+
+  it("with her name needed, an entry that hears her name as another word still lets her hear it", async () => {
+    const v = await voiceWith([entry({ term: "hello", heardAs: ["astra"] })], {
+      needsName: true,
+    });
+    v.say("astra what time is it");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("what time is it");
+    expect(v.sends[0]?.options).not.toHaveProperty("heardRaw");
+  });
 });
 
 describe("her own voice is never corrected, and echo checks ask about both forms", () => {
