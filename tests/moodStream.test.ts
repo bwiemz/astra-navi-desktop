@@ -354,4 +354,100 @@ describe("pre-emission verification hold", () => {
     expect(emittedText.join("")).toBe("Verified result: 42.");
     expect(emittedMoods).toEqual(["happy"]);
   });
+
+  it("streams clean banter tokens live through sentence pre-emission gate while holding and escalating unverified 0-tool completion claims with zero leaked tokens", async () => {
+    const { CpuSpanVerifier } = await import("../src/core/runtimeTruth.ts");
+    const verifier = new CpuSpanVerifier();
+    const zeroToolGate = (sentence: string): boolean => verifier.verifySync(sentence, []).verified;
+
+    // 1. Clean conversational banter streams live word-by-word before finalizeSentenceGate()
+    const banterText: string[] = [];
+    const banterMoods: Mood[] = [];
+    const banterStream = new MoodStream({
+      text: (delta) => banterText.push(delta),
+      mood: (mood) => banterMoods.push(mood),
+    });
+    banterStream.beginSentenceVerificationGate(zeroToolGate);
+    banterStream.push("[[happy]] Good ");
+    expect(banterText).toEqual(["Good "]);
+    expect(banterMoods).toEqual(["happy"]);
+    banterStream.push("morning, ");
+    expect(banterText).toEqual(["Good ", "morning, "]);
+    banterStream.push("Captain!");
+    expect(banterText.join("")).toBe("Good morning, Captain!");
+    expect(banterStream.finalizeSentenceGate()).toEqual({ escalatedToHold: false });
+
+    // 2. Unverified 0-tool claims emit ZERO tokens and ZERO moods, escalating to verification hold
+    for (const chunks of [
+      ["[[happy]] ", "I", " sa", "ved", " the", " note"],
+      ["I ", "deleted ", "config.", "json."],
+      ["I ", "emailed ", "Bob."],
+      ["All ", "99 ", "tests ", "passed!"],
+      ["I ", "stopped ", "Redis."],
+      ["De", "leted ", "config.json."],
+      ["Hello—I ", "saved ", "the ", "note."],
+    ]) {
+      const emitted: string[] = [];
+      const moods: Mood[] = [];
+      const s = new MoodStream({
+        text: (delta) => emitted.push(delta),
+        mood: (mood) => moods.push(mood),
+      });
+      s.beginSentenceVerificationGate(zeroToolGate);
+      for (const chunk of chunks) s.push(chunk);
+      expect(emitted, chunks.join("")).toEqual([]);
+      expect(moods, chunks.join("")).toEqual([]);
+      expect(s.finalizeSentenceGate(), chunks.join("")).toEqual({ escalatedToHold: true });
+      expect(s.isHoldingForVerification()).toBe(true);
+      expect(emitted, chunks.join("")).toEqual([]);
+      expect(moods, chunks.join("")).toEqual([]);
+      s.commitHold("I cannot confirm that action was completed — no matching tool was executed.", {
+        mood: "worried",
+        dropBufferedMoods: true,
+      });
+      expect(emitted.join("")).toBe(
+        "I cannot confirm that action was completed — no matching tool was executed.",
+      );
+      expect(moods).toEqual(["worried"]);
+    }
+
+    // 3. Mixed banter + unverified claim streams banter live while holding the false claim cleanly
+    const mixedEmitted: string[] = [];
+    const mixedStream = new MoodStream({
+      text: (delta) => mixedEmitted.push(delta),
+      mood: () => undefined,
+    });
+    mixedStream.beginSentenceVerificationGate(zeroToolGate);
+    mixedStream.push("Good morning, Captain! ");
+    expect(mixedEmitted.join("")).toBe("Good morning, Captain! ");
+    mixedStream.push("I saved the note.");
+    expect(mixedEmitted.join("")).toBe("Good morning, Captain! ");
+    expect(mixedStream.finalizeSentenceGate()).toEqual({ escalatedToHold: true });
+    expect(mixedEmitted.join("")).not.toContain("saved the note");
+    mixedStream.commitHold("I cannot confirm that action was completed — no matching tool was executed.");
+    expect(mixedEmitted.join("")).toBe(
+      "Good morning, Captain! I cannot confirm that action was completed — no matching tool was executed.",
+    );
+
+    // 4. Generic flush() while sentence gate holds a flagged claim fails closed (0 leaks)
+    const flushEmitted: string[] = [];
+    const flushStream = new MoodStream({
+      text: (delta) => flushEmitted.push(delta),
+      mood: () => undefined,
+    });
+    flushStream.beginSentenceVerificationGate(zeroToolGate);
+    flushStream.push("I emailed Bob.");
+    flushStream.flush();
+    expect(flushEmitted).toEqual([]);
+
+    // 5. Future intent & questions pass cleanly with zero false positives
+    for (const clean of ["I can save that for you.", "Want me to save the note?"]) {
+      const out: string[] = [];
+      const s = new MoodStream({ text: (delta) => out.push(delta), mood: () => undefined });
+      s.beginSentenceVerificationGate(zeroToolGate);
+      for (const ch of clean) s.push(ch);
+      expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
+      expect(out.join(""), clean).toBe(clean);
+    }
+  });
 });
