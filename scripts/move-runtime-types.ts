@@ -294,9 +294,30 @@ async function main(root: string): Promise<void> {
   for (const name of needed) {
     const imported = imports.get(name);
     if (!imported || stillUsed.has(name)) continue;
+    // A value import is loaded at run time (verbatimModuleSyntax): taking it away could change
+    // what runtime.ts loads, and in what order. That is a person's call, not this script's.
+    if (!imported.declaration.importClause?.isTypeOnly && !imported.specifier?.isTypeOnly) {
+      throw new Error(
+        `${RUNTIME}: only the moved types use ${name}, a value import; make it \`type\` by hand ` +
+          `if loading its module has no side effects, then run this again`,
+      );
+    }
     unused.set(imported.declaration, (unused.get(imported.declaration) ?? new Set()).add(name));
   }
   for (const [declaration, gone] of unused) {
+    // A comment on or in an import this changes would be left behind or lost.
+    const specifierText = declaration.moduleSpecifier.getText(sf);
+    const inside = declaration.getText(sf).replace(specifierText, "");
+    if (
+      (ts.getLeadingCommentRanges(before, declaration.getFullStart()) ?? []).length > 0 ||
+      (ts.getTrailingCommentRanges(before, declaration.getEnd()) ?? []).length > 0 ||
+      inside.includes("//") ||
+      inside.includes("/*")
+    ) {
+      throw new Error(
+        `${RUNTIME}: the import from ${specifierText} has a comment; take out its unused names by hand`,
+      );
+    }
     const clause = declaration.importClause as ts.ImportClause;
     const keepDefault = clause.name !== undefined && !gone.has(clause.name.text);
     const bindings = clause.namedBindings;
