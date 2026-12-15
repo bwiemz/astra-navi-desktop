@@ -563,6 +563,25 @@ describe("her hands' helper", () => {
     vi.useRealTimers();
   });
 
+  it("does not reach for busctl for a helper killed after not leaving, when an owner holds the switch", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { owner } = fakeOwner();
+    const { hands, current } = setup(undefined, owner);
+    void hands.abilities().catch(() => undefined);
+    await flush();
+    current().auto = () => ({ ok: true, switchOn: true, controls: [], more: 0, text: [] });
+    await hands.controls(TARGET);
+    current().auto = null;
+    current().leavesWhenClosed = false;
+    const resting = hands.rest();
+    await flush();
+    await vi.advanceTimersByTimeAsync(2600);
+    await resting;
+    expect(current().kill).toHaveBeenCalledWith("SIGKILL");
+    expect(ran.execFile).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
   it("trusts a helper that left by itself to have put the switch back", async () => {
     const { hands, current } = setup();
     void hands.abilities().catch(() => undefined);

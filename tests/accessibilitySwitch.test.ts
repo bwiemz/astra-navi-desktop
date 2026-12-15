@@ -152,6 +152,76 @@ describe("the one owner of the accessibility switch", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("a marker kept by a failed switch-off survives a later hold, and the next last release switches off", async () => {
+    const state = { enabled: false, screenReader: false };
+    const bus = fakeBus(state);
+    const owned = owner(bus);
+    const first = await owned.hold("a");
+    const read = bus.read.bind(bus);
+    const write = bus.write.bind(bus);
+    bus.read = () => Promise.reject(new Error("bus gone"));
+    bus.write = () => Promise.reject(new Error("bus gone"));
+    first();
+    await owned.settled();
+    expect(existsSync(marker)).toBe(true);
+    // The bus is still down: this first hold's read fails, and must not take the kept marker away.
+    const second = await owned.hold("b");
+    expect(existsSync(marker)).toBe(true);
+    bus.read = read;
+    bus.write = write;
+    second();
+    await owned.settled();
+    expect(bus.writes).toEqual([true, false]);
+    expect(state.enabled).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("a marker that cannot be taken away does not fail the hold or leave its holder wrong", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    bus.write = () => Promise.reject(new Error("timeout"));
+    let reads = 0;
+    const read = bus.read.bind(bus);
+    bus.read = () => (++reads > 1 ? Promise.reject(new Error("bus gone")) : read());
+    const owned = new AccessibilitySwitch({
+      bus,
+      markerFile: marker,
+      env: {},
+      sleep: () => Promise.resolve(),
+      removeMarker: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })),
+    });
+    const release = await owned.hold("a");
+    expect(owned.holders()).toEqual(["a"]);
+    release();
+    await owned.settled();
+    expect(owned.holders()).toEqual([]);
+  });
+
+  it("a stop waits for a first hold still waking programs, and for its release", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    let wake: () => void = () => undefined;
+    const owned = new AccessibilitySwitch({
+      bus,
+      markerFile: marker,
+      env: {},
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          wake = resolve;
+        }),
+    });
+    const holding = owned.hold("hands");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    let stopped = false;
+    const stopping = stopAccessibilitySwitch(owned).then(() => {
+      stopped = true;
+    });
+    wake();
+    const release = await holding;
+    release();
+    await stopping;
+    expect(stopped).toBe(true);
+    expect(bus.writes).toEqual([true, false]);
+  });
+
   it("the marker stays when switching off failed, and when the bus could not be read", async () => {
     const bus = fakeBus({ enabled: false, screenReader: false });
     const owned = owner(bus);

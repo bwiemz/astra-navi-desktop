@@ -100,6 +100,7 @@ const WAKE_MS = 1200;
 export class AccessibilitySwitch {
   private readonly bus: SwitchBus;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly removeMarker: (file: string) => Promise<void>;
   private readonly markerFile: string;
   private readonly wakeMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -115,7 +116,10 @@ export class AccessibilitySwitch {
     sleep?: (ms: number) => Promise<void>;
     /** Defaults to process.env; a private accessibility bus (AT_SPI_BUS_ADDRESS) is never touched. */
     env?: NodeJS.ProcessEnv;
+    /** Takes the marker file away; replaced in tests to make that fail. */
+    removeMarker?: (file: string) => Promise<void>;
   }) {
+    this.removeMarker = deps.removeMarker ?? ((file) => rm(file, { force: true }));
     this.env = deps.env ?? process.env;
     this.bus = deps.bus;
     this.markerFile = deps.markerFile;
@@ -129,7 +133,13 @@ export class AccessibilitySwitch {
 
   /** Resolves once every switch change asked for so far has been carried out. */
   async settled(): Promise<void> {
-    await this.chain;
+    // A release queued while this waited (a first hold's wake-up ending, say) is waited for too.
+    for (;;) {
+      const seen = this.chain;
+      await seen;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (this.chain === seen) return;
+    }
   }
 
   /** Turns the switch on if needed and keeps it on until the returned release is called. */
@@ -137,7 +147,14 @@ export class AccessibilitySwitch {
     if (this.env["AT_SPI_BUS_ADDRESS"]) return () => undefined;
     const entered = this.chain.then(() => this.enter(holder));
     this.chain = entered.catch(() => undefined);
-    await entered;
+    try {
+      await entered;
+    } catch (error) {
+      // A hold that failed must not leave its holder behind, or a later hold would not be the first.
+      const at = this.held.indexOf(holder);
+      if (at !== -1) this.held.splice(at, 1);
+      throw error;
+    }
     let released = false;
     return () => {
       if (released) return;
@@ -160,18 +177,21 @@ export class AccessibilitySwitch {
     } catch {
       // The bus is out of reach; the marker still goes, or it would be acted on at every start.
     }
-    await rm(this.markerFile, { force: true });
+    await this.removeMarker(this.markerFile).catch(() => undefined);
   }
 
   private async enter(holder: string): Promise<void> {
     const first = this.held.length === 0;
     this.held.push(holder);
-    if (!first) return;
+    // Still on by us from a switch-off that failed: nothing to turn on, and not someone else's.
+    if (!first || this.weTurnedItOn) return;
+    let wroteMarker = false;
     try {
       const { enabled } = await this.bus.read();
       if (enabled) return;
       await mkdir(dirname(this.markerFile), { recursive: true });
       await writeFile(this.markerFile, "1");
+      wroteMarker = true;
       try {
         await this.bus.write(true);
       } catch (error) {
@@ -187,7 +207,10 @@ export class AccessibilitySwitch {
     } catch {
       // Without the switch, toolkits that are always on still work, so a failure is let pass.
       // A marker for a switch we did not turn on would have a later start turn off someone else's.
-      if (!this.weTurnedItOn) await rm(this.markerFile, { force: true });
+      // Only a marker this call wrote: one kept by a failed switch-off still stands for a switch on by us.
+      if (wroteMarker && !this.weTurnedItOn) {
+        await this.removeMarker(this.markerFile).catch(() => undefined);
+      }
     }
   }
 
@@ -199,9 +222,15 @@ export class AccessibilitySwitch {
     this.weTurnedItOn = false;
     // A screen reader that started while we held the switch needs it left on. If the bus could
     // not be read or written, the switch is still on by us: the marker stays for the next start.
-    const { screenReader } = await this.bus.read();
-    if (!screenReader) await this.bus.write(false);
-    await rm(this.markerFile, { force: true });
+    try {
+      const { screenReader } = await this.bus.read();
+      if (!screenReader) await this.bus.write(false);
+    } catch (error) {
+      // Still on by us: the next last release tries again.
+      this.weTurnedItOn = true;
+      throw error;
+    }
+    await this.removeMarker(this.markerFile).catch(() => undefined);
   }
 }
 
@@ -215,7 +244,7 @@ export async function createAccessibilitySwitch(dataPath: string): Promise<Acces
   return owner;
 }
 
-/** At the end of a stop: lets the releases the closing queued run, then waits for the switch to go off. */
+/** At the end of a stop: runs the releases that the closing queued, then waits for the switch to go off. */
 export async function stopAccessibilitySwitch(owner: AccessibilitySwitch | null): Promise<void> {
   if (!owner) return;
   await new Promise<void>((resolve) => setImmediate(resolve));
