@@ -10,6 +10,11 @@ import {
   type IdeOpenLocationResponse,
 } from "./ideBridge.ts";
 import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proactiveTuning.ts";
+import {
+  readGitHeadContextSync,
+  type ProjectWatchLedger,
+  type ProjectWatchRecordBuildResult,
+} from "./projectWatchLedger.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   discoverUnrealProjectsInRoots,
@@ -79,6 +84,8 @@ export interface UnrealBuildError {
 
 export interface UnrealBuildParseResult {
   status: UnrealBuildStatus;
+  /** Detected Unreal target name (e.g. `"Server"`, `"Editor"`, `"Client"`, `"Game"`) when present in log output. */
+  targetName?: string;
   firstError: UnrealBuildError | null;
   errors: UnrealBuildError[];
   warningsCount: number;
@@ -114,6 +121,8 @@ export interface UnrealWatchedBuildEvent {
   project: UnrealProjectInfo;
   logFile: string;
   parseResult: UnrealBuildParseResult;
+  targetName?: string;
+  ledgerResult?: ProjectWatchRecordBuildResult;
   evaluation?: ProactiveEvaluationResult;
 }
 
@@ -121,6 +130,13 @@ export interface WatchNextBuildOptions {
   projectPath: string;
   proactiveEngine?: ProactiveTuningEngine;
   sharedAttention?: SharedAttention;
+  projectWatchLedger?: ProjectWatchLedger;
+  /** Default build target name when a log file does not declare one explicitly (e.g. `"Server"` or `"Editor"`). */
+  targetName?: string;
+  /** Optional explicit branch override (otherwise detected from `.git/HEAD` when available). */
+  branch?: string;
+  /** Optional explicit commit SHA override (otherwise detected from `.git/HEAD` when available). */
+  commitSha?: string;
   pollIntervalMs?: number;
   /** Optional explicit log filename filter (defaults to all `*.log` inside `Saved/Logs/`). */
   logFileName?: string;
@@ -134,6 +150,11 @@ export interface DiagnoseRedBuildContext {
   sharedAttention?: SharedAttention;
   ideBridge?: Pick<IdeBridgeServer, "listWorkspaces" | "openLocation">;
   proactiveEngine?: ProactiveTuningEngine;
+  projectWatchLedger?: ProjectWatchLedger;
+  targetName?: string;
+  branch?: string;
+  commitSha?: string;
+  buildRevision?: number;
   allowedWorkspaces?: readonly string[];
   /** Start watching `Saved/Logs/` for the next build run automatically (default: true when `proactiveEngine` is given). */
   watchNext?: boolean;
@@ -209,6 +230,58 @@ const MSVC_LINK_ERROR_RE =
 
 // LLD Linker: `ld.lld: error: undefined symbol: ...`
 const LLD_LINK_ERROR_RE = /^(?:ld\.lld|lld-link|ld):\s*error:\s*(.+)$/i;
+
+/**
+ * Extracts a normalized Unreal build target name (`Editor`, `Server`, `Client`, `Game`, etc.)
+ * from UBT/UHT build segment headers or explicit `Target:` lines.
+ */
+export function extractUnrealBuildTarget(logText: string): string | undefined {
+  const clean = stripAnsi(logText);
+  const lines = clean.split(/\r?\n/);
+  let detected: string | undefined;
+  for (const raw of lines) {
+    const trimmed = stripUeLogPrefix(raw);
+    if (!trimmed) continue;
+    const explicit = /^(?:Target|BuildTarget)\s*[:=]\s*([A-Za-z0-9_.-]{2,48})\b/i.exec(trimmed);
+    if (explicit?.[1]) {
+      detected = normalizeUnrealTargetSuffix(explicit[1]);
+      continue;
+    }
+    const building =
+      /^Building\s+([A-Za-z0-9_-]+)(?:\s+(Editor|Server|Client|Game))?(?:\.\.\.|\s|$)/i.exec(
+        trimmed,
+      );
+    if (building?.[1]) {
+      detected = building[2]
+        ? capitalizeTarget(building[2])
+        : normalizeUnrealTargetSuffix(building[1]);
+      continue;
+    }
+    const ubt =
+      /\bUnrealBuildTool\b.*?\b([A-Za-z0-9_-]+(?:Editor|Server|Client|Game))\b(?:\s+(?:Win64|Linux|Mac|Android|IOS))?/i.exec(
+        trimmed,
+      );
+    if (ubt?.[1]) {
+      detected = normalizeUnrealTargetSuffix(ubt[1]);
+    }
+  }
+  return detected;
+}
+
+function capitalizeTarget(word: string): string {
+  const lower = word.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+function normalizeUnrealTargetSuffix(raw: string): string {
+  const s = raw.trim();
+  let end = s.length;
+  while (end > 0 && s[end - 1] === ".") end -= 1;
+  const trimmed = s.slice(0, end);
+  const suffix = /(Editor|Server|Client|Game)$/i.exec(trimmed);
+  if (suffix?.[1]) return capitalizeTarget(suffix[1]);
+  return trimmed;
+}
 
 function extractLatestBuildSegmentInfo(logText: string): {
   segment: string;
@@ -470,8 +543,10 @@ export function parseUnrealBuildLog(
     };
   }
 
+  const targetName = extractUnrealBuildTarget(segment);
   return {
     status,
+    ...(targetName ? { targetName } : {}),
     firstError: effectiveFirstError,
     errors: concreteErrors,
     warningsCount,
@@ -845,6 +920,37 @@ export class UnrealBuildWatcher {
         this.baselines.set(file, nextBaseline);
         if (!this.running) break;
 
+        const targetName = parsed.targetName ?? this.options.targetName ?? "Editor";
+        let ledgerResult: ProjectWatchRecordBuildResult | undefined;
+        if (this.options.projectWatchLedger && !this.options.projectWatchLedger.isLocked()) {
+          const gitHead = readGitHeadContextSync(this.project.projectDir);
+          const branch = this.options.branch ?? gitHead.branch;
+          const commitSha = this.options.commitSha ?? gitHead.commitSha;
+          const err = parsed.firstError;
+          ledgerResult = await this.options.projectWatchLedger.recordBuild({
+            canonicalPath: this.project.projectDir,
+            displayName: this.project.projectName,
+            targetName,
+            status: parsed.status === "red" ? "failed" : "succeeded",
+            logTimestampMs: Math.trunc(st.mtimeMs),
+            ...(branch !== undefined ? { branch } : {}),
+            ...(commitSha !== undefined ? { commitSha } : {}),
+            firstError: err
+              ? {
+                  file: err.relativeFile ?? err.file,
+                  line: err.line,
+                  column: err.column,
+                  ...(err.code ? { code: err.code } : {}),
+                  message: err.message,
+                }
+              : null,
+          });
+          // Reject stale/out-of-branch/duplicate build logs cleanly so they NEVER trigger false alerts.
+          if (!ledgerResult.accepted) {
+            continue;
+          }
+        }
+
         if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
           this.options.sharedAttention.setUnrealBuildContext(
             {
@@ -858,7 +964,8 @@ export class UnrealBuildWatcher {
         }
 
         let evaluation: ProactiveEvaluationResult | undefined;
-        if (this.options.proactiveEngine) {
+        const holdQuiet = ledgerResult?.announcementAction === "held_quiet_in_game";
+        if (this.options.proactiveEngine && !holdQuiet) {
           const err = parsed.firstError;
           const loc = err
             ? `${err.relativeFile ?? basename(err.file)}:${err.line}:${err.column}`
@@ -876,11 +983,14 @@ export class UnrealBuildWatcher {
                 ? `${this.project.projectName} build failed`
                 : `${this.project.projectName} build succeeded`,
             summary,
-            streakKey: this.project.projectName,
+            streakKey: this.options.projectWatchLedger
+              ? `${this.project.projectName}:${targetName}`
+              : this.project.projectName,
             outcome: parsed.status,
             metadata: {
               projectName: this.project.projectName,
               projectPath: this.project.projectPath,
+              targetName,
               logFile: file,
               ...(err
                 ? {
@@ -900,6 +1010,8 @@ export class UnrealBuildWatcher {
           project: { ...this.project },
           logFile: file,
           parseResult: parsed,
+          targetName,
+          ...(ledgerResult ? { ledgerResult } : {}),
           ...(evaluation ? { evaluation } : {}),
         };
         detected.push(event);
@@ -1020,6 +1132,44 @@ export async function diagnoseRedBuild(
   const rawLog = await readLogTail(logFile);
   const parseResult = parseUnrealBuildLog(rawLog, { projectDir: project.projectDir });
   const firstError = parseResult.firstError;
+  const targetName = ctx.targetName ?? parseResult.targetName ?? "Editor";
+
+  if (
+    ctx.projectWatchLedger &&
+    !ctx.projectWatchLedger.isLocked() &&
+    (parseResult.status === "red" || parseResult.status === "green")
+  ) {
+    const gitHead = readGitHeadContextSync(project.projectDir);
+    const logStat = (() => {
+      try {
+        return statSync(logFile).mtimeMs;
+      } catch {
+        return Date.now();
+      }
+    })();
+    await ctx.projectWatchLedger.recordBuild({
+      canonicalPath: project.projectDir,
+      displayName: project.projectName,
+      targetName,
+      status: parseResult.status === "red" ? "failed" : "succeeded",
+      ...(ctx.buildRevision !== undefined ? { buildRevision: ctx.buildRevision } : {}),
+      logTimestampMs: Math.trunc(logStat),
+      ...(ctx.branch ?? gitHead.branch ? { branch: ctx.branch ?? gitHead.branch } : {}),
+      ...(ctx.commitSha ?? gitHead.commitSha
+        ? { commitSha: ctx.commitSha ?? gitHead.commitSha }
+        : {}),
+      firstError: firstError
+        ? {
+            file: firstError.relativeFile ?? firstError.file,
+            line: firstError.line,
+            column: firstError.column,
+            ...(firstError.code ? { code: firstError.code } : {}),
+            message: firstError.message,
+          }
+        : null,
+      selectTarget: true,
+    });
+  }
 
   // Update Shared Attention with the active project + failing source file:line
   if (ctx.sharedAttention) {
@@ -1054,6 +1204,10 @@ export async function diagnoseRedBuild(
       projectPath: project.projectPath,
       ...(ctx.proactiveEngine ? { proactiveEngine: ctx.proactiveEngine } : {}),
       ...(ctx.sharedAttention ? { sharedAttention: ctx.sharedAttention } : {}),
+      ...(ctx.projectWatchLedger ? { projectWatchLedger: ctx.projectWatchLedger } : {}),
+      ...(ctx.targetName ? { targetName: ctx.targetName } : {}),
+      ...(ctx.branch ? { branch: ctx.branch } : {}),
+      ...(ctx.commitSha ? { commitSha: ctx.commitSha } : {}),
       ...(ctx.pollIntervalMs !== undefined ? { pollIntervalMs: ctx.pollIntervalMs } : {}),
       ...(ctx.onNextBuild ? { onBuildDetected: ctx.onNextBuild } : {}),
     });
@@ -1182,6 +1336,14 @@ export interface StartLongBuildInput {
   tool: LongBuildTool;
   projectName: string;
   workspace?: string;
+  /** Optional build target name recorded in `ProjectWatchLedger` (e.g. `"Server"`, `"Editor"`). */
+  targetName?: string;
+  /** Optional git branch for branch-switch validation in `ProjectWatchLedger`. */
+  branch?: string;
+  /** Optional git commit SHA for inspectable build continuity. */
+  commitSha?: string;
+  /** Optional monotonic build revision for late-log rejection in `ProjectWatchLedger`. */
+  buildRevision?: number;
   /** Optional expected task/step count for Gradle/Maven/CTest percentage estimation. */
   expectedSteps?: number;
   /** Initial status (defaults to `"building"`). */
@@ -1201,6 +1363,8 @@ export interface AsyncLongBuildTrackerOptions {
   onCompanionProgress?: (snapshot: LongBuildCompanionUpdate) => void;
   /** Optional IDE Bridge for automatic workspace-contained jump-to-first-error on red build. */
   ideBridge?: Pick<IdeBridgeServer, "openLocation">;
+  /** Optional `ProjectWatchLedger` synced on build terminal transitions. */
+  projectWatchLedger?: ProjectWatchLedger;
   /** Whether to auto-invoke `ideBridge.openLocation` on red build (default: true when `ideBridge` given). */
   autoJumpOnRedBuild?: boolean;
 }
@@ -1210,6 +1374,10 @@ interface InternalTrackedBuild {
   tool: LongBuildTool;
   projectName: string;
   workspace?: string;
+  targetName?: string;
+  branch?: string;
+  commitSha?: string;
+  buildRevision?: number;
   status: LongBuildStatus;
   progressPct: number;
   errorCount: number;
@@ -1487,6 +1655,7 @@ export class AsyncLongBuildTracker {
   private readonly nowFn: () => number;
   private readonly onCompanionProgress: ((snapshot: LongBuildCompanionUpdate) => void) | undefined;
   private readonly ideBridge: Pick<IdeBridgeServer, "openLocation"> | undefined;
+  private projectWatchLedger: ProjectWatchLedger | undefined;
   private readonly autoJumpOnRedBuild: boolean;
   private readonly builds = new Map<string, InternalTrackedBuild>();
 
@@ -1508,7 +1677,12 @@ export class AsyncLongBuildTracker {
     this.nowFn = options.now ?? (() => Date.now());
     this.onCompanionProgress = options.onCompanionProgress;
     this.ideBridge = options.ideBridge;
+    this.projectWatchLedger = options.projectWatchLedger;
     this.autoJumpOnRedBuild = options.autoJumpOnRedBuild ?? Boolean(options.ideBridge);
+  }
+
+  attachProjectWatchLedger(ledger: ProjectWatchLedger | undefined): void {
+    this.projectWatchLedger = ledger;
   }
 
   private evictIfNeeded(): void {
@@ -1670,6 +1844,34 @@ export class AsyncLongBuildTracker {
     }
     if (b.status === "succeeded" || b.status === "failed" || b.status === "cancelled") {
       b.terminalEmitted = true;
+      if (this.projectWatchLedger && !this.projectWatchLedger.isLocked() && b.workspace) {
+        const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+        const gitHead = readGitHeadContextSync(b.workspace);
+        const branch = b.branch ?? gitHead.branch;
+        const commitSha = b.commitSha ?? gitHead.commitSha;
+        void this.projectWatchLedger
+          .recordBuild({
+            canonicalPath: b.workspace,
+            displayName: b.projectName,
+            targetName,
+            status: b.status,
+            ...(b.buildRevision !== undefined ? { buildRevision: b.buildRevision } : {}),
+            logTimestampMs: b.updatedAtMs,
+            ...(branch !== undefined ? { branch } : {}),
+            ...(commitSha !== undefined ? { commitSha } : {}),
+            firstError: b.firstError
+              ? {
+                  file: b.firstError.relativeFile ?? b.firstError.file,
+                  line: b.firstError.line,
+                  ...(b.firstError.column !== undefined ? { column: b.firstError.column } : {}),
+                  ...(b.firstError.code ? { code: b.firstError.code } : {}),
+                  message: b.firstError.message,
+                }
+              : null,
+            outcome: update.cardSummary,
+          })
+          .catch(() => undefined);
+      }
     }
     try {
       this.onCompanionProgress?.(update);
@@ -1694,6 +1896,12 @@ export class AsyncLongBuildTracker {
       tool: input.tool,
       projectName: scrubBounded(input.projectName || input.tool, MAX_LONG_BUILD_PROJECT_CHARS),
       ...(workspace ? { workspace } : {}),
+      ...(input.targetName?.trim() ? { targetName: input.targetName.trim().slice(0, 64) } : {}),
+      ...(input.branch?.trim() ? { branch: input.branch.trim().slice(0, 120) } : {}),
+      ...(input.commitSha?.trim() ? { commitSha: input.commitSha.trim().slice(0, 64) } : {}),
+      ...(input.buildRevision !== undefined && Number.isFinite(input.buildRevision)
+        ? { buildRevision: Math.trunc(input.buildRevision) }
+        : {}),
       status: input.initialStatus ?? "building",
       progressPct: 0,
       errorCount: 0,

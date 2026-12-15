@@ -6,6 +6,7 @@ import { isPathInsideWorkspace } from "./ideBridge.ts";
 import type { Initiative, ShipEvent } from "./initiative.ts";
 import type { Mission } from "./missions.ts";
 import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proactiveTuning.ts";
+import type { ProjectWatchLedger } from "./projectWatchLedger.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { withoutUnseen } from "./unseen.ts";
@@ -77,6 +78,12 @@ export interface WatchedBuildJob {
   /** Optional workspace-contained log file for pinned log polling. */
   logFile?: string;
   workspaceDir?: string;
+  /** Optional target name for per-target `ProjectWatchLedger` sync (e.g. `"Server"`, `"Editor"`). */
+  targetName?: string;
+  /** Optional git branch for branch-switch validation in `ProjectWatchLedger`. */
+  branch?: string;
+  /** Optional git commit SHA for inspectable build continuity. */
+  commitSha?: string;
   /** Emit initial green completion when transitioning from `"unknown"` (default true for Astra-launched jobs, false for pinned idle logs). */
   notifyOnInitialGreen: boolean;
   lastStatus: BuildRunStatus;
@@ -100,6 +107,8 @@ export interface BuildWatcherEvent {
 export interface UniversalBuildWatcherOptions {
   initiative?: Initiative | null;
   proactiveEngine?: ProactiveTuningEngine | null;
+  /** Optional `ProjectWatchLedger` updated automatically on watched build transitions. */
+  projectWatchLedger?: ProjectWatchLedger | null;
   /** Optional workspace containment roots enforced for user-pinned `logFile` watches. */
   allowedWorkspaces?: readonly string[];
   nonceGenerator?: () => string;
@@ -537,6 +546,7 @@ export class UniversalBuildWatcher {
   private readonly observedMissionIds = new Set<string>();
   private readonly initiative: Initiative | null;
   private readonly proactiveEngine: ProactiveTuningEngine | null;
+  private projectWatchLedger: ProjectWatchLedger | null;
   private readonly allowedWorkspaces: readonly string[];
   private readonly nonceGenerator: () => string;
   private readonly now: () => Date;
@@ -547,10 +557,15 @@ export class UniversalBuildWatcher {
   constructor(options: UniversalBuildWatcherOptions = {}) {
     this.initiative = options.initiative ?? null;
     this.proactiveEngine = options.proactiveEngine ?? null;
+    this.projectWatchLedger = options.projectWatchLedger ?? null;
     this.allowedWorkspaces = options.allowedWorkspaces ?? [];
     this.nonceGenerator = options.nonceGenerator ?? (() => randomBytes(6).toString("hex"));
     this.now = options.now ?? (() => new Date());
     this.onEvent = options.onEvent;
+  }
+
+  attachProjectWatchLedger(ledger: ProjectWatchLedger | null): void {
+    this.projectWatchLedger = ledger;
   }
 
   /** Registers an Astra-launched build/CI job (e.g. from `MissionControl` or a ratified command). */
@@ -577,6 +592,9 @@ export class UniversalBuildWatcher {
     kind: BuildJobKind;
     logFile?: string;
     workspaceDir?: string;
+    targetName?: string;
+    branch?: string;
+    commitSha?: string;
     notifyOnInitialGreen?: boolean;
   }): WatchedBuildJob {
     if (input.logFile) {
@@ -598,6 +616,9 @@ export class UniversalBuildWatcher {
       origin: "user-pinned",
       ...(input.logFile ? { logFile: resolve(input.logFile) } : {}),
       ...(input.workspaceDir ? { workspaceDir: resolve(input.workspaceDir) } : {}),
+      ...(input.targetName?.trim() ? { targetName: input.targetName.trim().slice(0, 64) } : {}),
+      ...(input.branch?.trim() ? { branch: input.branch.trim().slice(0, 120) } : {}),
+      ...(input.commitSha?.trim() ? { commitSha: input.commitSha.trim().slice(0, 64) } : {}),
       notifyOnInitialGreen: input.notifyOnInitialGreen ?? false,
     });
   }
@@ -609,6 +630,9 @@ export class UniversalBuildWatcher {
     origin: BuildJobOrigin;
     logFile?: string;
     workspaceDir?: string;
+    targetName?: string;
+    branch?: string;
+    commitSha?: string;
     notifyOnInitialGreen: boolean;
   }): WatchedBuildJob {
     const id = input.id.trim().slice(0, 80);
@@ -621,6 +645,9 @@ export class UniversalBuildWatcher {
       origin: input.origin,
       ...(input.logFile ? { logFile: input.logFile } : {}),
       ...(input.workspaceDir ? { workspaceDir: input.workspaceDir } : {}),
+      ...(input.targetName ? { targetName: input.targetName } : {}),
+      ...(input.branch ? { branch: input.branch } : {}),
+      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
       notifyOnInitialGreen: input.notifyOnInitialGreen,
       lastStatus: existing?.lastStatus ?? "unknown",
       consecutiveFailures: existing?.consecutiveFailures ?? 0,
@@ -799,7 +826,15 @@ export class UniversalBuildWatcher {
    */
   recordExitResult(
     jobId: string,
-    result: { exitCode: number; output: string; timedOut?: boolean; runId?: string },
+    result: {
+      exitCode: number;
+      output: string;
+      timedOut?: boolean;
+      runId?: string;
+      buildRevision?: number;
+      logTimestampMs?: number;
+      branch?: string;
+    },
   ): { ignored: boolean; reason?: string; event?: BuildWatcherEvent } {
     if (this.disposed) {
       return { ignored: true, reason: "watcher-disposed" };
@@ -819,7 +854,35 @@ export class UniversalBuildWatcher {
     const effectiveExit = result.timedOut ? 124 : result.exitCode;
     const parsed = parseBuildLogOutput(result.output, job.kind, effectiveExit);
     const status: "red" | "green" = parsed.status === "green" ? "green" : "red";
-    const applied = this.applyStatus(job, status, parsed.firstError, parsed.segmentHash);
+
+    const ledger = this.projectWatchLedger;
+    const logTimestampMs = result.logTimestampMs ?? this.now().getTime();
+    const effectiveBranch = result.branch ?? job.branch;
+    let holdQuiet = false;
+    if (ledger && !ledger.isLocked() && job.workspaceDir) {
+      const check = ledger.checkBuildAcceptanceSync({
+        canonicalPath: job.workspaceDir,
+        displayName: job.label,
+        targetName: job.targetName || job.kind,
+        status: status === "red" ? "failed" : "succeeded",
+        ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
+        logTimestampMs,
+        ...(effectiveBranch !== undefined ? { branch: effectiveBranch } : {}),
+      });
+      if (!check.accepted) {
+        return { ignored: true, reason: check.reason ?? "ledger-rejected" };
+      }
+      holdQuiet = check.heldQuietInGame;
+    }
+
+    const applied = this.applyStatus(job, status, parsed.firstError, parsed.segmentHash, {
+      holdQuiet,
+      syncLedger: {
+        logTimestampMs,
+        ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
+        ...(effectiveBranch !== undefined ? { branch: effectiveBranch } : {}),
+      },
+    });
     if (runKey) {
       this.rememberObservedMissionId(runKey);
     }
@@ -835,8 +898,9 @@ export class UniversalBuildWatcher {
     const job = this.jobs.get(jobId);
     if (!job) return { ignored: true, reason: "unregistered-or-unpinned" };
     if (!job.logFile) return { ignored: true, reason: "no-log-file" };
+    let logMtimeMs: number;
     try {
-      statSync(job.logFile);
+      logMtimeMs = Math.trunc(statSync(job.logFile).mtimeMs);
     } catch {
       return { ignored: true, reason: "log-unreadable" };
     }
@@ -859,7 +923,40 @@ export class UniversalBuildWatcher {
     if (parsed.segmentHash === job.lastSegmentHash && parsed.status === job.lastStatus) {
       return { ignored: true, reason: "unchanged" };
     }
-    return this.applyStatus(job, parsed.status, parsed.firstError, parsed.segmentHash);
+
+    const ledger = this.projectWatchLedger;
+    let holdQuiet = false;
+    let alreadySyncedToLedger = false;
+    if (ledger && !ledger.isLocked() && job.workspaceDir) {
+      const ledgerRes = await ledger.recordBuild({
+        canonicalPath: job.workspaceDir,
+        displayName: job.label,
+        targetName: job.targetName || job.kind,
+        status: parsed.status === "red" ? "failed" : "succeeded",
+        logTimestampMs: logMtimeMs,
+        ...(job.branch ? { branch: job.branch } : {}),
+        ...(job.commitSha ? { commitSha: job.commitSha } : {}),
+        firstError: parsed.firstError
+          ? {
+              file: parsed.firstError.file ?? "",
+              line: parsed.firstError.line ?? 1,
+              ...(parsed.firstError.column !== undefined ? { column: parsed.firstError.column } : {}),
+              ...(parsed.firstError.code ? { code: parsed.firstError.code } : {}),
+              message: parsed.firstError.message,
+            }
+          : null,
+      });
+      if (!ledgerRes.accepted) {
+        return { ignored: true, reason: ledgerRes.reason ?? "ledger-rejected" };
+      }
+      holdQuiet = ledgerRes.announcementAction === "held_quiet_in_game";
+      alreadySyncedToLedger = true;
+    }
+
+    return this.applyStatus(job, parsed.status, parsed.firstError, parsed.segmentHash, {
+      holdQuiet,
+      ...(alreadySyncedToLedger ? { skipLedgerSync: true } : { syncLedger: { logTimestampMs: logMtimeMs } }),
+    });
   }
 
   private applyStatus(
@@ -867,6 +964,11 @@ export class UniversalBuildWatcher {
     status: "red" | "green",
     firstError: BuildRootCause | null,
     segmentHash: string,
+    opts?: {
+      holdQuiet?: boolean;
+      skipLedgerSync?: boolean;
+      syncLedger?: { logTimestampMs: number; buildRevision?: number; branch?: string };
+    },
   ): { ignored: boolean; reason?: string; event?: BuildWatcherEvent } {
     const prev = job.lastStatus;
     let transition: BuildTransition;
@@ -937,9 +1039,39 @@ export class UniversalBuildWatcher {
       plain,
     };
 
+    const ledger = this.projectWatchLedger;
+    const quietInGame = opts?.holdQuiet === true || Boolean(ledger?.isGameModeActive());
+    if (!opts?.skipLedgerSync && ledger && !ledger.isLocked() && job.workspaceDir) {
+      const effectiveBranch = opts?.syncLedger?.branch ?? job.branch;
+      void ledger
+        .recordBuild({
+          canonicalPath: job.workspaceDir,
+          displayName: job.label,
+          targetName: job.targetName || job.kind,
+          status: status === "red" ? "failed" : "succeeded",
+          ...(opts?.syncLedger?.buildRevision !== undefined
+            ? { buildRevision: opts.syncLedger.buildRevision }
+            : {}),
+          logTimestampMs: opts?.syncLedger?.logTimestampMs ?? this.now().getTime(),
+          ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+          ...(job.commitSha ? { commitSha: job.commitSha } : {}),
+          firstError: firstError
+            ? {
+                file: firstError.file ?? "",
+                line: firstError.line ?? 1,
+                ...(firstError.column !== undefined ? { column: firstError.column } : {}),
+                ...(firstError.code ? { code: firstError.code } : {}),
+                message: firstError.message,
+              }
+            : null,
+          outcome: plain,
+        })
+        .catch(() => undefined);
+    }
+
     let evaluation: ProactiveEvaluationResult | undefined;
-    let shouldRaise = true;
-    if (this.proactiveEngine) {
+    let shouldRaise = !quietInGame;
+    if (this.proactiveEngine && !quietInGame) {
       evaluation = this.proactiveEngine.evaluateEvent({
         category: "build_result",
         title:
