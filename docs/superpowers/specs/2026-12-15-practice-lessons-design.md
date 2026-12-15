@@ -170,7 +170,7 @@ function helpLevels(lesson: Lesson): { attemptNumber: number; levels: Record<str
    - **else the check was `failed` or `said-no`** → it stays where it is (held back; evidence against, 3a98d3 (2));
    - **else (`passed`, `none`, `said-yes`)** → one level down (no check is not a failure, 3a98d3 (2); a lesson without a check follows his attempt numbers, 5f0faf (2)).
    - A step whose `editedAt` is newer than an attempt ignores that attempt and everything before it: a changed step is new to him. A step added after an attempt likewise starts at full.
-4. **The step's level** is the lower help of what it earned and the ceiling: `min(earned, ceiling)`, where full > hint > quiet in help.
+4. **The step's level** is whichever of what it earned and the ceiling gives more help (full > hint > quiet in help): the ceiling is how far a step may have faded by this attempt, never a push to fade further, so a held step stays held. A step earns at most one level per done attempt, so in practice the ceiling never binds; it stays as a guard.
 
 The run's shape follows from the levels:
 
