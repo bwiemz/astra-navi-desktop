@@ -4109,7 +4109,7 @@ export class AstraDaemon {
         ...(continuityOsBus
           ? {
               getSignals: async () => {
-                if (!this.options.skipBackgroundTimers) await continuityOsBus.pollOnce();
+                await continuityOsBus.pollOnce();
                 return continuityOsBus.toAttentionSignals();
               },
             }

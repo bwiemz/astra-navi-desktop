@@ -655,6 +655,24 @@ function openPhoneBuildSse(
   return { events, ready, close: () => req.destroy() };
 }
 
+function stubDaemonDesktopProbes(daemon: AstraDaemon): void {
+  const adapter = daemon.getPlatformAdapter() as unknown as {
+    windowManager?: { layout: () => Promise<unknown> };
+    gameDetector?: { activeFullscreenGame: () => Promise<unknown> };
+    audioLoopback?: { listStreams: () => Promise<unknown> };
+  } | null;
+  if (!adapter) return;
+  if (adapter.windowManager) {
+    adapter.windowManager.layout = () => Promise.resolve({ width: 1920, height: 1080, windows: [] });
+  }
+  if (adapter.gameDetector) {
+    adapter.gameDetector.activeFullscreenGame = () => Promise.resolve(null);
+  }
+  if (adapter.audioLoopback) {
+    adapter.audioLoopback.listStreams = () => Promise.resolve([]);
+  }
+}
+
 describe("P1-5 Build-Monitoring Regression Suite", () => {
   it("parses first relevant root-cause error across Unreal, TypeScript, Vitest, Cargo, CMake, and Python/Pytest", () => {
     const ueOut = [
@@ -931,6 +949,7 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
         encryptionPassphrase: "mission-single-pass",
       });
       await daemon.start();
+      stubDaemonDesktopProbes(daemon);
       cleanups.push(() => daemon.stop());
 
       const initiative = daemon.getInitiative();
@@ -1088,6 +1107,7 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
         encryptionPassphrase: "handsoff-buildwatch-pass",
       });
       await daemon.start();
+      stubDaemonDesktopProbes(daemon);
       cleanups.push(() => daemon.stop());
 
       await writeFile(
