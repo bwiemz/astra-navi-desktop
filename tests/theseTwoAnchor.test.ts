@@ -1011,6 +1011,24 @@ describe("round 3: header-less selections", () => {
   );
 
   it(
+    "a header-less diff whose new side is cut off matches no reading and stays unanchored",
+    async () => {
+      reset();
+      // No reading of R49 fits: the plain lines carry markers, the new side's last line is cut off
+      // (step 2 needs whole lines), and the old side is not in HEAD. A loose raw-line grep would
+      // take the context line's one hit and give game.cpp:2-5.
+      const text = [
+        "-  int old = 1;",
+        "-  int older = 2;",
+        "   int total = base + bonus;",
+        "+  return tot",
+      ].join("\n");
+      expect(await anchorCode(text, deps())).toBeNull();
+    },
+    testLimit(60_000),
+  );
+
+  it(
     "a header-less removed-only diff is anchored in HEAD by its whole old side, or not at all",
     async () => {
       writeFileSync(
@@ -1129,6 +1147,13 @@ describe("round 3: a log's own folder, FIFOs and indented lines", () => {
   );
 });
 
+/** A line as Konsole shows it: a tab is spaces to the next 8th column; trailing blanks are lost. */
+function shown(line: string): string {
+  let out = "";
+  for (const ch of line) out += ch === "\t" ? " ".repeat(8 - (out.length % 8)) : ch;
+  return out.trimEnd();
+}
+
 describe("round 4: tabs a terminal shows as spaces (R52)", () => {
   const commit = (msg: string): void =>
     git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg);
@@ -1152,12 +1177,6 @@ describe("round 4: tabs a terminal shows as spaces (R52)", () => {
     "\t}",
     "}",
   ];
-  /** A line as Konsole shows it: a tab is spaces to the next 8th column; trailing blanks are lost. */
-  const shown = (line: string): string => {
-    let out = "";
-    for (const ch of line) out += ch === "\t" ? " ".repeat(8 - (out.length % 8)) : ch;
-    return out.trimEnd();
-  };
   const markOf = (anchor: FileAnchor | null): Mark => ({
     label: "A",
     route: "clipboard",
@@ -1366,5 +1385,81 @@ describe("round 4: deleted logs, hints with no project, odd .uproject entries", 
       });
     },
     testLimit(30_000),
+  );
+});
+
+describe("round 5: one block at two indent depths", () => {
+  const commit = (msg: string): void =>
+    git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg);
+  // Lines 3-6 and 9-12 differ only in their tabs.
+  const DUP = [
+    "void AShooterCharacter::Reload()",
+    "{",
+    "\tif (CurrentWeapon != nullptr)",
+    "\t{",
+    "\t\tCurrentWeapon->StartReload(this);",
+    "\t}",
+    "\tfor (AWeapon* Spare : SpareWeapons)",
+    "\t{",
+    "\t\tif (CurrentWeapon != nullptr)",
+    "\t\t{",
+    "\t\t\tCurrentWeapon->StartReload(this);",
+    "\t\t}",
+    "\t}",
+    "}",
+  ];
+  const write = (lines: string[]): void =>
+    writeFileSync(join(repo, "dup.cpp"), `${lines.join("\n")}\n`);
+  const block = DUP.slice(2, 6);
+
+  beforeAll(() => {
+    write(DUP);
+    git(repo, "add", "dup.cpp");
+    commit("dup");
+  });
+  afterAll(() => {
+    git(repo, "rm", "-q", "-f", "dup.cpp");
+    commit("drop dup");
+  });
+
+  it(
+    "copied with its own tabs it anchors where it is written; shown as spaces, or written twice, null",
+    async () => {
+      const a = await anchorCode(block.join("\n"), deps());
+      expect(a).toMatchObject({ shownPath: "dup.cpp", startLine: 3, endLine: 6, side: "new" });
+      expect(a?.linesHash).toBe(linesHash(block));
+      // a terminal copy fits both depths equally
+      expect(await anchorCode(block.map(shown).join("\n"), deps())).toBeNull();
+      // the same block written twice at the same depth: two exact windows
+      write([...DUP, "void Again()", "{", ...block, "}"]);
+      try {
+        expect(await anchorCode(block.join("\n"), deps())).toBeNull();
+      } finally {
+        write(DUP);
+      }
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a removed-only copy with its own tabs anchors in HEAD where it is written; shown as spaces, null",
+    async () => {
+      write([...DUP.slice(0, 2), ...DUP.slice(6)]);
+      try {
+        const removed = block.map((l) => `-${l}`);
+        const a = await anchorCode(removed.join("\n"), deps());
+        expect(a).toMatchObject({
+          shownPath: "dup.cpp",
+          startLine: 3,
+          endLine: 6,
+          side: "removed",
+        });
+        expect(a?.linesHash).toBe(linesHash(block));
+        expect(await anchorCode(removed.map(shown).join("\n"), deps())).toBeNull();
+      } finally {
+        write(DUP);
+      }
+    },
+    testLimit(60_000),
   );
 });

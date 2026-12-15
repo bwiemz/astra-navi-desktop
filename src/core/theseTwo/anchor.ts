@@ -79,9 +79,26 @@ function spaced(line: string): string {
   return line.replace(/\s+/g, " ").trim();
 }
 
-/** The window holds the selection line for line, whitespace aside. */
-function sameSpaced(win: readonly string[], sel: readonly string[]): boolean {
-  return win.length === sel.length && win.every((l, i) => spaced(l) === spaced(sel[i] ?? ""));
+/** How a line is read for a comparison: `spaced`, or as written (`normaliseLine`). */
+type LineForm = (line: string) => string;
+
+/** The window holds the selection line for line, whitespace aside unless `form` says otherwise. */
+function sameLines(
+  win: readonly string[],
+  sel: readonly string[],
+  form: LineForm = spaced,
+): boolean {
+  return win.length === sel.length && win.every((l, i) => form(l) === form(sel[i] ?? ""));
+}
+
+/**
+ * The one window that matched; among several whitespace twins (one block at two indent depths),
+ * the one that also matches as written, when exactly one does. Otherwise none.
+ */
+function pickOne<T extends { asWritten: boolean }>(confirmed: readonly T[]): T | undefined {
+  if (confirmed.length === 1) return confirmed[0];
+  const asWritten = confirmed.filter((c) => c.asWritten);
+  return asWritten.length === 1 ? asWritten[0] : undefined;
 }
 
 function splitLines(content: string): string[] {
@@ -326,7 +343,7 @@ async function anchorSelection(text: string, deps: AnchorDeps): Promise<FileAnch
       for (const r of roots) {
         const found = await readInside(deps, r, d.file);
         const win = found && windowAt(found.lines, d.newStart, d.newSide.length);
-        if (found && win && sameSpaced(win, d.newSide)) {
+        if (found && win && sameLines(win, d.newSide)) {
           return newFileAnchor(deps, r, found, d.newStart, d.newSide.length);
         }
       }
@@ -409,14 +426,18 @@ async function anchorFromHint(
 }
 
 /**
- * The selection against a file window, whitespace aside: whole lines in the middle, a cut-off
- * first and last line allowed.
+ * The selection against a file window, whitespace aside unless `form` says otherwise: whole lines
+ * in the middle, a cut-off first and last line allowed.
  */
-function partialMatches(win: readonly string[], sel: readonly string[]): boolean {
+function partialMatches(
+  win: readonly string[],
+  sel: readonly string[],
+  form: LineForm = spaced,
+): boolean {
   const n = sel.length;
   return sel.every((raw, i) => {
-    const f = spaced(win[i] ?? "");
-    const x = spaced(raw);
+    const f = form(win[i] ?? "");
+    const x = form(raw);
     if (n === 1) return f.includes(x);
     if (i === 0) return f.endsWith(x);
     if (i === n - 1) return f.startsWith(x);
@@ -444,17 +465,18 @@ async function anchorByGrep(
   const confirmed: {
     c: (typeof candidates)[number];
     found: NonNullable<Awaited<ReturnType<typeof readInside>>>;
+    asWritten: boolean;
   }[] = [];
+  const matches = (win: readonly string[], form: LineForm): boolean =>
+    mode === "whole" ? sameLines(win, selection, form) : partialMatches(win, selection, form);
   for (const c of candidates) {
     if (c.start < 1) continue;
     const found = await readInside(deps, c.root, c.file);
     const win = found && windowAt(found.lines, c.start, selection.length);
     if (!found || !win) continue;
-    if (mode === "whole" ? sameSpaced(win, selection) : partialMatches(win, selection)) {
-      confirmed.push({ c, found });
-    }
+    if (matches(win, spaced)) confirmed.push({ c, found, asWritten: matches(win, normaliseLine) });
   }
-  const picked = confirmed.length === 1 ? confirmed[0] : undefined;
+  const picked = pickOne(confirmed);
   if (!picked) return null;
   return newFileAnchor(deps, picked.c.root, picked.found, picked.c.start, selection.length);
 }
@@ -486,7 +508,7 @@ async function removedAnchor(
 
 /**
  * The old side (context and removed lines) must be a whole window of a HEAD file, line for line
- * with whitespace aside; one match only. The hash is HEAD's own window.
+ * with whitespace aside; one match only (see pickOne). The hash is HEAD's own window.
  */
 async function anchorOldSideInHead(
   deps: AnchorDeps,
@@ -496,7 +518,13 @@ async function anchorOldSideInHead(
   const idx = longestIndex(oldSide);
   if (idx < 0) return null;
   const needle = (oldSide[idx] ?? "").trim();
-  const confirmed: { root: string; file: string; start: number; win: string[] }[] = [];
+  const confirmed: {
+    root: string;
+    file: string;
+    start: number;
+    win: string[];
+    asWritten: boolean;
+  }[] = [];
   for (const r of roots) {
     const hits = await deps.git.grep(r, needle, { rev: "HEAD", maxHits: GREP_CAP });
     if (hits.length >= GREP_CAP) return null;
@@ -505,12 +533,14 @@ async function anchorOldSideInHead(
       if (start < 1) continue;
       const text = await deps.git.showHead(r, h.file);
       const win = text === null ? null : windowAt(splitLines(text), start, oldSide.length);
-      if (win !== null && sameSpaced(win, oldSide))
-        confirmed.push({ root: r, file: h.file, start, win });
+      if (win !== null && sameLines(win, oldSide)) {
+        const asWritten = sameLines(win, oldSide, normaliseLine);
+        confirmed.push({ root: r, file: h.file, start, win, asWritten });
+      }
     }
   }
-  const [only] = confirmed;
-  if (confirmed.length !== 1 || !only) return null;
+  const only = pickOne(confirmed);
+  if (!only) return null;
   return removedAnchor(deps, only.root, only.file, only.start, only.win);
 }
 
