@@ -3,7 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DataDirFrozenError, freezeDataDir } from "../src/core/dataDirFreeze.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { SealedDocument, SealedLog } from "../src/core/sealedFile.ts";
 import { leftBehindFor, noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
@@ -129,6 +130,105 @@ describe("SealedDocument", () => {
     await writeFile(plain, '{"said":"Same"}');
     expect(await new SealedDocument(plain, enc).read()).toBe('{"said":"Same"}');
     expect(existsSync(plain)).toBe(false);
+  });
+
+  it("keeps a copy that opened but could not be read aside at the next write, byte for byte, and only once", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const plain = join(dir, "rituals.json");
+    await new SealedDocument(plain, enc).write('{"version":9,"entries":["Kept"]}');
+    const original = readFileSync(join(dir, "rituals.enc"));
+
+    // Her store read it, could not use it, and starts from empty: the empty list must not replace it.
+    const doc = new SealedDocument(plain, enc);
+    expect(await doc.read()).toBe('{"version":9,"entries":["Kept"]}');
+    doc.keepAsideOnNextWrite();
+    // A read in between does not undo it: the store's own reading decides, not the bytes opening.
+    expect(await doc.read()).toBe('{"version":9,"entries":["Kept"]}');
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await doc.write('{"version":1,"entries":[]}');
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringMatching(
+          /"rituals\.enc" could not be read; it is kept as "rituals\.enc\.unopened-[0-9a-f]{16}"/,
+        ),
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+
+    const aside = readdirSync(dir).filter((name) => name.startsWith("rituals.enc.unopened-"));
+    expect(aside).toHaveLength(1);
+    const asidePath = join(dir, aside[0] ?? "");
+    expect(readFileSync(asidePath)).toEqual(original);
+    expect(await new SealedDocument(plain, enc).read()).toBe('{"version":1,"entries":[]}');
+
+    // The next write is an ordinary one: nothing more is set aside, and the copy is not touched.
+    await doc.write('{"version":1,"entries":["New"]}');
+    expect(readdirSync(dir).filter((name) => name.startsWith("rituals.enc.unopened-"))).toEqual(
+      aside,
+    );
+    expect(readFileSync(asidePath)).toEqual(original);
+  });
+
+  it("sets nothing aside when there was no copy, or once the document was removed", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const plain = join(dir, "loops.json");
+
+    const fresh = new SealedDocument(plain, enc);
+    expect(await fresh.read()).toBeNull();
+    fresh.keepAsideOnNextWrite();
+    await fresh.write("[]");
+    expect(readdirSync(dir).filter((name) => name.includes(".unopened-"))).toEqual([]);
+    expect(await new SealedDocument(plain, enc).read()).toBe("[]");
+
+    // Removed on purpose (he cleared it): the mark goes with it. A copy written since, by
+    // another owner, is not kept aside from what this one writes next.
+    fresh.keepAsideOnNextWrite();
+    expect(await fresh.remove()).toBe(true);
+    await new SealedDocument(plain, enc).write('["since"]');
+    await fresh.write('["after"]');
+    expect(readdirSync(dir).filter((name) => name.includes(".unopened-"))).toEqual([]);
+    expect(await new SealedDocument(plain, enc).read()).toBe('["after"]');
+  });
+
+  it("moves nothing aside while her data folder is frozen for a restore", async () => {
+    for (const sealed of [true, false]) {
+      const dir = await makeDir();
+      const enc = sealed ? new EncryptedStore({ dataDir: dir, key: randomBytes(32) }) : null;
+      const plain = join(dir, "routines.json");
+      await new SealedDocument(plain, enc).write('{"version":5}');
+      const onDisk = sealed ? join(dir, "routines.enc") : plain;
+      const before = readFileSync(onDisk);
+
+      const doc = new SealedDocument(plain, enc);
+      await doc.read();
+      doc.keepAsideOnNextWrite();
+      freezeDataDir(dir, "a restore is under way");
+      await expect(doc.write('{"version":1}')).rejects.toBeInstanceOf(DataDirFrozenError);
+      expect(readdirSync(dir).filter((name) => name.includes(".unopened-"))).toEqual([]);
+      expect(readFileSync(onDisk)).toEqual(before);
+    }
+  });
+
+  it("keeps a plain file aside the same way without an EncryptedStore", async () => {
+    const dir = await makeDir();
+    const plain = join(dir, "agenda.json");
+    await writeFile(plain, '{"version":7}');
+    const doc = new SealedDocument(plain);
+    expect(await doc.read()).toBe('{"version":7}');
+    doc.keepAsideOnNextWrite();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await doc.write('{"version":1}');
+    } finally {
+      warn.mockRestore();
+    }
+    const aside = readdirSync(dir).filter((name) => name.startsWith("agenda.json.unopened-"));
+    expect(aside).toHaveLength(1);
+    expect(readFileSync(join(dir, aside[0] ?? ""), "utf8")).toBe('{"version":7}');
+    expect(readFileSync(plain, "utf8")).toBe('{"version":1}');
   });
 
   it("stays a plain private file without an EncryptedStore", async () => {
