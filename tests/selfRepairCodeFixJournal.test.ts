@@ -167,6 +167,39 @@ describe("code-fix journal and queue", () => {
     expect(admit(await j.jobs(), f, 7)).toEqual({ kind: "join", jobId: "job1" });
   });
 
+  it("the same fault joins an applied fix the running code does not hold yet, and not one undone (I2)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    const commit = "d".repeat(40);
+    await put(
+      j,
+      queued("job1", 1),
+      { t: "cf-ready", jobId: "job1", at: 2, ready: READY },
+      {
+        t: "cf-applied",
+        jobId: "job1",
+        at: 3,
+        commit,
+        branch: "astra/fix-job1",
+        detachedHead: false,
+      },
+    );
+    const f = fault();
+    const notRunning = (): boolean => true;
+    const running = (): boolean => false;
+    expect(admit(await j.jobs(), f, 5, notRunning)).toEqual({ kind: "applied", jobId: "job1" });
+    // Left out, or once her running code holds the fix, it came back after all: a new job.
+    expect(admit(await j.jobs(), f, 5)).toEqual({ kind: "new" });
+    expect(admit(await j.jobs(), f, 5, running)).toEqual({ kind: "new" });
+    expect(admit(await j.jobs(), fault("src/other.ts:9"), 5, notRunning)).toEqual({ kind: "new" });
+    // A join is counted on the applied job.
+    await put(j, { t: "cf-joined", jobId: "job1", at: 6 });
+    expect((await j.jobs())[0]?.joined).toBe(1);
+    // Undone: the fix is out of his folder again, so the fault is a job of its own.
+    await put(j, { t: "cf-undone", jobId: "job1", at: 7, commit: "e".repeat(40) });
+    expect(admit(await j.jobs(), f, 8, notRunning)).toEqual({ kind: "new" });
+  });
+
   it("a declined fault is quiet for 30 days, and Try again ends the quiet", async () => {
     const file = await fileIn();
     const j = new CodeFixJournal(file);

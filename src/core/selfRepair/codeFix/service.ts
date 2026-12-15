@@ -80,6 +80,11 @@ export type CodeFixDeps = {
   managedServer: () => {
     complete(req: ProviderCompletionRequest): Promise<{ text: string }>;
   } | null;
+  /**
+   * True for an applied fix the code she runs does not hold yet (I2): the same fault joins it
+   * instead of starting a job. Left out, none.
+   */
+  notRunning?: (job: CodeFixJob) => boolean;
   /** Test seams. */
   runTry?: typeof realRunTry;
   startBrain?: (candidate: FixBrainCandidate) => Promise<FixBrain>;
@@ -364,8 +369,8 @@ export class CodeFixService {
     const parsed = codeFaultSchema.safeParse(fault);
     if (!parsed.success) return;
     const now = this.deps.clock.now();
-    const admission = admit(await this.deps.journal.jobs(), parsed.data, now);
-    if (admission.kind === "join") {
+    const admission = admit(await this.deps.journal.jobs(), parsed.data, now, this.deps.notRunning);
+    if (admission.kind === "join" || admission.kind === "applied") {
       await this.write({ t: "cf-joined", jobId: admission.jobId, at: now });
     } else if (admission.kind === "new") {
       await this.write({ t: "cf-queued", jobId: newJobId(now), at: now, fault: parsed.data });
@@ -573,7 +578,8 @@ export class CodeFixService {
   private async tryJob(job: CodeFixJob, run: Running): Promise<Step> {
     const { deps } = this;
     const limit = this.limit();
-    if (countedTries(job) >= limit) {
+    // A re-made job is replayed whatever its count: its fix passed already (I1).
+    if (job.remake === null && countedTries(job) >= limit) {
       await this.giveUp(job.id);
       return "next";
     }
@@ -597,6 +603,7 @@ export class CodeFixService {
       at: deps.clock.now(),
       n,
       brain: brain?.label ?? replay?.brain ?? "",
+      ...(replay === null ? {} : { replay: true as const }),
     });
     let outcome: TryOutcome;
     try {
@@ -663,7 +670,9 @@ export class CodeFixService {
         // Her brain's timeout abandons the ask without stopping it: a fresh one takes the next try.
         if (outcome.stage === "brain") await this.stopBrain();
         const job = jobs.find((j) => j.id === jobId);
-        if (job?.state === "queued" && countedTries(job) >= limit) await this.giveUp(jobId);
+        if (job?.state === "queued" && job.remake === null && countedTries(job) >= limit) {
+          await this.giveUp(jobId);
+        }
         return "next";
       }
       case "gone":

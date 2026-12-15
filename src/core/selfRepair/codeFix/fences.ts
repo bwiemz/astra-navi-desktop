@@ -32,9 +32,17 @@ export const FENCES: {
     "src/core/microSandbox.ts",
     "src/core/rlmPythonRepl.ts",
     "src/daemon/selfRepairSubsystem.ts",
+    // Her code fixes' own approval path: the daemon side that opens her code-fix log and reads
+    // the PC's state Apply is checked against, the folder her fixes work in, the card that draws
+    // the diff he approves, and Restart now (C1).
+    "src/daemon/selfRepairCodeFix.ts",
+    "src/core/ownCodeRoot.ts",
+    "src/renderer/src/mission-control/repairs.ts",
+    "src/main/codeFixRestart.ts",
     // Permissions and approval.
     "src/core/permissions.ts",
     "src/core/agentTools.ts",
+    "src/core/a2aPolicyEngine.ts",
     "src/core/riskRules/**",
     "src/core/missions.ts",
     "src/core/missionInbox.ts",
@@ -78,6 +86,10 @@ export const FENCES: {
     { path: "src/core/brain.ts", name: "isQueuedTurn" },
     { path: "src/main/index.ts", name: "setHandsOff" },
     { path: "src/main/index.ts", name: "syncHandsOffConsumers" },
+    // The card's view of her fix, as main builds it from her daemon's answer (C1).
+    { path: "src/main/missionControlIpc.ts", name: "codeFixViewSchema" },
+    { path: "src/main/missionControlIpc.ts", name: "readCodeFixList" },
+    { path: "src/main/missionControlIpc.ts", name: "codeFixCardView" },
   ],
   markers: ["setReferenceClip"],
   guardedWords: [
@@ -98,10 +110,33 @@ export const FENCES: {
     "pc_local_console",
     "isAuthorizedSender",
     "fromMissionControlWindow",
+    // His clicks on her code fixes, from the card's actions through the preload bridge (C1).
+    "applyCodeFix",
+    "undoCodeFix",
+    "restartAfterCodeFix",
   ],
 };
 
 const SKIP_WORDS = [".skip(", ".only(", ".todo(", ".skipIf(", ".runIf(", ".fails("] as const;
+
+/**
+ * Comments that turn a check off, so a fix could pass by lowering it (anti-goal §2): the type
+ * check's directives, eslint's disable comments and inline rule settings, and prettier's ignore.
+ * Matched in any case, the safe side. A file may keep those it has; a fix may not add one (I3).
+ */
+export const SUPPRESSION_MARKERS: readonly { name: string; pattern: RegExp }[] = [
+  { name: "@ts-expect-error", pattern: /@ts-expect-error/gi },
+  { name: "@ts-ignore", pattern: /@ts-ignore/gi },
+  { name: "@ts-nocheck", pattern: /@ts-nocheck/gi },
+  { name: "eslint-disable", pattern: /eslint-disable/gi },
+  { name: "an inline eslint rule setting", pattern: /\/\*\s*eslint\s/gi },
+  { name: "prettier-ignore", pattern: /prettier-ignore/gi },
+];
+
+/** How many times `text` holds the marker. */
+export function suppressionCount(text: string, pattern: RegExp): number {
+  return text.match(pattern)?.length ?? 0;
+}
 
 const regexCache = new Map<string, RegExp>();
 
@@ -286,6 +321,7 @@ export function checkEdits(
   const state = new Map<string, { original: string; current: string; ok: boolean }>();
   const refusedPaths = new Set<string>();
   const skipFlagged = new Set<string>();
+  const markerFlagged = new Set<string>();
   const lineFlagged = new Set<string>();
 
   for (const edit of edits) {
@@ -354,6 +390,12 @@ export function checkEdits(
         skipFlagged.add(`${path}|${skip}`);
       }
     }
+    for (const { name, pattern } of SUPPRESSION_MARKERS) {
+      if (suppressionCount(edit.replace, pattern) > suppressionCount(edit.search, pattern)) {
+        reasons.push(`An edit in ${path} adds ${name}, which would turn a check off.`);
+        markerFlagged.add(`${path}|${name}`);
+      }
+    }
     entry.current = next;
   }
 
@@ -377,6 +419,14 @@ export function checkEdits(
         count(entry.current, skip) > count(entry.original, skip)
       ) {
         reasons.push(`The edits to ${path} would add ${skip}, which would skip or weaken a test.`);
+      }
+    }
+    for (const { name, pattern } of SUPPRESSION_MARKERS) {
+      if (
+        !markerFlagged.has(`${path}|${name}`) &&
+        suppressionCount(entry.current, pattern) > suppressionCount(entry.original, pattern)
+      ) {
+        reasons.push(`The edits to ${path} would add ${name}, which would turn a check off.`);
       }
     }
     for (const { path: fencedPath, name } of FENCES.declarations) {

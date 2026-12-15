@@ -482,7 +482,11 @@ export function registerSelfRepairSubsystem(
       case "needs_code_fix":
         notify(job, label, plainReport(job, label, maxAttempts()));
         // Her code fixes taking this fault make "I can't fix code yet" untrue (R49).
-        pendingAside = codeFixAside(job, phrase, codeFix.willTake(job));
+        pendingAside = codeFixAside(
+          job,
+          phrase,
+          codeFix.fixAwaitsStart(job) ? "applied" : codeFix.willTake(job),
+        );
         return;
       case "gave_up": {
         const detail = plainReport(job, label, maxAttempts());

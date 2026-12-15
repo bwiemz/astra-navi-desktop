@@ -26,7 +26,7 @@ import {
 } from "./checks.ts";
 import { applyEdit, checkEdits, type Edit } from "./fences.ts";
 import { addDetachedWorktree, removeWorktree, runGit, type GitResult } from "./git.ts";
-import { SANDBOX_SCRATCH_DIRS, type SandboxRunner } from "./sandbox.ts";
+import { readSandboxFile, SANDBOX_SCRATCH_DIRS, type SandboxRunner } from "./sandbox.ts";
 import { newSwallowingCatches, type TsApi } from "./tsParser.ts";
 import type { BaseStamp, CodeFault, CodeFixEnv, FixBrain, ReadyFix, TryStage } from "./types.ts";
 
@@ -499,7 +499,7 @@ async function isolate(t: Try, test: string, isReplay: boolean): Promise<string>
   if (deps.signal.aborted) throw new Stop({ kind: "interrupted" });
   // What the fences read next must still be the base. The sandbox kept /work read-only outside
   // the scratch folders (R24); this audit is the second line.
-  const stray = (await strayChange(t, [])) ?? (readText(file) === test ? null : t.testPath);
+  const stray = (await strayChange(t, [])) ?? (readSandboxFile(file) === test ? null : t.testPath);
   if (stray !== null) {
     const sentence = "The test changed files in the worktree when it ran.";
     throw fail("isolate", `${sentence} (${stray})`, `${sentence} A test may only read them.`);

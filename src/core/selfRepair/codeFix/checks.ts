@@ -1,8 +1,8 @@
 /** The checks her patched worktree must pass, run in the sandbox, in order, stopping at the first failure. */
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { findImportingTests } from "./importScan.ts";
-import type { SandboxResult, SandboxRunner } from "./sandbox.ts";
+import { readSandboxFile, type SandboxResult, type SandboxRunner } from "./sandbox.ts";
 import type { CodeFault } from "./types.ts";
 
 export type CheckName = "new test" | "importing tests" | "typecheck" | "eslint" | "prettier";
@@ -147,7 +147,8 @@ type RunOpts = { worktree: string; wallMs: number; signal?: AbortSignal };
 
 /**
  * Runs vitest on `files` in the sandbox, its JSON report at /work/.codefix/<name>.json. A stale
- * report is removed first, so `json` is this run's report, or undefined when none was written.
+ * report is removed first, so `json` is this run's report, or undefined when none was written, or
+ * what is there is not a plain file the host may safely read (`readSandboxFile`, I4).
  */
 export async function runVitestJson(
   run: SandboxRunner,
@@ -158,8 +159,10 @@ export async function runVitestJson(
   const reportPath = path.join(opts.worktree, ".codefix", `${name}.json`);
   rmSync(reportPath, { force: true });
   const result = await run(vitestArgs(name, files), opts);
+  const text = readSandboxFile(reportPath);
+  if (text === null) return { result, json: undefined };
   try {
-    return { result, json: JSON.parse(readFileSync(reportPath, "utf8")) as unknown };
+    return { result, json: JSON.parse(text) as unknown };
   } catch {
     return { result, json: undefined };
   }
@@ -365,14 +368,14 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
       push("prettier", false, `${file}\n${describeRun(r)}`);
       return results;
     }
-    let formatted: string;
-    try {
-      formatted = readFileSync(outHost, "utf8");
-    } catch {
+    const formatted = readSandboxFile(outHost);
+    // Her patched file sits in the read-only part of /work; read the same safe way all the same.
+    const patchedText = readSandboxFile(path.join(ctx.worktree, file));
+    if (formatted === null || patchedText === null) {
       push("prettier", false, `${file}\nthe formatted text could not be read in full`);
       return results;
     }
-    const patched = readFileSync(path.join(ctx.worktree, file), "utf8").split("\n");
+    const patched = patchedText.split("\n");
     const touched = new Set(ctx.changedLines.get(file) ?? []);
     const bad = [...differingLines(patched, formatted.split("\n"))]
       .filter((line) => touched.has(line))

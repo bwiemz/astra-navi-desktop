@@ -2,6 +2,7 @@
 import { posix } from "node:path";
 import type * as tsTypes from "typescript";
 import { z } from "zod";
+import { SUPPRESSION_MARKERS, suppressionCount } from "./fences.ts";
 import type { TsApi } from "./tsParser.ts";
 
 export const TestAnswer = z.object({ test: z.string().min(1).max(12_000) });
@@ -89,6 +90,11 @@ export function checkTestText(text: string, ts: TsApi): string[] {
   const reasons = new Set<string>();
   if (text.split("\n").length > MAX_TEST_LINES) {
     reasons.add(`The test is longer than ${MAX_TEST_LINES} lines.`);
+  }
+  // Her test is a new file, so any such comment in it is one more (I3).
+  for (const { name, pattern } of SUPPRESSION_MARKERS) {
+    if (suppressionCount(text, pattern) > 0)
+      reasons.add(`The test turns a check off with ${name}.`);
   }
   const sf = ts.createSourceFile("test.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 

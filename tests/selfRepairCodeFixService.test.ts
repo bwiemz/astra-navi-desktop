@@ -771,6 +771,52 @@ describe("the code-fix service", () => {
     expect(u.service.waitingReason()).toBeNull();
   });
 
+  it("a fix made on the last allowed try and re-made is replayed once, not given up, and the replay is not counted (I1)", async () => {
+    const t = await harness();
+    t.h.maxAttempts = 2;
+    const newBase = { commit: "c".repeat(40), branch: "main" };
+    const remade = { ...READY, base: newBase };
+    await t.journal.append({ t: "cf-queued", jobId: "job1", at: 1, fault: fault() });
+    await t.journal.append({ t: "cf-try-start", jobId: "job1", at: 2, n: 1, brain: "big" });
+    await t.journal.append({
+      t: "cf-try-end",
+      jobId: "job1",
+      at: 3,
+      n: 1,
+      result: "failed",
+      stage: "isolate",
+      summary: "x",
+    });
+    await t.journal.append({ t: "cf-try-start", jobId: "job1", at: 4, n: 2, brain: "big" });
+    await t.journal.append({
+      t: "cf-try-end",
+      jobId: "job1",
+      at: 5,
+      n: 2,
+      result: "passed",
+      stage: null,
+      summary: null,
+    });
+    await t.journal.append({ t: "cf-ready", jobId: "job1", at: 6, ready: READY });
+    await t.journal.append({ t: "cf-remake", jobId: "job1", at: 7, base: newBase });
+    t.h.script = [{ kind: "passed", ready: remade }];
+    await t.service.start();
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.ready.length === 1, "onReady");
+    expect(t.runs).toHaveLength(1);
+    expect(t.runs[0]?.input.replay).toEqual(READY);
+    expect(t.gaveUp).toHaveLength(0);
+    const job = (await t.onDisk())[0];
+    expect(job).toMatchObject({ state: "ready", ready: remade });
+    expect(job?.tries.map((x) => [x.n, x.replay])).toEqual([
+      [1, false],
+      [2, false],
+      [3, true],
+    ]);
+    // The replay asked no brain and is no try of hers toward the limit.
+    expect(job === undefined ? -1 : countedTries(job)).toBe(2);
+  });
+
   it("gone ends the job cancelled with its reason, and no onGaveUp", async () => {
     const t = await harness();
     t.h.script = [{ kind: "gone", reason: "Its code is no longer in your folder." }];

@@ -653,6 +653,43 @@ describe("what she says at her next reply about a bug in her own code (R49)", ()
     expect((await onDisk(rig)).map((j) => j.fault.tool)).toEqual(["web_search"]);
   });
 
+  it("a bug that comes back after his Apply, before her restart, joins the applied fix: no new job and no I'll try (I2)", async () => {
+    const APPLIED_WAITING =
+      "[repairs] Web search hit a bug in my own code again. My fix for it is already in your folder, and it takes effect at my next start. The details are in the repair log.";
+    const applied = (jobId: string, at: number): CodeFixRecord => ({
+      t: "cf-applied",
+      jobId,
+      at,
+      commit: "d".repeat(40),
+      branch: `astra/fix-${jobId}`,
+      detachedHead: false,
+    });
+    // Applied after this daemon started: the code she runs does not hold it yet.
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    await seed(rig, [queued("a1"), ready("a1"), applied("a1", START_MS + 10_000)]);
+    await rig.start();
+    await rig.handle.whenReported();
+    await ownCodeFaults(rig, ownCode("web_search", { errorName: "TypeError" }));
+    expect(rig.handle.takeFixedAside()).toBe(APPLIED_WAITING);
+    await rig.handle.whenReported();
+    await live(f)[0]?.stop();
+    const jobs = await onDisk(rig);
+    expect(jobs.map((j) => [j.id, j.state, j.joined])).toEqual([["a1", "applied", 1]]);
+
+    // Applied before this daemon started, from her source: she runs it, so the bug is new.
+    const g = await fixture();
+    const later = await makeRig({ codeFix: g.seams });
+    await seed(later, [queued("a2"), ready("a2"), applied("a2", START_MS - 10_000)]);
+    await later.start();
+    await later.handle.whenReported();
+    await ownCodeFaults(later, ownCode("web_search", { errorName: "TypeError" }));
+    expect(later.handle.takeFixedAside()).toMatch(/I'll try to fix it while you're away/);
+    await later.handle.whenReported();
+    await live(g)[0]?.stop();
+    expect((await onDisk(later)).map((j) => j.state)).toEqual(["applied", "queued"]);
+  });
+
   it("when her code fixes cannot run, or she will not take the bug, she still says she can't fix code yet", async () => {
     // Her checkout cannot take fixes.
     const ineligible = await fixture();
@@ -939,6 +976,7 @@ describe("her code-fix words", () => {
     Array.from({ length: n }, (_, i) => ({
       n: i + 1,
       brain: "big",
+      replay: false,
       startedAt: START_MS,
       endedAt: START_MS + 1,
       result: "failed" as const,

@@ -8,13 +8,21 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { findImportingTests } from "../src/core/selfRepair/codeFix/importScan.ts";
-import { reproduces, runChecks, type CheckResult } from "../src/core/selfRepair/codeFix/checks.ts";
+import {
+  reproduces,
+  runChecks,
+  runVitestJson,
+  type CheckResult,
+} from "../src/core/selfRepair/codeFix/checks.ts";
 import {
   createSandboxRunner,
+  readSandboxFile,
+  SANDBOX_READ_MAX_BYTES,
   type SandboxResult,
   type SandboxRunner,
 } from "../src/core/selfRepair/codeFix/sandbox.ts";
@@ -264,6 +272,71 @@ function writeFormatted(wt: string, argv: readonly string[], formatted: string):
   writeFileSync(out, formatted);
   return OK;
 }
+
+describe("host reads of what a sandbox run wrote (I4)", () => {
+  /** What a run left at `file`: a FIFO, a symlink to /dev/zero, or a file one byte too big. */
+  const plant = (file: string, kind: "fifo" | "zero" | "big"): void => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    if (kind === "fifo") execFileSync("mkfifo", [file]);
+    else if (kind === "zero") symlinkSync("/dev/zero", file);
+    else writeFileSync(file, Buffer.alloc(SANDBOX_READ_MAX_BYTES + 1, 0x20));
+  };
+
+  it("reads a plain file, and gives no text for a FIFO, a symlink or one too big, without hanging", () => {
+    const wt = scratch();
+    const plain = path.join(wt, "plain.json");
+    writeFileSync(plain, '{"a":1}');
+    expect(readSandboxFile(plain)).toBe('{"a":1}');
+    const atMax = path.join(wt, "max.txt");
+    writeFileSync(atMax, Buffer.alloc(SANDBOX_READ_MAX_BYTES, 0x20));
+    expect(readSandboxFile(atMax)?.length).toBe(SANDBOX_READ_MAX_BYTES);
+    for (const kind of ["fifo", "zero", "big"] as const) {
+      const file = path.join(wt, `${kind}.json`);
+      plant(file, kind);
+      expect(readSandboxFile(file), kind).toBeNull();
+    }
+    expect(readSandboxFile(path.join(wt, "missing.json"))).toBeNull();
+  });
+
+  it("a report the run replaced reads as no report, so the check fails", async () => {
+    for (const kind of ["fifo", "zero", "big"] as const) {
+      const wt = scratch();
+      const run: SandboxRunner = () => {
+        plant(path.join(wt, ".codefix", "new-test.json"), kind);
+        return Promise.resolve(OK);
+      };
+      const { json } = await runVitestJson(run, "new-test", ["tests/new.test.ts"], {
+        worktree: wt,
+        wallMs: 1000,
+      });
+      expect(json, kind).toBeUndefined();
+      const results = await runChecks(ctxWith(run, wt));
+      expect(
+        results.map((r) => [r.name, r.ok]),
+        kind,
+      ).toEqual([["new test", false]]);
+    }
+  });
+
+  it("formatted text the run replaced fails the prettier check plainly", async () => {
+    for (const kind of ["fifo", "zero", "big"] as const) {
+      const wt = scratch();
+      mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+      writeFileSync(path.join(wt, "src", "core", "calc.ts"), "const a = 1;\n");
+      const run: SandboxRunner = (argv) => {
+        if (argv.some((a) => a.includes("vitest"))) {
+          writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+        }
+        if (argv[0] === "-e") plant(path.join(wt, ".codefix", "prettier-0.txt"), kind);
+        return Promise.resolve(OK);
+      };
+      const results = await runChecks(ctxWith(run, wt));
+      const last = results[results.length - 1];
+      expect(last, kind).toMatchObject({ name: "prettier", ok: false });
+      expect(last?.output, kind).toMatch(/could not be read in full/);
+    }
+  });
+});
 
 describe("runChecks", () => {
   it("stops at the first failing check", async () => {

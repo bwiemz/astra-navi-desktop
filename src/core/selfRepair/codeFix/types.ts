@@ -59,17 +59,13 @@ export type ReadyFix = {
 };
 
 export type CodeFixState =
-  | "queued"
-  | "working"
-  | "ready"
-  | "applied"
-  | "declined"
-  | "gave_up"
-  | "cancelled";
+  "queued" | "working" | "ready" | "applied" | "declined" | "gave_up" | "cancelled";
 
 export type CodeFixTry = {
   n: number;
   brain: string;
+  /** A re-made fix replayed on a moved base (R30): no brain was asked, and it is not counted (I1). */
+  replay: boolean;
   startedAt: number;
   /** Null while the try runs, and for a try cut off by a restart (no end record exists). */
   endedAt: number | null;

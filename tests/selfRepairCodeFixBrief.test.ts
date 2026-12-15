@@ -282,6 +282,22 @@ import { area } from "../../src/core/calc.ts";
 import { h } from "../helpers/x.ts";
 it("works", () => { expect(area({ w: 1 })).toBe(2); });
 `;
+  it("checkTestText refuses a comment that turns a check off (I3)", () => {
+    for (const marker of [
+      "// @ts-expect-error the call is fine, the types are wrong",
+      "// @ts-ignore",
+      "// @ts-nocheck",
+      "/* eslint-disable */",
+      "// eslint-disable-next-line no-console",
+      "/* eslint no-console: 0 */",
+      "// prettier-ignore",
+    ]) {
+      const reasons = checkTestText(`${marker}\n${good}`, ts);
+      expect(reasons, marker).toHaveLength(1);
+      expect(reasons[0], marker).toMatch(/turns a check off/);
+    }
+  });
+
   it("checkTestText refuses .only, imports from outside src and tests/helpers, and a test with no it()", () => {
     expect(checkTestText(good, ts)).toEqual([]);
     expect(checkTestText(good.replace('it("works"', 'it.only("works"'), ts)).not.toEqual([]);

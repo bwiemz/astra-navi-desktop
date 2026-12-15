@@ -40,7 +40,7 @@ import { listFixBrainCandidates } from "../core/selfRepair/codeFix/brainPick.ts"
 import { safeMessage } from "../core/selfRepair/codeFix/brief.ts";
 import { checkEligibility, type Eligibility } from "../core/selfRepair/codeFix/eligibility.ts";
 import { CodeFixJournal } from "../core/selfRepair/codeFix/journal.ts";
-import { admit, countedTries } from "../core/selfRepair/codeFix/queue.ts";
+import { admit, countedTries, type Admission } from "../core/selfRepair/codeFix/queue.ts";
 import { codeFixCheckLine, codeFixRow, codeFixSpoken } from "../core/selfRepair/codeFix/report.ts";
 import { CodeFixService, type CodeFixDeps } from "../core/selfRepair/codeFix/service.ts";
 import { translateFault } from "../core/selfRepair/codeFix/translate.ts";
@@ -134,6 +134,11 @@ export interface CodeFixHost {
   noteOutcome(job: RepairJob): void;
   /** True when `noteOutcome` would take this job's fault now: she will try to fix it (R49). */
   willTake(job: RepairJob): boolean;
+  /**
+   * True when this job's fault is one whose fix is applied in his folder but not yet in the code
+   * she runs (I2): `noteOutcome` joins that fix, and she says it takes effect at her next start.
+   */
+  fixAwaitsStart(job: RepairJob): boolean;
   /** Marks told each ready fix or give-up he has now heard (its key is in `alertsRaised`). */
   noteHeard(): void;
   /** The `self_check` line for her newest code-fix job, or null when there is none. */
@@ -309,6 +314,9 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
   /** The code this daemon runs holds a fix applied at `appliedAt` (R54). */
   const inEffect = (appliedAt: number): boolean =>
     startedAt > appliedAt && (fromSource || (bundleBuiltAt !== null && bundleBuiltAt > appliedAt));
+  /** An applied fix the code she runs does not hold yet: the same fault joins it (I2). */
+  const notRunning = (job: CodeFixJob): boolean =>
+    job.applied !== null && !inEffect(job.applied.at);
   let logOpen = false;
   let service: CodeFixService | null = null;
   let env: CodeFixEnv | null = null;
@@ -483,6 +491,7 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
       candidates: () =>
         listFixBrainCandidates(modelsDir(dataDir), daemon.getCustomBrainManager?.() ?? undefined),
       managedServer: opts.managedServer,
+      notRunning,
       onChanged: changed,
       onReady: told,
       onGaveUp: told,
@@ -579,6 +588,15 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     }
   };
 
+  /** How the running service's queue would take this part 2 job's fault now, or null. */
+  const admissionOf = (job: RepairJob): Admission | null => {
+    const live = service;
+    if (live === null || env === null || !opts.enabled()) return null;
+    const now = clock.now();
+    const fault = faultOf(job, env.base, now);
+    return fault === null ? null : admit(live.jobs(), fault, now, notRunning);
+  };
+
   const settled = async (): Promise<void> => {
     for (;;) {
       const step = switching;
@@ -617,13 +635,12 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
       background("a bug in her own code could not be queued for a fix", live.enqueue(fault));
     },
     willTake: (job) => {
-      const live = service;
-      if (live === null || env === null || !opts.enabled()) return false;
-      const now = clock.now();
-      const fault = faultOf(job, env.base, now);
-      // A fault whose fix he discarded lately is not tried again (the queue's quiet).
-      return fault !== null && admit(live.jobs(), fault, now).kind !== "quiet";
+      const admission = admissionOf(job);
+      // A fault whose fix he discarded lately is not tried again (the queue's quiet), and one
+      // whose fix is already in his folder needs no new try (I2).
+      return admission !== null && admission.kind !== "quiet" && admission.kind !== "applied";
     },
+    fixAwaitsStart: (job) => admissionOf(job)?.kind === "applied",
     noteHeard: () => {
       const live = service;
       if (live !== null && !stopped) markHeard(live);

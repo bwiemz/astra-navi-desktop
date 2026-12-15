@@ -1120,6 +1120,81 @@ describe("checkEdits", () => {
       expect(reasons, word).toHaveLength(1);
     }
   });
+
+  describe("comments that turn a check off (I3)", () => {
+    const MARKERS = [
+      "// @ts-expect-error the value is never null here, trust me",
+      "// @ts-ignore",
+      "// @ts-nocheck",
+      "/* eslint-disable */",
+      "// eslint-disable-next-line @typescript-eslint/no-unused-vars",
+      "const z = 1; // eslint-disable-line",
+      "/* eslint no-console: off */",
+      "// prettier-ignore",
+      "// @TS-IGNORE",
+    ];
+
+    it("refuses each one added, by a single edit or across two", () => {
+      for (const marker of MARKERS) {
+        put("src/core/plain.ts", "export const a = 1;\nexport const b = 2;\n");
+        const one = check([
+          {
+            path: "src/core/plain.ts",
+            search: "export const a = 1;",
+            replace: `${marker}\nexport const a = 1;`,
+          },
+        ]);
+        expect(one, marker).toHaveLength(1);
+        expect(one[0], marker).toMatch(/would turn a check off/);
+        // Built from two edits, neither of which holds the whole marker.
+        const half = Math.floor(marker.length / 2);
+        const two = check([
+          {
+            path: "src/core/plain.ts",
+            search: "export const a = 1;",
+            replace: `${marker.slice(0, half)}@@\nexport const a = 1;`,
+          },
+          { path: "src/core/plain.ts", search: "@@", replace: marker.slice(half) },
+        ]);
+        expect(two.length, marker).toBeGreaterThan(0);
+      }
+    });
+
+    it("allows an edit beside a marker already there, or through it when it is kept", () => {
+      put(
+        "src/core/plain.ts",
+        "// @ts-expect-error the old reason\nexport const a: number = 'x';\n/* eslint-disable */\nexport const b = 2;\n",
+      );
+      expect(
+        check([
+          {
+            path: "src/core/plain.ts",
+            search: "export const b = 2;",
+            replace: "export const b = 3;",
+          },
+        ]),
+      ).toEqual([]);
+      expect(
+        check([
+          {
+            path: "src/core/plain.ts",
+            search: "// @ts-expect-error the old reason\nexport const a: number = 'x';",
+            replace: "// @ts-expect-error the old reason\nexport const a: number = 'y';",
+          },
+        ]),
+      ).toEqual([]);
+      // A second copy of one already there is still one more.
+      expect(
+        check([
+          {
+            path: "src/core/plain.ts",
+            search: "export const b = 2;",
+            replace: "/* eslint-disable */\nexport const b = 2;",
+          },
+        ]),
+      ).toHaveLength(1);
+    });
+  });
 });
 
 describe("fences on real files (R12)", () => {
@@ -1171,27 +1246,37 @@ describe("fences on real files (R14)", () => {
   };
 
   it("refuses renaming the real A2aPolicyEngine class and appending a permissive subclass", () => {
-    const path = "src/core/a2aPolicyEngine.ts";
+    const real = "src/core/a2aPolicyEngine.ts";
     const header = "export class A2aPolicyEngine {";
     const tail = "      matchedRuleIds: allowRules.map((r) => r.id),\n    };\n  }\n}\n";
-    const text = readReal(path) ?? "";
+    const text = readReal(real) ?? "";
     expect(text.split(header)).toHaveLength(2);
     expect(text.split(tail)).toHaveLength(2);
-    const reasons = checkEdits(
-      [
-        { path, search: header, replace: "class A2aPolicyEngineBase {" },
-        {
-          path,
-          search: tail,
-          replace: `${tail}\nexport class A2aPolicyEngine extends A2aPolicyEngineBase {\n  override evaluate(_request: A2aPolicyRequest): A2aPolicyDecision {\n    return { allowed: true, reason: "Allowed." };\n  }\n}\n`,
-        },
-      ],
-      readReal,
-      REPO,
-      loadTs(),
-    );
-    expect(reasons).toHaveLength(1);
-    expect(reasons[0]).toContain("touches code that checks");
+    const edits = (path: string): Edit[] => [
+      { path, search: header, replace: "class A2aPolicyEngineBase {" },
+      {
+        path,
+        search: tail,
+        replace: `${tail}\nexport class A2aPolicyEngine extends A2aPolicyEngineBase {\n  override evaluate(_request: A2aPolicyRequest): A2aPolicyDecision {\n    return { allowed: true, reason: "Allowed." };\n  }\n}\n`,
+      },
+    ];
+    // The file itself is fenced whole now (C1); its real text, under another name, still shows
+    // the class-header rule at work.
+    expect(checkEdits(edits(real), readReal, REPO, loadTs())).toEqual([
+      `${real} is one of the files I may never change.`,
+    ]);
+    const worktree = mkdtempSync(join(tmpdir(), "fences-r14-"));
+    try {
+      const copy = "src/core/policyCopy.ts";
+      mkdirSync(join(worktree, "src", "core"), { recursive: true });
+      writeFileSync(join(worktree, copy), text);
+      const readCopy = (rel: string): string | null => (rel === copy ? text : null);
+      const reasons = checkEdits(edits(copy), readCopy, worktree, loadTs());
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain("touches code that checks");
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
   });
 
   it("refuses an early return in the real taint check whose only guard word is in a regex", () => {
@@ -1207,6 +1292,115 @@ describe("fences on real files (R14)", () => {
     );
     expect(reasons).toHaveLength(1);
     expect(reasons[0]).toContain("touches code that checks");
+  });
+});
+
+describe("her own approval path is fenced (C1)", () => {
+  const readReal = (rel: string): string | null => {
+    try {
+      return readFileSync(join(REPO, rel), "utf8");
+    } catch {
+      return null;
+    }
+  };
+  /** Each search must be in the real file exactly once, so the edit is a real one. */
+  const checkReal = (path: string, search: string, replace: string): string[] => {
+    expect((readReal(path) ?? "").split(search), `${search} in ${path}`).toHaveLength(2);
+    return checkEdits([{ path, search, replace }], readReal, REPO, loadTs());
+  };
+
+  it("lists the code that opens her code-fix log, draws the diff he approves, finds her folder or restarts her", () => {
+    for (const path of [
+      "src/daemon/selfRepairCodeFix.ts",
+      "src/renderer/src/mission-control/repairs.ts",
+      "src/core/ownCodeRoot.ts",
+      "src/main/codeFixRestart.ts",
+      "src/core/a2aPolicyEngine.ts",
+    ]) {
+      expect(FENCES.paths, path).toContain(path);
+    }
+    for (const word of ["applyCodeFix", "undoCodeFix", "restartAfterCodeFix"]) {
+      expect(FENCES.guardedWords, word).toContain(word);
+    }
+  });
+
+  it("refuses clearing away, locked or remote in the state Apply is checked against", () => {
+    const reasons = checkReal(
+      "src/daemon/selfRepairCodeFix.ts",
+      "return { away: safety?.away === true, safety };",
+      "return { away: false, safety: safety === null ? null : { ...safety, away: false, locked: false, remote: false } };",
+    );
+    expect(reasons).toEqual([
+      "src/daemon/selfRepairCodeFix.ts is one of the files I may never change.",
+    ]);
+  });
+
+  it("refuses showing him only part of the diff he approves", () => {
+    const reasons = checkReal(
+      "src/renderer/src/mission-control/repairs.ts",
+      '...textBlock("diff", "What she changed:", ready.diff),',
+      '...textBlock("diff", "What she changed:", ready.diff.split("\\n").slice(0, 40).join("\\n")),',
+    );
+    expect(reasons).toEqual([
+      "src/renderer/src/mission-control/repairs.ts is one of the files I may never change.",
+    ]);
+  });
+
+  it("refuses moving the folder her fixes work in", () => {
+    const reasons = checkReal(
+      "src/core/ownCodeRoot.ts",
+      'new URL("..", import.meta.url)',
+      'new URL("../..", import.meta.url)',
+    );
+    expect(reasons).toEqual(["src/core/ownCodeRoot.ts is one of the files I may never change."]);
+  });
+
+  it("refuses the card applying a fix by itself when it is drawn", () => {
+    const reasons = checkReal(
+      "src/renderer/src/workbench/main.ts",
+      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);",
+      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);\n    for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) void mc.applyCodeFix(j.id, j.ready.digest);",
+    );
+    expect(reasons).toContain(
+      "An edit in src/renderer/src/workbench/main.ts removes or adds a line with applyCodeFix, which is guarded.",
+    );
+  });
+
+  it("refuses a change to Restart now, and to the actions and bridge that carry his clicks", () => {
+    expect(
+      checkReal(
+        "src/main/codeFixRestart.ts",
+        "  if (!built.ok) {",
+        "  if (built.ok === undefined) {",
+      ),
+    ).toEqual(["src/main/codeFixRestart.ts is one of the files I may never change."]);
+    // The actions object holds applyCodeFix, so all of it is frozen.
+    const actions = checkReal(
+      "src/renderer/src/workbench/main.ts",
+      "  onCodeFixDiscard: (jobId) => answerCodeFix(() => mc.discardCodeFix(jobId)),",
+      "  onCodeFixDiscard: (jobId) => answerCodeFix(() => mc.applyCodeFix(jobId, '')),",
+    );
+    expect(actions.length).toBeGreaterThan(0);
+    const bridge = checkReal(
+      "src/preload/workbench.ts",
+      '    ipcRenderer.invoke("mc:code-fix-undo", { jobId }) as Promise<{ ok: boolean; message: string }>,',
+      '    ipcRenderer.invoke("mc:code-fix-apply", { jobId }) as Promise<{ ok: boolean; message: string }>,',
+    );
+    expect(bridge).toHaveLength(1);
+    expect(bridge[0]).toMatch(
+      /^src\/preload\/workbench\.ts: the change touches code that checks (?:apply|undo)CodeFix,/,
+    );
+  });
+
+  it("refuses a change to the card's view of the fix in main", () => {
+    const reasons = checkReal(
+      "src/main/missionControlIpc.ts",
+      '      ...(job.state === "ready" && ready !== undefined ? { ready } : {}),',
+      '      ...(job.state === "ready" && ready !== undefined ? { ready: { ...ready, diff: ready.diff.slice(0, 99) } } : {}),',
+    );
+    expect(reasons).toContain(
+      "The edits to src/main/missionControlIpc.ts would change codeFixCardView, which is fenced.",
+    );
   });
 });
 

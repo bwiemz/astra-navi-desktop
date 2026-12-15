@@ -1,5 +1,15 @@
 /** Runs a command on her patched worktree inside bubblewrap: no network, the CI version of Node, read-only tools. */
-import { lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  unlinkSync,
+  type Stats,
+} from "node:fs";
 import { join } from "node:path";
 import { buildWorkspaceSandboxArgs } from "../../isolatedWorkspace.ts";
 import { runBwrapCommand } from "../../microSandbox.ts";
@@ -22,6 +32,44 @@ export type SandboxRunner = (
  * folders XDG points at. Every other path under /work is read-only.
  */
 export const SANDBOX_SCRATCH_DIRS: readonly string[] = [".codefix", ".local", ".config"];
+
+/** The most a host read of a file a sandbox run wrote takes in (I4). */
+export const SANDBOX_READ_MAX_BYTES = 8 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The text of a file a sandbox run may have written (a report, the formatted text), or null when
+ * it is not a plain file of at most `SANDBOX_READ_MAX_BYTES` (I4). The run could leave a FIFO,
+ * whose open would block her main thread for ever, or a symlink to `/dev/zero`, whose read would
+ * never end: it is opened without following a symlink and without blocking, must be a regular
+ * file once open, and at most the cap plus one byte is read. Null is "no report", which every
+ * caller already treats as a failed check.
+ */
+export function readSandboxFile(file: string, maxBytes = SANDBOX_READ_MAX_BYTES): string | null {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total <= maxBytes) {
+      const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, maxBytes + 1 - total));
+      const got = readSync(fd, chunk, 0, chunk.length, null);
+      if (got === 0) break;
+      chunks.push(chunk.subarray(0, got));
+      total += got;
+    }
+    return total > maxBytes ? null : Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Makes `dir` a real folder. A symlink or file there is removed first, never followed. */
 function makeRealDir(dir: string): void {

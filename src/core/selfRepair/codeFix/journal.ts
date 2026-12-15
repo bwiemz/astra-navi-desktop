@@ -18,7 +18,7 @@ import type { BaseStamp, CodeFault, CodeFixJob, CodeFixTry, ReadyFix, TryStage }
 export type CodeFixRecord = { jobId: string; at: number } & (
   | { t: "cf-queued"; fault: CodeFault }
   | { t: "cf-joined" }
-  | { t: "cf-try-start"; n: number; brain: string }
+  | { t: "cf-try-start"; n: number; brain: string; replay?: true }
   | {
       t: "cf-try-end";
       n: number;
@@ -70,7 +70,14 @@ const readySchema = z.object({
 const recordSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("cf-queued"), jobId, at, fault: codeFaultSchema }),
   z.object({ t: z.literal("cf-joined"), jobId, at }),
-  z.object({ t: z.literal("cf-try-start"), jobId, at, n, brain: z.string() }),
+  z.object({
+    t: z.literal("cf-try-start"),
+    jobId,
+    at,
+    n,
+    brain: z.string(),
+    replay: z.literal(true).optional(),
+  }),
   z.object({
     t: z.literal("cf-try-end"),
     jobId,
@@ -181,7 +188,8 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
     const open = job.state === "queued" || job.state === "working" || job.state === "ready";
     switch (r.t) {
       case "cf-joined":
-        if (open) job.joined += 1;
+        // An applied fix is joined while the code she runs does not hold it yet (I2).
+        if (open || (job.state === "applied" && job.undone === null)) job.joined += 1;
         break;
       case "cf-try-start": {
         // Try numbers are unique per job (R29): a start that reuses the number of a try a restart
@@ -191,6 +199,7 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
           const t: CodeFixTry = {
             n: r.n,
             brain: r.brain,
+            replay: r.replay === true,
             startedAt: r.at,
             endedAt: null,
             result: null,

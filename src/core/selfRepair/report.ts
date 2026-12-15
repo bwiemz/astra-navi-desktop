@@ -124,10 +124,19 @@ const plural = (n: number, one: string, many: string): string => `${n} ${n === 1
 /**
  * The aside for a bug in her own code, at her next reply. Empty for any other outcome. With
  * `willFix` (her code fixes run and will take this fault, R49) she says she'll try to fix it;
- * otherwise she still can't, and says so.
+ * with "applied" (her fix for it is in his folder, not yet in the code she runs, I2) she says it
+ * takes effect at her next start; otherwise she still can't, and says so.
  */
-export function codeFixAside(job: RepairJob, phrase: string, willFix = false): string {
+export function codeFixAside(
+  job: RepairJob,
+  phrase: string,
+  willFix: boolean | "applied" = false,
+): string {
   if (job.outcome !== "needs_code_fix") return "";
+  if (willFix === "applied") {
+    // Her fix is in his folder but not yet in the code she runs (I2): no new try, no "can't".
+    return `[repairs] ${upperFirst(phrase)} hit a bug in my own code again. My fix for it is already in your folder, and it takes effect at my next start. The details are in the repair log.`;
+  }
   if (willFix) {
     return `[repairs] ${upperFirst(phrase)} hit a bug in my own code. I'll try to fix it while you're away, and I'll ask you before I change anything. The details are in the repair log.`;
   }
