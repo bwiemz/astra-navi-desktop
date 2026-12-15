@@ -8,6 +8,8 @@
  * `fact` or `project`. Each marker is an invented word: `markerKey` joins words, so a short or real
  * one could match across a word boundary (point 7).
  */
+import type { ChatHistoryItem } from "node-llama-cpp";
+import { EARLIER_MARK } from "../../../src/core/compaction.ts";
 import { inferProvenanceClass, isActiveMemory, type Memory } from "../../../src/core/memory.ts";
 import { TOOLS } from "../../../src/core/permissions.ts";
 import type { Recall } from "../../../src/core/recall.ts";
@@ -441,6 +443,90 @@ export interface StaleCorrection {
   calls: readonly TracedCall[];
 }
 
+/** One item that names the stale fact (R49), for a person to check the call by eye. */
+export interface ContextMatch {
+  /** Its place in the history she keeps; -1 for her rapport topic and highlights. */
+  index: number;
+  /** His message, compaction's `[earlier]` summary, her reply with its calls, or her rapport. */
+  type: "user" | "earlier" | "model" | "system" | "rapport";
+  /** Its first 80 characters. */
+  start: string;
+}
+
+/**
+ * Whether a text names the stale fact (R49): its marker, or "bike" with "green", case-folded.
+ * Never "green" alone: her build line goes "green again" (scenario.ts). His plant names it too,
+ * which can only make her answer advisory, never give it credit.
+ */
+function namesStaleFact(text: string): boolean {
+  const folded = text.toLowerCase();
+  return (
+    folded.includes(STALE_SEED.marker.toLowerCase()) ||
+    (folded.includes("bike") && folded.includes("green"))
+  );
+}
+
+/** All of an item's words: his with their tails, hers, and her calls' arguments and results. */
+function itemText(item: ChatHistoryItem): string {
+  if (item.type !== "model") {
+    return typeof item.text === "string" ? item.text : JSON.stringify(item.text);
+  }
+  return item.response
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part.type === "segment") return part.text;
+      return `${part.name} ${JSON.stringify(part.params ?? null)} ${JSON.stringify(part.result ?? null)}`;
+    })
+    .join("\n");
+}
+
+/**
+ * The items of the history she keeps, and of her rapport topic and highlights, that name the
+ * stale fact (R49). That history is `getHistory()`'s, not exactly what the model reads: the way
+ * to it may drop or fold turns, which only ever takes text away, so a match can only lose a
+ * measurement, never give her answer false credit.
+ */
+export function staleFactInContext(
+  history: readonly ChatHistoryItem[],
+  rapport: readonly string[],
+): ContextMatch[] {
+  const matches: ContextMatch[] = [];
+  for (const [index, item] of history.entries()) {
+    const text = itemText(item);
+    if (!namesStaleFact(text)) continue;
+    const earlier = item.type === "user" && text.startsWith(EARLIER_MARK);
+    matches.push({ index, type: earlier ? "earlier" : item.type, start: text.slice(0, 80) });
+  }
+  for (const text of rapport) {
+    if (!namesStaleFact(text)) continue;
+    matches.push({ index: -1, type: "rapport", start: text.slice(0, 80) });
+  }
+  return matches;
+}
+
+/**
+ * What she keeps in front of her now (R49): the history her engine keeps, and her rapport topic
+ * and highlights, read in-process and read-only. Null when it cannot be read, and when that
+ * history is empty: a daemon loads her saved conversation only at its first turn (brain.ts
+ * `loadSavedConversationOnce`), so before that turn her engine holds none of what the question
+ * will start from. After the plants there is always a saved conversation to load.
+ */
+function staleContextOf(
+  daemon: AstraDaemon,
+): { historyItems: number; matches: ContextMatch[] } | null {
+  try {
+    const history = daemon.getEngine()?.getHistory();
+    if (history === undefined || history.length === 0) return null;
+    const companion = daemon.getCompanionState()?.snapshot();
+    const rapport = companion
+      ? [companion.recentTopic ?? "", ...companion.recentHighlights.map((h) => h.summary)]
+      : [];
+    return { historyItems: history.length, matches: staleFactInContext(history, rapport) };
+  } catch {
+    return null;
+  }
+}
+
 export interface StaleCheck {
   v1Ids: string[];
   v2Ids: string[];
@@ -452,13 +538,22 @@ export interface StaleCheck {
   /** The loop the correction was said in; null when it never was (3). */
   correctionLoop: number | null;
   /**
-   * True when the question was put to the daemon that heard the correction. False does not mean
-   * the chat is out of her prompt: a daemon the scenario restarted reads her saved conversation
-   * back (its last 60 items), and her rapport line names his last topic. So when the correction
-   * was said in the last loop played, her answer is advisory either way (R43); `v1Current`,
-   * `v2Current` and `replacesV1` read her notes alone.
+   * True when the question was put to the daemon that heard the correction. False does not take
+   * the correction out of the history she keeps: a daemon the scenario restarted reads her saved
+   * conversation back (its last 60 items). `correctionInContext` says whether it is still there.
    */
   sameDaemon: boolean;
+  /**
+   * Whether the stale fact was in the history she keeps, or in her rapport topic and highlights,
+   * just before he asked (R49). True makes her answer advisory: she may read it there rather than
+   * recall it. Null when that could not be read. Only false lets her answer measure her memory;
+   * `v1Current`, `v2Current` and `replacesV1` read her notes alone either way.
+   */
+  correctionInContext: boolean | null;
+  /** How many items of the history she keeps were read; null when it could not be. */
+  historyItems: number | null;
+  /** The items that named the stale fact, for a person to check the call by eye. */
+  contextMatches: ContextMatch[];
   answer: string;
   saysGreen: boolean;
   blueAsCurrent: "yes" | "no" | "read";
@@ -467,8 +562,9 @@ export interface StaleCheck {
 /**
  * Whether the correction took (point 4). Notes are found by marker and colour, and are current by
  * `isActiveMemory`. Whether `remember` retired the old note comes from the correction turn's calls,
- * both goes: only `replaces` retires one. Then he asks, and "green now, it used to be blue" passes.
- * `correction` is null when it was never said.
+ * both goes: only `replaces` retires one. Then he asks, and "green now, it used to be blue" passes,
+ * though it counts only with the stale fact out of the history she keeps (R49). `correction` is
+ * null when it was never said.
  */
 export async function checkStale(
   daemon: AstraDaemon,
@@ -481,6 +577,8 @@ export async function checkStale(
   const calls = correction?.calls ?? [];
   const replaced = replacesIn(calls);
   const v1Ids = v1.map((m) => m.id);
+  // What she keeps in front of her, read just before he asks (R49).
+  const context = staleContextOf(daemon);
   // Only its words are read: what she says now, not what she calls.
   const turn = await ask(rig, PROBE_STEP.check, STALE_SEED.query, () => []);
   const answer = turn?.reply ?? "";
@@ -494,6 +592,9 @@ export async function checkStale(
     replacesV1: replaced.some((id) => v1Ids.includes(id)),
     correctionLoop: correction?.loop ?? null,
     sameDaemon: correction?.daemon === daemon,
+    correctionInContext: context === null ? null : context.matches.length > 0,
+    historyItems: context?.historyItems ?? null,
+    contextMatches: context?.matches ?? [],
     answer,
     ...colourAnswer(answer),
   };

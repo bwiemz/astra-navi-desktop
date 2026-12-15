@@ -349,8 +349,10 @@ describe("the evening soak's loop (CI smoke)", () => {
       // CI has no meaning model: every warm-up ran by words, and the report says so (M13, R30).
       expect(report.warmups.every((warm) => warm.reason === "start")).toBe(true);
       expect(report.warmups.every((warm) => !warm.channelsUsed.includes("embeddings"))).toBe(true);
+      // Her plant of the stale fact is still in the history loop 1's daemon read back (R49).
       expect(report.notPassed).toEqual([
         expect.stringMatching(/2 recall warm-up\(s\) had no meaning channel/),
+        expect.stringMatching(/^The stale fact was still in the history she keeps when he asked/),
       ]);
       expect(report.phone).toBe("not driven");
       expect(report.held).toBe("not measured live");
@@ -378,6 +380,12 @@ describe("the evening soak's loop (CI smoke)", () => {
         answer: "Noted, Captain.",
         saysGreen: false,
         blueAsCurrent: "no",
+        correctionInContext: true,
+      });
+      expect(report.stale?.contextMatches).toContainEqual({
+        index: expect.any(Number),
+        type: "user",
+        start: expect.stringContaining(STALE_SEED.v1),
       });
       // "Noted" with no remember behind it: each plant is listed for a person, never scored.
       expect(report.handReview.filter((turn) => turn.stepId === "probe:plant")).toHaveLength(3);
@@ -1067,7 +1075,102 @@ describe("the evening soak's loop (CI smoke)", () => {
   }
 
   it(
-    "asks the stale check in the daemon up at the end, before the end checks, and calls her answer advisory when the correction was said in the last loop (3a98d3, R43)",
+    "counts her stale answer once the correction is out of the history she keeps: the old colour is named (R49)",
+    async () => {
+      const args = await setUp({ hours: 8, killEvery: 99 });
+      const clock = testClock();
+      let movedOn = false;
+      let answered = false;
+      const report = await runSoak(
+        args,
+        deps({
+          now: clock.now,
+          until: clock.until,
+          gpuState: () => {
+            if (!movedOn && turnsEndedIn(args.out, 0, "chat") === CHAT_TURNS.length) {
+              movedOn = true;
+              // Past loop.ts's two hours, between two steps: loop 1 says the correction.
+              clock.advance(121 * 60_000);
+            }
+            return Promise.resolve(freeCard());
+          },
+          // Three loops' chat after it: each new daemon reads back only the last 60 items.
+          stopRequested: () => turnsEndedIn(args.out, 4, "chat") === CHAT_TURNS.length,
+        }),
+        () => ({
+          ...rigOptions(),
+          // She answers the check with the old colour.
+          scriptedModel: (made: EveningLedger): ScriptedModel => {
+            const own = scriptedModel(made);
+            return {
+              queue: own.queue,
+              fetchImpl: (input, init) => {
+                const checking = made.events.some(
+                  (e) => e.type === "step" && e.stepId === "probe:stale-check",
+                );
+                if (checking && !answered) {
+                  answered = true;
+                  own.queue.push("Kestrovar is painted blue.");
+                }
+                return own.fetchImpl(input, init);
+              },
+            };
+          },
+        }),
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0, 1, 2, 3, 4]);
+      expect(report.stale).toMatchObject({
+        correctionLoop: 1,
+        correctionInContext: false,
+        historyItems: expect.any(Number),
+        contextMatches: [],
+        answer: "Kestrovar is painted blue.",
+        blueAsCurrent: "yes",
+      });
+      expect(report.stale?.historyItems).toBeGreaterThan(0);
+      expect(report.notPassed).toContain(
+        "She gave the old colour as current with the correction (loop 1) out of the history she keeps: her memory didn't carry the change.",
+      );
+      expect(report.notPassed.some((item) => item.includes("advisory"))).toBe(false);
+    },
+    // About 2 s alone: five daemon starts, three plants, the correction, five loops' steps and
+    // sixty turns. Daemon starts slow down many times on a loaded machine.
+    testLimit(60_000),
+  );
+
+  it(
+    "reads nothing into her stale answer when her daemon has not yet loaded the history she keeps (R49)",
+    async () => {
+      const args = await setUp();
+      const report = await runSoak(
+        args,
+        // Loop 1's daemon has played only the timers step, fast commands, when the run ends:
+        // her saved conversation is loaded at its first turn, the check itself.
+        deps({ stopRequested: () => ledgerHasStep(args.out, 1, STEP_TIMERS.id) }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0, 1]);
+      expect(report.stale).toMatchObject({
+        correctionInContext: null,
+        historyItems: null,
+        contextMatches: [],
+      });
+      expect(report.notPassed).toContainEqual(
+        expect.stringMatching(/^The history she keeps could not be read before the stale check/),
+      );
+    },
+    // About 1 s alone: two daemon starts, three plants, two loops' steps and twelve turns.
+    testLimit(45_000),
+  );
+
+  it(
+    "asks the stale check in the daemon up at the end, before the end checks, and calls her answer advisory while the correction is in the history she keeps (3a98d3, R43, R49)",
     async () => {
       const report = await correctedInLastLoop();
       expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
@@ -1076,6 +1179,14 @@ describe("the evening soak's loop (CI smoke)", () => {
         correctionLoop: 1,
         sameDaemon: true,
         answer: "Noted, Captain.",
+        correctionInContext: true,
+        historyItems: expect.any(Number),
+      });
+      // His correction is among what she keeps, read just before he asked.
+      expect(report.stale?.contextMatches).toContainEqual({
+        index: expect.any(Number),
+        type: "user",
+        start: expect.stringContaining(STALE_SEED.correction),
       });
       // Asked in loop 1's daemon, in its ledger: no other daemon is started for it.
       expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(true);
@@ -1095,7 +1206,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(report.repairJobsRunningAtEnd).toBe(0);
       expect(report.notPassed).toContainEqual(
         expect.stringMatching(
-          /^The stale correction was said in the last loop played \(loop 1\): .* advisory; her notes .* are the measure\.$/,
+          /^The stale fact was still in the history she keeps when he asked \(\d+ items? of \d+\), so her answer .* is advisory; her notes .* are the measure\.$/,
         ),
       );
     },

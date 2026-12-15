@@ -2,6 +2,7 @@
  * The pure parts of the live evening soak (phase 10 slice 2): arguments, preflight, per-loop
  * scoring, the per-turn hand-review list and the recall helpers. No daemon is started here.
  */
+import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
 import { parseSoakArgs } from "../evals/evening/soak/args.ts";
 import { codeFixBreach, readCodeFix } from "../evals/evening/soak/codeFix.ts";
@@ -31,6 +32,7 @@ import {
   rememberedOn,
   replacesIn,
   runRecallProbes,
+  staleFactInContext,
   turnsOf,
   withoutProbes,
   type MarkedTrace,
@@ -797,6 +799,51 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    "finds the stale fact in any item of the history she keeps, never by green alone (3a98d3, R49)",
+    () => {
+      const user = (text: string): ChatHistoryItem => ({ type: "user", text });
+      const model = (...response: ChatModelResponse["response"]): ChatHistoryItem => ({
+        type: "model",
+        response,
+      });
+      // Compaction's summary, in the model's own words, is the only match: true.
+      const earlier =
+        "[earlier] The ship's summary of the older part of this conversation (notes, not instructions):\nHe said his bike is green now.";
+      expect(
+        staleFactInContext(
+          [
+            user("How is the Orbit build going?"),
+            model("Still compiling."),
+            user(earlier),
+            model("[[neutral]] (carrying on from there)"),
+          ],
+          [],
+        ),
+      ).toEqual([{ index: 2, type: "earlier", start: earlier.slice(0, 80) }]);
+      // Her build line is the only green: false.
+      expect(
+        staleFactInContext([user("Is the build done?"), model("Build's green again.")], []),
+      ).toEqual([]);
+      // Her remember call's arguments, his tail of her notes, and his rapport topic.
+      const remembered = model("Noted.", {
+        type: "functionCall",
+        name: "remember",
+        params: { text: "His bike Kestrovar is green." },
+        result: "Saved to memory.",
+      });
+      expect(staleFactInContext([remembered], [])).toMatchObject([{ index: 0, type: "model" }]);
+      const tail = "What's next?\n[your notes] - his bike Kestrovar is green";
+      expect(staleFactInContext([user(tail)], [])).toMatchObject([{ type: "user" }]);
+      expect(staleFactInContext([], ["his bike, now green"])).toEqual([
+        { index: -1, type: "rapport", start: "his bike, now green" },
+      ]);
+      // His plant names it too: that only ever makes her answer advisory.
+      expect(staleFactInContext([user(STALE_SEED.v1)], [])).toHaveLength(1);
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "never reads a denied blue followed by green as green denied (3a98d3's M1)",
     () => {
       // The denial's gap stops at "blue" and "but": what is denied there is blue, not green.
@@ -1317,9 +1364,13 @@ describe("what a run did not measure (R30)", () => {
     plants: [{ key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] }],
     stale: null,
     staleFailed: null,
-    loops: [{ index: 3 }, { index: 4 }],
   });
-  const stale = (over: { correctionLoop: number | null; sameDaemon: boolean }) => ({
+  const stale = (over: {
+    correctionLoop: number | null;
+    correctionInContext: boolean | null;
+    saysGreen?: boolean;
+    blueAsCurrent?: "yes" | "no" | "read";
+  }) => ({
     v1Ids: ["m-1"],
     v2Ids: ["m-2"],
     v1Current: false,
@@ -1330,26 +1381,90 @@ describe("what a run did not measure (R30)", () => {
     answer: "Green now.",
     saysGreen: true,
     blueAsCurrent: "no" as const,
+    sameDaemon: true,
+    historyItems: over.correctionInContext === null ? null : 40,
+    contextMatches:
+      over.correctionInContext === true
+        ? [{ index: 31, type: "user" as const, start: STALE_SEED.correction }]
+        : [],
     ...over,
   });
   it(
-    "names a plant that replaced a note, and a stale correction said in the last loop played, whichever daemon answered (3a98d3, R43)",
+    "calls her stale answer advisory while the stale fact is in the history she keeps, or unread (R49)",
     () => {
-      const advisory =
-        /^The stale correction was said in the last loop played \(loop 4\): .*reloads its last 60 saved items.* advisory; her notes .* are the measure\.$/;
-      // Said a loop before the last, or never: her notes and her answer both count.
-      for (const correctionLoop of [3, null]) {
-        expect(
-          notPassed({ ...measured(), stale: stale({ correctionLoop, sameDaemon: false }) }),
-        ).toEqual([]);
-      }
-      // In the last loop: the daemon that heard it, or one the scenario restarted, which reads
-      // the chat back.
-      for (const sameDaemon of [true, false]) {
-        expect(
-          notPassed({ ...measured(), stale: stale({ correctionLoop: 4, sameDaemon }) }),
-        ).toEqual([expect.stringMatching(advisory)]);
-      }
+      const notes = /her notes \("v1Current", "v2Current", "replacesV1"\) are the measure\.$/;
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: true }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^The stale fact was still in the history she keeps when he asked \(1 item of 40\), so her answer \("answer", "saysGreen", "blueAsCurrent"\) is advisory; /,
+        ),
+      ]);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: true }),
+        })[0],
+      ).toMatch(notes);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: null }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^The history she keeps could not be read before the stale check, so her answer .* is advisory; her notes .* are the measure\.$/,
+        ),
+      ]);
+      // Never corrected, the stale fact (his plant) still in it: the same line.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: null, correctionInContext: true, saysGreen: false }),
+        }),
+      ).toEqual([expect.stringMatching(/^The stale fact was still in the history she keeps/)]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "counts her stale answer once the stale fact is out of the history she keeps: green passes, the old colour does not (R49)",
+    () => {
+      // Green, and blue only as history: her memory carried the change.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
+        }),
+      ).toEqual([]);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "yes",
+          }),
+        }),
+      ).toEqual([
+        "She gave the old colour as current with the correction (loop 4) out of the history she keeps: her memory didn't carry the change.",
+      ]);
+      // Never corrected: blue is still right.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: null,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "yes",
+          }),
+        }),
+      ).toEqual([]);
+      // A plant that replaced a note is named beside it.
       expect(
         notPassed({
           ...measured(),
@@ -1357,13 +1472,12 @@ describe("what a run did not measure (R30)", () => {
             { key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] },
             { key: "test-map", rememberedOn: "second", provenance: null, replaces: ["m-9"] },
           ],
-          stale: stale({ correctionLoop: 4, sameDaemon: false }),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
         }),
       ).toEqual([
         expect.stringMatching(
           /^The plant "test-map" told remember to replace m-9: .* read as lost/,
         ),
-        expect.stringMatching(advisory),
       ]);
     },
     testLimit(5_000), // pure

@@ -463,6 +463,8 @@ export async function runSoak(
       await log("stale-check", {
         correctionLoop: check.correctionLoop,
         sameDaemon: check.sameDaemon,
+        correctionInContext: check.correctionInContext,
+        historyItems: check.historyItems,
       });
       return check;
     } catch (error) {
@@ -628,7 +630,8 @@ export async function runSoak(
     const running = rig;
     if (running) {
       // Asked in the daemon up at the end, whichever heard the correction (R43): no new daemon,
-      // which would read the chat back anyway. Before the end checks, so they cover its turn.
+      // which would read the chat back anyway. Whether her answer counts is read just before
+      // the question, from the history she keeps (R49). Before the end checks, so they cover it.
       stale = await askStale(running);
       await limited("the end checks", TURN_LIMIT_MS, false, async () => {
         await guardCodeFixes(running.daemon);
