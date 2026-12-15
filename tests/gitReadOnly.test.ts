@@ -83,8 +83,8 @@ describe("gitReadOnly", () => {
     expect(await gitGrepFixed(repo, "-x")).toEqual([{ file: "a.txt", line: 7 }]);
     expect(await gitGrepFixed(repo, "a.*b")).toEqual([{ file: "a.txt", line: 8 }]); // not 9: "axxb" only matches as a regex
     expect(await gitGrepFixed(repo, "a.*b", { maxHits: 0 })).toEqual([]);
-    expect(await gitGrepFixed(repo, "alpha\nbeta")).toEqual([]);
-    expect(await gitGrepFixed(repo, "one\rtwo")).toEqual([]);
+    expect(await gitGrepFixed(repo, "ONE\ntwo")).toEqual([]);
+    expect(await gitGrepFixed(repo, "ONE\rtwo")).toEqual([]);
   });
 
   it("grep in HEAD finds a line only the last commit has", async () => {
@@ -120,16 +120,26 @@ describe("gitReadOnly", () => {
 
   it("every git call starts with --no-optional-locks", async () => {
     const seen: (readonly string[])[] = [];
+    const fail = (code: number): Promise<never> =>
+      Promise.reject(Object.assign(new Error("x"), { code }));
     const spy: GitExec = (args) => {
       seen.push(args);
-      return Promise.reject(Object.assign(new Error("x"), { code: 1 }));
+      const sub = args[1];
+      if (sub === "rev-parse") return Promise.resolve({ stdout: "/r\n", stderr: "" });
+      if (sub === "diff") return Promise.resolve({ stdout: "", stderr: "" }); // clean, so ls-files is reached
+      if (sub === "ls-files") return fail(1);
+      return fail(128); // grep, blame
     };
     await gitRepoRoot(repo, spy);
     await gitHead(repo, spy);
     await gitGrepFixed(repo, "x", {}, spy);
     await gitFileUncommitted(repo, "a.txt", spy);
     await gitLinesChanged(repo, "a.txt", 1, 2, spy);
-    expect(seen.length).toBeGreaterThanOrEqual(5);
+    const subs = new Set(seen.map((args) => args[1]));
+    for (const want of ["rev-parse", "grep", "diff", "ls-files", "blame"]) {
+      expect(subs.has(want)).toBe(true);
+    }
+    expect(seen.length).toBeGreaterThanOrEqual(7);
     for (const args of seen) expect(args[0]).toBe("--no-optional-locks");
   });
 
