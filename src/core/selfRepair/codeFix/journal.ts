@@ -41,7 +41,8 @@ const at = z.number().finite();
 const n = z.number().int().positive();
 const hex = (...lengths: number[]): z.ZodString =>
   z.string().regex(new RegExp(`^(?:${lengths.map((l) => `[0-9a-f]{${l}}`).join("|")})$`));
-const baseSchema = z.object({ commit: hex(40, 64), branch: z.string().nullable() });
+const commitId = hex(40, 64);
+const baseSchema = z.object({ commit: commitId, branch: z.string().nullable() });
 const stageSchema = z.enum(["brain", "isolate", "patch", "verify"]);
 /** A crash record as `cf-queued` holds it; the service checks a new fault with it too. */
 export const codeFaultSchema = z.object({
@@ -85,11 +86,11 @@ const recordSchema = z.discriminatedUnion("t", [
     t: z.literal("cf-applied"),
     jobId,
     at,
-    commit: z.string(),
+    commit: commitId,
     branch: z.string(),
     detachedHead: z.boolean(),
   }),
-  z.object({ t: z.literal("cf-undone"), jobId, at, commit: z.string() }),
+  z.object({ t: z.literal("cf-undone"), jobId, at, commit: commitId }),
   z.object({ t: z.literal("cf-declined"), jobId, at }),
   z.object({ t: z.literal("cf-try-again"), jobId, at }),
   z.object({ t: z.literal("cf-remake"), jobId, at, base: baseSchema }),

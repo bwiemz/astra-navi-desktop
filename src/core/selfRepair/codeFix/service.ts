@@ -14,16 +14,27 @@ import { join } from "node:path";
 import type { DreamingWindowState } from "../../memoryDreamer.ts";
 import type { ProviderCompletionRequest } from "../../providers/types.ts";
 import type { RepairClock } from "../clock.ts";
+import {
+  applyFix,
+  applyRefusal,
+  undoFix,
+  undoRefusal,
+  type ApplyRequest,
+  type ApplyResult,
+  type PcState,
+  type UndoRequest,
+  type UndoResult,
+} from "./apply.ts";
 import { managedServerBrain, startChildBrain } from "./brainHost.ts";
 import { pickFixBrain, type FixBrainCandidate } from "./brainPick.ts";
 import { markCodeFixWorking } from "./busy.ts";
-import { runGit } from "./git.ts";
+import { headBranch, headCommit, runGit } from "./git.ts";
 import { codeFaultSchema, type CodeFixJournal, type CodeFixRecord } from "./journal.ts";
 import { admit, countedTries, nextQueued, nextTryNumber } from "./queue.ts";
 import { createSandboxRunner, type SandboxRunner } from "./sandbox.ts";
 import { runTry as realRunTry, type TryOutcome } from "./tryRunner.ts";
 import { loadTypeScript, type TsApi } from "./tsParser.ts";
-import type { CodeFault, CodeFixEnv, CodeFixJob, FixBrain, TryStage } from "./types.ts";
+import type { BaseStamp, CodeFault, CodeFixEnv, CodeFixJob, FixBrain, TryStage } from "./types.ts";
 import { DREAMING_RUNNING, stopCause, windowOpen } from "./window.ts";
 
 /** How often the window is checked while a job is queued. */
@@ -47,6 +58,12 @@ const WAIT_NO_TS = "Deferred: the TypeScript compiler is missing from her folder
 const WATCH_PROBE_FAILED = "Stopped: could not tell whether he is still away.";
 const COOLING =
   "Deferred: the graphics card is cooling down; she tries again an hour after it got too hot.";
+const NOT_READY = "This fix is not waiting for your OK any more.";
+const NOT_APPLIED = "There is no applied fix here to undo.";
+const SERVICE_STOPPED = "Her code fixes have stopped, so she won't change your folder now.";
+const TRY_RUNNING = "She is working on this fix right now.";
+const NO_NEW_BASE =
+  "Your folder has moved on, but she could not read where it is now, so she didn't change anything.";
 
 export type CodeFixDeps = {
   journal: Pick<CodeFixJournal, "append" | "jobs">;
@@ -126,6 +143,8 @@ export class CodeFixService {
   private running: Running | null = null;
   private admitting: Promise<void> = Promise.resolve();
   private readonly ops = new Set<Promise<unknown>>();
+  /** Apply, Undo and Discard of one job run one at a time; in memory only. */
+  private readonly jobLocks = new Map<string, Promise<void>>();
 
   constructor(deps: CodeFixDeps) {
     this.deps = deps;
@@ -186,16 +205,30 @@ export class CodeFixService {
     return this.track(this.cancelJob(id));
   }
 
-  /** A ready fix he does not want. */
+  /** A ready fix he does not want. Waits for an Apply of the same job already under way. */
   discard(id: string): Promise<void> {
     return this.track(
-      (async () => {
+      this.underJobLock(id, async () => {
         if (this.stopped) return;
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
         if (job?.state !== "ready") return;
         await this.write({ t: "cf-declined", jobId: id, at: this.deps.clock.now() });
-      })(),
+      }),
     );
+  }
+
+  /**
+   * His OK at the PC: a ready fix goes into his checkout, and `cf-applied` is written before the
+   * answer. A moved base writes `cf-remake` instead, so the fix is made again on what is there and
+   * offered again; a refusal writes nothing.
+   */
+  apply(id: string, req: ApplyRequest, pc: PcState): Promise<ApplyResult> {
+    return this.track(this.underJobLock(id, () => this.applyJob(id, req, pc)));
+  }
+
+  /** Reverts an applied fix, under Apply's PC checks without the digest; `cf-undone` first. */
+  undo(id: string, req: UndoRequest, pc: PcState): Promise<UndoResult> {
+    return this.track(this.underJobLock(id, () => this.undoJob(id, req, pc)));
   }
 
   /** A declined or given-up job goes back in the queue, its try count starting afresh. */
@@ -209,6 +242,85 @@ export class CodeFixService {
         await this.write({ t: "cf-try-again", jobId: id, at: this.deps.clock.now() });
       })(),
     );
+  }
+
+  /** Runs `work` after every earlier locked step of the same job has settled. */
+  private underJobLock<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const run = (this.jobLocks.get(id) ?? Promise.resolve()).then(work);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.jobLocks.set(id, settled);
+    void settled.then(() => {
+      if (this.jobLocks.get(id) === settled) this.jobLocks.delete(id);
+    });
+    return run;
+  }
+
+  private async applyJob(id: string, req: ApplyRequest, pc: PcState): Promise<ApplyResult> {
+    if (this.stopped) return { kind: "refused", reason: SERVICE_STOPPED };
+    const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+    if (job?.state !== "ready" || job.ready === null) return { kind: "refused", reason: NOT_READY };
+    // A ready job has no try running; this holds even if that ever changes.
+    if (this.running?.jobId === id) return { kind: "refused", reason: TRY_RUNNING };
+    const refusal = applyRefusal(req, pc, job.ready);
+    if (refusal !== null) return { kind: "refused", reason: refusal };
+    const { deps } = this;
+    const result = await applyFix(id, job.ready, deps.env, deps.scratchDir);
+    if (result.kind === "applied") {
+      await this.write({
+        t: "cf-applied",
+        jobId: id,
+        at: deps.clock.now(),
+        commit: result.commit,
+        branch: result.branch,
+        detachedHead: result.detachedHead,
+      });
+    } else if (result.kind === "remake") {
+      let base: BaseStamp;
+      try {
+        const root = deps.env.checkoutRoot;
+        base = { commit: await headCommit(root), branch: await headBranch(root) };
+      } catch {
+        return { kind: "refused", reason: NO_NEW_BASE };
+      }
+      // The job is queued again (R30: the fix moves to `remake`), and writing it wakes the check.
+      await this.write({ t: "cf-remake", jobId: id, at: deps.clock.now(), base });
+    }
+    return result;
+  }
+
+  private async undoJob(id: string, req: UndoRequest, pc: PcState): Promise<UndoResult> {
+    if (this.stopped) return { kind: "refused", reason: SERVICE_STOPPED };
+    const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+    if (
+      job?.state !== "applied" ||
+      job.applied === null ||
+      job.undone !== null ||
+      job.ready === null
+    ) {
+      return { kind: "refused", reason: NOT_APPLIED };
+    }
+    if (this.running?.jobId === id) return { kind: "refused", reason: TRY_RUNNING };
+    const refusal = undoRefusal(req, pc);
+    if (refusal !== null) return { kind: "refused", reason: refusal };
+    const { applied, ready } = job;
+    const result = await undoFix(
+      applied.commit,
+      [...ready.files, ready.testPath],
+      this.deps.env,
+      applied.detachedHead,
+    );
+    if (result.kind === "undone") {
+      await this.write({
+        t: "cf-undone",
+        jobId: id,
+        at: this.deps.clock.now(),
+        commit: result.commit,
+      });
+    }
+    return result;
   }
 
   private track<T>(work: Promise<T>): Promise<T> {
