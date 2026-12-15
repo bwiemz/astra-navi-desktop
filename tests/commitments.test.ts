@@ -256,4 +256,144 @@ describe("CommitmentLedger", () => {
     const again = await ledger.end(id, "cancelled");
     expect(again?.endReason).toBe("deadline");
   });
+
+  it("enforces monotonic buildRevision and logTimestampMs per (branch, target) across sealed restarts", async () => {
+    const dataDir = await tempRoot();
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const encryptedStore = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const file = join(dataDir, "commitments.json");
+    const ledger = new CommitmentLedger({ file, encryptedStore });
+    await ledger.load();
+    const started = await ledger.startWatch({
+      subject: subject("/w/Orbit/Orbit.uproject"),
+      promise: "Watching",
+      policy: {},
+    });
+    if (!started.ok) throw new Error("expected a watch");
+    const id = started.commitment.id;
+
+    const passAt = Date.parse("2026-12-11T09:10:00Z");
+    const accepted = await ledger.recordBuildResult(id, {
+      at: new Date(passAt).toISOString(),
+      outcome: "passed",
+      branch: "main",
+      target: "OrbitEditor",
+      run: "rev-4",
+      source: "ubt",
+      buildRevision: 4,
+      logTimestampMs: passAt,
+    });
+    expect(accepted.accepted).toBe(true);
+
+    // Older buildRevision is rejected even with a newer timestamp.
+    const olderRev = await ledger.recordBuildResult(id, {
+      at: new Date(passAt + 60_000).toISOString(),
+      outcome: "failed",
+      branch: "main",
+      target: "OrbitEditor",
+      run: "rev-3",
+      source: "ubt",
+      buildRevision: 3,
+      logTimestampMs: passAt + 60_000,
+      firstError: { file: "Foo.cpp", line: 12, message: "old error" },
+    });
+    expect(olderRev).toMatchObject({ accepted: false, reason: "stale_build_revision" });
+
+    // Older logTimestampMs is rejected.
+    const olderTs = await ledger.recordBuildResult(id, {
+      at: new Date(passAt - 60_000).toISOString(),
+      outcome: "failed",
+      branch: "main",
+      target: "OrbitEditor",
+      run: "old-ts",
+      source: "editor",
+      logTimestampMs: passAt - 60_000,
+      firstError: { file: "Foo.cpp", line: 12, message: "old error" },
+    });
+    expect(olderTs).toMatchObject({ accepted: false, reason: "stale_log_timestamp" });
+
+    // Different target on the same branch is still accepted independently.
+    const serverFail = await ledger.recordBuildResult(id, {
+      at: new Date(passAt - 30_000).toISOString(),
+      outcome: "failed",
+      branch: "main",
+      target: "OrbitServer",
+      run: "srv-1",
+      source: "ubt",
+      logTimestampMs: passAt - 30_000,
+      firstError: { file: "Server.cpp", line: 42, message: "server error" },
+    });
+    expect(serverFail.accepted).toBe(true);
+    await ledger.flush();
+
+    // Reload from sealed storage: stale failure for OrbitEditor is STILL rejected after restart.
+    const reloaded = new CommitmentLedger({ file, encryptedStore });
+    await reloaded.load();
+    const afterRestart = await reloaded.recordBuildResult(id, {
+      at: new Date(passAt - 120_000).toISOString(),
+      outcome: "failed",
+      branch: "main",
+      target: "OrbitEditor",
+      run: "late-after-restart",
+      source: "ubt",
+      buildRevision: 2,
+      logTimestampMs: passAt - 120_000,
+      firstError: { file: "Foo.cpp", line: 9, message: "stale" },
+    });
+    expect(afterRestart).toMatchObject({ accepted: false, reason: "stale_build_revision" });
+    expect(reloaded.get(id)?.targetWatermarks?.["main\u0000OrbitEditor"]?.outcome).toBe("passed");
+  });
+
+  it("persists honest notification delivery status and never marks rejected/suppressed/unattempted as delivered", async () => {
+    const dataDir = await tempRoot();
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const encryptedStore = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const file = join(dataDir, "commitments.json");
+    const ledger = new CommitmentLedger({ file, encryptedStore });
+    await ledger.load();
+    const started = await ledger.startWatch({
+      subject: subject("/w/Orbit/Orbit.uproject"),
+      promise: "Watching",
+      policy: {},
+    });
+    if (!started.ok) throw new Error("expected a watch");
+    const id = started.commitment.id;
+
+    // Even if a caller passes a contradictory { status: "rejected", delivered: true }, sanitize to false.
+    await ledger.recordNotificationDelivery(id, {
+      status: "rejected",
+      delivered: true,
+      channel: "desktop",
+      reason: "Permission denied",
+      recordedAt: "2026-12-11T09:15:00.000Z",
+    });
+    expect(ledger.get(id)).toMatchObject({
+      notificationDeliveryStatus: "rejected",
+      notificationDelivered: false,
+      notificationDeliveryReason: "Permission denied",
+      lastNotification: { status: "rejected", delivered: false, channel: "desktop" },
+    });
+    await ledger.flush();
+
+    const reloaded = new CommitmentLedger({ file, encryptedStore });
+    await reloaded.load();
+    expect(reloaded.get(id)).toMatchObject({
+      notificationDeliveryStatus: "rejected",
+      notificationDelivered: false,
+      notificationDeliveryReason: "Permission denied",
+      lastNotification: { status: "rejected", delivered: false, channel: "desktop" },
+    });
+
+    // Contradictory { status: "delivered", delivered: false } downgrades to rejected.
+    await reloaded.recordNotificationDelivery(id, {
+      status: "delivered",
+      delivered: false,
+      channel: "phone",
+      recordedAt: "2026-12-11T09:16:00.000Z",
+    });
+    expect(reloaded.get(id)).toMatchObject({
+      notificationDeliveryStatus: "rejected",
+      notificationDelivered: false,
+    });
+  });
 });

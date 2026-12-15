@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import type { TellMoment } from "../../core/buildWatchPolicy.ts";
 import {
   BuildWatchSupervisor,
+  type BuildWatchShowNotice,
   type BuildWatchSupervisorDeps,
   type WatchSummary,
 } from "../../core/buildWatchSupervisor.ts";
@@ -11,7 +12,10 @@ import {
   previewBuildWatch,
   type BuildWatchPreview,
 } from "../../core/buildWatchTargets.ts";
-import { CommitmentLedger } from "../../core/commitments.ts";
+import {
+  CommitmentLedger,
+  type WatchNotificationDeliveryRecord,
+} from "../../core/commitments.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
 import type { Initiative } from "../../core/initiative.ts";
@@ -22,6 +26,7 @@ import type {
 } from "../../core/missionInbox.ts";
 import { commitmentsFile } from "../../core/paths.ts";
 import { stringField } from "../../core/permissions.ts";
+import type { BuildNotificationDispatcher } from "../../core/projectWatchLedger.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { BuildWatchService } from "../../core/shipTools.ts";
 import { isPcOnlyApprovalCard } from "../../core/station.ts";
@@ -62,7 +67,13 @@ export interface WatchSupervisorHandlerDeps {
   /** The folders the IDE has open, where "the build" may be. */
   getIdeBridgeServer: () => Pick<IdeBridgeServer, "listWorkspaces"> | null;
   /** Shows a line on screen without speaking, for a deadline break-through in a game. */
-  showNotice?: (text: string) => void;
+  showNotice?: BuildWatchShowNotice;
+  /** Optional Hands-Off check; when true all live notifications are suppressed honestly. */
+  isHandsOff?: () => boolean;
+  /** Optional notification callback/hook whose confirmed/rejected result is recorded honestly. */
+  notify?: BuildNotificationDispatcher;
+  /** Optional observer invoked with every honest notification delivery record. */
+  onNotificationDelivery?: (watchId: string, record: WatchNotificationDeliveryRecord) => void;
   overrides?: BuildWatchOverrides;
 }
 
@@ -121,21 +132,59 @@ export function createWatchSupervisorHandlers(
     const record = new CommitmentLedger({ file: commitmentsFile(deps.dataPath), encryptedStore });
     const created = new BuildWatchSupervisor({
       ledger: record,
-      raise: (event) => initiative?.raise(event) ?? false,
-      holdInDigest: (item) => arbiter?.holdInDigest(item),
-      noteBuildResult: (lineage, id) => arbiter?.noteBuildResult(lineage, id),
+      raise: (event) => {
+        if (deps.isHandsOff?.() === true) {
+          return { status: "suppressed", delivered: false, reason: "Hands-Off mode active." };
+        }
+        const currentInitiative = deps.getInitiative();
+        if (!currentInitiative) {
+          return {
+            status: "rejected",
+            delivered: false,
+            reason: "No Initiative notification transport available.",
+          };
+        }
+        const accepted = currentInitiative.raise(event);
+        return accepted
+          ? { status: "delivered", delivered: true }
+          : {
+              status: "rejected",
+              delivered: false,
+              reason: "Initiative declined or quieted the notification.",
+            };
+      },
+      holdInDigest: (item) => deps.getInitiative()?.attentionArbiter?.holdInDigest(item),
+      noteBuildResult: (lineage, id) =>
+        deps.getInitiative()?.attentionArbiter?.noteBuildResult(lineage, id),
       moment,
       // The Station's own test, so a card the phone is shown is one it may answer.
       phoneCanAnswer: (prompt) => !isPcOnlyApprovalCard({ reason: prompt, title: prompt }),
       ...(deps.showNotice ? { showNotice: deps.showNotice } : {}),
+      ...(deps.isHandsOff ? { handsOff: deps.isHandsOff } : {}),
+      ...(deps.notify ? { notify: deps.notify } : {}),
+      ...(deps.onNotificationDelivery
+        ? { onNotificationDelivery: deps.onNotificationDelivery }
+        : {}),
       // Reach is made after the build watch starts, so it is read at each call.
       phone: {
-        reachable: () => phoneReachable(deps.getInitiative(), deps.getReach()),
+        reachable: () => {
+          if (deps.isHandsOff?.() === true) return false;
+          return phoneReachable(deps.getInitiative(), deps.getReach());
+        },
         alert: (alert) => {
+          if (deps.isHandsOff?.() === true) {
+            return { status: "suppressed", delivered: false, reason: "Hands-Off mode active." };
+          }
           const reach = deps.getReach();
-          if (!reach) return false;
+          if (!reach || !phoneReachable(deps.getInitiative(), reach)) {
+            return {
+              status: "rejected",
+              delivered: false,
+              reason: "Phone Station is unreachable or suppressed by Do-Not-Disturb.",
+            };
+          }
           reach.recordAlert({ ...alert, kind: "order" });
-          return true;
+          return { status: "delivered", delivered: true };
         },
       },
       inbox: inbox && {

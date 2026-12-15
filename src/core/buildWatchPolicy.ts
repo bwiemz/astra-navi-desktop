@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DetailItem } from "../shared/ipc.ts";
 import type { BuildLineage } from "./attention.ts";
-import type { EndReason, WatchResultRecord } from "./commitments.ts";
+import {
+  checkTargetWatermarkOrder,
+  targetWatermarkKey,
+  type EndReason,
+  type UnresolvedTargetFailure,
+  type WatchBranchAttribution,
+  type WatchResultRecord,
+  type WatchTargetWatermark,
+} from "./commitments.ts";
 
 /**
  * When a watched build is worth interrupting for: the core of "only interrupt me if you need me".
@@ -44,6 +52,14 @@ export interface BuildResult {
   /** Identity of this run, used as the chain id when it opens a chain. */
   runKey: string;
   source: "editor" | "ubt";
+  /** Optional monotonic build revision for this `(branch, target)`. */
+  buildRevision?: number;
+  /** Optional explicit log timestamp (epoch ms) used for monotonic ordering. */
+  logTimestampMs?: number;
+  /** Optional explicit completion timestamp (epoch ms) used for monotonic ordering. */
+  completedAtMs?: number;
+  /** Provenance of `branch` (e.g. `"log_metadata"`, `"git_reflog"`, `"historical_mismatch"`). */
+  branchAttribution?: WatchBranchAttribution;
   firstError?: WatchResultRecord["firstError"];
   /** The error as the card shows it (absolute path and root included); never in the record or the words. */
   detail?: DetailItem;
@@ -67,6 +83,15 @@ export interface WatchPolicyState {
   openChains: Record<string, string>;
   /** When each open chain last failed, for the end line. Missing from states saved earlier. */
   failedAt?: Record<string, number>;
+  /** First error of each open chain, for honest partial-progress summaries. */
+  openErrors?: Record<string, NonNullable<WatchResultRecord["firstError"]>>;
+  /** Latest failing BuildResult per open chain, so a still-broken sibling is never orphaned. */
+  openFailureResults?: Record<string, BuildResult>;
+  /** Monotonic per-`(branch, target)` watermark so older failures never reopen newer passes. */
+  targetWatermarks?: Record<string, WatchTargetWatermark>;
+  /** Last observed git branch & HEAD mtime when watching, to catch no-reflog offline switches. */
+  observedBranch?: string;
+  observedHeadMtimeMs?: number;
   hold?: { chainKey: string; chain: string; result: BuildResult; until: number };
   pendingTell?: PendingTell;
   /** The failure she interrupted for, until its chain passes. */
@@ -147,6 +172,22 @@ const DetailItemSchema: z.ZodType<DetailItem> = z.object({
 
 const OutcomeSchema = z.enum(["failed", "passed"]);
 
+const BranchAttributionSchema = z.enum([
+  "explicit",
+  "log_metadata",
+  "git_reflog",
+  "current_head",
+  "historical_mismatch",
+  "unknown",
+]);
+
+const TargetWatermarkSchema = z.object({
+  at: z.number(),
+  buildRevision: z.number().optional(),
+  outcome: OutcomeSchema,
+  run: z.string(),
+});
+
 const BuildResultSchema = z.object({
   at: z.number(),
   outcome: OutcomeSchema,
@@ -154,6 +195,10 @@ const BuildResultSchema = z.object({
   target: z.string(),
   runKey: z.string(),
   source: z.enum(["editor", "ubt"]),
+  buildRevision: z.number().optional(),
+  logTimestampMs: z.number().optional(),
+  completedAtMs: z.number().optional(),
+  branchAttribution: BranchAttributionSchema.optional(),
   firstError: FirstErrorSchema.optional(),
   detail: DetailItemSchema.optional(),
 });
@@ -172,6 +217,11 @@ const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
   status: z.enum(["watching", "needs_you"]),
   openChains: z.record(z.string(), z.string()),
   failedAt: z.record(z.string(), z.number()).optional(),
+  openErrors: z.record(z.string(), FirstErrorSchema).optional(),
+  openFailureResults: z.record(z.string(), BuildResultSchema).optional(),
+  targetWatermarks: z.record(z.string(), TargetWatermarkSchema).optional(),
+  observedBranch: z.string().optional(),
+  observedHeadMtimeMs: z.number().optional(),
   hold: z
     .object({
       chainKey: z.string(),
@@ -219,9 +269,119 @@ export function errorKey(e: BuildResult["firstError"]): string {
   return `${name}:${e?.line ?? ""}:${e?.message ?? ""}`.toLowerCase();
 }
 
-/** " on <branch>", or nothing when the project is not in a git repository (branch "-"). */
+/**
+ * " on <branch>", or nothing when the project is not in a git repository ("-") or the branch is
+ * unknown / historically mismatched.
+ */
 export function onBranch(branch: string): string {
-  return branch === "-" ? "" : ` on ${branch}`;
+  return branch === "-" || branch === "unknown" || branch === "historical_mismatch"
+    ? ""
+    : ` on ${branch}`;
+}
+
+function splitChainKey(key: string): { branch: string; target: string } | null {
+  const sep = key.indexOf("\u0000");
+  if (sep < 0) return null;
+  return { branch: key.slice(0, sep), target: key.slice(sep + 1) };
+}
+
+function errorLocation(e: BuildResult["firstError"]): string {
+  if (!e?.file) return "";
+  return e.line !== undefined ? `${e.file}:${e.line}` : e.file;
+}
+
+/** Every unresolved failing target currently tracked in `state`. */
+export function unresolvedFailuresOf(state: WatchPolicyState): UnresolvedTargetFailure[] {
+  const out: UnresolvedTargetFailure[] = [];
+  for (const [key, chain] of Object.entries(state.openChains)) {
+    const parsed = splitChainKey(key);
+    if (!parsed) continue;
+    const atMs =
+      state.failedAt && Object.hasOwn(state.failedAt, key) ? state.failedAt[key] : undefined;
+    const firstError =
+      state.openErrors && Object.hasOwn(state.openErrors, key) ? state.openErrors[key] : undefined;
+    const fileLine = errorLocation(firstError);
+    out.push({
+      target: parsed.target,
+      branch: parsed.branch,
+      chain,
+      at: new Date(atMs ?? 0).toISOString(),
+      ...(firstError ? { firstError: plainError(firstError) } : {}),
+      ...(fileLine ? { fileLine } : {}),
+    });
+  }
+  return out;
+}
+
+/** Unresolved failing sibling targets on the same `branch` (excluding `excludeTarget`). */
+export function unresolvedSameBranchFailures(
+  state: WatchPolicyState,
+  branch: string,
+  excludeTarget: string,
+): UnresolvedTargetFailure[] {
+  return unresolvedFailuresOf(state).filter(
+    (item) => item.branch === branch && item.target !== excludeTarget,
+  );
+}
+
+/** Honest partial-progress text when one target passes while sibling targets remain failed. */
+export function partialProgressText(
+  watch: Pick<PolicyWatch, "projectName">,
+  result: Pick<BuildResult, "branch" | "target">,
+  unresolved: readonly UnresolvedTargetFailure[],
+): string {
+  const details = unresolved.map((item) => {
+    const loc = item.fileLine ?? errorLocation(item.firstError);
+    return `${item.target} still failing${loc ? ` at ${loc}` : ""}`;
+  });
+  return `${watch.projectName}: ${result.target} succeeded${onBranch(result.branch)}; ${details.join("; ")}.`;
+}
+
+function effectiveTimestampMs(result: BuildResult): number {
+  if (result.completedAtMs !== undefined && Number.isFinite(result.completedAtMs)) {
+    return result.completedAtMs;
+  }
+  if (result.logTimestampMs !== undefined && Number.isFinite(result.logTimestampMs)) {
+    return result.logTimestampMs;
+  }
+  return result.at;
+}
+
+function isStaleResult(state: WatchPolicyState, chainKey: string, result: BuildResult): boolean {
+  const existing =
+    state.targetWatermarks && Object.hasOwn(state.targetWatermarks, chainKey)
+      ? state.targetWatermarks[chainKey]
+      : undefined;
+  const order = checkTargetWatermarkOrder(existing, {
+    atMs: effectiveTimestampMs(result),
+    ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
+    outcome: result.outcome,
+  });
+  return !order.accepted;
+}
+
+function restoreSiblingHold(
+  s: WatchPolicyState,
+  watch: PolicyWatch,
+  sameBranchOpen: readonly UnresolvedTargetFailure[],
+): void {
+  if (s.hold || s.pendingTell || !s.openFailureResults) return;
+  for (const sibling of sameBranchOpen) {
+    const siblingKey = targetWatermarkKey(sibling.branch, sibling.target);
+    if (s.told?.chain === sibling.chain) continue;
+    if (s.digestedChains?.includes(siblingKey)) continue;
+    const saved = Object.hasOwn(s.openFailureResults, siblingKey)
+      ? s.openFailureResults[siblingKey]
+      : undefined;
+    if (!saved) continue;
+    s.hold = {
+      chainKey: siblingKey,
+      chain: sibling.chain,
+      result: plainResult(saved),
+      until: saved.at + graceFor(watch, saved.at),
+    };
+    return;
+  }
 }
 
 /** A result for a watch: it is recorded, and a failure is held for its grace period. */
@@ -232,14 +392,21 @@ export function onResult(
 ): PolicyStep {
   const s = structuredClone(state);
   if (s.ended) return { state: s, effects: [] };
-  const chainKey = `${result.branch}\u0000${result.target}`;
+  const chainKey = targetWatermarkKey(result.branch, result.target);
+  if (isStaleResult(s, chainKey, result)) return { state: s, effects: [] };
   const chain = openChain(s, chainKey) ?? result.runKey;
   const lineage = lineageOf(watch, result, chain);
   const effects: PolicyEffect[] = [{ kind: "record", record: recordOf(result, chain), lineage }];
-  takeResult(s, result);
+  takeResult(s, result, chainKey, chain);
 
   if (result.outcome === "failed") {
     openFailure(s, chainKey, chain, result);
+    if (
+      s.pendingTell?.reason === "green_again" &&
+      s.pendingTell.lineage?.branch === result.branch
+    ) {
+      delete s.pendingTell;
+    }
     s.hold = {
       chainKey,
       chain,
@@ -251,16 +418,32 @@ export function onResult(
     return { state: s, effects };
   }
 
-  s.openChains = Object.fromEntries(
-    Object.entries(s.openChains).filter(([key]) => key !== chainKey),
-  );
-  if (s.failedAt) {
-    s.failedAt = Object.fromEntries(Object.entries(s.failedAt).filter(([key]) => key !== chainKey));
-  }
+  closeFailureChain(s, chainKey);
   const wasHeld = s.hold?.chainKey === chainKey;
   if (wasHeld) delete s.hold;
   const wasDigested = s.digestedChains?.includes(chainKey) === true;
   if (wasDigested) s.digestedChains = s.digestedChains?.filter((key) => key !== chainKey);
+
+  // If another tracked target on the SAME branch is still failed/unresolved, NEVER emit an
+  // all-clear ("green again") or flip the commitment back to "watching" — explicitly report
+  // partial progress and keep the unresolved sibling failure active.
+  const sameBranchOpen = unresolvedSameBranchFailures(s, result.branch, result.target);
+  if (sameBranchOpen.length > 0) {
+    if (s.told?.chain === chain) delete s.told;
+    if (s.pendingTell?.reason === "failure" && s.pendingTell.chain === chain) {
+      delete s.pendingTell;
+    }
+    if (s.pendingTell?.reason === "green_again") {
+      delete s.pendingTell;
+    }
+    if (!s.hold && !s.pendingTell) restoreSiblingHold(s, watch, sameBranchOpen);
+    effects.push({
+      kind: "quiet",
+      text: partialProgressText(watch, result, sameBranchOpen),
+      lineage,
+    });
+    return { state: s, effects };
+  }
 
   // She interrupted you for this chain: close the loop she opened. A hold or a waiting failure
   // tell for the same chain goes with it, unsaid. A failure tell waiting for another chain is
@@ -315,11 +498,12 @@ export function onResumeResult(
   if (result.outcome === "passed") return onResult(state, result, watch);
   const s = structuredClone(state);
   if (s.ended) return { state: s, effects: [] };
-  const chainKey = `${result.branch}\u0000${result.target}`;
+  const chainKey = targetWatermarkKey(result.branch, result.target);
+  if (isStaleResult(s, chainKey, result)) return { state: s, effects: [] };
   const chain = openChain(s, chainKey) ?? result.runKey;
   const lineage = lineageOf(watch, result, chain);
   const effects: PolicyEffect[] = [{ kind: "record", record: recordOf(result, chain), lineage }];
-  takeResult(s, result);
+  takeResult(s, result, chainKey, chain);
   openFailure(s, chainKey, chain, result);
   if (!s.digestedChains?.includes(chainKey)) {
     s.digestedChains = [...(s.digestedChains ?? []), chainKey];
@@ -328,25 +512,48 @@ export function onResumeResult(
   const tell = s.pendingTell;
   if (tell?.reason === "failure" && tell.chain === chain) {
     delete s.pendingTell;
-    if (s.told === undefined) {
+    if (
+      s.told === undefined &&
+      unresolvedSameBranchFailures(s, result.branch, result.target).length === 0
+    ) {
       s.status = "watching";
       effects.push({ kind: "status", status: "watching" });
     }
   } else if (
     tell?.reason === "green_again" &&
-    `${tell.lineage?.branch}\u0000${tell.lineage?.target}` === chainKey
+    tell.lineage?.branch === result.branch
   ) {
     // Green again is no longer true.
     delete s.pendingTell;
   }
-  const text = `The ${watch.projectName} build failed${onBranch(result.branch)} at ${clockTime(result.at)}, while I was off.`;
+  const text =
+    result.branchAttribution === "historical_mismatch"
+      ? `The ${watch.projectName} build failed at ${clockTime(result.at)}, while I was off (historical branch mismatch; not attributed to current HEAD).`
+      : `The ${watch.projectName} build failed${onBranch(result.branch)} at ${clockTime(result.at)}, while I was off.`;
   effects.push({ kind: "quiet", text, lineage });
   return { state: s, effects };
 }
 
-/** Notes a result as the newest, and its run as known. */
-function takeResult(s: WatchPolicyState, result: BuildResult): void {
-  s.last = { outcome: result.outcome, at: result.at };
+/** Notes a result as the newest, updates the target's monotonic watermark, and records its run. */
+function takeResult(
+  s: WatchPolicyState,
+  result: BuildResult,
+  chainKey: string,
+  chain: string,
+): void {
+  const effectiveAt = effectiveTimestampMs(result);
+  if (!s.last || effectiveAt >= s.last.at) {
+    s.last = { outcome: result.outcome, at: result.at };
+  }
+  s.targetWatermarks = {
+    ...(s.targetWatermarks ?? {}),
+    [chainKey]: {
+      at: effectiveAt,
+      ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
+      outcome: result.outcome,
+      run: chain,
+    },
+  };
   s.knownRuns = [...(s.knownRuns ?? []), result.runKey].slice(-KNOWN_RUNS);
 }
 
@@ -358,6 +565,39 @@ function openFailure(
 ): void {
   s.openChains = { ...s.openChains, [chainKey]: chain };
   s.failedAt = { ...s.failedAt, [chainKey]: result.at };
+  s.openFailureResults = { ...(s.openFailureResults ?? {}), [chainKey]: plainResult(result) };
+  if (result.firstError) {
+    s.openErrors = { ...(s.openErrors ?? {}), [chainKey]: plainError(result.firstError) };
+  } else if (s.openErrors && Object.hasOwn(s.openErrors, chainKey)) {
+    const rest = Object.fromEntries(
+      Object.entries(s.openErrors).filter(([key]) => key !== chainKey),
+    );
+    if (Object.keys(rest).length > 0) s.openErrors = rest;
+    else delete s.openErrors;
+  }
+}
+
+function closeFailureChain(s: WatchPolicyState, chainKey: string): void {
+  s.openChains = Object.fromEntries(
+    Object.entries(s.openChains).filter(([key]) => key !== chainKey),
+  );
+  if (s.failedAt) {
+    s.failedAt = Object.fromEntries(Object.entries(s.failedAt).filter(([key]) => key !== chainKey));
+  }
+  if (s.openErrors) {
+    const rest = Object.fromEntries(
+      Object.entries(s.openErrors).filter(([key]) => key !== chainKey),
+    );
+    if (Object.keys(rest).length > 0) s.openErrors = rest;
+    else delete s.openErrors;
+  }
+  if (s.openFailureResults) {
+    const rest = Object.fromEntries(
+      Object.entries(s.openFailureResults).filter(([key]) => key !== chainKey),
+    );
+    if (Object.keys(rest).length > 0) s.openFailureResults = rest;
+    else delete s.openFailureResults;
+  }
 }
 
 /**
@@ -387,7 +627,14 @@ export function onTick(
     }
   }
   const tell = s.pendingTell;
-  if (tell) {
+  if (
+    tell?.reason === "green_again" &&
+    tell.lineage?.branch !== undefined &&
+    unresolvedFailuresOf(s).some((item) => item.branch === tell.lineage?.branch)
+  ) {
+    // Never emit a stale all-clear while another target on the same branch remains failed.
+    delete s.pendingTell;
+  } else if (tell) {
     const isFailure = tell.reason === "failure";
     const inWindow = inDeadlineWindow(watch, ctx.now);
     const free = ctx.moment === "free";
@@ -521,7 +768,20 @@ function plainError(
 
 /** A copy holding only the result's own fields, none of them undefined, so it saves as JSON. */
 function plainResult(result: BuildResult): BuildResult {
-  const { at, outcome, branch, target, runKey, source, firstError, detail } = result;
+  const {
+    at,
+    outcome,
+    branch,
+    target,
+    runKey,
+    source,
+    buildRevision,
+    logTimestampMs,
+    completedAtMs,
+    branchAttribution,
+    firstError,
+    detail,
+  } = result;
   return {
     at,
     outcome,
@@ -529,6 +789,10 @@ function plainResult(result: BuildResult): BuildResult {
     target,
     runKey,
     source,
+    ...(buildRevision !== undefined ? { buildRevision } : {}),
+    ...(logTimestampMs !== undefined ? { logTimestampMs } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+    ...(branchAttribution !== undefined ? { branchAttribution } : {}),
     ...(firstError ? { firstError: plainError(firstError) } : {}),
     ...(detail ? { detail } : {}),
   };
@@ -541,6 +805,12 @@ function recordOf(result: BuildResult, chain: string): WatchResultRecord {
     branch: result.branch,
     run: chain,
     source: result.source,
+    ...(result.buildRevision !== undefined ? { buildRevision: result.buildRevision } : {}),
+    ...(result.logTimestampMs !== undefined ? { logTimestampMs: result.logTimestampMs } : {}),
+    ...(result.completedAtMs !== undefined ? { completedAtMs: result.completedAtMs } : {}),
+    ...(result.branchAttribution !== undefined
+      ? { branchAttribution: result.branchAttribution }
+      : {}),
     ...(result.firstError ? { firstError: plainError(result.firstError) } : {}),
   };
 }
