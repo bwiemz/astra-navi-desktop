@@ -8,6 +8,7 @@ import type { Config, ConfigStore } from "../core/config.ts";
 import {
   classifyControlCommand,
   ControlSeparationController,
+  hasDisqualifyingControlModifier,
   type ControlDispatchReceipt,
 } from "../core/controlSeparation.ts";
 import {
@@ -1716,7 +1717,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (deps.brain() === null && typeof deps.onSpokenSend === "function");
     const pendingApproval =
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
-    const parsedFast = parseFastVoiceCommand(said);
+    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
+    const rawParsedFast = parseFastVoiceCommand(said);
+    const parsedFast =
+      rawParsedFast?.kind === "stop" && disqualifyingControlUtterance ? null : rawParsedFast;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
 
     // Fail-closed lock-screen gate BEFORE either local execution or forwarding to an attached daemon.
@@ -1773,7 +1777,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // whereas compound silence directives ("Stop talking and keep going", "Stop reading, keep working") silence TTS
     // ONLY without aborting active background jobs or missions!
     const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
-    const controlCmd = isExplicitMuteToggle ? null : classifyControlCommand(said);
+    const controlWakeNames = [
+      deps.config.value.character.displayName,
+      ...deps.config.value.voice.otherNames,
+    ].filter((name) => name.trim().length > 0);
+    const controlCmd =
+      isExplicitMuteToggle || disqualifyingControlUtterance
+        ? null
+        : classifyControlCommand(said, { wakeNames: controlWakeNames });
     if (controlCmd) {
       const sep = resolveControlSeparation();
       if (controlCmd.kind === "silence_voice") {
