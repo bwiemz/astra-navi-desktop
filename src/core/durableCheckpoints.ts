@@ -1207,6 +1207,11 @@ export class DurableExecutionStore {
           { cause: error },
         );
       }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        // It opened but is not a record of her jobs: she starts with none, and the next
+        // save keeps his copy aside. (A damaged file is refused above and left alone.)
+        this.sealedDoc?.keepAsideOnNextWrite();
+      }
       this.snapshot = normalizeSnapshot(parsed, nowIso);
     } else {
       this.snapshot = createEmptySnapshot(nowIso);

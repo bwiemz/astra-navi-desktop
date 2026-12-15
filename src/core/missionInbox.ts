@@ -463,9 +463,16 @@ export class MissionInboxStore {
         ? await this.sealed.read()
         : await readFile(this.deps.file, "utf8");
       if (raw === null) return;
-      const parsed = PersistedSchema.safeParse(JSON.parse(raw));
-      if (!parsed.success) {
+      let parsed: ReturnType<typeof PersistedSchema.safeParse> | null;
+      try {
+        parsed = PersistedSchema.safeParse(JSON.parse(raw));
+      } catch {
+        parsed = null;
+      }
+      if (!parsed?.success) {
         console.warn("[mission-inbox] saved state is unreadable; starting fresh.");
+        // The next save keeps his copy aside instead of writing over it.
+        this.sealed?.keepAsideOnNextWrite();
         return;
       }
       this.items = parsed.data.items.slice(0, MAX_ITEMS).map(cloneItem);

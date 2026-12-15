@@ -807,10 +807,18 @@ export class CompiledSkillStore {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.filePath, "utf8");
       if (text === null) return;
-      const raw = JSON.parse(text) as unknown;
-      const parsed = StoreFileSchema.safeParse(raw);
-      if (parsed.success) {
+      let parsed: ReturnType<typeof StoreFileSchema.safeParse> | null;
+      try {
+        parsed = StoreFileSchema.safeParse(JSON.parse(text) as unknown);
+      } catch {
+        parsed = null;
+      }
+      if (parsed?.success) {
         this.skills = parsed.data.skills;
+      } else {
+        // It opened but is not something she can read (damaged, or written by a newer
+        // version): she starts with no compiled skills, and the next save keeps his copy aside.
+        this.sealed?.keepAsideOnNextWrite();
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
