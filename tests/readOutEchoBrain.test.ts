@@ -57,7 +57,7 @@ type Rig = {
 
 async function brainRig(
   reply: (prompt: Prompted) => Promise<void> | void,
-  options: { sink?: RepairHintSink } = {},
+  options: { sink?: RepairHintSink; carryOn?: string[] } = {},
 ): Promise<Rig> {
   const dir = await mkdtemp(join(tmpdir(), "astra-read-out-brain-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -130,6 +130,17 @@ async function brainRig(
       missions: undefined as never,
       deckLogFile: join(dir, "deck-log.md"),
     },
+    ...(options.carryOn
+      ? {
+          continueInBackground: {
+            ready: () => true,
+            start: (job: { words: string }) => {
+              options.carryOn?.push(job.words);
+              return Promise.resolve({ id: "job-1", title: "Carry on" });
+            },
+          },
+        }
+      : {}),
     workflowRecorder: () => recorder,
     workflowRunner: () => runner,
     lab: {
@@ -317,5 +328,40 @@ describe("her offer to save a task, with a flagged turn between", () => {
 
   it("control: an unflagged message in between is his answer, and uses the offer up", async () => {
     expect(await afterOffer({})).not.toContain(TOOLS.saveTask);
+  });
+});
+
+describe("her offer to carry on, with a flagged 'carry on' heard first", () => {
+  async function afterOffer(first: Parameters<Brain["send"]>[1]) {
+    const started: string[] = [];
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."), { carryOn: started });
+    // The state her reply leaves when a time budget stopped her with work still to do.
+    Reflect.set(rig.brain, "pendingOffer", {
+      words: "tidy the downloads",
+      done: "",
+      endedAt: Date.now(),
+      taint: (Reflect.get(rig.brain, "taintSnapshot") as () => unknown).call(rig.brain),
+      after: 0,
+    });
+    await said(rig, "carry on", first);
+    const startedByFirst = [...started];
+    const stillPending = Reflect.get(rig.brain, "pendingOffer") !== null;
+    await said(rig, "carry on");
+    return { startedByFirst, stillPending, started, prompts: rig.prompts };
+  }
+
+  it("starts no job and leaves the offer for his own 'carry on'", async () => {
+    const after = await afterOffer(OVER);
+    // The flagged turn ran to its end, put to her as an ordinary message.
+    expect(after.prompts.length).toBeGreaterThanOrEqual(1);
+    expect(after.startedByFirst).toEqual([]);
+    expect(after.stillPending).toBe(true);
+    expect(after.started).toEqual(["tidy the downloads"]);
+  });
+
+  it("control: his own 'carry on' first starts the job and uses the offer up", async () => {
+    const after = await afterOffer({});
+    expect(after.startedByFirst).toEqual(["tidy the downloads"]);
+    expect(after.stillPending).toBe(false);
   });
 });

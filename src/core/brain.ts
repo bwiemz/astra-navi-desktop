@@ -6495,11 +6495,17 @@ export class Brain {
    * His next message of his own after her offer: "carry on" within the lapse starts the
    * background job and is answered here (true); anything else drops the offer and goes on as
    * usual. A message he sent before she offered (it waited in line) cannot have answered it,
-   * so it is put to her as usual too. Events, messages from another device and background
-   * jobs' turns leave it alone.
+   * so it is put to her as usual too. Events, messages from another device, background
+   * jobs' turns and words heard over her read-out leave it alone.
    */
   private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
-    if (message.event || message.correction || message.away || isQueuedTurn(message)) {
+    if (
+      message.event ||
+      message.correction ||
+      message.away ||
+      isQueuedTurn(message) ||
+      message.overReadOut === true
+    ) {
       return false;
     }
     const offer = this.pendingOffer;
