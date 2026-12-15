@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import type { CommitmentSubject } from "../src/core/commitments.ts";
 import { EncryptedStore, KeyUnavailableError } from "../src/core/encryptedStore.ts";
@@ -23,6 +24,7 @@ import {
 import {
   STORY_OFFER_ENDED,
   STORY_OFFER_TTL_MS,
+  STORY_SAVE_FAILED,
   StoryOffers,
   type Stories,
 } from "../src/core/storyOffers.ts";
@@ -109,6 +111,8 @@ interface HandlerRig {
   root: string;
   policy: ExclusionPolicy;
   clock: { ms: number };
+  /** The sealed store `store` writes through. */
+  enc: EncryptedStore;
   store: StoriesStore;
   offers: StoryOffers;
   /** What the handlers' `getStories` answers; null is a daemon with no stories. */
@@ -132,17 +136,18 @@ async function handlerRig(): Promise<HandlerRig> {
   await mkdir(root, { recursive: true });
   const clock = { ms: T0 };
   const policy = new ExclusionPolicy({ home: base });
-  const open = async (key: Buffer): Promise<StoriesStore> => {
+  // A raw key: a passphrase would run scrypt for every seal.
+  const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+  const open = async (encryptedStore: EncryptedStore): Promise<StoriesStore> => {
     const opened = new StoriesStore(join(dir, "stories.json"), {
-      // A raw key: a passphrase would run scrypt for every seal.
-      encryptedStore: new EncryptedStore({ dataDir: dir, key }),
+      encryptedStore,
       exclusionPolicy: policy,
       now: () => new Date(clock.ms),
     });
     await opened.load();
     return opened;
   };
-  const store = await open(randomBytes(32));
+  const store = await open(enc);
   const offers = new StoryOffers({ now: () => clock.ms });
   const held: { stories: Stories | null } = { stories: { store, offers } };
   const forgotSince = { iso: new Date(T0 - 3_600_000).toISOString() };
@@ -151,13 +156,14 @@ async function handlerRig(): Promise<HandlerRig> {
     root,
     policy,
     clock,
+    enc,
     store,
     offers,
     held,
     rituals: rituals(),
     forgotSince,
     rpc: () => Promise.reject(new Error("not ready")),
-    lockedStore: () => open(randomBytes(32)),
+    lockedStore: () => open(new EncryptedStore({ dataDir: dir, key: randomBytes(32) })),
   };
   const forgot = () => ({ deletedCount: 0, deletedIds: [], sinceIso: forgotSince.iso });
   // Only what the wipe and stories handlers read; the rest of the map is built but never called.
@@ -434,6 +440,64 @@ describe("stories calls in the daemon (C1 Task 5)", () => {
     expect(second).toEqual(first);
     expect(rig.store.listForSettings().map((story) => story.id)).toEqual([savedId(first)]);
     expect(await rig.rpc("stories.save", his)).toEqual({ ok: false, reason: STORY_OFFER_ENDED });
+  });
+
+  it("save refuses a project excluded since the offer, and the offer ends (R32)", async () => {
+    const rig = await handlerRig();
+    const offerId = rig.offers.create(draftFor(rig.root));
+    rig.policy.addRule({ paths: [rig.root] });
+
+    const his = { offerId, goal: "get Orbit building", fix: "declared Bar in Foo.h" };
+    expect(await rig.rpc("stories.save", his)).toEqual({ ok: false, reason: STORY_OFFER_ENDED });
+    expect(rig.offers.get(offerId)).toBeNull();
+    expect(await rig.rpc("stories.save", his)).toEqual({ ok: false, reason: STORY_OFFER_ENDED });
+    // No new memory of that project, not a hidden one: nothing is stored, even raw.
+    expect(existsSync(join(rig.dir, STORIES_SEALED_FILE))).toBe(false);
+    expect(
+      rig.store.get(rig.store.match({ root: rig.root, target: "Editor", signature: SIG }) ?? ""),
+    ).toBeNull();
+  });
+
+  it("a save that could not be written answers so, keeps the offer, and saves once on a retry (R33)", async () => {
+    expect(STORY_SAVE_FAILED).toBe("It didn't save. Try again.");
+    const rig = await handlerRig();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const offerId = rig.offers.create(draftFor(rig.root));
+    const his = { offerId, goal: "get Orbit building", fix: "declared Bar in Foo.h" };
+
+    vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValueOnce(
+      new Error("the disk is full: get Orbit building / declared Bar in Foo.h"),
+    );
+    expect(await rig.rpc("stories.save", his)).toEqual({ ok: false, reason: STORY_SAVE_FAILED });
+    expect(rig.offers.get(offerId)).not.toBeNull();
+    expect(rig.store.listForSettings()).toEqual([]);
+
+    // Any other fault in a save is answered the same way, and the offer is kept.
+    vi.spyOn(rig.store, "excludesProject").mockImplementationOnce(() => {
+      throw new Error("policy fault: declared Bar in Foo.h");
+    });
+    expect(await rig.rpc("stories.save", his)).toEqual({ ok: false, reason: STORY_SAVE_FAILED });
+    expect(rig.offers.get(offerId)).not.toBeNull();
+
+    // The store has recovered: the retry saves exactly once.
+    const id = savedId(await rig.rpc("stories.save", his));
+    expect(rig.store.listForSettings().map((story) => story.id)).toEqual([id]);
+    expect(mustGet(rig.store, id)).toMatchObject({ fix: "declared Bar in Foo.h" });
+    expect(rig.offers.get(offerId)).toBeNull();
+
+    // Warned, with none of the story's words: not his, not the draft's, not the error's.
+    expect(warn).toHaveBeenCalled();
+    const logged = inspect(warn.mock.calls, { depth: 8 });
+    for (const words of [
+      "Orbit building",
+      "declared Bar",
+      "Foo.h",
+      "Foo.cpp",
+      "undeclared",
+      PREFILL,
+    ]) {
+      expect(logged, words).not.toContain(words);
+    }
   });
 
   it("update and callbacks refuse what they can't read, and a non-string id is refused (R28)", async () => {

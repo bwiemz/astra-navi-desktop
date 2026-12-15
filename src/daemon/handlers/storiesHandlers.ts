@@ -12,7 +12,7 @@
  */
 import { whenWords } from "../../core/stories.ts";
 import { STORIES_LOCKED_REASON, type StoryDraft, type StoryView } from "../../core/storiesStore.ts";
-import { STORY_OFFER_ENDED, type Stories } from "../../core/storyOffers.ts";
+import { STORY_OFFER_ENDED, STORY_SAVE_FAILED, type Stories } from "../../core/storyOffers.ts";
 
 /** A draft as the review card shows it: no match key, and the words for when it comes back. */
 export type StoryDraftView = Omit<StoryDraft, "match"> & { when: string };
@@ -57,15 +57,28 @@ export function createStoriesCalls(get: () => Stories | null): StoriesCalls {
   const saving = new Map<string, Promise<StorySaveAnswer>>();
 
   const saveOnce = async (offerId: string, his: StoryText): Promise<StorySaveAnswer> => {
-    const stories = get();
-    if (!stories) return { ok: false, reason: STORIES_LOCKED_REASON };
-    const draft = stories.offers.get(offerId);
-    if (!draft) return { ok: false, reason: STORY_OFFER_ENDED };
-    const saved = await stories.store.add(draft, his);
-    // Taken only once it is saved: "Delete a story first." or "Unlock to save." leaves the offer
-    // for another try (R27).
-    if (saved.ok) stories.offers.take(offerId);
-    return saved;
+    let saved: StorySaveAnswer | null = null;
+    try {
+      const stories = get();
+      if (!stories) return { ok: false, reason: STORIES_LOCKED_REASON };
+      const draft = stories.offers.get(offerId);
+      if (!draft) return { ok: false, reason: STORY_OFFER_ENDED };
+      // Excluded since the offer: no new memory of that project, not a hidden one (R32).
+      if (stories.store.excludesProject(draft.match.root)) {
+        stories.offers.take(offerId);
+        return { ok: false, reason: STORY_OFFER_ENDED };
+      }
+      saved = await stories.store.add(draft, his);
+      // Taken only once it is saved: "Delete a story first." or "Unlock to save." leaves the
+      // offer for another try (R27).
+      if (saved.ok) stories.offers.take(offerId);
+      return saved;
+    } catch {
+      // A save never fails the call, and the offer stays for another try (R33). The error is not
+      // logged: a write error can quote what was being written.
+      console.warn("[stories] a story could not be saved; its offer is kept");
+      return saved?.ok ? saved : { ok: false, reason: STORY_SAVE_FAILED };
+    }
   };
 
   return {

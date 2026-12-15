@@ -15,6 +15,8 @@ export const STORY_OFFER_TTL_MS = 24 * 3_600_000;
 export const MAX_STORY_OFFERS = 20;
 /** What the card says when its offer is no longer held: expired, pushed out, or saved. */
 export const STORY_OFFER_ENDED = "This offer has ended.";
+/** What the card says when a save could not be written; the offer is kept for another try. */
+export const STORY_SAVE_FAILED = "It didn't save. Try again.";
 
 /** The saved stories and the offers made from them: one of each per runtime, read at each use. */
 export interface Stories {
