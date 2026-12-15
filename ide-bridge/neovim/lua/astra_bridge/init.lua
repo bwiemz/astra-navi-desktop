@@ -132,6 +132,24 @@ local function get_visual_selection()
   return ""
 end
 
+-- The visual selection's range, 1-based lines and columns (what getpos returns), start before end.
+-- Columns are byte columns, as `column` is. Outside visual mode: nil, so the field is left off.
+local function get_visual_range()
+  if not vim then return nil end
+  local mode = vim.fn.mode()
+  if mode ~= "v" and mode ~= "V" and mode ~= "\22" then return nil end
+  local a = vim.fn.getpos("v")
+  local b = vim.fn.getpos(".")
+  if (a[2] > b[2]) or (a[2] == b[2] and a[3] > b[3]) then a, b = b, a end
+  local end_col = b[3]
+  if mode == "V" then
+    local line = vim.api.nvim_buf_get_lines(0, b[2] - 1, b[2], false)[1] or ""
+    a = { a[1], a[2], 1, a[4] }
+    end_col = #line + 1
+  end
+  return { startLine = a[2], startColumn = a[3], endLine = b[2], endColumn = end_col }
+end
+
 local function build_neovim_adapter()
   return {
     get_workspaces = function()
@@ -228,6 +246,9 @@ local function build_neovim_adapter()
         column = col0 + 1,
         lineText = line_text,
         selection = get_visual_selection(),
+        selectionRange = get_visual_range(),
+        documentVersion = vim.b[bufnr].changedtick,
+        dirty = vim.bo[bufnr].modified,
         word = (#word > 0) and word or nil,
         symbol = sym_obj,
         enclosingSymbol = enclosing_obj,

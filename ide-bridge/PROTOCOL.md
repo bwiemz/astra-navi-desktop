@@ -129,8 +129,21 @@ interface IdeCursorContext {
   hover?: string[];
   definitions?: Array<{ file: string; line: number; column: number; endLine?: number; endColumn?: number }>;
   active?: boolean;
+  selectionRange?: { startLine: number; startColumn: number; endLine: number; endColumn: number }; // 1-based
+  documentVersion?: number; // the IDE's document version, a non-negative integer
+  dirty?: boolean;          // true when the document has unsaved edits
 }
 ```
+
+`selectionRange`, `documentVersion` and `dirty` are optional; clients that omit them keep working. The range is
+1-based like `line` and `column`; an empty selection is sent as a range whose start equals its end, and the
+Bridge decides what that means. The Bridge drops an invalid `selectionRange` (a non-integer, zero or negative
+number, or an end before the start) as a whole and keeps the rest of the cursor; likewise a `documentVersion`
+that is not a non-negative integer, or a `dirty` that is not a boolean. No selection text travels in these fields.
+Per client: VS Code adds 1 to its 0-based `Position`, with `document.version` and `document.isDirty`; JetBrains
+adds 1 to the 0-based `LogicalPosition`, with `modificationStamp` and `isDocumentUnsaved`; Neovim sends
+`getpos` values as they are (already 1-based, byte columns, ends ordered), with `changedtick` and `modified`, and
+the range only in visual mode.
 
 #### `ide/openLocation`
 - **Params**: `{ "workspace"?: string, "file": string, "line": number, "column"?: number, "preserveFocus"?: boolean, "preview"?: boolean }`

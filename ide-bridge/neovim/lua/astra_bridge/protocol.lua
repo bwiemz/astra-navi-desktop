@@ -305,6 +305,22 @@ function M.normalize_cursor(raw_cursor, workspaces, filter_workspace, ws_opts)
   if type(raw_cursor.word) == "string" and #raw_cursor.word > 0 then
     res.word = raw_cursor.word:sub(1, 200)
   end
+  -- Optional: range (1-based), buffer version, unsaved edits. Left off when the adapter has none.
+  local sr = raw_cursor.selectionRange
+  if type(sr) == "table" then
+    res.selectionRange = {
+      startLine = clamp_int(sr.startLine, 1),
+      startColumn = clamp_int(sr.startColumn, 1),
+      endLine = clamp_int(sr.endLine, 1),
+      endColumn = clamp_int(sr.endColumn, 1),
+    }
+  end
+  if type(raw_cursor.documentVersion) == "number" then
+    res.documentVersion = clamp_int(raw_cursor.documentVersion, 0)
+  end
+  if type(raw_cursor.dirty) == "boolean" then
+    res.dirty = raw_cursor.dirty
+  end
   return res
 end
 

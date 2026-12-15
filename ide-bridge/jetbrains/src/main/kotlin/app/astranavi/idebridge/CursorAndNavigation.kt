@@ -176,6 +176,11 @@ object CursorAndNavigation {
                 ?.take(MAX_SELECTION_CHARS)
                 .orEmpty()
             val word = extractWordAtOffset(document, offset)
+            // Logical positions are 0-based; the wire is 1-based, as for line and column above.
+            val selStart = currentEditor.selectionModel.selectionStartPosition ?: logicalPos
+            val selEnd = currentEditor.selectionModel.selectionEndPosition ?: logicalPos
+            val documentVersion = document.modificationStamp.coerceAtLeast(0L)
+            val dirty = FileDocumentManager.getInstance().isDocumentUnsaved(document)
 
             val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document)
             val languageId = resolveLanguageId(psiFile, vFile)
@@ -199,6 +204,14 @@ object CursorAndNavigation {
                     add("enclosingSymbol", JsonNull.INSTANCE)
                 }
                 addProperty("active", active)
+                add("selectionRange", JsonObject().apply {
+                    addProperty("startLine", selStart.line + 1)
+                    addProperty("startColumn", selStart.column + 1)
+                    addProperty("endLine", selEnd.line + 1)
+                    addProperty("endColumn", selEnd.column + 1)
+                })
+                addProperty("documentVersion", documentVersion)
+                addProperty("dirty", dirty)
             }
         }
     }

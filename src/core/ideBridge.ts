@@ -117,6 +117,12 @@ export interface IdeCursorContext {
   hover?: string[];
   definitions?: IdeLocation[];
   active?: boolean;
+  /** Where the selection sits, 1-based. Empty selection = start equals end. Optional: old clients omit it. */
+  selectionRange?: IdeRange;
+  /** The IDE's document version at this moment. Optional. */
+  documentVersion?: number;
+  /** True when the document has edits not yet saved. Optional. */
+  dirty?: boolean;
 }
 
 export interface IdeTestFailure {
@@ -2743,6 +2749,20 @@ function normalizeRange(raw: unknown): IdeRange | null {
   };
 }
 
+/** A selection range from the wire: whole or nothing. 1-based integers, end not before start. */
+function normalizeSelectionRange(raw: unknown): IdeRange | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const { startLine, startColumn, endLine, endColumn } = r;
+  const all = [startLine, startColumn, endLine, endColumn];
+  if (!all.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1)) {
+    return null;
+  }
+  const [sl, sc, el, ec] = all as [number, number, number, number];
+  if (el < sl || (el === sl && ec < sc)) return null;
+  return { startLine: sl, startColumn: sc, endLine: el, endColumn: ec };
+}
+
 function normalizeSymbol(raw: unknown): IdeSymbolInfo | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -2811,6 +2831,11 @@ function normalizeCursorContext(
         .slice(0, 20)
     : undefined;
 
+  const selectionRange = normalizeSelectionRange(r["selectionRange"]);
+  const version = r["documentVersion"];
+  const documentVersion =
+    typeof version === "number" && Number.isSafeInteger(version) && version >= 0 ? version : undefined;
+
   return {
     file,
     ...(typeof r["uri"] === "string" ? { uri: r["uri"] } : {}),
@@ -2827,6 +2852,9 @@ function normalizeCursorContext(
     ...(hover && hover.length > 0 ? { hover } : {}),
     ...(definitions && definitions.length > 0 ? { definitions } : {}),
     ...(typeof r["active"] === "boolean" ? { active: r["active"] } : {}),
+    ...(selectionRange ? { selectionRange } : {}),
+    ...(documentVersion !== undefined ? { documentVersion } : {}),
+    ...(typeof r["dirty"] === "boolean" ? { dirty: r["dirty"] } : {}),
   };
 }
 
