@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +18,9 @@ import {
   headBranch,
   headCommit,
   identityEnv,
+  isBranchName,
+  isCommitId,
+  isRemovableDir,
   removeWorktree,
   runGit,
   SELF_REPAIR_IDENTITY,
@@ -37,7 +48,12 @@ const TEST_ID = [
 ];
 
 function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", [...TEST_ID, ...args], { cwd, encoding: "utf8" });
+  // git's progress lines go to stderr; piped, they stay out of the test output (and in a failure's message).
+  return execFileSync("git", [...TEST_ID, ...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 let dirs: string[] = [];
@@ -172,6 +188,128 @@ describe("codeFix git layer", () => {
     const repo = makeRepo();
     const r = await runGit(["rev-parse", "nope-not-a-ref"], { cwd: repo });
     expect(r.code).not.toBe(0);
+  });
+
+  it("runGit drops an inherited GIT_DIR and the like, while a caller's own env still wins (R32)", async () => {
+    const repo = makeRepo();
+    const elsewhere = makeRepo();
+    const keys = [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "GIT_CEILING_DIRECTORIES",
+      "GIT_NAMESPACE",
+    ];
+    // Read before the planted variables would steer this file's own git calls too.
+    const wantTop = git(repo, "rev-parse", "--show-toplevel").trim();
+    const wantGitDir = git(repo, "rev-parse", "--absolute-git-dir").trim();
+    const wantHead = git(repo, "rev-parse", "HEAD").trim();
+    const outside = tmp();
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env["GIT_DIR"] = join(elsewhere, ".git");
+      process.env["GIT_WORK_TREE"] = elsewhere;
+      process.env["GIT_INDEX_FILE"] = join(elsewhere, "no-such-index");
+      process.env["GIT_OBJECT_DIRECTORY"] = join(elsewhere, "no-such-objects");
+      process.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = join(elsewhere, "no-such-alternates");
+      process.env["GIT_CEILING_DIRECTORIES"] = repo;
+      process.env["GIT_NAMESPACE"] = "planted";
+      // Each would point git at the other repository, a missing index or object store, or make
+      // it stop short of the repository asked for.
+      const top = await runGit(["rev-parse", "--show-toplevel"], { cwd: repo });
+      expect(top.code).toBe(0);
+      expect(top.stdout.trim()).toBe(wantTop);
+      expect(await headCommit(repo)).toBe(wantHead);
+      expect(await dirtyTracked(repo)).toEqual([]);
+      const ns = await runGit(["-c", "alias.ns=!printenv GIT_NAMESPACE || echo none", "ns"], {
+        cwd: repo,
+      });
+      expect(ns.stdout.trim()).toBe("none");
+      // A caller's own env still wins (Task 6's gitIn sets GIT_DIR and GIT_WORK_TREE on purpose).
+      const own = await runGit(["rev-parse", "--absolute-git-dir"], {
+        cwd: outside,
+        env: { GIT_DIR: join(repo, ".git"), GIT_WORK_TREE: repo },
+      });
+      expect(own.code).toBe(0);
+      expect(own.stdout.trim()).toBe(wantGitDir);
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) Reflect.deleteProperty(process.env, k);
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("runGit sets GIT_OPTIONAL_LOCKS=0 unless the caller overrides it (R32)", async () => {
+    const repo = makeRepo();
+    const show = ["-c", "alias.locks=!printenv GIT_OPTIONAL_LOCKS || echo unset", "locks"];
+    expect((await runGit(show, { cwd: repo })).stdout.trim()).toBe("0");
+    const own = await runGit(show, { cwd: repo, env: { GIT_OPTIONAL_LOCKS: "1" } });
+    expect(own.stdout.trim()).toBe("1");
+    // So a status in his checkout never rewrites his index.
+    const index = join(repo, ".git", "index");
+    const past = new Date(Date.now() - 3_600_000);
+    writeFileSync(join(repo, "a.txt"), "one\n");
+    utimesSync(join(repo, "a.txt"), past, past);
+    const before = readFileSync(index);
+    expect(await dirtyTracked(repo)).toEqual([]);
+    expect(readFileSync(index).equals(before)).toBe(true);
+  });
+
+  it("removeWorktree removes nothing unless the folder is absolute, not /, and not the repo or above it (R32)", async () => {
+    const parent = tmp();
+    const repo = join(parent, "repo");
+    mkdirSync(repo);
+    git(repo, "init", "-q", "-b", "main");
+    writeFileSync(join(repo, "a.txt"), "one\n");
+    git(repo, "add", "a.txt");
+    git(repo, "commit", "-q", "-m", "init");
+    writeFileSync(join(parent, "keep.txt"), "keep\n");
+
+    expect(isRemovableDir(repo, "")).toBe(false);
+    expect(isRemovableDir(repo, "/")).toBe(false);
+    expect(isRemovableDir(repo, "relative/dir")).toBe(false);
+    expect(isRemovableDir(repo, repo)).toBe(false);
+    expect(isRemovableDir(repo, `${repo}/`)).toBe(false);
+    expect(isRemovableDir(repo, `${repo}/sub/..`)).toBe(false);
+    expect(isRemovableDir(repo, parent)).toBe(false);
+    expect(isRemovableDir(repo, join(tmp(), "wt"))).toBe(true);
+
+    await removeWorktree(repo, repo);
+    await removeWorktree(repo, parent);
+    await removeWorktree(repo, `codefix-no-such-dir-${process.pid}`);
+    expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one\n");
+    expect(readFileSync(join(parent, "keep.txt"), "utf8")).toBe("keep\n");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  });
+
+  it("addDetachedWorktree takes only a hex commit and an absolute folder, and isBranchName goes through check-ref-format --branch (R32)", async () => {
+    const repo = makeRepo();
+    const dir = join(tmp(), "wt");
+    for (const bad of ["HEAD", "main", "--orphan", "-b", "x", "A".repeat(40), "a".repeat(41)]) {
+      await expect(addDetachedWorktree(repo, dir, bad)).rejects.toThrow(/commit/);
+    }
+    await expect(addDetachedWorktree(repo, "wt", await headCommit(repo))).rejects.toThrow(
+      /absolute/,
+    );
+    expect(git(repo, "worktree", "list", "--porcelain").split("\n\n").filter(Boolean)).toHaveLength(
+      1,
+    );
+    expect(isCommitId("a".repeat(40))).toBe(true);
+    expect(isCommitId("a".repeat(64))).toBe(true);
+    for (const bad of ["a".repeat(39), "a".repeat(50), "A".repeat(40), `${"a".repeat(40)}\n`, ""]) {
+      expect(isCommitId(bad)).toBe(false);
+    }
+
+    expect(await isBranchName(repo, "astra/fix-job_1")).toBe(true);
+    git(repo, "checkout", "-q", "-b", "other");
+    git(repo, "checkout", "-q", "main");
+    // `@{-1}` would expand to "other"; a name must come back as itself.
+    for (const bad of ["@{-1}", "-x", "--branch", "a..b", "HEAD", "x.lock", "a b", ""]) {
+      expect(await isBranchName(repo, bad)).toBe(false);
+    }
   });
 });
 

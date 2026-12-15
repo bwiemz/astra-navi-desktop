@@ -1,6 +1,7 @@
 /** The small git layer her own-code fixes use. Every call carries the safety flags and never throws on a git failure. */
 import { execFile } from "node:child_process";
 import { rm } from "node:fs/promises";
+import { isAbsolute, parse, resolve, sep } from "node:path";
 import { withGitSafetySettings } from "../../gitRepoSafety.ts";
 
 /** Same three flags as `missionWorktree.ts`: no fsmonitor, no hooks, no external transport. */
@@ -17,6 +18,37 @@ export type GitResult = { code: number; stdout: string; stderr: string };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/**
+ * Inherited variables that would point git at another repository, index or object store than the
+ * folder it is run in (R32). A caller's own `env` may still set them (Task 6's `gitIn` does).
+ */
+const INHERITED_LOCATION_VARS: ReadonlySet<string> = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_NAMESPACE",
+]);
+
+/** A full commit id: 40 hex (SHA-1) or 64 (SHA-256), lowercase. */
+export const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+export function isCommitId(text: string): boolean {
+  return COMMIT_ID.test(text);
+}
+
+/** The process env without the location variables, git's optional locks off, then the caller's. */
+function gitEnv(own: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !INHERITED_LOCATION_VARS.has(key)),
+  );
+  // A status or diff in his checkout never rewrites his index.
+  env["GIT_OPTIONAL_LOCKS"] = "0";
+  return withGitSafetySettings({ ...env, ...own });
+}
+
 export function runGit(
   args: readonly string[],
   opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number },
@@ -27,7 +59,7 @@ export function runGit(
       [...CODE_FIX_GIT_FLAGS, ...args],
       {
         cwd: opts.cwd,
-        env: withGitSafetySettings({ ...process.env, ...opts.env }),
+        env: gitEnv(opts.env),
         timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxBuffer: 64 * 1024 * 1024,
         encoding: "utf8",
@@ -108,17 +140,40 @@ export async function dirtyTracked(repo: string, paths?: readonly string[]): Pro
   return result;
 }
 
+/**
+ * A branch name git accepts as one (`git check-ref-format --branch`) and gives back unchanged, so
+ * `@{-1}` and the like, which it expands, are refused.
+ */
+export async function isBranchName(repo: string, name: string): Promise<boolean> {
+  if (name === "" || name.startsWith("-")) return false;
+  const r = await runGit(["check-ref-format", "--branch", name], { cwd: repo });
+  return r.code === 0 && r.stdout.trim() === name;
+}
+
+/** `commit` must be a full commit id and `dir` an absolute path. */
 export async function addDetachedWorktree(
   repo: string,
   dir: string,
   commit: string,
 ): Promise<void> {
-  await mustGit(repo, ["worktree", "add", "--detach", dir, commit]);
+  if (!isCommitId(commit)) throw new Error(`not a commit id: ${JSON.stringify(commit)}`);
+  if (!isAbsolute(dir)) throw new Error(`the worktree folder must be absolute: ${dir}`);
+  await mustGit(repo, ["worktree", "add", "--detach", "--", dir, commit]);
+}
+
+/** Whether `removeWorktree` may delete `dir`: absolute, not a root, and not `repo` or above it. */
+export function isRemovableDir(repo: string, dir: string): boolean {
+  if (dir === "" || !isAbsolute(dir)) return false;
+  const target = resolve(dir);
+  if (target === parse(target).root) return false;
+  const own = resolve(repo);
+  return own !== target && !own.startsWith(`${target}${sep}`);
 }
 
 /** Removes a worktree and its registration. Best effort: it never throws. */
 export async function removeWorktree(repo: string, dir: string): Promise<void> {
-  await runGit(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
+  if (!isRemovableDir(repo, dir)) return;
+  await runGit(["worktree", "remove", "--force", "--", dir], { cwd: repo }).catch(() => undefined);
   await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   await runGit(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
 }
