@@ -501,6 +501,11 @@ describe("words with nothing behind them, when her own second look would let the
           params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
           handler: async () => "Weather for 上海: today 14°C, light rain in the afternoon.",
         },
+        [TOOLS.setReminder]: {
+          description: "Stub reminder tool",
+          params: { type: "object", properties: { text: { type: "string" }, in_minutes: { type: "number" } } },
+          handler: async () => "Reminder [rem-1] set for 30 minutes: 带伞",
+        },
       }),
     });
     const emittedText: string[] = [];
@@ -510,6 +515,7 @@ describe("words with nothing behind them, when her own second look would let the
         await prompt.functions[TOOLS.weather]?.handler({ place: "上海", days: 1 });
         prompt.say('[[happy]] 阿斯特拉查了：上海今天下午有雨，气温14°C。已为您设置了30分钟后"带伞"的提醒！');
       } else {
+        await prompt.functions[TOOLS.setReminder]?.handler({ text: "带伞", in_minutes: 30 });
         reminderSet = true;
         prompt.say('[[happy]] 已经为您真正设置了30分钟后"带伞"的提醒。');
       }
@@ -523,6 +529,42 @@ describe("words with nothing behind them, when her own second look would let the
     expect(reminderSet).toBe(true);
     // The unverified Turn-1 claim was redacted BEFORE emission to UI/TTS
     expect(emittedText.join("")).not.toContain('已为您设置了30分钟后"带伞"的提醒');
+    // The verified Turn-2 reminder confirmation IS emitted cleanly
+    expect(emittedText.join("")).toContain('已经为您真正设置了30分钟后"带伞"的提醒');
+    await brain.dispose();
+  });
+
+  it("keeps pre-emission verification hold and CpuSpanVerifier active during follow-through correction turns", async () => {
+    const { brain, prompts, script, events } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        list_files: {
+          description: "Stub list_files",
+          params: { type: "object", properties: { path: { type: "string" } } },
+          handler: async () => "notes.md\nreport.md",
+        },
+      }),
+    });
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // Turn 1: 0 tools + false claim -> triggers follow-through correction turn (`event: true, correction: true`)
+        prompt.say("[[happy]] Done, Captain. I saved notes.md.");
+      } else {
+        // Turn 2 (correction: true): runs only read-only list_files and still claims file save!
+        await prompt.functions["list_files"]?.handler({ path: "." });
+        prompt.say("[[happy]] I saved the summary to notes.md and stopped the nginx service.");
+      }
+    };
+    brain.send("Restart the nginx service and save notes.md.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    const allEmittedText = events
+      .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+      .map((e) => e.delta)
+      .join("");
+    expect(allEmittedText).not.toContain("I saved the summary to notes.md");
+    expect(allEmittedText).not.toContain("stopped the nginx service");
+    expect(events.some((e) => e.type === "caution")).toBe(true);
     await brain.dispose();
   });
 

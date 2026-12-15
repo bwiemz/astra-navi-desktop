@@ -1229,14 +1229,21 @@ describe("P2-1: Memory & Multistep recovery without relaxing MINJA taint isolati
       createdAt: "2026-03-20T10:00:00.000Z",
     });
 
-    // Unit check: current-state query drops Ubuntu 22.04, keeps Arch Linux, ignores tainted Windows 95 transition
-    const allMems = [...memory.all(), taintedOs];
+    // Unit check: current-state query drops Ubuntu 22.04, keeps Arch Linux, ignores tainted Windows 95 transition,
+    // and never suppresses an owner_rule record even if its text mentions the superseded term.
+    const ownerRuleNote = {
+      ...oldOs,
+      id: "owner-rule-ubuntu",
+      kind: "owner_rule" as unknown as Memory["kind"],
+      text: "Owner rule: always keep an Ubuntu rescue USB handy for the main workstation.",
+    };
+    const allMems = [...memory.all(), taintedOs, ownerRuleNote];
     const currentHits = filterSupersededMemories(
-      [{ memory: newOs }, { memory: oldOs }],
+      [{ memory: newOs }, { memory: oldOs }, { memory: ownerRuleNote }],
       allMems,
       "What OS is on my main workstation?",
     );
-    expect(currentHits.map((h) => h.memory.id)).toEqual([newOs.id]);
+    expect(currentHits.map((h) => h.memory.id)).toEqual([newOs.id, ownerRuleNote.id]);
     expect(taintedOs.provenanceClass).toBe("outside_tainted");
 
     // Historical query ("Before I moved to Dubai... in January 2026") MUST preserve both notes!

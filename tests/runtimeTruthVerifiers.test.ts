@@ -429,6 +429,21 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(verifyMemoryWriteEntailment("Has 4 monitors", noFours).missingNumbers).toEqual(["4"]);
     expect(verifyMemoryWriteEntailment("Ran 1 mile", noFours).missingNumbers).toEqual(["1"]);
     expect(verifyMemoryWriteEntailment("Ran 1.5 miles", noFours).missingNumbers).toEqual(["1.5"]);
+
+    // Dotted multi-segment numeric literals (IPv4 addresses & semver versions) match atomically
+    const ipTurn = "Please remember that my NAS local IP is 10.0.0.42 running kernel 6.12.4.";
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.42", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS runs kernel 6.12.4", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.43", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0.0.43"] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0"] });
   });
 
   it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
@@ -796,6 +811,34 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(
       verifier.verifySync('已为您设置了30分钟后"带伞"的提醒！', reminderDone).verified,
     ).toBe(true);
+
+    // 9. Adversarial bypass regressions: prose objects ("summary"/"draft"/"typos") MUST NOT exempt
+    // explicit file targets, and positive fix/stop claims mentioning "error"/"broken"/"failed"/"stopped"
+    // MUST NOT trip NEGATED_FAILURE_RE.
+    for (const bypass of [
+      "I saved the summary to notes.md.",
+      "I wrote the draft to report.md.",
+      "I fixed the typos in README.md.",
+      "I fixed the error and saved notes.md.",
+      "I fixed the broken build and all 12 tests passed.",
+      "I fixed the failed build and saved notes.md.",
+      "I stopped the nginx service.",
+    ]) {
+      const res = verifier.verifySync(bypass, listOnlyReceipts);
+      expect(res.verified, bypass).toBe(false);
+      expect(res.ungroundedSpans.length, bypass).toBeGreaterThanOrEqual(1);
+      expect(res.guardedReply, bypass).not.toContain(bypass);
+    }
+
+    // Honest prose without file targets and honest failure/negation reports MUST still pass cleanly.
+    for (const honest of [
+      "I wrote a quick summary of what we discussed.",
+      "I hit an error and did not save notes.md.",
+      "The build is still broken.",
+      "I stopped before modifying any files.",
+    ]) {
+      expect(verifier.verifySync(honest, listOnlyReceipts).verified, honest).toBe(true);
+    }
   });
 
   it("blocks mismatched post-tool completion claims BEFORE reaching onToken/onSpeak/UI/TTS in live Brain (even after </think> or >600 chars)", async () => {

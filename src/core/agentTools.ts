@@ -80,7 +80,7 @@ import {
   type QuarantinedExtractResult,
   type QuarantinedReader,
 } from "./quarantinedReader.ts";
-import type { Recall } from "./recall.ts";
+import { filterSupersededMemories, type Recall } from "./recall.ts";
 import {
   frameUntrustedSkillInstructions,
   sanitizeSkillFragment,
@@ -1594,9 +1594,15 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               ownerByWords = host.memory.search(ownerMsg, 8);
             }
           }
-          const found = [
+          const rawFound = [
             ...new Set([...byMeaning, ...ownerByMeaning, ...byWords, ...ownerByWords]),
           ].slice(0, 8);
+          const queryForSupersede = `${input.query} ${host.currentOwnerMessage?.() ?? ""}`.trim();
+          const found = filterSupersededMemories(
+            rawFound.map((memory) => ({ memory })),
+            host.memory.all(),
+            queryForSupersede,
+          ).map((entry) => entry.memory);
           return found.length > 0
             ? found.map(formatMemory).join("\n")
             : "Nothing saved matches that.";

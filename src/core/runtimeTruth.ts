@@ -738,7 +738,15 @@ const ACTION_COMPLETION_CLAIM_RE =
   /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|created|updated|deleted|removed|ran|executed|built|compiled|passed|restarted|started|stopped|sent|deployed|published|installed|fixed|verified|checked|scheduled|forgotten|forgot)\b|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files)\s+(?:saved|written|deleted|removed)|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:set|created|scheduled)|(?:email|message)\s+(?:has\s+been\s+|was\s+)?sent|(?:service|server|daemon)\s+(?:has\s+been\s+|was\s+)?restarted)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)/i;
 
 const NEGATED_FAILURE_RE =
-  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|error|refused|declined|stopped|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|broken|not\s+(?:set|saved|deleted|sent|restarted|created|updated|completed))\b|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
+  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
+
+const POSITIVE_FIX_OF_PAST_FAILURE_RE =
+  /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b/gi;
+
+function isHonestFailureOrNegation(sentence: string): boolean {
+  const scrubbed = sentence.replace(POSITIVE_FIX_OF_PAST_FAILURE_RE, " ");
+  return NEGATED_FAILURE_RE.test(scrubbed);
+}
 
 const NON_FILE_WRITING_OBJECTS_RE =
   /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
@@ -831,8 +839,12 @@ export function extractCompletionClaims(sentence: string): ExtractedCompletionCl
     claims.push({ kind: "file_delete", targets: fileTargets });
   }
   if (
-    FILE_WRITE_CLAIM_RE.test(sentence) &&
-    !NON_FILE_WRITING_OBJECTS_RE.test(sentence) &&
+    (FILE_WRITE_CLAIM_RE.test(sentence) ||
+      (fileTargets.length > 0 &&
+        /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored)\b/i.test(
+          sentence,
+        ))) &&
+    (fileTargets.length > 0 || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
     !(NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) &&
     !(REMINDER_CLAIM_RE.test(sentence) && fileTargets.length === 0)
   ) {
@@ -932,11 +944,14 @@ function splitVerifiableSentences(
 export function classifyVerifiableSentences(reply: string): ClassifiedSentence[] {
   const out: ClassifiedSentence[] = [];
   for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
+    const extracted = extractCompletionClaims(trimmed);
+    const hasFileTargets = extractFileTargetsFromText(trimmed).length > 0;
     if (trimmed.endsWith("?") || trimmed.endsWith("？")) {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     } else if (
-      extractCompletionClaims(trimmed).length > 0 ||
-      (ACTION_COMPLETION_CLAIM_RE.test(trimmed) && !NON_FILE_WRITING_OBJECTS_RE.test(trimmed))
+      extracted.length > 0 ||
+      (ACTION_COMPLETION_CLAIM_RE.test(trimmed) &&
+        (hasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(trimmed)))
     ) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
     } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(trimmed)) {
@@ -1099,7 +1114,7 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (item.kind === "action_claim" && !NEGATED_FAILURE_RE.test(item.sentence)) {
+      if (item.kind === "action_claim" && !isHonestFailureOrNegation(item.sentence)) {
         if (allFailed) {
           ungroundedSpans.push({
             sentence: item.sentence,
@@ -1367,7 +1382,7 @@ function saidInWords(num: string, sourceLower: string): boolean {
  * or "1.4". A plain substring test found almost any single digit in the dates and ids tool output prints.
  */
 function saidInDigits(num: string, sourceLower: string): boolean {
-  const escaped = num.replace(".", "\\.");
+  const escaped = num.replaceAll(".", "\\.");
   return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.\\d)`).test(sourceLower);
 }
 
@@ -1451,7 +1466,7 @@ export function verifyMemoryWriteEntailment(
   const candidate = options.today
     ? withoutTodaysDate(candidateValue, options.today)
     : candidateValue;
-  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)?\b/g) ?? [])];
+  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)*\b/g) ?? [])];
   const missingNumbers = candNumbers.filter(
     (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
   );

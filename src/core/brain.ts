@@ -2600,7 +2600,8 @@ export class Brain {
     const traceBegan = Date.now();
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
-    this.currentTurnIsEvent = message.event === true;
+    const isNonCorrectionEvent = message.event === true && message.correction !== true;
+    this.currentTurnIsEvent = isNonCorrectionEvent;
     this.conformalEvaluatedInTurn = false;
     deps.learner?.busy();
     // Only what the user wrote can vouch for a web address; an event's text cannot.
@@ -3806,15 +3807,16 @@ export class Brain {
       const waiting = stillThinking((event) => deps.emit(event));
       const strictCfg = this.readStrictVerifiedConfig();
       const wantsConformalCapture =
-        !message.event &&
+        !isNonCorrectionEvent &&
         (strictCfg.enabled ||
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
       // P0-1: In Strict Verified Mode, buffer ALL visible tokens and moods until post-generation
       // conformal verification (+ KLE / probe) AND OutcomeLedger / CpuSpanVerifier complete so
-      // abstained/rejected text NEVER reaches UI or TTS.
-      if (!message.event && strictCfg.enabled) {
+      // abstained/rejected text NEVER reaches UI or TTS (including follow-through corrections
+      // and multi-step auto-continuations).
+      if (!isNonCorrectionEvent && strictCfg.enabled) {
         this.moodStream.beginVerificationHold();
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
@@ -3929,7 +3931,7 @@ export class Brain {
         rawFullReplyForFollowThrough = this.replyText + held.text;
         let candidateText = held.text;
 
-        if (!message.event && candidateText.trim().length > 0) {
+        if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
           const evidenceForAsync = deps.onnxSpanVerifier
             ? this.buildTurnEvidenceText(effectiveMessageText)
             : undefined;
@@ -4020,7 +4022,7 @@ export class Brain {
         // Normal (non-Strict-Verified) 0-tool banter or event turn: streamed live with zero extra latency.
         this.moodStream.flush();
         rawFullReplyForFollowThrough = this.replyText;
-        if (!message.event && this.replyText.trim().length > 0) {
+        if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
           const evidenceForAsync = deps.onnxSpanVerifier
             ? this.buildTurnEvidenceText(effectiveMessageText)
             : undefined;
@@ -4117,7 +4119,12 @@ export class Brain {
         }
       }
       // Enforce strict drafted-vs-sent speech honesty on real turns even when no custom hook is registered.
-      if (!honestyEvaluated && !signal.aborted && !message.event && this.tracedCalls.length > 0) {
+      if (
+        !honestyEvaluated &&
+        !signal.aborted &&
+        !isNonCorrectionEvent &&
+        this.tracedCalls.length > 0
+      ) {
         const honestyCtx: Pick<
           TurnHookContext,
           | "replyText"

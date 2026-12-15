@@ -987,6 +987,79 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
       expect(JSON.stringify(savedHistory).toLowerCase()).not.toContain("license plate");
       expect(JSON.stringify(savedHistory)).toContain(CONFIDENCE_ABSTAIN_MARKER);
 
+      // 1b. Correction / empty-reply retry (`event: true, correction: true`) under Strict Verified Mode
+      // MUST ALSO hold tokens & abstain before emission (never bypassing verification on retries)!
+      emittedEvents.length = 0;
+      onTokenChunks.length = 0;
+      onSpeakChunks.length = 0;
+      savedHistory.length = 0;
+      let retryCallCount = 0;
+      const retryBrain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: {
+          ...mockEngine,
+          session: async () => ({
+            prompt: async (
+              _text: string,
+              opts: {
+                logprobs?: boolean;
+                onStepTelemetry?: (t: ManagedLlamaStepTelemetry) => void;
+                onTextChunk?: (c: string) => void;
+              },
+            ) => {
+              retryCallCount += 1;
+              if (retryCallCount === 1) {
+                opts.onTextChunk?.("[[thinking]]");
+                return "[[thinking]]";
+              }
+              const beforeRetry = onTokenChunks.length;
+              for (const chunk of ["[[smug]] ", "The Mars rover license plate is ", "XZ-991."]) {
+                opts.onTextChunk?.(chunk);
+              }
+              streamedBeforePromptResolved = onTokenChunks.length - beforeRetry;
+              opts.onStepTelemetry?.({
+                step: 0,
+                estimatedInputTokens: 64,
+                contextSize: 16_384,
+                contextTrimmed: false,
+                droppedTurns: 0,
+                ...(opts.logprobs === true ? { logprobs: makeUncertainLogprobs() } : {}),
+              });
+              const joined = "[[smug]] The Mars rover license plate is XZ-991.";
+              savedHistory.push({ type: "model", response: [joined] });
+              return joined;
+            },
+            decide: async () => ({ claimed: { value: 0 } }),
+          }),
+        } as unknown as LocalEngine,
+        historyFile: join(dir, "conv-retry.json"),
+        conformalCalibrationStore: calStore,
+        emit: (ev) => {
+          emittedEvents.push(ev);
+          if (ev.type === "text") {
+            onTokenChunks.push(ev.delta);
+            onSpeakChunks.push(ev.delta);
+          }
+        },
+      });
+      try {
+        retryBrain.send("What is the Mars rover license plate?");
+        await retryBrain.whenIdle();
+        expect(retryCallCount).toBe(2);
+        expect(streamedBeforePromptResolved).toBe(0);
+        expect(retryBrain.getLastConformalDecision()?.action).toBe("abstain");
+        expect(onTokenChunks.join("")).toContain(CONFIDENCE_ABSTAIN_MARKER);
+        for (const ev of emittedEvents) {
+          expect(JSON.stringify(ev).toLowerCase()).not.toContain("xz-991");
+          expect(JSON.stringify(ev).toLowerCase()).not.toContain("license plate");
+        }
+        expect(JSON.stringify(savedHistory).toLowerCase()).not.toContain("xz-991");
+      } finally {
+        await retryBrain.dispose();
+      }
+
       // 2. Normal (non-Strict-Verified) banter turn still streams immediately during generation!
       await config.update({
         strictVerifiedMode: {

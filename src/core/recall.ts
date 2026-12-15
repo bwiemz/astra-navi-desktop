@@ -1182,6 +1182,7 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
 
   return hits.filter((entry) => {
     const cand = entry.memory;
+    if ((cand.kind as string) === "owner_rule") return true;
     const candMs = Date.parse(cand.updatedAt);
     const candTime = Number.isFinite(candMs) ? candMs : 0;
     const candOrder = orderById.get(cand.id) ?? -1;
@@ -1192,7 +1193,9 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     for (const tr of transitions) {
       if (tr.memory.id === cand.id) continue;
       const newer =
-        tr.updatedMs > candTime || (tr.updatedMs === candTime && tr.order > candOrder);
+        tr.updatedMs > candTime ||
+        (tr.updatedMs === candTime &&
+          (tr.order > candOrder || extractSupersedeTransition(cand.text) === null));
       if (!newer) continue;
       if (!tr.fromRe.test(cand.text) || tr.toRe.test(cand.text)) continue;
       const sharesDomain = candTokens.some((tok) => tr.domainTokens.has(tok));
