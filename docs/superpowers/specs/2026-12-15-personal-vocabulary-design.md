@@ -238,7 +238,7 @@ Words she knows
 - **Addresses (G39):** an entry with a URL term, written past the guard, is not applied, so the address never reaches his words or `learnAddress`.
 - **Corrected but not hers (G39):** corrected words that match none of her lines, in either form, still reach the brain.
 - **Over a read-out with a term (G39, optional from 3a98d3):** her read-out holds a term; a one-word echo heard as its heard-as form during it is flagged `overReadOut`, is not corrected, and vouches nothing.
-- **Listen:** `sayWord` notes both texts in the echo references before it returns the clip, and returns `null` with no voice loaded.
+- **Listen:** `sayWord` notes both texts in the echo references before it returns the clip, and returns `null` with no voice loaded. Because both echo checks need at least three words and the clip is one word, the clip also opens a short window (its length plus the echo tail) in which an utterance whose whole text is one of that entry's forms (the term, its say-as, or one of its heard-as forms) is her echo at any length (R10, from Task 7: the recognizer's likeliest spelling of the clip is a heard-as form, which matches neither echo check). This only drops; a longer utterance, or one after the window, goes on as usual.
 - **Settings page:** add, Listen and Forget, through the page.
 
 ## Decisions made while writing (d9bb79), for the vote
