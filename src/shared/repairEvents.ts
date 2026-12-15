@@ -16,7 +16,12 @@ export type RepairPhase =
   | "needs_code_fix"
   | "cancelled"
   /** G23: her built-in engine's hold began or ended; no job, so `jobId` is "". */
-  | "engine_hold";
+  | "engine_hold"
+  /**
+   * Part 3: one of her code-fix jobs changed (`jobId` is its id, `attempt` its counted tries).
+   * The card reads `repair.codeFix.list` again; no notification is shown for it.
+   */
+  | "code_fix";
 
 /**
  * The Workbench's status line from the moment he presses the Repair log card's Retry until main
@@ -76,4 +81,56 @@ export interface RepairLogView {
    * a Retry that sends her replies back to the server. Never a path.
    */
   engineHold?: { line: string };
+}
+
+/** Where a code-fix job stands (part 3). */
+export type CodeFixStateView =
+  "queued" | "working" | "ready" | "applied" | "declined" | "gave_up" | "cancelled";
+
+/**
+ * One of her code-fix jobs on the Repair log card (part 3), from her code-fix log's fields only.
+ * `summary` is fixed wording. `frame`, `detail`, each try's `summary` and everything in `ready`
+ * come from her log: the card shows them as text and never as markup.
+ */
+export interface CodeFixView {
+  id: string;
+  state: CodeFixStateView;
+  /** The card's row, e.g. "Code fix for web search: ready after 2 tries, waiting for your OK". */
+  summary: string;
+  /** The tool of hers that crashed. */
+  tool: string;
+  /** Where in her source it crashed, `src/<path>:<line>`. */
+  frame: string;
+  errorName: string;
+  tries: {
+    n: number;
+    result: "failed" | "passed" | "interrupted" | null;
+    stage: "brain" | "isolate" | "patch" | "verify" | null;
+    summary: string | null;
+  }[];
+  maxAttempts: number;
+  /** The fix waiting for his OK; `digest` is what Apply sends back. */
+  ready?: {
+    diff: string;
+    test: string;
+    note: string;
+    checks: string[];
+    brain: string;
+    swallowsError: boolean;
+    digest: string;
+  };
+  applied?: { branch: string; detachedHead: boolean };
+  undone?: { commit: string };
+  detail?: string;
+}
+
+/** `repair.codeFix.list`: whether her code fixes run here, and every job, newest first. */
+export interface CodeFixList {
+  enabled: boolean;
+  eligible: boolean;
+  /** Why they do not run here, in one plain sentence; left out while they do. */
+  reason?: string;
+  /** Why queued work is waiting (he is at the PC, say), in one plain sentence. */
+  waiting?: string;
+  jobs: CodeFixView[];
 }

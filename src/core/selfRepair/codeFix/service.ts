@@ -244,6 +244,19 @@ export class CodeFixService {
     );
   }
 
+  /**
+   * He has been told this job's fix is ready, or that she gave up on it (R38): written so a
+   * restart does not tell him again. The service owns its log, so its cache stays current.
+   */
+  markTold(id: string): Promise<void> {
+    return this.track(
+      (async () => {
+        if (this.stopped) return;
+        await this.write({ t: "cf-told", jobId: id, at: this.deps.clock.now() });
+      })(),
+    );
+  }
+
   /** Runs `work` after every earlier locked step of the same job has settled. */
   private underJobLock<T>(id: string, work: () => Promise<T>): Promise<T> {
     const run = (this.jobLocks.get(id) ?? Promise.resolve()).then(work);

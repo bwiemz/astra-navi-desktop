@@ -873,6 +873,34 @@ describe("the code-fix service", () => {
     expect(new Set(ids).size).toBe(2);
   });
 
+  it("markTold notes he was told of a ready or given-up job, in the log and the cache; a stopped service writes nothing", async () => {
+    const t = await harness();
+    t.h.window = { ...AWAY, userAway: false };
+    await t.service.start();
+    await t.service.enqueue(fault("src/a.ts:1"));
+    await t.service.enqueue(fault("src/b.ts:2"));
+    const [readyJob, gaveUpJob] = t.service.jobs();
+    if (readyJob === undefined || gaveUpJob === undefined) throw new Error("two jobs expected");
+    await t.journal.append({ t: "cf-ready", jobId: readyJob.id, at: 5, ready: READY });
+    await t.journal.append({ t: "cf-ended", jobId: gaveUpJob.id, at: 6, outcome: "gave_up" });
+
+    await t.service.markTold(readyJob.id);
+    await t.service.markTold(gaveUpJob.id);
+    expect(t.events).toEqual(["cf-queued", "cf-queued", "cf-told", "cf-told"]);
+    const told = (jobs: CodeFixJob[] | undefined): unknown => jobs?.map((j) => [j.state, j.told]);
+    const want = [
+      ["ready", true],
+      ["gave_up", true],
+    ];
+    expect(told(t.service.jobs())).toEqual(want);
+    expect(told(t.changed.at(-1))).toEqual(want);
+    expect(told(await t.onDisk())).toEqual(want);
+
+    await t.service.stop();
+    await t.service.markTold(readyJob.id);
+    expect(t.events.filter((e) => e === "cf-told")).toHaveLength(2);
+  });
+
   it("start removes what a crash left: the try folders and git's record of their worktrees", async () => {
     const t = await harness();
     git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");

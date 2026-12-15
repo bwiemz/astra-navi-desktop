@@ -223,7 +223,10 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         }
         break;
       case "cf-told":
-        if (job.state === "ready" || job.state === "applied") job.told = true;
+        // A give-up is told once too, so a restart does not tell it again.
+        if (job.state === "ready" || job.state === "applied" || job.state === "gave_up") {
+          job.told = true;
+        }
         break;
       case "cf-applied":
         if (job.state === "ready") {

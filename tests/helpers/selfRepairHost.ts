@@ -18,12 +18,15 @@ import {
   type McpServerRuntimeStatus,
   type McpToolDescriptor,
 } from "../../src/core/mcpClient.ts";
+import type { MissionSafetyState } from "../../src/core/missions.ts";
 import { FakeRepairClock } from "../../src/core/selfRepair/clock.ts";
 import type { ServerFingerprint } from "../../src/core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass } from "../../src/core/selfRepair/signature.ts";
 import type { RepairHintSink } from "../../src/core/selfRepair/supervisor.ts";
 import { HerStore } from "../../src/core/store.ts";
+import type { DaemonRpcContext } from "../../src/daemon/ipcServer.ts";
 import type { DaemonSubsystemContext, SubsystemLifecycleHooks } from "../../src/daemon/runtime.ts";
+import type { CodeFixSeams } from "../../src/daemon/selfRepairCodeFix.ts";
 import {
   registerSelfRepairSubsystem,
   type EngineForRepair,
@@ -175,12 +178,21 @@ export type Rig = {
      * own waits for her built-in model to unload (which waits for a load under way to end).
      */
     switchWait: ((held: boolean) => Promise<void>) | null;
+    /** With `codeFix`: what her missions read as the PC's safety (null: no missions). */
+    safety: MissionSafetyState | null;
+    /** With `codeFix`: memory dreaming, as the daemon reports it. */
+    dreaming: { enabled: boolean; running: boolean; lastCheckedAt: string | null };
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
   start(): Promise<void>;
   stop(): Promise<void>;
-  rpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** Calls an RPC as a local client would, or as `ctx` says (a phone's principal, say). */
+  rpc(
+    method: string,
+    params?: Record<string, unknown>,
+    ctx?: Partial<DaemonRpcContext>,
+  ): Promise<unknown>;
   events(): RepairChangedEvent[];
 };
 
@@ -201,6 +213,11 @@ export type RigOptions = {
   engineHold?: boolean;
   /** A rig stopped before: this one starts on its data (its folder and key), as a restart does. */
   restartOf?: Rig;
+  /**
+   * Part 3: the daemon has her scratch folder (under `dir`), her missions' safety state and
+   * dreaming's status, as AstraDaemon does, so her code fixes may be built, with these seams.
+   */
+  codeFix?: CodeFixSeams;
 };
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -269,7 +286,23 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     holdFails: null,
     readServerPrint: null,
     switchWait: null,
+    safety: null,
+    dreaming: { enabled: false, running: false, lastCheckedAt: null },
   };
+  const codeFixSupport: Pick<
+    SelfRepairDaemon,
+    "getScratchDir" | "getMissions" | "getDreamingStatus"
+  > =
+    options.codeFix === undefined
+      ? {}
+      : {
+          getScratchDir: () => join(dir, "scratch"),
+          getMissions: () => {
+            const { safety } = state;
+            return safety === null ? null : { getEffectiveSafetyState: () => ({ ...safety }) };
+          },
+          getDreamingStatus: () => ({ ...state.dreaming }),
+        };
   let managedWhileHeld: ManagedServerForRepair | null = null;
   const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
     options.engineHold === true
@@ -338,6 +371,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     getEngine: () => state.engine,
     getManagedLlamaServer: () => state.managed,
     ...holdSupport,
+    ...codeFixSupport,
     getBrain: () => ({
       isTurnActive: () => state.turnActive,
       isHeldForWords: () => state.heldForWords,
@@ -376,6 +410,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     onChanged: (event) => changes.push(event),
     clock,
     readServerFingerprint: () => state.readServerPrint?.() ?? Promise.resolve(state.serverPrint),
+    ...(options.codeFix === undefined ? {} : { codeFix: options.codeFix }),
   });
   if (hooks === null) throw new Error("the self-repair subsystem did not register");
   const registered: SubsystemLifecycleHooks = hooks;
@@ -415,10 +450,10 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
       started = false;
       await registered.stop?.(ctx);
     },
-    async rpc(method, params = {}) {
+    async rpc(method, params = {}, ctx = {}) {
       const fn = registered.rpcHandlers?.[method];
       if (fn === undefined) throw new Error(`no RPC ${method}`);
-      return fn(params, {} as Parameters<typeof fn>[1]);
+      return fn(params, ctx as Parameters<typeof fn>[1]);
     },
     events: () =>
       broadcasts

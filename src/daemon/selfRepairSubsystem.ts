@@ -11,14 +11,18 @@
  * line and the caution on a turn her broken brain failed come from `report.ts`'s templates. The
  * detailed report, which carries what a failing part said, goes only to the desktop notification,
  * the phone, the card and the CLI.
+ *
+ * Part 3's code fixes run on the same switch, wired in `selfRepairCodeFix.ts`.
  */
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AttentionState } from "../core/attention.ts";
 import type { ConfigStore } from "../core/config.ts";
+import type { CustomBrainListResult } from "../core/customBrainModel.ts";
 import type { LocalEngine } from "../core/engine.ts";
 import type { EncryptedStore } from "../core/encryptedStore.ts";
 import type { Initiative } from "../core/initiative.ts";
+import type { MissionSafetyState } from "../core/missions.ts";
 import type { ProviderCompletionRequest } from "../core/providers/types.ts";
 import { createRealClock, type RepairClock } from "../core/selfRepair/clock.ts";
 import { EngineHoldStore } from "../core/selfRepair/engineHold.ts";
@@ -71,9 +75,12 @@ import type { RepairChangedEvent, RepairTargetKind } from "../shared/repairEvent
 import { phoneReachable, type PhoneReach } from "./handlers/buildWatchHandlers.ts";
 import type { VoiceAudioController } from "./handlers/voiceAudioHandlers.ts";
 import type { SubsystemLifecycleHooks } from "./runtime.ts";
+import { createCodeFixHost, type CodeFixSeams } from "./selfRepairCodeFix.ts";
 
 const SUBSYSTEM = "self-repair";
 const JOURNAL_FILE = "repairs.jsonl";
+/** Part 3's own log of her code-fix jobs, sealed like the repair log. */
+const CODE_FIX_JOURNAL_FILE = "codeFixes.jsonl";
 /** G23's engine hold, kept sealed beside the journal (it holds the server binary's path). */
 const ENGINE_HOLD_FILE = "repair-engine-hold.json";
 /** Q3: the one line a start that holds again leaves, in the daemon's log only. */
@@ -148,6 +155,16 @@ export interface SelfRepairDaemon {
     /** A desktop app is attached: only it advertises reverse RPC (`AttachedDaemonClient`). */
     hasReverseRpcClient(): boolean;
   } | null;
+  /** Part 3: her scratch folder. Left out (or not yet made), her code fixes are not built. */
+  getScratchDir?(): string;
+  /** Part 3: the PC's safety state, which his Apply, Undo and build are checked against. */
+  getMissions?(): {
+    getEffectiveSafetyState(parentMissionId?: string): MissionSafetyState;
+  } | null;
+  /** Part 3: memory dreaming, which goes first while he is away (`lastCheckedAt` is ISO). */
+  getDreamingStatus?(): { enabled: boolean; running: boolean; lastCheckedAt: string | null };
+  /** Part 3: his own brains on disk, which may write her code fixes too. */
+  getCustomBrainManager?(): { list(): CustomBrainListResult } | null;
 }
 
 export interface SelfRepairDeps {
@@ -167,6 +184,8 @@ export interface SelfRepairDeps {
   clock?: RepairClock;
   /** Left out, the server's own `--version` and files are read (G23's fingerprint). */
   readServerFingerprint?: (binaryPath: string) => Promise<ServerFingerprint | null>;
+  /** Left out, her code fixes (part 3) check her real checkout and build the real service. */
+  codeFix?: CodeFixSeams;
 }
 
 /** The deps the app or CLI that builds the daemon chooses. */
@@ -181,7 +200,10 @@ export interface SelfRepairHandle extends RepairHintSink {
   readonly sink: RepairHintSink;
   readonly journal: RepairJournal;
   readonly supervisor: RepairSupervisor;
-  /** Resolves once every job end and desktop report so far has been reported. */
+  /**
+   * Resolves once every job end and desktop report so far has been reported, and her code fixes'
+   * switching, reports and queued faults have settled.
+   */
   whenReported(): Promise<void>;
 }
 
@@ -319,6 +341,19 @@ export function registerSelfRepairSubsystem(
   const refreshJobs = async (): Promise<void> => {
     jobs = await journal.jobs();
   };
+
+  /** Part 3: her code fixes, on part 2's switch (D12). */
+  const codeFix = createCodeFixHost({
+    daemon,
+    journalFile: join(daemon.getDataDir(), CODE_FIX_JOURNAL_FILE),
+    clock,
+    enabled,
+    maxAttempts,
+    // Her own server writes a fix only while her replies come from it.
+    managedServer: () => (brainModeNow() === "managed" ? daemon.getManagedLlamaServer() : null),
+    broadcast,
+    ...(deps.codeFix === undefined ? {} : { seams: deps.codeFix }),
+  });
 
   /** G23: her built-in engine may stand in only on a daemon that can switch her replies to it. */
   const canHoldEngine = (): boolean =>
@@ -483,6 +518,7 @@ export function registerSelfRepairSubsystem(
     }
     await refreshJobs();
     report(job);
+    codeFix.noteOutcome(job);
     // A hold this job made swaps her brain's target now that the job is over.
     if (job.target === "brain") safeReconcile();
   };
@@ -531,6 +567,7 @@ export function registerSelfRepairSubsystem(
     isSpeakerPaused: () => false,
     safeMode,
     onOutcome: (job) => queueReport(() => afterOutcome(job)),
+    translateFault: codeFix.translateFault,
   });
 
   /** `withHold` false: the mode his settings alone give, as if no engine hold were on. */
@@ -673,6 +710,7 @@ export function registerSelfRepairSubsystem(
       }
       lastEngineSettings = now;
       safeReconcile();
+      codeFix.followSwitch();
     }
   };
 
@@ -794,7 +832,13 @@ export function registerSelfRepairSubsystem(
       pendingAside = null;
       return aside;
     },
-    selfCheckLine: () => selfCheckLine(jobs, phraseFor, clock.now()),
+    selfCheckLine: () => {
+      const repairs = selfCheckLine(jobs, phraseFor, clock.now());
+      // One more line for her newest code-fix job (spec §5.9), after part 2's.
+      const fix = codeFix.checkLine();
+      if (fix === null || repairs === null) return fix ?? repairs;
+      return { ok: repairs.ok && fix.ok, detail: `${repairs.detail}; ${fix.detail}` };
+    },
     // A reply her brain wrote: a kept error would have a lifted latch repair a working brain.
     turnOk: () => {
       lastTurnError = null;
@@ -942,6 +986,7 @@ export function registerSelfRepairSubsystem(
       // Sealed before the first record: until then a SealedLog writes plain text (R-F).
       await journal.useEncryptedStore(store);
       engineHolds.useEncryptedStore(store);
+      await codeFix.open(store);
       await holdAgainAtStart();
       // Best effort, both (Minor 4): a log that will not take them must not turn self-repair off
       // for the session. Each failure is said once.
@@ -976,6 +1021,7 @@ export function registerSelfRepairSubsystem(
       started = true;
       reconcile();
       void tick();
+      codeFix.followSwitch();
     },
     async stop() {
       if (!started || stopped) return;
@@ -986,6 +1032,8 @@ export function registerSelfRepairSubsystem(
       for (const off of unsubscribe.splice(0)) off();
       // Appends host-stop and resolves once the journal is saved (R-A).
       await supervisor.stop();
+      // Aborts a running fix's try and stops its brain.
+      await codeFix.stop();
       await reporting;
       await recording;
     },
@@ -1051,6 +1099,35 @@ export function registerSelfRepairSubsystem(
         ready();
         return [...(await journal.barred(signatureParam(params)))];
       },
+      // Part 3: her code fixes, for the Repair log card.
+      "repair.codeFix.list": () => {
+        ready();
+        return codeFix.list();
+      },
+      "repair.codeFix.apply": (params, ctx) => {
+        ready();
+        return codeFix.apply(params, ctx);
+      },
+      "repair.codeFix.undo": (params, ctx) => {
+        ready();
+        return codeFix.undo(params, ctx);
+      },
+      "repair.codeFix.discard": (params) => {
+        ready();
+        return codeFix.discard(params);
+      },
+      "repair.codeFix.stop": (params) => {
+        ready();
+        return codeFix.stopJob(params);
+      },
+      "repair.codeFix.tryAgain": (params) => {
+        ready();
+        return codeFix.tryAgain(params);
+      },
+      "repair.codeFix.build": (params, ctx) => {
+        ready();
+        return codeFix.build(params, ctx);
+      },
     },
   });
 
@@ -1065,6 +1142,8 @@ export function registerSelfRepairSubsystem(
         const [recorded, reported] = [recording, reporting];
         await recorded;
         await reported;
+        // Her code fixes' switching, reports and queued faults too.
+        await codeFix.settled();
         if (recorded === recording && reported === reporting) return;
       }
     },

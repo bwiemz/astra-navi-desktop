@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import type { ToolPresence } from "./workPresenceHost.ts";
@@ -30,6 +29,7 @@ import {
 import { renameReplacing } from "./durableFile.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { OWN_CODE_ROOT } from "./ownCodeRoot.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
@@ -697,12 +697,6 @@ async function quarantineGateResult(
   return rawResult;
 }
 
-/**
- * Where her own code runs from: `src` when run from source, the bundle's folder in the built app.
- * A fault whose top frame is under it is a fault in her code, except in a packaged build, where
- * the dependencies bundled with her share that folder and no fault counts (`ownCodeFrame`).
- */
-const OWN_CODE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** How much of a fault's own message is kept, for his repair log only. */
 const OWN_CODE_MESSAGE_CHARS = 300;
 
