@@ -251,16 +251,31 @@ export async function runSoak(
   }
 
   /**
-   * R47: a stop from outside ends the run at the next look at its end, though her rig may still
-   * be stopping: nothing more is started on it. Looked at right after `whyEnd()`, which reads the
-   * stop file. The outer catch reads it as the run's end, as for any failure after that stop.
+   * Every look at the run's end: `whyEnd()`, which reads the stop file, then a stop from outside
+   * (R47, R48). Once one has come it throws, though her rig may still be stopping, so nothing more
+   * is started on it; the outer catch reads that as the run's end, as for any failure after it.
    */
-  function haltIfStoppedFromOutside(): void {
+  function lookAtEnd(): EndReason | null {
+    const end = whyEnd();
     if (stoppedNow) throw new RunStop("Stopped from outside.");
+    return end;
   }
+
+  let stopCame: () => void = () => undefined;
+  const stoppedFromOutside = new Promise<void>((resolve) => {
+    stopCame = resolve;
+  });
+  /** What the pause and the loop's wait sleep on: cut short by a stop from outside (R48). */
+  const waitDeps: WaitDeps = {
+    now: () => deps.now(),
+    gpuState: () => deps.gpuState(),
+    stopRequested: () => deps.stopRequested(),
+    until: (ms) => Promise.race([deps.until(ms), stoppedFromOutside]),
+  };
 
   deps.exposeStop?.(async (fault) => {
     stoppedNow = true;
+    stopCame();
     if (fault !== undefined) outsideFault ??= fault;
     await stopRig();
   });
@@ -330,8 +345,7 @@ export async function runSoak(
 
   /** Between two of his turns: the run's end, then the card, as between two steps (I1, M12). */
   async function betweenTurns(): Promise<void> {
-    const end = whyEnd();
-    haltIfStoppedFromOutside();
+    const end = lookAtEnd();
     if (end) throw new Interrupt(end);
     const reason = whyPause(await deps.gpuState());
     if (reason !== null) throw new Interrupt((await pause(reason)) ?? "paused");
@@ -349,7 +363,7 @@ export async function runSoak(
     pauses.push(entry);
     sequence.push(`pause: ${reason}`);
     await log("pause", entry);
-    const end = await untilCardIsFree(deps, whyEnd);
+    const end = await untilCardIsFree(waitDeps, lookAtEnd);
     if (end) return end;
     entry.to = iso(deps.now());
     await log("resume", entry);
@@ -358,8 +372,7 @@ export async function runSoak(
 
   /** Between two steps: the run's end, the card, then a sample when one is due, then the size cap. */
   async function boundary(index: number, running: EveningRig): Promise<LoopEnd> {
-    const end = whyEnd();
-    haltIfStoppedFromOutside();
+    const end = lookAtEnd();
     if (end) return end;
     const reason = whyPause(await deps.gpuState());
     if (reason !== null) return (await pause(reason)) ?? "paused";
@@ -572,10 +585,10 @@ export async function runSoak(
     }
     const loopEnd = loopStart + args.loopMinutes * MINUTE;
     return waitOutLoop(
-      deps,
+      waitDeps,
       loopEnd,
       () => nextSampleAt,
-      whyEnd,
+      lookAtEnd,
       () => boundary(index, running),
     );
   }
@@ -589,8 +602,7 @@ export async function runSoak(
   let cutShort = null as string | null;
   try {
     for (let index = 0; ; index += 1) {
-      const end = whyEnd();
-      haltIfStoppedFromOutside();
+      const end = lookAtEnd();
       if (end) {
         stoppedBy = end;
         break;

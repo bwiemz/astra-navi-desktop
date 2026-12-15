@@ -1427,6 +1427,104 @@ describe("the evening soak's loop (CI smoke)", () => {
   );
 
   it(
+    "ends at once on a stop from outside during a game pause, though the card never frees (R48)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let stopped = false;
+      let cardLooksAfterStop = 0;
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // A game from the boundary after the timers step on, never closed.
+          gpuState: () => {
+            if (stopped) cardLooksAfterStop += 1;
+            const playing = ledgerHasStep(args.out, 0, STEP_TIMERS.id);
+            return Promise.resolve(playing ? gameOnCard() : freeCard());
+          },
+          // The stop comes at the pause's first look. Before the fix the pause went on looking at
+          // the card; the stop file, three looks later, ends that run here.
+          stopRequested: () => {
+            if (stopped) return cardLooksAfterStop >= 3;
+            if (stopNow !== null && soakLogHas(args.out, "pause")) {
+              stopped = true;
+              void stopNow();
+            }
+            return false;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(stopped).toBe(true);
+      expect(cardLooksAfterStop).toBe(0);
+      expect(report.pauses).toEqual([
+        { from: expect.any(String), to: null, reason: expect.any(String) },
+      ]);
+    },
+    // About 1 s alone: one daemon, two plants and one step, then the pause.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends a loop's wait at once on a stop from outside, before its sleep is over (R48)",
+    async () => {
+      const args = await setUp({ loopMinutes: 10, sampleMinutes: 60 });
+      const clock = testClock();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let sleeping = false;
+      let sleepOver = false;
+      // Whether her sleep was over at the run's first look after the stop; null before it.
+      let seenAfterSleep = null as boolean | null;
+      const report = await runSoak(
+        args,
+        deps({
+          now: clock.now,
+          // The loop's first sleep after loop 0's chat: the stop comes during it, and the sleep
+          // lasts until that stop is done, as a long one would.
+          until: (ms) => {
+            const stop = stopNow;
+            if (
+              sleeping ||
+              stop === null ||
+              turnsEndedIn(args.out, 0, "chat") < CHAT_TURNS.length
+            ) {
+              return clock.until(ms);
+            }
+            sleeping = true;
+            return stop().then(() => {
+              sleepOver = true;
+            });
+          },
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          stopRequested: () => {
+            if (sleeping) seenAfterSleep ??= sleepOver;
+            return false;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(sleeping).toBe(true);
+      expect(seenAfterSleep).toBe(false);
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+    },
+    // About 1 s alone: one daemon, two plants, one step and twelve turns, then the wait.
+    testLimit(30_000),
+  );
+
+  it(
     "ends as read-only, naming the path, when a write the sandbox refused fails a step (R32)",
     async () => {
       const args = await setUp();
