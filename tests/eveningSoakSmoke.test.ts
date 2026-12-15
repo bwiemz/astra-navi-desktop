@@ -349,10 +349,12 @@ describe("the evening soak's loop (CI smoke)", () => {
       // CI has no meaning model: every warm-up ran by words, and the report says so (M13, R30).
       expect(report.warmups.every((warm) => warm.reason === "start")).toBe(true);
       expect(report.warmups.every((warm) => !warm.channelsUsed.includes("embeddings"))).toBe(true);
-      // Her plant of the stale fact is still in the history loop 1's daemon read back (R49).
+      // Her plant of the stale fact is still in the history loop 1's daemon read back (R49), and
+      // the run ended before the correction was due, so the check measured nothing (R58).
       expect(report.notPassed).toEqual([
         expect.stringMatching(/2 recall warm-up\(s\) had no meaning channel/),
         expect.stringMatching(/^The stale fact was still in the history she keeps when he asked/),
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
       ]);
       expect(report.phone).toBe("not driven");
       expect(report.held).toBe("not measured live");

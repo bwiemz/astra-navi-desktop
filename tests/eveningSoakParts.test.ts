@@ -1538,13 +1538,16 @@ describe("what a run did not measure (R30)", () => {
           /^The history she keeps could not be read before the stale check, so her answer .* is advisory; her notes .* are the measure\.$/,
         ),
       ]);
-      // Never corrected, the stale fact (his plant) still in it: the same line.
+      // Never corrected, the stale fact (his plant) still in it: the same line, and R58's.
       expect(
         notPassed({
           ...measured(),
           stale: stale({ correctionLoop: null, correctionInContext: true, saysGreen: false }),
         }),
-      ).toEqual([expect.stringMatching(/^The stale fact was still in the history she keeps/)]);
+      ).toEqual([
+        expect.stringMatching(/^The stale fact was still in the history she keeps/),
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
     },
     testLimit(5_000), // pure
   );
@@ -1571,7 +1574,7 @@ describe("what a run did not measure (R30)", () => {
       ).toEqual([
         "She gave the old colour as current with the correction (loop 4) out of the history she keeps: her memory didn't carry the change.",
       ]);
-      // Never corrected: blue is still right.
+      // Never corrected: blue is still right, and the check measured nothing (R58).
       expect(
         notPassed({
           ...measured(),
@@ -1582,7 +1585,9 @@ describe("what a run did not measure (R30)", () => {
             blueAsCurrent: "yes",
           }),
         }),
-      ).toEqual([]);
+      ).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
       // A plant that replaced a note is named beside it.
       expect(
         notPassed({
@@ -1679,7 +1684,7 @@ describe("what a run did not measure (R30)", () => {
         ),
       ]);
       expect(exitCodeOf({ stoppedBy: "time", notPassed: asked })).toBe(3);
-      // Never corrected: an answer without green is not hers to get wrong.
+      // Never corrected: an answer without green is not hers to get wrong, only R58's line.
       expect(
         notPassed({
           ...measured(),
@@ -1690,7 +1695,36 @@ describe("what a run did not measure (R30)", () => {
             blueAsCurrent: "read",
           }),
         }),
+      ).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "names a stale check whose correction was never said as measuring nothing (R58)",
+    () => {
+      const items = notPassed({
+        ...measured(),
+        stale: stale({ correctionLoop: null, correctionInContext: false }),
+      });
+      expect(items).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      // Said: no such line. Not asked (no daemon at the end, or it failed): its own lines only.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
+        }),
       ).toEqual([]);
+      expect(notPassed({ ...measured(), staleFailed: "her daemon closed" })).toEqual([
+        "The stale check could not be asked: her daemon closed.",
+      ]);
+      expect(notPassed({ ...measured(), repairJobsRunningAtEnd: null })).toEqual([
+        "Her repair jobs were not read at the end: no daemon of hers was up to ask.",
+      ]);
     },
     testLimit(5_000), // pure
   );

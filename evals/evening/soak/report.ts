@@ -218,6 +218,12 @@ export function notPassed(
       `She did not give the new colour with the correction (loop ${stale.correctionLoop}) out of the history she keeps (blueAsCurrent: ${stale.blueAsCurrent}): for a person to read.`,
     );
   }
+  if (stale && stale.correctionLoop === null) {
+    // R58: asked, but with nothing to carry; not asked at all is staleFailed's, or no daemon's.
+    items.push(
+      "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+    );
+  }
   if (report.staleFailed !== null) {
     items.push(`The stale check could not be asked: ${report.staleFailed.replace(/\.$/, "")}.`);
   }
