@@ -34,6 +34,7 @@ async function rig(
   events: BrainEvent[];
   script: { reply(prompt: Prompted, turn: number): Promise<void> | void };
   decide: ReturnType<typeof vi.fn>;
+  memory: MemoryStore;
 }> {
   const config = new ConfigStore(join(dir, "config.json"));
   await config.load();
@@ -78,9 +79,10 @@ async function rig(
     desktop: "KDE Plasma",
     commands: new Set(),
   };
+  const memory = new MemoryStore(join(dir, "memory.json"));
   const brain = new Brain({
     config,
-    memory: new MemoryStore(join(dir, "memory.json")),
+    memory,
     environment,
     engine: engine as unknown as LocalEngine,
     historyFile: join(dir, "conversation.json"),
@@ -95,7 +97,7 @@ async function rig(
         }
       : {}),
   });
-  return { brain, prompts, events, script, decide, traces };
+  return { brain, prompts, events, script, decide, traces, memory };
 }
 
 /**
@@ -179,7 +181,15 @@ describe("words with nothing behind them, when her own second look would let the
   });
 
   it("counts a refused correction as a failed call, so 'Saved it' after it is caught (I4)", async () => {
-    const { brain, prompts, script, traces } = await rig(dir);
+    // A note about something else: a correction pointed at it is refused. (An id that names no
+    // note at all is no refusal since G36: the text is saved as a new note.)
+    const { brain, prompts, script, traces, memory } = await rig(dir);
+    const { memory: locker } = await memory.save({
+      kind: "profile",
+      text: "Captain's locker is number 12.",
+      source: "explicit",
+      provenanceClass: "owner_direct",
+    });
     script.reply = async (prompt, turn) => {
       const remember = prompt.functions[TOOLS.remember];
       if (!remember) throw new Error("no memory tool");
@@ -187,7 +197,7 @@ describe("words with nothing behind them, when her own second look would let the
         await remember.handler({
           kind: "profile",
           text: "Captain's sister is Dana.",
-          replaces: "nope",
+          replaces: locker.id,
         });
         prompt.say("[[happy]] Saved it, Captain.");
       } else {
@@ -197,7 +207,7 @@ describe("words with nothing behind them, when her own second look would let the
     brain.send("Remember that my sister is called Dana.");
     await brain.whenIdle();
     const call = traces[0]?.calls.find((c) => c.tool === TOOLS.remember);
-    expect(call?.result).toMatch(/^Nothing was changed: there is no note with that id/);
+    expect(call?.result).toMatch(/^Nothing was changed: that note is about something else/);
     expect(call?.outcome).toBe("failed");
     // Nothing worked behind "Saved it", so it is sent back.
     expect(prompts).toHaveLength(2);

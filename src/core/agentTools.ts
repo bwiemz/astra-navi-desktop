@@ -514,6 +514,27 @@ function replacesId(raw: string | undefined): string | undefined {
   return id && !PLACEHOLDER_REPLACES.has(id.toLowerCase()) ? id : undefined;
 }
 
+/**
+ * The stored note or rule `replaces` names, or undefined when it names none. Her notes are shown to her
+ * as "text [4e80a3d5]", and the small brain copies the brackets: "[4e80a3d5]" is that note when
+ * exactly that note is here, and nothing else is stripped or guessed.
+ */
+function storedNoteId(host: ToolHost, id: string): string | undefined {
+  // One of his rules is known too: `correct` refuses it, and it is never saved beside.
+  const stored = (candidate: string): boolean =>
+    host.memory.get(candidate) !== undefined ||
+    host.memory.ownerRules().some((rule) => rule.id === candidate);
+  if (stored(id)) return id;
+  const bare = /^\[\s*([^[\]\s]+)\s*\]$/.exec(id)?.[1];
+  return bare !== undefined && stored(bare) ? bare : undefined;
+}
+
+/** A `replaces` value she made up, as it is put back to her: one line, never long. */
+function shownId(id: string): string {
+  const line = id.replace(/\s+/g, " ").replace(/"/g, "'");
+  return line.length > 40 ? `${line.slice(0, 40)}…` : line;
+}
+
 /** A trusted, active note of the same kind that says nearly what this one does, if any. */
 function nearNote(
   host: ToolHost,
@@ -1608,7 +1629,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         () => "Making a note",
         async (input) => {
           const localOnly = host.localOnlyRead?.() ?? null;
-          const replaces = replacesId(input.replaces);
+          const asked = replacesId(input.replaces);
+          const replaces = asked === undefined ? undefined : storedNoteId(host, asked);
+          // An id that names no note at all (made up, or one she forgot this turn) replaces
+          // nothing: the text is saved as a new note and she is told so (G36). Refused, the small
+          // brain sent the same call until the loop guard stopped it, and his words were lost.
+          const unknown = asked !== undefined && replaces === undefined ? asked : undefined;
           const old = replaces ? host.memory.get(replaces) : undefined;
           const address = host.userAddress?.()?.trim() || "Captain";
           const addressTerms = addressTermsFor(address);
@@ -1701,7 +1727,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             });
             const kept = !merged ? " (kept untrusted and local-only)" : "";
             const saved = `${merged ? "Already knew that; refreshed" : "Saved"}${kept} ${formatMemory(memory)}`;
-            return replaces
+            return asked
               ? `${saved} Not replaced: a note saved after reading local-only data can't replace another note.`
               : saved;
           }
@@ -1753,7 +1779,11 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
 
           const near = offMachine ? null : nearNote(host, input, closest, addressTerms);
           const { memory, merged } = await host.memory.save(note);
-          const saved = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
+          const saved =
+            unknown === undefined
+              ? plain
+              : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}", so this is a new note.`;
           if (!near || near.id === memory.id) return saved;
           return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
         },
