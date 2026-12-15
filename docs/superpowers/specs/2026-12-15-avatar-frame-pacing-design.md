@@ -16,15 +16,15 @@ The limiter was fed simulated vsync timestamps for 10 s; the timer rows replay t
 timer path (`setTimeout(max(4, round(1000/fps) - 4))`, then one rAF at the next vsync, 0-1 ms
 timer slop).
 
-| Frames a second (target) | 60 Hz | 120 Hz | 144 Hz | 165 Hz | 200 Hz | 240 Hz |
-| --- | --- | --- | --- | --- | --- | --- |
-| Lively 3D, cap 60, exact vsync | 60 | 60 | **48** | **55** | **50** | 60 |
-| Lively 3D, cap 60, ±0.5 ms jitter | **38.3** | **45.9** | **48** | **55** | **50** | **52.6** |
-| Lively 3D, 120 opt-in, exact | 60 | 120 | **72** | **82.5** | **100** | 120 |
-| Idle (20), timer path | 20 | 20 | **10.3** | **10.3** | 20 | 20 |
-| Asleep (6), timer path | 6 | 6 | 6 | **3.5** | **3.0** | 6 |
-| Low-power lively (30), timer path | 30 | 30 | 28.8 | **16.5** | **16.7** | 26.3 |
-| 2D lively (60), timer path | 60 | 60 | **36.3** | 55 | **33.3** | 60 |
+| Frames a second (target)          | 60 Hz    | 120 Hz   | 144 Hz   | 165 Hz   | 200 Hz   | 240 Hz   |
+| --------------------------------- | -------- | -------- | -------- | -------- | -------- | -------- |
+| Lively 3D, cap 60, exact vsync    | 60       | 60       | **48**   | **55**   | **50**   | 60       |
+| Lively 3D, cap 60, ±0.5 ms jitter | **38.3** | **45.9** | **48**   | **55**   | **50**   | **52.6** |
+| Lively 3D, 120 opt-in, exact      | 60       | 120      | **72**   | **82.5** | **100**  | 120      |
+| Idle (20), timer path             | 20       | 20       | **10.3** | **10.3** | 20       | 20       |
+| Asleep (6), timer path            | 6        | 6        | 6        | **3.5**  | **3.0**  | 6        |
+| Low-power lively (30), timer path | 30       | 30       | 28.8     | **16.5** | **16.7** | 26.3     |
+| 2D lively (60), timer path        | 60       | 60       | **36.3** | 55       | **33.3** | 60       |
 
 Two causes: (1) the strict check accepts a frame only after the full interval (tolerance 1 µs), so
 any refresh that lands a hair early is refused and the frame slips a whole refresh; (2) on the
