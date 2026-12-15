@@ -9,7 +9,7 @@ import {
   readlinkSync,
   statSync,
 } from "node:fs";
-import { lstat, mkdir, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, stat, unlink } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -222,6 +222,12 @@ export interface IdeOpenLocationResponse {
   clientId?: string;
   reason?: string;
 }
+
+/**
+ * One half of `openLocation`'s check: a yes with what it found, or a no. `refused: true` is a no
+ * that `openLocation` throws; `refused: false` one it answers with `ok: false`.
+ */
+export type OpenCheck<T> = ({ ok: true } & T) | { ok: false; refused: boolean; reason: string };
 
 export interface IdeRunTestsQuery {
   workspace: string;
@@ -553,6 +559,118 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
   return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
 }
 
+/**
+ * `resolveCanonicalPathSync` with fs.promises, for the file half of `openLocation`, which the
+ * main process asks before it shows a jump and must not block on a slow folder. The same walk
+ * line for line: a change to one is a change to both.
+ */
+async function resolveCanonicalPath(inputPath: string): Promise<{ path: string; loop: boolean }> {
+  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
+  if (!isAbsolute(clean)) return { path: clean, loop: false };
+  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
+  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+  const buildPath = (segs: readonly string[]): string =>
+    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
+
+  const queue = clean
+    .slice(currentRoot.length)
+    .split(/\/+/)
+    .filter((s) => s.length > 0 && s !== ".");
+  let dotDotCount = 0;
+  for (const s of queue) {
+    if (s === "..") dotDotCount += 1;
+  }
+
+  const resolvedSegs: string[] = [];
+  let missingDepth = 0;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === ".") continue;
+    if (seg === "..") {
+      dotDotCount -= 1;
+      if (missingDepth > 0) missingDepth -= 1;
+      if (resolvedSegs.length > 0) resolvedSegs.pop();
+      continue;
+    }
+    if (missingDepth > 0) {
+      if (dotDotCount === 0) {
+        resolvedSegs.push(seg, ...queue);
+        break;
+      }
+      resolvedSegs.push(seg);
+      missingDepth += 1;
+      continue;
+    }
+    resolvedSegs.push(seg);
+    const candidate = buildPath(resolvedSegs);
+    let st;
+    try {
+      st = await lstat(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        missingDepth = 1;
+        if (dotDotCount === 0 && queue.length > 0) {
+          resolvedSegs.push(...queue);
+          break;
+        }
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 64) return { path: withSystemSeparators(candidate), loop: true };
+      let rawTarget: string;
+      try {
+        rawTarget = await readlink(candidate);
+      } catch {
+        return { path: withSystemSeparators(candidate), loop: true };
+      }
+      let targetNorm = rawTarget.replace(/\\/g, "/");
+      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
+        targetNorm = `//${targetNorm.slice(8)}`;
+      } else if (/^\/\/[?.]\//.test(targetNorm)) {
+        targetNorm = targetNorm.slice(4);
+      }
+      const targetRoot = parse(targetNorm).root;
+      if (targetRoot) {
+        currentRoot = targetRoot.replace(/\\/g, "/");
+        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm
+          .slice(targetRoot.length)
+          .split(/\/+/)
+          .filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else if (targetNorm.startsWith("/")) {
+        resolvedSegs.length = 0;
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      } else {
+        resolvedSegs.pop();
+        missingDepth = 0;
+        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
+        for (const ts of targetSegs) {
+          if (ts === "..") dotDotCount += 1;
+        }
+        queue.unshift(...targetSegs);
+      }
+    }
+  }
+
+  return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
+}
+
 export function normalizeCompare(input: string): string {
   const norm = input.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "") || "/";
   return process.platform === "win32" ? norm.toLowerCase() : norm;
@@ -628,6 +746,34 @@ export function canonicalizeEachOnce(): (dir: string) => string {
     if ("error" in found) throw found.error;
     return found.canon;
   };
+}
+
+/**
+ * The canonical folders among `dirs`, looked up with fs.promises, in order and without repeats:
+ * `canonicalizeWorkspaceDir` for roots that are passed over when they fail. A blank, relative,
+ * missing or looping entry, or one that is not a folder, is left out, never an error.
+ */
+async function canonicalFoldersAsync(dirs: readonly unknown[]): Promise<string[]> {
+  const found = await Promise.all(
+    dirs.map(async (dir): Promise<string | null> => {
+      if (typeof dir !== "string" || !dir.trim() || dir.includes("\0")) return null;
+      const decoded = decodeFileUriInput(dir).trim();
+      if (!decoded || !isAbsolute(decoded)) return null;
+      const canon = await resolveCanonicalPath(resolve(decoded));
+      if (canon.loop) return null;
+      try {
+        return (await stat(canon.path)).isDirectory() ? canon.path : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return [...new Set(found.filter((dir): dir is string => dir !== null))];
+}
+
+/** Whether canonical `path` lies inside canonical `folder`: by name alone, with no lookup. */
+function isInsideCanonical(path: string, folder: string): boolean {
+  return isNormalizedInside(normalizeCompare(path), normalizeCompare(folder));
 }
 
 // ---------- Opt-In VS Code Remote-SSH / WSL Workspace URI Mapping (Fail-Closed) ----------
@@ -2512,10 +2658,19 @@ interface IdeClientSession {
   protocolVersion: number;
   workspaces: string[];
   /**
-   * Every folder the IDE says it has open, unfiltered by the allowed roots: read only by
-   * `listPresenceClients()`, to pick the window her avatar goes to. It grants nothing.
+   * Every folder the IDE says it has open, unfiltered by the allowed roots. Her presence reads it
+   * (through `listPresenceClients()`) to pick the window she goes to, and `openLocation` reads it
+   * (its local entries, below) only to choose which session opens a file that an approved build
+   * root already permits (G30). That request carries only the file's path, line and column. These
+   * folders grant nothing by themselves: never use them for a permission, a tool's workspace, a
+   * context answer or a log line.
    */
   presenceWorkspaces: string[];
+  /**
+   * The entries of `presenceWorkspaces` the IDE named as local paths, not through a remote URI:
+   * only these may pick the session for a build-root file (G30). A remote window never does.
+   */
+  localPresenceWorkspaces: string[];
   capabilities: Set<string>;
   connectedAt: string;
   lastSeenAt: string;
@@ -2524,6 +2679,33 @@ interface IdeClientSession {
   pendingRpc: Map<string, PendingRpc>;
   sendJson: (payload: Record<string, unknown>) => void;
   close: () => void;
+}
+
+/** The file half as `openLocation` uses it: also the canonical workspace its query named. */
+type OpenFileHalf = OpenCheck<{ file: string; workspace: string | undefined }>;
+
+/**
+ * Where an IDE's reply to `ide/openLocation` may point: inside one of the session's permission
+ * workspaces, as always; or, on a build-root pick (G30), inside one of the build roots that
+ * permit the file and inside one of that session's local presence folders.
+ */
+type ReplyBounds =
+  { workspaces: readonly string[] } | { buildRoots: readonly string[]; folders: readonly string[] };
+
+/** The session half as `openLocation` uses it: the session and its reply bounds, or a no. */
+type OpenSessionHalf =
+  | { ok: true; session: IdeClientSession; replyBounds: ReplyBounds }
+  | { ok: false; refused: true; reason: string }
+  | { ok: false; refused: false; source: "ide" | "none"; clientId?: string; reason: string };
+
+function replyStaysInside(file: string, bounds: ReplyBounds): boolean {
+  if ("workspaces" in bounds) {
+    return bounds.workspaces.some((ws) => isPathInsideWorkspace(file, ws));
+  }
+  return (
+    bounds.buildRoots.some((root) => isPathInsideWorkspace(file, root)) &&
+    bounds.folders.some((folder) => isPathInsideWorkspace(file, folder))
+  );
 }
 
 // ---------- Diagnostic / Cursor Normalization ----------
@@ -2711,6 +2893,7 @@ export class IdeBridgeServer {
   private startedAt = "";
   private readonly sessions = new Map<string, IdeClientSession>();
   private readonly diagnosticsListeners = new Set<(diagnostics: readonly IdeDiagnostic[]) => void>();
+  private readonly clientsListeners = new Set<() => void>();
   private activeTestRun: { runId: string; controller: AbortController } | null = null;
   private rpcSeq = 0;
 
@@ -2743,11 +2926,14 @@ export class IdeBridgeServer {
     this.onStopCallback = options.onStop;
   }
 
+  private configuredAllowedWorkspaceEntries(): readonly string[] {
+    return typeof this.allowedWorkspacesSource === "function"
+      ? this.allowedWorkspacesSource()
+      : this.allowedWorkspacesSource;
+  }
+
   private getConfiguredAllowedWorkspaces(): string[] {
-    const raw =
-      typeof this.allowedWorkspacesSource === "function"
-        ? this.allowedWorkspacesSource()
-        : this.allowedWorkspacesSource;
+    const raw = this.configuredAllowedWorkspaceEntries();
     const out = new Set<string>();
     for (const item of raw) {
       if (typeof item !== "string" || !item.trim()) continue;
@@ -2767,7 +2953,17 @@ export class IdeBridgeServer {
    * connected IDE sessions. A connected IDE can never widen a non-empty `allowedWorkspaces` list.
    */
   getAllowedWorkspaces(): string[] {
-    const configured = this.getConfiguredAllowedWorkspaces();
+    return this.allowedWorkspacesFrom(this.getConfiguredAllowedWorkspaces());
+  }
+
+  /** `getAllowedWorkspaces()` looked up with fs.promises, for the file half of `openLocation`. */
+  private async allowedWorkspacesAsync(): Promise<string[]> {
+    return this.allowedWorkspacesFrom(
+      await canonicalFoldersAsync(this.configuredAllowedWorkspaceEntries()),
+    );
+  }
+
+  private allowedWorkspacesFrom(configured: string[]): string[] {
     if (configured.length > 0) {
       return configured;
     }
@@ -2944,6 +3140,27 @@ export class IdeBridgeServer {
     }
   }
 
+  /**
+   * Subscribes to IDE sessions coming, changing their folders and going: whatever "can open"
+   * (`openSessionFor`) answered may have changed.
+   */
+  onClientsChanged(listener: () => void): () => void {
+    this.clientsListeners.add(listener);
+    return () => {
+      this.clientsListeners.delete(listener);
+    };
+  }
+
+  private emitClientsChanged(): void {
+    for (const listener of this.clientsListeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate listener failures so IDE sessions are never disrupted.
+      }
+    }
+  }
+
   isRunning(): boolean {
     return this.server !== null && this.boundPort > 0;
   }
@@ -2964,10 +3181,11 @@ export class IdeBridgeServer {
   }
 
   /**
-   * Which IDE has which folders open, for her on-screen presence only: file work in one of these
-   * folders takes her avatar to that IDE's window. The folders are not filtered by the allowed
-   * roots and grant nothing. Never use them for a permission, a tool's workspace, a context
-   * answer, a log line, or anything sent out of this process.
+   * Which IDE has which folders open. Her presence reads it to pick the window she goes to, and
+   * `openLocation` reads it only to choose which session opens a file that an approved build root
+   * already permits (G30). That request carries only the file's path, line and column. These
+   * folders grant nothing by themselves: never use them for a permission, a tool's workspace, a
+   * context answer or a log line. They are not filtered by the allowed roots.
    */
   listPresenceClients(): IdePresenceClientView[] {
     return [...this.sessions.values()].map((s) => ({
@@ -3450,17 +3668,51 @@ export class IdeBridgeServer {
     };
   }
 
-  async openLocation(query: IdeOpenLocationQuery): Promise<IdeOpenLocationResponse> {
-    if (typeof query.file !== "string") {
-      throw new Error("Refused invalid file path.");
+  /**
+   * The file half of `openLocation`: the canonical regular file `file` names, inside the allowed
+   * roots or one of `extraRoots` (approved build roots). The extra roots count for this check
+   * only, never through `getAllowedWorkspaces()`. Every lookup of a local path goes through
+   * fs.promises; a `vscode-remote://` name is still mapped through his remote map as before.
+   */
+  async checkOpenFile(
+    file: string,
+    extraRoots: readonly string[] = [],
+  ): Promise<OpenCheck<{ file: string }>> {
+    const checked = await this.openFileHalf({ file }, extraRoots);
+    return checked.ok ? { ok: true, file: checked.file } : checked;
+  }
+
+  /**
+   * The session half of `openLocation`: the connected IDE that would open `file` (canonical, as
+   * `checkOpenFile` gives it) and advertises openLocation. It never asks whether the file exists
+   * or what it is; today's rule, which comes first and unchanged, still resolves the paths it
+   * compares as it always has. Only for a file under one of `extraRoots` may the build-root pick
+   * (G30) name a session where today's rule finds none holding the file. `extraRoots` are
+   * compared as given, with no lookup, so pass them canonical.
+   */
+  openSessionFor(
+    file: string,
+    extraRoots: readonly string[] = [],
+  ): OpenCheck<{ clientId: string; ide: string }> {
+    if (typeof file !== "string" || !isAbsolute(file)) {
+      return { ok: false, refused: true, reason: "Refused invalid file path." };
     }
-    if (query.file.includes("\0") || hasControlChars(query.file)) {
-      throw new Error("Refused invalid or unsafe file path.");
+    const picked = this.openSessionHalf(file, extraRoots);
+    return picked.ok
+      ? { ok: true, clientId: picked.session.clientId, ide: picked.session.ide }
+      : { ok: false, refused: picked.refused, reason: picked.reason };
+  }
+
+  async openLocation(
+    query: IdeOpenLocationQuery,
+    extraRoots: readonly string[] = [],
+  ): Promise<IdeOpenLocationResponse> {
+    const checked = await this.openFileHalf(query, extraRoots);
+    if (!checked.ok) {
+      if (checked.refused) throw new Error(checked.reason);
+      return { ok: false, source: "none", reason: checked.reason };
     }
-    const rawFile = query.file.trim();
-    if (!rawFile || rawFile.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS) {
-      throw new Error("Refused invalid or unsafe file path.");
-    }
+    const { file: targetFileCanon, workspace: canonWorkspace } = checked;
 
     const line =
       typeof query.line === "number" && Number.isFinite(query.line)
@@ -3471,105 +3723,21 @@ export class IdeBridgeServer {
         ? Math.max(1, Math.round(query.column))
         : 1;
 
-    let canonWorkspace: string | undefined;
-    if (typeof query.workspace === "string" && query.workspace.trim()) {
-      const rawWs = query.workspace.trim();
-      const resolvedWs = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
-      if (!resolvedWs) {
-        throw new Error("Refused unmapped or unsafe remote workspace URI.");
-      }
-      canonWorkspace = canonicalizeWorkspaceDir(resolvedWs);
-      this.assertWorkspaceAllowed(canonWorkspace);
-    }
-
-    const mappedRemoteFile = isVscodeRemoteUri(rawFile)
-      ? this.mapRemoteUriForServer(rawFile)
-      : rawFile;
-    if (!mappedRemoteFile) {
-      throw new Error("Refused unmapped or unsafe remote file URI.");
-    }
-    if (canonWorkspace && !isPathInsideWorkspace(mappedRemoteFile, canonWorkspace)) {
-      throw new Error("Refused opening file outside the workspace.");
-    }
-
-    const decodedFile = decodeFileUriInput(mappedRemoteFile).trim();
-    if (!decodedFile || decodedFile.includes("\0") || hasControlChars(decodedFile)) {
-      throw new Error("Refused invalid or unsafe file path.");
-    }
-    if (!isAbsolute(decodedFile) && !canonWorkspace) {
-      throw new Error("Refused relative file path without an approved workspace.");
-    }
-
-    const absFile = isAbsolute(decodedFile)
-      ? decodedFile
-      : join(canonWorkspace ?? "", decodedFile);
-    const canonRes = resolveCanonicalPathSync(resolve(absFile));
-    if (canonRes.loop) {
-      throw new Error("Refused file path with symlink loop.");
-    }
-    const targetFileCanon = canonRes.path;
-
-    // Enforce global workspace containment BEFORE any filesystem existence checks.
-    const permittedRoots = this.getAllowedWorkspaces();
-    if (permittedRoots.length === 0) {
-      throw new Error(
-        "Refused workspace request: no approved or connected IDE workspace is configured.",
-      );
-    }
-    if (!permittedRoots.some((root) => isPathInsideWorkspace(targetFileCanon, root))) {
-      throw new Error("Refused opening file outside the approved workspace.");
-    }
-    if (canonWorkspace && !isPathInsideWorkspace(targetFileCanon, canonWorkspace)) {
-      throw new Error("Refused opening file outside the workspace.");
-    }
-
-    let st;
-    try {
-      st = statSync(targetFileCanon);
-    } catch {
+    const picked = this.openSessionHalf(targetFileCanon, extraRoots, canonWorkspace);
+    if (!picked.ok) {
+      if (picked.refused) throw new Error(picked.reason);
       return {
         ok: false,
-        source: "none",
-        reason: `File does not exist inside the approved workspace: "${targetFileCanon}".`,
+        source: picked.source,
+        ...(picked.clientId !== undefined ? { clientId: picked.clientId } : {}),
+        reason: picked.reason,
       };
     }
-    if (!st.isFile()) {
-      throw new Error("Refused opening a path that is not a regular file.");
-    }
+    const { session, replyBounds } = picked;
 
-    const sessionHint = canonWorkspace ?? dirname(targetFileCanon);
-    const session =
-      this.selectSession(sessionHint, "openLocation") ?? this.selectSession(sessionHint);
-    if (!session) {
-      return {
-        ok: false,
-        source: "none",
-        reason: canonWorkspace
-          ? `No connected IDE session has workspace "${canonWorkspace}" open.`
-          : "No IDE extension is currently connected to Astra's IDE Bridge.",
-      };
-    }
-
-    const sessionAllowedRoots = session.workspaces.filter((ws) =>
-      permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
-    );
-    const insideSessionWorkspace = sessionAllowedRoots.some((ws) =>
-      isPathInsideWorkspace(targetFileCanon, ws),
-    );
-    if (!insideSessionWorkspace) {
-      throw new Error("Refused opening file outside the connected IDE's approved open workspaces.");
-    }
-    if (!session.capabilities.has("openLocation")) {
-      return {
-        ok: false,
-        source: "ide",
-        clientId: session.clientId,
-        reason: "Connected IDE extension does not advertise the openLocation capability.",
-      };
-    }
-
+    // A build-root pick (G30) sends only the file and its place: never a workspace.
     const rpcRes = (await this.callSessionRpc(session, "ide/openLocation", {
-      ...(canonWorkspace ? { workspace: canonWorkspace } : {}),
+      ...(canonWorkspace && "workspaces" in replyBounds ? { workspace: canonWorkspace } : {}),
       file: targetFileCanon,
       line,
       column,
@@ -3593,10 +3761,7 @@ export class IdeBridgeServer {
     const openedFileRaw = isVscodeRemoteUri(openedFileInput)
       ? this.mapRemoteUriForServer(openedFileInput)
       : openedFileInput;
-    if (
-      !openedFileRaw ||
-      !sessionAllowedRoots.some((ws) => isPathInsideWorkspace(openedFileRaw, ws))
-    ) {
+    if (!openedFileRaw || !replyStaysInside(openedFileRaw, replyBounds)) {
       throw new Error("Refused IDE response referencing a file outside the approved workspace.");
     }
 
@@ -3617,6 +3782,209 @@ export class IdeBridgeServer {
       source: "ide",
       clientId: session.clientId,
     };
+  }
+
+  /**
+   * The file half, in the order `openLocation` has always checked: the path, a query's workspace
+   * (kept on its sync checks; `checkOpenFile` never names one), the canonical path, the roots,
+   * then the regular file. A no it used to throw is `refused: true`, with the same words.
+   */
+  private async openFileHalf(
+    query: { file: unknown; workspace?: string | undefined },
+    extraRoots: readonly string[],
+  ): Promise<OpenFileHalf> {
+    const refuse = (reason: string): OpenFileHalf => ({ ok: false, refused: true, reason });
+    if (typeof query.file !== "string") {
+      return refuse("Refused invalid file path.");
+    }
+    if (query.file.includes("\0") || hasControlChars(query.file)) {
+      return refuse("Refused invalid or unsafe file path.");
+    }
+    const rawFile = query.file.trim();
+    if (!rawFile || rawFile.length > MAX_DIAGNOSTIC_FILE_PATH_CHARS) {
+      return refuse("Refused invalid or unsafe file path.");
+    }
+
+    let canonWorkspace: string | undefined;
+    if (typeof query.workspace === "string" && query.workspace.trim()) {
+      const rawWs = query.workspace.trim();
+      const resolvedWs = isVscodeRemoteUri(rawWs) ? this.mapRemoteUriForServer(rawWs) : rawWs;
+      if (!resolvedWs) {
+        return refuse("Refused unmapped or unsafe remote workspace URI.");
+      }
+      try {
+        canonWorkspace = canonicalizeWorkspaceDir(resolvedWs);
+        this.assertWorkspaceAllowed(canonWorkspace);
+      } catch (err) {
+        return refuse(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    const mappedRemoteFile = isVscodeRemoteUri(rawFile)
+      ? this.mapRemoteUriForServer(rawFile)
+      : rawFile;
+    if (!mappedRemoteFile) {
+      return refuse("Refused unmapped or unsafe remote file URI.");
+    }
+    if (canonWorkspace && !isPathInsideWorkspace(mappedRemoteFile, canonWorkspace)) {
+      return refuse("Refused opening file outside the workspace.");
+    }
+
+    const decodedFile = decodeFileUriInput(mappedRemoteFile).trim();
+    if (!decodedFile || decodedFile.includes("\0") || hasControlChars(decodedFile)) {
+      return refuse("Refused invalid or unsafe file path.");
+    }
+    if (!isAbsolute(decodedFile) && !canonWorkspace) {
+      return refuse("Refused relative file path without an approved workspace.");
+    }
+
+    const absFile = isAbsolute(decodedFile)
+      ? decodedFile
+      : join(canonWorkspace ?? "", decodedFile);
+    const canonRes = await resolveCanonicalPath(resolve(absFile));
+    if (canonRes.loop) {
+      return refuse("Refused file path with symlink loop.");
+    }
+    const targetFileCanon = canonRes.path;
+
+    // Enforce global workspace containment BEFORE any filesystem existence checks.
+    const [allowedRoots, buildRoots] = await Promise.all([
+      this.allowedWorkspacesAsync(),
+      canonicalFoldersAsync(extraRoots),
+    ]);
+    const permittedRoots = [...allowedRoots, ...buildRoots];
+    if (permittedRoots.length === 0) {
+      return refuse(
+        "Refused workspace request: no approved or connected IDE workspace is configured.",
+      );
+    }
+    if (!permittedRoots.some((root) => isInsideCanonical(targetFileCanon, root))) {
+      return refuse("Refused opening file outside the approved workspace.");
+    }
+    if (canonWorkspace && !isPathInsideWorkspace(targetFileCanon, canonWorkspace)) {
+      return refuse("Refused opening file outside the workspace.");
+    }
+
+    let st;
+    try {
+      st = await stat(targetFileCanon);
+    } catch {
+      return {
+        ok: false,
+        refused: false,
+        reason: `File does not exist inside the approved workspace: "${targetFileCanon}".`,
+      };
+    }
+    if (!st.isFile()) {
+      return refuse("Refused opening a path that is not a regular file.");
+    }
+    return { ok: true, file: targetFileCanon, workspace: canonWorkspace };
+  }
+
+  /**
+   * The session half: today's rule first, unchanged (the session the query's workspace or the
+   * file's folder picks, holding the file in its permission workspaces). Only where no such
+   * session holds the file may the build-root pick (G30) name one; with none, today's no stands.
+   */
+  private openSessionHalf(
+    file: string,
+    extraRoots: readonly string[],
+    canonWorkspace?: string,
+  ): OpenSessionHalf {
+    const cannotOpen = (session: IdeClientSession): OpenSessionHalf => ({
+      ok: false,
+      refused: false,
+      source: "ide",
+      clientId: session.clientId,
+      reason: "Connected IDE extension does not advertise the openLocation capability.",
+    });
+
+    const sessionHint = canonWorkspace ?? dirname(file);
+    const session =
+      this.selectSession(sessionHint, "openLocation") ?? this.selectSession(sessionHint);
+    let todaysNo: OpenSessionHalf;
+    if (!session) {
+      todaysNo = {
+        ok: false,
+        refused: false,
+        source: "none",
+        reason: canonWorkspace
+          ? `No connected IDE session has workspace "${canonWorkspace}" open.`
+          : "No IDE extension is currently connected to Astra's IDE Bridge.",
+      };
+    } else {
+      const permittedRoots = this.getAllowedWorkspaces();
+      const sessionAllowedRoots = session.workspaces.filter((ws) =>
+        permittedRoots.some((root) => isPathInsideWorkspace(ws, root)),
+      );
+      if (sessionAllowedRoots.some((ws) => isPathInsideWorkspace(file, ws))) {
+        return session.capabilities.has("openLocation")
+          ? { ok: true, session, replyBounds: { workspaces: sessionAllowedRoots } }
+          : cannotOpen(session);
+      }
+      todaysNo = {
+        ok: false,
+        refused: true,
+        reason: "Refused opening file outside the connected IDE's approved open workspaces.",
+      };
+    }
+
+    const pick = this.buildRootSessionFor(file, extraRoots);
+    if (!pick) return todaysNo;
+    return pick.session.capabilities.has("openLocation")
+      ? {
+          ok: true,
+          session: pick.session,
+          replyBounds: { buildRoots: pick.buildRoots, folders: pick.folders },
+        }
+      : cannotOpen(pick.session);
+  }
+
+  /**
+   * G30: which session opens a file that an approved build root (one of `extraRoots`) already
+   * permits. The permission is that root plus the file half's disk check; a session's presence
+   * folders only pick the window. A session qualifies when one of its local presence folders
+   * holds the file: a folder inside the file's folder does not count, nor does one named through
+   * a remote URI. The order is total, never "first to say hello": a session advertising
+   * openLocation first, then the longest folder, then the latest heard, then the lowest sessionId.
+   *
+   * Every bridge session is authenticated by the bearer token in the user-only state file; there
+   * is no separate pairing state, so a session picked here is trusted no further than that.
+   */
+  private buildRootSessionFor(
+    file: string,
+    extraRoots: readonly string[],
+  ): { session: IdeClientSession; buildRoots: string[]; folders: string[] } | null {
+    const fileNorm = normalizeCompare(resolve(file));
+    const buildRoots = extraRoots.filter(
+      (root) => isAbsolute(root) && isNormalizedInside(fileNorm, normalizeCompare(resolve(root))),
+    );
+    if (buildRoots.length === 0) return null;
+    const ranked = [...this.sessions.values()]
+      .map((session) => ({
+        session,
+        longest: Math.max(
+          -1,
+          ...session.localPresenceWorkspaces
+            .map((folder) => normalizeCompare(folder))
+            .filter((folder) => isNormalizedInside(fileNorm, folder))
+            .map((folder) => folder.length),
+        ),
+      }))
+      .filter(({ longest }) => longest >= 0)
+      .sort(
+        (a, b) =>
+          Number(b.session.capabilities.has("openLocation")) -
+            Number(a.session.capabilities.has("openLocation")) ||
+          b.longest - a.longest ||
+          b.session.lastSeenAt.localeCompare(a.session.lastSeenAt) ||
+          Number(a.session.sessionId > b.session.sessionId) -
+            Number(a.session.sessionId < b.session.sessionId),
+      );
+    const top = ranked[0];
+    return top
+      ? { session: top.session, buildRoots, folders: [...top.session.localPresenceWorkspaces] }
+      : null;
   }
 
   async runTests(query: IdeRunTestsQuery): Promise<IdeTestRunResult> {
@@ -4076,6 +4444,7 @@ export class IdeBridgeServer {
       }
       session.pendingRpc.clear();
       this.emitDiagnosticsSnapshot();
+      this.emitClientsChanged();
     };
 
     const session: IdeClientSession = {
@@ -4086,6 +4455,7 @@ export class IdeBridgeServer {
       protocolVersion: IDE_BRIDGE_PROTOCOL_VERSION,
       workspaces: [],
       presenceWorkspaces: [],
+      localPresenceWorkspaces: [],
       capabilities: new Set<string>(),
       connectedAt: now,
       lastSeenAt: now,
@@ -4238,23 +4608,29 @@ export class IdeBridgeServer {
   }
 
   /**
-   * The IDE's folders for her presence: each must be an existing absolute folder (remote ones
-   * only through his own remote map), canonical, at most MAX_SESSION_WORKSPACES. A filesystem
-   * root is dropped, since a project is never one and it would match every path. Unlike
-   * `sanitizeWorkspaceList` it does not intersect with the allowed roots, so it must never feed
-   * a permission: the worst a false entry can do is send her avatar to an IDE window.
+   * The IDE's folders for her presence, and for choosing which session opens a file that an
+   * approved build root already permits (G30): each must be an existing absolute folder (remote
+   * ones only through his own remote map), canonical, at most MAX_SESSION_WORKSPACES. A
+   * filesystem root is dropped, since a project is never one and it would match every path.
+   * Unlike `sanitizeWorkspaceList` it does not intersect with the allowed roots, so these folders
+   * grant nothing by themselves: never use them for a permission, a tool's workspace, a context
+   * answer or a log line. The worst a false entry can do is send her avatar to an IDE window, or
+   * send that IDE the path, line and column of a file a build root permits. `local` holds the
+   * folders named as local paths: only those may choose the session for a build-root file.
    */
   private presenceWorkspaceList(
     raw: unknown,
     canonicalize: (dir: string) => string = canonicalizeWorkspaceDir,
-  ): string[] {
-    if (!Array.isArray(raw)) return [];
+  ): { folders: string[]; local: string[] } {
+    if (!Array.isArray(raw)) return { folders: [], local: [] };
     const valid = new Set<string>();
+    const local = new Set<string>();
     for (const item of raw) {
       if (valid.size >= MAX_SESSION_WORKSPACES) break;
       if (typeof item !== "string" || !item.trim()) continue;
       const trimmedItem = item.trim();
-      const localItem = isVscodeRemoteUri(trimmedItem)
+      const remote = isVscodeRemoteUri(trimmedItem);
+      const localItem = remote
         ? mapRemoteWorkspaceUri(trimmedItem, this.getRemoteWorkspaceMap())
         : trimmedItem;
       if (!localItem) continue;
@@ -4262,11 +4638,12 @@ export class IdeBridgeServer {
         const canon = canonicalize(localItem);
         if (parse(canon).root === canon) continue;
         valid.add(canon);
+        if (!remote) local.add(canon);
       } catch {
         // Not an existing absolute folder: nothing to look for.
       }
     }
-    return [...valid];
+    return { folders: [...valid], local: [...local] };
   }
 
   private countSessionDiagnostics(session: IdeClientSession): number {
@@ -4406,7 +4783,9 @@ export class IdeBridgeServer {
         }
         const canonicalize = canonicalizeEachOnce();
         session.workspaces = this.sanitizeWorkspaceList(params["workspaces"], canonicalize);
-        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"], canonicalize);
+        const presence = this.presenceWorkspaceList(params["workspaces"], canonicalize);
+        session.presenceWorkspaces = presence.folders;
+        session.localPresenceWorkspaces = presence.local;
         session.capabilities.clear();
         if (Array.isArray(params["capabilities"])) {
           for (const cap of params["capabilities"]) {
@@ -4425,12 +4804,16 @@ export class IdeBridgeServer {
             serverPid: process.pid,
           },
         });
+        this.emitClientsChanged();
         break;
       }
       case "ide/workspacesChanged": {
         const canonicalize = canonicalizeEachOnce();
         session.workspaces = this.sanitizeWorkspaceList(params["workspaces"], canonicalize);
-        session.presenceWorkspaces = this.presenceWorkspaceList(params["workspaces"], canonicalize);
+        const presence = this.presenceWorkspaceList(params["workspaces"], canonicalize);
+        session.presenceWorkspaces = presence.folders;
+        session.localPresenceWorkspaces = presence.local;
+        this.emitClientsChanged();
         break;
       }
       case "ide/diagnosticsChanged":

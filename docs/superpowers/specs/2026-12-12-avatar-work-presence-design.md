@@ -191,7 +191,11 @@ attached nothing is asked and nothing waits. Geometry only: no names, titles, id
     IDE client (`IdeConnectedClientView`, `src/core/ideBridge.ts` ~155), and `ide_context`.
     (RB38, his yes on 2026-12-15: the folders come from `listPresenceClients()`, every folder the
     IDE has open, because the allowed-roots list keeps only folders inside her own workspace by
-    default. That view grants nothing and feeds only this window match.) The
+    default. Her presence reads that view to pick the window she goes to, and `openLocation`
+    reads it only to choose which session opens a file that an approved build root already
+    permits (G30, 8B-3b); that request carries only the file's path, line and column. These
+    folders grant nothing by themselves: never use them for a permission, a tool's workspace, a
+    context answer or a log line.) The
     client record has no window, so a new matcher (`src/core/ideWindowMatch.ts`) finds it in the
     layout: windows whose app class belongs to that IDE family (VS Code / Code-OSS / Cursor /
     VSCodium classes; `jetbrains-*`), preferring the one whose title contains the workspace

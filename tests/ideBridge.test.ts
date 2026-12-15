@@ -1,11 +1,22 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
+import type * as NodeFs from "node:fs";
 import { existsSync, statSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import type { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
 const { ipcHandlers } = vi.hoisted(() => ({
   ipcHandlers: new Map<string, (event: { sender: unknown }, ...args: unknown[]) => unknown>(),
@@ -18,6 +29,28 @@ vi.mock("electron", () => ({
     },
   },
 }));
+
+/**
+ * The file half of `openLocation` makes no sync lookup (C1). `node:fs`'s own exports cannot be
+ * spied on (an ES module namespace), so its two sync lookups pass through this watch, which notes
+ * each call only while armed and otherwise changes nothing.
+ */
+const syncFsWatch = vi.hoisted(() => ({ armed: false, calls: [] as string[] }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const watched =
+    (name: string, real: (...args: never[]) => unknown) =>
+    (...args: never[]): unknown => {
+      if (syncFsWatch.armed) syncFsWatch.calls.push(`${name} ${String(args[0])}`);
+      return real(...args);
+    };
+  return {
+    ...actual,
+    lstatSync: watched("lstatSync", actual.lstatSync),
+    statSync: watched("statSync", actual.statSync),
+  };
+});
 
 import { registerIdeBridgeIpc } from "../src/main/ideBridgeIpc.ts";
 import { AstraBridgeWsClient } from "../ide-bridge/vscode/src/bridgeClient.ts";
@@ -47,6 +80,7 @@ import {
   parseTestRunOutput,
   previewTestCommand,
   readIdeBridgeState,
+  type RemoteWorkspaceMapping,
   resolveNodeTestProgram,
   resolveProgramOnPath,
   resolveSafeTestInvocation,
@@ -2665,5 +2699,616 @@ test("hangs past timeoutMs", async () => {
 
     // Confirm NONE of the blocked attempts ever reached the IDE RPC handler!
     expect(openedRequests).toHaveLength(2);
+  });
+});
+
+describe('openLocation in two halves, so "can open" matches "open" (8B-3b)', () => {
+  const NO_SESSION = "No IDE extension is currently connected to Astra's IDE Bridge.";
+  const OUTSIDE_ROOTS = "Refused opening file outside the approved workspace.";
+  const NO_CAPABILITY = "Connected IDE extension does not advertise the openLocation capability.";
+
+  interface FakeIde {
+    /** Every `ide/openLocation` request it received, exactly as sent. */
+    opened: Array<Record<string, unknown>>;
+    /** When set, the file its replies name instead of the one it was asked to open. */
+    replyFile: { value: string | null };
+    dispose(): void;
+    sendJson(payload: Record<string, unknown>): void;
+  }
+
+  async function tempDir(prefix: string): Promise<string> {
+    return realpath(await makeTempDir(prefix));
+  }
+
+  /** A real bridge as the app starts it: her own folder is its only allowed root. */
+  async function startOwnBridge(
+    dir: string,
+    own: string,
+    remoteWorkspaceMap?: readonly RemoteWorkspaceMapping[],
+  ): Promise<IdeBridgeServer> {
+    const bridge = new IdeBridgeServer({
+      port: 0,
+      stateFilePath: join(dir, "ide-bridge.json"),
+      allowedWorkspaces: [own],
+      ...(remoteWorkspaceMap ? { remoteWorkspaceMap } : {}),
+    });
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+    return bridge;
+  }
+
+  /** A connected IDE whose hello names these folders; resolves once the bridge has handled it. */
+  async function connectIde(
+    dir: string,
+    clientId: string,
+    workspaces: unknown[],
+    capabilities: string[] = ["openLocation"],
+  ): Promise<FakeIde> {
+    const opened: Array<Record<string, unknown>> = [];
+    const replyFile: { value: string | null } = { value: null };
+    let welcomed = false;
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => join(dir, "ide-bridge.json"),
+      getReconnectMs: () => 200,
+      getHelloPayload: () => ({
+        clientId,
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces,
+        capabilities,
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async (method, params) => {
+          if (method !== "ide/openLocation") throw new Error(`Unexpected RPC ${method}`);
+          opened.push(params);
+          return {
+            ok: true,
+            file: replyFile.value ?? params["file"],
+            line: params["line"],
+            column: params["column"],
+          };
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(welcomed).toBe(true), { timeout: 3_000 });
+    return {
+      opened,
+      replyFile,
+      dispose: () => client.dispose(),
+      sendJson: (payload) => {
+        client.sendJson(payload);
+      },
+    };
+  }
+
+  type CallSessionRpc = (...args: unknown[]) => Promise<unknown>;
+
+  function spyOnRpc(bridge: IdeBridgeServer): MockInstance<CallSessionRpc> {
+    return vi.spyOn(bridge as unknown as { callSessionRpc: CallSessionRpc }, "callSessionRpc");
+  }
+
+  /** Sets when the bridge last heard each named client. Sync, so no message lands in between. */
+  function setHeard(bridge: IdeBridgeServer, heard: Record<string, string>): void {
+    const { sessions } = bridge as unknown as {
+      sessions: Map<string, { clientId: string; lastSeenAt: string }>;
+    };
+    for (const session of sessions.values()) {
+      const at = heard[session.clientId];
+      if (at) session.lastSeenAt = at;
+    }
+  }
+
+  function sessionIdOf(bridge: IdeBridgeServer, clientId: string): string {
+    const found = bridge.listClients().find((c) => c.clientId === clientId);
+    if (!found) throw new Error(`no client ${clientId}`);
+    return found.sessionId;
+  }
+
+  async function writeFiles(...files: string[]): Promise<void> {
+    for (const file of files) {
+      await mkdir(join(file, ".."), { recursive: true });
+      await writeFile(file, "// a source file\n", "utf8");
+    }
+  }
+
+  it("every refusal of openLocation is a no from the halves", async () => {
+    const dir = await tempDir("astra-ide-halves-c2-");
+    const own = join(dir, "her-workspace");
+    const narrowFolder = join(own, "ws", "Source", "sub");
+    const files = {
+      opens: join(narrowFolder, "ok.cpp"),
+      outsideRoots: join(dir, "outside", "secret.txt"),
+      outsideClient: join(own, "ws", "Source", "x.cpp"),
+      noCapability: join(own, "other", "y.cpp"),
+      noSession: join(own, "lonely", "z.cpp"),
+    };
+    await writeFiles(...Object.values(files));
+    const missing = join(narrowFolder, "gone.cpp");
+    const bridge = await startOwnBridge(dir, own);
+    const narrow = await connectIde(dir, "ide-narrow", [narrowFolder]);
+    await connectIde(dir, "ide-no-open", [join(own, "other")], ["diagnostics"]);
+    const rpc = spyOnRpc(bridge);
+    const halves = async (file: string): Promise<unknown> => {
+      const disk = await bridge.checkOpenFile(file);
+      return disk.ok ? bridge.openSessionFor(disk.file) : disk;
+    };
+
+    // The file half says no; open throws as it always has.
+    for (const [file, reason] of [
+      [files.outsideRoots, OUTSIDE_ROOTS],
+      [narrowFolder, "Refused opening a path that is not a regular file."],
+    ] as const) {
+      expect(await halves(file)).toEqual({ ok: false, refused: true, reason });
+      await expect(bridge.openLocation({ file, line: 1 })).rejects.toThrow(reason);
+    }
+    const gone = `File does not exist inside the approved workspace: "${missing}".`;
+    expect(await halves(missing)).toEqual({ ok: false, refused: false, reason: gone });
+    expect(await bridge.openLocation({ file: missing, line: 1 })).toEqual({
+      ok: false,
+      source: "none",
+      reason: gone,
+    });
+
+    // The session half says no: outside the picked client's workspaces throws, as before.
+    const outsideClient =
+      "Refused opening file outside the connected IDE's approved open workspaces.";
+    expect(await halves(files.outsideClient)).toEqual({
+      ok: false,
+      refused: true,
+      reason: outsideClient,
+    });
+    await expect(bridge.openLocation({ file: files.outsideClient, line: 1 })).rejects.toThrow(
+      outsideClient,
+    );
+    // No openLocation capability, and no session at all, answer ok: false as before.
+    expect(await halves(files.noCapability)).toEqual({
+      ok: false,
+      refused: false,
+      reason: NO_CAPABILITY,
+    });
+    expect(await bridge.openLocation({ file: files.noCapability, line: 1 })).toEqual({
+      ok: false,
+      source: "ide",
+      clientId: "ide-no-open",
+      reason: NO_CAPABILITY,
+    });
+    expect(await halves(files.noSession)).toEqual({
+      ok: false,
+      refused: false,
+      reason: NO_SESSION,
+    });
+    expect(await bridge.openLocation({ file: files.noSession, line: 1 })).toEqual({
+      ok: false,
+      source: "none",
+      reason: NO_SESSION,
+    });
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Where open opens, both halves say yes.
+    expect(await halves(files.opens)).toEqual({ ok: true, clientId: "ide-narrow", ide: "vscode" });
+    expect(await bridge.openLocation({ file: files.opens, line: 2 })).toMatchObject({
+      ok: true,
+      file: files.opens,
+      clientId: "ide-narrow",
+    });
+    expect(narrow.opened).toHaveLength(1);
+  });
+
+  it("extra roots open a file outside her workspace, and only for this check", async () => {
+    const dir = await tempDir("astra-ide-halves-extra-");
+    const own = join(dir, "her-workspace");
+    const build = join(dir, "build", "game");
+    const file = join(build, "Source", "a.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(file);
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-build", [build]);
+
+    expect(await bridge.checkOpenFile(file, [build])).toEqual({ ok: true, file });
+    expect(bridge.openSessionFor(file, [build])).toEqual({
+      ok: true,
+      clientId: "ide-build",
+      ide: "vscode",
+    });
+    expect(await bridge.openLocation({ file, line: 3, column: 2 }, [build])).toEqual({
+      ok: true,
+      file,
+      line: 3,
+      column: 2,
+      source: "ide",
+      clientId: "ide-build",
+    });
+    expect(ide.opened).toHaveLength(1);
+
+    // Nothing kept them: the allowed roots, the IDE's permission folders and diagnostics are as they were.
+    expect(bridge.getAllowedWorkspaces()).toEqual([own]);
+    expect(bridge.listClients().map((c) => c.workspaces)).toEqual([[]]);
+    await expect(bridge.getDiagnostics({ workspace: build })).rejects.toThrow(
+      /Refused workspace outside allowed workspace roots/,
+    );
+    expect(await bridge.checkOpenFile(file)).toEqual({
+      ok: false,
+      refused: true,
+      reason: OUTSIDE_ROOTS,
+    });
+    await expect(bridge.openLocation({ file, line: 1 })).rejects.toThrow(OUTSIDE_ROOTS);
+    expect(ide.opened).toHaveLength(1);
+  });
+
+  it("the disk half does no sync filesystem work", async () => {
+    const dir = await tempDir("astra-ide-halves-c1-");
+    const own = join(dir, "her-workspace");
+    const build = join(dir, "build-root");
+    const inOwn = join(own, "a.cpp");
+    const inBuild = join(build, "b.cpp");
+    const link = join(own, "link.cpp");
+    await mkdir(join(own, "sub"), { recursive: true });
+    await writeFiles(inOwn, inBuild);
+    await symlink(inOwn, link);
+    const bridge = new IdeBridgeServer({ port: 0, stateFilePath: null, allowedWorkspaces: [own] });
+
+    // The watch does see the bridge's sync lookups: today's allowed-roots lookup makes them.
+    syncFsWatch.calls = [];
+    syncFsWatch.armed = true;
+    try {
+      bridge.getAllowedWorkspaces();
+    } finally {
+      syncFsWatch.armed = false;
+    }
+    expect(syncFsWatch.calls.length).toBeGreaterThan(0);
+
+    syncFsWatch.calls = [];
+    syncFsWatch.armed = true;
+    let answers: unknown[];
+    try {
+      answers = await Promise.all([
+        bridge.checkOpenFile(inOwn),
+        bridge.checkOpenFile(link),
+        bridge.checkOpenFile(join(own, "missing.cpp")),
+        bridge.checkOpenFile(join(own, "sub")),
+        bridge.checkOpenFile(join(dir, "elsewhere.cpp")),
+        // A missing or relative extra root is passed over, never an error.
+        bridge.checkOpenFile(inBuild, [join(dir, "no-such-root"), "relative/root", build]),
+      ]);
+    } finally {
+      syncFsWatch.armed = false;
+    }
+    expect(syncFsWatch.calls).toEqual([]);
+    expect(answers).toEqual([
+      { ok: true, file: inOwn },
+      { ok: true, file: inOwn },
+      {
+        ok: false,
+        refused: false,
+        reason: `File does not exist inside the approved workspace: "${join(own, "missing.cpp")}".`,
+      },
+      { ok: false, refused: true, reason: "Refused opening a path that is not a regular file." },
+      { ok: false, refused: true, reason: OUTSIDE_ROOTS },
+      { ok: true, file: inBuild },
+    ]);
+  });
+
+  it("clients changed fires on hello and on clean-up", async () => {
+    const dir = await tempDir("astra-ide-halves-clients-");
+    const own = join(dir, "her-workspace");
+    await mkdir(own, { recursive: true });
+    const bridge = await startOwnBridge(dir, own);
+    let heard = 0;
+    bridge.onClientsChanged(() => {
+      throw new Error("a listener that fails breaks nothing");
+    });
+    const unsubscribe = bridge.onClientsChanged(() => {
+      heard += 1;
+    });
+
+    const ide = await connectIde(dir, "ide-changes", [own]);
+    expect(heard).toBe(1);
+    ide.sendJson({ jsonrpc: "2.0", method: "ide/workspacesChanged", params: { workspaces: [] } });
+    await vi.waitFor(() => expect(heard).toBe(2));
+    ide.dispose();
+    await vi.waitFor(() => expect(heard).toBe(3));
+    expect(bridge.listClients()).toEqual([]);
+
+    unsubscribe();
+    await connectIde(dir, "ide-after", [own]);
+    expect(bridge.listClients().map((c) => c.clientId)).toEqual(["ide-after"]);
+    expect(heard).toBe(3);
+  });
+
+  it("a presence-only folder never opens a file", async () => {
+    const dir = await tempDir("astra-ide-halves-presence-");
+    const own = join(dir, "her-workspace");
+    const project = join(dir, "projects", "game");
+    const file = join(project, "src", "main.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(file);
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-game", [project]);
+    // #187 keeps the folder for her presence only; it is in no permission list.
+    expect(bridge.listPresenceClients().map((c) => c.workspaces)).toEqual([[project]]);
+    expect(bridge.listClients().map((c) => c.workspaces)).toEqual([[]]);
+    const rpc = spyOnRpc(bridge);
+
+    const noSession = { ok: false, refused: false, reason: NO_SESSION };
+    expect(bridge.openSessionFor(file)).toEqual(noSession);
+    expect(bridge.openSessionFor(file, [own])).toEqual(noSession);
+    expect(bridge.openSessionFor(file, [join(dir, "projects", "other")])).toEqual(noSession);
+    await expect(bridge.openLocation({ file, line: 1 })).rejects.toThrow(OUTSIDE_ROOTS);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(ide.opened).toEqual([]);
+  });
+
+  it("a build-root file opens in the window that has it open", async () => {
+    const dir = await tempDir("astra-ide-halves-g30-");
+    const own = join(dir, "her-workspace");
+    const projects = join(dir, "projects");
+    const game = join(projects, "game");
+    const file = join(game, "src", "main.cpp");
+    const elsewhere = join(projects, "other", "x.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(file, elsewhere);
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-game", [game]);
+
+    expect(bridge.openSessionFor(file, [game])).toEqual({
+      ok: true,
+      clientId: "ide-game",
+      ide: "vscode",
+    });
+    expect(await bridge.openLocation({ file, line: 12, column: 4 }, [game])).toEqual({
+      ok: true,
+      file,
+      line: 12,
+      column: 4,
+      source: "ide",
+      clientId: "ide-game",
+    });
+    expect(ide.opened).toHaveLength(1);
+
+    // Under the build root, but in no folder the IDE advertises.
+    expect(await bridge.checkOpenFile(elsewhere, [projects])).toEqual({
+      ok: true,
+      file: elsewhere,
+    });
+    expect(bridge.openSessionFor(elsewhere, [projects])).toEqual({
+      ok: false,
+      refused: false,
+      reason: NO_SESSION,
+    });
+    // The same folder, with the build root no longer passed.
+    expect(bridge.openSessionFor(file)).toEqual({ ok: false, refused: false, reason: NO_SESSION });
+    await expect(bridge.openLocation({ file, line: 1 })).rejects.toThrow(OUTSIDE_ROOTS);
+    expect(ide.opened).toHaveLength(1);
+  });
+
+  it("the most specific window wins a build-root file", async () => {
+    const dir = await tempDir("astra-ide-halves-specific-");
+    const own = join(dir, "her-workspace");
+    const home = join(dir, "home");
+    const proj = join(home, "proj");
+    const file = join(proj, "src", "a.cpp");
+    const solo = join(dir, "solo");
+    const soloFile = join(solo, "src", "c.cpp");
+    await mkdir(own, { recursive: true });
+    await mkdir(join(solo, "src", "deep"), { recursive: true });
+    await writeFiles(file, soloFile);
+    const bridge = await startOwnBridge(dir, own);
+    const pick = (target: string, root: string): unknown => bridge.openSessionFor(target, [root]);
+
+    // A broad parent (like $HOME), heard last, loses to the project folder itself.
+    await connectIde(dir, "ide-specific", [proj]);
+    await connectIde(dir, "ide-broad", [home]);
+    setHeard(bridge, {
+      "ide-specific": "2026-12-14T10:00:01.000Z",
+      "ide-broad": "2026-12-14T10:00:09.000Z",
+    });
+    expect(pick(file, proj)).toMatchObject({ ok: true, clientId: "ide-specific" });
+    expect(await bridge.openLocation({ file, line: 1 }, [proj])).toMatchObject({
+      ok: true,
+      clientId: "ide-specific",
+    });
+
+    // The same folder in two windows: the latest heard, then the lower sessionId; never by
+    // who said hello first.
+    await connectIde(dir, "ide-twin", [proj]);
+    setHeard(bridge, {
+      "ide-specific": "2026-12-14T10:00:01.000Z",
+      "ide-twin": "2026-12-14T10:00:02.000Z",
+      "ide-broad": "2026-12-14T10:00:09.000Z",
+    });
+    expect(pick(file, proj)).toMatchObject({ ok: true, clientId: "ide-twin" });
+    setHeard(bridge, {
+      "ide-specific": "2026-12-14T10:00:03.000Z",
+      "ide-twin": "2026-12-14T10:00:02.000Z",
+    });
+    expect(pick(file, proj)).toMatchObject({ ok: true, clientId: "ide-specific" });
+    setHeard(bridge, {
+      "ide-specific": "2026-12-14T10:00:03.000Z",
+      "ide-twin": "2026-12-14T10:00:03.000Z",
+    });
+    const lower =
+      sessionIdOf(bridge, "ide-specific") < sessionIdOf(bridge, "ide-twin")
+        ? "ide-specific"
+        : "ide-twin";
+    expect(pick(file, proj)).toMatchObject({ ok: true, clientId: lower });
+
+    // Today's preference comes first: a window that can open beats a deeper one that cannot.
+    await connectIde(dir, "ide-cannot-open", [join(proj, "src")], ["diagnostics"]);
+    setHeard(bridge, { "ide-cannot-open": "2026-12-14T10:00:09.000Z" });
+    expect(pick(file, proj)).toMatchObject({ ok: true, clientId: lower });
+
+    // A folder inside the file's folder never qualifies, however long its name or recent.
+    await connectIde(dir, "ide-deep", [join(solo, "src", "deep")]);
+    setHeard(bridge, { "ide-deep": "2026-12-14T10:00:10.000Z" });
+    expect(pick(soloFile, solo)).toEqual({ ok: false, refused: false, reason: NO_SESSION });
+  });
+
+  it("a build-root open sends only the file and its place", async () => {
+    const dir = await tempDir("astra-ide-halves-payload-");
+    const own = join(dir, "her-workspace");
+    const game = join(dir, "projects", "game");
+    const file = join(game, "src", "main.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(file);
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-game", [game]);
+    const rpc = spyOnRpc(bridge);
+
+    await bridge.openLocation({ file, line: 7, column: 3, preserveFocus: true, preview: true }, [
+      game,
+    ]);
+    await bridge.openLocation({ file, line: 2 }, [game]);
+    const sent = [
+      { file, line: 7, column: 3, preserveFocus: true, preview: true },
+      { file, line: 2, column: 1, preserveFocus: false, preview: false },
+    ];
+    expect(rpc.mock.calls.map((call) => [call[1], call[2]])).toEqual(
+      sent.map((params) => ["ide/openLocation", params]),
+    );
+    expect(ide.opened).toEqual(sent);
+  });
+
+  it("a link out of a build root does not open", async () => {
+    const dir = await tempDir("astra-ide-halves-link-");
+    const own = join(dir, "her-workspace");
+    const projects = join(dir, "projects");
+    const game = join(projects, "game");
+    const inside = join(game, "src", "main.cpp");
+    const secret = join(dir, "elsewhere", "secret.txt");
+    const sideways = join(projects, "other", "notes.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(inside, secret, sideways);
+    // Both links sit inside the IDE's folder and the build root; neither ends inside the root.
+    await symlink(secret, join(game, "src", "escape.cpp"));
+    await symlink(sideways, join(game, "src", "sideways.cpp"));
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-projects", [projects]);
+    const rpc = spyOnRpc(bridge);
+
+    for (const file of [
+      join(game, "src", "escape.cpp"),
+      join(game, "src", "sideways.cpp"),
+      `${game}/src/../../other/notes.cpp`,
+      `${game}/../../elsewhere/secret.txt`,
+    ]) {
+      expect(await bridge.checkOpenFile(file, [game])).toEqual({
+        ok: false,
+        refused: true,
+        reason: OUTSIDE_ROOTS,
+      });
+      await expect(bridge.openLocation({ file, line: 1 }, [game])).rejects.toThrow(OUTSIDE_ROOTS);
+    }
+    expect(rpc).not.toHaveBeenCalled();
+    expect(ide.opened).toEqual([]);
+    expect(await bridge.openLocation({ file: inside, line: 1 }, [game])).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it("a file outside every root sends nothing", async () => {
+    const dir = await tempDir("astra-ide-halves-outside-");
+    const own = join(dir, "her-workspace");
+    const game = join(dir, "projects", "game");
+    const elsewhere = join(dir, "elsewhere");
+    const file = join(elsewhere, "x.cpp");
+    await mkdir(own, { recursive: true });
+    await mkdir(game, { recursive: true });
+    await writeFiles(file);
+    const bridge = await startOwnBridge(dir, own);
+    // The IDE has the file's folder open; no root holds it.
+    const ide = await connectIde(dir, "ide-elsewhere", [elsewhere, game]);
+    const rpc = spyOnRpc(bridge);
+
+    for (const roots of [[], [game]]) {
+      expect(await bridge.checkOpenFile(file, roots)).toEqual({
+        ok: false,
+        refused: true,
+        reason: OUTSIDE_ROOTS,
+      });
+      await expect(bridge.openLocation({ file, line: 1 }, roots)).rejects.toThrow(OUTSIDE_ROOTS);
+    }
+    expect(rpc).not.toHaveBeenCalled();
+    expect(ide.opened).toEqual([]);
+  });
+
+  it("the IDE's reply must stay in the build root", async () => {
+    const dir = await tempDir("astra-ide-halves-reply-");
+    const own = join(dir, "her-workspace");
+    const projects = join(dir, "projects");
+    const game = join(projects, "game");
+    const asked = join(game, "src", "a.cpp");
+    const inGame = join(game, "b.cpp");
+    const inProjects = join(projects, "other", "z.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(asked, inGame, inProjects);
+    const bridge = await startOwnBridge(dir, own);
+    const ide = await connectIde(dir, "ide-game", [game]);
+    const refusedReply = "Refused IDE response referencing a file outside the approved workspace.";
+
+    // Inside the build root, outside the IDE's folder.
+    ide.replyFile.value = inProjects;
+    await expect(bridge.openLocation({ file: asked, line: 1 }, [projects])).rejects.toThrow(
+      refusedReply,
+    );
+    // Inside the IDE's folder, outside the build root.
+    ide.replyFile.value = inGame;
+    await expect(
+      bridge.openLocation({ file: asked, line: 1 }, [join(game, "src")]),
+    ).rejects.toThrow(refusedReply);
+    // Inside both.
+    expect(await bridge.openLocation({ file: asked, line: 1 }, [game])).toMatchObject({
+      ok: true,
+      file: inGame,
+      clientId: "ide-game",
+    });
+    expect(ide.opened).toHaveLength(3);
+  });
+
+  it("a remote window does not take a build-root file", async () => {
+    const dir = await tempDir("astra-ide-halves-remote-");
+    const own = join(dir, "her-workspace");
+    const mirror = join(dir, "mirror");
+    const proj = join(mirror, "proj");
+    const file = join(proj, "a.cpp");
+    await mkdir(own, { recursive: true });
+    await writeFiles(file);
+    const bridge = await startOwnBridge(dir, own, [
+      { remoteAuthority: "ssh-remote+box", remoteRoot: "/home/dev", localRoot: mirror },
+    ]);
+    const remote = await connectIde(dir, "ide-remote", [
+      "vscode-remote://ssh-remote+box/home/dev/proj",
+    ]);
+    // #187 maps the remote folder to its local copy for her presence.
+    expect(bridge.listPresenceClients().map((c) => c.workspaces)).toEqual([[proj]]);
+    const rpc = spyOnRpc(bridge);
+
+    expect(await bridge.checkOpenFile(file, [proj])).toEqual({ ok: true, file });
+    expect(bridge.openSessionFor(file, [proj])).toEqual({
+      ok: false,
+      refused: false,
+      reason: NO_SESSION,
+    });
+    expect(await bridge.openLocation({ file, line: 1 }, [proj])).toEqual({
+      ok: false,
+      source: "none",
+      reason: NO_SESSION,
+    });
+    expect(rpc).not.toHaveBeenCalled();
+    expect(remote.opened).toEqual([]);
+
+    // The same folder named as a local path does take it.
+    await connectIde(dir, "ide-local", [proj]);
+    expect(bridge.openSessionFor(file, [proj])).toEqual({
+      ok: true,
+      clientId: "ide-local",
+      ide: "vscode",
+    });
   });
 });
