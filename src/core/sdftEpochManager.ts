@@ -1614,6 +1614,9 @@ export class SdftEpochManager {
         const parsed = JSON.parse(rawRegistry) as SdftRegistryState;
         if (parsed && parsed.version === 1 && Array.isArray(parsed.epochs)) {
           this.state = parsed;
+        } else {
+          // A registry she cannot read as hers starts empty; the next write keeps it aside.
+          this.registryDoc.keepAsideOnNextWrite();
         }
       }
       this.loaded = true;
