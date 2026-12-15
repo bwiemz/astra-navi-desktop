@@ -151,6 +151,20 @@ describe("ide_context notes its errors", () => {
     expect(items?.[0]?.file).not.toContain(repo);
   });
 
+  it("the card's file is cleaned like the model's; the open path stays the real file", async () => {
+    const repo = await tempRoot();
+    const rig = hostRig(repo);
+    const raw = join(repo, "src", "a‮​.ts");
+    const tool = createDirectHandTools(rig.host, {
+      ide: { ideBridge: fakeBridge(repo, [diag(raw, "error", "boom")]) as never, workspace: repo },
+    })[DIRECT_HAND_TOOLS.ideContext];
+    if (!tool) throw new Error("ide_context is not registered");
+    await tool.handler({ include_git: false });
+    const [item] = rig.noted.flat();
+    expect(item?.file).toBe(join("src", "a.ts").replaceAll("\\", "/"));
+    expect(item?.openPath).toBe(raw);
+  });
+
   it("makes no item from an excluded or sensitive file, nor past the cut the model saw", async () => {
     const repo = await tempRoot();
     const rig = hostRig(repo);

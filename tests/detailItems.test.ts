@@ -68,6 +68,36 @@ describe("detail items", () => {
     expect(item.text.length).toBeLessThanOrEqual(500);
   });
 
+  // BiDi and zero-width characters from a log, an IDE or a plugin would spoof the name on the card.
+  const SPOOF = "\u202E\u200B";
+
+  it("an Unreal error's shown file is cleaned; its open path stays raw", () => {
+    const raw = `C:\\Proj\\Source\\In${SPOOF}v.cpp`;
+    const item = detailFromUnrealError(
+      unrealError({ file: raw, relativeFile: `Source/In${SPOOF}v.cpp\r\n\t` }),
+    );
+    expect(item.file).toBe("Source/Inv.cpp");
+    expect(item.openPath).toBe(raw);
+    const named = detailFromUnrealError(unrealError({ file: raw, relativeFile: undefined }));
+    expect(named.file).toBe("Inv.cpp");
+    expect(named.openPath).toBe(raw);
+  });
+
+  it("an IDE error's shown file is cleaned; its open path stays raw", () => {
+    const raw = `/home/u/proj/src/a${SPOOF}.ts`;
+    const item = detailFromDiagnostic(diag({ file: raw }), ["/home/u/proj"]);
+    expect(item?.file).toBe("src/a.ts");
+    expect(item?.openPath).toBe(raw);
+    expect(detailFromDiagnostic(diag({ file: `src/a${SPOOF}\t.ts` }))?.file).toBe("src/a.ts");
+  });
+
+  it("a test failure's shown file is cleaned; its open path stays raw", () => {
+    const raw = `/p/a${SPOOF}.test.ts`;
+    const item = detailFromTestFailure({ name: "t", file: raw, line: 2, message: "m" });
+    expect(item.file).toBe("a.test.ts");
+    expect(item.openPath).toBe(raw);
+  });
+
   it("only IDE errors make items", () => {
     expect(detailFromDiagnostic(diag({ severity: "warning" }))).toBeNull();
     expect(detailFromDiagnostic(diag({ severity: "info" }))).toBeNull();

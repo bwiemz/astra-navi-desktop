@@ -6,10 +6,20 @@ import { withoutSecrets } from "./secrets.ts";
 import type { UnrealBuildError } from "./unrealBuildWatch.ts";
 
 const TEXT_CAP = 500;
+const FILE_CAP = 260;
 const MAX_ITEMS = 5;
 
 function clean(text: string): string {
   return sanitizeVisualText(withoutSecrets(text), TEXT_CAP);
+}
+
+/**
+ * The name the card shows and the voice reads: a log, an IDE or a plugin can put BiDi or
+ * zero-width characters in it to spoof another file. Only the shown name is cleaned; the open
+ * path stays the real file, and the jump's own check refuses control characters in it.
+ */
+function cleanFile(file: string): string {
+  return sanitizeVisualText(withoutSecrets(file), FILE_CAP).replace(/[\r\n\t]/g, "");
 }
 
 const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
@@ -39,7 +49,7 @@ function shownFile(file: string, roots: readonly string[] | undefined): string {
 
 /** The error as the build named it. The shown file follows the build watch's own rule. */
 export function detailFromUnrealError(e: UnrealBuildError, root?: string): DetailItem {
-  const file = e.file === "" ? undefined : (e.relativeFile ?? win32.basename(e.file));
+  const file = e.file === "" ? undefined : cleanFile(e.relativeFile ?? win32.basename(e.file));
   return {
     source: "build",
     ...(file ? { file } : {}),
@@ -60,7 +70,7 @@ export function detailFromDiagnostic(
   if (d.severity !== "error") return null;
   return {
     source: "diagnostics",
-    ...(d.file !== "" ? { file: shownFile(d.file, roots) } : {}),
+    ...(d.file !== "" ? { file: cleanFile(shownFile(d.file, roots)) } : {}),
     ...(isAbsolutePath(d.file) ? { openPath: d.file } : {}),
     line: d.line,
     column: d.column,
@@ -73,7 +83,7 @@ export function detailFromDiagnostic(
 export function detailFromTestFailure(f: IdeTestFailure, roots?: readonly string[]): DetailItem {
   return {
     source: "tests",
-    ...(f.file ? { file: shownFile(f.file, roots) } : {}),
+    ...(f.file ? { file: cleanFile(shownFile(f.file, roots)) } : {}),
     ...(f.file && isAbsolutePath(f.file) ? { openPath: f.file } : {}),
     ...(f.file && f.line !== undefined ? { line: f.line } : {}),
     text: clean(`${f.name}: ${f.message}`),
