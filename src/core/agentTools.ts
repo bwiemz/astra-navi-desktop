@@ -114,7 +114,7 @@ import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
-import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
+import { BUDGET_DECLINE_RESULT, cutWhole, oneLine, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
@@ -491,7 +491,8 @@ function describeCorrection(
     }
     case "refused": {
       const why = {
-        unknown: "there is no note with that id",
+        // A note the id names is here but not current: an id that names none is saved anew (G36).
+        unknown: "that note was set aside or is waiting for review",
         unrelated: "that note is about something else; check the id",
         same: "that note already says this",
         owner_rule: `that is one of ${address}'s rules; only ${address} can change it`,
@@ -531,8 +532,7 @@ function storedNoteId(host: ToolHost, id: string): string | undefined {
 
 /** A `replaces` value she made up, as it is put back to her: one line, never long. */
 function shownId(id: string): string {
-  const line = id.replace(/\s+/g, " ").replace(/"/g, "'");
-  return line.length > 40 ? `${line.slice(0, 40)}…` : line;
+  return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
 }
 
 /** A trusted, active note of the same kind that says nearly what this one does, if any. */
@@ -1783,7 +1783,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           const saved =
             unknown === undefined
               ? plain
-              : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}", so this is a new note.`;
+              : `${plain} Nothing was replaced: no note has the id "${shownId(unknown)}"${merged ? "." : ", so this is a new note."}`;
           if (!near || near.id === memory.id) return saved;
           return `${saved} A similar note is already there: ${formatMemory(near)}. If this corrects it, call remember again with replaces: "${near.id}".`;
         },

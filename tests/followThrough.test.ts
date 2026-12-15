@@ -201,7 +201,9 @@ describe("words with nothing behind them, when her own second look would let the
         });
         prompt.say("[[happy]] Saved it, Captain.");
       } else {
-        prompt.say("[[worried]] AI-chan could not change that note, Captain: no note has that id.");
+        prompt.say(
+          "[[worried]] AI-chan could not change that note, Captain: it is about something else.",
+        );
       }
     };
     brain.send("Remember that my sister is called Dana.");
