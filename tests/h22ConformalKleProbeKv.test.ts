@@ -806,7 +806,7 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     expect(strictBrain.getLastConformalDecision()?.action).toBe("admit");
     expect(strictBrain.getLastHiddenStateProbeEval()?.mode).toBe("stock_fallback");
 
-    // High-entropy uncertain turn -> calibrated abstention + caution event!
+    // High-entropy uncertain turn -> calibrated abstention + caution event with ZERO pre-abstention leaks!
     events.length = 0;
     nextLogprobs = makeUncertainLogprobs();
     nextReply = "The Mars rover license plate is XZ-991.";
@@ -816,7 +816,209 @@ describe("H2.2 KV Compression (TurboQuant tq3_0 / Expected Attention) & EAGLE-3 
     expect(strictBrain.getLastConformalDecision()?.action).toBe("abstain");
     expect(strictBrain.getLastConformalDecision()?.guardedReply).toContain(CONFIDENCE_ABSTAIN_MARKER);
     expect(events.some((e) => e.type === "caution")).toBe(true);
+    for (const ev of events) {
+      expect(JSON.stringify(ev).toLowerCase()).not.toContain("xz-991");
+      expect(JSON.stringify(ev).toLowerCase()).not.toContain("license plate");
+    }
     await strictBrain.dispose();
+  });
+
+  it("buffers ALL tokens, moods, and TTS speech under Strict Verified Mode until conformal verification completes — emitting ZERO rejected XZ-991 tokens before abstention", async () => {
+    const dir = await makeTempDir("astra-p0-1-pre-emission-");
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    await config.update({
+      brain: "standard",
+      strictVerifiedMode: {
+        ...config.value.strictVerifiedMode,
+        enabled: true,
+        conformalAlpha: 0.1,
+      },
+    });
+    const memory = new MemoryStore(join(dir, "memory.json"));
+    await memory.load();
+
+    const calPath = join(dir, "conformal-calibration.json");
+    const calStore = new ConformalCalibrationStore({ filePath: calPath });
+    calStore.setProfile({
+      schemaVersion: 1,
+      modelTier: "9B",
+      alpha: 0.1,
+      threshold: 0.45,
+      sampleCount: 20,
+      correctSampleCount: 15,
+      errorSampleCount: 5,
+      empiricalErrorRateOnAdmitted: 0,
+      empiricalAbstentionRate: 0.25,
+      calibratedAt: "2026-12-14T00:00:00.000Z",
+    });
+    await calStore.save();
+
+    const emittedEvents: BrainEvent[] = [];
+    const onTokenChunks: string[] = [];
+    const onSpeakChunks: string[] = [];
+    const traceReplies: string[] = [];
+    let streamedBeforePromptResolved = 0;
+    let promptChunks: string[] = [];
+    let promptLogprobs: TokenLogprobEntry[] = [];
+
+    const savedHistory: unknown[] = [];
+    const mockEngine = {
+      getHistory: () => [...savedHistory],
+      setHistory: (items: unknown[]) => {
+        savedHistory.length = 0;
+        savedHistory.push(...items);
+      },
+      renew: () => undefined,
+      modelChoice: () => "auto",
+      modelLabel: () => "mock-local",
+      isLoaded: () => true,
+      load: async () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      countTokens: () => 16,
+      brainInfo: async () => ({ label: "mock-local" }),
+      routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+      meter: () => ({
+        held: 16,
+        used: 16,
+        budget: 8192,
+        kind: "local",
+        provider: "local-llama",
+        offline: null,
+      }),
+      sideQuestion: async () => "Totally unrelated conflicting guess about Neptune.",
+      session: async () => ({
+        prompt: async (
+          _text: string,
+          opts: {
+            logprobs?: boolean;
+            onStepTelemetry?: (t: ManagedLlamaStepTelemetry) => void;
+            onTextChunk?: (c: string) => void;
+          },
+        ) => {
+          streamedBeforePromptResolved = 0;
+          const beforeCount = onTokenChunks.length;
+          for (const chunk of promptChunks) {
+            opts.onTextChunk?.(chunk);
+          }
+          streamedBeforePromptResolved = onTokenChunks.length - beforeCount;
+          opts.onStepTelemetry?.({
+            step: 0,
+            estimatedInputTokens: 64,
+            contextSize: 16_384,
+            contextTrimmed: false,
+            droppedTurns: 0,
+            ...(opts.logprobs === true ? { logprobs: promptLogprobs } : {}),
+          });
+          const joined = promptChunks.join("");
+          savedHistory.push({ type: "model", response: [joined] });
+          return joined;
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      anchor: async () => undefined,
+      wordBias: () => null,
+      refresh: () => undefined,
+      restingNow: () => undefined,
+      hooks: () => null,
+    } as unknown as LocalEngine;
+
+    const envFacts: EnvironmentFacts = {
+      userName: "tester",
+      home: dir,
+      workspace: dir,
+      osName: "Linux",
+      desktop: "none",
+      commands: new Set(),
+    };
+
+    const brain = new Brain({
+      config,
+      memory,
+      environment: envFacts,
+      engine: mockEngine,
+      historyFile: join(dir, "conv.json"),
+      onTrace: (trace) => traceReplies.push(trace.reply),
+      emit: (ev) => {
+        emittedEvents.push(ev);
+        if (ev.type === "text") {
+          onTokenChunks.push(ev.delta);
+          onSpeakChunks.push(ev.delta);
+        }
+      },
+    });
+
+    try {
+      // 1. Strict Verified Mode ON + uncertain "XZ-991" reply -> ZERO leaked tokens/speech/moods!
+      promptChunks = ["[[smug]] ", "The Mars ", "rover ", "license plate ", "is ", "XZ-991."];
+      promptLogprobs = makeUncertainLogprobs();
+      brain.send("What is the Mars rover license plate?");
+      await brain.whenIdle();
+
+      const decision = brain.getLastConformalDecision();
+      expect(decision?.shouldAbstain).toBe(true);
+      expect(decision?.action).toBe("abstain");
+      expect(decision?.combinedUncertainty ?? 0).toBeGreaterThan(0.45);
+      // Nothing was emitted to UI or TTS while generation was running
+      expect(streamedBeforePromptResolved).toBe(0);
+      // Final emitted reply IS the safe abstention text
+      const finalEmitted = onTokenChunks.join("");
+      expect(finalEmitted).toContain(CONFIDENCE_ABSTAIN_MARKER);
+      expect(onSpeakChunks.join("")).toContain(CONFIDENCE_ABSTAIN_MARKER);
+      // ZERO emitted onToken / onSpeak / BrainEvent / TurnTrace contains "XZ-991" or "license plate"
+      for (const chunk of onTokenChunks) {
+        expect(chunk.toLowerCase()).not.toContain("xz-991");
+        expect(chunk.toLowerCase()).not.toContain("license plate");
+      }
+      for (const spoken of onSpeakChunks) {
+        expect(spoken.toLowerCase()).not.toContain("xz-991");
+        expect(spoken.toLowerCase()).not.toContain("license plate");
+      }
+      for (const ev of emittedEvents) {
+        expect(JSON.stringify(ev).toLowerCase()).not.toContain("xz-991");
+        expect(JSON.stringify(ev).toLowerCase()).not.toContain("license plate");
+      }
+      expect(emittedEvents.some((e) => e.type === "mood" && e.mood === "smug")).toBe(false);
+      expect(traceReplies[0]?.toLowerCase() ?? "").not.toContain("xz-991");
+      expect(traceReplies[0]?.toLowerCase() ?? "").not.toContain("license plate");
+      // Persisted engine conversation history MUST also be scrubbed of rejected XZ-991 text!
+      expect(JSON.stringify(savedHistory).toLowerCase()).not.toContain("xz-991");
+      expect(JSON.stringify(savedHistory).toLowerCase()).not.toContain("license plate");
+      expect(JSON.stringify(savedHistory)).toContain(CONFIDENCE_ABSTAIN_MARKER);
+
+      // 2. Normal (non-Strict-Verified) banter turn still streams immediately during generation!
+      await config.update({
+        strictVerifiedMode: {
+          ...config.value.strictVerifiedMode,
+          enabled: false,
+        },
+      });
+      emittedEvents.length = 0;
+      onTokenChunks.length = 0;
+      onSpeakChunks.length = 0;
+      promptChunks = ["[[happy]] Good ", "morning, ", "Captain!"];
+      promptLogprobs = makeConfidentLogprobs();
+      brain.send("Good morning!");
+      await brain.whenIdle();
+      expect(streamedBeforePromptResolved).toBeGreaterThanOrEqual(2);
+      expect(onTokenChunks.join("")).toBe("Good morning, Captain!");
+
+      // 3. ConformalCalibrationStore.reloadIfChanged() picks up out-of-band calibration updates.
+      const diskStore = new ConformalCalibrationStore({ filePath: calPath });
+      await diskStore.load();
+      expect(diskStore.getProfile("9B").threshold).toBe(0.45);
+      calStore.setProfile({
+        ...calStore.getProfile("9B"),
+        threshold: 0.22,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await calStore.save();
+      expect(await diskStore.reloadIfChanged()).toBe(true);
+      expect(diskStore.getProfile("9B").threshold).toBe(0.22);
+    } finally {
+      await brain.dispose();
+    }
   });
 
   it("maps canonical BRAIN_MODELS IDs and GGUF filenames to calibrated ConformalModelTier", () => {

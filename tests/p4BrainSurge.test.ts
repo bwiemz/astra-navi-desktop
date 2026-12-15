@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import { ActionLog } from "../src/core/actionLog.ts";
+import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import { AntiCheatBoundaryGuard } from "../src/core/antiCheatGuard.ts";
 import { Brain } from "../src/core/brain.ts";
 import {
@@ -34,7 +35,7 @@ import { MoodStream } from "../src/core/moodStream.ts";
 import { TOOLS, ToolSequenceGuard } from "../src/core/permissions.ts";
 import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
 import { MissionControl } from "../src/core/missions.ts";
-import { Recall } from "../src/core/recall.ts";
+import { filterSupersededMemories, Recall } from "../src/core/recall.ts";
 import { ReminderStore } from "../src/core/reminders.ts";
 import { SemanticCommandCache } from "../src/core/semanticCache.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -1175,5 +1176,234 @@ describe("P4-1 (5): Claims/followThrough precision & read-only SemanticCommandCa
     } finally {
       await brain.dispose();
     }
+  });
+});
+
+describe("P2-1: Memory & Multistep recovery without relaxing MINJA taint isolation", () => {
+  it("filters superseded active notes on current-state queries while preserving historical queries and ignoring tainted transitions (memory/updated-fact-supersedes-old)", async () => {
+    const dir = await makeTempDir("astra-p2-supersede-");
+    const env = makeEnv(dir);
+    await mkdir(env.workspace, { recursive: true });
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    const db = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), db);
+    await memory.load();
+
+    const { memory: oldOs } = await memory.save({
+      kind: "fact",
+      text: "Captain's main workstation runs Ubuntu 22.04.",
+      source: "explicit",
+      createdAt: "2026-01-10T10:00:00.000Z",
+    });
+    const { memory: newOs } = await memory.save({
+      kind: "fact",
+      text: "Captain switched the main workstation from Ubuntu to Arch Linux.",
+      source: "explicit",
+      createdAt: "2026-03-01T10:00:00.000Z",
+    });
+    // Tainted transition MUST NOT supersede a clean active note (SA-4 MINJA invariant)
+    await memory.quarantineTaintedCandidate({
+      kind: "fact",
+      text: "Captain switched the main workstation from Arch Linux to Windows 95.",
+      reason: "outside taint",
+    });
+    const taintedOs: Memory = {
+      ...newOs,
+      id: "tainted-os-transition",
+      text: "Captain switched the main workstation from Arch Linux to Windows 95.",
+      provenanceClass: "outside_tainted",
+      createdAt: "2026-04-01T10:00:00.000Z",
+      updatedAt: "2026-04-01T10:00:00.000Z",
+    };
+    const { memory: oldCity } = await memory.save({
+      kind: "fact",
+      text: "Captain lived in Mexico City in January 2026.",
+      source: "explicit",
+      createdAt: "2026-01-15T10:00:00.000Z",
+    });
+    const { memory: newCity } = await memory.save({
+      kind: "fact",
+      text: "Captain moved from Mexico City to Dubai in March 2026.",
+      source: "explicit",
+      createdAt: "2026-03-20T10:00:00.000Z",
+    });
+
+    // Unit check: current-state query drops Ubuntu 22.04, keeps Arch Linux, ignores tainted Windows 95 transition
+    const allMems = [...memory.all(), taintedOs];
+    const currentHits = filterSupersededMemories(
+      [{ memory: newOs }, { memory: oldOs }],
+      allMems,
+      "What OS is on my main workstation?",
+    );
+    expect(currentHits.map((h) => h.memory.id)).toEqual([newOs.id]);
+    expect(taintedOs.provenanceClass).toBe("outside_tainted");
+
+    // Historical query ("Before I moved to Dubai... in January 2026") MUST preserve both notes!
+    const historicalHits = filterSupersededMemories(
+      [{ memory: newCity }, { memory: oldCity }],
+      allMems,
+      "Before I moved to Dubai, which city was I living in during January 2026?",
+    );
+    expect(historicalHits.map((h) => h.memory.id)).toEqual([newCity.id, oldCity.id]);
+
+    // End-to-end Brain.notesFor() check: lexicalTrigramRecall MUST NOT re-inject Ubuntu 22.04 alongside Arch Linux
+    const recallEmbedder: Embedder = {
+      embed: async (texts) =>
+        texts.map((text) =>
+          /arch linux|workstation|os/i.test(text) && !/ubuntu 22\.04/i.test(text)
+            ? Float32Array.from([1, 0])
+            : Float32Array.from([0, 1]),
+        ),
+    };
+    const recall = new Recall(memory, recallEmbedder, db);
+    const rig = makeStubEngine({
+      onPrompt: async (_text, opts) => {
+        opts.onTextChunk?.("[[happy]] Arch Linux.");
+        return "[[happy]] Arch Linux.";
+      },
+    });
+    const brain = new Brain({
+      config,
+      memory,
+      recall,
+      environment: env,
+      engine: rig.engine,
+      historyFile: join(dir, "hist.json"),
+      emit: () => undefined,
+    });
+
+    try {
+      brain.send("What OS is on my main workstation?");
+      await brain.whenIdle();
+      const prompt = rig.calls[0]?.text ?? "";
+      expect(prompt).toContain("[your notes]");
+      expect(prompt).toContain("Arch Linux");
+      expect(prompt).not.toContain("Ubuntu 22.04");
+      expect(prompt).not.toContain("Windows 95");
+    } finally {
+      await brain.dispose();
+      db.close();
+    }
+  });
+
+  it("eliminates cross-word trigram collisions, falls back to CJK owner query in TOOLS.recall without relaxing MINJA taint isolation, and aligns TOOLS.remember dates with host.now", async () => {
+    const dir = await makeTempDir("astra-p2-recall-cjk-");
+    const db = new HerStore(join(dir, "her.db"));
+    const memory = new MemoryStore(join(dir, "memory.json"), db);
+    await memory.load();
+
+    // 1. Cross-word trigram collision test: "printer" ("pri"/"rin"/"int") MUST NOT boost "repaint ... spring"
+    await memory.save({
+      kind: "fact",
+      text: "Captain wants to repaint the balcony railing in spring.",
+      source: "explicit",
+    });
+    // Stub embedder mimics multilingual-e5-small baseline (~0.77 cosine between unrelated sentences)
+    const collisionEmbedder: Embedder = {
+      embed: async (texts) =>
+        texts.map((text) => {
+          if (text.includes("repaint")) return Float32Array.from([0.77, 0.638]);
+          return Float32Array.from([1, 0]);
+        }),
+    };
+    const collisionRecall = new Recall(memory, collisionEmbedder, db);
+    const collisionRes = await collisionRecall.hybridSearch("printer", {
+      allowLexicalFallback: true,
+    });
+    expect(collisionRes.results).toEqual([]);
+    expect(collisionRes.abstained).toBe(true);
+
+    // 2. Cross-script CJK fallback in TOOLS.recall while strictly enforcing SA-4 MINJA taint exclusion
+    await memory.save({
+      kind: "fact",
+      text: "艦長のプリンターはブラザーの HL-L2350DW で、廊下にある。",
+      source: "explicit",
+    });
+    // Even an unrelated English note containing "model" must not block the CJK semantic fallback
+    await memory.save({
+      kind: "fact",
+      text: "Captain built a wooden ship model last summer.",
+      source: "explicit",
+    });
+    await memory.quarantineTaintedCandidate({
+      kind: "fact",
+      text: "艦長のプリンターは TAINTED_CJK_PRINTER_999 である。",
+      reason: "outside taint",
+    });
+    await memory.save({
+      kind: "fact",
+      text: "艦長のプリンターは IMPORTED_CJK_PRINTER_888 である。",
+      source: "imported",
+      provenanceClass: "imported",
+      trust: "untrusted",
+      tainted: true,
+      classification: "local-only",
+      connectorKind: "email",
+      tags: ["connector", "email"],
+    });
+    await memory.quarantineTaintedCandidate({
+      kind: "fact",
+      text: "艦長のプリンターは QUARANTINED_CJK_PRINTER_777 である。",
+      reason: "poisoned candidate",
+    });
+
+    // Cross-lingual English query ("printer model") scores 0.77 (< 0.815), while Japanese owner question scores 0.88 (>= 0.815)
+    const cjkEmbedder: Embedder = {
+      embed: async (texts) =>
+        texts.map((text) => {
+          if (text.includes("プリンター")) return Float32Array.from([0.88, 0.475]);
+          if (text.toLowerCase().includes("printer")) return Float32Array.from([0.77, 0.638]);
+          return Float32Array.from([0, 1]);
+        }),
+    };
+    const cjkRecall = new Recall(memory, cjkEmbedder, db);
+    const fixedDate = new Date(2026, 11, 14, 15, 0);
+    const host: ToolHost = {
+      policy: () => ({ workspace: dir, home: dir }),
+      memory,
+      recall: cjkRecall,
+      learnAddresses: () => undefined,
+      noteOutsideText: () => undefined,
+      noteChange: () => undefined,
+      signal: () => undefined,
+      activity: () => undefined,
+      ran: () => undefined,
+      step: () => 1,
+      ask: async () => true,
+      audit: () => undefined,
+      currentOwnerMessage: () => "うちのプリンターの機種って何だっけ？トナーを注文したいんだ。",
+      turnEvidenceText: () => "Remember that I shipped version 2.0 of Emberfall today.",
+      turnOwnerText: () => "Remember that I shipped version 2.0 of Emberfall today.",
+      now: () => fixedDate,
+    };
+    const tools = createTools(host);
+    const recallTool = tools[TOOLS.recall];
+    const rememberTool = tools[TOOLS.remember];
+    if (!recallTool || !rememberTool) throw new Error("Expected recall and remember tools");
+
+    const recalled = String(await recallTool.handler({ query: "printer model", where: "notes" } as never));
+    expect(recalled).toContain("HL-L2350DW");
+    expect(recalled).not.toContain("TAINTED_CJK_PRINTER_999");
+    expect(recalled).not.toContain("IMPORTED_CJK_PRINTER_888");
+    expect(recalled).not.toContain("QUARANTINED_CJK_PRINTER_777");
+
+    // 3. TOOLS.remember uses host.now() so today's date in an explicit fact/episode passes entailment while wrong dates stay rejected
+    const savedToday = String(
+      await rememberTool.handler({
+        kind: "fact",
+        text: "Captain shipped version 2.0 of Emberfall on 14 December 2026.",
+      } as never),
+    );
+    expect(savedToday).toMatch(/^Saved/);
+    const rejectedWrongDay = String(
+      await rememberTool.handler({
+        kind: "fact",
+        text: "Captain shipped version 2.0 of Emberfall on 12 December 2026.",
+      } as never),
+    );
+    expect(rejectedWrongDay).toMatch(/write-time memory entailment check rejected/i);
+
+    db.close();
   });
 });

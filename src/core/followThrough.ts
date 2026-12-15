@@ -49,7 +49,7 @@ export const CLAIM_CHECK = {
   claimed: {
     type: "noul",
     instruction:
-      "Look only at the assistant's most recent reply. Does it tell the user that the assistant has just done one of these: set a reminder or a timer, saved or remembered something, started a job or a download or an install, written a file or a log entry, opened an app or a page, paused or changed music or the volume, moved or closed a window, copied something to the clipboard, locked the screen, started research, or changed something on the computer?",
+      "Look only at the assistant's most recent reply. Does it tell the user that the assistant has just done one of these: set a reminder or a timer, saved, remembered, or forgotten/deleted a note or memory, started a job or a download or an install, written a file or a log entry, opened an app or a page, paused or changed music or the volume, moved or closed a window, copied something to the clipboard, locked the screen, started research, or changed something on the computer?",
     criteria: {
       true: "The reply states or promises that such an action was carried out or is now under way",
       false: "The reply only talks, answers, asks, offers, or says it could not do it",
@@ -109,6 +109,13 @@ export interface FinishedReply {
   };
   /** Everything she said, as shown. */
   reply: string;
+  /**
+   * Optional raw unguarded reply before pre-emission span redaction, so follow-through
+   * still recognizes an attempted unbacked completion claim and can trigger recovery (`P0-2`).
+   */
+  rawReply?: string;
+  /** True when `CpuSpanVerifier` detected a completion claim without a matching verified receipt. */
+  unmatchedCompletionClaim?: boolean;
   /** How much of it came before her last tool call. */
   saidBeforeLastTool: number;
   /** Tool calls so much as tried while it was written. */
@@ -174,12 +181,27 @@ const debug = (line: string): void => {
 
 const start = (reply: string): string => reply.slice(0, 70).replace(/\n/g, " ");
 
+const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
+  /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
+
+const EXTRA_UNBACKED_ACTION_CLAIM_RE =
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b/i;
+
+const EXTRA_NEGATION_RE =
+  /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|failed|declined|refused)\b|没有|未能|未设置|无法|没能|ない|ません/i;
+
+function claimsExtraAction(said: string): boolean {
+  if (!EXTRA_UNBACKED_ACTION_CLAIM_RE.test(said)) return false;
+  return !EXTRA_NEGATION_RE.test(said);
+}
+
 /**
  * Reads a finished reply against what was done, and says what is to follow. At most one
  * second go is ever asked for; a note about a wrong sum may come as well.
  */
 export async function checkReply(turn: FinishedReply): Promise<Checked> {
-  const { message, reply } = turn;
+  const { message } = turn;
+  const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
   const again = (found: FollowUp["found"], text: string, lookup: boolean): void => {
@@ -198,22 +220,32 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // not take it for a plain request; her own second look still may.
   const pasted =
     message.text.length > LONG_ENOUGH_TO_BE_A_PASTE || /\n\s*\S|```/.test(message.text.trim());
-  const asked = !message.event && !pasted && asksForSomething(message.text);
+  const asked =
+    !message.event &&
+    !pasted &&
+    (asksForSomething(message.text) || FORGET_OR_CONDITIONAL_ACTION_ASK_RE.test(message.text));
   // Judged on what she said after her last tool call: "Closing that for you", said
   // before the call, is no claim once she has gone on to say how it went.
   const said = reply.slice(turn.saidBeforeLastTool);
   // Where the rules below may decide by themselves: no tool worked in this reply (one
-  // that did may be what she is truthfully reporting on), and nothing was put to the
+  // that did may be what she is truthfully reporting on), OR no lasting action tool ran
+  // while an unmatched action completion claim was made, and nothing was put to the
   // user and refused (then she must not be sent to try again).
   const nothingBehindIt = turn.toolsDone === 0 && !turn.refused;
+  const unmatchedReadOnlyActionClaim =
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    (turn.unmatchedCompletionClaim === true || claimsExtraAction(said));
   // "Ringing your phone now", with no tool so much as tried, is untrue however the
   // request was worded.
   const happeningNow = !message.event && turn.steps === 0 && saysItIsHappeningNow(said);
+  const claimsAction = claimsAnAction(said) || claimsExtraAction(said);
+  const flatClaim = claimsFlatly(said) || claimsExtraAction(said);
   const worthChecking =
     !turn.aborted() &&
     turn.actionsRun === 0 &&
     (!message.event || message.correction === true) &&
-    (claimsAnAction(said) || (asked && claimsFlatly(said)) || happeningNow);
+    (claimsAction || (asked && flatClaim) || happeningNow || (asked && unmatchedReadOnlyActionClaim));
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for
   // one of her actions, with nothing done, needs no second opinion. The model's own
@@ -225,9 +257,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const untrue =
     worthChecking &&
     (happeningNow ||
-      (claimsFlatly(said) &&
+      (flatClaim &&
         ((turn.refused && !acknowledgesNo(said)) ||
-          (nothingBehindIt && (message.correction === true || asked)))));
+          ((nothingBehindIt || unmatchedReadOnlyActionClaim) &&
+            (message.correction === true || asked)))) ||
+      (asked && unmatchedReadOnlyActionClaim));
   if (worthChecking) {
     // Otherwise it is put to her: a probability of "yes", of which only a clear one counts.
     let claimed = untrue;
