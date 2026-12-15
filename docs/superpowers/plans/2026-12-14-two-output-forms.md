@@ -581,12 +581,20 @@ onClientsChanged(listener: () => void): () => void;
     calls neither.
   - `"clients changed fires on hello and on clean-up"`.
   - (re-check) `"a presence-only folder never opens a file"`: a client whose hello advertises a folder outside her
-    workspace, kept only in #187's presence list (`listPresenceClients`) → `openSessionFor` for a file in that folder
-    gives `ok: false`, and `openLocation` refuses as before.
+    workspace, kept only in #187's presence list (`listPresenceClients`) → `openSessionFor` for a file in that folder,
+    with no extra root covering it, gives `ok: false`, and `openLocation` refuses as before.
+  - (G30) `"a build-root file opens in the window that has it open"`: the same client, and an extra root covering that
+    folder → `openSessionFor` gives that client. A file under the extra root but in no folder the client advertises →
+    `ok: false`. The same folder with the extra root no longer passed → `ok: false`.
 - [ ] **Step 2: Run** `npx vitest run tests/ideBridge.test.ts`. Expected: the new cases FAIL.
 - [ ] **Step 3: Implement.** Write an async twin of `resolveCanonicalPathSync` for the file half. `openLocation` runs the
-      two halves, then its RPC and response check, unchanged. (re-check) The session half reads the session's permission
-      workspaces only, never #187's presence-only folders. #187's lines sit nearby: merge beside them.
+      two halves, then its RPC and response check, unchanged. (re-check, then G30) The session half qualifies a session
+      as today: the file is inside one of its permission workspaces (`session.workspaces`, kept inside the allowed roots).
+      Only for a file under one of the `extraRoots` (approved build roots) may it also qualify a session whose
+      `presenceWorkspaces` (#187's list) holds a folder containing the file. Keep that rule in one small named predicate,
+      so the group's G30 answer changes one place. Reword #187's "It grants nothing" doc line to "It grants nothing by
+      itself: for a file already under an approved build root, it says which IDE window has it open." #187's lines sit
+      nearby: merge beside them.
 - [ ] **Step 4: Run** the file and `tests/ideBridge*.test.ts`. Expected: PASS.
 - [ ] **Step 5: Commit** `refactor(ide-bridge): one check in two halves, so "can open" matches "open"`.
 
