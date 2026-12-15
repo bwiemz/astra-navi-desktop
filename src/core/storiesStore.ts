@@ -253,8 +253,12 @@ function cleanFile(file: string): string {
  */
 const ABSOLUTE_PATH_TOKEN =
   /(?<![\w/\\:.~-])(?:(?:[A-Za-z]:[\\/]|\\\\)[^\s'"`]*(?: [^\s'"`\\/]*[\\/][^\s'"`]*)*|\/[^\s'"`]*(?: [^\s'"`/]*\/[^\s'"`]*)*)/g;
-/** A span in quotes ('…', "…" or `…`), on one line. */
-const QUOTED_SPAN = /'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`/g;
+/**
+ * A span in quotes ('…', "…" or `…`), on one line. A quote right after a letter or digit never
+ * opens one: the apostrophe in "can't" would otherwise pair with the quote that opens a real path
+ * further on, and that path would be cut only up to its first space.
+ */
+const QUOTED_SPAN = /(?<!\w)(?:'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`)/g;
 /** The start of an absolute path: a drive, a UNC share, or `/`. */
 const STARTS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
 

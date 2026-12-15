@@ -907,6 +907,34 @@ describe("StoriesStore under load and failure (review round 1)", () => {
   });
 });
 
+describe("StoriesStore path cutting, review round 3", () => {
+  it("an apostrophe inside a word never opens a quoted span", async () => {
+    const rig = await makeRig();
+    const id = await addOk(
+      rig.store,
+      draftFor(rig.root, {
+        items: [
+          // Two spaces in one name: the quoted pass is the only one that can cut this.
+          { text: "can't open 'C:\\Users\\Mary Ann Smith\\proj\\a.cpp'" },
+          { text: 'don\'t use "/home/x/My Big Project/src/a.cpp" here' },
+          // An apostrophe on each side of the quoted path: they must not pair with each other.
+          { text: "don't use \"/home/x/My Big Project/src/a.cpp\", it's old" },
+          { text: "'FInventorySlot': undeclared identifier" },
+        ],
+      }),
+    );
+    expect(mustGet(rig.store, id).hard.items.map((item) => item.text)).toEqual([
+      "can't open 'a.cpp'",
+      'don\'t use "a.cpp" here',
+      "don't use \"a.cpp\", it's old",
+      "'FInventorySlot': undeclared identifier",
+    ]);
+    await rig.store.flush();
+    const onDiskText = JSON.stringify(await onDisk(rig));
+    for (const tail of ["Mary", "Smith", "Big Project"]) expect(onDiskText).not.toContain(tail);
+  });
+});
+
 describe("isProjectExcludedNow", () => {
   async function rigFolders(): Promise<{
     base: string;
