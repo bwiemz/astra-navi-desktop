@@ -2730,7 +2730,8 @@ async function holdHands(held: boolean): Promise<boolean> {
     return answer.ok && answer.takenOver === held;
   }
   if (!daemon) return false;
-  return daemon.setPointerTakeover(held) === held;
+  const answer = daemon.setPointerTakeover(held);
+  return answer.ok && answer.takenOver === held;
 }
 
 function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {

@@ -800,6 +800,11 @@ function gate<Input>(
           );
           return host.nobodyToAsk ? adapt(host.nobodyToAskReply ?? DECLINED) : adapt(DECLINED);
         }
+        // He may have taken his mouse back while the question was up: his yes came before that.
+        if (host.policy().pointerTakenOver === true && worksHisDesktop(toolName, input)) {
+          audit("refused", "refused", "he took his mouse and keyboard back while being asked");
+          return adapt(MOUSE_TAKEN);
+        }
         approved = true;
       }
 

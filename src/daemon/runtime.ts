@@ -306,6 +306,7 @@ import {
   type VoiceAudioController,
 } from "./handlers/voiceAudioHandlers.ts";
 
+import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -528,39 +529,6 @@ export const APP_HER_STORE_OPEN = { yielding: true } as const;
 /** What she says while she waits for another program of hers to let go of her records. */
 export const HER_STORE_WAIT_NOTICE =
   "Waiting for her records: another program of hers (the background service or the astra command) is using them, perhaps bringing them up to date. She starts as soon as it lets go.";
-
-/**
- * Settles as `work` does, or rejects the moment `signal` aborts. Abandoned work goes on alone
- * (its own checks stop it), and its later failure is not left unhandled.
- */
-function unlessAborted<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-  why: string,
-): Promise<T> {
-  if (!signal) return work;
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      void work.catch(() => undefined);
-      reject(new Error(why));
-    };
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      },
-    );
-  });
-}
 
 export class AstraDaemon {
   private readonly options: AstraDaemonOptions;
@@ -1647,11 +1615,15 @@ export class AstraDaemon {
   }
   /**
    * His takeover ("leave my mouse alone") or its end ("resume hands"). Only her tools that work
-   * his mouse, keyboard or windows stop: her watching, missions and other work go on.
+   * his mouse, keyboard or windows stop: her watching, missions and other work go on. As "resume
+   * hands", it is not ended from behind the lock screen: `ok` is then false and it stays held.
    */
-  setPointerTakeover(active: boolean): boolean {
+  setPointerTakeover(active: boolean): { ok: boolean; takenOver: boolean } {
+    if (!active && (this.isLocked() || this.screenLocked)) {
+      return { ok: false, takenOver: this.pointerTakenOver };
+    }
     this.pointerTakenOver = active;
-    return this.pointerTakenOver;
+    return { ok: true, takenOver: this.pointerTakenOver };
   }
   async startLockedIpcServer(): Promise<void> {
     if (this.options.startIpcServer === false) return;
@@ -5188,14 +5160,7 @@ export class AstraDaemon {
         return { ok: true, handsOff: off };
       },
       // "Leave my mouse alone" (true) and "resume hands" (false), said to the desktop app.
-      "pointerTakeover.set": (params) => {
-        const active = params["active"] === true;
-        // As "resume hands": a takeover is not ended from behind the lock screen.
-        if (!active && (this.isLocked() || this.screenLocked)) {
-          return { ok: false, takenOver: this.pointerTakenOver };
-        }
-        return { ok: true, takenOver: this.setPointerTakeover(active) };
-      },
+      "pointerTakeover.set": (params) => this.setPointerTakeover(params["active"] === true),
       "screenLock.set": (params) => {
         const locked = params["locked"] === true;
         // What the bus holds, not the desktop's word alone: on Linux the bus reads the lock
@@ -5507,18 +5472,5 @@ export class AstraDaemon {
     this.started = false;
     this.stopping = false;
     return inTime && !brokeOff && !handsHeld;
-  }
-}
-
-/** True when `work` settled (either way) within `timeoutMs`; false when time ran out first. */
-async function settledWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  try {
-    return await Promise.race([work.then(() => true).catch(() => true), timedOut]);
-  } finally {
-    clearTimeout(timer);
   }
 }

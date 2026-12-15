@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +24,9 @@ import { Recall } from "../src/core/recall.ts";
 import type { McpSemanticBridge } from "../src/core/semanticBridge.ts";
 import { HerStore } from "../src/core/store.ts";
 import type { VoiceBackend } from "../src/core/voice/backend.ts";
+import { createDaemonWorkflowStepExecutor } from "../src/core/workflowRunner.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
+import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
@@ -119,8 +121,8 @@ describe("which of her tools a takeover holds back", () => {
       [TOOLS.operate, { action: "press", name: "Save" }],
       [TOOLS.operate, { action: "fill", name: "Find", text: "x" }],
       [TOOLS.operate, { action: "scroll" }],
-      [TOOLS.windows, { action: "focus", name: "Kate" }],
-      [TOOLS.windows, { action: "close", name: "Kate" }],
+      [TOOLS.windows, { action: "focus", window: "Kate" }],
+      [TOOLS.windows, { action: "close", window: "Kate" }],
       [TOOLS.arrangeWindows, {}],
       [TOOLS.openApp, { id: "org.kde.kate.desktop" }],
       [TOOLS.open, { target: "/tmp/notes.txt" }],
@@ -274,6 +276,8 @@ async function brainWithHands(
       // A way to act that her router accepts (in the app, her eyes are one); it is never reached.
       mcpBridge: {} as unknown as McpSemanticBridge,
     },
+    // Her window tools, on the stand-in window manager above.
+    desktop: { scriptDir: SCRIPTS, ownApps: OWN },
     isPointerTakenOver: () => state.takenOver,
     emit: (event) => {
       if (event.type !== "permission") return;
@@ -315,8 +319,44 @@ describe("her brain, while her daemon holds his takeover", () => {
     for (const stub of Object.values(hands)) expect(stub).not.toHaveBeenCalled();
   });
 
-  it("a takeover that comes while he is being asked still stops her hands before they act", async () => {
+  it("a takeover that comes while he is being asked stops the call once he answers, whatever the tool", async () => {
+    for (const call of [
+      { tool: TOOLS.operate, input: { action: "press", window: "kate", name: "Save" } },
+      { tool: TOOLS.windows, input: { action: "close", window: "Kate" } },
+    ]) {
+      const state = { takenOver: false };
+      const results: string[] = [];
+      const { brain, hands, asked } = await brainWithHands(
+        async (tools) => {
+          results.push(String(await tools[call.tool]?.handler(call.input)));
+          return "[[neutral]] Done.";
+        },
+        state,
+        // He says "leave my mouse alone" while her question is up; the yes arrives after it.
+        (event, b) => {
+          state.takenOver = true;
+          b.answerPermission(event.request.id, "allow");
+        },
+      );
+
+      expect(brain.send("Do it")).toBe(true);
+      await brain.whenIdle();
+
+      expect(asked, call.tool).toHaveLength(1);
+      expect(results[0], call.tool).toMatch(MOUSE_TAKEN);
+      for (const stub of Object.values(hands)) expect(stub).not.toHaveBeenCalled();
+      expect(desk.actOnWindow).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a takeover that comes after his yes, as her hand is about to act, still stops it", async () => {
     const state = { takenOver: false };
+    let answered = false;
+    // The window is looked up again right before the input goes out: he takes the mouse then.
+    desk.desktopLayout.mockImplementation(() => {
+      if (answered) state.takenOver = true;
+      return Promise.resolve({ windows: [editor], width: 2000, height: 1000 });
+    });
     const results: string[] = [];
     const { brain, hands, asked } = await brainWithHands(
       async (tools) => {
@@ -328,9 +368,8 @@ describe("her brain, while her daemon holds his takeover", () => {
         return "[[neutral]] Done.";
       },
       state,
-      // He says "leave my mouse alone" while her question is up; the yes arrives after it.
       (event, b) => {
-        state.takenOver = true;
+        answered = true;
         b.answerPermission(event.request.id, "allow");
       },
     );
@@ -339,6 +378,7 @@ describe("her brain, while her daemon holds his takeover", () => {
     await brain.whenIdle();
 
     expect(asked).toHaveLength(1);
+    expect(state.takenOver).toBe(true);
     expect(results[0]).toMatch(/^That failed: .*desktop input is blocked/);
     expect(hands.press).not.toHaveBeenCalled();
     expect(hands.pointer).not.toHaveBeenCalled();
@@ -428,6 +468,22 @@ describe("her daemon holds his takeover", () => {
   );
 
   it(
+    "the desktop app running her daemon itself cannot let it go from behind the lock screen either",
+    async () => {
+      const { daemon, rpc } = await startDaemon();
+      expect(daemon.setPointerTakeover(true)).toEqual({ ok: true, takenOver: true });
+
+      await rpc("screenLock.set", { locked: true });
+      expect(daemon.setPointerTakeover(false)).toEqual({ ok: false, takenOver: true });
+      expect(daemon.isPointerTakenOver()).toBe(true);
+
+      await rpc("screenLock.set", { locked: false });
+      expect(daemon.setPointerTakeover(false)).toEqual({ ok: true, takenOver: false });
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "the desktop app attached to her daemon holds and lets go of it over the link",
     async () => {
       const root = await tempDir("astra-takeover-attached-");
@@ -488,6 +544,119 @@ describe("her daemon holds his takeover", () => {
     },
     testLimit(30_000),
   );
+
+  it(
+    "a workflow step planned before his takeover, and run after it (say, once he said yes), still stops",
+    async () => {
+      const rig = await startWorkflowDaemon(cleanups, { onAskUserStep: async () => true });
+      const wf = await saveWorkflow(rig.recorder, "Open an app", [
+        { id: "open", tool: TOOLS.openApp, args: { id: NO_SUCH_APP } },
+      ]);
+      const step = must(wf.steps[0], "the step");
+      const exec = createDaemonWorkflowStepExecutor(rig.daemon);
+      // The rules the step was planned under, from before he took the mouse.
+      const planned = { workspace: rig.workspaceDir };
+      rig.daemon.setPointerTakeover(true);
+
+      const res = await exec({
+        workflow: wf,
+        step,
+        renderedArgs: step.args,
+        params: {},
+        dryRun: false,
+        stepIndex: 0,
+        policyContext: planned,
+      });
+      expect(res.ok).toBe(false);
+      expect(JSON.stringify(res)).toContain("has taken the mouse and keyboard back");
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("a daemon that restarted while he had the mouse", () => {
+  const HEALTHY = {
+    ok: true,
+    pid: process.pid,
+    startedAt: null,
+    uptimeMs: 1,
+    safeMode: false,
+    offline: null,
+    subsystems: {},
+  };
+
+  it(
+    "is told again by the attached desktop app, and is told nothing once her hands were given back",
+    async () => {
+      const root = await tempDir("astra-takeover-restart-");
+      const socketPath = join(root, "daemon.sock");
+      const tokenFile = join(root, "daemon.token");
+      // A stand-in daemon that remembers nothing across a restart, and may refuse a release.
+      const daemon = { held: false, told: [] as boolean[], refuseRelease: false };
+      const make = (): DaemonIpcServer =>
+        new DaemonIpcServer({
+          socketPath,
+          tokenFile,
+          handlers: {
+            health: () => HEALTHY,
+            ping: () => ({ ok: true }),
+            "pointerTakeover.set": (params) => {
+              const active = params["active"] === true;
+              daemon.told.push(active);
+              if (!active && daemon.refuseRelease) return { ok: false, takenOver: daemon.held };
+              daemon.held = active;
+              return { ok: true, takenOver: daemon.held };
+            },
+          },
+        });
+      let server = make();
+      await server.start();
+      cleanups.push(() => server.stop());
+      let ipc: DaemonIpcClient | undefined;
+      const client = new AttachedDaemonClient({
+        socketPath,
+        tokenFile,
+        createClient: (options) => (ipc = new DaemonIpcClient(options)),
+      });
+      cleanups.push(async () => {
+        await client.detach();
+      });
+      await client.connectAndVerify();
+      const restart = async (): Promise<void> => {
+        await server.stop();
+        daemon.held = false;
+        daemon.told = [];
+        server = make();
+        await server.start();
+        await vi.waitFor(() => expect(ipc?.isConnected()).toBe(false), { timeout: 5_000 });
+      };
+
+      await client.setPointerTakeover(true);
+      await restart();
+      // The next call opens a new connection; the hold goes ahead of it.
+      await client.call("ping");
+      expect(daemon.told).toEqual([true]);
+      expect(daemon.held).toBe(true);
+
+      // A release the daemon refused (the lock screen) leaves it held, so it is told again too.
+      daemon.refuseRelease = true;
+      await expect(client.setPointerTakeover(false)).resolves.toEqual({
+        ok: false,
+        takenOver: true,
+      });
+      daemon.refuseRelease = false;
+      await restart();
+      await client.call("ping");
+      expect(daemon.held).toBe(true);
+
+      await client.setPointerTakeover(false);
+      await restart();
+      await client.call("ping");
+      expect(daemon.told).toEqual([]);
+      expect(daemon.held).toBe(false);
+    },
+    testLimit(30_000),
+  );
 });
 
 /** The settings the voice side sees. */
@@ -536,8 +705,10 @@ async function hearing(options: { daemonHolds?: boolean; noDaemon?: boolean } = 
   lock: (locked: boolean) => void;
   say: (words: string) => void;
   lastReceipt: () => PointerTakeoverReceipt | null;
+  shown: { type: string; message?: string }[];
 }> {
   const config = makeConfigStore();
+  const shown: { type: string; message?: string }[] = [];
   const daemon = { takenOver: false, asked: [] as boolean[] };
   const holdHands = (held: boolean): boolean => {
     daemon.asked.push(held);
@@ -554,7 +725,9 @@ async function hearing(options: { daemonHolds?: boolean; noDaemon?: boolean } = 
     config,
     mainWindow: () => null,
     brain: () => null,
-    sendToWindow: () => undefined,
+    sendToWindow: (channel: string, payload: unknown) => {
+      if (channel === "voice:event") shown.push(payload as { type: string; message?: string });
+    },
     interruptBrain: () => undefined,
     rebuildTrayMenu: () => undefined,
     isScreenLocked: () => screenLocked,
@@ -590,12 +763,13 @@ async function hearing(options: { daemonHolds?: boolean; noDaemon?: boolean } = 
       const receipt = controller.lastControlReceipt();
       return receipt?.command === "pointer_takeover" ? receipt : null;
     },
+    shown,
   };
 }
 
 describe("the desktop app hears the takeover and tells her daemon", () => {
   it("'leave my mouse alone' has her daemon hold her hands, and leaves her hands-off switch alone", async () => {
-    const { config, sep, daemon, say, lastReceipt } = await hearing();
+    const { config, sep, daemon, say, lastReceipt, shown } = await hearing();
 
     say("Leave my mouse alone and keep watching quietly while I play");
     await vi.waitFor(() => expect(lastReceipt()).not.toBeNull());
@@ -605,19 +779,26 @@ describe("the desktop app hears the takeover and tells her daemon", () => {
     expect(lastReceipt()?.handsStopped).toBe(true);
     expect(sep.isPointerTakeoverActive()).toBe(true);
     expect(config.value.handsOff).toBe(false);
+    expect(shown.filter((event) => event.type === "error")).toEqual([]);
   });
 
-  it("when her daemon could not hold it, or there is none, the receipt does not say her hands stopped", async () => {
+  it("when her daemon could not hold it, the receipt does not say her hands stopped, and he is told", async () => {
     const refused = await hearing({ daemonHolds: false });
     refused.say("Leave my mouse alone");
     await vi.waitFor(() => expect(refused.lastReceipt()).not.toBeNull());
     expect(refused.daemon.asked).toEqual([true]);
     expect(refused.lastReceipt()?.handsStopped).toBe(false);
+    const told = refused.shown.filter((event) => event.type === "error");
+    expect(told).toHaveLength(1);
+    expect(told[0]?.message).toMatch(/could not hold her hands back/);
+    expect(told[0]?.message).toContain("Hands off the controls");
 
+    // With no daemon to tell (no hold was offered), there is nothing to fail, and nothing is said.
     const alone = await hearing({ noDaemon: true });
     alone.say("Leave my mouse alone");
     await vi.waitFor(() => expect(alone.lastReceipt()).not.toBeNull());
     expect(alone.lastReceipt()?.handsStopped).toBe(false);
+    expect(alone.shown.filter((event) => event.type === "error")).toEqual([]);
   });
 
   it("'resume hands' ends the takeover and has her daemon give her hands back", async () => {
@@ -668,6 +849,22 @@ describe("the takeover receipt says only what happened", () => {
 
     const notTaken = await sep.pointerTakeover("explicit_api", { stopHands: async () => false });
     expect(notTaken.handsStopped).toBe(false);
+  });
+
+  it("a slow hold does not keep her talking: she goes quiet first, and the receipt waits for the hold", async () => {
+    const stopTtsAudio = vi.fn();
+    const sep = new ControlSeparationController({ stopTtsAudio });
+    let hold: (took: boolean) => void = () => undefined;
+    const receipt = sep.pointerTakeover("voice_command", {
+      alsoSilenceVoice: true,
+      stopHands: () =>
+        new Promise<boolean>((resolve) => {
+          hold = resolve;
+        }),
+    });
+    await vi.waitFor(() => expect(stopTtsAudio).toHaveBeenCalledTimes(1));
+    hold(true);
+    expect((await receipt).handsStopped).toBe(true);
   });
 
   it("a hold that fails leaves the takeover on and says her hands were not stopped", async () => {
@@ -739,5 +936,21 @@ describe("what counts as a takeover", () => {
     ]) {
       expect(classifyControlCommand(words)?.kind, words).not.toBe("pointer_takeover");
     }
+  });
+});
+
+describe("the desktop app's main process wiring (src/main/index.ts)", () => {
+  it("hands its voice side the hold, gives her hands back through it, and tells whichever daemon it has", async () => {
+    const src = await readFile(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    expect(src).toContain("releaseHands: () => holdHands(false),");
+    const voiceDeps = src.slice(src.indexOf("createVoiceController({"));
+    expect(voiceDeps.slice(0, voiceDeps.indexOf("\n});"))).toMatch(/\n {2}holdHands,\n/);
+    const start = src.indexOf("async function holdHands(held: boolean): Promise<boolean> {");
+    expect(start).toBeGreaterThan(0);
+    const body = src.slice(start, src.indexOf("\n}\n", start));
+    expect(body).toContain("await attachedClient.setPointerTakeover(held)");
+    expect(body).toContain("daemon.setPointerTakeover(held)");
+    // Both ways count only a hold her daemon really took.
+    expect(body.match(/answer\.ok && answer\.takenOver === held/g)).toHaveLength(2);
   });
 });

@@ -275,6 +275,9 @@ export class AttachedDaemonClient {
   private screenLock: ScreenLockState | null = null;
   private screenLockRetry: ReturnType<typeof setTimeout> | null = null;
   private screenLockRetryDelayMs = 0;
+  /** True while her daemon holds his takeover as this desktop last left it (see `setPointerTakeover`). */
+  private pointerTakeoverHeld = false;
+  private pointerTakeoverSeq = 0;
   private subscribed = false;
   private detached = false;
   private cachedHealth: AttachedDaemonHealth | null = null;
@@ -466,7 +469,8 @@ export class AttachedDaemonClient {
    * capabilities (by which permission cards and page reads find it) and its event subscription
    * with the old connection, so both are set up again on this one. Otherwise every broadcast,
    * and every question meant for the desktop, would be lost for the rest of the app's life.
-   * Before both, it is told the lock state the desktop last set (see `setScreenLocked`).
+   * Before both, it is told the lock state the desktop last set (see `setScreenLocked`), and,
+   * while he has the mouse, his takeover (see `setPointerTakeover`).
    *
    * All three are sent at once, none waiting for another's answer, so all three land ahead of
    * the calls that waited for this connection. The daemon handles one connection's requests in
@@ -477,8 +481,11 @@ export class AttachedDaemonClient {
    */
   private restoreConnectionState(): void {
     if (this.detached) return;
-    // A daemon that restarted starts out unlocked.
+    // A daemon that restarted starts out unlocked, and with her hands free.
     this.resendScreenLock();
+    if (this.pointerTakeoverHeld) {
+      void this.ipc.call("pointerTakeover.set", { active: true }).catch(() => undefined);
+    }
     if (this.verifyHandshake) {
       void this.ipc
         .call<unknown>("daemon.hello", this.helloRequest() as unknown as Record<string, unknown>)
@@ -837,9 +844,21 @@ export class AttachedDaemonClient {
     return res;
   }
 
-  /** His takeover ("leave my mouse alone") or its end ("resume hands"): her daemon holds it. */
+  /**
+   * His takeover ("leave my mouse alone") or its end ("resume hands"): her daemon holds it. What
+   * her daemon answers is kept, and while it holds the takeover, a new connection tells it again
+   * first of all, since a daemon that restarted has forgotten it. A hold whose answer never came
+   * counts as held, so a daemon that comes back is told; a release counts only once it took.
+   */
   setPointerTakeover(active: boolean): Promise<{ ok: boolean; takenOver: boolean }> {
-    return this.call<{ ok: boolean; takenOver: boolean }>("pointerTakeover.set", { active });
+    const seq = ++this.pointerTakeoverSeq;
+    if (active) this.pointerTakeoverHeld = true;
+    return this.call<{ ok: boolean; takenOver: boolean }>("pointerTakeover.set", { active }).then(
+      (answer) => {
+        if (seq === this.pointerTakeoverSeq) this.pointerTakeoverHeld = answer.takenOver === true;
+        return answer;
+      },
+    );
   }
 
   /** Queries the daemon's `T-5a` encrypted storage unlock status. */

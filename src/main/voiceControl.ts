@@ -1779,6 +1779,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           lastControlReceiptState = receipt;
           deps.onControlCommandReceipt?.(receipt);
+          // Her daemon did not take the hold (it refused, or did not answer): he must not believe
+          // her hands stopped.
+          if (deps.holdHands && !receipt.handsStopped) {
+            sendVoice({
+              type: "error",
+              message:
+                'She could not hold her hands back, so she may still use your mouse and keyboard. To stop her, say "hands off" or switch on "Hands off the controls" in the tray menu.',
+            });
+          }
         }
         answeredWithoutBrain(said);
         return;

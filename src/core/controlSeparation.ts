@@ -747,15 +747,18 @@ export class ControlSeparationController {
       this.activeHold.settle("pointer_takeover");
     }
 
-    // 4b. Her own hands, before anything slower: only a hold that took counts.
-    let handsStopped = false;
-    if (options.stopHands) {
-      try {
-        handsStopped = (await options.stopHands()) === true;
-      } catch (error) {
-        console.warn("[control] a takeover could not hold her hands back:", error);
-      }
-    }
+    // 4b. Her own hands, sent off before anything slower and waited for only at the receipt, so a
+    // slow daemon does not keep her talking: only a hold that took counts.
+    const { stopHands } = options;
+    const handsHeld: Promise<boolean> = stopHands
+      ? new Promise<boolean>((resolve) => resolve(stopHands())).then(
+          (took) => took === true,
+          (error: unknown) => {
+            console.warn("[control] a takeover could not hold her hands back:", error);
+            return false;
+          },
+        )
+      : Promise.resolve(false);
 
     // 5. Optionally silence voice if the utterance also requested quietness ("keep watching quietly").
     let audioStopped = false;
@@ -788,6 +791,7 @@ export class ControlSeparationController {
     this.wrongWorkStopped += stoppedWrong;
 
     this.pointerTakeovers += 1;
+    const handsStopped = await handsHeld;
 
     return {
       command: "pointer_takeover",
