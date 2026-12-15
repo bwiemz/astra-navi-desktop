@@ -30,6 +30,8 @@ export interface LogAnchor {
   shownName: string;
   line: number;
   lineHash: string;
+  /** How many times the line appears in the logs searched (1 when anchored by the IDE). */
+  occurrences: number;
   loggedAt: string | null;
   frame: number | null;
   category: string | null;

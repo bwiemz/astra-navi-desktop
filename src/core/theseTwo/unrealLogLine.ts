@@ -268,3 +268,51 @@ export async function findLogLine(
   if (!parsed) return null;
   return { path: best.path, line: best.scan.lastLine, occurrences, parsed };
 }
+
+function squash(line: string): string {
+  return line.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Finds a line whose whitespace-normalised raw text, timestamp included, equals `rawLine`: the
+ * backups newest first, then the current log, within the same file limit as findLogLine. In the
+ * first file that has it, the last match is taken. `occurrences` counts matches in every file read.
+ */
+export async function findExactLogLine(
+  logsDir: string,
+  projectName: string,
+  rawLine: string,
+  opts: { maxFiles?: number } = {},
+): Promise<{ path: string; line: number; occurrences: number } | null> {
+  const want = squash(rawLine);
+  if (want === "") return null;
+  const all = (await orderedLogs(logsDir, projectName)).slice(
+    0,
+    Math.max(1, opts.maxFiles ?? DEFAULT_MAX_FILES),
+  );
+  const current = path.join(logsDir, `${projectName}.log`);
+  const files = [...all.filter((f) => f !== current), ...all.filter((f) => f === current)];
+  let occurrences = 0;
+  let best: { path: string; line: number } | null = null;
+  for (const file of files) {
+    let n = 0;
+    let last = 0;
+    let count = 0;
+    try {
+      for await (let line of readLines(file)) {
+        n++;
+        if (line === null) continue;
+        if (n === 1) line = line.replace(/^\uFEFF/, "");
+        if (squash(line) === want) {
+          count++;
+          last = n;
+        }
+      }
+    } catch {
+      continue;
+    }
+    occurrences += count;
+    if (count > 0 && best === null) best = { path: file, line: last };
+  }
+  return best ? { ...best, occurrences } : null;
+}

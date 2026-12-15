@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -424,6 +432,307 @@ describe("logs", () => {
       // and when it is nowhere
       rmSync(backup);
       expect(await recheck(mark, deps())).toEqual({ stale: { gone: true } });
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 1: diff pastes", () => {
+  const ctx = (i: number): string => ` ${SOURCE[i] ?? ""}`;
+
+  it(
+    "a full git diff paste anchors only the hunk's new side, not the preamble",
+    async () => {
+      reset();
+      const text = [
+        "diff --git a/game.cpp b/game.cpp",
+        "index 1234567..89abcde 100644",
+        "--- a/game.cpp",
+        "+++ b/game.cpp",
+        "@@ -4,2 +4,2 @@",
+        ctx(3),
+        "-  return total;",
+        "+  return total * 2;",
+        "\\ No newline at end of file",
+      ].join("\n");
+      const a = await anchorCode(text, deps());
+      expect(a).toMatchObject({ startLine: 4, endLine: 5, shownPath: "game.cpp" });
+      expect(a?.linesHash).toBe(linesHash(SOURCE.slice(3, 5)));
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "only the first hunk of the first file is anchored",
+    async () => {
+      reset();
+      const text = [
+        "--- a/game.cpp",
+        "+++ b/game.cpp",
+        "@@ -4,2 +4,2 @@",
+        ctx(3),
+        ctx(4),
+        "@@ -8,1 +8,1 @@",
+        ctx(7),
+        "diff --git a/other.cpp b/other.cpp",
+        "--- a/other.cpp",
+        "+++ b/other.cpp",
+        "@@ -1 +1 @@",
+        "+// nothing of interest here",
+      ].join("\n");
+      const a = await anchorCode(text, deps());
+      expect(a).toMatchObject({ startLine: 4, endLine: 5, shownPath: "game.cpp" });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a blank line inside a hunk is context even without its leading space",
+    async () => {
+      reset();
+      const text = ["--- a/game.cpp", "+++ b/game.cpp", "@@ -6,3 +6,3 @@", ctx(5), "", ctx(7)].join(
+        "\n",
+      );
+      const a = await anchorCode(text, deps());
+      expect(a).toMatchObject({ startLine: 6, endLine: 8 });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a header path that does not resolve, or a wrong start line, falls back to grep",
+    async () => {
+      reset();
+      const body = [ctx(3), ctx(4)];
+      const nope = ["+++ b/nope/game.cpp", "@@ -4,2 +4,2 @@", ...body].join("\n");
+      expect(await anchorCode(nope, deps())).toMatchObject({ startLine: 4, endLine: 5 });
+      const wrong = ["+++ b/game.cpp", "@@ -1,2 +1,2 @@", ...body].join("\n");
+      expect(await anchorCode(wrong, deps())).toMatchObject({ startLine: 4, endLine: 5 });
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 1: diffs without headers", () => {
+  it(
+    "added-only lines are grepped with their markers stripped",
+    async () => {
+      reset();
+      const a = await anchorCode("+  int total = base + bonus;\n+  return total * 2;", deps());
+      expect(a).toMatchObject({ startLine: 4, endLine: 5, side: "new" });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "context, removed and added without headers anchor the merged new side",
+    async () => {
+      reset();
+      const text = `   int total = base + bonus;\n-  return total;\n+  return total * 2;`;
+      const a = await anchorCode(text, deps());
+      expect(a).toMatchObject({ startLine: 4, endLine: 5, side: "new" });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a YAML list that exists in the working tree anchors normally",
+    async () => {
+      writeFileSync(
+        join(repo, "svc.yaml"),
+        "items:\n- name: alpha-service\n- name: beta-service\n",
+      );
+      git(repo, "add", "svc.yaml");
+      const a = await anchorCode("- name: alpha-service\n- name: beta-service", deps());
+      expect(a).toMatchObject({ shownPath: "svc.yaml", startLine: 2, endLine: 3, side: "new" });
+      git(repo, "rm", "-q", "-f", "svc.yaml");
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a removed-only diff whose lines exist only in HEAD gets side removed",
+    async () => {
+      writeFileSync(join(repo, "old.cpp"), "legacy cleanup routine call();\nkeep();\n");
+      git(repo, "add", "old.cpp");
+      git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "old");
+      writeFileSync(join(repo, "old.cpp"), "keep();\n");
+      const a = await anchorCode("-legacy cleanup routine call();", deps());
+      expect(a).toMatchObject({ side: "removed", shownPath: "old.cpp", startLine: 1 });
+      git(repo, "rm", "-q", "-f", "old.cpp");
+      git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "drop old");
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("round 1: paths stay inside the repository", () => {
+  it(
+    "a header path that climbs out of the repo gives null and reads nothing outside",
+    async () => {
+      reset();
+      writeFileSync(join(root, "outside.txt"), "a secret line of text here\n");
+      const read: string[] = [];
+      const d = deps({
+        readFile: async (f) => {
+          read.push(f);
+          return readFileCapped(f);
+        },
+      });
+      for (const target of ["../../etc/passwd", "../outside.txt"]) {
+        const text = `--- a/x\n+++ b/${target}\n@@ -1 +1 @@\n+a secret line of text here`;
+        expect(await anchorCode(text, d)).toBeNull();
+      }
+      expect(read.filter((f) => !f.startsWith(repo))).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a hint reached through a symlink shows a path with no ..",
+    async () => {
+      mkdirSync(join(repo, "sub"), { recursive: true });
+      writeFileSync(join(repo, "sub", "in.cpp"), "int one = 1;\n");
+      const link = join(root, "replink");
+      symlinkSync(repo, link);
+      const a = await anchorCode("int one = 1;", deps(), {
+        file: join(link, "sub", "in.cpp"),
+        startLine: 1,
+        endLine: 1,
+        documentVersion: null,
+        unsaved: false,
+      });
+      expect(a?.shownPath).toBe("sub/in.cpp");
+      rmSync(join(repo, "sub"), { recursive: true, force: true });
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 1: unsaved text, grep cap, contract", () => {
+  it(
+    "an unsaved anchor is not stale while the disk differs; once it matches, a move is reported",
+    async () => {
+      reset();
+      const hint = {
+        file: join(repo, "game.cpp"),
+        startLine: 4,
+        endLine: 5,
+        documentVersion: 3,
+        unsaved: true,
+      };
+      const a = (await anchorCode(
+        "  int total = base + bonus;\n  return total * 3;",
+        deps(),
+        hint,
+      )) as FileAnchor;
+      const m: Mark = {
+        label: "A",
+        route: "ide",
+        source: "VS Code",
+        text: "x",
+        takenAt: 0,
+        windowRect: null,
+        textRect: null,
+        anchor: a,
+        stale: null,
+      };
+      expect(await recheck(m, deps())).toEqual({ stale: null });
+      const saved = [...SOURCE];
+      saved[4] = "  return total * 3;";
+      writeFileSync(join(repo, "game.cpp"), `${saved.join("\n")}\n`);
+      expect(await recheck(m, deps())).toEqual({ stale: null });
+      expect(a.unsaved).toBe(false);
+      writeFileSync(join(repo, "game.cpp"), `// a\n// b\n// c\n${saved.join("\n")}\n`);
+      expect(await recheck(m, deps())).toEqual({ stale: { moved: { from: 4, to: 7 } } });
+      reset();
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a grep that fills the cap is ambiguous; a one-hit window before line 1 is rejected",
+    async () => {
+      const full = Array.from({ length: 200 }, (_, i) => ({ file: "game.cpp", line: i + 1 }));
+      const capped = deps({
+        git: { ...deps().git, grep: async () => full },
+      });
+      expect(await anchorCode("  registry.add(handleOverlapEvent);", capped)).toBeNull();
+      const early = deps({
+        git: { ...deps().git, grep: async () => [{ file: "game.cpp", line: 1 }] },
+      });
+      expect(await anchorCode("short\n  registry.add(handleOverlapEvent);", early)).toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it("failing deps never throw", async () => {
+    const boom = (): never => {
+      throw new Error("boom");
+    };
+    const bad = deps({ repos: async () => boom(), unrealProject: boom });
+    expect(await anchorCode("  registry.add(handleOverlapEvent);", bad)).toBeNull();
+    expect(await anchorLog("[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: x", bad)).toBeNull();
+    const m: Mark = {
+      label: "A",
+      route: "clipboard",
+      source: "t",
+      text: "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: x",
+      takenAt: 0,
+      windowRect: null,
+      textRect: null,
+      anchor: {
+        kind: "log",
+        path: join(root, "none.log"),
+        shownName: "none.log",
+        line: 1,
+        lineHash: "x",
+        occurrences: 1,
+        loggedAt: "2026.12.15-16.04.33:123",
+        frame: 42,
+        category: "LogShooter",
+        verbosity: "Warning",
+      },
+      stale: null,
+    };
+    expect(await recheck(m, bad)).toEqual({ stale: null });
+  });
+});
+
+describe("round 1: following a rotated log", () => {
+  const OLD = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Overlap handler missing";
+  const NEW = "[2026.12.15-17.30.00:001][ 7]LogShooter: Warning: Overlap handler missing";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+
+  async function markFor(): Promise<Mark> {
+    writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${OLD}\n${OLD}\n`);
+    const anchor = (await anchorLog(OLD, deps())) as LogAnchor;
+    return {
+      label: "A",
+      route: "clipboard",
+      source: "Unreal log",
+      text: OLD,
+      takenAt: 0,
+      windowRect: null,
+      textRect: null,
+      anchor,
+      stale: null,
+    };
+  }
+
+  it(
+    "counts occurrences; a recurring warning with another time is not followed",
+    async () => {
+      const m = await markFor();
+      expect((m.anchor as LogAnchor).occurrences).toBe(2);
+      const backup = join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+      writeFileSync(backup, `${FILL}\n${OLD}\n${OLD}\n`);
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${NEW}\n`);
+      const r = await recheck(m, deps());
+      expect(r.stale).toBeNull();
+      expect(r.followed).toMatchObject({ path: backup, line: 3, occurrences: 2 });
+      rmSync(backup);
+      expect(await recheck(m, deps())).toEqual({ stale: { gone: true } });
     },
     testLimit(30_000),
   );

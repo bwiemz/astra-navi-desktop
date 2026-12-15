@@ -4,6 +4,7 @@ import path from "node:path";
 import { testLimit } from "./helpers/testLimit";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  findExactLogLine,
   findLogLine,
   looksLikeUnrealLogLine,
   parseUnrealLogLine,
@@ -221,19 +222,54 @@ describe("findLogLine", () => {
 });
 
 describe("readLogLine", () => {
-  it("returns the right line in a file bigger than one stream chunk, and null when missing", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "rll-"));
-    try {
-      const file = path.join(dir, "big.log");
-      const lines = Array.from({ length: 50_000 }, (_, i) => `line ${i + 1} ${"x".repeat(80)}`);
-      writeFileSync(file, `\uFEFF${lines.join("\r\n")}\r\n`);
-      expect(await readLogLine(file, 1)).toBe(lines[0]);
-      expect(await readLogLine(file, 49_999)).toBe(lines[49_998]);
-      expect(await readLogLine(file, 50_001)).toBeNull();
-      expect(await readLogLine(file, 0)).toBeNull();
-      expect(await readLogLine(path.join(dir, "nope.log"), 1)).toBeNull();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, testLimit(60_000));
+  it(
+    "returns the right line in a file bigger than one stream chunk, and null when missing",
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "rll-"));
+      try {
+        const file = path.join(dir, "big.log");
+        const lines = Array.from({ length: 50_000 }, (_, i) => `line ${i + 1} ${"x".repeat(80)}`);
+        writeFileSync(file, `\uFEFF${lines.join("\r\n")}\r\n`);
+        expect(await readLogLine(file, 1)).toBe(lines[0]);
+        expect(await readLogLine(file, 49_999)).toBe(lines[49_998]);
+        expect(await readLogLine(file, 50_001)).toBeNull();
+        expect(await readLogLine(file, 0)).toBeNull();
+        expect(await readLogLine(path.join(dir, "nope.log"), 1)).toBeNull();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("findExactLogLine", () => {
+  it(
+    "matches the whole line, time included, backups first",
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "fel-"));
+      try {
+        const a = "[2026.12.15-16.04.33:123][ 42]LogX: Warning: same words";
+        const b = "[2026.12.15-17.00.00:001][  7]LogX: Warning: same words";
+        writeFileSync(path.join(dir, "P.log"), `${a}\n`);
+        writeFileSync(path.join(dir, "P-backup-2026.12.15-17.00.00.log"), `${b}\n${a}\n`);
+        const hit = await findExactLogLine(dir, "P", `  ${a}  `);
+        expect(hit).toEqual({
+          path: path.join(dir, "P-backup-2026.12.15-17.00.00.log"),
+          line: 2,
+          occurrences: 2,
+        });
+        expect(
+          await findExactLogLine(
+            dir,
+            "P",
+            "[2026.12.15-18.00.00:000][  1]LogX: Warning: same words",
+          ),
+        ).toBeNull();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    testLimit(30_000),
+  );
 });
