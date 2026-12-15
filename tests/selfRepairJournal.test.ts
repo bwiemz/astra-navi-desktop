@@ -495,6 +495,50 @@ describe("RepairJournal fixStats", () => {
     const stats = await journal.fixStats(SIG);
     expect(stats.get("restart")).toEqual({ verified: 1, failedInARow: 1 });
   });
+
+  it("never learns a first fix from a brain too slow on this processor (G25)", async () => {
+    const { journal } = await makeJournal();
+    const slow: FailureSignature = { target: "brain", errorClass: "too-slow" };
+    // Even a try that passed the short check: a restart that "worked" left the next turn as slow.
+    await put(journal, [
+      jobStart("j1", "daemon", slow),
+      attemptStart("j1", 1, "restart-llama-server"),
+      attemptEnd("j1", 1, "verified"),
+    ]);
+    expect((await journal.fixStats(slow)).size).toBe(0);
+  });
+});
+
+describe("RepairJournal with a brain too slow on this processor (G25)", () => {
+  it("keeps the job through a write and a read, its class, outcome and note intact", async () => {
+    const { dir, journal } = await makeJournal();
+    const slow: FailureSignature = { target: "brain", errorClass: "too-slow" };
+    const note =
+      "Her brain reads too slowly on this processor to answer within 10 minutes. Restarting it won't help, so nothing was tried.";
+    await put(journal, [
+      hostStart("daemon"),
+      jobStart("slow-1", "daemon", slow),
+      {
+        t: "job-end",
+        jobId: "slow-1",
+        outcome: "cancelled",
+        fixThatWorked: null,
+        detail: note,
+        at: tick(),
+      },
+    ]);
+    // A fresh journal on the same file: what a restarted daemon reads.
+    const jobs = await new RepairJournal(join(dir, "repairs.jsonl")).jobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      id: "slow-1",
+      signature: slow,
+      outcome: "cancelled",
+      detail: note,
+      attempts: [],
+    });
+    expect(parseSignature(slow)).toEqual(slow);
+  });
 });
 
 /** Finished jobs that failed, for padding a journal past the trim threshold. */

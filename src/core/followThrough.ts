@@ -52,7 +52,7 @@ export const CLAIM_CHECK = {
   claimed: {
     type: "noul",
     instruction:
-      "Look only at the assistant's most recent reply. Does it tell the user that the assistant has just done one of these: set a reminder or a timer, saved or remembered something, started a job or a download or an install, written a file or a log entry, opened an app or a page, paused or changed music or the volume, moved or closed a window, copied something to the clipboard, locked the screen, started research, or changed something on the computer?",
+      "Look only at the assistant's most recent reply. Does it tell the user that the assistant has just done one of these: set a reminder or a timer, saved, remembered, or forgotten/deleted a note or memory, started a job or a download or an install, written a file or a log entry, opened an app or a page, paused or changed music or the volume, moved or closed a window, copied something to the clipboard, locked the screen, started research, or changed something on the computer?",
     criteria: {
       true: "The reply states or promises that such an action was carried out or is now under way",
       false: "The reply only talks, answers, asks, offers, or says it could not do it",
@@ -111,9 +111,18 @@ export interface FinishedReply {
     correction?: boolean;
     /** Her second go at something she said she had looked up, or answered without looking. */
     lookup?: boolean;
+    /** Words heard over her read-out (G26): offered no tools, so never sent back to call one. */
+    overReadOut?: boolean;
   };
   /** Everything she said, as shown. */
   reply: string;
+  /**
+   * Optional raw unguarded reply before pre-emission span redaction, so follow-through
+   * still recognizes an attempted unbacked completion claim and can trigger recovery (`P0-2`).
+   */
+  rawReply?: string;
+  /** True when `CpuSpanVerifier` detected a completion claim without a matching verified receipt. */
+  unmatchedCompletionClaim?: boolean;
   /** How much of it came before her last tool call. */
   saidBeforeLastTool: number;
   /** Tool calls so much as tried while it was written. */
@@ -192,12 +201,27 @@ const debug = (line: string): void => {
 
 const start = (reply: string): string => reply.slice(0, 70).replace(/\n/g, " ");
 
+const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
+  /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
+
+const EXTRA_UNBACKED_ACTION_CLAIM_RE =
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b/i;
+
+const EXTRA_NEGATION_RE =
+  /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|failed|declined|refused)\b|没有|未能|未设置|无法|没能|ない|ません/i;
+
+function claimsExtraAction(said: string): boolean {
+  if (!EXTRA_UNBACKED_ACTION_CLAIM_RE.test(said)) return false;
+  return !EXTRA_NEGATION_RE.test(said);
+}
+
 /**
  * Reads a finished reply against what was done, and says what is to follow. At most one
  * second go is ever asked for; a note about a wrong sum may come as well.
  */
 export async function checkReply(turn: FinishedReply): Promise<Checked> {
-  const { message, reply } = turn;
+  const { message } = turn;
+  const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
   const again = (found: FollowUp["found"], text: string, lookup: boolean): void => {
@@ -207,6 +231,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const note = (found: FollowUp["found"], notice: string): void => {
     followUps.push({ found, did: "note", notice });
   };
+  // Words heard over her read-out had their one go, with no tools: a second go would tell her to
+  // call a tool she is not offered. He gets the note a second go would put right instead.
+  const noSecondGo = message.overReadOut === true;
 
   // Words about an action with no action behind them are not let stand. Checked only
   // for replies that used no tool and talk about an action, and never for her telling
@@ -216,17 +243,27 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // not take it for a plain request; her own second look still may.
   const pasted =
     message.text.length > LONG_ENOUGH_TO_BE_A_PASTE || /\n\s*\S|```/.test(message.text.trim());
-  const asked = !message.event && !pasted && asksForSomething(message.text);
+  const asked =
+    !message.event &&
+    !pasted &&
+    (asksForSomething(message.text) || FORGET_OR_CONDITIONAL_ACTION_ASK_RE.test(message.text));
   // Judged on what she said after her last tool call: "Closing that for you", said
   // before the call, is no claim once she has gone on to say how it went.
   const said = reply.slice(turn.saidBeforeLastTool);
   // Where the rules below may decide by themselves: no tool worked in this reply (one
-  // that did may be what she is truthfully reporting on), and nothing was put to the
+  // that did may be what she is truthfully reporting on), OR no lasting action tool ran
+  // while an unmatched action completion claim was made, and nothing was put to the
   // user and refused (then she must not be sent to try again).
   const nothingBehindIt = turn.toolsDone === 0 && !turn.refused;
+  const unmatchedReadOnlyActionClaim =
+    turn.actionsRun === 0 &&
+    !turn.refused &&
+    (turn.unmatchedCompletionClaim === true || claimsExtraAction(said));
   // "Ringing your phone now", with no tool so much as tried, is untrue however the
   // request was worded.
   const happeningNow = !message.event && turn.steps === 0 && saysItIsHappeningNow(said);
+  const claimsAction = claimsAnAction(said) || claimsExtraAction(said);
+  const flatClaim = claimsFlatly(said) || claimsExtraAction(said);
   // "Astra saves the rule" with no `save_task` behind it: said of a task, so another action
   // tool having worked in the reply does not make it true.
   const falseSaved =
@@ -238,7 +275,10 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     (!turn.aborted() &&
       turn.actionsRun === 0 &&
       (!message.event || message.correction === true) &&
-      (claimsAnAction(said) || (asked && claimsFlatly(said)) || happeningNow)) ||
+      (claimsAction ||
+        (asked && flatClaim) ||
+        happeningNow ||
+        (asked && unmatchedReadOnlyActionClaim))) ||
     falseSaved;
   let falseClaim = false;
   // A plain "it is done" (or "doing it", or "will do") in answer to a plain request for
@@ -253,9 +293,11 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     (happeningNow ||
       // A claim that a task was saved is narrow enough to need no second opinion.
       falseSaved ||
-      (claimsFlatly(said) &&
+      (flatClaim &&
         ((turn.refused && !acknowledgesNo(said)) ||
-          (nothingBehindIt && (message.correction === true || asked)))));
+          ((nothingBehindIt || unmatchedReadOnlyActionClaim) &&
+            (message.correction === true || asked)))) ||
+      (asked && unmatchedReadOnlyActionClaim));
   if (worthChecking) {
     // Otherwise it is put to her: a probability of "yes", of which only a clear one counts.
     let claimed = untrue;
@@ -275,7 +317,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       // No second attempt when she has had one, when the user said no to a step of this
       // reply (she would only ask again), or when they have already said something
       // more (a "never mind" must not be answered by doing it after all).
-      if (message.correction || turn.refused || turn.userWentOn()) {
+      if (message.correction || turn.refused || turn.userWentOn() || noSecondGo) {
         note("claimed", turn.refused ? REFUSED_NOTICE : UNDONE_NOTICE);
       } else {
         again("claimed", CORRECTION, false);
@@ -328,7 +370,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   if (madeUp) {
     falseClaim = true;
     debug(`said she looked with nothing looked at: ${start(reply)}`);
-    if (message.correction || turn.userWentOn()) note("looked", GUESSED_NOTICE);
+    if (message.correction || turn.userWentOn() || noSecondGo) note("looked", GUESSED_NOTICE);
     else again("looked", LOOKUP_CORRECTION + callThis, true);
   }
 
@@ -349,7 +391,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`answered about ${liveState} without looking`);
-    if (turn.userWentOn()) {
+    if (turn.userWentOn() || noSecondGo) {
       note("unchecked", UNCHECKED_NOTICE);
     } else {
       again(
@@ -381,7 +423,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
         ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
         : "";
-    if (turn.userWentOn()) note("stopped", STOPPED_NOTICE);
+    if (turn.userWentOn() || noSecondGo) note("stopped", STOPPED_NOTICE);
     else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
   }
 
@@ -397,6 +439,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     turn.steps === 0 &&
     !turn.refused &&
     !turn.userWentOn() &&
+    !noSecondGo &&
     !pasted &&
     soundsLikeARequest(message.text) &&
     saysSheHasNoWay(reply)
@@ -438,6 +481,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       !pasted &&
       turn.offered(TOOLS.calculate) &&
       !turn.userWentOn() &&
+      !noSecondGo &&
       asksForASum(message.text) &&
       /\d/.test(reply)
     ) {

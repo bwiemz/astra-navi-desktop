@@ -133,7 +133,7 @@ describe("the record of the answer he cut in on", () => {
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
   });
 
-  it("the edit turn carries the record, covering done calls and said text from all segments, and the cut call", async () => {
+  it("the edit turn carries the record, covering done calls and the said text that reached him, and the cut call", async () => {
     // C (weather here) runs until the answer is stopped under it, then reports that it failed.
     const rig = await scriptedBrain(dir, {
       budgets: false,
@@ -184,7 +184,15 @@ describe("the record of the answer he cut in on", () => {
     );
     const said = lineStarting(record, SAID_LABEL) ?? "";
     expect(said).toContain("Astra saves the rule.");
-    expect(said).toContain("Looking now.");
+    // #188 holds a correction turn's words until they are verified, and he cut in first, so
+    // they were never shown or spoken: the record must not say she said them.
+    expect(said).not.toContain("Looking now.");
+    const shown = rig.events
+      .filter((event): event is Extract<BrainEvent, { type: "text" }> => event.type === "text")
+      .map((event) => event.delta)
+      .join("");
+    expect(shown).not.toContain("Looking now.");
+    expect(shown).toContain("Astra saves the rule.");
     expect(doneList(record)).toEqual(["- calculate: 2 + 2 = 4", "- calculate: 3 + 3 = 6"]);
     expect(lineStarting(record, "Was running")).toBe(
       `${CUT_LABEL}- ${TOOLS.weather}: ${STOPPED_UNDER_IT}`,
@@ -264,8 +272,10 @@ describe("the record of the answer he cut in on", () => {
     const record = recordOf(rig.prompts.at(-1)?.text);
     expect(doneList(record)).toEqual(["- recall", "- read_file", "- calculate"]);
     for (const secret of ["7290", "Juniper", "= 4"]) expect(record).not.toContain(secret);
-    // Her own words are history's already, on this PC's own route.
-    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}"Found them."`);
+    // Her own words are history's already, on this PC's own route: the line is not withheld.
+    // What she wrote after the calls was held until her answer was checked (#183), and he cut
+    // in first, so none of it reached him and the line is empty.
+    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}""`);
     await rig.brain.dispose();
   });
 
@@ -299,8 +309,10 @@ describe("the record of the answer he cut in on", () => {
     const record = recordOf(rig.prompts.at(-1)?.text);
     expect(doneList(record)).toEqual(["- recall"]);
     expect(record).not.toContain("5168");
-    // Her words are kept: nothing unsaved was read, and the route stays on this PC.
-    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}"Found it."`);
+    // Her words are kept, not withheld: nothing unsaved was read, and the route stays on this
+    // PC. What she wrote after the recall was held until her answer was checked (#183), and he
+    // cut in first, so none of it reached him and the line is empty.
+    expect(lineStarting(record, SAID_LABEL)).toBe(`${SAID_LABEL}""`);
     await rig.brain.dispose();
   });
 

@@ -1735,6 +1735,26 @@ export class MemoryStore {
     return this.memories.find((memory) => memory.id === id);
   }
 
+  /** Whether `save` would refresh a note already here rather than add this one. */
+  restates(kind: Memory["kind"], text: string, namespace?: string): boolean {
+    return this.activeSame(kind, namespace, normalize(oneLine(text))) !== undefined;
+  }
+
+  /** The current note `save` merges into: same kind and namespace, same words. */
+  private activeSame(
+    kind: Memory["kind"],
+    namespace: string | undefined,
+    key: string,
+  ): Memory | undefined {
+    return this.memories.find(
+      (m) =>
+        isActiveMemory(m) &&
+        m.kind === kind &&
+        m.namespace === namespace &&
+        normalize(m.text) === key,
+    );
+  }
+
   /** Returns deep-frozen immutable human-authored Owner Rules. */
   ownerRules(): readonly OwnerRule[] {
     return Object.freeze(this.rules.map((rule) => Object.freeze({ ...rule })));
@@ -1903,13 +1923,7 @@ export class MemoryStore {
     const existing =
       (input.id ? this.memories.find((m) => m.id === input.id) : undefined) ??
       (input.validUntil === undefined || input.validUntil === null
-        ? this.memories.find(
-            (m) =>
-              isActiveMemory(m) &&
-              m.kind === input.kind &&
-              m.namespace === input.namespace &&
-              normalize(m.text) === key,
-          )
+        ? this.activeSame(input.kind, input.namespace, key)
         : undefined);
     if (existing) {
       // Untrusted or local-only words (read from a connector, imported) that restate a trusted

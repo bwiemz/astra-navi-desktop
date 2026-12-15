@@ -60,6 +60,7 @@ import {
   plainReport,
   summaryRow,
 } from "../core/selfRepair/report.ts";
+import { TOO_SLOW_NOTE } from "../core/selfRepair/supervisor.ts";
 import type { CompiledSkillStore } from "../core/skillCompiler.ts";
 import {
   describeCheck,
@@ -351,17 +352,22 @@ export function repairLogView(list: RepairListAnswer, now: number): RepairLogVie
     ...(list.historyUnreadable === true ? { historyUnreadable: true } : {}),
     ...(list.engineHold ? { engineHold: { line: engineHoldLine(list.engineHold.since) } } : {}),
     older: Math.max(0, list.jobs.length - REPAIR_LOG_JOBS),
-    jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => ({
-      id: job.id,
-      label: job.label,
-      outcome: job.outcome ?? "running",
-      summary: summaryRow(job, job.label, now, list.maxAttempts),
-      startedAt: job.startedAt,
-      endedAt: job.endedAt,
-      tries: job.attempts.length,
-      lines: attemptLines(job),
-      ...lastErrorField(job.detail),
-    })),
+    jobs: list.jobs.slice(0, REPAIR_LOG_JOBS).map((job) => {
+      // A stand-down for a brain too slow on this processor (G25) is not a repair stopped, and
+      // its note is no error: its summary row says it all.
+      const tooSlow = job.outcome === "cancelled" && job.detail === TOO_SLOW_NOTE;
+      return {
+        id: job.id,
+        label: job.label,
+        outcome: tooSlow ? "too_slow" : (job.outcome ?? "running"),
+        summary: summaryRow(job, job.label, now, list.maxAttempts),
+        startedAt: job.startedAt,
+        endedAt: job.endedAt,
+        tries: job.attempts.length,
+        lines: attemptLines(job),
+        ...(tooSlow ? {} : lastErrorField(job.detail)),
+      };
+    }),
   };
 }
 

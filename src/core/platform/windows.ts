@@ -370,6 +370,9 @@ export class PersistentWinWorker {
       }
     };
 
+    proc.stdin?.on("error", () => undefined);
+    proc.stdout?.on("error", () => undefined);
+    proc.stderr?.on("error", () => undefined);
     proc.stdout?.setEncoding("utf8");
     proc.stdout?.on("data", (chunk: string) => {
       this.lineBuffer += chunk;
@@ -477,7 +480,11 @@ export class PersistentWinWorker {
       entry.reject(new Error("Windows worker disposed."));
     }
     if (proc && !proc.killed) {
-      proc.stdin?.end();
+      try {
+        proc.stdin?.destroy();
+      } catch {
+        // ignore already-closed pipe on Windows teardown
+      }
       proc.kill();
     }
   }

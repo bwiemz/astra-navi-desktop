@@ -28,6 +28,7 @@ import {
 } from "../../core/omniAudioInput.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import type { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
+import { probeLocalHardware } from "../../core/hardwareTuner.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { Learned } from "../../core/learner.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
@@ -47,6 +48,7 @@ import type { SharedAttention } from "../../core/sharedAttention.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../../core/status.ts";
 import {
+  createProductionTalkerReasonerExecutor,
   evaluateTalkerReasonerEligibility,
   TalkerReasonerOrchestrator,
   type TalkerReasonerEligibilityOptions,
@@ -199,11 +201,55 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
     }
   };
 
+  let cachedDetectedLocalVramGb: number | null | undefined;
+  let pendingDetectedLocalVramProbe: Promise<number | null> | null = null;
+
+  const resolveDetectedLocalVramGb = async (): Promise<number | null> => {
+    if (cachedDetectedLocalVramGb !== undefined) return cachedDetectedLocalVramGb;
+    if (!pendingDetectedLocalVramProbe) {
+      pendingDetectedLocalVramProbe = probeLocalHardware({ measureBandwidth: false })
+        .then((hw) => {
+          const gb =
+            hw.totalVramBytes > 0 ? Number((hw.totalVramBytes / 1024 ** 3).toFixed(1)) : 0;
+          cachedDetectedLocalVramGb = gb;
+          return gb;
+        })
+        .catch(() => {
+          cachedDetectedLocalVramGb = null;
+          return null;
+        })
+        .finally(() => {
+          pendingDetectedLocalVramProbe = null;
+        });
+    }
+    return pendingDetectedLocalVramProbe;
+  };
+
   const ensureVoiceCascade = (): StreamingVoiceCascade => {
     if (!voiceCascade) {
       voiceCascade = new StreamingVoiceCascade({
         moonshine: {
           decodeWindow: async () => "",
+        },
+        prefetcher: {
+          executors: {
+            active_window_context: async () => deps.getSharedAttention()?.getState().current ?? null,
+            calendar_read: async () => {
+              const agenda = deps.getAgenda();
+              if (!agenda) return [];
+              const now = new Date();
+              const end = deps.briefingDayEnd
+                ? deps.briefingDayEnd(now)
+                : now.getTime() + 24 * 60 * 60 * 1000;
+              return agenda.between(now, new Date(end)).catch(() => []);
+            },
+            build_status_read: async () => ({
+              watchedProjects: [...deps.unrealBuildWatchers.keys()],
+              sharedAttention: deps.getSharedAttention()?.getState().current ?? null,
+            }),
+            memory_recall: async ({ query }) =>
+              deps.getEpisodicGraph()?.queryEpisodes({ query, limit: 4 }) ?? [],
+          },
         },
         language: deps.config.value.language,
       });
@@ -214,7 +260,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
 
   const parseTalkerReasonerEligibility = (
     params: Record<string, unknown>,
-  ): TalkerReasonerEligibilityOptions => {
+  ): { options: TalkerReasonerEligibilityOptions; callerSpecifiedVram: boolean } => {
     const rawTransport = params["transport"];
     const transport: TalkerReasonerEligibilityOptions["transport"] =
       rawTransport === "byo-pinned-mtls-lan" || rawTransport === "cloud"
@@ -230,23 +276,57 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       rawTier === "enterprise"
         ? rawTier
         : undefined;
+    const hasTotalVram =
+      typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"]);
+    const hasVramGb =
+      typeof params["vramGb"] === "number" && Number.isFinite(params["vramGb"]);
+    const callerSpecifiedVram = hasTotalVram || hasVramGb;
+    const rawVram = hasTotalVram
+      ? (params["totalVramGb"] as number)
+      : hasVramGb
+        ? (params["vramGb"] as number)
+        : 0;
     return {
-      userOptIn: params["userOptIn"] === true,
-      totalVramGb:
-        typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
-          ? params["totalVramGb"]
-          : 0,
-      ...(vramTier ? { vramTier } : {}),
-      transport,
-      pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
-      ...(typeof params["talkerModelId"] === "string"
-        ? { talkerModelId: params["talkerModelId"] }
-        : {}),
-      ...(typeof params["reasonerModelId"] === "string"
-        ? { reasonerModelId: params["reasonerModelId"] }
-        : {}),
-      requestTalkerAudioTokens: params["requestTalkerAudioTokens"] === true,
-      handsOff: deps.config.value.handsOff || params["handsOff"] === true,
+      callerSpecifiedVram,
+      options: {
+        userOptIn: params["userOptIn"] === true,
+        totalVramGb: rawVram,
+        ...(vramTier ? { vramTier } : {}),
+        transport,
+        pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
+        ...(typeof params["talkerModelId"] === "string"
+          ? { talkerModelId: params["talkerModelId"] }
+          : {}),
+        ...(typeof params["reasonerModelId"] === "string"
+          ? { reasonerModelId: params["reasonerModelId"] }
+          : {}),
+        requestTalkerAudioTokens: params["requestTalkerAudioTokens"] === true,
+        handsOff: deps.config.value.handsOff || params["handsOff"] === true,
+      },
+    };
+  };
+
+  const resolveEffectiveTalkerEligibility = async (
+    params: Record<string, unknown>,
+    handsOff: boolean,
+    locked: boolean,
+  ): Promise<TalkerReasonerEligibilityOptions> => {
+    const { options: parsed, callerSpecifiedVram } = parseTalkerReasonerEligibility(params);
+    const vramCap = resolveDaemonVramGbCap();
+    let effectiveTotalVramGb = parsed.totalVramGb;
+    if (parsed.transport === "local") {
+      if (callerSpecifiedVram) {
+        effectiveTotalVramGb =
+          vramCap !== null ? Math.min(vramCap, parsed.totalVramGb) : parsed.totalVramGb;
+      } else {
+        effectiveTotalVramGb =
+          vramCap !== null ? vramCap : ((await resolveDetectedLocalVramGb()) ?? 0);
+      }
+    }
+    return {
+      ...parsed,
+      totalVramGb: effectiveTotalVramGb,
+      handsOff: handsOff || locked || parsed.handsOff === true,
     };
   };
 
@@ -1023,10 +1103,13 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         // config & runtime state — NEVER let untrusted RPC params spoof opt-in or GPU VRAM!
         const managedCfg = deps.config.value.inference.managedLlamaServer;
         const configuredModel = (managedCfg?.modelId || managedCfg?.modelPath || "").trim();
+        const voiceOmniFlag =
+          (deps.config.value.voice as unknown as Record<string, unknown>)["omniAudioEar"] === true;
         const daemonOmniOptedIn =
-          managedCfg?.enabled === true &&
-          configuredModel.length > 0 &&
-          isOmniAudioCapableModel(null, configuredModel);
+          voiceOmniFlag ||
+          (managedCfg?.enabled === true &&
+            configuredModel.length > 0 &&
+            isOmniAudioCapableModel(null, configuredModel));
 
         const requestedModel =
           typeof params["modelId"] === "string" && params["modelId"].trim()
@@ -1124,12 +1207,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           reason: withoutSecrets(result.result.reason),
         };
       },
-      "voice.talkerReasoner.status": (params) => {
+      "voice.talkerReasoner.status": async (params) => {
         const { handsOff, locked } = syncVoiceKillSwitches();
-        const eligibilityOpts = {
-          ...parseTalkerReasonerEligibility(params),
-          handsOff: handsOff || locked || params["handsOff"] === true,
-        };
+        const eligibilityOpts = await resolveEffectiveTalkerEligibility(params, handsOff, locked);
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
         return {
           eligibility,
@@ -1140,21 +1220,13 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       },
       "voice.talkerReasoner.delegate": async (params) => {
         const { handsOff, locked } = syncVoiceKillSwitches();
-        const vramCap = resolveDaemonVramGbCap();
-        const parsed = parseTalkerReasonerEligibility(params);
-        const eligibilityOpts: TalkerReasonerEligibilityOptions = {
-          ...parsed,
-          totalVramGb:
-            vramCap !== null && parsed.transport === "local"
-              ? Math.min(vramCap, parsed.totalVramGb)
-              : parsed.totalVramGb,
-          handsOff: handsOff || locked || parsed.handsOff === true,
-        };
+        const eligibilityOpts = await resolveEffectiveTalkerEligibility(params, handsOff, locked);
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
         if (!eligibility.allowed) {
           return {
             executed: false,
-            blockedBy: "ineligible",
+            outcome: "blocked" as const,
+            blockedBy: "ineligible" as const,
             reason: withoutSecrets(eligibility.reason),
             eligibility,
           };
@@ -1163,7 +1235,8 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!toolName) {
           return {
             executed: false,
-            blockedBy: "token",
+            outcome: "blocked" as const,
+            blockedBy: "token" as const,
             reason: 'voice.talkerReasoner.delegate requires non-empty "toolName".',
           };
         }
@@ -1180,14 +1253,77 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!talkerReasoner) {
           talkerReasoner = new TalkerReasonerOrchestrator({
             eligibility: eligibilityOpts,
-            executor: async ({ toolName: name }) => ({
-              ok: true,
-              result: `Policy-checked delegation dry-run for "${name}" (no side effect executed).`,
-              explicitKind: "executed_unverified",
+            executor: createProductionTalkerReasonerExecutor({
+              getWorkspaceDir: () => deps.getWorkspaceDir(),
+              handlers: {
+                calendar_read: async () => {
+                  const agenda = deps.getAgenda();
+                  if (!agenda) return { count: 0, lines: "", summary: "No calendar connected." };
+                  const now = new Date();
+                  const end = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+                  const found = await agenda.between(now, end);
+                  return {
+                    count: found.items.length,
+                    lines: briefingLines(found, now),
+                    summary: `Read ${found.items.length} calendar event(s) for the next 24h.`,
+                  };
+                },
+                memory_search: (inputRec) => {
+                  const graph = deps.getEpisodicGraph();
+                  const query = typeof inputRec["query"] === "string" ? inputRec["query"] : "";
+                  if (!graph) return { episodes: [], summary: "Episodic memory store unavailable." };
+                  const episodes = graph.queryEpisodes({ query, limit: 8 }).map((ep) => ({
+                    id: ep.id,
+                    summary: withoutSecrets(ep.summary),
+                  }));
+                  return {
+                    count: episodes.length,
+                    episodes,
+                    summary: `Found ${episodes.length} episodic memory match(es).`,
+                  };
+                },
+                episodic_search: (inputRec) => {
+                  const graph = deps.getEpisodicGraph();
+                  const query = typeof inputRec["query"] === "string" ? inputRec["query"] : "";
+                  if (!graph) return { episodes: [], summary: "Episodic memory store unavailable." };
+                  const episodes = graph.queryEpisodes({ query, limit: 8 }).map((ep) => ({
+                    id: ep.id,
+                    summary: withoutSecrets(ep.summary),
+                  }));
+                  return {
+                    count: episodes.length,
+                    episodes,
+                    summary: `Found ${episodes.length} episodic memory match(es).`,
+                  };
+                },
+                build_status_read: () => {
+                  const watchers = [...deps.unrealBuildWatchers.entries()].map(([root, watcher]) => ({
+                    root,
+                    active: watcher.active,
+                    project: watcher.projectInfo.projectName,
+                  }));
+                  return {
+                    watchers,
+                    summary: `Checked ${watchers.length} active build watcher(s).`,
+                  };
+                },
+                active_window_context: () => {
+                  const current = deps.getSharedAttention()?.getState().current ?? null;
+                  return {
+                    active: current
+                      ? { app: current.app, kind: current.kind }
+                      : null,
+                    summary: current ? `Active window app: ${current.app}.` : "No active window context.",
+                  };
+                },
+              },
             }),
           });
+        } else {
+          talkerReasoner.updateEligibility(eligibilityOpts);
         }
-        talkerReasoner.setHandsOff(deps.config.value.handsOff);
+        talkerReasoner.setHandsOff(handsOff);
+        talkerReasoner.setLocked(locked);
         const audioTaint =
           params["audioTaint"] === true ? buildAudioTaintContext("omni-audio-input") : null;
         talkerReasoner.beginTurn({ turnId });

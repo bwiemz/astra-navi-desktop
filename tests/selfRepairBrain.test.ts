@@ -18,6 +18,7 @@ import {
   IN_USE_NOTE,
   IN_USE_WAIT_CAP_MS,
   RepairSupervisor,
+  TOO_SLOW_NOTE,
   WORKS_NOW_NOTE,
   type RepairJournalLike,
   type RepairTarget,
@@ -1113,6 +1114,23 @@ describe("brainTarget", () => {
     });
   });
 
+  describe("a brain too slow on this processor (G25)", () => {
+    it("reads broken, so its job is recorded, and stands down before any fix", async () => {
+      const t = target(new FakeEngine(), { lastTurnError: "too-slow" });
+      expect(await t.probe()).toEqual({ state: "broken", errorClass: "too-slow" });
+      expect(t.standDown?.()).toBe(TOO_SLOW_NOTE);
+    });
+
+    it("does not stand down for any other turn error", () => {
+      for (const lastTurnError of ["load", "timeout", "digest", null] as const) {
+        expect(
+          target(new FakeEngine(), { lastTurnError }).standDown?.(),
+          String(lastTurnError),
+        ).toBeNull();
+      }
+    });
+  });
+
   it("offers reload, rehash and smaller-brain without the managed server", () => {
     for (const managedServer of [undefined, null]) {
       const t = target(new FakeEngine(), managedServer === null ? { managedServer } : {});
@@ -1610,6 +1628,25 @@ describe("the brain target under a supervisor", () => {
     expect(job?.attempts.map((a) => a.fix)).toEqual(["reload"]);
     expect(job?.detail).toMatch(/needs a graphics card/);
     expect(engine.calls).toEqual(["override:none", "reload"]);
+    expect(sup.state().givenUp).toEqual([]);
+  });
+
+  it("a turn too slow on this processor ends its job untried: no reload, no server restart, nothing 'fixed' (G25)", async () => {
+    const { clock, sup } = supervisor();
+    const engine = new FakeEngine();
+    const server = fakeServer();
+    sup.addTarget(target(engine, { lastTurnError: "too-slow", managedServer: server }));
+    const outcome = await settle(
+      clock,
+      sup.runJob("brain", { target: "brain", errorClass: "too-slow" }, "turn-error"),
+    );
+    expect(outcome).toBe("cancelled");
+    const [job] = sup.state().jobs;
+    expect(job?.attempts).toEqual([]);
+    expect(job?.fixThatWorked).toBeNull();
+    expect(job?.detail).toBe(TOO_SLOW_NOTE);
+    expect(engine.calls).toEqual([]);
+    expect(server.calls).toEqual([]);
     expect(sup.state().givenUp).toEqual([]);
   });
 

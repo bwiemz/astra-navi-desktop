@@ -11,7 +11,7 @@ import type { RepairChatOutcome } from "./chatControl.ts";
 import type { JobOutcome, RepairJob } from "./journal.ts";
 import { partLabel, partPhrase, toolPhrase } from "./labels.ts";
 import type { McpNameLookup, TargetId } from "./labels.ts";
-import { HELD_BACK_NOTE, IN_USE_NOTE } from "./supervisor.ts";
+import { HELD_BACK_NOTE, IN_USE_NOTE, TOO_SLOW_NOTE } from "./supervisor.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SAFE_MODE_DETAIL = "Repairs are paused in safe mode.";
@@ -174,7 +174,11 @@ export function spokenReport(job: RepairJob, phrase: string): string {
     case "worked_around":
       return `At ${hhmm(job.startedAt)} ${phrase} stopped. I couldn't fix it, so I worked around it: I ${verb}.`;
     case "cancelled":
-      return job.detail === SAFE_MODE_DETAIL ? SAFE_MODE_DETAIL : `I stopped repairing ${phrase}.`;
+      if (job.detail === SAFE_MODE_DETAIL) return SAFE_MODE_DETAIL;
+      if (job.detail === TOO_SLOW_NOTE) {
+        return `${upperFirst(phrase)} reads too slowly on this processor to answer within 10 minutes, so I didn't restart it.`;
+      }
+      return `I stopped repairing ${phrase}.`;
     case null:
       return `I'm repairing ${phrase}.`;
   }
@@ -199,7 +203,9 @@ export function summaryRow(job: RepairJob, label: string, now: number, maxAttemp
         ? `${label}: gave up ${when} after ${tries}`
         : `${label}: gave up ${when} after ${plural(totalTries(job), "try", "tries")} in all; it kept breaking after each fix`;
     case "cancelled":
-      return `${label}: stopped ${when} after ${tries}`;
+      return job.detail === TOO_SLOW_NOTE
+        ? `${label}: too slow on this processor ${when}, nothing tried`
+        : `${label}: stopped ${when} after ${tries}`;
     case "needs_code_fix":
       return `${label}: needs a code fix, found ${when}`;
     case null:
@@ -313,7 +319,9 @@ function describeForCheck(job: RepairJob, phrase: string, now: number): string {
     case "needs_code_fix":
       return `${phrase} hit a bug in my own code ${when}`;
     default:
-      return `repairs on ${phrase} were stopped ${when}`;
+      return job.detail === TOO_SLOW_NOTE
+        ? `${phrase} read too slowly on this processor ${when}, so I didn't restart it`
+        : `repairs on ${phrase} were stopped ${when}`;
   }
 }
 

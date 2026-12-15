@@ -349,6 +349,46 @@ describe("a barge-in holds her work until his words are known", () => {
     expect(unspoken(v)).toEqual([]);
   });
 
+  it("speech starting again while held, after the window says playback stopped, asks for no second hold", async () => {
+    // He says "wait…", pauses, and goes on while his first words are still being transcribed.
+    // The pause cut her audio, and the window reported it stopped: that is not a new barge-in.
+    const hearing = createHearingTimeline({ now: () => Date.now() });
+    const interrupted = vi.spyOn(hearing, "interrupted");
+    const v = await holdVoice({ hearing });
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+    expect(paused(v)).toBe(true);
+
+    v.controller.setSpeakerPlaying(false);
+    v.listener.options.onSpeechStart();
+
+    expect(v.holds).toHaveLength(1);
+    expect(v.interrupts()).toBe(0);
+    expect(interrupted).toHaveBeenCalledTimes(1);
+    expect(v.log).toEqual(["hold", "busy"]);
+
+    // Control: once she has picked up again, talking over her holds her work again.
+    const resumed = v.events.length;
+    v.listener.options.onEndedWithoutWords?.();
+    await vi.waitFor(() => expect(spokenSince(v, resumed)).toContain(S2), WAIT);
+    bargeIn(v);
+    expect(v.holds).toHaveLength(2);
+    expect(interrupted).toHaveBeenCalledTimes(2);
+  });
+
+  it("a held barge-in leaves the reply's signal live, since the reply may resume; a stop ends it", async () => {
+    const v = await holdVoice();
+    await speaking(v, "r1");
+    const signal = v.controller.activeReplySignal();
+    expect(signal).not.toBeNull();
+
+    await heldBargeIn(v);
+    expect(signal?.aborted).toBe(false);
+
+    v.controller.stopSpeaking();
+    expect(signal?.aborted).toBe(true);
+  });
+
   it("no words with nothing held resumes the same way", async () => {
     const v = await holdVoice();
     await speaking(v, "r1");
@@ -392,6 +432,20 @@ describe("a barge-in holds her work until his words are known", () => {
     await vi.waitFor(() => expect(spokenSince(v, mark)).toContain(S2), WAIT);
     expect(unspoken(v)).toEqual([]);
     expect(v.sentToBrain).toEqual([]);
+  });
+
+  it("over a reply that answers him, his words after a barge-in reach the brain without her name", async () => {
+    // A long answer outlasts the follow-up window and he talks over it. Over a line she started
+    // herself the same words are not for her (see "words not for her release…" above).
+    const v = await holdVoice({ voice: { needsName: true } });
+    await speaking(v, "r1");
+    await heldBargeIn(v);
+
+    v.listener.options.onUtterance("check the failing test instead");
+
+    await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+    expect(v.sentToBrain[0]).toContain("check the failing test instead");
+    expect(releases(v)).not.toContain("release(not-for-her)");
   });
 
   it("answered here releases with answered-here, with no resume", async () => {

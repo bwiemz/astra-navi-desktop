@@ -10,6 +10,12 @@ import type { AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import { listApps, openApp, openTarget, rankApps } from "./apps.ts";
 import { describeRemembered, type ConversationArchive } from "./archive.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import {
+  verifyPostActionHealth,
+  type LoopbackHttpHealthProbe,
+  type MutatingOperationKind,
+  type PostActionHealthReport,
+} from "./coactRouter.ts";
 import { disclosedKindsForTool, type CostAuditInput } from "./costAudit.ts";
 import {
   arrangeWindows,
@@ -46,6 +52,7 @@ import {
 import {
   addressTermsFor,
   classifyNoteProvenance,
+  contentWords,
   provenanceMark,
   RELATED_MEANING,
   sharedWordShare,
@@ -94,7 +101,7 @@ import {
   type QuarantinedExtractResult,
   type QuarantinedReader,
 } from "./quarantinedReader.ts";
-import type { Recall } from "./recall.ts";
+import { filterSupersededMemories, type Recall } from "./recall.ts";
 import {
   frameUntrustedSkillInstructions,
   sanitizeSkillFragment,
@@ -110,6 +117,7 @@ import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
 import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
+import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -371,6 +379,18 @@ export interface ToolHost {
   dryRunner?: CausalDryRunner;
   /** Optional zero-tool QuarantinedReader used to isolate untrusted web/external content (F6.2). */
   quarantinedReader?: QuarantinedReader;
+  /** Optional verbatim current-turn evidence (user turns + tool outputs) for H1.2 write-time memory entailment. */
+  turnEvidenceText?: () => string | null;
+  /** His words alone in that evidence (his message and his last few): only these can ask her to remember. */
+  turnOwnerText?: () => string | null;
+  /** The user's own current-turn message alone (for cross-script recall fallback when an LLM translates a CJK query into English). */
+  currentOwnerMessage?: () => string | null;
+  /** Optional clock override matching the date shown in her prompt (used by `TOOLS.remember` write-time entailment). */
+  now?: () => Date;
+  /** Optional loopback HTTP health probes checked by CoAct-1 `verifyPostActionHealth` after mutating commands. */
+  postActionHealthProbes?: () => readonly LoopbackHttpHealthProbe[] | null;
+  /** Optional observer notified with each post-action health verification report. */
+  onPostActionHealth?: (report: PostActionHealthReport) => void;
   /** Consumes one invocation from a matched CapabilityGrant immediately prior to live execution (F6.1). */
   consumeGrant?(grantId: string): boolean;
   /** Captures a pre-mutation filesystem snapshot before write_file / mutating run_command (F6.3). */
@@ -832,6 +852,21 @@ function gate<Input>(
           return ENOUGH_SEARCHING;
         }
       }
+      const carePreExec =
+        toolName === TOOLS.runCommand &&
+        typeof input === "object" &&
+        input !== null &&
+        typeof (input as Record<string, unknown>)["command"] === "string"
+          ? verifyShellCommandPreExec((input as Record<string, unknown>)["command"] as string)
+          : null;
+      if (carePreExec && carePreExec.verdict === "block" && !isDryRun) {
+        audit(
+          "refused",
+          "refused",
+          `CARE pre-exec blocked (${carePreExec.riskFlags.join(", ")})`,
+        );
+        return `That failed: blocked by CARE pre-execution safety verifier (${carePreExec.riskFlags.join(", ")}) before shell execution.`;
+      }
       const verdict = await toolVerdict(toolName, input, policySnapshot);
       if (verdict.decision === "ask") {
         const summary = verdict.summary ?? describeRequest(toolName, input, policySnapshot.workspace);
@@ -872,9 +907,16 @@ function gate<Input>(
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
+        const careHintsNote =
+          carePreExec && carePreExec.affectedServiceHints.length > 0
+            ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
+            : null;
         const question = {
           ...summary,
-          note: [previewNote, summary.note, verdict.reason].filter(Boolean).join("\n") || null,
+          note:
+            [previewNote, careHintsNote, summary.note, verdict.reason]
+              .filter(Boolean)
+              .join("\n") || null,
           sensitive: verdict.sensitive,
           risk,
           actionPreview,
@@ -1112,6 +1154,10 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.runCommand,
         (input) => input.why || "Running a command",
         async (input) => {
+          const care = verifyShellCommandPreExec(input.command);
+          if (care.verdict === "block") {
+            return `That failed: blocked by CARE pre-execution safety verifier (${care.riskFlags.join(", ")}) before shell execution.`;
+          }
           const policy = host.policy();
           if (policy.workspace) {
             await mkdir(policy.workspace, { recursive: true, mode: 0o700 });
@@ -1231,6 +1277,28 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             ? "It was stopped after running too long."
             : `Exit code ${result.exitCode ?? "unknown"}${result.exitCode === 0 ? " (success)" : " (failed)"}.`;
           const warnings = [undoWarning, partialSnapWarning].filter(Boolean);
+          if (care.affectedServiceHints.length > 0) {
+            warnings.push(`CARE service warning: ${care.affectedServiceHints.join(" ")}`);
+          }
+          const healthProbes = !effect.onlyLooks ? (host.postActionHealthProbes?.() ?? null) : null;
+          if (healthProbes && healthProbes.length > 0) {
+            const opKind: MutatingOperationKind = care.riskFlags.some((f) =>
+              f.startsWith("runtime_cache_wipe:"),
+            )
+              ? "cache_purge"
+              : /\b(?:uninstall|purge|remove)\b/i.test(input.command)
+                ? "package_remove"
+                : /\b(?:rm|rmdir|clean)\b/i.test(input.command)
+                  ? "cleanup"
+                  : "file_mutation";
+            const healthReport = await verifyPostActionHealth({
+              operationKind: opKind,
+              operationSummary: input.command.slice(0, 200),
+              httpProbes: healthProbes,
+            });
+            host.onPostActionHealth?.(healthReport);
+            warnings.push(healthReport.summary);
+          }
           const body = result.output || "(no output)";
           return warnings.length > 0
             ? `${status}\n${body}\n${warnings.join("\n")}`
@@ -1531,11 +1599,73 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         TOOLS.remember,
         () => "Making a note",
         async (input) => {
+          const localOnly = host.localOnlyRead?.() ?? null;
+          const replaces = replacesId(input.replaces);
+          const old = replaces ? host.memory.get(replaces) : undefined;
+          const address = host.userAddress?.()?.trim() || "Captain";
+          const addressTerms = addressTermsFor(address);
+          // Write-time entailment (#165): a note with a number the turn never held is refused.
+          // One the turn does not otherwise ground is kept, but only as her reading.
+          let groundedInTurn = true;
+          const verbatimEvidence = host.turnEvidenceText?.();
+          if (typeof verbatimEvidence === "string" && verbatimEvidence.trim().length > 0) {
+            // The note a correction can really replace, as `correct` takes one. The words it
+            // keeps were told to her before this turn. A note saved after a local-only read
+            // replaces nothing, so it borrows nothing.
+            const corrected =
+              old !== undefined &&
+              localOnly === null &&
+              isActiveMemory(old) &&
+              !isHeldForReview(old) &&
+              old.kind === input.kind
+                ? old
+                : undefined;
+            // Her prompt gives her today's date, and an episode note is asked to carry it.
+            const today = host.now?.() ?? new Date();
+            const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence, { today });
+            const { missingNumbers } = corrected
+              ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`, {
+                  today,
+                })
+              : inTurn;
+            if (missingNumbers.length > 0) {
+              // Only a note this save would refresh: a current one of the same kind, matched
+              // as the save matches it. A note he corrected away lends nothing.
+              const alreadyStored = host.memory.restates(input.kind, input.text);
+              if (!alreadyStored) {
+                const detail = `unverified numbers: ${missingNumbers.join(", ")}`;
+                return `That failed: write-time memory entailment check rejected this note because it is not grounded in the current turn (${detail}).`;
+              }
+            }
+            const isTaintedTurn =
+              host.policy().readOutsideText === true || (localOnly !== null && localOnly.length > 0);
+            // Only his words can ask: "note" in what a tool said, or in her own reply to a
+            // refused note, is not him asking.
+            const explicitRememberAsk =
+              !isTaintedTurn &&
+              /\b(?:remember|note|save\s+(?:this|that))\b|覚え|记住/i.test(
+                host.turnOwnerText?.() ?? "",
+              );
+            // Words as the classifier counts them too: Japanese and Chinese in pairs of
+            // characters, her name for him left out. A correction is measured by the words it
+            // changes; the rest came from the note it corrects.
+            const noteWords = [...contentWords(input.text, addressTerms)];
+            const kept = corrected ? contentWords(corrected.text, addressTerms) : null;
+            const changed = kept ? noteWords.filter((word) => !kept.has(word)) : [];
+            const measured = changed.length > 0 ? changed : noteWords;
+            const turnWords = contentWords(verbatimEvidence, addressTerms);
+            const wordShare =
+              measured.length === 0
+                ? 0
+                : measured.filter((word) => turnWords.has(word)).length / measured.length;
+            const turnHoldsNote =
+              inTurn.missingNumbers.length === 0 && (inTurn.entailed || inTurn.overlapRatio >= 0.4);
+            groundedInTurn =
+              explicitRememberAsk || wordShare >= 0.4 || (changed.length === 0 && turnHoldsNote);
+          }
           // After reading local-only data (a connector, an imported skill) the note may hold
           // some of it: it keeps that data's marks, so it stays on this machine, out of her
           // standing instructions, and goes when that connector's data is purged.
-          const localOnly = host.localOnlyRead?.() ?? null;
-          const replaces = replacesId(input.replaces);
           const connectorKinds = [
             ...new Set(
               (localOnly ?? [])
@@ -1568,8 +1698,6 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               : saved;
           }
 
-          const address = host.userAddress?.()?.trim() || "Captain";
-          const addressTerms = addressTermsFor(address);
           // The closest note by meaning, looked up once: it can say which note a correction
           // means, and whether a plain save is about to sit beside a near-copy.
           // On a route that leaves this machine her reply may not carry another saved note's
@@ -1579,8 +1707,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
             ? null
             : ((await host.recall?.closest(input.text, [input.kind])) ?? null);
           const ownerMessages = host.ownerWords?.() ?? [];
-          const old = replaces ? host.memory.get(replaces) : undefined;
-          const provenanceClass = classifyNoteProvenance({
+          const classified = classifyNoteProvenance({
             noteText: input.text,
             ownerMessages,
             addressTerms,
@@ -1593,6 +1720,8 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 }
               : {}),
           });
+          // A note this turn does not ground is her reading, whatever his older messages hold.
+          const provenanceClass = groundedInTurn ? classified : "agent_inferred";
           const reason =
             provenanceClass === "owner_direct"
               ? "You said this."
@@ -1695,10 +1824,35 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 (entry) => entry.memory,
               )
             : [];
-          const found = [...new Set([...byMeaning, ...host.memory.search(input.query, 8)])].slice(
-            0,
-            8,
-          );
+          const byWords = host.memory.search(input.query, 8);
+          // Cross-script fallback: when the user asked in Japanese/Chinese/Korean and the model
+          // translated the tool query into English (e.g. "printer model" against a Japanese note),
+          // cross-lingual embedding scores can sit just under the abstention bar; retry semantic
+          // + lexical recall once with the owner's current-turn wording (same clean taint/exclusion
+          // path) whenever semantic recall on the translated query returned no hits.
+          const hasCjkScript = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/;
+          let ownerByMeaning: typeof byMeaning = [];
+          let ownerByWords: typeof byWords = [];
+          if (byMeaning.length === 0 && !hasCjkScript.test(input.query)) {
+            const ownerMsg = host.currentOwnerMessage?.()?.trim() ?? "";
+            if (ownerMsg.length > 0 && hasCjkScript.test(ownerMsg)) {
+              ownerByMeaning = host.recall
+                ? (await host.recall.relevant(ownerMsg, { limit: 8, patienceMs: 5000 })).map(
+                    (entry) => entry.memory,
+                  )
+                : [];
+              ownerByWords = host.memory.search(ownerMsg, 8);
+            }
+          }
+          const rawFound = [
+            ...new Set([...byMeaning, ...ownerByMeaning, ...byWords, ...ownerByWords]),
+          ].slice(0, 8);
+          const queryForSupersede = `${input.query} ${host.currentOwnerMessage?.() ?? ""}`.trim();
+          const found = filterSupersededMemories(
+            rawFound.map((memory) => ({ memory })),
+            host.memory.all(),
+            queryForSupersede,
+          ).map((entry) => entry.memory);
           return found.length > 0
             ? found.map(formatMemory).join("\n")
             : "Nothing saved matches that.";

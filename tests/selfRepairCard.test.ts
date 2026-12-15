@@ -17,7 +17,11 @@ import { REPAIR_CALL_DEADLINE_MS } from "../src/core/selfRepair/deadline.ts";
 import { detachedNote } from "../src/core/selfRepair/codeFix/report.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
-import { HELD_BACK_NOTE, WORKS_NOW_NOTE } from "../src/core/selfRepair/supervisor.ts";
+import {
+  HELD_BACK_NOTE,
+  TOO_SLOW_NOTE,
+  WORKS_NOW_NOTE,
+} from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
   codeFixCardView,
@@ -428,6 +432,45 @@ describe("the Repair log card", () => {
       "Restarted it; skipped",
       "Restarted it; held back too long, so it counted as a try",
     ]);
+  });
+
+  it("names a brain too slow on this processor as that: no Stopped badge and no Last error (G25)", async () => {
+    const slow = job({
+      id: "slow",
+      target: "brain",
+      label: "Brain",
+      signature: { target: "brain", errorClass: "too-slow" },
+      hintKind: "turn-error",
+      host: "daemon",
+      outcome: "cancelled",
+      fixThatWorked: null,
+      attempts: [],
+      endedAt: at(14, 5),
+      detail: TOO_SLOW_NOTE,
+    });
+    const stopped = job({ id: "stopped", outcome: "cancelled", detail: "He stopped it." });
+    const built = view([slow, stopped]);
+    expect(built.jobs[0]).toEqual({
+      id: "slow",
+      label: "Brain",
+      outcome: "too_slow",
+      summary: "Brain: too slow on this processor at 14:05, nothing tried",
+      startedAt: at(14, 0),
+      endedAt: at(14, 5),
+      tries: 0,
+      lines: [],
+    });
+    // Any other stopped job is drawn as before.
+    expect(built.jobs[1]).toMatchObject({ outcome: "cancelled", detail: "He stopped it." });
+
+    const { container } = newPage();
+    await renderRepairLog(container, built);
+    const [slowRow, stoppedRow] = rows(container);
+    expect(slowRow?.querySelector(".badge")?.textContent).toBe("Too slow");
+    expect(slowRow?.textContent).not.toMatch(/Stopped|Last error/);
+    expect(slowRow?.querySelector("details")).toBeNull();
+    expect(stoppedRow?.querySelector(".badge")?.textContent).toBe("Stopped");
+    expect(stoppedRow?.textContent).toContain("Last error: He stopped it.");
   });
 
   it("shows a job's detail as text: a hostile detail or name makes no element", async () => {

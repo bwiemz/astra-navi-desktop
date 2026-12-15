@@ -795,6 +795,8 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["workflows-signing-key", "the key exported workflows are signed with"],
   ["sdft-epochs", "her local-only signed overnight SDFT QLoRA epoch registry"],
   ["sdft-signing-key", "her local-only Ed25519 key for signing overnight SDFT QLoRA epochs"],
+  ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
+  ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
   ["sync-identity", "this device's sync identity"],
   ["content-key", "the key of her keyed digests"],

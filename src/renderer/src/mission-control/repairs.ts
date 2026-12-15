@@ -58,6 +58,7 @@ const OUTCOME_BADGES: Record<RepairOutcomeView, { text: string; className: strin
   gave_up: { text: "Gave up", className: "badge warn" },
   needs_code_fix: { text: "Needs a code fix", className: "badge" },
   cancelled: { text: "Stopped", className: "badge" },
+  too_slow: { text: "Too slow", className: "badge" },
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(

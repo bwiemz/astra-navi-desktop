@@ -85,7 +85,7 @@ import {
 } from "./modelCallGate.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { classifyInferenceEndpoint } from "./openaiBackend.ts";
-import { OPERATE_ACTIONS } from "./operateRules.ts";
+import { forgetListed, OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
   changesSomething,
@@ -98,6 +98,11 @@ import {
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { resolvePluginTool } from "./pluginSdk.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { isLocalOnlyLocality } from "./providers/types.ts";
 import { describeRequest } from "./requestWords.ts";
 import {
@@ -1664,7 +1669,9 @@ async function evaluateCheck(
                     targetWin = { title: winFilter };
                   }
 
-                  const list = await controlsFn(targetWin, queryName);
+                  // RB56: the check's listing is never shown to her, and it renumbered the
+                  // helper's list, whether it answered or failed part way.
+                  const list = await controlsFn(targetWin, queryName).finally(forgetListed);
                   const cleanControlName = (raw: string | undefined): string =>
                     (raw ?? "").replace(/[_&]/g, "").trim().toLowerCase();
                   const cleanControlRole = (c: { kind?: string; role?: string }): string =>
@@ -4852,6 +4859,106 @@ export function buildDaemonInteractiveApproveRepair(daemon: AstraDaemon): Repair
 }
 
 /**
+ * Default read-only live GUI state observer for `VigilEfsmShield` and zero-LLM `MemoryRepair`
+ * (`H2.1b`). Queries `PlatformAdapter.windowManager.layout()` and `accessibilityTree.controls(...)`
+ * strictly for GUI steps, failing closed on Hands-Off, vault-lock, `ExclusionPolicy`, or
+ * private/banking windows.
+ */
+export function createDaemonGuiStateObserver(
+  daemon: AstraDaemon,
+): NonNullable<WorkflowRunnerOptions["observeGuiState"]> {
+  return async (ctx) => {
+    const hasExecutableAction = Boolean(
+      ctx.step.action?.trim() || ctx.step.tool?.trim() || ctx.step.command?.trim(),
+    );
+    if (!hasExecutableAction) return null;
+    const isGuiStep =
+      ctx.step.tier === "accessibility" ||
+      ctx.step.tier === "screenshot" ||
+      ctx.step.selector !== undefined ||
+      ctx.step.preCheck?.kind === "selector_present";
+    if (!isGuiStep) return null;
+    if (daemon.getConfigStore().value.handsOff || daemon.isLocked()) return null;
+
+    const adapter = daemon.getPlatformAdapter();
+    if (!adapter) return null;
+
+    try {
+      const layout = await adapter.windowManager.layout();
+      const openWindows = layout.windows.filter((w) => !w.minimized);
+      const selObj =
+        typeof ctx.step.selector === "object" && ctx.step.selector !== null
+          ? ctx.step.selector
+          : null;
+      const wantedWin =
+        typeof selObj?.["window"] === "string" ? selObj["window"].trim().toLowerCase() : "";
+      const wantedApp =
+        typeof selObj?.["app"] === "string" ? selObj["app"].trim().toLowerCase() : "";
+      let target = openWindows.find((w) => w.active) ?? null;
+      if (wantedWin || wantedApp) {
+        target =
+          openWindows.find((w) => {
+            const app = w.app.toLowerCase();
+            const title = w.title.toLowerCase();
+            const winOk = !wantedWin || title.includes(wantedWin) || app.includes(wantedWin);
+            const appOk = !wantedApp || app.includes(wantedApp);
+            return winOk && appOk;
+          }) ?? null;
+      }
+      if (!target) return null;
+
+      if (
+        isPrivateAppName(target.app) ||
+        isPrivateWindowTitle(target.title) ||
+        isBankingWindowTitle(target.title)
+      ) {
+        return null;
+      }
+      const excl = daemon.getMemoryStore()?.getExclusionPolicy() ?? null;
+      if (excl?.isExcluded({ app: target.app, title: target.title })) {
+        return null;
+      }
+
+      const observed: ObservedGuiState = {
+        activeApp: target.app,
+        windowTitle: target.title,
+      };
+      if (typeof target.pid === "number" && target.pid > 0) {
+        try {
+          const list = await adapter.accessibilityTree
+            .controls({
+              pid: target.pid,
+              title: target.title,
+              app: target.app,
+            })
+            // RB56: a watch's reading, never shown to her, and it renumbered the helper's list.
+            .finally(forgetListed);
+          if (list && Array.isArray(list.controls)) {
+            observed.availableElements = list.controls
+              .filter((c) => !c.hidden)
+              .slice(0, 120)
+              .map(
+                (c): ObservedUiElement => ({
+                  role: c.kind || "control",
+                  name: c.name || "",
+                  ...(c.value ? { text: c.value } : {}),
+                  window: target.title,
+                  app: target.app,
+                }),
+              );
+          }
+        } catch {
+          // Preserve activeApp + windowTitle for Vigil EFSM app/window checks when AT-SPI/UIA is unavailable.
+        }
+      }
+      return observed;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/**
  * Bounded H2.1b daemon workflow repair model:
  * 1. Tries zero-LLM deterministic `MemoryRepair` surgical selector patching against live
  *    observed UI accessibility cues first.
@@ -5556,7 +5663,7 @@ export function registerWorkspaceWorkflowSubsystem(
         ...(routingPolicy ? { dataRoutingPolicy: routingPolicy } : {}),
         ...(exclPolicy ? { exclusionPolicy: exclPolicy } : {}),
         ...(deps.isSessionLocalOnly ? { isSessionLocalOnly: deps.isSessionLocalOnly } : {}),
-        ...(deps.observeGuiState ? { observeGuiState: deps.observeGuiState } : {}),
+        observeGuiState: deps.observeGuiState ?? createDaemonGuiStateObserver(daemon),
         repairModel: deps.repairModel ?? createDaemonBoundedRepairModel(daemon),
         approveRepair: deps.approveRepair ?? buildDaemonInteractiveApproveRepair(daemon),
         policyContext: () => buildDaemonPolicyContext(daemon),

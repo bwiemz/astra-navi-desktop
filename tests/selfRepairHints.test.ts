@@ -714,8 +714,8 @@ describe("the repair aside", () => {
     expect(rig.prompts[1]?.text).not.toContain("[repairs]");
     // What he said, as written down and as his own words, never holds it.
     expect(rig.traces.map((t) => t.said)).toEqual(["hello there", "and now?"]);
-    const words = Reflect.get(rig.brain, "ownerWordsThisConversation") as string[];
-    expect(words).toEqual(["hello there", "and now?"]);
+    const entries = Reflect.get(rig.brain, "ownerWordsThisConversation") as { words: string }[];
+    expect(entries.map((entry) => entry.words)).toEqual(["hello there", "and now?"]);
   });
 
   it("waits through events, queued jobs, corrections, retries, audio and off-machine turns", async () => {

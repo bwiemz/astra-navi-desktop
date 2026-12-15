@@ -854,6 +854,33 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:live-vault-search", req),
     vaultClear: () => ipcRenderer.invoke("settings:live-vault-clear"),
   },
+  roadmapV3: {
+    getSdftStatus: () => ipcRenderer.invoke("settings:sdft-status"),
+    runSdftOvernight: (forceCheck?: boolean) =>
+      ipcRenderer.invoke("settings:sdft-run-now", { forceCheck: forceCheck === true }),
+    rollbackSdftEpoch: (targetEpochId?: string) =>
+      ipcRenderer.invoke(
+        "settings:sdft-rollback",
+        targetEpochId ? { targetEpochId } : {},
+      ),
+    getConformalStatus: () => ipcRenderer.invoke("settings:conformal-status"),
+    getSkillEvolutionStatus: () => ipcRenderer.invoke("settings:skill-evolution-status"),
+    rollbackSkillEvolution: (skillId: string, targetGeneration?: number) =>
+      ipcRenderer.invoke("settings:skill-evolution-rollback", {
+        skillId,
+        ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+      }),
+    resumeSkillEvolution: () => ipcRenderer.invoke("settings:skill-evolution-resume"),
+    getMcpPinStatus: () => ipcRenderer.invoke("settings:mcp-pin-status"),
+    getAutobiographicalView: () => ipcRenderer.invoke("settings:autobiographical-view"),
+    exportAutobiographicalMemory: (format?: "jsonld" | "markdown") =>
+      ipcRenderer.invoke("settings:autobiographical-export", { format: format ?? "jsonld" }),
+    capturePersonaSnapshot: () => ipcRenderer.invoke("settings:persona-snapshot-capture"),
+    verifyPersonaSnapshot: (snapshot: Record<string, unknown>) =>
+      ipcRenderer.invoke("settings:persona-snapshot-verify", { snapshot }),
+    getInnerThoughtsStatus: (limit?: number) =>
+      ipcRenderer.invoke("settings:inner-thoughts-status", { limit: limit ?? 15 }),
+  },
 };
 
 contextBridge.exposeInMainWorld("aichanSettings", bridge);

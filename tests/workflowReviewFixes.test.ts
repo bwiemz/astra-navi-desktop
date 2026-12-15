@@ -673,13 +673,16 @@ describe("review: the agent queue can stop work", () => {
     const { daemon, rpc } = await startDaemon(dataDir, workspaceDir);
     const recorder = must(daemon.getWorkflowRecorder(), "recorder");
     const trail = join(workspaceDir, "trail.txt");
+    const waitBegan = join(workspaceDir, "wait-began.txt");
     const wf = await saveWorkflow(recorder, "A Wait C", [
       { id: "a", tier: "os_api", tool: "run_command", args: { command: append("a", trail) } },
       {
         id: "wait",
         tier: "os_api",
         tool: "run_command",
-        args: { command: afterWaiting(1.2, append("b", trail)) },
+        args: {
+          command: `${write("w", waitBegan)}${windows ? " & " : "; "}${afterWaiting(1.2, append("b", trail))}`,
+        },
       },
       { id: "c", tier: "os_api", tool: "run_command", args: { command: append("c", trail) } },
     ]);
@@ -693,7 +696,10 @@ describe("review: the agent queue can stop work", () => {
       },
       RPC_CTX,
     );
-    await vi.waitFor(async () => expect(existsSync(trail)).toBe(true), COMMAND_RUN);
+    // Pause once "wait" has begun, not once the trail exists: the shell makes the trail when it
+    // opens it, before "a" has written or ended, and a pause there stops "a" partway, so the
+    // check below read "" or resume ran "a" again ("aabc"). "wait" starts only after "a" is done.
+    await vi.waitFor(async () => expect(existsSync(waitBegan)).toBe(true), COMMAND_RUN);
     await rpc("queue.pause")({ id: "job-pause" }, RPC_CTX);
     await new Promise((r) => setTimeout(r, 2_000));
     // Paused inside "wait": its own write never happened, and "c" never ran.

@@ -8,7 +8,7 @@ import {
   verify,
 } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -431,9 +431,14 @@ export interface RollbackOutcome {
   restoredSkill?: CompiledSkill;
 }
 
+export const SKILL_EVOLUTION_LEDGER_SEALED_FILE = "skill-evolution-ledger.enc" as const;
+export const SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE = "skill-evolution-signing-key.enc" as const;
+
 export interface SkillEvolutionControllerOptions {
   store: CompiledSkillStore;
   ledgerPath?: string;
+  /** Optional explicit path for persisting the Ed25519 signing keypair (defaults beside `ledgerPath`). */
+  signingKeyPath?: string;
   encryptedStore?: EncryptedStore;
   keyPair?: SkillEvolutionKeyPair;
   now?: () => Date;
@@ -463,8 +468,12 @@ interface PersistedLedgerData {
 export class SkillEvolutionAdmissionController {
   private readonly store: CompiledSkillStore;
   private readonly ledgerPath: string | null;
+  private readonly signingKeyPath: string | null;
   private readonly sealed: SealedDocument | null;
-  private readonly keyPair: SkillEvolutionKeyPair;
+  private readonly sealedSigningKey: SealedDocument | null;
+  private readonly explicitKeyPair: boolean;
+  private keyPair: SkillEvolutionKeyPair;
+  private keyPairPersisted = false;
   private readonly now: () => Date;
   private generations: SkillGenerationRecord[] = [];
   private events: SkillAdmissionEvent[] = [];
@@ -475,10 +484,26 @@ export class SkillEvolutionAdmissionController {
   constructor(options: SkillEvolutionControllerOptions) {
     this.store = options.store;
     this.ledgerPath = options.ledgerPath ?? null;
+    this.signingKeyPath =
+      options.signingKeyPath ??
+      (this.ledgerPath ? join(dirname(this.ledgerPath), "skill-evolution-signing-key.json") : null);
     this.sealed =
       this.ledgerPath && options.encryptedStore
-        ? new SealedDocument(this.ledgerPath, options.encryptedStore)
+        ? new SealedDocument(
+            this.ledgerPath,
+            options.encryptedStore,
+            SKILL_EVOLUTION_LEDGER_SEALED_FILE,
+          )
         : null;
+    this.sealedSigningKey =
+      this.signingKeyPath && options.encryptedStore
+        ? new SealedDocument(
+            this.signingKeyPath,
+            options.encryptedStore,
+            SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE,
+          )
+        : null;
+    this.explicitKeyPair = options.keyPair !== undefined;
     this.keyPair = options.keyPair ?? generateSkillEvolutionKeyPair();
     this.now = options.now ?? (() => new Date());
   }
@@ -533,6 +558,34 @@ export class SkillEvolutionAdmissionController {
   }
 
   async load(): Promise<void> {
+    if (!this.explicitKeyPair && this.signingKeyPath) {
+      try {
+        const keyText = this.sealedSigningKey
+          ? await this.sealedSigningKey.read()
+          : await readFile(this.signingKeyPath, "utf8");
+        if (keyText) {
+          const parsedKey = JSON.parse(keyText) as Partial<SkillEvolutionKeyPair>;
+          if (
+            typeof parsedKey.keyId === "string" &&
+            typeof parsedKey.publicKeyPem === "string" &&
+            typeof parsedKey.privateKeyPem === "string" &&
+            typeof parsedKey.publicKeyFingerprintSha256 === "string"
+          ) {
+            this.keyPair = {
+              keyId: parsedKey.keyId,
+              publicKeyPem: parsedKey.publicKeyPem,
+              privateKeyPem: parsedKey.privateKeyPem,
+              publicKeyFingerprintSha256: parsedKey.publicKeyFingerprintSha256,
+            };
+            this.keyPairPersisted = true;
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn("[skillEvolution] could not load persisted Ed25519 signing key:", err);
+        }
+      }
+    }
     if (!this.ledgerPath) return;
     try {
       const text = this.sealed
@@ -1089,6 +1142,8 @@ export class SkillEvolutionAdmissionController {
   private persistLedger(): Promise<void> {
     if (!this.ledgerPath) return Promise.resolve();
     const target = this.ledgerPath;
+    const keyTarget = this.signingKeyPath;
+    const keyPayload = JSON.stringify(this.keyPair, null, 2);
     const payload = JSON.stringify(
       {
         version: 1,
@@ -1104,6 +1159,15 @@ export class SkillEvolutionAdmissionController {
     );
     this.writeChain = this.writeChain
       .then(async () => {
+        if (!this.keyPairPersisted && keyTarget) {
+          if (this.sealedSigningKey) {
+            await this.sealedSigningKey.write(keyPayload);
+          } else {
+            await mkdir(dirname(keyTarget), { recursive: true, mode: 0o700 });
+            await writeFileDurably(keyTarget, keyPayload);
+          }
+          this.keyPairPersisted = true;
+        }
         if (this.sealed) {
           await this.sealed.write(payload);
           return;

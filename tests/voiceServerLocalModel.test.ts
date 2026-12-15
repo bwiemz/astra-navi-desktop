@@ -10,11 +10,16 @@
  * the cache up as the real one does (refs/main, then that snapshot) and writes down every call
  * that would reach the network; the qwen_tts stand-in, given a name rather than a folder, asks
  * the Hub as transformers 4.57.3 does. Nothing here opens a socket.
+ *
+ * The voice designer (voice-server/design.py), which makes a reference clip from a written
+ * description, loads its own model the same way, and is run the same way here.
  */
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NEVER_DOWNLOAD, type MayDownloadHelper } from "../src/core/helperModels.ts";
 import { FullVoice } from "../src/core/voice/fullVoice.ts";
@@ -23,6 +28,10 @@ import { testLimit } from "./helpers/testLimit.ts";
 
 const PYTHON = pythonImportsGate("python3", "Python 3", "import json");
 const SERVER_SCRIPT = resolve(import.meta.dirname, "..", "voice-server", "server.py");
+const DESIGN_SCRIPT = resolve(import.meta.dirname, "..", "voice-server", "design.py");
+const DESIGN_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign";
+const DESIGN_REPO_DIR = join("hub", "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign");
+const runFile = promisify(execFile);
 const REPO_DIR = join("hub", "models--Qwen--Qwen3-TTS-12Hz-0.6B-Base");
 const ON_DISK_COMMIT = "5d83992436eae1d760afd27aff78a71d676296fc";
 const FETCHED_COMMIT = "1111111111111111111111111111111111111111";
@@ -71,6 +80,15 @@ class cuda:
 
 def inference_mode():
     return contextlib.nullcontext()
+
+
+def manual_seed(_seed):
+    pass
+`,
+  "soundfile/__init__.py": `
+def write(path, data, sample_rate):
+    with open(path, "w", encoding="utf-8") as out:
+        out.write(f"{sample_rate} {list(data)}")
 `,
   "huggingface_hub/__init__.py": `
 import json
@@ -143,6 +161,9 @@ class Qwen3TTSModel:
 
     def generate_voice_clone(self, text, language, voice_clone_prompt):
         return [[0.25, -0.5, 0.75]], 24000
+
+    def generate_voice_design(self, text, language, instruct):
+        return [[0.25, -0.5, 0.75]], 24000
 `,
 };
 
@@ -192,8 +213,10 @@ function voiceFor(mayDownload: MayDownloadHelper): FullVoice {
 }
 
 /** A finished download, laid out as huggingface_hub leaves it: refs/main names the snapshot. */
-async function putQwenOnDisk(options: { weights?: boolean } = {}): Promise<string> {
-  const storage = join(dir, "voice-hf", REPO_DIR);
+async function putQwenOnDisk(
+  options: { weights?: boolean; repoDir?: string } = {},
+): Promise<string> {
+  const storage = join(dir, "voice-hf", options.repoDir ?? REPO_DIR);
   const snapshot = join(storage, "snapshots", ON_DISK_COMMIT);
   await mkdir(snapshot, { recursive: true });
   await mkdir(join(storage, "refs"), { recursive: true });
@@ -306,6 +329,65 @@ describe("the designed voice's speech server loads the model from the copy on th
         { load: snapshot, localFilesOnly: true },
         {
           load: join(dir, "voice-hf", REPO_DIR, "snapshots", FETCHED_COMMIT),
+          localFilesOnly: true,
+        },
+      ]);
+    },
+    testLimit(15_000),
+  );
+});
+
+/** Runs the real design.py as its README says to, with the model cache at `voice-hf`. */
+async function design(): Promise<string> {
+  const out = join(dir, "designed");
+  await runFile(
+    "python3",
+    [DESIGN_SCRIPT, "--out", out, "--name", "mine", "--describe", "A bright, cheerful voice."],
+    { env: { ...process.env, HF_HOME: join(dir, "voice-hf") } },
+  );
+  return readFile(join(out, "mine.wav"), "utf8");
+}
+
+describe("the voice designer loads its model from the copy on this computer too", () => {
+  it.skipIf(!PYTHON.run)(
+    "told to stay offline, it designs a voice from the copy on disk",
+    async () => {
+      PYTHON.require();
+      const snapshot = await putQwenOnDisk({ repoDir: DESIGN_REPO_DIR });
+      vi.stubEnv("HF_HUB_OFFLINE", "1");
+
+      expect(await design()).toBe("24000 [0.25, -0.5, 0.75]");
+      expect(await loads()).toEqual([{ load: snapshot, localFilesOnly: true }]);
+      expect(await networkCalls()).toEqual([]);
+    },
+    testLimit(15_000),
+  );
+
+  it.skipIf(!PYTHON.run)(
+    "with the network on and the model already here, it asks huggingface.co nothing",
+    async () => {
+      PYTHON.require();
+      const snapshot = await putQwenOnDisk({ repoDir: DESIGN_REPO_DIR });
+
+      await design();
+
+      expect(await loads()).toEqual([{ load: snapshot, localFilesOnly: true }]);
+      expect(await networkCalls()).toEqual([]);
+    },
+    testLimit(15_000),
+  );
+
+  it.skipIf(!PYTHON.run)(
+    "with no copy yet, it is fetched once and loaded from its folder",
+    async () => {
+      PYTHON.require();
+
+      await design();
+
+      expect(await networkCalls()).toEqual([{ network: "snapshot_download", repo: DESIGN_REPO }]);
+      expect(await loads()).toEqual([
+        {
+          load: join(dir, "voice-hf", DESIGN_REPO_DIR, "snapshots", FETCHED_COMMIT),
           localFilesOnly: true,
         },
       ]);

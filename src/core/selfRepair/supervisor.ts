@@ -201,6 +201,13 @@ export const IN_USE_WAIT_CAP_MS = 5 * 60_000;
 export const STUCK_NOTE = "A repair step did not finish, so the repair stopped there.";
 /** Why a job gave up because its part stayed in use (fixed wording: the report keys on it). */
 export const IN_USE_NOTE = "The part stayed in use, so no fix could run without cutting it off.";
+/**
+ * Why a job about her brain ends untried when it reads her request too slowly on the processor
+ * alone (G25): a restart would pass the short check and leave the next turn as slow. Fixed
+ * wording: the report keys on it.
+ */
+export const TOO_SLOW_NOTE =
+  "Her brain reads too slowly on this processor to answer within 10 minutes. Restarting it won't help, so nothing was tried.";
 /** Why a job ended untried after its part was in use and then read well (NB3): no report. */
 export const WORKS_NOW_NOTE = "It was no longer broken, so no fix was needed.";
 /**

@@ -1,23 +1,30 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { relative, resolve } from "node:path";
+import { calculate } from "./calc.ts";
 import {
   enforceOutcomeSpeechHonesty,
   OutcomeLedger,
   type OutcomeSpeechHonestyResult,
   type ToolOutcomeRecord,
 } from "./characterState.ts";
+import { clockLine } from "./clock.ts";
 import {
   evaluateAudioTaintAction,
   evaluateOmniTalkerAudioTokenPolicy,
   REJECTED_OMNI_AUDIO_MODELS,
   type AudioTaintContext,
 } from "./omniAudioInput.ts";
+import { canonicalSync, isInside } from "./pathHelpers.ts";
 import type { VramBudgetTierId } from "./resourceGovernor.ts";
+import { isPrivatePath, isSensitivePath } from "./riskRules/pathRiskRules.ts";
 import {
   ToolSequenceGuard,
   type ToolSequenceClassifyOptions,
   type ToolSequenceEvaluation,
 } from "./riskRules/sequenceGuard.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { describeShipStatus, readShipStatus } from "./status.ts";
 
 /**
  * `H2.3a` Talker–Reasoner Delegation-Token Split (Strictly Opt-In for `24–32 GB` / LAN / Enterprise).
@@ -629,6 +636,14 @@ export class System1TalkerChannel {
     return true;
   }
 
+  /** Clears `activeTurnId` on normal turn completion (distinct from barge-in interruption). */
+  finishTurn(turnId?: string): boolean {
+    if (!this.activeTurnId) return false;
+    if (turnId && this.activeTurnId !== turnId) return false;
+    this.activeTurnId = null;
+    return true;
+  }
+
   get activeTurn(): string | null {
     return this.activeTurnId;
   }
@@ -636,7 +651,7 @@ export class System1TalkerChannel {
 
 export interface System2ToolExecutionResult {
   ok: boolean;
-  result: string | Record<string, unknown>;
+  result: number | string | Record<string, unknown>;
   receipt?: string;
   target?: string;
   explicitKind?: ToolOutcomeRecord["kind"];
@@ -669,6 +684,8 @@ export interface DelegatedToolCallRequest {
 
 export interface DelegatedToolCallOutcome {
   executed: boolean;
+  /** Crisp machine-readable execution outcome (`"ok"` ONLY on verified real success). */
+  outcome: "ok" | "failed" | "blocked";
   blockedBy:
     | "none"
     | "ineligible"
@@ -679,6 +696,8 @@ export interface DelegatedToolCallOutcome {
     | "aborted"
     | "executor-error";
   reason: string;
+  /** Real result returned by the System-2 executor (e.g. `84` for `calculate("6 * 14")`). */
+  result?: number | string | Record<string, unknown>;
   sequenceEvaluation?: ToolSequenceEvaluation;
   outcomeRecord?: ToolOutcomeRecord;
   verifiedPrefillChunk?: string;
@@ -689,7 +708,7 @@ export interface TalkerReasonerOrchestratorOptions {
   sequenceGuard?: ToolSequenceGuard;
   tokenAuthority?: DelegationTokenAuthority;
   talker?: System1TalkerChannel;
-  executor: System2ToolExecutor;
+  executor?: System2ToolExecutor;
   onVerifiedPrefillChunk?: (chunk: { turnId: string; text: string; receipt?: string }) => void;
 }
 
@@ -701,12 +720,14 @@ export interface TalkerReasonerOrchestratorOptions {
  *   tool, records the result in an authoritative `OutcomeLedger`, streams a verified prefill chunk
  *   to System-1, and verifies System-1's final spoken reply against `OutcomeLedger` receipts!
  */
+const MAX_TURN_LEDGERS = 32;
+
 export class TalkerReasonerOrchestrator {
   private eligibilityOptions: TalkerReasonerEligibilityOptions;
   readonly sequenceGuard: ToolSequenceGuard;
   readonly tokenAuthority: DelegationTokenAuthority;
   readonly talker: System1TalkerChannel;
-  private readonly executor: System2ToolExecutor;
+  private readonly executor?: System2ToolExecutor;
   private readonly onVerifiedPrefillChunk?: (chunk: {
     turnId: string;
     text: string;
@@ -735,6 +756,19 @@ export class TalkerReasonerOrchestrator {
       ...this.eligibilityOptions,
       handsOff: this.handsOff || this.locked,
     });
+  }
+
+  /** Updates live eligibility options, synchronously aborting active turns if disallowed. */
+  updateEligibility(next: TalkerReasonerEligibilityOptions): TalkerReasonerEligibility {
+    this.eligibilityOptions = { ...next };
+    this.handsOff = next.handsOff === true;
+    const evaluated = this.getEligibility();
+    if (!evaluated.allowed) {
+      for (const turnId of [...this.turnAborts.keys()]) {
+        this.bargeIn(turnId);
+      }
+    }
+    return evaluated;
   }
 
   /** Synchronously propagates Hands-Off, aborting all active turns and revoking tokens. */
@@ -771,6 +805,7 @@ export class TalkerReasonerOrchestrator {
     if (!this.turnLedgers.has(params.turnId)) {
       this.turnLedgers.set(params.turnId, new OutcomeLedger());
     }
+    this.pruneTurnLedgers();
     const backchannel = this.talker.emitBackchannel(params.turnId, params.backchannelText);
     return { eligibility, backchannel };
   }
@@ -820,6 +855,7 @@ export class TalkerReasonerOrchestrator {
       });
       return {
         executed: false,
+        outcome: "blocked",
         blockedBy: "hands-off",
         reason: this.locked
           ? "Refused System-2 delegated execution while vault/screen lock is active."
@@ -839,6 +875,7 @@ export class TalkerReasonerOrchestrator {
       });
       return {
         executed: false,
+        outcome: "blocked",
         blockedBy: "ineligible",
         reason: eligibility.reason,
         outcomeRecord: rec,
@@ -863,6 +900,7 @@ export class TalkerReasonerOrchestrator {
       });
       return {
         executed: false,
+        outcome: "blocked",
         blockedBy: "token",
         reason: tokenCheck.reason,
         outcomeRecord: rec,
@@ -888,6 +926,7 @@ export class TalkerReasonerOrchestrator {
           });
           return {
             executed: false,
+            outcome: "blocked",
             blockedBy: "audio-taint",
             reason: taintDecision.reason,
             outcomeRecord: rec,
@@ -911,6 +950,7 @@ export class TalkerReasonerOrchestrator {
       });
       return {
         executed: false,
+        outcome: "blocked",
         blockedBy: "sequence-guard",
         reason: seqEval.reason ?? "Blocked toxic cross-tool sequence [MCP10].",
         sequenceEvaluation: seqEval,
@@ -929,6 +969,7 @@ export class TalkerReasonerOrchestrator {
       });
       return {
         executed: false,
+        outcome: "blocked",
         blockedBy: "aborted",
         reason: "Delegated tool call aborted by user barge-in.",
         sequenceEvaluation: seqEval,
@@ -942,6 +983,26 @@ export class TalkerReasonerOrchestrator {
       session: request.sessionId,
     });
 
+    if (typeof this.executor !== "function") {
+      this.blockedCount += 1;
+      const message = `No System-2 executor configured for delegated tool "${request.toolName}".`;
+      const outcomeRecord = ledger.recordToolResult({
+        tool: request.toolName,
+        callOutcome: "failed",
+        ok: false,
+        explicitKind: "failed",
+        result: message,
+      });
+      return {
+        executed: false,
+        outcome: "failed",
+        blockedBy: "executor-error",
+        reason: message,
+        sequenceEvaluation: seqEval,
+        outcomeRecord,
+      };
+    }
+
     try {
       const execResult = await this.executor({
         toolName: request.toolName,
@@ -952,17 +1013,55 @@ export class TalkerReasonerOrchestrator {
         signal: abortCtrl.signal,
       });
       this.sequenceGuard.refresh(seqEvent);
-      this.executedCount += 1;
 
+      const ledgerResultPayload: string | Record<string, unknown> =
+        typeof execResult.result === "number" ? String(execResult.result) : execResult.result;
+      const failedExecution =
+        execResult.ok !== true ||
+        execResult.explicitKind === "failed" ||
+        execResult.explicitKind === "cancelled";
+
+      if (failedExecution) {
+        this.blockedCount += 1;
+        const outcomeRecord = ledger.recordToolResult({
+          tool: request.toolName,
+          input:
+            typeof request.input === "object" && request.input !== null
+              ? (request.input as Record<string, unknown>)
+              : String(request.input ?? ""),
+          result: ledgerResultPayload,
+          callOutcome: execResult.explicitKind === "cancelled" ? "cancelled" : "failed",
+          ok: false,
+          explicitKind: execResult.explicitKind ?? "failed",
+          target: execResult.target,
+          receipt: execResult.receipt,
+        });
+        const failureReason = withoutSecrets(
+          typeof execResult.result === "string" && execResult.result.trim().length > 0
+            ? execResult.result
+            : `Delegated tool "${request.toolName}" failed in System-2 executor.`,
+        );
+        return {
+          executed: false,
+          outcome: "failed",
+          blockedBy: "executor-error",
+          reason: failureReason,
+          result: execResult.result,
+          sequenceEvaluation: seqEval,
+          outcomeRecord,
+        };
+      }
+
+      this.executedCount += 1;
       const outcomeRecord = ledger.recordToolResult({
         tool: request.toolName,
         input:
           typeof request.input === "object" && request.input !== null
             ? (request.input as Record<string, unknown>)
             : String(request.input ?? ""),
-        result: execResult.result,
-        callOutcome: execResult.ok ? "done" : "failed",
-        ok: execResult.ok,
+        result: ledgerResultPayload,
+        callOutcome: "done",
+        ok: true,
         explicitKind: execResult.explicitKind,
         target: execResult.target,
         receipt: execResult.receipt,
@@ -979,8 +1078,10 @@ export class TalkerReasonerOrchestrator {
 
       return {
         executed: true,
+        outcome: "ok",
         blockedBy: "none",
         reason: `Executed "${request.toolName}" through System-2 ToolSequenceGuard & OutcomeLedger.`,
+        result: execResult.result,
         sequenceEvaluation: seqEval,
         outcomeRecord,
         verifiedPrefillChunk: prefillText,
@@ -992,10 +1093,12 @@ export class TalkerReasonerOrchestrator {
         tool: request.toolName,
         callOutcome: "failed",
         ok: false,
+        explicitKind: "failed",
         result: message,
       });
       return {
         executed: false,
+        outcome: "failed",
         blockedBy: "executor-error",
         reason: message,
         sequenceEvaluation: seqEval,
@@ -1045,6 +1148,19 @@ export class TalkerReasonerOrchestrator {
     return base;
   }
 
+  /**
+   * Completes a turn cleanly without treating it as a barge-in: releases `turnAborts`, clears
+   * System-1 active turn state, revokes any unused delegation tokens for the finished turn, and
+   * enforces the bounded `turnLedgers` retention window so memory never grows unboundedly.
+   */
+  completeTurn(turnId: string): boolean {
+    const existed = this.turnAborts.delete(turnId);
+    this.talker.finishTurn(turnId);
+    this.tokenAuthority.revokeTurn(turnId);
+    this.pruneTurnLedgers();
+    return existed;
+  }
+
   /** Synchronously cancels System-1 speech, aborts System-2 tool execution, and revokes turn tokens. */
   bargeIn(turnId: string): boolean {
     this.bargeInCount += 1;
@@ -1054,8 +1170,11 @@ export class TalkerReasonerOrchestrator {
     if (ctrl && !ctrl.signal.aborted) {
       ctrl.abort();
       this.turnAborts.delete(turnId);
+      this.pruneTurnLedgers();
       return true;
     }
+    this.turnAborts.delete(turnId);
+    this.pruneTurnLedgers();
     return talked;
   }
 
@@ -1095,7 +1214,407 @@ export class TalkerReasonerOrchestrator {
     if (!ledger) {
       ledger = new OutcomeLedger();
       this.turnLedgers.set(turnId, ledger);
+      this.pruneTurnLedgers();
     }
     return ledger;
   }
+
+  private pruneTurnLedgers(): void {
+    while (this.turnLedgers.size > MAX_TURN_LEDGERS) {
+      let evicted = false;
+      for (const id of this.turnLedgers.keys()) {
+        if (!this.turnAborts.has(id)) {
+          this.turnLedgers.delete(id);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        const oldest = this.turnLedgers.keys().next().value;
+        if (!oldest) break;
+        this.turnLedgers.delete(oldest);
+      }
+    }
+  }
+}
+
+// --- Real Production System-2 Executor (Zero Demo Stubs) ------------------
+
+export type ProductionTalkerCustomHandler = (
+  input: Record<string, unknown>,
+  ctx: { turnId: string; sessionId: string; signal: AbortSignal },
+) => Promise<number | string | Record<string, unknown>> | number | string | Record<string, unknown>;
+
+export interface ProductionTalkerReasonerExecutorDeps {
+  /** Active workspace root confining local read-only file/dir lookups. */
+  getWorkspaceDir?: () => string;
+  /** Clock provider for deterministic tests (`get_time` and `calculate` date math). */
+  now?: () => Date;
+  /** Optional live daemon/brain service handlers (`calendar_read`, `memory_search`, `build_status_read`, `active_window_context`, ...). */
+  handlers?: Partial<Record<string, ProductionTalkerCustomHandler>>;
+}
+
+function makeToolReceipt(
+  turnId: string,
+  sessionId: string,
+  toolName: string,
+  input: unknown,
+  result: unknown,
+): string {
+  const digest = createHash("sha256")
+    .update(
+      [
+        "astra-system2-receipt-v1",
+        turnId,
+        sessionId,
+        toolName,
+        canonicalizeValue(input),
+        canonicalizeValue(result),
+      ].join("|"),
+    )
+    .digest("hex")
+    .slice(0, 24);
+  return `sha256:${digest}`;
+}
+
+function asInputRecord(input: unknown): Record<string, unknown> {
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    return input as Record<string, unknown>;
+  }
+  return {};
+}
+
+function parseExactFiniteNumber(formatted: string): number | null {
+  const trimmed = formatted.trim();
+  if (!/^-?[\d,]+(?:\.\d+)?$/.test(trimmed)) return null;
+  const parsed = Number(trimmed.replace(/,/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const MAX_READ_FILE_BYTES = 128 * 1024;
+const SKIP_SEARCH_DIRS = new Set([".git", "node_modules", "dist", "out", "build", ".next"]);
+
+async function safeSearchWorkspace(
+  rootDir: string,
+  query: string,
+  limit = 20,
+): Promise<string[]> {
+  const needle = query.toLowerCase();
+  const matches: string[] = [];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let visited = 0;
+
+  while (queue.length > 0 && matches.length < limit && visited < 400) {
+    const current = queue.shift();
+    if (!current) break;
+    visited += 1;
+    let entries;
+    try {
+      entries = await readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (matches.length >= limit) break;
+      if (SKIP_SEARCH_DIRS.has(entry.name)) continue;
+      const fullPath = resolve(current.dir, entry.name);
+      if (isSensitivePath(fullPath) || isPrivatePath(fullPath, { workspace: rootDir })) continue;
+      const rel = relative(rootDir, fullPath).replace(/\\/g, "/");
+      if (entry.isDirectory()) {
+        if (current.depth < 4) {
+          queue.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+      if (!needle || rel.toLowerCase().includes(needle)) {
+        matches.push(rel);
+      }
+    }
+  }
+  return matches;
+}
+
+/**
+ * Builds the REAL production System-2 tool executor for `TalkerReasonerOrchestrator`
+ * (wired in both `companionHandlers.ts` and `voiceControl.ts` — ZERO dry-run stubs!).
+ *
+ * Executes real built-in read-only / deterministic tools (`calculate`, `get_time`,
+ * `ship_status`, workspace-confined `read_file` / `list_dir` / `search_files`, plus live
+ * injected daemon/brain read-only handlers) with cryptographic SHA-256 `OutcomeLedger`
+ * receipts, and fails closed (`ok: false`) on any unsupported, unsafe, or failing call.
+ */
+export function createProductionTalkerReasonerExecutor(
+  deps: ProductionTalkerReasonerExecutorDeps = {},
+): System2ToolExecutor {
+  const nowFn = deps.now ?? (() => new Date());
+
+  return async ({ toolName, input, turnId, sessionId, signal }) => {
+    if (signal.aborted) {
+      return {
+        ok: false,
+        result: "Aborted by barge-in.",
+        explicitKind: "cancelled",
+      };
+    }
+
+    const cleanName = toolName.trim().toLowerCase();
+    const record = asInputRecord(input);
+
+    // 1. Real deterministic calculation (`src/core/calc.ts`)
+    if (cleanName === "calculate" || cleanName === "calc" || cleanName === "math") {
+      const expr =
+        typeof input === "string"
+          ? input
+          : typeof record["expression"] === "string"
+            ? record["expression"]
+            : typeof record["sum"] === "string"
+              ? record["sum"]
+              : typeof record["query"] === "string"
+                ? record["query"]
+                : typeof record["input"] === "string"
+                  ? record["input"]
+                  : "";
+      if (!expr.trim()) {
+        return {
+          ok: false,
+          result: 'Tool "calculate" requires a non-empty "expression".',
+          explicitKind: "failed",
+        };
+      }
+      try {
+        const formatted = calculate(expr, nowFn());
+        const numeric = parseExactFiniteNumber(formatted);
+        const resultValue: number | string = numeric !== null ? numeric : formatted;
+        return {
+          ok: true,
+          result: resultValue,
+          target: expr.trim(),
+          receipt: makeToolReceipt(turnId, sessionId, cleanName, expr.trim(), resultValue),
+          explicitKind: "verified_complete",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
+          target: expr.trim(),
+          explicitKind: "failed",
+        };
+      }
+    }
+
+    // 2. Real local clock (`src/core/clock.ts`)
+    if (
+      cleanName === "get_time" ||
+      cleanName === "current_time" ||
+      cleanName === "clock" ||
+      cleanName === "time"
+    ) {
+      const d = nowFn();
+      const line = clockLine(d);
+      const payload = {
+        clock: line,
+        iso: d.toISOString(),
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        summary: line,
+      };
+      return {
+        ok: true,
+        result: payload,
+        target: "system-clock",
+        receipt: makeToolReceipt(turnId, sessionId, cleanName, input, payload),
+        explicitKind: "verified_complete",
+      };
+    }
+
+    // 3. Real local host telemetry (`src/core/status.ts`)
+    if (cleanName === "ship_status" || cleanName === "get_status" || cleanName === "system_status") {
+      const status = await readShipStatus();
+      if (signal.aborted) {
+        return { ok: false, result: "Aborted by barge-in.", explicitKind: "cancelled" };
+      }
+      const summary = describeShipStatus(status);
+      const payload = { summary, status };
+      return {
+        ok: true,
+        result: payload,
+        target: "local-host",
+        receipt: makeToolReceipt(turnId, sessionId, cleanName, input, summary),
+        explicitKind: "verified_complete",
+      };
+    }
+
+    // 4. Workspace-confined read-only file inspection (fails closed outside workspace & on sensitive paths!)
+    if (cleanName === "read_file" || cleanName === "list_dir" || cleanName === "search_files") {
+      const rawWorkspace = deps.getWorkspaceDir?.()?.trim();
+      if (!rawWorkspace) {
+        return {
+          ok: false,
+          result: `Tool "${cleanName}" requires an active workspace directory.`,
+          explicitKind: "failed",
+        };
+      }
+      const workspaceRoot = canonicalSync(resolve(rawWorkspace));
+      const rawTarget =
+        typeof input === "string"
+          ? input
+          : typeof record["path"] === "string"
+            ? record["path"]
+            : typeof record["dir"] === "string"
+              ? record["dir"]
+              : "";
+
+      if (cleanName === "search_files") {
+        const query =
+          typeof record["query"] === "string"
+            ? record["query"]
+            : typeof record["pattern"] === "string"
+              ? record["pattern"]
+              : rawTarget;
+        const matches = await safeSearchWorkspace(workspaceRoot, query.trim());
+        const payload = {
+          query: query.trim(),
+          matches,
+          summary: `Found ${matches.length} workspace file(s) matching "${query.trim() || "*"}".`,
+        };
+        return {
+          ok: true,
+          result: payload,
+          target: query.trim() || ".",
+          receipt: makeToolReceipt(turnId, sessionId, cleanName, query.trim(), matches),
+          explicitKind: "verified_complete",
+        };
+      }
+
+      if (cleanName === "read_file" && !rawTarget.trim()) {
+        return {
+          ok: false,
+          result: 'Tool "read_file" requires a non-empty workspace "path".',
+          explicitKind: "failed",
+        };
+      }
+
+      const resolvedTarget = canonicalSync(resolve(workspaceRoot, rawTarget.trim() || "."));
+      if (!isInside(resolvedTarget, workspaceRoot)) {
+        return {
+          ok: false,
+          result: `Refused "${cleanName}": target path is outside the active workspace.`,
+          target: rawTarget.trim(),
+          explicitKind: "failed",
+        };
+      }
+      if (isSensitivePath(resolvedTarget) || isPrivatePath(resolvedTarget, { workspace: workspaceRoot })) {
+        return {
+          ok: false,
+          result: `Refused "${cleanName}": target path is a sensitive or private file requiring explicit user approval.`,
+          target: rawTarget.trim(),
+          explicitKind: "failed",
+        };
+      }
+
+      if (cleanName === "list_dir") {
+        try {
+          const entries = await readdir(resolvedTarget, { withFileTypes: true });
+          const safeNames = entries
+            .filter((entry) => {
+              const child = resolve(resolvedTarget, entry.name);
+              return (
+                !isSensitivePath(child) && !isPrivatePath(child, { workspace: workspaceRoot })
+              );
+            })
+            .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name))
+            .sort();
+          const relTarget = relative(workspaceRoot, resolvedTarget).replace(/\\/g, "/") || ".";
+          const payload = {
+            path: relTarget,
+            entries: safeNames,
+            summary: `Listed ${safeNames.length} entries in ${relTarget}.`,
+          };
+          return {
+            ok: true,
+            result: payload,
+            target: relTarget,
+            receipt: makeToolReceipt(turnId, sessionId, cleanName, relTarget, safeNames),
+            explicitKind: "verified_complete",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            result: withoutSecrets(err instanceof Error ? err.message : String(err)),
+            target: rawTarget.trim(),
+            explicitKind: "failed",
+          };
+        }
+      }
+
+      // read_file
+      try {
+        const info = await stat(resolvedTarget);
+        if (!info.isFile()) {
+          return {
+            ok: false,
+            result: `Refused "read_file": "${rawTarget.trim()}" is not a regular file.`,
+            target: rawTarget.trim(),
+            explicitKind: "failed",
+          };
+        }
+        if (info.size > MAX_READ_FILE_BYTES) {
+          return {
+            ok: false,
+            result: `Refused "read_file": file exceeds ${MAX_READ_FILE_BYTES} byte limit.`,
+            target: rawTarget.trim(),
+            explicitKind: "failed",
+          };
+        }
+        const content = withoutSecrets(await readFile(resolvedTarget, "utf8"));
+        const relTarget = relative(workspaceRoot, resolvedTarget).replace(/\\/g, "/");
+        return {
+          ok: true,
+          result: content,
+          target: relTarget,
+          receipt: makeToolReceipt(turnId, sessionId, cleanName, relTarget, content),
+          explicitKind: "verified_complete",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
+          target: rawTarget.trim(),
+          explicitKind: "failed",
+        };
+      }
+    }
+
+    // 5. Live injected read-only service handlers (calendar, episodic memory, build status, active window)
+    const customHandler = deps.handlers?.[cleanName] ?? deps.handlers?.[toolName];
+    if (typeof customHandler === "function") {
+      try {
+        const value = await customHandler(record, { turnId, sessionId, signal });
+        if (signal.aborted) {
+          return { ok: false, result: "Aborted by barge-in.", explicitKind: "cancelled" };
+        }
+        return {
+          ok: true,
+          result: value,
+          target: cleanName,
+          receipt: makeToolReceipt(turnId, sessionId, cleanName, record, value),
+          explicitKind: "verified_complete",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
+          target: cleanName,
+          explicitKind: "failed",
+        };
+      }
+    }
+
+    // 6. Fail closed on any unregistered or mutating/privileged tool!
+    return {
+      ok: false,
+      result: `Tool "${toolName}" is not registered for autonomous System-2 delegated execution.`,
+      target: toolName,
+      explicitKind: "failed",
+    };
+  };
 }

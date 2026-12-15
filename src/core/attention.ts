@@ -492,6 +492,7 @@ export class AttentionArbiter {
   private readonly policyScorer: PolicyScorer;
   private readonly customPolicyScorerProvided: boolean;
   private readonly onEpistemicDecision?: EpistemicDecisionRecorder;
+  private readonly recentEpistemicDecisions: EpistemicDecisionRecord[] = [];
   private lastState: AttentionState | null = null;
   /** The state a return to the desk is judged from (see `noteReturnBaseline`). */
   private observedState: AttentionState | null = null;
@@ -851,6 +852,19 @@ export class AttentionArbiter {
     this.busUnsubscribe = null;
   }
 
+  private recordEpistemic(record: EpistemicDecisionRecord): void {
+    this.recentEpistemicDecisions.push(record);
+    if (this.recentEpistemicDecisions.length > 100) {
+      this.recentEpistemicDecisions.splice(0, this.recentEpistemicDecisions.length - 100);
+    }
+    this.onEpistemicDecision?.(record);
+  }
+
+  /** Returns recent H3 Seam 2 `EpistemicDecisionRecord`s emitted by this arbiter. */
+  getRecentEpistemicDecisions(): readonly EpistemicDecisionRecord[] {
+    return [...this.recentEpistemicDecisions];
+  }
+
   private pruneInterruptions(nowMs: number): void {
     const cutoff = nowMs - this.budgetWindowMs;
     while (this.recentInterruptions.length > 0 && (this.recentInterruptions[0] ?? 0) <= cutoff) {
@@ -1014,7 +1028,7 @@ export class AttentionArbiter {
         rationale: `Hard ${state} hush enforced before EFE scoring.`,
         now: this.now,
       });
-      this.onEpistemicDecision?.(hardBoundRec);
+      this.recordEpistemic(hardBoundRec);
       return {
         state,
         action: "queue_digest",
@@ -1135,7 +1149,7 @@ export class AttentionArbiter {
         rationale: efe.reason,
         now: this.now,
       });
-      this.onEpistemicDecision?.(epistemicDecision);
+      this.recordEpistemic(epistemicDecision);
       if (chosen?.action === "queue_digest") {
         this.pushDigest(item);
         return {

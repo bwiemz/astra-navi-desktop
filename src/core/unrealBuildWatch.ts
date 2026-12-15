@@ -642,6 +642,8 @@ interface LogBaseline {
   buildSegmentHash: string;
   segmentStartLine: number;
   segmentHeaderLine: string;
+  segmentChars: number;
+  segmentFullHash: string;
   status: UnrealBuildStatus;
 }
 
@@ -653,8 +655,7 @@ export class UnrealBuildWatcher {
   private fsWatcher: FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private checking = false;
-  /** Settles when the check under way, and any look again it was asked for, is done. */
-  private checkDone: Promise<void> = Promise.resolve();
+  private activeCheck: Promise<UnrealWatchedBuildEvent[]> | null = null;
   private recheckRequested = false;
   private running = false;
 
@@ -696,6 +697,7 @@ export class UnrealBuildWatcher {
       try {
         const st = statSync(file);
         const text = await readLogTail(file);
+        const segInfo = extractLatestBuildSegmentInfo(text);
         const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
         this.baselines.set(file, {
           size: st.size,
@@ -703,6 +705,8 @@ export class UnrealBuildWatcher {
           buildSegmentHash: parsed.buildSegmentHash,
           segmentStartLine: parsed.segmentStartLine,
           segmentHeaderLine: parsed.segmentHeaderLine,
+          segmentChars: segInfo.segment.length,
+          segmentFullHash: createHash("sha256").update(segInfo.segment, "utf8").digest("hex"),
           status: parsed.status,
         });
       } catch {
@@ -723,7 +727,13 @@ export class UnrealBuildWatcher {
         });
         this.fsWatcher.unref();
         this.fsWatcher.on("error", () => {
-          // Polling fallback keeps watching reliably.
+          // Close dead FSWatcher handle cleanly; polling fallback continues reliably.
+          try {
+            this.fsWatcher?.close();
+          } catch {
+            // ignore close error
+          }
+          this.fsWatcher = null;
         });
       } catch {
         // Polling fallback handles environments without inotify/FSEvents watches.
@@ -739,149 +749,172 @@ export class UnrealBuildWatcher {
   /**
    * Inspects `Saved/Logs/` immediately for any newly completed red/green build runs. Asked while
    * a check is under way, it has that check look again and waits for it: the builds are delivered
-   * through `onBuildDetected` and returned by the first call, so this one returns none, but when
-   * it settles every build written before it was asked has been delivered.
+   * once through `onBuildDetected`, both calls return what that check found, and when it
+   * settles every build written before it was asked has been delivered.
    */
   async checkNow(): Promise<UnrealWatchedBuildEvent[]> {
     if (!this.running) return [];
-    if (this.checking) {
+    if (this.checking && this.activeCheck) {
       this.recheckRequested = true;
-      await this.checkDone;
-      return [];
+      return await this.activeCheck;
     }
     this.checking = true;
-    let settle: () => void = () => undefined;
-    this.checkDone = new Promise((resolve) => {
-      settle = resolve;
-    });
+    const run = this.runCheckLoop();
+    this.activeCheck = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeCheck === run) {
+        this.activeCheck = null;
+      }
+      this.checking = false;
+    }
+  }
+
+  private async runCheckLoop(): Promise<UnrealWatchedBuildEvent[]> {
     const detected: UnrealWatchedBuildEvent[] = [];
 
-    try {
-      do {
-        this.recheckRequested = false;
-        for (const file of this.listMatchingLogs()) {
-          let st;
-          try {
-            st = statSync(file);
-          } catch {
-            continue;
-          }
-          const prev = this.baselines.get(file);
-          if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
-            continue;
-          }
-
-          let text: string;
-          try {
-            text = await readLogTail(file);
-          } catch {
-            continue;
-          }
-
-          const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
-          const nextBaseline: LogBaseline = {
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-            buildSegmentHash: parsed.buildSegmentHash,
-            segmentStartLine: parsed.segmentStartLine,
-            segmentHeaderLine: parsed.segmentHeaderLine,
-            status: parsed.status,
-          };
-
-          const sameSegment =
-            prev !== undefined &&
-            prev.buildSegmentHash === parsed.buildSegmentHash &&
-            (prev.segmentStartLine === parsed.segmentStartLine ||
-              st.size > MAX_UNREAL_LOG_TAIL_BYTES);
-          if (sameSegment) {
-            this.baselines.set(file, nextBaseline);
-            continue;
-          }
-
-          if (parsed.status === "unknown") {
-            this.baselines.set(file, nextBaseline);
-            continue;
-          }
-
-          // Suppress duplicate emissions when trailing summary lines arrive for an already-emitted build run.
-          const sameStreamedBuildRun =
-            prev !== undefined &&
-            prev.status === parsed.status &&
-            prev.segmentStartLine === parsed.segmentStartLine &&
-            prev.segmentHeaderLine === parsed.segmentHeaderLine &&
-            st.size >= prev.size;
-          if (sameStreamedBuildRun) {
-            this.baselines.set(file, nextBaseline);
-            continue;
-          }
-
-          this.baselines.set(file, nextBaseline);
-
-          if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
-            this.options.sharedAttention.setUnrealBuildContext(
-              {
-                projectPath: this.project.projectPath,
-                file: parsed.firstError.file,
-                line: parsed.firstError.line,
-                column: parsed.firstError.column,
-              },
-              { background: true },
-            );
-          }
-
-          let evaluation: ProactiveEvaluationResult | undefined;
-          if (this.options.proactiveEngine) {
-            const err = parsed.firstError;
-            const loc = err
-              ? `${err.relativeFile ?? basename(err.file)}:${err.line}:${err.column}`
-              : "";
-            const summary =
-              parsed.status === "red"
-                ? err
-                  ? `${this.project.projectName} (${err.phase}) failed at ${loc}: ${err.message}`
-                  : `${this.project.projectName} build failed.`
-                : `${this.project.projectName} build succeeded (green).`;
-            evaluation = this.options.proactiveEngine.evaluateEvent({
-              category: "build_result",
-              title:
-                parsed.status === "red"
-                  ? `${this.project.projectName} build failed`
-                  : `${this.project.projectName} build succeeded`,
-              summary,
-              streakKey: this.project.projectName,
-              outcome: parsed.status,
-              metadata: {
-                projectName: this.project.projectName,
-                projectPath: this.project.projectPath,
-                logFile: file,
-                ...(err
-                  ? {
-                      file: err.file,
-                      relativeFile: err.relativeFile,
-                      line: err.line,
-                      column: err.column,
-                      phase: err.phase,
-                      code: err.code,
-                    }
-                  : {}),
-              },
-            });
-          }
-
-          const event: UnrealWatchedBuildEvent = {
-            project: { ...this.project },
-            logFile: file,
-            parseResult: parsed,
-            ...(evaluation ? { evaluation } : {}),
-          };
-          detected.push(event);
-          this.options.onBuildDetected?.(event);
+    do {
+      this.recheckRequested = false;
+      for (const file of this.listMatchingLogs()) {
+        if (!this.running) break;
+        let st;
+        try {
+          st = statSync(file);
+        } catch {
+          continue;
         }
-      } while (this.running && this.recheckRequested);
-    } finally {
-      this.checking = false;
-      settle();
-    }
+        const prev = this.baselines.get(file);
+        if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+          continue;
+        }
+
+        let text: string;
+        try {
+          text = await readLogTail(file);
+        } catch {
+          continue;
+        }
+        if (!this.running) break;
+
+        const segInfo = extractLatestBuildSegmentInfo(text);
+        const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
+        const nextBaseline: LogBaseline = {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          buildSegmentHash: parsed.buildSegmentHash,
+          segmentStartLine: parsed.segmentStartLine,
+          segmentHeaderLine: parsed.segmentHeaderLine,
+          segmentChars: segInfo.segment.length,
+          segmentFullHash: createHash("sha256").update(segInfo.segment, "utf8").digest("hex"),
+          status: parsed.status,
+        };
+
+        const sameSegment =
+          prev !== undefined &&
+          prev.buildSegmentHash === parsed.buildSegmentHash &&
+          (prev.segmentStartLine === parsed.segmentStartLine ||
+            st.size > MAX_UNREAL_LOG_TAIL_BYTES);
+        if (sameSegment) {
+          this.baselines.set(file, nextBaseline);
+          continue;
+        }
+
+        if (parsed.status === "unknown") {
+          this.baselines.set(file, nextBaseline);
+          continue;
+        }
+
+        // Suppress duplicate emissions ONLY when trailing lines were genuinely appended to the
+        // SAME build run (verified by exact prefix hash match), NEVER when a log file was
+        // overwritten with a fresh build at line 0 of equal or larger size!
+        const prefixMatchesPrev =
+          prev !== undefined &&
+          prev.segmentChars > 0 &&
+          segInfo.segment.length >= prev.segmentChars &&
+          createHash("sha256")
+            .update(segInfo.segment.slice(0, prev.segmentChars), "utf8")
+            .digest("hex") === prev.segmentFullHash;
+        const sameStreamedBuildRun =
+          prev !== undefined &&
+          prev.status === parsed.status &&
+          prev.segmentStartLine === parsed.segmentStartLine &&
+          prev.segmentHeaderLine === parsed.segmentHeaderLine &&
+          st.size >= prev.size &&
+          prefixMatchesPrev;
+        if (sameStreamedBuildRun) {
+          this.baselines.set(file, nextBaseline);
+          continue;
+        }
+
+        this.baselines.set(file, nextBaseline);
+        if (!this.running) break;
+
+        if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
+          this.options.sharedAttention.setUnrealBuildContext(
+            {
+              projectPath: this.project.projectPath,
+              file: parsed.firstError.file,
+              line: parsed.firstError.line,
+              column: parsed.firstError.column,
+            },
+            { background: true },
+          );
+        }
+
+        let evaluation: ProactiveEvaluationResult | undefined;
+        if (this.options.proactiveEngine) {
+          const err = parsed.firstError;
+          const loc = err
+            ? `${err.relativeFile ?? basename(err.file)}:${err.line}:${err.column}`
+            : "";
+          const summary =
+            parsed.status === "red"
+              ? err
+                ? `${this.project.projectName} (${err.phase}) failed at ${loc}: ${err.message}`
+                : `${this.project.projectName} build failed.`
+              : `${this.project.projectName} build succeeded (green).`;
+          evaluation = this.options.proactiveEngine.evaluateEvent({
+            category: "build_result",
+            title:
+              parsed.status === "red"
+                ? `${this.project.projectName} build failed`
+                : `${this.project.projectName} build succeeded`,
+            summary,
+            streakKey: this.project.projectName,
+            outcome: parsed.status,
+            metadata: {
+              projectName: this.project.projectName,
+              projectPath: this.project.projectPath,
+              logFile: file,
+              ...(err
+                ? {
+                    file: err.file,
+                    relativeFile: err.relativeFile,
+                    line: err.line,
+                    column: err.column,
+                    phase: err.phase,
+                    code: err.code,
+                  }
+                : {}),
+            },
+          });
+        }
+
+        const event: UnrealWatchedBuildEvent = {
+          project: { ...this.project },
+          logFile: file,
+          parseResult: parsed,
+          ...(evaluation ? { evaluation } : {}),
+        };
+        detected.push(event);
+        try {
+          this.options.onBuildDetected?.(event);
+        } catch {
+          // Isolate observer errors so watcher state never wedges.
+        }
+      }
+    } while (this.running && this.recheckRequested);
 
     return detected;
   }
@@ -1077,7 +1110,15 @@ const MAX_LONG_BUILD_CODE_CHARS = 64;
 const MAX_LONG_BUILD_STEP_CHARS = 120;
 const MAX_LONG_BUILD_PROJECT_CHARS = 100;
 
-export type LongBuildTool = "unreal" | "cmake" | "ctest" | "gradle" | "maven";
+export type LongBuildTool =
+  | "unreal"
+  | "cmake"
+  | "ctest"
+  | "gradle"
+  | "maven"
+  | "cargo"
+  | "npm"
+  | "pytest";
 export type LongBuildStatus = "queued" | "building" | "failed" | "succeeded" | "cancelled";
 
 export interface LongBuildErrorDiagnostic {
@@ -1190,6 +1231,7 @@ interface InternalTrackedBuild {
   expectedSteps?: number;
   onCancel?: (reason: string) => void;
   jumpedToError: boolean;
+  terminalEmitted: boolean;
 }
 
 const LONG_BUILD_TOOL_LABELS: Readonly<Record<LongBuildTool, string>> = {
@@ -1198,6 +1240,9 @@ const LONG_BUILD_TOOL_LABELS: Readonly<Record<LongBuildTool, string>> = {
   ctest: "CTest",
   gradle: "Gradle Build",
   maven: "Maven Build",
+  cargo: "Cargo Build",
+  npm: "TypeScript/Vitest Build",
+  pytest: "Pytest Suite",
 };
 
 const FRACTION_PROGRESS_RE = /^\s*\[\s*(\d+)\s*\/\s*(\d+)\s*\]\s*(.*)$/;
@@ -1383,7 +1428,42 @@ function parseSingleLineDiagnostic(
     };
   }
 
-  // 8. Linker errors
+  // 8. TypeScript / Vitest / Cargo / Python diagnostics
+  const tsErr =
+    /^(.+?\.[a-z]{1,5})(?:\((\d+),(\d+)\)|:(\d+):(\d+))\s*[-:]\s*error\s+(TS\d+):\s*(.+)$/i.exec(
+      trimmed,
+    );
+  if (tsErr?.[1] && tsErr[7]) {
+    const ln = Number.parseInt(tsErr[2] ?? tsErr[4] ?? "1", 10);
+    const col = Number.parseInt(tsErr[3] ?? tsErr[5] ?? "1", 10);
+    return makeDiag(tsErr[1], ln, col, tsErr[7], tsErr[6]);
+  }
+  const vitestLoc = /^❯\s+(.+?\.[a-z]{1,5}):(\d+):(\d+)(?:\s+(.+))?$/i.exec(trimmed);
+  if (vitestLoc?.[1] && vitestLoc[2]) {
+    return makeDiag(
+      vitestLoc[1],
+      Number.parseInt(vitestLoc[2], 10),
+      Number.parseInt(vitestLoc[3] ?? "1", 10),
+      vitestLoc[4] || "Vitest test failure",
+      "VITEST",
+    );
+  }
+  const pyShort = /^([^\s:]+\.py):(\d+):\s*([A-Za-z_]*Error(?::\s*.+)?|AssertionError.*)$/.exec(trimmed);
+  if (pyShort?.[1] && pyShort[2] && pyShort[3]) {
+    return makeDiag(pyShort[1], Number.parseInt(pyShort[2], 10), 1, pyShort[3], "PYTEST");
+  }
+  const cargoLoc = /^-->\s*(.+?\.rs):(\d+):(\d+)/.exec(trimmed);
+  if (cargoLoc?.[1] && cargoLoc[2]) {
+    return makeDiag(
+      cargoLoc[1],
+      Number.parseInt(cargoLoc[2], 10),
+      Number.parseInt(cargoLoc[3] ?? "1", 10),
+      "Rust compiler error",
+      "CARGO",
+    );
+  }
+
+  // 9. Linker errors
   const msvcLink = MSVC_LINK_ERROR_RE.exec(trimmed);
   if (msvcLink?.[1] && msvcLink[2] && msvcLink[3]) {
     return makeDiag(msvcLink[1], 1, 1, msvcLink[3], msvcLink[2]);
@@ -1593,6 +1673,9 @@ export class AsyncLongBuildTracker {
         })
         .catch(() => undefined);
     }
+    if (b.status === "succeeded" || b.status === "failed" || b.status === "cancelled") {
+      b.terminalEmitted = true;
+    }
     try {
       this.onCompanionProgress?.(update);
     } catch {
@@ -1631,6 +1714,7 @@ export class AsyncLongBuildTracker {
         : {}),
       ...(input.onCancel ? { onCancel: input.onCancel } : {}),
       jumpedToError: false,
+      terminalEmitted: false,
     };
     this.builds.set(buildId, record);
     this.emitUpdate(record);
@@ -1648,6 +1732,33 @@ export class AsyncLongBuildTracker {
         : rawLine;
     const clean = stripUeLogPrefix(stripAnsi(boundedRaw));
     if (!clean) return null;
+
+    // Once a terminal completion has already been emitted, suppress redundant trailing summary
+    // lines (e.g. `BUILD FAILED` after `Result: Failed`, or `Total execution time: ...`) so
+    // desktop + phone receive exactly ONE terminal build completion.
+    if (b.terminalEmitted) {
+      if (b.status === "failed") {
+        // Still record any late concrete diagnostic if we lacked a firstError, without re-emitting.
+        const lateDiag = parseSingleLineDiagnostic(clean, b.workspace);
+        if (lateDiag && !b.firstError) {
+          b.errorCount += 1;
+          if (b.diagnostics.length < this.maxDiagnosticsPerBuild) {
+            b.diagnostics.push(lateDiag.diagnostic);
+          }
+          b.firstError = lateDiag.diagnostic;
+          b.firstErrorInProject = lateDiag.inProject;
+        }
+        return null;
+      }
+      if (b.status === "succeeded") {
+        // Allow fail-closed upgrade from succeeded -> failed only if a real error/red marker arrives.
+        const lateDiag = parseSingleLineDiagnostic(clean, b.workspace);
+        const lateRed = LONG_BUILD_RED_TERMINAL_RE.test(clean);
+        if (!lateDiag && !lateRed) {
+          return null;
+        }
+      }
+    }
 
     const now = this.nowFn();
     b.updatedAtMs = now;
@@ -1799,11 +1910,17 @@ export class AsyncLongBuildTracker {
   ): LongBuildCompanionUpdate | null {
     const b = this.builds.get(buildId);
     if (!b || b.status === "cancelled") return null;
+    const succeeded = outcome.ok && b.errorCount === 0 && b.status !== "failed";
+    const nextStatus: LongBuildStatus = succeeded ? "succeeded" : "failed";
+    // Strictly deduplicate: if streaming output already emitted this exact terminal status
+    // (or finishBuild was invoked twice on process exit + close), emit ZERO duplicates!
+    if (b.terminalEmitted && b.status === nextStatus) {
+      return null;
+    }
     const now = this.nowFn();
     b.updatedAtMs = now;
     b.completedAtMs = b.completedAtMs ?? now;
-    const succeeded = outcome.ok && b.errorCount === 0 && b.status !== "failed";
-    b.status = succeeded ? "succeeded" : "failed";
+    b.status = nextStatus;
     if (succeeded) {
       b.progressPct = 100;
     }

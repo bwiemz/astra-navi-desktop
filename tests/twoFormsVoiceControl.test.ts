@@ -485,10 +485,10 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
 
       expectAnsweredHere(v, await v.say(ASK_COMMAND), ASK_COMMAND);
 
-      // Through `stopSpeaking()`, then `say()`.
+      // Through `stopSpeaking()`, then `say()`, marked as outside text (G26).
       expect(discard).toHaveBeenCalledTimes(1);
       expect(say).toHaveBeenCalledTimes(1);
-      expect(say).toHaveBeenCalledWith("x");
+      expect(say).toHaveBeenCalledWith("x", { outsideText: true });
       expect(discard.mock.invocationCallOrder[0]).toBeLessThan(
         say.mock.invocationCallOrder[0] ?? 0,
       );

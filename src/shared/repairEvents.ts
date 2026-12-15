@@ -42,9 +42,13 @@ export interface RepairChangedEvent {
   maxAttempts: number;
 }
 
-/** A job's outcome as the Repair log card names it; "running" while it has none yet. */
+/**
+ * A job's outcome as the Repair log card names it; "running" while it has none yet. "too_slow" is
+ * a brain job that stood down untried because her brain reads too slowly on this processor (G25):
+ * nothing was stopped, and its note is no error.
+ */
 export type RepairOutcomeView =
-  "running" | "fixed" | "worked_around" | "gave_up" | "needs_code_fix" | "cancelled";
+  "running" | "fixed" | "worked_around" | "gave_up" | "needs_code_fix" | "cancelled" | "too_slow";
 
 /**
  * One job on the Repair log card, prepared in main from journal fields only. Every string but
