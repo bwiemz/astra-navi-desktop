@@ -158,9 +158,11 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - A summary that is flushed but not yet delivered when she stops stays in the document, and so
     does `returnFrom`.
   - It is told at most a few hundred ms late, and it is never lost.
+- **Also leaving:** an item that memory itself lets go, never told: overflow of either hold, a
+  telling that `deliver` refused, a replaced arbiter. The file stays what is held now; such an
+  item may be raised again by its producer, as in memory today.
 - **Double telling.** The window is one sealed write after delivery. Keyed items are also caught by
-  the told ledger (§4). A summary that could not be delivered (`deliver` threw) stays, as its keys
-  do today.
+  the told ledger (§4). A summary that could not be delivered (`deliver` threw) leaves, as above.
 - **Stopping.** `stop()` awaits the pending write. A clean stop loses nothing.
 
 ### 4. Restore at start (what is still worth telling)
