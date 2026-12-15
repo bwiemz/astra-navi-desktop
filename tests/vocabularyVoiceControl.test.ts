@@ -464,6 +464,57 @@ describe("sayWord, the Listen clip", () => {
     expect(await v.controller.sayWord("NSL", "N S L")).toBeNull();
   });
 
+  it("returns null with no voice loaded", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-vocabulary-voice-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+    const config = new ConfigStore(join(dir, "config.json"));
+    await config.load();
+    cleanups.push(() => config.whenSaved());
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () => null,
+      spatialBinder: pointerOnNothing(),
+      sendToWindow: () => undefined,
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+    });
+    cleanups.push(() => controller.dispose());
+    // createVoice was never called: there is no backend.
+    expect(controller.voiceBackend()).toBeNull();
+    expect(await controller.sayWord("NSL", "N S L", ["en es el"])).toBeNull();
+  });
+
+  it("notes the clip's shown and voice texts as her own line in both echo references", async () => {
+    const v = await voiceWith([nsl]);
+    await v.controller.sayWord("the nova link tool", "noh vuh link service");
+    const detector = v.controller.selfEchoDetector();
+    // Inside the 1 s clip, either text is hers to both checks.
+    for (const words of ["the nova link tool", "noh vuh link service"]) {
+      expect(v.selfEcho.isEcho(words, T0 + 100, T0 + 1_000), words).toBe(true);
+      expect(detector.isSpokenEchoTranscript(words, T0 + 500, T0 + 100).isSelfEcho, words).toBe(
+        true,
+      );
+    }
+    // After the clip and its tail they are not hers.
+    expect(v.selfEcho.isEcho("noh vuh link service", T0 + 5_000, T0 + 5_400)).toBe(false);
+  });
+
+  it("drops a near-match of a multi-word say-as by the echo references, not the window", async () => {
+    const link = entry({
+      term: "Nova Link",
+      heardAs: ["nova link"],
+      sayAs: "noh vuh link service",
+    });
+    const v = await voiceWith([link]);
+    await v.controller.sayWord("Nova Link", "noh vuh link service", ["nova link"]);
+    // Three of the four words the voice said: not a whole form, so the window passes it by.
+    v.say("noh vuh link", 100, 400);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
   it("drops each form of the word, whole, while the clip plays", async () => {
     for (const form of ["en es el", "NSL", "N S L"]) {
       const v = await voiceWith([nsl]);
@@ -494,6 +545,24 @@ describe("sayWord, the Listen clip", () => {
     expect(v.sends[0]).toMatchObject({ text: "NSL", options: { heardRaw: "en es el" } });
   });
 
+  it("drops a form begun just inside the clip's length plus the echo tail", async () => {
+    const v = await voiceWith([nsl]);
+    await v.controller.sayWord("NSL", "N S L", ["en es el"]);
+    // The clip lasts 1000 ms and the tail is 250 ms.
+    v.say("en es el", 1_200, 300);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+  });
+
+  it("does not drop a form begun just past the clip's length plus the echo tail (control)", async () => {
+    const v = await voiceWith([nsl]);
+    await v.controller.sayWord("NSL", "N S L", ["en es el"]);
+    v.say("en es el", 1_300, 300);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "NSL", options: { heardRaw: "en es el" } });
+  });
+
   it("does not take the same words for hers after the clip and its tail (control)", async () => {
     const v = await voiceWith([nsl]);
     await v.controller.sayWord("NSL", "N S L");
@@ -502,25 +571,34 @@ describe("sayWord, the Listen clip", () => {
     expect(v.sends[0]).toMatchObject({ text: "NSL", options: { heardRaw: "en es el" } });
   });
 
-  it("numbers its clips apart from her own chunks and leaves her chunk 1 as it was", async () => {
+  it("numbers its clips apart from her own chunks, so her chunk 1 still counts as hers", async () => {
     const v = await voiceWith([nsl]);
-    const chunk = await sheSays(v, "the build is green");
+    // Clips first: with ids 1, 2 the clip would own the segment her chunk 1 is acked against.
+    await v.controller.sayWord("NSL", "N S L");
+    await v.controller.sayWord("NSL", "N S L");
+    // Her line, acked only as "started" (the renderer's ack), which a reused id would hand to
+    // the clip's segment.
+    v.clock.now = T0;
+    v.controller.speaker()?.say("the build is green");
+    const chunk = await vi.waitFor(() => {
+      const audio = v.events.find(
+        (e): e is AudioEvent & { chunkId: number } => e.type === "audio" && e.chunkId !== undefined,
+      );
+      expect(audio).toBeDefined();
+      return audio as AudioEvent & { chunkId: number };
+    });
     expect(chunk.chunkId).toBe(1);
+    v.controller.setSpeakerPlaying(true);
+    v.controller.ackPlaybackStart({
+      chunkId: 1,
+      startedAtMs: T0,
+      durationMs: 3_000,
+      phase: "started",
+    });
+    expect(v.selfEcho.isEcho("the build is green", T0 + 500, T0 + 2_500)).toBe(true);
     const detector = v.controller.selfEchoDetector();
-    const heardAt = T0 + 500;
     expect(
-      detector.isSpokenEchoTranscript("the build is green", T0 + 1_000, heardAt).isSelfEcho,
+      detector.isSpokenEchoTranscript("the build is green", T0 + 1_000, T0 + 500).isSelfEcho,
     ).toBe(true);
-    // The clip is made well after her line ended; her chunk 1 must keep its own window.
-    v.clock.now = T0 + 60_000;
-    await v.controller.sayWord("NSL", "N S L");
-    await v.controller.sayWord("NSL", "N S L");
-    expect(
-      detector.isSpokenEchoTranscript("the build is green", T0 + 1_000, heardAt).isSelfEcho,
-    ).toBe(true);
-    const clipIds = v.events
-      .filter((e) => e.type === "audio")
-      .map((e) => (e as AudioEvent).chunkId);
-    expect(clipIds).toEqual([1]);
   });
 });
