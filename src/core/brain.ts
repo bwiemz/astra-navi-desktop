@@ -3424,6 +3424,15 @@ export class Brain {
                     asked: false,
                     ms: Math.max(0, Date.now() - callBegan),
                   });
+                  if (!failedPrefix) {
+                    this.toolsDone += 1;
+                    if (
+                      ACTION_TOOLS.has(toolName) ||
+                      (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+                    ) {
+                      this.actionsRun += 1;
+                    }
+                  }
                 }
                 if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
                   this.turnEphemeralToolOutputs.push({
