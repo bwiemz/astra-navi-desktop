@@ -620,6 +620,10 @@ Rulings made during the build that change what this spec says, one line each:
   through the window's debugger (`webContents.debugger` with CDP `Input.dispatchMouseEvent` or
   `Input.dispatchKeyEvent`), a name built at run time, or page code that patches the event machinery before the
   card draws (`EventTarget.prototype`, a Proxy around the event) is not caught. The backstop is his OK on the diff.
+- **Desktop-level input is trusted too.** Two checks keep her hands off her own windows: `ownWindowRects` in
+  `src/core/handsTools.ts`, and the `ownApps` refusal in `src/core/operateRules.ts`. Neither is fenced, so her
+  hands' own bugs stay fixable. A fix that removed them would let her hands press the card later. The backstop is
+  the same: such a fix shows in the diff he is shown before his OK.
 - **Her test may import a `src/` helper that writes files or runs git**, for example `runGit` in
   `src/core/selfRepair/codeFix/git.ts`. That reaches what the test-text checks refuse by name, and it is inherent to
   a deny-list. The backstop is his reading of her test in the diff before his OK.
