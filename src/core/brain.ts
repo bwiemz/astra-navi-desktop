@@ -6966,7 +6966,12 @@ export class Brain {
               adapter ? adapter.windowManager.layout() : desktopLayout(hands?.scriptDir ?? ""),
           }
         : {}),
-      ideClients: () => this.deps.directHands?.ide?.ideBridge?.listClients() ?? [],
+      // RB38: every folder an IDE has open, not only the allowed ones; used to pick a window, never
+      // to permit anything. A bridge without the presence view falls back to the allowed folders.
+      ideClients: () => {
+        const bridge = this.deps.directHands?.ide?.ideBridge;
+        return bridge?.listPresenceClients?.() ?? bridge?.listClients() ?? [];
+      },
       // The same rules, looked up the same way, as the turn's own exclusion check.
       isExcluded: (w) =>
         presenceWindowExcluded(

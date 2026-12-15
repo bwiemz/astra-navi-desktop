@@ -159,6 +159,8 @@ export type ReadOnlyIdeBridge = Pick<
   "isRunning" | "listClients" | "getDiagnostics" | "getCursorContext"
 > & {
   getCachedDiagnostics?: () => IdeDiagnostic[];
+  /** Her presence's view of what each IDE has open; grants nothing (see IdeBridgeServer). */
+  listPresenceClients?: IdeBridgeServer["listPresenceClients"];
 };
 
 export interface IdeContextQuery {
