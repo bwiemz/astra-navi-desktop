@@ -44,6 +44,7 @@ vi.mock("babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance", () => ({
 
 interface AttentionStage extends HeadlessStage {
   setUserAttention(source: "voice" | "typing", active: boolean): void;
+  setThinking(thinking: boolean): void;
   setDesktopCursorDirection(dx: number, dy: number, nowMs?: number): boolean;
   clearDesktopCursorDirection(): void;
   getReachGeometry(): StageReachGeometry | null;
@@ -62,6 +63,8 @@ interface AttentionStage extends HeadlessStage {
 /** Straight ahead, out of the screen at him: within this of the middle on the x axis. */
 const AHEAD = 0.05;
 const TAIL_SEC = LOOK_AT_USER_TAIL_MS / 1000;
+/** Room for her micro-saccades, which run while she thinks: 1.45/42 sideways, 0.95/26 up. */
+const SACCADE_ROOM = 0.04;
 
 function cue(patch: Partial<StageWorkPresence>): StageWorkPresence {
   return {
@@ -188,6 +191,52 @@ describe("she looks at him while he speaks to her, with her bundled MMD model", 
     s.setWorkPresence(cue({ phase: "done" }));
     run(s, 0.8);
     expect(Math.abs(gaze(s).eye[0])).toBeLessThan(AHEAD);
+  });
+
+  // Thinking, oculesics turns her eyes up and aside; a layer of RB32 holds them instead. Without
+  // the hold she is 0.25 or more further off than each bound below.
+  it("keeps her eyes down on her reaching hand while she thinks, and looks up again after", () => {
+    const s = stage as AttentionStage;
+    s.setThinking(true);
+    run(s, 0.8);
+    expect(gaze(s).eye[1]).toBeGreaterThan(0.15);
+
+    const geometry = s.getReachGeometry();
+    if (!geometry) throw new Error("no reach geometry");
+    const handTarget = {
+      x: geometry.leftShoulder.x - geometry.radiusPx * 0.75,
+      y: geometry.leftShoulder.y - geometry.radiusPx * 0.2,
+    };
+    s.setWorkPresence(cue({ targetId: "t-2", handTarget }));
+    run(s, 0.8);
+    const reaching = gaze(s);
+    expect(reaching.eye[0]).toBeLessThan(-0.5);
+    expect(reaching.eye[1]).toBeLessThan(-0.15);
+
+    s.setWorkPresence(cue({ phase: "done" }));
+    run(s, 1.2);
+    expect(gaze(s).eye[1]).toBeGreaterThan(0.15);
+  });
+
+  it("faces him while he types, though she is thinking", () => {
+    const s = stage as AttentionStage;
+    s.setThinking(true);
+    s.setUserAttention("typing", true);
+    run(s, 1.2);
+    const { eye, head } = gaze(s);
+    expect(Math.abs(eye[0])).toBeLessThan(AHEAD + SACCADE_ROOM);
+    expect(Math.abs(head[0])).toBeLessThan(AHEAD);
+    expect(eye[1]).toBeLessThan(0.1 + SACCADE_ROOM);
+  });
+
+  it("turns all the way to a look cue, though she is thinking", () => {
+    const s = stage as AttentionStage;
+    s.setThinking(true);
+    s.setWorkPresence(cue({ phase: "look", lookDir: { dx: 1, dy: 0 } }));
+    run(s, 1.2);
+    const { eye } = gaze(s);
+    expect(eye[0]).toBeGreaterThan(0.8 - SACCADE_ROOM);
+    expect(Math.abs(eye[1])).toBeLessThan(AHEAD + SACCADE_ROOM);
   });
 });
 

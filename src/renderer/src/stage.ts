@@ -6161,6 +6161,8 @@ export class Stage {
     this.procedural.setCursorTarget(eyeX * awake, eyeY * awake);
     this.procedural.setMusicReactiveFrame(musicFrame);
     this.procedural.setSpeakingLevel(this.voiceLevel ?? this.mouthOpen);
+    // While a layer above holds her gaze, oculesics' aims (thinking aversion, glances) stay off it.
+    this.oculesics.setGazeHeld(layers.some((layer) => layer !== null && layer.w > 0));
     if (this.oculesicsEnabled) {
       const oculesicsState = this.resolveOculesicsConversationState(nowWallMs);
       this.procedural.setOculesicsState(oculesicsState);
