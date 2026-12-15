@@ -167,16 +167,19 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
 - At a flush, the told summary carries the union of the flushed items' marks.
 - This is exact for every item. Today an item let go by overflow still marks the summary;
   afterwards it no longer does. It never makes a told summary cleaner than its own items.
-- **Items with no record count as outside text.** Three producers put items in the digest
+- **Items with no record count as outside text.** Some producers put items in the digest
   directly, without Initiative, so no record describes them:
-  - the build watch's quiet lines (`holdInDigest`);
-  - the agenda watch's heads-ups (`route`);
-  - the sound classifier's labels.
+  - **The build watch's lines, on next.** `buildWatchSupervisor.ts` `holdInDigest` reaches the
+    arbiter through `watchSupervisorHandlers.ts:156`. The text quotes compiler output, and today a
+    flush carrying one is told unmarked. This is the live gap this closes.
+  - **The sound classifier's labels** (the shared arbiter, runtime ~1588). They are her own fixed
+    words, so they are over-marked, which is harmless.
+  - **The agenda watch's direct `route`** runs only in tests. The daemon builds AgendaWatch
+    without the arbiter, so its heads-ups go through `raise` → `digested()`, which records
+    `outsideText: !item.own`. They are marked today (5f0faf's check).
 
-  Their marks were never recorded. The agenda's heads-up is outside text when the calendar is not
-  his (`agendaWatch.ts:244`), and today a flush carrying one is told unmarked. That is a gap this
-  closes, while she runs and after a restore alike. It is the second change while she runs, and
-  it only ever marks more.
+  This holds while she runs and after a restore alike. It is the second change while she runs,
+  and it only ever marks more.
 
 ### 3. When it is written, and when an item leaves it
 
