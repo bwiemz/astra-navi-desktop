@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { describeSource } from "../core/agenda.ts";
 import {
   checkBootstrapStatus,
@@ -67,8 +67,7 @@ import type { McpHub } from "../core/mcpClient.ts";
 import type { MissionBoard } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import type { OfflineState } from "../core/offlineCoordinator.ts";
-import { writeExportFile } from "../core/exportFiles.ts";
-import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir, supportBundlesDir } from "../core/paths.ts";
+import { dataDir, modelsDir, ordersFile, resolveBundledRoot, stationDir } from "../core/paths.ts";
 import { classifyInferenceEndpoint, describeInferenceLocality } from "../core/openaiBackend.ts";
 import { sanitizePersonaText } from "../core/personaCard.ts";
 import {
@@ -90,12 +89,7 @@ import { excerpt, type StandingOrder } from "../core/standingOrders.ts";
 import { StationAccount } from "../core/stationAccount.ts";
 import type { CustomBrainModelManager } from "../core/customBrainModel.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
-import {
-  buildRedactedSupportBundle,
-  collectConfigRedactionLists,
-  formatSupportBundleJson,
-  type ConfigRedactionSource,
-} from "../core/supportBundle.ts";
+import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import { CUSTOM_BRAIN_IPC_CHANNELS, CUSTOM_BRAIN_RPC_METHODS, type CustomBrainDownloadProgressView, type CustomBrainRpcMap, type CustomBrainRpcMethod, type HardwareRecommendProfileResponse } from "../shared/customBrainIpc.ts";
 import { forShow, type ShownTrace, type TraceKeeper } from "../core/trace.ts";
 import { hardwareProfileFile } from "../core/transientDirs.ts";
@@ -111,10 +105,12 @@ import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import { detectDistributionChannel, shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
+import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
   StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 import {
@@ -129,6 +125,7 @@ import {
   ProfileBackupPassphraseSchema,
   SettingsPatchSchema,
 } from "./settingsSchema.ts";
+import { exportSupportBundle } from "./settingsHandlers/supportBundleIpc.ts";
 import { registerCloudCascadeIpc, resolveProbeApiKey } from "./settingsHandlers/cloudCascadeIpc.ts";
 import { registerCompanionSoulIpc } from "./settingsHandlers/companionSoulIpc.ts";
 import {
@@ -209,6 +206,7 @@ export interface SettingsIpcDeps {
   applyHotkeys?(): { failed: string[] };
   applyStageOptions?(): void;
   getStageEmbodimentConfig?(): StageEmbodimentConfig;
+  getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;
   beforeProfileRestore?(): Promise<void>;
   relaunchAfterRestore?(): void;
   encryptedStore?(): EncryptedStore | null;
@@ -419,6 +417,7 @@ export interface SettingsController {
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendCustomBrainDownloadProgress(progress: CustomBrainDownloadProgressView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void;
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
   sendTacticalStatus(status?: TacticalOfficerStatus): void;
@@ -844,6 +843,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       voiceTalkerReasoner: config.value.voice.talkerReasoner === true,
       stageOculesicsGaze: config.value.stage.oculesicsGaze !== false,
       stageNeuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+      stageAudio2FaceEndpoint: config.value.stage.audio2faceEndpoint,
+      stageGestureLsmEndpoint: config.value.stage.gestureLsmEndpoint,
+      ...(deps.getNeuralAnimationStatus ? { stageNeuralAnimationStatus: deps.getNeuralAnimationStatus() } : {}),
       strictVerifiedMode: {
         enabled: config.value.strictVerifiedMode.enabled === true,
         conformalAlpha: config.value.strictVerifiedMode.conformalAlpha,
@@ -1198,6 +1200,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.visionEndpoint !== undefined && patch.visionEndpoint.trim() !== "") {
       const check = validateLoopbackVisionUrl(patch.visionEndpoint);
       if (!check.ok) throw new Error(check.reason);
+    }
+    if (patch.stageAudio2FaceEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageAudio2FaceEndpoint.trim())) {
+      throw new Error("Audio2Face-3D endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
+    }
+    if (patch.stageGestureLsmEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageGestureLsmEndpoint.trim())) {
+      throw new Error("GestureLSM endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
     }
 
     const prevInference = config.value.inference;
@@ -1710,16 +1718,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
-      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined
+      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined
         ? {
             stage: {
               ...config.value.stage,
-              ...(patch.stageOculesicsGaze !== undefined
-                ? { oculesicsGaze: patch.stageOculesicsGaze }
-                : {}),
-              ...(patch.stageNeuralFaceGesture !== undefined
-                ? { neuralFaceGesture: patch.stageNeuralFaceGesture }
-                : {}),
+              ...(patch.stageOculesicsGaze !== undefined ? { oculesicsGaze: patch.stageOculesicsGaze } : {}),
+              ...(patch.stageNeuralFaceGesture !== undefined ? { neuralFaceGesture: patch.stageNeuralFaceGesture } : {}),
+              ...(patch.stageAudio2FaceEndpoint !== undefined ? { audio2faceEndpoint: patch.stageAudio2FaceEndpoint.trim() } : {}),
+              ...(patch.stageGestureLsmEndpoint !== undefined ? { gestureLsmEndpoint: patch.stageGestureLsmEndpoint.trim() } : {}),
             },
           }
         : {}),
@@ -1853,15 +1859,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.windowPerching !== undefined ||
       patch.goWhereSheWorks !== undefined ||
       patch.stageOculesicsGaze !== undefined ||
-      patch.stageNeuralFaceGesture !== undefined
+      patch.stageNeuralFaceGesture !== undefined ||
+      patch.stageAudio2FaceEndpoint !== undefined ||
+      patch.stageGestureLsmEndpoint !== undefined
     ) {
       deps.applyStageOptions?.();
-      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined) {
+      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined) {
         const payload = deps.getStageEmbodimentConfig?.() ?? {
           oculesicsGaze: config.value.stage.oculesicsGaze !== false,
           neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+          audio2FaceEndpointUrl: config.value.stage.audio2faceEndpoint,
+          gestureEndpointUrl: config.value.stage.gestureLsmEndpoint,
         };
         deps.sendToWindow("stage:embodiment-config", payload);
+        sendNeuralAnimationStatus();
       }
     }
     if (patch.sdft !== undefined) {
@@ -1998,6 +2009,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
   }
 
+  function sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void {
+    const next = status ?? deps.getNeuralAnimationStatus?.();
+    if (next && settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:neural-animation-status", next);
+    }
+  }
+
   function sendPerchStatus(status: PerchStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:perch-status", status);
@@ -2043,77 +2061,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   }
 
   async function exportSupportBundleNow(): Promise<SupportBundleResultView> {
-    const [selfRes, hwRes, bootRes] = await Promise.allSettled([
-      deps.runSelfCheck ? deps.runSelfCheck() : Promise.resolve(null),
-      probeHardwareView(false),
-      checkBootstrapStatus(),
-    ]);
-
-    const redaction = collectConfigRedactionLists(
-      {
-        ...config.value,
-        ...(deps.redactionConfigExtras?.() ?? {}),
-      },
-      {
-        stationUsername: stationAccount()?.username ?? null,
-      },
-    );
-
-    const enabledTier10Flags = Object.entries(config.value.tier10)
-      .filter(([, enabled]) => enabled)
-      .map(([key]) => key);
-
-    const bundle = buildRedactedSupportBundle({
-      appVersion: app.getVersion(),
-      // There is one edition, the free one; the field keeps the bundle format stable.
-      edition: "community",
-      platform: process.platform,
-      arch: process.arch,
-      nodeVersion: process.versions.node,
-      electronVersion: process.versions.electron,
-      desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
-      selfCheck: selfRes.status === "fulfilled" ? selfRes.value : null,
-      hardware: hwRes.status === "fulfilled" ? hwRes.value : null,
-      bootstrapStatus: bootRes.status === "fulfilled" ? bootRes.value : null,
-      recentErrors: deps.recentErrors?.() ?? [],
-      settingsSummary: {
-        brain: config.value.brain,
-        language: config.value.language,
-        voiceEngine: config.value.voice.engine,
-        speak: config.value.voice.speak,
-        handsOff: config.value.handsOff,
-        lookWithoutAsking: config.value.sight.withoutAsking,
-        yieldToGames: config.value.yieldToGames,
-        quietInGames: config.value.quietInGames,
-        fittingTools: config.value.fittingTools,
-        keepTraces: config.value.keepTraces,
-        advancedSettings: config.value.advancedSettings,
-        stationOpen: config.value.devices.station,
-        enabledTier10Flags,
-      },
-      credentialLiterals: redaction.credentials,
-      mcpEnvLiterals: redaction.mcpCredentials,
-      extraSecretLiterals: redaction.identifiers,
-      ...(deps.communityKeyStore?.()
-        ? { communityKeys: deps.communityKeyStore() ?? undefined }
-        : {}),
+    return exportSupportBundle({
+      deps,
+      probeHardware: probeHardwareView,
+      stationUsername: () => stationAccount()?.username ?? null,
     });
-
-    const json = formatSupportBundleJson(bundle);
-    // Readable on purpose, so in her exports folder: never in the data folder.
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const filePath = join(supportBundlesDir(), `astra-navi-support-${stamp}.json`);
-    await writeExportFile(filePath, json, { dataDir: dataDir() });
-    try {
-      shell.showItemInFolder(filePath);
-    } catch {
-      // Headless / sandboxed environments may lack a file manager portal.
-    }
-    return {
-      path: filePath,
-      bytes: Buffer.byteLength(json, "utf8"),
-      redactions: bundle.redactionsApplied,
-    };
   }
 
   function registerSettingsIpc(): void {
@@ -2660,6 +2612,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       encryptedStore: deps.encryptedStore,
       memoryStore: deps.memoryStore,
       mcpHub: deps.mcpHub,
+      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
       attachedClient: deps.attachedClient,
     });
 
@@ -2758,6 +2711,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendDownloadProgress,
     sendCustomBrainDownloadProgress,
     sendWebcamStatus,
+    sendNeuralAnimationStatus,
     sendPerchStatus,
     sendSubtitlesStatus,
     sendTacticalStatus,

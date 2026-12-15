@@ -1009,6 +1009,7 @@ export class AstraDaemon {
       dataPath: this.dataPath, getEncryptedStore: () => this.encryptedStore,
       isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true,
       getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
+      getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
     });
     this.evolutionSdft = createEvolutionSdftController({
@@ -4750,7 +4751,7 @@ export class AstraDaemon {
       proactiveEngine?: ProactiveTuningEngine;
     } = {},
   ): Promise<UnrealRedBuildDiagnosis> {
-    return this.companion.diagnoseUnrealRedBuild(options);
+    return this.buildWatch.diagnoseUnrealRedBuild(options);
   }
   private async noticeRoutines(learned: Learned): Promise<void> {
     return this.companion.noticeRoutines(learned);

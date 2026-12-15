@@ -458,6 +458,35 @@ export interface StageEmbodimentConfig {
   gestureEndpointUrl?: string;
 }
 
+export type StageNeuralFaceProvider =
+  | "heuristic-zero-vram"
+  | "audio-dsp-arkit52"
+  | "loopback-neural"
+  | "onnx-local";
+
+export type StageNeuralGestureProvider =
+  | "heuristic-zero-vram"
+  | "prosody-smplx-stream"
+  | "loopback-neural"
+  | "onnx-local";
+
+/** Live neural facial & gesture animation telemetry reported by the 3D stage (`H2.3b`). */
+export interface StageNeuralAnimationTelemetry {
+  enabled: boolean;
+  gpuVramGb: number;
+  gpuFreeVramGb: number | null;
+  gpuName: string | null;
+  eligible: boolean;
+  reason: string;
+  faceProvider: StageNeuralFaceProvider;
+  faceFramesProcessed: number;
+  gestureProvider: StageNeuralGestureProvider;
+  gestureFramesProcessed: number;
+  audio2faceEndpoint: string;
+  gestureLsmEndpoint: string;
+  updatedAtMs: number;
+}
+
 /** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
 export interface SyncPairedPeerView {
   nodeId: string;
@@ -951,6 +980,8 @@ export interface AichanBridge {
   onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
   /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
   onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
+  /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
+  reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
 }
 
 export type ProjectWatchTargetStatus =

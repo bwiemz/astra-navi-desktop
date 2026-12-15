@@ -225,6 +225,20 @@ export const SettingsPatchSchema = z
     voiceTalkerReasoner: z.boolean(),
     stageOculesicsGaze: z.boolean(),
     stageNeuralFaceGesture: z.boolean(),
+    stageAudio2FaceEndpoint: z
+      .string()
+      .max(300)
+      .refine((val) => val.trim() === "" || isLoopbackProbeUrl(val.trim()), {
+        message:
+          "Audio2Face-3D endpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
+      }),
+    stageGestureLsmEndpoint: z
+      .string()
+      .max(300)
+      .refine((val) => val.trim() === "" || isLoopbackProbeUrl(val.trim()), {
+        message:
+          "GestureLSM endpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
+      }),
     strictVerifiedMode: z
       .object({
         enabled: z.boolean(),

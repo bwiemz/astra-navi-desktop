@@ -712,7 +712,10 @@ describe("her reply put right, and who gets to see it", () => {
       .broadcasts.filter((event) => event.type === "text")
       .map((event) => (event.type === "text" ? event.delta : ""))
       .join("");
-    expect(words).toContain("Timer set for ten minutes");
+    // P0-2 pre-emission gate blocks the unverified 0-tool timer claim before it can
+    // leak to the away device, while still forwarding the guarded notice and correction.
+    expect(words).not.toContain("Timer set for ten minutes");
+    expect(words).toContain("no matching tool was executed");
     expect(words).toContain("that was not done");
   });
 

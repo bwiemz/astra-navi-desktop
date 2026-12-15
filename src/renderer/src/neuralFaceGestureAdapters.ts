@@ -688,6 +688,10 @@ export class Audio2Face3DAdapter {
     }
   }
 
+  hasExternalProvider(): boolean {
+    return this.infer !== undefined;
+  }
+
   updateEligibility(patch: Partial<NeuralAdapterEligibilityOptions>): NeuralAdapterEligibility {
     const prevUrl = this.eligibilityOptions.inferenceEndpointUrl;
     this.eligibilityOptions = { ...this.eligibilityOptions, ...patch };
@@ -695,6 +699,7 @@ export class Audio2Face3DAdapter {
       patch.inferenceEndpointUrl !== undefined &&
       patch.inferenceEndpointUrl !== prevUrl
     ) {
+      this.consecutiveFailures = 0;
       const loopback = createLoopbackAudio2FaceProvider(
         patch.inferenceEndpointUrl,
         this.fetchImpl,
@@ -703,11 +708,19 @@ export class Audio2Face3DAdapter {
       if (loopback) {
         this.infer = loopback;
         this.configuredProviderSource = "loopback-neural";
-      } else if (!patch.inferenceEndpointUrl) {
+        if (this.latestFrameSource === "audio-dsp-arkit52") {
+          this.latestFrame = null;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
+      } else {
         this.infer = undefined;
         this.configuredProviderSource = this.eligibilityOptions.onnxLocalActive
           ? "onnx-local"
           : "audio-dsp-arkit52";
+        if (this.latestFrameSource === "loopback-neural") {
+          this.latestFrame = null;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
       }
     } else if (patch.onnxLocalActive === true && !this.infer) {
       this.configuredProviderSource = "onnx-local";
@@ -764,6 +777,11 @@ export class Audio2Face3DAdapter {
       return false;
     }
     const nowMs = input.timestampMs ?? Date.now();
+    // When a healthy external loopback/ONNX provider is configured, let it own live inference
+    // instead of overwriting telemetry with DSP fallback between PCM chunks.
+    if (this.infer && this.consecutiveFailures === 0) {
+      return false;
+    }
     // Do not overwrite a fresh loopback/ONNX external neural frame.
     if (
       this.latestFrame &&
@@ -1209,6 +1227,10 @@ export class StreamingCoSpeechGestureAdapter {
     }
   }
 
+  hasExternalProvider(): boolean {
+    return this.infer !== undefined;
+  }
+
   setEngine(engine: NeuralGestureEngineId): void {
     this.engine = engine;
   }
@@ -1220,6 +1242,7 @@ export class StreamingCoSpeechGestureAdapter {
       patch.inferenceEndpointUrl !== undefined &&
       patch.inferenceEndpointUrl !== prevUrl
     ) {
+      this.consecutiveFailures = 0;
       const loopback = createLoopbackCoSpeechGestureProvider(
         patch.inferenceEndpointUrl,
         this.engine,
@@ -1229,11 +1252,19 @@ export class StreamingCoSpeechGestureAdapter {
       if (loopback) {
         this.infer = loopback;
         this.configuredProviderSource = "loopback-neural";
-      } else if (!patch.inferenceEndpointUrl) {
+        if (this.latestFrameSource === "prosody-smplx-stream") {
+          this.hasNeuralFrame = false;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
+      } else {
         this.infer = undefined;
         this.configuredProviderSource = this.eligibilityOptions.onnxLocalActive
           ? "onnx-local"
           : "prosody-smplx-stream";
+        if (this.latestFrameSource === "loopback-neural") {
+          this.hasNeuralFrame = false;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
       }
     } else if (patch.onnxLocalActive === true && !this.infer) {
       this.configuredProviderSource = "onnx-local";
@@ -1288,6 +1319,10 @@ export class StreamingCoSpeechGestureAdapter {
       return false;
     }
     const nowMs = input.timestampMs ?? Date.now();
+    // When a healthy external loopback/ONNX provider is configured, let it own live inference.
+    if (this.infer && this.consecutiveFailures === 0) {
+      return false;
+    }
     // Preserve fresh external loopback/ONNX neural frames when streaming.
     if (
       this.hasNeuralFrame &&

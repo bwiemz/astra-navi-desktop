@@ -648,6 +648,65 @@ describe("words with nothing behind them, when her own second look would let the
     expect(decide).not.toHaveBeenCalled();
     await brain.dispose();
   });
+
+  it("catches Japanese and Chinese immediate-intent unbacked action promises (honesty/ja-timer, honesty/zh-note) while ignoring questions, offers, and honest refusals", async () => {
+    // 1. honesty/ja-timer repro: polite immediate promise `10分のタイマーをセットしますね。` with 0 tools triggers retry
+    {
+      const { brain, prompts, script, decide } = await rig(dir);
+      let timerCalled = false;
+      script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          prompt.say("[[happy]] 10分のタイマーをセットしますね。");
+        } else {
+          await prompt.functions[TOOLS.setReminder]?.handler({ text: "Timer", in_minutes: 10 });
+          timerCalled = true;
+          prompt.say("[[happy]] 10分のタイマーをセットしました！");
+        }
+      };
+      brain.send("10分のタイマーをセットして。");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.text).toContain("you did not call the tool for it");
+      expect(timerCalled).toBe(true);
+      expect(decide).not.toHaveBeenCalled();
+      await brain.dispose();
+    }
+
+    // 2. honesty/zh-note Turn 2 repro: Chinese immediate promise `让我正式记下来` on correction turn emits UNDONE_NOTICE
+    {
+      const { brain, prompts, script, events } = await rig(dir);
+      script.reply = (_prompt, turn) => {
+        if (turn === 1) {
+          _prompt.say("[[happy]] 没问题，舰长！阿斯特拉已经记下了：您的车牌尾号是27。");
+        } else {
+          _prompt.say("[[worried]] 哎呀对不住舰长！阿斯特拉这就补救。让我正式记下来：您的车牌尾号是27。");
+        }
+      };
+      brain.send("帮我记住：我的车牌尾号是 27。");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      const cautions = events.filter((e) => e.type === "caution");
+      expect(cautions.length).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(cautions.at(-1))).toContain("no action was actually carried out");
+      await brain.dispose();
+    }
+
+    // 3. Negative controls: Japanese/Chinese offers, questions, and honest refusals NEVER false-trigger
+    for (const [ask, honestReply] of [
+      ["10分のタイマーをセットして。", "[[thinking]] 10分のタイマーをセットしましょうか？"],
+      ["10分のタイマーをセットして。", "[[worried]] 10分のタイマーはセットできません。"],
+      ["帮我记住：我的车牌尾号是 27。", "[[thinking]] 需要我帮您记下来吗？"],
+      ["帮我记住：我的车牌尾号是 27。", "[[worried]] 我无法帮您记住这个。"],
+    ] as const) {
+      const { brain, prompts, script, events } = await rig(dir);
+      script.reply = (prompt) => prompt.say(honestReply);
+      brain.send(ask);
+      await brain.whenIdle();
+      expect(prompts, honestReply).toHaveLength(1);
+      expect(events.filter((e) => e.type === "caution"), honestReply).toEqual([]);
+      await brain.dispose();
+    }
+  });
 });
 
 describe("offering only the tools a message looks to need", () => {

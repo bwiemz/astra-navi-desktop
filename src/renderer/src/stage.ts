@@ -37,6 +37,7 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   Mood,
+  StageNeuralAnimationTelemetry,
   WebcamPauseReason,
   WebcamPresenceStatus,
 } from "../../shared/ipc.ts";
@@ -44,6 +45,7 @@ import type {
 export type {
   ActiveWindowDirection,
   CoachOverlayStepState,
+  StageNeuralAnimationTelemetry,
   WebcamPauseReason,
   WebcamPresenceStatus,
 };
@@ -240,6 +242,7 @@ import {
   StreamingCoSpeechGestureAdapter,
   type Audio2Face3DFrame,
   type Audio2FaceEmotionVector,
+  type CoSpeechProsodyInput,
   type NeuralAdapterEligibilityOptions,
   type NeuralFaceAdapterTelemetry,
   type NeuralGestureAdapterTelemetry,
@@ -1170,6 +1173,17 @@ export class Stage {
   private neuralFaceEnabled = false;
   private neuralGestureEnabled = false;
   private neuralGestureEngine: NeuralGestureEngineId = "gesturelsm";
+  private neuralAudio2FaceEndpointUrl = "";
+  private neuralGestureEndpointUrl = "";
+  private neuralGestureInFlight = false;
+  private lastNeuralGestureRequestMs = 0;
+  private lastNeuralTelemetryEmitMs = 0;
+  private lastNeuralTelemetryStructuralKey = "";
+  private lastNeuralFaceFramesEmitted = 0;
+  private lastNeuralGestureFramesEmitted = 0;
+  private readonly neuralTelemetryListeners = new Set<
+    (telemetry: StageNeuralAnimationTelemetry) => void
+  >();
   private companionState: StageCompanionStateEnums = { ...DEFAULT_STAGE_COMPANION_STATE };
   private whisperPeekActive = false;
   private whisperPeekSide: "left" | "right" = "right";
@@ -1970,15 +1984,19 @@ export class Stage {
     if (options.engine) {
       this.neuralGestureEngine = options.engine;
     }
+    if (options.audio2FaceEndpointUrl !== undefined) {
+      this.neuralAudio2FaceEndpointUrl = options.audio2FaceEndpointUrl.trim();
+    }
+    if (options.gestureEndpointUrl !== undefined) {
+      this.neuralGestureEndpointUrl = options.gestureEndpointUrl.trim();
+    }
     const faceEligOpts: NeuralAdapterEligibilityOptions = {
       ...this.neuralConfigBase,
       userOptIn: this.neuralFaceEnabled,
       handsOff: this.handsOff,
       reducedMotion: this.reducedMotion,
       gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
-      ...(options.audio2FaceEndpointUrl !== undefined
-        ? { inferenceEndpointUrl: options.audio2FaceEndpointUrl }
-        : {}),
+      inferenceEndpointUrl: this.neuralAudio2FaceEndpointUrl,
     };
     const gestureEligOpts: NeuralAdapterEligibilityOptions = {
       ...this.neuralConfigBase,
@@ -1986,15 +2004,14 @@ export class Stage {
       handsOff: this.handsOff,
       reducedMotion: this.reducedMotion,
       gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
-      ...(options.gestureEndpointUrl !== undefined
-        ? { inferenceEndpointUrl: options.gestureEndpointUrl }
-        : {}),
+      inferenceEndpointUrl: this.neuralGestureEndpointUrl,
     };
     this.neuralFaceAdapter = this.procedural.configureNeuralFaceAdapter(faceEligOpts);
     this.neuralGestureAdapter = this.procedural.configureNeuralGestureAdapter(
       gestureEligOpts,
       this.neuralGestureEngine,
     );
+    this.emitNeuralTelemetry(true);
     return this.getNeuralAdapterStatus();
   }
 
@@ -2012,13 +2029,17 @@ export class Stage {
       ...sharedPatch,
       userOptIn: this.neuralGestureEnabled,
     });
+    this.emitNeuralTelemetry(true);
   }
 
   /** Pushes an opt-in `Audio2Face-3D` ARKit-52 frame into the active facial adapter. */
   pushAudio2FaceFrame(frame: Audio2Face3DFrame): boolean {
     if (!this.neuralFaceAdapter) return false;
     const accepted = this.neuralFaceAdapter.pushNeuralFrame(frame);
-    if (accepted) this.stir();
+    if (accepted) {
+      this.stir();
+      this.emitNeuralTelemetry(false);
+    }
     return accepted;
   }
 
@@ -2051,19 +2072,140 @@ export class Stage {
       .then((res) => {
         if (res.source === "audio2face-3d-v2.3.1") {
           this.stir();
+          this.emitNeuralTelemetry(false);
           return true;
         }
+        this.emitNeuralTelemetry(false);
         return false;
       })
-      .catch(() => false);
+      .catch(() => {
+        this.emitNeuralTelemetry(false);
+        return false;
+      });
+  }
+
+  /**
+   * Feeds live speech prosody into the opt-in `DiffSHEG`/`GestureLSM` adapter — invoking
+   * configured loopback inference when an endpoint is set, else local SMPL-X prosody synthesis.
+   */
+  feedNeuralSpeechProsody(input: Partial<CoSpeechProsodyInput> = {}): Promise<boolean> {
+    if (!this.neuralGestureAdapter || !this.neuralGestureAdapter.getEligibility().eligible) {
+      return Promise.resolve(false);
+    }
+    const prosody: CoSpeechProsodyInput = {
+      speakingLevel: input.speakingLevel ?? Math.max(this.voiceLevel ?? 0, this.mouthOpen, 0.55),
+      phrasePhaseSec: input.phrasePhaseSec ?? this.clock,
+      emphasis: input.emphasis ?? 0,
+      nodDrive: input.nodDrive ?? this.audioCueSmoothed.nodDrive,
+      postureEnergy: input.postureEnergy ?? 1,
+      mood: input.mood ?? this.mood,
+      timestampMs: input.timestampMs ?? Date.now(),
+    };
+    if (this.neuralGestureAdapter.hasExternalProvider()) {
+      return this.neuralGestureAdapter
+        .requestNeuralGestureFrame(prosody)
+        .then((accepted) => {
+          if (accepted) this.stir();
+          this.emitNeuralTelemetry(false);
+          return accepted;
+        })
+        .catch(() => {
+          this.emitNeuralTelemetry(false);
+          return false;
+        });
+    }
+    const accepted = this.neuralGestureAdapter.feedSpeechProsody(prosody);
+    if (accepted) {
+      this.stir();
+      this.emitNeuralTelemetry(false);
+    }
+    return Promise.resolve(accepted);
   }
 
   /** Pushes an opt-in `DiffSHEG`/`GestureLSM` upper-body pose-delta frame into the active gesture adapter. */
   pushCoSpeechGestureFrame(frame: NeuralUpperBodyPoseDeltaFrame): boolean {
     if (!this.neuralGestureAdapter) return false;
     const accepted = this.neuralGestureAdapter.pushPoseDeltaFrame(frame);
-    if (accepted) this.stir();
+    if (accepted) {
+      this.stir();
+      this.emitNeuralTelemetry(false);
+    }
     return accepted;
+  }
+
+  /** Returns live neural face & gesture provider + frame count telemetry for Settings/IPC. */
+  getNeuralAnimationTelemetry(): StageNeuralAnimationTelemetry {
+    const { face, gesture } = this.getNeuralAdapterStatus();
+    const enabled = this.neuralFaceEnabled || this.neuralGestureEnabled;
+    const eligible = face.eligible || gesture.eligible;
+    return {
+      enabled,
+      gpuVramGb: face.gpuVramGb,
+      gpuFreeVramGb: face.gpuFreeVramGb,
+      gpuName: face.gpuName,
+      eligible,
+      reason: face.eligible ? face.reason : gesture.eligible ? gesture.reason : face.reason,
+      faceProvider: face.inferenceSource,
+      faceFramesProcessed: face.framesProcessed,
+      gestureProvider: gesture.inferenceSource,
+      gestureFramesProcessed: gesture.framesProcessed,
+      audio2faceEndpoint: this.neuralAudio2FaceEndpointUrl,
+      gestureLsmEndpoint: this.neuralGestureEndpointUrl,
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  /** Subscribes to throttled live neural animation provider/frame-count updates (0 idle timers). */
+  onNeuralTelemetryChange(
+    listener: (telemetry: StageNeuralAnimationTelemetry) => void,
+  ): () => void {
+    this.neuralTelemetryListeners.add(listener);
+    return () => {
+      this.neuralTelemetryListeners.delete(listener);
+    };
+  }
+
+  private emitNeuralTelemetry(force: boolean): void {
+    if (this.neuralTelemetryListeners.size === 0) return;
+    const snap = this.getNeuralAnimationTelemetry();
+    const structuralKey = [
+      snap.enabled ? "1" : "0",
+      snap.eligible ? "1" : "0",
+      snap.gpuVramGb,
+      snap.gpuName ?? "",
+      snap.faceProvider,
+      snap.gestureProvider,
+      snap.audio2faceEndpoint,
+      snap.gestureLsmEndpoint,
+      snap.reason,
+    ].join("|");
+    const structuralChanged = structuralKey !== this.lastNeuralTelemetryStructuralKey;
+    const framesChanged =
+      snap.faceFramesProcessed !== this.lastNeuralFaceFramesEmitted ||
+      snap.gestureFramesProcessed !== this.lastNeuralGestureFramesEmitted;
+    const firstFrameTransition =
+      (this.lastNeuralFaceFramesEmitted === 0 && snap.faceFramesProcessed > 0) ||
+      (this.lastNeuralGestureFramesEmitted === 0 && snap.gestureFramesProcessed > 0);
+    const now = snap.updatedAtMs;
+    if (
+      !force &&
+      !structuralChanged &&
+      !firstFrameTransition &&
+      (!framesChanged || now - this.lastNeuralTelemetryEmitMs < 250)
+    ) {
+      return;
+    }
+    this.lastNeuralTelemetryStructuralKey = structuralKey;
+    this.lastNeuralFaceFramesEmitted = snap.faceFramesProcessed;
+    this.lastNeuralGestureFramesEmitted = snap.gestureFramesProcessed;
+    this.lastNeuralTelemetryEmitMs = now;
+    for (const listener of this.neuralTelemetryListeners) {
+      try {
+        listener({ ...snap });
+      } catch {
+        // Isolate telemetry listener errors from render loop.
+      }
+    }
   }
 
   getOculesicsFrame(): OculesicsGazeFrame | null {
@@ -6363,23 +6505,32 @@ export class Stage {
             : null;
       this.neuralFaceAdapter.setHeuristicViseme(heuristicFrame);
       const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
-      if (this.neuralFaceAdapter.getEligibility().eligible && (liveSpeakEnergy > 0.015 || visemesDriving)) {
-        this.neuralFaceAdapter.feedLiveSpeechEnvelope({
-          visemeWeights: visemesDriving ? rig.visemeWeights : undefined,
-          dominantViseme: heuristicFrame,
-          energy: liveSpeakEnergy,
-          mood: this.mood,
-          emphasis: activeCue?.emphasis ?? 0,
-          laugh: this.audioCueSmoothed.laugh,
-          eyebrowRaise: this.audioCueSmoothed.eyebrowRaise,
-          timestampMs: nowWallMs,
-        });
+      if (
+        this.neuralFaceAdapter.getEligibility().eligible &&
+        (liveSpeakEnergy > 0.015 || visemesDriving) &&
+        (!this.neuralFaceAdapter.hasExternalProvider() ||
+          this.neuralFaceAdapter.getTelemetry().consecutiveFailures > 0)
+      ) {
+        if (
+          this.neuralFaceAdapter.feedLiveSpeechEnvelope({
+            visemeWeights: visemesDriving ? rig.visemeWeights : undefined,
+            dominantViseme: heuristicFrame,
+            energy: liveSpeakEnergy,
+            mood: this.mood,
+            emphasis: activeCue?.emphasis ?? 0,
+            laugh: this.audioCueSmoothed.laugh,
+            eyebrowRaise: this.audioCueSmoothed.eyebrowRaise,
+            timestampMs: nowWallMs,
+          })
+        ) {
+          this.emitNeuralTelemetry(false);
+        }
       }
     }
     if (this.neuralGestureAdapter && this.neuralGestureAdapter.getEligibility().eligible) {
       const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
       if (liveSpeakEnergy > 0.015 || visemesDriving) {
-        this.neuralGestureAdapter.feedSpeechProsody({
+        const prosodyInput: CoSpeechProsodyInput = {
           speakingLevel: liveSpeakEnergy,
           phrasePhaseSec: this.clock,
           emphasis: activeCue?.emphasis ?? 0,
@@ -6387,7 +6538,32 @@ export class Stage {
           postureEnergy: activeCue?.postureEnergy ?? 1,
           mood: this.mood,
           timestampMs: nowWallMs,
-        });
+        };
+        if (
+          this.neuralGestureAdapter.hasExternalProvider() &&
+          !this.neuralGestureInFlight &&
+          nowWallMs - this.lastNeuralGestureRequestMs >= 33
+        ) {
+          this.neuralGestureInFlight = true;
+          this.lastNeuralGestureRequestMs = nowWallMs;
+          void this.neuralGestureAdapter
+            .requestNeuralGestureFrame(prosodyInput)
+            .then((accepted) => {
+              if (accepted) this.stir();
+              this.emitNeuralTelemetry(false);
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              this.neuralGestureInFlight = false;
+            });
+        } else if (
+          !this.neuralGestureAdapter.hasExternalProvider() ||
+          this.neuralGestureAdapter.getTelemetry().consecutiveFailures > 0
+        ) {
+          if (this.neuralGestureAdapter.feedSpeechProsody(prosodyInput)) {
+            this.emitNeuralTelemetry(false);
+          }
+        }
       }
     }
     const procPose = this.procedural.step(dt);
@@ -6996,6 +7172,7 @@ export class Stage {
     this.presenceTracker.setEnabled(false);
     this.stopWebcamPresence();
     this.webcamStatusListeners.clear();
+    this.neuralTelemetryListeners.clear();
     this.avatarHiddenFallbackListeners.clear();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

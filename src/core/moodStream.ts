@@ -6,6 +6,16 @@ import {
   type CharacterStateMachine,
 } from "./characterState.ts";
 import type { ParalinguisticCue, PostureHint } from "./multimodal.ts";
+import { findStreamingSentenceEnd, isPotentialClaimTriggerToken } from "./runtimeTruth.ts";
+
+/**
+ * Synchronous pre-emission sentence verifier invoked at each complete sentence/line boundary
+ * while sentence-level pre-emission gating is armed (`P0-2`).
+ * Return `true` to flush the sentence immediately (clean banter/questions/future intent);
+ * return `false` to hold the sentence and escalate the rest of the turn into full verification
+ * hold so zero unverified tokens or moods ever reach UI or TTS sinks.
+ */
+export type PreEmitSentenceVerifier = (sentence: string) => boolean;
 
 const MOOD_SET: ReadonlySet<string> = new Set(MOODS);
 const INVENTED_MOOD = /^[a-z]{3,14}$/;
@@ -363,6 +373,18 @@ export class MoodStream {
   private bufferedMoods: Mood[] = [];
   private bufferedPostures: PostureHint[] = [];
   private bufferedCharacterStates: CharacterStateFrame[] = [];
+  /**
+   * Optional sentence-level pre-emission gate armed on ordinary-mode 0-tool turns (`P0-2`).
+   * Clean banter/question sentences flush live at sentence/line boundaries while any sentence
+   * failing verification escalates immediately into `holdingForVerification` with zero leaks.
+   */
+  private sentenceVerifier: PreEmitSentenceVerifier | null = null;
+  private sentenceBuf = "";
+  private currentSentencePrefix = "";
+  private sentenceHoldActive = false;
+  private sentencePendingMoods: Mood[] = [];
+  private sentencePendingPostures: PostureHint[] = [];
+  private sentencePendingCharacterStates: CharacterStateFrame[] = [];
 
   constructor(sink: MoodStreamSink, options: MoodStreamOptions = {}) {
     this.sink = sink;
@@ -399,6 +421,11 @@ export class MoodStream {
       this.bufferedPostures.push(cue.posture);
       return;
     }
+    if (this.sentenceVerifier !== null && (!this.emittedAnything || this.sentenceBuf.length > 0)) {
+      this.sentencePendingMoods.push(cue.mood);
+      this.sentencePendingPostures.push(cue.posture);
+      return;
+    }
     this.sink.mood(cue.mood);
     this.sink.posture?.(cue.posture);
   }
@@ -412,9 +439,61 @@ export class MoodStream {
       this.bufferedCharacterStates.push(cloned);
       return;
     }
+    if (this.sentenceVerifier !== null && (!this.emittedAnything || this.sentenceBuf.length > 0)) {
+      this.sentencePendingMoods.push(cloned.expression.mood);
+      this.sentencePendingPostures.push(postureHintForCharacterState(cloned));
+      this.sentencePendingCharacterStates.push(cloned);
+      return;
+    }
     this.sink.mood(cloned.expression.mood);
     this.sink.posture?.(postureHintForCharacterState(cloned));
     this.sink.characterState?.(cloned);
+  }
+
+  /**
+   * Arms sentence-level pre-emission gating for ordinary-mode 0-tool turns (`P0-2`):
+   * clean banter/questions flush live at each sentence/line boundary, while any sentence
+   * containing an unverified completion claim escalates immediately into full verification
+   * hold with zero leaked tokens or moods.
+   */
+  beginSentenceVerificationGate(verifier: PreEmitSentenceVerifier): void {
+    if (this.holdingForVerification) return;
+    this.sentenceVerifier = verifier;
+  }
+
+  /** True while sentence-level pre-emission gating is armed and not yet escalated to full hold. */
+  isSentenceGateArmed(): boolean {
+    return this.sentenceVerifier !== null && !this.holdingForVerification;
+  }
+
+  /**
+   * Drains all parser stages and verifies any trailing buffered sentence through the armed
+   * sentence gate. If the trailing text is clean, emits it immediately and returns
+   * `{ escalatedToHold: false }`. If it contains an unverified completion claim, escalates
+   * into `holdingForVerification` without emitting a single token and returns
+   * `{ escalatedToHold: true }` so the caller can run full `CpuSpanVerifier` + `commitHold`.
+   */
+  finalizeSentenceGate(): { escalatedToHold: boolean } {
+    if (this.holdingForVerification) {
+      return { escalatedToHold: true };
+    }
+    if (this.sentenceVerifier === null) {
+      return { escalatedToHold: false };
+    }
+    this.drain(true);
+    if (!this.muted) this.send(this.unsure);
+    this.releaseWatched();
+    this.endLine();
+    this.stripInline("", true);
+    if (this.holdingForVerification) {
+      return { escalatedToHold: true };
+    }
+    this.drainSentenceGate(true);
+    if (this.holdingForVerification) {
+      return { escalatedToHold: true };
+    }
+    this.resetTurnState();
+    return { escalatedToHold: false };
   }
 
   /**
@@ -423,6 +502,10 @@ export class MoodStream {
    * `discardHold` (on abstention/abort/error).
    */
   beginVerificationHold(): void {
+    if (this.sentenceVerifier !== null) {
+      this.escalateSentenceGateToHold();
+      return;
+    }
     this.holdingForVerification = true;
   }
 
@@ -431,9 +514,9 @@ export class MoodStream {
     return this.holdingForVerification;
   }
 
-  /** True when non-empty sanitized text is currently held in the verification buffer. */
+  /** True when non-empty sanitized text is currently held in the verification or sentence buffer. */
   hasBufferedText(): boolean {
-    return this.bufferedText.length > 0;
+    return this.bufferedText.length > 0 || this.sentenceBuf.length > 0;
   }
 
   /**
@@ -530,17 +613,27 @@ export class MoodStream {
     this.inlineBuf = "";
     this.lastEmittedChar = "";
     this.trimNextSpace = false;
+    this.sentenceVerifier = null;
+    this.sentenceBuf = "";
+    this.currentSentencePrefix = "";
+    this.sentenceHoldActive = false;
+    this.sentencePendingMoods = [];
+    this.sentencePendingPostures = [];
+    this.sentencePendingCharacterStates = [];
   }
 
   /**
-   * Call when a tool is about to run. What she has written so far is let go, and the
-   * start of what she writes next is watched for thinking that slipped out.
+   * Call when a tool is about to run. What she has written so far is let go (when clean),
+   * and the start of what she writes next is watched for thinking that slipped out.
    */
   afterTool(): void {
     this.drain(true);
     this.releaseWatched();
     this.endLine();
     this.stripInline("", true);
+    if (this.sentenceVerifier !== null && !this.holdingForVerification) {
+      this.drainSentenceGate(true);
+    }
     this.watching = true;
   }
 
@@ -558,6 +651,14 @@ export class MoodStream {
     if (this.holdingForVerification) {
       // Never leak uncommitted verification-held text through a generic flush/teardown.
       this.discardHold();
+      return;
+    }
+    if (this.sentenceVerifier !== null) {
+      const { escalatedToHold } = this.finalizeSentenceGate();
+      if (escalatedToHold) {
+        // Fail closed: never leak unverified sentence-gated claims through a generic flush.
+        this.discardHold();
+      }
       return;
     }
     this.drain(true);
@@ -736,7 +837,11 @@ export class MoodStream {
         const after = whole.slice(offset + match.length);
         const beforeHasSpace =
           lead.length > 0 || (offset === 0 && (this.lastEmittedChar === " " || this.lastEmittedChar === "\t"));
-        const beforeIsStart = offset === 0 && !this.emittedAnything && this.bufferedText.length === 0;
+        const beforeIsStart =
+          offset === 0 &&
+          !this.emittedAnything &&
+          this.bufferedText.length === 0 &&
+          this.sentenceBuf.length === 0;
         if (beforeIsStart) return "";
         if (after.length > 0 && /^[,.;:!?)}\]\n\r]/.test(after)) return "";
         if (after.length === 0 && trail.length === 0 && final) return "";
@@ -764,13 +869,171 @@ export class MoodStream {
     this.stripInline(text, false);
   }
 
+  private flushPendingSentenceMeta(): void {
+    if (this.sentencePendingMoods.length > 0) {
+      const moods = this.sentencePendingMoods.splice(0);
+      for (const mood of moods) this.sink.mood(mood);
+    }
+    if (this.sentencePendingPostures.length > 0) {
+      const postures = this.sentencePendingPostures.splice(0);
+      for (const posture of postures) this.sink.posture?.(posture);
+    }
+    if (this.sentencePendingCharacterStates.length > 0) {
+      const states = this.sentencePendingCharacterStates.splice(0);
+      for (const state of states) this.sink.characterState?.(state);
+    }
+  }
+
+  private escalateSentenceGateToHold(): void {
+    this.holdingForVerification = true;
+    this.bufferedText += this.sentenceBuf;
+    this.bufferedMoods.push(...this.sentencePendingMoods);
+    this.bufferedPostures.push(...this.sentencePendingPostures);
+    this.bufferedCharacterStates.push(...this.sentencePendingCharacterStates);
+    this.sentenceVerifier = null;
+    this.sentenceBuf = "";
+    this.currentSentencePrefix = "";
+    this.sentenceHoldActive = false;
+    this.sentencePendingMoods = [];
+    this.sentencePendingPostures = [];
+    this.sentencePendingCharacterStates = [];
+  }
+
+  private advanceSentencePrefix(emittedChunk: string): void {
+    // Track any words already emitted inside the current sentence so `sentenceVerifier` always
+    // sees the full sentence context (never losing leading context/negation), resetting whenever
+    // a sentence/line terminator ends the sentence.
+    let lastTerm = -1;
+    for (let i = 0; i < emittedChunk.length; i += 1) {
+      const ch = emittedChunk[i] ?? "";
+      if (ch === "\n" || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+        lastTerm = i;
+      }
+    }
+    if (lastTerm >= 0) {
+      this.currentSentencePrefix = emittedChunk.slice(lastTerm + 1);
+    } else {
+      this.currentSentencePrefix += emittedChunk;
+    }
+  }
+
+  private drainSentenceGate(final: boolean): void {
+    if (this.sentenceVerifier === null || this.holdingForVerification) return;
+    while (this.sentenceBuf.length > 0) {
+      if (!this.sentenceHoldActive) {
+        // Prefix-safe live banter streaming: emit completed allowlisted greeting/warmth tokens
+        // immediately, holding any incomplete trailing word or latching full sentence hold the
+        // moment any non-banter token appears.
+        const safeAdvance = this.scanSafeBanterPrefix(this.sentenceBuf, final);
+        if (safeAdvance.emittedLen > 0) {
+          const safeChunk = this.sentenceBuf.slice(0, safeAdvance.emittedLen);
+          this.sentenceBuf = this.sentenceBuf.slice(safeAdvance.emittedLen);
+          this.advanceSentencePrefix(safeChunk);
+          this.flushPendingSentenceMeta();
+          this.emittedAnything = true;
+          this.sink.text(safeChunk);
+        }
+        if (safeAdvance.triggerFound) {
+          this.sentenceHoldActive = true;
+          // Fall through to check whether a complete sentence boundary is already present.
+        } else {
+          if (final && this.sentenceBuf.length > 0) {
+            const tail = this.sentenceBuf;
+            this.sentenceBuf = "";
+            this.advanceSentencePrefix(tail);
+            this.flushPendingSentenceMeta();
+            this.emittedAnything = true;
+            this.sink.text(tail);
+          }
+          break;
+        }
+      }
+
+      const cut = findStreamingSentenceEnd(this.sentenceBuf, final);
+      if (cut === -1) return;
+      const segment = this.sentenceBuf.slice(0, cut);
+      const fullSentence = this.currentSentencePrefix + segment;
+      const ok = fullSentence.trim().length === 0 || this.sentenceVerifier(fullSentence);
+      if (!ok) {
+        this.escalateSentenceGateToHold();
+        return;
+      }
+      this.sentenceBuf = this.sentenceBuf.slice(cut);
+      this.currentSentencePrefix = "";
+      this.sentenceHoldActive = false;
+      this.flushPendingSentenceMeta();
+      this.emittedAnything = true;
+      this.sink.text(segment);
+    }
+    if (final) {
+      this.flushPendingSentenceMeta();
+    }
+  }
+
+  /**
+   * Scans `buf` token-by-token and returns how many leading characters are guaranteed-safe
+   * banter words (never starting or participating in a verifiable action claim). Any incomplete
+   * word at the end of a non-final chunk is kept back; any claim-trigger word halts scanning
+   * immediately BEFORE that word so zero characters of it leak.
+   */
+  private scanSafeBanterPrefix(
+    buf: string,
+    final: boolean,
+  ): { emittedLen: number; triggerFound: boolean } {
+    let emittedLen = 0;
+    let i = 0;
+    const n = buf.length;
+
+    while (i < n) {
+      // Consume leading whitespace safely.
+      const wsStart = i;
+      while (i < n && /\s/.test(buf[i] ?? "")) i += 1;
+      if (i > wsStart) {
+        emittedLen = i;
+        if (i >= n) break;
+      }
+
+      // Read next non-whitespace token.
+      const tokStart = i;
+      while (i < n && !/\s/.test(buf[i] ?? "")) i += 1;
+      const token = buf.slice(tokStart, i);
+
+      // If this token reaches the end of a non-final chunk, only treat it as complete when
+      // terminated by unambiguous sentence-ending `!` or `?` (NOT `.` which could precede `md`).
+      const endsChunk = i === n && !final;
+      const hasHardTerminator = /[!?]$/.test(token);
+      if (endsChunk && !hasHardTerminator) {
+        // Incomplete word at chunk boundary: wait for whitespace/punctuation before deciding.
+        break;
+      }
+
+      if (isPotentialClaimTriggerToken(token)) {
+        return { emittedLen, triggerFound: true };
+      }
+
+      // Include any immediately following horizontal whitespace up to the next word.
+      while (i < n && (buf[i] === " " || buf[i] === "\t")) i += 1;
+      emittedLen = i;
+    }
+
+    return { emittedLen, triggerFound: false };
+  }
+
   private deliverRaw(text: string): void {
     let out = text;
-    if (!this.emittedAnything && this.bufferedText.length === 0) out = out.replace(/^\s+/, "");
+    if (!this.emittedAnything && this.bufferedText.length === 0 && this.sentenceBuf.length === 0) {
+      out = out.replace(/^\s+/, "");
+    }
     if (out.length === 0) return;
     if (this.holdingForVerification) {
       this.bufferedText += out;
       this.lastEmittedChar = out[out.length - 1] ?? "";
+      return;
+    }
+    if (this.sentenceVerifier !== null) {
+      this.sentenceBuf += out;
+      this.lastEmittedChar = out[out.length - 1] ?? "";
+      this.drainSentenceGate(false);
       return;
     }
     this.emittedAnything = true;
@@ -805,7 +1068,10 @@ export class MoodStream {
       // A small model sometimes invents a mood ("[[curious]]"). At the start of a reply any
       // single word in double brackets is meant as a mood, so it is dropped, not shown.
       const invented =
-        !this.emittedAnything && this.bufferedText.length === 0 && INVENTED_MOOD.test(name);
+        !this.emittedAnything &&
+        this.bufferedText.length === 0 &&
+        this.sentenceBuf.length === 0 &&
+        INVENTED_MOOD.test(name);
       if (MOOD_SET.has(name) || invented) {
         const resolvedMood: Mood = MOOD_SET.has(name)
           ? (name as Mood)
@@ -814,6 +1080,8 @@ export class MoodStream {
             : "neutral";
         if (this.holdingForVerification) {
           this.bufferedMoods.push(resolvedMood);
+        } else if (this.sentenceVerifier !== null && (!this.emittedAnything || this.sentenceBuf.length > 0)) {
+          this.sentencePendingMoods.push(resolvedMood);
         } else {
           this.sink.mood(resolvedMood);
         }

@@ -132,7 +132,7 @@ afterEach(async () => {
   }
   while (dirs.length > 0) {
     const dir = dirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

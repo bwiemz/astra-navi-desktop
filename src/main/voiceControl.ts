@@ -6,6 +6,11 @@ import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
+  classifyControlCommand,
+  ControlSeparationController,
+  type ControlDispatchReceipt,
+} from "../core/controlSeparation.ts";
+import {
   actsOverReadOut,
   classifyVoiceCommandOwnership,
   isLockScreenRefusal,
@@ -938,6 +943,10 @@ export interface VoiceControllerDeps {
   talkerReasonerExecutor?: System2ToolExecutor;
   /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
   onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
+  /** Optional unified 3-way `ControlSeparationController` (`silence_voice` | `pointer_takeover` | `cancel_task`). */
+  controlSeparation?: ControlSeparationController | (() => ControlSeparationController | null);
+  /** Optional observer invoked whenever a spoken control command dispatches via `ControlSeparationController`. */
+  onControlCommandReceipt?: (receipt: ControlDispatchReceipt) => void;
   /**
    * A voice or listening error that may mean the part is broken: a hint for her self-repair. It
    * carries the kind only, never the error's words; an error that is not breakage sends none.
@@ -981,7 +990,11 @@ export interface VoiceController {
   setExplicitPushToTalk(active: boolean): void;
   /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
-  stopSpeaking(): void;
+  stopSpeaking(options?: { preserveActiveTurn?: boolean }): void;
+  /** Active unified `ControlSeparationController` routing `silence_voice` / `pointer_takeover` / `cancel_task`. */
+  controlSeparation(): ControlSeparationController | null;
+  /** Most recent control-separation dispatch receipt emitted from spoken routing, if any. */
+  lastControlReceipt(): ControlDispatchReceipt | null;
   sendVoice(event: VoiceEvent): void;
   createVoice(): Promise<void>;
   chooseVoice(engine: "full" | "light", design: string): void;
@@ -1093,6 +1106,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let talkerTurnSeq = 0;
   let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
+  let fallbackControlSeparation: ControlSeparationController | null = null;
+  let lastControlReceiptState: ControlDispatchReceipt | null = null;
   const selfEchoDetector = new SelfEchoDetector({ nowMs: () => deps.now?.().getTime() ?? Date.now() });
   let activeReplyAbort: AbortController | null = null;
   let designedVoices: string[] = [];
@@ -1352,7 +1367,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const turnId = params.turnId?.trim() || activeTalkerTurnId || `desktop-turn-${Date.now()}`;
     const sessionId = params.sessionId?.trim() || "desktop-voice";
     const toolInput = params.input ?? {};
-    orchestrator.beginTurn({ turnId });
+    if (!orchestrator.getLedger(turnId)) {
+      orchestrator.beginTurn({ turnId });
+    }
     const token = orchestrator.issueDelegationToken({
       turnId,
       sessionId,
@@ -1409,6 +1426,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.missionInbox === "function" ? deps.missionInbox() : deps.missionInbox) ?? null;
   const resolveGameWatch = (): Pick<GameWatch, "current"> | null =>
     (typeof deps.gameWatch === "function" ? deps.gameWatch() : deps.gameWatch) ?? null;
+  const resolveControlSeparation = (): ControlSeparationController => {
+    const provided =
+      typeof deps.controlSeparation === "function"
+        ? deps.controlSeparation()
+        : deps.controlSeparation;
+    if (provided) return provided;
+    fallbackControlSeparation ??= new ControlSeparationController({
+      stopTtsAudio: () => {
+        stopSpeaking({ preserveActiveTurn: true });
+      },
+      isHandsOff: () => deps.config.value.handsOff === true,
+      isProtectedGameActive: () => gameModeActive || deps.isGameModeActive?.() === true,
+    });
+    return fallbackControlSeparation;
+  };
   /** Rebuilds of the voice wait their turn here, so two never overlap and leave a server behind. */
   let voiceRebuild: Promise<void> = Promise.resolve();
 
@@ -2157,6 +2189,71 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       deps.hearing?.setRoute("fast");
       answeredWithoutBrain(said, null);
       return "answered-here";
+    }
+
+    // Unified 3-way interruption & control separation (`silence_voice` | `pointer_takeover` | `cancel_task`).
+    // Explicit persistent mute toggles ("mute voice", "mute mic", "unmute") continue to `tryHandleFastVoiceCommand`,
+    // whereas compound silence directives ("Stop talking and keep going", "Stop reading, keep working") silence TTS
+    // ONLY without aborting active background jobs or missions!
+    // On next (sync 28): each branch answers here the way next's other answered-here paths do (route
+    // "answered-here", the hearing route, a hold release). Over a read-out only silence acts, by next's
+    // rule that nothing doing more than stop, quiet or read acts there; the rest goes on below.
+    const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
+    const controlCmd = isExplicitMuteToggle ? null : classifyControlCommand(said);
+    if (controlCmd && (!overReadOut || controlCmd.kind === "silence_voice")) {
+      const sep = resolveControlSeparation();
+      if (controlCmd.kind === "silence_voice") {
+        const receipt = await sep.silenceVoice(controlCmd.matchedPhrase);
+        stopSpeaking({ preserveActiveTurn: true });
+        lastControlReceiptState = receipt;
+        deps.onControlCommandReceipt?.(receipt);
+        // Her work goes on, quietly: his words release a hold on it.
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, "answered-here");
+        return "answered-here";
+      }
+      if (controlCmd.kind === "pointer_takeover") {
+        if (!isDryRun) {
+          const receipt = await sep.pointerTakeover("voice_command", {
+            reason: controlCmd.matchedPhrase,
+            alsoSilenceVoice: controlCmd.alsoSilenceVoice,
+          });
+          if (controlCmd.alsoSilenceVoice) {
+            stopSpeaking({ preserveActiveTurn: true });
+          }
+          lastControlReceiptState = receipt;
+          deps.onControlCommandReceipt?.(receipt);
+        }
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, "answered-here");
+        return "answered-here";
+      }
+      if (controlCmd.kind === "cancel_task") {
+        // A cancel that ran ends her work, so it releases no hold (as a stop does); one withheld by
+        // a pending approval or the lock only quiets her, and his words release the hold.
+        let cancelled = false;
+        if (!isDryRun) {
+          if (pendingApproval || isLocked) {
+            stopSpeaking({ preserveActiveTurn: true });
+          } else {
+            const receipt = await sep.cancelTask(controlCmd.matchedPhrase);
+            deps.interruptBrain();
+            stopSpeaking();
+            const inbox = resolveMissionInbox();
+            if (inbox) {
+              await inbox.act({ action: "stop" }, { source: "voice" }).catch(() => undefined);
+            } else if (isAttached && deps.stopAttachedTask) {
+              await deps.stopAttachedTask({ source: "voice" }).catch(() => undefined);
+            }
+            lastControlReceiptState = receipt;
+            deps.onControlCommandReceipt?.(receipt);
+            cancelled = true;
+          }
+        }
+        deps.hearing?.setRoute("fast");
+        answeredWithoutBrain(said, cancelled ? null : "answered-here");
+        return "answered-here";
+      }
     }
 
     // Zero-LLM desktop fast voice command path (< 30 ms): handles desktop-local hardware/UI commands
@@ -3654,6 +3751,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setExplicitPushToTalk,
     expressiveTtsStatus,
     stopSpeaking,
+    controlSeparation: () => resolveControlSeparation(),
+    lastControlReceipt: () => lastControlReceiptState,
     sendVoice,
     createVoice,
     chooseVoice,
