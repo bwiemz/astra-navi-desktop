@@ -54,6 +54,7 @@ import {
   type ResourceGovernor,
 } from "./resourceGovernor.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { windowsSystemProgram } from "./windowsPrograms.ts";
 
 let transformersPromise: Promise<typeof TransformersModule> | null = null;
 
@@ -559,6 +560,10 @@ export interface WindowRegionCaptureRequest {
   expectedWindowId?: string;
   expectedBounds: PixelRect;
   desktopBounds?: { width: number; height: number };
+  /** Optional live accessor read AFTER `verifyStillForeground()` so resized/moved bounds are honored. */
+  getExpectedBounds?: () => PixelRect | undefined;
+  /** Optional live accessor read AFTER `verifyStillForeground()` so refreshed window IDs are honored. */
+  getExpectedWindowId?: () => string | undefined;
   verifyStillForeground?: () => Promise<boolean>;
   signal?: AbortSignal;
 }
@@ -639,6 +644,12 @@ export function buildWindowScopedCaptureCommands(
   }
 
   if (platform === "win32") {
+    let psProgram: string;
+    try {
+      psProgram = windowsSystemProgram("powershell.exe", env);
+    } catch {
+      return [];
+    }
     // Base64-encode dynamic output path so PowerShell never interpolates raw paths inside '...'.
     const outPathB64 = Buffer.from(request.file, "utf8").toString("base64");
     const isNumericHwnd = /^(?:0x[0-9a-fA-F]+|\d+)$/.test(winId);
@@ -665,7 +676,7 @@ export function buildWindowScopedCaptureCommands(
         ].join("; ");
     return [
       {
-        program: "powershell.exe",
+        program: psProgram,
         args: ["-NoProfile", "-NonInteractive", "-Command", script],
       },
     ];
@@ -2527,7 +2538,6 @@ export class Sight {
         return {
           captured: false,
           abortedBeforeCapture: true,
-          abortedReason: "outside_permitted_scope",
           captureMode: "window_scoped",
           requestedBounds: initialBounds,
           ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
@@ -2545,6 +2555,12 @@ export class Sight {
       };
     }
 
+    // Read bounds & windowId AFTER `verifyStillForeground()` so live resizes/moves are reflected.
+    const latestRequestedBounds =
+      normalizePositivePixelRect(request.getExpectedBounds?.()) ??
+      normalizePositivePixelRect(request.expectedBounds);
+    const latestRequestedWindowId = request.getExpectedWindowId?.() ?? request.expectedWindowId;
+
     if (this.adapter) {
       let liveActive: WindowDetail | null = null;
       const cached = this.lastAuthoritativeWindowDetail;
@@ -2554,7 +2570,7 @@ export class Sight {
         cached.active &&
         !cached.minimized &&
         (!request.expectedApp || appMatchesName(cached.app, request.expectedApp)) &&
-        (!request.expectedWindowId || !cached.id || cached.id === request.expectedWindowId)
+        (!latestRequestedWindowId || !cached.id || cached.id === latestRequestedWindowId)
       ) {
         liveActive = cached;
       } else {
@@ -2565,7 +2581,7 @@ export class Sight {
         if (
           found &&
           (!request.expectedApp || appMatchesName(found.app, request.expectedApp)) &&
-          (!request.expectedWindowId || !found.id || found.id === request.expectedWindowId)
+          (!latestRequestedWindowId || !found.id || found.id === latestRequestedWindowId)
         ) {
           liveActive = found;
         }
@@ -2577,8 +2593,8 @@ export class Sight {
           abortedBeforeCapture: true,
           abortedReason: "outside_permitted_scope",
           captureMode: "window_scoped",
-          requestedBounds: initialBounds,
-          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+          requestedBounds: latestRequestedBounds ?? initialBounds,
+          ...(latestRequestedWindowId ? { requestedWindowId: latestRequestedWindowId } : {}),
         };
       }
 
@@ -2588,7 +2604,7 @@ export class Sight {
           y: liveActive.y,
           width: liveActive.width,
           height: liveActive.height,
-        }) ?? normalizePositivePixelRect(request.expectedBounds);
+        }) ?? latestRequestedBounds;
 
       if (!effectiveBounds) {
         return {
@@ -2609,7 +2625,7 @@ export class Sight {
         width: effectiveBounds.width,
         height: effectiveBounds.height,
       };
-      const effectiveWindowId = effectiveWindow.id || request.expectedWindowId;
+      const effectiveWindowId = effectiveWindow.id || latestRequestedWindowId;
 
       if (this.customWindowRegionCapture) {
         await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
@@ -2622,12 +2638,14 @@ export class Sight {
           return {
             captured: false,
             abortedBeforeCapture: true,
-            abortedReason: "outside_permitted_scope",
             captureMode: "window_scoped",
             requestedBounds: effectiveBounds,
             ...(effectiveWindowId ? { requestedWindowId: effectiveWindowId } : {}),
           };
         }
+      } else if (typeof this.adapter.screenCapture.captureWindowRegion === "function") {
+        await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
+        await this.adapter.screenCapture.captureWindowRegion(effectiveWindow, request.file);
       } else {
         await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
         await this.adapter.screenCapture.captureWindow(effectiveWindow, request.file);
@@ -2642,7 +2660,7 @@ export class Sight {
       };
     }
 
-    const effectiveBounds = normalizePositivePixelRect(request.expectedBounds);
+    const effectiveBounds = latestRequestedBounds;
     if (!effectiveBounds) {
       return {
         captured: false,
@@ -2659,16 +2677,16 @@ export class Sight {
       await mkdir(dirname(request.file), { recursive: true, mode: 0o700 });
       const ran = await this.customWindowRegionCapture({
         ...request,
+        ...(latestRequestedWindowId ? { expectedWindowId: latestRequestedWindowId } : {}),
         expectedBounds: effectiveBounds,
       });
       if (ran === false) {
         return {
           captured: false,
           abortedBeforeCapture: true,
-          abortedReason: "outside_permitted_scope",
           captureMode: "window_scoped",
           requestedBounds: effectiveBounds,
-          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+          ...(latestRequestedWindowId ? { requestedWindowId: latestRequestedWindowId } : {}),
         };
       }
       return {
@@ -2676,14 +2694,14 @@ export class Sight {
         abortedBeforeCapture: false,
         captureMode: "window_scoped",
         requestedBounds: effectiveBounds,
-        ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+        ...(latestRequestedWindowId ? { requestedWindowId: latestRequestedWindowId } : {}),
       };
     }
 
     const commands = buildWindowScopedCaptureCommands(
       {
         file: request.file,
-        ...(request.expectedWindowId ? { expectedWindowId: request.expectedWindowId } : {}),
+        ...(latestRequestedWindowId ? { expectedWindowId: latestRequestedWindowId } : {}),
         expectedBounds: effectiveBounds,
       },
       process.platform,
@@ -2711,7 +2729,7 @@ export class Sight {
           abortedReason: "session_superseded",
           captureMode: "window_scoped",
           requestedBounds: effectiveBounds,
-          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+          ...(latestRequestedWindowId ? { requestedWindowId: latestRequestedWindowId } : {}),
         };
       }
       try {
@@ -2722,7 +2740,7 @@ export class Sight {
           captureMode: "window_scoped",
           requestedBounds: effectiveBounds,
           commandUsed: cmd,
-          ...(request.expectedWindowId ? { requestedWindowId: request.expectedWindowId } : {}),
+          ...(latestRequestedWindowId ? { requestedWindowId: latestRequestedWindowId } : {}),
         };
       } catch (error: unknown) {
         errors.push(`${cmd.program}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2896,7 +2914,6 @@ export class Sight {
         return {
           frame: null,
           abortedBeforeCapture: true,
-          abortedReason: "outside_permitted_scope",
         };
       }
       let captured: WindowScopedCapturePayload | null;
@@ -2914,7 +2931,6 @@ export class Sight {
         return {
           frame: null,
           abortedBeforeCapture: true,
-          abortedReason: "outside_permitted_scope",
         };
       }
       return payloadToFrameResult(captured, "window_scoped", {
@@ -2942,7 +2958,6 @@ export class Sight {
           return {
             frame: null,
             abortedBeforeCapture: true,
-            abortedReason: "outside_permitted_scope",
           };
         }
       }
@@ -2965,7 +2980,6 @@ export class Sight {
         return {
           frame: null,
           abortedBeforeCapture: true,
-          abortedReason: "outside_permitted_scope",
         };
       }
       return payloadToFrameResult(captured, windowScoped ? "window_scoped" : "whole_screen", {
@@ -3004,6 +3018,8 @@ export class Sight {
           ...(target.expectedWindowId ? { expectedWindowId: target.expectedWindowId } : {}),
           expectedBounds: initialBounds ?? { x: 0, y: 0, width: 0, height: 0 },
           ...(target.desktopBounds ? { desktopBounds: target.desktopBounds } : {}),
+          getExpectedBounds: () => target.expectedBounds,
+          getExpectedWindowId: () => target.expectedWindowId,
           verifyStillForeground: target.verifyStillForeground,
           signal: options.signal ?? target.signal,
         });
@@ -3011,7 +3027,7 @@ export class Sight {
           return {
             frame: null,
             abortedBeforeCapture: true,
-            abortedReason: capRes.abortedReason ?? "outside_permitted_scope",
+            ...(capRes.abortedReason ? { abortedReason: capRes.abortedReason } : {}),
             ...(capRes.unavailableReason ? { unavailableReason: capRes.unavailableReason } : {}),
           };
         }

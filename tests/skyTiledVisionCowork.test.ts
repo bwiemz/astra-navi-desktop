@@ -13,6 +13,7 @@ import {
   type VideoFrameInput,
   type VisualRect,
 } from "../src/core/multimodal.ts";
+import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   buildWindowScopedCaptureCommands,
@@ -2081,9 +2082,11 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     const winHwndCmds = buildWindowScopedCaptureCommands(
       { file: "C:\\tmp\\win's.png", expectedWindowId: "123456", expectedBounds: halfBounds },
       "win32",
-      {},
+      { SystemRoot: "C:\\Windows" },
     );
-    expect(winHwndCmds[0]?.program).toBe("powershell.exe");
+    expect(winHwndCmds[0]?.program).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
     expect(winHwndCmds[0]?.args.join(" ")).toContain("PrintWindow");
     expect(winHwndCmds[0]?.args.join(" ")).toContain("FromBase64String");
     expect(winHwndCmds[0]?.args.join(" ")).not.toContain("VirtualScreen");
@@ -2092,19 +2095,222 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     const winRectCmds = buildWindowScopedCaptureCommands(
       { file: "C:\\tmp\\win.png", expectedBounds: halfBounds },
       "win32",
-      {},
+      { SystemRoot: "C:\\Windows" },
     );
-    expect(winRectCmds[0]?.program).toBe("powershell.exe");
+    expect(winRectCmds[0]?.program).toBe(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    );
     expect(winRectCmds[0]?.args.join(" ")).toContain("CopyFromScreen(0, 0, 0, 0");
     expect(winRectCmds[0]?.args.join(" ")).toContain("Size(960, 1080)");
     expect(winRectCmds[0]?.args.join(" ")).not.toContain("VirtualScreen");
 
-    // 5. Direct Sight.captureWindowRegion executes CLI runner with strictly bounded args (never fullscreen!)
+    // Refused/UNC SystemRoot fails closed without falling back to bare powershell.exe!
+    expect(
+      buildWindowScopedCaptureCommands(
+        { file: "C:\\tmp\\win.png", expectedBounds: halfBounds },
+        "win32",
+        { SystemRoot: "\\\\evil-host\\share" },
+      ),
+    ).toEqual([]);
+
+    // 5. Real production LinuxPlatformAdapter wired into Sight NEVER executes fullscreen `-f`!
+    const linuxInvocations: Array<{ program: string; args: readonly string[] }> = [];
+    const realLinuxAdapter = new LinuxPlatformAdapter({
+      scriptDir: dir,
+      handsScript: join(dir, "hands.py"),
+      env: { WAYLAND_DISPLAY: "wayland-0", XDG_SESSION_TYPE: "wayland", DISPLAY: ":0" },
+      getDesktopLayout: async () => ({
+        width: 1920,
+        height: 1080,
+        windows: [halfDesktopUnreal, rightHalfPrivateNotes],
+      }),
+      runner: async (program, args) => {
+        linuxInvocations.push({ program, args });
+        const dest = args.at(-1);
+        if (dest) await writeFile(dest, halfWindowPng);
+        return { stdout: "" };
+      },
+    });
+    const linuxSight = new Sight(join(dir, "cache-linux"), join(dir, "work-linux"), {
+      adapter: realLinuxAdapter,
+    });
+    const linuxHandlers = createSightCoworkHandlers({
+      config,
+      getReach: () =>
+        ({
+          handsServices: {
+            sight: linuxSight,
+            adapter: realLinuxAdapter,
+            antiCheatGuard: guard,
+          },
+        }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => false,
+    });
+    await linuxHandlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const linuxOutcome = await linuxSight.getCoWorkingController().sampleOnce();
+    const linuxTel = linuxSight.getCoWorkingTelemetry();
+    expect(linuxOutcome.captured).toBe(true);
+    expect(linuxTel.wholeScreenRequests).toBe(0);
+    expect(linuxTel.windowScopedRequests).toBe(1);
+    expect(linuxTel.discardedOutOfScopeCaptures).toBe(0);
+    expect(linuxInvocations).toHaveLength(1);
+    expect(linuxInvocations[0]?.program).toBe("grim");
+    expect(linuxInvocations[0]?.args.slice(0, 2)).toEqual(["-g", "0,0 960x1080"]);
+    expect(linuxInvocations[0]?.args).not.toContain("-f");
+    expect(linuxInvocations[0]?.args).not.toContain("root");
+    await linuxHandlers["sight.cowork.stop"]?.({ reason: "hp2-linux-done" }, rpcCtx);
+
+    // 6. Pre-capture switch to a PRIVATE window (1Password) preserves suppressionReason="private_window"
+    //    and increments capturesSuppressedByPrivacy (NOT capturesSuppressedByScope), with 0 screenshots!
+    let privMetaCalls = 0;
+    let privScreenshots = 0;
+    const privSight = new Sight(join(dir, "cache-priv"), join(dir, "work-priv"), {
+      windowScopedCapture: async () => {
+        privScreenshots += 1;
+        return { png: halfWindowPng, app: "UnrealEditor", title: "HorizonGame" };
+      },
+    });
+    const privCtrl = privSight.createCoWorkingSession({
+      getActiveWindowMeta: () => {
+        privMetaCalls += 1;
+        if (privMetaCalls === 1) {
+          return {
+            app: "UnrealEditor",
+            title: "HorizonGame - Unreal Editor",
+            windowId: "w-ue-half",
+            windowBounds: halfBounds,
+          };
+        }
+        return {
+          app: "1Password",
+          title: "1Password Vault",
+          windowId: "w-1p",
+          windowBounds: { x: 400, y: 200, width: 600, height: 500 },
+          isPrivate: true,
+        };
+      },
+    });
+    privCtrl.startSession({
+      scope: { apps: ["Unreal Editor"] },
+      sampleFrame: privSight.createProductionCoWorkingFrameSampler(),
+    });
+    const privOutcome = await privCtrl.sampleOnce();
+    const privTel = privCtrl.getTelemetry();
+    expect(privOutcome.captured).toBe(false);
+    expect(privOutcome.suppressed).toBe(true);
+    expect(privOutcome.suppressionReason).toBe("private_window");
+    expect(privScreenshots).toBe(0);
+    expect(privTel.screenshotsRequested).toBe(0);
+    expect(privTel.capturesSuppressedByPrivacy).toBe(1);
+    expect(privTel.capturesSuppressedByScope).toBe(0);
+    expect(privTel.discardedOutOfScopeCaptures).toBe(0);
+    privCtrl.stopSession("hp2-priv-done");
+
+    // 7. Window resized/moved right before capture in !this.adapter path honors refreshed bounds!
+    const movedRegions: Array<{ x: number; y: number; width: number; height: number }> = [];
+    let moveMetaCalls = 0;
+    const movedSight = new Sight(join(dir, "cache-move"), join(dir, "work-move"), {
+      captureWindowRegion: async (req) => {
+        movedRegions.push({ ...req.expectedBounds });
+        await writeFile(req.file, halfWindowPng);
+        return true;
+      },
+    });
+    const movedCtrl = movedSight.createCoWorkingSession({
+      getActiveWindowMeta: () => {
+        moveMetaCalls += 1;
+        return {
+          app: "UnrealEditor",
+          title: "HorizonGame - Unreal Editor",
+          windowId: "0x1a00004",
+          windowBounds:
+            moveMetaCalls === 1
+              ? { x: 0, y: 0, width: 960, height: 1080 }
+              : { x: 100, y: 50, width: 800, height: 600 },
+        };
+      },
+    });
+    movedCtrl.startSession({
+      scope: { apps: ["Unreal Editor"] },
+      sampleFrame: movedSight.createProductionCoWorkingFrameSampler(),
+    });
+    const movedOutcome = await movedCtrl.sampleOnce();
+    expect(movedOutcome.captured).toBe(true);
+    expect(movedRegions).toEqual([{ x: 100, y: 50, width: 800, height: 600 }]);
+    movedCtrl.stopSession("hp2-move-done");
+
+    const extractDestPath = (args: readonly string[]): string | undefined => {
+      const last = args.at(-1);
+      if (!last) return undefined;
+      const b64Match = /FromBase64String\('([^']+)'\)/.exec(last);
+      if (b64Match?.[1]) {
+        return Buffer.from(b64Match[1], "base64").toString("utf8");
+      }
+      return last;
+    };
+
+    // Also verify refreshed bounds propagate to CLI captureCommandRunner across Linux/macOS/Windows!
+    const origWayland = process.env["WAYLAND_DISPLAY"];
+    process.env["WAYLAND_DISPLAY"] = "wayland-0";
+    try {
+      const movedCliInvocations: Array<{ program: string; args: readonly string[] }> = [];
+      let cliMoveCalls = 0;
+      const movedCliSight = new Sight(join(dir, "cache-move-cli"), join(dir, "work-move-cli"), {
+        captureCommandRunner: async (program, args) => {
+          movedCliInvocations.push({ program, args });
+          const dest = extractDestPath(args);
+          if (dest) await writeFile(dest, halfWindowPng);
+          return "";
+        },
+      });
+      const movedCliCtrl = movedCliSight.createCoWorkingSession({
+        getActiveWindowMeta: () => {
+          cliMoveCalls += 1;
+          return {
+            app: "UnrealEditor",
+            title: "HorizonGame - Unreal Editor",
+            windowId: "w-ue-move",
+            windowBounds:
+              cliMoveCalls === 1
+                ? { x: 0, y: 0, width: 960, height: 1080 }
+                : { x: 100, y: 50, width: 800, height: 600 },
+          };
+        },
+      });
+      movedCliCtrl.startSession({
+        scope: { apps: ["Unreal Editor"] },
+        sampleFrame: movedCliSight.createProductionCoWorkingFrameSampler(),
+      });
+      const movedCliOutcome = await movedCliCtrl.sampleOnce();
+      expect(movedCliOutcome.captured).toBe(true);
+      expect(movedCliInvocations).toHaveLength(1);
+      if (process.platform === "linux") {
+        expect(movedCliInvocations[0]?.program).toBe("grim");
+        expect(movedCliInvocations[0]?.args.slice(0, 2)).toEqual(["-g", "100,50 800x600"]);
+      } else if (process.platform === "win32") {
+        const joined = movedCliInvocations[0]?.args.join(" ") ?? "";
+        expect(joined).toContain("CopyFromScreen(100, 50, 0, 0");
+        expect(joined).toContain("Size(800, 600)");
+      } else if (process.platform === "darwin") {
+        expect(movedCliInvocations[0]?.args).toContain("100,50,800,600");
+      }
+      movedCliCtrl.stopSession("hp2-move-cli-done");
+    } finally {
+      if (origWayland === undefined) delete process.env["WAYLAND_DISPLAY"];
+      else process.env["WAYLAND_DISPLAY"] = origWayland;
+    }
+
+    // 8. Direct Sight.captureWindowRegion executes CLI runner with strictly bounded args (never fullscreen!)
     const cliInvocations: Array<{ program: string; args: readonly string[] }> = [];
     const cliSight = new Sight(join(dir, "cache-cli"), join(dir, "work-cli"), {
       captureCommandRunner: async (program, args) => {
         cliInvocations.push({ program, args });
-        const dest = args.at(-1);
+        const dest = extractDestPath(args);
         if (dest) await writeFile(dest, halfWindowPng);
         return "";
       },
@@ -2123,6 +2329,7 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(cliInvocations).toHaveLength(1);
     expect(cliInvocations[0]?.args).not.toContain("-f");
     expect(cliInvocations[0]?.args).not.toContain("root");
+    expect(cliInvocations[0]?.args.join(" ")).not.toContain("VirtualScreen");
     expect(readdirSync(workDir)).toEqual([]);
   });
 });
