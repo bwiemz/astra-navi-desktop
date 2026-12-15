@@ -5,7 +5,6 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readSync,
   unlinkSync,
   type Stats,
@@ -13,6 +12,7 @@ import {
 import { join } from "node:path";
 import { buildWorkspaceSandboxArgs } from "../../isolatedWorkspace.ts";
 import { runBwrapCommand } from "../../microSandbox.ts";
+import { openNoFollowSync } from "../../noFollowOpen.ts";
 
 export type SandboxResult = {
   exitCode: number | null;
@@ -48,7 +48,8 @@ const READ_CHUNK_BYTES = 64 * 1024;
 export function readSandboxFile(file: string, maxBytes = SANDBOX_READ_MAX_BYTES): string | null {
   let fd: number;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    // openNoFollowSync adds the system's no-follow flag: a symlink at the name fails the open.
+    fd = openNoFollowSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     return null;
   }
