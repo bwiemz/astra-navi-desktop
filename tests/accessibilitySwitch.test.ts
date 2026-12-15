@@ -3,8 +3,14 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AccessibilitySwitch, type SwitchBus } from "../src/core/accessibilitySwitch.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  AccessibilitySwitch,
+  busctlSwitchBus,
+  type RunProgram,
+  stopAccessibilitySwitch,
+  type SwitchBus,
+} from "../src/core/accessibilitySwitch.ts";
 import { announceHostSkip, hostToolRequired } from "./helpers/hostTools.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -35,10 +41,15 @@ describe("the one owner of the accessibility switch", () => {
     await rm(folder, { recursive: true, force: true });
   });
 
-  function owner(bus: SwitchBus, slept: number[] = []): AccessibilitySwitch {
+  function owner(
+    bus: SwitchBus,
+    slept: number[] = [],
+    env: NodeJS.ProcessEnv = {},
+  ): AccessibilitySwitch {
     return new AccessibilitySwitch({
       bus,
       markerFile: marker,
+      env,
       sleep: (ms) => {
         slept.push(ms);
         return Promise.resolve();
@@ -107,6 +118,96 @@ describe("the one owner of the accessibility switch", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("the marker goes when switching on failed after it was written", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    bus.write = () => Promise.reject(new Error("bus gone"));
+    const owned = owner(bus);
+    await owned.hold("hands");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("switching on that timed out after it landed keeps the marker and the hold", async () => {
+    const state = { enabled: false, screenReader: false };
+    const bus = fakeBus(state);
+    bus.write = (on) => {
+      bus.writes.push(on);
+      state.enabled = on; // the Set landed, but the call reported a timeout
+      return Promise.reject(new Error("timeout"));
+    };
+    const owned = owner(bus);
+    const release = await owned.hold("hands");
+    expect(existsSync(marker)).toBe(true);
+    release();
+    await owned.settled();
+    expect(bus.writes).toEqual([true, false]);
+  });
+
+  it("switching on that failed and cannot be shown to have landed removes the marker", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    let reads = 0;
+    const read = bus.read.bind(bus);
+    bus.read = () => (++reads > 1 ? Promise.reject(new Error("bus gone")) : read());
+    bus.write = () => Promise.reject(new Error("timeout"));
+    await owner(bus).hold("hands");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("the marker stays when switching off failed, and when the bus could not be read", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    const owned = owner(bus);
+    const release = await owned.hold("hands");
+    bus.write = () => Promise.reject(new Error("bus gone"));
+    release();
+    await owned.settled();
+    expect(existsSync(marker)).toBe(true);
+
+    const other = fakeBus({ enabled: false, screenReader: false });
+    await rm(marker, { force: true });
+    const second = owner(other);
+    const again = await second.hold("hands");
+    other.read = () => Promise.reject(new Error("bus gone"));
+    again();
+    await second.settled();
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it("a private accessibility bus is never read, written or recovered", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    const read = vi.spyOn(bus, "read");
+    const owned = owner(bus, [], { AT_SPI_BUS_ADDRESS: "unix:path=/tmp/private" });
+    const release = await owned.hold("hands");
+    release();
+    release();
+    await writeFile(marker, "1");
+    await owned.recoverAfterCrash();
+    await owned.settled();
+    expect(read).not.toHaveBeenCalled();
+    expect(bus.writes).toEqual([]);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it("a stop waits for the switch to go off", async () => {
+    const bus = fakeBus({ enabled: false, screenReader: false });
+    const finish: (() => void)[] = [];
+    const write = bus.write.bind(bus);
+    bus.write = (on) =>
+      on ? write(on) : new Promise<void>((resolve) => finish.push(() => resolve(write(on))));
+    const owned = owner(bus);
+    const pending = owned.hold("hands");
+    const release = await pending;
+    // The release is queued a turn later by the hands, as Hands.releaseSwitchHold does.
+    void Promise.resolve().then(release);
+    let stopped = false;
+    const stopping = stopAccessibilitySwitch(owned).then(() => {
+      stopped = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    finish[0]?.();
+    await stopping;
+    expect(bus.writes).toEqual([true, false]);
+  });
+
   it("a marker is written while the switch is on by us and removed when it goes off", async () => {
     const bus = fakeBus({ enabled: false, screenReader: false });
     const owned = owner(bus);
@@ -115,6 +216,37 @@ describe("the one owner of the accessibility switch", () => {
     release();
     await owned.settled();
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("the switch's bus on a host without busctl", () => {
+  it("falls back to gdbus, asking for busctl once", async () => {
+    const calls: string[][] = [];
+    const run: RunProgram = (file, args, _options, done) => {
+      calls.push([file, ...args]);
+      if (file === "busctl") {
+        done(Object.assign(new Error("not found"), { code: "ENOENT" }), "");
+      } else if (args.includes("org.freedesktop.DBus.Properties.Get")) {
+        done(null, args.includes("IsEnabled") ? "(<true>,)\n" : "(<false>,)\n");
+      } else done(null, "()\n");
+    };
+    const bus = busctlSwitchBus(run);
+    expect(await bus.read()).toEqual({ enabled: true, screenReader: false });
+    await bus.write(false);
+    expect(calls.filter(([file]) => file === "busctl")).toHaveLength(1);
+    const set = calls.find((call) => call.includes("org.freedesktop.DBus.Properties.Set"));
+    expect(set?.[0]).toBe("gdbus");
+    expect(set?.slice(-3)).toEqual(["org.a11y.Status", "IsEnabled", "<false>"]);
+  });
+
+  it("uses busctl when it is there", async () => {
+    const calls: string[] = [];
+    const run: RunProgram = (file, _args, _options, done) => {
+      calls.push(file);
+      done(null, "b true\n");
+    };
+    expect(await busctlSwitchBus(run).read()).toEqual({ enabled: true, screenReader: true });
+    expect(new Set(calls)).toEqual(new Set(["busctl"]));
   });
 });
 

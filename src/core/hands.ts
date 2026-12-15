@@ -225,7 +225,7 @@ interface Waiting {
   timer: NodeJS.Timeout;
 }
 
-const REST_AFTER_MS = 5 * 60_000;
+export const REST_AFTER_MS = 5 * 60_000;
 const STEP_TIMEOUT_MS = 20_000;
 const HANDS_PY_IS_FOR_LINUX =
   "On Windows her hands work through the Windows adapter; hands.py is for Linux.";

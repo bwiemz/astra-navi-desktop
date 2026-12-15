@@ -49,6 +49,7 @@ import {
   type HandsAbilities,
   readFrameOrigin,
   readToolkit,
+  REST_AFTER_MS,
 } from "../hands.ts";
 import { startMonitor } from "../notices.ts";
 import { resolveBundledRoot } from "../paths.ts";
@@ -266,6 +267,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private nativeHold: Promise<() => void> | null = null;
   /** After dispose() no hold is taken again. */
   private closed = false;
+  private nativeRestTimer: NodeJS.Timeout | null = null;
   private readonly pasteSettleMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clipboardReadFn: () => Promise<string>;
@@ -461,8 +463,10 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
 
   /** Holds the switch for the native helper, once, until rest() or dispose(). A failed hold is let pass. */
   private async holdForNative(): Promise<void> {
+    if (this.closed) return;
+    this.armNativeRest();
     const owner = this.accessibilitySwitch;
-    if (!owner || this.closed) return;
+    if (!owner) return;
     const pending = (this.nativeHold ??= owner.hold("adapter-native"));
     try {
       await pending;
@@ -471,7 +475,21 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     }
   }
 
+  /** The native helper rests, and the switch is let go, after the same idle time as the Python helper's. */
+  private armNativeRest(): void {
+    if (this.nativeRestTimer) clearTimeout(this.nativeRestTimer);
+    this.nativeRestTimer = setTimeout(() => {
+      this.nativeRestTimer = null;
+      this.releaseNativeHold();
+      const sup = this.usableNativeA11y();
+      if (sup && sup.state() === "ready") void sup.call("rest", {}).catch(() => undefined);
+    }, REST_AFTER_MS);
+    this.nativeRestTimer.unref();
+  }
+
   private releaseNativeHold(): void {
+    if (this.nativeRestTimer) clearTimeout(this.nativeRestTimer);
+    this.nativeRestTimer = null;
     const pending = this.nativeHold;
     this.nativeHold = null;
     void pending?.then((release) => release()).catch(() => undefined);

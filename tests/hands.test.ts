@@ -914,7 +914,7 @@ describe("her hands and the owner of the accessibility switch", () => {
     const { hands, current } = setup(undefined, owner);
     void hands.abilities().catch(() => undefined);
     await flush();
-    current().auto = () => ({ ok: true, controls: [], more: 0, text: [] });
+    current().auto = () => ({ ok: true, switchOn: true, controls: [], more: 0, text: [] });
     await hands.controls(TARGET);
     current().emit("exit", 1);
     await flush();

@@ -8,7 +8,13 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AccessibilitySwitch } from "../src/core/accessibilitySwitch.ts";
-import { HandsRefusal, NoSuchControl, SeveralControls, type Hands } from "../src/core/hands.ts";
+import {
+  REST_AFTER_MS,
+  HandsRefusal,
+  NoSuchControl,
+  SeveralControls,
+  type Hands,
+} from "../src/core/hands.ts";
 import { LinuxPlatformAdapter } from "../src/core/platform/linux.ts";
 import { MacOsPlatformAdapter, parseMacOsWindowsObject } from "../src/core/platform/macos.ts";
 import {
@@ -1066,6 +1072,13 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
 });
 
 describe("LinuxPlatformAdapter holds the accessibility switch for the native helper", () => {
+  const made: { adapter: LinuxPlatformAdapter; sup: NativeSubstrateSupervisor }[] = [];
+  afterEach(() => {
+    for (const { adapter, sup } of made.splice(0)) {
+      adapter.dispose();
+      sup.dispose();
+    }
+  });
   function nativeAdapter(
     withOwner: boolean,
     late = false,
@@ -1112,6 +1125,7 @@ describe("LinuxPlatformAdapter holds the accessibility switch for the native hel
       env: {},
       ...(withOwner ? { accessibilitySwitch: { hold } as unknown as AccessibilitySwitch } : {}),
     });
+    made.push({ adapter, sup });
     return { adapter, log, hold, release, settle };
   }
   const TARGET = { pid: 4242, title: "Editor" };
@@ -1211,5 +1225,26 @@ describe("LinuxPlatformAdapter holds the accessibility switch for the native hel
     expect(release).toHaveBeenCalledTimes(1);
     await adapter.accessibilityTree.controls(TARGET).catch(() => undefined);
     expect(hold).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets go of the switch and rests the native helper after the idle time, and dispose() clears that timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { adapter, log, release } = nativeAdapter(true);
+      await adapter.accessibilityTree.controls(TARGET);
+      expect(release).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(REST_AFTER_MS);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(log).toContain("native rest");
+
+      await adapter.accessibilityTree.controls(TARGET); // a fresh hold, a fresh timer
+      adapter.dispose();
+      const restsBefore = log.filter((entry) => entry === "native rest").length;
+      await vi.advanceTimersByTimeAsync(REST_AFTER_MS * 2);
+      expect(log.filter((entry) => entry === "native rest").length).toBe(restsBefore);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
