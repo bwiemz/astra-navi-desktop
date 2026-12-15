@@ -99,7 +99,7 @@ export function preflight(facts: PreflightFacts): string[] {
   const reasons: string[] = [];
   if (!facts.go) {
     reasons.push(
-      "This is a dry run: the live soak runs for hours and needs Brandon's go-ahead. Add --go once he has given it.",
+      "This is a dry run: the live soak runs for hours and needs the owner's go-ahead. Add --go once it has been given.",
     );
   }
   const loopback = (name: string): boolean => /^lo\d*$/.test(name);

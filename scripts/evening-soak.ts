@@ -3,7 +3,7 @@
  * against the real small brain, on one throwaway profile, to see whether she stays well.
  *
  *   node scripts/evening-soak.ts --out <new folder>              dry run: prints why it will not start
- *   node scripts/evening-soak.ts --out <new folder> --go         the run (needs Brandon's go-ahead)
+ *   node scripts/evening-soak.ts --out <new folder> --go         the run (needs the owner's go-ahead)
  *
  *   --hours N  --loop-minutes N  --sample-minutes N  --kill-every N  --max-root-gib N
  *   --stop-file <path>  --dreaming  --benchmarks

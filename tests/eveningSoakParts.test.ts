@@ -195,7 +195,7 @@ describe("preflight", () => {
     () => {
       const reasons = (over: Partial<ReturnType<typeof goodFacts>>): string =>
         preflight({ ...goodFacts(), ...over }).join("\n");
-      expect(reasons({ go: false })).toMatch(/Brandon/);
+      expect(reasons({ go: false })).toMatch(/owner's go-ahead/);
       expect(reasons({ interfaces: ["lo", "eth0"] })).toMatch(/loopback/);
       expect(reasons({ priority: 0 })).toMatch(/nice/);
       // M3: anything above the lowest priority is refused, not only nice 0.
