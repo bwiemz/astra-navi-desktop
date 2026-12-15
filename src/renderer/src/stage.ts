@@ -239,8 +239,10 @@ import {
   Audio2Face3DAdapter,
   StreamingCoSpeechGestureAdapter,
   type Audio2Face3DFrame,
-  type NeuralAdapterEligibility,
+  type Audio2FaceEmotionVector,
   type NeuralAdapterEligibilityOptions,
+  type NeuralFaceAdapterTelemetry,
+  type NeuralGestureAdapterTelemetry,
   type NeuralGestureEngineId,
   type NeuralUpperBodyPoseDeltaFrame,
 } from "./neuralFaceGestureAdapters.ts";
@@ -1849,17 +1851,26 @@ export class Stage {
     engine?: NeuralGestureEngineId;
     totalVramGb?: number;
     freeVramGb?: number | null;
+    gpuName?: string | null;
     lanPinnedVerified?: boolean;
     gameModeActive?: boolean;
-  }): { face: NeuralAdapterEligibility; gesture: NeuralAdapterEligibility } {
+    audio2FaceEndpointUrl?: string;
+    gestureEndpointUrl?: string;
+    onnxLocalActive?: boolean;
+  }): { face: NeuralFaceAdapterTelemetry; gesture: NeuralGestureAdapterTelemetry } {
     this.neuralConfigBase = {
+      ...this.neuralConfigBase,
       userOptIn: options.userOptIn === true,
       ...(options.totalVramGb !== undefined ? { totalVramGb: options.totalVramGb } : {}),
       ...(options.freeVramGb !== undefined ? { freeVramGb: options.freeVramGb } : {}),
+      ...(options.gpuName !== undefined ? { gpuName: options.gpuName } : {}),
       ...(options.lanPinnedVerified !== undefined
         ? { lanPinnedVerified: options.lanPinnedVerified }
         : {}),
       ...(options.gameModeActive !== undefined ? { gameModeActive: options.gameModeActive } : {}),
+      ...(options.onnxLocalActive !== undefined
+        ? { onnxLocalActive: options.onnxLocalActive }
+        : {}),
     };
     this.neuralFaceEnabled = options.userOptIn === true && options.faceEnabled !== false;
     this.neuralGestureEnabled = options.userOptIn === true && options.gestureEnabled !== false;
@@ -1872,6 +1883,9 @@ export class Stage {
       handsOff: this.handsOff,
       reducedMotion: this.reducedMotion,
       gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
+      ...(options.audio2FaceEndpointUrl !== undefined
+        ? { inferenceEndpointUrl: options.audio2FaceEndpointUrl }
+        : {}),
     };
     const gestureEligOpts: NeuralAdapterEligibilityOptions = {
       ...this.neuralConfigBase,
@@ -1879,6 +1893,9 @@ export class Stage {
       handsOff: this.handsOff,
       reducedMotion: this.reducedMotion,
       gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
+      ...(options.gestureEndpointUrl !== undefined
+        ? { inferenceEndpointUrl: options.gestureEndpointUrl }
+        : {}),
     };
     this.neuralFaceAdapter = this.procedural.configureNeuralFaceAdapter(faceEligOpts);
     this.neuralGestureAdapter = this.procedural.configureNeuralGestureAdapter(
@@ -1912,6 +1929,42 @@ export class Stage {
     return accepted;
   }
 
+  /**
+   * Feeds a live TTS PCM audio chunk into the opt-in `Audio2Face-3D` adapter (downsampling
+   * cheaply to 16 kHz when needed) so real audio drives ARKit-52 blendshapes when eligible.
+   */
+  feedNeuralAudioChunk(
+    samples: Float32Array,
+    sampleRate = 16_000,
+    emotionHint?: Audio2FaceEmotionVector,
+  ): Promise<boolean> {
+    if (!this.neuralFaceAdapter || !this.neuralFaceAdapter.getEligibility().eligible) {
+      return Promise.resolve(false);
+    }
+    if (!samples || samples.length === 0) return Promise.resolve(false);
+    let pcm16k = samples;
+    if (sampleRate > 16_500 && samples.length > 160) {
+      const ratio = sampleRate / 16_000;
+      const outLen = Math.min(1600, Math.max(1, Math.floor(samples.length / ratio)));
+      pcm16k = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i += 1) {
+        pcm16k[i] = samples[Math.min(samples.length - 1, Math.floor(i * ratio))] ?? 0;
+      }
+    } else if (samples.length > 1600) {
+      pcm16k = samples.subarray(0, 1600);
+    }
+    return this.neuralFaceAdapter
+      .processAudioChunk(pcm16k, emotionHint)
+      .then((res) => {
+        if (res.source === "audio2face-3d-v2.3.1") {
+          this.stir();
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false);
+  }
+
   /** Pushes an opt-in `DiffSHEG`/`GestureLSM` upper-body pose-delta frame into the active gesture adapter. */
   pushCoSpeechGestureFrame(frame: NeuralUpperBodyPoseDeltaFrame): boolean {
     if (!this.neuralGestureAdapter) return false;
@@ -1928,16 +1981,19 @@ export class Stage {
     return this.lastPeripheralCue ? { ...this.lastPeripheralCue } : null;
   }
 
-  getNeuralAdapterStatus(): { face: NeuralAdapterEligibility; gesture: NeuralAdapterEligibility } {
+  getNeuralAdapterStatus(): {
+    face: NeuralFaceAdapterTelemetry;
+    gesture: NeuralGestureAdapterTelemetry;
+  } {
     const defaultFace =
-      this.neuralFaceAdapter?.getEligibility() ??
-      new Audio2Face3DAdapter({ eligibility: { userOptIn: false } }).getEligibility();
+      this.neuralFaceAdapter?.getTelemetry() ??
+      new Audio2Face3DAdapter({ eligibility: { userOptIn: false } }).getTelemetry();
     const defaultGesture =
-      this.neuralGestureAdapter?.getEligibility() ??
+      this.neuralGestureAdapter?.getTelemetry() ??
       new StreamingCoSpeechGestureAdapter({
         engine: this.neuralGestureEngine,
         eligibility: { userOptIn: false },
-      }).getEligibility();
+      }).getTelemetry();
     return { face: defaultFace, gesture: defaultGesture };
   }
 
@@ -6174,7 +6230,7 @@ export class Stage {
             "A",
           )
         : null;
-      this.neuralFaceAdapter.setHeuristicViseme(
+      const heuristicFrame =
         dominantVowel && rig.visemeWeights[dominantVowel] > 0.02
           ? {
               timeMs: nowWallMs,
@@ -6183,9 +6239,36 @@ export class Stage {
               weight: rig.visemeWeights[dominantVowel],
             }
           : mouth > 0.02
-            ? { timeMs: nowWallMs, durationMs: 33, viseme: "A", weight: mouth }
-            : null,
-      );
+            ? { timeMs: nowWallMs, durationMs: 33, viseme: "A" as const, weight: mouth }
+            : null;
+      this.neuralFaceAdapter.setHeuristicViseme(heuristicFrame);
+      const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
+      if (this.neuralFaceAdapter.getEligibility().eligible && (liveSpeakEnergy > 0.015 || visemesDriving)) {
+        this.neuralFaceAdapter.feedLiveSpeechEnvelope({
+          visemeWeights: visemesDriving ? rig.visemeWeights : undefined,
+          dominantViseme: heuristicFrame,
+          energy: liveSpeakEnergy,
+          mood: this.mood,
+          emphasis: activeCue?.emphasis ?? 0,
+          laugh: this.audioCueSmoothed.laugh,
+          eyebrowRaise: this.audioCueSmoothed.eyebrowRaise,
+          timestampMs: nowWallMs,
+        });
+      }
+    }
+    if (this.neuralGestureAdapter && this.neuralGestureAdapter.getEligibility().eligible) {
+      const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
+      if (liveSpeakEnergy > 0.015 || visemesDriving) {
+        this.neuralGestureAdapter.feedSpeechProsody({
+          speakingLevel: liveSpeakEnergy,
+          phrasePhaseSec: this.clock,
+          emphasis: activeCue?.emphasis ?? 0,
+          nodDrive: this.audioCueSmoothed.nodDrive,
+          postureEnergy: activeCue?.postureEnergy ?? 1,
+          mood: this.mood,
+          timestampMs: nowWallMs,
+        });
+      }
     }
     const procPose = this.procedural.step(dt);
     const oculesicsFrame = procPose.oculesics;

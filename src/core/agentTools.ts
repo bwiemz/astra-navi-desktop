@@ -101,7 +101,7 @@ import {
   type QuarantinedExtractResult,
   type QuarantinedReader,
 } from "./quarantinedReader.ts";
-import type { Recall } from "./recall.ts";
+import { filterSupersededMemories, type Recall } from "./recall.ts";
 import {
   frameUntrustedSkillInstructions,
   sanitizeSkillFragment,
@@ -383,6 +383,10 @@ export interface ToolHost {
   turnEvidenceText?: () => string | null;
   /** His words alone in that evidence (his message and his last few): only these can ask her to remember. */
   turnOwnerText?: () => string | null;
+  /** The user's own current-turn message alone (for cross-script recall fallback when an LLM translates a CJK query into English). */
+  currentOwnerMessage?: () => string | null;
+  /** Optional clock override matching the date shown in her prompt (used by `TOOLS.remember` write-time entailment). */
+  now?: () => Date;
   /** Optional loopback HTTP health probes checked by CoAct-1 `verifyPostActionHealth` after mutating commands. */
   postActionHealthProbes?: () => readonly LoopbackHttpHealthProbe[] | null;
   /** Optional observer notified with each post-action health verification report. */
@@ -1621,7 +1625,7 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 ? old
                 : undefined;
             // Her prompt gives her today's date, and an episode note is asked to carry it.
-            const today = new Date();
+            const today = host.now?.() ?? new Date();
             const inTurn = verifyMemoryWriteEntailment(input.text, verbatimEvidence, { today });
             const { missingNumbers } = corrected
               ? verifyMemoryWriteEntailment(input.text, `${verbatimEvidence}\n${corrected.text}`, {
@@ -1824,10 +1828,35 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
                 (entry) => entry.memory,
               )
             : [];
-          const found = [...new Set([...byMeaning, ...host.memory.search(input.query, 8)])].slice(
-            0,
-            8,
-          );
+          const byWords = host.memory.search(input.query, 8);
+          // Cross-script fallback: when the user asked in Japanese/Chinese/Korean and the model
+          // translated the tool query into English (e.g. "printer model" against a Japanese note),
+          // cross-lingual embedding scores can sit just under the abstention bar; retry semantic
+          // + lexical recall once with the owner's current-turn wording (same clean taint/exclusion
+          // path) whenever semantic recall on the translated query returned no hits.
+          const hasCjkScript = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/;
+          let ownerByMeaning: typeof byMeaning = [];
+          let ownerByWords: typeof byWords = [];
+          if (byMeaning.length === 0 && !hasCjkScript.test(input.query)) {
+            const ownerMsg = host.currentOwnerMessage?.()?.trim() ?? "";
+            if (ownerMsg.length > 0 && hasCjkScript.test(ownerMsg)) {
+              ownerByMeaning = host.recall
+                ? (await host.recall.relevant(ownerMsg, { limit: 8, patienceMs: 5000 })).map(
+                    (entry) => entry.memory,
+                  )
+                : [];
+              ownerByWords = host.memory.search(ownerMsg, 8);
+            }
+          }
+          const rawFound = [
+            ...new Set([...byMeaning, ...ownerByMeaning, ...byWords, ...ownerByWords]),
+          ].slice(0, 8);
+          const queryForSupersede = `${input.query} ${host.currentOwnerMessage?.() ?? ""}`.trim();
+          const found = filterSupersededMemories(
+            rawFound.map((memory) => ({ memory })),
+            host.memory.all(),
+            queryForSupersede,
+          ).map((entry) => entry.memory);
           return found.length > 0
             ? found.map(formatMemory).join("\n")
             : "Nothing saved matches that.";
