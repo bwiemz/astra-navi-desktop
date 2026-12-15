@@ -13,7 +13,14 @@
  * `src/core/pluginSigning.ts`: for rehearsing a key change, and for tests. Nothing here
  * prints a private key, and nothing here talks to the network.
  */
-import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  sign,
+  verify,
+  type KeyObject,
+} from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -43,18 +50,115 @@ import {
  */
 export const CHECKSUMS_SIGNATURE_CONTEXT = "astra-navi release checksums v1\n";
 
-/** The public key of an Ed25519 private key, as PEM. Throws for any other kind of key. */
-export function publicKeyPemOf(privateKeyPem: string): string {
-  let key;
+const PEM_PRIVATE_KEY_HEADER_RE = /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const SINGLE_LINE_PRIVATE_KEY_PEM_RE =
+  /^(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)\s*([A-Za-z0-9+/=\s]+?)\s*(-----END [A-Z0-9 ]*PRIVATE KEY-----)$/;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Normalizes common CI/secret transport encodings of a PKCS#8 private key PEM without weakening
+ * cryptographic key parsing, algorithm verification, or public-key matching:
+ * - Strips UTF-8 BOM and normalizes CRLF/CR to LF, trimming outer whitespace.
+ * - Strips one accidental pair of matching outer quotes (`"..."` or `'...'`).
+ * - Unwraps one layer of valid base64 when it decodes to a UTF-8 `-----BEGIN ... PRIVATE KEY-----` PEM.
+ * - Unescapes single-line literal `\r\n` / `\n` when no real newline is present alongside `BEGIN ... PRIVATE KEY`.
+ * - Restores line breaks in space-flattened single-line PEM blocks and trims per-line indentation.
+ */
+export function normalizePrivateKeyPem(raw: string): string {
+  if (typeof raw !== "string" || raw.includes("\0")) return raw;
+
+  let text = raw
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+  if (!text) return text;
+
+  if (
+    text.length >= 2 &&
+    ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))
+  ) {
+    text = text
+      .slice(1, -1)
+      .replace(/^\uFEFF/, "")
+      .trim();
+  }
+
+  if (!text.startsWith("-----BEGIN")) {
+    const compact = text.replace(/\s+/g, "");
+    if (compact.length >= 16 && compact.length % 4 === 0 && STRICT_BASE64_RE.test(compact)) {
+      const decoded = Buffer.from(compact, "base64").toString("utf8");
+      if (!decoded.includes("\0")) {
+        const candidate = decoded
+          .replace(/^\uFEFF/, "")
+          .replace(/\r\n/g, "\n")
+          .replace(/\r/g, "\n")
+          .trim();
+        if (PEM_PRIVATE_KEY_HEADER_RE.test(candidate)) {
+          text = candidate;
+        }
+      }
+    }
+  }
+
+  if (
+    !text.includes("\n") &&
+    text.includes("BEGIN") &&
+    text.includes("PRIVATE KEY") &&
+    text.includes("\\n")
+  ) {
+    text = text
+      .replace(/\\r\\n/g, "\n")
+      .replace(/\\n/g, "\n")
+      .trim();
+  }
+
+  if (!text.includes("\n")) {
+    const singleLine = SINGLE_LINE_PRIVATE_KEY_PEM_RE.exec(text);
+    if (singleLine?.[1] && singleLine[2] && singleLine[3]) {
+      const body = singleLine[2].replace(/\s+/g, "");
+      if (body.length > 0) {
+        const wrapped = body.match(/.{1,64}/g)?.join("\n") ?? body;
+        text = `${singleLine[1]}\n${wrapped}\n${singleLine[3]}`;
+      }
+    }
+  }
+
+  if (PEM_PRIVATE_KEY_HEADER_RE.test(text)) {
+    const cleanedLines = text
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    return `${cleanedLines.join("\n")}\n`;
+  }
+
+  return text;
+}
+
+function parseEd25519PrivateKey(privateKeyPem: string): KeyObject {
+  if (typeof privateKeyPem !== "string" || privateKeyPem.includes("\0")) {
+    throw new Error("The private key could not be read (expected an Ed25519 key as PKCS#8 PEM).");
+  }
+  const normalized = normalizePrivateKeyPem(privateKeyPem);
+  let key: KeyObject;
   try {
-    key = createPrivateKey(privateKeyPem);
+    key = createPrivateKey(normalized);
   } catch {
     // Node's own message is kept out: it must never be able to carry part of the key.
+    throw new Error("The private key could not be read (expected an Ed25519 key as PKCS#8 PEM).");
+  }
+  if (key.type !== "private") {
     throw new Error("The private key could not be read (expected an Ed25519 key as PKCS#8 PEM).");
   }
   if (key.asymmetricKeyType !== "ed25519") {
     throw new Error(`The private key is ${key.asymmetricKeyType ?? "unknown"}, not Ed25519.`);
   }
+  return key;
+}
+
+/** The public key of an Ed25519 private key, as PEM. Throws for any other kind of key. */
+export function publicKeyPemOf(privateKeyPem: string): string {
+  const key = parseEd25519PrivateKey(privateKeyPem);
   return createPublicKey(key).export({ type: "spki", format: "pem" }).toString();
 }
 
@@ -95,7 +199,8 @@ function checksumsMessage(sums: Uint8Array): Buffer {
 
 /** The signature of a checksum list, as base64. */
 export function signChecksums(sums: Uint8Array, privateKeyPem: string): string {
-  return sign(null, checksumsMessage(sums), privateKeyPem).toString("base64");
+  const key = parseEd25519PrivateKey(privateKeyPem);
+  return sign(null, checksumsMessage(sums), key).toString("base64");
 }
 
 export function verifyChecksumsSignature(
@@ -420,19 +525,29 @@ export async function buildUnsignedRuntimeManifestFromChecksums(
 
   const nowMs = options.nowMs ?? Date.now();
   const lifetimeDays = options.lifetimeDays ?? MAX_MANIFEST_LIFETIME_DAYS;
-  if (!Number.isFinite(lifetimeDays) || lifetimeDays <= 0 || lifetimeDays > MAX_MANIFEST_LIFETIME_DAYS) {
+  if (
+    !Number.isFinite(lifetimeDays) ||
+    lifetimeDays <= 0 ||
+    lifetimeDays > MAX_MANIFEST_LIFETIME_DAYS
+  ) {
     throw new Error(
       `Invalid --lifetime-days ${String(lifetimeDays)} (must be > 0 and <= ${MAX_MANIFEST_LIFETIME_DAYS}).`,
     );
   }
-  const lifetimeMs = Math.min(Math.round(lifetimeDays * 24 * 60 * 60 * 1000), MAX_MANIFEST_LIFETIME_MS);
+  const lifetimeMs = Math.min(
+    Math.round(lifetimeDays * 24 * 60 * 60 * 1000),
+    MAX_MANIFEST_LIFETIME_MS,
+  );
 
   const sequenceNumber = options.sequenceNumber ?? Math.max(1, Math.floor(nowMs / 1000));
   if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 1) {
     throw new Error(`Invalid --sequence ${String(sequenceNumber)} (must be a positive integer).`);
   }
 
-  const minimumSafeVersion = (options.minimumSafeVersion?.trim() || normalizedVersion).replace(/^v/i, "");
+  const minimumSafeVersion = (options.minimumSafeVersion?.trim() || normalizedVersion).replace(
+    /^v/i,
+    "",
+  );
   if (!parseRuntimeSemver(minimumSafeVersion)) {
     throw new Error(`Invalid --min-safe-version "${minimumSafeVersion}".`);
   }
@@ -486,7 +601,9 @@ export async function buildUnsignedRuntimeManifestFromChecksums(
       const bmPath = join(artifactsDir, blockmapName);
       const bmActual = await sha256OfFile(bmPath);
       if (bmActual !== blockmapExpectedSha) {
-        throw new Error(`Blockmap "${blockmapName}" does not match its SHA-256 in ${options.checksumsPath}.`);
+        throw new Error(
+          `Blockmap "${blockmapName}" does not match its SHA-256 in ${options.checksumsPath}.`,
+        );
       }
       blockmapUrl = buildPinnedDownloadUrl(repo, tag, blockmapName);
       blockmapSha256 = blockmapExpectedSha;
@@ -552,13 +669,15 @@ export async function signRuntimeManifestFromChecksums(
     expectedPublicKeyPem?: string;
   },
 ): Promise<SignedRuntimeManifest> {
-  const expectedPublicKeyPem = options.expectedPublicKeyPem ?? BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
-  assertKeyMatches(options.privateKeyPem, expectedPublicKeyPem);
+  const expectedPublicKeyPem =
+    options.expectedPublicKeyPem ?? BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
+  const normalizedPrivateKeyPem = normalizePrivateKeyPem(options.privateKeyPem);
+  assertKeyMatches(normalizedPrivateKeyPem, expectedPublicKeyPem);
   const unsigned = await buildUnsignedRuntimeManifestFromChecksums({
     ...options,
     keyId: options.keyId ?? `release-${publicKeyFingerprint(expectedPublicKeyPem).slice(0, 16)}`,
   });
-  return signRuntimeManifest(unsigned, options.privateKeyPem);
+  return signRuntimeManifest(unsigned, normalizedPrivateKeyPem);
 }
 
 export interface RuntimeManifestVerdict {
@@ -619,7 +738,9 @@ export async function verifyRuntimeManifestFile(
   for (const artifact of verified.manifest.artifacts) {
     const filename = extractFilenameFromDownloadUrl(artifact.url);
     if (!filename) {
-      problems.push(`Artifact "${artifact.id}" has an invalid download filename in URL ${artifact.url}.`);
+      problems.push(
+        `Artifact "${artifact.id}" has an invalid download filename in URL ${artifact.url}.`,
+      );
       continue;
     }
     if (artifact.sizeBytes === undefined) {
@@ -700,7 +821,7 @@ export async function readPrivateKeyFile(path: string): Promise<string> {
       `${path} can be read by other users (mode ${(info.mode & 0o777).toString(8)}). Run: chmod 600 "${path}"`,
     );
   }
-  return readFile(path, "utf8");
+  return normalizePrivateKeyPem(await readFile(path, "utf8"));
 }
 
 const USAGE = [

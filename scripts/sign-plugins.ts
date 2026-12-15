@@ -21,7 +21,7 @@ import {
   DEFAULT_TRUSTED_PLUGIN_KEYS_PEM,
   loadAndVerifyAllPlugins,
 } from "../src/core/pluginSigning.ts";
-import { assertKeyMatches, readPrivateKeyFile } from "./sign-release.ts";
+import { assertKeyMatches, normalizePrivateKeyPem, readPrivateKeyFile } from "./sign-release.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PLUGINS_DIR = join(ROOT, "plugins");
@@ -39,11 +39,12 @@ export async function signBundledPlugins(
     expectedPublicKeyPem?: string;
   } = {},
 ): Promise<string[]> {
-  if (!privateKeyPem.trim()) {
+  const normalizedKeyPem = normalizePrivateKeyPem(privateKeyPem);
+  if (!normalizedKeyPem.trim()) {
     throw new Error("Missing Ed25519 private signing key PEM.");
   }
   if (options.expectedPublicKeyPem !== undefined) {
-    assertKeyMatches(privateKeyPem, options.expectedPublicKeyPem);
+    assertKeyMatches(normalizedKeyPem, options.expectedPublicKeyPem);
   }
   const entries = await readdir(pluginsDir, { withFileTypes: true });
   const dirs = entries
@@ -55,7 +56,7 @@ export async function signBundledPlugins(
     const dir = join(pluginsDir, name);
     const raw = JSON.parse(await readFile(join(dir, "manifest.json"), "utf8")) as unknown;
     const manifest = PluginManifestSchema.parse(raw);
-    const sig = signPluginManifest(manifest, privateKeyPem);
+    const sig = signPluginManifest(manifest, normalizedKeyPem);
     await writeFile(join(dir, "manifest.sig"), `${sig}\n`, "utf8");
     signedIds.push(manifest.id);
   }
