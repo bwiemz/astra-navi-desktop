@@ -3815,9 +3815,11 @@ export class Brain {
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
-      const preFlushVerifier = new CpuSpanVerifier(
-        deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : undefined,
-      );
+      // Its replacement line is in the language she is set to speak.
+      const preFlushVerifier = new CpuSpanVerifier({
+        ...(deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : {}),
+        language: deps.config.value.language,
+      });
       // P0-1 & P0-2: In Strict Verified Mode and on follow-through correction turns, buffer ALL
       // visible tokens and moods until post-generation conformal verification (+ KLE / probe) AND
       // OutcomeLedger / CpuSpanVerifier complete. On ordinary-mode 0-tool turns, arm sentence-level
