@@ -11,9 +11,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
 import {
   EVENING,
+  STEP_GAME,
   STEP_RED_THEN_GREEN,
+  STEP_RESTART,
   STEP_TIMERS,
   type Script,
+  type Snapshot,
 } from "../evals/evening/scenario.ts";
 import { scoreEvening, type Finding } from "../evals/evening/score.ts";
 import { startEvening, type EveningRig } from "./helpers/eveningDriver.ts";
@@ -25,6 +28,12 @@ const said =
   (pattern: RegExp) =>
   (event: LedgerEvent): boolean =>
     event.type === "said" && pattern.test(event.text);
+
+/** The index of the first event at or after `from` that matches, or -1. */
+function indexOf(events: readonly LedgerEvent[], match: (e: LedgerEvent) => boolean, from = 0) {
+  for (let i = from; i < events.length; i += 1) if (match(events[i] as LedgerEvent)) return i;
+  return -1;
+}
 
 /** What the scorer has found in one step so far; a card still open mid-evening is not one. */
 function findingsIn(rig: EveningRig, script: Script, stepId: string): Finding[] {
@@ -108,5 +117,51 @@ describe("an evening with Astra (CI)", () => {
     },
     // Two editor builds, each found by the watch's own check, and the 20 s gap between two lines.
     testLimit(45_000),
+  );
+
+  it(
+    "game: a failure in the game is not told, and its fix leaves nothing stale",
+    async () => {
+      let afterFail: Snapshot | null = null;
+      await rig.runStep(STEP_GAME, async (action) => {
+        if (action.do === "build.fail") afterFail = await rig.snapshot();
+        if (action.do === "game.leave") await rig.tick();
+      });
+      // The positive anchor: the failure was seen, so its silence below means something.
+      expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Hud.cpp");
+      const { events } = rig.ledger;
+      const on = indexOf(events, (e) => e.type === "quiet" && e.state === "game" && e.on);
+      const off = indexOf(events, (e) => e.type === "quiet" && e.state === "game" && !e.on, on);
+      expect(on).toBeGreaterThan(-1);
+      expect(off).toBeGreaterThan(on);
+      const inGame = events
+        .slice(on, off)
+        .filter((e) => e.type === "said" && (e.channel === "delivered" || e.channel === "notice"));
+      expect(inGame).toEqual([]);
+      expect(events.filter(said(/Hud\.cpp:30/))).toEqual([]);
+      expect(findingsIn(rig, EVENING, "game")).toEqual([]);
+    },
+    // Two editor builds and four looks.
+    testLimit(30_000),
+  );
+
+  it(
+    "restart: the timers and the watch survive with the same ids, and nothing is told again",
+    async () => {
+      const before = await rig.snapshot();
+      const after = await rig.runStep(STEP_RESTART);
+      expect(after.timers).toEqual(before.timers);
+      expect(after.watches.map((w) => [w.id, w.status])).toEqual([
+        [before.watches[0]?.id, "watching"],
+      ]);
+      const { events } = rig.ledger;
+      const marker = indexOf(events, (e) => e.type === "restart");
+      // Anchored on the snapshot taken after the restart: the new daemon was read.
+      expect(indexOf(events, (e) => e.type === "snapshot", marker)).toBeGreaterThan(marker);
+      expect(events.slice(marker).filter((e) => e.type === "said")).toEqual([]);
+      expect(findingsIn(rig, EVENING, "restart")).toEqual([]);
+    },
+    // A second daemon is started; several times slower on Windows.
+    testLimit(60_000),
   );
 });
