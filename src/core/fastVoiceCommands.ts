@@ -390,6 +390,12 @@ export interface FastVoiceCommandContext {
    * refused (see `forbiddenWhileLocked`).
    */
   isScreenLocked?: () => boolean;
+  /**
+   * The utterance may be the tail of her own read-out heard back by the mic, so its words are not
+   * his. Only a command that `actsOverReadOut` still runs; any other reads as nothing, and the
+   * follow-up memory is neither read nor changed.
+   */
+  overReadOut?: boolean;
   /** Toggles hands-off mode on the owning service (and local kill-switches when present). */
   setHandsOff?: (enabled: boolean) => Promise<unknown> | unknown;
   /** Toggles mic/voice/all mute state. */
@@ -2706,6 +2712,16 @@ function forbiddenWhileLocked(
   return !classifyVoiceCommandOwnership(parsed).allowedWhenScreenLocked;
 }
 
+/**
+ * Whether `cmd` may act on words that could be her own read-out heard back: only a command that
+ * makes her do less (allowed on a locked screen) or only reads. Derived from the one ownership
+ * classification, never a list kept by hand, so a new command is refused until it is classified.
+ */
+export function actsOverReadOut(cmd: VoiceCommandClassifiableInput): boolean {
+  const { allowedWhenScreenLocked, mutating } = classifyVoiceCommandOwnership(cmd);
+  return allowedWhenScreenLocked || !mutating;
+}
+
 /** How every lock-screen refusal reply ends, live or dry run. */
 const LOCK_SCREEN_REFUSAL_END = " while the screen is locked.";
 
@@ -2765,14 +2781,20 @@ export async function tryHandleFastVoiceCommand(
   // While her "which one?" is open, it reads his answer ("the pasta one") the same way.
   const implicitExtend =
     explicit?.kind === "timer" && explicit.subcommand === "extend" && explicit.implicit;
+  // Over a read-out the memory is not read: those words may be hers, not his.
   const reading =
-    explicit === null || implicitExtend
+    ctx.overReadOut !== true && (explicit === null || implicitExtend)
       ? (ctx.followUps?.read(utterance, ctx.timers ?? null) ?? null)
       : null;
   const parsed = reading?.parsed ?? explicit;
+  // Nothing else acts over a read-out, and the memory neither learns from it nor drops a question.
+  if (ctx.overReadOut === true && (parsed === null || !actsOverReadOut(parsed))) {
+    return { matched: false };
+  }
   const result: FastVoiceCommandResult = parsed
     ? await runFastVoiceCommand(parsed, reading, ctx, clock, eosAtMs)
     : { matched: false };
+  if (ctx.overReadOut === true) return result;
   if (result.matched && parsed) {
     ctx.followUps?.noteOutcome(result, reading, ctx.dryRun === true, { parsed, utterance });
   } else if (ctx.dryRun !== true) {
