@@ -73,13 +73,55 @@ describe("detail items", () => {
     expect(detailFromDiagnostic(diag({ severity: "info" }))).toBeNull();
     expect(detailFromDiagnostic(diag())).toMatchObject({
       source: "diagnostics",
-      file: "/p/a.ts",
+      file: "a.ts",
       line: 3,
       column: 1,
       text: "boom",
       severity: "error",
       openPath: "/p/a.ts",
     });
+  });
+
+  it("a file under a root shows its root-relative path, the longest root winning", () => {
+    const d = diag({ file: "/home/u/proj/src/a.ts" });
+    expect(detailFromDiagnostic(d, ["/home/u/proj"])).toMatchObject({
+      file: "src/a.ts",
+      openPath: "/home/u/proj/src/a.ts",
+    });
+    expect(detailFromDiagnostic(d, ["/home/u", "/home/u/proj/"])?.file).toBe("src/a.ts");
+    const f = detailFromTestFailure({ name: "t", file: "/home/u/proj/t/a.test.ts", message: "m" }, [
+      "/home/u/proj",
+    ]);
+    expect(f.file).toBe("t/a.test.ts");
+  });
+
+  it("a file outside every root, or with no roots, shows only its name", () => {
+    const d = diag({ file: "/home/u/other/src/a.ts" });
+    expect(detailFromDiagnostic(d, ["/home/u/proj"])).toMatchObject({
+      file: "a.ts",
+      openPath: "/home/u/other/src/a.ts",
+    });
+    expect(detailFromDiagnostic(d)?.file).toBe("a.ts");
+    expect(detailFromDiagnostic(diag({ file: "/home/u/projx/a.ts" }), ["/home/u/proj"])?.file).toBe(
+      "a.ts",
+    );
+  });
+
+  it("a relative file stays as given and has no open path", () => {
+    const item = detailFromDiagnostic(diag({ file: "src/a.ts" }), ["/p"]);
+    expect(item?.file).toBe("src/a.ts");
+    expect(item?.openPath).toBeUndefined();
+  });
+
+  it("a Windows path under a Windows root", () => {
+    const item = detailFromDiagnostic(diag({ file: "C:\\Users\\Me\\proj\\src\\a.ts" }), [
+      "c:\\users\\me\\proj",
+    ]);
+    expect(item).toMatchObject({
+      file: "src/a.ts",
+      openPath: "C:\\Users\\Me\\proj\\src\\a.ts",
+    });
+    expect(detailFromDiagnostic(diag({ file: "C:\\Users\\Me\\x\\a.ts" }))?.file).toBe("a.ts");
   });
 
   it("a test failure with no file", () => {
@@ -97,7 +139,7 @@ describe("detail items", () => {
       line: 9,
       message: "nope",
     });
-    expect(item).toMatchObject({ file: "/p/a.test.ts", line: 9, openPath: "/p/a.test.ts" });
+    expect(item).toMatchObject({ file: "a.test.ts", line: 9, openPath: "/p/a.test.ts" });
   });
 
   it("an MSVC location keeps its file and line", () => {

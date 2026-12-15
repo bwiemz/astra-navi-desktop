@@ -12,6 +12,31 @@ function clean(text: string): string {
   return sanitizeVisualText(withoutSecrets(text), TEXT_CAP);
 }
 
+const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+
+function isAbsolutePath(p: string): boolean {
+  return p.startsWith("/") || WINDOWS_ABSOLUTE.test(p);
+}
+
+/**
+ * What the card shows for an IDE path: relative to the longest root it lies under, else just its
+ * name, so a home directory never reaches the screen. A relative path stays as given.
+ */
+function shownFile(file: string, roots: readonly string[] | undefined): string {
+  if (!isAbsolutePath(file)) return file;
+  const slashed = file.replaceAll("\\", "/");
+  const windows = WINDOWS_ABSOLUTE.test(file);
+  const fold = (x: string): string => (windows ? x.toLowerCase() : x);
+  let best: string | undefined;
+  for (const root of roots ?? []) {
+    const r = root.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (r === "" || !fold(slashed).startsWith(`${fold(r)}/`)) continue;
+    if (best === undefined || r.length > best.length) best = r;
+  }
+  if (best !== undefined) return slashed.slice(best.length + 1);
+  return win32.basename(file);
+}
+
 /** The error as the build named it. The shown file follows the build watch's own rule. */
 export function detailFromUnrealError(e: UnrealBuildError, root?: string): DetailItem {
   const file = e.file === "" ? undefined : (e.relativeFile ?? win32.basename(e.file));
@@ -27,12 +52,16 @@ export function detailFromUnrealError(e: UnrealBuildError, root?: string): Detai
   };
 }
 
-/** Only errors make items; warnings, hints and info stay out of the card. */
-export function detailFromDiagnostic(d: IdeDiagnostic): DetailItem | null {
+/** Only errors make items (`roots`: the bridge's allowed workspace roots); warnings, hints and info stay out of the card. */
+export function detailFromDiagnostic(
+  d: IdeDiagnostic,
+  roots?: readonly string[],
+): DetailItem | null {
   if (d.severity !== "error") return null;
   return {
     source: "diagnostics",
-    ...(d.file !== "" ? { file: d.file, openPath: d.file } : {}),
+    ...(d.file !== "" ? { file: shownFile(d.file, roots) } : {}),
+    ...(isAbsolutePath(d.file) ? { openPath: d.file } : {}),
     line: d.line,
     column: d.column,
     text: clean(d.message),
@@ -41,10 +70,11 @@ export function detailFromDiagnostic(d: IdeDiagnostic): DetailItem | null {
 }
 
 /** The text leads with the test name, so a failure with no file still says which test. */
-export function detailFromTestFailure(f: IdeTestFailure): DetailItem {
+export function detailFromTestFailure(f: IdeTestFailure, roots?: readonly string[]): DetailItem {
   return {
     source: "tests",
-    ...(f.file ? { file: f.file, openPath: f.file } : {}),
+    ...(f.file ? { file: shownFile(f.file, roots) } : {}),
+    ...(f.file && isAbsolutePath(f.file) ? { openPath: f.file } : {}),
     ...(f.file && f.line !== undefined ? { line: f.line } : {}),
     text: clean(`${f.name}: ${f.message}`),
     severity: "error",
