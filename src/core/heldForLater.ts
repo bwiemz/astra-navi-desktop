@@ -391,6 +391,8 @@ export class HeldForLater {
   private forgetChain: Promise<void> = Promise.resolve();
   /** The content of the last document written (see `contentOf`). */
   private lastWritten: string | null = null;
+  /** The latest write failed and nothing written since says what is held: `stop()` tries again. */
+  private lastWriteFailed = false;
   /**
    * The saved copy opened but is not a document this version reads, or is a plain copy that
    * would not open: it is kept aside before the next write, never written over.
@@ -504,7 +506,10 @@ export class HeldForLater {
     this.changed();
   }
 
-  /** Stops listening and waits for the writes under way: a clean stop loses nothing. */
+  /**
+   * Stops listening and waits for the writes under way: a clean stop loses nothing. A last write
+   * that failed is tried once more, since no later change will; it never throws.
+   */
   async stop(): Promise<void> {
     this.offArbiter?.();
     this.offArbiter = null;
@@ -512,6 +517,12 @@ export class HeldForLater {
     this.offInitiative = null;
     await this.forgetChain;
     while (this.running) await this.running;
+    // (A `forget()` still under way removes the document anyway, and writes nothing.)
+    if (this.lastWriteFailed && this.forgets === 0) {
+      this.dirty = true;
+      this.kick();
+      while (this.running) await this.running;
+    }
   }
 
   /**
@@ -617,7 +628,7 @@ export class HeldForLater {
     });
   }
 
-  /** Never rejects: a failed write is warned about and tried again at the next change. */
+  /** Never rejects: a failed write is warned about and tried again at the next change or stop. */
   private async writeWhileDirty(): Promise<void> {
     // The document is built once the change's synchronous chain is over, never in a listener: a
     // flush tells the arbiter's listeners before Initiative has made the telling's records (and
@@ -630,13 +641,19 @@ export class HeldForLater {
       try {
         const doc = this.currentDocument();
         const content = contentOf(doc);
-        if (content === this.lastWritten) continue;
+        if (content === this.lastWritten) {
+          // What is on disk says it already, whatever failed in between.
+          this.lastWriteFailed = false;
+          continue;
+        }
         await this.setAsideUnreadable();
         await this.document.write(JSON.stringify(doc));
         this.lastWritten = content;
+        this.lastWriteFailed = false;
       } catch (error) {
+        this.lastWriteFailed = true;
         this.warn(
-          `[held-for-later] what is held for later was not saved (${errorCode(error)}); it is tried again at the next change.`,
+          `[held-for-later] what is held for later was not saved (${errorCode(error)}); it is tried again at the next change, or when she stops.`,
         );
       }
     }

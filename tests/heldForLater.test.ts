@@ -535,6 +535,36 @@ describe("HeldForLater (G44)", () => {
     ]);
   });
 
+  it("a stop tries a failed last write once more, and never throws", async () => {
+    const dir = await makeDir();
+    const document = plainDocument(dir);
+    const write = vi.spyOn(document, "write");
+    const world = await start(document, dir);
+    write.mockRejectedValueOnce(Object.assign(new Error("full"), { code: "ENOSPC" }));
+    raiseAway(world, "held when the disk was full");
+    await vi.waitFor(() => expect(world.warn).toHaveBeenCalledTimes(1));
+    expect(await readDoc(document)).toBeNull();
+
+    // No change comes after the failure: the stop itself tries again.
+    await world.owner.stop();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect((await readDoc(document))?.items.map((item) => item.text)).toEqual([
+      "held when the disk was full",
+    ]);
+
+    // A retry that fails too is warned about, and the stop still resolves.
+    const dir2 = await makeDir();
+    const document2 = plainDocument(dir2);
+    const write2 = vi.spyOn(document2, "write");
+    const failing = await start(document2, dir2);
+    write2.mockRejectedValue(Object.assign(new Error("full"), { code: "ENOSPC" }));
+    raiseAway(failing, "still held");
+    await vi.waitFor(() => expect(failing.warn).toHaveBeenCalledTimes(1));
+    await expect(failing.owner.stop()).resolves.toBeUndefined();
+    expect(write2).toHaveBeenCalledTimes(2);
+    expect(failing.warn).toHaveBeenCalledTimes(2);
+  });
+
   it("an item stays until its telling reaches deliver: a stop between the flush and the telling keeps it", async () => {
     // A flush tells the arbiter's listeners before Initiative makes the telling's records (a
     // manual flush), or after (the return flush): the saved document has it either way.
