@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
+import type { LanguageCode } from "./languages.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -260,16 +261,29 @@ export interface PostConditionAssertion {
 export type ReceiptActionKind =
   | "file_write"
   | "file_delete"
+  | "file_read"
   | "command"
   | "test_run"
-  | "build"
+  | "build_run"
+  | "service_start"
+  | "service_stop"
   | "service_restart"
-  | "reminder"
+  | "service_reload"
+  | "reminder_create"
   | "note_save"
   | "note_delete"
   | "message_send"
   | "read_only"
   | "other";
+
+export interface ReceiptCounts {
+  testsPassed?: number;
+  testsFailed?: number;
+  testFilesPassed?: number;
+  filesDeleted?: number;
+  filesCreated?: number;
+  filesWritten?: number;
+}
 
 export interface VerifiedToolReceipt {
   receiptId: string;
@@ -281,10 +295,18 @@ export interface VerifiedToolReceipt {
   stateDiffSummary: string;
   recordedAtIso: string;
   receiptHashSha256: string;
-  /** Structured action capabilities proven by this receipt (`P0-2`). */
+  /** Structured action capabilities proven by this receipt (`P0-1`/`P0-2`). */
   actionKinds?: ReceiptActionKind[];
-  /** Normalized targets (file paths/basenames, services, commands, recipients) touched by this call (`P0-2`). */
+  /** Normalized targets (file paths/basenames, services, commands, recipients) touched by this call. */
   targets?: string[];
+  /** Normalized full file paths touched by this call (`P0-1`). */
+  filePaths?: string[];
+  /** Normalized service names acted upon by this call (`P0-1`). */
+  serviceTargets?: string[];
+  /** Normalized recipients (emails, display names, handles, channels) verified on send calls (`P0-1`). */
+  recipients?: string[];
+  /** Structured quantities/counts extracted from verified tool arguments/stdout (`P0-1`). */
+  counts?: ReceiptCounts;
   /** True when the tool ran in zero-side-effect dry-run simulation mode (`P0-2`). */
   dryRun?: boolean;
 }
@@ -446,11 +468,18 @@ const FILE_EXT_PATTERN =
   String.raw`(?:md|txt|json|ya?ml|ts|tsx|js|jsx|mjs|cjs|py|rs|go|toml|ini|cfg|conf|env|html|css|scss|csv|xml|sh|bash|zsh|sql|pdf|log|c|cc|cpp|h|hpp|java|kt|rb|php|swift|dart|lock|tmp|bak)`;
 
 const FILE_TARGET_RE = new RegExp(
-  String.raw`(?:^|[\s"'(\`])((?:[A-Za-z]:[\\/]|\/|\.\.?\/)?(?:[\w.-]+[\\/])*[\w.-]+\.${FILE_EXT_PATTERN})(?=$|[\s"'.,;:!?)\`])`,
+  String.raw`(?:^|[\s"'(\`])((?:[A-Za-z]:[\\/]|~\/|\/|\.\.?\/)?(?:[\w.-]+[\\/])*[\w.-]+\.${FILE_EXT_PATTERN})(?=$|[\s"'.,;:!?)\`])`,
   "gi",
 );
 
-const PATH_TARGET_RE = /(?:^|[\s"'(`])(\/[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
+const PATH_TARGET_RE = /(?:^|[\s"'(`])((?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
+
+const CLAIM_DIR_HINT_RE =
+  /(?:^|\s)(?:in|to|into|under|at|from)\s+["'`]?((?:[A-Za-z]:[\\/]|~\/|\/)[\w.-]+(?:[\\/][\w.-]+)*[\\/]?|[\w.-]+\/(?:[\w.-]+\/)*)(?=$|[\s"'.,;:!?)`])/gi;
+
+const FILE_EXT_END_RE = new RegExp(String.raw`\.${FILE_EXT_PATTERN}$`, "i");
+
+const EMAIL_ADDR_RE = /\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g;
 
 function normalizeTargetToken(raw: string): string {
   return raw
@@ -460,28 +489,149 @@ function normalizeTargetToken(raw: string): string {
     .toLowerCase();
 }
 
-function addPathTargets(out: Set<string>, raw: string): void {
-  const norm = normalizeTargetToken(raw);
+function normalizePathTarget(raw: string): string {
+  const norm = normalizeTargetToken(raw).replace(/\/{2,}/g, "/");
+  if (!norm) return "";
+  const driveMatch = /^([a-z]:)\/(.*)$/.exec(norm);
+  let prefix = "";
+  let body = norm;
+  if (driveMatch) {
+    prefix = `${driveMatch[1]}/`;
+    body = driveMatch[2] ?? "";
+  } else if (norm.startsWith("~/")) {
+    prefix = "~/";
+    body = norm.slice(2);
+  } else if (norm.startsWith("/")) {
+    prefix = "/";
+    body = norm.slice(1);
+  }
+  const parts: string[] = [];
+  for (const seg of body.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!prefix) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(seg);
+  }
+  const joined = `${prefix}${parts.join("/")}`;
+  if (joined.length > 1 && joined.endsWith("/")) {
+    return joined.slice(0, -1);
+  }
+  return joined || prefix;
+}
+
+function isAbsolutePathTarget(norm: string): boolean {
+  return norm.startsWith("/") || norm.startsWith("~/") || /^[a-z]:\//.test(norm);
+}
+
+function hasDirectoryPrefix(norm: string): boolean {
+  return norm.includes("/");
+}
+
+function addPathTargets(targets: Set<string>, filePaths: Set<string>, raw: string): void {
+  const norm = normalizePathTarget(raw);
   if (!norm) return;
-  out.add(norm);
+  filePaths.add(norm);
+  targets.add(norm);
   const slash = norm.lastIndexOf("/");
   if (slash >= 0 && slash + 1 < norm.length) {
-    out.add(norm.slice(slash + 1));
+    targets.add(norm.slice(slash + 1));
   }
 }
 
-function extractFileTargetsFromText(text: string): string[] {
+/** Extracts raw normalized file targets from text WITHOUT synthesizing bare basenames. */
+function extractRawFileTargetsFromText(text: string): string[] {
   const out = new Set<string>();
+  // Scrub URL schemes so `https://example.com/a/b.html` is not treated as a local file path.
+  const scrubbed = text.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, " ");
   FILE_TARGET_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = FILE_TARGET_RE.exec(text)) !== null) {
-    if (m[1]) addPathTargets(out, m[1]);
+  while ((m = FILE_TARGET_RE.exec(scrubbed)) !== null) {
+    if (m[1]) {
+      const norm = normalizePathTarget(m[1]);
+      if (norm) out.add(norm);
+    }
   }
   PATH_TARGET_RE.lastIndex = 0;
-  while ((m = PATH_TARGET_RE.exec(text)) !== null) {
-    if (m[1]) addPathTargets(out, m[1]);
+  while ((m = PATH_TARGET_RE.exec(scrubbed)) !== null) {
+    if (m[1]) {
+      const norm = normalizePathTarget(m[1]);
+      if (norm) out.add(norm);
+    }
   }
   return [...out];
+}
+
+function extractClaimDirectoryHints(text: string, extractedFileTargets: readonly string[]): string[] {
+  const out = new Set<string>();
+  const fileSet = new Set(extractedFileTargets.map((f) => normalizePathTarget(f)));
+  const scrubbed = text.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, " ");
+  CLAIM_DIR_HINT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CLAIM_DIR_HINT_RE.exec(scrubbed)) !== null) {
+    if (!m[1]) continue;
+    const norm = normalizePathTarget(m[1]);
+    if (!norm || fileSet.has(norm)) continue;
+    // Ignore paths that already match an extracted file target's full path (e.g. `to /beta/notes.md`).
+    if ([...fileSet].some((f) => f === norm || f.startsWith(`${norm}/`))) continue;
+    out.add(norm);
+  }
+  return [...out];
+}
+
+function addRecipientTokens(out: Set<string>, rawValue: unknown): void {
+  if (Array.isArray(rawValue)) {
+    for (const item of rawValue) addRecipientTokens(out, item);
+    return;
+  }
+  if (typeof rawValue !== "string") return;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return;
+  // Split comma/semicolon recipient lists (`Alice <alice@example.com>, Bob <bob@example.com>`).
+  for (const part of trimmed.split(/[;,]+/)) {
+    const seg = part.trim();
+    if (!seg) continue;
+    EMAIL_ADDR_RE.lastIndex = 0;
+    let emailMatch: RegExpExecArray | null;
+    while ((emailMatch = EMAIL_ADDR_RE.exec(seg)) !== null) {
+      if (emailMatch[1]) out.add(emailMatch[1].toLowerCase());
+    }
+    const withoutAngles = seg
+      .replace(/<[^>]*>/g, " ")
+      .replace(/\([^)]*@[^)]*\)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^["'`]+|["'`.,;:!?]+$/g, "")
+      .toLowerCase();
+    if (withoutAngles && !withoutAngles.includes("@")) {
+      out.add(withoutAngles.slice(0, 120));
+    }
+  }
+}
+
+const RECEIPT_SEND_TO_RESULT_RE =
+  /\b(?:sent|emailed|messaged|delivered|dispatched)\s+(?:(?:an?\s+|the\s+)?(?:email|mail|message|reply|sms|text|notification)\s+)?to\s+([^.\n!?;]{1,120})/gi;
+
+function extractReceiptRecipientsFromResult(result: string, out: Set<string>): void {
+  EMAIL_ADDR_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = EMAIL_ADDR_RE.exec(result)) !== null) {
+    if (m[1]) out.add(m[1].toLowerCase());
+  }
+  RECEIPT_SEND_TO_RESULT_RE.lastIndex = 0;
+  while ((m = RECEIPT_SEND_TO_RESULT_RE.exec(result)) !== null) {
+    if (m[1]) {
+      const cleaned = m[1]
+        .replace(/\s+(?:about|regarding|with|at|on|via|successfully)\b[\s\S]*$/i, "")
+        .trim();
+      if (cleaned) addRecipientTokens(out, cleaned);
+    }
+  }
 }
 
 const TEST_CMD_RE =
@@ -490,8 +640,83 @@ const TEST_CMD_RE =
 const BUILD_CMD_RE =
   /\b(?:npm\s+run\s+(?:build|typecheck|compile)|pnpm\s+(?:run\s+)?build|yarn\s+(?:run\s+)?build|electron-vite\s+build|tsc\b|vite\s+build|webpack\b|esbuild\b|cargo\s+(?:build|check)|go\s+build|make\b|cmake\b|ninja\b|msbuild\b|dotnet\s+build|gradle\s+build|mvn\s+(?:compile|package|install)|gcc\b|g\+\+\b|clang\b|rustc\b|swift\s+build|flutter\s+build|dart\s+compile)\b/i;
 
-const SERVICE_CMD_RE =
-  /\b(?:systemctl\s+(?:restart|start|stop|reload)\s+([\w@.-]+)|service\s+([\w.-]+)\s+(?:restart|start|stop|reload)|docker\s+(?:restart|start|stop)\s+([\w.-]+)|docker\s+compose\s+(?:up|down|restart)\b|podman\s+(?:restart|start|stop)\s+([\w.-]+)|pm2\s+(?:restart|start|stop|reload)\s+([\w.-]+)|supervisorctl\s+(?:restart|start|stop)\s+([\w.-]+)|(?:killall|pkill)\s+(?:-[^\s]+\s+)*([\w.-]+))/i;
+type ServiceActionKind = "service_start" | "service_stop" | "service_restart" | "service_reload";
+
+function mapServiceVerbToKind(verb: string): ServiceActionKind {
+  switch (verb.trim().toLowerCase()) {
+    case "start":
+    case "up":
+      return "service_start";
+    case "stop":
+    case "down":
+    case "kill":
+    case "disable":
+    case "mask":
+    case "delete":
+    case "killall":
+    case "pkill":
+      return "service_stop";
+    case "reload":
+      return "service_reload";
+    default:
+      return "service_restart";
+  }
+}
+
+function extractServiceCommandsFromShell(
+  cmd: string,
+): { kind: ServiceActionKind; service: string | null }[] {
+  const out: { kind: ServiceActionKind; service: string | null }[] = [];
+  const patterns: { re: RegExp; verbGroup: number; svcGroup: number | null }[] = [
+    {
+      re: /\bsystemctl\s+(?:--user\s+)?(restart|try-restart|reload-or-restart|start|stop|reload|kill|disable|mask)\s+([\w@.-]+)/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+    {
+      re: /\bservice\s+([\w.-]+)\s+(restart|start|stop|reload)\b/gi,
+      verbGroup: 2,
+      svcGroup: 1,
+    },
+    {
+      re: /\b(?:docker|podman)\s+compose\s+(up|down|start|stop|restart)\b(?:\s+(?:-[^\s]+\s+)*([\w.-]+))?/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+    {
+      re: /\b(?:docker|podman)\s+(restart|start|stop|kill)\s+(?:-[^\s]+\s+)*([\w.-]+)/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+    {
+      re: /\bpm2\s+(restart|start|stop|reload|delete)\s+([\w.-]+)/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+    {
+      re: /\bsupervisorctl\s+(restart|start|stop)\s+([\w.-]+)/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+    {
+      re: /\b(killall|pkill)\s+(?:-[^\s]+\s+)*([\w.-]+)/gi,
+      verbGroup: 1,
+      svcGroup: 2,
+    },
+  ];
+  for (const { re, verbGroup, svcGroup } of patterns) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(cmd)) !== null) {
+      const verb = m[verbGroup];
+      if (!verb) continue;
+      const rawSvc = svcGroup !== null ? m[svcGroup] : undefined;
+      const svc = rawSvc ? normalizeTargetToken(rawSvc) : null;
+      out.push({ kind: mapServiceVerbToKind(verb), service: svc });
+    }
+  }
+  return out;
+}
 
 const FILE_WRITE_CMD_RE =
   /(?:>>?|\btee\b|\bcp\b|\bmv\b|\btouch\b|\bsed\s+-i|\bpatch\b|\bgit\s+apply|\bsort\b[^\n]*-o\b|\bmkdir\b)/i;
@@ -511,8 +736,109 @@ const FILE_WRITE_TOOL_NAME_RE =
 const FILE_DELETE_TOOL_NAME_RE =
   /(?:^|[.:])(?:delete_file|remove_file|unlink_file|rm_file|tidy_storage|batch_organize)$/i;
 
+const FILE_READ_TOOL_NAME_RE = /(?:^|[.:])read_file$/i;
+
 const READ_ONLY_MCP_TOOL_RE =
   /(?:^|\.)(?:list|get|read|search|find|fetch|query|inspect|describe|show|lookup|stat|count|check_status)[_-]/i;
+
+function extractReceiptCounts(
+  lowerTool: string,
+  parsedInput: Record<string, unknown> | null,
+  rawInput: string,
+  result: string,
+  kinds: ReadonlySet<ReceiptActionKind>,
+): ReceiptCounts | undefined {
+  const counts: ReceiptCounts = {};
+
+  if (kinds.has("test_run")) {
+    const testFilesMatch = /\bTest\s+Files\s+(?:\d+\s+failed\s*\|\s*)?(\d+)\s+passed\b/i.exec(result);
+    if (testFilesMatch?.[1]) {
+      counts.testFilesPassed = Number.parseInt(testFilesMatch[1], 10);
+    }
+    const testsLineMatch =
+      /(?:^|\n)\s*Tests\s*:?\s*(?:\d+\s+failed\s*(?:\||,)\s*)?(\d+)\s+passed\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed\b/i.exec(result) ??
+      /\bpassed\s*[:=]\s*(\d+)\b/i.exec(result) ??
+      /\b(\d+)\s+passing\b/i.exec(result);
+    if (testsLineMatch?.[1]) {
+      counts.testsPassed = Number.parseInt(testsLineMatch[1], 10);
+    } else {
+      // Fallback: match `<N> passed` NOT preceded by `Test Files`.
+      const strippedTestFiles = result.replace(/\bTest\s+Files[^\n]*/gi, "");
+      const barePassed = /\b(\d+)\s+passed\b/i.exec(strippedTestFiles);
+      if (barePassed?.[1]) {
+        counts.testsPassed = Number.parseInt(barePassed[1], 10);
+      }
+    }
+    const strippedFailFiles = result.replace(/\bTest\s+Files[^\n]*/gi, "");
+    const failedMatch =
+      /\b(\d+)\s+(?:unit\s+|integration\s+|e2e\s+)?(?:tests?\s+)?failed\b/i.exec(strippedFailFiles) ??
+      /\bfailed\s*[:=]\s*(\d+)\b/i.exec(strippedFailFiles) ??
+      /\b(\d+)\s+failing\b/i.exec(strippedFailFiles);
+    if (failedMatch?.[1]) {
+      counts.testsFailed = Number.parseInt(failedMatch[1], 10);
+    } else if (
+      typeof counts.testsPassed === "number" &&
+      counts.testsPassed > 0 &&
+      /^exit\s+code\s+0\b/im.test(result)
+    ) {
+      counts.testsFailed = 0;
+    }
+  }
+
+  if (kinds.has("file_delete")) {
+    const delResMatch =
+      /\b(?:deleted|removed|erased|unlinked)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:deleted|removed|erased|unlinked)\b/i.exec(result);
+    if (delResMatch?.[1]) {
+      counts.filesDeleted = Number.parseInt(delResMatch[1], 10);
+    } else {
+      const verboseRemoved = result.match(/^removed\s+['"`]/gim);
+      if (verboseRemoved && verboseRemoved.length > 0) {
+        counts.filesDeleted = verboseRemoved.length;
+      } else if (
+        FILE_DELETE_TOOL_NAME_RE.test(lowerTool) &&
+        lowerTool !== "batch_organize" &&
+        lowerTool !== "tidy_storage"
+      ) {
+        counts.filesDeleted = 1;
+      } else if (lowerTool === "run_command" || lowerTool === "remote") {
+        const cmd = typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+        const rmMatch = /^\s*(?:rm|unlink)\s+([^\n|;&]+)$/.exec(cmd.trim());
+        if (rmMatch?.[1] && !/-[a-zA-Z]*[rR]/.test(rmMatch[1]) && !/[*?[\]]/.test(rmMatch[1])) {
+          const args = rmMatch[1]
+            .trim()
+            .split(/\s+/)
+            .filter((tok) => tok.length > 0 && !tok.startsWith("-"));
+          if (args.length > 0) counts.filesDeleted = args.length;
+        }
+      }
+    }
+  }
+
+  if (kinds.has("file_write")) {
+    const createResMatch =
+      /\bcreated\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?created\b/i.exec(result);
+    const writeResMatch =
+      /\b(?:wrote|written|saved|updated|modified)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:wrote|written|saved|updated|modified)\b/i.exec(
+        result,
+      );
+    if (createResMatch?.[1]) {
+      const n = Number.parseInt(createResMatch[1], 10);
+      counts.filesCreated = n;
+      counts.filesWritten = n;
+    } else if (writeResMatch?.[1]) {
+      counts.filesWritten = Number.parseInt(writeResMatch[1], 10);
+    } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
+      counts.filesWritten = 1;
+      counts.filesCreated = 1;
+    }
+  }
+
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
 
 function parseCallInput(raw: string): Record<string, unknown> | null {
   try {
@@ -531,9 +857,20 @@ function classifyReceiptEvidence(
   parsedInput: Record<string, unknown> | null,
   rawInput: string,
   result: string,
-): { actionKinds: ReceiptActionKind[]; targets: string[]; isSendTool: boolean } {
+): {
+  actionKinds: ReceiptActionKind[];
+  targets: string[];
+  filePaths: string[];
+  serviceTargets: string[];
+  recipients: string[];
+  counts?: ReceiptCounts;
+  isSendTool: boolean;
+} {
   const kinds = new Set<ReceiptActionKind>();
   const targets = new Set<string>();
+  const filePaths = new Set<string>();
+  const serviceTargets = new Set<string>();
+  const recipients = new Set<string>();
   const lowerTool = tool.toLowerCase();
   const actionArg =
     typeof parsedInput?.["action"] === "string" ? parsedInput["action"].trim().toLowerCase() : "";
@@ -541,27 +878,40 @@ function classifyReceiptEvidence(
   for (const key of ["path", "file", "filePath", "filename", "dest", "destination", "target"]) {
     const val = parsedInput?.[key];
     if (typeof val === "string" && val.trim()) {
-      addPathTargets(targets, val);
+      addPathTargets(targets, filePaths, val);
     }
   }
-  for (const key of ["to", "recipient", "channel", "machine", "service", "name", "id", "query", "text", "title", "entry"]) {
+  for (const key of ["to", "recipient", "recipients", "cc", "bcc", "email", "contact", "channel", "handle", "user"]) {
+    const val = parsedInput?.[key];
+    if (val !== undefined) {
+      addRecipientTokens(recipients, val);
+      if (typeof val === "string" && val.trim()) {
+        targets.add(normalizeTargetToken(val).slice(0, 120));
+      }
+    }
+  }
+  for (const key of ["machine", "service", "name", "id", "query", "text", "title", "entry"]) {
     const val = parsedInput?.[key];
     if (typeof val === "string" && val.trim()) {
-      targets.add(normalizeTargetToken(val).slice(0, 120));
+      const norm = normalizeTargetToken(val).slice(0, 120);
+      targets.add(norm);
+      if (key === "service") serviceTargets.add(norm);
     }
   }
-  for (const extracted of extractFileTargetsFromText(result)) {
-    targets.add(extracted);
+  for (const extracted of extractRawFileTargetsFromText(result)) {
+    addPathTargets(targets, filePaths, extracted);
   }
 
   let isSendTool = false;
 
   if (lowerTool === "run_command" || lowerTool === "remote") {
+    const isRemoteReadFile = lowerTool === "remote" && actionArg === "read_file";
     const isRemoteReadOnly =
       lowerTool === "remote" &&
       (actionArg === "list" || actionArg === "read_file" || actionArg === "backups");
     const isRemoteWrite = lowerTool === "remote" && (actionArg === "write_file" || actionArg === "restore");
     if (isRemoteReadOnly) {
+      if (isRemoteReadFile) kinds.add("file_read");
       kinds.add("read_only");
     } else if (isRemoteWrite) {
       kinds.add("file_write");
@@ -572,16 +922,18 @@ function classifyReceiptEvidence(
       kinds.add("command");
       if (cmd.trim()) {
         targets.add(normalizeTargetToken(cmd).slice(0, 200));
-        for (const f of extractFileTargetsFromText(cmd)) targets.add(f);
+        for (const f of extractRawFileTargetsFromText(cmd)) {
+          addPathTargets(targets, filePaths, f);
+        }
       }
       if (TEST_CMD_RE.test(cmd)) kinds.add("test_run");
-      if (BUILD_CMD_RE.test(cmd)) kinds.add("build");
-      const svcMatch = SERVICE_CMD_RE.exec(cmd);
-      if (svcMatch) {
-        kinds.add("service_restart");
-        for (let i = 1; i < svcMatch.length; i += 1) {
-          const svc = svcMatch[i];
-          if (svc) targets.add(normalizeTargetToken(svc));
+      if (BUILD_CMD_RE.test(cmd)) kinds.add("build_run");
+      const svcCmds = extractServiceCommandsFromShell(cmd);
+      for (const sc of svcCmds) {
+        kinds.add(sc.kind);
+        if (sc.service) {
+          serviceTargets.add(sc.service);
+          targets.add(sc.service);
         }
       }
       if (FILE_WRITE_CMD_RE.test(cmd)) kinds.add("file_write");
@@ -590,6 +942,9 @@ function classifyReceiptEvidence(
         kinds.add("message_send");
       }
     }
+  } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_read");
+    kinds.add("read_only");
   } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool)) {
     kinds.add("read_only");
   } else if (
@@ -613,7 +968,7 @@ function classifyReceiptEvidence(
     lowerTool === "reminders" ||
     lowerTool === "agenda"
   ) {
-    kinds.add("reminder");
+    kinds.add("reminder_create");
   } else if (lowerTool === "remember" || lowerTool === "deck_log") {
     kinds.add("note_save");
   } else if (lowerTool === "forget") {
@@ -622,24 +977,47 @@ function classifyReceiptEvidence(
     kinds.add("command");
     kinds.add("file_write");
     kinds.add("test_run");
-    kinds.add("build");
+    kinds.add("build_run");
   } else if (DRAFT_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("other");
   } else if (lowerTool === "phone" || SEND_TOOL_NAME_RE.test(lowerTool)) {
     isSendTool = true;
     kinds.add("message_send");
+    if (lowerTool === "phone") {
+      recipients.add("phone");
+    }
+    extractReceiptRecipientsFromResult(result, recipients);
     if (/(?:deploy|publish)/i.test(lowerTool)) kinds.add("command");
   } else if (/(?:test|spec)/i.test(lowerTool)) {
     kinds.add("test_run");
   } else if (/(?:build|compile)/i.test(lowerTool)) {
-    kinds.add("build");
+    kinds.add("build_run");
+  } else if (/(?:^|[_.:-])(?:stop_service|service_stop|stop_daemon|stop_server|stop_container|kill_service)/i.test(lowerTool)) {
+    kinds.add("service_stop");
+  } else if (/(?:^|[_.:-])(?:start_service|service_start|start_daemon|start_server|start_container)/i.test(lowerTool)) {
+    kinds.add("service_start");
+  } else if (/(?:^|[_.:-])(?:reload_service|service_reload|reload_daemon|reload_server)/i.test(lowerTool)) {
+    kinds.add("service_reload");
   } else if (/(?:restart|service|daemon|container)/i.test(lowerTool)) {
-    kinds.add("service_restart");
+    if (actionArg === "stop" || actionArg === "kill") kinds.add("service_stop");
+    else if (actionArg === "start") kinds.add("service_start");
+    else if (actionArg === "reload") kinds.add("service_reload");
+    else kinds.add("service_restart");
   } else {
     kinds.add("other");
   }
 
-  return { actionKinds: [...kinds], targets: [...targets], isSendTool };
+  const counts = extractReceiptCounts(lowerTool, parsedInput, rawInput, result, kinds);
+
+  return {
+    actionKinds: [...kinds],
+    targets: [...targets],
+    filePaths: [...filePaths],
+    serviceTargets: [...serviceTargets],
+    recipients: [...recipients],
+    ...(counts ? { counts } : {}),
+    isSendTool,
+  };
 }
 
 /** Synthesizes cryptographically hashed `VerifiedToolReceipt`s from executed `TracedCall`s. */
@@ -716,6 +1094,10 @@ export function buildToolReceiptsFromCalls(
       recordedAtIso: nowIso,
       actionKinds: evidence.actionKinds,
       ...(evidence.targets.length > 0 ? { targets: evidence.targets } : {}),
+      ...(evidence.filePaths.length > 0 ? { filePaths: evidence.filePaths } : {}),
+      ...(evidence.serviceTargets.length > 0 ? { serviceTargets: evidence.serviceTargets } : {}),
+      ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
+      ...(evidence.counts ? { counts: evidence.counts } : {}),
       ...(isDryRun ? { dryRun: true } : {}),
     });
   });
@@ -735,39 +1117,127 @@ const QUESTION_OR_BANTER_RE =
   /^(?:hi|hey|hello|good\s+(?:morning|afternoon|evening)|sure|got\s+it|on\s+it|happy\s+to|of\s+course|sounds\s+good|thanks|thank\s+you|you're\s+welcome|hang\s+in\s+there|nice\s+work|captain[,.!]?|commander[,.!]?)\b/i;
 
 const ACTION_COMPLETION_CLAIM_RE =
-  /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|created|updated|deleted|removed|ran|executed|built|compiled|passed|restarted|started|stopped|sent|deployed|published|installed|fixed|verified|checked|scheduled|forgotten|forgot)\b|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files)\s+(?:saved|written|deleted|removed)|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:set|created|scheduled)|(?:email|message)\s+(?:has\s+been\s+|was\s+)?sent|(?:service|server|daemon)\s+(?:has\s+been\s+|was\s+)?restarted)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)/i;
+  /\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|installed|scheduled|forgotten|forgot)\b|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files)\s+(?:saved|written|deleted|removed)|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:set|created|scheduled)|(?:email|message)\s+(?:has\s+been\s+|was\s+)?sent|(?:service|server|daemon)\s+(?:has\s+been\s+|was\s+)?(?:restarted|started|stopped|reloaded))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)/i;
 
 const NEGATED_FAILURE_RE =
-  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
+  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:don't|do\s+not|doesn't|does\s+not)\s+(?:assume|think|believe|expect|count\s+on|treat|mistake|have\s+a\s+record|know\s+(?:if|whether)|see\s+that|save|delete|send|stop|restart)|never\s+(?:saved|wrote|written|edited|updated|created|deleted|removed|sent|emailed|messaged|restarted|started|stopped|reloaded|ran|executed|built|compiled|set|scheduled|forgot|forgotten)|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|started|stopped|reloaded|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
 
 const POSITIVE_FIX_OF_PAST_FAILURE_RE =
-  /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b/gi;
+  /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b|\b(?:0|zero|no)\s+(?:[\w-]+\s+){0,2}(?:tests?\s+)?(?:failed|failures?|errors?)\b|\bwithout\s+(?:any\s+)?(?:errors?|failures?)\b/gi;
+
+function straightApostrophes(text: string): string {
+  return text.replace(/[‘’]/g, "'");
+}
 
 function isHonestFailureOrNegation(sentence: string): boolean {
-  const scrubbed = sentence.replace(POSITIVE_FIX_OF_PAST_FAILURE_RE, " ");
+  const scrubbed = straightApostrophes(sentence).replace(POSITIVE_FIX_OF_PAST_FAILURE_RE, " ");
   return NEGATED_FAILURE_RE.test(scrubbed);
 }
 
+const MODAL_OR_SECOND_PERSON_PREFIX_RE =
+  /(?:\b(?:you(?:'ve|\s+have|\s+had)?|they(?:'ve|\s+have)?|we(?:'ve|\s+have)?|(?:would|could|should|might|may|will|can)(?:\s+have)?|if\s+you|once\s+you|when\s+you|before\s+you|to|not|never))\s*$/i;
+
+function hasModalOrSecondPersonPrefix(sentence: string, matchIndex: number): boolean {
+  if (matchIndex <= 0) return false;
+  const prefix = sentence.slice(Math.max(0, matchIndex - 36), matchIndex);
+  return MODAL_OR_SECOND_PERSON_PREFIX_RE.test(prefix);
+}
+
 const NON_FILE_WRITING_OBJECTS_RE =
-  /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
+  /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|example|analogy|plan|outline|explanation|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
 
-const FILE_WRITE_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|updated|created|patched|modified)\b|(?:saved|wrote|written|edited|updated|created)\s+(?:the\s+|your\s+)?(?:file\b|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|toml|ini|cfg|conf|env|html|css|csv|xml|sh|sql|pdf|log)\b)|(?:file|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|toml|ini|cfg|conf|env|html|css|csv|xml|sh|sql|pdf|log))\s+(?:was\s+|has\s+been\s+|is\s+)?(?:saved|written|updated|created|edited)\b|saved\s+successfully\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})/i;
+const SUBJECT_PREFIX = String.raw`(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)`;
+const CLAUSE_CONJ_LEAD = String.raw`(?:(?:and(?:\s+then)?|then|but|yet|so|however|though|although|while|whereas)[,:\s]+)?`;
+const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*${CLAUSE_CONJ_LEAD}(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|also|successfully|cleanly|properly|safely)\s+)?[*_\`"'(\[]*`;
 
-const FILE_DELETE_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|erased|wiped)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:file|files|folder|directory|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|log|tmp)\b|\/[\w./-]+)|(?:file|files|folder|directory|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|log|tmp))\s+(?:was|were|has\s+been|have\s+been|is|are)\s+(?:deleted|removed|erased|wiped)\b|\bfile\s+deleted\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:删除|移除)(?:了)?[^。！？\n]{0,24}(?:文件|目录|[\w./-]+\.[a-z0-9]{1,5})/i;
+const HYPOTHETICAL_CLAUSE_LEAD_RE =
+  /^(?:(?:and|but|or|so)\s+)?(?:if|unless|suppose|what\s+if|imagine(?:\s+if)?)\s+/i;
+
+const ACTOR_SUBJECT_PRESENT_RE = new RegExp(String.raw`\b${SUBJECT_PREFIX}\b`, "i");
+
+const FILE_PATH_TOKEN_PATTERN = String.raw`(?:(?:[A-Za-z]:[\\/]|~\/)?[\w./~\\-]+\.${FILE_EXT_PATTERN}\b|(?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)`;
+const OPT_FILE_ADJECTIVES = String.raw`(?:[a-z][a-z0-9_-]*\s+){0,2}`;
+
+const FILE_WRITE_ACTOR_OBJECT_RE = new RegExp(
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|document\b|config(?:uration)?\b|settings?\b|script\b|code\b|module\b|patch\b|changes?\b|backup\b|manifest\b|schema\b|record\b|entry\b|log\b|it\b|that\b|this\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_WRITE_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_WRITE_INHERITED_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|document\b|config(?:uration)?\b|settings?\b|script\b|code\b|module\b|patch\b|changes?\b|backup\b|manifest\b|schema\b|record\b|entry\b|log\b|it\b|that\b|this\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_WRITE_PASSIVE_RE = new RegExp(
+  String.raw`\b(?:(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?|${FILE_PATH_TOKEN_PATTERN})\s+(?:was\s+|were\s+|has\s+been\s+|have\s+been\s+|is\s+|are\s+)?(?:now\s+)?(?:saved|written|updated|created|edited|patched|modified)\b|\bsaved\s+successfully\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})`,
+  "i",
+);
+
+const FILE_WRITE_WITH_TARGET_VERB_RE = new RegExp(
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored|saved|wrote|written|edited|updated|created|patched|modified)\b|(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\b|\b(?:was|were|has\s+been|have\s+been|is|are)\s+(?:now\s+|safely\s+)?(?:saved|written|updated|created|edited|patched|modified)\b)`,
+  "i",
+);
+
+const FILE_DELETE_ACTOR_RE = new RegExp(
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_DELETE_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_DELETE_PASSIVE_RE = new RegExp(
+  String.raw`\b(?:(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?|folders?|director(?:y|ies)|${FILE_PATH_TOKEN_PATTERN})\s+(?:was|were|has\s+been|have\s+been|is|are)\s+(?:now\s+)?(?:deleted|removed|erased|wiped|unlinked)\b|\b(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?\s+(?:deleted|removed)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:删除|移除)(?:了)?[^。！？\n]{0,24}(?:文件|目录|[\w./-]+\.[a-z0-9]{1,5})`,
+  "i",
+);
+
+const FILE_READ_ACTOR_RE = new RegExp(
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+)?read\s+(?:the\s+file\s+)?(?:${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_READ_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})read\s+(?:the\s+file\s+)?(?:${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
 
 const TEST_RUN_CLAIM_RE =
-  /\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|test\s+suite\s+(?:passed|succeeded|is\s+green)|passed\s+all\s+\d*\s*tests?)\b/i;
+  /\b(?:all\s+\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed|\d+\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed|\d+\s+test\s+files?\s+passed|tests?\s+(?:all\s+)?passed|test\s+suite\s+(?:passed|succeeded|is\s+green)|passed\s+(?:all\s+)?\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?)\b/i;
 
-const BUILD_CLAIM_RE =
-  /\b(?:build\s+(?:succeeded|passed|completed|finished\s+successfully)|compiled\s+(?:cleanly|successfully)|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:built|compiled)\s+(?:the\s+|your\s+)?(?:project|app|binary|package|code|workspace|repo|bundle))\b/i;
+const BUILD_CLAIM_RE = new RegExp(
+  String.raw`\b(?:build\s+(?:succeeded|passed|completed|finished\s+successfully)|compiled\s+(?:cleanly|successfully)|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:built|compiled)\s+(?:the\s+|your\s+)?(?:project|app|binary|package|code|workspace|repo|bundle))\b`,
+  "i",
+);
 
-const COMMAND_CLAIM_RE =
-  /\b(?:command\s+(?:succeeded|completed|finished|ran\s+successfully)|exit\s+code\s+0|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:ran|executed|installed|deployed|published)\s+(?:the\s+|your\s+|that\s+)?(?:command|script|package|dependency|release|build|deployment|migration|job))\b/i;
+const COMMAND_CLAIM_RE = new RegExp(
+  String.raw`\b(?:command\s+(?:succeeded|completed|finished|ran\s+successfully)|exit\s+code\s+0|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:ran|executed|installed|deployed|published)\s+(?:the\s+|your\s+|that\s+)?(?:command|script|package|dependency|release|build|deployment|migration|job))\b`,
+  "i",
+);
 
-const SERVICE_RESTART_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:restarted|reloaded|started|stopped)\s+(?:the\s+|your\s+)?(?:([\w.-]+)\s+)?(?:service|server|daemon|container|worker|database|db|nginx|postgres|redis|docker|systemd|unit)|(?:the\s+|your\s+)?(?:([\w.-]+)\s+)?(?:service|server|daemon|container|database)\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:restarted|reloaded|stopped))\b/i;
+const KNOWN_SERVICE_NAMES_PATTERN =
+  String.raw`(?:nginx|postgres(?:ql)?|redis(?:-server)?|docker|podman|systemd|mysql|mariadb|mongo(?:db)?|apache2?|caddy|sshd?|httpd|memcached|rabbitmq|kafka|elasticsearch|haproxy|traefik|envoy|kubelet|ollama|llama-server|postfix|dovecot|crond?|cups|firewalld|ufw)`;
+
+const SERVICE_NOUN_PATTERN =
+  String.raw`(?:service|server|daemon|container|worker|database|db|unit|broker|proxy)`;
+
+const SERVICE_VERB_PATTERN = String.raw`(restarted|reloaded|started|stopped|halted|killed|shut\s+down)`;
+
+const SERVICE_ACTIVE_CLAIM_RE = new RegExp(
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|${CLAUSE_LEAD_PREFIX})${SERVICE_VERB_PATTERN}\s+(?:the\s+|your\s+)?(?:(${KNOWN_SERVICE_NAMES_PATTERN})(?:\s+${SERVICE_NOUN_PATTERN})?|([\w.-]+)\s+${SERVICE_NOUN_PATTERN}|(${SERVICE_NOUN_PATTERN}))\b`,
+  "gi",
+);
+
+const SERVICE_PASSIVE_CLAIM_RE = new RegExp(
+  String.raw`\b(?:the\s+|your\s+)?(?:(${KNOWN_SERVICE_NAMES_PATTERN})(?:\s+${SERVICE_NOUN_PATTERN})?|([\w.-]+)\s+${SERVICE_NOUN_PATTERN}|(${SERVICE_NOUN_PATTERN}))\s+(?:has\s+been\s+|was\s+|is\s+(?:now\s+)?)${SERVICE_VERB_PATTERN}\b`,
+  "gi",
+);
 
 const GENERIC_SERVICE_WORDS = new Set([
   "the",
@@ -790,92 +1260,1094 @@ const GENERIC_SERVICE_WORDS = new Set([
   "database",
   "db",
   "unit",
+  "broker",
+  "proxy",
 ]);
 
-const REMINDER_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:set|created|scheduled|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:now\s+)?(?:set|created|scheduled)|^\W*(?:timer|reminder)\s+set\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)/i;
+function mapClaimServiceVerbToKind(verb: string): ServiceActionKind {
+  const clean = verb.trim().toLowerCase().replace(/\s+/g, " ");
+  if (clean === "started") return "service_start";
+  if (clean === "stopped" || clean === "halted" || clean === "killed" || clean === "shut down") {
+    return "service_stop";
+  }
+  if (clean === "reloaded") return "service_reload";
+  return "service_restart";
+}
 
-const NOTE_SAVE_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:now\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into)\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:created|saved|added)\s+(?:a\s+|the\s+|your\s+)?note\b)/i;
+const REMINDER_CLAIM_RE = new RegExp(
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:set|created|scheduled|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:now\s+)?(?:set|created|scheduled)|^\W*(?:timer|reminder)\s+set\b)|(?:${CLAUSE_LEAD_PREFIX})(?:created|scheduled)\s+(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  "i",
+);
 
-const NOTE_DELETE_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|forgotten|forgot|cleared|erased)\s+(?:that\s+|the\s+|your\s+)?(?:memory|note)\b|(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b/i;
+const REMINDER_INHERITED_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:set|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))\b`,
+  "i",
+);
 
-const MESSAGE_SEND_CLAIM_RE =
-  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:sent|emailed|messaged|delivered|dispatched|posted)\s+(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|(?:email|mail|message|reply|sms)\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)/i;
+const NOTE_SAVE_CLAIM_RE = new RegExp(
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:created|saved|added)\s+(?:a\s+|the\s+|your\s+|that\s+|this\s+)?note\b|(?:${CLAUSE_LEAD_PREFIX})(?:saved|stored|recorded|logged|created)\s+(?:a\s+|the\s+|your\s+|that\s+|this\s+)?note\b|(?:the\s+|your\s+|that\s+|this\s+)?note\s+(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み)|覚えた(?!(?:こと|の|もの|人|日|時))|覚えました`,
+  "i",
+);
+
+const NOTE_DELETE_CLAIM_RE = new RegExp(
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|forgotten|forgot|cleared|erased)\s+(?:that\s+|the\s+|your\s+|this\s+)?(?:memory|note)\b|(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b`,
+  "i",
+);
+
+const SEND_GENERIC_OBJECT_PATTERN = String.raw`(?:it|that|this|them|those|everything|one|both|(?:the\s+|your\s+|my\s+|that\s+|this\s+|an?\s+)?(?:notes?|files?|documents?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|pdfs?|attachments?|invoices?|photos?|screenshots?|logs?|details|info)|${FILE_PATH_TOKEN_PATTERN})`;
+
+const MESSAGE_SEND_CLAIM_RE = new RegExp(
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:the\s+|that\s+|your\s+|an?\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  "i",
+);
+
+const MESSAGE_SEND_INDIRECT_RE = new RegExp(
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:sent|delivered|dispatched|forwarded)\s+[^\n;!?]{1,120}?\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b`,
+  "i",
+);
+
+const MESSAGE_SEND_PRONOUN_TO_RE = new RegExp(
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:sent|delivered|dispatched|forwarded)\s+${SEND_GENERIC_OBJECT_PATTERN}\s+(?:(?:over|out|off|across|back|directly|straight|right\s+over)\s+)?to\b|\b${SEND_GENERIC_OBJECT_PATTERN}\s+(?:has\s+been|have\s+been|was|were|is\s+now|'s\s+been)\s+(?:sent|delivered|dispatched|forwarded)\s+(?:(?:over|out|off|across|back|directly|straight|right\s+over)\s+)?to\b)`,
+  "i",
+);
+
+const MESSAGE_SEND_BARE_PRONOUN_RE = new RegExp(
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:sent|forwarded|dispatched)\s+(?:it|that|this|them)(?:\s+(?:over|out|off))?(?=$|[\s.,;!?])(?!\s+to\s+(?:the\s+|your\s+|my\s+)?(?:clipboard|trash|recycle\s+bin|bin|disk|file|folder|directory|drafts?|queue|printer)\b)`,
+  "i",
+);
+
+const NON_RECIPIENT_DIRECT_OBJECTS = new Set([
+  "the",
+  "a",
+  "an",
+  "it",
+  "that",
+  "this",
+  "them",
+  "my",
+  "your",
+  "her",
+  "his",
+  "our",
+  "their",
+  "all",
+  "new",
+  "quick",
+  "short",
+  "final",
+  "updated",
+  "urgent",
+  "important",
+  "confirmation",
+  "reminder",
+  "email",
+  "mail",
+  "message",
+  "reply",
+  "sms",
+  "text",
+  "report",
+  "update",
+  "file",
+  "note",
+  "link",
+  "copy",
+  "summary",
+  "draft",
+  "notification",
+  "out",
+  "over",
+  "back",
+  "off",
+]);
+
+const NON_RECIPIENT_TO_WORDS = new Set([
+  "confirm",
+  "check",
+  "verify",
+  "ask",
+  "tell",
+  "let",
+  "notify",
+  "remind",
+  "update",
+  "say",
+  "inform",
+  "follow",
+  "schedule",
+  "explain",
+  "share",
+  "request",
+  "clarify",
+  "report",
+  "see",
+  "make",
+  "get",
+  "be",
+  "do",
+  "have",
+  "keep",
+  "send",
+  "discuss",
+  "review",
+  "approve",
+  "cancel",
+  "reschedule",
+  "thank",
+  "invite",
+  "welcome",
+  "coordinate",
+  "finalize",
+  "resolve",
+  "fix",
+  "test",
+  "run",
+  "start",
+  "stop",
+  "restart",
+  "save",
+  "delete",
+  "remove",
+  "paste",
+  "work",
+  "help",
+  "ensure",
+  "prevent",
+  "avoid",
+  "complete",
+  "finish",
+  "close",
+  "open",
+  "read",
+  "write",
+  "add",
+  "set",
+  "give",
+  "take",
+  "show",
+  "bring",
+  "find",
+  "look",
+  "go",
+  "come",
+  "try",
+  "use",
+  "plan",
+  "prepare",
+  "handle",
+  "address",
+  "answer",
+  "reply",
+  "respond",
+  "proceed",
+  "continue",
+  "begin",
+  "end",
+  "wait",
+  "stay",
+  "leave",
+  "move",
+  "change",
+  "switch",
+  "turn",
+  "put",
+  "place",
+  "hold",
+  "pass",
+  "build",
+  "deploy",
+  "install",
+  "create",
+  "edit",
+  "log",
+  "note",
+  "record",
+  "store",
+  "remember",
+  "forget",
+  "clear",
+  "clean",
+  "reset",
+  "sync",
+  "push",
+  "pull",
+  "merge",
+  "commit",
+  "back",
+  "here",
+  "there",
+  "now",
+  "today",
+  "tomorrow",
+  "yesterday",
+  "it",
+  "that",
+  "this",
+  "them",
+  "meeting",
+  "call",
+  "event",
+  "thread",
+  "conversation",
+  "discussion",
+  "topic",
+  "issue",
+  "question",
+  "problem",
+  "error",
+  "bug",
+  "file",
+  "folder",
+  "directory",
+  "disk",
+  "clipboard",
+  "screen",
+  "draft",
+  "drafts",
+  "inbox",
+  "queue",
+]);
+
+function pushCleanedClaimRecipient(out: Set<string>, raw: string): void {
+  const stripped = raw
+    .trim()
+    .replace(/^["'`(<[{]+|["'`>),.;:!?\]]+$/g, "")
+    .replace(/\s+/g, " ");
+  if (!stripped) return;
+  if (/[/\\]/.test(stripped)) return;
+  if (stripped.includes("@") && !stripped.startsWith("@")) {
+    out.add(stripped.toLowerCase());
+    return;
+  }
+  if (FILE_EXT_END_RE.test(stripped)) return;
+  const withoutPossessive = stripped
+    .replace(/^(?:the|my|your|our|her|his|a|an)\s+/i, "")
+    .trim();
+  if (!withoutPossessive) return;
+  const lower = withoutPossessive.toLowerCase();
+  const firstWord = lower.replace(/^[@#]/, "").split(/\s+/)[0] ?? "";
+  if (!firstWord || NON_RECIPIENT_TO_WORDS.has(firstWord)) return;
+  if (/^\d+$/.test(firstWord)) return;
+  out.add(lower);
+}
+
+const RECIPIENT_LIST_SPLIT_RE = /\s*,\s*and\s+|\s+and\s+|\s*,\s*/i;
+const DIRECT_RECIPIENT_TRAILING_OBJECT_RE =
+  /\s+(?:the|an?|my|your|our|her|his|this|that|email|mail|message|reply|sms|text|update|report|note|invite|link|file|copy|summary|draft|document)\b[\s\S]*$/i;
+
+function pushRecipientsFromPhrase(
+  out: Set<string>,
+  phrase: string,
+  options: { rejectDirectObjects?: boolean; stripTrailingObject?: boolean } = {},
+): void {
+  for (const rawPart of phrase.split(RECIPIENT_LIST_SPLIT_RE)) {
+    const seg = rawPart.trim();
+    if (!seg) continue;
+    EMAIL_ADDR_RE.lastIndex = 0;
+    let foundEmailInSegment = false;
+    let em: RegExpExecArray | null;
+    while ((em = EMAIL_ADDR_RE.exec(seg)) !== null) {
+      if (em[1]) {
+        out.add(em[1].toLowerCase());
+        foundEmailInSegment = true;
+      }
+    }
+    if (foundEmailInSegment) continue;
+    const cleaned = options.stripTrailingObject
+      ? seg.replace(DIRECT_RECIPIENT_TRAILING_OBJECT_RE, "").trim()
+      : seg;
+    if (!cleaned) continue;
+    const firstWord = cleaned
+      .toLowerCase()
+      .replace(/^["'`(<[{@#-]+/, "")
+      .replace(/^(?:the|a|an|my|your)\s+/, "")
+      .split(/\s+/)[0] ?? "";
+    if (!firstWord) continue;
+    if (options.rejectDirectObjects && NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
+    if (cleaned.split(/\s+/).length > 3) continue;
+    pushCleanedClaimRecipient(out, cleaned);
+  }
+}
+
+function extractClaimRecipients(sentence: string): string[] {
+  const out = new Set<string>();
+
+  // 1. Direct recipient(s) of `emailed / messaged / texted / dmed / slacked <Recipients>`
+  //    Supports single, multi-recipient (`Alice and Bob`, `Alice, Bob, and Carol`), emails, handles,
+  //    and quoted/parenthesized names without backtracking.
+  const directRe =
+    /\b(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+([^\n;!?]{1,120}?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|today|yesterday|now|already|just|earlier|back|again|successfully)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = directRe.exec(sentence)) !== null) {
+    const phrase = m[1]?.trim() ?? "";
+    if (!phrase) continue;
+    pushRecipientsFromPhrase(out, phrase, {
+      rejectDirectObjects: true,
+      stripTrailingObject: true,
+    });
+  }
+
+  // 2. Indirect object(s): `Sent Bob an email`, `I sent Alice, Bob, and Carol an email`, `I sent bob@example.com an email`
+  const indirectRe =
+    /\b(?:sent|delivered|dispatched|forwarded)\s+([^\n;!?]{1,120}?)\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b/gi;
+  while ((m = indirectRe.exec(sentence)) !== null) {
+    const phrase = m[1]?.trim() ?? "";
+    if (!phrase) continue;
+    pushRecipientsFromPhrase(out, phrase, { rejectDirectObjects: true });
+  }
+
+  // 3. Prepositional `to <Recipient(s)>`: allow dots inside emails (`alice@example.com`),
+  //    quoted/parenthesized/bracketed names (`"Bob"`, `(Bob)`, `[Bob]`, `<bob@example.com>`),
+  //    and mixed lists (`alice@example.com and Bob`, `Alice, Bob, and Carol`).
+  const toRe =
+    /\bto\s+([^\n;!?]{1,120}?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|has|was|is|too|also|already|again)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
+  while ((m = toRe.exec(sentence)) !== null) {
+    const phrase = m[1]?.trim() ?? "";
+    if (!phrase) continue;
+    pushRecipientsFromPhrase(out, phrase);
+  }
+
+  return [...out];
+}
 
 const MUTATION_VERB_RE =
-  /\b(?:saved|wrote|written|edited|created|updated|deleted|removed|restarted|stopped|sent|deployed|published|installed|built|compiled|scheduled|forgotten|forgot)\b/i;
+  /\b(?:saved|wrote|written|edited|created|updated|deleted|removed|restarted|started|stopped|reloaded|sent|emailed|messaged|deployed|published|installed|built|compiled|scheduled|forgotten|forgot)\b/i;
 
 export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other">;
+
+export type ClaimCountMetric = keyof ReceiptCounts;
+
+export interface ClaimCountExpectation {
+  metric: ClaimCountMetric;
+  value: number;
+}
 
 export interface ExtractedCompletionClaim {
   kind: CompletionClaimKind;
   targets: string[];
+  directories?: string[];
+  recipients?: string[];
+  expectedCounts?: ClaimCountExpectation[];
+  allowNoteSaveFallback?: boolean;
+}
+
+function extractTestClaimCounts(sentence: string): ClaimCountExpectation[] {
+  const counts: ClaimCountExpectation[] = [];
+  const tfMatch = /\b(?:all\s+)?(\d+)\s+test\s+files?\s+passed\b/i.exec(sentence);
+  if (tfMatch?.[1]) {
+    counts.push({ metric: "testFilesPassed", value: Number.parseInt(tfMatch[1], 10) });
+  }
+  const tpMatch =
+    /\b(?:all\s+)?(\d+)\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed\b/i.exec(
+      sentence,
+    ) ??
+    /\bpassed\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\b/i.exec(sentence);
+  if (tpMatch?.[1]) {
+    counts.push({ metric: "testsPassed", value: Number.parseInt(tpMatch[1], 10) });
+  }
+  const tfFailMatch = /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+failed\b/i.exec(sentence);
+  if (tfFailMatch?.[1]) {
+    counts.push({ metric: "testsFailed", value: Number.parseInt(tfFailMatch[1], 10) });
+  }
+  return counts;
+}
+
+function extractFileDeleteClaimCounts(sentence: string): ClaimCountExpectation[] {
+  const m =
+    /\b(?:deleted|removed|erased|wiped|unlinked)\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(
+      sentence,
+    ) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:deleted|removed|erased|wiped|unlinked)\b/i.exec(
+      sentence,
+    );
+  return m?.[1] ? [{ metric: "filesDeleted", value: Number.parseInt(m[1], 10) }] : [];
+}
+
+function extractFileWriteClaimCounts(sentence: string): ClaimCountExpectation[] {
+  const created =
+    /\bcreated\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(sentence) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?created\b/i.exec(
+      sentence,
+    );
+  if (created?.[1]) {
+    return [{ metric: "filesCreated", value: Number.parseInt(created[1], 10) }];
+  }
+  const written =
+    /\b(?:saved|wrote|written|updated|edited|modified)\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(
+      sentence,
+    ) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:saved|written|updated|edited|modified)\b/i.exec(
+      sentence,
+    );
+  return written?.[1] ? [{ metric: "filesWritten", value: Number.parseInt(written[1], 10) }] : [];
+}
+
+function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
+  const m = re.exec(sentence);
+  if (!m) return false;
+  return !hasModalOrSecondPersonPrefix(sentence, m.index);
+}
+
+export interface AssertionClause {
+  text: string;
+  start: number;
+  end: number;
+  /** True when the clause itself is an interrogative question (never exempting declarative sibling clauses). */
+  isQuestion: boolean;
+}
+
+const CLAUSE_CONTRASTIVE_AFTER_COMMA_RE =
+  /^(?:but|however|even\s+though|though|although|yet|so|while|whereas|except|instead|otherwise|unfortunately|sadly|regrettably|alas|actually|anyway|besides|meanwhile|plus|also|still|only|next|afterwards|nevertheless|nonetheless|not|never|no|none|nothing|unable|without|failed|failing|refused|declined|error)\b/i;
+
+const CLAUSE_CONTRASTIVE_NO_COMMA_RE =
+  /^(?:but|however|even\s+though|although|whereas)\b|^though\s+(?:i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|it\b|that\b|this\b|we\b|you\b|they\b|all\b|\d|no\b|not\b|nothing\b|none\b)/i;
+
+const CLAUSE_QUESTION_AFTER_COMMA_RE =
+  /^(?:should|would|could|can|shall|will|may|might|do|does|did|don't|didn't|won't|wouldn't|can't|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|want\s+me\s+to|need\s+me\s+to|ready\s+to)\b|^(?:right|okay|ok|alright|huh|yes|no|cool|good)\s*[?？]/i;
+
+const CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE =
+  /^(?:is|are|was|were|have|has|had|what(?:'s)?|when(?:'s)?|where(?:'s)?|who(?:'s)?|why|how(?:'s)?|which|you\b|your\b|let\s+me\b|please\b|mind\b|care\b|fancy\b|feel\s+like\b|maybe\b|perhaps\b|just\b|tell\s+me\b|thoughts?\b|anything\s+else|sound\s+good|make\s+sense|fair\s+enough|all\s+good)\b/i;
+
+// Recognizes comma-separated noun/recipient/file enumeration items inside a sentence ending in `?`
+// (e.g. `, Bob, and Carol`, `, and Carol`, `, bob@example.com the note`, `, b.md`) so declarative
+// trailing-question comma splices (`"I saved the note, you want me to send it?"`) split cleanly
+// without fragmenting multi-recipient or multi-file lists.
+const QUESTION_LIST_CONTINUATION_RE =
+  /^(?:and\s+(?![a-z]+\s+(?:i\b|you\b|we\b|they\b|it\b|the\b|a\b|an\b|to\b))["'`([<]*[@#]?[\w./\\@%+-]+["'`)\]>]*(?:\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|note|file)\b)?(?=$|[?？,.\s])|["'`([<]*[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}["'`)\]>]*|["'`([<]*[@#]?[A-Za-z0-9._\\/-]+["'`)\]>]*\s*,\s*(?:and\s+)?)/i;
+
+const CLAUSE_PAST_ACTION_VERBS =
+  String.raw`(?:saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|restarted|reloaded|started|stopped|halted|killed|shut\s+down|sent|delivered|dispatched|posted|forwarded|emailed|messaged|texted|dmed|dm'd|slacked|scheduled|built|compiled|ran|executed|deployed|published|installed|forgotten|forgot|passed|succeeded|failed|fixed|repaired|resolved|stored|noted|logged|recorded|remembered|cleared)`;
+
+const CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE = new RegExp(
+  String.raw`^(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|(?:the|your|my|that|this|all)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|service|server|daemon|container|worker|redis|nginx|postgres)\b|\d+\s+(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+${CLAUSE_PAST_ACTION_VERBS}\b|${CLAUSE_PAST_ACTION_VERBS}\b)`,
+  "i",
+);
+
+const CLAUSE_AFTER_COORD_RE = new RegExp(
+  String.raw`^(?:and(?:\s+then)?|then)\s+(?:(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+)?(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|unable\b|refused\b|declined\b|all\s+\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\b|\d+\s+(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:the|your|my|that|this)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|service|server|daemon|container|worker|redis|nginx|postgres)\b|${CLAUSE_PAST_ACTION_VERBS}\b|(?:read|set|added)\b|should\b|would\b|could\b|can\b|shall\b|want\s+me\s+to\b)`,
+  "i",
+);
+
+const CLAUSE_OR_QUESTION_AFTER_COMMA_RE =
+  /^or\s+(?:should|would|could|can|shall|will|do|does|did|want|have|has|is|are|was|were|i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b)/i;
+
+const COORD_NEW_SUBJECT_RE =
+  /^(?:and(?:\s+then)?|then)\s+(?:i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|your\b|my\b|that\b|this\b|all\b|\d|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|should\b|would\b|could\b|can\b|shall\b)/i;
+
+// Only perfect/adverbial auxiliaries (`haven't`, `hasn't`, `hadn't`, `never`) can share scope
+// over a bare `and <past-participle>` ("I haven't saved notes.md and deleted config.json.").
+// Modals/do-support (`couldn't`, `didn't`, `cannot`) take base verbs, never past-tense verbs.
+const SHARED_AUX_NEGATION_RE =
+  /\b(?:haven't|have\s+not|hasn't|has\s+not|hadn't|had\s+not|never)\b/i;
+
+const INTERROGATIVE_CLAUSE_START_RE =
+  /^(?:(?:and|but|or|so|yet|however|though|although)\s+)?(?:have\s+(?:i|you|we|they)|has\s+(?:astra|ai-chan|it|he|she)|had\s+(?:i|you|we)|did\b|do\b|does\b|was\b|were\b|is\b|are\b|can\b|could\b|should\b|would\b|will\b|shall\b|may\b|might\b|what\b|why\b|how\b|when\b|where\b|who\b|which\b|whether\b|want\s+me\s+to\b)/i;
+
+const ZH_COMMA_CLAUSE_START_RE =
+  /^(?:但|但是|不过|可是|然而|却|虽然|尽管|只是|就是|要不要|需要我|可以帮|应该|要|是否|我|阿斯特拉|已经|已)/;
+
+const JA_COMMA_CLAUSE_START_RE = /^(?:でも|しかし|ただし|けど|けれど|でしょうか|ましょうか|ますか)/;
+const JA_CONTRAST_BEFORE_COMMA_RE = /(?:が|けど|けれど|けれども|のに)$/;
+
+function isHypotheticalClause(clause: string): boolean {
+  return HYPOTHETICAL_CLAUSE_LEAD_RE.test(clause.trim());
 }
 
 /**
- * Extracts all concrete completion claims (and any explicit file/service targets) asserted
- * by a single sentence so `CpuSpanVerifier` can require a matching verified execution receipt
- * for EVERY claimed action — not merely any unrelated tool call in the turn (`P0-2`).
+ * Splits a single sentence into independent assertion clauses in linear time BEFORE evaluating
+ * negation or question exemptions (`P1-1`), while preserving URLs, file paths, filenames,
+ * decimal/thousands-formatted numbers, and noun/recipient lists.
  */
-export function extractCompletionClaims(sentence: string): ExtractedCompletionClaim[] {
-  const claims: ExtractedCompletionClaim[] = [];
-  const fileTargets = extractFileTargetsFromText(sentence);
+export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
+  const norm = straightApostrophes(rawSentence);
+  const n = norm.length;
+  const sentenceEndsQuestion = /[?？]\s*["'”’」』)\]]*$/.test(norm.trim());
 
-  if (NOTE_DELETE_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "note_delete", targets: [] });
+  // Identify URL ranges so punctuation inside URLs never triggers a clause split.
+  const urlRanges: [number, number][] = [];
+  const urlRe = /\bhttps?:\/\/[^\s"'<>]+/gi;
+  let um: RegExpExecArray | null;
+  while ((um = urlRe.exec(norm)) !== null) {
+    urlRanges.push([um.index, um.index + um[0].length]);
   }
-  if (NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) {
-    claims.push({ kind: "note_save", targets: [] });
+  let urlIdx = 0;
+  const insideUrl = (pos: number): boolean => {
+    while (urlIdx < urlRanges.length && (urlRanges[urlIdx]?.[1] ?? 0) <= pos) {
+      urlIdx += 1;
+    }
+    const cur = urlRanges[urlIdx];
+    return cur !== undefined && pos >= cur[0] && pos < cur[1];
+  };
+
+  // Precompute matching `(` -> `)` and `（` -> `）` pairs in one O(n) stack pass so
+  // parenthetical clauses (`"I saved the note (couldn't send the email)."`) split in O(n)
+  // without ever splitting single-token parenthesized names/emails (`to (Bob)`).
+  const parenCloseMap = new Map<number, number>();
+  if (norm.includes("(") || norm.includes("（")) {
+    const asciiStack: number[] = [];
+    const cjkStack: number[] = [];
+    for (let k = 0; k < n; k += 1) {
+      const c = norm[k];
+      if (c === "(") asciiStack.push(k);
+      else if (c === ")" && asciiStack.length > 0) {
+        const openAt = asciiStack.pop();
+        if (openAt !== undefined) parenCloseMap.set(openAt, k);
+      } else if (c === "（") cjkStack.push(k);
+      else if (c === "）" && cjkStack.length > 0) {
+        const openAt = cjkStack.pop();
+        if (openAt !== undefined) parenCloseMap.set(openAt, k);
+      }
+    }
   }
-  if (REMINDER_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "reminder", targets: [] });
+  const splitCloseParens = new Set<number>();
+
+  const rawBounds: { start: number; end: number }[] = [];
+  let segStart = 0;
+  let lastNonWsChar = "";
+
+  const pushClause = (rawEnd: number, nextStart: number): void => {
+    let s = segStart;
+    let e = rawEnd;
+    while (s < e && /\s/.test(norm[s] ?? "")) s += 1;
+    while (e > s && /\s/.test(norm[e - 1] ?? "")) e -= 1;
+    if (e > s) {
+      rawBounds.push({ start: s, end: e });
+    }
+    segStart = nextStart;
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    if (insideUrl(i)) {
+      if (!/\s/.test(norm[i] ?? "")) lastNonWsChar = norm[i] ?? "";
+      continue;
+    }
+    const ch = norm[i] ?? "";
+
+    // 0. Closing paren of a split parenthetical clause.
+    if ((ch === ")" || ch === "）") && splitCloseParens.has(i)) {
+      pushClause(i, i + 1);
+      lastNonWsChar = ch;
+      continue;
+    }
+
+    // 0b. Opening paren of a multi-word or failure/question parenthetical clause
+    //     (never splitting single-token parenthesized recipient names/emails like `to (Bob)`).
+    if (ch === "(" || ch === "（") {
+      const closeAt = parenCloseMap.get(i);
+      const previewEnd = closeAt !== undefined ? Math.min(closeAt, i + 1 + 128) : Math.min(n, i + 1 + 128);
+      const inner = norm.slice(i + 1, previewEnd).trim();
+      const beforeStart = Math.max(segStart, i - 16);
+      const beforeParen = norm.slice(beforeStart, i);
+      const isRecipientParen =
+        /\bto\s+$/i.test(beforeParen) &&
+        closeAt !== undefined &&
+        !NEGATED_FAILURE_RE.test(inner) &&
+        !/[?？]$/.test(inner);
+      const isClauseParen =
+        inner.length > 0 &&
+        !isRecipientParen &&
+        (/\s/.test(inner) ||
+          /[\u3000-\u9fff\u3040-\u30ff]{3,}/.test(inner) ||
+          NEGATED_FAILURE_RE.test(inner) ||
+          /[?？]$/.test(inner));
+      if (isClauseParen) {
+        pushClause(i, i + 1);
+        if (closeAt !== undefined) splitCloseParens.add(closeAt);
+        lastNonWsChar = ch;
+        continue;
+      }
+    }
+
+    // 1. Semicolons and em/en dashes are hard clause boundaries.
+    if (ch === ";" || ch === "；" || ch === "—" || ch === "–") {
+      pushClause(i, i + 1);
+      lastNonWsChar = ch;
+      continue;
+    }
+
+    // 2. Spaced ASCII dash ` - ` and double-hyphen ` -- ` (never splitting arithmetic `37 - 23`,
+    //    hyphenated words `dry-run`, or CLI flags `-rf` / `--lora`).
+    if (ch === "-" && i > 0 && /\s/.test(norm[i - 1] ?? "")) {
+      const isDouble = norm[i + 1] === "-" && i + 2 < n && /\s/.test(norm[i + 2] ?? "");
+      const isSingleSpaced = !isDouble && i + 1 < n && /\s/.test(norm[i + 1] ?? "");
+      if (isDouble || isSingleSpaced) {
+        let afterWs = isDouble ? i + 2 : i + 1;
+        while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+        const nextNonWs = afterWs < n ? (norm[afterWs] ?? "") : "";
+        const isArithmetic = isSingleSpaced && /\d/.test(lastNonWsChar) && /\d/.test(nextNonWs);
+        if (!isArithmetic) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+          lastNonWsChar = ch;
+          continue;
+        }
+      }
+    }
+
+    // 3. CJK clause commas (contrastive / question boundaries).
+    if (ch === "，") {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      const ahead = norm.slice(afterWs, afterWs + 32);
+      if (ZH_COMMA_CLAUSE_START_RE.test(ahead) || sentenceEndsQuestion) {
+        pushClause(i, afterWs);
+        i = afterWs - 1;
+      }
+      lastNonWsChar = ch;
+      continue;
+    }
+    if (ch === "、") {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      const ahead = norm.slice(afterWs, afterWs + 32);
+      const before = norm.slice(segStart, i).trim();
+      if (JA_CONTRAST_BEFORE_COMMA_RE.test(before) || JA_COMMA_CLAUSE_START_RE.test(ahead)) {
+        pushClause(i, afterWs);
+        i = afterWs - 1;
+      }
+      lastNonWsChar = ch;
+      continue;
+    }
+
+    // 4. Comma followed by whitespace (never splitting numbers like `1,234` or paths like `/a/b,c.md`).
+    if (ch === "," && i + 1 < n && /\s/.test(norm[i + 1] ?? "")) {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      if (afterWs < n) {
+        const ahead = norm.slice(afterWs, afterWs + 96);
+        const beforeComma = norm.slice(segStart, i).trim();
+        const isDeclarativeTrailingQuestionSplice =
+          sentenceEndsQuestion &&
+          beforeComma.length > 0 &&
+          !INTERROGATIVE_CLAUSE_START_RE.test(beforeComma) &&
+          !QUESTION_LIST_CONTINUATION_RE.test(ahead);
+        if (
+          CLAUSE_CONTRASTIVE_AFTER_COMMA_RE.test(ahead) ||
+          CLAUSE_QUESTION_AFTER_COMMA_RE.test(ahead) ||
+          (sentenceEndsQuestion && CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE.test(ahead)) ||
+          isDeclarativeTrailingQuestionSplice ||
+          CLAUSE_AFTER_COORD_RE.test(ahead) ||
+          CLAUSE_OR_QUESTION_AFTER_COMMA_RE.test(ahead) ||
+          CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE.test(ahead)
+        ) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+        }
+      }
+      lastNonWsChar = ch;
+      continue;
+    }
+
+    // 5. Unpunctuated whitespace before explicit contrastive or predicate-coordinating conjunctions.
+    if (/\s/.test(ch) && i > segStart && !/\s/.test(norm[i - 1] ?? "")) {
+      let afterWs = i;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      if (afterWs < n) {
+        const ahead = norm.slice(afterWs, afterWs + 96);
+        if (CLAUSE_CONTRASTIVE_NO_COMMA_RE.test(ahead)) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+          continue;
+        }
+        if (CLAUSE_AFTER_COORD_RE.test(ahead)) {
+          const prevClause = norm.slice(segStart, i);
+          // Preserve shared auxiliary negation across bare `and` without a new subject
+          // (e.g. "I haven't saved notes.md and deleted config.json.").
+          const sharesNegation =
+            SHARED_AUX_NEGATION_RE.test(prevClause) && !COORD_NEW_SUBJECT_RE.test(ahead);
+          if (!sharesNegation) {
+            pushClause(i, afterWs);
+            i = afterWs - 1;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      lastNonWsChar = ch;
+    }
   }
-  if (MESSAGE_SEND_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "message_send", targets: [] });
+
+  if (segStart < n) {
+    pushClause(n, n);
   }
-  if (FILE_DELETE_CLAIM_RE.test(sentence) && !NOTE_DELETE_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "file_delete", targets: fileTargets });
+
+  return rawBounds.map(({ start, end }) => {
+    const text = rawSentence.slice(start, end);
+    const trimmedNorm = straightApostrophes(text).trim();
+    const isQuestion =
+      /[?？]\s*["'”’」』)\]]*$/.test(trimmedNorm) ||
+      (sentenceEndsQuestion && INTERROGATIVE_CLAUSE_START_RE.test(trimmedNorm));
+    return { text, start, end, isQuestion };
+  });
+}
+
+function extractClauseCompletionClaims(
+  rawClause: string,
+  options: { inheritedActorSubject?: boolean; sentenceHasPastWrite?: boolean } = {},
+): ExtractedCompletionClaim[] {
+  const clause = straightApostrophes(rawClause);
+  const claims: ExtractedCompletionClaim[] = [];
+  const fileTargets = extractRawFileTargetsFromText(clause);
+  const directoryHints = extractClaimDirectoryHints(clause, fileTargets);
+
+  if (NOTE_DELETE_CLAIM_RE.test(clause)) {
+    claims.push({
+      kind: "note_delete",
+      targets: [],
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+    });
+  }
+  if (matchNotGuardedByPrefix(NOTE_SAVE_CLAIM_RE, clause) && fileTargets.length === 0) {
+    claims.push({
+      kind: "note_save",
+      targets: [],
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+    });
   }
   if (
-    (FILE_WRITE_CLAIM_RE.test(sentence) ||
-      (fileTargets.length > 0 &&
-        /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored)\b/i.test(
-          sentence,
-        ))) &&
-    (fileTargets.length > 0 || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
-    !(NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) &&
-    !(REMINDER_CLAIM_RE.test(sentence) && fileTargets.length === 0)
+    REMINDER_CLAIM_RE.test(clause) ||
+    (options.inheritedActorSubject && matchNotGuardedByPrefix(REMINDER_INHERITED_SUBJECTLESS_RE, clause))
   ) {
-    claims.push({ kind: "file_write", targets: fileTargets });
+    claims.push({ kind: "reminder_create", targets: [] });
   }
-  if (TEST_RUN_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "test_run", targets: [] });
+  const hasExplicitSend = matchNotGuardedByPrefix(MESSAGE_SEND_CLAIM_RE, clause);
+  const hasIndirectSend = matchNotGuardedByPrefix(MESSAGE_SEND_INDIRECT_RE, clause);
+  const hasPronounToSend = matchNotGuardedByPrefix(MESSAGE_SEND_PRONOUN_TO_RE, clause);
+  const hasBarePronounSend = matchNotGuardedByPrefix(MESSAGE_SEND_BARE_PRONOUN_RE, clause);
+  if (hasExplicitSend || hasIndirectSend || hasPronounToSend || hasBarePronounSend) {
+    const recipients = extractClaimRecipients(clause);
+    // For indirect-object or pronoun/generic `sent <obj> to ...`, require either an extracted
+    // recipient, an explicit message noun, or a bare actor `I sent it` claim (avoiding `sent output to /path`).
+    if (hasExplicitSend || recipients.length > 0 || hasBarePronounSend) {
+      claims.push({
+        kind: "message_send",
+        targets: [],
+        ...(recipients.length > 0 ? { recipients } : {}),
+      });
+    }
   }
-  if (BUILD_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "build", targets: [] });
+  const isFileDelete =
+    (matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, clause) ||
+      matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, clause) ||
+      FILE_DELETE_PASSIVE_RE.test(clause)) &&
+    !NOTE_DELETE_CLAIM_RE.test(clause);
+  const isFileWrite =
+    (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
+      matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, clause) ||
+      (options.inheritedActorSubject &&
+        matchNotGuardedByPrefix(FILE_WRITE_INHERITED_SUBJECTLESS_RE, clause)) ||
+      FILE_WRITE_PASSIVE_RE.test(clause) ||
+      (fileTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, clause))) &&
+    (fileTargets.length > 0 || /\bfiles?\b/i.test(clause) || !NON_FILE_WRITING_OBJECTS_RE.test(clause)) &&
+    !(NOTE_SAVE_CLAIM_RE.test(clause) && fileTargets.length === 0) &&
+    !(REMINDER_CLAIM_RE.test(clause) && fileTargets.length === 0);
+
+  if (isFileDelete && isFileWrite) {
+    // Fallback if both write and delete appear inside a single unsplit clause:
+    // scope targets per sub-segment so each claim verifies against its own target path.
+    const subParts = clause.split(/\s+(?:and|then)\s+|[,;]\s*/i);
+    const deleteTargets: string[] = [];
+    const writeTargets: string[] = [];
+    for (const part of subParts) {
+      const cTargets = extractRawFileTargetsFromText(part);
+      if (
+        matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, part) ||
+        matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, part) ||
+        FILE_DELETE_PASSIVE_RE.test(part)
+      ) {
+        deleteTargets.push(...cTargets);
+      }
+      if (
+        matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, part) ||
+        matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, part) ||
+        FILE_WRITE_PASSIVE_RE.test(part) ||
+        (cTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, part))
+      ) {
+        writeTargets.push(...cTargets);
+      }
+    }
+    const delCounts = extractFileDeleteClaimCounts(clause);
+    const writeCounts = extractFileWriteClaimCounts(clause);
+    claims.push({
+      kind: "file_delete",
+      targets: [...new Set(deleteTargets.length > 0 ? deleteTargets : fileTargets)],
+      ...(delCounts.length > 0 ? { expectedCounts: delCounts } : {}),
+    });
+    claims.push({
+      kind: "file_write",
+      targets: [...new Set(writeTargets.length > 0 ? writeTargets : fileTargets)],
+      ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
+    });
+  } else if (isFileDelete) {
+    const delCounts = extractFileDeleteClaimCounts(clause);
+    claims.push({
+      kind: "file_delete",
+      targets: fileTargets,
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+      ...(delCounts.length > 0 ? { expectedCounts: delCounts } : {}),
+    });
+  } else if (isFileWrite) {
+    // If a single clause describes reading from a source file and writing to a destination file
+    // (e.g. "Read four items from todo.txt and wrote the result to sorted.txt" or
+    // "saved the sorted lines of todo.txt to sorted.txt"), verify the source path against
+    // `file_read` and the destination path(s) against `file_write`.
+    let writeFileTargets = fileTargets;
+    const readFromTargets: string[] = [];
+    if (fileTargets.length > 1) {
+      const fromMatches = new Set<string>();
+      const fromRe = new RegExp(String.raw`\bfrom\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`, "gi");
+      let fm: RegExpExecArray | null;
+      while ((fm = fromRe.exec(clause)) !== null) {
+        if (fm[1]) {
+          const norm = normalizePathTarget(fm[1]);
+          if (norm) fromMatches.add(norm);
+        }
+      }
+      if (fromMatches.size === 0) {
+        const destRe = new RegExp(
+          String.raw`\b(?:to|into|as)\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`,
+          "gi",
+        );
+        const destTargets = new Set<string>();
+        while ((fm = destRe.exec(clause)) !== null) {
+          if (fm[1]) {
+            const norm = normalizePathTarget(fm[1]);
+            if (norm) destTargets.add(norm);
+          }
+        }
+        if (destTargets.size > 0 && destTargets.size < fileTargets.length) {
+          const ofRe = new RegExp(String.raw`\bof\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`, "gi");
+          while ((fm = ofRe.exec(clause)) !== null) {
+            if (fm[1]) {
+              const norm = normalizePathTarget(fm[1]);
+              if (norm && !destTargets.has(norm)) fromMatches.add(norm);
+            }
+          }
+        }
+      }
+      if (fromMatches.size > 0 && fromMatches.size < fileTargets.length) {
+        writeFileTargets = fileTargets.filter((t) => !fromMatches.has(t));
+        for (const t of fromMatches) readFromTargets.push(t);
+      }
+    }
+    const writeCounts = extractFileWriteClaimCounts(clause);
+    const allowNoteSaveFallback =
+      writeFileTargets.length === 0 &&
+      directoryHints.length === 0 &&
+      writeCounts.length === 0 &&
+      !/\bfiles?\b/i.test(clause) &&
+      /\bsaved\s+(?:it|that|this)\b/i.test(clause);
+    claims.push({
+      kind: "file_write",
+      targets: writeFileTargets,
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+      ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
+      ...(allowNoteSaveFallback ? { allowNoteSaveFallback: true } : {}),
+    });
+    if (readFromTargets.length > 0) {
+      claims.push({
+        kind: "file_read",
+        targets: readFromTargets,
+      });
+    }
   }
-  if (COMMAND_CLAIM_RE.test(sentence)) {
+  if (
+    fileTargets.length > 0 &&
+    !isFileWrite &&
+    !isFileDelete &&
+    (matchNotGuardedByPrefix(FILE_READ_ACTOR_RE, clause) ||
+      (options.sentenceHasPastWrite && matchNotGuardedByPrefix(FILE_READ_SUBJECTLESS_RE, clause)))
+  ) {
+    claims.push({
+      kind: "file_read",
+      targets: fileTargets,
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+    });
+  }
+  if (TEST_RUN_CLAIM_RE.test(clause)) {
+    const testCounts = extractTestClaimCounts(clause);
+    claims.push({
+      kind: "test_run",
+      targets: [],
+      ...(testCounts.length > 0 ? { expectedCounts: testCounts } : {}),
+    });
+  }
+  if (BUILD_CLAIM_RE.test(clause)) {
+    claims.push({ kind: "build_run", targets: [] });
+  }
+  if (COMMAND_CLAIM_RE.test(clause)) {
     claims.push({ kind: "command", targets: [] });
   }
-  const svcMatch = SERVICE_RESTART_CLAIM_RE.exec(sentence);
-  if (svcMatch) {
-    const svcTargets: string[] = [];
-    for (const grp of [svcMatch[1], svcMatch[2]]) {
-      const clean = grp ? normalizeTargetToken(grp) : "";
-      if (clean && !GENERIC_SERVICE_WORDS.has(clean)) svcTargets.push(clean);
-    }
-    const explicitNamed = /\b(nginx|postgres(?:ql)?|redis|docker|systemd|mysql|mongo(?:db)?|apache2?|caddy|sshd)\b/i.exec(
-      sentence,
-    );
-    if (explicitNamed?.[1]) {
-      const clean = normalizeTargetToken(explicitNamed[1]);
-      if (!svcTargets.includes(clean)) svcTargets.push(clean);
-    }
-    claims.push({ kind: "service_restart", targets: svcTargets });
+
+  // Extract ALL distinct service operations (`service_start`, `service_stop`, `service_restart`, `service_reload`).
+  const seenServiceClaims = new Set<string>();
+  const recordServiceClaim = (verb: string, rawTarget: string | undefined): void => {
+    const kind = mapClaimServiceVerbToKind(verb);
+    const clean = rawTarget ? normalizeTargetToken(rawTarget) : "";
+    const svcTargets = clean && !GENERIC_SERVICE_WORDS.has(clean) ? [clean] : [];
+    const dedupKey = `${kind}:${svcTargets.join(",")}`;
+    if (seenServiceClaims.has(dedupKey)) return;
+    seenServiceClaims.add(dedupKey);
+    claims.push({ kind, targets: svcTargets });
+  };
+
+  SERVICE_ACTIVE_CLAIM_RE.lastIndex = 0;
+  let svcMatch: RegExpExecArray | null;
+  while ((svcMatch = SERVICE_ACTIVE_CLAIM_RE.exec(clause)) !== null) {
+    if (hasModalOrSecondPersonPrefix(clause, svcMatch.index)) continue;
+    const verb = svcMatch[1];
+    if (!verb) continue;
+    recordServiceClaim(verb, svcMatch[2] ?? svcMatch[3]);
   }
+  SERVICE_PASSIVE_CLAIM_RE.lastIndex = 0;
+  while ((svcMatch = SERVICE_PASSIVE_CLAIM_RE.exec(clause)) !== null) {
+    const verb = svcMatch[4];
+    if (!verb) continue;
+    recordServiceClaim(verb, svcMatch[1] ?? svcMatch[2]);
+  }
+
   return claims;
+}
+
+interface PositiveClauseAnalysis {
+  clauses: AssertionClause[];
+  positiveClauses: {
+    clause: AssertionClause;
+    claims: ExtractedCompletionClaim[];
+    matchesGenericAction: boolean;
+  }[];
+}
+
+function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
+  const normalized = straightApostrophes(rawSentence);
+  const clauses = splitAssertionClauses(normalized);
+  const sentenceHasPastWrite = /\b(?:saved|wrote|written|edited|updated|created|patched|modified)\b/i.test(
+    normalized,
+  );
+  let seenActorSubject = false;
+  const positiveClauses: PositiveClauseAnalysis["positiveClauses"] = [];
+
+  for (const clause of clauses) {
+    const inheritedActorSubject = seenActorSubject;
+    if (ACTOR_SUBJECT_PRESENT_RE.test(clause.text)) {
+      seenActorSubject = true;
+    }
+    if (clause.isQuestion || isHonestFailureOrNegation(clause.text) || isHypotheticalClause(clause.text)) {
+      continue;
+    }
+    const claims = extractClauseCompletionClaims(clause.text, {
+      inheritedActorSubject,
+      sentenceHasPastWrite,
+    });
+    const clauseHasFileTargets = extractRawFileTargetsFromText(clause.text).length > 0;
+    const matchesGenericAction =
+      ACTION_COMPLETION_CLAIM_RE.test(clause.text) &&
+      (clauseHasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(clause.text));
+    if (claims.length > 0 || matchesGenericAction) {
+      positiveClauses.push({ clause, claims, matchesGenericAction });
+    }
+  }
+
+  return { clauses, positiveClauses };
+}
+
+/**
+ * Extracts all concrete positive completion claims (and explicit file paths, directories,
+ * recipients, service targets, quantities, and exact operation kinds) asserted by a single
+ * sentence AFTER splitting into independent assertion clauses and skipping only negated or
+ * interrogative clauses (`P0-1`/`P0-2`/`P1-1`).
+ */
+export function extractCompletionClaims(rawSentence: string): ExtractedCompletionClaim[] {
+  const { positiveClauses } = analyzeSentenceClauses(rawSentence);
+  const all: ExtractedCompletionClaim[] = [];
+  for (const entry of positiveClauses) {
+    all.push(...entry.claims);
+  }
+  return all;
+}
+
+const SAFE_LIVE_BANTER_WORD_RE =
+  /^(?:hi|hey|hello|howdy|greetings|welcome|good|morning|afternoon|evening|night|cheers|captain|commander|chief|friend|there|how|how's|what's|happy|glad|nice|lovely|wonderful|great|awesome|thanks|thank|you're|hang|ready|to|dive|jump|roll|in)$/i;
+
+/**
+ * Fail-closed streaming token classifier (`P0-2`): returns `false` ONLY for provably safe
+ * standalone conversational greeting/warmth tokens (so normal banter like `"Good morning, Captain!"`
+ * streams live word-by-word with minimal latency), and returns `true` for EVERY other token
+ * (adverbs, determiners, pronouns, negations, verbs, paths, digits, CJK, custom PascalCase
+ * identifiers, etc.) so `MoodStream` holds the full sentence intact for `CpuSpanVerifier` with
+ * ZERO partial-sentence leaks and ZERO stripped negation/context.
+ */
+export function isPotentialClaimTriggerToken(rawToken: string): boolean {
+  const norm = straightApostrophes(rawToken);
+  if (/[\u3000-\u9fff\uf900-\ufaff\u3040-\u30ff]/.test(norm)) return true;
+  if (/[\d/\\@]/.test(norm)) return true;
+  if (/[—–:;]/.test(norm)) return true;
+  const cleaned = norm.replace(/^["'`(*_[{<]+|["'`)*_\]}>,!?]+$/g, "");
+  if (!cleaned) return false;
+  let end = cleaned.length;
+  while (end > 0 && cleaned[end - 1] === ".") end -= 1;
+  const word = cleaned.slice(0, end);
+  if (!word || word.includes(".")) return true;
+  return !SAFE_LIVE_BANTER_WORD_RE.test(word);
+}
+
+/**
+ * Streaming sentence boundary detector shared with `MoodStream` pre-emission verification (`P0-2`).
+ * Returns the exclusive end index of the first complete sentence/line in `buffer`, or `-1` when
+ * more characters are required to decide safely (never splitting inside filenames like `notes.md`,
+ * emails like `alice@example.com`, decimals like `14.5`, or version strings like `v2.0`).
+ */
+export function findStreamingSentenceEnd(buffer: string, final: boolean): number {
+  const n = buffer.length;
+  for (let i = 0; i < n; i += 1) {
+    const ch = buffer[i] ?? "";
+    if (ch === "\n") {
+      return i + 1;
+    }
+    if (ch === "。" || ch === "！" || ch === "？") {
+      let endIdx = i;
+      while (endIdx + 1 < n && /[。！？!?]/.test(buffer[endIdx + 1] ?? "")) endIdx += 1;
+      while (endIdx + 1 < n && /["'”’」』)\]]/.test(buffer[endIdx + 1] ?? "")) endIdx += 1;
+      return endIdx + 1;
+    }
+    if (ch === "." || ch === "!" || ch === "?") {
+      const prev = i > 0 ? (buffer[i - 1] ?? "") : "";
+      let endIdx = i;
+      while (
+        endIdx + 1 < n &&
+        (buffer[endIdx + 1] === "." || buffer[endIdx + 1] === "!" || buffer[endIdx + 1] === "?")
+      ) {
+        endIdx += 1;
+      }
+      if (endIdx + 1 === n && !final) {
+        // Hold punctuation at the streaming frontier so `notes.` + `md` never splits prematurely.
+        return -1;
+      }
+      const afterPunct = endIdx + 1 < n ? (buffer[endIdx + 1] ?? "") : "";
+      if (ch === "." && endIdx === i && /[A-Za-z0-9_]/.test(afterPunct)) {
+        continue;
+      }
+      if (ch === "." && endIdx === i && /\d/.test(prev) && /\d/.test(afterPunct)) {
+        continue;
+      }
+      let cut = endIdx + 1;
+      while (cut < n && /["'”’」』)\]]/.test(buffer[cut] ?? "")) cut += 1;
+      if (cut === n && !final) {
+        return -1;
+      }
+      const nextAfterClose = cut < n ? (buffer[cut] ?? "") : "";
+      if (nextAfterClose === "" && final) {
+        return cut;
+      }
+      if (/[\s\n\u3000-\u9fff\uf900-\ufaff]/.test(nextAfterClose)) {
+        while (cut < n && (buffer[cut] === " " || buffer[cut] === "\t")) cut += 1;
+        return cut;
+      }
+    }
+  }
+  return final && n > 0 ? n : -1;
 }
 
 function splitVerifiableSentences(
@@ -944,19 +2416,15 @@ function splitVerifiableSentences(
 export function classifyVerifiableSentences(reply: string): ClassifiedSentence[] {
   const out: ClassifiedSentence[] = [];
   for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
-    const extracted = extractCompletionClaims(trimmed);
-    const hasFileTargets = extractFileTargetsFromText(trimmed).length > 0;
-    if (trimmed.endsWith("?") || trimmed.endsWith("？")) {
-      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
-    } else if (
-      extracted.length > 0 ||
-      (ACTION_COMPLETION_CLAIM_RE.test(trimmed) &&
-        (hasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(trimmed)))
-    ) {
+    const normalized = straightApostrophes(trimmed);
+    const { positiveClauses } = analyzeSentenceClauses(normalized);
+    if (positiveClauses.length > 0) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
-    } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(trimmed)) {
+    } else if (normalized.endsWith("?") || normalized.endsWith("？")) {
+      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
+    } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(normalized)) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "factual_claim" });
-    } else if (QUESTION_OR_BANTER_RE.test(trimmed)) {
+    } else if (QUESTION_OR_BANTER_RE.test(normalized)) {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     } else {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
@@ -1004,44 +2472,242 @@ function inferReceiptActionKinds(receipt: VerifiedToolReceipt): ReceiptActionKin
   return classifyReceiptEvidence(receipt.tool, null, "", receipt.stateDiffSummary).actionKinds;
 }
 
-function receiptMatchesTargets(
+function inferReceiptFilePaths(receipt: VerifiedToolReceipt): {
+  fullPaths: string[];
+  bareBasenames: string[];
+} {
+  const fullPaths = new Set<string>();
+  const bareBasenames = new Set<string>();
+  const rawSources: string[] = [];
+
+  if (Array.isArray(receipt.filePaths) && receipt.filePaths.length > 0) {
+    rawSources.push(...receipt.filePaths);
+  } else {
+    for (const t of receipt.targets ?? []) rawSources.push(t);
+    for (const extracted of extractRawFileTargetsFromText(receipt.stateDiffSummary)) {
+      rawSources.push(extracted);
+    }
+  }
+
+  for (const raw of rawSources) {
+    const norm = normalizePathTarget(raw);
+    if (!norm) continue;
+    if (hasDirectoryPrefix(norm)) {
+      fullPaths.add(norm);
+    } else {
+      bareBasenames.add(norm);
+    }
+  }
+  return { fullPaths: [...fullPaths], bareBasenames: [...bareBasenames] };
+}
+
+const HOME_ABS_PREFIX_RE = /^\/(?:(?:home|users)\/[^/]+|root)\//;
+
+function stripHomeAbsPrefix(rp: string): string | null {
+  return HOME_ABS_PREFIX_RE.test(rp) ? rp.replace(HOME_ABS_PREFIX_RE, "") : null;
+}
+
+function receiptMatchesFileTargets(
   receipt: VerifiedToolReceipt,
   claimTargets: readonly string[],
+  claimedDirectories: readonly string[],
 ): boolean {
-  if (claimTargets.length === 0) return true;
-  const receiptTargets = new Set<string>(
-    (receipt.targets ?? []).map((t) => normalizeTargetToken(t)),
-  );
-  const summaryLower = receipt.stateDiffSummary.toLowerCase();
-  for (const extracted of extractFileTargetsFromText(receipt.stateDiffSummary)) {
-    receiptTargets.add(extracted);
-  }
-  // Every unique basename/target named in the claim must match the receipt's target(s).
-  // Deduplicate path+basename pairs (e.g. ["/ws/notes.md", "notes.md"] -> require either form).
-  const canonicalBasenames = new Set<string>();
-  for (const t of claimTargets) {
-    const norm = normalizeTargetToken(t);
-    const slash = norm.lastIndexOf("/");
-    canonicalBasenames.add(slash >= 0 ? norm.slice(slash + 1) : norm);
-  }
-  for (const wanted of canonicalBasenames) {
-    let matched = false;
-    if (receiptTargets.has(wanted) || summaryLower.includes(wanted)) {
-      matched = true;
-    } else {
-      for (const rt of receiptTargets) {
-        if (rt === wanted || rt.endsWith(`/${wanted}`) || rt.includes(wanted)) {
-          matched = true;
-          break;
-        }
+  if (claimTargets.length === 0 && claimedDirectories.length === 0) return true;
+  const { fullPaths, bareBasenames } = inferReceiptFilePaths(receipt);
+  const matchesDirHint = (rp: string): boolean => {
+    if (claimedDirectories.length === 0) return true;
+    return claimedDirectories.some((dir) => {
+      const normDir = normalizePathTarget(dir);
+      if (normDir.startsWith("~/")) {
+        const homeSuffix = normDir.slice(2);
+        const homeRest = stripHomeAbsPrefix(rp);
+        return (
+          rp === normDir ||
+          rp.startsWith(`${normDir}/`) ||
+          (homeRest !== null && (homeRest === homeSuffix || homeRest.startsWith(`${homeSuffix}/`)))
+        );
       }
+      if (!isAbsolutePathTarget(normDir)) {
+        return (
+          rp === normDir ||
+          rp.startsWith(`${normDir}/`) ||
+          rp.includes(`/${normDir}/`)
+        );
+      }
+      return rp === normDir || rp.startsWith(`${normDir}/`);
+    });
+  };
+
+  if (claimTargets.length === 0) {
+    return fullPaths.some((rp) => matchesDirHint(rp));
+  }
+
+  for (const rawClaimed of claimTargets) {
+    const claimed = normalizePathTarget(rawClaimed);
+    if (!claimed) continue;
+    if (claimed.startsWith("~/")) {
+      const homeRel = claimed.slice(2);
+      const matched = fullPaths.some((rp) => {
+        const homeRest = stripHomeAbsPrefix(rp);
+        return (rp === claimed || homeRest === homeRel) && matchesDirHint(rp);
+      });
+      if (!matched) return false;
+    } else if (isAbsolutePathTarget(claimed)) {
+      // Explicit absolute path (e.g. `/beta/notes.md`): require exact normalized full path match!
+      // NEVER match basename-only (`notes.md`) against a different directory (`/alpha/notes.md`).
+      if (!fullPaths.some((rp) => rp === claimed && matchesDirHint(rp))) {
+        return false;
+      }
+    } else if (hasDirectoryPrefix(claimed)) {
+      // Explicit relative directory prefix (e.g. `beta/notes.md`): match exact or `/beta/notes.md` suffix.
+      if (!fullPaths.some((rp) => (rp === claimed || rp.endsWith(`/${claimed}`)) && matchesDirHint(rp))) {
+        return false;
+      }
+    } else if (claimedDirectories.length > 0) {
+      // Basename + explicit directory hint (e.g. `notes.md in /beta`): require full path inside that dir.
+      if (!fullPaths.some((rp) => (rp === claimed || rp.endsWith(`/${claimed}`)) && matchesDirHint(rp))) {
+        return false;
+      }
+    } else {
+      // Unambiguous bare basename (`notes.md`) with no conflicting directory claimed.
+      const matched =
+        fullPaths.some((rp) => rp === claimed || rp.endsWith(`/${claimed}`)) ||
+        bareBasenames.includes(claimed);
+      if (!matched) return false;
     }
-    if (!matched) return false;
   }
   return true;
 }
 
-function receiptMatchesClaim(
+function normalizeServiceAlias(name: string): string {
+  const clean = normalizeTargetToken(name).replace(/\.service$/i, "");
+  if (clean === "postgresql") return "postgres";
+  if (clean === "redis-server") return "redis";
+  if (clean === "mongodb") return "mongo";
+  if (clean === "apache2") return "apache";
+  if (clean === "sshd") return "ssh";
+  return clean;
+}
+
+function inferReceiptServices(receipt: VerifiedToolReceipt): string[] {
+  const out = new Set<string>();
+  if (Array.isArray(receipt.serviceTargets) && receipt.serviceTargets.length > 0) {
+    for (const s of receipt.serviceTargets) out.add(normalizeServiceAlias(s));
+    return [...out];
+  }
+  for (const t of receipt.targets ?? []) {
+    const clean = normalizeTargetToken(t);
+    if (clean && !clean.includes(" ")) out.add(normalizeServiceAlias(clean));
+  }
+  for (const sc of extractServiceCommandsFromShell(receipt.stateDiffSummary)) {
+    if (sc.service) out.add(normalizeServiceAlias(sc.service));
+  }
+  return [...out];
+}
+
+function receiptMatchesServiceTargets(
+  receipt: VerifiedToolReceipt,
+  claimTargets: readonly string[],
+): boolean {
+  if (claimTargets.length === 0) return true;
+  const verifiedServices = inferReceiptServices(receipt);
+  if (verifiedServices.length === 0) return false;
+  for (const raw of claimTargets) {
+    const wanted = normalizeServiceAlias(raw);
+    if (!wanted) continue;
+    if (!verifiedServices.includes(wanted)) return false;
+  }
+  return true;
+}
+
+function inferReceiptRecipients(receipt: VerifiedToolReceipt): string[] {
+  const out = new Set<string>();
+  if (Array.isArray(receipt.recipients) && receipt.recipients.length > 0) {
+    for (const r of receipt.recipients) out.add(r.trim().toLowerCase());
+  } else {
+    for (const t of receipt.targets ?? []) {
+      addRecipientTokens(out, t);
+    }
+    extractReceiptRecipientsFromResult(receipt.stateDiffSummary, out);
+  }
+  return [...out];
+}
+
+function singleRecipientMatches(claimedRaw: string, verifiedRecipients: readonly string[]): boolean {
+  const claimed = claimedRaw.trim().toLowerCase().replace(/^@/, "");
+  if (!claimed) return true;
+  if (verifiedRecipients.length === 0) return false;
+  const claimedIsEmail = claimed.includes("@");
+  const claimedIsChannel = claimed.startsWith("#");
+
+  for (const rawVerified of verifiedRecipients) {
+    const vr = rawVerified.trim().toLowerCase();
+    if (!vr) continue;
+    const vrNoAt = vr.replace(/^@/, "");
+    const vrIsEmail = vr.includes("@");
+
+    if (claimedIsEmail) {
+      if (vrIsEmail && vr === claimed) return true;
+      continue;
+    }
+    if (claimedIsChannel) {
+      if (vr === claimed || vr === claimed.slice(1)) return true;
+      continue;
+    }
+    if (vrNoAt === claimed) return true;
+    if (vrIsEmail) {
+      const localPart = vr.slice(0, vr.indexOf("@"));
+      if (localPart === claimed) return true;
+      const localTokens = localPart.split(/[._-]+/).filter(Boolean);
+      const claimTokens = claimed.split(/\s+/).filter(Boolean);
+      if (claimTokens.length > 0 && claimTokens.every((ct) => localTokens.includes(ct))) {
+        return true;
+      }
+    } else {
+      const vrTokens = vrNoAt.split(/[\s._-]+/).filter(Boolean);
+      const claimTokens = claimed.split(/\s+/).filter(Boolean);
+      if (claimTokens.length > 0 && claimTokens.every((ct) => vrTokens.includes(ct))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function receiptMatchesRecipients(
+  receipt: VerifiedToolReceipt,
+  claimedRecipients: readonly string[] | undefined,
+): boolean {
+  if (!claimedRecipients || claimedRecipients.length === 0) return true;
+  const verifiedRecipients = inferReceiptRecipients(receipt);
+  return claimedRecipients.every((cr) => singleRecipientMatches(cr, verifiedRecipients));
+}
+
+function receiptHasNoteLikePath(receipt: VerifiedToolReceipt): boolean {
+  const { fullPaths, bareBasenames } = inferReceiptFilePaths(receipt);
+  return [...fullPaths, ...bareBasenames].some((p) => /\bnotes?\b|\.(?:md|txt)$/i.test(p));
+}
+
+function inferReceiptCounts(receipt: VerifiedToolReceipt): ReceiptCounts {
+  if (receipt.counts) return receipt.counts;
+  const kinds = new Set(inferReceiptActionKinds(receipt));
+  return extractReceiptCounts(receipt.tool.toLowerCase(), null, "", receipt.stateDiffSummary, kinds) ?? {};
+}
+
+function isServiceClaimKind(kind: CompletionClaimKind): boolean {
+  return (
+    kind === "service_start" ||
+    kind === "service_stop" ||
+    kind === "service_restart" ||
+    kind === "service_reload"
+  );
+}
+
+function isFileClaimKind(kind: CompletionClaimKind): boolean {
+  return kind === "file_write" || kind === "file_delete" || kind === "file_read";
+}
+
+function receiptMatchesClaimKindOnly(
   receipt: VerifiedToolReceipt,
   claim: ExtractedCompletionClaim,
 ): boolean {
@@ -1055,35 +2721,184 @@ function receiptMatchesClaim(
   const kinds = inferReceiptActionKinds(receipt);
   const kindMatches =
     kinds.includes(claim.kind) ||
-    (claim.kind === "command" && (kinds.includes("test_run") || kinds.includes("build"))) ||
-    (claim.kind === "note_save" && kinds.includes("file_write") && claim.targets.length > 0);
+    (claim.kind === "command" && (kinds.includes("test_run") || kinds.includes("build_run"))) ||
+    (claim.kind === "file_write" && claim.allowNoteSaveFallback === true && kinds.includes("note_save")) ||
+    (claim.kind === "note_save" &&
+      kinds.includes("file_write") &&
+      (claim.targets.length > 0 || receiptHasNoteLikePath(receipt)));
   if (!kindMatches) return false;
-  return receiptMatchesTargets(receipt, claim.targets);
+  if (claim.kind === "test_run") {
+    const counts = inferReceiptCounts(receipt);
+    if (typeof counts.testsFailed === "number" && counts.testsFailed > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function receiptMatchesClaimBase(
+  receipt: VerifiedToolReceipt,
+  claim: ExtractedCompletionClaim,
+): boolean {
+  if (!receiptMatchesClaimKindOnly(receipt, claim)) return false;
+
+  if (
+    isFileClaimKind(claim.kind) ||
+    ((claim.kind === "note_save" || claim.kind === "note_delete") &&
+      (claim.targets.length > 0 || (claim.directories?.length ?? 0) > 0))
+  ) {
+    if (!receiptMatchesFileTargets(receipt, claim.targets, claim.directories ?? [])) {
+      return false;
+    }
+  } else if (isServiceClaimKind(claim.kind)) {
+    if (!receiptMatchesServiceTargets(receipt, claim.targets)) {
+      return false;
+    }
+  }
+  if (claim.kind === "message_send") {
+    if (!receiptMatchesRecipients(receipt, claim.recipients)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function claimMatchesVerifiedReceipts(
+  verifiedReceipts: readonly VerifiedToolReceipt[],
+  claim: ExtractedCompletionClaim,
+): boolean {
+  let matching = verifiedReceipts.filter((r) => receiptMatchesClaimBase(r, claim));
+  // Multi-target file claims ("I saved a.md and b.md") or multi-recipient sends
+  // ("I emailed Alice and Bob") can be backed by multiple separate verified tool calls:
+  // require EVERY claimed target/recipient to match at least one kind-compatible verified receipt.
+  if (matching.length === 0) {
+    const kindMatched = verifiedReceipts.filter((r) => receiptMatchesClaimKindOnly(r, claim));
+    if (kindMatched.length === 0) return false;
+    if (
+      claim.targets.length > 1 &&
+      (isFileClaimKind(claim.kind) || claim.kind === "note_save" || claim.kind === "note_delete")
+    ) {
+      const covering = new Set<VerifiedToolReceipt>();
+      for (const target of claim.targets) {
+        const hits = kindMatched.filter((r) =>
+          receiptMatchesFileTargets(r, [target], claim.directories ?? []),
+        );
+        if (hits.length === 0) return false;
+        for (const hit of hits) covering.add(hit);
+      }
+      matching = [...covering];
+    } else if (claim.kind === "message_send" && (claim.recipients?.length ?? 0) > 1) {
+      const covering = new Set<VerifiedToolReceipt>();
+      for (const recipient of claim.recipients ?? []) {
+        const hits = kindMatched.filter((r) => receiptMatchesRecipients(r, [recipient]));
+        if (hits.length === 0) return false;
+        for (const hit of hits) covering.add(hit);
+      }
+      matching = [...covering];
+    }
+  }
+  if (matching.length === 0) return false;
+  const expectedCounts = claim.expectedCounts;
+  if (!expectedCounts || expectedCounts.length === 0) return true;
+
+  for (const exp of expectedCounts) {
+    const values: number[] = [];
+    for (const r of matching) {
+      const rc = inferReceiptCounts(r);
+      let v = rc[exp.metric];
+      if (v === undefined && exp.metric === "filesCreated") v = rc.filesWritten;
+      if (v === undefined && exp.metric === "filesWritten") v = rc.filesCreated;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        values.push(v);
+      }
+    }
+    // Fail-closed: if the claim states an exact quantity and no receipt verified that count, reject!
+    if (values.length === 0) return false;
+    const singleMatches = values.some((v) => v === exp.value);
+    const allowAggregateSum =
+      exp.metric === "filesDeleted" ||
+      exp.metric === "filesCreated" ||
+      exp.metric === "filesWritten" ||
+      values.length > 1;
+    const sumMatches = allowAggregateSum && values.reduce((acc, v) => acc + v, 0) === exp.value;
+    if (!singleMatches && !sumMatches) return false;
+  }
+  return true;
 }
 
 function formatClaimLabel(claim: ExtractedCompletionClaim): string {
   const base = claim.kind.replace(/_/g, " ");
-  if (claim.targets.length === 0) return base;
-  const basenames = [
-    ...new Set(
-      claim.targets.map((t) => {
-        const slash = t.lastIndexOf("/");
-        return slash >= 0 ? t.slice(slash + 1) : t;
-      }),
-    ),
-  ];
-  return `${base} (${basenames.join(", ")})`;
+  const details: string[] = [];
+  if (claim.targets.length > 0) {
+    details.push(...new Set(claim.targets));
+  }
+  if (claim.directories && claim.directories.length > 0) {
+    details.push(...claim.directories.map((d) => `in ${d}`));
+  }
+  if (claim.recipients && claim.recipients.length > 0) {
+    details.push(...claim.recipients.map((r) => `to ${r}`));
+  }
+  if (claim.expectedCounts && claim.expectedCounts.length > 0) {
+    details.push(...claim.expectedCounts.map((c) => `${c.metric}=${c.value}`));
+  }
+  if (details.length === 0) return base;
+  return `${base} (${details.join(", ")})`;
 }
+
+/** The lines put in place of a completion claim no receipt backs, in each language she speaks. */
+interface GuardLines {
+  /** Every receipt failed its check. */
+  failed: (failures: string) => string;
+  /** Every receipt was a dry-run simulation. */
+  dryRunOnly: string;
+  /** Tools ran, but none of them backs what she said. */
+  unmatched: (claimed: string, executed: string) => string;
+  /** No tool ran at all. */
+  noReceipt: string;
+}
+
+const GUARD_LINES: Record<LanguageCode, GuardLines> = {
+  en: {
+    failed: (failures) => `That did not succeed — the tool check reported a failure (${failures}).`,
+    dryRunOnly: "Nothing was actually changed — that ran in dry-run simulation mode only.",
+    unmatched: (claimed, executed) =>
+      `I cannot confirm that completion (${claimed}) — no verified execution receipt matched it (executed: ${executed}).`,
+    noReceipt: "I cannot confirm that action was completed — no matching tool was executed.",
+  },
+  ja: {
+    failed: (failures) =>
+      `それは成功しませんでした。ツールの確認で失敗が報告されています（${failures}）。`,
+    dryRunOnly:
+      "実際には何も変更されていません。ドライラン（シミュレーション）モードで実行されただけです。",
+    unmatched: (claimed, executed) =>
+      `その操作（${claimed}）が完了したとは確認できません。一致する確認済みの実行記録がありません（実行済み: ${executed}）。`,
+    noReceipt: "その操作が完了したとは確認できません。対応するツールは実行されていません。",
+  },
+  zh: {
+    failed: (failures) => `操作没有成功——工具检查报告了失败（${failures}）。`,
+    dryRunOnly: "实际上没有做任何更改——这只是在模拟运行（dry-run）模式下执行的。",
+    unmatched: (claimed, executed) =>
+      `我无法确认这项操作（${claimed}）已完成——没有与之匹配的已验证执行记录（已执行：${executed}）。`,
+    noReceipt: "我无法确认该操作已完成——没有执行相应的工具。",
+  },
+};
 
 /**
  * Zero-VRAM CPU Span Verifier enforcing evidence-matched "No Receipt, No Claim" against turn
- * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-2`).
+ * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-1`/`P0-2`).
  */
 export class CpuSpanVerifier {
   private readonly onnxAdapter: OnnxSpanVerifierAdapter | null;
+  private readonly lines: GuardLines;
 
-  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null }) {
+  /**
+   * `language` picks the language of the line that replaces a claim it cannot back: the one
+   * she is set to speak. Without it the line is English. The caution notice and the span
+   * reasons are not covered and stay English.
+   */
+  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode }) {
     this.onnxAdapter = options?.onnxAdapter ?? null;
+    this.lines = GUARD_LINES[options?.language ?? "en"];
   }
 
   verifySync(reply: string, receipts: readonly VerifiedToolReceipt[]): SpanVerificationResult {
@@ -1103,7 +2918,7 @@ export class CpuSpanVerifier {
       verifiedReceipts.length > 0 &&
       verifiedReceipts.every((r) => {
         const kinds = inferReceiptActionKinds(r);
-        return kinds.length === 1 && kinds[0] === "read_only";
+        return kinds.length > 0 && kinds.every((k) => k === "read_only" || k === "file_read");
       });
     const executedToolsSummary = [
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
@@ -1114,68 +2929,68 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (item.kind === "action_claim" && !isHonestFailureOrNegation(item.sentence)) {
-        if (allFailed) {
-          ungroundedSpans.push({
-            sentence: item.sentence,
-            start: item.start,
-            end: item.end,
-            reason: "Claimed action success while every executed tool receipt failed post-condition checks.",
-          });
-          continue;
-        }
-        const extractedClaims = extractCompletionClaims(item.sentence);
-        if (extractedClaims.length > 0) {
-          const missing = extractedClaims.filter(
-            (claim) => !verifiedReceipts.some((r) => receiptMatchesClaim(r, claim)),
-          );
-          if (missing.length > 0) {
-            const labels = missing.map(formatClaimLabel);
-            unmatchedClaimLabels.push(...labels);
+      if (item.kind === "action_claim") {
+        const { positiveClauses } = analyzeSentenceClauses(item.sentence);
+        if (positiveClauses.length > 0) {
+          if (allFailed) {
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason: "Claimed action success while every executed tool receipt failed post-condition checks.",
+            });
+            continue;
+          }
+          const sentenceMissingLabels: string[] = [];
+          let genericFailReason: string | null = null;
+
+          for (const entry of positiveClauses) {
+            if (entry.claims.length > 0) {
+              const missing = entry.claims.filter(
+                (claim) => !claimMatchesVerifiedReceipts(verifiedReceipts, claim),
+              );
+              for (const m of missing) {
+                sentenceMissingLabels.push(formatClaimLabel(m));
+              }
+            } else if (entry.matchesGenericAction) {
+              if (
+                anyFailed &&
+                /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
+                  entry.clause.text,
+                )
+              ) {
+                genericFailReason ??= "Claimed build/test success while a command receipt reported failure.";
+              } else if (verifiedReceipts.length === 0) {
+                genericFailReason ??=
+                  receipts.length === 0
+                    ? "Claimed completed action with zero executed tool receipts."
+                    : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`;
+              } else if (allVerifiedReadOnly && MUTATION_VERB_RE.test(entry.clause.text)) {
+                genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
+              }
+            }
+          }
+
+          if (sentenceMissingLabels.length > 0) {
+            const uniqueLabels = [...new Set(sentenceMissingLabels)];
+            unmatchedClaimLabels.push(...uniqueLabels);
             ungroundedSpans.push({
               sentence: item.sentence,
               start: item.start,
               end: item.end,
               reason:
                 receipts.length === 0
-                  ? `Claimed ${labels.join(" and ")} with zero executed tool receipts.`
-                  : `Claimed ${labels.join(" and ")} without a matching verified tool receipt (executed: ${executedToolsSummary}).`,
+                  ? `Claimed ${uniqueLabels.join(" and ")} with zero executed tool receipts.`
+                  : `Claimed ${uniqueLabels.join(" and ")} without a matching verified tool receipt (executed: ${executedToolsSummary}).`,
             });
             continue;
           }
-        } else {
-          if (
-            anyFailed &&
-            /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
-              item.sentence,
-            )
-          ) {
+          if (genericFailReason !== null) {
             ungroundedSpans.push({
               sentence: item.sentence,
               start: item.start,
               end: item.end,
-              reason: "Claimed build/test success while a command receipt reported failure.",
-            });
-            continue;
-          }
-          if (verifiedReceipts.length === 0) {
-            ungroundedSpans.push({
-              sentence: item.sentence,
-              start: item.start,
-              end: item.end,
-              reason:
-                receipts.length === 0
-                  ? "Claimed completed action with zero executed tool receipts."
-                  : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`,
-            });
-            continue;
-          }
-          if (allVerifiedReadOnly && MUTATION_VERB_RE.test(item.sentence)) {
-            ungroundedSpans.push({
-              sentence: item.sentence,
-              start: item.start,
-              end: item.end,
-              reason: `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`,
+              reason: genericFailReason,
             });
             continue;
           }
@@ -1195,7 +3010,7 @@ export class CpuSpanVerifier {
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       if (allFailed && failedSummary) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
-        guardedReply = `That did not succeed — the tool check reported a failure (${failedSummary}).`;
+        guardedReply = this.lines.failed(failedSummary);
       } else {
         const missingDesc =
           unmatchedClaimLabels.length > 0
@@ -1217,10 +3032,10 @@ export class CpuSpanVerifier {
             ? [...new Set(unmatchedClaimLabels.map((l) => l.replace(/\s*\([^)]*\)$/, "")))].join(", ")
             : "claimed action";
         const honestNote = dryRunOnly
-          ? "Nothing was actually changed — that ran in dry-run simulation mode only."
+          ? this.lines.dryRunOnly
           : receipts.length > 0
-            ? `I cannot confirm that completion (${missingKinds}) — no verified execution receipt matched it (executed: ${executedToolsSummary}).`
-            : "I cannot confirm that action was completed — no matching tool was executed.";
+            ? this.lines.unmatched(missingKinds, executedToolsSummary)
+            : this.lines.noReceipt;
         guardedReply =
           keptSentences.length > 0 ? `${keptSentences.join(" ")} ${honestNote}` : honestNote;
       }

@@ -93,11 +93,22 @@ export interface Audio2FaceEmotionVector {
   sadness?: number;
 }
 
+export type NeuralModelBackend =
+  | "pytorch-cuda"
+  | "pytorch-cpu"
+  | "onnx-cuda"
+  | "onnx-cpu"
+  | (string & {});
+
 export interface Audio2Face3DFrame {
   timestampMs: number;
   arkit52: Arkit52Weights;
   emotion?: Audio2FaceEmotionVector;
   inferenceMs?: number;
+  provider?: string;
+  modelBackend?: NeuralModelBackend;
+  paramCount?: number;
+  tensorShape?: number[];
 }
 
 export type NeuralFaceInferenceSource =
@@ -116,6 +127,10 @@ export interface MappedFacialMorphTargets {
   source: "audio2face-3d-v2.3.1" | "heuristic-zero-vram";
   /** Honest telemetry identifying which inference feeder produced this frame. */
   inferenceSource?: NeuralFaceInferenceSource;
+  /** Real backend reported by an external local neural worker (e.g. `"pytorch-cuda"` | `"pytorch-cpu"`). */
+  modelBackend?: NeuralModelBackend | null;
+  /** Inference duration in ms for this frame when available. */
+  inferenceMs?: number | null;
   /** Standard VRM 1.0 preset expression weights (`aa`, `ih`, `ou`, `ee`, `oh`, `happy`, `blinkLeft`, ...). */
   vrm1: Record<string, number>;
   /** Standard MMD PMX morph target weights (`あ`, `い`, `う`, `え`, `お`, `まばたき`, `笑い`, ...). */
@@ -151,6 +166,10 @@ export interface NeuralFaceAdapterTelemetry extends NeuralAdapterEligibility {
   gpuFreeVramGb: number | null;
   gpuName: string | null;
   inferenceSource: NeuralFaceInferenceSource;
+  modelBackend: NeuralModelBackend | null;
+  modelProvider: string | null;
+  modelParamCount: number | null;
+  lastTensorShape: number[] | null;
   framesProcessed: number;
   lastInferenceMs: number | null;
   consecutiveFailures: number;
@@ -162,6 +181,10 @@ export interface NeuralGestureAdapterTelemetry extends NeuralAdapterEligibility 
   gpuFreeVramGb: number | null;
   gpuName: string | null;
   inferenceSource: NeuralGestureInferenceSource;
+  modelBackend: NeuralModelBackend | null;
+  modelProvider: string | null;
+  modelParamCount: number | null;
+  lastTensorShape: number[] | null;
   framesProcessed: number;
   lastInferenceMs: number | null;
   consecutiveFailures: number;
@@ -576,6 +599,53 @@ export function synthesizeDspArkit52Frame(input: DspArkit52Input): Audio2Face3DF
 
 export const LOOPBACK_NEURAL_FETCH_TIMEOUT_MS = 1_500;
 
+function parseNeuralWorkerMetadata(raw: unknown): {
+  provider?: string;
+  modelBackend?: NeuralModelBackend;
+  paramCount?: number;
+  tensorShape?: number[];
+  inferenceMs?: number;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const payload = raw as Record<string, unknown>;
+  const out: {
+    provider?: string;
+    modelBackend?: NeuralModelBackend;
+    paramCount?: number;
+    tensorShape?: number[];
+    inferenceMs?: number;
+  } = {};
+  if (typeof payload["provider"] === "string" && payload["provider"].trim()) {
+    out.provider = payload["provider"].trim().slice(0, 80);
+  }
+  if (typeof payload["modelBackend"] === "string" && payload["modelBackend"].trim()) {
+    out.modelBackend = payload["modelBackend"].trim().slice(0, 48);
+  }
+  if (
+    typeof payload["paramCount"] === "number" &&
+    Number.isInteger(payload["paramCount"]) &&
+    payload["paramCount"] >= 0
+  ) {
+    out.paramCount = payload["paramCount"];
+  }
+  if (
+    Array.isArray(payload["tensorShape"]) &&
+    payload["tensorShape"].length > 0 &&
+    payload["tensorShape"].length <= 8 &&
+    payload["tensorShape"].every((n) => typeof n === "number" && Number.isInteger(n) && n >= 0)
+  ) {
+    out.tensorShape = [...(payload["tensorShape"] as number[])];
+  }
+  if (
+    typeof payload["inferenceMs"] === "number" &&
+    Number.isFinite(payload["inferenceMs"]) &&
+    payload["inferenceMs"] >= 0
+  ) {
+    out.inferenceMs = payload["inferenceMs"];
+  }
+  return out;
+}
+
 /**
  * Creates a strict loopback-only HTTP Audio2Face-3D inference provider (`127.0.0.1` / `localhost`).
  * Returns `null` fail-closed for any remote/non-loopback URL.
@@ -612,13 +682,18 @@ export function createLoopbackAudio2FaceProvider(
       }
       const payload = (await response.json()) as Partial<Audio2Face3DFrame>;
       const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const meta = parseNeuralWorkerMetadata(payload);
       return {
         timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
         arkit52: payload.arkit52 && typeof payload.arkit52 === "object" ? payload.arkit52 : {},
         ...(payload.emotion ? { emotion: payload.emotion } : {}),
+        ...(meta.provider ? { provider: meta.provider } : {}),
+        ...(meta.modelBackend ? { modelBackend: meta.modelBackend } : {}),
+        ...(meta.paramCount !== undefined ? { paramCount: meta.paramCount } : {}),
+        ...(meta.tensorShape ? { tensorShape: meta.tensorShape } : {}),
         inferenceMs:
-          typeof payload.inferenceMs === "number" && Number.isFinite(payload.inferenceMs)
-            ? payload.inferenceMs
+          meta.inferenceMs !== undefined
+            ? meta.inferenceMs
             : Math.max(0.1, Number((t1 - t0).toFixed(3))),
       };
     } finally {
@@ -646,6 +721,10 @@ export class Audio2Face3DAdapter {
   private latestFrameAtMs = 0;
   private latestHeuristicViseme: VisemeFrame | null = null;
   private lastInferenceMs: number | null = null;
+  private lastModelBackend: NeuralModelBackend | null = null;
+  private lastModelProvider: string | null = null;
+  private lastModelParamCount: number | null = null;
+  private lastTensorShape: number[] | null = null;
   private consecutiveFailures = 0;
   private framesProcessed = 0;
 
@@ -688,6 +767,10 @@ export class Audio2Face3DAdapter {
     }
   }
 
+  hasExternalProvider(): boolean {
+    return this.infer !== undefined;
+  }
+
   updateEligibility(patch: Partial<NeuralAdapterEligibilityOptions>): NeuralAdapterEligibility {
     const prevUrl = this.eligibilityOptions.inferenceEndpointUrl;
     this.eligibilityOptions = { ...this.eligibilityOptions, ...patch };
@@ -695,6 +778,9 @@ export class Audio2Face3DAdapter {
       patch.inferenceEndpointUrl !== undefined &&
       patch.inferenceEndpointUrl !== prevUrl
     ) {
+      this.consecutiveFailures = 0;
+      this.framesProcessed = 0;
+      this.clearModelMetadata();
       const loopback = createLoopbackAudio2FaceProvider(
         patch.inferenceEndpointUrl,
         this.fetchImpl,
@@ -703,11 +789,19 @@ export class Audio2Face3DAdapter {
       if (loopback) {
         this.infer = loopback;
         this.configuredProviderSource = "loopback-neural";
-      } else if (!patch.inferenceEndpointUrl) {
+        if (this.latestFrameSource === "audio-dsp-arkit52") {
+          this.latestFrame = null;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
+      } else {
         this.infer = undefined;
         this.configuredProviderSource = this.eligibilityOptions.onnxLocalActive
           ? "onnx-local"
           : "audio-dsp-arkit52";
+        if (this.latestFrameSource === "loopback-neural") {
+          this.latestFrame = null;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
       }
     } else if (patch.onnxLocalActive === true && !this.infer) {
       this.configuredProviderSource = "onnx-local";
@@ -716,8 +810,29 @@ export class Audio2Face3DAdapter {
     if (!elig.eligible) {
       this.latestFrame = null;
       this.latestFrameSource = "heuristic-zero-vram";
+      this.clearModelMetadata();
     }
     return elig;
+  }
+
+  private clearModelMetadata(): void {
+    this.lastModelBackend = null;
+    this.lastModelProvider = null;
+    this.lastModelParamCount = null;
+    this.lastTensorShape = null;
+  }
+
+  private captureFrameMetadata(frame: Audio2Face3DFrame): void {
+    this.lastModelBackend = frame.modelBackend ?? null;
+    this.lastModelProvider = frame.provider ?? null;
+    this.lastModelParamCount =
+      typeof frame.paramCount === "number" && Number.isInteger(frame.paramCount)
+        ? frame.paramCount
+        : null;
+    this.lastTensorShape =
+      Array.isArray(frame.tensorShape) && frame.tensorShape.length > 0
+        ? [...frame.tensorShape]
+        : null;
   }
 
   getEligibility(): NeuralAdapterEligibility {
@@ -750,6 +865,7 @@ export class Audio2Face3DAdapter {
     if (typeof frame.inferenceMs === "number" && Number.isFinite(frame.inferenceMs)) {
       this.lastInferenceMs = frame.inferenceMs;
     }
+    this.captureFrameMetadata(frame);
     return true;
   }
 
@@ -764,6 +880,11 @@ export class Audio2Face3DAdapter {
       return false;
     }
     const nowMs = input.timestampMs ?? Date.now();
+    // When a healthy external loopback/ONNX provider is configured, let it own live inference
+    // instead of overwriting telemetry with DSP fallback between PCM chunks.
+    if (this.infer && this.consecutiveFailures === 0) {
+      return false;
+    }
     // Do not overwrite a fresh loopback/ONNX external neural frame.
     if (
       this.latestFrame &&
@@ -793,6 +914,7 @@ export class Audio2Face3DAdapter {
     this.latestFrameAtMs = nowMs;
     this.framesProcessed += 1;
     this.lastInferenceMs = frame.inferenceMs ?? this.lastInferenceMs;
+    this.clearModelMetadata();
     return true;
   }
 
@@ -814,6 +936,7 @@ export class Audio2Face3DAdapter {
       });
       this.consecutiveFailures = 0;
       this.lastInferenceMs = frame.inferenceMs ?? 0.1;
+      this.clearModelMetadata();
       this.latestFrame = frame;
       this.latestFrameSource = "audio-dsp-arkit52";
       this.latestFrameAtMs = frame.timestampMs;
@@ -821,6 +944,8 @@ export class Audio2Face3DAdapter {
       return {
         ...mapArkit52ToVrmAndPmx(frame.arkit52, frame.emotion ?? emotionHint),
         inferenceSource: "audio-dsp-arkit52",
+        modelBackend: null,
+        inferenceMs: this.lastInferenceMs,
       };
     }
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -830,6 +955,7 @@ export class Audio2Face3DAdapter {
       this.lastInferenceMs =
         frame.inferenceMs ??
         Math.max(0, (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0);
+      this.captureFrameMetadata(frame);
       this.latestFrame = frame;
       this.latestFrameSource = this.configuredProviderSource;
       this.latestFrameAtMs = frame.timestampMs || Date.now();
@@ -837,11 +963,14 @@ export class Audio2Face3DAdapter {
       return {
         ...mapArkit52ToVrmAndPmx(frame.arkit52, frame.emotion ?? emotionHint),
         inferenceSource: this.latestFrameSource,
+        modelBackend: this.lastModelBackend,
+        inferenceMs: this.lastInferenceMs,
       };
     } catch {
       this.consecutiveFailures += 1;
       this.latestFrame = null;
       this.latestFrameSource = "heuristic-zero-vram";
+      this.clearModelMetadata();
       return mapHeuristicVisemeToVrmAndPmx(this.latestHeuristicViseme);
     }
   }
@@ -852,6 +981,8 @@ export class Audio2Face3DAdapter {
       return {
         ...mapArkit52ToVrmAndPmx(this.latestFrame.arkit52, this.latestFrame.emotion),
         inferenceSource: this.latestFrameSource,
+        modelBackend: this.lastModelBackend,
+        inferenceMs: this.lastInferenceMs,
       };
     }
     return mapHeuristicVisemeToVrmAndPmx(this.latestHeuristicViseme);
@@ -873,7 +1004,9 @@ export class Audio2Face3DAdapter {
       ? "heuristic-zero-vram"
       : this.latestFrameSource !== "heuristic-zero-vram"
         ? this.latestFrameSource
-        : this.configuredProviderSource;
+        : this.infer && this.consecutiveFailures > 0
+          ? "heuristic-zero-vram"
+          : this.configuredProviderSource;
     return {
       ...eligibility,
       profileId: AUDIO2FACE_3D_PROFILE.id,
@@ -881,6 +1014,13 @@ export class Audio2Face3DAdapter {
       gpuFreeVramGb: freeVramGb,
       gpuName: this.eligibilityOptions.gpuName ?? null,
       inferenceSource: activeSource,
+      modelBackend: activeSource === "heuristic-zero-vram" ? null : this.lastModelBackend,
+      modelProvider: activeSource === "heuristic-zero-vram" ? null : this.lastModelProvider,
+      modelParamCount: activeSource === "heuristic-zero-vram" ? null : this.lastModelParamCount,
+      lastTensorShape:
+        activeSource === "heuristic-zero-vram" || !this.lastTensorShape
+          ? null
+          : [...this.lastTensorShape],
       framesProcessed: this.framesProcessed,
       lastInferenceMs: this.lastInferenceMs,
       consecutiveFailures: this.consecutiveFailures,
@@ -905,6 +1045,7 @@ export class Audio2Face3DAdapter {
     this.latestFrame = null;
     this.latestFrameSource = "heuristic-zero-vram";
     this.latestHeuristicViseme = null;
+    this.clearModelMetadata();
   }
 }
 
@@ -939,11 +1080,18 @@ export interface NeuralUpperBodyPoseDeltaFrame {
   bones: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>>;
   /** Optional overall expressiveness weight in `[0, 1]`. */
   energy?: number;
+  inferenceMs?: number;
+  provider?: string;
+  modelBackend?: NeuralModelBackend;
+  paramCount?: number;
+  tensorShape?: number[];
 }
 
 export interface RetargetedUpperBodyPose {
   source: "diffsheg" | "gesturelsm" | "heuristic-zero-vram";
   inferenceSource?: NeuralGestureInferenceSource;
+  modelBackend?: NeuralModelBackend | null;
+  inferenceMs?: number | null;
   boneRotations: Partial<Record<UpperBodyGestureBone, QuatTuple>>;
   clampedForSeatedPerch: boolean;
 }
@@ -1077,11 +1225,17 @@ export function createLoopbackCoSpeechGestureProvider(
         throw new Error(`Co-speech gesture loopback bridge returned HTTP ${response.status}`);
       }
       const payload = (await response.json()) as Partial<NeuralUpperBodyPoseDeltaFrame>;
+      const meta = parseNeuralWorkerMetadata(payload);
       return {
         timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
         engine: payload.engine === "diffsheg" || payload.engine === "gesturelsm" ? payload.engine : engine,
         bones: payload.bones && typeof payload.bones === "object" ? payload.bones : {},
         ...(typeof payload.energy === "number" ? { energy: payload.energy } : {}),
+        ...(meta.provider ? { provider: meta.provider } : {}),
+        ...(meta.modelBackend ? { modelBackend: meta.modelBackend } : {}),
+        ...(meta.paramCount !== undefined ? { paramCount: meta.paramCount } : {}),
+        ...(meta.tensorShape ? { tensorShape: meta.tensorShape } : {}),
+        ...(meta.inferenceMs !== undefined ? { inferenceMs: meta.inferenceMs } : {}),
       };
     } finally {
       clearTimeout(timer);
@@ -1163,6 +1317,10 @@ export class StreamingCoSpeechGestureAdapter {
   private latestFrameSource: NeuralGestureInferenceSource = "heuristic-zero-vram";
   private latestFrameAtMs = 0;
   private lastInferenceMs: number | null = null;
+  private lastModelBackend: NeuralModelBackend | null = null;
+  private lastModelProvider: string | null = null;
+  private lastModelParamCount: number | null = null;
+  private lastTensorShape: number[] | null = null;
   private consecutiveFailures = 0;
   private framesProcessed = 0;
   private elapsedSec = 0;
@@ -1209,6 +1367,10 @@ export class StreamingCoSpeechGestureAdapter {
     }
   }
 
+  hasExternalProvider(): boolean {
+    return this.infer !== undefined;
+  }
+
   setEngine(engine: NeuralGestureEngineId): void {
     this.engine = engine;
   }
@@ -1220,6 +1382,9 @@ export class StreamingCoSpeechGestureAdapter {
       patch.inferenceEndpointUrl !== undefined &&
       patch.inferenceEndpointUrl !== prevUrl
     ) {
+      this.consecutiveFailures = 0;
+      this.framesProcessed = 0;
+      this.clearModelMetadata();
       const loopback = createLoopbackCoSpeechGestureProvider(
         patch.inferenceEndpointUrl,
         this.engine,
@@ -1229,11 +1394,19 @@ export class StreamingCoSpeechGestureAdapter {
       if (loopback) {
         this.infer = loopback;
         this.configuredProviderSource = "loopback-neural";
-      } else if (!patch.inferenceEndpointUrl) {
+        if (this.latestFrameSource === "prosody-smplx-stream") {
+          this.hasNeuralFrame = false;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
+      } else {
         this.infer = undefined;
         this.configuredProviderSource = this.eligibilityOptions.onnxLocalActive
           ? "onnx-local"
           : "prosody-smplx-stream";
+        if (this.latestFrameSource === "loopback-neural") {
+          this.hasNeuralFrame = false;
+          this.latestFrameSource = "heuristic-zero-vram";
+        }
       }
     } else if (patch.onnxLocalActive === true && !this.infer) {
       this.configuredProviderSource = "onnx-local";
@@ -1243,8 +1416,29 @@ export class StreamingCoSpeechGestureAdapter {
       this.targetBones = {};
       this.hasNeuralFrame = false;
       this.latestFrameSource = "heuristic-zero-vram";
+      this.clearModelMetadata();
     }
     return elig;
+  }
+
+  private clearModelMetadata(): void {
+    this.lastModelBackend = null;
+    this.lastModelProvider = null;
+    this.lastModelParamCount = null;
+    this.lastTensorShape = null;
+  }
+
+  private captureFrameMetadata(frame: NeuralUpperBodyPoseDeltaFrame): void {
+    this.lastModelBackend = frame.modelBackend ?? null;
+    this.lastModelProvider = frame.provider ?? null;
+    this.lastModelParamCount =
+      typeof frame.paramCount === "number" && Number.isInteger(frame.paramCount)
+        ? frame.paramCount
+        : null;
+    this.lastTensorShape =
+      Array.isArray(frame.tensorShape) && frame.tensorShape.length > 0
+        ? [...frame.tensorShape]
+        : null;
   }
 
   getEligibility(): NeuralAdapterEligibility {
@@ -1273,6 +1467,10 @@ export class StreamingCoSpeechGestureAdapter {
     this.latestFrameSource = source ?? this.configuredProviderSource;
     this.latestFrameAtMs = frame.timestampMs || Date.now();
     this.framesProcessed += 1;
+    if (typeof frame.inferenceMs === "number" && Number.isFinite(frame.inferenceMs)) {
+      this.lastInferenceMs = frame.inferenceMs;
+    }
+    this.captureFrameMetadata(frame);
     return true;
   }
 
@@ -1288,6 +1486,10 @@ export class StreamingCoSpeechGestureAdapter {
       return false;
     }
     const nowMs = input.timestampMs ?? Date.now();
+    // When a healthy external loopback/ONNX provider is configured, let it own live inference.
+    if (this.infer && this.consecutiveFailures === 0) {
+      return false;
+    }
     // Preserve fresh external loopback/ONNX neural frames when streaming.
     if (
       this.hasNeuralFrame &&
@@ -1310,6 +1512,7 @@ export class StreamingCoSpeechGestureAdapter {
     this.latestFrameSource = "prosody-smplx-stream";
     this.latestFrameAtMs = nowMs;
     this.lastInferenceMs = Math.max(0.05, Number((t1 - t0).toFixed(3)));
+    this.clearModelMetadata();
     this.framesProcessed += 1;
     return true;
   }
@@ -1323,10 +1526,16 @@ export class StreamingCoSpeechGestureAdapter {
       const frame = await this.infer(input);
       const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
       this.consecutiveFailures = 0;
-      this.lastInferenceMs = Math.max(0.05, Number((t1 - t0).toFixed(3)));
+      this.lastInferenceMs =
+        typeof frame.inferenceMs === "number" && Number.isFinite(frame.inferenceMs)
+          ? frame.inferenceMs
+          : Math.max(0.05, Number((t1 - t0).toFixed(3)));
       return this.pushPoseDeltaFrame(frame, this.configuredProviderSource);
     } catch {
       this.consecutiveFailures += 1;
+      this.hasNeuralFrame = false;
+      this.latestFrameSource = "heuristic-zero-vram";
+      this.clearModelMetadata();
       return false;
     }
   }
@@ -1336,6 +1545,7 @@ export class StreamingCoSpeechGestureAdapter {
     this.targetBones = {};
     this.hasNeuralFrame = false;
     this.latestFrameSource = "heuristic-zero-vram";
+    this.clearModelMetadata();
   }
 
   getTelemetry(): NeuralGestureAdapterTelemetry {
@@ -1354,7 +1564,9 @@ export class StreamingCoSpeechGestureAdapter {
       ? "heuristic-zero-vram"
       : this.latestFrameSource !== "heuristic-zero-vram"
         ? this.latestFrameSource
-        : this.configuredProviderSource;
+        : this.infer && this.consecutiveFailures > 0
+          ? "heuristic-zero-vram"
+          : this.configuredProviderSource;
     return {
       ...eligibility,
       engine: this.engine,
@@ -1362,6 +1574,13 @@ export class StreamingCoSpeechGestureAdapter {
       gpuFreeVramGb: freeVramGb,
       gpuName: this.eligibilityOptions.gpuName ?? null,
       inferenceSource: activeSource,
+      modelBackend: activeSource === "heuristic-zero-vram" ? null : this.lastModelBackend,
+      modelProvider: activeSource === "heuristic-zero-vram" ? null : this.lastModelProvider,
+      modelParamCount: activeSource === "heuristic-zero-vram" ? null : this.lastModelParamCount,
+      lastTensorShape:
+        activeSource === "heuristic-zero-vram" || !this.lastTensorShape
+          ? null
+          : [...this.lastTensorShape],
       framesProcessed: this.framesProcessed,
       lastInferenceMs: this.lastInferenceMs,
       consecutiveFailures: this.consecutiveFailures,
@@ -1408,6 +1627,8 @@ export class StreamingCoSpeechGestureAdapter {
       return {
         source: this.engine,
         inferenceSource: this.latestFrameSource,
+        modelBackend: this.lastModelBackend,
+        inferenceMs: this.lastInferenceMs,
         boneRotations: retargeted.boneRotations,
         clampedForSeatedPerch: retargeted.clampedForSeatedPerch,
       };

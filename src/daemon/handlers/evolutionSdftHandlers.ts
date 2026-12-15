@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../../core/a2aTransport.ts";
 import { capturePersonaVoiceSnapshot } from "../../core/autobiographicalMemory.ts";
@@ -19,18 +20,24 @@ import { exportMemoryBundle } from "../../core/memoryExport.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { DurableMission, MissionStep, StepVerdict } from "../../core/missionPlan.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
-import { stationDir, storeFile } from "../../core/paths.ts";
+import { modelsDir, stationDir, storeFile, voiceEnvPython } from "../../core/paths.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { sealLegacyStationFiles } from "../../core/station.ts";
 import { HerStore } from "../../core/store.ts";
 import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
+import { BRAIN_MODELS } from "../../core/models.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
+  computeVerifiedBaseModelSha256,
   DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS,
   evaluateSdftCandidateLive,
   hashAdapterFile,
+  resolveConfiguredSdftBaseModel,
+  resolveSdftConvertGgufScript,
+  resolveSdftEvalBaseGgufModelPath,
+  resolveSdftTrainingBaseModelDir,
   splitSdftTrainHeldOut,
   type SdftCanaryScores,
   type SdftEpochManager,
@@ -108,6 +115,7 @@ export interface SdftOvernightStatusSnapshot {
   activeEpoch: SignedNeuralEpochManifest | null;
   activeAdapterPath: string | null;
   activeAdapterVerified: boolean;
+  adapterIncompatibleReason?: string | null;
   epochCount: number;
   epochs: readonly SignedNeuralEpochManifest[];
   lastCheck: SdftOvernightRunResult | null;
@@ -162,6 +170,71 @@ export interface EvolutionSdftHandlerDeps {
   now?: () => Date;
 }
 
+/**
+ * Options for the overnight job. The paths are for in-process callers only (tests and the
+ * lifecycle demo, which point it at a throwaway training folder); `sdft.runOvernight` never takes
+ * them, see `readSdftOvernightRpcParams`. The Python it runs is always her configured one.
+ */
+export interface SdftOvernightRunOptions {
+  forceCheck?: boolean;
+  baseModelDir?: string;
+  convertGgufScript?: string;
+  evalModelPath?: string;
+  trainRootDir?: string;
+  maxSteps?: number;
+  accumulate?: number;
+  maxTokens?: number;
+}
+
+/** What a caller of `sdft.runOvernight` may set. */
+export type SdftOvernightRpcOptions = Pick<
+  SdftOvernightRunOptions,
+  "forceCheck" | "maxSteps" | "accumulate" | "maxTokens"
+>;
+
+/**
+ * Every path the overnight job could be pointed at. The trainer is a Python program with a script
+ * on its command line and the training folder's `lib` on PYTHONPATH, so a caller who chose these
+ * would choose what runs. `sdft.runOvernight` never takes them: the job reads them from her
+ * settings or the environment. This does not guard her settings themselves, which `config.set`
+ * writes over the same daemon token.
+ */
+export const SDFT_OVERNIGHT_PATH_PARAMS = [
+  "pythonPath",
+  "trainRootDir",
+  "baseModelDir",
+  "convertGgufScript",
+  "evalModelPath",
+] as const;
+
+/**
+ * Reads `sdft.runOvernight`'s params. A call that names any path is refused rather than run
+ * without it: a caller that sent one expected it to be used, and running on her own paths instead
+ * could start a real training pass the caller meant only to check.
+ */
+export function readSdftOvernightRpcParams(
+  params: Record<string, unknown>,
+): { ok: true; options: SdftOvernightRpcOptions } | { ok: false; refused: string[] } {
+  const refused = SDFT_OVERNIGHT_PATH_PARAMS.filter((name) => Object.hasOwn(params, name));
+  if (refused.length > 0) return { ok: false, refused };
+  const wholeNumber = (name: "maxSteps" | "accumulate" | "maxTokens"): number | undefined => {
+    const value = params[name];
+    return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+  };
+  const maxSteps = wholeNumber("maxSteps");
+  const accumulate = wholeNumber("accumulate");
+  const maxTokens = wholeNumber("maxTokens");
+  return {
+    ok: true,
+    options: {
+      forceCheck: params["forceCheck"] === true,
+      ...(maxSteps !== undefined ? { maxSteps } : {}),
+      ...(accumulate !== undefined ? { accumulate } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    },
+  };
+}
+
 export interface EvolutionSdftController {
   /** Initializes/loads the shared sealed SkillEvolution controller & distiller (zero boot writes). */
   initSkillEvolution(): Promise<{
@@ -176,9 +249,9 @@ export interface EvolutionSdftController {
   /** Creates a strictly local-only `SleepTimeDistillerFn` backed by `engine.sideQuestion`. */
   createLocalSleepTimeDistiller(): SleepTimeDistillerFn;
   /** Evaluates overnight SDFT gates, trains on train split only, runs live baseline-vs-LoRA eval, and promotes only on pass. */
-  maybeRunOvernightSdft(options?: { forceCheck?: boolean }): Promise<SdftOvernightRunResult>;
+  maybeRunOvernightSdft(options?: SdftOvernightRunOptions): Promise<SdftOvernightRunResult>;
   /** Alias for `maybeRunOvernightSdft` running the full measured overnight SDFT job. */
-  runOvernightSdftJob(options?: { forceCheck?: boolean }): Promise<SdftOvernightRunResult>;
+  runOvernightSdftJob(options?: SdftOvernightRunOptions): Promise<SdftOvernightRunResult>;
   /** Returns the verified, Ed25519-signed, SHA-256-checked active LoRA path (or null fail-closed). */
   getActiveVerifiedLoraPath(): Promise<string | null>;
   /** Returns combined opt-in SDFT overnight configuration, gate status, and signed epoch history. */
@@ -205,32 +278,95 @@ function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-function findCandidateGgufAdapter(outDir: string): string | null {
+function isNonEmptyRegularFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function findCandidateGgufAdapter(outDir: string, preferredPath?: string): string | null {
+  if (preferredPath && isNonEmptyRegularFile(preferredPath)) {
+    return preferredPath;
+  }
   for (const preferred of ["small-lora.gguf", "candidate.gguf"]) {
     const p = join(outDir, preferred);
-    if (existsSync(p)) return p;
+    if (isNonEmptyRegularFile(p)) return p;
   }
   try {
     const ggufs = readdirSync(outDir)
       .filter((name) => name.toLowerCase().endsWith(".gguf"))
       .sort();
-    if (ggufs[0]) return join(outDir, ggufs[0]);
+    for (const name of ggufs) {
+      const p = join(outDir, name);
+      if (isNonEmptyRegularFile(p)) return p;
+    }
   } catch {
     // ignore
   }
   return null;
 }
 
-function computeBaseModelFingerprintSha256(modelPathOrId: string): string {
-  try {
-    if (modelPathOrId && existsSync(modelPathOrId)) {
-      const st = statSync(modelPathOrId);
-      return createHash("sha256")
-        .update(`${basename(modelPathOrId)}|${st.size}|${Math.trunc(st.mtimeMs)}`, "utf8")
-        .digest("hex");
+function resolveSdftTrainerPythonPath(input: {
+  configuredPythonPath?: string;
+  dataPath: string;
+}): string {
+  const direct =
+    input.configuredPythonPath?.trim() ||
+    process.env["ASTRA_NAVI_TRAIN_PYTHON"]?.trim() ||
+    process.env["AI_CHAN_TRAIN_PYTHON"]?.trim() ||
+    "";
+  if (direct) return direct;
+  const home = homedir();
+  const candidates = [
+    voiceEnvPython(process.platform, input.dataPath),
+    process.platform === "win32"
+      ? join(home, ".local", "share", "astra-navi", "voice-env", "Scripts", "python.exe")
+      : join(home, ".local", "share", "astra-navi", "voice-env", "bin", "python"),
+    process.platform === "win32"
+      ? join(home, ".local", "share", "ai-chan", "voice-env", "Scripts", "python.exe")
+      : join(home, ".local", "share", "ai-chan", "voice-env", "bin", "python"),
+  ];
+  for (const cand of candidates) {
+    if (cand && existsSync(cand)) return cand;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
+
+function buildTrainerEnv(trainRootDir?: string, baseModelDir?: string, convertScript?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const libCandidates = new Set<string>();
+  const home = homedir();
+  const roots = [
+    trainRootDir,
+    process.env["AI_CHAN_TRAIN_DIR"],
+    process.env["ASTRA_NAVI_TRAIN_DIR"],
+    baseModelDir ? dirname(resolve(baseModelDir)) : undefined,
+    convertScript ? dirname(dirname(resolve(convertScript))) : undefined,
+    join(home, ".local", "share", "ai-chan-train"),
+    join(home, ".local", "share", "astra-navi-train"),
+  ];
+  for (const root of roots) {
+    if (!root?.trim()) continue;
+    const libDir = join(resolve(root.trim()), "lib");
+    if (existsSync(libDir)) libCandidates.add(libDir);
+  }
+  if (libCandidates.size > 0) {
+    const existing = env["PYTHONPATH"]?.trim();
+    env["PYTHONPATH"] = [...libCandidates, ...(existing ? [existing] : [])].join(delimiter);
+  }
+  return env;
+}
+
+async function computeBaseModelContentSha256(modelPathOrId: string): Promise<string> {
+  if (modelPathOrId && existsSync(modelPathOrId)) {
+    try {
+      return await computeVerifiedBaseModelSha256(modelPathOrId);
+    } catch {
+      // fallback to identifier hash when target is a directory/non-file stub
     }
-  } catch {
-    // fallback to identifier hash
   }
   return createHash("sha256").update(modelPathOrId || "local-llama", "utf8").digest("hex");
 }
@@ -381,11 +517,31 @@ export function createEvolutionSdftController(
     };
   }
 
+  function resolveConfiguredBaseModel() {
+    const cfg = deps.config.value;
+    const managed = cfg.inference.managedLlamaServer;
+    const brainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
+    return resolveConfiguredSdftBaseModel({
+      managedModelPath: managed?.modelPath,
+      managedModelId: managed?.modelId,
+      brain: cfg.brain,
+      brainModelFileName: brainMeta?.fileName ?? null,
+      modelsDirPath: modelsDir(deps.dataPath),
+      customBrainModels: cfg.customBrain.models,
+    });
+  }
+
   async function getActiveVerifiedLoraPath(): Promise<string | null> {
     if (deps.isLocked() || deps.config.value.handsOff) return null;
     try {
       const mgr = deps.getSdftEpochManager();
-      const active = await mgr.getActiveEpoch();
+      const base = resolveConfiguredBaseModel();
+      const active = base.configured
+        ? await mgr.getActiveEpochForBaseModel({
+            ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+            ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+          })
+        : await mgr.getActiveEpoch();
       if (!active || !active.adapterPath || !existsSync(active.adapterPath)) return null;
       const digest = await hashAdapterFile(active.adapterPath);
       if (digest !== active.adapterSha256) return null;
@@ -449,7 +605,7 @@ export function createEvolutionSdftController(
   }
 
   async function maybeRunOvernightSdft(
-    options: { forceCheck?: boolean } = {},
+    options: SdftOvernightRunOptions = {},
   ): Promise<SdftOvernightRunResult> {
     const checkedAt = now().toISOString();
     const cfg = deps.config.value.sdft;
@@ -603,8 +759,21 @@ export function createEvolutionSdftController(
       }
 
       const scriptPath = cfg.trainerScriptPath.trim() || join(deps.appRoot, "train", "lora.py");
-      const pythonPath = cfg.pythonPath.trim() || (process.platform === "win32" ? "python" : "python3");
-      const baseModelDir = deps.config.value.inference.managedLlamaServer?.modelPath?.trim() ?? "";
+      const pythonPath = resolveSdftTrainerPythonPath({
+        configuredPythonPath: cfg.pythonPath,
+        dataPath: deps.dataPath,
+      });
+      const cfgRecord = cfg as Record<string, unknown>;
+      const configuredBaseDir =
+        options.baseModelDir?.trim() ||
+        (typeof cfgRecord["baseModelDir"] === "string" ? cfgRecord["baseModelDir"].trim() : "");
+      const configuredConvertScript =
+        options.convertGgufScript?.trim() ||
+        (typeof cfgRecord["convertGgufScript"] === "string"
+          ? cfgRecord["convertGgufScript"].trim()
+          : "");
+      const managedCfg = deps.config.value.inference.managedLlamaServer;
+      const preferredModelHint = managedCfg?.modelPath?.trim() || managedCfg?.modelId?.trim() || "";
       const isSafeExecPath = (value: string): boolean =>
         value.length > 0 && !value.includes("\0") && !value.startsWith("-");
 
@@ -624,21 +793,86 @@ export function createEvolutionSdftController(
         return res;
       }
 
-      if (!deps.trainerExec && (!existsSync(scriptPath) || !baseModelDir || !existsSync(baseModelDir))) {
+      const failPrecheck = (detail: string): SdftOvernightRunResult => {
         const res: SdftOvernightRunResult = {
           attempted: true,
           ranTrainer: false,
+          evaluated: false,
+          promoted: false,
+          promotionStatus: "rejected",
           gate,
           cleanSampleCount: extracted.examples.length,
           skippedTaintedCount: extracted.skippedTaintedCount,
           activeEpochId,
           activeAdapterPath,
-          detail:
-            "All overnight SDFT gates passed; waiting for local base model directory & train/lora.py configuration.",
+          detail,
           checkedAt,
         };
         lastSdftCheck = res;
         return res;
+      };
+
+      const hasExplicitBaseOverride = Boolean(
+        configuredBaseDir ||
+          process.env["AI_CHAN_TRAIN_BASE_DIR"]?.trim() ||
+          process.env["ASTRA_NAVI_TRAIN_BASE_DIR"]?.trim(),
+      );
+      const hasExplicitConvertOverride = Boolean(
+        configuredConvertScript ||
+          process.env["AI_CHAN_CONVERT_LORA_GGUF"]?.trim() ||
+          process.env["ASTRA_NAVI_CONVERT_LORA_GGUF"]?.trim() ||
+          process.env["AI_CHAN_CONVERT_GGUF_SCRIPT"]?.trim(),
+      );
+
+      const resolvedBase = resolveSdftTrainingBaseModelDir({
+        configuredBaseModelDir: configuredBaseDir,
+        trainRootDir: options.trainRootDir,
+        preferredModelHint,
+      });
+      const resolvedConvert = resolveSdftConvertGgufScript({
+        configuredScriptPath: configuredConvertScript,
+        trainRootDir: options.trainRootDir,
+      });
+
+      // Fail closed on any invalid explicit override (e.g. a `.gguf` file passed as `--base`)
+      // AND always fail closed when invoking the real production trainer without real HF weights
+      // or `convert_lora_to_gguf.py`.
+      if (!resolvedBase.ok && (!deps.trainerExec || hasExplicitBaseOverride)) {
+        return failPrecheck(`Refused overnight SDFT: ${resolvedBase.reason}`);
+      }
+      if (!resolvedConvert.ok && (!deps.trainerExec || hasExplicitConvertOverride)) {
+        return failPrecheck(`Refused overnight SDFT: ${resolvedConvert.reason}`);
+      }
+      if (!deps.trainerExec && !existsSync(scriptPath)) {
+        return failPrecheck(
+          `Refused overnight SDFT: trainer script train/lora.py not found at "${scriptPath}".`,
+        );
+      }
+
+      const home = homedir();
+      const evalModelsDirs = options.trainRootDir?.trim()
+        ? [modelsDir(deps.dataPath)]
+        : [
+            modelsDir(deps.dataPath),
+            join(home, ".local", "share", "astra-navi", "models"),
+            join(home, ".local", "share", "ai-chan", "models"),
+          ];
+      const hasExplicitEvalOverride = Boolean(options.evalModelPath?.trim());
+      const resolvedEvalModel =
+        resolvedBase.ok || hasExplicitEvalOverride
+          ? resolveSdftEvalBaseGgufModelPath({
+              explicitEvalModelPath: options.evalModelPath,
+              managedModelPath: managedCfg?.modelPath?.trim(),
+              baseModelDir: resolvedBase.ok ? resolvedBase.baseModelDir : "",
+              modelsDirs: evalModelsDirs,
+            })
+          : null;
+      if (
+        resolvedEvalModel &&
+        !resolvedEvalModel.ok &&
+        (hasExplicitEvalOverride || (!deps.candidateEvaluator && !deps.trainerExec))
+      ) {
+        return failPrecheck(`Refused overnight SDFT: ${resolvedEvalModel.reason}`);
       }
 
       const split = splitSdftTrainHeldOut(extracted.examples, {
@@ -671,21 +905,30 @@ export function createEvolutionSdftController(
         return res;
       }
 
-      const runDir = join(scratchRoot, `sdft-run-${Date.now()}`);
+      const runDir = join(scratchRoot, `sdft-run-${randomBytes(8).toString("hex")}`);
       const datasetPath = join(runDir, "sdft-clean.jsonl");
       const outDir = join(runDir, "adapter-out");
+      const expectedGgufOut = join(outDir, "small-lora.gguf");
       await mkdir(outDir, { recursive: true, mode: 0o700 });
-      let trainerSucceeded = false;
       try {
         // Strictly export ONLY `split.trainExamples` — held-out examples NEVER enter training data!
         const jsonl = split.trainExamples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
         await writeFileDurably(datasetPath, jsonl);
+        const effectiveBaseModelDir = resolvedBase.ok
+          ? resolvedBase.baseModelDir
+          : join(runDir, "hf-base");
         const args = buildSdftTrainArgs({
           scriptPath,
-          baseModelDir: baseModelDir || runDir,
+          baseModelDir: effectiveBaseModelDir,
           datasetPath,
           outDir,
           totalVramGb: win.totalVramGb,
+          ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+          ...(options.accumulate !== undefined ? { accumulate: options.accumulate } : {}),
+          ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+          ...(resolvedConvert.ok
+            ? { convertGgufScript: resolvedConvert.scriptPath, ggufOutPath: expectedGgufOut }
+            : {}),
         });
         let execResult: { ok: boolean; detail: string };
         if (deps.trainerExec) {
@@ -698,10 +941,27 @@ export function createEvolutionSdftController(
             heldOutSamples: split.heldOutExamples,
           });
         } else {
-          await execFileAsync(pythonPath, args, { timeout: 60 * 60_000, maxBuffer: 4 * 1024 * 1024 });
-          execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
+          await deps.yieldManagedLlamaServer?.().catch(() => undefined);
+          try {
+            await execFileAsync(pythonPath, args, {
+              cwd: deps.appRoot,
+              env: buildTrainerEnv(
+                options.trainRootDir,
+                effectiveBaseModelDir,
+                resolvedConvert.ok ? resolvedConvert.scriptPath : undefined,
+              ),
+              timeout: 60 * 60_000,
+              maxBuffer: 10 * 1024 * 1024,
+            });
+            execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            execResult = {
+              ok: false,
+              detail: `Overnight SDFT trainer failed closed: ${detail.slice(0, 320)}`,
+            };
+          }
         }
-        trainerSucceeded = execResult.ok;
         if (!execResult.ok) {
           const res: SdftOvernightRunResult = {
             attempted: true,
@@ -723,14 +983,19 @@ export function createEvolutionSdftController(
           return res;
         }
 
-        // Locate produced candidate `.gguf` adapter inside outDir.
-        const candidateAdapterPath = findCandidateGgufAdapter(outDir);
-        const managedCfg = deps.config.value.inference.managedLlamaServer;
-        const evalModelPath = managedCfg?.modelPath?.trim() || baseModelDir;
+        // Locate & verify non-empty candidate `.gguf` adapter produced inside outDir.
+        const candidateAdapterPath = findCandidateGgufAdapter(outDir, expectedGgufOut);
+        const evalModelPath = resolvedEvalModel?.ok
+          ? resolvedEvalModel.modelPath
+          : options.evalModelPath?.trim() || managedCfg?.modelPath?.trim() || "";
         const baseModelId =
-          managedCfg?.modelId?.trim() || (evalModelPath ? basename(evalModelPath) : "local-llama");
-        const epochId = `sdft-overnight-${now().toISOString().replace(/[:.]/g, "-")}`;
-        const baseModelSha256 = computeBaseModelFingerprintSha256(evalModelPath || baseModelId);
+          (evalModelPath ? basename(evalModelPath).replace(/\.gguf$/i, "") : "") ||
+          managedCfg?.modelId?.trim() ||
+          (resolvedBase.ok ? basename(resolvedBase.baseModelDir) : "local-llama");
+        // Random 16-hex epoch ID avoids embedding wall-clock timestamps into dataDir filenames.
+        const epochId = `sdft-overnight-${randomBytes(8).toString("hex")}`;
+        const baseModelSha256 = await computeBaseModelContentSha256(evalModelPath || baseModelId);
+        const baseModelFilename = evalModelPath ? basename(evalModelPath) : undefined;
         const sdftMgr = deps.getSdftEpochManager();
 
         if (!candidateAdapterPath) {
@@ -749,7 +1014,7 @@ export function createEvolutionSdftController(
             activeEpochId,
             activeAdapterPath: await getActiveVerifiedLoraPath(),
             detail:
-              "Overnight SDFT candidate rejected fail-closed: trainer did not produce a candidate .gguf adapter.",
+              "Overnight SDFT candidate rejected fail-closed: trainer did not produce a non-empty candidate .gguf adapter.",
             checkedAt,
           };
           lastSdftCheck = res;
@@ -770,9 +1035,15 @@ export function createEvolutionSdftController(
               heldOutIds: split.heldOutIds,
             });
           } else {
-            if (!evalModelPath || !existsSync(evalModelPath) || !evalModelPath.toLowerCase().endsWith(".gguf")) {
+            if (
+              !evalModelPath ||
+              !existsSync(evalModelPath) ||
+              !evalModelPath.toLowerCase().endsWith(".gguf")
+            ) {
               throw new Error(
-                "local base GGUF modelPath is not configured for live baseline-vs-LoRA evaluation",
+                resolvedEvalModel && !resolvedEvalModel.ok
+                  ? resolvedEvalModel.reason
+                  : "local base GGUF modelPath is not configured for live baseline-vs-LoRA evaluation",
               );
             }
             await deps.yieldManagedLlamaServer?.().catch(() => undefined);
@@ -783,7 +1054,7 @@ export function createEvolutionSdftController(
               trainIds: split.trainIds,
               managedLlama: {
                 modelPath: evalModelPath,
-                ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
+                modelId: baseModelId,
                 ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
                 extraBinDirs: [join(deps.dataPath, "bin"), ...DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS],
               },
@@ -801,10 +1072,12 @@ export function createEvolutionSdftController(
               epochId,
               baseModelId,
               baseModelSha256,
+              ...(baseModelFilename ? { baseModelFilename } : {}),
               adapterPath: candidateAdapterPath,
               samples: split.trainExamples,
               liveEvaluation: liveEval,
               measuredExternally: false,
+              ephemeralDirs: [scratchRoot, runDir],
             })
             .catch(() => undefined);
           const res: SdftOvernightRunResult = {
@@ -833,12 +1106,14 @@ export function createEvolutionSdftController(
           epochId,
           baseModelId,
           baseModelSha256,
+          ...(baseModelFilename ? { baseModelFilename } : {}),
           adapterPath: candidateAdapterPath,
           samples: split.trainExamples,
           baselineScores: liveEval.baseline.scores,
           candidateScores: liveEval.candidate.scores,
           liveEvaluation: liveEval,
           measuredExternally: liveEval.measuredExternally,
+          ephemeralDirs: [scratchRoot, runDir],
         });
 
         const nextActiveEpochId = promo.promoted ? promo.manifest.epochId : activeEpochId;
@@ -876,12 +1151,15 @@ export function createEvolutionSdftController(
         lastSdftCheck = res;
         return res;
       } finally {
-        // Always delete the ephemeral plaintext dataset JSONL; keep trained `outDir` under scratch
-        // only when training succeeded so promoted adapters / post-mortem inspection remain readable.
+        // Always delete both the ephemeral plaintext dataset JSONL AND the entire temporary scratch
+        // runDir: promoted adapters are already durably persisted inside permanent managed storage.
         await rm(datasetPath, { force: true }).catch(() => undefined);
-        if (!trainerSucceeded) {
-          await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
-        }
+        await rm(runDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        }).catch(() => undefined);
       }
     } finally {
       sdftRunning = false;
@@ -907,11 +1185,23 @@ export function createEvolutionSdftController(
     }
     try {
       const mgr = deps.getSdftEpochManager();
-      const [activeEpoch, epochs, verifiedPath] = await Promise.all([
-        mgr.getActiveEpoch(),
+      const base = resolveConfiguredBaseModel();
+      const [epochs, verifiedPath] = await Promise.all([
         mgr.listEpochs(),
         getActiveVerifiedLoraPath(),
       ]);
+      let activeEpoch: SignedNeuralEpochManifest | null = null;
+      let adapterIncompatibleReason: string | null = null;
+      if (base.configured) {
+        const check = await mgr.checkActiveEpochForBaseModel({
+          ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+          ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+        });
+        activeEpoch = check.epoch;
+        adapterIncompatibleReason = check.incompatibleReason;
+      } else {
+        activeEpoch = await mgr.getActiveEpoch();
+      }
       return {
         enabled: cfg.enabled === true,
         running: sdftRunning,
@@ -921,6 +1211,7 @@ export function createEvolutionSdftController(
         activeEpoch,
         activeAdapterPath: verifiedPath,
         activeAdapterVerified: verifiedPath !== null,
+        adapterIncompatibleReason,
         epochCount: epochs.length,
         epochs,
         lastCheck: lastSdftCheck,
@@ -950,11 +1241,45 @@ export function createEvolutionSdftController(
     sdftRunning = false;
   }
 
+  /** A refusal before any work: nothing read, nothing run, and the last check left as it was. */
+  function refuseOvernightCall(detail: string, failedCheck: string): SdftOvernightRunResult {
+    return {
+      attempted: false,
+      ranTrainer: false,
+      gate: { allowed: false, reason: detail, failedChecks: [failedCheck] },
+      cleanSampleCount: 0,
+      skippedTaintedCount: 0,
+      activeEpochId: null,
+      activeAdapterPath: null,
+      detail,
+      checkedAt: now().toISOString(),
+    };
+  }
+
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
     return {
       "sdft.overnightStatus": async () => await getSdftOvernightStatus(),
-      "sdft.runOvernight": async (params) =>
-        await maybeRunOvernightSdft({ forceCheck: params["forceCheck"] === true }),
+      "sdft.runOvernight": async (params) => {
+        // The same guard `sdft.evaluateCandidate` has, answered in the result Settings shows.
+        if (deps.isLocked()) {
+          return refuseOvernightCall(
+            "Refused overnight SDFT: encrypted storage or screen is locked.",
+            "locked",
+          );
+        }
+        if (deps.config.value.handsOff) {
+          return refuseOvernightCall("Refused overnight SDFT: Hands-Off is active.", "hands-off");
+        }
+        const read = readSdftOvernightRpcParams(params);
+        if (!read.ok) {
+          return refuseOvernightCall(
+            `Refused overnight SDFT: sdft.runOvernight takes no paths (${read.refused.join(", ")}); ` +
+              "they come from her settings or the environment.",
+            "caller-supplied path",
+          );
+        }
+        return await maybeRunOvernightSdft(read.options);
+      },
       "sdft.evaluateCandidate": async (params) => {
         if (deps.isLocked() || deps.config.value.handsOff) {
           throw new Error("Encrypted storage is locked or Hands-Off is active; cannot evaluate SDFT candidate.");

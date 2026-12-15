@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntiCheatBoundaryGuard } from "../src/core/antiCheatGuard.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { SharedAttention } from "../src/core/sharedAttention.ts";
 import {
   analyzeTiledFrameChange,
   resolveVisualRectToPixels,
@@ -488,6 +489,7 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
         clockMs += 2.5;
         return clockMs;
       },
+      getActiveWindowMeta: () => ({ app: "UnrealEditor", title: "HorizonGame" }),
       onObservation: (obs) => observations.push(obs),
     });
     expect(controller.getStatus().active).toBe(false);
@@ -1217,5 +1219,562 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(postUnlockStatus.recentObservations).toEqual([]);
 
     await handlers["sight.cowork.stop"]?.({}, rpcCtx);
+  });
+
+  it("P1-2: wires real production frame capture into sight.cowork.start (frameSamplerConfigured, timerRunning, framesCaptured > 0, zero disk leaks, Game Mode = 0, headless captureUnavailableReason)", async () => {
+    const dir = makeTempDir("astra-cowork-prod-capture-");
+    const workDir = join(dir, "work");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const guard = new AntiCheatBoundaryGuard();
+    const { loadSharp } = await import("../src/core/lazySharp.ts");
+    const sharp = await loadSharp();
+
+    // Real PlatformAdapter writing actual PNG frames to outPath (320x180 RGB -> Sight converts to 320x180 luma & zeroes intermediates)
+    let captureCount = 0;
+    const pngBase = await sharp({
+      create: { width: 640, height: 360, channels: 3, background: { r: 20, g: 20, b: 20 } },
+    })
+      .png()
+      .toBuffer();
+    const pngChanged = await sharp({
+      create: { width: 640, height: 360, channels: 3, background: { r: 20, g: 20, b: 20 } },
+    })
+      .composite([
+        {
+          input: await sharp({
+            create: { width: 160, height: 40, channels: 3, background: { r: 250, g: 250, b: 250 } },
+          })
+            .png()
+            .toBuffer(),
+          left: 32,
+          top: 30,
+        },
+      ])
+      .png()
+      .toBuffer();
+
+    const { writeFile } = await import("node:fs/promises");
+    const fakeAdapter = {
+      platform: "linux" as const,
+      windowManager: {
+        layout: async () => ({
+          width: 640,
+          height: 360,
+          windows: [
+            {
+              id: "w-ue",
+              app: "UnrealEditor",
+              title: "HorizonGame - Unreal Editor",
+              active: true,
+              minimized: false,
+              x: 0,
+              y: 0,
+              width: 640,
+              height: 360,
+            },
+          ],
+        }),
+        windowAt: async () => null,
+        act: async () => false,
+        lockScreen: async () => undefined,
+      },
+      screenCapture: {
+        captureScreen: async (outPath: string) => {
+          captureCount += 1;
+          await writeFile(outPath, captureCount >= 2 ? pngChanged : pngBase);
+        },
+        captureWindow: async (_win: unknown, outPath: string) => {
+          captureCount += 1;
+          await writeFile(outPath, pngBase);
+        },
+      },
+    };
+
+    const sight = new Sight(join(dir, "cache"), workDir, {
+      adapter: fakeAdapter as never,
+    });
+    const handlers = createSightCoworkHandlers({
+      config,
+      getReach: () => ({ handsServices: { sight, antiCheatGuard: guard } }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => false,
+    });
+    const rpcCtx = { emitEvent: () => undefined };
+
+    // Exact audit repro: sight.cowork.start({ intervalMs: 250 }) -> after 600ms captures real frames!
+    const started = (await handlers["sight.cowork.start"]?.({ intervalMs: 250 }, rpcCtx)) as {
+      ok: boolean;
+      status: {
+        active: boolean;
+        frameSamplerConfigured: boolean;
+        timerRunning: boolean;
+        framesCaptured: number;
+        captureUnavailableReason: string | null;
+      };
+    };
+    expect(started.ok).toBe(true);
+    expect(started.status.active).toBe(true);
+    expect(started.status.frameSamplerConfigured).toBe(true);
+    expect(started.status.timerRunning).toBe(true);
+    expect(started.status.captureUnavailableReason).toBeNull();
+
+    type CoworkStatusReply = {
+      status: {
+        active: boolean;
+        frameSamplerConfigured: boolean;
+        timerRunning: boolean;
+        framesCaptured: number;
+        captureUnavailableReason: string | null;
+      };
+      telemetry: {
+        framesCaptured: number;
+        framesEvaluated: number;
+        visualChangesFlagged: number;
+        capturesSuppressedByGameMode: number;
+        vlmCallsIssued: number;
+      };
+    };
+
+    let liveStatus!: CoworkStatusReply;
+    await vi.waitFor(
+      async () => {
+        liveStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as CoworkStatusReply;
+        expect(liveStatus.status.framesCaptured).toBeGreaterThanOrEqual(2);
+        expect(liveStatus.telemetry.visualChangesFlagged).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    expect(liveStatus.status.active).toBe(true);
+    expect(liveStatus.status.frameSamplerConfigured).toBe(true);
+    expect(liveStatus.status.timerRunning).toBe(true);
+    expect(liveStatus.status.framesCaptured).toBeGreaterThan(0);
+    expect(liveStatus.status.captureUnavailableReason).toBeNull();
+    expect(liveStatus.telemetry.framesCaptured).toBeGreaterThan(0);
+    expect(liveStatus.telemetry.framesEvaluated).toBeGreaterThan(0);
+    expect(liveStatus.telemetry.visualChangesFlagged).toBeGreaterThanOrEqual(1);
+    expect(liveStatus.telemetry.vlmCallsIssued).toBe(0);
+
+    // Protected Game Mode must immediately suspend surface capture (0 new captures!).
+    guard.enterGame("Valorant", { fullscreen: true });
+    // Allow any capture call already mid-flight before enterGame() to finish, then verify 0 new captures across live timer ticks.
+    await new Promise((r) => setTimeout(r, 30));
+    const capturesBeforeGame = captureCount;
+    await vi.waitFor(
+      async () => {
+        const gmStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as CoworkStatusReply;
+        expect(gmStatus.telemetry.capturesSuppressedByGameMode).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    expect(captureCount).toBe(capturesBeforeGame);
+    guard.exitGame();
+
+    await handlers["sight.cowork.stop"]?.({ reason: "prod-capture-done" }, rpcCtx);
+    // Transient capture files must be deleted unconditionally (zero persisted frames!).
+    expect(readdirSync(workDir)).toEqual([]);
+
+    // Truly headless / unavailable capture backend reports explicit captureUnavailableReason cleanly.
+    const headlessSight = new Sight(join(dir, "cache2"), join(dir, "work2"), {
+      adapter: {
+        ...fakeAdapter,
+        screenCapture: {
+          captureScreen: async () => {
+            throw new Error("Headless session: no X11/Wayland display available");
+          },
+          captureWindow: async () => {
+            throw new Error("Headless session: no X11/Wayland display available");
+          },
+        },
+      } as never,
+    });
+    const headlessHandlers = createSightCoworkHandlers({
+      config,
+      getReach: () => ({ handsServices: { sight: headlessSight, antiCheatGuard: guard } }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => false,
+    });
+    const hStart = (await headlessHandlers["sight.cowork.start"]?.({ intervalMs: 250 }, rpcCtx)) as {
+      status: { frameSamplerConfigured: boolean; timerRunning: boolean };
+    };
+    expect(hStart.status.frameSamplerConfigured).toBe(true);
+    expect(hStart.status.timerRunning).toBe(true);
+    let hStatus!: {
+      status: { framesCaptured: number; captureUnavailableReason: string | null };
+    };
+    await vi.waitFor(
+      async () => {
+        hStatus = (await headlessHandlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+          status: { framesCaptured: number; captureUnavailableReason: string | null };
+        };
+        expect(typeof hStatus.status.captureUnavailableReason).toBe("string");
+        expect(hStatus.status.captureUnavailableReason).toMatch(/Headless session/i);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    expect(hStatus.status.framesCaptured).toBe(0);
+    await headlessHandlers["sight.cowork.stop"]?.({}, rpcCtx);
+  });
+
+  it("P1-2: suppresses repetitive irrelevant periodic animation in the same tile region when A11y/OCR shows no new text while keeping 40x10 and 80x16 notifications at 100/100", async () => {
+    const emitted: CoWorkingObservation[] = [];
+    let currentA11yText = "Idle status bar";
+
+    const controller = new CoWorkingSessionController({
+      onObservation: (obs) => emitted.push(obs),
+    });
+
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      readAccessibility: async () => ({ text: currentA11yText, summary: currentA11yText }),
+    });
+
+    // Baseline frame
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+
+    // Simulate a periodic high-frequency spinner/marquee oscillating in the EXACT same 80x16 region
+    // across 6 consecutive ticks while A11y confirms NO new notification/status text appeared.
+    const animOutcomes = [];
+    for (let tick = 1; tick <= 6; tick += 1) {
+      const f = makeSolidFrame(0, { atMs: 1000 + tick * 250 });
+      drawRectOnLuma(f.luma, W, H, 16, 15, 80, 16, tick % 2 === 1 ? 255 : 40);
+      animOutcomes.push(await controller.evaluateFrame(f));
+    }
+    // Tick 1 establishes initial text; ticks 2..6 are ALL suppressed as irrelevant_periodic_animation!
+    expect(animOutcomes[0]?.emitted).toBe(true);
+    for (let i = 1; i < animOutcomes.length; i += 1) {
+      expect(animOutcomes[i]?.emitted).toBe(false);
+      expect(animOutcomes[i]?.suppressed).toBe(true);
+      expect(animOutcomes[i]?.suppressionReason).toBe("irrelevant_periodic_animation");
+    }
+    expect(controller.getTelemetry().periodicMotionSuppressed).toBe(5);
+
+    // When NEW notification/status text actually arrives in the same region, it is NOT suppressed!
+    currentA11yText = "Server build failed: MatchSession.cpp:142";
+    const newTextFrame = makeSolidFrame(0, { atMs: 3000 });
+    drawRectOnLuma(newTextFrame.luma, W, H, 16, 15, 80, 16, 255);
+    const newTextRes = await controller.evaluateFrame(newTextFrame);
+    expect(newTextRes.emitted).toBe(true);
+    expect(newTextRes.observation?.text).toContain("MatchSession.cpp:142");
+
+    controller.stopSession("periodic-test-done");
+
+    // Verify 40x10 and 80x16 real notifications remain 100/100 detected with contextual filter active!
+    const rand = makeSeededRng(12345);
+    let detected40x10 = 0;
+    let detected80x16 = 0;
+    for (let i = 0; i < 100; i += 1) {
+      const c1 = new CoWorkingSessionController();
+      c1.startSession({ scope: { apps: ["UnrealEditor"] } });
+      await c1.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+      const f40 = makeSolidFrame(0, { atMs: 2500 });
+      drawRectOnLuma(
+        f40.luma,
+        W,
+        H,
+        Math.floor(rand() * (W - 40)),
+        Math.floor(rand() * (H - 10)),
+        40,
+        10,
+        255,
+      );
+      if ((await c1.evaluateFrame(f40)).emitted) detected40x10 += 1;
+      c1.stopSession("done");
+
+      const c2 = new CoWorkingSessionController();
+      c2.startSession({ scope: { apps: ["UnrealEditor"] } });
+      await c2.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+      const f80 = makeSolidFrame(0, { atMs: 2500 });
+      drawRectOnLuma(
+        f80.luma,
+        W,
+        H,
+        Math.floor(rand() * (W - 80)),
+        Math.floor(rand() * (H - 16)),
+        80,
+        16,
+        255,
+      );
+      if ((await c2.evaluateFrame(f80)).emitted) detected80x16 += 1;
+      c2.stopSession("done");
+    }
+    expect(detected40x10).toBe(100);
+    expect(detected80x16).toBe(100);
+
+    // Direct RAM-only RGBA conversion honoring permittedRegion masking
+    const { convertFrameToCoWorkingLuma } = await import("../src/core/sight.ts");
+    const rgba = Buffer.alloc(320 * 180 * 4, 255);
+    const luma = await convertFrameToCoWorkingLuma(
+      { rgba, width: 320, height: 180 },
+      { permittedRegion: { x: 0.5, y: 0.5, width: 0.5, height: 0.5 } },
+    );
+    expect(luma.length).toBe(320 * 180);
+    expect(luma[0]).toBe(0); // outside permittedRegion -> masked to 0
+    expect(luma[120 * 320 + 200]).toBeGreaterThan(240); // inside permittedRegion -> bright luma
+    rgba.fill(0);
+  });
+
+  it("P0-2: enforces strict application-specific screen capture boundaries across all 4 Unreal Editor scenarios (fail-closed pre-capture on unknown app & pinned SharedAttention never overrides live OS foreground app)", async () => {
+    const dir = makeTempDir("astra-cowork-p0-scope-");
+    const workDir = join(dir, "work");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const guard = new AntiCheatBoundaryGuard();
+    const sharedAttention = new SharedAttention();
+    const { loadSharp } = await import("../src/core/lazySharp.ts");
+    const { writeFile } = await import("node:fs/promises");
+    const sharp = await loadSharp();
+    const samplePng = await sharp({
+      create: { width: 320, height: 180, channels: 3, background: { r: 80, g: 120, b: 160 } },
+    })
+      .png()
+      .toBuffer();
+
+    let activeWindows: Array<{
+      id: string;
+      app: string;
+      title: string;
+      active: boolean;
+      minimized: boolean;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }> = [];
+    let captureScreenCalls = 0;
+    let onCaptureHook: (() => void) | null = null;
+
+    const fakeAdapter = {
+      platform: "linux" as const,
+      windowManager: {
+        layout: async () => ({
+          width: 1920,
+          height: 1080,
+          windows: activeWindows,
+        }),
+        windowAt: async () => null,
+        act: async () => false,
+        lockScreen: async () => undefined,
+      },
+      screenCapture: {
+        captureScreen: async (outPath: string) => {
+          captureScreenCalls += 1;
+          onCaptureHook?.();
+          await writeFile(outPath, samplePng);
+        },
+        captureWindow: async (_win: unknown, outPath: string) => {
+          captureScreenCalls += 1;
+          onCaptureHook?.();
+          await writeFile(outPath, samplePng);
+        },
+      },
+    };
+
+    const sight = new Sight(join(dir, "cache"), workDir, {
+      adapter: fakeAdapter as never,
+    });
+    const handlers = createSightCoworkHandlers({
+      config,
+      getReach: () =>
+        ({
+          handsServices: {
+            sight,
+            adapter: fakeAdapter,
+            antiCheatGuard: guard,
+          },
+        }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => sharedAttention,
+      isLocked: () => false,
+    });
+    const rpcCtx = { emitEvent: () => undefined };
+
+    // Scenario 1: Restricted to "Unreal Editor" + Unreal Editor actually active -> CAPTURED!
+    activeWindows = [
+      {
+        id: "w-ue",
+        app: "UnrealEditor",
+        title: "HorizonGame - Unreal Editor",
+        active: true,
+        minimized: false,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+      },
+    ];
+    captureScreenCalls = 0;
+    await handlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const ueOutcome = await sight.getCoWorkingController().sampleOnce();
+    expect(ueOutcome.captured).toBe(true);
+    expect(ueOutcome.suppressed).toBe(false);
+    expect(captureScreenCalls).toBe(1);
+    expect(sight.getCoWorkingStatus().framesCaptured).toBe(1);
+    expect(sight.getCoWorkingStatus().bufferedFrames).toBe(1);
+    expect(sight.getCoWorkingTelemetry().capturesSuppressedByScope).toBe(0);
+    await handlers["sight.cowork.stop"]?.({ reason: "s1-done" }, rpcCtx);
+
+    // Scenario 2: Restricted to "Unreal Editor" + Calculator actually active -> SUPPRESSED PRE-CAPTURE!
+    activeWindows = [
+      {
+        id: "w-calc",
+        app: "Calculator",
+        title: "Calculator",
+        active: true,
+        minimized: false,
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 500,
+      },
+    ];
+    captureScreenCalls = 0;
+    await handlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const calcOutcome = await sight.getCoWorkingController().sampleOnce();
+    expect(calcOutcome.captured).toBe(false);
+    expect(calcOutcome.suppressed).toBe(true);
+    expect(calcOutcome.suppressionReason).toBe("outside_permitted_scope");
+    expect(captureScreenCalls).toBe(0);
+    expect(sight.getCoWorkingStatus().framesCaptured).toBe(0);
+    expect(sight.getCoWorkingStatus().bufferedFrames).toBe(0);
+    expect(sight.getCoWorkingTelemetry().capturesSuppressedByScope).toBe(1);
+    await handlers["sight.cowork.stop"]?.({ reason: "s2-done" }, rpcCtx);
+
+    // Scenario 3: Restricted to "Unreal Editor" + Foreground application UNKNOWN -> FAIL CLOSED PRE-CAPTURE!
+    activeWindows = [];
+    captureScreenCalls = 0;
+    let unknownAllocations = 0;
+    await handlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const unknownOutcome = await sight.getCoWorkingController().sampleOnce();
+    expect(unknownOutcome.captured).toBe(false);
+    expect(unknownOutcome.suppressed).toBe(true);
+    expect(unknownOutcome.suppressionReason).toBe("outside_permitted_scope");
+    expect(captureScreenCalls).toBe(0);
+    expect(sight.getCoWorkingStatus().framesCaptured).toBe(0);
+    expect(sight.getCoWorkingStatus().bufferedFrames).toBe(0);
+    expect(sight.getCoWorkingTelemetry().capturesSuppressedByScope).toBe(1);
+    await handlers["sight.cowork.stop"]?.({ reason: "s3-done" }, rpcCtx);
+
+    // Also verify direct CoWorkingSessionController with getActiveWindowMeta: () => null allocates 0 buffers!
+    const unknownCtrl = new CoWorkingSessionController({
+      getActiveWindowMeta: () => null,
+    });
+    unknownCtrl.startSession({
+      scope: { apps: ["Unreal Editor"] },
+      sampleFrame: async () => {
+        unknownAllocations += 1;
+        return makeSolidFrame(128, { app: "", title: "" });
+      },
+    });
+    const directUnknown = await unknownCtrl.sampleOnce();
+    expect(directUnknown.captured).toBe(false);
+    expect(directUnknown.suppressed).toBe(true);
+    expect(directUnknown.suppressionReason).toBe("outside_permitted_scope");
+    expect(unknownAllocations).toBe(0);
+    expect(unknownCtrl.getStatus().framesCaptured).toBe(0);
+    expect(unknownCtrl.getStatus().bufferedFrames).toBe(0);
+    expect(unknownCtrl.getTelemetry().capturesSuppressedByScope).toBe(1);
+    unknownCtrl.stopSession("s3-direct-done");
+
+    // Scenario 4: Unreal Editor PINNED in SharedAttention, Calculator ACTUALLY active on OS ->
+    // authoritative live OS foreground app MUST win, suppressing Calculator PRE-CAPTURE!
+    sharedAttention.observeActiveWindow({
+      app: "UnrealEditor",
+      title: "HorizonGame - Unreal Editor",
+      windowId: "w-ue",
+    });
+    sharedAttention.pinTarget();
+    sharedAttention.observeActiveWindow({
+      app: "Calculator",
+      title: "Calculator",
+      windowId: "w-calc",
+    });
+    // Confirm SharedAttention.getState().current STILL reports pinned Unreal Editor!
+    expect(sharedAttention.getState().current?.app).toBe("Unreal Editor");
+    expect(sharedAttention.getState().current?.pinned).toBe(true);
+
+    // Calculator is now actually active in the OS (even if SharedAttention stays pinned to Unreal Editor!)
+    activeWindows = [
+      {
+        id: "w-calc",
+        app: "Calculator",
+        title: "Calculator",
+        active: true,
+        minimized: false,
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 500,
+      },
+    ];
+    captureScreenCalls = 0;
+    await handlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const pinnedCalcOutcome = await sight.getCoWorkingController().sampleOnce();
+    expect(pinnedCalcOutcome.captured).toBe(false);
+    expect(pinnedCalcOutcome.suppressed).toBe(true);
+    expect(pinnedCalcOutcome.suppressionReason).toBe("outside_permitted_scope");
+    expect(captureScreenCalls).toBe(0);
+    expect(sight.getCoWorkingStatus().framesCaptured).toBe(0);
+    expect(sight.getCoWorkingStatus().bufferedFrames).toBe(0);
+    expect(sight.getCoWorkingTelemetry().capturesSuppressedByScope).toBe(1);
+    await handlers["sight.cowork.stop"]?.({ reason: "s4-done" }, rpcCtx);
+
+    // Scenario 5 (Double-check mid-capture switch): Unreal Editor active at pre-capture, then
+    // switches to Calculator while captureScreen is in-flight -> discard & zero buffer in finally!
+    activeWindows = [
+      {
+        id: "w-ue",
+        app: "UnrealEditor",
+        title: "HorizonGame - Unreal Editor",
+        active: true,
+        minimized: false,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+      },
+    ];
+    onCaptureHook = () => {
+      activeWindows = [
+        {
+          id: "w-calc",
+          app: "Calculator",
+          title: "Calculator",
+          active: true,
+          minimized: false,
+          x: 0,
+          y: 0,
+          width: 400,
+          height: 500,
+        },
+      ];
+    };
+    await handlers["sight.cowork.start"]?.(
+      { intervalMs: 60_000, scope: { apps: ["Unreal Editor"] } },
+      rpcCtx,
+    );
+    const midSwitchOutcome = await sight.getCoWorkingController().sampleOnce();
+    onCaptureHook = null;
+    expect(midSwitchOutcome.suppressed).toBe(true);
+    expect(midSwitchOutcome.suppressionReason).toBe("outside_permitted_scope");
+    expect(midSwitchOutcome.discardedMidFlight).toBe(true);
+    expect(sight.getCoWorkingStatus().framesCaptured).toBe(0);
+    expect(sight.getCoWorkingStatus().bufferedFrames).toBe(0);
+    expect(sight.getCoWorkingTelemetry().capturesSuppressedByScope).toBe(1);
+    expect(sight.getCoWorkingTelemetry().lateResultsDiscarded).toBe(1);
+    await handlers["sight.cowork.stop"]?.({ reason: "s5-done" }, rpcCtx);
+    expect(readdirSync(workDir)).toEqual([]);
   });
 });

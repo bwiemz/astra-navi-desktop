@@ -22,6 +22,7 @@ import type {
   SharedAttentionGazeSignal,
   SnapshotCapturedEvent,
   StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
   StagePresenceEnums,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -261,6 +262,14 @@ const bridge: AichanBridge = {
       listener(cfg),
     );
   },
+  reportNeuralTelemetry: (telemetry: StageNeuralAnimationTelemetry) =>
+    ipcRenderer.send("stage:neural-telemetry", telemetry),
+  requestNeuralLoopback: (kind: "audio2face" | "gesturelsm", bodyJson: string) =>
+    ipcRenderer.invoke("stage:neural-loopback-infer", kind, bodyJson) as Promise<{
+      ok: boolean;
+      status: number;
+      bodyJson: string;
+    }>,
 };
 
 contextBridge.exposeInMainWorld("aichan", bridge);

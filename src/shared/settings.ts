@@ -82,6 +82,17 @@ import type {
   OdrManifestPreviewResult,
   OdrRegistrationActionResult,
   PerchStatus,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
+  StageNeuralAnimationTelemetry,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -347,6 +358,12 @@ export interface SettingsView {
   stageOculesicsGaze?: boolean;
   /** Opt-in GPU neural facial lip-sync / streaming co-speech gesture adapters (0-VRAM default). */
   stageNeuralFaceGesture?: boolean;
+  /** Optional strictly loopback-only Audio2Face-3D inference endpoint (`http://127.0.0.1:...`). */
+  stageAudio2FaceEndpoint?: string;
+  /** Optional strictly loopback-only DiffSHEG / GestureLSM inference endpoint (`http://127.0.0.1:...`). */
+  stageGestureLsmEndpoint?: string;
+  /** Live neural facial & gesture provider + processed frame count telemetry (`H2.3b`). */
+  stageNeuralAnimationStatus?: StageNeuralAnimationTelemetry;
   /** Opt-in Strict Verified Mode & Conformal Abstention configuration (`H2.4`). */
   strictVerifiedMode?: StrictVerifiedModeSettingsView;
   /** Opt-in Overnight SDFT QLoRA configuration (`H2.2`). */
@@ -931,6 +948,8 @@ export interface SettingsPatch {
   voiceTalkerReasoner?: boolean;
   stageOculesicsGaze?: boolean;
   stageNeuralFaceGesture?: boolean;
+  stageAudio2FaceEndpoint?: string;
+  stageGestureLsmEndpoint?: string;
   strictVerifiedMode?: Partial<StrictVerifiedModeSettingsView>;
   sdft?: Partial<SdftConfigSettingsView>;
   tier10?: Partial<Tier10Settings>;
@@ -1555,7 +1574,11 @@ export interface SettingsBridge {
     capturePersonaSnapshot(): Promise<PersonaSnapshotBridgeView>;
     verifyPersonaSnapshot(snapshot: Record<string, unknown>): Promise<PersonaSnapshotVerifyBridgeView>;
     getInnerThoughtsStatus(limit?: number): Promise<InnerThoughtsStatusBridgeView>;
+    getNeuralAnimationStatus?(): Promise<StageNeuralAnimationTelemetry>;
   };
+  onNeuralAnimationStatus?(listener: (status: StageNeuralAnimationTelemetry) => void): void;
+  /** Inspectable, editable multi-project & per-target build watch ledger controls. */
+  projectWatch?: ProjectWatchBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -1700,6 +1723,17 @@ export type {
   MemoryManagerEntry,
   MemoryManagerSnapshot,
   MemorySetAsideEntry,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
+  StageNeuralAnimationTelemetry,
 };
 
 export interface SupportBundleResultView {

@@ -19,6 +19,7 @@ import type { ExclusionPolicy } from "../core/exclusionPolicy.ts";
 import type { Initiative } from "../core/initiative.ts";
 import type { QuarantinedReader } from "../core/quarantinedReader.ts";
 import type { Sight } from "../core/sight.ts";
+import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import { canonical, isPrivatePath, type VisualCaptureSource } from "../core/riskRules.ts";
 import type { MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import type {
@@ -28,6 +29,9 @@ import type {
   PastExchange,
   PermissionDecision,
   PickedMotionClip,
+  StageNeuralAnimationTelemetry,
+  StageNeuralFaceProvider,
+  StageNeuralGestureProvider,
   WebcamPauseReason,
   WebcamPresenceState,
   WebcamPresenceStatus,
@@ -79,6 +83,7 @@ export interface DesktopIpcDeps {
   clearContextTaint?(): Promise<{ cleared: boolean }>;
   setHandsOff?(off: boolean): Promise<void>;
   onWebcamStatus?(status: WebcamPresenceStatus): void;
+  onNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
   coachAction?(action: "prev" | "next" | "stop"): Promise<void>;
   undoSnapshot?(snapshotId: string): Promise<{
     ok: boolean;
@@ -480,6 +485,137 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
       pauseReason,
     });
   });
+  ipcMain.on("stage:neural-telemetry", (event, raw: unknown) => {
+    if (!fromMainWindow(event) || typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      return;
+    }
+    const rec = raw as Record<string, unknown>;
+    const validFace: readonly StageNeuralFaceProvider[] = [
+      "heuristic-zero-vram",
+      "audio-dsp-arkit52",
+      "loopback-neural",
+      "onnx-local",
+    ];
+    const validGesture: readonly StageNeuralGestureProvider[] = [
+      "heuristic-zero-vram",
+      "prosody-smplx-stream",
+      "loopback-neural",
+      "onnx-local",
+    ];
+    const faceProvider = validFace.includes(rec["faceProvider"] as StageNeuralFaceProvider)
+      ? (rec["faceProvider"] as StageNeuralFaceProvider)
+      : "heuristic-zero-vram";
+    const gestureProvider = validGesture.includes(
+      rec["gestureProvider"] as StageNeuralGestureProvider,
+    )
+      ? (rec["gestureProvider"] as StageNeuralGestureProvider)
+      : "heuristic-zero-vram";
+    const gpuVramGb =
+      typeof rec["gpuVramGb"] === "number" &&
+      Number.isFinite(rec["gpuVramGb"]) &&
+      rec["gpuVramGb"] >= 0
+        ? Math.min(1024, Number(rec["gpuVramGb"].toFixed(1)))
+        : 0;
+    const gpuFreeVramGb =
+      typeof rec["gpuFreeVramGb"] === "number" &&
+      Number.isFinite(rec["gpuFreeVramGb"]) &&
+      rec["gpuFreeVramGb"] >= 0
+        ? Math.min(1024, Number(rec["gpuFreeVramGb"].toFixed(1)))
+        : null;
+    const gpuName =
+      typeof rec["gpuName"] === "string" && rec["gpuName"].trim().length > 0
+        ? rec["gpuName"].replace(/[\r\n\t]+/g, " ").trim().slice(0, 120)
+        : null;
+    const reason =
+      typeof rec["reason"] === "string"
+        ? rec["reason"].replace(/[\r\n\t]+/g, " ").trim().slice(0, 240)
+        : "";
+    const faceFramesProcessed =
+      typeof rec["faceFramesProcessed"] === "number" &&
+      Number.isFinite(rec["faceFramesProcessed"]) &&
+      rec["faceFramesProcessed"] >= 0
+        ? Math.trunc(rec["faceFramesProcessed"])
+        : 0;
+    const gestureFramesProcessed =
+      typeof rec["gestureFramesProcessed"] === "number" &&
+      Number.isFinite(rec["gestureFramesProcessed"]) &&
+      rec["gestureFramesProcessed"] >= 0
+        ? Math.trunc(rec["gestureFramesProcessed"])
+        : 0;
+    const rawA2f =
+      typeof rec["audio2faceEndpoint"] === "string" ? rec["audio2faceEndpoint"].trim().slice(0, 300) : "";
+    const rawGlsm =
+      typeof rec["gestureLsmEndpoint"] === "string" ? rec["gestureLsmEndpoint"].trim().slice(0, 300) : "";
+    const audio2faceEndpoint = rawA2f && isLoopbackProbeUrl(rawA2f) ? rawA2f : "";
+    const gestureLsmEndpoint = rawGlsm && isLoopbackProbeUrl(rawGlsm) ? rawGlsm : "";
+    const updatedAtMs =
+      typeof rec["updatedAtMs"] === "number" &&
+      Number.isFinite(rec["updatedAtMs"]) &&
+      rec["updatedAtMs"] > 0
+        ? Math.trunc(rec["updatedAtMs"])
+        : Date.now();
+    deps.onNeuralTelemetry?.({
+      enabled: rec["enabled"] === true,
+      gpuVramGb,
+      gpuFreeVramGb,
+      gpuName,
+      eligible: rec["eligible"] === true,
+      reason,
+      faceProvider,
+      faceFramesProcessed,
+      gestureProvider,
+      gestureFramesProcessed,
+      audio2faceEndpoint,
+      gestureLsmEndpoint,
+      updatedAtMs,
+    });
+  });
+
+  ipcMain.handle(
+    "stage:neural-loopback-infer",
+    async (
+      event,
+      kind: unknown,
+      bodyJson: unknown,
+    ): Promise<{ ok: boolean; status: number; bodyJson: string }> => {
+      if (!fromMainWindow(event)) {
+        throw new Error("Not allowed from here.");
+      }
+      if (config.value.handsOff === true || config.value.stage.neuralFaceGesture !== true) {
+        return { ok: false, status: 403, bodyJson: "" };
+      }
+      if (kind !== "audio2face" && kind !== "gesturelsm") {
+        return { ok: false, status: 400, bodyJson: "" };
+      }
+      if (typeof bodyJson !== "string" || bodyJson.length === 0 || bodyJson.length > 128 * 1024) {
+        return { ok: false, status: 413, bodyJson: "" };
+      }
+      const targetUrl =
+        kind === "audio2face"
+          ? config.value.stage.audio2faceEndpoint.trim()
+          : config.value.stage.gestureLsmEndpoint.trim();
+      if (!targetUrl || !isLoopbackProbeUrl(targetUrl)) {
+        return { ok: false, status: 400, bodyJson: "" };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1_500);
+      try {
+        const res = await globalThis.fetch(targetUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: bodyJson,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const text = (await res.text()).slice(0, 64 * 1024);
+        return { ok: res.ok, status: res.status, bodyJson: text };
+      } catch {
+        return { ok: false, status: 502, bodyJson: "" };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  );
   ipcMain.on("coach:action", (event, action: unknown) => {
     if (!fromMainWindow(event)) return;
     if (action === "prev" || action === "next" || action === "stop") {

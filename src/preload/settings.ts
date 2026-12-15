@@ -105,6 +105,12 @@ import type {
   OdrManifestPreviewResult,
   OdrRegistrationActionResult,
   PerchStatus,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchUpdateMemoryRequest,
+  StageNeuralAnimationTelemetry,
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
@@ -880,6 +886,33 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:persona-snapshot-verify", { snapshot }),
     getInnerThoughtsStatus: (limit?: number) =>
       ipcRenderer.invoke("settings:inner-thoughts-status", { limit: limit ?? 15 }),
+    getNeuralAnimationStatus: () =>
+      ipcRenderer.invoke(
+        "settings:neural-animation-status",
+      ) as Promise<StageNeuralAnimationTelemetry>,
+  },
+  onNeuralAnimationStatus: (listener) => {
+    ipcRenderer.on(
+      "settings:neural-animation-status",
+      (_event, status: StageNeuralAnimationTelemetry) => listener(status),
+    );
+  },
+  projectWatch: {
+    list: () =>
+      ipcRenderer.invoke("settings:project-watch-list") as Promise<ProjectWatchListSnapshotView>,
+    select: (input: ProjectWatchSelectRequest) =>
+      ipcRenderer.invoke("settings:project-watch-select", input),
+    updateMemory: (input: ProjectWatchUpdateMemoryRequest) =>
+      ipcRenderer.invoke("settings:project-watch-update-memory", input),
+    retireAlert: (input: ProjectWatchRetireAlertRequest) =>
+      ipcRenderer.invoke("settings:project-watch-retire-alert", input),
+    gameSummary: (input?: { projectId?: string; gameActive?: boolean; markSurfaced?: boolean }) =>
+      ipcRenderer.invoke(
+        "settings:project-watch-game-summary",
+        input ?? {},
+      ) as Promise<ProjectWatchGameSummaryView>,
+    forget: (input: { projectId: string; targetName?: string }) =>
+      ipcRenderer.invoke("settings:project-watch-forget", input),
   },
 };
 

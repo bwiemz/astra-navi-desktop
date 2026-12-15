@@ -10,6 +10,19 @@ import {
   type IdeOpenLocationResponse,
 } from "./ideBridge.ts";
 import type { ProactiveEvaluationResult, ProactiveTuningEngine } from "./proactiveTuning.ts";
+import {
+  formatPartialTargetSuccessSummary,
+  normalizeBuildNotificationOutcome,
+  readGitHeadContextSync,
+  resolveBuildLogBranchProvenance,
+  type BuildBranchAttribution,
+  type BuildNotificationDeliveryRecord,
+  type BuildNotificationDeliveryStatus,
+  type BuildNotificationDispatcher,
+  type ProjectWatchLedger,
+  type ProjectWatchRecordBuildResult,
+  type ProjectWatchUnresolvedFailure,
+} from "./projectWatchLedger.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   discoverUnrealProjectsInRoots,
@@ -79,6 +92,8 @@ export interface UnrealBuildError {
 
 export interface UnrealBuildParseResult {
   status: UnrealBuildStatus;
+  /** Detected Unreal target name (e.g. `"Server"`, `"Editor"`, `"Client"`, `"Game"`) when present in log output. */
+  targetName?: string;
   firstError: UnrealBuildError | null;
   errors: UnrealBuildError[];
   warningsCount: number;
@@ -114,6 +129,16 @@ export interface UnrealWatchedBuildEvent {
   project: UnrealProjectInfo;
   logFile: string;
   parseResult: UnrealBuildParseResult;
+  targetName?: string;
+  branch?: string | null;
+  branchAttribution?: BuildBranchAttribution;
+  allClearSuppressed?: boolean;
+  unresolvedSiblingFailures?: ProjectWatchUnresolvedFailure[];
+  summary?: string;
+  notificationDeliveryStatus?: BuildNotificationDeliveryStatus;
+  delivered?: boolean;
+  notificationDeliveryReason?: string;
+  ledgerResult?: ProjectWatchRecordBuildResult;
   evaluation?: ProactiveEvaluationResult;
 }
 
@@ -121,9 +146,21 @@ export interface WatchNextBuildOptions {
   projectPath: string;
   proactiveEngine?: ProactiveTuningEngine;
   sharedAttention?: SharedAttention;
+  projectWatchLedger?: ProjectWatchLedger;
+  /** Default build target name when a log file does not declare one explicitly (e.g. `"Server"` or `"Editor"`). */
+  targetName?: string;
+  /** Optional explicit branch override (otherwise resolved honestly via log metadata / `.git/logs/HEAD` reflog). */
+  branch?: string;
+  /** Optional explicit commit SHA override. */
+  commitSha?: string;
   pollIntervalMs?: number;
   /** Optional explicit log filename filter (defaults to all `*.log` inside `Saved/Logs/`). */
   logFileName?: string;
+  /** Optional notification dispatcher whose accept/reject result is recorded honestly (`delivered` vs `rejected`/`suppressed`). */
+  notify?: BuildNotificationDispatcher;
+  handsOff?: () => boolean;
+  doNotDisturb?: () => boolean;
+  isGameMode?: () => boolean;
   onBuildDetected?: (event: UnrealWatchedBuildEvent) => void;
 }
 
@@ -134,10 +171,20 @@ export interface DiagnoseRedBuildContext {
   sharedAttention?: SharedAttention;
   ideBridge?: Pick<IdeBridgeServer, "listWorkspaces" | "openLocation">;
   proactiveEngine?: ProactiveTuningEngine;
+  projectWatchLedger?: ProjectWatchLedger;
+  targetName?: string;
+  branch?: string;
+  commitSha?: string;
+  buildRevision?: number;
   allowedWorkspaces?: readonly string[];
   /** Start watching `Saved/Logs/` for the next build run automatically (default: true when `proactiveEngine` is given). */
   watchNext?: boolean;
   pollIntervalMs?: number;
+  /** Optional notification dispatcher whose accept/reject result is recorded honestly (`delivered` vs `rejected`/`suppressed`). */
+  notify?: BuildNotificationDispatcher;
+  handsOff?: () => boolean;
+  doNotDisturb?: () => boolean;
+  isGameMode?: () => boolean;
   onNextBuild?: (event: UnrealWatchedBuildEvent) => void;
 }
 
@@ -145,10 +192,22 @@ export interface UnrealRedBuildDiagnosis {
   ok: boolean;
   status: UnrealBuildStatus;
   project: UnrealProjectInfo | null;
+  targetName?: string;
+  branch?: string | null;
+  currentHeadBranch?: string | null;
+  branchAttribution?: BuildBranchAttribution;
+  branchMismatched?: boolean;
+  staleRejected?: boolean;
+  allClearSuppressed?: boolean;
+  unresolvedSiblingFailures?: ProjectWatchUnresolvedFailure[];
+  notificationDeliveryStatus?: BuildNotificationDeliveryStatus;
+  delivered?: boolean;
+  notificationDeliveryReason?: string;
   logFile?: string;
   parseResult?: UnrealBuildParseResult;
   firstError: UnrealBuildError | null;
   navigation?: IdeOpenLocationResponse;
+  ledgerResult?: ProjectWatchRecordBuildResult;
   attentionSummary: string;
   summary: string;
   watcher?: UnrealBuildWatcher;
@@ -209,6 +268,97 @@ const MSVC_LINK_ERROR_RE =
 
 // LLD Linker: `ld.lld: error: undefined symbol: ...`
 const LLD_LINK_ERROR_RE = /^(?:ld\.lld|lld-link|ld):\s*error:\s*(.+)$/i;
+
+const CANONICAL_UNREAL_TARGETS = new Set(["Editor", "Server", "Client", "Game"]);
+const NON_TARGET_BUILDING_WORDS = new Set([
+  "actions",
+  "action",
+  "all",
+  "for",
+  "from",
+  "in",
+  "into",
+  "on",
+  "target",
+  "targets",
+  "the",
+  "to",
+  "using",
+  "with",
+]);
+
+function extractTargetFromLogFileName(logFileName?: string): string | undefined {
+  if (!logFileName) return undefined;
+  const stem = basename(logFileName).replace(/\.log$/i, "");
+  const explicit = /(?:^|[-_.\s])(Editor|Server|Client|Game)(?:$|[-_.\s])/i.exec(stem);
+  if (explicit?.[1]) return capitalizeTarget(explicit[1]);
+  const suffix = /[A-Za-z0-9]+(Editor|Server|Client|Game)(?:$|[-_.\s])/i.exec(stem);
+  if (suffix?.[1]) return capitalizeTarget(suffix[1]);
+  return undefined;
+}
+
+/**
+ * Extracts a normalized Unreal build target name (`Editor`, `Server`, `Client`, `Game`, etc.)
+ * from UBT/UHT build segment headers, explicit `Target:` lines, or optional log filename fallback.
+ */
+export function extractUnrealBuildTarget(logText: string, logFileName?: string): string | undefined {
+  const clean = stripAnsi(logText);
+  const lines = clean.split(/\r?\n/);
+  let detected: string | undefined;
+  for (const raw of lines) {
+    const trimmed = stripUeLogPrefix(raw);
+    if (!trimmed) continue;
+    const explicit = /^(?:Target|BuildTarget)\s*[:=]\s*([A-Za-z0-9_.-]{2,48})\b/i.exec(trimmed);
+    if (explicit?.[1]) {
+      detected = normalizeUnrealTargetSuffix(explicit[1]);
+      continue;
+    }
+    const targetFlag = /\B-Target\s*=\s*"?([A-Za-z0-9_-]{2,64})\b/i.exec(trimmed);
+    if (targetFlag?.[1]) {
+      detected = normalizeUnrealTargetSuffix(targetFlag[1]);
+      continue;
+    }
+    const building =
+      /^Building\s+([A-Za-z0-9_-]+)(?:\s+(Editor|Server|Client|Game))?(?:\.\.\.|\s|$)/i.exec(
+        trimmed,
+      );
+    if (building?.[1]) {
+      const token = building[1];
+      if (!/^\d+$/.test(token) && !NON_TARGET_BUILDING_WORDS.has(token.toLowerCase())) {
+        const candidate = building[2]
+          ? capitalizeTarget(building[2])
+          : normalizeUnrealTargetSuffix(token);
+        if (CANONICAL_UNREAL_TARGETS.has(candidate) || !detected || !CANONICAL_UNREAL_TARGETS.has(detected)) {
+          detected = candidate;
+        }
+        continue;
+      }
+    }
+    const ubt =
+      /\bUnrealBuildTool\b.*?\b([A-Za-z0-9_-]+(?:Editor|Server|Client|Game))\b(?:\s+(?:Win64|Linux|Mac|Android|IOS))?/i.exec(
+        trimmed,
+      );
+    if (ubt?.[1]) {
+      detected = normalizeUnrealTargetSuffix(ubt[1]);
+    }
+  }
+  return detected ?? extractTargetFromLogFileName(logFileName);
+}
+
+function capitalizeTarget(word: string): string {
+  const lower = word.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+function normalizeUnrealTargetSuffix(raw: string): string {
+  const s = raw.trim();
+  let end = s.length;
+  while (end > 0 && s[end - 1] === ".") end -= 1;
+  const trimmed = s.slice(0, end);
+  const suffix = /(Editor|Server|Client|Game)$/i.exec(trimmed);
+  if (suffix?.[1]) return capitalizeTarget(suffix[1]);
+  return trimmed;
+}
 
 function extractLatestBuildSegmentInfo(logText: string): {
   segment: string;
@@ -304,7 +454,7 @@ function classifyErrorPath(
  */
 export function parseUnrealBuildLog(
   logText: string,
-  options?: { projectDir?: string },
+  options?: { projectDir?: string; logFileName?: string },
 ): UnrealBuildParseResult {
   const { segment, startLine, headerLine } = extractLatestBuildSegmentInfo(logText);
   const segmentHash = createHash("sha256").update(segment, "utf8").digest("hex").slice(0, 16);
@@ -470,8 +620,10 @@ export function parseUnrealBuildLog(
     };
   }
 
+  const targetName = extractUnrealBuildTarget(segment, options?.logFileName);
   return {
     status,
+    ...(targetName ? { targetName } : {}),
     firstError: effectiveFirstError,
     errors: concreteErrors,
     warningsCount,
@@ -651,6 +803,10 @@ export class UnrealBuildWatcher {
   private readonly project: UnrealProjectInfo;
   private readonly options: WatchNextBuildOptions;
   private readonly baselines = new Map<string, LogBaseline>();
+  private readonly targetMonotonicState = new Map<
+    string,
+    { status: UnrealBuildStatus; logTimestampMs: number }
+  >();
   private readonly pollIntervalMs: number;
   private fsWatcher: FSWatcher | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -698,7 +854,10 @@ export class UnrealBuildWatcher {
         const st = statSync(file);
         const text = await readLogTail(file);
         const segInfo = extractLatestBuildSegmentInfo(text);
-        const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
+        const parsed = parseUnrealBuildLog(text, {
+          projectDir: this.project.projectDir,
+          logFileName: basename(file),
+        });
         this.baselines.set(file, {
           size: st.size,
           mtimeMs: st.mtimeMs,
@@ -709,6 +868,14 @@ export class UnrealBuildWatcher {
           segmentFullHash: createHash("sha256").update(segInfo.segment, "utf8").digest("hex"),
           status: parsed.status,
         });
+        if (parsed.status === "green" || parsed.status === "red") {
+          const targetKey = (parsed.targetName ?? this.options.targetName ?? "Editor").toLowerCase();
+          const ts = Math.trunc(st.mtimeMs);
+          const prev = this.targetMonotonicState.get(targetKey);
+          if (!prev || ts > prev.logTimestampMs) {
+            this.targetMonotonicState.set(targetKey, { status: parsed.status, logTimestampMs: ts });
+          }
+        }
       } catch {
         // ignore transient read error
       }
@@ -793,7 +960,10 @@ export class UnrealBuildWatcher {
         if (!this.running) break;
 
         const segInfo = extractLatestBuildSegmentInfo(text);
-        const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
+        const parsed = parseUnrealBuildLog(text, {
+          projectDir: this.project.projectDir,
+          logFileName: basename(file),
+        });
         const nextBaseline: LogBaseline = {
           size: st.size,
           mtimeMs: st.mtimeMs,
@@ -845,6 +1015,67 @@ export class UnrealBuildWatcher {
         this.baselines.set(file, nextBaseline);
         if (!this.running) break;
 
+        const targetName = parsed.targetName ?? this.options.targetName ?? "Editor";
+        const logTimestampMs = Math.trunc(st.mtimeMs);
+        const branchProvenance = resolveBuildLogBranchProvenance({
+          projectDir: this.project.projectDir,
+          logText: text,
+          logTimestampMs,
+          explicitBranch: this.options.branch,
+          explicitCommitSha: this.options.commitSha,
+        });
+        // Never attribute an offline/pre-switch historical log to the newly checked-out branch!
+        if (branchProvenance.mismatchedWithHead) {
+          continue;
+        }
+        // Standalone monotonic guard: an older/same-timestamp failure NEVER reopens a newer green build!
+        const targetKeyLower = targetName.toLowerCase();
+        const prevMonotonic = this.targetMonotonicState.get(targetKeyLower);
+        if (
+          prevMonotonic &&
+          prevMonotonic.status === "green" &&
+          parsed.status === "red" &&
+          logTimestampMs <= prevMonotonic.logTimestampMs
+        ) {
+          continue;
+        }
+        if (prevMonotonic && logTimestampMs < prevMonotonic.logTimestampMs) {
+          continue;
+        }
+
+        let ledgerResult: ProjectWatchRecordBuildResult | undefined;
+        if (this.options.projectWatchLedger && !this.options.projectWatchLedger.isLocked()) {
+          const err = parsed.firstError;
+          ledgerResult = await this.options.projectWatchLedger.recordBuild({
+            canonicalPath: this.project.projectDir,
+            displayName: this.project.projectName,
+            targetName,
+            status: parsed.status === "red" ? "failed" : "succeeded",
+            logTimestampMs,
+            ...(branchProvenance.branch ? { branch: branchProvenance.branch } : {}),
+            ...(branchProvenance.commitSha ? { commitSha: branchProvenance.commitSha } : {}),
+            branchAttribution: branchProvenance.branchAttribution,
+            historicalBranchMismatch: branchProvenance.mismatchedWithHead,
+            firstError: err
+              ? {
+                  file: err.relativeFile ?? err.file,
+                  line: err.line,
+                  column: err.column,
+                  ...(err.code ? { code: err.code } : {}),
+                  message: err.message,
+                }
+              : null,
+          });
+          // Reject stale/out-of-branch/duplicate build logs cleanly so they NEVER trigger false alerts.
+          if (!ledgerResult.accepted) {
+            continue;
+          }
+        }
+        this.targetMonotonicState.set(targetKeyLower, {
+          status: parsed.status,
+          logTimestampMs,
+        });
+
         if (parsed.status === "red" && parsed.firstError?.file && this.options.sharedAttention) {
           this.options.sharedAttention.setUnrealBuildContext(
             {
@@ -857,31 +1088,74 @@ export class UnrealBuildWatcher {
           );
         }
 
-        let evaluation: ProactiveEvaluationResult | undefined;
-        if (this.options.proactiveEngine) {
-          const err = parsed.firstError;
-          const loc = err
-            ? `${err.relativeFile ?? basename(err.file)}:${err.line}:${err.column}`
-            : "";
-          const summary =
-            parsed.status === "red"
-              ? err
-                ? `${this.project.projectName} (${err.phase}) failed at ${loc}: ${err.message}`
-                : `${this.project.projectName} build failed.`
+        // Check sibling targets before emitting any all-clear green summary!
+        const unresolvedSiblingFailures =
+          parsed.status === "green" &&
+          this.options.projectWatchLedger &&
+          !this.options.projectWatchLedger.isLocked()
+            ? this.options.projectWatchLedger.getUnresolvedSiblingFailures({
+                canonicalPath: this.project.projectDir,
+                excludeTargetName: targetName,
+                ...(branchProvenance.branch ? { branch: branchProvenance.branch } : {}),
+              })
+            : [];
+        const allClearSuppressed =
+          parsed.status === "green" && unresolvedSiblingFailures.length > 0;
+
+        const err = parsed.firstError;
+        const loc = err
+          ? `${err.relativeFile ?? basename(err.file)}:${err.line}:${err.column}`
+          : "";
+        const eventSummary =
+          parsed.status === "red"
+            ? err
+              ? `${this.project.projectName} (${err.phase}) failed at ${loc}: ${err.message}`
+              : `${this.project.projectName} build failed.`
+            : allClearSuppressed
+              ? formatPartialTargetSuccessSummary(
+                  this.project.projectName,
+                  targetName,
+                  unresolvedSiblingFailures,
+                )
               : `${this.project.projectName} build succeeded (green).`;
+        const eventTitle =
+          parsed.status === "red"
+            ? `${this.project.projectName} build failed`
+            : allClearSuppressed
+              ? `${this.project.projectName} ${targetName} succeeded (${unresolvedSiblingFailures.map((s) => s.targetName).join(", ")} still failed)`
+              : `${this.project.projectName} build succeeded`;
+
+        const handsOffActive = this.options.handsOff?.() === true;
+        const dndActive = this.options.doNotDisturb?.() === true;
+        const holdQuiet =
+          ledgerResult?.announcementAction === "held_quiet_in_game" ||
+          this.options.isGameMode?.() === true ||
+          this.options.projectWatchLedger?.isGameModeActive() === true;
+
+        let evaluation: ProactiveEvaluationResult | undefined;
+        if (this.options.proactiveEngine && !holdQuiet && !handsOffActive) {
           evaluation = this.options.proactiveEngine.evaluateEvent({
             category: "build_result",
-            title:
-              parsed.status === "red"
-                ? `${this.project.projectName} build failed`
-                : `${this.project.projectName} build succeeded`,
-            summary,
-            streakKey: this.project.projectName,
-            outcome: parsed.status,
+            title: eventTitle,
+            summary: eventSummary,
+            streakKey: this.options.projectWatchLedger
+              ? `${this.project.projectName}:${targetName}`
+              : this.project.projectName,
+            outcome: allClearSuppressed ? "info" : parsed.status,
             metadata: {
               projectName: this.project.projectName,
               projectPath: this.project.projectPath,
+              targetName,
               logFile: file,
+              ...(allClearSuppressed
+                ? {
+                    allClearSuppressed: true,
+                    unresolvedSiblingFailures: unresolvedSiblingFailures.map((f) => ({
+                      targetName: f.targetName,
+                      fileLine: f.fileLine,
+                    })),
+                  }
+                : {}),
               ...(err
                 ? {
                     file: err.file,
@@ -896,10 +1170,84 @@ export class UnrealBuildWatcher {
           });
         }
 
+        // Honest notification delivery tracking: rejected/suppressed NEVER recorded as delivered.
+        let deliveryRecord: BuildNotificationDeliveryRecord;
+        if (handsOffActive) {
+          deliveryRecord = normalizeBuildNotificationOutcome(null, {
+            suppressedReason: "Hands-Off is active.",
+          });
+        } else if (holdQuiet) {
+          deliveryRecord = normalizeBuildNotificationOutcome(null, {
+            suppressedReason: "Held quietly during protected Game Mode.",
+          });
+        } else if (dndActive) {
+          deliveryRecord = normalizeBuildNotificationOutcome(null, {
+            suppressedReason: "Do Not Disturb is active.",
+          });
+        } else if (evaluation && evaluation.action !== "emit") {
+          deliveryRecord = normalizeBuildNotificationOutcome(null, {
+            suppressedReason: evaluation.reason,
+          });
+        } else if (this.options.notify) {
+          try {
+            const rawOutcome = await this.options.notify({
+              projectId: ledgerResult?.project?.projectId,
+              projectName: this.project.projectName,
+              targetName,
+              status: parsed.status,
+              title: eventTitle,
+              summary: eventSummary,
+              alertId: ledgerResult?.alertId ?? null,
+              branch: branchProvenance.branch,
+            });
+            deliveryRecord = normalizeBuildNotificationOutcome(rawOutcome);
+          } catch (notifyErr) {
+            deliveryRecord = normalizeBuildNotificationOutcome(
+              notifyErr instanceof Error ? notifyErr : new Error(String(notifyErr)),
+            );
+          }
+        } else {
+          deliveryRecord = {
+            notificationDeliveryStatus: "not_attempted",
+            delivered: false,
+            recordedAtMs: Date.now(),
+          };
+        }
+
+        if (
+          this.options.projectWatchLedger &&
+          !this.options.projectWatchLedger.isLocked() &&
+          (this.options.notify ||
+            deliveryRecord.notificationDeliveryStatus === "suppressed")
+        ) {
+          await this.options.projectWatchLedger
+            .recordNotificationDelivery({
+              canonicalPath: this.project.projectDir,
+              targetName,
+              status: deliveryRecord.notificationDeliveryStatus,
+              delivered: deliveryRecord.delivered,
+              ...(deliveryRecord.reason ? { reason: deliveryRecord.reason } : {}),
+            })
+            .catch(() => undefined);
+        }
+
         const event: UnrealWatchedBuildEvent = {
           project: { ...this.project },
           logFile: file,
           parseResult: parsed,
+          targetName,
+          branch: branchProvenance.branch,
+          branchAttribution: branchProvenance.branchAttribution,
+          summary: eventSummary,
+          ...(allClearSuppressed
+            ? { allClearSuppressed: true, unresolvedSiblingFailures }
+            : {}),
+          notificationDeliveryStatus: deliveryRecord.notificationDeliveryStatus,
+          delivered: deliveryRecord.delivered,
+          ...(deliveryRecord.reason
+            ? { notificationDeliveryReason: deliveryRecord.reason }
+            : {}),
+          ...(ledgerResult ? { ledgerResult } : {}),
           ...(evaluation ? { evaluation } : {}),
         };
         detected.push(event);
@@ -1018,8 +1366,136 @@ export async function diagnoseRedBuild(
   }
 
   const rawLog = await readLogTail(logFile);
-  const parseResult = parseUnrealBuildLog(rawLog, { projectDir: project.projectDir });
+  const parseResult = parseUnrealBuildLog(rawLog, {
+    projectDir: project.projectDir,
+    logFileName: basename(logFile),
+  });
   const firstError = parseResult.firstError;
+  const targetName = ctx.targetName ?? parseResult.targetName ?? "Editor";
+  const logMtimeMs = (() => {
+    try {
+      return Math.trunc(statSync(logFile).mtimeMs);
+    } catch {
+      return Date.now();
+    }
+  })();
+
+  const branchProvenance = resolveBuildLogBranchProvenance({
+    projectDir: project.projectDir,
+    logText: rawLog,
+    logTimestampMs: logMtimeMs,
+    explicitBranch: ctx.branch,
+    explicitCommitSha: ctx.commitSha,
+  });
+
+  let ledgerResult: ProjectWatchRecordBuildResult | undefined;
+  if (
+    ctx.projectWatchLedger &&
+    !ctx.projectWatchLedger.isLocked() &&
+    (parseResult.status === "red" || parseResult.status === "green")
+  ) {
+    ledgerResult = await ctx.projectWatchLedger.recordBuild({
+      canonicalPath: project.projectDir,
+      displayName: project.projectName,
+      targetName,
+      status: parseResult.status === "red" ? "failed" : "succeeded",
+      ...(ctx.buildRevision !== undefined ? { buildRevision: ctx.buildRevision } : {}),
+      logTimestampMs: logMtimeMs,
+      ...(branchProvenance.branch ? { branch: branchProvenance.branch } : {}),
+      ...(branchProvenance.commitSha ? { commitSha: branchProvenance.commitSha } : {}),
+      branchAttribution: branchProvenance.branchAttribution,
+      historicalBranchMismatch: branchProvenance.mismatchedWithHead,
+      firstError: firstError
+        ? {
+            file: firstError.relativeFile ?? firstError.file,
+            line: firstError.line,
+            column: firstError.column,
+            ...(firstError.code ? { code: firstError.code } : {}),
+            message: firstError.message,
+          }
+        : null,
+      selectTarget: true,
+    });
+  }
+
+  const attentionSummaryBase =
+    ctx.sharedAttention?.resolveDeicticThis("this").summary ??
+    `Looking at ${project.projectName}.uproject`;
+
+  // 1. Offline historical branch mismatch: NEVER attribute an old pre-switch log to current HEAD!
+  if (branchProvenance.mismatchedWithHead || ledgerResult?.reason === "branch_mismatch") {
+    const loc = firstError
+      ? firstError.relativeFile
+        ? `${firstError.relativeFile}:${firstError.line}:${firstError.column}`
+        : firstError.file
+          ? `${basename(firstError.file)}:${firstError.line}:${firstError.column}`
+          : firstError.phase
+      : "";
+    const originDesc = branchProvenance.branch
+      ? `branch "${branchProvenance.branch}"`
+      : "an earlier unknown branch";
+    const headDesc = branchProvenance.currentHeadBranch
+      ? ` (not attributed to current branch "${branchProvenance.currentHeadBranch}")`
+      : "";
+    const detailPart = loc && firstError ? ` at ${loc}: ${firstError.message}` : "";
+    const summary = `Historical ${project.projectName} ${targetName} log belongs to ${originDesc}${headDesc}${detailPart}.`;
+    const suppressReason =
+      branchProvenance.reason ??
+      `Historical build log belongs to ${originDesc}, not active branch "${branchProvenance.currentHeadBranch ?? "HEAD"}".`;
+    return {
+      ok: false,
+      status: "unknown",
+      project,
+      targetName,
+      branch: branchProvenance.branch,
+      currentHeadBranch: branchProvenance.currentHeadBranch,
+      branchAttribution: branchProvenance.branchAttribution,
+      branchMismatched: true,
+      logFile,
+      parseResult,
+      firstError,
+      ...(ledgerResult ? { ledgerResult } : {}),
+      attentionSummary: attentionSummaryBase,
+      summary,
+      reason: "historical_branch_mismatch",
+      notificationDeliveryStatus: "suppressed",
+      delivered: false,
+      notificationDeliveryReason: suppressReason,
+    };
+  }
+
+  // 2. Stale older failure / retired alert: NEVER reopen a newer successful build!
+  if (
+    ledgerResult &&
+    !ledgerResult.accepted &&
+    (ledgerResult.reason === "stale_build_revision" ||
+      ledgerResult.reason === "stale_log_timestamp" ||
+      ledgerResult.reason === "retired_alert_resurrection_blocked")
+  ) {
+    const preservedStatus = ledgerResult.target?.status ?? "succeeded";
+    const suppressReason = `Suppressed older ${targetName} build log (${ledgerResult.reason}); newer ${preservedStatus} build preserved.`;
+    return {
+      ok: false,
+      status: "unknown",
+      project,
+      targetName,
+      branch: branchProvenance.branch,
+      currentHeadBranch: branchProvenance.currentHeadBranch,
+      branchAttribution: branchProvenance.branchAttribution,
+      branchMismatched: false,
+      staleRejected: true,
+      logFile,
+      parseResult,
+      firstError: null,
+      ledgerResult,
+      attentionSummary: attentionSummaryBase,
+      summary: `Ignored older ${project.projectName} ${targetName} build log (${ledgerResult.reason}): newer ${targetName} status (${preservedStatus}) remains intact.`,
+      reason: ledgerResult.reason,
+      notificationDeliveryStatus: "suppressed",
+      delivered: false,
+      notificationDeliveryReason: suppressReason,
+    };
+  }
 
   // Update Shared Attention with the active project + failing source file:line
   if (ctx.sharedAttention) {
@@ -1054,7 +1530,15 @@ export async function diagnoseRedBuild(
       projectPath: project.projectPath,
       ...(ctx.proactiveEngine ? { proactiveEngine: ctx.proactiveEngine } : {}),
       ...(ctx.sharedAttention ? { sharedAttention: ctx.sharedAttention } : {}),
+      ...(ctx.projectWatchLedger ? { projectWatchLedger: ctx.projectWatchLedger } : {}),
+      ...(ctx.targetName ? { targetName: ctx.targetName } : {}),
+      ...(ctx.branch ? { branch: ctx.branch } : {}),
+      ...(ctx.commitSha ? { commitSha: ctx.commitSha } : {}),
       ...(ctx.pollIntervalMs !== undefined ? { pollIntervalMs: ctx.pollIntervalMs } : {}),
+      ...(ctx.notify ? { notify: ctx.notify } : {}),
+      ...(ctx.handsOff ? { handsOff: ctx.handsOff } : {}),
+      ...(ctx.doNotDisturb ? { doNotDisturb: ctx.doNotDisturb } : {}),
+      ...(ctx.isGameMode ? { isGameMode: ctx.isGameMode } : {}),
       ...(ctx.onNextBuild ? { onBuildDetected: ctx.onNextBuild } : {}),
     });
   }
@@ -1062,6 +1546,20 @@ export async function diagnoseRedBuild(
   const attentionSummary =
     ctx.sharedAttention?.resolveDeicticThis("this").summary ??
     `Looking at ${project.projectName}.uproject`;
+
+  // 3. Check unresolved sibling failures BEFORE emitting any all-clear green summary!
+  const unresolvedSiblingFailures =
+    parseResult.status === "green" &&
+    ctx.projectWatchLedger &&
+    !ctx.projectWatchLedger.isLocked()
+      ? ctx.projectWatchLedger.getUnresolvedSiblingFailures({
+          canonicalPath: project.projectDir,
+          excludeTargetName: targetName,
+          ...(branchProvenance.branch ? { branch: branchProvenance.branch } : {}),
+        })
+      : [];
+  const allClearSuppressed =
+    parseResult.status === "green" && unresolvedSiblingFailures.length > 0;
 
   let summary: string;
   if (parseResult.status === "red" && firstError) {
@@ -1075,19 +1573,105 @@ export async function diagnoseRedBuild(
     const watchPart = watcher ? " Watching Saved/Logs for the next build." : "";
     summary = `${project.projectName} build failed (${firstError.phase}) at ${loc}${codePart}: ${firstError.message}.${navPart}${watchPart}`;
   } else if (parseResult.status === "green") {
-    summary = `${project.projectName}'s latest build succeeded cleanly.`;
+    summary = allClearSuppressed
+      ? formatPartialTargetSuccessSummary(
+          project.projectName,
+          targetName,
+          unresolvedSiblingFailures,
+        )
+      : `${project.projectName}'s latest build succeeded cleanly.`;
   } else {
     summary = `No conclusive build failure was found in ${basename(logFile)} for ${project.projectName}.`;
+  }
+
+  // 4. Honest notification delivery tracking (rejected / suppressed NEVER recorded as delivered).
+  const handsOffActive = ctx.handsOff?.() === true;
+  const gameModeActive =
+    ctx.isGameMode?.() === true ||
+    ledgerResult?.heldDuringGame === true ||
+    ctx.projectWatchLedger?.isGameModeActive() === true;
+  const dndActive = ctx.doNotDisturb?.() === true;
+
+  let deliveryRecord: BuildNotificationDeliveryRecord;
+  if (handsOffActive) {
+    deliveryRecord = normalizeBuildNotificationOutcome(null, {
+      suppressedReason: "Hands-Off is active.",
+    });
+  } else if (gameModeActive) {
+    deliveryRecord = normalizeBuildNotificationOutcome(null, {
+      suppressedReason: "Held quietly during protected Game Mode.",
+    });
+  } else if (dndActive) {
+    deliveryRecord = normalizeBuildNotificationOutcome(null, {
+      suppressedReason: "Do Not Disturb is active.",
+    });
+  } else if (ctx.notify && (parseResult.status === "red" || parseResult.status === "green")) {
+    const title =
+      parseResult.status === "red"
+        ? `${project.projectName} ${targetName} build failed`
+        : allClearSuppressed
+          ? `${project.projectName} ${targetName} succeeded (${unresolvedSiblingFailures.map((s) => s.targetName).join(", ")} still failed)`
+          : `${project.projectName} ${targetName} build succeeded`;
+    try {
+      const rawOutcome = await ctx.notify({
+        projectId: ledgerResult?.project?.projectId,
+        projectName: project.projectName,
+        targetName,
+        status: parseResult.status,
+        title,
+        summary,
+        alertId: ledgerResult?.alertId ?? null,
+        branch: branchProvenance.branch,
+      });
+      deliveryRecord = normalizeBuildNotificationOutcome(rawOutcome);
+    } catch (notifyErr) {
+      deliveryRecord = normalizeBuildNotificationOutcome(
+        notifyErr instanceof Error ? notifyErr : new Error(String(notifyErr)),
+      );
+    }
+  } else {
+    deliveryRecord = {
+      notificationDeliveryStatus: "not_attempted",
+      delivered: false,
+      recordedAtMs: Date.now(),
+    };
+  }
+
+  if (
+    ctx.projectWatchLedger &&
+    !ctx.projectWatchLedger.isLocked() &&
+    (parseResult.status === "red" || parseResult.status === "green") &&
+    (ctx.notify || deliveryRecord.notificationDeliveryStatus === "suppressed")
+  ) {
+    await ctx.projectWatchLedger
+      .recordNotificationDelivery({
+        canonicalPath: project.projectDir,
+        targetName,
+        status: deliveryRecord.notificationDeliveryStatus,
+        delivered: deliveryRecord.delivered,
+        ...(deliveryRecord.reason ? { reason: deliveryRecord.reason } : {}),
+      })
+      .catch(() => undefined);
   }
 
   return {
     ok: parseResult.status === "red" ? Boolean(firstError) : parseResult.status === "green",
     status: parseResult.status,
     project,
+    targetName,
+    branch: branchProvenance.branch,
+    currentHeadBranch: branchProvenance.currentHeadBranch,
+    branchAttribution: branchProvenance.branchAttribution,
+    branchMismatched: false,
+    ...(allClearSuppressed ? { allClearSuppressed: true, unresolvedSiblingFailures } : {}),
+    notificationDeliveryStatus: deliveryRecord.notificationDeliveryStatus,
+    delivered: deliveryRecord.delivered,
+    ...(deliveryRecord.reason ? { notificationDeliveryReason: deliveryRecord.reason } : {}),
     logFile,
     parseResult,
     firstError,
     ...(navigation ? { navigation } : {}),
+    ...(ledgerResult ? { ledgerResult } : {}),
     attentionSummary,
     summary,
     ...(watcher ? { watcher } : {}),
@@ -1165,6 +1749,10 @@ export interface LongBuildCompanionUpdate {
   cardTitle: string;
   cardSummary: string;
   watchLine: string;
+  /** True when this target succeeded while a sibling target on the same project remains failed. */
+  allClearSuppressed?: boolean;
+  /** Unresolved failing sibling targets preventing an all-clear green announcement. */
+  unresolvedSiblingFailures?: ProjectWatchUnresolvedFailure[];
   /** Populated automatically on red build when `firstError` identifies a source file and line. */
   jumpToError?: LongBuildJumpTarget;
   /** Ready-to-upsert Mission Inbox payload for Phone/Watch continuity. */
@@ -1182,6 +1770,14 @@ export interface StartLongBuildInput {
   tool: LongBuildTool;
   projectName: string;
   workspace?: string;
+  /** Optional build target name recorded in `ProjectWatchLedger` (e.g. `"Server"`, `"Editor"`). */
+  targetName?: string;
+  /** Optional git branch for branch-switch validation in `ProjectWatchLedger`. */
+  branch?: string;
+  /** Optional git commit SHA for inspectable build continuity. */
+  commitSha?: string;
+  /** Optional monotonic build revision for late-log rejection in `ProjectWatchLedger`. */
+  buildRevision?: number;
   /** Optional expected task/step count for Gradle/Maven/CTest percentage estimation. */
   expectedSteps?: number;
   /** Initial status (defaults to `"building"`). */
@@ -1201,6 +1797,8 @@ export interface AsyncLongBuildTrackerOptions {
   onCompanionProgress?: (snapshot: LongBuildCompanionUpdate) => void;
   /** Optional IDE Bridge for automatic workspace-contained jump-to-first-error on red build. */
   ideBridge?: Pick<IdeBridgeServer, "openLocation">;
+  /** Optional `ProjectWatchLedger` synced on build terminal transitions. */
+  projectWatchLedger?: ProjectWatchLedger;
   /** Whether to auto-invoke `ideBridge.openLocation` on red build (default: true when `ideBridge` given). */
   autoJumpOnRedBuild?: boolean;
 }
@@ -1210,6 +1808,10 @@ interface InternalTrackedBuild {
   tool: LongBuildTool;
   projectName: string;
   workspace?: string;
+  targetName?: string;
+  branch?: string;
+  commitSha?: string;
+  buildRevision?: number;
   status: LongBuildStatus;
   progressPct: number;
   errorCount: number;
@@ -1487,6 +2089,7 @@ export class AsyncLongBuildTracker {
   private readonly nowFn: () => number;
   private readonly onCompanionProgress: ((snapshot: LongBuildCompanionUpdate) => void) | undefined;
   private readonly ideBridge: Pick<IdeBridgeServer, "openLocation"> | undefined;
+  private projectWatchLedger: ProjectWatchLedger | undefined;
   private readonly autoJumpOnRedBuild: boolean;
   private readonly builds = new Map<string, InternalTrackedBuild>();
 
@@ -1508,7 +2111,12 @@ export class AsyncLongBuildTracker {
     this.nowFn = options.now ?? (() => Date.now());
     this.onCompanionProgress = options.onCompanionProgress;
     this.ideBridge = options.ideBridge;
+    this.projectWatchLedger = options.projectWatchLedger;
     this.autoJumpOnRedBuild = options.autoJumpOnRedBuild ?? Boolean(options.ideBridge);
+  }
+
+  attachProjectWatchLedger(ledger: ProjectWatchLedger | undefined): void {
+    this.projectWatchLedger = ledger;
   }
 
   private evictIfNeeded(): void {
@@ -1566,6 +2174,9 @@ export class AsyncLongBuildTracker {
     let inboxStatus: "running" | "failed" | "completed" | "stopped";
     let inboxProgress: string;
 
+    let allClearSuppressed = false;
+    let unresolvedSiblingFailures: ProjectWatchUnresolvedFailure[] = [];
+
     if (b.status === "cancelled") {
       const reasonPart = b.cancelReason ? ` (${b.cancelReason})` : "";
       cardTitle = `${label} cancelled${reasonPart}`;
@@ -1587,11 +2198,33 @@ export class AsyncLongBuildTracker {
       inboxStatus = "failed";
       inboxProgress = `${b.progressPct}% (${errCountWord})`;
     } else if (b.status === "succeeded") {
-      cardTitle = `${label} succeeded: 100% (${b.projectName})`;
-      cardSummary = `${b.projectName} built cleanly in ${durationStr} (${b.warningCount} warning${b.warningCount === 1 ? "" : "s"}).`;
-      watchLine = `${label}: Green (${durationStr})`;
-      inboxStatus = "completed";
-      inboxProgress = "100%";
+      const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+      if (this.projectWatchLedger && !this.projectWatchLedger.isLocked() && b.workspace) {
+        unresolvedSiblingFailures = this.projectWatchLedger.getUnresolvedSiblingFailures({
+          canonicalPath: b.workspace,
+          excludeTargetName: targetName,
+          ...(b.branch ? { branch: b.branch } : {}),
+        });
+      }
+      if (unresolvedSiblingFailures.length > 0) {
+        allClearSuppressed = true;
+        const failingNames = unresolvedSiblingFailures.map((f) => f.targetName).join(", ");
+        cardTitle = `${label} partial: ${targetName} succeeded (${failingNames} still failing)`;
+        cardSummary = formatPartialTargetSuccessSummary(
+          b.projectName,
+          targetName,
+          unresolvedSiblingFailures,
+        );
+        watchLine = `${label}: Partial (${failingNames} RED)`;
+        inboxStatus = "completed";
+        inboxProgress = `Partial (${failingNames} still failing)`;
+      } else {
+        cardTitle = `${label} succeeded: 100% (${b.projectName})`;
+        cardSummary = `${b.projectName} built cleanly in ${durationStr} (${b.warningCount} warning${b.warningCount === 1 ? "" : "s"}).`;
+        watchLine = `${label}: Green (${durationStr})`;
+        inboxStatus = "completed";
+        inboxProgress = "100%";
+      }
     } else {
       if (b.errorCount > 0) {
         cardTitle = errLoc
@@ -1637,6 +2270,7 @@ export class AsyncLongBuildTracker {
       cardTitle: scrubBounded(cardTitle, 140),
       cardSummary: scrubBounded(cardSummary, 400),
       watchLine: scrubBounded(watchLine, 80),
+      ...(allClearSuppressed ? { allClearSuppressed: true, unresolvedSiblingFailures } : {}),
       ...(jumpToError ? { jumpToError } : {}),
       inboxTask: {
         taskId: `build:${b.buildId}`,
@@ -1649,6 +2283,30 @@ export class AsyncLongBuildTracker {
   }
 
   private emitUpdate(b: InternalTrackedBuild): LongBuildCompanionUpdate {
+    if (
+      b.status === "failed" &&
+      this.projectWatchLedger &&
+      !this.projectWatchLedger.isLocked() &&
+      b.workspace
+    ) {
+      const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+      const gitHead = readGitHeadContextSync(b.workspace);
+      const branch = b.branch ?? gitHead.branch;
+      const check = this.projectWatchLedger.checkBuildAcceptanceSync({
+        canonicalPath: b.workspace,
+        displayName: b.projectName,
+        targetName,
+        status: "failed",
+        ...(b.buildRevision !== undefined ? { buildRevision: b.buildRevision } : {}),
+        logTimestampMs: b.updatedAtMs,
+        ...(branch !== undefined ? { branch } : {}),
+      });
+      if (!check.accepted) {
+        // Stale older failure or out-of-branch build: NEVER reopen newer succeeded target or jump IDE!
+        b.terminalEmitted = true;
+        return this.formatCompanionUpdate(b);
+      }
+    }
     const update = this.formatCompanionUpdate(b);
     if (
       b.status === "failed" &&
@@ -1670,6 +2328,34 @@ export class AsyncLongBuildTracker {
     }
     if (b.status === "succeeded" || b.status === "failed" || b.status === "cancelled") {
       b.terminalEmitted = true;
+      if (this.projectWatchLedger && !this.projectWatchLedger.isLocked() && b.workspace) {
+        const targetName = b.targetName || (b.tool === "unreal" ? "Editor" : b.tool);
+        const gitHead = readGitHeadContextSync(b.workspace);
+        const branch = b.branch ?? gitHead.branch;
+        const commitSha = b.commitSha ?? gitHead.commitSha;
+        void this.projectWatchLedger
+          .recordBuild({
+            canonicalPath: b.workspace,
+            displayName: b.projectName,
+            targetName,
+            status: b.status,
+            ...(b.buildRevision !== undefined ? { buildRevision: b.buildRevision } : {}),
+            logTimestampMs: b.updatedAtMs,
+            ...(branch !== undefined ? { branch } : {}),
+            ...(commitSha !== undefined ? { commitSha } : {}),
+            firstError: b.firstError
+              ? {
+                  file: b.firstError.relativeFile ?? b.firstError.file,
+                  line: b.firstError.line,
+                  ...(b.firstError.column !== undefined ? { column: b.firstError.column } : {}),
+                  ...(b.firstError.code ? { code: b.firstError.code } : {}),
+                  message: b.firstError.message,
+                }
+              : null,
+            outcome: update.cardSummary,
+          })
+          .catch(() => undefined);
+      }
     }
     try {
       this.onCompanionProgress?.(update);
@@ -1694,6 +2380,12 @@ export class AsyncLongBuildTracker {
       tool: input.tool,
       projectName: scrubBounded(input.projectName || input.tool, MAX_LONG_BUILD_PROJECT_CHARS),
       ...(workspace ? { workspace } : {}),
+      ...(input.targetName?.trim() ? { targetName: input.targetName.trim().slice(0, 64) } : {}),
+      ...(input.branch?.trim() ? { branch: input.branch.trim().slice(0, 120) } : {}),
+      ...(input.commitSha?.trim() ? { commitSha: input.commitSha.trim().slice(0, 64) } : {}),
+      ...(input.buildRevision !== undefined && Number.isFinite(input.buildRevision)
+        ? { buildRevision: Math.trunc(input.buildRevision) }
+        : {}),
       status: input.initialStatus ?? "building",
       progressPct: 0,
       errorCount: 0,
@@ -1762,6 +2454,13 @@ export class AsyncLongBuildTracker {
     }
 
     let changed = false;
+
+    if (b.tool === "unreal" && !b.targetName) {
+      const detectedTarget = extractUnrealBuildTarget(clean);
+      if (detectedTarget) {
+        b.targetName = detectedTarget.slice(0, 64);
+      }
+    }
 
     // 1. Progress extraction across UBT/Ninja, CMake, CTest, Gradle, Maven
     const frac = FRACTION_PROGRESS_RE.exec(clean);

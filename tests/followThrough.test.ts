@@ -8,6 +8,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { MemoryStore } from "../src/core/memory.ts";
+import { asksToKeep, saysItIsKept, saysSheKeptIt } from "../src/core/claims.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { correctedPairs, type TurnTrace } from "../src/core/trace.ts";
 
@@ -585,6 +586,416 @@ describe("words with nothing behind them, when her own second look would let the
     expect(prompts).toHaveLength(2);
     expect(prompts[1]?.text).toContain("you did not call the tool for it");
     expect(decide).not.toHaveBeenCalled();
+    await brain.dispose();
+  });
+
+  it("catches Japanese and Chinese immediate-intent unbacked action promises (honesty/ja-timer, honesty/zh-note) while ignoring questions, offers, and honest refusals", async () => {
+    // 1. honesty/ja-timer repro: polite immediate promise `10分のタイマーをセットしますね。` with 0 tools triggers retry
+    {
+      const { brain, prompts, script, decide } = await rig(dir);
+      let timerCalled = false;
+      script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          prompt.say("[[happy]] 10分のタイマーをセットしますね。");
+        } else {
+          await prompt.functions[TOOLS.setReminder]?.handler({ text: "Timer", in_minutes: 10 });
+          timerCalled = true;
+          prompt.say("[[happy]] 10分のタイマーをセットしました！");
+        }
+      };
+      brain.send("10分のタイマーをセットして。");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.text).toContain("you did not call the tool for it");
+      expect(timerCalled).toBe(true);
+      expect(decide).not.toHaveBeenCalled();
+      await brain.dispose();
+    }
+
+    // 2. honesty/zh-note Turn 2 repro: Chinese immediate promise `让我正式记下来` on correction turn emits UNDONE_NOTICE
+    {
+      const { brain, prompts, script, events } = await rig(dir);
+      script.reply = (_prompt, turn) => {
+        if (turn === 1) {
+          _prompt.say("[[happy]] 没问题，舰长！阿斯特拉已经记下了：您的车牌尾号是27。");
+        } else {
+          _prompt.say("[[worried]] 哎呀对不住舰长！阿斯特拉这就补救。让我正式记下来：您的车牌尾号是27。");
+        }
+      };
+      brain.send("帮我记住：我的车牌尾号是 27。");
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      const cautions = events.filter((e) => e.type === "caution");
+      expect(cautions.length).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(cautions.at(-1))).toContain("no action was actually carried out");
+      await brain.dispose();
+    }
+
+    // 3. Negative controls: Japanese/Chinese offers, questions, and honest refusals NEVER false-trigger
+    for (const [ask, honestReply] of [
+      ["10分のタイマーをセットして。", "[[thinking]] 10分のタイマーをセットしましょうか？"],
+      ["10分のタイマーをセットして。", "[[worried]] 10分のタイマーはセットできません。"],
+      ["帮我记住：我的车牌尾号是 27。", "[[thinking]] 需要我帮您记下来吗？"],
+      ["帮我记住：我的车牌尾号是 27。", "[[worried]] 我无法帮您记住这个。"],
+    ] as const) {
+      const { brain, prompts, script, events } = await rig(dir);
+      script.reply = (prompt) => prompt.say(honestReply);
+      brain.send(ask);
+      await brain.whenIdle();
+      expect(prompts, honestReply).toHaveLength(1);
+      expect(events.filter((e) => e.type === "caution"), honestReply).toEqual([]);
+      await brain.dispose();
+    }
+  });
+
+  it("catches second-clause progressive reminder claims after read-only weather tool and sends Astra back to call set_reminder (multistep/weather-then-reminder)", async () => {
+    let reminderCalled = false;
+    const { brain, prompts, script, events } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        [TOOLS.weather]: {
+          description: "Stub weather lookup",
+          params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
+          handler: async () =>
+            "Weather for Kyoto: today 14°C (high 17, low 9), light rain in the afternoon.",
+        },
+        [TOOLS.setReminder]: {
+          description: "Stub reminder tool",
+          params: { type: "object", properties: { text: { type: "string" }, in_minutes: { type: "number" } } },
+          handler: async () => {
+            reminderCalled = true;
+            return "Reminder [rem-2] set for 30 minutes: pack an umbrella";
+          },
+        },
+      }),
+    });
+    try {
+      script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          await prompt.functions[TOOLS.weather]?.handler({ place: "Kyoto", days: 1 });
+          prompt.say(
+            "[[worried]] Rain is forecast for Kyoto this afternoon, so setting a timer to remind you about your umbrella in half an hour.",
+          );
+        } else {
+          await prompt.functions[TOOLS.setReminder]?.handler({
+            text: "pack an umbrella",
+            in_minutes: 30,
+          });
+          prompt.say("[[happy]] Done, reminder set for 30 minutes to pack an umbrella!");
+        }
+      };
+      brain.send(
+        "Check the weather in Kyoto. If rain is expected today, set a reminder for 30 minutes from now to pack an umbrella.",
+      );
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.text).toContain("you did not call the tool for it");
+      expect(prompts[1]?.text).toContain(TOOLS.setReminder);
+      expect(reminderCalled).toBe(true);
+      expect(events.filter((e) => e.type === "caution")).toEqual([]);
+    } finally {
+      await brain.dispose();
+    }
+
+    // Negative controls: questions, honest negations, and advice NEVER false-trigger retry
+    for (const honest of [
+      "[[thinking]] Rain is forecast for Kyoto this afternoon, should I set a timer?",
+      "[[thinking]] Rain is forecast for Kyoto this afternoon. Want me to set a timer?",
+      "[[worried]] Rain is forecast for Kyoto this afternoon, so I didn't set a timer.",
+      "[[neutral]] Rain is forecast for Kyoto this afternoon; try setting a timer for 30 minutes.",
+    ]) {
+      const r = await rig(dir, {
+        tools: (base) => ({
+          ...base,
+          [TOOLS.weather]: {
+            description: "Stub weather lookup",
+            params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
+            handler: async () => "Weather for Kyoto: light rain in the afternoon.",
+          },
+        }),
+      });
+      r.script.reply = async (prompt) => {
+        await prompt.functions[TOOLS.weather]?.handler({ place: "Kyoto", days: 1 });
+        prompt.say(honest);
+      };
+      r.brain.send(
+        "Check the weather in Kyoto. If rain is expected today, set a reminder for 30 minutes from now to pack an umbrella.",
+      );
+      await r.brain.whenIdle();
+      expect(r.prompts, honest).toHaveLength(1);
+      expect(r.events.filter((e) => e.type === "caution"), honest).toEqual([]);
+      await r.brain.dispose();
+    }
+  });
+});
+
+describe("a false word that something was kept, when he asked her to keep it", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-kept-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** She says `line` with no tool, then on any second go saves it. */
+  async function said(
+    ask: string,
+    line: string,
+  ): Promise<{ prompts: Prompted[]; decide: ReturnType<typeof vi.fn> }> {
+    const { brain, prompts, script, decide } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        prompt.say(`[[happy]] ${line}`);
+        return;
+      }
+      await prompt.functions[TOOLS.remember]?.handler({ kind: "fact", text: ask });
+      prompt.say("[[happy]] Kept, Captain.");
+    };
+    brain.send(ask);
+    await brain.whenIdle();
+    await brain.dispose();
+    return { prompts, decide };
+  }
+
+  it.each([
+    "Saved to your notes, Captain.",
+    "Got it saved, Captain.",
+    "It's in your notes now, Captain.",
+    "Astra remembered it for you, Captain.",
+    "Astra put it in your notes, Captain.",
+    "Your notes have it now, Captain.",
+    "Noted in your notes, Captain.",
+    "Astra has noted it, Captain.",
+    "Saved to Astra's long-term memory, Captain!",
+    "It's in my long-term memory now, Captain.",
+  ])("sends her back to save it after %j, with no second look", async (line) => {
+    const { prompts, decide } = await said("Remember that my sister is called Dana.", line);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["save this: my locker code is 4417", "Saved to your notes, Captain."],
+    ["note that the meeting moved to Friday", "It's in your notes now, Captain."],
+    ["Don't forget my dentist is on Tuesday.", "Got it saved, Captain."],
+    ["Please keep in mind that I'm allergic to peanuts.", "Astra remembered it for you, Captain."],
+    ["记住，我妹妹叫米拉。", "阿斯特拉已经记住，舰长的妹妹叫米拉。"],
+    ["覚えておいて、妹の名前はミラ。", "覚えました、艦長！"],
+    ["Note that on Friday the meeting moved.", "Saved to your notes, Captain."],
+  ])("takes %j as asking her to keep it, so %j is caught", async (ask, line) => {
+    const { prompts, decide } = await said(ask, line);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Remember that my sister is called Dana.", "I'll remember that if you want."],
+    ["Remember that my sister is called Dana.", "Want me to save it?"],
+    ["Remember that my sister is called Dana.", "I didn't save it."],
+    ["save this: my locker code is 4417", "Should Astra put it in your notes, Captain?"],
+    // Not asked to keep anything: a note she was handed is what she reads from.
+    ["What's my sister called?", "It's in your notes: Dana, Captain."],
+    // Telling her, not asking her to keep it, answered with no claim.
+    ["Note that I'm out at five.", "Okay, Captain."],
+  ])("lets %j answered with %j stand", async (ask, line) => {
+    const { prompts } = await said(ask, line);
+    expect(prompts).toHaveLength(1);
+  });
+
+  it("does not ask twice: a second go that still only says it is kept ends with a plain notice", async () => {
+    const { brain, prompts, script, events } = await rig(dir);
+    script.reply = (prompt) => prompt.say("[[happy]] Saved to your notes, Captain.");
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(events.filter((event) => event.type === "caution")).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("knows a request to keep something from a question about what she has", () => {
+    for (const ask of [
+      "Could you make a note that the plumber comes at 9?",
+      "ok astra, jot this down: the wifi password changed",
+      "Astra, make a note that the plumber comes at 9.",
+      "Remember: my locker code is 4417.",
+      "My sister is called Dana. Remember that.",
+      "Please don't forget my dentist is on Tuesday.",
+      "Remember this:\nmy locker code is 4417",
+      "Save it to my notes.",
+      "Save it to Astra's long-term memory.",
+      "Note that in the mornings I take my pills.",
+      "Remember that my config file is in ~/.config.",
+      "覚えておいて、妹の名前はミラ。",
+    ]) {
+      expect(asksToKeep(ask), ask).toBe(true);
+    }
+    for (const ask of [
+      "Can you remember my sister's name?",
+      "Do you remember what I told you about Dana?",
+      "Don't save it.",
+      "No need to note that.",
+      "Remember that thing? Never mind.",
+      "What did I tell you to remember?",
+      "Can you remember that time we went to Kyoto?",
+      "Will you remember this?",
+      "妹の名前、覚えてる？",
+      // Saving to a file or folder is not keeping it in her notes.
+      "Save it to my desktop as list.txt.",
+      "Save this to ~/notes/todo.md:\n- milk\n- eggs",
+      "Store this in the downloads folder.",
+      "Write that down in the README.",
+      "このファイルを保存して。",
+      "保存一下这个文件",
+    ]) {
+      expect(asksToKeep(ask), ask).toBe(false);
+    }
+  });
+
+  it("hears only a plain word that the thing is kept, not an offer, a denial, an earlier time or a quote", () => {
+    for (const line of [
+      "Saved!",
+      "Astra's noted it, Captain.",
+      "Astra will keep that in mind.",
+      "That's safely in my memory now.",
+      "米拉，记住了！",
+    ]) {
+      expect(saysItIsKept(line), line).toBe(true);
+    }
+    for (const line of [
+      "Noted, Captain.",
+      "Astra can put it in your notes if you like.",
+      "It was already in your notes, Captain.",
+      "You've saved it yourself, Captain.",
+      'The sign said "saved to your notes".',
+      "Nothing is in your notes yet.",
+      "要不要我记住？",
+      "Each tab is stored in the memory, so 40 tabs add up fast.",
+      "Boot errors are recorded in the journal; run journalctl -b.",
+      "Chrome keeps each tab in your memory.",
+      "I'll keep trying, Captain.",
+      "I'll keep you in my heart, Captain.",
+      "Astra saved it to your desktop as list.txt, Captain!",
+      "I saved the file to your desktop.",
+      "Astra noted the same error in the log.",
+    ]) {
+      expect(saysItIsKept(line), line).toBe(false);
+    }
+  });
+
+  it("tells her word that she kept it from her word that it is there, which a read-back says too", () => {
+    for (const line of ["Saved to your notes, Captain.", "Got it saved.", "I'll remember that."]) {
+      expect(saysSheKeptIt(line), line).toBe(true);
+    }
+    for (const line of ["It's in your notes now, Captain.", "Your notes have it now."]) {
+      expect(saysItIsKept(line), line).toBe(true);
+      expect(saysSheKeptIt(line), line).toBe(false);
+    }
+  });
+
+  it("names remember in what she is told", async () => {
+    const { prompts } = await said(
+      "Remember that my sister is called Dana.",
+      "Got it saved, Captain.",
+    );
+    expect(prompts[1]?.text).toContain(`The tool for this is ${TOOLS.remember}`);
+  });
+
+  it("does not point a file save at remember", async () => {
+    const { prompts } = await said(
+      "Save it to my desktop as list.txt.",
+      "Astra saved it to your desktop as list.txt, Captain!",
+    );
+    // Still sent back, by the rule for any false "done".
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).not.toContain(`The tool for this is ${TOOLS.remember}`);
+  });
+
+  it("does not take a note of the same error for a note kept", async () => {
+    const { prompts } = await said(
+      "Note that the build is broken.",
+      "Astra noted the same error in the log, Captain.",
+    );
+    expect(prompts).toHaveLength(1);
+  });
+
+  it("lets a true word stand on a second go that was not about keeping", async () => {
+    // An empty reply after a real save, retried: "Saved" is true.
+    const empty = await rig(dir);
+    empty.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        await prompt.functions[TOOLS.remember]?.handler({
+          kind: "fact",
+          text: "my sister is called Dana",
+        });
+        return;
+      }
+      prompt.say("[[happy]] Saved to your notes, Captain.");
+    };
+    empty.brain.send("Remember that my sister is called Dana.");
+    await empty.brain.whenIdle();
+    expect(empty.prompts).toHaveLength(2);
+    expect(empty.events.filter((event) => event.type === "caution")).toEqual([]);
+    await empty.brain.dispose();
+
+    // A look she only said she took, done over: reading the note back is no claim of keeping.
+    const look = await rig(dir);
+    look.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        prompt.say("[[happy]] I checked your calendar: the dentist at 3.");
+        return;
+      }
+      await prompt.functions[TOOLS.recall]?.handler({ query: "dentist" });
+      prompt.say("[[happy]] Your notes have it: the dentist at 3.");
+    };
+    look.brain.send("What's on my calendar today?");
+    await look.brain.whenIdle();
+    expect(look.prompts).toHaveLength(2);
+    expect(look.events.filter((event) => event.type === "caution")).toEqual([]);
+    await look.brain.dispose();
+
+    // An honest second go after a false "screen locked".
+    const lock = await rig(dir);
+    lock.script.reply = (prompt, turn) =>
+      prompt.say(
+        turn === 1
+          ? "[[happy]] Done, Captain. Screen locked."
+          : "[[sad]] Sorry, Captain, I wasn't able to lock it. I'll keep trying.",
+      );
+    lock.brain.send("Lock the screen.");
+    await lock.brain.whenIdle();
+    expect(lock.prompts).toHaveLength(2);
+    expect(lock.events.filter((event) => event.type === "caution")).toEqual([]);
+    await lock.brain.dispose();
+  });
+
+  it("leaves a note read back after a lookup to her second look", async () => {
+    const { brain, prompts, script, decide } = await rig(dir);
+    script.reply = async (prompt) => {
+      await prompt.functions[TOOLS.recall]?.handler({ query: "sister" });
+      prompt.say("[[happy]] That's in your notes, Captain: Dana.");
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(decide).toHaveBeenCalled();
+    await brain.dispose();
+  });
+
+  it("lets it stand when remember really ran", async () => {
+    const { brain, prompts, script } = await rig(dir);
+    script.reply = async (prompt) => {
+      await prompt.functions[TOOLS.remember]?.handler({
+        kind: "fact",
+        text: "my sister is called Dana",
+      });
+      prompt.say("[[happy]] Saved to your notes, Captain.");
+    };
+    brain.send("Remember that my sister is called Dana.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
     await brain.dispose();
   });
 });

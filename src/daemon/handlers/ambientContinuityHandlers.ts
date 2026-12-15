@@ -41,6 +41,8 @@ export interface AmbientContinuityControllerDeps {
   longBuildOptions?: Omit<AsyncLongBuildTrackerOptions, "onCompanionProgress" | "ideBridge">;
   /** Optional observer invoked after a long-build companion update is dispatched. */
   onBuildCompanionUpdate?: (update: LongBuildCompanionUpdate) => void;
+  /** Optional observer invoked whenever Game Mode starts or ends (e.g. `ProjectWatchLedger` quiet hold). */
+  onGameTransitionHook?: (active: boolean) => Promise<unknown> | unknown;
 }
 
 export interface AmbientStartupResult {
@@ -212,8 +214,10 @@ export function createAmbientContinuityController(
         // Deduplicate: MissionInboxStore.emit() already notifies subscribed Station SSE clients
         // directly; do NOT call reach.updateMissionInbox() redundantly (would double-broadcast!).
         const isNewVerifiedCompletion =
-          update.status === "succeeded" && !verifiedCompletedBuildIds.has(update.buildId);
-        if (update.status === "succeeded") {
+          update.status === "succeeded" &&
+          update.allClearSuppressed !== true &&
+          !verifiedCompletedBuildIds.has(update.buildId);
+        if (update.status === "succeeded" && update.allClearSuppressed !== true) {
           recordVerifiedBuildId(update.buildId);
         }
         if (isNewVerifiedCompletion) {
@@ -461,8 +465,13 @@ export function createAmbientContinuityController(
       if (patch.ancsConnected !== undefined) {
         ancsConnected = patch.ancsConnected;
       }
-      if (patch.pc === "gaming") gameActive = true;
-      else if (patch.pc !== undefined) gameActive = false;
+      if (patch.pc === "gaming") {
+        gameActive = true;
+        await Promise.resolve(deps.onGameTransitionHook?.(true)).catch(() => undefined);
+      } else if (patch.pc !== undefined && gameActive) {
+        gameActive = false;
+        await Promise.resolve(deps.onGameTransitionHook?.(false)).catch(() => undefined);
+      }
       return await scheduler.updateDevicePresence(patch);
     },
 
@@ -512,6 +521,7 @@ export function createAmbientContinuityController(
 
     async onGameTransition(active: boolean): Promise<AmbientEvaluationResult | null> {
       gameActive = Boolean(active);
+      await Promise.resolve(deps.onGameTransitionHook?.(gameActive)).catch(() => undefined);
       if (scheduler) {
         await scheduler.updateDevicePresence({ pc: mapPcSurface() }).catch(() => undefined);
       }

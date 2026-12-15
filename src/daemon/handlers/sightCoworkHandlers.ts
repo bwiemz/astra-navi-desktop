@@ -228,14 +228,27 @@ export function createSightCoworkHandlers(
     }
   };
 
-  const getCurrentWindowMeta = (): CoWorkingWindowMeta | null => {
-    const current = deps.getSharedAttention()?.getState().current;
-    if (!current) return null;
-    const rec = current as unknown as Record<string, unknown>;
-    return {
-      app: typeof rec["app"] === "string" ? rec["app"] : "",
-      title: typeof rec["title"] === "string" ? rec["title"] : "",
-    };
+  /**
+   * Resolves the authoritative live OS foreground window identity for screen capture scoping.
+   * NEVER falls back to pinned `SharedAttention` / `SpatialBinding` targets so a pinned focus
+   * (e.g. Unreal Editor) can never override the actual foreground application (e.g. Calculator)
+   * or bypass fail-closed pre-capture suppression when the foreground app is unknown.
+   */
+  const getAuthoritativeForegroundWindowMeta = async (): Promise<CoWorkingWindowMeta | null> => {
+    const sight = getSight();
+    if (sight) {
+      const fromSight = await sight.getAuthoritativeForegroundWindowMeta();
+      if (fromSight) return fromSight;
+    }
+    const reachAdapter = deps.getReach()?.handsServices.adapter;
+    if (reachAdapter) {
+      const layout = await reachAdapter.windowManager.layout().catch(() => null);
+      const active = layout?.windows.find((win) => win.active && !win.minimized);
+      if (active) {
+        return { app: active.app, title: active.title };
+      }
+    }
+    return null;
   };
 
   const ensureConfiguredController = (sight: Sight): CoWorkingSessionController => {
@@ -245,7 +258,7 @@ export function createSightCoworkHandlers(
       isHandsOff: () => deps.config.value.handsOff === true,
       isLocked: () => deps.isLocked(),
       skipApps: () => deps.config.value.sight.watchSkip,
-      getActiveWindowMeta: () => getCurrentWindowMeta(),
+      getActiveWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
       onObservation: (obs) => {
         if (deps.isLocked() || deps.config.value.handsOff === true) return;
         recentObservations.push(sanitizeObservation(obs));
@@ -291,6 +304,10 @@ export function createSightCoworkHandlers(
           ...(maxFrames !== undefined ? { maxFrames } : {}),
           scope,
           ...(tiled ? { tiled } : {}),
+          sampleFrame: sight.createProductionCoWorkingFrameSampler({
+            getWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
+            getPermittedRegion: () => sight.getCoWorkingStatus().scope.permittedRegion,
+          }),
           readAccessibility: async ({ frame }) => {
             const hands = deps.getReach()?.handsServices.hands;
             if (!hands || !targetPid) return null;
@@ -309,8 +326,9 @@ export function createSightCoworkHandlers(
           isHandsOff: () => deps.config.value.handsOff === true,
           isLocked: () => deps.isLocked(),
           skipApps: () => deps.config.value.sight.watchSkip,
-          getActiveWindowMeta: () => getCurrentWindowMeta(),
+          getActiveWindowMeta: () => getAuthoritativeForegroundWindowMeta(),
           onObservation: (obs) => {
+            if (deps.isLocked() || deps.config.value.handsOff === true) return;
             recentObservations.push(sanitizeObservation(obs));
             if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
               recentObservations.shift();

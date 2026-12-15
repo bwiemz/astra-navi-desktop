@@ -520,6 +520,8 @@ export class DelegationTokenAuthority {
  * `audioTaint` regardless of caller-supplied `isPrivileged` hints!
  */
 export const AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS: ReadonlySet<string> = new Set([
+  "calculate",
+  "get_time",
   "read_file",
   "list_dir",
   "search_files",
@@ -1617,4 +1619,150 @@ export function createProductionTalkerReasonerExecutor(
       explicitKind: "failed",
     };
   };
+}
+
+// --- Automatic Spoken Talker–Reasoner Intent Detection (P1-4a) ------------
+
+export interface DelegatableSpokenIntent {
+  toolName: "calculate" | "get_time" | "ship_status";
+  input: Record<string, unknown>;
+  backchannelText: string;
+  displayExpression?: string;
+}
+
+const SPOKEN_TIME_QUERY_RE =
+  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|tell\s+me|can\s+you\s+tell\s+me|could\s+you\s+tell\s+me)[,\s]+)*(?:what(?:['’]s|\s+is)\s+the\s+(?:current\s+)?time|what\s+time\s+is\s+it)(?:\s+(?:right\s+)?now)?[\s.!?]*$/i;
+
+const SPOKEN_STATUS_QUERY_RE =
+  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please)[,\s]+)*(?:check|show(?:\s+me)?|what(?:['’]s|\s+is))\s+(?:the\s+)?(?:system|ship|pc|host|hardware)\s+status[\s.!?]*$/i;
+
+const MATH_LEADIN_RE =
+  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|quick\s+question|tell\s+me|can\s+you(?:\s+tell\s+me)?|could\s+you(?:\s+tell\s+me)?)[,\s]+)*(?:what(?:['’]s|\s+is)|how\s+much\s+is|calculate|compute|evaluate|solve|work\s+out|find(?:\s+the\s+value\s+of)?)\s+/i;
+
+const MATH_TRAILER_RE = /(?:\s+(?:please|for\s+me|right\s+now|equals|equal))?[\s.!?]*$/i;
+
+const ISO_DATE_RE = /^\d{4}-\d{1,2}-\d{1,2}$/;
+
+/**
+ * Normalizes a spoken arithmetic phrase (e.g. `"What is 37 times 23?"`, `"Calculate 37 * 23."`,
+ * `"How much is 15 percent of 240?"`, `"What is the square root of 144?"`) into an exact
+ * expression accepted by `src/core/calc.ts`, returning `null` for non-math prose.
+ */
+function extractSpokenMathExpression(
+  utterance: string,
+): { expression: string; displayExpression: string } | null {
+  const trimmed = utterance.replace(/\s+/g, " ").trim();
+  if (!trimmed || trimmed.length > 180) return null;
+
+  let candidate = trimmed.replace(MATH_LEADIN_RE, "").replace(MATH_TRAILER_RE, "").trim();
+  if (!candidate) return null;
+  const displayExpression = candidate;
+
+  candidate = candidate
+    .replace(/−/g, "-")
+    .replace(/\b(?:the\s+)?square\s+root\s+of\s+(-?[\d.,]+)/gi, "sqrt($1)")
+    .replace(/(-?[\d.,]+)\s+squared\b/gi, "($1 ^ 2)")
+    .replace(/(-?[\d.,]+)\s+cubed\b/gi, "($1 ^ 3)")
+    .replace(/(-?[\d.,]+)\s+percent\s+of\b/gi, "$1% of")
+    .replace(/\bmultiplied\s+by\b/gi, "*")
+    .replace(/\bdivided\s+by\b/gi, "/")
+    .replace(/\bto\s+the\s+power\s+of\b/gi, "^")
+    .replace(/\btimes\b/gi, "*")
+    .replace(/\bplus\b/gi, "+")
+    .replace(/\bminus\b/gi, "-")
+    .replace(/\bmodulo\b/gi, "mod")
+    .replace(/(?<=[\d)])\s*[x×·]\s*(?=[-(]|\d)/gi, " * ")
+    .replace(/(?<=[\d)])\s*÷\s*(?=[-(]|\d)/g, " / ")
+    .replace(/(?<=[\d)])\s+over\s+(?=[-(]|\d)/gi, " / ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!candidate || ISO_DATE_RE.test(candidate)) return null;
+  if (!/\d/.test(candidate)) return null;
+
+  // Require a genuine binary operator, percent-of, or math function (never bare numbers/negatives).
+  const hasMathOp =
+    /(?:[\d)%!]\s*[+\-*/^]\s*[-(]?\s*[\d.(])|\bmod\b|\bsqrt\(|%\s*of\b/i.test(candidate);
+  if (!hasMathOp) return null;
+
+  // Reject any expression containing leftover prose words outside calc's safe token set.
+  const withoutSafeKeywords = candidate.replace(/\b(?:sqrt|mod|of|pi)\b/gi, "");
+  if (!/^[\d.,\s()+\-*/^%!]+$/.test(withoutSafeKeywords)) return null;
+
+  return { expression: candidate, displayExpression };
+}
+
+/**
+ * Deterministically detects safe, local read-only spoken intents (`calculate`, `get_time`,
+ * `ship_status`) eligible for automatic System-1 -> System-2 Talker–Reasoner delegation
+ * during ordinary desktop voice turns — zero LLM guessing and zero manual RPC calls required.
+ */
+export function detectDelegatableSpokenIntent(utterance: string): DelegatableSpokenIntent | null {
+  const clean = utterance.replace(/\s+/g, " ").trim();
+  if (!clean || clean.length > 220) return null;
+
+  if (SPOKEN_TIME_QUERY_RE.test(clean)) {
+    return {
+      toolName: "get_time",
+      input: {},
+      backchannelText: "On it — checking the time.",
+    };
+  }
+
+  if (SPOKEN_STATUS_QUERY_RE.test(clean)) {
+    return {
+      toolName: "ship_status",
+      input: {},
+      backchannelText: "On it — checking system status.",
+    };
+  }
+
+  const math = extractSpokenMathExpression(clean);
+  if (math) {
+    return {
+      toolName: "calculate",
+      input: { expression: math.expression },
+      backchannelText: "On it — calculating that now.",
+      displayExpression: math.displayExpression,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Formats a concise, honest spoken reply strictly from a verified System-2 `OutcomeLedger`
+ * `verified_complete` result (returns `null` unless execution succeeded with a verified receipt).
+ */
+export function formatVerifiedDelegatedReply(
+  intent: DelegatableSpokenIntent,
+  outcome: DelegatedToolCallOutcome,
+): string | null {
+  if (
+    !outcome.executed ||
+    outcome.outcome !== "ok" ||
+    outcome.outcomeRecord?.kind !== "verified_complete"
+  ) {
+    return null;
+  }
+
+  if (intent.toolName === "calculate") {
+    if (typeof outcome.result !== "number" && typeof outcome.result !== "string") return null;
+    const label = intent.displayExpression?.trim() || String(intent.input["expression"] ?? "That");
+    return withoutSecrets(`${label} is ${String(outcome.result)}.`);
+  }
+
+  if (intent.toolName === "get_time" || intent.toolName === "ship_status") {
+    if (typeof outcome.result === "string" && outcome.result.trim()) {
+      return withoutSecrets(outcome.result.trim());
+    }
+    if (outcome.result && typeof outcome.result === "object") {
+      const summary = (outcome.result as Record<string, unknown>)["summary"];
+      if (typeof summary === "string" && summary.trim()) {
+        return withoutSecrets(summary.trim());
+      }
+    }
+  }
+
+  return null;
 }

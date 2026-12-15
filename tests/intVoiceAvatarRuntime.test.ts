@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,7 +6,10 @@ import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config, type ConfigStore } from "../src/core/config.ts";
+import { AgentQueueManager } from "../src/core/agentQueue.ts";
+import { ControlSeparationController } from "../src/core/controlSeparation.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { buildToolReceiptsFromCalls } from "../src/core/runtimeTruth.ts";
 import { SharedAttention } from "../src/core/sharedAttention.ts";
@@ -15,8 +19,19 @@ import {
   ExpressiveGpuTtsBackend,
   resolveStreamingTtsProfile,
 } from "../src/core/voice/expressiveGpuTts.ts";
-import { createVoiceController, type TalkerBackchannelSnapshot } from "../src/main/voiceControl.ts";
-import type { BrainEvent, VoiceEvent } from "../src/shared/ipc.ts";
+import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
+import {
+  createVoiceController,
+  type TalkerAutoDelegationSnapshot,
+  type TalkerBackchannelSnapshot,
+} from "../src/main/voiceControl.ts";
+import type {
+  BrainEvent,
+  StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
+  VoiceEvent,
+} from "../src/shared/ipc.ts";
+import { openSettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -1041,6 +1056,656 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       expect(receiptsEl.hidden).toBe(true);
     } finally {
       await win.happyDOM.close();
+    }
+  });
+
+  it("P1-3a: routes unified ControlSeparationController through VoiceController so 'Stop talking and keep going' / 'Stop reading, keep working' silence TTS WITHOUT aborting active background jobs or missions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-int-ctrl-sep-"));
+    tempDirs.push(dir);
+    const config = makeConfigStore({
+      voice: {
+        ...ConfigSchema.parse({}).voice,
+        needsName: false,
+        alwaysListening: false,
+        speak: "always",
+      },
+    });
+
+    const queue = new AgentQueueManager({ maxConcurrency: 4 });
+    const inbox = new MissionInboxStore({ file: join(dir, "inbox.json") });
+    await inbox.upsertTask({
+      taskId: "mission-build-1",
+      title: "Build Server Target",
+      status: "running",
+      source: "desktop",
+    });
+
+    let backgroundAborted = false;
+    let passiveAborted = false;
+    await queue.enqueue({
+      id: "job-bg-compile",
+      title: "Compile Server target",
+      executionPlane: "background_job",
+      run: (ctx) =>
+        new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener("abort", () => {
+            backgroundAborted = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    });
+    await queue.enqueue({
+      id: "job-passive-watch",
+      title: "Watch build logs",
+      executionPlane: "passive_monitor",
+      run: (ctx) =>
+        new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener("abort", () => {
+            passiveAborted = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    });
+
+    const voiceEvents: VoiceEvent[] = [];
+    const brainSent: string[] = [];
+    let brainInterrupts = 0;
+
+    let controllerRef: ReturnType<typeof createVoiceController> | null = null;
+    const sep = new ControlSeparationController({
+      stopTtsAudio: () => {
+        controllerRef?.stopSpeaking({ preserveActiveTurn: true });
+      },
+      agentQueue: () => queue,
+    });
+    sep.registerPassiveMonitor({
+      id: "passive-ubt",
+      kind: "build_monitor",
+      label: "UBT monitor",
+    });
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => {
+        brainInterrupts += 1;
+      },
+      rebuildTrayMenu: () => undefined,
+      missionInbox: () => inbox,
+      controlSeparation: () => sep,
+      createBackendOverride: () => makeMockVoiceBackend(),
+    });
+    controllerRef = controller;
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as {
+        warm: () => Promise<void>;
+        options: { onUtterance: (text: string) => void };
+      };
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      // 1. "Stop talking and keep going" -> silences TTS ONLY; background job + mission + passive watch stay running!
+      voiceEvents.length = 0;
+      controller.setSpeakerPlaying(true);
+      listener.options.onUtterance("Stop talking and keep going");
+      await vi.waitFor(() => expect(controller.lastControlReceipt()?.command).toBe("silence_voice"));
+      expect(voiceEvents.some((e) => e.type === "stop")).toBe(true);
+      expect(brainInterrupts).toBe(0);
+      expect(brainSent).toHaveLength(0);
+      expect(backgroundAborted).toBe(false);
+      expect(passiveAborted).toBe(false);
+      expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("running");
+
+      // 2. "Stop reading, keep working" -> silences TTS ONLY; background job + mission stay running!
+      voiceEvents.length = 0;
+      controller.setSpeakerPlaying(true);
+      listener.options.onUtterance("Stop reading, keep working");
+      await vi.waitFor(() => expect(sep.getTelemetry().voiceSilences).toBe(2));
+      expect(voiceEvents.some((e) => e.type === "stop")).toBe(true);
+      expect(brainInterrupts).toBe(0);
+      expect(backgroundAborted).toBe(false);
+      expect(passiveAborted).toBe(false);
+      expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("running");
+
+      // 3. Negated & accidental PR #203 regression phrases -> strictly null, ZERO destructive action, forwarded to Brain!
+      const benignQuestionsAndNegations = [
+        "Don't stop everything",
+        "Would switching branches cancel the job?",
+        "What happens if I say stop everything?",
+        "Why is my mouse lagging?",
+      ];
+      for (const [i, phrase] of benignQuestionsAndNegations.entries()) {
+        listener.options.onUtterance(phrase);
+        await vi.waitFor(() => expect(brainSent).toHaveLength(i + 1));
+        expect(brainSent[i]).toBe(phrase);
+        expect(backgroundAborted).toBe(false);
+        expect(passiveAborted).toBe(false);
+        expect(brainInterrupts).toBe(0);
+        expect(sep.isPointerTakeoverActive()).toBe(false);
+        expect(sep.getTelemetry().pointerTakeovers).toBe(0);
+        expect(sep.getTelemetry().taskCancellations).toBe(0);
+        expect(inbox.snapshot().items.find((item) => item.taskId === "mission-build-1")?.status).toBe(
+          "running",
+        );
+      }
+
+      // 4. "Leave my mouse alone and keep watching quietly" -> pointer_takeover, preserves passive & background job!
+      listener.options.onUtterance("Leave my mouse alone and keep watching quietly");
+      await vi.waitFor(() => expect(controller.lastControlReceipt()?.command).toBe("pointer_takeover"));
+      expect(sep.isPointerTakeoverActive()).toBe(true);
+      expect(backgroundAborted).toBe(false);
+      expect(passiveAborted).toBe(false);
+
+      // 5. "Stop everything" -> full cancel_task terminates background jobs + mission!
+      listener.options.onUtterance("Stop everything");
+      await vi.waitFor(() => expect(controller.lastControlReceipt()?.command).toBe("cancel_task"));
+      expect(backgroundAborted).toBe(true);
+      expect(passiveAborted).toBe(true);
+      expect(brainInterrupts).toBe(1);
+      expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("stopped");
+    } finally {
+      await controller.dispose();
+      await queue.dispose();
+    }
+  });
+
+  it("P1-3b: ordinary microphone-to-tool integration (real PCM frames -> VoiceController -> Moonshine STT -> TalkerReasoner -> calculate('37 * 23') = 851 -> verified OutcomeLedger receipt -> spoken response)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-int-mic-tool-"));
+    tempDirs.push(dir);
+
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { streamingCascade: true, talkerReasoner: true },
+    );
+
+    const voiceEvents: VoiceEvent[] = [];
+    const spokenTexts: string[] = [];
+    const backchannels: TalkerBackchannelSnapshot[] = [];
+    const autoDelegations: TalkerAutoDelegationSnapshot[] = [];
+    const brainSent: string[] = [];
+    let decodePass = 0;
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(spokenTexts),
+      resourceGovernor: () => makeGovernor(32, 24),
+      streamingCascadeConfig: () => ({ enabled: true, inputSampleRate: 48_000 }),
+      talkerReasonerConfig: () => ({ enabled: true, totalVramGb: 32 }),
+      streamingDecodeWindow: async () => {
+        decodePass += 1;
+        return decodePass === 1 ? "Calculate 37" : "Calculate 37 * 23.";
+      },
+      onTalkerBackchannel: (snap) => backchannels.push(snap),
+      onTalkerAutoDelegation: (snap) => autoDelegations.push(snap),
+    });
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener();
+      if (listener) listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      // 1. Feed real 48 kHz PCM microphone audio frames -> PolyphaseFirDecimator -> AEC3 -> Moonshine STT -> SmartTurnV3 commit
+      const speech48k = makeSineWave(48_000, 0.25, 220, 0.25);
+      const silence48k = new Float32Array(Math.round(48_000 * 0.22));
+      await controller.processStreamingMicFrame(speech48k, {
+        sampleRate: 48_000,
+        vadProbability: 0.94,
+      });
+      await controller.processStreamingMicFrame(speech48k, {
+        sampleRate: 48_000,
+        vadProbability: 0.92,
+      });
+      const committed = await controller.processStreamingMicFrame(silence48k, {
+        sampleRate: 48_000,
+        vadProbability: 0.04,
+      });
+      expect(committed?.endpointDecision?.decision).toBe("commit");
+      expect(committed?.finalEvent?.text).toBe("Calculate 37 * 23.");
+
+      // 2. Wait for AUTOMATIC System-2 TalkerReasoner calculate("37 * 23") -> 851 -> OutcomeLedger receipt -> spoken audio!
+      //    ZERO manual delegateTalkerReasonerTool / RPC calls and ZERO brain.send fallback!
+      await vi.waitFor(() =>
+        expect(voiceEvents.some((ev) => ev.type === "audio" && !ev.isFiller)).toBe(true),
+      );
+
+      expect(brainSent).toHaveLength(0);
+      expect(backchannels.length).toBeGreaterThanOrEqual(1);
+      expect(autoDelegations).toHaveLength(1);
+      const delegated = controller.lastTalkerDelegation();
+      expect(delegated).not.toBeNull();
+      expect(delegated?.toolName).toBe("calculate");
+      expect(delegated?.outcome.executed).toBe(true);
+      expect(delegated?.outcome.outcome).toBe("ok");
+      expect(delegated?.outcome.result).toBe(851);
+      expect(delegated?.outcome.outcomeRecord?.tool).toBe("calculate");
+      expect(delegated?.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(delegated?.outcome.outcomeRecord?.receipt).toMatch(/^[a-f0-9]{16,}|^sha256:/i);
+      expect(delegated?.verifiedAgainstLedger).toBe(true);
+
+      const ledgerTurnId = delegated?.turnId ?? backchannels[0]?.turnId ?? "";
+      const ledgerSummary = controller.talkerReasoner()?.getLedger(ledgerTurnId)?.summarize();
+      expect(
+        ledgerSummary?.verifiedComplete.some(
+          (r) => r.tool === "calculate" && r.kind === "verified_complete",
+        ),
+      ).toBe(true);
+      expect(spokenTexts.join(" ")).toContain("851");
+    } finally {
+      await controller.dispose();
+    }
+  });
+
+  it("P1-4a: automatically delegates ordinary spoken 'What is 37 times 23?' through TalkerReasoner System-2 calculate() = 851, records verified_complete OutcomeLedger, and speaks verified result with zero manual RPC", async () => {
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { talkerReasoner: true },
+    );
+
+    const voiceEvents: VoiceEvent[] = [];
+    const spokenTexts: string[] = [];
+    const backchannels: TalkerBackchannelSnapshot[] = [];
+    const delegations: TalkerAutoDelegationSnapshot[] = [];
+    const brainSent: string[] = [];
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(spokenTexts),
+      resourceGovernor: () => makeGovernor(32, 24),
+      now: () => new Date("2026-12-15T14:30:00.000Z"),
+      talkerReasonerConfig: () => ({ enabled: true, totalVramGb: 32 }),
+      onTalkerBackchannel: (snap) => backchannels.push(snap),
+      onTalkerAutoDelegation: (snap) => delegations.push(snap),
+    });
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as {
+        warm: () => Promise<void>;
+        options: { onUtterance: (text: string) => void };
+      };
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      // 1. Ordinary spoken natural-language math question -> automatic System-1 backchannel + System-2 calculate("37 * 23") = 851!
+      listener.options.onUtterance("What is 37 times 23?");
+      await vi.waitFor(() => expect(delegations).toHaveLength(1));
+      await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("851"));
+
+      expect(brainSent).toHaveLength(0);
+      expect(backchannels).toHaveLength(1);
+      expect(backchannels[0]?.verifiedAgainstLedger).toBe(true);
+
+      const mathDel = delegations[0];
+      expect(mathDel).toBeDefined();
+      if (!mathDel) throw new Error("expected math delegation");
+      expect(mathDel.toolName).toBe("calculate");
+      expect(mathDel.input).toEqual({ expression: "37 * 23" });
+      expect(mathDel.outcome.executed).toBe(true);
+      expect(mathDel.outcome.outcome).toBe("ok");
+      expect(mathDel.outcome.result).toBe(851);
+      expect(mathDel.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(mathDel.outcome.outcomeRecord?.receipt).toMatch(/^sha256:/);
+      expect(mathDel.verifiedAgainstLedger).toBe(true);
+      expect(mathDel.replyText).toBe("37 times 23 is 851.");
+      expect(
+        controller
+          .talkerReasoner()
+          ?.getLedger(mathDel.turnId)
+          ?.summarize()
+          .verifiedComplete.some((r) => r.tool === "calculate" && r.kind === "verified_complete"),
+      ).toBe(true);
+      expect(controller.talkerReasonerStatus().lastDelegation?.outcome.result).toBe(851);
+      expect(voiceEvents.some((ev) => ev.type === "audio" && !ev.isFiller)).toBe(true);
+
+      // 2. Ordinary spoken read-only clock query -> automatic System-2 get_time!
+      listener.options.onUtterance("What time is it?");
+      await vi.waitFor(() => expect(delegations).toHaveLength(2));
+      expect(delegations[1]?.toolName).toBe("get_time");
+      expect(delegations[1]?.outcome.executed).toBe(true);
+      expect(delegations[1]?.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(brainSent).toHaveLength(0);
+
+      // 3. Non-delegatable open-ended question still flows cleanly to Brain (no false positives!)
+      listener.options.onUtterance("Explain how Unreal Engine shaders compile");
+      await vi.waitFor(() => expect(brainSent).toHaveLength(1));
+      expect(brainSent[0]).toBe("Explain how Unreal Engine shaders compile");
+      expect(delegations).toHaveLength(2);
+    } finally {
+      await controller.dispose();
+    }
+  });
+
+  it("P1-4: desktop Settings loopback Audio2Face-3D & GestureLSM endpoints activate real 'loopback-neural' inference in Stage, increment framesProcessed, and render live status in Settings UI", async () => {
+    // 0. Fail-closed loopback validation in both SettingsPatchSchema and ConfigSchema
+    expect(
+      SettingsPatchSchema.safeParse({ stageAudio2FaceEndpoint: "https://remote.example/infer" }).success,
+    ).toBe(false);
+    expect(
+      SettingsPatchSchema.safeParse({ stageGestureLsmEndpoint: "http://user:pass@127.0.0.1:8124/gesture" }).success,
+    ).toBe(false);
+    expect(
+      ConfigSchema.safeParse({ stage: { audio2faceEndpoint: "http://192.168.1.25:8123/infer" } }).success,
+    ).toBe(false);
+    expect(
+      ConfigSchema.safeParse({ stage: { gestureLsmEndpoint: "https://evil.example/gesture" } }).success,
+    ).toBe(false);
+
+    // 1. Launch two real local loopback HTTP servers (Audio2Face-3D + GestureLSM)
+    let a2fHits = 0;
+    let gestureHits = 0;
+    const startLoopbackServer = (
+      expectedPath: string,
+      responder: (body: Record<string, unknown>) => Record<string, unknown>,
+    ): Promise<{ url: string; close: () => Promise<void> }> =>
+      new Promise((resolveStart, rejectStart) => {
+        const srv: Server = createServer((req, res) => {
+          if (req.method !== "POST" || req.url !== expectedPath) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const chunks: Buffer[] = [];
+          req.on("data", (c: Buffer) => chunks.push(c));
+          req.on("end", () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(responder(parsed)));
+          });
+        });
+        srv.once("error", rejectStart);
+        srv.listen(0, "127.0.0.1", () => {
+          const addr = srv.address();
+          const port = typeof addr === "object" && addr ? addr.port : 0;
+          resolveStart({
+            url: `http://127.0.0.1:${port}${expectedPath}`,
+            close: () => new Promise<void>((r) => srv.close(() => r())),
+          });
+        });
+      });
+
+    const a2fServer = await startLoopbackServer("/infer", () => {
+      a2fHits += 1;
+      return {
+        timestampMs: Date.now(),
+        inferenceMs: 0.4,
+        arkit52: {
+          jawOpen: 0.78,
+          mouthSmileLeft: 0.45,
+          mouthSmileRight: 0.45,
+          browInnerUp: 0.22,
+        },
+        emotion: { joy: 0.52 },
+      };
+    });
+    const gestureServer = await startLoopbackServer("/gesture", (body) => {
+      gestureHits += 1;
+      return {
+        timestampMs: Date.now(),
+        engine: body["engine"] === "diffsheg" ? "diffsheg" : "gesturelsm",
+        energy: 0.8,
+        bones: {
+          chest: { pitchDeg: 3.2, yawDeg: 4.1, rollDeg: -1.2 },
+          rightUpperArm: { pitchDeg: 11, yawDeg: -5, rollDeg: -12 },
+          rightLowerArm: { pitchDeg: 28, yawDeg: -4, rollDeg: -2 },
+          rightHand: { pitchDeg: 9, yawDeg: -3, rollDeg: -5 },
+        },
+      };
+    });
+
+    type StageHandle = {
+      loadAvatarBytes(b: Uint8Array, name: string): Promise<{ ok: boolean }>;
+      configureNeuralFaceGesture(opts: Record<string, unknown>): {
+        face: { eligible: boolean; inferenceSource: string; framesProcessed: number };
+        gesture: { eligible: boolean; inferenceSource: string; framesProcessed: number };
+      };
+      feedNeuralAudioChunk(samples: Float32Array, sampleRate?: number): Promise<boolean>;
+      feedNeuralSpeechProsody(input?: Record<string, unknown>): Promise<boolean>;
+      getNeuralAnimationTelemetry(): StageNeuralAnimationTelemetry;
+      onNeuralTelemetryChange(cb: (t: StageNeuralAnimationTelemetry) => void): () => void;
+      dispose(): void;
+    };
+
+    let stage: StageHandle | null = null;
+    let latestTelemetry: StageNeuralAnimationTelemetry | null = null;
+    const embodimentPushes: StageEmbodimentConfig[] = [];
+    const telemetryEvents: StageNeuralAnimationTelemetry[] = [];
+
+    let page: Awaited<ReturnType<typeof openSettingsPage>> | null = null;
+    try {
+      page = await openSettingsPage({
+        deps: ({ config }) => ({
+          getStageEmbodimentConfig: (): StageEmbodimentConfig => ({
+            oculesicsGaze: config.value.stage.oculesicsGaze !== false,
+            neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+            gpuVramGb: 24,
+            gpuFreeVramGb: 18,
+            gpuName: "RTX 4090",
+            audio2FaceEndpointUrl: config.value.stage.audio2faceEndpoint,
+            gestureEndpointUrl: config.value.stage.gestureLsmEndpoint,
+          }),
+          getNeuralAnimationStatus: (): StageNeuralAnimationTelemetry =>
+            latestTelemetry ?? {
+              enabled: config.value.stage.neuralFaceGesture === true,
+              gpuVramGb: 24,
+              gpuFreeVramGb: 18,
+              gpuName: "RTX 4090",
+              eligible: config.value.stage.neuralFaceGesture === true,
+              reason: config.value.stage.neuralFaceGesture
+                ? "Ready (24.0 GB VRAM)."
+                : "Opt-in neural face & gesture adapters are off (0-VRAM heuristics active).",
+              faceProvider: "heuristic-zero-vram",
+              faceFramesProcessed: 0,
+              gestureProvider: "heuristic-zero-vram",
+              gestureFramesProcessed: 0,
+              audio2faceEndpoint: config.value.stage.audio2faceEndpoint,
+              gestureLsmEndpoint: config.value.stage.gestureLsmEndpoint,
+              updatedAtMs: Date.now(),
+            },
+          sendToWindow: (channel: string, payload?: unknown) => {
+            if (channel === "stage:embodiment-config" && payload && typeof payload === "object") {
+              const cfg = payload as StageEmbodimentConfig;
+              embodimentPushes.push(cfg);
+              stage?.configureNeuralFaceGesture({
+                userOptIn: cfg.neuralFaceGesture,
+                faceEnabled: cfg.neuralFaceGesture,
+                gestureEnabled: cfg.neuralFaceGesture,
+                totalVramGb: cfg.gpuVramGb ?? 24,
+                freeVramGb: cfg.gpuFreeVramGb ?? 18,
+                gpuName: cfg.gpuName ?? "RTX 4090",
+                audio2FaceEndpointUrl: cfg.audio2FaceEndpointUrl ?? "",
+                gestureEndpointUrl: cfg.gestureEndpointUrl ?? "",
+              });
+            }
+          },
+        }),
+      });
+
+      // Instantiate real Babylon NullEngine Stage on the Settings page's happy-dom canvas
+      const canvas = page.document.createElement("canvas") as unknown as {
+        width: number;
+        height: number;
+        toDataURL: () => string;
+      };
+      canvas.width = 280;
+      canvas.height = 430;
+      Object.defineProperty(canvas, "clientWidth", { value: 280 });
+      Object.defineProperty(canvas, "clientHeight", { value: 430 });
+      canvas.toDataURL = () => "data:image/png;base64,AA==";
+
+      const stageUrl = pathToFileURL(join(process.cwd(), "src/renderer/src/stage.ts")).href;
+      const { Stage } = (await import(stageUrl)) as {
+        Stage: { create(c: unknown): Promise<StageHandle> };
+      };
+      stage = await Stage.create(canvas);
+      const loaded = await stage.loadAvatarBytes(buildEmbodiedTestVrm(), "neural-loopback-test.vrm");
+      expect(loaded.ok).toBe(true);
+
+      stage.onNeuralTelemetryChange((telemetry) => {
+        latestTelemetry = telemetry;
+        telemetryEvents.push(telemetry);
+        page?.controller.sendNeuralAnimationStatus(telemetry);
+      });
+
+      // 2. Drive real Settings DOM controls: opt in + configure loopback endpoints
+      const neuralToggle = page.document.getElementById("stage-neuralFaceGesture") as unknown as {
+        checked: boolean;
+        dispatchEvent(ev: unknown): void;
+      };
+      const a2fInput = page.document.getElementById("stage-audio2face-endpoint") as unknown as {
+        value: string;
+        dispatchEvent(ev: unknown): void;
+      };
+      const gestureInput = page.document.getElementById("stage-gesturelsm-endpoint") as unknown as {
+        value: string;
+        dispatchEvent(ev: unknown): void;
+      };
+      const statusEl = page.document.getElementById("stage-neural-animation-status");
+      expect(neuralToggle).not.toBeNull();
+      expect(a2fInput).not.toBeNull();
+      expect(gestureInput).not.toBeNull();
+      expect(statusEl).not.toBeNull();
+
+      // Reject remote non-loopback endpoint directly in Settings UI without saving
+      a2fInput.value = "https://remote.example/infer";
+      a2fInput.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      expect(statusEl?.textContent).toContain("rejected");
+      expect(page.config.value.stage.audio2faceEndpoint).toBe("");
+
+      // Enable opt-in neural animation + set real loopback Audio2Face-3D & GestureLSM endpoints
+      neuralToggle.checked = true;
+      neuralToggle.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      a2fInput.value = a2fServer.url;
+      a2fInput.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      gestureInput.value = gestureServer.url;
+      gestureInput.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+
+      await vi.waitFor(() => {
+        expect(page?.config.value.stage.neuralFaceGesture).toBe(true);
+        expect(page?.config.value.stage.audio2faceEndpoint).toBe(a2fServer.url);
+        expect(page?.config.value.stage.gestureLsmEndpoint).toBe(gestureServer.url);
+        expect(embodimentPushes.length).toBeGreaterThanOrEqual(3);
+      });
+
+      // Partial GPU telemetry update (omitting endpoints) must preserve configured loopback URLs
+      stage.configureNeuralFaceGesture({
+        userOptIn: true,
+        totalVramGb: 24,
+        freeVramGb: 17.5,
+        gpuName: "RTX 4090",
+      });
+
+      // 3. Feed real PCM speech chunk & prosody -> hits real loopback HTTP servers -> "loopback-neural" + framesProcessed > 0!
+      const pcm16k = makeSineWave(16_000, 0.08, 260, 0.35);
+      expect(await stage.feedNeuralAudioChunk(pcm16k, 16_000)).toBe(true);
+      expect(await stage.feedNeuralSpeechProsody({ speakingLevel: 0.82, mood: "happy" })).toBe(true);
+
+      expect(a2fHits).toBeGreaterThanOrEqual(1);
+      expect(gestureHits).toBeGreaterThanOrEqual(1);
+
+      const live = stage.getNeuralAnimationTelemetry();
+      expect(live.eligible).toBe(true);
+      expect(live.gpuVramGb).toBe(24);
+      expect(live.gpuName).toBe("RTX 4090");
+      expect(live.faceProvider).toBe("loopback-neural");
+      expect(live.faceFramesProcessed).toBeGreaterThanOrEqual(1);
+      expect(live.gestureProvider).toBe("loopback-neural");
+      expect(live.gestureFramesProcessed).toBeGreaterThanOrEqual(1);
+
+      // Verify Settings UI status element updated live with provider, GPU VRAM & processed frame counts!
+      await vi.waitFor(() => {
+        const txt = statusEl?.textContent ?? "";
+        expect(txt).toContain("RTX 4090");
+        expect(txt).toContain("24.0 GB VRAM");
+        expect(txt).toContain(`Face loopback-neural (${live.faceFramesProcessed} frames)`);
+        expect(txt).toContain(`Gesture loopback-neural (${live.gestureFramesProcessed} frames)`);
+      });
+      expect(telemetryEvents.some((t) => t.faceProvider === "loopback-neural" && t.faceFramesProcessed > 0)).toBe(true);
+
+      // 4. Clearing endpoints in Settings falls back honestly to local DSP / prosody-smplx-stream
+      a2fInput.value = "";
+      a2fInput.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      gestureInput.value = "";
+      gestureInput.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      await vi.waitFor(() => {
+        expect(page?.config.value.stage.audio2faceEndpoint).toBe("");
+        expect(page?.config.value.stage.gestureLsmEndpoint).toBe("");
+        expect(stage?.getNeuralAnimationTelemetry().audio2faceEndpoint).toBe("");
+        expect(stage?.getNeuralAnimationTelemetry().gestureLsmEndpoint).toBe("");
+      });
+      expect(await stage.feedNeuralAudioChunk(pcm16k, 16_000)).toBe(true);
+      expect(await stage.feedNeuralSpeechProsody({ speakingLevel: 0.75 })).toBe(true);
+      const fallbackStatus = stage.getNeuralAnimationTelemetry();
+      expect(fallbackStatus.faceProvider).toBe("audio-dsp-arkit52");
+      expect(fallbackStatus.gestureProvider).toBe("prosody-smplx-stream");
+
+      // 5. Turning neural opt-in off immediately yields back to 0-VRAM heuristics!
+      neuralToggle.checked = false;
+      neuralToggle.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+      await vi.waitFor(() => {
+        expect(page?.config.value.stage.neuralFaceGesture).toBe(false);
+        expect(stage?.getNeuralAnimationTelemetry().enabled).toBe(false);
+      });
+      const offStatus = stage.getNeuralAnimationTelemetry();
+      expect(offStatus.eligible).toBe(false);
+      expect(offStatus.faceProvider).toBe("heuristic-zero-vram");
+      expect(offStatus.gestureProvider).toBe("heuristic-zero-vram");
+      await vi.waitFor(() => {
+        expect(statusEl?.textContent).toContain("heuristic-zero-vram");
+      });
+    } finally {
+      stage?.dispose();
+      if (page) await page.close();
+      await Promise.all([a2fServer.close(), gestureServer.close()]);
     }
   });
 });

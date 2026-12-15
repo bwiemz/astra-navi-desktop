@@ -89,6 +89,7 @@ import {
   type PerchTelemetry,
   type Presence,
   type WebcamPauseReason,
+  type StageNeuralAnimationTelemetry,
   type WebcamPresenceStatus,
   type WindowLayout,
   WINDOW_COMPACT,
@@ -158,6 +159,12 @@ import {
   VmcBridge,
   type VmcBridgeIpcRegistration,
 } from "../core/vmcBridge.ts";
+import {
+  createRevisionPinnedPrefetchExecutors,
+  SpeculativeIntentCoordinator,
+} from "../core/speculativeIntent.ts";
+import { computeUnifiedTargetGazeSignal } from "../core/unifiedTargetBinding.ts";
+import { ControlSeparationController } from "../core/controlSeparation.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
   NATIVE_VOICE_IPC_CHANNELS,
@@ -542,6 +549,8 @@ interface MainStageEmbodimentConfig {
   gpuVramGb: number;
   gpuFreeVramGb: number | null;
   gpuName: string | null;
+  audio2FaceEndpointUrl: string;
+  gestureEndpointUrl: string;
 }
 
 interface CachedStageGpuTelemetry {
@@ -552,6 +561,7 @@ interface CachedStageGpuTelemetry {
 
 let cachedStageGpuTelemetry: CachedStageGpuTelemetry | null = null;
 let stageGpuProbePromise: Promise<void> | null = null;
+let latestStageNeuralTelemetry: StageNeuralAnimationTelemetry | null = null;
 
 function resolveStageGpuTelemetry(): CachedStageGpuTelemetry {
   const GIB = 1024 ** 3;
@@ -593,6 +603,7 @@ function ensureStageGpuTelemetryProbed(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         sendToWindow("stage:embodiment-config", readStageEmbodimentConfig());
       }
+      settings.sendNeuralAnimationStatus(getStageNeuralAnimationStatus());
     })
     .catch(() => {
       // Leave cachedStageGpuTelemetry null on transient probe error; never fabricate VRAM.
@@ -605,12 +616,26 @@ function ensureStageGpuTelemetryProbed(): void {
 function readStageEmbodimentConfig(overrides?: {
   oculesicsGaze?: boolean;
   neuralFaceGesture?: boolean;
+  audio2FaceEndpointUrl?: string;
+  gestureEndpointUrl?: string;
 }): MainStageEmbodimentConfig {
   ensureStageGpuTelemetryProbed();
   const rawStage = (config.value as unknown as Record<string, unknown>)["stage"];
   const rec =
     typeof rawStage === "object" && rawStage !== null ? (rawStage as Record<string, unknown>) : null;
   const gpu = resolveStageGpuTelemetry();
+  const rawA2f =
+    overrides?.audio2FaceEndpointUrl !== undefined
+      ? overrides.audio2FaceEndpointUrl
+      : typeof rec?.["audio2faceEndpoint"] === "string"
+        ? rec["audio2faceEndpoint"]
+        : "";
+  const rawGlsm =
+    overrides?.gestureEndpointUrl !== undefined
+      ? overrides.gestureEndpointUrl
+      : typeof rec?.["gestureLsmEndpoint"] === "string"
+        ? rec["gestureLsmEndpoint"]
+        : "";
   return {
     oculesicsGaze:
       overrides?.oculesicsGaze !== undefined
@@ -623,6 +648,62 @@ function readStageEmbodimentConfig(overrides?: {
     gpuVramGb: gpu.gpuVramGb,
     gpuFreeVramGb: gpu.gpuFreeVramGb,
     gpuName: gpu.gpuName,
+    audio2FaceEndpointUrl: rawA2f.trim(),
+    gestureEndpointUrl: rawGlsm.trim(),
+  };
+}
+
+function getStageNeuralAnimationStatus(): StageNeuralAnimationTelemetry {
+  const emb = readStageEmbodimentConfig();
+  const live = latestStageNeuralTelemetry;
+  const enabled = emb.neuralFaceGesture === true;
+  if (
+    live &&
+    live.enabled === enabled &&
+    live.audio2faceEndpoint === emb.audio2FaceEndpointUrl &&
+    live.gestureLsmEndpoint === emb.gestureEndpointUrl
+  ) {
+    return {
+      ...live,
+      gpuVramGb: live.gpuVramGb > 0 ? live.gpuVramGb : emb.gpuVramGb,
+      gpuFreeVramGb: live.gpuFreeVramGb ?? emb.gpuFreeVramGb,
+      gpuName: live.gpuName ?? emb.gpuName,
+    };
+  }
+  const eligible = enabled && emb.gpuVramGb >= 16 && !config.value.handsOff && !fullscreenGameActive;
+  const faceProvider = !eligible
+    ? "heuristic-zero-vram"
+    : emb.audio2FaceEndpointUrl
+      ? "loopback-neural"
+      : "audio-dsp-arkit52";
+  const gestureProvider = !eligible
+    ? "heuristic-zero-vram"
+    : emb.gestureEndpointUrl
+      ? "loopback-neural"
+      : "prosody-smplx-stream";
+  const reason = !enabled
+    ? "Opt-in neural face & gesture adapters are off (0-VRAM heuristics active)."
+    : config.value.handsOff
+      ? "Hands-Off active; yielding neural avatar adapter to 0-VRAM heuristics."
+      : fullscreenGameActive
+        ? "Game Mode active; yielding GPU VRAM to game and using 0-VRAM heuristics."
+        : emb.gpuVramGb < 16
+          ? `Requires >= 16 GB VRAM (detected ${emb.gpuVramGb.toFixed(1)} GB); using 0-VRAM heuristics.`
+          : `Ready (${emb.gpuVramGb.toFixed(1)} GB VRAM).`;
+  return {
+    enabled,
+    gpuVramGb: emb.gpuVramGb,
+    gpuFreeVramGb: emb.gpuFreeVramGb,
+    gpuName: emb.gpuName,
+    eligible,
+    reason,
+    faceProvider,
+    faceFramesProcessed: live?.faceFramesProcessed ?? 0,
+    gestureProvider,
+    gestureFramesProcessed: live?.gestureFramesProcessed ?? 0,
+    audio2faceEndpoint: emb.audio2FaceEndpointUrl,
+    gestureLsmEndpoint: emb.gestureEndpointUrl,
+    updatedAtMs: live?.updatedAtMs ?? Date.now(),
   };
 }
 
@@ -668,6 +749,7 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
   dy: number;
   confidence: number;
   holdSec?: number;
+  bindingId?: string | null;
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
@@ -697,12 +779,20 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
     typeof rec["holdSec"] === "number" && Number.isFinite(rec["holdSec"])
       ? Math.max(0.35, Math.min(3.0, rec["holdSec"]))
       : undefined;
+  const rawBindingId = rec["bindingId"];
+  const bindingId =
+    typeof rawBindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(rawBindingId)
+      ? rawBindingId
+      : rawBindingId === null
+        ? null
+        : undefined;
   return {
     targetKind: kind,
     dx,
     dy,
     confidence,
     ...(holdSec !== undefined ? { holdSec } : {}),
+    ...(bindingId !== undefined ? { bindingId } : {}),
   };
 }
 
@@ -1705,6 +1795,8 @@ async function loadAndBindCharacterBundle(bundlePath: string): Promise<{ name: s
   return { name: manifest.persona?.displayName ?? manifest.name };
 }
 
+const speculativeIntent = new SpeculativeIntentCoordinator();
+
 const voice = createVoiceController({
   config,
   mainWindow: () => mainWindow,
@@ -1772,7 +1864,7 @@ const voice = createVoiceController({
       sendToWindow("stage:shared-attention-gaze", gazeSignal);
     }
   },
-  speculativePrefetchExecutors: {
+  speculativePrefetchExecutors: createRevisionPinnedPrefetchExecutors(speculativeIntent, {
     active_window_context: async () => daemon?.getSharedAttention()?.getState().current ?? null,
     calendar_read: async () => {
       if (!agenda) return [];
@@ -1782,7 +1874,7 @@ const voice = createVoiceController({
     },
     memory_recall: async ({ query }) =>
       daemon?.getEpisodicGraph()?.queryEpisodes({ query, limit: 4 }) ?? [],
-  },
+  }),
   getActiveBrainModelId: () =>
     config.value.inference.managedLlamaServer?.modelId || config.value.brain,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
@@ -1819,6 +1911,7 @@ const voice = createVoiceController({
     sendToWindow(channel, ...args);
   },
   interruptBrain,
+  controlSeparation: () => controlSeparation,
   rebuildTrayMenu: () => rebuildTrayMenu(),
   onCallHushingChange: (_sig, state) => {
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
@@ -1928,6 +2021,7 @@ const settings = createSettingsController({
   applyHotkeys,
   applyStageOptions,
   getStageEmbodimentConfig: () => readStageEmbodimentConfig(),
+  getNeuralAnimationStatus: () => getStageNeuralAnimationStatus(),
   // She is stopped for good and her data folder frozen before a restore replaces anything
   // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
@@ -2611,9 +2705,61 @@ function toldStopped(): void {
   sendToWindow("chat:dropped", typedTaken);
 }
 
+const controlSeparation = new ControlSeparationController({
+  stopTtsAudio: () => {
+    voice.stopSpeaking({ preserveActiveTurn: true });
+  },
+  agentQueue: () => daemon?.getAgentQueue() ?? null,
+  bindingRegistry: () => daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null,
+  speculativeCoordinator: () => speculativeIntent,
+  antiCheatGuard: () => daemon?.getAntiCheatGuard() ?? null,
+  isProtectedGameActive: () =>
+    fullscreenGameActive || Boolean(daemon?.getAntiCheatGuard()?.isVirtualHidLocked()),
+  isHandsOff: () => config.value.handsOff,
+});
+
+function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
+  if (!payload || !payload.active || !payload.targetRect || !payload.targetVerified) {
+    sendToWindow("stage:shared-attention-gaze", null);
+    return;
+  }
+  if (config.value.handsOff || screenLocked || fullscreenGameActive) {
+    sendToWindow("stage:shared-attention-gaze", null);
+    return;
+  }
+  const stageBounds =
+    windowPerchController?.getLiveStageBounds() ??
+    (mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null);
+  if (!stageBounds) return;
+  const registry = daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null;
+  const binding = payload.bindingId ? registry?.get(payload.bindingId) ?? null : registry?.getActive() ?? null;
+  const safePayloadBindingId =
+    typeof payload.bindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(payload.bindingId)
+      ? payload.bindingId
+      : null;
+  const gazeSignal = computeUnifiedTargetGazeSignal({
+    binding,
+    targetRect: payload.targetRect,
+    stageRect: stageBounds,
+    handsOff: config.value.handsOff,
+    ...(binding === null && /\b(?:error|fail)/i.test(payload.label) ? { buildFailing: true } : {}),
+  });
+  sendToWindow(
+    "stage:shared-attention-gaze",
+    gazeSignal.targetKind === "none"
+      ? null
+      : {
+          ...gazeSignal,
+          bindingId: gazeSignal.bindingId ?? safePayloadBindingId,
+        },
+  );
+}
+
 function interruptBrain(): void {
   brain?.interrupt();
   toldStopped();
+  speculativeIntent.abortActive("interrupt_brain");
+  void controlSeparation.silenceVoice("interrupt_brain").catch(() => undefined);
   if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
@@ -2721,8 +2867,9 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
+  // Synchronous <1ms kill-switches before async I/O.
   grantKillSwitch.onHandsOff(off);
+  controlSeparation.onHandsOff(off);
   const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
   settings.notifyHandsOff(off);
   daemon?.killSyncHandsOff(off);
@@ -3178,6 +3325,7 @@ async function main(): Promise<void> {
           } else {
             void coachOverlayWindow?.showStep(null).catch(() => undefined);
           }
+          emitCoachUnifiedTargetGaze(payload);
           sendToWindow(
             "coach:step",
             payload && payload.active
@@ -3221,6 +3369,12 @@ async function main(): Promise<void> {
               readStageEmbodimentConfig({
                 oculesicsGaze: rec["oculesicsGaze"] !== false,
                 neuralFaceGesture: rec["neuralFaceGesture"] === true,
+                ...(typeof rec["audio2FaceEndpointUrl"] === "string"
+                  ? { audio2FaceEndpointUrl: rec["audio2FaceEndpointUrl"] }
+                  : {}),
+                ...(typeof rec["gestureEndpointUrl"] === "string"
+                  ? { gestureEndpointUrl: rec["gestureEndpointUrl"] }
+                  : {}),
               }),
             );
           },
@@ -3357,6 +3511,12 @@ async function main(): Promise<void> {
           readStageEmbodimentConfig({
             oculesicsGaze: rec["oculesicsGaze"] !== false,
             neuralFaceGesture: rec["neuralFaceGesture"] === true,
+            ...(typeof rec["audio2FaceEndpointUrl"] === "string"
+              ? { audio2FaceEndpointUrl: rec["audio2FaceEndpointUrl"] }
+              : {}),
+            ...(typeof rec["gestureEndpointUrl"] === "string"
+              ? { gestureEndpointUrl: rec["gestureEndpointUrl"] }
+              : {}),
           }),
         );
       } else if (ev.event === "coach:step") {
@@ -3366,6 +3526,7 @@ async function main(): Promise<void> {
         } else {
           void coachOverlayWindow?.showStep(null).catch(() => undefined);
         }
+        emitCoachUnifiedTargetGaze(payload);
         sendToWindow(
           "coach:step",
           payload && payload.active
@@ -3731,6 +3892,10 @@ async function main(): Promise<void> {
         pauseReason,
       };
       settings.sendWebcamStatus(webcamStatus);
+    },
+    onNeuralTelemetry: (telemetry) => {
+      latestStageNeuralTelemetry = telemetry;
+      settings.sendNeuralAnimationStatus(getStageNeuralAnimationStatus());
     },
     coachAction: async (action) => {
       const coach = daemon?.getGuidedCoach();

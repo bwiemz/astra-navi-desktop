@@ -434,6 +434,35 @@ export interface StageEmbodimentConfig {
   gestureEndpointUrl?: string;
 }
 
+export type StageNeuralFaceProvider =
+  | "heuristic-zero-vram"
+  | "audio-dsp-arkit52"
+  | "loopback-neural"
+  | "onnx-local";
+
+export type StageNeuralGestureProvider =
+  | "heuristic-zero-vram"
+  | "prosody-smplx-stream"
+  | "loopback-neural"
+  | "onnx-local";
+
+/** Live neural facial & gesture animation telemetry reported by the 3D stage (`H2.3b`). */
+export interface StageNeuralAnimationTelemetry {
+  enabled: boolean;
+  gpuVramGb: number;
+  gpuFreeVramGb: number | null;
+  gpuName: string | null;
+  eligible: boolean;
+  reason: string;
+  faceProvider: StageNeuralFaceProvider;
+  faceFramesProcessed: number;
+  gestureProvider: StageNeuralGestureProvider;
+  gestureFramesProcessed: number;
+  audio2faceEndpoint: string;
+  gestureLsmEndpoint: string;
+  updatedAtMs: number;
+}
+
 /** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */
 export interface SyncPairedPeerView {
   nodeId: string;
@@ -888,6 +917,172 @@ export interface AichanBridge {
   onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
   /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
   onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
+  /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
+  reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
+  /** Executes a strictly loopback-only, config-authoritative neural animation POST in Main (preserving strict renderer CSP). */
+  requestNeuralLoopback?(
+    kind: "audio2face" | "gesturelsm",
+    bodyJson: string,
+  ): Promise<{ ok: boolean; status: number; bodyJson: string }>;
+}
+
+export type ProjectWatchTargetStatus =
+  | "unknown"
+  | "queued"
+  | "building"
+  | "failed"
+  | "succeeded"
+  | "cancelled";
+
+export interface ProjectWatchBuildErrorView {
+  file: string;
+  line: number;
+  column?: number;
+  code?: string;
+  message: string;
+}
+
+export interface ProjectWatchTargetView {
+  status: ProjectWatchTargetStatus;
+  buildRevision: number;
+  logTimestampMs: number;
+  firstError: ProjectWatchBuildErrorView | null;
+  alertId: string | null;
+  alertRetired: boolean;
+  outcome: string;
+  updatedAtMs: number;
+  retiredAtMs?: number | null;
+  heldDuringGame?: boolean;
+}
+
+export interface ProjectWatchEntryView {
+  projectId: string;
+  displayName: string;
+  canonicalPath: string;
+  branch: string;
+  commitSha: string;
+  selectedTarget: string | null;
+  targets: Record<string, ProjectWatchTargetView>;
+  quietDuringGame: boolean;
+  userNotes: string;
+  updatedAtMs: number;
+}
+
+export interface ProjectWatchListSnapshotView {
+  projects: ProjectWatchEntryView[];
+  selectedProjectId: string | null;
+  gameModeActive: boolean;
+  stats: {
+    totalProjects: number;
+    unresolvedFailures: number;
+    heldDuringGame: number;
+    retiredAlertsTotal: number;
+    duplicateRetirementsSuppressed: number;
+  };
+}
+
+export interface ProjectWatchSelectRequest {
+  projectId?: string;
+  canonicalPath?: string;
+  displayName?: string;
+  branch?: string;
+  commitSha?: string;
+  selectedTarget?: string | null;
+  quietDuringGame?: boolean;
+  userNotes?: string;
+}
+
+export interface ProjectWatchUpdateMemoryRequest {
+  projectId: string;
+  displayName?: string;
+  branch?: string;
+  commitSha?: string;
+  selectedTarget?: string | null;
+  quietDuringGame?: boolean;
+  userNotes?: string;
+  targetName?: string;
+  targetPatch?: {
+    outcome?: string;
+    status?: ProjectWatchTargetStatus;
+    clearError?: boolean;
+  };
+}
+
+export interface ProjectWatchRetireAlertRequest {
+  projectId?: string;
+  canonicalPath?: string;
+  targetName?: string;
+  alertId?: string;
+  buildRevision?: number;
+  logTimestampMs?: number;
+  outcome?: string;
+}
+
+export interface ProjectWatchGameSummaryView {
+  gameModeActive: boolean;
+  selectedProjectId: string | null;
+  generatedAtMs: number;
+  unresolvedCount: number;
+  unresolvedFailures: Array<{
+    projectId: string;
+    displayName: string;
+    canonicalPath: string;
+    branch: string;
+    commitSha: string;
+    targetName: string;
+    buildRevision: number;
+    logTimestampMs: number;
+    firstError: ProjectWatchBuildErrorView | null;
+    fileLine: string | null;
+    alertId: string | null;
+    outcome: string;
+    heldDuringGame: boolean;
+    updatedAtMs: number;
+  }>;
+  suppressedSucceededTargets: Array<{
+    projectId: string;
+    displayName: string;
+    targetName: string;
+    buildRevision: number;
+  }>;
+  summaryText: string;
+}
+
+export interface ProjectWatchBridge {
+  list(): Promise<ProjectWatchListSnapshotView>;
+  select(input: ProjectWatchSelectRequest): Promise<{
+    ok: boolean;
+    project: ProjectWatchEntryView | null;
+    selectedProjectId: string | null;
+    reason?: string;
+  }>;
+  updateMemory(input: ProjectWatchUpdateMemoryRequest): Promise<{
+    ok: boolean;
+    project: ProjectWatchEntryView | null;
+    reason?: string;
+  }>;
+  retireAlert(input: ProjectWatchRetireAlertRequest): Promise<{
+    ok: boolean;
+    retiredNow: boolean;
+    alreadyRetired: boolean;
+    duplicateOperations: number;
+    alertId: string | null;
+    projectId: string | null;
+    targetName: string | null;
+    reason?: string;
+  }>;
+  gameSummary(input?: {
+    projectId?: string;
+    gameActive?: boolean;
+    markSurfaced?: boolean;
+  }): Promise<ProjectWatchGameSummaryView>;
+  forget(input: { projectId: string; targetName?: string }): Promise<{
+    ok: boolean;
+    removed: boolean;
+    projectId: string;
+    selectedProjectId: string | null;
+    reason?: string;
+  }>;
 }
 
 export interface MainWindowClickThroughInput {

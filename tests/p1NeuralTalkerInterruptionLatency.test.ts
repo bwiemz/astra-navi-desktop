@@ -1,11 +1,15 @@
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config, type ConfigStore } from "../src/core/config.ts";
 import { buildAudioTaintContext } from "../src/core/omniAudioInput.ts";
+import { voiceEnvPython } from "../src/core/paths.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   createProductionTalkerReasonerExecutor,
@@ -23,6 +27,9 @@ import { StreamingVoiceCascade } from "../src/core/voice/streamingVoiceCascade.t
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+const execFileAsync = promisify(execFile);
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -510,7 +517,175 @@ describe("P1-1: Neural Animation Real GPU Telemetry + Production Inference Sourc
     });
     expect(await timeoutGesture.requestNeuralGestureFrame({ speakingLevel: 0.8 })).toBe(false);
     expect(timeoutGesture.getTelemetry().consecutiveFailures).toBe(1);
+    expect(timeoutGesture.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+    expect(timeoutFace.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
     expect(abortCount).toBe(2);
+  });
+
+  it("resets framesProcessed on provider switch, reports honest heuristic-zero-vram on failing loopback, and routes Stage loopback calls through Main IPC bridge", async () => {
+    const modUrl = pathToFileURL(
+      join(process.cwd(), "src/renderer/src/neuralFaceGestureAdapters.ts"),
+    ).href;
+    const { Audio2Face3DAdapter, StreamingCoSpeechGestureAdapter } = (await import(modUrl)) as {
+      Audio2Face3DAdapter: new (opts: Record<string, unknown>) => {
+        updateEligibility(patch: Record<string, unknown>): unknown;
+        processAudioChunk(pcm: Float32Array): Promise<{ source: string; inferenceSource?: string }>;
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
+      };
+      StreamingCoSpeechGestureAdapter: new (opts: Record<string, unknown>) => {
+        updateEligibility(patch: Record<string, unknown>): unknown;
+        feedSpeechProsody(input: { speakingLevel: number }): boolean;
+        requestNeuralGestureFrame(input: { speakingLevel: number }): Promise<boolean>;
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
+      };
+    };
+
+    const failingFetch = vi.fn(async () => {
+      throw new Error("CSP blocked direct renderer loopback fetch");
+    }) as unknown as typeof fetch;
+
+    const face = new Audio2Face3DAdapter({
+      eligibility: { userOptIn: true, totalVramGb: 32, freeVramGb: 24 },
+      fetchImpl: failingFetch,
+    });
+    await face.processAudioChunk(makeSine(16_000, 0.04, 240, 0.3));
+    expect(face.getTelemetry().inferenceSource).toBe("audio-dsp-arkit52");
+    expect(face.getTelemetry().framesProcessed).toBe(1);
+
+    // Switching to loopback-neural MUST reset framesProcessed so DSP frames are never misattributed!
+    face.updateEligibility({ inferenceEndpointUrl: "http://127.0.0.1:9201/infer" });
+    expect(face.getTelemetry().framesProcessed).toBe(0);
+    await face.processAudioChunk(makeSine(16_000, 0.04, 240, 0.3));
+    expect(face.getTelemetry().consecutiveFailures).toBe(1);
+    expect(face.getTelemetry().framesProcessed).toBe(0);
+    expect(face.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+
+    const gesture = new StreamingCoSpeechGestureAdapter({
+      engine: "gesturelsm",
+      eligibility: { userOptIn: true, totalVramGb: 32, freeVramGb: 24 },
+      fetchImpl: failingFetch,
+    });
+    expect(gesture.feedSpeechProsody({ speakingLevel: 0.75 })).toBe(true);
+    expect(gesture.getTelemetry().inferenceSource).toBe("prosody-smplx-stream");
+    expect(gesture.getTelemetry().framesProcessed).toBe(1);
+
+    gesture.updateEligibility({ inferenceEndpointUrl: "http://127.0.0.1:9202/gesture" });
+    expect(gesture.getTelemetry().framesProcessed).toBe(0);
+    expect(await gesture.requestNeuralGestureFrame({ speakingLevel: 0.75 })).toBe(false);
+    expect(gesture.getTelemetry().consecutiveFailures).toBe(1);
+    expect(gesture.getTelemetry().framesProcessed).toBe(0);
+    expect(gesture.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+
+    // Verify Stage.setNeuralLoopbackBridge routes both face & gesture calls through Main IPC bridge!
+    const win = new Window({ url: "http://127.0.0.1/index.html" });
+    const target = globalThis as Record<string, unknown>;
+    const keys = [
+      "window",
+      "document",
+      "HTMLElement",
+      "HTMLCanvasElement",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "devicePixelRatio",
+    ] as const;
+    const saved = keys.map((k) => ({
+      k,
+      had: Object.prototype.hasOwnProperty.call(target, k),
+      v: target[k],
+    }));
+    try {
+      target["window"] = win;
+      target["document"] = win.document;
+      target["HTMLElement"] = win.HTMLElement;
+      target["HTMLCanvasElement"] = win.HTMLCanvasElement;
+      target["devicePixelRatio"] = 1;
+      target["requestAnimationFrame"] = () => 1;
+      target["cancelAnimationFrame"] = () => undefined;
+
+      const canvas = win.document.createElement("canvas") as unknown as {
+        width: number;
+        height: number;
+        toDataURL: () => string;
+      };
+      canvas.width = 320;
+      canvas.height = 420;
+      canvas.toDataURL = () => "data:image/png;base64,AA==";
+
+      const stageUrl = pathToFileURL(join(process.cwd(), "src/renderer/src/stage.ts")).href;
+      const { Stage } = (await import(stageUrl)) as {
+        Stage: {
+          create(c: unknown): Promise<{
+            setNeuralLoopbackBridge(
+              bridge: (
+                kind: "audio2face" | "gesturelsm",
+                bodyJson: string,
+              ) => Promise<{ ok: boolean; status: number; bodyJson: string }>,
+            ): void;
+            configureNeuralFaceGesture(opts: Record<string, unknown>): unknown;
+            feedNeuralAudioChunk(samples: Float32Array, sampleRate?: number): Promise<boolean>;
+            feedNeuralSpeechProsody(input?: Record<string, unknown>): Promise<boolean>;
+            getNeuralAnimationTelemetry(): {
+              faceProvider: string;
+              faceFramesProcessed: number;
+              gestureProvider: string;
+              gestureFramesProcessed: number;
+            };
+            dispose(): void;
+          }>;
+        };
+      };
+
+      const stage = await Stage.create(canvas);
+      const bridgeKinds: string[] = [];
+      try {
+        stage.setNeuralLoopbackBridge(async (kind) => {
+          bridgeKinds.push(kind);
+          if (kind === "audio2face") {
+            return {
+              ok: true,
+              status: 200,
+              bodyJson: JSON.stringify({
+                timestampMs: Date.now(),
+                arkit52: { jawOpen: 0.7 },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            bodyJson: JSON.stringify({
+              timestampMs: Date.now(),
+              engine: "gesturelsm",
+              bones: { chest: { pitchDeg: 2, yawDeg: 3, rollDeg: 0 } },
+            }),
+          };
+        });
+        stage.configureNeuralFaceGesture({
+          userOptIn: true,
+          totalVramGb: 32,
+          freeVramGb: 24,
+          gpuName: "NVIDIA RTX PRO 4500",
+          audio2FaceEndpointUrl: "http://127.0.0.1:9201/infer",
+          gestureEndpointUrl: "http://127.0.0.1:9202/gesture",
+        });
+        expect(await stage.feedNeuralAudioChunk(makeSine(16_000, 0.04, 240, 0.3), 16_000)).toBe(true);
+        expect(await stage.feedNeuralSpeechProsody({ speakingLevel: 0.8 })).toBe(true);
+        const tel = stage.getNeuralAnimationTelemetry();
+        expect(tel.faceProvider).toBe("loopback-neural");
+        expect(tel.faceFramesProcessed).toBe(1);
+        expect(tel.gestureProvider).toBe("loopback-neural");
+        expect(tel.gestureFramesProcessed).toBe(1);
+        expect(bridgeKinds).toEqual(["audio2face", "gesturelsm"]);
+      } finally {
+        stage.dispose();
+      }
+    } finally {
+      for (const entry of saved) {
+        if (entry.had) target[entry.k] = entry.v;
+        else Reflect.deleteProperty(target, entry.k);
+      }
+      await win.happyDOM.close();
+    }
   });
 });
 
@@ -1228,4 +1403,330 @@ describe("P2-2: Conversational Voice Latency Optimization & Cached Local GPU Qwe
     expect(gameRes.ttsTier.selected.id).toBe("kokoro-82m");
     expect(kokoroCalls.at(-1)).toBe("Back on zero VRAM Kokoro.");
   });
+});
+
+describe("P1-4b: Real Local Opt-In PyTorch Neural Avatar Inference Worker", () => {
+  it(
+    "parses & surfaces modelBackend/inferenceMs/paramCount/tensorShape metadata and runs live loopback PyTorch forward passes against scripts/local-neural-avatar-worker.py",
+    async () => {
+      const modUrl = pathToFileURL(
+        join(process.cwd(), "src/renderer/src/neuralFaceGestureAdapters.ts"),
+      ).href;
+      const { Audio2Face3DAdapter, StreamingCoSpeechGestureAdapter } = (await import(modUrl)) as {
+        Audio2Face3DAdapter: new (opts: Record<string, unknown>) => {
+          processAudioChunk(
+            pcm: Float32Array,
+            emotionHint?: Record<string, number>,
+          ): Promise<{
+            source: string;
+            inferenceSource?: string;
+            modelBackend?: string | null;
+            inferenceMs?: number | null;
+            vrm1: Record<string, number>;
+            pmx: Record<string, number>;
+            arkit52: Record<string, number>;
+          }>;
+          getTelemetry(): {
+            inferenceSource: string;
+            modelBackend: string | null;
+            modelProvider: string | null;
+            modelParamCount: number | null;
+            lastTensorShape: number[] | null;
+            framesProcessed: number;
+            lastInferenceMs: number | null;
+          };
+          reset(): void;
+        };
+        StreamingCoSpeechGestureAdapter: new (opts: Record<string, unknown>) => {
+          requestNeuralGestureFrame(input: Record<string, unknown>): Promise<boolean>;
+          step(dtSec: number, opts?: Record<string, unknown>): {
+            source: string;
+            inferenceSource?: string;
+            modelBackend?: string | null;
+            inferenceMs?: number | null;
+            boneRotations: Record<string, [number, number, number, number]>;
+          };
+          getTelemetry(): {
+            inferenceSource: string;
+            modelBackend: string | null;
+            modelProvider: string | null;
+            modelParamCount: number | null;
+            lastTensorShape: number[] | null;
+            framesProcessed: number;
+            lastInferenceMs: number | null;
+          };
+          clearStream(): void;
+        };
+      };
+
+      const workerScript = join(process.cwd(), "scripts", "local-neural-avatar-worker.py");
+      expect(existsSync(workerScript)).toBe(true);
+
+      // 1. Contract check via mocked loopback fetch (always runs even in torch-less CI environments)
+      const mockMetaFetch = vi.fn(async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.endsWith("/audio2face")) {
+          return {
+            ok: true,
+            json: async () => ({
+              timestampMs: Date.now(),
+              provider: "audio2face-3d-local-nn",
+              modelBackend: "pytorch-cuda",
+              paramCount: 141234,
+              tensorShape: [1, 52],
+              inferenceMs: 0.42,
+              arkit52: { jawOpen: 0.68, mouthSmileLeft: 0.42, mouthSmileRight: 0.42 },
+              emotion: { joy: 0.5 },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            timestampMs: Date.now(),
+            engine: "gesturelsm",
+            provider: "gesturelsm-local-nn",
+            modelBackend: "pytorch-cuda",
+            paramCount: 122880,
+            tensorShape: [1, 11, 3],
+            inferenceMs: 0.31,
+            energy: 0.75,
+            bones: {
+              chest: { pitchDeg: 3.1, yawDeg: 2.4, rollDeg: -1.1 },
+              rightLowerArm: { pitchDeg: 24, yawDeg: -3, rollDeg: -2 },
+            },
+          }),
+        };
+      }) as unknown as typeof fetch;
+
+      const mockFace = new Audio2Face3DAdapter({
+        eligibility: {
+          userOptIn: true,
+          totalVramGb: 32,
+          freeVramGb: 24,
+          inferenceEndpointUrl: "http://127.0.0.1:18123/audio2face",
+        },
+        fetchImpl: mockMetaFetch,
+      });
+      const mockFaceOut = await mockFace.processAudioChunk(makeSine(16_000, 0.04, 240, 0.3), {
+        joy: 0.6,
+      });
+      expect(mockFaceOut.source).toBe("audio2face-3d-v2.3.1");
+      expect(mockFaceOut.modelBackend).toBe("pytorch-cuda");
+      expect(mockFaceOut.inferenceMs).toBe(0.42);
+      expect(mockFace.getTelemetry()).toMatchObject({
+        inferenceSource: "loopback-neural",
+        modelBackend: "pytorch-cuda",
+        modelProvider: "audio2face-3d-local-nn",
+        modelParamCount: 141234,
+        lastTensorShape: [1, 52],
+        lastInferenceMs: 0.42,
+      });
+      mockFace.reset();
+      expect(mockFace.getTelemetry().modelBackend).toBeNull();
+
+      const mockGesture = new StreamingCoSpeechGestureAdapter({
+        engine: "gesturelsm",
+        eligibility: {
+          userOptIn: true,
+          totalVramGb: 32,
+          freeVramGb: 24,
+          inferenceEndpointUrl: "http://127.0.0.1:18123/gesture",
+        },
+        fetchImpl: mockMetaFetch,
+      });
+      expect(await mockGesture.requestNeuralGestureFrame({ speakingLevel: 0.75 })).toBe(true);
+      expect(mockGesture.getTelemetry()).toMatchObject({
+        inferenceSource: "loopback-neural",
+        modelBackend: "pytorch-cuda",
+        modelProvider: "gesturelsm-local-nn",
+        modelParamCount: 122880,
+        lastTensorShape: [1, 11, 3],
+        lastInferenceMs: 0.31,
+      });
+      const mockPose = mockGesture.step(1 / 60, { speakingLevel: 0.75 });
+      expect(mockPose.modelBackend).toBe("pytorch-cuda");
+      expect(mockPose.inferenceMs).toBe(0.31);
+      mockGesture.clearStream();
+      expect(mockGesture.getTelemetry().modelBackend).toBeNull();
+
+      // 2. Discover local PyTorch Python binary (`ASTRA_NAVI_NEURAL_WORKER_PYTHON` -> `voiceEnvPython()` -> `python3`)
+      const candidates = [
+        process.env["ASTRA_NAVI_NEURAL_WORKER_PYTHON"]?.trim(),
+        voiceEnvPython(),
+        "python3",
+      ].filter((p, idx, arr): p is string => Boolean(p) && arr.indexOf(p) === idx);
+      let torchPython: string | null = null;
+      for (const py of candidates) {
+        try {
+          await execFileAsync(py, ["-c", "import torch"], { timeout: 10_000 });
+          torchPython = py;
+          break;
+        } catch {
+          // Try next candidate
+        }
+      }
+      if (!torchPython) {
+        return;
+      }
+
+      // 3. Fail-closed non-loopback bind rejection on the real Python worker!
+      let nonLoopbackExit: number;
+      try {
+        await execFileAsync(torchPython, [workerScript, "--host", "0.0.0.0", "--port", "0"], {
+          timeout: 10_000,
+        });
+        nonLoopbackExit = 0;
+      } catch (err) {
+        const e = err as { code?: number; stderr?: string };
+        nonLoopbackExit = typeof e.code === "number" ? e.code : 1;
+        expect(String(e.stderr ?? "")).toMatch(/Refused non-loopback/i);
+      }
+      expect(nonLoopbackExit).toBe(2);
+
+      // 4. Spawn REAL local PyTorch neural worker on ephemeral loopback 127.0.0.1:0 & run live CUDA/CPU inference!
+      const child = spawn(
+        torchPython,
+        [workerScript, "--host", "127.0.0.1", "--port", "0", "--print-ready-json"],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      try {
+        const readyLine = await new Promise<string>((resolveReady, rejectReady) => {
+          let buf = "";
+          let stderrBuf = "";
+          const timer = setTimeout(() => {
+            rejectReady(new Error(`Timed out waiting for neural worker ready JSON. stderr=${stderrBuf}`));
+          }, 20_000);
+          child.stderr.on("data", (chunk: Buffer) => {
+            stderrBuf += chunk.toString("utf8");
+          });
+          child.stdout.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const nl = buf.indexOf("\n");
+            if (nl >= 0) {
+              clearTimeout(timer);
+              resolveReady(buf.slice(0, nl).trim());
+            }
+          });
+          child.once("exit", (code) => {
+            clearTimeout(timer);
+            rejectReady(new Error(`Neural worker exited prematurely (${String(code)}). stderr=${stderrBuf}`));
+          });
+        });
+
+        const ready = JSON.parse(readyLine) as {
+          ok: boolean;
+          host: string;
+          port: number;
+          modelBackend: string;
+          endpoints: { health: string; audio2face: string; gesture: string };
+        };
+        expect(ready.ok).toBe(true);
+        expect(ready.host).toBe("127.0.0.1");
+        expect(ready.port).toBeGreaterThan(0);
+        expect(["pytorch-cuda", "pytorch-cpu"]).toContain(ready.modelBackend);
+
+        // Live GET /health check
+        const healthResp = await fetch(ready.endpoints.health);
+        expect(healthResp.ok).toBe(true);
+        const health = (await healthResp.json()) as {
+          ok: boolean;
+          modelBackend: string;
+          models: {
+            audio2face: { provider: string; paramCount: number; tensorShape: number[] };
+            gesturelsm: { provider: string; paramCount: number; tensorShape: number[] };
+          };
+        };
+        expect(health.ok).toBe(true);
+        expect(health.modelBackend).toBe(ready.modelBackend);
+        expect(health.models.audio2face.provider).toBe("audio2face-3d-local-nn");
+        expect(health.models.audio2face.paramCount).toBeGreaterThan(50_000);
+        expect(health.models.audio2face.tensorShape).toEqual([1, 52]);
+        expect(health.models.gesturelsm.provider).toBe("gesturelsm-local-nn");
+        expect(health.models.gesturelsm.paramCount).toBeGreaterThan(50_000);
+        expect(health.models.gesturelsm.tensorShape).toEqual([1, 11, 3]);
+
+        // Live Audio2Face3DAdapter -> real PyTorch forward pass over loopback HTTP!
+        const liveFace = new Audio2Face3DAdapter({
+          eligibility: {
+            userOptIn: true,
+            totalVramGb: 32,
+            freeVramGb: 24,
+            inferenceEndpointUrl: ready.endpoints.audio2face,
+          },
+          fetchTimeoutMs: 5_000,
+        });
+        const faceMorphs = await liveFace.processAudioChunk(makeSine(16_000, 0.08, 260, 0.35), {
+          joy: 0.65,
+        });
+        expect(faceMorphs.source).toBe("audio2face-3d-v2.3.1");
+        expect(faceMorphs.inferenceSource).toBe("loopback-neural");
+        expect(faceMorphs.modelBackend).toBe(ready.modelBackend);
+        expect(Object.keys(faceMorphs.arkit52).length).toBeGreaterThan(0);
+        expect(Number.isFinite(faceMorphs.vrm1["aa"])).toBe(true);
+        expect(Number.isFinite(faceMorphs.pmx["あ"])).toBe(true);
+
+        const faceTel = liveFace.getTelemetry();
+        expect(faceTel.inferenceSource).toBe("loopback-neural");
+        expect(faceTel.modelBackend).toBe(ready.modelBackend);
+        expect(faceTel.modelProvider).toBe("audio2face-3d-local-nn");
+        expect(faceTel.modelParamCount).toBe(health.models.audio2face.paramCount);
+        expect(faceTel.lastTensorShape).toEqual([1, 52]);
+        expect(faceTel.framesProcessed).toBe(1);
+        expect(faceTel.lastInferenceMs).not.toBeNull();
+        expect(faceTel.lastInferenceMs ?? 0).toBeGreaterThan(0);
+
+        // Live StreamingCoSpeechGestureAdapter -> real PyTorch GRU/MLP forward pass over loopback HTTP!
+        const liveGesture = new StreamingCoSpeechGestureAdapter({
+          engine: "gesturelsm",
+          eligibility: {
+            userOptIn: true,
+            totalVramGb: 32,
+            freeVramGb: 24,
+            inferenceEndpointUrl: ready.endpoints.gesture,
+          },
+          fetchTimeoutMs: 5_000,
+        });
+        const okGesture = await liveGesture.requestNeuralGestureFrame({
+          speakingLevel: 0.8,
+          phrasePhaseSec: 0.45,
+          emphasis: 0.5,
+          mood: "happy",
+        });
+        expect(okGesture).toBe(true);
+
+        const gestureTel = liveGesture.getTelemetry();
+        expect(gestureTel.inferenceSource).toBe("loopback-neural");
+        expect(gestureTel.modelBackend).toBe(ready.modelBackend);
+        expect(gestureTel.modelProvider).toBe("gesturelsm-local-nn");
+        expect(gestureTel.modelParamCount).toBe(health.models.gesturelsm.paramCount);
+        expect(gestureTel.lastTensorShape).toEqual([1, 11, 3]);
+        expect(gestureTel.framesProcessed).toBe(1);
+        expect(gestureTel.lastInferenceMs).not.toBeNull();
+        expect(gestureTel.lastInferenceMs ?? 0).toBeGreaterThan(0);
+
+        const livePose = liveGesture.step(1 / 60, { speakingLevel: 0.8, seatedBlend: 0.5 });
+        expect(livePose.source).toBe("gesturelsm");
+        expect(livePose.inferenceSource).toBe("loopback-neural");
+        expect(livePose.modelBackend).toBe(ready.modelBackend);
+        expect(Object.keys(livePose.boneRotations)).toContain("chest");
+        expect(Object.keys(livePose.boneRotations)).toContain("rightLowerArm");
+      } finally {
+        if (!child.killed && child.exitCode === null) {
+          child.kill("SIGTERM");
+          await new Promise<void>((resolveExit) => {
+            const killTimer = setTimeout(() => {
+              if (child.exitCode === null) child.kill("SIGKILL");
+              resolveExit();
+            }, 3_000);
+            child.once("exit", () => {
+              clearTimeout(killTimer);
+              resolveExit();
+            });
+          });
+        }
+      }
+    },
+    testLimit(30_000),
+  );
 });

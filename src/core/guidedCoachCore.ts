@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ScreenRect } from "../shared/hologramCamera.ts";
 import {
   assertAntiCheatBoundary,
   findProtectedGameTarget,
@@ -19,6 +20,12 @@ import type {
   SpatialContextBinder,
   SpatialElementInfo,
 } from "./spatialBinding.ts";
+import {
+  computeUnifiedTargetGazeSignal,
+  UnifiedTargetBindingRegistry,
+  type UnifiedTargetBinding,
+  type UnifiedTargetGazeSignal,
+} from "./unifiedTargetBinding.ts";
 import { cleanForSpeech } from "./voice/speechText.ts";
 
 export interface CoachBounds {
@@ -78,12 +85,14 @@ export interface CoachOverlayPayload {
   highlight: CoachHighlight | null;
   ariaAnnouncement: string;
   reanchorRequired: boolean;
+  bindingId?: string;
 }
 
 export interface AriaNarration {
   ariaAnnouncement: string;
   spokenDescription: string;
   voiceHints: readonly string[];
+  bindingId?: string;
 }
 
 export interface GuidedCoachStep {
@@ -109,6 +118,7 @@ export interface GuidedCoachStep {
   ariaAnnouncement: string;
   spokenDescription: string;
   voiceHints: readonly string[];
+  bindingId?: string;
 }
 
 export interface GuidedCoachSession {
@@ -189,6 +199,12 @@ export interface GuidedCoachOptions {
   onStepChange?: (session: GuidedCoachSession) => void;
   onHighlight?: (payload: CoachOverlayPayload | null) => void;
   spatialBinder?: SpatialContextBinder;
+  /** Optional shared `UnifiedTargetBindingRegistry` carrying `"show me"` targets to gaze & `"do that one"`. */
+  bindingRegistry?: UnifiedTargetBindingRegistry | null;
+  /** Optional live stage window rect for computing geometry-only unified avatar gaze targets. */
+  getStageBounds?: () => ScreenRect | null;
+  /** Optional observer receiving geometry-only gaze signals matching the highlighted control. */
+  onUnifiedGazeTarget?: (signal: UnifiedTargetGazeSignal | null) => void;
 }
 
 const DEFAULT_VOICE_HINTS: readonly string[] = ["next", "previous", "repeat", "skip", "stop"];
@@ -421,6 +437,18 @@ function windowGeometryChanged(
   );
 }
 
+export interface GuidedCoachUnifiedTargetContext {
+  bindingId?: string;
+  controlId?: string;
+  taskRevision?: number;
+  requestRevision?: number;
+  projectKey?: string;
+  branch?: string;
+  targetName?: string;
+  buildStatus?: "failed" | "running" | "succeeded" | "unknown";
+  errorSummary?: string;
+}
+
 interface InternalSession {
   sessionId: string;
   task: string;
@@ -432,6 +460,8 @@ interface InternalSession {
   lastAnchorWindow: CoachWindowTarget | null;
   resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
   getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
+  unifiedTarget?: GuidedCoachUnifiedTargetContext;
+  bindingId?: string;
 }
 
 /**
@@ -448,6 +478,7 @@ interface InternalSession {
 export class GuidedCoach {
   private readonly options: GuidedCoachOptions;
   private readonly semanticResolver: SemanticResolver;
+  private readonly bindingRegistry: UnifiedTargetBindingRegistry;
   private readonly sessions = new Map<string, InternalSession>();
   private activeSessionId: string | null = null;
   private guardUnsubscribe: (() => void) | null = null;
@@ -455,6 +486,12 @@ export class GuidedCoach {
   constructor(options: GuidedCoachOptions = {}) {
     this.options = options;
     this.semanticResolver = options.semanticResolver ?? new SemanticResolver();
+    this.bindingRegistry =
+      options.bindingRegistry ??
+      new UnifiedTargetBindingRegistry({
+        exclusionPolicy: () => this.resolveExclusionPolicy(),
+        antiCheatGuard: () => this.options.antiCheatGuard ?? null,
+      });
     if (options.antiCheatGuard) {
       this.guardUnsubscribe = options.antiCheatGuard.onLockChange((locked) => {
         if (locked && this.activeSessionId) {
@@ -462,6 +499,20 @@ export class GuidedCoach {
         }
       });
     }
+  }
+
+  /** Returns the `UnifiedTargetBindingRegistry` synced with highlighted Guided Coach steps. */
+  getBindingRegistry(): UnifiedTargetBindingRegistry {
+    return this.bindingRegistry;
+  }
+
+  /** Returns the active highlighted `UnifiedTargetBinding`, if any. */
+  getActiveUnifiedBinding(): UnifiedTargetBinding | null {
+    const active = this.findSession();
+    if (active?.bindingId) {
+      return this.bindingRegistry.get(active.bindingId);
+    }
+    return this.bindingRegistry.getActive();
   }
 
   /** Releases any `AntiCheatBoundaryGuard` subscription and stops active sessions cleanly. */
@@ -1021,6 +1072,59 @@ export class GuidedCoach {
       status,
     });
 
+    let bindingId = session.bindingId ?? session.unifiedTarget?.bindingId;
+    if (targetVerified && targetRect) {
+      const windowBounds = win
+        ? { x: win.x, y: win.y, width: win.width, height: win.height }
+        : undefined;
+      if (bindingId && this.bindingRegistry.get(bindingId)) {
+        const updated = this.bindingRegistry.markHighlighted(bindingId, {
+          bounds: targetRect,
+          windowBounds,
+          highlightLabel: cleanLabel,
+        });
+        bindingId = updated?.bindingId ?? bindingId;
+      } else {
+        try {
+          const bound = this.bindingRegistry.bindTarget({
+            bindingId,
+            app: win?.app ?? "desktop",
+            windowId: cleanWindowId ?? `coach:${session.sessionId}`,
+            windowTitle: cleanWindowTitle ?? cleanLabel,
+            controlIdentity: {
+              controlId: session.unifiedTarget?.controlId ?? selector,
+              name: cleanLabel,
+              selector,
+            },
+            taskRevision: session.unifiedTarget?.taskRevision ?? 1,
+            requestRevision: session.unifiedTarget?.requestRevision ?? 1,
+            projectKey: session.unifiedTarget?.projectKey ?? "",
+            branch: session.unifiedTarget?.branch ?? "",
+            targetName: session.unifiedTarget?.targetName ?? cleanLabel,
+            bounds: targetRect,
+            windowBounds,
+            state: {
+              label: cleanLabel,
+              visible: true,
+              ...(session.unifiedTarget?.buildStatus
+                ? { buildStatus: session.unifiedTarget.buildStatus }
+                : {}),
+              ...(session.unifiedTarget?.errorSummary
+                ? { errorSummary: session.unifiedTarget.errorSummary }
+                : {}),
+            },
+            status: "highlighted",
+            ...(groundingTier ? { lastResolvedTier: groundingTier } : {}),
+            highlightLabel: cleanLabel,
+          });
+          bindingId = bound.bindingId;
+          session.bindingId = bindingId;
+        } catch {
+          // Privacy / game guards on the registry fail closed cleanly without breaking read-only status.
+        }
+      }
+    }
+
     const step: GuidedCoachStep = {
       index: clampedIdx,
       stepIndex: clampedIdx,
@@ -1044,6 +1148,7 @@ export class GuidedCoach {
       ariaAnnouncement: narration.ariaAnnouncement,
       spokenDescription: narration.spokenDescription,
       voiceHints: narration.voiceHints,
+      ...(bindingId ? { bindingId } : {}),
     };
     session.steps[clampedIdx] = step;
     return step;
@@ -1084,7 +1189,27 @@ export class GuidedCoach {
           highlight: view.currentStep.highlight,
           ariaAnnouncement: view.currentStep.ariaAnnouncement,
           reanchorRequired: view.currentStep.reanchorRequired,
+          ...(view.currentStep.bindingId ? { bindingId: view.currentStep.bindingId } : {}),
         });
+      }
+    }
+    if (this.options.onUnifiedGazeTarget) {
+      if (!view.active || !view.currentStep?.targetVerified || !view.currentStep.targetRect) {
+        this.options.onUnifiedGazeTarget(null);
+      } else {
+        const bound = view.currentStep.bindingId
+          ? this.bindingRegistry.get(view.currentStep.bindingId)
+          : this.bindingRegistry.getActive();
+        const stageRect = this.options.getStageBounds?.() ?? null;
+        if (stageRect) {
+          const gaze = computeUnifiedTargetGazeSignal({
+            binding: bound,
+            targetRect: view.currentStep.targetRect,
+            stageRect,
+            handsOff: this.options.isHandsOff?.() === true,
+          });
+          this.options.onUnifiedGazeTarget(gaze.targetKind === "none" ? null : gaze);
+        }
       }
     }
     return view;
@@ -1096,6 +1221,7 @@ export class GuidedCoach {
       steps?: readonly GuidedCoachStepInput[];
       resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
       getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
+      unifiedTarget?: GuidedCoachUnifiedTargetContext;
     } = {},
   ): Promise<GuidedCoachSession> {
     const cleanTask = sanitizeCoachText(task, 200) || "Guided walkthrough";
@@ -1155,6 +1281,8 @@ export class GuidedCoach {
       lastAnchorWindow: initialWindow ? { ...initialWindow } : null,
       resolveWindow: options.resolveWindow,
       getTargetLabel: options.getTargetLabel,
+      ...(options.unifiedTarget ? { unifiedTarget: { ...options.unifiedTarget } } : {}),
+      ...(options.unifiedTarget?.bindingId ? { bindingId: options.unifiedTarget.bindingId } : {}),
     };
     this.sessions.set(sessionId, session);
     this.activeSessionId = sessionId;

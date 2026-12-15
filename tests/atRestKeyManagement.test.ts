@@ -30,6 +30,7 @@ import {
 } from "../src/main/safeStorageKeyring.ts";
 import { runCli, type CliOutputStream } from "../src/cli/index.ts";
 import { expectOwnerOnly } from "./helpers/posixModes.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * At-rest key management, driven through the real entry points: `AstraDaemon` with the
@@ -143,6 +144,10 @@ function stubEmbedder(): Embedder {
   } as Embedder;
 }
 
+// Time limits: scrypt and daemon starts slow down sharply on a loaded runner (one test went from
+// 1.2 s quiet to 5.6 s on a CI shard). Any test whose slowest measured run, on CI or as four
+// copies on one core, passed a quarter of Linux's 5 s default has its own testLimit, at least
+// about 4x that run. Measure a new test the same way before leaving it on the default.
 describe("At-rest key management", () => {
   it("Linux basic_text keyring: ASTRA_NAVI_PASSPHRASE opens the store, and keeps opening it after a Secret Service appears", async () => {
     const dataDir = await makeTempDir("astra-basic-text-data-");
@@ -180,7 +185,7 @@ describe("At-rest key management", () => {
         ?.all()
         .map((m) => m.text),
     ).toContain("Basic text canary fact");
-  });
+  }, testLimit(15_000));
 
   it("Linux basic_text keyring without a passphrase fails with an actionable message and writes nothing", async () => {
     const dataDir = await makeTempDir("astra-basic-text-nopass-");
@@ -389,7 +394,7 @@ describe("At-rest key management", () => {
       ...electronKeyring(await makeTempDir("astra-cli-recovery-fresh-keystore-")),
     });
     expect(recovered.method).toBe("recovery-key");
-  });
+  }, testLimit(15_000));
 
   it("CLI commands served by a running daemon get the same reminder, the daemon logs it key-free, and `astra recovery-key new --ack` works through it", async () => {
     const dataDir = await makeTempDir("astra-cli-daemon-recovery-");
@@ -479,7 +484,7 @@ describe("At-rest key management", () => {
       ...electronKeyring(await makeTempDir("astra-cli-daemon-recovery-fresh-keystore-")),
     });
     expect(recovered.method).toBe("recovery-key");
-  });
+  }, testLimit(15_000));
 
   it("forget and clear leave no copy of the forgotten text in pre-migration backups", async () => {
     setEnvPassphrase(undefined);
@@ -1029,7 +1034,7 @@ describe("At-rest key management", () => {
       };
       expect(memoryEnvelope.kdf).toBe("hkdf");
     }
-  });
+  }, testLimit(30_000));
 
   it("a wrong passphrase on a store re-sealed under a new passphrase is answered as locked, with nothing changed", async () => {
     const dataDir = await makeTempDir("astra-rekeyed-wrong-pass-");
@@ -1090,7 +1095,7 @@ describe("At-rest key management", () => {
     const second = await start("the-second-passphrase");
     const notes = second.getMemoryStore()?.all() ?? [];
     expect(notes.map((note) => note.text)).toContain("Kept across the passphrase change");
-  });
+  }, testLimit(30_000));
 
   it("a damaged file under the right passphrase is named as damaged, not answered as a wrong passphrase", async () => {
     const passphrase = "the-right-passphrase";
@@ -1129,7 +1134,7 @@ describe("At-rest key management", () => {
     const wrong = attempt("not-the-passphrase");
     expect(wrong).toBeInstanceOf(KeyUnavailableError);
     expect((wrong as KeyUnavailableError).reason).toBe("passphrase_required");
-  });
+  }, testLimit(15_000));
 
   it("two processes starting at once on a pre-key-slot passphrase store upgrade it once, losing nothing", async () => {
     const passphrase = "concurrent-upgrade-passphrase";
@@ -1185,7 +1190,8 @@ describe("At-rest key management", () => {
     };
     expect(memoryEnvelope.kdf).toBe("hkdf");
     expect(await readdir(dataDir)).not.toContain(KEY_UPGRADE_LOCK_FILE);
-  });
+    // ~6 scrypt runs and a full re-seal: 1.7-2.2 s here, past Linux's 5 s twice on loaded CI.
+  }, testLimit(30_000));
 
   it("an upgrade lock left by a process that is gone does not block the upgrade", async () => {
     const passphrase = "abandoned-lock-passphrase";
@@ -1210,7 +1216,7 @@ describe("At-rest key management", () => {
     expect((await reopened.readEncrypted("notes.enc")).toString("utf8")).toBe(
       "sealed before key slots",
     );
-  });
+  }, testLimit(30_000));
 
   it("a stale keyring entry for the same path never replaces a passphrase store's key slots", async () => {
     const dataDir = await makeTempDir("astra-stale-keyring-");
@@ -1251,7 +1257,7 @@ describe("At-rest key management", () => {
         ?.all()
         .map((m) => m.text),
     ).toContain("Stale keyring canary");
-  });
+  }, testLimit(15_000));
 
   it("start fresh after a forgotten passphrase: a new passphrase boots, and the quarantined data still opens with the old one", async () => {
     const dataDir = await makeTempDir("astra-start-fresh-");
@@ -1320,7 +1326,7 @@ describe("At-rest key management", () => {
     });
     await quarantinedMemory.load();
     expect(quarantinedMemory.all().map((m) => m.text)).toContain("Quarantined fact");
-  });
+  }, testLimit(15_000));
 
   it("two processes setting up the same new data dir end up with one key", async () => {
     for (const mode of ["passphrase", "keyring"] as const) {
@@ -1348,5 +1354,5 @@ describe("At-rest key management", () => {
         "sealed by the second process",
       );
     }
-  });
+  }, testLimit(15_000));
 });

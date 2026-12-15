@@ -7,11 +7,21 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import {
+  constants as fsConstants,
+  createReadStream,
+  existsSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { lstat, mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { MAX_DREAM_GPU_TEMP_C, DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT } from "./memoryDreamer.ts";
+import { openNoFollow } from "./noFollowOpen.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { SdftExample } from "./trainingExport.ts";
@@ -47,6 +57,7 @@ export const DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS: readonly string[] = [
 export const SDFT_EVALUATOR_VERSION = "sdft-live-eval-v1" as const;
 export const SDFT_EPOCHS_SEALED_FILE = "sdft-epochs.enc";
 export const SDFT_SIGNING_KEY_SEALED_FILE = "sdft-signing-key.enc";
+export const SDFT_ADAPTERS_DIR_NAME = "sdft-adapters" as const;
 
 export interface SdftOvernightGateState {
   /** Must be explicitly true (strictly opt-in). */
@@ -300,6 +311,8 @@ export interface UnsignedNeuralEpochManifest {
   mode: "sdft";
   baseModelId: string;
   baseModelSha256: string;
+  /** Optional basename of the exact local base GGUF bound to this epoch (cryptographically signed). */
+  baseModelFilename?: string;
   adapterPath: string;
   adapterSha256: string;
   sampleCount: number;
@@ -325,10 +338,308 @@ export interface SignedNeuralEpochManifest extends UnsignedNeuralEpochManifest {
   signatureBase64: string;
 }
 
+export interface VerifyNeuralEpochManifestOptions {
+  /** Expected 64-hex SHA-256 content hash of the currently active base model GGUF. */
+  expectedBaseModelSha256?: string | null;
+  /** Optional expected base model identifier bound to the adapter. */
+  expectedBaseModelId?: string | null;
+  /** Optional expected base model GGUF filename bound to the adapter. */
+  expectedBaseModelFilename?: string | null;
+}
+
+export interface NeuralEpochVerificationResult {
+  valid: boolean;
+  reason?: string;
+}
+
+export interface ActiveEpochBaseModelQuery extends VerifyNeuralEpochManifestOptions {
+  /** Optional local base GGUF path; computes verified streaming SHA-256 automatically when supplied. */
+  baseModelPath?: string | null;
+}
+
+export interface ActiveEpochBaseModelCheck {
+  epoch: SignedNeuralEpochManifest | null;
+  compatible: boolean;
+  incompatibleReason: string | null;
+  activeBaseModelSha256: string | null;
+  storedActiveEpochId: string | null;
+}
+
+export type SdftRollbackOptions = ActiveEpochBaseModelQuery;
+
+export interface ResolvedConfiguredSdftBaseModel {
+  configured: boolean;
+  modelPath: string | null;
+  modelId: string | null;
+  modelFilename: string | null;
+}
+
 export interface NeuralEpochKeyPair {
   publicKeyPem: string;
   privateKeyPem: string;
   keyFingerprintSha256: string;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MAX_BASE_MODEL_HASH_CACHE_ENTRIES = 64;
+const verifiedBaseModelSha256Cache = new Map<string, string>();
+
+/** Clears the in-memory `(realPath, ino, size, mtimeNs, ctimeNs) -> sha256` base-model hash cache. */
+export function clearVerifiedBaseModelSha256Cache(): void {
+  verifiedBaseModelSha256Cache.clear();
+}
+
+/**
+ * Computes the cryptographic SHA-256 content digest of a base model file on disk via streaming I/O
+ * (safe for multi-GB GGUF weights) and caches the result keyed by `(realPath, ino, size, mtimeNs,
+ * ctimeNs)` so repeated checks are sub-millisecond while any file change invalidates immediately.
+ */
+export async function computeVerifiedBaseModelSha256(filePath: string): Promise<string> {
+  const trimmed = filePath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("Base model path must be a non-empty string without NUL bytes.");
+  }
+  const abs = resolve(trimmed);
+  const real = await realpath(abs).catch(() => abs);
+  const st = await stat(real, { bigint: true });
+  if (!st.isFile() || st.size <= 0n) {
+    throw new Error(`Base model path "${basename(real)}" is not a non-empty regular file.`);
+  }
+  const cacheKey = `${real}|${st.ino.toString()}|${st.size.toString()}|${st.mtimeNs.toString()}|${st.ctimeNs.toString()}`;
+  const cached = verifiedBaseModelSha256Cache.get(cacheKey);
+  if (cached) {
+    verifiedBaseModelSha256Cache.delete(cacheKey);
+    verifiedBaseModelSha256Cache.set(cacheKey, cached);
+    return cached;
+  }
+  const digest = await new Promise<string>((resolveHash, rejectHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(real, { highWaterMark: 1024 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", rejectHash);
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+  verifiedBaseModelSha256Cache.set(cacheKey, digest);
+  while (verifiedBaseModelSha256Cache.size > MAX_BASE_MODEL_HASH_CACHE_ENTRIES) {
+    const oldest = verifiedBaseModelSha256Cache.keys().next().value;
+    if (!oldest) break;
+    verifiedBaseModelSha256Cache.delete(oldest);
+  }
+  return digest;
+}
+
+/** Fail-closed wrapper around `computeVerifiedBaseModelSha256` returning `null` if unreadable. */
+export async function tryComputeVerifiedBaseModelSha256(filePath: string): Promise<string | null> {
+  try {
+    return await computeVerifiedBaseModelSha256(filePath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the active configured local base model GGUF path/ID from daemon config so startup,
+ * hot model switches, `sdft.status`, and `sdft.rollback` all bind against one consistent base model.
+ */
+export function resolveConfiguredSdftBaseModel(input: {
+  managedModelPath?: string | null;
+  managedModelId?: string | null;
+  brain?: string | null;
+  brainModelFileName?: string | null;
+  modelsDirPath?: string | null;
+  customBrainModels?: readonly { id: string; localPath?: string }[];
+}): ResolvedConfiguredSdftBaseModel {
+  const isSpecificModelId = (raw: string | null | undefined): string | null => {
+    const clean = raw?.trim() ?? "";
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    if (lower === "auto" || lower === "local-llama") return null;
+    return clean;
+  };
+  const explicitManagedId = isSpecificModelId(input.managedModelId);
+  const managedPath = input.managedModelPath?.trim() ?? "";
+  if (managedPath) {
+    const resolved = resolve(managedPath);
+    return {
+      configured: true,
+      modelPath: resolved,
+      modelId: explicitManagedId,
+      modelFilename: basename(resolved),
+    };
+  }
+  const brain = input.brain?.trim() ?? "";
+  if (brain && brain.toLowerCase() !== "auto") {
+    if (input.brainModelFileName && input.modelsDirPath) {
+      const resolved = resolve(join(input.modelsDirPath, input.brainModelFileName));
+      return {
+        configured: true,
+        modelPath: resolved,
+        modelId: explicitManagedId,
+        modelFilename: basename(resolved),
+      };
+    }
+    if (brain.startsWith("custom:")) {
+      const customId = brain.slice("custom:".length).trim();
+      const entry = input.customBrainModels?.find((m) => m.id === customId);
+      const localPath = entry?.localPath?.trim();
+      if (localPath) {
+        const resolved = resolve(localPath);
+        return {
+          configured: true,
+          modelPath: resolved,
+          modelId: explicitManagedId,
+          modelFilename: basename(resolved),
+        };
+      }
+      return {
+        configured: true,
+        modelPath: null,
+        modelId: customId || explicitManagedId,
+        modelFilename: null,
+      };
+    }
+    if (brain.toLowerCase().endsWith(".gguf")) {
+      const resolved = resolve(brain);
+      return {
+        configured: true,
+        modelPath: resolved,
+        modelId: explicitManagedId,
+        modelFilename: basename(resolved),
+      };
+    }
+    return {
+      configured: true,
+      modelPath: null,
+      modelId: explicitManagedId ?? brain,
+      modelFilename: null,
+    };
+  }
+  if (explicitManagedId) {
+    return {
+      configured: true,
+      modelPath: null,
+      modelId: explicitManagedId,
+      modelFilename: null,
+    };
+  }
+  return {
+    configured: false,
+    modelPath: null,
+    modelId: null,
+    modelFilename: null,
+  };
+}
+
+/** Resolves the verified active LoRA spec bound to the active base model (fails closed to `null` on mismatch). */
+export async function resolveSdftLoraSpecForBaseModel(input: {
+  manager: SdftEpochManager;
+  base: ResolvedConfiguredSdftBaseModel;
+  overrideModelPath?: string | null;
+  overrideBaseModelSha256?: string | null;
+}): Promise<{
+  adapterPath: string;
+  adapterSha256: string;
+  baseModelSha256: string;
+  baseModelId: string;
+  epochId: string;
+} | null> {
+  const basePath = input.overrideModelPath?.trim() || input.base.modelPath;
+  const baseSha =
+    input.overrideBaseModelSha256?.trim() ||
+    (basePath ? await tryComputeVerifiedBaseModelSha256(basePath) : null);
+  if (!baseSha) return null;
+  const active = await input.manager.getActiveEpochForBaseModel({
+    expectedBaseModelSha256: baseSha,
+    ...(input.base.modelId ? { expectedBaseModelId: input.base.modelId } : {}),
+  });
+  if (!active?.adapterPath) return null;
+  return {
+    adapterPath: active.adapterPath,
+    adapterSha256: active.adapterSha256,
+    baseModelSha256: active.baseModelSha256,
+    baseModelId: active.baseModelId,
+    epochId: active.epochId,
+  };
+}
+
+/** Builds the `sdft.status` RPC snapshot checking active base-model hash compatibility fail-closed. */
+export async function buildSdftStatusForBaseModel(
+  manager: SdftEpochManager,
+  base: ResolvedConfiguredSdftBaseModel,
+): Promise<{
+  optInDefault: false;
+  activeEpochId: string | null;
+  activeEpoch: SignedNeuralEpochManifest | null;
+  activeBaseModelSha256: string | null;
+  adapterCompatible: boolean;
+  adapterIncompatibleReason: string | null;
+  epochCount: number;
+  epochs: readonly SignedNeuralEpochManifest[];
+}> {
+  const epochs = await manager.listEpochs();
+  if (base.configured) {
+    const check = await manager.checkActiveEpochForBaseModel({
+      ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+      ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+    });
+    return {
+      optInDefault: false,
+      activeEpochId: check.epoch?.epochId ?? null,
+      activeEpoch: check.epoch,
+      activeBaseModelSha256: check.activeBaseModelSha256,
+      adapterCompatible: check.compatible,
+      adapterIncompatibleReason: check.incompatibleReason,
+      epochCount: epochs.length,
+      epochs,
+    };
+  }
+  const active = await manager.getActiveEpoch();
+  return {
+    optInDefault: false,
+    activeEpochId: active?.epochId ?? null,
+    activeEpoch: active,
+    activeBaseModelSha256: null,
+    adapterCompatible: true,
+    adapterIncompatibleReason: null,
+    epochCount: epochs.length,
+    epochs,
+  };
+}
+
+/** Executes `sdft.rollback` enforcing active base-model hash compatibility (stock `null` always allowed). */
+export async function rollbackSdftEpochForBaseModel(input: {
+  manager: SdftEpochManager;
+  base: ResolvedConfiguredSdftBaseModel;
+  params: Record<string, unknown>;
+}): Promise<{ ok: boolean; activeEpochId: string | null; reason: string }> {
+  const { params, base } = input;
+  const target =
+    params["epochId"] === null
+      ? null
+      : typeof params["epochId"] === "string" && params["epochId"].trim()
+        ? params["epochId"].trim()
+        : undefined;
+  const expSha =
+    typeof params["expectedBaseModelSha256"] === "string" && params["expectedBaseModelSha256"].trim()
+      ? params["expectedBaseModelSha256"].trim()
+      : undefined;
+  const expId =
+    typeof params["expectedBaseModelId"] === "string" && params["expectedBaseModelId"].trim()
+      ? params["expectedBaseModelId"].trim()
+      : undefined;
+  const opts: SdftRollbackOptions | undefined =
+    expSha || expId
+      ? {
+          ...(expSha ? { expectedBaseModelSha256: expSha } : {}),
+          ...(expId ? { expectedBaseModelId: expId } : {}),
+        }
+      : base.configured
+        ? {
+            ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+            ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+          }
+        : undefined;
+  return await input.manager.rollback(target, opts);
 }
 
 /** Generates a local Ed25519 key pair for signing immutable SDFT epoch manifests. */
@@ -340,7 +651,8 @@ export function generateNeuralEpochKeyPair(): NeuralEpochKeyPair {
   return { publicKeyPem, privateKeyPem, keyFingerprintSha256 };
 }
 
-function canonicalEpochPayload(manifest: UnsignedNeuralEpochManifest): string {
+/** Builds the canonical JSON payload signed with Ed25519 (binding base model SHA-256, ID, filename, adapter, and canary scores). */
+export function canonicalManifestPayload(manifest: UnsignedNeuralEpochManifest): string {
   const ordered: UnsignedNeuralEpochManifest = {
     version: manifest.version,
     epochId: manifest.epochId,
@@ -349,6 +661,9 @@ function canonicalEpochPayload(manifest: UnsignedNeuralEpochManifest): string {
     mode: manifest.mode,
     baseModelId: manifest.baseModelId,
     baseModelSha256: manifest.baseModelSha256,
+    ...(manifest.baseModelFilename !== undefined
+      ? { baseModelFilename: manifest.baseModelFilename }
+      : {}),
     adapterPath: manifest.adapterPath,
     adapterSha256: manifest.adapterSha256,
     sampleCount: manifest.sampleCount,
@@ -386,7 +701,7 @@ export function signNeuralEpochManifest(
   manifest: UnsignedNeuralEpochManifest,
   keyPair: NeuralEpochKeyPair,
 ): SignedNeuralEpochManifest {
-  const payload = Buffer.from(canonicalEpochPayload(manifest), "utf8");
+  const payload = Buffer.from(canonicalManifestPayload(manifest), "utf8");
   const sig = cryptoSign(null, payload, createPrivateKey(keyPair.privateKeyPem));
   return {
     ...manifest,
@@ -395,17 +710,56 @@ export function signNeuralEpochManifest(
   };
 }
 
-/** Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key (fail-closed). */
-export function verifyNeuralEpochManifest(
+/**
+ * Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key and optional
+ * active base-model binding (`expectedBaseModelSha256`, `expectedBaseModelId`,
+ * `expectedBaseModelFilename`), returning a structured fail-closed verdict with reason.
+ */
+export function verifyNeuralEpochManifestDetailed(
   manifest: SignedNeuralEpochManifest,
   publicKeyPem: string,
-): boolean {
-  if (!manifest || manifest.version !== 1 || manifest.mode !== "sdft") return false;
-  if (manifest.status === "rejected" || manifest.taintCleanVerified !== true) return false;
-  if (manifest.measuredExternally === false) return false;
-  if (!manifest.signatureBase64 || !manifest.adapterSha256 || !manifest.baseModelSha256) return false;
+  options?: VerifyNeuralEpochManifestOptions,
+): NeuralEpochVerificationResult {
+  if (!manifest || manifest.version !== 1 || manifest.mode !== "sdft") {
+    return { valid: false, reason: "Invalid SDFT neural epoch manifest version or mode." };
+  }
+  if (manifest.status === "rejected" || manifest.taintCleanVerified !== true) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest is rejected or not SA-4 taint-clean.",
+    };
+  }
+  if (manifest.measuredExternally === false) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest was not independently measured.",
+    };
+  }
+  if (!manifest.signatureBase64 || !manifest.adapterSha256) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest is missing Ed25519 signature or adapterSha256.",
+    };
+  }
+  const manifestBaseSha =
+    typeof manifest.baseModelSha256 === "string"
+      ? manifest.baseModelSha256.trim().toLowerCase()
+      : "";
+  if (!manifestBaseSha || !SHA256_HEX_RE.test(manifestBaseSha)) {
+    return {
+      valid: false,
+      reason:
+        "SDFT base model hash mismatch: manifest is missing a valid 64-hex baseModelSha256.",
+    };
+  }
   const expectedFp = createHash("sha256").update(publicKeyPem).digest("hex");
-  if (manifest.keyFingerprintSha256 !== expectedFp) return false;
+  if (manifest.keyFingerprintSha256 !== expectedFp) {
+    return {
+      valid: false,
+      reason: "SDFT neural epoch manifest key fingerprint mismatch.",
+    };
+  }
+  let signatureOk: boolean;
   try {
     const unsigned: UnsignedNeuralEpochManifest = {
       version: manifest.version,
@@ -415,6 +769,9 @@ export function verifyNeuralEpochManifest(
       mode: manifest.mode,
       baseModelId: manifest.baseModelId,
       baseModelSha256: manifest.baseModelSha256,
+      ...(manifest.baseModelFilename !== undefined
+        ? { baseModelFilename: manifest.baseModelFilename }
+        : {}),
       adapterPath: manifest.adapterPath,
       adapterSha256: manifest.adapterSha256,
       sampleCount: manifest.sampleCount,
@@ -434,18 +791,639 @@ export function verifyNeuralEpochManifest(
       ...(manifest.heldOutIds !== undefined ? { heldOutIds: manifest.heldOutIds } : {}),
       status: manifest.status,
     };
-    const payload = Buffer.from(canonicalEpochPayload(unsigned), "utf8");
+    const payload = Buffer.from(canonicalManifestPayload(unsigned), "utf8");
     const sig = Buffer.from(manifest.signatureBase64, "base64");
-    return cryptoVerify(null, payload, createPublicKey(publicKeyPem), sig);
+    signatureOk = cryptoVerify(null, payload, createPublicKey(publicKeyPem), sig);
   } catch {
-    return false;
+    signatureOk = false;
   }
+  if (!signatureOk) {
+    return {
+      valid: false,
+      reason: `Ed25519 signature verification failed for epoch "${manifest.epochId}".`,
+    };
+  }
+
+  if (options?.expectedBaseModelSha256 !== undefined) {
+    const expectedSha =
+      typeof options.expectedBaseModelSha256 === "string"
+        ? options.expectedBaseModelSha256.trim().toLowerCase()
+        : "";
+    if (!expectedSha || !SHA256_HEX_RE.test(expectedSha)) {
+      return {
+        valid: false,
+        reason:
+          "SDFT base model hash mismatch: expected active base model SHA-256 is missing or invalid.",
+      };
+    }
+    if (manifestBaseSha !== expectedSha) {
+      return {
+        valid: false,
+        reason: `SDFT base model hash mismatch: epoch "${manifest.epochId}" is bound to ${manifestBaseSha.slice(0, 12)} (${manifest.baseModelId}), not expected base model ${expectedSha.slice(0, 12)}.`,
+      };
+    }
+  }
+
+  if (options?.expectedBaseModelId !== undefined) {
+    const expectedId =
+      typeof options.expectedBaseModelId === "string"
+        ? options.expectedBaseModelId.trim()
+        : "";
+    const manifestId =
+      typeof manifest.baseModelId === "string" ? manifest.baseModelId.trim() : "";
+    if (!expectedId || !manifestId || manifestId.toLowerCase() !== expectedId.toLowerCase()) {
+      return {
+        valid: false,
+        reason: `SDFT base model ID mismatch: epoch "${manifest.epochId}" is bound to "${manifestId || "unknown"}", not "${expectedId || "unknown"}".`,
+      };
+    }
+  }
+
+  if (options?.expectedBaseModelFilename !== undefined) {
+    const expectedFilename =
+      typeof options.expectedBaseModelFilename === "string"
+        ? options.expectedBaseModelFilename.trim()
+        : "";
+    const manifestFilename =
+      typeof manifest.baseModelFilename === "string" ? manifest.baseModelFilename.trim() : "";
+    if (
+      !expectedFilename ||
+      !manifestFilename ||
+      manifestFilename.toLowerCase() !== expectedFilename.toLowerCase()
+    ) {
+      return {
+        valid: false,
+        reason: `SDFT base model filename mismatch: epoch "${manifest.epochId}" is bound to "${manifestFilename || "unknown"}", not "${expectedFilename || "unknown"}".`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Verifies an Ed25519-signed `NeuralEpochManifest` against the trusted public key (fail-closed).
+ * - Without `options`: returns `boolean` (backward-compatible signature check).
+ * - With `options` (`expectedBaseModelSha256` / `expectedBaseModelId` / `expectedBaseModelFilename`):
+ *   returns `{ valid: boolean; reason?: string }` and fails closed on any base-model mismatch.
+ */
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+): boolean;
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+  options: VerifyNeuralEpochManifestOptions,
+): NeuralEpochVerificationResult;
+export function verifyNeuralEpochManifest(
+  manifest: SignedNeuralEpochManifest,
+  publicKeyPem: string,
+  options?: VerifyNeuralEpochManifestOptions,
+): boolean | NeuralEpochVerificationResult {
+  const verdict = verifyNeuralEpochManifestDetailed(manifest, publicKeyPem, options);
+  return options === undefined ? verdict.valid : verdict;
 }
 
 /** Computes SHA-256 hex digest of an adapter file on disk. */
 export async function hashAdapterFile(filePath: string): Promise<string> {
   const buf = await readFile(filePath);
   return createHash("sha256").update(buf).digest("hex");
+}
+
+function normalizePathCompare(pathValue: string): string {
+  const resolved = resolve(pathValue);
+  let trimmed = resolved;
+  while (trimmed.length > 1 && (trimmed.endsWith("/") || trimmed.endsWith("\\"))) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function realpathOrResolved(pathValue: string): string {
+  const abs = resolve(pathValue);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const parent = dirname(abs);
+    if (parent && parent !== abs) {
+      try {
+        return join(realpathSync(parent), basename(abs));
+      } catch {
+        // fall through
+      }
+    }
+    return abs;
+  }
+}
+
+function isPathWithinDir(candidatePath: string, rootDir: string): boolean {
+  const cand = normalizePathCompare(candidatePath);
+  const root = normalizePathCompare(rootDir);
+  if (!root || !cand) return false;
+  if (cand === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return cand.startsWith(prefix);
+}
+
+/**
+ * Returns true when `targetPath` resides inside OS temporary storage (`os.tmpdir()`, POSIX
+ * `/tmp` or `/var/tmp`, `$XDG_RUNTIME_DIR`) or any caller-supplied ephemeral scratch root.
+ */
+export function isPathInsideTemporaryStorage(
+  targetPath: string,
+  extraTempRoots: readonly string[] = [],
+): boolean {
+  const trimmed = targetPath.trim();
+  if (!trimmed) return false;
+  const candidates = [resolve(trimmed), realpathOrResolved(trimmed)];
+  const roots = new Set<string>();
+  const addRoot = (raw: string | undefined): void => {
+    const clean = raw?.trim();
+    if (!clean) return;
+    roots.add(resolve(clean));
+    roots.add(realpathOrResolved(clean));
+  };
+  addRoot(tmpdir());
+  addRoot(process.env["XDG_RUNTIME_DIR"]);
+  if (process.platform !== "win32") {
+    addRoot("/tmp");
+    addRoot("/var/tmp");
+  }
+  for (const extra of extraTempRoots) {
+    addRoot(extra);
+  }
+  for (const cand of candidates) {
+    for (const root of roots) {
+      if (isPathWithinDir(cand, root)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Sanitizes an SDFT `epochId` into a collision-resistant, path-safe `<epochId>.gguf` filename
+ * strictly contained within the permanent managed adapter store.
+ */
+export function sanitizeSdftEpochFilename(epochId: string): string {
+  const trimmed = epochId.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("SDFT epochId must be a non-empty string without NUL bytes.");
+  }
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+    throw new Error(`Refused unsafe SDFT epochId containing path separators/traversal: "${trimmed}".`);
+  }
+  const safeBase = trimmed
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^\.+/, "")
+    .slice(0, 96);
+  const hashSuffix = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 8);
+  const stem = !safeBase
+    ? `epoch-${hashSuffix}`
+    : safeBase === trimmed
+      ? safeBase
+      : `${safeBase.slice(0, 84)}-${hashSuffix}`;
+  return `${stem}.gguf`;
+}
+
+export type HfBaseModelValidationResult =
+  | { ok: true; dirPath: string; safetensorsFiles: string[] }
+  | { ok: false; reason: string };
+
+/**
+ * Validates that `candidatePath` is a genuine local HuggingFace safetensors model directory
+ * (`config.json` + at least one non-empty `*.safetensors` file) and strictly refuses `.gguf`
+ * files which `transformers.from_pretrained` cannot load.
+ */
+export function validateHuggingFaceBaseModelDir(candidatePath: string): HfBaseModelValidationResult {
+  const raw = candidatePath.trim();
+  if (!raw || raw.includes("\0") || raw.startsWith("-")) {
+    return {
+      ok: false,
+      reason: "Invalid SDFT --base model directory path (empty, NUL byte, or leading '-').",
+    };
+  }
+  const abs = resolve(raw);
+  if (abs.toLowerCase().endsWith(".gguf")) {
+    return {
+      ok: false,
+      reason:
+        `Refused GGUF file "${abs}" as SDFT --base: train/lora.py (transformers.from_pretrained) requires ` +
+        "a HuggingFace safetensors model directory containing config.json and *.safetensors " +
+        "(configure sdft.baseModelDir, AI_CHAN_TRAIN_BASE_DIR, or ~/.local/share/ai-chan-train/<model>).",
+    };
+  }
+  if (!existsSync(abs)) {
+    return {
+      ok: false,
+      reason: `HuggingFace safetensors base model directory does not exist: "${abs}".`,
+    };
+  }
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(abs);
+  } catch {
+    return {
+      ok: false,
+      reason: `Could not stat HuggingFace base model directory: "${abs}".`,
+    };
+  }
+  if (!st.isDirectory()) {
+    return {
+      ok: false,
+      reason:
+        `SDFT --base must be a HuggingFace safetensors directory (not a file): "${abs}".`,
+    };
+  }
+  const configPath = join(abs, "config.json");
+  let hasConfig: boolean;
+  try {
+    hasConfig = existsSync(configPath) && statSync(configPath).isFile();
+  } catch {
+    hasConfig = false;
+  }
+  if (!hasConfig) {
+    return {
+      ok: false,
+      reason: `HuggingFace base model directory "${abs}" is missing config.json.`,
+    };
+  }
+  let safetensorsFiles: string[];
+  try {
+    safetensorsFiles = readdirSync(abs, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".safetensors"))
+      .map((entry) => join(abs, entry.name))
+      .filter((full) => {
+        try {
+          return statSync(full).size > 0;
+        } catch {
+          return false;
+        }
+      })
+      .sort();
+  } catch {
+    safetensorsFiles = [];
+  }
+  if (safetensorsFiles.length === 0) {
+    return {
+      ok: false,
+      reason: `HuggingFace base model directory "${abs}" contains no non-empty *.safetensors weight files.`,
+    };
+  }
+  return { ok: true, dirPath: abs, safetensorsFiles };
+}
+
+function extractModelFamilyStem(hint: string): string {
+  const base = basename(hint.trim()).replace(/\.gguf$/i, "");
+  return base
+    .replace(/[-_](?:UD[-_])?(?:IQ\d(?:_[A-Z0-9]+)?|Q\d(?:_[A-Z0-9_]+)?|F16|BF16|F32)$/i, "")
+    .trim();
+}
+
+function extractModelSizeTag(name: string): string | null {
+  const m = /(?:^|[-_\s])(\d+(?:\.\d+)?b)(?:[-_\s.]|$)/i.exec(name);
+  return m?.[1]?.toLowerCase() ?? null;
+}
+
+function collectTrainRoots(options: {
+  trainRootDir?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}): string[] {
+  const explicitRoot = options.trainRootDir?.trim();
+  if (explicitRoot) {
+    return [resolve(explicitRoot)];
+  }
+  const env = options.env ?? process.env;
+  const home = options.homeDir ?? homedir();
+  const raw = [
+    env["AI_CHAN_TRAIN_DIR"],
+    env["ASTRA_NAVI_TRAIN_DIR"],
+    join(home, ".local", "share", "ai-chan-train"),
+    join(home, ".local", "share", "astra-navi-train"),
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = item?.trim();
+    if (!clean) continue;
+    const abs = resolve(clean);
+    if (!seen.has(abs)) {
+      seen.add(abs);
+      out.push(abs);
+    }
+  }
+  return out;
+}
+
+export type ResolveSdftBaseDirResult =
+  | { ok: true; baseModelDir: string; source: "config" | "env" | "train_root_probe" }
+  | { ok: false; reason: string };
+
+/**
+ * Resolves a validated local HuggingFace safetensors directory for `train/lora.py --base`:
+ * 1. Explicit `configuredBaseModelDir` (fails closed immediately if invalid or `.gguf`),
+ * 2. Environment `AI_CHAN_TRAIN_BASE_DIR` / `ASTRA_NAVI_TRAIN_BASE_DIR` (fails closed if invalid),
+ * 3. Standard `~/.local/share/ai-chan-train/<model>` safetensors directory probe.
+ */
+export function resolveSdftTrainingBaseModelDir(input: {
+  configuredBaseModelDir?: string;
+  env?: NodeJS.ProcessEnv;
+  trainRootDir?: string;
+  preferredModelHint?: string;
+  homeDir?: string;
+}): ResolveSdftBaseDirResult {
+  const env = input.env ?? process.env;
+  const explicitCfg = input.configuredBaseModelDir?.trim() ?? "";
+  if (explicitCfg) {
+    const v = validateHuggingFaceBaseModelDir(explicitCfg);
+    if (!v.ok) return v;
+    return { ok: true, baseModelDir: v.dirPath, source: "config" };
+  }
+
+  const envBase =
+    env["AI_CHAN_TRAIN_BASE_DIR"]?.trim() || env["ASTRA_NAVI_TRAIN_BASE_DIR"]?.trim() || "";
+  if (envBase) {
+    const v = validateHuggingFaceBaseModelDir(envBase);
+    if (!v.ok) return v;
+    return { ok: true, baseModelDir: v.dirPath, source: "env" };
+  }
+
+  const hintRaw = input.preferredModelHint?.trim() ?? "";
+  const hintStem = hintRaw ? extractModelFamilyStem(hintRaw).toLowerCase() : "";
+  const trainRoots = collectTrainRoots({
+    trainRootDir: input.trainRootDir,
+    env,
+    homeDir: input.homeDir,
+  });
+
+  const validProbes: string[] = [];
+  for (const root of trainRoots) {
+    if (!existsSync(root)) continue;
+    if (hintStem) {
+      const exactCandidate = join(root, extractModelFamilyStem(hintRaw));
+      const exactValid = validateHuggingFaceBaseModelDir(exactCandidate);
+      if (exactValid.ok) {
+        return { ok: true, baseModelDir: exactValid.dirPath, source: "train_root_probe" };
+      }
+    }
+    let entries;
+    try {
+      entries = readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith(".") || entry.name === "lib" || entry.name === "llama.cpp") continue;
+      const sub = join(root, entry.name);
+      const valid = validateHuggingFaceBaseModelDir(sub);
+      if (valid.ok) {
+        validProbes.push(valid.dirPath);
+      }
+    }
+  }
+
+  if (validProbes.length > 0) {
+    if (hintStem) {
+      const matched = validProbes.find((dirPath) => {
+        const lower = basename(dirPath).toLowerCase();
+        return lower === hintStem || lower.startsWith(hintStem) || hintStem.startsWith(lower);
+      });
+      if (matched) {
+        return { ok: true, baseModelDir: matched, source: "train_root_probe" };
+      }
+    }
+    const sorted = [...validProbes].sort((a, b) => a.localeCompare(b));
+    if (sorted[0]) {
+      return { ok: true, baseModelDir: sorted[0], source: "train_root_probe" };
+    }
+  }
+
+  const ggufNote = hintRaw.toLowerCase().endsWith(".gguf")
+    ? ` (configured inference model "${basename(hintRaw)}" is a GGUF file, which transformers.from_pretrained cannot load)`
+    : "";
+  return {
+    ok: false,
+    reason:
+      `No valid local HuggingFace safetensors base model directory found for overnight SDFT${ggufNote}. ` +
+      "Set sdft.baseModelDir or AI_CHAN_TRAIN_BASE_DIR to a directory containing config.json + *.safetensors, " +
+      "or install weights under ~/.local/share/ai-chan-train/<model>.",
+  };
+}
+
+export type ResolveSdftConvertScriptResult =
+  | { ok: true; scriptPath: string; source: "config" | "env" | "train_root_probe" }
+  | { ok: false; reason: string };
+
+function validateConvertGgufScriptPath(candidatePath: string): { ok: true; scriptPath: string } | { ok: false; reason: string } {
+  const raw = candidatePath.trim();
+  if (!raw || raw.includes("\0") || raw.startsWith("-")) {
+    return {
+      ok: false,
+      reason: "Invalid --convert-gguf script path (empty, NUL byte, or leading '-').",
+    };
+  }
+  const abs = resolve(raw);
+  if (!abs.toLowerCase().endsWith(".py")) {
+    return {
+      ok: false,
+      reason: `Refused non-Python --convert-gguf script "${abs}" (expected convert_lora_to_gguf.py).`,
+    };
+  }
+  try {
+    const st = statSync(abs);
+    if (!st.isFile() || st.size <= 0) {
+      return {
+        ok: false,
+        reason: `GGUF converter script is not a non-empty regular file: "${abs}".`,
+      };
+    }
+    return { ok: true, scriptPath: abs };
+  } catch {
+    return {
+      ok: false,
+      reason: `GGUF converter script not found on disk: "${abs}".`,
+    };
+  }
+}
+
+/**
+ * Resolves a real local `convert_lora_to_gguf.py` script for exporting trained PEFT LoRA weights
+ * to `.gguf` format (explicit config -> env -> standard `~/.local/share/ai-chan-train/llama.cpp`).
+ */
+export function resolveSdftConvertGgufScript(input: {
+  configuredScriptPath?: string;
+  env?: NodeJS.ProcessEnv;
+  trainRootDir?: string;
+  homeDir?: string;
+}): ResolveSdftConvertScriptResult {
+  const env = input.env ?? process.env;
+  const explicitCfg = input.configuredScriptPath?.trim() ?? "";
+  if (explicitCfg) {
+    const v = validateConvertGgufScriptPath(explicitCfg);
+    if (!v.ok) return v;
+    return { ok: true, scriptPath: v.scriptPath, source: "config" };
+  }
+
+  const envScript =
+    env["AI_CHAN_CONVERT_LORA_GGUF"]?.trim() ||
+    env["ASTRA_NAVI_CONVERT_LORA_GGUF"]?.trim() ||
+    env["AI_CHAN_CONVERT_GGUF_SCRIPT"]?.trim() ||
+    "";
+  if (envScript) {
+    const v = validateConvertGgufScriptPath(envScript);
+    if (!v.ok) return v;
+    return { ok: true, scriptPath: v.scriptPath, source: "env" };
+  }
+
+  const trainRoots = collectTrainRoots({
+    trainRootDir: input.trainRootDir,
+    env,
+    homeDir: input.homeDir,
+  });
+  for (const root of trainRoots) {
+    for (const candidate of [
+      join(root, "llama.cpp", "convert_lora_to_gguf.py"),
+      join(root, "convert_lora_to_gguf.py"),
+    ]) {
+      const v = validateConvertGgufScriptPath(candidate);
+      if (v.ok) {
+        return { ok: true, scriptPath: v.scriptPath, source: "train_root_probe" };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    reason:
+      "Missing llama.cpp convert_lora_to_gguf.py script for overnight SDFT GGUF conversion. " +
+      "Set AI_CHAN_CONVERT_LORA_GGUF or install convert_lora_to_gguf.py under " +
+      "~/.local/share/ai-chan-train/llama.cpp/convert_lora_to_gguf.py.",
+  };
+}
+
+export type ResolveSdftEvalModelResult =
+  | { ok: true; modelPath: string }
+  | { ok: false; reason: string };
+
+const GGUF_QUANT_PREFERENCE = ["q4_k_m", "q5_k_m", "q6_k", "q8_0", "f16"];
+
+/**
+ * Resolves the local base `.gguf` model file matching the HuggingFace `baseModelDir` used during
+ * SDFT training so baseline-vs-LoRA evaluation always loads a tensor-compatible base GGUF.
+ */
+export function resolveSdftEvalBaseGgufModelPath(input: {
+  explicitEvalModelPath?: string;
+  managedModelPath?: string;
+  baseModelDir: string;
+  modelsDirs?: readonly string[];
+}): ResolveSdftEvalModelResult {
+  const isValidGgufFile = (p: string): boolean => {
+    const clean = p.trim();
+    if (!clean || !clean.toLowerCase().endsWith(".gguf")) return false;
+    if (basename(clean).toLowerCase().includes("mmproj")) return false;
+    try {
+      const st = statSync(resolve(clean));
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const explicit = input.explicitEvalModelPath?.trim() ?? "";
+  if (explicit) {
+    if (isValidGgufFile(explicit)) {
+      return { ok: true, modelPath: resolve(explicit) };
+    }
+    return {
+      ok: false,
+      reason: `Configured SDFT evaluation base GGUF does not exist or is not a valid .gguf file: "${explicit}".`,
+    };
+  }
+
+  const baseName = basename(resolve(input.baseModelDir));
+  const baseStemLower = baseName.toLowerCase();
+  const baseSizeTag = extractModelSizeTag(baseName);
+  const managed = input.managedModelPath?.trim() ?? "";
+  const managedValid = managed ? isValidGgufFile(managed) : false;
+
+  if (managedValid) {
+    const managedStemLower = extractModelFamilyStem(managed).toLowerCase();
+    if (
+      managedStemLower === baseStemLower ||
+      basename(managed).toLowerCase().startsWith(baseStemLower)
+    ) {
+      return { ok: true, modelPath: resolve(managed) };
+    }
+  }
+
+  const searchDirs = new Set<string>();
+  if (managed) {
+    searchDirs.add(dirname(resolve(managed)));
+  }
+  for (const dir of input.modelsDirs ?? []) {
+    if (dir.trim()) searchDirs.add(resolve(dir.trim()));
+  }
+
+  const matchingGgufs: string[] = [];
+  for (const dir of searchDirs) {
+    if (!existsSync(dir)) continue;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".gguf")) continue;
+      const lower = entry.name.toLowerCase();
+      if (lower.includes("mmproj")) continue;
+      if (
+        lower.startsWith(baseStemLower) ||
+        extractModelFamilyStem(entry.name).toLowerCase() === baseStemLower
+      ) {
+        const full = join(dir, entry.name);
+        if (isValidGgufFile(full)) {
+          matchingGgufs.push(full);
+        }
+      }
+    }
+  }
+
+  if (matchingGgufs.length > 0) {
+    matchingGgufs.sort((a, b) => {
+      const la = basename(a).toLowerCase();
+      const lb = basename(b).toLowerCase();
+      const ra = GGUF_QUANT_PREFERENCE.findIndex((q) => la.includes(q));
+      const rb = GGUF_QUANT_PREFERENCE.findIndex((q) => lb.includes(q));
+      const rankA = ra >= 0 ? ra : GGUF_QUANT_PREFERENCE.length;
+      const rankB = rb >= 0 ? rb : GGUF_QUANT_PREFERENCE.length;
+      return rankA - rankB || la.localeCompare(lb);
+    });
+    if (matchingGgufs[0]) {
+      return { ok: true, modelPath: matchingGgufs[0] };
+    }
+  }
+
+  if (managedValid) {
+    const managedSizeTag = extractModelSizeTag(basename(managed));
+    if (baseSizeTag && managedSizeTag && baseSizeTag !== managedSizeTag) {
+      return {
+        ok: false,
+        reason:
+          `No local base GGUF matching trained HF base "${baseName}" was found ` +
+          `(configured managedLlamaServer.modelPath "${basename(managed)}" has mismatched size ${managedSizeTag} vs ${baseSizeTag}).`,
+      };
+    }
+    return { ok: true, modelPath: resolve(managed) };
+  }
+
+  return {
+    ok: false,
+    reason:
+      `Local base GGUF matching trained HF base "${baseName}" was not found for live baseline-vs-LoRA evaluation.`,
+  };
 }
 
 /**
@@ -462,15 +1440,28 @@ export function buildSdftTrainArgs(input: {
   sdftTemp?: number;
   ceWeight?: number;
   maxSteps?: number;
+  accumulate?: number;
+  maxTokens?: number;
   rank?: number;
   convertGgufScript?: string;
+  ggufOutPath?: string;
 }): string[] {
-  const maxTokens = input.totalVramGb >= 24 ? 6_144 : 3_072;
+  const baseTrimmed = input.baseModelDir.trim();
+  if (!baseTrimmed || baseTrimmed.toLowerCase().endsWith(".gguf")) {
+    throw new Error(
+      `Refused invalid SDFT --base "${input.baseModelDir}": expected a HuggingFace safetensors directory, never a .gguf file.`,
+    );
+  }
+  const defaultMaxTokens = input.totalVramGb >= 24 ? 6_144 : 3_072;
+  const maxTokens =
+    typeof input.maxTokens === "number" && Number.isInteger(input.maxTokens) && input.maxTokens >= 128
+      ? input.maxTokens
+      : defaultMaxTokens;
   const rank = Math.max(4, Math.min(32, Math.trunc(input.rank ?? (input.totalVramGb >= 24 ? 16 : 8))));
   const args = [
     resolve(input.scriptPath),
     "--base",
-    resolve(input.baseModelDir),
+    resolve(baseTrimmed),
     "--data",
     resolve(input.datasetPath),
     "--out",
@@ -496,8 +1487,18 @@ export function buildSdftTrainArgs(input: {
   if (typeof input.maxSteps === "number" && Number.isInteger(input.maxSteps) && input.maxSteps > 0) {
     args.push("--steps", String(input.maxSteps));
   }
+  if (
+    typeof input.accumulate === "number" &&
+    Number.isInteger(input.accumulate) &&
+    input.accumulate > 0
+  ) {
+    args.push("--accumulate", String(input.accumulate));
+  }
   if (input.convertGgufScript?.trim()) {
     args.push("--convert-gguf", resolve(input.convertGgufScript.trim()));
+  }
+  if (input.ggufOutPath?.trim()) {
+    args.push("--gguf-out", resolve(input.ggufOutPath.trim()));
   }
   return args;
 }
@@ -510,6 +1511,14 @@ interface SdftRegistryState {
 
 export interface SdftEpochManagerOptions {
   rootDir: string;
+  /**
+   * Permanent managed directory where promoted binary `.gguf` adapters are atomically persisted
+   * (`0600`, fsynced, SHA-256 verified). Pass `null` to disable managed adapter copying
+   * (candidates pointing into temporary storage will then fail closed!).
+   * Defaults to `join(dirname(rootDir), "sdft-adapters")` when `basename(rootDir) === "sdft-epochs"`,
+   * otherwise `join(rootDir, "sdft-adapters")`.
+   */
+  adaptersDir?: string | null;
   /** Unlocked `EncryptedStore` for sealing `sdft-epochs.enc` & `sdft-signing-key.enc` (zero plaintext in dataDir). */
   encryptedStore?: EncryptedStore | null;
   keyPair?: NeuralEpochKeyPair;
@@ -518,10 +1527,12 @@ export interface SdftEpochManagerOptions {
 
 /**
  * Transactional, Ed25519-signed registry managing overnight SDFT QLoRA epochs with
- * zero-safety-regression canary promotion and 1-click atomic rollback.
+ * zero-safety-regression canary promotion, durable permanent adapter persistence outside
+ * temporary storage, and 1-click atomic rollback.
  */
 export class SdftEpochManager {
   private readonly rootDir: string;
+  private readonly managedAdaptersDir: string | null;
   private readonly encryptedStore: EncryptedStore | null;
   private readonly registryDoc: SealedDocument;
   private readonly keyPairDoc: SealedDocument;
@@ -532,6 +1543,17 @@ export class SdftEpochManager {
 
   constructor(options: SdftEpochManagerOptions) {
     this.rootDir = resolve(options.rootDir);
+    if (options.adaptersDir === null) {
+      this.managedAdaptersDir = null;
+    } else if (typeof options.adaptersDir === "string") {
+      const trimmed = options.adaptersDir.trim();
+      this.managedAdaptersDir = trimmed ? resolve(trimmed) : null;
+    } else {
+      this.managedAdaptersDir =
+        basename(this.rootDir) === "sdft-epochs"
+          ? join(dirname(this.rootDir), SDFT_ADAPTERS_DIR_NAME)
+          : join(this.rootDir, SDFT_ADAPTERS_DIR_NAME);
+    }
     this.encryptedStore = options.encryptedStore ?? null;
     this.registryDoc = new SealedDocument(
       join(this.rootDir, "epochs.registry.json"),
@@ -545,6 +1567,10 @@ export class SdftEpochManager {
     );
     this.keyPair = options.keyPair ?? null;
     this.now = options.now ?? (() => new Date());
+  }
+
+  getManagedAdaptersDir(): string | null {
+    return this.managedAdaptersDir;
   }
 
   private async loadReadOnly(): Promise<NeuralEpochKeyPair | null> {
@@ -622,6 +1648,145 @@ export class SdftEpochManager {
     return found;
   }
 
+  private async resolveBaseModelQuery(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<
+    | { ok: true; options: VerifyNeuralEpochManifestOptions; resolvedSha: string | null }
+    | { ok: false; reason: string; resolvedSha: string | null }
+  > {
+    const hasSha = query.expectedBaseModelSha256 !== undefined;
+    const hasPath = query.baseModelPath !== undefined && query.baseModelPath !== null;
+    const hasId = query.expectedBaseModelId !== undefined;
+    const hasFilename = query.expectedBaseModelFilename !== undefined;
+    if (!hasSha && !hasPath && !hasId && !hasFilename) {
+      return {
+        ok: false,
+        reason:
+          "SDFT base model hash mismatch: active base model binding (baseModelPath or expectedBaseModelSha256) was not supplied.",
+        resolvedSha: null,
+      };
+    }
+
+    let resolvedSha: string | null = null;
+    if (hasPath) {
+      const pathStr = query.baseModelPath?.trim() ?? "";
+      if (!pathStr) {
+        return {
+          ok: false,
+          reason: "SDFT base model hash mismatch: active base model path is empty.",
+          resolvedSha: null,
+        };
+      }
+      const computed = await tryComputeVerifiedBaseModelSha256(pathStr);
+      if (!computed) {
+        return {
+          ok: false,
+          reason: `SDFT base model hash mismatch: active base model "${basename(pathStr)}" could not be read or hashed on disk.`,
+          resolvedSha: null,
+        };
+      }
+      resolvedSha = computed;
+    }
+
+    if (hasSha) {
+      const explicitSha =
+        typeof query.expectedBaseModelSha256 === "string"
+          ? query.expectedBaseModelSha256.trim().toLowerCase()
+          : "";
+      if (!explicitSha || !SHA256_HEX_RE.test(explicitSha)) {
+        return {
+          ok: false,
+          reason:
+            "SDFT base model hash mismatch: expectedBaseModelSha256 is missing or not a valid 64-hex SHA-256.",
+          resolvedSha,
+        };
+      }
+      if (resolvedSha && resolvedSha !== explicitSha) {
+        return {
+          ok: false,
+          reason: `SDFT base model hash mismatch: supplied expectedBaseModelSha256 (${explicitSha.slice(0, 12)}) differs from base model file hash (${resolvedSha.slice(0, 12)}).`,
+          resolvedSha,
+        };
+      }
+      resolvedSha = explicitSha;
+    }
+
+    const options: VerifyNeuralEpochManifestOptions = {
+      ...(resolvedSha !== null ? { expectedBaseModelSha256: resolvedSha } : {}),
+      ...(hasId ? { expectedBaseModelId: query.expectedBaseModelId } : {}),
+      ...(hasFilename ? { expectedBaseModelFilename: query.expectedBaseModelFilename } : {}),
+    };
+    return { ok: true, options, resolvedSha };
+  }
+
+  /**
+   * Verifies the currently active epoch against the active base model's verified content SHA-256
+   * (and optional ID/filename), returning both the matched epoch and any explicit incompatibility reason.
+   */
+  async checkActiveEpochForBaseModel(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<ActiveEpochBaseModelCheck> {
+    const kp = await this.loadReadOnly();
+    const resolvedQuery = await this.resolveBaseModelQuery(query);
+    if (!kp || !this.state.activeEpochId) {
+      return {
+        epoch: null,
+        compatible: true,
+        incompatibleReason: null,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: null,
+      };
+    }
+    const found = this.state.epochs.find((e) => e.epochId === this.state.activeEpochId) ?? null;
+    if (!found) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason: `Active SDFT epoch "${this.state.activeEpochId}" not found in registry.`,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: this.state.activeEpochId,
+      };
+    }
+    if (!resolvedQuery.ok) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason: resolvedQuery.reason,
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: found.epochId,
+      };
+    }
+    const verdict = verifyNeuralEpochManifest(found, kp.publicKeyPem, resolvedQuery.options);
+    if (!verdict.valid) {
+      return {
+        epoch: null,
+        compatible: false,
+        incompatibleReason:
+          verdict.reason ?? "Active SDFT adapter is incompatible with the configured base model.",
+        activeBaseModelSha256: resolvedQuery.resolvedSha,
+        storedActiveEpochId: found.epochId,
+      };
+    }
+    return {
+      epoch: found,
+      compatible: true,
+      incompatibleReason: null,
+      activeBaseModelSha256: resolvedQuery.resolvedSha,
+      storedActiveEpochId: found.epochId,
+    };
+  }
+
+  /**
+   * Returns the active signed epoch ONLY when it cryptographically matches the active base model's
+   * verified SHA-256 (and optional ID/filename); fails closed to `null` on any mismatch.
+   */
+  async getActiveEpochForBaseModel(
+    query: ActiveEpochBaseModelQuery,
+  ): Promise<SignedNeuralEpochManifest | null> {
+    const check = await this.checkActiveEpochForBaseModel(query);
+    return check.epoch;
+  }
+
   /**
    * Records a candidate SDFT epoch, verifies genuine independent baseline-vs-candidate `--lora`
    * measurement (`liveEvaluation` with `measuredExternally === true` and matching cryptographic
@@ -635,7 +1800,11 @@ export class SdftEpochManager {
   async evaluateAndPromoteCandidate(input: {
     epochId: string;
     baseModelId: string;
-    baseModelSha256: string;
+    baseModelSha256?: string;
+    /** Optional local base GGUF path; when supplied, computes and verifies streaming content SHA-256. */
+    baseModelPath?: string;
+    /** Optional base model GGUF filename cryptographically signed into the manifest. */
+    baseModelFilename?: string;
     adapterPath: string;
     samples: readonly SdftExample[];
     baselineScores?: SdftCanaryScores;
@@ -647,6 +1816,8 @@ export class SdftEpochManager {
     ceWeight?: number;
     maxForgettingDropPt?: number;
     minHeldOutGainPt?: number;
+    /** Optional ephemeral scratch roots (in addition to `os.tmpdir()`) that promoted adapters must never point into. */
+    ephemeralDirs?: readonly string[];
   }): Promise<{
     promoted: boolean;
     gate: SdftPromotionGateResult;
@@ -664,8 +1835,67 @@ export class SdftEpochManager {
       input.samples.length > 0 && input.samples.every((s) => s.taintCleanVerified === true);
     const sampleIds = input.samples.map((s) => s.id);
 
+    const baseModelBindingFailures: string[] = [];
+    let effectiveBaseModelSha256 =
+      typeof input.baseModelSha256 === "string" ? input.baseModelSha256.trim().toLowerCase() : "";
+    let effectiveBaseModelFilename = input.baseModelFilename?.trim() || undefined;
+    if (input.baseModelPath?.trim()) {
+      const resolvedBasePath = resolve(input.baseModelPath.trim());
+      if (!effectiveBaseModelFilename) {
+        effectiveBaseModelFilename = basename(resolvedBasePath);
+      }
+      try {
+        const computedBaseSha = await computeVerifiedBaseModelSha256(resolvedBasePath);
+        if (effectiveBaseModelSha256 && effectiveBaseModelSha256 !== computedBaseSha) {
+          baseModelBindingFailures.push(
+            `supplied baseModelSha256 (${effectiveBaseModelSha256.slice(0, 12)}) does not match verified base model content hash (${computedBaseSha.slice(0, 12)})`,
+          );
+        }
+        effectiveBaseModelSha256 = computedBaseSha;
+      } catch (err) {
+        baseModelBindingFailures.push(
+          `failed to verify baseModelPath SHA-256: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (!effectiveBaseModelSha256 || !SHA256_HEX_RE.test(effectiveBaseModelSha256)) {
+      baseModelBindingFailures.push("missing or invalid 64-hex baseModelSha256");
+    }
+
     const resolvedAdapter = resolve(input.adapterPath);
-    const adapterSha256 = existsSync(resolvedAdapter) ? await hashAdapterFile(resolvedAdapter) : "";
+    let candidateBytes: Buffer | null = null;
+    let adapterReadFailure: string | null = null;
+    if (existsSync(resolvedAdapter)) {
+      try {
+        const st = await lstat(resolvedAdapter);
+        if (st.isSymbolicLink()) {
+          adapterReadFailure = "refused symlink candidate adapter file";
+        } else if (!st.isFile()) {
+          adapterReadFailure = "candidate adapterPath is not a regular file";
+        } else if (st.size <= 0) {
+          adapterReadFailure = "candidate adapter file is empty (0 bytes)";
+        } else {
+          const handle = await openNoFollow(resolvedAdapter, fsConstants.O_RDONLY);
+          try {
+            const fdStat = await handle.stat();
+            if (!fdStat.isFile() || fdStat.size <= 0) {
+              adapterReadFailure = "candidate adapter file is missing or empty";
+            } else {
+              candidateBytes = await handle.readFile();
+            }
+          } finally {
+            await handle.close().catch(() => undefined);
+          }
+        }
+      } catch (err) {
+        adapterReadFailure =
+          err instanceof Error ? err.message : "failed to read candidate adapter file";
+      }
+    }
+    const adapterSha256 =
+      candidateBytes && candidateBytes.length > 0
+        ? createHash("sha256").update(candidateBytes).digest("hex")
+        : "";
     const hasAdapter = adapterSha256.length === 64;
 
     const evalVerification = input.liveEvaluation
@@ -712,9 +1942,9 @@ export class SdftEpochManager {
       requireMeasuredEvaluation: true,
     });
 
-    const extraFailures: string[] = [];
+    const extraFailures: string[] = [...baseModelBindingFailures];
     if (!hasAdapter) {
-      extraFailures.push("adapter file missing on disk");
+      extraFailures.push(adapterReadFailure ?? "adapter file missing on disk");
     }
     if (!evalVerification.ok) {
       for (const reason of evalVerification.reasons) {
@@ -723,6 +1953,72 @@ export class SdftEpochManager {
         }
       }
     }
+
+    const ephemeralDirs = input.ephemeralDirs ?? [];
+    const candidateInTemp = isPathInsideTemporaryStorage(resolvedAdapter, ephemeralDirs);
+    let finalAdapterPath = resolvedAdapter;
+    let finalAdapterSha256 = adapterSha256;
+    let persistedManagedCopyPath: string | null = null;
+
+    const preliminarilyEligible =
+      baseGate.eligible && extraFailures.length === 0 && hasAdapter && taintCleanVerified && measuredExternally;
+
+    if (preliminarilyEligible && candidateBytes) {
+      if (this.managedAdaptersDir === null) {
+        if (candidateInTemp) {
+          extraFailures.push(
+            "candidate adapterPath resides in temporary storage (os.tmpdir()/scratch) and no permanent managed adaptersDir is configured",
+          );
+        }
+      } else {
+        const managedDir = this.managedAdaptersDir;
+        const managedInEphemeral = ephemeralDirs.some((d) => isPathWithinDir(managedDir, d));
+        const managedInTemp = isPathInsideTemporaryStorage(managedDir);
+        const managedUnderRootParent = isPathWithinDir(managedDir, dirname(this.rootDir));
+        if (managedInEphemeral || (managedInTemp && !managedUnderRootParent)) {
+          extraFailures.push(
+            `permanent managed adaptersDir "${managedDir}" cannot reside inside temporary/scratch storage`,
+          );
+        } else {
+          try {
+            const filename = sanitizeSdftEpochFilename(cleanEpochId);
+            const destPath = resolve(join(managedDir, filename));
+            if (!isPathWithinDir(destPath, managedDir)) {
+              throw new Error(`Refused managed adapter path outside "${managedDir}".`);
+            }
+            await mkdir(managedDir, { recursive: true, mode: 0o700 });
+            const dirStat = await lstat(managedDir);
+            if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+              throw new Error(`Refused non-directory or symlink managed adaptersDir "${managedDir}".`);
+            }
+            try {
+              const destStat = await lstat(destPath);
+              if (destStat.isSymbolicLink()) {
+                throw new Error(`Refused symlink destination adapter "${filename}".`);
+              }
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+            }
+            await writeFileDurably(destPath, candidateBytes, 0o600);
+            const persistedSha = await hashAdapterFile(destPath);
+            if (persistedSha !== adapterSha256) {
+              await rm(destPath, { force: true }).catch(() => undefined);
+              throw new Error(
+                "persisted managed adapter SHA-256 mismatch against evaluated candidate",
+              );
+            }
+            finalAdapterPath = destPath;
+            finalAdapterSha256 = persistedSha;
+            persistedManagedCopyPath = destPath;
+          } catch (err) {
+            extraFailures.push(
+              `failed to persist promoted adapter into permanent storage: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+    }
+
     const combinedFailed = [...baseGate.failedGates, ...extraFailures];
     const gate: SdftPromotionGateResult =
       extraFailures.length === 0
@@ -744,9 +2040,10 @@ export class SdftEpochManager {
       createdAtIso: this.now().toISOString(),
       mode: "sdft",
       baseModelId: input.baseModelId,
-      baseModelSha256: input.baseModelSha256,
-      adapterPath: resolvedAdapter,
-      adapterSha256,
+      baseModelSha256: effectiveBaseModelSha256,
+      ...(effectiveBaseModelFilename ? { baseModelFilename: effectiveBaseModelFilename } : {}),
+      adapterPath: finalAdapterPath,
+      adapterSha256: finalAdapterSha256,
       sampleCount: input.samples.length,
       sampleIds,
       taintCleanVerified,
@@ -772,11 +2069,22 @@ export class SdftEpochManager {
           keyFingerprintSha256: "",
           signatureBase64: "",
         };
+    const prevEpochsLen = this.state.epochs.length;
+    const prevActiveEpochId = this.state.activeEpochId;
     this.state.epochs.push(recorded);
     if (promoted) {
       this.state.activeEpochId = recorded.epochId;
     }
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (err) {
+      this.state.epochs.length = prevEpochsLen;
+      this.state.activeEpochId = prevActiveEpochId;
+      if (persistedManagedCopyPath) {
+        await rm(persistedManagedCopyPath, { force: true }).catch(() => undefined);
+      }
+      throw err;
+    }
     return {
       promoted,
       gate,
@@ -786,10 +2094,13 @@ export class SdftEpochManager {
 
   /**
    * 1-click atomic rollback to a previously signed epoch (or parent epoch when `targetEpochId` is omitted).
-   * Fails closed on rejected/tainted epochs and verifies both the Ed25519 manifest signature AND
-   * the on-disk adapter SHA-256 before switching.
+   * Fails closed on rejected/tainted epochs, verifies the Ed25519 manifest signature, verifies
+   * base-model SHA-256/ID compatibility when supplied, and verifies on-disk adapter SHA-256 before switching.
    */
-  async rollback(targetEpochId?: string | null): Promise<{
+  async rollback(
+    targetEpochId?: string | null,
+    options?: SdftRollbackOptions,
+  ): Promise<{
     ok: boolean;
     activeEpochId: string | null;
     reason: string;
@@ -826,7 +2137,30 @@ export class SdftEpochManager {
         reason: `Refused rollback: epoch "${desiredId}" is rejected or not SA-4 taint-clean.`,
       };
     }
-    if (!verifyNeuralEpochManifest(target, kp.publicKeyPem)) {
+    if (
+      options &&
+      (options.expectedBaseModelSha256 !== undefined ||
+        options.baseModelPath !== undefined ||
+        options.expectedBaseModelId !== undefined ||
+        options.expectedBaseModelFilename !== undefined)
+    ) {
+      const resolvedQuery = await this.resolveBaseModelQuery(options);
+      if (!resolvedQuery.ok) {
+        return {
+          ok: false,
+          activeEpochId: this.state.activeEpochId,
+          reason: `Refused rollback: ${resolvedQuery.reason}`,
+        };
+      }
+      const verdict = verifyNeuralEpochManifest(target, kp.publicKeyPem, resolvedQuery.options);
+      if (!verdict.valid) {
+        return {
+          ok: false,
+          activeEpochId: this.state.activeEpochId,
+          reason: `Refused rollback: ${verdict.reason ?? `base model compatibility or signature verification failed for epoch "${desiredId}".`}`,
+        };
+      }
+    } else if (!verifyNeuralEpochManifest(target, kp.publicKeyPem)) {
       return {
         ok: false,
         activeEpochId: this.state.activeEpochId,

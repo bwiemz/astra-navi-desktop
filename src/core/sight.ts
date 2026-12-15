@@ -52,6 +52,7 @@ import {
   MIB,
   type ResourceGovernor,
 } from "./resourceGovernor.ts";
+import { withoutSecrets } from "./secrets.ts";
 
 let transformersPromise: Promise<typeof TransformersModule> | null = null;
 
@@ -351,6 +352,16 @@ export interface SightOptions {
   resourceGovernor?: ResourceGovernor;
   /** Optional custom Florence-2 vision loader (primarily for deterministic offline tests). */
   visionLoader?: () => Promise<Vision>;
+  /** Optional custom co-working frame capture override returning PNG or RGBA bytes in RAM. */
+  captureCoWorkingFrame?: (signal?: AbortSignal) => Promise<{
+    png?: Buffer;
+    rgba?: Uint8Array;
+    width?: number;
+    height?: number;
+    app?: string;
+    title?: string;
+    isPrivate?: boolean;
+  } | null>;
 }
 
 /** What describing a picture came to. */
@@ -410,7 +421,80 @@ export function scaleHiDpiWindowCrop(
 export const DEFAULT_COWORK_INTERVAL_MS = 1500;
 export const MIN_COWORK_INTERVAL_MS = 250;
 export const MAX_COWORK_RING_FRAMES = 60;
+export const COWORK_CAPTURE_WIDTH = 320;
+export const COWORK_CAPTURE_HEIGHT = 180;
 const MAX_TELEMETRY_LATENCY_SAMPLES = 1000;
+
+/**
+ * Converts a captured PNG/encoded image buffer or raw RGBA frame into a RAM-only
+ * `320 x 180` grayscale luma `Uint8Array`, zeroing intermediate decode buffers in `finally`
+ * and optionally masking out pixels outside `permittedRegion` in memory.
+ */
+export async function convertFrameToCoWorkingLuma(
+  input: Buffer | { rgba: Uint8Array; width: number; height: number },
+  options: { width?: number; height?: number; permittedRegion?: VisualRect } = {},
+): Promise<Uint8Array> {
+  const targetW = Math.max(16, Math.trunc(options.width ?? COWORK_CAPTURE_WIDTH));
+  const targetH = Math.max(16, Math.trunc(options.height ?? COWORK_CAPTURE_HEIGHT));
+  const luma = new Uint8Array(targetW * targetH);
+
+  if (Buffer.isBuffer(input)) {
+    const sharp = await loadSharp();
+    let rawGrey: Buffer | null = null;
+    try {
+      rawGrey = await sharp(input, { limitInputPixels: 25_000_000 })
+        .resize(targetW, targetH, { fit: "fill" })
+        .greyscale()
+        .raw()
+        .toBuffer();
+      const copyLen = Math.min(luma.length, rawGrey.length);
+      for (let i = 0; i < copyLen; i += 1) {
+        luma[i] = rawGrey[i] ?? 0;
+      }
+    } finally {
+      rawGrey?.fill(0);
+    }
+  } else {
+    const srcW = Math.max(1, Math.trunc(input.width));
+    const srcH = Math.max(1, Math.trunc(input.height));
+    const rgba = input.rgba;
+    if (rgba.length >= srcW * srcH * 4) {
+      for (let ty = 0; ty < targetH; ty += 1) {
+        const sy = Math.min(srcH - 1, Math.floor(((ty + 0.5) * srcH) / targetH));
+        const srcRowOffset = sy * srcW * 4;
+        const dstRowOffset = ty * targetW;
+        for (let tx = 0; tx < targetW; tx += 1) {
+          const sx = Math.min(srcW - 1, Math.floor(((tx + 0.5) * srcW) / targetW));
+          const px = srcRowOffset + sx * 4;
+          const r = rgba[px] ?? 0;
+          const g = rgba[px + 1] ?? 0;
+          const b = rgba[px + 2] ?? 0;
+          luma[dstRowOffset + tx] = Math.max(0, Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b)));
+        }
+      }
+    }
+  }
+
+  if (options.permittedRegion) {
+    const allowed = resolveVisualRectToPixels(options.permittedRegion, targetW, targetH);
+    if (!allowed) {
+      luma.fill(0);
+    } else {
+      for (let y = 0; y < targetH; y += 1) {
+        const rowOffset = y * targetW;
+        if (y < allowed.y || y >= allowed.y + allowed.height) {
+          luma.fill(0, rowOffset, rowOffset + targetW);
+          continue;
+        }
+        if (allowed.x > 0) luma.fill(0, rowOffset, rowOffset + allowed.x);
+        const rightEnd = allowed.x + allowed.width;
+        if (rightEnd < targetW) luma.fill(0, rowOffset + rightEnd, rowOffset + targetW);
+      }
+    }
+  }
+
+  return luma;
+}
 const DEFAULT_OWN_APPS: readonly string[] = [
   "astra navi",
   "astra-navi",
@@ -489,7 +573,13 @@ export type CoWorkingSuppressionReason =
   | "protected_game_mode"
   | "excluded_overlay"
   | "outside_permitted_scope"
-  | "governor_denied";
+  | "governor_denied"
+  | "irrelevant_periodic_animation";
+
+export type CoWorkingSampleFrameResult =
+  | VideoFrameInput
+  | { frame: VideoFrameInput | null; unavailableReason?: string; ownedBuffer?: boolean }
+  | null;
 
 export type CoWorkingObservationKind =
   | "accessibility_read"
@@ -520,6 +610,10 @@ export interface CoWorkingTelemetrySnapshot {
   startedAtMs: number | null;
   elapsedMs: number;
   intervalMs: number;
+  frameSamplerConfigured: boolean;
+  timerRunning: boolean;
+  framesCaptured: number;
+  captureUnavailableReason: string | null;
   surfaceCaptureSuspendedForGame: boolean;
   framesEvaluated: number;
   visualChangesFlagged: number;
@@ -529,8 +623,10 @@ export interface CoWorkingTelemetrySnapshot {
   p95ReactionLatencyMs: number | null;
   capturesSuppressedByPrivacy: number;
   capturesSuppressedByGameMode: number;
+  capturesSuppressedByScope: number;
   lateResultsDiscarded: number;
   excludedOverlayHits: number;
+  periodicMotionSuppressed: number;
   a11yFollowUps: number;
   ocrFollowUps: number;
   /** Enforced invariant: co-working tiled detection NEVER issues automatic VLM calls. */
@@ -544,6 +640,10 @@ export interface CoWorkingSessionStatus {
   sessionId: string | null;
   startedAtMs: number | null;
   intervalMs: number;
+  frameSamplerConfigured: boolean;
+  timerRunning: boolean;
+  framesCaptured: number;
+  captureUnavailableReason: string | null;
   scope: CoWorkingPermittedScope;
   surfaceCaptureSuspendedForGame: boolean;
   bufferedFrames: number;
@@ -590,7 +690,7 @@ export interface CoWorkingSessionStartOptions {
   /** Max RAM-only frames held in the rolling ring buffer (default `6`, min `2`). */
   maxFrames?: number;
   /** Optional periodic frame sampler. When omitted, frames are driven via `evaluateFrame()` / `sampleOnce()`. */
-  sampleFrame?: (signal: AbortSignal) => Promise<VideoFrameInput | null>;
+  sampleFrame?: (signal: AbortSignal) => Promise<CoWorkingSampleFrameResult>;
   /** Preferred event-first follow-up: fresh OS/app accessibility read when tiled change fires. */
   readAccessibility?: (
     ctx: CoWorkingAccessibilityReadContext,
@@ -605,15 +705,25 @@ function normalizeAppToken(name: string): string {
   return name.trim().toLowerCase().replace(/\.exe$/i, "");
 }
 
+function collapseAppSeparators(token: string): string {
+  return token.replace(/[\s_-]+/g, "");
+}
+
 function appMatchesName(candidate: string, allowed: string): boolean {
   const c = normalizeAppToken(candidate);
   const a = normalizeAppToken(allowed);
   if (!c || !a) return false;
   if (c === a) return true;
-  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor").
+  const cCollapsed = collapseAppSeparators(c);
+  const aCollapsed = collapseAppSeparators(a);
+  if (cCollapsed && cCollapsed === aCollapsed) return true;
+  // Match reverse-DNS desktop IDs (e.g. "com.epicgames.unrealeditor" vs "unrealeditor" / "Unreal Editor").
   const cTail = c.split(".").at(-1) ?? c;
   const aTail = a.split(".").at(-1) ?? a;
-  return cTail === aTail;
+  if (cTail === aTail) return true;
+  const cTailCollapsed = collapseAppSeparators(cTail);
+  const aTailCollapsed = collapseAppSeparators(aTail);
+  return Boolean(cTailCollapsed && cTailCollapsed === aTailCollapsed);
 }
 
 export function computeLatencyPercentile(
@@ -684,7 +794,8 @@ export class CoWorkingSessionController {
   private intervalMs = DEFAULT_COWORK_INTERVAL_MS;
   private scope: CoWorkingPermittedScope = {};
   private videoBuffer: VideoBufferWatch | null = null;
-  private sampleFrameFn: ((signal: AbortSignal) => Promise<VideoFrameInput | null>) | null = null;
+  private sampleFrameFn: ((signal: AbortSignal) => Promise<CoWorkingSampleFrameResult>) | null =
+    null;
   private readAccessibilityFn:
     | ((ctx: CoWorkingAccessibilityReadContext) => Promise<CoWorkingAccessibilityReadResult | null>)
     | null = null;
@@ -699,18 +810,24 @@ export class CoWorkingSessionController {
 
   // Live telemetry counters
   private surfaceCaptureSuspendedForGame = false;
+  private framesCaptured = 0;
+  private captureUnavailableReason: string | null = null;
   private framesEvaluated = 0;
   private visualChangesFlagged = 0;
   private observationsEmitted = 0;
   private reactionLatencyMsSamples: number[] = [];
   private capturesSuppressedByPrivacy = 0;
   private capturesSuppressedByGameMode = 0;
+  private capturesSuppressedByScope = 0;
   private lateResultsDiscarded = 0;
   private excludedOverlayHits = 0;
+  private periodicMotionSuppressed = 0;
   private a11yFollowUps = 0;
   private ocrFollowUps = 0;
   private externalEventsProcessed = 0;
   private governorDenials = 0;
+  private lastEmittedTextNormalized = "";
+  private lastEmittedControlsSig = "";
 
   constructor(options: CoWorkingControllerOptions = {}) {
     this.resourceGovernor = options.resourceGovernor;
@@ -783,6 +900,26 @@ export class CoWorkingSessionController {
     return own.some((name) => appMatchesName(app, name));
   }
 
+  private hasExplicitWindowScope(): boolean {
+    return (
+      (this.scope.apps !== undefined && this.scope.apps.length > 0) ||
+      (this.scope.titleIncludes !== undefined && this.scope.titleIncludes.length > 0)
+    );
+  }
+
+  private hasKnownWindowIdentityForScope(
+    meta: CoWorkingWindowMeta | null,
+  ): meta is CoWorkingWindowMeta {
+    if (!meta) return false;
+    if (this.scope.apps && this.scope.apps.length > 0 && !meta.app.trim()) {
+      return false;
+    }
+    if (this.scope.titleIncludes && this.scope.titleIncludes.length > 0 && !meta.title.trim()) {
+      return false;
+    }
+    return true;
+  }
+
   private isWindowInPermittedScope(meta: CoWorkingWindowMeta): boolean {
     const allowedApps = this.scope.apps;
     if (allowedApps && allowedApps.length > 0) {
@@ -803,18 +940,24 @@ export class CoWorkingSessionController {
   private resetTelemetry(): void {
     this.lastElapsedMs = 0;
     this.surfaceCaptureSuspendedForGame = this.isProtectedGame();
+    this.framesCaptured = 0;
+    this.captureUnavailableReason = null;
     this.framesEvaluated = 0;
     this.visualChangesFlagged = 0;
     this.observationsEmitted = 0;
     this.reactionLatencyMsSamples = [];
     this.capturesSuppressedByPrivacy = 0;
     this.capturesSuppressedByGameMode = 0;
+    this.capturesSuppressedByScope = 0;
     this.lateResultsDiscarded = 0;
     this.excludedOverlayHits = 0;
+    this.periodicMotionSuppressed = 0;
     this.a11yFollowUps = 0;
     this.ocrFollowUps = 0;
     this.externalEventsProcessed = 0;
     this.governorDenials = 0;
+    this.lastEmittedTextNormalized = "";
+    this.lastEmittedControlsSig = "";
   }
 
   private recordReactionLatency(latencyMs: number): void {
@@ -940,6 +1083,8 @@ export class CoWorkingSessionController {
     this.readAccessibilityFn = null;
     this.readCroppedOcrFn = null;
     this.sessionOnObservationCb = null;
+    this.lastEmittedTextNormalized = "";
+    this.lastEmittedControlsSig = "";
     const snap = this.getTelemetry();
     this.videoBuffer = null;
     this.sessionId = null;
@@ -988,6 +1133,10 @@ export class CoWorkingSessionController {
       sessionId: this.sessionId,
       startedAtMs: this.startedAtMs,
       intervalMs: this.intervalMs,
+      frameSamplerConfigured: this.sampleFrameFn !== null,
+      timerRunning: this.active && this.timer !== null,
+      framesCaptured: this.framesCaptured,
+      captureUnavailableReason: this.captureUnavailableReason,
       scope: {
         ...(this.scope.apps ? { apps: [...this.scope.apps] } : {}),
         ...(this.scope.titleIncludes ? { titleIncludes: [...this.scope.titleIncludes] } : {}),
@@ -1016,6 +1165,10 @@ export class CoWorkingSessionController {
       startedAtMs: this.startedAtMs,
       elapsedMs,
       intervalMs: this.intervalMs,
+      frameSamplerConfigured: this.sampleFrameFn !== null,
+      timerRunning: this.active && this.timer !== null,
+      framesCaptured: this.framesCaptured,
+      captureUnavailableReason: this.captureUnavailableReason,
       surfaceCaptureSuspendedForGame: this.surfaceCaptureSuspendedForGame || this.isProtectedGame(),
       framesEvaluated: this.framesEvaluated,
       visualChangesFlagged: this.visualChangesFlagged,
@@ -1025,8 +1178,10 @@ export class CoWorkingSessionController {
       p95ReactionLatencyMs: computeLatencyPercentile(this.reactionLatencyMsSamples, 95),
       capturesSuppressedByPrivacy: this.capturesSuppressedByPrivacy,
       capturesSuppressedByGameMode: this.capturesSuppressedByGameMode,
+      capturesSuppressedByScope: this.capturesSuppressedByScope,
       lateResultsDiscarded: this.lateResultsDiscarded,
       excludedOverlayHits: this.excludedOverlayHits,
+      periodicMotionSuppressed: this.periodicMotionSuppressed,
       a11yFollowUps: this.a11yFollowUps,
       ocrFollowUps: this.ocrFollowUps,
       vlmCallsIssued: 0,
@@ -1058,8 +1213,9 @@ export class CoWorkingSessionController {
     const abort = new AbortController();
     this.activeAborts.add(abort);
     try {
-      // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, and active window privacy BEFORE sampling.
-      const preGate = await this.checkGate(null);
+      // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, privacy, and strict
+      // application-scoped foreground identity BEFORE sampling (fail closed on unknown app!).
+      const preGate = await this.checkGate(null, false, true);
       if (!this.isGenerationLive(gen, abort.signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1085,24 +1241,46 @@ export class CoWorkingSessionController {
         return { captured: false, changed: false, suppressed: false, emitted: false };
       }
 
-      const frame = await this.sampleFrameFn(abort.signal);
+      const sampled = await this.sampleFrameFn(abort.signal);
+      let frame: VideoFrameInput | null = null;
+      let ownedBuffer = false;
+      if (sampled && "frame" in sampled) {
+        frame = sampled.frame;
+        ownedBuffer = sampled.ownedBuffer === true;
+        if (!frame && sampled.unavailableReason) {
+          this.captureUnavailableReason = withoutSecrets(sampled.unavailableReason).slice(0, 240);
+        }
+      } else {
+        frame = sampled;
+      }
       if (!frame) {
         return { captured: false, changed: false, suppressed: false, emitted: false };
       }
-      if (!this.isGenerationLive(gen, abort.signal)) {
-        this.clearRamBuffers();
-        this.lateResultsDiscarded += 1;
-        return {
-          captured: true,
-          changed: false,
-          suppressed: true,
-          suppressionReason: "session_superseded",
-          discardedMidFlight: true,
-          emitted: false,
-        };
+      this.captureUnavailableReason = null;
+      try {
+        if (!this.isGenerationLive(gen, abort.signal)) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+          return {
+            captured: true,
+            changed: false,
+            suppressed: true,
+            suppressionReason: "session_superseded",
+            discardedMidFlight: true,
+            emitted: false,
+          };
+        }
+        return await this.evaluateFrameInternal(frame, gen, abort.signal, true);
+      } finally {
+        if (ownedBuffer) {
+          frame.luma.fill(0);
+        }
       }
-      return await this.evaluateFrameInternal(frame, gen, abort.signal);
-    } catch {
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.trim()) {
+        this.captureUnavailableReason = withoutSecrets(msg).slice(0, 240);
+      }
       return { captured: false, changed: false, suppressed: false, emitted: false };
     } finally {
       this.activeAborts.delete(abort);
@@ -1201,6 +1379,7 @@ export class CoWorkingSessionController {
   private async checkGate(
     frameMeta: CoWorkingWindowMeta | null,
     isPostAsync = false,
+    requireAuthoritativeScopeMeta = false,
   ): Promise<{ allowed: true } | { allowed: false; reason: CoWorkingSuppressionReason }> {
     if (this.isHandsOff()) {
       this.clearRamBuffers();
@@ -1230,32 +1409,53 @@ export class CoWorkingSessionController {
       return { allowed: false, reason: "private_window" };
     }
 
-    if (this.getActiveWindowMetaCb) {
-      const liveMeta = await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null);
-      if (liveMeta) {
-        if (this.isProtectedGame(liveMeta.app)) {
-          this.surfaceCaptureSuspendedForGame = true;
-          this.clearRamBuffers();
-          this.capturesSuppressedByGameMode += 1;
-          if (isPostAsync) this.lateResultsDiscarded += 1;
-          return { allowed: false, reason: "protected_game_mode" };
-        }
-        if (this.isWindowPrivate(liveMeta)) {
-          this.clearRamBuffers();
-          this.capturesSuppressedByPrivacy += 1;
-          if (isPostAsync) this.lateResultsDiscarded += 1;
-          return { allowed: false, reason: "private_window" };
-        }
-        if (!isPostAsync && !frameMeta) {
-          if (this.isOwnApp(liveMeta.app)) {
-            this.excludedOverlayHits += 1;
-            return { allowed: false, reason: "excluded_overlay" };
-          }
-          if (!this.isWindowInPermittedScope(liveMeta)) {
-            return { allowed: false, reason: "outside_permitted_scope" };
-          }
-        }
+    const explicitScope = this.hasExplicitWindowScope();
+    const liveMeta = this.getActiveWindowMetaCb
+      ? await Promise.resolve(this.getActiveWindowMetaCb()).catch(() => null)
+      : null;
+
+    if (liveMeta) {
+      if (this.isProtectedGame(liveMeta.app)) {
+        this.surfaceCaptureSuspendedForGame = true;
+        this.clearRamBuffers();
+        this.capturesSuppressedByGameMode += 1;
+        if (isPostAsync) this.lateResultsDiscarded += 1;
+        return { allowed: false, reason: "protected_game_mode" };
       }
+      if (this.isWindowPrivate(liveMeta)) {
+        this.clearRamBuffers();
+        this.capturesSuppressedByPrivacy += 1;
+        if (isPostAsync) this.lateResultsDiscarded += 1;
+        return { allowed: false, reason: "private_window" };
+      }
+      if (this.isOwnApp(liveMeta.app) && ((!isPostAsync && !frameMeta) || requireAuthoritativeScopeMeta)) {
+        this.excludedOverlayHits += 1;
+        if (isPostAsync) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+        }
+        return { allowed: false, reason: "excluded_overlay" };
+      }
+      if (
+        explicitScope &&
+        (!this.hasKnownWindowIdentityForScope(liveMeta) || !this.isWindowInPermittedScope(liveMeta))
+      ) {
+        if (isPostAsync || (frameMeta !== null && requireAuthoritativeScopeMeta)) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+        }
+        this.capturesSuppressedByScope += 1;
+        return { allowed: false, reason: "outside_permitted_scope" };
+      }
+    } else if (explicitScope && (!frameMeta || requireAuthoritativeScopeMeta)) {
+      // Fail closed when app/title capture scope is restricted and live foreground app identity
+      // is unknown — zero frames captured, zero buffers allocated!
+      if (isPostAsync || frameMeta !== null) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+      }
+      this.capturesSuppressedByScope += 1;
+      return { allowed: false, reason: "outside_permitted_scope" };
     }
 
     return { allowed: true };
@@ -1265,6 +1465,7 @@ export class CoWorkingSessionController {
     frame: VideoFrameInput,
     gen: number,
     signal: AbortSignal,
+    fromSampler = false,
   ): Promise<CoWorkingSampleOutcome> {
     if (!this.active || !this.videoBuffer || !this.sessionId || gen !== this.sessionGeneration) {
       return {
@@ -1283,8 +1484,9 @@ export class CoWorkingSessionController {
       ...(frame.isPrivate !== undefined ? { isPrivate: frame.isPrivate } : {}),
     };
 
-    // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, and protected games.
-    const atCaptureGate = await this.checkGate(frameMeta, false);
+    // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, protected games,
+    // and mid-capture foreground app switches outside permitted scope BEFORE buffering!
+    const atCaptureGate = await this.checkGate(frameMeta, false, fromSampler);
     if (!this.isGenerationLive(gen, signal)) {
       this.clearRamBuffers();
       this.lateResultsDiscarded += 1;
@@ -1299,10 +1501,13 @@ export class CoWorkingSessionController {
     }
     if (!atCaptureGate.allowed) {
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: atCaptureGate.reason,
+        ...(fromSampler && atCaptureGate.reason === "outside_permitted_scope"
+          ? { discardedMidFlight: true }
+          : {}),
         emitted: false,
       };
     }
@@ -1311,7 +1516,7 @@ export class CoWorkingSessionController {
     if (this.isOwnApp(frame.app)) {
       this.excludedOverlayHits += 1;
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: "excluded_overlay",
@@ -1321,8 +1526,9 @@ export class CoWorkingSessionController {
 
     // Ignore frames outside the explicitly permitted app/title scope.
     if (!this.isWindowInPermittedScope(frameMeta)) {
+      this.capturesSuppressedByScope += 1;
       return {
-        captured: true,
+        captured: !fromSampler,
         changed: false,
         suppressed: true,
         suppressionReason: "outside_permitted_scope",
@@ -1342,6 +1548,9 @@ export class CoWorkingSessionController {
       };
     }
     this.framesEvaluated += 1;
+    if (fromSampler) {
+      this.framesCaptured += 1;
+    }
     const pushed = buffer.pushFrame(frame);
     if (pushed.droppedPrivate) {
       this.capturesSuppressedByPrivacy += 1;
@@ -1413,7 +1622,7 @@ export class CoWorkingSessionController {
             ...(tiled ? { tiled } : {}),
           };
         }
-        const postA11yGate = await this.checkGate(frameMeta, true);
+        const postA11yGate = await this.checkGate(frameMeta, true, fromSampler);
         if (!this.isGenerationLive(gen, signal)) {
           this.clearRamBuffers();
           this.lateResultsDiscarded += 1;
@@ -1498,7 +1707,7 @@ export class CoWorkingSessionController {
           ...(tiled ? { tiled } : {}),
         };
       }
-      const postOcrGate = await this.checkGate(frameMeta, true);
+      const postOcrGate = await this.checkGate(frameMeta, true, fromSampler);
       if (!this.isGenerationLive(gen, signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1529,7 +1738,7 @@ export class CoWorkingSessionController {
       extractedText = ocrResult?.text ?? "";
     } else if (followUpKind === "tiled_signal") {
       // Final pre-emission check even when no async follow-up was invoked.
-      const finalGate = await this.checkGate(frameMeta, true);
+      const finalGate = await this.checkGate(frameMeta, true, fromSampler);
       if (!this.isGenerationLive(gen, signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
@@ -1569,6 +1778,39 @@ export class CoWorkingSessionController {
         emitted: false,
         ...(tiled ? { tiled } : {}),
       };
+    }
+
+    // Contextual irrelevant-motion filter: suppress repetitive high-frequency motion in the
+    // exact same tile region across consecutive ticks when A11y/OCR confirms no new
+    // notification/status text or control change appeared.
+    const normalizedExtracted = extractedText.replace(/\s+/g, " ").trim().toLowerCase();
+    const controlsSig = extractedControls
+      ? extractedControls
+          .map((ctrl) => `${ctrl.kind}:${ctrl.name}:${ctrl.value ?? ""}`)
+          .join("|")
+          .toLowerCase()
+      : "";
+    if (tiled?.periodicAnimationSuspected === true) {
+      const hasNewText =
+        normalizedExtracted.length > 0 && normalizedExtracted !== this.lastEmittedTextNormalized;
+      const hasNewControls = controlsSig.length > 0 && controlsSig !== this.lastEmittedControlsSig;
+      if (!hasNewText && !hasNewControls) {
+        this.periodicMotionSuppressed += 1;
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: "irrelevant_periodic_animation",
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
+    }
+    if (normalizedExtracted.length > 0) {
+      this.lastEmittedTextNormalized = normalizedExtracted;
+    }
+    if (controlsSig.length > 0) {
+      this.lastEmittedControlsSig = controlsSig;
     }
 
     const latch = this.onVisualCaptureCb
@@ -1633,6 +1875,7 @@ export class Sight {
   private readonly onModelNeeded?: (keys: readonly HelperModelKey[]) => void;
   private readonly resourceGovernor?: ResourceGovernor;
   private readonly customVisionLoader?: () => Promise<Vision>;
+  private readonly customCoWorkingCapture?: SightOptions["captureCoWorkingFrame"];
   private coWorkingController: CoWorkingSessionController | null = null;
   private visualTaint: VisualTaintState = {
     tainted: false,
@@ -1664,6 +1907,7 @@ export class Sight {
     this.onModelNeeded = options?.onModelNeeded;
     this.resourceGovernor = options?.resourceGovernor;
     this.customVisionLoader = options?.visionLoader;
+    this.customCoWorkingCapture = options?.captureCoWorkingFrame;
     this.ocr = new FastOcr({
       cacheDir,
       gpuBusy: options?.gpuBusy,
@@ -1687,14 +1931,34 @@ export class Sight {
   }
 
   /**
+   * Queries the authoritative live OS window manager for the currently active foreground window.
+   * Never falls back to pinned conversational targets (`SharedAttention` / `SpatialBinding`).
+   * Returns `null` when no live foreground window can be verified.
+   */
+  async getAuthoritativeForegroundWindowMeta(): Promise<CoWorkingWindowMeta | null> {
+    if (!this.adapter) return null;
+    const layout = await this.adapter.windowManager.layout().catch(() => null);
+    const active = layout?.windows.find((win) => win.active && !win.minimized);
+    if (!active) return null;
+    return { app: active.app, title: active.title };
+  }
+
+  /**
    * Creates an explicit foreground `CoWorkingSessionController` bound to this `Sight` instance's
-   * `ResourceGovernor`, `gpuBusy` game-mode predicate, and visual taint latch.
+   * `ResourceGovernor`, `gpuBusy` game-mode predicate, authoritative OS foreground window probe,
+   * and visual taint latch.
    */
   createCoWorkingSession(
     options: CoWorkingControllerOptions = {},
   ): CoWorkingSessionController {
+    const defaultGetActiveWindowMeta = this.adapter
+      ? () => this.getAuthoritativeForegroundWindowMeta()
+      : undefined;
     return new CoWorkingSessionController({
       ...options,
+      ...(!options.getActiveWindowMeta && defaultGetActiveWindowMeta
+        ? { getActiveWindowMeta: defaultGetActiveWindowMeta }
+        : {}),
       resourceGovernor: options.resourceGovernor ?? this.resourceGovernor,
       isProtectedGameActive: () =>
         this.isGpuBusy() || options.isProtectedGameActive?.() === true,
@@ -1741,6 +2005,10 @@ export class Sight {
         sessionId: null,
         startedAtMs: null,
         intervalMs: DEFAULT_COWORK_INTERVAL_MS,
+        frameSamplerConfigured: false,
+        timerRunning: false,
+        framesCaptured: 0,
+        captureUnavailableReason: null,
         scope: {},
         surfaceCaptureSuspendedForGame: this.isGpuBusy(),
         bufferedFrames: 0,
@@ -1758,6 +2026,10 @@ export class Sight {
         startedAtMs: null,
         elapsedMs: 0,
         intervalMs: DEFAULT_COWORK_INTERVAL_MS,
+        frameSamplerConfigured: false,
+        timerRunning: false,
+        framesCaptured: 0,
+        captureUnavailableReason: null,
         surfaceCaptureSuspendedForGame: this.isGpuBusy(),
         framesEvaluated: 0,
         visualChangesFlagged: 0,
@@ -1767,8 +2039,10 @@ export class Sight {
         p95ReactionLatencyMs: null,
         capturesSuppressedByPrivacy: 0,
         capturesSuppressedByGameMode: 0,
+        capturesSuppressedByScope: 0,
         lateResultsDiscarded: 0,
         excludedOverlayHits: 0,
+        periodicMotionSuppressed: 0,
         a11yFollowUps: 0,
         ocrFollowUps: 0,
         vlmCallsIssued: 0,
@@ -1777,6 +2051,177 @@ export class Sight {
       };
     }
     return this.coWorkingController.getTelemetry();
+  }
+
+  /**
+   * Captures one production screen frame through `Sight`'s platform capture path and converts it
+   * into a RAM-only `320 x 180` grayscale luma `Uint8Array`, zeroing intermediate PNG/RGBA buffers
+   * and deleting any transient capture file unconditionally in `finally`.
+   */
+  async captureCoWorkingLumaFrame(options: {
+    width?: number;
+    height?: number;
+    signal?: AbortSignal;
+    windowMeta?: CoWorkingWindowMeta | null;
+    permittedRegion?: VisualRect;
+  } = {}): Promise<{ frame: VideoFrameInput | null; unavailableReason?: string; ownedBuffer?: boolean }> {
+    if (options.signal?.aborted) return { frame: null };
+    const targetW = Math.max(16, Math.trunc(options.width ?? COWORK_CAPTURE_WIDTH));
+    const targetH = Math.max(16, Math.trunc(options.height ?? COWORK_CAPTURE_HEIGHT));
+
+    const resolveMeta = async (
+      fallback?: { app?: string; title?: string; isPrivate?: boolean },
+    ): Promise<CoWorkingWindowMeta> => {
+      // Authoritative live OS foreground window ALWAYS takes precedence over caller-supplied
+      // or pinned metadata so a pinned SharedAttention target can never spoof foreground app identity.
+      if (this.adapter) {
+        const live = await this.getAuthoritativeForegroundWindowMeta();
+        if (live) {
+          return {
+            ...live,
+            ...(options.windowMeta?.isPrivate || fallback?.isPrivate ? { isPrivate: true } : {}),
+          };
+        }
+        return { app: "", title: "" };
+      }
+      if (options.windowMeta && (options.windowMeta.app || options.windowMeta.title)) {
+        return options.windowMeta;
+      }
+      if (fallback && (fallback.app || fallback.title || fallback.isPrivate)) {
+        return {
+          app: fallback.app ?? "",
+          title: fallback.title ?? "",
+          ...(fallback.isPrivate ? { isPrivate: true } : {}),
+        };
+      }
+      return { app: "", title: "" };
+    };
+
+    if (this.customCoWorkingCapture) {
+      let captured: Awaited<ReturnType<NonNullable<SightOptions["captureCoWorkingFrame"]>>>;
+      try {
+        captured = await this.customCoWorkingCapture(options.signal);
+      } catch (error: unknown) {
+        return {
+          frame: null,
+          unavailableReason: withoutSecrets(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+      }
+      if (!captured) {
+        return { frame: null, unavailableReason: "Capture source returned no frame." };
+      }
+      try {
+        const luma = captured.png
+          ? await convertFrameToCoWorkingLuma(captured.png, {
+              width: targetW,
+              height: targetH,
+              permittedRegion: options.permittedRegion,
+            })
+          : captured.rgba && captured.width && captured.height
+            ? await convertFrameToCoWorkingLuma(
+                { rgba: captured.rgba, width: captured.width, height: captured.height },
+                {
+                  width: targetW,
+                  height: targetH,
+                  permittedRegion: options.permittedRegion,
+                },
+              )
+            : null;
+        if (!luma) {
+          return { frame: null, unavailableReason: "Capture frame missing PNG or RGBA payload." };
+        }
+        const meta = await resolveMeta(captured);
+        return {
+          frame: {
+            atMs: Date.now(),
+            width: targetW,
+            height: targetH,
+            luma,
+            app: meta.app,
+            title: meta.title,
+            ...(meta.isPrivate ? { isPrivate: true } : {}),
+          },
+          ownedBuffer: true,
+        };
+      } finally {
+        captured.png?.fill(0);
+        captured.rgba?.fill(0);
+      }
+    }
+
+    if (
+      !this.adapter &&
+      process.platform === "linux" &&
+      !process.env["DISPLAY"] &&
+      !process.env["WAYLAND_DISPLAY"]
+    ) {
+      return {
+        frame: null,
+        unavailableReason:
+          "Headless display environment: neither DISPLAY nor WAYLAND_DISPLAY is available for screen capture.",
+      };
+    }
+
+    await mkdir(this.workDir, { recursive: true, mode: 0o700 });
+    const file = join(this.workDir, `cowork-${randomBytes(6).toString("hex")}.png`);
+    let rawPng: Buffer | null = null;
+    try {
+      await this.captureWholeScreen(file, options.signal);
+      rawPng = await readFile(file);
+      await rm(file, { force: true }).catch(() => undefined);
+      const luma = await convertFrameToCoWorkingLuma(rawPng, {
+        width: targetW,
+        height: targetH,
+        permittedRegion: options.permittedRegion,
+      });
+      const meta = await resolveMeta();
+      return {
+        frame: {
+          atMs: Date.now(),
+          width: targetW,
+          height: targetH,
+          luma,
+          app: meta.app,
+          title: meta.title,
+          ...(meta.isPrivate ? { isPrivate: true } : {}),
+        },
+        ownedBuffer: true,
+      };
+    } catch (error: unknown) {
+      return {
+        frame: null,
+        unavailableReason: withoutSecrets(error instanceof Error ? error.message : String(error)),
+      };
+    } finally {
+      rawPng?.fill(0);
+      await rm(file, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Builds a production periodic `sampleFrame` callback wired into `CoWorkingSessionController`
+   * so `sight.cowork.start` runs a real non-overlapping screen capture loop.
+   */
+  createProductionCoWorkingFrameSampler(options: {
+    getWindowMeta?: () => Promise<CoWorkingWindowMeta | null> | CoWorkingWindowMeta | null;
+    getPermittedRegion?: () => VisualRect | undefined;
+    width?: number;
+    height?: number;
+  } = {}): (signal: AbortSignal) => Promise<CoWorkingSampleFrameResult> {
+    return async (signal: AbortSignal): Promise<CoWorkingSampleFrameResult> => {
+      const windowMeta = options.getWindowMeta
+        ? await Promise.resolve(options.getWindowMeta()).catch(() => null)
+        : null;
+      return this.captureCoWorkingLumaFrame({
+        width: options.width ?? COWORK_CAPTURE_WIDTH,
+        height: options.height ?? COWORK_CAPTURE_HEIGHT,
+        signal,
+        windowMeta,
+        permittedRegion: options.getPermittedRegion?.(),
+      });
+    };
   }
 
   /**

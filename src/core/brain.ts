@@ -478,6 +478,8 @@ interface QueuedMessage {
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
   lookup?: boolean;
+  /** A second attempt at something she said she had kept for him, with no `remember` behind it. */
+  keep?: boolean;
   /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */
   emptyRetry?: boolean;
   /** True when the original empty user turn already succeeded with a tool call. */
@@ -3427,6 +3429,15 @@ export class Brain {
                     asked: false,
                     ms: Math.max(0, Date.now() - callBegan),
                   });
+                  if (!failedPrefix) {
+                    this.toolsDone += 1;
+                    if (
+                      ACTION_TOOLS.has(toolName) ||
+                      (toolName.startsWith("mcp:") && !deps.mcp?.isReadOnlyTool(toolName))
+                    ) {
+                      this.actionsRun += 1;
+                    }
+                  }
                 }
                 if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
                   this.turnEphemeralToolOutputs.push({
@@ -3820,12 +3831,22 @@ export class Brain {
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
+      // Its replacement line is in the language she is set to speak.
+      const preFlushVerifier = new CpuSpanVerifier({
+        ...(deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : {}),
+        language: deps.config.value.language,
+      });
       // P0-1 & P0-2: In Strict Verified Mode and on follow-through correction turns, buffer ALL
       // visible tokens and moods until post-generation conformal verification (+ KLE / probe) AND
-      // OutcomeLedger / CpuSpanVerifier complete so abstained/rejected text NEVER reaches UI or
-      // TTS (including 0-tool follow-through retry turns and multi-step auto-continuations).
+      // OutcomeLedger / CpuSpanVerifier complete. On ordinary-mode 0-tool turns, arm sentence-level
+      // pre-emission verification so clean banter streams at each sentence boundary while ANY
+      // unverified completion claim escalates into full hold with ZERO leaked UI/TTS tokens.
       if (!isNonCorrectionEvent && (strictCfg.enabled || message.correction === true)) {
         this.moodStream.beginVerificationHold();
+      } else if (!isNonCorrectionEvent) {
+        this.moodStream.beginSentenceVerificationGate(
+          (sentence) => preFlushVerifier.verifySync(sentence, []).verified,
+        );
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
       const stepTelemetries: ManagedLlamaStepTelemetry[] = [];
@@ -3895,7 +3916,7 @@ export class Brain {
         onTextChunk: (chunk) => {
           waiting.end();
           receivedTextChunk = true;
-          if (!this.moodStream.isHoldingForVerification()) {
+          if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
             this.openReply();
           } else if (!this.replyOpen) {
             // What `openReply` does first, for text held after a tool call (#183): a reply not
@@ -3922,9 +3943,6 @@ export class Brain {
           receipts: turnReceipts,
         });
       }
-      const preFlushVerifier = new CpuSpanVerifier(
-        deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : undefined,
-      );
       let preFlushCaution: string | null = null;
       let zeroToolSpanCaution: string | null = null;
       let preFlushGuarded = false;
@@ -3934,118 +3952,129 @@ export class Brain {
       let rawFullReplyForFollowThrough = "";
 
       if (signal.aborted) {
-        if (this.moodStream.isHoldingForVerification()) {
+        if (this.moodStream.isHoldingForVerification() || this.moodStream.isSentenceGateArmed()) {
           this.moodStream.discardHold();
         }
-      } else if (this.moodStream.isHoldingForVerification()) {
-        const held = this.moodStream.drainHeld();
-        const hadPreToolText = this.replyHasText;
-        rawFullReplyForFollowThrough = this.replyText + held.text;
-        let candidateText = held.text;
+      } else {
+        if (this.moodStream.isSentenceGateArmed()) {
+          this.moodStream.finalizeSentenceGate();
+        }
+        if (this.moodStream.isHoldingForVerification()) {
+          const held = this.moodStream.drainHeld();
+          const hadPreToolText = this.replyHasText;
+          rawFullReplyForFollowThrough = this.replyText + held.text;
+          let candidateText = held.text;
 
-        if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
-          const evidenceForAsync = deps.onnxSpanVerifier
-            ? this.buildTurnEvidenceText(effectiveMessageText)
-            : undefined;
-          if (this.tracedCalls.length > 0) {
-            const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
-            const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
-            if (outcomeGuard.guarded) {
-              candidateText = outcomeGuard.replyText;
-              preFlushGuarded = true;
-              verifiedMutated = true;
-              if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
-            }
-            const spanCheck = deps.onnxSpanVerifier
-              ? await preFlushVerifier.verifyAsync(candidateText, turnReceipts, evidenceForAsync)
-              : preFlushVerifier.verifySync(candidateText, turnReceipts);
-            if (!spanCheck.verified) {
-              preFlushGuarded = true;
-              unmatchedCompletionClaim = true;
-              verifiedMutated = true;
-              if (spanCheck.guardedReply) {
-                candidateText =
-                  hadPreToolText && !spanCheck.guardedReply.startsWith("\n")
-                    ? `\n\n${spanCheck.guardedReply}`
-                    : spanCheck.guardedReply;
+          if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
+            const evidenceForAsync = deps.onnxSpanVerifier
+              ? this.buildTurnEvidenceText(effectiveMessageText)
+              : undefined;
+            if (this.tracedCalls.length > 0) {
+              const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+              const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
+              if (outcomeGuard.guarded) {
+                candidateText = outcomeGuard.replyText;
+                preFlushGuarded = true;
+                verifiedMutated = true;
+                if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
               }
-              if (!preFlushCaution && spanCheck.cautionNotice) {
-                preFlushCaution = spanCheck.cautionNotice;
+              const spanCheck = deps.onnxSpanVerifier
+                ? await preFlushVerifier.verifyAsync(candidateText, turnReceipts, evidenceForAsync)
+                : preFlushVerifier.verifySync(candidateText, turnReceipts);
+              if (!spanCheck.verified) {
+                preFlushGuarded = true;
+                unmatchedCompletionClaim = true;
+                verifiedMutated = true;
+                if (spanCheck.guardedReply) {
+                  candidateText =
+                    hadPreToolText && !spanCheck.guardedReply.startsWith("\n")
+                      ? `\n\n${spanCheck.guardedReply}`
+                      : spanCheck.guardedReply;
+                }
+                if (!preFlushCaution && spanCheck.cautionNotice) {
+                  preFlushCaution = spanCheck.cautionNotice;
+                }
+              }
+            } else {
+              const zeroSpan = deps.onnxSpanVerifier
+                ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync)
+                : preFlushVerifier.verifySync(candidateText, []);
+              if (!zeroSpan.verified) {
+                preFlushGuarded = true;
+                unmatchedCompletionClaim = true;
+                verifiedMutated = true;
+                if (zeroSpan.guardedReply) {
+                  candidateText =
+                    hadPreToolText &&
+                    this.replyText.length > 0 &&
+                    !/\s$/.test(this.replyText) &&
+                    !/^\s/.test(zeroSpan.guardedReply)
+                      ? ` ${zeroSpan.guardedReply}`
+                      : zeroSpan.guardedReply;
+                }
+                if (!preFlushCaution && zeroSpan.cautionNotice) {
+                  preFlushCaution = zeroSpan.cautionNotice;
+                }
               }
             }
+
+            // P0-1: Run conformal abstention (+ Tier-2 KLE + hidden-state probe) BEFORE emitting
+            // any buffered tokens to UI/TTS!
+            if (wantsConformalCapture || turnLogprobs.length > 0) {
+              const conformalRes = await this.evaluateTurnConformalPreEmission({
+                candidateReply: candidateText,
+                userText: effectiveMessageText,
+                tokenLogprobs: turnLogprobs,
+                strictVerified: strictCfg.enabled,
+                hiddenStateProbeUrl: strictCfg.hiddenStateProbeUrl,
+                session,
+                hookCtx,
+                signal,
+              });
+              if (conformalRes.decision) {
+                if (conformalRes.decision.action === "abstain" && conformalRes.decision.guardedReply) {
+                  conformalAbstained = true;
+                  candidateText = conformalRes.decision.guardedReply;
+                  verifiedMutated = true;
+                  preFlushGuarded = true;
+                  preFlushCaution = conformalRes.decision.reason;
+                } else if (
+                  conformalRes.decision.action === "hedge" &&
+                  conformalRes.decision.guardedReply
+                ) {
+                  candidateText = conformalRes.decision.guardedReply;
+                  if (!preFlushCaution) preFlushCaution = conformalRes.decision.reason;
+                }
+              }
+            }
+          }
+
+          if (candidateText.length > 0) {
+            this.openReply();
+            this.moodStream.commitHold(
+              candidateText,
+              verifiedMutated ? { mood: "worried", dropBufferedMoods: true } : undefined,
+            );
           } else {
+            this.moodStream.commitHold("");
+          }
+        } else {
+          // Normal (non-Strict-Verified) 0-tool banter or event turn: clean sentences already streamed live.
+          this.moodStream.flush();
+          rawFullReplyForFollowThrough = this.replyText;
+          if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
+            const evidenceForAsync = deps.onnxSpanVerifier
+              ? this.buildTurnEvidenceText(effectiveMessageText)
+              : undefined;
             const zeroSpan = deps.onnxSpanVerifier
-              ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync)
-              : preFlushVerifier.verifySync(candidateText, []);
+              ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync)
+              : preFlushVerifier.verifySync(this.replyText, []);
             if (!zeroSpan.verified) {
               preFlushGuarded = true;
               unmatchedCompletionClaim = true;
-              verifiedMutated = true;
-              if (zeroSpan.guardedReply) {
-                candidateText = zeroSpan.guardedReply;
+              if (zeroSpan.cautionNotice) {
+                zeroToolSpanCaution = zeroSpan.cautionNotice;
               }
-              if (!preFlushCaution && zeroSpan.cautionNotice) {
-                preFlushCaution = zeroSpan.cautionNotice;
-              }
-            }
-          }
-
-          // P0-1: Run conformal abstention (+ Tier-2 KLE + hidden-state probe) BEFORE emitting
-          // any buffered tokens to UI/TTS!
-          if (wantsConformalCapture || turnLogprobs.length > 0) {
-            const conformalRes = await this.evaluateTurnConformalPreEmission({
-              candidateReply: candidateText,
-              userText: effectiveMessageText,
-              tokenLogprobs: turnLogprobs,
-              strictVerified: strictCfg.enabled,
-              hiddenStateProbeUrl: strictCfg.hiddenStateProbeUrl,
-              session,
-              hookCtx,
-              signal,
-            });
-            if (conformalRes.decision) {
-              if (conformalRes.decision.action === "abstain" && conformalRes.decision.guardedReply) {
-                conformalAbstained = true;
-                candidateText = conformalRes.decision.guardedReply;
-                verifiedMutated = true;
-                preFlushGuarded = true;
-                preFlushCaution = conformalRes.decision.reason;
-              } else if (
-                conformalRes.decision.action === "hedge" &&
-                conformalRes.decision.guardedReply
-              ) {
-                candidateText = conformalRes.decision.guardedReply;
-                if (!preFlushCaution) preFlushCaution = conformalRes.decision.reason;
-              }
-            }
-          }
-        }
-
-        if (candidateText.length > 0) {
-          this.openReply();
-          this.moodStream.commitHold(
-            candidateText,
-            verifiedMutated ? { mood: "worried", dropBufferedMoods: true } : undefined,
-          );
-        } else {
-          this.moodStream.commitHold("");
-        }
-      } else {
-        // Normal (non-Strict-Verified) 0-tool banter or event turn: streamed live with zero extra latency.
-        this.moodStream.flush();
-        rawFullReplyForFollowThrough = this.replyText;
-        if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
-          const evidenceForAsync = deps.onnxSpanVerifier
-            ? this.buildTurnEvidenceText(effectiveMessageText)
-            : undefined;
-          const zeroSpan = deps.onnxSpanVerifier
-            ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync)
-            : preFlushVerifier.verifySync(this.replyText, []);
-          if (!zeroSpan.verified) {
-            preFlushGuarded = true;
-            unmatchedCompletionClaim = true;
-            if (zeroSpan.cautionNotice) {
-              zeroToolSpanCaution = zeroSpan.cautionNotice;
             }
           }
         }
@@ -4055,7 +4084,7 @@ export class Brain {
       // (see `followThrough.ts`), and what that calls for is carried out in order.
       // Skipped when Strict Verified Mode already safely abstained before emission.
       const { followUps, falseClaim: checkFalseClaim } = conformalAbstained
-        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean } }[], falseClaim: true }
+        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean; keep?: boolean } }[], falseClaim: true }
         : await checkReply({
             message,
             reply: this.replyText,
@@ -4177,6 +4206,7 @@ export class Brain {
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
+            ...(followUp.correction.keep ? { keep: true } : {}),
             ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
             ...(message.ticket ? { ticket: message.ticket } : {}),
             ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
@@ -4195,7 +4225,6 @@ export class Brain {
       if (
         !signal.aborted &&
         verifiedMutated &&
-        !followUps.some((f) => f.correction !== undefined) &&
         this.replyText.trim().length > 0 &&
         typeof deps.engine.setHistory === "function"
       ) {
@@ -4792,7 +4821,7 @@ export class Brain {
       this.conformalEvaluatedInTurn = false;
       this.turnEphemeralToolOutputs.length = 0;
       this.turnProbeClient = null;
-      if (this.moodStream.isHoldingForVerification()) {
+      if (this.moodStream.isHoldingForVerification() || this.moodStream.isSentenceGateArmed()) {
         this.moodStream.discardHold();
       }
       // The call the turn started on, and the one it escalated to if any: each that went out

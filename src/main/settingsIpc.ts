@@ -39,6 +39,7 @@ import type { GuidedCoach } from "../core/guidedCoach.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
+import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
@@ -109,10 +110,12 @@ import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import { detectDistributionChannel, shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
+import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
   StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 import {
@@ -207,6 +210,7 @@ export interface SettingsIpcDeps {
   applyHotkeys?(): { failed: string[] };
   applyStageOptions?(): void;
   getStageEmbodimentConfig?(): StageEmbodimentConfig;
+  getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;
   beforeProfileRestore?(): Promise<void>;
   relaunchAfterRestore?(): void;
   encryptedStore?(): EncryptedStore | null;
@@ -339,6 +343,7 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  projectWatchLedger?(): ProjectWatchLedger | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
   costAudit?(): CostAuditLog | null;
@@ -411,6 +416,7 @@ export interface SettingsController {
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendCustomBrainDownloadProgress(progress: CustomBrainDownloadProgressView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void;
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
   sendTacticalStatus(status?: TacticalOfficerStatus): void;
@@ -824,6 +830,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       voiceTalkerReasoner: config.value.voice.talkerReasoner === true,
       stageOculesicsGaze: config.value.stage.oculesicsGaze !== false,
       stageNeuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+      stageAudio2FaceEndpoint: config.value.stage.audio2faceEndpoint,
+      stageGestureLsmEndpoint: config.value.stage.gestureLsmEndpoint,
+      ...(deps.getNeuralAnimationStatus ? { stageNeuralAnimationStatus: deps.getNeuralAnimationStatus() } : {}),
       strictVerifiedMode: {
         enabled: config.value.strictVerifiedMode.enabled === true,
         conformalAlpha: config.value.strictVerifiedMode.conformalAlpha,
@@ -1175,6 +1184,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.visionEndpoint !== undefined && patch.visionEndpoint.trim() !== "") {
       const check = validateLoopbackVisionUrl(patch.visionEndpoint);
       if (!check.ok) throw new Error(check.reason);
+    }
+    if (patch.stageAudio2FaceEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageAudio2FaceEndpoint.trim())) {
+      throw new Error("Audio2Face-3D endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
+    }
+    if (patch.stageGestureLsmEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageGestureLsmEndpoint.trim())) {
+      throw new Error("GestureLSM endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
     }
 
     const prevInference = config.value.inference;
@@ -1680,16 +1695,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
-      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined
+      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined
         ? {
             stage: {
               ...config.value.stage,
-              ...(patch.stageOculesicsGaze !== undefined
-                ? { oculesicsGaze: patch.stageOculesicsGaze }
-                : {}),
-              ...(patch.stageNeuralFaceGesture !== undefined
-                ? { neuralFaceGesture: patch.stageNeuralFaceGesture }
-                : {}),
+              ...(patch.stageOculesicsGaze !== undefined ? { oculesicsGaze: patch.stageOculesicsGaze } : {}),
+              ...(patch.stageNeuralFaceGesture !== undefined ? { neuralFaceGesture: patch.stageNeuralFaceGesture } : {}),
+              ...(patch.stageAudio2FaceEndpoint !== undefined ? { audio2faceEndpoint: patch.stageAudio2FaceEndpoint.trim() } : {}),
+              ...(patch.stageGestureLsmEndpoint !== undefined ? { gestureLsmEndpoint: patch.stageGestureLsmEndpoint.trim() } : {}),
             },
           }
         : {}),
@@ -1816,15 +1829,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.hologramMode !== undefined ||
       patch.windowPerching !== undefined ||
       patch.stageOculesicsGaze !== undefined ||
-      patch.stageNeuralFaceGesture !== undefined
+      patch.stageNeuralFaceGesture !== undefined ||
+      patch.stageAudio2FaceEndpoint !== undefined ||
+      patch.stageGestureLsmEndpoint !== undefined
     ) {
       deps.applyStageOptions?.();
-      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined) {
+      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined) {
         const payload = deps.getStageEmbodimentConfig?.() ?? {
           oculesicsGaze: config.value.stage.oculesicsGaze !== false,
           neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+          audio2FaceEndpointUrl: config.value.stage.audio2faceEndpoint,
+          gestureEndpointUrl: config.value.stage.gestureLsmEndpoint,
         };
         deps.sendToWindow("stage:embodiment-config", payload);
+        sendNeuralAnimationStatus();
       }
     }
     if (patch.sdft !== undefined) {
@@ -1956,6 +1974,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendWebcamStatus(status: WebcamPresenceStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:webcam-status", status);
+    }
+  }
+
+  function sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void {
+    const next = status ?? deps.getNeuralAnimationStatus?.();
+    if (next && settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:neural-animation-status", next);
     }
   }
 
@@ -2619,7 +2644,91 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       encryptedStore: deps.encryptedStore,
       memoryStore: deps.memoryStore,
       mcpHub: deps.mcpHub,
+      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
       attachedClient: deps.attachedClient,
+    });
+
+    let fallbackProjectLedger: ProjectWatchLedger | null = null;
+    const resolveProjectLedger = async (): Promise<ProjectWatchLedger> => {
+      const injected = deps.projectWatchLedger?.() ?? null;
+      const target =
+        injected ??
+        (fallbackProjectLedger ??= new ProjectWatchLedger(
+          join(deps.dataDir?.() || dataDir(), "project-watch-ledger.json"),
+          { encryptedStore: deps.encryptedStore?.() ?? null, isLocked: isDataLocked },
+        ));
+      if (!isDataLocked()) await target.ensureLoaded();
+      return target;
+    };
+    const asRecord = (raw: unknown): Record<string, unknown> =>
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+
+    ipcMain.handle("settings:project-watch-list", async (event) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("reading tracked projects");
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.list", {});
+      return (await resolveProjectLedger()).list();
+    });
+    ipcMain.handle("settings:project-watch-select", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("selecting a tracked project");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.select", params);
+      return (await resolveProjectLedger()).selectProject(
+        params as Parameters<ProjectWatchLedger["selectProject"]>[0],
+      );
+    });
+    ipcMain.handle("settings:project-watch-update-memory", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating tracked project memory");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.updateMemory", params);
+      const projectId = typeof params["projectId"] === "string" ? params["projectId"] : "";
+      return (await resolveProjectLedger()).updateMemory({
+        ...(params as Omit<Parameters<ProjectWatchLedger["updateMemory"]>[0], "projectId">),
+        projectId,
+      });
+    });
+    ipcMain.handle("settings:project-watch-retire-alert", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("retiring a tracked build alert");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.retireAlert", params);
+      return (await resolveProjectLedger()).retireAlert(
+        params as Parameters<ProjectWatchLedger["retireAlert"]>[0],
+      );
+    });
+    ipcMain.handle("settings:project-watch-game-summary", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("reading tracked project game summary");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.gameSummary", params);
+      const ledger = await resolveProjectLedger();
+      if (typeof params["gameActive"] === "boolean") ledger.setGameModeActive(params["gameActive"]);
+      return ledger.buildPostGameSummary({
+        ...(typeof params["projectId"] === "string" ? { projectId: params["projectId"] } : {}),
+        ...(typeof params["markSurfaced"] === "boolean"
+          ? { markSurfaced: params["markSurfaced"] }
+          : {}),
+      });
+    });
+    ipcMain.handle("settings:project-watch-forget", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("forgetting a tracked project");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.forget", params);
+      return (await resolveProjectLedger()).forget({
+        projectId: typeof params["projectId"] === "string" ? params["projectId"] : "",
+        ...(typeof params["targetName"] === "string" ? { targetName: params["targetName"] } : {}),
+      });
     });
   }
 
@@ -2634,6 +2743,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendDownloadProgress,
     sendCustomBrainDownloadProgress,
     sendWebcamStatus,
+    sendNeuralAnimationStatus,
     sendPerchStatus,
     sendSubtitlesStatus,
     sendTacticalStatus,
