@@ -1021,6 +1021,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     ]);
 
     const spatialBinder = new spatialMod.SpatialContextBinder({
+      // coach.start reads the pointer: a set spot, or the binder asks the desktop for one.
+      getCursorPosition: async () => ({ x: 0, y: 0 }),
       getWindowAt: async () => ({ id: "win-1", app: "editor", title: "Project Notes" }),
       getElementAtPoint: async () => ({
         role: "button",
@@ -2249,6 +2251,8 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Flows (F01–F20)", () => {
     }
 
     const spatialBinder = new spatialMod.SpatialContextBinder({
+      // coach.start reads the pointer: a set spot, or the binder asks the desktop for one.
+      getCursorPosition: async () => ({ x: 0, y: 0 }),
       getWindowAt: async () => ({ id: "w-17", app: "code", title: "main.ts" }),
       getElementAtPoint: async () => ({ role: "button", name: "Run Tests" }),
     });

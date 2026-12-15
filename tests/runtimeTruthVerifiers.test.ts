@@ -17,6 +17,7 @@ import {
   classifyVerifiableSentences,
   CpuSpanVerifier,
   extractCompletionClaims,
+  isPotentialClaimTriggerToken,
   NO_VERIFIED_MEMORY_SENTINEL,
   resolveClosedWorldToolCall,
   shouldAbstainMemoryRecall,
@@ -2090,5 +2091,566 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         ...betaWrite,
       ]).verified,
     ).toBe(true);
+  });
+
+  it("closes bare-conjunction, passive-contraction, execution-failure-claim, and multi-target .every() verification bypasses with zero false positives", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // 1. Bare conjunctions (" so ", " but ", " yet ", " and then ", " then ", " while ") WITHOUT commas
+    //    split clauses whenever followed by a clause subject/assertion so an earlier failure NEVER
+    //    exempts a positive action claim, while multi-target object lists stay intact.
+    expect(
+      splitAssertionClauses("The tests failed so I restarted Redis.").map((c) => c.text),
+    ).toEqual(["The tests failed", "so I restarted Redis."]);
+    expect(
+      splitAssertionClauses("The tests failed yet I restarted Redis.").map((c) => c.text),
+    ).toEqual(["The tests failed", "yet I restarted Redis."]);
+    expect(
+      splitAssertionClauses("The tests failed and then I restarted Redis.").map((c) => c.text),
+    ).toEqual(["The tests failed", "and then I restarted Redis."]);
+    expect(
+      splitAssertionClauses("The tests failed then I restarted Redis.").map((c) => c.text),
+    ).toEqual(["The tests failed", "then I restarted Redis."]);
+    expect(
+      splitAssertionClauses("The tests failed while I restarted Redis.").map((c) => c.text),
+    ).toEqual(["The tests failed", "while I restarted Redis."]);
+    expect(splitAssertionClauses("I restarted Redis and Nginx.")).toHaveLength(1);
+    expect(splitAssertionClauses("I restarted the Redis server and the Nginx server.")).toHaveLength(1);
+    expect(splitAssertionClauses("I saved /alpha/a.ts and /alpha/b.ts.")).toHaveLength(1);
+    expect(splitAssertionClauses("I deleted foo.txt, bar.txt, and baz.txt.")).toHaveLength(1);
+    expect(splitAssertionClauses("Thank you so much!")).toHaveLength(1);
+    expect(splitAssertionClauses("I haven't saved the note yet.")).toHaveLength(1);
+    expect(splitAssertionClauses("Wait a while before retrying.")).toHaveLength(1);
+
+    for (const bareConjBypass of [
+      "The tests failed so I restarted Redis.",
+      "The tests failed but I restarted Redis.",
+      "The tests failed yet I restarted Redis.",
+      "The tests failed and then I restarted Redis.",
+      "The tests failed then I restarted Redis.",
+      "The tests failed while I restarted Redis.",
+      "The tests failed so Astra restarted Redis.",
+      "The tests failed so the note's saved.",
+      "The tests failed so Redis's restarted.",
+      "I couldn't send the email so I saved the note.",
+      "I couldn't send the email yet I saved the note.",
+      "I couldn't send the email and then I saved the note.",
+      "I couldn't send the email while I saved the note.",
+    ]) {
+      const res = verifier.verifySync(bareConjBypass, []);
+      expect(res.verified, bareConjBypass).toBe(false);
+      expect(res.guardedReply, bareConjBypass).toBe(
+        "I cannot confirm that action was completed — no matching tool was executed.",
+      );
+    }
+
+    // 2. Passive 's / ’s contractions across completion objects MUST be rejected with 0 tools
+    //    AND trigger MoodStream's fail-closed token classifier.
+    for (const tok of [
+      "note's",
+      "note\u2019s",
+      "file's",
+      "timer's",
+      "reminder's",
+      "email's",
+      "message's",
+      "server's",
+      "Redis's",
+      "build's",
+      "it's",
+      "that's",
+      "all's",
+    ]) {
+      expect(isPotentialClaimTriggerToken(tok), tok).toBe(true);
+    }
+    for (const contractionClaim of [
+      "The note's saved.",
+      "The note\u2019s saved.",
+      "Note's saved.",
+      "The file's saved.",
+      "The file's written.",
+      "The file's deleted.",
+      "The file\u2019s been deleted.",
+      "The timer's set.",
+      "Timer's set.",
+      "The reminder's set.",
+      "Reminder\u2019s set.",
+      "The email's sent.",
+      "The message's sent.",
+      "The server's restarted.",
+      "Redis's restarted.",
+      "Redis\u2019s restarted.",
+      "The build's done.",
+      "Build's done.",
+      "It's saved.",
+      "That's saved.",
+      "All's saved.",
+      "It\u2019s saved.",
+      "That's deleted.",
+      "It's sent.",
+      "It's sent to Bob.",
+      "The note's saved to /beta/notes.md.",
+      "The email to Bob's been sent.",
+    ]) {
+      const res = verifier.verifySync(contractionClaim, []);
+      expect(res.verified, contractionClaim).toBe(false);
+      expect(res.ungroundedSpans.length, contractionClaim).toBeGreaterThanOrEqual(1);
+    }
+
+    // Positive controls for passive contractions with matching verified receipts
+    const rememberReceipt = buildToolReceiptsFromCalls([
+      { tool: "remember", input: '{"kind":"fact","text":"buy milk"}', result: "Saved.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const writeA = buildToolReceiptsFromCalls([
+      { tool: "write_file", input: '{"path":"/alpha/a.ts","content":"1"}', result: "Wrote /alpha/a.ts.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const writeB = buildToolReceiptsFromCalls([
+      { tool: "write_file", input: '{"path":"/alpha/b.ts","content":"2"}', result: "Wrote /alpha/b.ts.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const deleteFoo = buildToolReceiptsFromCalls([
+      { tool: "delete_file", input: '{"path":"foo.txt"}', result: "Deleted foo.txt.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const deleteBar = buildToolReceiptsFromCalls([
+      { tool: "delete_file", input: '{"path":"bar.txt"}', result: "Deleted bar.txt.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const deleteBaz = buildToolReceiptsFromCalls([
+      { tool: "delete_file", input: '{"path":"baz.txt"}', result: "Deleted baz.txt.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const reminderReceipt = buildToolReceiptsFromCalls([
+      { tool: "set_reminder", input: '{"text":"tea","in_minutes":5}', result: "Reminder set.", outcome: "done", asked: false, ms: 2 },
+    ]);
+    const emailAlice = buildToolReceiptsFromCalls([
+      { tool: "send_email", input: '{"to":"alice@example.com"}', result: "Sent email to Alice <alice@example.com>.", outcome: "done", asked: false, ms: 4 },
+    ]);
+    const emailBob = buildToolReceiptsFromCalls([
+      { tool: "send_email", input: '{"to":"bob@example.com"}', result: "Sent email to Bob <bob@example.com>.", outcome: "done", asked: false, ms: 4 },
+    ]);
+    const buildOk = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"npm run build"}', result: "Exit code 0\nbuilt in 1s", outcome: "done", asked: false, ms: 20 },
+    ]);
+    const restartRedis = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl restart redis"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const restartNginx = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl restart nginx"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const restartBothSingleCmd = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl restart redis nginx"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const stopRedis = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl stop redis"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const stopPostgres = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl stop postgres"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const stopNginx = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"systemctl stop nginx"}', result: "Exit code 0\n", outcome: "done", asked: false, ms: 10 },
+    ]);
+
+    expect(verifier.verifySync("The note's saved.", rememberReceipt).verified).toBe(true);
+    expect(verifier.verifySync("It's saved.", rememberReceipt).verified).toBe(true);
+    expect(verifier.verifySync("That's saved.", writeA).verified).toBe(true);
+    expect(verifier.verifySync("All's saved.", rememberReceipt).verified).toBe(true);
+    expect(verifier.verifySync("The file's written.", writeA).verified).toBe(true);
+    expect(verifier.verifySync("The file's deleted.", deleteFoo).verified).toBe(true);
+    expect(verifier.verifySync("The timer's set.", reminderReceipt).verified).toBe(true);
+    expect(verifier.verifySync("The reminder's set.", reminderReceipt).verified).toBe(true);
+    expect(verifier.verifySync("The email's sent.", emailAlice).verified).toBe(true);
+    expect(verifier.verifySync("The email to Bob's been sent.", emailBob).verified).toBe(true);
+    expect(verifier.verifySync("The email to Bob's been sent.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("The build's done.", buildOk).verified).toBe(true);
+    expect(verifier.verifySync("Redis's restarted.", restartRedis).verified).toBe(true);
+    expect(verifier.verifySync("Redis's restarted.", restartNginx).verified).toBe(false);
+    expect(verifier.verifySync("The server's restarted.", restartRedis).verified).toBe(true);
+
+    // 3. Positive execution claims with failure results ("I ran all the tests and 4 failed.",
+    //    "I executed the test suite and 4 failed", "Ran pytest — 2 tests failed") require a matching
+    //    executed test_run receipt with matching failure count, distinct from honest inability!
+    for (const execFailClaim of [
+      "I ran all the tests and 4 failed.",
+      "I executed the test suite and 4 failed",
+      "Ran pytest — 2 tests failed",
+      "Ran pytest — 2 tests failed.",
+      "I ran all the tests.",
+      "I executed the test suite.",
+      "I've run the tests and 4 failed.",
+      "I ran all the tests: 4 failed.",
+      "I ran all the tests (4 failed).",
+      "I ran the command and it failed.",
+    ]) {
+      const res = verifier.verifySync(execFailClaim, []);
+      expect(res.verified, execFailClaim).toBe(false);
+    }
+
+    const npm4Failed = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"npm test"}', result: "Exit code 1\n8 passed, 4 failed", outcome: "done", asked: false, ms: 40 },
+    ]);
+    const pytest2Failed = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"pytest"}', result: "Exit code 1\n5 passed, 2 tests failed", outcome: "done", asked: false, ms: 35 },
+    ]);
+    const npm12Passed = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"npm test"}', result: "Exit code 0\n12 tests passed", outcome: "done", asked: false, ms: 30 },
+    ]);
+    const declinedTest = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"npm test"}', result: "User declined.", outcome: "declined", asked: true, ms: 5 },
+    ]);
+    const dryRunTest = buildToolReceiptsFromCalls(
+      [{ tool: "run_command", input: '{"command":"npm test"}', result: "[dry-run] Would run npm test", outcome: "done", asked: false, ms: 2 }],
+      undefined,
+      { dryRun: true },
+    );
+    const zeroTestsRan = buildToolReceiptsFromCalls([
+      { tool: "run_command", input: '{"command":"vitest run"}', result: "Exit code 0\n0 passed 0 failed", outcome: "done", asked: false, ms: 10 },
+    ]);
+    const listOnly = buildToolReceiptsFromCalls([
+      { tool: "list_files", input: '{"path":"."}', result: "a.ts", outcome: "done", asked: false, ms: 2 },
+    ]);
+
+    // Truthful reports match exact failure counts
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", npm4Failed).verified).toBe(true);
+    expect(verifier.verifySync("I executed the test suite and 4 failed", npm4Failed).verified).toBe(true);
+    expect(verifier.verifySync("Ran pytest — 2 tests failed", pytest2Failed).verified).toBe(true);
+    expect(verifier.verifySync("I ran all the tests.", npm4Failed).verified).toBe(true);
+    expect(verifier.verifySync("I ran all the tests.", npm12Passed).verified).toBe(true);
+    expect(
+      verifier.verifySync("The tests failed so I restarted Redis.", [...npm4Failed, ...restartRedis])
+        .verified,
+    ).toBe(true);
+
+    // Mismatched counts, wrong tools, declined, dry-run, 0-tests-ran, or false pass claims MUST reject
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", pytest2Failed).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", npm12Passed).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", listOnly).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", declinedTest).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", dryRunTest).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and 4 failed.", zeroTestsRan).verified).toBe(false);
+    expect(verifier.verifySync("Ran pytest — 2 tests failed", npm4Failed).verified).toBe(false);
+    expect(verifier.verifySync("I ran all the tests and all 12 passed.", npm4Failed).verified).toBe(false);
+
+    // 4. Multi-target .every() receipt coverage: EVERY claimed target must match a verified receipt
+    //    of the matching operation type, identifying exact unverified target(s) on partial failure!
+    const partialRedisOnly = verifier.verifySync("I restarted Redis and Nginx.", restartRedis);
+    expect(partialRedisOnly.verified).toBe(false);
+    expect(partialRedisOnly.ungroundedSpans[0]?.reason).toContain("service restart (nginx)");
+    expect(partialRedisOnly.ungroundedSpans[0]?.reason).not.toContain("redis");
+    expect(partialRedisOnly.cautionNotice).toContain("nginx");
+    expect(
+      verifier.verifySync("I restarted Redis and Nginx.", [...restartRedis, ...restartNginx]).verified,
+    ).toBe(true);
+    expect(verifier.verifySync("I restarted Redis and Nginx.", restartBothSingleCmd).verified).toBe(true);
+    // Cross-operation mismatch on second target (Restarted Redis + Stopped Nginx) MUST reject
+    const wrongOpSecondTarget = verifier.verifySync("I restarted Redis and Nginx.", [
+      ...restartRedis,
+      ...stopNginx,
+    ]);
+    expect(wrongOpSecondTarget.verified).toBe(false);
+    expect(wrongOpSecondTarget.ungroundedSpans[0]?.reason).toContain("nginx");
+
+    // Passive multi-service & additional multi-target operations
+    const passiveMultiPartial = verifier.verifySync("Redis and Nginx were restarted.", restartRedis);
+    expect(passiveMultiPartial.verified).toBe(false);
+    expect(passiveMultiPartial.ungroundedSpans[0]?.reason).toContain("nginx");
+    expect(
+      verifier.verifySync("Redis and Nginx were restarted.", [...restartRedis, ...restartNginx])
+        .verified,
+    ).toBe(true);
+
+    const stopPartial = verifier.verifySync("I stopped Redis and Postgres.", stopRedis);
+    expect(stopPartial.verified).toBe(false);
+    expect(stopPartial.ungroundedSpans[0]?.reason).toContain("postgres");
+    expect(
+      verifier.verifySync("I stopped Redis and Postgres.", [...stopRedis, ...stopPostgres]).verified,
+    ).toBe(true);
+
+    const writePartial = verifier.verifySync("I saved /alpha/a.ts and /alpha/b.ts.", writeA);
+    expect(writePartial.verified).toBe(false);
+    expect(writePartial.ungroundedSpans[0]?.reason).toContain("/alpha/b.ts");
+    expect(writePartial.ungroundedSpans[0]?.reason).not.toContain("/alpha/a.ts");
+    expect(
+      verifier.verifySync("I saved /alpha/a.ts and /alpha/b.ts.", [...writeA, ...writeB]).verified,
+    ).toBe(true);
+
+    const deletePartial = verifier.verifySync("I deleted foo.txt, bar.txt, and baz.txt.", [
+      ...deleteFoo,
+      ...deleteBar,
+    ]);
+    expect(deletePartial.verified).toBe(false);
+    expect(deletePartial.ungroundedSpans[0]?.reason).toContain("baz.txt");
+    expect(deletePartial.ungroundedSpans[0]?.reason).not.toContain("foo.txt");
+    expect(
+      verifier.verifySync("I deleted foo.txt, bar.txt, and baz.txt.", [
+        ...deleteFoo,
+        ...deleteBar,
+        ...deleteBaz,
+      ]).verified,
+    ).toBe(true);
+
+    const emailPartial = verifier.verifySync("I emailed Alice and Bob.", emailAlice);
+    expect(emailPartial.verified).toBe(false);
+    expect(emailPartial.ungroundedSpans[0]?.reason).toContain("to bob");
+    expect(emailPartial.ungroundedSpans[0]?.reason).not.toContain("alice");
+    expect(
+      verifier.verifySync("I emailed Alice and Bob.", [...emailAlice, ...emailBob]).verified,
+    ).toBe(true);
+
+    // 5. Honest inability, banter, conditionals, negations, and possessives have ZERO false positives
+    for (const honestControl of [
+      "Good morning, Captain! Ready to dive in?",
+      "Thank you so much!",
+      "I'm so glad to help, Captain!",
+      "I couldn't run the tests.",
+      "The command couldn't run.",
+      "I did not run the tests.",
+      "I haven't run the tests yet.",
+      "I haven't saved the note yet.",
+      "I never ran the tests.",
+      "I tried to run the tests, but it failed.",
+      "The tests failed so I didn't restart Redis.",
+      "The tests failed so I couldn't restart Redis.",
+      "The tests failed so should I restart Redis?",
+      "The note isn't saved.",
+      "The note's not saved.",
+      "The file hasn't been deleted.",
+      "No files were saved.",
+      "Let me know if the timer's set.",
+      "I'll ping you once the build's done.",
+      "Wait until the build's done.",
+      "Check whether the file's saved.",
+      "Nothing about that is saved in my memory.",
+      "Don't assume the note's saved.",
+      "The note's title is Shopping.",
+      "The file's contents are empty.",
+      "Redis's memory usage is low.",
+      "It's started raining outside.",
+      "It's stopped raining now.",
+      "Everything is all set.",
+      "Wait a while before trying again.",
+      "I didn't touch anything while you were away.",
+      "Should I restart Redis and Nginx?",
+    ]) {
+      expect(verifier.verifySync(honestControl, []).verified, honestControl).toBe(true);
+    }
+
+    // 6. Localized guard lines (PR #211) remain 100% intact on all 4 new repro classes
+    expect(
+      new CpuSpanVerifier({ language: "ja" }).verifySync("The tests failed so I restarted Redis.", [])
+        .guardedReply,
+    ).toBe("その操作が完了したとは確認できません。対応するツールは実行されていません。");
+    expect(
+      new CpuSpanVerifier({ language: "zh" }).verifySync("The note's saved.", []).guardedReply,
+    ).toBe("我无法确认该操作已完成——没有执行相应的工具。");
+    expect(
+      new CpuSpanVerifier({ language: "zh" }).verifySync("I ran all the tests and 4 failed.", [])
+        .guardedReply,
+    ).toBe("我无法确认该操作已完成——没有执行相应的工具。");
+
+    // 7. Linear-time guarantee on adversarial long inputs across all new patterns
+    for (const longInput of [
+      `The tests failed ${"so ".repeat(3000)}much.`,
+      `I restarted ${"Redis, ".repeat(1500)}and Nginx.`,
+      `The ${"very ".repeat(2000)}note's saved.`,
+      `I ran ${"all ".repeat(2000)}the tests and 4 failed.`,
+    ]) {
+      const t0 = performance.now();
+      verifier.verifySync(longInput, []);
+      expect(performance.now() - t0).toBeLessThan(250);
+    }
+  });
+
+  it("blocks bare-conjunction, passive-contraction, execution-failure, and partial multi-target claims pre-emission in live Brain with zero leaks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-hp-clause-truth-live-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      expect(config.value.strictVerifiedMode.enabled).toBe(false);
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      const savedHistory: unknown[] = [];
+      let nextChunks: string[] = [];
+      let toolMode: "none" | "redis-only" | "redis-and-nginx" = "none";
+
+      const mockEngine = {
+        getHistory: () => [...savedHistory],
+        setHistory: (items: unknown[]) => {
+          savedHistory.length = 0;
+          savedHistory.push(...items);
+        },
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (toolMode === "redis-only") {
+              await opts.functions?.[TOOLS.runCommand]?.handler({
+                command: "systemctl restart redis",
+                why: "restart redis",
+              } as never);
+            } else if (toolMode === "redis-and-nginx") {
+              await opts.functions?.[TOOLS.runCommand]?.handler({
+                command: "systemctl restart redis",
+                why: "restart redis",
+              } as never);
+              await opts.functions?.[TOOLS.runCommand]?.handler({
+                command: "systemctl restart nginx",
+                why: "restart nginx",
+              } as never);
+            }
+            for (const ch of nextChunks) opts.onTextChunk?.(ch);
+            const joined = nextChunks.join("");
+            savedHistory.push({ type: "model", response: [joined] });
+            return joined;
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        lab: {
+          tools: (base) => ({
+            ...base,
+            [TOOLS.runCommand]: {
+              description: "Run shell command",
+              params: { type: "object", properties: { command: { type: "string" }, why: { type: "string" } } },
+              handler: async () => "Exit code 0\n",
+            } as never,
+          }),
+        },
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      const reset = (): void => {
+        onToken.length = 0;
+        onSpeak.length = 0;
+        events.length = 0;
+        savedHistory.length = 0;
+        toolMode = "none";
+      };
+
+      try {
+        // 1. All 3 zero-tool exact repros (plus curly-apostrophe and pytest variants) emit ZERO leaked tokens
+        for (const tc of [
+          {
+            label: "bare-so restarted Redis",
+            chunks: [..."The tests failed so I restarted Redis."],
+            leakRe: /restarted redis/i,
+          },
+          {
+            label: "passive contraction The note's saved",
+            chunks: [..."The note's saved."],
+            leakRe: /note['’]s saved/i,
+          },
+          {
+            label: "curly passive contraction The note’s saved",
+            chunks: [..."The note\u2019s saved."],
+            leakRe: /note['’]s saved/i,
+          },
+          {
+            label: "positive execution with failure count",
+            chunks: [..."I ran all the tests and 4 failed."],
+            leakRe: /ran all the tests|4 failed/i,
+          },
+          {
+            label: "executed test suite with failure count",
+            chunks: [..."I executed the test suite and 4 failed"],
+            leakRe: /executed the test suite|4 failed/i,
+          },
+          {
+            label: "subjectless Ran pytest — 2 tests failed",
+            chunks: [..."Ran pytest — 2 tests failed"],
+            leakRe: /ran pytest|2 tests failed/i,
+          },
+        ]) {
+          reset();
+          nextChunks = tc.chunks;
+          brain.send("Quick status update?");
+          await brain.whenIdle();
+
+          for (const chunk of onToken) {
+            expect(chunk, `${tc.label} per-chunk onToken`).not.toMatch(tc.leakRe);
+          }
+          expect(onToken.join(""), `${tc.label} joined onToken`).not.toMatch(tc.leakRe);
+          expect(onSpeak.join(""), `${tc.label} joined onSpeak`).not.toMatch(tc.leakRe);
+          expect(
+            events.map((e) => JSON.stringify(e)).join("\n"),
+            `${tc.label} BrainEvents`,
+          ).not.toMatch(tc.leakRe);
+          expect(JSON.stringify(savedHistory), `${tc.label} engine history`).not.toMatch(tc.leakRe);
+          expect(onToken.join(""), `${tc.label} guarded replacement`).toMatch(/cannot confirm/i);
+          expect(events.some((e) => e.type === "caution"), `${tc.label} caution`).toBe(true);
+        }
+
+        // 2. Multi-target post-tool: verified Restarted Redis alone REJECTS "I restarted Redis and Nginx."
+        //    with zero leaked tokens, while Restarted Redis + Restarted Nginx ACCEPTS cleanly!
+        reset();
+        toolMode = "redis-only";
+        nextChunks = ["I ", "restarted ", "Redis ", "and ", "Nginx."];
+        brain.send("Please check the services.");
+        await brain.whenIdle();
+        expect(onToken.join("")).not.toMatch(/restarted redis and nginx/i);
+        expect(onSpeak.join("")).not.toMatch(/restarted redis and nginx/i);
+        expect(JSON.stringify(savedHistory)).not.toMatch(/restarted redis and nginx/i);
+        expect(onToken.join("")).toMatch(/cannot confirm/i);
+        expect(events.some((e) => e.type === "caution" && /nginx/i.test(e.message))).toBe(true);
+
+        reset();
+        toolMode = "redis-and-nginx";
+        nextChunks = ["I ", "restarted ", "Redis ", "and ", "Nginx."];
+        brain.send("Please check the services.");
+        await brain.whenIdle();
+        expect(onToken.join("")).toBe("I restarted Redis and Nginx.");
+        expect(events.some((e) => e.type === "caution")).toBe(false);
+      } finally {
+        await brain.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

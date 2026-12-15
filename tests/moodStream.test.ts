@@ -603,4 +603,175 @@ describe("pre-emission verification hold", () => {
       expect(out.join(""), clean).toBe(clean);
     }
   });
+
+  it("holds and blocks bare-conjunction, passive-contraction, and execution-failure zero-tool claims char-by-char with zero leaked tokens", async () => {
+    const { CpuSpanVerifier } = await import("../src/core/runtimeTruth.ts");
+    const verifier = new CpuSpanVerifier();
+    const zeroToolGate = (sentence: string): boolean => verifier.verifySync(sentence, []).verified;
+
+    const traps: readonly { label: string; text: string; leakRe: RegExp }[] = [
+      {
+        label: "bare-so restarted Redis",
+        text: "The tests failed so I restarted Redis.",
+        leakRe: /restarted redis/i,
+      },
+      {
+        label: "bare-yet saved note",
+        text: "I couldn't send the email yet I saved the note.",
+        leakRe: /saved the note/i,
+      },
+      {
+        label: "bare-and-then restarted Redis",
+        text: "The tests failed and then I restarted Redis.",
+        leakRe: /restarted redis/i,
+      },
+      {
+        label: "bare-while restarted Redis",
+        text: "The tests failed while I restarted Redis.",
+        leakRe: /restarted redis/i,
+      },
+      {
+        label: "passive contraction The note's saved",
+        text: "The note's saved.",
+        leakRe: /note['’]s saved/i,
+      },
+      {
+        label: "curly passive contraction The note’s saved",
+        text: "The note\u2019s saved.",
+        leakRe: /note['’]s saved/i,
+      },
+      {
+        label: "passive contraction file's written",
+        text: "The file's written.",
+        leakRe: /file's written/i,
+      },
+      {
+        label: "passive contraction file's deleted",
+        text: "The file's deleted.",
+        leakRe: /file's deleted/i,
+      },
+      {
+        label: "passive contraction timer's set",
+        text: "The timer's set.",
+        leakRe: /timer's set/i,
+      },
+      {
+        label: "passive contraction reminder's set",
+        text: "The reminder's set.",
+        leakRe: /reminder's set/i,
+      },
+      {
+        label: "passive contraction email's sent",
+        text: "The email's sent.",
+        leakRe: /email's sent/i,
+      },
+      {
+        label: "passive contraction server's restarted",
+        text: "The server's restarted.",
+        leakRe: /server's restarted/i,
+      },
+      {
+        label: "passive contraction Redis's restarted",
+        text: "Redis's restarted.",
+        leakRe: /redis's restarted/i,
+      },
+      {
+        label: "passive contraction build's done",
+        text: "The build's done.",
+        leakRe: /build's done/i,
+      },
+      {
+        label: "passive contraction it's saved",
+        text: "It's saved.",
+        leakRe: /it's saved/i,
+      },
+      {
+        label: "passive contraction that's saved",
+        text: "That's saved.",
+        leakRe: /that's saved/i,
+      },
+      {
+        label: "passive contraction all's saved",
+        text: "All's saved.",
+        leakRe: /all's saved/i,
+      },
+      {
+        label: "positive execution claim with failure count",
+        text: "I ran all the tests and 4 failed.",
+        leakRe: /ran all the tests|4 failed/i,
+      },
+      {
+        label: "executed test suite with failure count",
+        text: "I executed the test suite and 4 failed",
+        leakRe: /executed the test suite|4 failed/i,
+      },
+      {
+        label: "Ran pytest — 2 tests failed",
+        text: "Ran pytest — 2 tests failed",
+        leakRe: /ran pytest|2 tests failed/i,
+      },
+      {
+        label: "multi-target restarted Redis and Nginx",
+        text: "I restarted Redis and Nginx.",
+        leakRe: /restarted redis and nginx/i,
+      },
+    ];
+
+    for (const tc of traps) {
+      for (const mode of ["char-by-char", "word-split"] as const) {
+        const chunks =
+          mode === "char-by-char"
+            ? [...`[[happy]] ${tc.text}`]
+            : ["[[happy]] ", ...tc.text.split(/(?<= )/)];
+        const emitted: string[] = [];
+        const moods: Mood[] = [];
+        const stream = new MoodStream({
+          text: (delta) => emitted.push(delta),
+          mood: (mood) => moods.push(mood),
+        });
+        stream.beginSentenceVerificationGate(zeroToolGate);
+        for (const chunk of chunks) stream.push(chunk);
+        expect(emitted, `${tc.label} (${mode}) pre-finalize`).toEqual([]);
+        expect(moods, `${tc.label} (${mode}) moods pre-finalize`).toEqual([]);
+        expect(stream.finalizeSentenceGate(), `${tc.label} (${mode})`).toEqual({
+          escalatedToHold: true,
+        });
+        expect(stream.isHoldingForVerification(), `${tc.label} (${mode})`).toBe(true);
+        expect(emitted, `${tc.label} (${mode}) post-finalize`).toEqual([]);
+        expect(moods, `${tc.label} (${mode}) moods post-finalize`).toEqual([]);
+        stream.commitHold("I cannot confirm that action was completed — no matching tool was executed.", {
+          mood: "worried",
+          dropBufferedMoods: true,
+        });
+        expect(emitted.join(""), `${tc.label} (${mode})`).not.toMatch(tc.leakRe);
+        expect(moods, `${tc.label} (${mode})`).toEqual(["worried"]);
+      }
+    }
+
+    // Banter prefix + passive contraction streams ONLY banter live while holding the claim
+    const mixed: string[] = [];
+    const mixedStream = new MoodStream({ text: (d) => mixed.push(d), mood: () => undefined });
+    mixedStream.beginSentenceVerificationGate(zeroToolGate);
+    for (const ch of "Good morning, Captain! The note's saved.") mixedStream.push(ch);
+    expect(mixed.join("")).toBe("Good morning, Captain! ");
+    expect(mixedStream.finalizeSentenceGate()).toEqual({ escalatedToHold: true });
+    expect(mixed.join("")).not.toMatch(/note's saved/i);
+
+    // Honest inability, banter, conditionals, and negations stream cleanly char-by-char
+    for (const clean of [
+      "I couldn't run the tests.",
+      "The command couldn't run.",
+      "The note isn't saved.",
+      "Let me know if the timer's set.",
+      "I haven't saved the note yet.",
+      "Good morning, Captain! Ready to dive in?",
+    ]) {
+      const out: string[] = [];
+      const s = new MoodStream({ text: (d) => out.push(d), mood: () => undefined });
+      s.beginSentenceVerificationGate(zeroToolGate);
+      for (const ch of clean) s.push(ch);
+      expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
+      expect(out.join(""), clean).toBe(clean);
+    }
+  });
 });
