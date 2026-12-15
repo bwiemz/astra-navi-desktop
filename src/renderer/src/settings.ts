@@ -381,6 +381,7 @@ function show(view: SettingsView): void {
   refreshMemoryManager(show);
   showMachines(view, show);
   showCalendars(view);
+  showVocabulary(view);
 
   const searxng = element<HTMLInputElement>("searxngUrl");
   if (document.activeElement !== searxng) searxng.value = view.searxngUrl;
@@ -400,6 +401,96 @@ function show(view: SettingsView): void {
       ? `${view.braveUsed} used this month. No limit: she will keep searching however many it takes.`
       : `${view.braveUsed} used this month. Counted by calendar month, which may not be the day your plan renews. Past the limit she uses the open sources until the month ends. 0 means no limit.`;
 }
+
+let vocabularyAudio: HTMLAudioElement | null = null;
+
+/** The words he taught her, one row each. His text is set as text, never as markup. */
+function showVocabulary(view: SettingsView): void {
+  element("vocabulary-list").replaceChildren(
+    ...view.vocabulary.map((word) => {
+      const item = document.createElement("li");
+      const what = document.createElement("span");
+      what.textContent = [
+        word.term,
+        `heard as: ${word.heardAs.join(", ")}`,
+        ...(word.sayAs ? [`say: ${word.sayAs}`] : []),
+        "You set this",
+      ].join(" · ");
+      const note = document.createElement("span");
+      note.className = "why";
+      note.setAttribute("role", "status");
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "quiet";
+      listen.textContent = "Listen";
+      listen.setAttribute("aria-label", `Listen to ${word.term}`);
+      listen.addEventListener("click", () => {
+        note.textContent = "";
+        void bridge
+          .sayVocabulary(word.id)
+          .then((address) => {
+            if (!address) {
+              note.textContent = "Her voice isn't ready yet.";
+              return;
+            }
+            vocabularyAudio?.pause();
+            vocabularyAudio = new Audio(address);
+            void vocabularyAudio.play();
+          })
+          .catch((error: unknown) => {
+            note.textContent = ipcErrorText(error, "She could not say it.");
+          });
+      });
+      const forget = document.createElement("button");
+      forget.type = "button";
+      forget.className = "danger";
+      forget.textContent = "Forget";
+      forget.setAttribute("aria-label", `Forget ${word.term}`);
+      forget.addEventListener("click", () => {
+        void bridge
+          .forgetVocabulary(word.id)
+          .then(show)
+          .catch((error: unknown) => stamp(ipcErrorText(error, "Not forgotten"), true));
+      });
+      item.append(what, note, listen, forget);
+      return item;
+    }),
+  );
+}
+
+element<HTMLFormElement>("vocabulary-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const term = element<HTMLInputElement>("vocabulary-term");
+  const heard = element<HTMLInputElement>("vocabulary-heard");
+  const say = element<HTMLInputElement>("vocabulary-say");
+  const note = element("vocabulary-note");
+  const add = element<HTMLButtonElement>("vocabulary-add");
+  const sayAs = say.value.trim();
+  const heardAs = heard.value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  add.disabled = true;
+  note.textContent = "";
+  bridge
+    .addVocabulary({ term: term.value, heardAs, ...(sayAs ? { sayAs } : {}) })
+    .then(
+      (fresh) => {
+        term.value = "";
+        heard.value = "";
+        say.value = "";
+        show(fresh);
+        stamp("Added");
+      },
+      (error: unknown) => {
+        // What he typed stays, so he can mend it.
+        note.textContent = ipcErrorText(error, "That did not work.");
+      },
+    )
+    .finally(() => {
+      add.disabled = false;
+    });
+});
 
 function showCalendars(view: SettingsView): void {
   element("calendars").replaceChildren(
