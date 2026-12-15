@@ -3,6 +3,7 @@ import { guarded, type ToolHost } from "../src/core/agentTools.ts";
 import type { WindowDetail } from "../src/core/desktop.ts";
 import {
   forbidden,
+  forgetListed,
   isCalmKey,
   isRiskyName,
   listedControl,
@@ -266,20 +267,50 @@ describe("how a step is put on record", () => {
 });
 
 describe("what a number stands for", () => {
-  it("is kept per window, with the kind and the name apart", () => {
+  it("is the last list she was shown, for its window only, with the kind and the name apart", () => {
     rememberListed("{numbers-a}", [
       { n: 1, kind: "button", name: "Play" },
       { n: 2, kind: "menu item", name: "Quit" },
     ]);
-    rememberListed("{numbers-b}", [{ n: 1, kind: "link", name: "Next" }]);
     expect(listedControl("{numbers-a}", 2)).toEqual({ kind: "menu item", name: "Quit" });
-    expect(listedControl("{numbers-b}", 1)).toEqual({ kind: "link", name: "Next" });
-    expect(listedControl("{numbers-b}", 2)).toBeUndefined();
+    expect(listedControl("{numbers-a}", 3)).toBeUndefined();
     expect(listedControl("{numbers-never}", 1)).toBeUndefined();
     // A new list for a window replaces the old one whole.
     rememberListed("{numbers-a}", [{ n: 1, kind: "button", name: "Pause" }]);
     expect(listedControl("{numbers-a}", 1)).toEqual({ kind: "button", name: "Pause" });
     expect(listedControl("{numbers-a}", 2)).toBeUndefined();
+  });
+
+  it("RB59: is gone for a window once another window was listed", () => {
+    rememberListed("{slot-a}", [{ n: 1, kind: "button", name: "Play" }]);
+    rememberListed("{slot-b}", [{ n: 1, kind: "link", name: "Next" }]);
+    expect(listedControl("{slot-a}", 1)).toBeUndefined();
+    expect(listedControl("{slot-b}", 1)).toEqual({ kind: "link", name: "Next" });
+  });
+
+  it("RB59: is forgotten whatever window it was for", () => {
+    rememberListed("{slot-a}", [{ n: 1, kind: "button", name: "Play" }]);
+    forgetListed();
+    expect(listedControl("{slot-a}", 1)).toBeUndefined();
+    rememberListed("{slot-b}", [{ n: 1, kind: "link", name: "Next" }]);
+    forgetListed();
+    expect(listedControl("{slot-b}", 1)).toBeUndefined();
+  });
+
+  it("RB59: comes back for a window when that window is listed again", () => {
+    rememberListed("{slot-a}", [
+      { n: 1, kind: "button", name: "Play", rect: { x: 1, y: 2, width: 3, height: 4 } },
+    ]);
+    rememberListed("{slot-b}", [{ n: 1, kind: "link", name: "Next" }]);
+    rememberListed("{slot-a}", [
+      { n: 1, kind: "button", name: "Play", rect: { x: 1, y: 2, width: 3, height: 4 } },
+    ]);
+    expect(listedControl("{slot-a}", 1)).toEqual({
+      kind: "button",
+      name: "Play",
+      rect: { x: 1, y: 2, width: 3, height: 4 },
+    });
+    expect(listedControl("{slot-b}", 1)).toBeUndefined();
   });
 
   it("judges a bare number by the name behind it, in the window it was listed for", async () => {

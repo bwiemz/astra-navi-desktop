@@ -9,6 +9,7 @@ import {
   type DesktopRunner,
 } from "./desktop.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { forgetListed } from "./operateRules.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   CANONICAL_PRIVATE_APPS,
@@ -731,10 +732,14 @@ export class SpatialContextBinder {
       }
       if (this.adapter && win?.pid !== undefined) {
         try {
-          const list = await this.adapter.accessibilityTree.controls({
-            pid: win.pid,
-            title: win.title,
-          });
+          const list = await this.adapter.accessibilityTree
+            .controls({
+              pid: win.pid,
+              title: win.title,
+            })
+            // RB56: never shown to her as a numbered list, and it renumbered the helper's,
+            // whether it answered or failed part way.
+            .finally(forgetListed);
           const hit = list.controls.find((c) => {
             if (!c.rect) return false;
             return (

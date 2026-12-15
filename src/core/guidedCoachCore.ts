@@ -5,6 +5,7 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { forgetListed } from "./operateRules.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
   isBankingWindowTitle,
@@ -742,7 +743,9 @@ export class GuidedCoach {
               ...(win.app ? { app: win.app } : {}),
             },
             query,
-          );
+            // RB56: the coach's reading is never shown to her as a numbered list, and it
+            // renumbered the helper's list, whether it answered or failed part way.
+          ).finally(forgetListed);
           const mapped: CoachAccessibilityElement[] = (list.controls ?? [])
             .filter((c) => !c.hidden)
             .map((c) => ({

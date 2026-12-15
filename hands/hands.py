@@ -634,7 +634,10 @@ class Controls:
             # A number only stands for something in the list made for this same program.
             node = self.listed.get(number) if self.listed_pid == pid else None
             try:
-                listed_name = fold(self._label(node)) if node is not None else None
+                # Cut as `_describe` cut it: the name sent back is the one shown.
+                listed_name = (
+                    fold(self._label(node)[:120]) if node is not None else None
+                )
                 same_program = node is not None and node.get_process_id() == pid
             except GLib.Error as error:
                 raise Refused(
