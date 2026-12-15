@@ -10,7 +10,7 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain, TurnTicket } from "../src/core/brain.ts";
 import type { Fleet, Machine } from "../src/core/fleet.ts";
-import type { InterruptionHold } from "../src/core/interruptionHold.ts";
+import type { InterruptionHold } from "../src/core/talkOverHold.ts";
 import {
   BUDGET_OFFER_LINE,
   CARRY_ON_CONFIRMATION,

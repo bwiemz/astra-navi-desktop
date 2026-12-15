@@ -259,6 +259,20 @@ import {
   type ClickThroughArbitrationResult,
 } from "./conversation.ts";
 
+/** Strictly geometry-and-enum-only unified target gaze payload for `Stage`. */
+export interface StageUnifiedTargetGaze {
+  bindingId: string | null;
+  targetKind: SharedAttentionGazeTargetKind;
+  dx: number;
+  dy: number;
+  confidence: number;
+  holdSec?: number;
+  taskRevision?: number;
+  requestRevision?: number;
+  /** Optional sanitized non-PII short target tag (e.g., `"Server target"`). */
+  targetLabel?: string;
+}
+
 export {
   computeComposedIgnoreMouseEvents,
   GESTURES,
@@ -1149,6 +1163,7 @@ export class Stage {
   private turnYieldUntilMs = 0;
   private peripheralCueTimer: number | null = null;
   private lastPeripheralCue: StagePeripheralCueSignal | null = null;
+  private activeUnifiedTargetGaze: StageUnifiedTargetGaze | null = null;
   private neuralFaceAdapter: Audio2Face3DAdapter | null = null;
   private neuralGestureAdapter: StreamingCoSpeechGestureAdapter | null = null;
   private neuralConfigBase: NeuralAdapterEligibilityOptions = { userOptIn: false };
@@ -1719,6 +1734,7 @@ export class Stage {
     this.oculesics.setHandsOff(next);
     if (next) {
       this.clearPeripheralCue();
+      this.activeUnifiedTargetGaze = null;
     }
     this.syncNeuralAdapterGuards();
   }
@@ -1727,17 +1743,20 @@ export class Stage {
    * Feeds a strictly geometry-and-enum-only `SharedAttention` / `SpatialContextBinder` gaze
    * hint into the live 60 FPS Oculesics controller (zero window titles, paths, or app names).
    */
-  setSharedAttentionGaze(signal: SharedAttentionGazeSignal | null): void {
+  setSharedAttentionGaze(signal: (SharedAttentionGazeSignal & Partial<StageUnifiedTargetGaze>) | null): void {
     if (!signal || this.handsOff || !this.oculesicsEnabled) {
+      this.activeUnifiedTargetGaze = null;
       this.procedural.setSharedAttentionGaze(null);
       return;
     }
     if (!VALID_SHARED_ATTENTION_TARGET_KINDS.has(signal.targetKind)) {
+      this.activeUnifiedTargetGaze = null;
       this.procedural.setSharedAttentionGaze(null);
       return;
     }
     const targetKind = signal.targetKind as SharedAttentionGazeTargetKind;
     if (targetKind === "none") {
+      this.activeUnifiedTargetGaze = null;
       this.procedural.setSharedAttentionGaze(null);
       return;
     }
@@ -1752,9 +1771,83 @@ export class Stage {
         ? { holdSec: Math.max(0.35, Math.min(3.0, signal.holdSec)) }
         : {}),
     };
+    if ("bindingId" in signal && signal.bindingId !== undefined) {
+      const cleanLabel =
+        typeof signal.targetLabel === "string"
+          ? signal.targetLabel.replace(/[\r\n\t]+/g, " ").trim().slice(0, 64)
+          : undefined;
+      this.activeUnifiedTargetGaze = {
+        bindingId: typeof signal.bindingId === "string" ? signal.bindingId.slice(0, 120) : null,
+        targetKind,
+        dx: clean.dx,
+        dy: clean.dy,
+        confidence: clean.confidence,
+        ...(clean.holdSec !== undefined ? { holdSec: clean.holdSec } : {}),
+        ...(typeof signal.taskRevision === "number" && Number.isFinite(signal.taskRevision)
+          ? { taskRevision: Math.max(0, Math.trunc(signal.taskRevision)) }
+          : {}),
+        ...(typeof signal.requestRevision === "number" && Number.isFinite(signal.requestRevision)
+          ? { requestRevision: Math.max(0, Math.trunc(signal.requestRevision)) }
+          : {}),
+        ...(cleanLabel ? { targetLabel: cleanLabel } : {}),
+      };
+    }
     this.turnYieldUntilMs = 0;
     this.procedural.setSharedAttentionGaze(clean);
     this.stir();
+  }
+
+  /**
+   * Binds a geometry-only unified target gaze vector (from `"show me"` / `GuidedCoach` /
+   * `UnifiedTargetBinding`) so Astra looks/points at the exact highlighted control while
+   * keeping window titles, file paths, and app names out of the 3D stage.
+   */
+  setUnifiedTargetGaze(signal: StageUnifiedTargetGaze | null): void {
+    if (!signal || this.handsOff || !this.oculesicsEnabled || signal.targetKind === "none") {
+      this.activeUnifiedTargetGaze = null;
+      this.setSharedAttentionGaze(null);
+      return;
+    }
+    if (!VALID_SHARED_ATTENTION_TARGET_KINDS.has(signal.targetKind)) {
+      this.activeUnifiedTargetGaze = null;
+      this.setSharedAttentionGaze(null);
+      return;
+    }
+    const cleanLabel =
+      typeof signal.targetLabel === "string"
+        ? signal.targetLabel.replace(/[\r\n\t]+/g, " ").trim().slice(0, 64)
+        : undefined;
+    const clean: StageUnifiedTargetGaze = {
+      bindingId: typeof signal.bindingId === "string" ? signal.bindingId.slice(0, 120) : null,
+      targetKind: signal.targetKind,
+      dx: Number.isFinite(signal.dx) ? Math.max(-1, Math.min(1, signal.dx)) : 0,
+      dy: Number.isFinite(signal.dy) ? Math.max(-1, Math.min(1, signal.dy)) : 0,
+      confidence: Number.isFinite(signal.confidence)
+        ? Math.max(0, Math.min(1, signal.confidence))
+        : 0.9,
+      ...(typeof signal.holdSec === "number" && Number.isFinite(signal.holdSec)
+        ? { holdSec: Math.max(0.35, Math.min(3.0, signal.holdSec)) }
+        : {}),
+      ...(typeof signal.taskRevision === "number" && Number.isFinite(signal.taskRevision)
+        ? { taskRevision: Math.max(0, Math.trunc(signal.taskRevision)) }
+        : {}),
+      ...(typeof signal.requestRevision === "number" && Number.isFinite(signal.requestRevision)
+        ? { requestRevision: Math.max(0, Math.trunc(signal.requestRevision)) }
+        : {}),
+      ...(cleanLabel ? { targetLabel: cleanLabel } : {}),
+    };
+    this.activeUnifiedTargetGaze = clean;
+    this.setSharedAttentionGaze({
+      targetKind: clean.targetKind,
+      dx: clean.dx,
+      dy: clean.dy,
+      confidence: clean.confidence,
+      ...(clean.holdSec !== undefined ? { holdSec: clean.holdSec } : {}),
+    });
+  }
+
+  getUnifiedTargetGaze(): StageUnifiedTargetGaze | null {
+    return this.activeUnifiedTargetGaze ? { ...this.activeUnifiedTargetGaze } : null;
   }
 
   /**
@@ -2404,7 +2497,7 @@ export class Stage {
     return "idle";
   }
 
-  private scheduleNextTick(pace: "lively" | "idle" | "asleep"): void {
+  private scheduleNextTick(pace: "lively" | "idle" | "asleep", now: number): void {
     if (!this.canRunLoop() || typeof requestAnimationFrame !== "function") return;
     // `H1.4c` 0 Hz idle GPU settle: once Oculesics springs settle cleanly in calm idle/asleep
     // with zero active clips, gestures, speech, or pending cues, stop scheduling ticks until `stir()`.
@@ -2435,6 +2528,21 @@ export class Stage {
     // idle, asleep, focus-company, and 2D-yield modes sleep via paced `setTimeout` -> single `rAF`.
     if (pace === "lively" && targetFps >= 60 && !this.is2DOnlyMode()) {
       this.frameRequest = requestAnimationFrame(this.tick);
+      return;
+    }
+    // Average pacing (G28): sleep until the frame is due, so a timer that wakes a little early is
+    // not refused and made to wait a whole interval more. Strict pacing keeps its fixed delay.
+    if (this.fpsLimiter.activePacing() === "average") {
+      const waitMs = this.fpsLimiter.msUntilNextFrame(now, pace);
+      if (waitMs <= 4 || typeof setTimeout !== "function") {
+        this.frameRequest = requestAnimationFrame(this.tick);
+        return;
+      }
+      this.paceTimer = setTimeout(() => {
+        this.paceTimer = null;
+        if (!this.canRunLoop()) return;
+        this.frameRequest = requestAnimationFrame(this.tick);
+      }, waitMs - 4);
       return;
     }
     const intervalMs = Math.round(1000 / Math.max(1, targetFps));
@@ -2487,7 +2595,7 @@ export class Stage {
         this.countedSince = now;
       }
     }
-    this.scheduleNextTick(pace);
+    this.scheduleNextTick(pace, now);
   };
 
   /** Something is happening: draw responsively for a little while. */
@@ -2988,6 +3096,17 @@ export class Stage {
     this.lowPower = on;
     this.fpsLimiter.setLowPower(on);
     this.syncHardwareScalingLevel(false);
+    this.stir();
+  }
+
+  /**
+   * "Full frame rate on any refresh rate" (G28): average pacing instead of strict. It applies only
+   * while low power is off; strict pacing stays the default.
+   */
+  setFullFrameRate(on: boolean): void {
+    const pacing = on === true ? "average" : "strict";
+    if (this.fpsLimiter.getPacing() === pacing) return;
+    this.fpsLimiter.setPacing(pacing);
     this.stir();
   }
 
@@ -5379,6 +5498,7 @@ export class Stage {
         musicReactive: this.getMusicReactiveState(),
         renderLoop: this.getRenderLoopStatus(),
         oculesics: this.getOculesicsFrame(),
+        unifiedTargetGaze: this.getUnifiedTargetGaze(),
         neuralAdapters: this.getNeuralAdapterStatus(),
         lastPeripheralCue: this.getLastPeripheralCue(),
         bulletPhysicsInitialized: this.bulletWasmInitialized,

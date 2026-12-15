@@ -73,7 +73,7 @@ import {
 import { syncMcpTargets, type McpHubLike } from "../core/selfRepair/targets/mcp.ts";
 import { hearingTarget, voiceTarget } from "../core/selfRepair/targets/voiceAndHearing.ts";
 import type { RepairChangedEvent, RepairTargetKind } from "../shared/repairEvents.ts";
-import { phoneReachable, type PhoneReach } from "./handlers/buildWatchHandlers.ts";
+import { phoneReachable, type PhoneReach } from "./handlers/watchSupervisorHandlers.ts";
 import type { VoiceAudioController } from "./handlers/voiceAudioHandlers.ts";
 import type { SubsystemLifecycleHooks } from "./runtime.ts";
 import { createCodeFixHost, type CodeFixSeams } from "./selfRepairCodeFix.ts";

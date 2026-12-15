@@ -2792,6 +2792,7 @@ async function applyState(state: AppState): Promise<void> {
   document.body.dataset["windowMode"] = state.windowMode;
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";
   stage?.setLowPowerMode(state.lowPowerStage);
+  stage?.setFullFrameRate(state.stageFullFrameRate === true);
   stage?.setSolidBackdrop(state.windowMode === "solid-docked");
   if (typeof state.hologramShader === "boolean") {
     hologramShaderEnabled = state.hologramShader;

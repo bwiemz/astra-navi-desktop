@@ -1559,6 +1559,7 @@ export async function openCompanionPage(
         fixedSize: options.fixedSize ?? false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
+        stageFullFrameRate: config.value.stageFullFrameRate,
         webcamPresence: config.value.webcamPresence,
         hologramMode: config.value.hologramMode,
         windowPerching: config.value.windowPerching,

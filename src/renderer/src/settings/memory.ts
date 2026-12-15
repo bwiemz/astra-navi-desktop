@@ -3,11 +3,20 @@ import type {
   MemoryManagerEntry,
   MemoryManagerSnapshot,
   MemorySetAsideEntry,
+  ProjectWatchEntryView,
+  ProjectWatchListSnapshotView,
   SettingsView,
 } from "../../../shared/settings.ts";
 import { bridge, element, stamp } from "./dom.ts";
 
 let currentSnapshot: MemoryManagerSnapshot | null = null;
+let currentProjectWatch: ProjectWatchListSnapshotView | null = null;
+let projectWatchMount: {
+  section: HTMLElement;
+  list: HTMLUListElement;
+  status: HTMLElement;
+} | null = null;
+let editingProjectId: string | null = null;
 const expandedWhy = new Set<string>();
 let editingId: string | null = null;
 let searchQuery = "";
@@ -441,6 +450,401 @@ export function refreshMemoryManager(onView: (fresh: SettingsView) => void): voi
     })
     .catch((error: unknown) => {
       element("memory-status").textContent = stripIpcError(error, "Could not load memories.");
+    });
+  refreshProjectWatch();
+}
+
+function ensureProjectWatchSection(): {
+  section: HTMLElement;
+  list: HTMLUListElement;
+  status: HTMLElement;
+} | null {
+  if (
+    projectWatchMount &&
+    projectWatchMount.section.isConnected &&
+    projectWatchMount.section.ownerDocument === document
+  ) {
+    return projectWatchMount;
+  }
+
+  const existing = document.querySelector<HTMLElement>('section[data-project-watch="true"]');
+  if (existing) {
+    const existingList = existing.querySelector<HTMLUListElement>(
+      'ul[data-project-watch-list="true"]',
+    );
+    const existingStatus = existing.querySelector<HTMLElement>(
+      'span[data-project-watch-status="true"]',
+    );
+    if (existingList && existingStatus) {
+      projectWatchMount = { section: existing, list: existingList, status: existingStatus };
+      return projectWatchMount;
+    }
+  }
+
+  const anchor =
+    document.getElementById("memory-set-aside-block") ?? document.getElementById("memory-list");
+  const parent = anchor?.parentElement;
+  if (!anchor || !parent) return null;
+
+  const section = document.createElement("section");
+  section.id = "project-watch-section";
+  section.className = "project-watch-section";
+  section.dataset["projectWatch"] = "true";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Tracked projects & build targets";
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent =
+    "Inspect and edit which project path, git branch, commit, target, and build outcome Astra is tracking. Same-named workspaces stay separated by canonical path.";
+
+  const addForm = document.createElement("form");
+  addForm.id = "project-watch-add-form";
+  addForm.className = "machine-form";
+  addForm.autocomplete = "off";
+
+  const formRow = document.createElement("div");
+  formRow.className = "backup-actions";
+
+  const pathInput = document.createElement("input");
+  pathInput.id = "project-watch-path";
+  pathInput.type = "text";
+  pathInput.placeholder = "Canonical project path (e.g. /ws-a/OrionGame)";
+
+  const branchInput = document.createElement("input");
+  branchInput.id = "project-watch-branch";
+  branchInput.type = "text";
+  branchInput.placeholder = "Branch (e.g. main)";
+
+  const targetInput = document.createElement("input");
+  targetInput.id = "project-watch-target";
+  targetInput.type = "text";
+  targetInput.placeholder = "Target (e.g. Server)";
+
+  const addBtn = document.createElement("button");
+  addBtn.id = "project-watch-add-submit";
+  addBtn.type = "submit";
+  addBtn.textContent = "Track project";
+
+  formRow.append(pathInput, branchInput, targetInput, addBtn);
+  addForm.append(formRow);
+
+  const status = document.createElement("span");
+  status.id = "project-watch-status";
+  status.className = "why";
+  status.dataset["projectWatchStatus"] = "true";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+
+  const list = document.createElement("ul");
+  list.id = "project-watch-list";
+  list.className = "machines";
+  list.dataset["projectWatchList"] = "true";
+
+  addForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const canonicalPath = pathInput.value.trim();
+    if (!canonicalPath) {
+      status.textContent = "Enter a project path before tracking.";
+      return;
+    }
+    const pw = bridge.projectWatch;
+    if (!pw) return;
+    addBtn.disabled = true;
+    void pw
+      .select({
+        canonicalPath,
+        ...(branchInput.value.trim() ? { branch: branchInput.value.trim() } : {}),
+        ...(targetInput.value.trim() ? { selectedTarget: targetInput.value.trim() } : {}),
+      })
+      .then((res) => {
+        if (res.ok) {
+          pathInput.value = "";
+          branchInput.value = "";
+          targetInput.value = "";
+          status.textContent = "";
+          stamp("Project tracked");
+          refreshProjectWatch();
+        } else {
+          status.textContent = res.reason ?? "Could not track project.";
+          stamp("Could not track project", true);
+        }
+      })
+      .catch((err: unknown) => {
+        status.textContent = stripIpcError(err, "Could not track project.");
+      })
+      .finally(() => {
+        addBtn.disabled = false;
+      });
+  });
+
+  section.append(heading, note, addForm, status, list);
+  anchor.insertAdjacentElement("afterend", section);
+  projectWatchMount = { section, list, status };
+  return projectWatchMount;
+}
+
+function renderProjectWatchItem(
+  project: ProjectWatchEntryView,
+  selectedProjectId: string | null,
+  statusEl: HTMLElement,
+): HTMLLIElement {
+  const item = document.createElement("li");
+  item.dataset["projectId"] = project.projectId;
+
+  const head = document.createElement("div");
+  head.className = "mcp-head";
+
+  const badges = document.createElement("div");
+  badges.className = "backup-actions";
+
+  const nameBadge = document.createElement("strong");
+  nameBadge.textContent = project.displayName;
+  badges.append(nameBadge);
+
+  if (project.projectId === selectedProjectId) {
+    const activeBadge = document.createElement("span");
+    activeBadge.className = "mcp-badge mcp-badge-ok";
+    activeBadge.textContent = "Active";
+    badges.append(activeBadge);
+  }
+
+  const meta = document.createElement("span");
+  meta.className = "why";
+  meta.textContent = `${project.canonicalPath} · branch: ${project.branch || "(unset)"} · commit: ${project.commitSha || "(unset)"} · target: ${project.selectedTarget || "(none)"} · ${project.quietDuringGame ? "quiet in game" : "alerts in game"}`;
+  badges.append(meta);
+  head.append(badges);
+
+  const actions = document.createElement("div");
+  actions.className = "machine-actions";
+  const pw = bridge.projectWatch;
+
+  if (project.projectId !== selectedProjectId && pw) {
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "quiet";
+    selectBtn.textContent = "Select";
+    selectBtn.addEventListener("click", () => {
+      selectBtn.disabled = true;
+      void pw
+        .select({ projectId: project.projectId })
+        .then(() => {
+          stamp(`Selected ${project.displayName}`);
+          refreshProjectWatch();
+        })
+        .catch((err: unknown) => {
+          statusEl.textContent = stripIpcError(err, "Could not select project.");
+        })
+        .finally(() => {
+          selectBtn.disabled = false;
+        });
+    });
+    actions.append(selectBtn);
+  }
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "quiet";
+  editBtn.textContent = editingProjectId === project.projectId ? "Cancel edit" : "Edit";
+  editBtn.addEventListener("click", () => {
+    editingProjectId = editingProjectId === project.projectId ? null : project.projectId;
+    renderProjectWatchSection();
+  });
+  actions.append(editBtn);
+
+  if (pw) {
+    const forgetBtn = document.createElement("button");
+    forgetBtn.type = "button";
+    forgetBtn.className = "danger";
+    forgetBtn.textContent = "Forget";
+    forgetBtn.addEventListener("click", () => {
+      forgetBtn.disabled = true;
+      void pw
+        .forget({ projectId: project.projectId })
+        .then((res) => {
+          if (res.ok) {
+            if (editingProjectId === project.projectId) editingProjectId = null;
+            stamp("Tracked project forgotten");
+            refreshProjectWatch();
+          } else {
+            statusEl.textContent = res.reason ?? "Could not forget project.";
+          }
+        })
+        .catch((err: unknown) => {
+          statusEl.textContent = stripIpcError(err, "Could not forget project.");
+        })
+        .finally(() => {
+          forgetBtn.disabled = false;
+        });
+    });
+    actions.append(forgetBtn);
+  }
+
+  head.append(actions);
+  item.append(head);
+
+  if (project.userNotes) {
+    const notesEl = document.createElement("p");
+    notesEl.className = "why";
+    notesEl.textContent = `Notes: ${project.userNotes}`;
+    item.append(notesEl);
+  }
+
+  const targetEntries = Object.entries(project.targets);
+  if (targetEntries.length > 0) {
+    const targetList = document.createElement("ul");
+    targetList.className = "mcp-tool-list";
+    for (const [targetName, target] of targetEntries) {
+      const li = document.createElement("li");
+      const errLoc = target.firstError?.file
+        ? `${target.firstError.file}:${target.firstError.line}`
+        : "";
+      const errDetail = target.firstError
+        ? ` — ${errLoc ? `${errLoc} ` : ""}${target.firstError.message}`
+        : "";
+      const alertState = target.alertId
+        ? target.alertRetired
+          ? " [alert retired]"
+          : " [alert active]"
+        : "";
+      li.textContent = `${targetName}: ${target.status} (rev ${target.buildRevision})${alertState} · ${target.outcome}${errDetail}`;
+      if (target.status === "failed" && !target.alertRetired && target.alertId && pw) {
+        const retireBtn = document.createElement("button");
+        retireBtn.type = "button";
+        retireBtn.className = "quiet";
+        retireBtn.textContent = "Retire alert";
+        retireBtn.addEventListener("click", () => {
+          retireBtn.disabled = true;
+          void pw
+            .retireAlert({
+              projectId: project.projectId,
+              targetName,
+              alertId: target.alertId ?? undefined,
+            })
+            .then(() => {
+              stamp(`Retired ${targetName} alert`);
+              refreshProjectWatch();
+            })
+            .catch((err: unknown) => {
+              statusEl.textContent = stripIpcError(err, "Could not retire alert.");
+            })
+            .finally(() => {
+              retireBtn.disabled = false;
+            });
+        });
+        li.append(" ", retireBtn);
+      }
+      targetList.append(li);
+    }
+    item.append(targetList);
+  }
+
+  if (editingProjectId === project.projectId && pw) {
+    const editBox = document.createElement("div");
+    editBox.className = "backup-actions";
+
+    const branchField = document.createElement("input");
+    branchField.type = "text";
+    branchField.placeholder = "Branch";
+    branchField.value = project.branch;
+
+    const commitField = document.createElement("input");
+    commitField.type = "text";
+    commitField.placeholder = "Commit SHA";
+    commitField.value = project.commitSha;
+
+    const targetField = document.createElement("input");
+    targetField.type = "text";
+    targetField.placeholder = "Selected target";
+    targetField.value = project.selectedTarget ?? "";
+
+    const notesField = document.createElement("input");
+    notesField.type = "text";
+    notesField.placeholder = "User notes";
+    notesField.value = project.userNotes;
+
+    const quietLabel = document.createElement("label");
+    quietLabel.className = "machine-look";
+    const quietInput = document.createElement("input");
+    quietInput.type = "checkbox";
+    quietInput.checked = project.quietDuringGame;
+    const quietText = document.createElement("span");
+    quietText.textContent = "Quiet during game";
+    quietLabel.append(quietInput, quietText);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.textContent = "Save project";
+    saveBtn.addEventListener("click", () => {
+      saveBtn.disabled = true;
+      void pw
+        .updateMemory({
+          projectId: project.projectId,
+          branch: branchField.value.trim(),
+          commitSha: commitField.value.trim(),
+          selectedTarget: targetField.value.trim() || null,
+          quietDuringGame: quietInput.checked,
+          userNotes: notesField.value.trim(),
+        })
+        .then((res) => {
+          if (res.ok) {
+            editingProjectId = null;
+            stamp("Project memory updated");
+            refreshProjectWatch();
+          } else {
+            statusEl.textContent = res.reason ?? "Could not update project memory.";
+          }
+        })
+        .catch((err: unknown) => {
+          statusEl.textContent = stripIpcError(err, "Could not update project memory.");
+        })
+        .finally(() => {
+          saveBtn.disabled = false;
+        });
+    });
+
+    editBox.append(branchField, commitField, targetField, notesField, quietLabel, saveBtn);
+    item.append(editBox);
+  }
+
+  return item;
+}
+
+export function renderProjectWatchSection(snapshot?: ProjectWatchListSnapshotView | null): void {
+  if (snapshot !== undefined) currentProjectWatch = snapshot;
+  const mounted = ensureProjectWatchSection();
+  if (!mounted) return;
+  const { list, status } = mounted;
+  const data = currentProjectWatch;
+  if (!data || data.projects.length === 0) {
+    const empty = document.createElement("li");
+    const msg = document.createElement("span");
+    msg.className = "why";
+    msg.textContent =
+      "No projects tracked yet. Watched Unreal/toolchain projects and their targets will appear here.";
+    empty.append(msg);
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(
+    ...data.projects.map((proj) => renderProjectWatchItem(proj, data.selectedProjectId, status)),
+  );
+}
+
+export function refreshProjectWatch(): void {
+  const pw = bridge.projectWatch;
+  if (!pw) return;
+  void pw
+    .list()
+    .then((snapshot) => {
+      currentProjectWatch = snapshot;
+      renderProjectWatchSection(snapshot);
+    })
+    .catch((error: unknown) => {
+      const mounted = ensureProjectWatchSection();
+      if (mounted) {
+        mounted.status.textContent = stripIpcError(error, "Could not load tracked projects.");
+      }
     });
 }
 

@@ -300,3 +300,15 @@ kinds of example: a reply the checks sent back together with the second go that 
 right ("clean"). Everything in them is the local model's own output and its tools' answers,
 word for word; nothing is written or reworded by anyone else, and her thinking is not included.
 They are raw material for teaching the small brain, which is not yet done (see `train/`).
+
+## An evening with her (`evals/evening/`)
+
+A second kind of check, about reliability over a long stretch rather than single replies: one
+scripted evening of timers, failed and fixed builds, a game, a restart, a screen lock and a
+blocked retry, played against the real daemon and scored on wrong targets, false confirmations,
+missed decisions, unnecessary interruptions, stale callbacks and duplicates. A wrong target or a
+false claim left standing fails it. `evals/evening/` holds the script, the event ledger and the
+scorer; `tests/eveningScenario.test.ts` plays it in CI with stand-ins for the model, the editor's
+log and the game, and `tests/eveningScore.test.ts` covers the scorer's rules. No model is run.
+The design, the later slices (the live 8-hour run among them) and the gaps found are in
+`docs/superpowers/specs/2026-12-15-evening-long-run-design.md`.

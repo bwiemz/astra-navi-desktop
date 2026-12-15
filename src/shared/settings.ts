@@ -82,6 +82,16 @@ import type {
   OdrManifestPreviewResult,
   OdrRegistrationActionResult,
   PerchStatus,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -288,6 +298,8 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
@@ -904,6 +916,7 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  stageFullFrameRate?: boolean;
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;
@@ -1562,6 +1575,8 @@ export interface SettingsBridge {
     verifyPersonaSnapshot(snapshot: Record<string, unknown>): Promise<PersonaSnapshotVerifyBridgeView>;
     getInnerThoughtsStatus(limit?: number): Promise<InnerThoughtsStatusBridgeView>;
   };
+  /** Inspectable, editable multi-project & per-target build watch ledger controls. */
+  projectWatch?: ProjectWatchBridge;
 }
 
 export type PosturePresetId = "companion" | "desktop-helper" | "full-ship-ai";
@@ -1706,6 +1721,16 @@ export type {
   MemoryManagerEntry,
   MemoryManagerSnapshot,
   MemorySetAsideEntry,
+  ProjectWatchBridge,
+  ProjectWatchBuildErrorView,
+  ProjectWatchEntryView,
+  ProjectWatchGameSummaryView,
+  ProjectWatchListSnapshotView,
+  ProjectWatchRetireAlertRequest,
+  ProjectWatchSelectRequest,
+  ProjectWatchTargetStatus,
+  ProjectWatchTargetView,
+  ProjectWatchUpdateMemoryRequest,
 };
 
 export interface SupportBundleResultView {

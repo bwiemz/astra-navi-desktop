@@ -272,6 +272,7 @@ function show(view: SettingsView): void {
   element<HTMLInputElement>("fittingTools").checked = view.fittingTools;
   element<HTMLInputElement>("keepTraces").checked = view.keepTraces;
   element<HTMLInputElement>("lowPowerStage").checked = view.lowPowerStage;
+  element<HTMLInputElement>("stageFullFrameRate").checked = view.stageFullFrameRate;
 
   const sessionNotice = element("desktop-session-notice");
   sessionNotice.hidden = !view.desktopSessionNotice;
@@ -516,6 +517,7 @@ const toggles = [
   "fittingTools",
   "keepTraces",
   "lowPowerStage",
+  "stageFullFrameRate",
 ] as const;
 for (const name of toggles) {
   onChange<HTMLInputElement>(name, (control) => ({ [name]: control.checked }));

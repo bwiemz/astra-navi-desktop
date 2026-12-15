@@ -7,7 +7,7 @@ import { ConfigStore } from "../../src/core/config.ts";
 import type { SemanticContextPulse } from "../../src/core/contextPulse.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../src/core/environment.ts";
-import type { HoldTimers } from "../../src/core/interruptionHold.ts";
+import type { HoldTimers } from "../../src/core/talkOverHold.ts";
 import { MemoryStore } from "../../src/core/memory.ts";
 import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";

@@ -12,7 +12,7 @@ import {
   tryHandleFastVoiceCommand,
   type FastVoiceCommandResult,
 } from "../src/core/fastVoiceCommands.ts";
-import { HOLD_CAP_MS, HOLD_IDLE_LIMIT_MS } from "../src/core/interruptionHold.ts";
+import { HOLD_CAP_MS, HOLD_IDLE_LIMIT_MS } from "../src/core/talkOverHold.ts";
 import { INTERRUPTION_MARK } from "../src/core/interruptionRecord.ts";
 import {
   SpatialContextBinder,

@@ -31,7 +31,7 @@ import {
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
-import { HOLD_CALLED_LIMIT_MS } from "../core/interruptionHold.ts";
+import { HOLD_CALLED_LIMIT_MS } from "../core/talkOverHold.ts";
 import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { createOmniAudioEnvelope, isOmniAudioCapableModel } from "../core/llamaServerBackend.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
@@ -111,7 +111,8 @@ import {
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
-import { echoWords, SelfEcho, SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { echoWords, SelfEcho } from "../core/voice/selfEchoWords.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import {

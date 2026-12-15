@@ -132,6 +132,7 @@ function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): Setting
     advancedSettings: false,
     windowMode: "floating",
     lowPowerStage: false,
+    stageFullFrameRate: false,
     webcamPresence: false,
     hologramMode: false,
     windowPerching: false,

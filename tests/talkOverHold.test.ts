@@ -5,7 +5,7 @@ import {
   HOLD_CALLED_LIMIT_MS,
   HOLD_CAP_MS,
   HOLD_IDLE_LIMIT_MS,
-} from "../src/core/interruptionHold.ts";
+} from "../src/core/talkOverHold.ts";
 import type { HoldEnd } from "../src/shared/ipc.ts";
 import { fakeHoldTimers } from "./helpers/fakeHoldTimers.ts";
 
@@ -17,7 +17,7 @@ function make() {
   return { timers, hold, calls };
 }
 
-describe("interruptionHold", () => {
+describe("talkOverHold", () => {
   it("pins the limits", () => {
     expect([HOLD_IDLE_LIMIT_MS, HOLD_CALLED_LIMIT_MS, HOLD_CAP_MS]).toEqual([
       3_000, 10_000, 45_000,

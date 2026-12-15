@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore, type Config } from "../src/core/config.ts";
 import type { FastVoiceCommandResult } from "../src/core/fastVoiceCommands.ts";
-import { HOLD_CALLED_LIMIT_MS } from "../src/core/interruptionHold.ts";
+import { HOLD_CALLED_LIMIT_MS } from "../src/core/talkOverHold.ts";
 import { SpatialContextBinder, type SpatialContext } from "../src/core/spatialBinding.ts";
 import type { BargeInEvent } from "../src/core/voice/aec.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";

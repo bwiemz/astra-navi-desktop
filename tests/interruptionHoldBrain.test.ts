@@ -15,7 +15,7 @@ import {
   createInterruptionHold,
   HOLD_CAP_MS,
   type InterruptionHold,
-} from "../src/core/interruptionHold.ts";
+} from "../src/core/talkOverHold.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { BUDGET_DECLINE_RESULT, DEFAULT_TURN_BUDGETS } from "../src/core/turnBudget.ts";
 import type { BrainEvent, HoldEnd, HoldForWordsResult } from "../src/shared/ipc.ts";
