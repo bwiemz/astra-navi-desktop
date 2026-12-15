@@ -571,6 +571,8 @@ export interface AppState {
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage (G28); off means strict, the default. */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */

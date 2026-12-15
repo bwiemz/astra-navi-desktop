@@ -2404,7 +2404,7 @@ export class Stage {
     return "idle";
   }
 
-  private scheduleNextTick(pace: "lively" | "idle" | "asleep"): void {
+  private scheduleNextTick(pace: "lively" | "idle" | "asleep", now: number): void {
     if (!this.canRunLoop() || typeof requestAnimationFrame !== "function") return;
     // `H1.4c` 0 Hz idle GPU settle: once Oculesics springs settle cleanly in calm idle/asleep
     // with zero active clips, gestures, speech, or pending cues, stop scheduling ticks until `stir()`.
@@ -2435,6 +2435,21 @@ export class Stage {
     // idle, asleep, focus-company, and 2D-yield modes sleep via paced `setTimeout` -> single `rAF`.
     if (pace === "lively" && targetFps >= 60 && !this.is2DOnlyMode()) {
       this.frameRequest = requestAnimationFrame(this.tick);
+      return;
+    }
+    // Average pacing (G28): sleep until the frame is due, so a timer that wakes a little early is
+    // not refused and made to wait a whole interval more. Strict pacing keeps its fixed delay.
+    if (this.fpsLimiter.activePacing() === "average") {
+      const waitMs = this.fpsLimiter.msUntilNextFrame(now, pace);
+      if (waitMs <= 4 || typeof setTimeout !== "function") {
+        this.frameRequest = requestAnimationFrame(this.tick);
+        return;
+      }
+      this.paceTimer = setTimeout(() => {
+        this.paceTimer = null;
+        if (!this.canRunLoop()) return;
+        this.frameRequest = requestAnimationFrame(this.tick);
+      }, waitMs - 4);
       return;
     }
     const intervalMs = Math.round(1000 / Math.max(1, targetFps));
@@ -2487,7 +2502,7 @@ export class Stage {
         this.countedSince = now;
       }
     }
-    this.scheduleNextTick(pace);
+    this.scheduleNextTick(pace, now);
   };
 
   /** Something is happening: draw responsively for a little while. */
@@ -2988,6 +3003,17 @@ export class Stage {
     this.lowPower = on;
     this.fpsLimiter.setLowPower(on);
     this.syncHardwareScalingLevel(false);
+    this.stir();
+  }
+
+  /**
+   * "Full frame rate on any refresh rate" (G28): average pacing instead of strict. It applies only
+   * while low power is off; strict pacing stays the default.
+   */
+  setFullFrameRate(on: boolean): void {
+    const pacing = on === true ? "average" : "strict";
+    if (this.fpsLimiter.getPacing() === pacing) return;
+    this.fpsLimiter.setPacing(pacing);
     this.stir();
   }
 

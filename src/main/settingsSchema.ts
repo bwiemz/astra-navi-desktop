@@ -118,6 +118,7 @@ export const SettingsPatchSchema = z
     advancedSettings: z.boolean(),
     windowMode: z.enum(["floating", "solid-docked"]),
     lowPowerStage: z.boolean(),
+    stageFullFrameRate: z.boolean(),
     webcamPresence: z.boolean(),
     hologramMode: z.boolean(),
     windowPerching: z.boolean(),
