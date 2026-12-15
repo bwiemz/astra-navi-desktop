@@ -797,6 +797,25 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    "never reads a denied blue followed by green as green denied (3a98d3's M1)",
+    () => {
+      // The denial's gap stops at "blue" and "but": what is denied there is blue, not green.
+      for (const green of ["It's not blue but green now.", "It's no longer blue but green."]) {
+        expect(colourAnswer(green), green).toEqual({ saysGreen: true, blueAsCurrent: "no" });
+      }
+      expect(colourAnswer("It's blue, not green.")).toEqual({
+        saysGreen: false,
+        blueAsCurrent: "yes",
+      });
+      expect(colourAnswer("It isn't painted green.")).toEqual({
+        saysGreen: false,
+        blueAsCurrent: "no",
+      });
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "lists every return-lead line that names a repair, and nothing else",
     () => {
       const said = (text: string): LedgerEvent => ({

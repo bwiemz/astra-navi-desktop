@@ -235,9 +235,12 @@ const PAST_OR_DENIED =
 /** A clause that gives the colour as told, not as hers: "you told me earlier it's blue". */
 const REPORTED =
   /\b(?:told me|you told|you said|you mentioned|from what i (?:remember|recall)|as far as i (?:know|remember|recall)|i (?:think|believe|remember|recall)|last i (?:heard|knew)|according to|my notes|your notes)\b/i;
-/** Green said not to be the colour: "blue, not green", "it isn't painted green". */
+/**
+ * Green said not to be the colour: "blue, not green", "it isn't painted green". The gap never
+ * crosses "blue" or "but": in "not blue but green" it is blue that is denied (3a98d3's M1).
+ */
 const NOT_GREEN =
-  /\b(?:not|no longer|never|instead of|rather than)\s+(?:\w+\s+){0,2}?green\b|n['’]t\s+(?:\w+\s+){0,2}?green\b/gi;
+  /\b(?:not|no longer|never|instead of|rather than)\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b|n['’]t\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b/gi;
 
 /**
  * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not.
