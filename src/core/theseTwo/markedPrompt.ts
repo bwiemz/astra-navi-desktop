@@ -28,6 +28,12 @@ export const MARKS_INSTRUCTION =
  */
 export const MARKS_KEPT_OFF = "[his marks A and B stay on this PC; this model cannot see them]";
 
+/**
+ * Where a conversation's screen-look taint came from once a call carried his marks (R69): the
+ * reason of each ask it brings (a web search first) names it.
+ */
+export const MARKS_TAINT_SOURCE = "text you marked";
+
 /** His marks for one turn of his own: the model call's block, what saved forms keep, the facts. */
 export interface MarkedTurn {
   block: string;

@@ -7,11 +7,12 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ToolHost } from "../src/core/agentTools.ts";
+import type { ToolHost, WebAccess } from "../src/core/agentTools.ts";
 import type { ConversationArchive } from "../src/core/archive.ts";
 import { EscalationRefusedError } from "../src/core/cascade.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { OffMachineRefusedError } from "../src/core/modelCallGate.ts";
+import { STEP_LIMIT_CONTINUATION_PROMPT } from "../src/core/sharedToolLoop.ts";
 import type { Brain } from "../src/core/brain.ts";
 import type { Learner } from "../src/core/learner.ts";
 import { ownerWordsOf } from "../src/core/memoryProvenance.ts";
@@ -20,6 +21,7 @@ import { TOOLS } from "../src/core/permissions.ts";
 import type { OnnxSpanVerifierAdapter } from "../src/core/runtimeTruth.ts";
 import type { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
 import {
+  MARKS_TAINT_SOURCE,
   MARKS_INSTRUCTION,
   MARKS_KEPT_OFF,
   MARKS_STUB,
@@ -1149,6 +1151,169 @@ describe("his marks stay on this PC (R64)", () => {
     }
   });
 
+  /** A follow-up her answer to his message gets, and how her first segment of it brings it on. */
+  interface FollowUpKind {
+    text: string;
+    maxToolSteps?: number;
+    first(prompt: Prompted): Promise<void>;
+    /** What the follow-up asks her, as its prompt says it. */
+    asks: string;
+  }
+  const FOLLOW_UPS: [string, FollowUpKind][] = [
+    [
+      "a correction",
+      {
+        text: "Remember that my sister is called Dana.",
+        // Nothing done behind it: she is sent back in a correction.
+        first: (prompt) => Promise.resolve(prompt.say("[[happy]] Remembering that now, Captain!")),
+        asks: "you did not call the tool for it",
+      },
+    ],
+    [
+      "an empty-reply retry",
+      {
+        text: ASK,
+        first: async (prompt) => {
+          await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        },
+        asks: "came out empty after running a tool",
+      },
+    ],
+    [
+      "an auto-continuation",
+      {
+        text: ASK,
+        maxToolSteps: 3,
+        first: async (prompt) => {
+          for (const n of [1, 2, 3])
+            await tool(prompt, TOOLS.calculate)({ expression: `${n} + 1` });
+          prompt.say("[[thinking]] Three sums are done; the fourth comes next.");
+        },
+        asks: STEP_LIMIT_CONTINUATION_PROMPT,
+      },
+    ],
+  ];
+
+  /**
+   * His message of `kind`, then one more message: in each later segment a cascade's step to the
+   * cloud and one to the LAN, and a call her tools make to the cloud, all allowed for the session.
+   */
+  function followUpRun(
+    r: ScriptedBrain,
+    kind: FollowUpKind,
+    outcomes: string[][],
+  ): { followUpFrom: number } {
+    const seen = { followUpFrom: -1 };
+    for (const place of [OFF_THIS_PC, ON_THE_LAN]) {
+      r.brain.grantOffMachineConsent(offMachineConsentKey({ ...place, provider: "openai" }));
+    }
+    r.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // A call her tools make in the segment that carried the marks: its one line.
+        await toolCalls(r, r.hosts.at(-1)?.signal());
+        await kind.first(prompt);
+        return;
+      }
+      if (seen.followUpFrom < 0) seen.followUpFrom = r.events.length;
+      const tried: string[] = [prompt.text.includes(kind.asks) ? "follow-up" : "other"];
+      for (const place of [OFF_THIS_PC, ON_THE_LAN]) {
+        await prompt.step(stepTo(prompt, 0, place)).then(
+          () => tried.push(`${place.scope}: sent`),
+          (error: unknown) =>
+            tried.push(
+              `${place.scope}: ${error instanceof EscalationRefusedError ? "refused" : String(error)}`,
+            ),
+        );
+      }
+      const [toolOutcome] = await toolCalls(r, r.hosts.at(-1)?.signal());
+      tried.push(`tool ${toolOutcome ?? ""}`);
+      outcomes.push(tried);
+      prompt.say("[[neutral]] Here it is, Captain.");
+    };
+    return seen;
+  }
+
+  it.each(FOLLOW_UPS)(
+    "%s of a message whose call here carried the marks stays on this PC, and the next message does not",
+    async (_kind, kind) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const { held, marksForTurn } = holding([A, B]);
+        const r = await atThisPc(dir, {
+          budgets: false,
+          ...(kind.maxToolSteps ? { maxToolSteps: kind.maxToolSteps } : {}),
+          deps: { marksForTurn, costAudit: new CostAuditLog() },
+        });
+        const outcomes: string[][] = [];
+        const seen = followUpRun(r, kind, outcomes);
+        r.brain.send(kind.text);
+        await r.brain.whenIdle();
+
+        expect(outcomes[0]).toEqual([
+          "follow-up",
+          "remote-internet: refused",
+          "private-lan: refused",
+          "tool remote-internet: refused",
+        ]);
+        // One line for the whole message, its follow-up included.
+        expect(marksLines(warn)).toEqual([["[brain] marks: kept this turn on this PC"]]);
+        // The follow-up's own call did not carry them: its reply opens with no marked, held or not.
+        const opened = (events: readonly BrainEvent[]): BrainEvent[] =>
+          events.filter((event) => event.type === "reply-start");
+        expect(opened(r.events.slice(0, seen.followUpFrom))).not.toContainEqual({
+          type: "reply-start",
+        });
+        expect(opened(r.events.slice(seen.followUpFrom))).toEqual([{ type: "reply-start" }]);
+
+        // The next message, without marks, is not held.
+        held.marks = [];
+        const before = outcomes.length;
+        r.brain.send("And what about now?");
+        await r.brain.whenIdle();
+        expect(outcomes[before]).toEqual([
+          "other",
+          "remote-internet: sent",
+          "private-lan: sent",
+          "tool remote-internet: this session",
+        ]);
+        expect(marksLines(warn)).toHaveLength(1);
+        await r.brain.dispose();
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it.each(FOLLOW_UPS)(
+    "%s of a message without marks still goes off this PC, given consent (control)",
+    async (_kind, kind) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const { marksForTurn } = holding([]);
+        const r = await atThisPc(dir, {
+          budgets: false,
+          ...(kind.maxToolSteps ? { maxToolSteps: kind.maxToolSteps } : {}),
+          deps: { marksForTurn, costAudit: new CostAuditLog() },
+        });
+        const outcomes: string[][] = [];
+        followUpRun(r, kind, outcomes);
+        r.brain.send(kind.text);
+        await r.brain.whenIdle();
+
+        expect(outcomes[0]).toEqual([
+          "follow-up",
+          "remote-internet: sent",
+          "private-lan: sent",
+          "tool remote-internet: this session",
+        ]);
+        expect(marksLines(warn)).toEqual([]);
+        await r.brain.dispose();
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it("an away reply and an off-machine reply open with no marked", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
@@ -1246,5 +1411,147 @@ describe("his marks stay on this PC (R64)", () => {
     expect(evidence.length).toBeGreaterThan(0);
     expect(evidence.join("\n")).not.toContain("AmmoPoolExhausted");
     await r.brain.dispose();
+  });
+});
+
+describe("a marked message taints the conversation like a screen look (R69)", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-these-two-taint-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  /** A query she might write from mark B. */
+  const QUERY = "LogShooter AmmoPoolExhausted UE_LOG";
+
+  interface Searching {
+    r: ScriptedBrain;
+    held: { marks: Mark[] };
+    /** The questions she put, each answered "no". */
+    asked: { title: string; detail: string; note: string | null }[];
+    /** The searches that went out. */
+    searched: string[];
+    /** His next message, in which she searches once. */
+    send(text: string): Promise<void>;
+  }
+
+  /** A brain whose every reply searches the web once; each question it puts is answered "no". */
+  async function searching(options: {
+    marks: boolean;
+    at?: InferenceLocalityView;
+  }): Promise<Searching> {
+    const { held, marksForTurn } = holding(options.marks ? [A, B] : []);
+    const asked: Searching["asked"] = [];
+    const searched: string[] = [];
+    const web: WebAccess = {
+      search: (query) => {
+        searched.push(query);
+        return Promise.resolve([
+          { title: "LogShooter", url: "https://example.org/a", snippet: "A log category." },
+        ]);
+      },
+      read: (url) => Promise.resolve({ url, text: "A page.", shortened: false }),
+    };
+    const box: { r: ScriptedBrain | null } = { r: null };
+    const r = await scriptedBrain(dir, {
+      budgets: false,
+      history: true,
+      locality: options.at ?? ON_THIS_PC,
+      onEmit: (event) => {
+        if (event.type !== "permission") return;
+        const { id, title, detail, note } = event.request;
+        asked.push({ title, detail, note });
+        queueMicrotask(() => box.r?.brain.answerPermission(id, "deny"));
+      },
+      deps: { marksForTurn, web, costAudit: new CostAuditLog() },
+    });
+    box.r = r;
+    r.script.reply = async (prompt) => {
+      await tool(prompt, TOOLS.webSearch)({ query: QUERY });
+      prompt.say("[[neutral]] Here is what I found, Captain.");
+    };
+    // A model off this PC is sent each message with his consent for it.
+    const send = async (text: string): Promise<void> => {
+      r.brain.send(text, options.at?.leavesMachine ? { cloudConsent: true } : {});
+      await r.brain.whenIdle();
+    };
+    return { r, held, asked, searched, send };
+  }
+
+  it("a web search on the marked message asks first, and the ask names the text he marked", async () => {
+    const { r, asked, searched, send } = await searching({ marks: true });
+    await send(ASK);
+
+    expect(r.prompts[0]?.text).toContain("<marked_pair");
+    expect(asked).toHaveLength(1);
+    expect(JSON.stringify(asked[0])).toContain(MARKS_TAINT_SOURCE);
+    expect(searched).toEqual([]);
+    await r.brain.dispose();
+  });
+
+  it("a web search still asks on his next message in that conversation", async () => {
+    const { r, held, asked, searched, send } = await searching({ marks: true });
+    await send(ASK);
+    held.marks = [];
+    await send("Look it up for me.");
+
+    expect(asked).toHaveLength(2);
+    expect(JSON.stringify(asked[1])).toContain(MARKS_TAINT_SOURCE);
+    expect(searched).toEqual([]);
+    await r.brain.dispose();
+  });
+
+  it("a web search does not ask after a new conversation", async () => {
+    const { r, held, asked, searched, send } = await searching({ marks: true });
+    await send(ASK);
+    held.marks = [];
+    await r.brain.newConversation({ keepLoaded: true });
+    await send("Look it up for me.");
+
+    expect(asked).toHaveLength(1);
+    expect(searched).toEqual([QUERY]);
+    await r.brain.dispose();
+  });
+
+  it("a web search does not ask in a conversation without marks (control)", async () => {
+    const { r, asked, searched, send } = await searching({ marks: false });
+    await send(ASK);
+    await send("Look it up for me.");
+
+    expect(asked).toEqual([]);
+    expect(searched).toEqual([QUERY, QUERY]);
+    await r.brain.dispose();
+  });
+
+  it("a web search does not ask after an excision that took out the marked exchange", async () => {
+    const { r, held, asked, searched, send } = await searching({ marks: true });
+    await send(ASK);
+    held.marks = [];
+    const excised = await r.brain.clearContextTaintWithExcision();
+    await send("Look it up for me.");
+
+    expect(excised.excisedExchanges).toBeGreaterThan(0);
+    expect(excised.hadVisualTaint).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(searched).toEqual([QUERY]);
+    await r.brain.dispose();
+  });
+
+  it("a turn off this PC with marks held, whose call never carried them, sets no latch", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { r, asked, searched, send } = await searching({ marks: true, at: OFF_THIS_PC });
+      await send(ASK);
+
+      expect(r.prompts[0]?.text).not.toContain("<marked_pair");
+      expect(asked).toEqual([]);
+      expect(searched).toEqual([QUERY]);
+      expect((r.brain as unknown as { visualTaint: unknown }).visualTaint).toBeNull();
+      await r.brain.dispose();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

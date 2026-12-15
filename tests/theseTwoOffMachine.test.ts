@@ -84,18 +84,31 @@ afterEach(async () => {
   }
 });
 
+/** What the local stand-in says to its `n`th prompt (from 1), and how many tools it called. */
+type StandInAnswer = (text: string, n: number) => { say: string; calls?: number };
+
+const STARTS: StandInAnswer = () => ({ say: "[[neutral]] Here is a start, Captain." });
+
 /**
  * The local model's stand-in: it keeps what it was given, lets her tools run (`during`), and
- * gives one reply.
+ * replies as `answer` says. A reply with calls has that many calculator calls before its words,
+ * as the model's turn keeps them: two make the cascade read the segment as many steps.
  */
 class LocalStandIn implements ChatSessionLike {
   private history: ChatHistoryItem[];
   private readonly prompts: string[];
   private readonly during: () => Promise<void>;
-  constructor(prompts: string[], systemPrompt: string, during: () => Promise<void>) {
+  private readonly answer: StandInAnswer;
+  constructor(
+    prompts: string[],
+    systemPrompt: string,
+    during: () => Promise<void>,
+    answer: StandInAnswer,
+  ) {
     this.prompts = prompts;
     this.history = [{ type: "system", text: systemPrompt }];
     this.during = during;
+    this.answer = answer;
   }
   getChatHistory(): ChatHistoryItem[] {
     return [...this.history];
@@ -106,9 +119,15 @@ class LocalStandIn implements ChatSessionLike {
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
     this.prompts.push(text);
     await this.during();
-    const reply = "[[neutral]] Here is a start, Captain.";
+    const { say: reply, calls = 0 } = this.answer(text, this.prompts.length);
     options?.onTextChunk?.(reply);
-    this.history.push({ type: "user", text }, { type: "model", response: [reply] });
+    const called = Array.from({ length: calls }, (_, i) => ({
+      type: "functionCall" as const,
+      name: "calculate",
+      params: { expression: `${i + 1} + 1` },
+      result: String(i + 2),
+    }));
+    this.history.push({ type: "user", text }, { type: "model", response: [...called, reply] });
     return reply;
   }
   decide(): Promise<{ claimed: { value: number } }> {
@@ -128,6 +147,8 @@ interface Rig {
   held: { marks: boolean };
   /** What her tools do while the local model has the turn: nothing by default. */
   tools: { during: () => Promise<void> };
+  /** What the local model answers: the same start each time by default. */
+  model: { answer: StandInAnswer };
 }
 
 /** A daemon with OpenAI set up, bound to it or not, holding his two marks (or none). */
@@ -167,13 +188,21 @@ async function holdingMarks(options: { bindToOpenAi: boolean; marks?: boolean })
 
   const localPrompts: string[] = [];
   const tools = { during: (): Promise<void> => Promise.resolve() };
+  const model = { answer: STARTS };
   const engine = daemon.getEngine() as unknown as {
     nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
     isDownloaded: () => Promise<boolean>;
     hasLocalModelSync: () => boolean;
   };
   engine.nativeLocalSession = (systemPrompt: string) =>
-    Promise.resolve(new LocalStandIn(localPrompts, systemPrompt, () => tools.during()));
+    Promise.resolve(
+      new LocalStandIn(
+        localPrompts,
+        systemPrompt,
+        () => tools.during(),
+        (text, n) => model.answer(text, n),
+      ),
+    );
   // The stand-in is the local model, so it is "here": the router may keep a turn on it.
   engine.isDownloaded = () => Promise.resolve(true);
   engine.hasLocalModelSync = () => true;
@@ -184,7 +213,7 @@ async function holdingMarks(options: { bindToOpenAi: boolean; marks?: boolean })
     theseTwo: { marksForTurn: () => Promise<MarkedTurn | null> };
   };
   wiring.theseTwo.marksForTurn = () => Promise.resolve(held.marks ? HELD : null);
-  return { daemon, cloud, localPrompts, held, tools };
+  return { daemon, cloud, localPrompts, held, tools, model };
 }
 
 /** The conversation as the engine keeps it after the turn. */
@@ -346,4 +375,73 @@ describe("his marks never reach a model off this PC", () => {
     expect(bodiesWith(cloud, PAGE)).toHaveLength(1);
     expect(bodiesWith(cloud, CANARY)).toEqual([]);
   });
+
+  /**
+   * A follow-up of his message, and how her first segment brings it on: her later segments each
+   * call two tools, so the cascade escalates them to the cloud.
+   */
+  const FOLLOW_UPS: [string, { text: string; first: string; asks: string }][] = [
+    [
+      "a correction",
+      {
+        text: "Remember that my sister is called Dana.",
+        // She says it is saved and calls nothing: she is sent back in a correction.
+        first: "[[happy]] Remembering that now, Captain!",
+        asks: "you did not call the tool for it",
+      },
+    ],
+    [
+      "an empty-reply retry",
+      {
+        text: "Are these two linked?",
+        // Only her mood, no words: she is asked again.
+        first: "[[neutral]]",
+        asks: "came out empty",
+      },
+    ],
+  ];
+
+  /** The cascading daemon whose local model answers his message's segments as `kind` says. */
+  async function following(kind: { text: string; first: string }, marks: boolean): Promise<Rig> {
+    const rig = await escalating(marks);
+    rig.model.answer = (text, n) =>
+      n === 1 ? { say: kind.first } : { say: "[[neutral]] Here it is, Captain.", calls: 2 };
+    return rig;
+  }
+
+  it.each(FOLLOW_UPS)(
+    "%s of a message whose call here carried the marks does not escalate to the cloud",
+    async (_kind, kind) => {
+      const { daemon, cloud, localPrompts, held } = await following(kind, true);
+
+      await daemon.sendChat({ taskId: "default", text: kind.text });
+
+      expect(localPrompts[0]).toContain(HELD.block);
+      expect(localPrompts[1]).toContain(kind.asks);
+      expect(localPrompts[1]).not.toContain("marked_pair");
+      expect(cloud.escapes()).toEqual([]);
+      expect(cloud.requests()).toEqual([]);
+      expect(audit(daemon, "model_call_attempt")).toEqual([]);
+      expect(audit(daemon, "model_call_blocked").length).toBeGreaterThan(0);
+      expect(keptOf(daemon)).not.toContain(CANARY);
+
+      // The next message, without marks, escalates again.
+      held.marks = false;
+      await daemon.sendChat({ taskId: "default", text: "And what about now?" });
+      expect(bodiesWith(cloud, "And what about now?").length).toBeGreaterThan(0);
+      expect(bodiesWith(cloud, CANARY)).toEqual([]);
+    },
+  );
+
+  it.each(FOLLOW_UPS)(
+    "%s of a message without marks still escalates to the cloud (control)",
+    async (_kind, kind) => {
+      const { daemon, cloud, localPrompts } = await following(kind, false);
+
+      await daemon.sendChat({ taskId: "default", text: kind.text });
+
+      expect(localPrompts[1]).toContain(kind.asks);
+      expect(bodiesWith(cloud, kind.asks).length).toBeGreaterThan(0);
+    },
+  );
 });

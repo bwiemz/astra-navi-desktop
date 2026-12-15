@@ -128,6 +128,7 @@ import {
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
 import {
+  MARKS_TAINT_SOURCE,
   historyWithMarksStubbed,
   markedPromptPart,
   marksKeptOffPart,
@@ -664,10 +665,21 @@ interface QueuedMessage {
   ownerWords?: string;
   ticket?: TurnTicket;
   /**
+   * Set only by the brain, on a follow-up queued from a segment whose call on this PC carried his
+   * marks (8A): the message's hold, shared by every segment of it, so none of them leaves this PC
+   * and its line is logged once for the whole message (R67, R68).
+   */
+  marksHold?: MarksHold;
+  /**
    * Which of the messages `send` took this is, counted from 1; the brain's own messages have
    * none. Only one sent after her offer to carry on was made can answer it.
    */
   seq?: number;
+}
+
+/** A message whose call on this PC carried his marks (8A), and whether its line was logged. */
+interface MarksHold {
+  said: boolean;
 }
 
 /** What he said in one of his own turns, and the turn it was (`turnsBegun` then). */
@@ -1293,11 +1305,11 @@ export class Brain {
   /** Whether the turn's model call has them: only a model on this PC gets them (R64). */
   private turnMarksSent = false;
   /**
-   * His turns whose call on this PC carried his marks, by their stop signal, and whether the
-   * line saying so was logged: no call made with that signal leaves this PC, her tools'
+   * The segments of his messages whose call on this PC carried his marks, by their stop signal,
+   * each with its message's hold: no call made with that signal leaves this PC, her tools'
    * included (R67, R68). Other work (her events, background jobs) has a signal of its own.
    */
-  private readonly marksKeptHere = new WeakMap<AbortSignal, { said: boolean }>();
+  private readonly marksKeptHere = new WeakMap<AbortSignal, MarksHold>();
   /** The call of hers that is running now, past its wait for his words (8B-1). */
   private inFlight: { tool: string; startedAt: number } | null = null;
   /** A call that came back after its answer was stopped, and did not go through (8B-1). */
@@ -3658,6 +3670,8 @@ export class Brain {
     this.abort = new AbortController();
     this.resetPresenceTurn();
     const { signal } = this.abort;
+    // A segment of a message whose call here carried his marks is held as that call was.
+    if (message.marksHold) this.marksKeptHere.set(signal, message.marksHold);
     // A hold carried over from the segment before now ends with this one's stop.
     if (this.wordsHold) this.linkHoldToSegment(this.wordsHold, signal);
     // Each segment its own: a discarded one is reported as not read aloud by this id, and its
@@ -4161,6 +4175,9 @@ export class Brain {
           // turn's stop leaves this PC, a step it escalates or one of her tools' (R67, R68).
           this.marksKeptHere.set(signal, { said: false });
           this.noteMarkedOutsideText();
+          // Text off his screen in the conversation now, as after a look at it: the same asks
+          // (web search first) until a new conversation or an excision clears it (R69).
+          this.visualTaint = { source: MARKS_TAINT_SOURCE };
           turnProvenance.add("outside_tainted");
           deps.engine.setActiveTask?.(turnTaskId, {
             paths: [...turnPaths],
@@ -6429,8 +6446,11 @@ export class Brain {
 
   /** Puts a follow-up of this message at the front of the line, kept for this segment's card. */
   private queueFollowUp(followUp: QueuedMessage): void {
-    this.backlog.unshift(followUp);
-    this.segmentFollowUps.push(followUp);
+    // Queued while its segment runs: a held message's follow-ups are held too (R67, R68).
+    const hold = this.abort ? this.marksKeptHere.get(this.abort.signal) : undefined;
+    const queued: QueuedMessage = hold ? { ...followUp, marksHold: hold } : followUp;
+    this.backlog.unshift(queued);
+    this.segmentFollowUps.push(queued);
   }
 
   /** Routes `taskId`'s conversation to `override` for one turn; returns what ends that. */
