@@ -213,7 +213,7 @@
 - Modify: `src/daemon/attachedClient.ts` (~86, ~778): the param and payload
 - Modify: `src/daemon/handlers/chatHoldHandlers.ts` (~33, 79, 132, 171-256): parse `heardRaw` (a present non-string refuses the call; no length cap beyond the text's) and pass it on every path `overReadOut` takes; the held path's stop check, fast-first and `holdSettleFor` read `heardRaw ?? text` (R5)
 - Modify: `src/daemon/runtime.ts` `sendChat` (~4937): the fast-first reads `heardRaw ?? text`, as one in-place edit with no net lines (R5; the file is at 5,493 of 5,500)
-- Modify: `src/core/brain.ts`: `holdSettleFor` (called from `send`) and the carry-on match (`matchesCarryOn`, ~6996) read `heardRaw ?? text` (R5)
+- Modify: `src/core/brain.ts`: `holdSettleFor` (called from `send`) and the carry-on match (`matchesCarryOn`, ~6996) read `heardRaw ?? text` (R5), through one helper; on an `audioTaint` turn they read `text` (R6: the direct Omni path's text is the quarantine wrapper, which those checks never match; its `heardRaw` is unwrapped)
 - Test: `tests/vocabularyBrain.test.ts` (pattern: `tests/readOutEchoBrain.test.ts`), add cases to `tests/chatHoldHandlers.test.ts`
 
 **Interfaces:**
@@ -223,7 +223,7 @@
 
 - [ ] **Step 1: Write the failing tests.**
   - `brain.send("what's open on NSL", { spoken: true, heardRaw: "what's open on en es el" })`: the turn's trace has `said: "what's open on NSL"` and `heardRaw: "what's open on en es el"`, and the prompt the engine received contains `"NSL"` and does not contain `"en es el"`.
-  - chatHoldHandlers: `chat.send` with `heardRaw` reaches `brain.send` options; a non-string `heardRaw` or one over 4,000 chars is dropped; the held-turn path keeps it.
+  - chatHoldHandlers: `chat.send` with `heardRaw` reaches `brain.send` options; a present non-string `heardRaw` refuses the call (R5: never dropped, because the checks read it); the held-turn path keeps it.
   - R5 gates, each with a control that has no `heardRaw`: while her work is held, `brain.send("keep going", { spoken: true, heardRaw: "keep goin" })` is an edit, not a release; `send("carry on", { heardRaw: "carry ion" })` after her carry-on offer starts no job; daemon `chat.send({ text: "undo that", spoken: true, heardRaw: "undo dat" })` runs no fast command and reaches the brain, and the held path does the same; `chat.send` with a non-string `heardRaw` is refused;
   - `forShow([traceWithHeardRaw])` holds no `heardRaw` key and no raw text (G39, 5f0faf (b): the station serves `forShow` for phone turns);
   - `tests/readOutEchoDaemon.test.ts` pattern, in `tests/vocabularyBrain.test.ts`: `client.sendChat({ text: "open on NSL", spoken: true, heardRaw: "open on en es el" })` puts `heardRaw` in the payload; without it, no key.
