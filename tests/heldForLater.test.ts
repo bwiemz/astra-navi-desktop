@@ -146,6 +146,9 @@ describe("planRestore (G44 §4)", () => {
     );
     expect(plan.arbiter.items.map((item) => item.id)).toEqual(["ahead"]);
     expect(plan.dropped).toEqual({ tooOld: 0, superseded: 0, toldSince: 0, overflow: 0 });
+    // Its key goes back in the told ledger at now, not ahead of it: a time ahead would stretch the
+    // 6 h repeat window past what it was.
+    expect(plan.raised).toEqual([["ahead", NOW]]);
   });
 
   it("sends dnd-held items to held only while do-not-disturb is on, and game-held items to the digest with armGaming", () => {

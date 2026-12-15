@@ -301,8 +301,12 @@ export function planRestore(
     digestMarks,
     held,
     armGaming: kept.some((item) => item.from === "held" && item.heldFor === "game"),
+    // Never ahead of now: a time ahead (the clock moved back) would stretch the repeat window.
     raised: [...kept, ...held].flatMap((item) =>
-      item.keys.map((key): [string, number] => [key, Date.parse(item.heldAt)]),
+      item.keys.map((key): [string, number] => [
+        key,
+        Math.min(Date.parse(item.heldAt), input.nowMs),
+      ]),
     ),
     dropped,
   };
