@@ -1040,6 +1040,41 @@ function offersNoTools(message: QueuedMessage): boolean {
   );
 }
 
+/**
+ * What a message the brain queues to follow this one (a correction, the wrap-up, an empty
+ * reply's retry, a continuation) keeps of it: its task and ticket, one-off model, consent and
+ * dry-run choice, and words heard over her read-out, so the follow-up offers no tools either.
+ */
+function keptForFollowUp(
+  message: QueuedMessage,
+): Pick<
+  QueuedMessage,
+  | "taskId"
+  | "ticket"
+  | "modelOverride"
+  | "cloudConsent"
+  | "cloudConsentTarget"
+  | "allowHistoryTransfer"
+  | "dryRun"
+  | "overReadOut"
+> {
+  return {
+    ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+    ...(message.ticket ? { ticket: message.ticket } : {}),
+    ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+    ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+    // The consent covers the model it was given for, in the follow-up as in the reply.
+    ...(message.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: message.cloudConsentTarget }
+      : {}),
+    ...(message.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: message.allowHistoryTransfer }
+      : {}),
+    ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+    ...(message.overReadOut === true ? { overReadOut: true } : {}),
+  };
+}
+
 /** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
 function isQueuedTurn(message: Pick<QueuedMessage, "taskId">): boolean {
   return isQueueTaskId(message.taskId);
@@ -4979,18 +5014,7 @@ export class Brain {
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
-            ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-            ...(message.ticket ? { ticket: message.ticket } : {}),
-            ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-            ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-            // The consent covers the model it was given for, in the correction as in the reply.
-            ...(message.cloudConsentTarget !== undefined
-              ? { cloudConsentTarget: message.cloudConsentTarget }
-              : {}),
-            ...(message.allowHistoryTransfer !== undefined
-              ? { allowHistoryTransfer: message.allowHistoryTransfer }
-              : {}),
-            ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+            ...keptForFollowUp(message),
           });
         }
       }
@@ -5001,17 +5025,7 @@ export class Brain {
           event: true,
           correction: true,
           wrapUp: true,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       if (
@@ -5067,17 +5081,7 @@ export class Brain {
           correction: true,
           emptyRetry: true,
           emptyRetryHadTools: this.toolsDone > 0,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       // Bounded multi-segment auto-continuation: when a productive, non-spoken multi-step
@@ -5125,17 +5129,7 @@ export class Brain {
           correction: true,
           continuation: true,
           continuationIndex: nextIndex,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       // After every check of this reply is settled, so the offer is never read as a claim.

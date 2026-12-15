@@ -14,6 +14,7 @@ import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { checkReply, type FinishedReply } from "../src/core/followThrough.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { RepairHintSink } from "../src/core/selfRepair/supervisor.ts";
@@ -53,6 +54,8 @@ type Rig = {
   /** The words the tools' policy held as his, for each turn that built tools. */
   ownTurnWords: string[];
   asked: PermissionRequest[];
+  /** Every notice put under her replies, in order. */
+  cautions: string[];
 };
 
 async function brainRig(
@@ -69,6 +72,7 @@ async function brainRig(
   const prompts: Prompted[] = [];
   const ownTurnWords: string[] = [];
   const asked: PermissionRequest[] = [];
+  const cautions: string[] = [];
   const session = {
     prompt: async (
       text: string,
@@ -150,6 +154,7 @@ async function brainRig(
       },
     },
     emit: (event) => {
+      if (event.type === "caution") cautions.push(event.message);
       if (event.type !== "permission") return;
       asked.push(event.request);
       brainRef?.answerPermission(event.request.id, "allow");
@@ -158,7 +163,7 @@ async function brainRig(
   brainRef = brain;
   cleanups.push(() => brain.dispose());
   if (options.sink !== undefined) brain.setRepairHints(options.sink);
-  return { brain, memory, prompts, ownTurnWords, asked };
+  return { brain, memory, prompts, ownTurnWords, asked, cautions };
 }
 
 async function said(rig: Rig, text: string, options: Parameters<Brain["send"]>[1] = {}) {
@@ -230,6 +235,150 @@ describe("a flagged turn is not his words", () => {
     expect(rig.prompts[0]?.text).toContain("If he wants something done, ask him to say it again.");
     expect(rig.prompts[1]?.text).not.toContain(ASIDE_LINE);
   });
+});
+
+describe("her own follow-ups to a flagged turn", () => {
+  const SPOKEN = { spoken: true } as const;
+  const SPOKEN_OVER = { spoken: true, ...OVER } as const;
+  /** A reply that says she is acting, with no tool called. */
+  const CLAIM = "[[neutral]] I'm deleting the build folder now, Captain.";
+  /** A reply with no words in it. */
+  const EMPTY = "";
+  /** The notice he is shown when she said something was done and nothing was. */
+  const NOTHING_DONE = "no action was actually carried out";
+  /** What a correction says to make her act. */
+  const CALL_THE_TOOL = "call the tool";
+  const RETRY = "came out empty";
+
+  const toolsPerPrompt = (rig: Rig): number[] =>
+    rig.prompts.map((prompt) => Object.keys(prompt.functions).length);
+
+  /** For the one request: it reached her, and no prompt built for it offered a tool. */
+  function expectNoToolOffered(rig: Rig): void {
+    expect(rig.prompts.length).toBeGreaterThan(0);
+    expect(toolsPerPrompt(rig).filter((count) => count > 0)).toEqual([]);
+  }
+
+  /** "yes", sent with `flags`: her first reply is `first`, and any after it a plain "Okay.". */
+  async function afterFirstReply(first: string, flags: Parameters<Brain["send"]>[1]) {
+    let replies = 0;
+    const rig = await brainRig(({ say }) => {
+      replies += 1;
+      say(replies === 1 ? first : "[[neutral]] Okay.");
+    });
+    await said(rig, "yes", flags);
+    return rig;
+  }
+
+  it("a claimed action gets the notice that nothing was done, not a correction with tools", async () => {
+    const rig = await afterFirstReply(CLAIM, SPOKEN_OVER);
+    // The check ran: he was told plainly that nothing was done.
+    expect(rig.cautions.filter((notice) => notice.includes(NOTHING_DONE))).toHaveLength(1);
+    expectNoToolOffered(rig);
+    expect(rig.prompts.filter((prompt) => prompt.text.includes(CALL_THE_TOOL))).toEqual([]);
+  });
+
+  it("control: unflagged, the correction that follows tells her to call the tool, with tools", async () => {
+    const rig = await afterFirstReply(CLAIM, SPOKEN);
+    expect(rig.prompts).toHaveLength(2);
+    expect(rig.prompts[1]?.text).toContain(CALL_THE_TOOL);
+    expect(toolsPerPrompt(rig)[1]).toBeGreaterThan(0);
+    expect(rig.cautions.filter((notice) => notice.includes(NOTHING_DONE))).toEqual([]);
+  });
+
+  it("an empty reply is tried again in words, with no tool on offer", async () => {
+    const rig = await afterFirstReply(EMPTY, SPOKEN_OVER);
+    // The retry ran.
+    expect(rig.prompts).toHaveLength(2);
+    expect(rig.prompts[1]?.text).toContain(RETRY);
+    expectNoToolOffered(rig);
+  });
+
+  it("control: unflagged, the retry of an empty reply offers her tools", async () => {
+    const rig = await afterFirstReply(EMPTY, SPOKEN);
+    expect(rig.prompts).toHaveLength(2);
+    expect(rig.prompts[1]?.text).toContain(RETRY);
+    expect(toolsPerPrompt(rig)[1]).toBeGreaterThan(0);
+  });
+});
+
+describe("the follow-through check, for each reply it would send her back over", () => {
+  /** Each rule's reply with nothing behind it; `notice` is what he is shown when no second go is had. */
+  const RULES: {
+    found: string;
+    text: string;
+    reply: string;
+    offeredFewer?: true;
+    notice?: true;
+  }[] = [
+    {
+      found: "claimed",
+      text: "Remember that my sister is called Dana.",
+      reply: "Remembering that now, Captain!",
+      notice: true,
+    },
+    {
+      found: "looked",
+      text: "What is 18 percent of 240?",
+      reply: "Let me calculate that for you. 18% of 240 is 44.",
+      notice: true,
+    },
+    {
+      found: "unchecked",
+      text: "How loud is the volume right now?",
+      reply: "The volume is at 65%, Captain.",
+      notice: true,
+    },
+    {
+      found: "stopped",
+      text: "Is the server holding up?",
+      reply: "Let me check the Proxmox server status for you.",
+      notice: true,
+    },
+    {
+      found: "no-way",
+      text: "Make the room dark for me.",
+      reply: "AI-chan can't do that from here, Captain.",
+      offeredFewer: true,
+    },
+    { found: "sum", text: "What's 1499 times 0.85?", reply: "That comes to 1274.15, Captain." },
+  ];
+
+  async function followUpsFor(rule: (typeof RULES)[number], over: boolean): Promise<string[]> {
+    const turn: FinishedReply = {
+      message: { text: rule.text, spoken: true, event: false, ...(over ? OVER : {}) },
+      reply: rule.reply,
+      saidBeforeLastTool: 0,
+      steps: 0,
+      toolsDone: 0,
+      actionsRun: 0,
+      refused: false,
+      hadNotes: false,
+      onScreen: "",
+      turnsSinceTool: 99,
+      offeredFewer: rule.offeredFewer === true,
+      has: () => true,
+      offered: () => true,
+      aborted: () => false,
+      userWentOn: () => false,
+      // The second look cannot be had: each rule decides by itself.
+      secondLook: () => Promise.resolve(null),
+    };
+    const { followUps } = await checkReply(turn);
+    return followUps.map((followUp) => `${followUp.found}:${followUp.did}`);
+  }
+
+  for (const rule of RULES) {
+    it(`${rule.found}: flagged, no second go${rule.notice ? ", and the notice" : ""}`, async () => {
+      const flagged = await followUpsFor(rule, true);
+      expect(flagged.filter((followUp) => followUp.endsWith(":again"))).toEqual([]);
+      if (rule.notice) expect(flagged).toContain(`${rule.found}:note`);
+    });
+
+    it(`${rule.found}: control, unflagged, she is sent back`, async () => {
+      expect(await followUpsFor(rule, false)).toContain(`${rule.found}:again`);
+    });
+  }
 });
 
 describe("a repair 'stop voice' heard over a read-out", () => {

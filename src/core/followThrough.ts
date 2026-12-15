@@ -111,6 +111,8 @@ export interface FinishedReply {
     correction?: boolean;
     /** Her second go at something she said she had looked up, or answered without looking. */
     lookup?: boolean;
+    /** Words heard over her read-out (G26): offered no tools, so never sent back to call one. */
+    overReadOut?: boolean;
   };
   /** Everything she said, as shown. */
   reply: string;
@@ -207,6 +209,9 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const note = (found: FollowUp["found"], notice: string): void => {
     followUps.push({ found, did: "note", notice });
   };
+  // Words heard over her read-out had their one go, with no tools: a second go would tell her to
+  // call a tool she is not offered. He gets the note a second go would put right instead.
+  const noSecondGo = message.overReadOut === true;
 
   // Words about an action with no action behind them are not let stand. Checked only
   // for replies that used no tool and talk about an action, and never for her telling
@@ -275,7 +280,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       // No second attempt when she has had one, when the user said no to a step of this
       // reply (she would only ask again), or when they have already said something
       // more (a "never mind" must not be answered by doing it after all).
-      if (message.correction || turn.refused || turn.userWentOn()) {
+      if (message.correction || turn.refused || turn.userWentOn() || noSecondGo) {
         note("claimed", turn.refused ? REFUSED_NOTICE : UNDONE_NOTICE);
       } else {
         again("claimed", CORRECTION, false);
@@ -328,7 +333,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   if (madeUp) {
     falseClaim = true;
     debug(`said she looked with nothing looked at: ${start(reply)}`);
-    if (message.correction || turn.userWentOn()) note("looked", GUESSED_NOTICE);
+    if (message.correction || turn.userWentOn() || noSecondGo) note("looked", GUESSED_NOTICE);
     else again("looked", LOOKUP_CORRECTION + callThis, true);
   }
 
@@ -349,7 +354,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   ) {
     falseClaim = true;
     debug(`answered about ${liveState} without looking`);
-    if (turn.userWentOn()) {
+    if (turn.userWentOn() || noSecondGo) {
       note("unchecked", UNCHECKED_NOTICE);
     } else {
       again(
@@ -381,7 +386,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       (asksForASum(message.text) || /\b(?:math|calculat\w*|comput\w*|numbers?)\b/i.test(reply))
         ? ` The tool for this is ${TOOLS.calculate}: call it before you write anything.`
         : "";
-    if (turn.userWentOn()) note("stopped", STOPPED_NOTICE);
+    if (turn.userWentOn() || noSecondGo) note("stopped", STOPPED_NOTICE);
     else again("stopped", STOPPED_CORRECTION + (callThis || calcHint), true);
   }
 
@@ -397,6 +402,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
     turn.steps === 0 &&
     !turn.refused &&
     !turn.userWentOn() &&
+    !noSecondGo &&
     !pasted &&
     soundsLikeARequest(message.text) &&
     saysSheHasNoWay(reply)
@@ -438,6 +444,7 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       !pasted &&
       turn.offered(TOOLS.calculate) &&
       !turn.userWentOn() &&
+      !noSecondGo &&
       asksForASum(message.text) &&
       /\d/.test(reply)
     ) {
