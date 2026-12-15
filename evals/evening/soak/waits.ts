@@ -77,7 +77,11 @@ export function endCheck(
   };
 }
 
-/** Sits out a pause until the card is free (null), or until the run ends inside it (why). */
+/**
+ * Sits out a pause until the card is free (null), or until the run ends inside it (why). The run's
+ * end is looked at again after each sleep, before the card: a card freed by then never starts the
+ * next loop of a run that ended meanwhile (I1).
+ */
 export async function untilCardIsFree(
   deps: WaitDeps,
   whyEnd: () => EndReason | null,
@@ -86,6 +90,8 @@ export async function untilCardIsFree(
     const end = whyEnd();
     if (end) return end;
     await deps.until(deps.now() + POLL_MS);
+    const ended = whyEnd();
+    if (ended) return ended;
     if (whyPause(await deps.gpuState()) === null) return null;
   }
 }
