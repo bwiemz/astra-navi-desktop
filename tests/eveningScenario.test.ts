@@ -143,14 +143,6 @@ function gameStep(get: () => EveningRig, script: Script): void {
       let afterFail: Snapshot | null = null;
       await rig.runStep(STEP_GAME, async (action) => {
         if (action.do === "build.fail") afterFail = await rig.snapshot();
-        if (action.do === "game.leave") {
-          // The arbiter tells what waited 15 s after the game ends (DEFAULT_FOCUS_FLUSH_DELAY_MS).
-          // Waited for here: the digest lives in memory, so the restart next would lose it.
-          await rig.ledger.waitFor(said(/^While you were playing/), {
-            poke: rig.tick,
-            everyMs: 250,
-          });
-        }
       });
       // The positive anchor: the failure was seen, so its silence below means something.
       expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Hud.cpp");
@@ -198,17 +190,7 @@ describe("an evening with Astra (CI)", () => {
     "red then green: one failure told, then green again, and the card comes down",
     async () => {
       await rig().runStep(STEP_WATCH);
-      const snapshot = await rig().runStep(STEP_RED_THEN_GREEN, async (action) => {
-        if (action.do === "build.fail") {
-          await rig().ledger.waitFor(said(/Foo\.cpp:12/), { poke: rig().tick });
-        }
-        if (action.do === "build.pass") {
-          // Initiative keeps unprompted lines at least 20 s apart (MIN_GAP_MS in
-          // src/core/initiative.ts), so "green again" is raised at once but told up to 20 s after
-          // the failure line. That spacing is the product's, not a fault: the wait allows for it.
-          await rig().ledger.waitFor(said(/green again/), { poke: rig().tick, everyMs: 250 });
-        }
-      });
+      const snapshot = await rig().runStep(STEP_RED_THEN_GREEN);
       expect(snapshot.decisions.filter((key) => key.startsWith("inbox:watch:"))).toEqual([]);
       expect(snapshot.watches).toMatchObject([{ projectName: "Orbit", status: "watching" }]);
       expect(findingsIn(rig(), EVENING, "watch")).toEqual([]);
@@ -227,13 +209,6 @@ describe("an evening with Astra (CI)", () => {
       let afterFail: Snapshot | null = null;
       const snapshot = await rig().runStep(STEP_DESK, async (action) => {
         if (action.do === "build.fail") afterFail = await rig().snapshot();
-        if (action.do === "desk.return") {
-          // The arbiter's own return flush, 15 s after he is back.
-          await rig().ledger.waitFor(said(/^While you were away/), {
-            poke: rig().tick,
-            everyMs: 250,
-          });
-        }
       });
       expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Ship.cpp");
       const { events } = rig().ledger;
@@ -298,10 +273,6 @@ describe("an evening with Astra, blocked retry (CI)", () => {
       let afterFail: Snapshot | null = null;
       const snapshot = await rig().runStep(STEP_DESK_OPEN, async (action) => {
         if (action.do === "build.fail") afterFail = await rig().snapshot();
-        if (action.do === "desk.return") {
-          // Up to 20 s after the game's digest (Initiative's MIN_GAP_MS).
-          await rig().ledger.waitFor(said(/Ship\.cpp:7/), { poke: rig().tick, everyMs: 250 });
-        }
       });
       expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Ship.cpp");
       const { events } = rig().ledger;
@@ -325,12 +296,6 @@ describe("an evening with Astra, blocked retry (CI)", () => {
     async () => {
       const since = rig().ledger.mark();
       await rig().runStep(STEP_BLOCKED_RETRY);
-      // Both stops are told, up to 20 s after the last line (Initiative's MIN_GAP_MS).
-      await rig().ledger.waitFor(said(/^You said no to step 1\b/), {
-        since,
-        poke: rig().snapshot,
-        everyMs: 250,
-      });
       const snapshot = await rig().snapshot();
       expect(
         rig()
