@@ -470,7 +470,11 @@ export class HeldForLater {
       armGaming: plan.armGaming,
     };
     const { tooOld, superseded, toldSince, overflow } = plan.dropped;
-    console.info(
+    // On the warnings' channel (stderr), never stdout: a CLI run restores too, and its `--json`
+    // is read from stdout. Nothing to say when nothing came back and nothing was left out.
+    const counted = restored.length + plan.held.length + tooOld + superseded + toldSince + overflow;
+    if (counted === 0) return;
+    this.warn(
       `[held-for-later] restored ${restored.length} held for later in the digest and ${plan.held.length} until do-not-disturb ends; left out: ${tooOld} too old, ${superseded} settled by a newer build result, ${toldSince} told since, ${overflow} over the digest's limit.`,
     );
   }

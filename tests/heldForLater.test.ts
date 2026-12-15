@@ -823,6 +823,60 @@ describe("HeldForLater (G44)", () => {
     expect((await readDoc(document))?.items.map((item) => item.text)).toEqual(["after forgetting"]);
   });
 
+  it("the restore line goes to stderr, and only when something came back or was left out", async () => {
+    /** Opens the document as the daemon does: no `warn` given, so the owner's own channel. */
+    const openPlain = async (dir: string, alertsRaised: Record<string, number> = {}) => {
+      const owner = await HeldForLater.open({
+        document: plainDocument(dir),
+        dataDir: dir,
+        arbiter: new AttentionArbiter({ now: () => new Date(NOW) }),
+        alertsRaised: () => alertsRaised,
+        doNotDisturb: () => false,
+        now: () => NOW,
+      });
+      await owner.stop();
+    };
+    const stdout = vi.spyOn(process.stdout, "write");
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const ours = (spy: { mock: { calls: unknown[][] } }): string[] =>
+      spy.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .filter((line) => line.includes("[held-for-later]"));
+
+    // Everything was told: the document was rewritten empty. A CLI's `--json` reads stdout.
+    const empty = await makeDir();
+    await seed(plainDocument(empty), heldDoc([]));
+    await openPlain(empty);
+    // Everything in it was told since it was held.
+    const allTold = await makeDir();
+    await seed(
+      plainDocument(allTold),
+      heldDoc([heldItem("told", { keys: ["told"], text: MARKER })]),
+    );
+    await openPlain(allTold, { told: NOW });
+    expect(ours(stdout)).toEqual([]);
+    expect(ours(info)).toEqual([]);
+    expect(ours(log)).toEqual([]);
+    expect(ours(warn)).toHaveLength(1);
+    expect(ours(warn)[0]).toContain("1 told since");
+
+    // One restored: its counts on stderr, never its words.
+    const restoring = await makeDir();
+    await seed(
+      plainDocument(restoring),
+      heldDoc([heldItem("kept", { text: MARKER, plain: MARKER })]),
+    );
+    await openPlain(restoring);
+    expect(ours(stdout)).toEqual([]);
+    expect(ours(info)).toEqual([]);
+    expect(ours(log)).toEqual([]);
+    expect(ours(warn)).toHaveLength(2);
+    expect(ours(warn)[1]).toContain("restored 1 held for later in the digest");
+    for (const line of ours(warn)) expect(line).not.toContain(MARKER);
+  });
+
   it("forget() before attachInitiative drops what was still to be restored", async () => {
     const dir = await makeDir();
     const document = plainDocument(dir);
