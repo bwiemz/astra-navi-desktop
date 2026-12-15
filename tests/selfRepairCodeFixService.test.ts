@@ -14,6 +14,7 @@ import { countedTries } from "../src/core/selfRepair/codeFix/queue.ts";
 import {
   CHECK_MS,
   CodeFixService,
+  HEAT_PAUSE_MS,
   WATCH_MS,
   type CodeFixDeps,
 } from "../src/core/selfRepair/codeFix/service.ts";
@@ -79,7 +80,8 @@ type TryDeps = Parameters<typeof runTry>[1];
 type RunCall = {
   input: TryInput;
   deps: TryDeps;
-  /** Clock time the try's signal aborted at, or null. */
+  /** Clock time the try began at, and the time its signal aborted at, or null. */
+  startedAt: number;
   abortedAt: number | null;
   /** `isCodeFixWorking` for her data folder, and for another, when the try began. */
   working: boolean;
@@ -135,6 +137,8 @@ async function harness() {
     /** Every record written, then the callbacks, in order. */
     events: [] as string[],
     window: { ...AWAY } as DreamingWindowState,
+    /** When set, the probe's idle minutes count up from this clock time, as his idle time does. */
+    leftAt: null as number | null,
     dreaming: { enabled: false, running: false, lastCheckedAt: null as number | null },
     probes: [] as number[],
     runs: [] as RunCall[],
@@ -161,6 +165,7 @@ async function harness() {
       const call: RunCall = {
         input,
         deps,
+        startedAt: clock.now(),
         abortedAt: null,
         working: isCodeFixWorking(dataDir),
         workingElsewhere: isCodeFixWorking(otherDataDir),
@@ -203,7 +208,8 @@ async function harness() {
     probe: async () => {
       h.probes.push(clock.now());
       h.duringProbe?.();
-      return { ...h.window };
+      const idle = h.leftAt === null ? {} : { idleMinutes: (clock.now() - h.leftAt) / 60_000 };
+      return { ...h.window, ...idle };
     },
     dreaming: () => ({ ...h.dreaming }),
     freeVramBytes: async () => h.vram,
@@ -278,7 +284,8 @@ describe("the code-fix window", () => {
       now,
     );
     expect(never).toMatchObject({ open: false, reason: expect.stringMatching(/dreaming/i) });
-    const before = now - 30 * 60_000 - 1;
+    // Idle 30 minutes against dreaming's 15-minute minimum: its gate could first allow 15 minutes ago.
+    const before = now - 15 * 60_000 - 1;
     const stale = await windowOpen(
       probe,
       { enabled: true, running: false, lastCheckedAt: before },
@@ -287,10 +294,37 @@ describe("the code-fix window", () => {
     expect(stale).toMatchObject({ open: false });
     const since = await windowOpen(
       probe,
-      { enabled: true, running: false, lastCheckedAt: now - 30 * 60_000 },
+      { enabled: true, running: false, lastCheckedAt: now - 15 * 60_000 },
       now,
     );
     expect(since).toMatchObject({ open: true, state: { idleMinutes: 30 } });
+  });
+
+  it("a dreaming check in his first 15 idle minutes does not open the window; one after does (R34)", async () => {
+    const now = 100 * 60_000;
+    const probe = async (): Promise<DreamingWindowState> => ({
+      ...AWAY,
+      idleMinutes: 30,
+      minIdleMinutes: 15,
+    });
+    const at = async (lastCheckedAt: number): Promise<boolean> =>
+      (await windowOpen(probe, { enabled: true, running: false, lastCheckedAt }, now)).open;
+    // 20 minutes ago he had been idle 10 minutes: dreaming's own gate said "present", so it has
+    // not had its turn in this window.
+    expect(await at(now - 20 * 60_000)).toBe(false);
+    expect(await at(now - 15 * 60_000 - 1)).toBe(false);
+    // 14 minutes ago he had been idle 16 minutes: dreaming could run then, so it has had its turn.
+    expect(await at(now - 14 * 60_000)).toBe(true);
+    // Without minIdleMinutes in the probe, dreaming's default minimum (15) applies.
+    const bare = async (): Promise<DreamingWindowState> => ({
+      ...AWAY,
+      idleMinutes: 30,
+      minIdleMinutes: undefined,
+    });
+    const bareOpen = async (lastCheckedAt: number): Promise<boolean> =>
+      (await windowOpen(bare, { enabled: true, running: false, lastCheckedAt }, now)).open;
+    expect(await bareOpen(now - 16 * 60_000)).toBe(false);
+    expect(await bareOpen(now - 15 * 60_000)).toBe(true);
   });
 
   it("shouldStop names him back, a game, a chat and a hot GPU", () => {
@@ -315,11 +349,12 @@ describe("the code-fix service", () => {
     expect(t.runs).toHaveLength(0);
     expect(t.service.waitingReason()).toMatch(/dreaming is running/i);
 
-    // The window began 30 idle minutes before the next check; dreaming last checked before that.
+    // At the next check he has been idle 30 minutes, so dreaming's gate (15 minutes) could first
+    // allow 15 minutes before it; dreaming last checked just before that.
     t.h.dreaming = {
       enabled: true,
       running: false,
-      lastCheckedAt: t.clock.now() + CHECK_MS - 30 * 60_000 - 1,
+      lastCheckedAt: t.clock.now() + CHECK_MS - 15 * 60_000 - 1,
     };
     await t.clock.advance(CHECK_MS);
     expect(t.runs).toHaveLength(0);
@@ -333,6 +368,86 @@ describe("the code-fix service", () => {
     await t.clock.advance(CHECK_MS);
     await until(() => t.runs.length === 1, "the first try");
     expect(t.service.waitingReason()).toBeNull();
+  });
+
+  it("dreaming checking in his first 15 idle minutes does not let a fix start before it (R34)", async () => {
+    const t = await harness();
+    await t.service.start();
+    await t.service.enqueue(fault());
+    // He has just left. Dreaming's tick looks at 10 idle minutes and is deferred as "present", but
+    // its check time is noted all the same.
+    const leftAt = t.clock.now();
+    t.h.leftAt = leftAt;
+    t.h.dreaming = { enabled: true, running: false, lastCheckedAt: leftAt + 10 * 60_000 };
+    for (let i = 0; i < 4; i++) await t.clock.advance(CHECK_MS);
+    // 20 idle minutes: the window is past dreaming's minimum, but dreaming has not had its turn.
+    expect(t.clock.now() - leftAt).toBe(20 * 60_000);
+    expect(t.probes).toHaveLength(4);
+    expect(t.runs).toHaveLength(0);
+    expect(t.service.waitingReason()).toMatch(/dreaming has not checked/i);
+
+    // Dreaming checks after 15 idle minutes (here at 20): the next check starts the fix.
+    t.h.dreaming = { enabled: true, running: false, lastCheckedAt: t.clock.now() };
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.runs.length === 1, "the first try");
+  });
+
+  it("a heat cut-off is not counted, and no pass starts for an hour while the card cools (R35)", async () => {
+    const t = await harness();
+    await t.service.start();
+    await t.service.enqueue(fault());
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.runs.length === 1, "the first try");
+    t.h.window = { ...AWAY, gpuTempC: 75 };
+    await t.clock.advance(WATCH_MS);
+    const stoppedAt = t.runs[0]?.abortedAt ?? Number.NaN;
+    expect(stoppedAt).toBe(t.clock.now());
+    await until(() => t.events.includes("cf-try-end"), "the try's end record");
+    await until(
+      () => t.clock.pendingSleeps() === 1 && !isCodeFixWorking(t.dataDir),
+      "the pass to end",
+    );
+    expect(t.brains[0]?.stops).toBe(1);
+    const job = (await t.onDisk())[0];
+    expect(job?.tries[0]?.result).toBe("interrupted");
+    expect(job && countedTries(job)).toBe(0);
+    expect(t.service.waitingReason()).toMatch(/cooling down/i);
+
+    // Cool again at once, but the pause holds: no window check, no try, for the hour.
+    t.h.window = { ...AWAY };
+    const probes = t.probes.length;
+    for (let i = 0; i < HEAT_PAUSE_MS / CHECK_MS - 1; i++) await t.clock.advance(CHECK_MS);
+    expect(t.clock.now() - stoppedAt).toBe(HEAT_PAUSE_MS - CHECK_MS);
+    expect(t.probes).toHaveLength(probes);
+    expect(t.runs).toHaveLength(1);
+    expect(t.service.waitingReason()).toMatch(/cooling down/i);
+    // The hour is up: the next check opens the window and the job carries on.
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.runs.length === 2, "the try after the pause");
+    expect((t.runs[1]?.startedAt ?? 0) - stoppedAt).toBe(HEAT_PAUSE_MS);
+    expect(t.runs[1]?.input.n).toBe(2);
+  });
+
+  it("a stop for his return, a game or a chat starts no pause", async () => {
+    for (const away of [{ userAway: false }, { gameActive: true }, { conversationActive: true }]) {
+      const t = await harness();
+      await t.service.start();
+      await t.service.enqueue(fault());
+      await t.clock.advance(CHECK_MS);
+      await until(() => t.runs.length === 1, "the first try");
+      t.h.window = { ...AWAY, ...away };
+      await t.clock.advance(WATCH_MS);
+      await until(
+        () => t.clock.pendingSleeps() === 1 && !isCodeFixWorking(t.dataDir),
+        "the pass to end",
+      );
+      expect(t.service.waitingReason()).not.toMatch(/cooling/i);
+      t.h.window = { ...AWAY };
+      await t.clock.advance(CHECK_MS);
+      await until(() => t.runs.length === 2, "the try at the next check");
+      expect((t.runs[1]?.startedAt ?? 0) - (t.runs[0]?.abortedAt ?? 0)).toBe(CHECK_MS);
+      await t.service.stop();
+    }
   });
 
   it("dreaming that starts while the window is probed keeps the job from starting", async () => {

@@ -24,12 +24,18 @@ import { createSandboxRunner, type SandboxRunner } from "./sandbox.ts";
 import { runTry as realRunTry, type TryOutcome } from "./tryRunner.ts";
 import { loadTypeScript, type TsApi } from "./tsParser.ts";
 import type { CodeFault, CodeFixEnv, CodeFixJob, FixBrain, TryStage } from "./types.ts";
-import { DREAMING_RUNNING, shouldStop, windowOpen } from "./window.ts";
+import { DREAMING_RUNNING, stopCause, windowOpen } from "./window.ts";
 
 /** How often the window is checked while a job is queued. */
 export const CHECK_MS = 5 * 60_000;
 /** How often, while working, she checks that he is still away. */
 export const WATCH_MS = 15_000;
+/**
+ * After the GPU's heat stops her, no pass starts for this long (R35). The cut-off try is still not
+ * counted, so without the pause a card that heats up under generation would load, heat, stop and
+ * cool for ever. In memory only: a restart clears it.
+ */
+export const HEAT_PAUSE_MS = 60 * 60_000;
 
 const STOPPED_FROM_LOG = "Stopped from the Repair log.";
 const MANAGED_SERVER = "managed server";
@@ -39,6 +45,8 @@ const WAIT_NO_FIT =
   "Deferred: no local brain fits in the free graphics memory beside her, and she runs in process.";
 const WAIT_NO_TS = "Deferred: the TypeScript compiler is missing from her folder.";
 const WATCH_PROBE_FAILED = "Stopped: could not tell whether he is still away.";
+const COOLING =
+  "Deferred: the graphics card is cooling down; she tries again an hour after it got too hot.";
 
 export type CodeFixDeps = {
   journal: Pick<CodeFixJournal, "append" | "jobs">;
@@ -111,6 +119,8 @@ export class CodeFixService {
   private pass: Promise<void> = Promise.resolve();
   /** Why the window closed during this pass, once it has. */
   private closed: string | null = null;
+  /** Clock time a heat cut-off's pause ends at, or null (R35). */
+  private coolUntil: number | null = null;
   private brain: FixBrain | null = null;
   private readonly brainStops = new Set<Promise<void>>();
   private running: Running | null = null;
@@ -333,6 +343,13 @@ export class CodeFixService {
     try {
       if (!this.pending()) return;
       const { deps } = this;
+      if (this.coolUntil !== null) {
+        if (deps.clock.now() < this.coolUntil) {
+          this.reason = COOLING;
+          return;
+        }
+        this.coolUntil = null;
+      }
       const check = await windowOpen(deps.probe, deps.dreaming(), deps.clock.now());
       if (this.stopped) return;
       if (!check.open) {
@@ -374,24 +391,28 @@ export class CodeFixService {
     while (!signal.aborted) {
       await this.deps.clock.sleep(WATCH_MS, signal);
       if (signal.aborted) return;
-      let reason: string | null;
+      let cause: { reason: string; heat: boolean } | null;
       try {
-        reason = shouldStop(await this.deps.probe());
+        cause = stopCause(await this.deps.probe());
       } catch {
-        reason = WATCH_PROBE_FAILED;
+        cause = { reason: WATCH_PROBE_FAILED, heat: false };
       }
       if (signal.aborted) return;
-      if (reason !== null) {
-        this.closeWindow(reason);
+      if (cause !== null) {
+        this.closeWindow(cause.reason, cause.heat);
         return;
       }
     }
   }
 
-  private closeWindow(reason: string): void {
+  private closeWindow(reason: string, heat: boolean): void {
     if (this.closed !== null) return;
     this.closed = reason;
     this.reason = reason;
+    if (heat) {
+      this.coolUntil = this.deps.clock.now() + HEAT_PAUSE_MS;
+      this.reason = COOLING;
+    }
     const run = this.running;
     if (run !== null) {
       run.cause ??= "window";
