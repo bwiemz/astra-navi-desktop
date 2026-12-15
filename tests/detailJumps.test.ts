@@ -2,6 +2,7 @@
  * 8B-3b: desktop main keeps each card item's absolute path and approved build root to itself. The
  * window gets an opaque jump id for it, asks by id whether it can be opened now, and opens by id.
  */
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -591,5 +592,39 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
       expect(JSON.stringify(seen)).not.toContain(root);
     }
     await r.brain.dispose();
+  });
+});
+
+describe("desktop main's two brain-event fan-outs (8B-3b)", () => {
+  const main = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+
+  /** A fan-out as written: from where it starts to its first pass to presence. */
+  function fanOut(start: string): string {
+    const at = main.indexOf(start);
+    expect(at, start).toBeGreaterThan(-1);
+    return main.slice(at, main.indexOf("noteTurnForPresence(", at));
+  }
+
+  // A revert to sending the brain's event on as it came would hand the window and the voice
+  // each card item's absolute path and build root.
+  it("both pass every brain event through relayBrainEvent, to the window and to the voice", () => {
+    const relayed = (from: string): RegExp =>
+      new RegExp(
+        `const passed = relayBrainEvent\\(${from}, detailJumps, \\(shown\\) =>\\s*sendToWindow\\("brain:event", shown\\),?\\s*\\);`,
+      );
+    const embedded = fanOut("onBrainEvent: (event) => {");
+    const attached = fanOut('ev.event === "brain:event"');
+    expect(embedded).toMatch(relayed("event"));
+    expect(attached).toMatch(relayed("brainEv"));
+    for (const body of [embedded, attached]) expect(body).toMatch(/voice\.onBrainEvent\(passed\)/);
+    expect([...main.matchAll(/\brelayBrainEvent\(/g)]).toHaveLength(2);
+    // Nothing else goes on as it came: what the app itself tells the window is written in place.
+    const sentAsIs = [...main.matchAll(/sendToWindow\(\s*"brain:event",\s*([^{\s][^,)]*)/g)];
+    expect(sentAsIs.map((m) => m[1])).toEqual(["shown", "shown"]);
+    const toVoice = [...main.matchAll(/voice\.onBrainEvent\(([^)]*)\)/g)];
+    expect(toVoice.map((m) => m[1])).toEqual(["passed", "passed"]);
+    // And no other way to the window names the channel.
+    const named = [...main.matchAll(/(.{0,24})"brain:event"/g)].map((m) => m[1]?.trim());
+    expect(named.every((before) => /sendToWindow\($|ev\.event ===$/.test(before ?? ""))).toBe(true);
   });
 });
