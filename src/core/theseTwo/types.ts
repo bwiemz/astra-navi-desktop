@@ -58,3 +58,9 @@ export interface Mark {
   anchor: FileAnchor | LogAnchor | null;
   stale: StaleReason | null;
 }
+
+/** One fact worked out before the question goes to the model, and shown on the card whatever it says. */
+export interface EvidenceLine {
+  tag: "for" | "against" | "neutral";
+  text: string;
+}
