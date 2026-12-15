@@ -47,6 +47,7 @@ import { CLOUD_PROFILE_CARD_SEALED_FILE } from "./cloudProfileCard.ts";
 import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
+import { LESSONS_SEALED_FILE } from "./lessons.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
@@ -116,9 +117,9 @@ const SEALED_STATE_FILES = ["agenda.enc", "reminders.enc", "missions.enc", "rout
 /**
  * The rest of her sealed state (`SealedDocument`): the conversation in progress, the journal
  * of exchanges not yet written up, the skills she compiled, what waits in the offline outbox,
- * the MCP tool pins (without them a changed server would be pinned afresh, not refused), and
+ * the MCP tool pins (without them a changed server would be pinned afresh, not refused),
  * the record of which skills were imported (`ImportedSkillRecord`: without it an imported
- * skill whose note was lost would be taken for the user's own).
+ * skill whose note was lost would be taken for the user's own), and his practice lessons.
  */
 const SEALED_SESSION_FILES = [
   "conversation.enc",
@@ -132,6 +133,7 @@ const SEALED_SESSION_FILES = [
   OPEN_LOOPS_SEALED_FILE,
   CLOUD_PROFILE_CARD_SEALED_FILE,
   COMMUNITY_PUBLISHER_KEYS_FILE,
+  LESSONS_SEALED_FILE,
 ] as const;
 /**
  * Her settings, sealed whole (`sealedConfig.ts`). An older version's backup has `config.json`

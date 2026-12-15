@@ -12,6 +12,7 @@ import { runDoctor, type DoctorReport } from "../../core/doctorFix.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../../core/learned.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import {
   MEMORY_KINDS,
   parseReviewDecision,
@@ -53,6 +54,8 @@ export interface CompanionSoulIpcDeps {
   episodicGraph?: () => EpisodicGraph | null;
   dailyRituals?: () => DailyRitualsManager | null;
   openLoops?: () => OpenLoopTracker | null;
+  /** Embedded only: the forgets drop his practice attempts here (attached, the daemon does). */
+  lessons?: () => LessonsStore | null;
   isDataLocked?: () => boolean;
   resourceGovernor?: () => ResourceGovernor | null;
   attentionArbiter?: () => AttentionArbiter | null;
@@ -553,6 +556,11 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting today's episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // Lessons are not rituals: today's practice attempts go first, whatever `includeRituals`
+      // says and before any step that can throw (D-9). Attached, the daemon's call does it.
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      await deps.lessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetToday();
@@ -587,6 +595,9 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting recent episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // As in Forget today: the last hour's practice attempts go first, whatever else does.
+      const hourAgo = Date.now() - 60 * 60_000;
+      await deps.lessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetLastHour();

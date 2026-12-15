@@ -2648,6 +2648,7 @@ const settings = createSettingsController({
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  lessons: () => daemon?.getLessons() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   costAudit: () =>

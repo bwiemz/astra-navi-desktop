@@ -40,6 +40,7 @@ import type { GuidedCoach } from "../core/guidedCoach.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
+import type { LessonsStore } from "../core/lessons.ts";
 import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
@@ -344,6 +345,7 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  lessons?(): LessonsStore | null;
   projectWatchLedger?(): ProjectWatchLedger | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
@@ -2474,6 +2476,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       episodicGraph: deps.episodicGraph,
       dailyRituals: deps.dailyRituals,
       openLoops: deps.openLoops,
+      lessons: deps.lessons,
       isDataLocked,
       resourceGovernor: deps.resourceGovernor,
       attentionArbiter: deps.attentionArbiter,

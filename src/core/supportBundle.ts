@@ -163,6 +163,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "staticBio",
   "tonePreferences",
   "displayPreferences",
+  // Phase 9 E1 practice lessons and their attempts (sealed at rest, never exported in diagnostics).
+  "lessons",
+  "lessons.enc",
   // T-3 WASM KV/WS tokens, O-1 IDE bridge tokens, T-6b publisher keys & dev pins, R-5 Tailscale/mesh identifiers.
   "wasmKv",
   "wasmPluginKv",
