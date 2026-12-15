@@ -174,6 +174,11 @@ function parseDocument(text: string): { lessons: Lesson[]; droppedSome: boolean 
   return { lessons, droppedSome };
 }
 
+/** A bad attempt must never be stored: it would cost the whole lesson on the next load. */
+function attemptIsValid(a: LessonAttempt): boolean {
+  return parseAttempt(a) !== null && a.endedAt >= a.startedAt;
+}
+
 /** The last 20 `done` and the last 5 `stopped`, in their order. */
 function pruneAttempts(attempts: LessonAttempt[]): LessonAttempt[] {
   let done = 0;
@@ -197,6 +202,8 @@ export class LessonsStore {
   private readonly outcomeDeps: OutcomeDeps;
   private lessons: Lesson[] = [];
   private chain: Promise<unknown> = Promise.resolve();
+  /** Set once the file has been read; a change made before that reads it first. */
+  private loaded = false;
 
   constructor(plainFile: string, options: LessonsStoreOptions) {
     this.doc = new SealedDocument(plainFile, options.encryptedStore ?? null, LESSONS_SEALED_FILE);
@@ -210,6 +217,11 @@ export class LessonsStore {
    * the unusable copy beside the new one.
    */
   async load(): Promise<void> {
+    await this.queue(() => this.readFromDisk());
+  }
+
+  private async readFromDisk(): Promise<void> {
+    this.loaded = true;
     let text: string | null;
     try {
       text = await this.doc.read();
@@ -339,6 +351,7 @@ export class LessonsStore {
 
   async deleteAllLessons(): Promise<void> {
     await this.serial(async () => {
+      // Removing a copy that did not open is intended here: he asked to delete them all.
       await this.doc.remove();
       this.lessons = [];
     });
@@ -348,7 +361,7 @@ export class LessonsStore {
   async recordAttempt(lessonId: string, attempt: LessonAttempt): Promise<boolean> {
     return this.serial(async () => {
       const found = this.lessons.find((l) => l.id === lessonId);
-      if (!found) return false;
+      if (!found || !attemptIsValid(attempt)) return false;
       const live = new Set(found.steps.map((s) => s.id));
       const recorded: LessonAttempt = {
         startedAt: attempt.startedAt,
@@ -389,6 +402,14 @@ export class LessonsStore {
 
   /** Runs `fn` after every earlier change has settled, so each sees the state it left. */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
+    return this.queue(async () => {
+      // A change before `load()` would write from empty memory over a file that is there.
+      if (!this.loaded) await this.readFromDisk();
+      return fn();
+    });
+  }
+
+  private queue<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.chain.then(() => fn());
     this.chain = run.catch(() => undefined);
     return run;

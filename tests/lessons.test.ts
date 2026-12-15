@@ -334,6 +334,70 @@ describe("LessonsStore recordAttempt", () => {
   });
 });
 
+describe("LessonsStore before load and bad input", () => {
+  it("reads the file first when changed before load(), so nothing is replaced", async () => {
+    const { store, reopen } = await makeRig();
+    await store.addLesson(draft({ name: "first" }));
+    const fresh = reopen();
+    await fresh.addLesson(draft({ name: "second" }));
+    const again = reopen();
+    await again.load();
+    expect(again.list().map((l) => l.name)).toEqual(["first", "second"]);
+  });
+
+  it("refuses an attempt that is not well formed and writes nothing", async () => {
+    const { store, enc } = await makeRig();
+    const lesson = await store.addLesson(draft());
+    const before = await enc.readEncrypted(LESSONS_SEALED_FILE);
+    const bad = [
+      attempt({ ended: "x" as "done" }),
+      attempt({ check: "x" as "none" }),
+      attempt({ startedAt: Number.NaN }),
+      attempt({ startedAt: 5, endedAt: 4 }),
+      attempt({ helpAsked: "a" as unknown as string[] }),
+      attempt({ shownAgain: [1] as unknown as string[] }),
+    ];
+    for (const a of bad) expect(await store.recordAttempt(lesson.id, a)).toBe(false);
+    expect((await enc.readEncrypted(LESSONS_SEALED_FILE)).equals(before)).toBe(true);
+    expect(store.get(lesson.id)?.attempts).toEqual([]);
+  });
+
+  it("loads the good lesson beside a bad one and keeps the copy aside on the next write", async () => {
+    const { store, enc, dir, reopen } = await makeRig();
+    const good = await store.addLesson(draft({ name: "good" }));
+    await enc.writeEncrypted(
+      LESSONS_SEALED_FILE,
+      JSON.stringify({ version: 1, lessons: [good, { id: 7 }] }),
+    );
+    const fresh = reopen();
+    await fresh.load();
+    expect(fresh.list().map((l) => l.name)).toEqual(["good"]);
+    await fresh.addLesson(draft({ name: "later" }));
+    const names = await readdir(dir);
+    expect(names.some((n) => n.startsWith(`${LESSONS_SEALED_FILE}.unopened-`))).toBe(true);
+  });
+
+  it("gives a step id used twice in a draft a new id and a stamp the second time", async () => {
+    const { store, clock } = await makeRig();
+    const first = await store.addLesson(draft());
+    const a = first.steps[0];
+    if (!a) throw new Error("steps");
+    clock.t = 9000;
+    const next = await store.editLesson(
+      first.id,
+      draft({
+        steps: [
+          { id: a.id, title: a.title, instruction: a.instruction, control: a.control },
+          { id: a.id, title: a.title, instruction: a.instruction, control: a.control },
+        ],
+      }),
+    );
+    expect(next.steps[0]?.id).toBe(a.id);
+    expect(next.steps[1]?.id).not.toBe(a.id);
+    expect(next.steps[1]?.editedAt).toBe(9000);
+  });
+});
+
 describe("LessonsStore forgetLessonAttemptsSince", () => {
   it("drops by endedAt, keeps lessons, counts, and writes only when something went", async () => {
     const { store, enc } = await makeRig();
