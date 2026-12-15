@@ -222,6 +222,11 @@ export class PracticeRuns {
       await this.deps.coach.stop(run.sessionId);
       return true;
     }
+    if (run.phase === "over") {
+      if (action !== "stop" || !this.closeLingeringCard(run)) return false;
+      await this.work;
+      return true;
+    }
     if (run.phase !== "running") return false;
     switch (action) {
       case "done":
@@ -246,14 +251,22 @@ export class PracticeRuns {
   }
 
   /** Ends the attempt as stopped (or closes a held question as unanswered). Writes in the background. */
-  endAsStopped(): void {
+  endAsStopped(): boolean {
     const run = this.run;
-    if (!run) return;
+    if (!run) return false;
+    if (run.phase === "over") return this.closeLingeringCard(run);
     if (run.phase === "running") this.endStopped(run);
     else if (run.phase === "ending") run.closedEarly = true;
     else if (run.phase === "asking") void this.closeQuestion(run);
-    else return;
     this.closeCard(run);
+    return true;
+  }
+
+  /** A run that already ended with a line leaves its card up; his stop closes it. Nothing is written. */
+  private closeLingeringCard(run: Run): boolean {
+    if (this.deps.coach.getSession(run.sessionId)?.active !== true) return false;
+    this.closeCard(run);
+    return true;
   }
 
   // ---- the coach's events ----

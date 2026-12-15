@@ -649,4 +649,22 @@ describe("PracticeRuns", () => {
     await b.runs.command("yes");
     expect(b.attempts()[0]).toEqual(expect.objectContaining({ check: "none", endedAt: 11_000 }));
   });
+  it("closes a lingering end card on endAsStopped and on stop, writing nothing more", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.coach.isPracticeActive()).toBe(true);
+    expect(r.runs.endAsStopped()).toBe(true);
+    await r.runs.settled();
+    expect(r.coach.isPracticeActive()).toBe(false);
+    expect(r.attempts()).toHaveLength(1);
+    expect(r.runs.endAsStopped()).toBe(false);
+
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(await r.runs.command("stop")).toBe(true);
+    expect(r.coach.isPracticeActive()).toBe(false);
+    expect(r.attempts()).toHaveLength(2);
+    expect(await r.runs.command("stop")).toBe(false);
+  });
 });
