@@ -674,6 +674,8 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       }
       return this.requireHands().fill(target, control, text);
     },
+    // The native helper has no read_selection; the Python one is the only reader.
+    readSelection: () => this.requireHands().readSelection(),
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {

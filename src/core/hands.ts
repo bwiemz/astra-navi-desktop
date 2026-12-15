@@ -14,7 +14,7 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import type { AccessibilitySwitch } from "./accessibilitySwitch.ts";
-import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { PlatformAdapter, SelectionRead } from "./platform/adapter.ts";
 
 export interface LinuxHandsProbe {
   hasPython: boolean;
@@ -280,6 +280,25 @@ export function readToolkit(value: unknown): { name: string; version: string } |
   if (typeof name !== "string" || typeof version !== "string") return undefined;
   if (name === "" || version === "") return undefined;
   return { name, version };
+}
+
+const NONE_REASONS = ["no-selection", "not-on-bus", "no-focus", "too-big"] as const;
+const SELECTION_TOOLKITS = ["konsole", "firefox", "chrome", "gtk", "qt", "other"] as const;
+
+function selectionFrom(answer: Record<string, unknown>): SelectionRead {
+  const none = NONE_REASONS.find((reason) => reason === answer["none"]);
+  if (none) return { none };
+  const toolkit = SELECTION_TOOLKITS.find((kit) => kit === answer["toolkit"]);
+  if (typeof answer["text"] !== "string" || !toolkit) return { none: "not-on-bus" };
+  return {
+    text: answer["text"],
+    toolkit,
+    app: typeof answer["app"] === "string" ? answer["app"] : "",
+    pid: typeof answer["pid"] === "number" ? answer["pid"] : -1,
+    start: typeof answer["start"] === "number" ? answer["start"] : 0,
+    end: typeof answer["end"] === "number" ? answer["end"] : 0,
+    cut: answer["cut"] === true,
+  };
 }
 
 function controlsIn(value: unknown): Control[] {
@@ -683,6 +702,28 @@ export class Hands {
       field: typeof answer["filled"] === "string" ? answer["filled"] : "",
       now: typeof answer["now"] === "string" ? answer["now"] : "",
     };
+  }
+
+  /**
+   * What is selected in the program in front, read through the accessibility bus. It takes no hold
+   * on the switch: the capture holds it around this read. It only reads, and nothing it reads is logged.
+   */
+  async readSelection(): Promise<SelectionRead> {
+    if (this.options.adapter) {
+      const read = this.options.adapter.accessibilityTree.readSelection;
+      return read ? read.call(this.options.adapter.accessibilityTree) : { none: "not-on-bus" };
+    }
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.ask("read_selection");
+    } catch (error) {
+      // The native helper does not know the op; no bus to read from is the honest answer.
+      if (this.activeBackend === "native" && error instanceof HandsRefusal) {
+        return { none: "not-on-bus" };
+      }
+      throw error;
+    }
+    return selectionFrom(answer);
   }
 
   /** Moves the pointer to a spot given as fractions of the whole desktop, and clicks if asked. */

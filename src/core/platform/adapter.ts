@@ -47,6 +47,19 @@ export interface PlatformGpuVramStatus {
  * Linux; Win32/UIA/WGC/WASAPI/DXGI on Windows; JXA/AXUIElement/ScreenCaptureKit/Metal on
  * macOS) so `core/` safety invariants remain identical across operating systems.
  */
+/** What the accessibility bus says is selected in the program in front. */
+export type SelectionRead =
+  | {
+      text: string;
+      toolkit: "konsole" | "firefox" | "chrome" | "gtk" | "qt" | "other";
+      app: string;
+      pid: number;
+      start: number;
+      end: number;
+      cut: boolean;
+    }
+  | { none: "no-selection" | "not-on-bus" | "no-focus" | "too-big" };
+
 export interface PlatformAdapter {
   readonly platform: "linux" | "win32" | "darwin";
   readonly windowManager: {
@@ -70,6 +83,8 @@ export interface PlatformAdapter {
       control: { name?: string; which?: number },
       text: string,
     ): Promise<{ field: string; now: string }>;
+    /** What is selected in the program in front, read over the accessibility bus. Linux only. */
+    readSelection?(): Promise<SelectionRead>;
   };
   readonly inputInjector: {
     pointer(
