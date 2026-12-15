@@ -19,7 +19,11 @@ export interface VocabularyIpcDeps {
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
-  sayWord?: (shown: string, voiceText: string, heardAs: readonly string[]) => Promise<string | null>;
+  sayWord?: (
+    shown: string,
+    voiceText: string,
+    heardAs: readonly string[],
+  ) => Promise<string | null>;
 }
 
 const NOT_UNDERSTOOD = "That word could not be understood.";
