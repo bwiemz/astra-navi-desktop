@@ -254,6 +254,10 @@ export interface TiledChangeOptions {
   excludeRects?: readonly VisualRect[];
   /** Optional permitted region of interest; pixels outside are ignored before tile scoring. */
   permittedRegion?: VisualRect;
+  /** Optional direct suppression of repetitive periodic animation in the same tile region (default false; contextual A11y/OCR filtering runs in CoWorkingSessionController). */
+  suppressPeriodicMotion?: boolean;
+  /** Consecutive changed ticks in the same tile region before periodic animation is flagged (default `2`). */
+  periodicConsecutiveTicks?: number;
 }
 
 export interface TiledChangeAnalysis {
@@ -276,6 +280,12 @@ export interface TiledChangeAnalysis {
   excludedOverlaySuppressed: boolean;
   /** Count of changed pixels (`|a - b| > 0`) masked out inside `excludeRects`. */
   excludedChangedPixels: number;
+  /** Consecutive tick count where motion repeated in the same/overlapping tile region. */
+  sameRegionConsecutiveHits?: number;
+  /** True when consecutive repetitive motion occurred in the same tile region (`>= periodicConsecutiveTicks`). */
+  periodicAnimationSuspected?: boolean;
+  /** True when `suppressPeriodicMotion` suppressed this frame directly in `VideoBufferWatch`. */
+  periodicMotionSuppressed?: boolean;
 }
 
 export type VideoChangeDetectionMode = "global" | "tiled";
@@ -372,6 +382,19 @@ export function resolveVisualRectToPixels(
   const y1 = Math.max(0, Math.min(frameHeight, rawY1));
   if (x1 <= x0 || y1 <= y0) return null;
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+/** Computes Intersection-over-Union (IoU) in `[0, 1]` between two pixel bounding boxes. */
+export function tileRegionOverlapRatio(a: PixelRect | null, b: PixelRect | null): number {
+  if (!a || !b || a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return 0;
+  const x0 = Math.max(a.x, b.x);
+  const y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.width, b.x + b.width);
+  const y1 = Math.min(a.y + a.height, b.y + b.height);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  const inter = (x1 - x0) * (y1 - y0);
+  const union = a.width * a.height + b.width * b.height - inter;
+  return union > 0 ? inter / union : 0;
 }
 
 /** Normalized Mean Absolute Difference in [0, 1] between two grayscale frames. */
@@ -672,6 +695,10 @@ export class VideoBufferWatch {
   private tiledOptions: TiledChangeOptions;
   private readonly onSignificantChange?: (event: VideoSignificantChangeEvent) => void;
   private readonly buffer: VideoFrameInput[] = [];
+  private pushCounter = 0;
+  private lastChangedRegion: PixelRect | null = null;
+  private lastChangedPush = -10;
+  private sameRegionStreak = 0;
 
   constructor(options: VideoBufferWatchOptions = {}) {
     this.maxFrames = Math.max(1, options.maxFrames ?? 12);
@@ -743,6 +770,7 @@ export class VideoBufferWatch {
         prev.height === frame.height &&
         prev.luma.length === frame.width * frame.height
       ) {
+        this.pushCounter += 1;
         tiledAnalysis = analyzeTiledFrameChange(
           prev.luma,
           frame.luma,
@@ -750,6 +778,31 @@ export class VideoBufferWatch {
           frame.height,
           this.tiledOptions,
         );
+        if (tiledAnalysis.changed) {
+          const consecutive =
+            this.lastChangedRegion !== null &&
+            this.pushCounter - this.lastChangedPush <= 2 &&
+            tileRegionOverlapRatio(this.lastChangedRegion, tiledAnalysis.changedRegion) >= 0.6;
+          this.sameRegionStreak = consecutive ? this.sameRegionStreak + 1 : 1;
+          this.lastChangedRegion = tiledAnalysis.changedRegion
+            ? { ...tiledAnalysis.changedRegion }
+            : null;
+          this.lastChangedPush = this.pushCounter;
+          const minPeriodic = Math.max(
+            2,
+            Math.trunc(this.tiledOptions.periodicConsecutiveTicks ?? 2),
+          );
+          const periodicSuspected = this.sameRegionStreak >= minPeriodic;
+          tiledAnalysis.sameRegionConsecutiveHits = this.sameRegionStreak;
+          tiledAnalysis.periodicAnimationSuspected = periodicSuspected;
+          if (this.tiledOptions.suppressPeriodicMotion === true && periodicSuspected) {
+            tiledAnalysis.changed = false;
+            tiledAnalysis.periodicMotionSuppressed = true;
+          }
+        } else if (this.pushCounter - this.lastChangedPush > 2) {
+          this.sameRegionStreak = 0;
+          this.lastChangedRegion = null;
+        }
         changed = tiledAnalysis.changed;
         changeScore = tiledAnalysis.maxTileChange;
       } else if (prev) {
@@ -805,6 +858,10 @@ export class VideoBufferWatch {
       frame.luma.fill(0);
     }
     this.buffer.length = 0;
+    this.pushCounter = 0;
+    this.lastChangedRegion = null;
+    this.lastChangedPush = -10;
+    this.sameRegionStreak = 0;
   }
 }
 

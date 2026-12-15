@@ -110,10 +110,12 @@ import { windowsSystemProgram } from "../core/windowsPrograms.ts";
 import type { ConversationArchive } from "../core/archive.ts";
 import { detectDistributionChannel, shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, EncryptionRecoveryStatusView, HardwareRecommendationView, ModelDownloadStatusView, PolicyAuditSummaryView, ProfileBackupActionResult, ProfileRestoreActionResult, SettingsPatch, SettingsView, SupportBundleResultView, SyncRunResultView, SyncSettingsSummaryView } from "../shared/settings.ts";
+import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
   StageEmbodimentConfig,
+  StageNeuralAnimationTelemetry,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 import {
@@ -208,6 +210,7 @@ export interface SettingsIpcDeps {
   applyHotkeys?(): { failed: string[] };
   applyStageOptions?(): void;
   getStageEmbodimentConfig?(): StageEmbodimentConfig;
+  getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;
   beforeProfileRestore?(): Promise<void>;
   relaunchAfterRestore?(): void;
   encryptedStore?(): EncryptedStore | null;
@@ -413,6 +416,7 @@ export interface SettingsController {
   sendDownloadProgress(status: ModelDownloadStatusView): void;
   sendCustomBrainDownloadProgress(progress: CustomBrainDownloadProgressView): void;
   sendWebcamStatus(status: WebcamPresenceStatus): void;
+  sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void;
   sendPerchStatus(status: PerchStatus): void;
   sendSubtitlesStatus(status: LiveSubtitlesStatus): void;
   sendTacticalStatus(status?: TacticalOfficerStatus): void;
@@ -826,6 +830,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       voiceTalkerReasoner: config.value.voice.talkerReasoner === true,
       stageOculesicsGaze: config.value.stage.oculesicsGaze !== false,
       stageNeuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+      stageAudio2FaceEndpoint: config.value.stage.audio2faceEndpoint,
+      stageGestureLsmEndpoint: config.value.stage.gestureLsmEndpoint,
+      ...(deps.getNeuralAnimationStatus ? { stageNeuralAnimationStatus: deps.getNeuralAnimationStatus() } : {}),
       strictVerifiedMode: {
         enabled: config.value.strictVerifiedMode.enabled === true,
         conformalAlpha: config.value.strictVerifiedMode.conformalAlpha,
@@ -1177,6 +1184,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (patch.visionEndpoint !== undefined && patch.visionEndpoint.trim() !== "") {
       const check = validateLoopbackVisionUrl(patch.visionEndpoint);
       if (!check.ok) throw new Error(check.reason);
+    }
+    if (patch.stageAudio2FaceEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageAudio2FaceEndpoint.trim())) {
+      throw new Error("Audio2Face-3D endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
+    }
+    if (patch.stageGestureLsmEndpoint?.trim() && !isLoopbackProbeUrl(patch.stageGestureLsmEndpoint.trim())) {
+      throw new Error("GestureLSM endpoint must be a loopback http(s) URL (127.0.0.1, ::1, localhost).");
     }
 
     const prevInference = config.value.inference;
@@ -1682,16 +1695,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
             },
           }
         : {}),
-      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined
+      ...(patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined
         ? {
             stage: {
               ...config.value.stage,
-              ...(patch.stageOculesicsGaze !== undefined
-                ? { oculesicsGaze: patch.stageOculesicsGaze }
-                : {}),
-              ...(patch.stageNeuralFaceGesture !== undefined
-                ? { neuralFaceGesture: patch.stageNeuralFaceGesture }
-                : {}),
+              ...(patch.stageOculesicsGaze !== undefined ? { oculesicsGaze: patch.stageOculesicsGaze } : {}),
+              ...(patch.stageNeuralFaceGesture !== undefined ? { neuralFaceGesture: patch.stageNeuralFaceGesture } : {}),
+              ...(patch.stageAudio2FaceEndpoint !== undefined ? { audio2faceEndpoint: patch.stageAudio2FaceEndpoint.trim() } : {}),
+              ...(patch.stageGestureLsmEndpoint !== undefined ? { gestureLsmEndpoint: patch.stageGestureLsmEndpoint.trim() } : {}),
             },
           }
         : {}),
@@ -1818,15 +1829,20 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       patch.hologramMode !== undefined ||
       patch.windowPerching !== undefined ||
       patch.stageOculesicsGaze !== undefined ||
-      patch.stageNeuralFaceGesture !== undefined
+      patch.stageNeuralFaceGesture !== undefined ||
+      patch.stageAudio2FaceEndpoint !== undefined ||
+      patch.stageGestureLsmEndpoint !== undefined
     ) {
       deps.applyStageOptions?.();
-      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined) {
+      if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined || patch.stageAudio2FaceEndpoint !== undefined || patch.stageGestureLsmEndpoint !== undefined) {
         const payload = deps.getStageEmbodimentConfig?.() ?? {
           oculesicsGaze: config.value.stage.oculesicsGaze !== false,
           neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
+          audio2FaceEndpointUrl: config.value.stage.audio2faceEndpoint,
+          gestureEndpointUrl: config.value.stage.gestureLsmEndpoint,
         };
         deps.sendToWindow("stage:embodiment-config", payload);
+        sendNeuralAnimationStatus();
       }
     }
     if (patch.sdft !== undefined) {
@@ -1958,6 +1974,13 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
   function sendWebcamStatus(status: WebcamPresenceStatus): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.webContents.send("settings:webcam-status", status);
+    }
+  }
+
+  function sendNeuralAnimationStatus(status?: StageNeuralAnimationTelemetry): void {
+    const next = status ?? deps.getNeuralAnimationStatus?.();
+    if (next && settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("settings:neural-animation-status", next);
     }
   }
 
@@ -2621,6 +2644,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       encryptedStore: deps.encryptedStore,
       memoryStore: deps.memoryStore,
       mcpHub: deps.mcpHub,
+      getNeuralAnimationStatus: deps.getNeuralAnimationStatus,
       attachedClient: deps.attachedClient,
     });
 
@@ -2719,6 +2743,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     sendDownloadProgress,
     sendCustomBrainDownloadProgress,
     sendWebcamStatus,
+    sendNeuralAnimationStatus,
     sendPerchStatus,
     sendSubtitlesStatus,
     sendTacticalStatus,
