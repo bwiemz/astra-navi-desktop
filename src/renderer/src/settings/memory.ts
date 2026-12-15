@@ -11,6 +11,11 @@ import { bridge, element, stamp } from "./dom.ts";
 
 let currentSnapshot: MemoryManagerSnapshot | null = null;
 let currentProjectWatch: ProjectWatchListSnapshotView | null = null;
+let projectWatchMount: {
+  section: HTMLElement;
+  list: HTMLUListElement;
+  status: HTMLElement;
+} | null = null;
 let editingProjectId: string | null = null;
 const expandedWhy = new Set<string>();
 let editingId: string | null = null;
@@ -452,109 +457,129 @@ function ensureProjectWatchSection(): {
   list: HTMLUListElement;
   status: HTMLElement;
 } | null {
-  let section = document.getElementById("project-watch-section");
-  if (!section) {
-    const anchor =
-      document.getElementById("memory-set-aside-block") ?? document.getElementById("memory-list");
-    const parent = anchor?.parentElement;
-    if (!anchor || !parent) return null;
-
-    section = document.createElement("section");
-    section.id = "project-watch-section";
-    section.className = "project-watch-section";
-
-    const heading = document.createElement("h3");
-    heading.textContent = "Tracked projects & build targets";
-    const note = document.createElement("p");
-    note.className = "note";
-    note.textContent =
-      "Inspect and edit which project path, git branch, commit, target, and build outcome Astra is tracking. Same-named workspaces stay separated by canonical path.";
-
-    const addForm = document.createElement("form");
-    addForm.id = "project-watch-add-form";
-    addForm.className = "machine-form";
-    addForm.autocomplete = "off";
-
-    const formRow = document.createElement("div");
-    formRow.className = "backup-actions";
-
-    const pathInput = document.createElement("input");
-    pathInput.id = "project-watch-path";
-    pathInput.type = "text";
-    pathInput.placeholder = "Canonical project path (e.g. /ws-a/OrionGame)";
-
-    const branchInput = document.createElement("input");
-    branchInput.id = "project-watch-branch";
-    branchInput.type = "text";
-    branchInput.placeholder = "Branch (e.g. main)";
-
-    const targetInput = document.createElement("input");
-    targetInput.id = "project-watch-target";
-    targetInput.type = "text";
-    targetInput.placeholder = "Target (e.g. Server)";
-
-    const addBtn = document.createElement("button");
-    addBtn.id = "project-watch-add-submit";
-    addBtn.type = "submit";
-    addBtn.textContent = "Track project";
-
-    formRow.append(pathInput, branchInput, targetInput, addBtn);
-    addForm.append(formRow);
-
-    const status = document.createElement("span");
-    status.id = "project-watch-status";
-    status.className = "why";
-    status.setAttribute("role", "status");
-    status.setAttribute("aria-live", "polite");
-
-    const list = document.createElement("ul");
-    list.id = "project-watch-list";
-    list.className = "machines";
-
-    addForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const canonicalPath = pathInput.value.trim();
-      if (!canonicalPath) {
-        status.textContent = "Enter a project path before tracking.";
-        return;
-      }
-      const pw = bridge.projectWatch;
-      if (!pw) return;
-      addBtn.disabled = true;
-      void pw
-        .select({
-          canonicalPath,
-          ...(branchInput.value.trim() ? { branch: branchInput.value.trim() } : {}),
-          ...(targetInput.value.trim() ? { selectedTarget: targetInput.value.trim() } : {}),
-        })
-        .then((res) => {
-          if (res.ok) {
-            pathInput.value = "";
-            branchInput.value = "";
-            targetInput.value = "";
-            status.textContent = "";
-            stamp("Project tracked");
-            refreshProjectWatch();
-          } else {
-            status.textContent = res.reason ?? "Could not track project.";
-            stamp("Could not track project", true);
-          }
-        })
-        .catch((err: unknown) => {
-          status.textContent = stripIpcError(err, "Could not track project.");
-        })
-        .finally(() => {
-          addBtn.disabled = false;
-        });
-    });
-
-    section.append(heading, note, addForm, status, list);
-    anchor.insertAdjacentElement("afterend", section);
+  if (
+    projectWatchMount &&
+    projectWatchMount.section.isConnected &&
+    projectWatchMount.section.ownerDocument === document
+  ) {
+    return projectWatchMount;
   }
-  const list = section.querySelector<HTMLUListElement>("#project-watch-list");
-  const status = section.querySelector<HTMLElement>("#project-watch-status");
-  if (!list || !status) return null;
-  return { section, list, status };
+
+  const existing = document.querySelector<HTMLElement>('section[data-project-watch="true"]');
+  if (existing) {
+    const existingList = existing.querySelector<HTMLUListElement>(
+      'ul[data-project-watch-list="true"]',
+    );
+    const existingStatus = existing.querySelector<HTMLElement>(
+      'span[data-project-watch-status="true"]',
+    );
+    if (existingList && existingStatus) {
+      projectWatchMount = { section: existing, list: existingList, status: existingStatus };
+      return projectWatchMount;
+    }
+  }
+
+  const anchor =
+    document.getElementById("memory-set-aside-block") ?? document.getElementById("memory-list");
+  const parent = anchor?.parentElement;
+  if (!anchor || !parent) return null;
+
+  const section = document.createElement("section");
+  section.id = "project-watch-section";
+  section.className = "project-watch-section";
+  section.dataset["projectWatch"] = "true";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Tracked projects & build targets";
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent =
+    "Inspect and edit which project path, git branch, commit, target, and build outcome Astra is tracking. Same-named workspaces stay separated by canonical path.";
+
+  const addForm = document.createElement("form");
+  addForm.id = "project-watch-add-form";
+  addForm.className = "machine-form";
+  addForm.autocomplete = "off";
+
+  const formRow = document.createElement("div");
+  formRow.className = "backup-actions";
+
+  const pathInput = document.createElement("input");
+  pathInput.id = "project-watch-path";
+  pathInput.type = "text";
+  pathInput.placeholder = "Canonical project path (e.g. /ws-a/OrionGame)";
+
+  const branchInput = document.createElement("input");
+  branchInput.id = "project-watch-branch";
+  branchInput.type = "text";
+  branchInput.placeholder = "Branch (e.g. main)";
+
+  const targetInput = document.createElement("input");
+  targetInput.id = "project-watch-target";
+  targetInput.type = "text";
+  targetInput.placeholder = "Target (e.g. Server)";
+
+  const addBtn = document.createElement("button");
+  addBtn.id = "project-watch-add-submit";
+  addBtn.type = "submit";
+  addBtn.textContent = "Track project";
+
+  formRow.append(pathInput, branchInput, targetInput, addBtn);
+  addForm.append(formRow);
+
+  const status = document.createElement("span");
+  status.id = "project-watch-status";
+  status.className = "why";
+  status.dataset["projectWatchStatus"] = "true";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+
+  const list = document.createElement("ul");
+  list.id = "project-watch-list";
+  list.className = "machines";
+  list.dataset["projectWatchList"] = "true";
+
+  addForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const canonicalPath = pathInput.value.trim();
+    if (!canonicalPath) {
+      status.textContent = "Enter a project path before tracking.";
+      return;
+    }
+    const pw = bridge.projectWatch;
+    if (!pw) return;
+    addBtn.disabled = true;
+    void pw
+      .select({
+        canonicalPath,
+        ...(branchInput.value.trim() ? { branch: branchInput.value.trim() } : {}),
+        ...(targetInput.value.trim() ? { selectedTarget: targetInput.value.trim() } : {}),
+      })
+      .then((res) => {
+        if (res.ok) {
+          pathInput.value = "";
+          branchInput.value = "";
+          targetInput.value = "";
+          status.textContent = "";
+          stamp("Project tracked");
+          refreshProjectWatch();
+        } else {
+          status.textContent = res.reason ?? "Could not track project.";
+          stamp("Could not track project", true);
+        }
+      })
+      .catch((err: unknown) => {
+        status.textContent = stripIpcError(err, "Could not track project.");
+      })
+      .finally(() => {
+        addBtn.disabled = false;
+      });
+  });
+
+  section.append(heading, note, addForm, status, list);
+  anchor.insertAdjacentElement("afterend", section);
+  projectWatchMount = { section, list, status };
+  return projectWatchMount;
 }
 
 function renderProjectWatchItem(
