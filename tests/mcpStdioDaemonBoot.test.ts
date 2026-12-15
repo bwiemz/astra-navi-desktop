@@ -1,30 +1,80 @@
 import type { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it } from "vitest";
+import { getScryptInvocationCount } from "../src/core/cryptoPrimitives.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const SPAWN_STARTED = "tracing:child_process.spawn:start";
 /** How often the event loop is looked at, and how late a look must be to count as a block. */
 const LOOP_TICK_MS = 100;
 const LOOP_BLOCK_MS = 250;
+/**
+ * How long her boot may run with the event loop free before it counts as hung. A stdio transport
+ * that blocks boot waits on stdin, so the loop stays free and this runs out. Time the loop spends
+ * blocked by her own synchronous work (scrypt, SQLite, sync file writes, `whoami.exe`) is not
+ * counted: on a starved Windows runner that work alone took about 12.8 s of a 15 s wall-clock guard
+ * (the boot reports of #246 and #248), and start finished a few seconds later.
+ */
+const GUARD_FREE_MS = 15_000;
+
+type SyncSpawn = "execFileSync" | "spawnSync" | "execSync";
+const SYNC_SPAWNS: readonly SyncSpawn[] = ["execFileSync", "spawnSync", "execSync"];
+/** The builtin's own exports object: replacing a function here, then syncing, reaches every importer. */
+const childProcess = createRequire(import.meta.url)("node:child_process") as Record<
+  SyncSpawn,
+  (...args: unknown[]) => unknown
+>;
 
 /**
  * What her boot was doing, for the report printed when the guard runs out; nothing is printed when
  * the test passes. A program started asynchronously comes from Node's own spawn channel. One run
- * synchronously (`whoami.exe` for her pipe's account, on Windows) is not on that channel, and shows
- * instead as a block of the event loop, since nothing else runs while it does.
+ * synchronously (`whoami.exe` for her pipe's account, on Windows) is not on that channel: those are
+ * timed by wrapping child_process's sync functions for the length of the boot.
  */
 function watchBoot(): {
   now: () => number;
+  /** Time the event loop has been free since the boot began: wall time less its blocks. */
+  freeMs: () => number;
+  /** Resolves once the loop has been free for `ms` in all. */
+  untilFree: (ms: number) => Promise<"hung">;
   report: (moments: Record<string, string>) => string;
   end: () => void;
 } {
   const startedAt = performance.now();
   const now = (): number => Math.round(performance.now() - startedAt);
+  const scryptBefore = getScryptInvocationCount();
+
+  const syncRuns: { what: string; from: number; ms: number; ok: boolean }[] = [];
+  const originals = new Map<SyncSpawn, (...args: unknown[]) => unknown>();
+  for (const name of SYNC_SPAWNS) {
+    const original = childProcess[name];
+    originals.set(name, original);
+    childProcess[name] = function (this: unknown, ...args: unknown[]): unknown {
+      const from = performance.now();
+      let ok = false;
+      try {
+        const out = original.apply(this, args);
+        // spawnSync reports a failure in what it returns; the other two throw.
+        const result = out as { error?: unknown; status?: number | null } | null;
+        ok = name !== "spawnSync" || (result?.error === undefined && result?.status === 0);
+        return out;
+      } finally {
+        const argv = Array.isArray(args[1]) ? (args[1] as unknown[]).map(String) : [];
+        syncRuns.push({
+          what: [name, String(args[0]), ...argv].join(" "),
+          from: Math.round(from - startedAt),
+          ms: Math.round(performance.now() - from),
+          ok,
+        });
+      }
+    };
+  }
+  syncBuiltinESMExports();
   const children: { what: string; from: number; to?: number; how?: string }[] = [];
   const onSpawn = (message: unknown): void => {
     const { process: child, options } = message as {
@@ -44,25 +94,45 @@ function watchBoot(): {
   subscribe(SPAWN_STARTED, onSpawn);
 
   const blocks: { at: number; ms: number }[] = [];
+  let free = 0;
+  let waiting: { ms: number; resolve: (hung: "hung") => void } | null = null;
   let lastLook = performance.now();
   const look = setInterval(() => {
-    const late = performance.now() - lastLook - LOOP_TICK_MS;
+    const at = performance.now();
+    const since = at - lastLook;
+    const late = since - LOOP_TICK_MS;
     if (late > LOOP_BLOCK_MS) blocks.push({ at: now(), ms: Math.round(late) });
-    lastLook = performance.now();
+    // Only a tick's worth counts as free: anything later than that, the loop was held.
+    free += Math.min(since, LOOP_TICK_MS);
+    lastLook = at;
+    if (waiting && free >= waiting.ms) {
+      waiting.resolve("hung");
+      waiting = null;
+    }
   }, LOOP_TICK_MS);
   look.unref();
 
   return {
     now,
+    freeMs: () => Math.round(free),
+    untilFree: (ms) =>
+      new Promise<"hung">((resolve) => {
+        waiting = { ms, resolve };
+      }),
     report: (moments) =>
       [
         "",
         "[boot report] her boot ran past the guard. Times are ms from the start of start().",
         ...Object.entries(moments).map(([moment, what]) => `  ${moment}: ${what}`),
+        `  scrypt runs: ${getScryptInvocationCount() - scryptBefore}`,
         `  programs started (${children.length}):`,
         ...children.map(
           (child) =>
             `    ${child.from} -> ${child.to === undefined ? "still running" : `${child.to} (${child.how ?? "?"})`}: ${child.what}`,
+        ),
+        `  programs run synchronously (${syncRuns.length}):`,
+        ...syncRuns.map(
+          (run) => `    ${run.from}, ${run.ms} ms${run.ok ? "" : " (failed)"}: ${run.what}`,
         ),
         `  event loop blocked over ${LOOP_BLOCK_MS} ms (${blocks.length}):`,
         ...blocks.map((block) => `    ${block.ms} ms, noticed at ${block.at}`),
@@ -71,6 +141,8 @@ function watchBoot(): {
     end: () => {
       clearInterval(look);
       unsubscribe(SPAWN_STARTED, onSpawn);
+      for (const [name, original] of originals) childProcess[name] = original;
+      syncBuiltinESMExports();
     },
   };
 }
@@ -114,8 +186,10 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
     // A stdio transport that blocks boot never lets start finish, however long it is given; the
     // guard only has to outlast a slow start. On Windows CI this test took 1.3-2.3 s when it
     // passed, and 4.4 s and 11.6 s on busy runners, where a 3 s guard ran out without any hang.
-    // Once, start ran past this 15 s guard too (run 49259001511), with nothing in the log to say
-    // what it was waiting for: when the guard runs out, what her boot was doing is printed.
+    // A 15 s wall-clock guard ran out too (run 49259001511, then #246 and #248): their boot
+    // reports showed about 12.8 s of it was the event loop blocked by her own synchronous start
+    // work, not a wait. So the guard counts only time the loop was free (GUARD_FREE_MS), and when
+    // it runs out, what her boot was doing is printed.
     const watch = watchBoot();
     const moments: Record<string, string> = {};
     let booted: "booted" | "hung" | undefined;
@@ -123,16 +197,15 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
       const starting = daemon.start();
       booted = await Promise.race([
         starting.then(() => "booted" as const),
-        new Promise<"hung">((resolve) => {
-          setTimeout(() => resolve("hung"), 15_000).unref();
-        }),
+        watch.untilFree(GUARD_FREE_MS),
       ]);
       if (booted === "hung") {
-        moments["guard ran out"] = `${watch.now()}, with pending: ${pendingWork() || "nothing"}`;
+        moments["guard ran out"] =
+          `${watch.now()} (loop free for ${watch.freeMs()}), with pending: ${pendingWork() || "nothing"}`;
         // A start that is only slow still finishes: given 20 s more, it says which this was.
         moments["start"] = await Promise.race([
           starting.then(
-            () => `finished at ${watch.now()}`,
+            () => `finished at ${watch.now()} (loop free for ${watch.freeMs()})`,
             (error: unknown) => `failed at ${watch.now()}: ${String(error)}`,
           ),
           new Promise<string>((resolve) => {
@@ -163,7 +236,8 @@ describe("MCP server stdio transport never blocks daemon boot", () => {
         watch.end();
       }
     }
-    // 90 s on every platform: room for the 15 s guard, the 20 s the report waits for start after
-    // it and a slow stop, so a real hang fails on the guard's message, not on this limit.
+    // 90 s on every platform: room for the guard (15 s of free loop, more by the clock when her
+    // start blocks it), the 20 s the report waits for start after it and a slow stop, so a real
+    // hang fails on the guard's message, not on this limit.
   }, 90_000);
 });
