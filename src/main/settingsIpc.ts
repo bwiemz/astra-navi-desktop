@@ -39,6 +39,7 @@ import type { GuidedCoach } from "../core/guidedCoach.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
+import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
@@ -339,6 +340,7 @@ export interface SettingsIpcDeps {
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
+  projectWatchLedger?(): ProjectWatchLedger | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
   costAudit?(): CostAuditLog | null;
@@ -2620,6 +2622,88 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       memoryStore: deps.memoryStore,
       mcpHub: deps.mcpHub,
       attachedClient: deps.attachedClient,
+    });
+
+    let fallbackProjectLedger: ProjectWatchLedger | null = null;
+    const resolveProjectLedger = async (): Promise<ProjectWatchLedger> => {
+      const injected = deps.projectWatchLedger?.() ?? null;
+      if (injected) return injected;
+      if (!fallbackProjectLedger) {
+        fallbackProjectLedger = new ProjectWatchLedger(
+          join(deps.dataDir?.() || dataDir(), "project-watch-ledger.json"),
+          { encryptedStore: deps.encryptedStore?.() ?? null, isLocked: isDataLocked },
+        );
+        if (!isDataLocked()) await fallbackProjectLedger.load().catch(() => undefined);
+      }
+      return fallbackProjectLedger;
+    };
+    const asRecord = (raw: unknown): Record<string, unknown> =>
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+
+    ipcMain.handle("settings:project-watch-list", async (event) => {
+      assertSettingsWindow(event);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.list", {});
+      return (await resolveProjectLedger()).list();
+    });
+    ipcMain.handle("settings:project-watch-select", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("selecting a tracked project");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.select", params);
+      return (await resolveProjectLedger()).selectProject(
+        params as Parameters<ProjectWatchLedger["selectProject"]>[0],
+      );
+    });
+    ipcMain.handle("settings:project-watch-update-memory", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("updating tracked project memory");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.updateMemory", params);
+      const projectId = typeof params["projectId"] === "string" ? params["projectId"] : "";
+      return (await resolveProjectLedger()).updateMemory({
+        ...(params as Omit<Parameters<ProjectWatchLedger["updateMemory"]>[0], "projectId">),
+        projectId,
+      });
+    });
+    ipcMain.handle("settings:project-watch-retire-alert", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("retiring a tracked build alert");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.retireAlert", params);
+      return (await resolveProjectLedger()).retireAlert(
+        params as Parameters<ProjectWatchLedger["retireAlert"]>[0],
+      );
+    });
+    ipcMain.handle("settings:project-watch-game-summary", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.gameSummary", params);
+      const ledger = await resolveProjectLedger();
+      if (typeof params["gameActive"] === "boolean") ledger.setGameModeActive(params["gameActive"]);
+      return ledger.buildPostGameSummary({
+        ...(typeof params["projectId"] === "string" ? { projectId: params["projectId"] } : {}),
+        ...(typeof params["markSurfaced"] === "boolean"
+          ? { markSurfaced: params["markSurfaced"] }
+          : {}),
+      });
+    });
+    ipcMain.handle("settings:project-watch-forget", async (event, raw: unknown) => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("forgetting a tracked project");
+      const params = asRecord(raw);
+      const client = deps.attachedClient?.() ?? null;
+      if (client) return client.call("projectWatch.forget", params);
+      return (await resolveProjectLedger()).forget({
+        projectId: typeof params["projectId"] === "string" ? params["projectId"] : "",
+        ...(typeof params["targetName"] === "string" ? { targetName: params["targetName"] } : {}),
+      });
     });
   }
 

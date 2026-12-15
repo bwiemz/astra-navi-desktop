@@ -50,6 +50,7 @@ import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
 import { OPEN_LOOPS_SEALED_FILE } from "./openLoops.ts";
 import { MISSION_LEASE_FILENAME } from "./missionLease.ts";
 import { PROACTIVE_RULES_SEALED_FILE } from "./proactiveTuning.ts";
+import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { WASM_PLUGIN_KV_FILE_PATTERN } from "./wasmPluginKv.ts";
 import {
@@ -154,6 +155,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   /^mission-artifact\.[A-Za-z0-9._-]{1,200}\.enc$/,
   WASM_PLUGIN_KV_FILE_PATTERN,
   new RegExp(`^${PROACTIVE_RULES_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${PROJECT_WATCH_LEDGER_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${UPDATE_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_REGISTRY_FLOOR_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${WASM_CAPABILITY_LOCKFILE_SEALED_FILE.replaceAll(".", "\\.")}$`),

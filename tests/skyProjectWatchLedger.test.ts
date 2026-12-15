@@ -1,0 +1,925 @@
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { UniversalBuildWatcher } from "../src/core/buildWatcher.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
+import {
+  canonicalizeProjectPath,
+  deriveProjectId,
+  PROJECT_WATCH_LEDGER_SEALED_FILE,
+  ProjectWatchLedger,
+  type ProjectWatchGameSummary,
+  type ProjectWatchListSnapshot,
+  type ProjectWatchRecordBuildResult,
+  type ProjectWatchRetireAlertResult,
+  type ProjectWatchSelectResult,
+  type ProjectWatchUpdateMemoryResult,
+} from "../src/core/projectWatchLedger.ts";
+import {
+  AsyncLongBuildTracker,
+  diagnoseRedBuild,
+  extractUnrealBuildTarget,
+  parseUnrealBuildLog,
+  watchNextBuild,
+} from "../src/core/unrealBuildWatch.ts";
+import {
+  auditDataDir,
+  dataKeysOf,
+  describeFinding,
+  makeRig,
+  newDaemon,
+  PROBE,
+  rpc,
+  textNeedles,
+} from "./helpers/zpDataDir.ts";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await Promise.resolve(fn()).catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR 3)", () => {
+  it("disambiguates two same-named projects (/ws-a/OrionGame vs /ws-b/OrionGame) with zero cross-project bleed and fail-closed ambiguity", async () => {
+    const root = await makeTempDir("astra-sky-same-name-");
+    const wsA = join(root, "ws-a", "OrionGame");
+    const wsB = join(root, "ws-b", "OrionGame");
+    await mkdir(wsA, { recursive: true });
+    await mkdir(wsB, { recursive: true });
+    await writeFile(join(wsA, "OrionGame.uproject"), '{"FileVersion":3}', "utf8");
+    await writeFile(join(wsB, "OrionGame.uproject"), '{"FileVersion":3}', "utf8");
+
+    const enc = new EncryptedStore({
+      dataDir: join(root, "data"),
+      passphrase: "same-name-passphrase",
+    });
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"), {
+      encryptedStore: enc,
+    });
+    await ledger.load();
+
+    // Passing the .uproject file path or the project directory resolves to the same canonical identity.
+    const selA = await ledger.selectProject({
+      canonicalPath: join(wsA, "OrionGame.uproject"),
+      branch: "main",
+      commitSha: "aaaa1111",
+      selectedTarget: "Server",
+    });
+    const selB = await ledger.selectProject({
+      canonicalPath: wsB,
+      branch: "release/2.0",
+      commitSha: "bbbb2222",
+      selectedTarget: "Editor",
+    });
+
+    expect(selA.ok).toBe(true);
+    expect(selB.ok).toBe(true);
+    const projA = selA.project;
+    const projB = selB.project;
+    if (!projA || !projB) throw new Error("Expected both same-named projects to be selected.");
+    expect(projA.displayName).toBe("OrionGame");
+    expect(projB.displayName).toBe("OrionGame");
+    expect(projA.projectId).not.toBe(projB.projectId);
+    expect(projA.canonicalPath).not.toBe(projB.canonicalPath);
+    expect(canonicalizeProjectPath(join(wsA, "OrionGame.uproject")).canonicalPath).toBe(
+      canonicalizeProjectPath(wsA).canonicalPath,
+    );
+    expect(deriveProjectId(projA.canonicalPath, "OrionGame")).toBe(projA.projectId);
+
+    // Record a Server failure ONLY in ws-a/OrionGame.
+    const failA = await ledger.recordBuild({
+      canonicalPath: wsA,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 10,
+      logTimestampMs: 1_700_000_010_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Net/ReplicationGraph.cpp",
+        line: 218,
+        column: 12,
+        code: "C2065",
+        message: "'MaxReplicators': undeclared identifier",
+      },
+    });
+    expect(failA.accepted).toBe(true);
+
+    // Zero cross-project bleed into ws-b/OrionGame!
+    const snapA = ledger.getProject(projA.projectId);
+    const snapB = ledger.getProject(projB.projectId);
+    expect(snapA?.targets["Server"]?.status).toBe("failed");
+    expect(snapA?.targets["Server"]?.firstError?.file).toBe(
+      "Source/OrionGame/Net/ReplicationGraph.cpp",
+    );
+    expect(snapA?.targets["Server"]?.firstError?.line).toBe(218);
+    expect(Object.keys(snapB?.targets ?? {})).toEqual([]);
+
+    // Display-name-only lookup when two same-named projects exist MUST fail closed with both candidates.
+    const ambigSelect = await ledger.selectProject({ displayName: "OrionGame" });
+    expect(ambigSelect.ok).toBe(false);
+    expect(ambigSelect.reason).toBe("ambiguous_project");
+    expect(ambigSelect.candidates).toHaveLength(2);
+
+    const ambigBuild = await ledger.recordBuild({
+      displayName: "OrionGame",
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 11,
+      logTimestampMs: 1_700_000_020_000,
+    });
+    expect(ambigBuild.accepted).toBe(false);
+    expect(ambigBuild.reason).toBe("ambiguous_project");
+    expect(ledger.getProject(projA.projectId)?.targets["Server"]?.status).toBe("failed");
+
+    // Cross-wired projectId + wrong canonicalPath MUST fail closed (`project_path_mismatch`).
+    const mismatch = await ledger.recordBuild({
+      projectId: projA.projectId,
+      canonicalPath: wsB,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 12,
+      logTimestampMs: 1_700_000_030_000,
+    });
+    expect(mismatch.accepted).toBe(false);
+    expect(mismatch.reason).toBe("project_path_mismatch");
+    expect(ledger.getProject(projA.projectId)?.targets["Server"]?.status).toBe("failed");
+  });
+
+  it("rejects old-branch build logs after a branch switch even with higher revision or newer timestamp", async () => {
+    const root = await makeTempDir("astra-sky-branch-");
+    const projDir = join(root, "OrionGame");
+    await mkdir(projDir, { recursive: true });
+    const enc = new EncryptedStore({
+      dataDir: join(root, "data"),
+      passphrase: "branch-switch-passphrase",
+    });
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"), {
+      encryptedStore: enc,
+    });
+
+    const selected = await ledger.selectProject({
+      canonicalPath: projDir,
+      branch: "main",
+      commitSha: "1111aaaa",
+      selectedTarget: "Server",
+    });
+    expect(selected.ok).toBe(true);
+    const projectId = selected.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    const mainFail = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 5,
+      logTimestampMs: 1_700_000_100_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/Auth.cpp",
+        line: 42,
+        message: "old main branch compile error",
+      },
+    });
+    expect(mainFail.accepted).toBe(true);
+
+    // User switches branch to feature/netcode-v2.
+    const switched = await ledger.updateMemory({
+      projectId,
+      branch: "feature/netcode-v2",
+      commitSha: "2222bbbb",
+    });
+    expect(switched.ok).toBe(true);
+    expect(switched.branchSwitched).toBe(true);
+    expect(switched.previousBranch).toBe("main");
+
+    // Late log from old branch "main" with HIGHER buildRevision and NEWER timestamp MUST be rejected.
+    const oldBranchLog = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 99,
+      logTimestampMs: 1_700_000_999_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/StaleOldBranch.cpp",
+        line: 777,
+        message: "should never overwrite active branch",
+      },
+    });
+    expect(oldBranchLog.accepted).toBe(false);
+    expect(oldBranchLog.reason).toBe("branch_mismatch");
+    expect(oldBranchLog.announcementAction).toBe("silent");
+
+    const afterReject = ledger.getProject(projectId);
+    expect(afterReject?.branch).toBe("feature/netcode-v2");
+    expect(afterReject?.targets["Server"]?.buildRevision).toBe(5);
+    expect(afterReject?.targets["Server"]?.firstError?.file).toBe("Source/OrionGame/Server/Auth.cpp");
+
+    // Active branch log is accepted cleanly and retires the alert once.
+    const activeBranchPass = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 6,
+      logTimestampMs: 1_700_000_200_000,
+      branch: "feature/netcode-v2",
+      commitSha: "3333cccc",
+    });
+    expect(activeBranchPass.accepted).toBe(true);
+    expect(activeBranchPass.retiredNow).toBe(true);
+    expect(activeBranchPass.retiredAlertId).toBe(mainFail.alertId);
+  });
+
+  it("rejects late-arriving old logs (older revision or timestamp) and never resurrects a retired alert", async () => {
+    const root = await makeTempDir("astra-sky-late-log-");
+    const projDir = join(root, "OrionGame");
+    await mkdir(projDir, { recursive: true });
+    const enc = new EncryptedStore({
+      dataDir: join(root, "data"),
+      passphrase: "late-log-passphrase",
+    });
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"), {
+      encryptedStore: enc,
+    });
+
+    const { project } = await ledger.selectProject({
+      canonicalPath: projDir,
+      branch: "main",
+      selectedTarget: "Server",
+    });
+    const projectId = project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    // 1. Failing build rev 10 opens alert.
+    const fail10 = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 10,
+      logTimestampMs: 1_700_001_000_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/PacketQueue.cpp",
+        line: 88,
+        message: "expected ';' before '}' token",
+      },
+    });
+    expect(fail10.accepted).toBe(true);
+    expect(fail10.alertId).toBeTruthy();
+
+    // 2. Clean retry rev 11 retires the alert strictly once.
+    const pass11 = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 11,
+      logTimestampMs: 1_700_002_000_000,
+      branch: "main",
+    });
+    expect(pass11.accepted).toBe(true);
+    expect(pass11.retiredNow).toBe(true);
+    expect(pass11.retiredAlertId).toBe(fail10.alertId);
+    expect(pass11.duplicateOperations).toBe(0);
+
+    // 3a. Late failing log with lower buildRevision (10 < 11) -> rejected.
+    const lateOldRev = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 10,
+      logTimestampMs: 1_700_003_000_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/PacketQueue.cpp",
+        line: 88,
+        message: "late old rev failure",
+      },
+    });
+    expect(lateOldRev.accepted).toBe(false);
+    expect(lateOldRev.reason).toBe("stale_build_revision");
+
+    // 3b. Late failing log with lower logTimestampMs -> rejected.
+    const lateOldTs = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 12,
+      logTimestampMs: 1_700_001_500_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/PacketQueue.cpp",
+        line: 88,
+        message: "late old timestamp failure",
+      },
+    });
+    expect(lateOldTs.accepted).toBe(false);
+    expect(lateOldTs.reason).toBe("stale_log_timestamp");
+
+    // 3c. Late failing log reusing the retired alertId -> blocked from resurrection!
+    const resurrectSameAlert = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 13,
+      logTimestampMs: 1_700_004_000_000,
+      branch: "main",
+      alertId: fail10.alertId ?? "",
+      firstError: {
+        file: "Source/OrionGame/Server/PacketQueue.cpp",
+        line: 88,
+        message: "attempted alert resurrection",
+      },
+    });
+    expect(resurrectSameAlert.accepted).toBe(false);
+    expect(resurrectSameAlert.reason).toBe("retired_alert_resurrection_blocked");
+
+    // 3d. Late failing log at the same revision as retirement (11) -> blocked.
+    const sameRevFail = await ledger.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 11,
+      logTimestampMs: 1_700_005_000_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/PacketQueue.cpp",
+        line: 88,
+        message: "same rev regression",
+      },
+    });
+    expect(sameRevFail.accepted).toBe(false);
+    expect(sameRevFail.reason).toBe("retired_alert_resurrection_blocked");
+
+    // Verify target remains cleanly succeeded & retired with zero regressions.
+    const serverState = ledger.getProject(projectId)?.targets["Server"];
+    expect(serverState?.status).toBe("succeeded");
+    expect(serverState?.alertRetired).toBe(true);
+    expect(serverState?.firstError).toBeNull();
+    expect(serverState?.buildRevision).toBe(11);
+  });
+
+  it("keeps Editor success from masking Server failure during Game Mode and summarizes ONLY unresolved Server failure with exact file:line when the game ends", async () => {
+    const rig = await makeRig("astra-sky-game-mode-", tempDirs);
+    const projectDir = join(rig.workspace, "OrionGame");
+    await mkdir(projectDir, { recursive: true });
+
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    // Select project with quietDuringGame enabled.
+    const selected = (await rpc(daemon, "projectWatch.select", {
+      canonicalPath: projectDir,
+      branch: "main",
+      commitSha: "deadbeef01",
+      selectedTarget: "Server",
+      quietDuringGame: true,
+    })) as ProjectWatchSelectResult;
+    expect(selected.ok).toBe(true);
+    const projectId = selected.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    // Enter protected Game Mode via daemon ambientContinuity transition (zero game-surface touch).
+    await daemon.getAmbientContinuity().onGameTransition(true);
+    expect(daemon.getProjectWatchLedger()?.isGameModeActive()).toBe(true);
+
+    // Server fails during game -> recorded silently, held during game!
+    const serverFail = (await rpc(daemon, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 20,
+      logTimestampMs: 1_700_010_000_000,
+      branch: "main",
+      firstError: {
+        file: "Source/OrionGame/Server/NetReplication.cpp",
+        line: 314,
+        column: 7,
+        code: "C2039",
+        message: "'SyncTick' is not a member of 'UNetDriver'",
+      },
+    })) as ProjectWatchRecordBuildResult;
+    expect(serverFail.accepted).toBe(true);
+    expect(serverFail.announcementAction).toBe("held_quiet_in_game");
+    expect(serverFail.heldDuringGame).toBe(true);
+
+    // Editor succeeds during game -> MUST NOT mask Server failure!
+    const editorPass = (await rpc(daemon, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Editor",
+      status: "succeeded",
+      buildRevision: 21,
+      logTimestampMs: 1_700_010_005_000,
+      branch: "main",
+      outcome: "Editor target built cleanly",
+    })) as ProjectWatchRecordBuildResult;
+    expect(editorPass.accepted).toBe(true);
+    expect(editorPass.announcementAction).toBe("held_quiet_in_game");
+
+    // Verify MissionInbox stayed silent during Game Mode (zero non-urgent interruptions while gaming).
+    const inboxDuringGame = daemon.getMissionInbox()?.snapshot().items ?? [];
+    expect(inboxDuringGame.filter((i) => i.taskId.startsWith("project-watch:"))).toEqual([]);
+
+    // End Game Mode -> post-game summary MUST report ONLY unresolved Server failure + exact file:line!
+    const summary = (await rpc(daemon, "projectWatch.gameSummary", {
+      gameActive: false,
+    })) as ProjectWatchGameSummary;
+    expect(summary.gameModeActive).toBe(false);
+    expect(summary.unresolvedCount).toBe(1);
+    expect(summary.unresolvedFailures).toHaveLength(1);
+    expect(summary.unresolvedFailures[0]?.targetName).toBe("Server");
+    expect(summary.unresolvedFailures[0]?.fileLine).toBe(
+      "Source/OrionGame/Server/NetReplication.cpp:314:7",
+    );
+    expect(summary.suppressedSucceededTargets.map((t) => t.targetName)).toEqual(["Editor"]);
+    expect(summary.summaryText).toContain("Server");
+    expect(summary.summaryText).toContain("Source/OrionGame/Server/NetReplication.cpp:314:7");
+    expect(summary.summaryText).not.toContain("Editor");
+  }, 60_000);
+
+  it("persists zero-plaintext sealed ledger across real AstraDaemon restarts (CLM-60 cold-boot silence + single verified alert retirement across replays & restarts)", async () => {
+    const rig = await makeRig("astra-sky-restart-", tempDirs);
+    const projectDir = join(rig.workspace, "CanaryOrionProject");
+    await mkdir(projectDir, { recursive: true });
+    const branchCanary = "feature/canary-sky-branch-91";
+    const noteCanary = "CanarySkyNoteWatchServerNetcode";
+    const fileCanary = "Source/OrionGame/Server/CanaryMatchSession.cpp";
+
+    // 1. Cold boot Daemon 1 -> verify CLM-60 zero cold-boot writes before any project is tracked!
+    const d1 = newDaemon(rig);
+    cleanups.push(() => d1.stop());
+    await d1.start();
+    expect(existsSync(join(rig.dataDir, PROJECT_WATCH_LEDGER_SEALED_FILE))).toBe(false);
+    expect(existsSync(join(rig.dataDir, "project-watch-ledger.json"))).toBe(false);
+
+    const listEmpty = (await rpc(d1, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    expect(listEmpty.projects).toEqual([]);
+    expect(existsSync(join(rig.dataDir, PROJECT_WATCH_LEDGER_SEALED_FILE))).toBe(false);
+
+    // 2. Track project, record failing Server + passing Editor, edit notes, and stop Daemon 1.
+    const sel = (await rpc(d1, "projectWatch.select", {
+      canonicalPath: projectDir,
+      branch: branchCanary,
+      commitSha: "9f8e7d6c5b",
+      selectedTarget: "Server",
+      userNotes: noteCanary,
+    })) as ProjectWatchSelectResult;
+    expect(sel.ok).toBe(true);
+    const projectId = sel.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    const failServer = (await rpc(d1, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 40,
+      logTimestampMs: 1_700_020_000_000,
+      branch: branchCanary,
+      firstError: {
+        file: fileCanary,
+        line: 94,
+        column: 5,
+        code: "C2065",
+        message: "undeclared identifier 'SessionGuard'",
+      },
+    })) as ProjectWatchRecordBuildResult;
+    expect(failServer.accepted).toBe(true);
+    const alertId = failServer.alertId ?? "";
+    expect(alertId).toBeTruthy();
+
+    await rpc(d1, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Editor",
+      status: "succeeded",
+      buildRevision: 41,
+      logTimestampMs: 1_700_020_005_000,
+      branch: branchCanary,
+    });
+
+    await d1.stop();
+
+    // 3. Audit dataDir: sealed `.enc` exists, zero plaintext file, zero canaries, zero zpDataDir findings!
+    expect(existsSync(join(rig.dataDir, PROJECT_WATCH_LEDGER_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(rig.dataDir, "project-watch-ledger.json"))).toBe(false);
+    const rawEnc = readFileSync(join(rig.dataDir, PROJECT_WATCH_LEDGER_SEALED_FILE), "utf8");
+    expect(rawEnc).not.toContain(branchCanary);
+    expect(rawEnc).not.toContain(noteCanary);
+    expect(rawEnc).not.toContain(fileCanary);
+
+    const zpFindings = await auditDataDir(rig.dataDir, {
+      dataKeys: dataKeysOf(rig),
+      needles: textNeedles([branchCanary, noteCanary, fileCanary, "CanaryOrionProject"]),
+    });
+    expect(zpFindings.map(describeFinding)).toEqual([]);
+
+    // Profile backup round-trip carries `project-watch-ledger.enc` cleanly.
+    const backupFile = join(rig.root, "project-watch-backup.anprof");
+    const encForBackup = new EncryptedStore({
+      dataDir: rig.dataDir,
+      keyring: rig.keyring,
+      secretBackend: PROBE,
+    });
+    const backupSummary = await exportProfileBackup(rig.dataDir, backupFile, {
+      passphrase: "backup-passphrase-pr3",
+      encryptedStore: encForBackup,
+    });
+    expect(backupSummary.files.map((f) => f.name)).toContain(PROJECT_WATCH_LEDGER_SEALED_FILE);
+
+    const restoredDir = join(rig.root, "restored-data");
+    await mkdir(restoredDir, { recursive: true });
+    const restoredEnc = new EncryptedStore({
+      dataDir: restoredDir,
+      passphrase: "restored-store-passphrase",
+    });
+    const restoreRes = await importProfileBackup(backupFile, restoredDir, {
+      passphrase: "backup-passphrase-pr3",
+      targetEncryptedStore: restoredEnc,
+    });
+    expect(restoreRes.restoredFiles).toContain(PROJECT_WATCH_LEDGER_SEALED_FILE);
+
+    // 4. Restart Daemon 2 on same dataDir -> remembers selected project, branch, commit & unresolved Server target!
+    const d2 = newDaemon(rig);
+    cleanups.push(() => d2.stop());
+    await d2.start();
+
+    const restoredList = (await rpc(d2, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    expect(restoredList.selectedProjectId).toBe(projectId);
+    const restoredProj = restoredList.projects.find((p) => p.projectId === projectId);
+    expect(restoredProj?.branch).toBe(branchCanary);
+    expect(restoredProj?.commitSha).toBe("9f8e7d6c5b");
+    expect(restoredProj?.selectedTarget).toBe("Server");
+    expect(restoredProj?.userNotes).toBe(noteCanary);
+    expect(restoredProj?.targets["Editor"]?.status).toBe("succeeded");
+    expect(restoredProj?.targets["Server"]?.status).toBe("failed");
+    expect(restoredProj?.targets["Server"]?.firstError?.file).toBe(fileCanary);
+    expect(restoredProj?.targets["Server"]?.firstError?.line).toBe(94);
+    expect(restoredProj?.targets["Server"]?.alertId).toBe(alertId);
+    expect(restoredProj?.targets["Server"]?.alertRetired).toBe(false);
+
+    // Observe MissionInbox verified outcome broadcasts (which directly feed paired Phone SSE).
+    let sseRetiredBroadcastCount = 0;
+    const unsubInbox = d2.getMissionInbox()?.subscribe((snap) => {
+      sseRetiredBroadcastCount = snap.verifiedOutcomes.filter(
+        (o) => o.id === `pw-retired:${alertId}`,
+      ).length;
+    });
+    cleanups.push(() => unsubInbox?.());
+
+    // 5. Clean retry passes on Server -> retires alert EXACTLY ONCE!
+    const cleanRetry = (await rpc(d2, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 42,
+      logTimestampMs: 1_700_020_020_000,
+      branch: branchCanary,
+    })) as ProjectWatchRecordBuildResult;
+    expect(cleanRetry.accepted).toBe(true);
+    expect(cleanRetry.retiredNow).toBe(true);
+    expect(cleanRetry.retiredAlertId).toBe(alertId);
+    expect(cleanRetry.duplicateOperations).toBe(0);
+
+    // Replays: same retry event, newer green pass, AND explicit retireAlert -> ZERO duplicate retirements!
+    const replaySame = (await rpc(d2, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 42,
+      logTimestampMs: 1_700_020_020_000,
+      branch: branchCanary,
+    })) as ProjectWatchRecordBuildResult;
+    expect(replaySame.retiredNow).toBe(false);
+    expect(replaySame.duplicateOperations).toBe(0);
+
+    const replayNewGreen = (await rpc(d2, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "succeeded",
+      buildRevision: 43,
+      logTimestampMs: 1_700_020_030_000,
+      branch: branchCanary,
+    })) as ProjectWatchRecordBuildResult;
+    expect(replayNewGreen.retiredNow).toBe(false);
+    expect(replayNewGreen.alreadyRetired).toBe(true);
+    expect(replayNewGreen.duplicateRetirementSuppressed).toBe(true);
+    expect(replayNewGreen.duplicateOperations).toBe(0);
+
+    const replayExplicitRetire = (await rpc(d2, "projectWatch.retireAlert", {
+      projectId,
+      targetName: "Server",
+      alertId,
+    })) as ProjectWatchRetireAlertResult;
+    expect(replayExplicitRetire.ok).toBe(true);
+    expect(replayExplicitRetire.retiredNow).toBe(false);
+    expect(replayExplicitRetire.alreadyRetired).toBe(true);
+    expect(replayExplicitRetire.duplicateOperations).toBe(0);
+
+    expect(sseRetiredBroadcastCount).toBe(1);
+    const verifiedIds = (d2.getMissionInbox()?.snapshot().verifiedOutcomes ?? []).filter(
+      (o) => o.id === `pw-retired:${alertId}`,
+    );
+    expect(verifiedIds).toHaveLength(1);
+
+    await d2.stop();
+
+    // 6. Restart Daemon 3 -> late failing rev 40 log & replay retireAlert STILL blocked/idempotent!
+    const d3 = newDaemon(rig);
+    cleanups.push(() => d3.stop());
+    await d3.start();
+
+    const lateAfterRestart = (await rpc(d3, "projectWatch.recordBuild", {
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 40,
+      logTimestampMs: 1_700_020_000_000,
+      branch: branchCanary,
+      alertId,
+      firstError: { file: fileCanary, line: 94, message: "late stale failure after restart" },
+    })) as ProjectWatchRecordBuildResult;
+    expect(lateAfterRestart.accepted).toBe(false);
+    expect(lateAfterRestart.reason).toBe("retired_alert_resurrection_blocked");
+
+    const retireAfterRestart = (await rpc(d3, "projectWatch.retireAlert", {
+      alertId,
+    })) as ProjectWatchRetireAlertResult;
+    expect(retireAfterRestart.ok).toBe(true);
+    expect(retireAfterRestart.retiredNow).toBe(false);
+    expect(retireAfterRestart.alreadyRetired).toBe(true);
+    expect(retireAfterRestart.duplicateOperations).toBe(0);
+
+    const verifiedAfterRestart = (d3.getMissionInbox()?.snapshot().verifiedOutcomes ?? []).filter(
+      (o) => o.id === `pw-retired:${alertId}`,
+    );
+    expect(verifiedAfterRestart).toHaveLength(1);
+  }, 60_000);
+
+  it("auto-updates ProjectWatchLedger from real UnrealBuildWatcher, diagnoseRedBuild, AsyncLongBuildTracker, and UniversalBuildWatcher", async () => {
+    const root = await makeTempDir("astra-sky-watchers-");
+    const projDir = join(root, "OrionGame");
+    const logsDir = join(projDir, "Saved", "Logs");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projDir, ".git", "refs", "heads"), { recursive: true });
+    await writeFile(join(projDir, ".git", "HEAD"), "ref: refs/heads/dev-server\n", "utf8");
+    await writeFile(
+      join(projDir, ".git", "refs", "heads", "dev-server"),
+      "0123456789abcdef0123456789abcdef01234567\n",
+      "utf8",
+    );
+    const uproject = join(projDir, "OrionGame.uproject");
+    await writeFile(uproject, '{"FileVersion":3}', "utf8");
+
+    const serverLog = join(logsDir, "UBT-Server.log");
+    const failingServerText = [
+      "Running UnrealBuildTool: dotnet UnrealBuildTool.dll OrionGameServer Win64 Development",
+      "Building OrionGameServer...",
+      `${join(projDir, "Source", "OrionGame", "Server", "CombatAuthority.cpp")}(128,9): error C2065: 'LagCompMs': undeclared identifier`,
+      "ERROR: Failed to produce item: OrionGameServer.exe",
+      "Result: Failed (OtherCompilationError)",
+    ].join("\n");
+    await writeFile(serverLog, failingServerText, "utf8");
+
+    expect(extractUnrealBuildTarget(failingServerText)).toBe("Server");
+    expect(parseUnrealBuildLog(failingServerText, { projectDir: projDir }).targetName).toBe(
+      "Server",
+    );
+
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"));
+    const diag = await diagnoseRedBuild({
+      projectPath: uproject,
+      logPath: serverLog,
+      projectWatchLedger: ledger,
+      watchNext: false,
+    });
+    expect(diag.status).toBe("red");
+
+    const list1 = ledger.list();
+    expect(list1.projects).toHaveLength(1);
+    const proj = list1.projects[0];
+    if (!proj) throw new Error("Expected watched project in ledger.");
+    expect(proj.branch).toBe("dev-server");
+    expect(proj.commitSha).toBe("0123456789abcdef0123456789abcdef01234567");
+    expect(proj.targets["Server"]?.status).toBe("failed");
+    expect(proj.targets["Server"]?.firstError?.file).toBe("Source/OrionGame/Server/CombatAuthority.cpp");
+    expect(proj.targets["Server"]?.firstError?.line).toBe(128);
+
+    // Watch next build: Editor succeeds while Server stays broken.
+    const watcher = await watchNextBuild({
+      projectPath: uproject,
+      projectWatchLedger: ledger,
+      pollIntervalMs: 5000,
+    });
+    cleanups.push(() => watcher.dispose());
+
+    const editorLog = join(logsDir, "UBT-Editor.log");
+    await writeFile(
+      editorLog,
+      ["Building OrionGameEditor...", "Result: Succeeded", "Total execution time: 8.21 seconds"].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    const futureSec = Math.floor(Date.now() / 1000) + 10;
+    await utimes(editorLog, futureSec, futureSec);
+    const events = await watcher.checkNow();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.targetName).toBe("Editor");
+
+    const afterEditor = ledger.getProject(proj.projectId);
+    expect(afterEditor?.targets["Editor"]?.status).toBe("succeeded");
+    expect(afterEditor?.targets["Server"]?.status).toBe("failed");
+
+    // AsyncLongBuildTracker & UniversalBuildWatcher sync cleanly into the same ledger.
+    const longTracker = new AsyncLongBuildTracker({ projectWatchLedger: ledger });
+    longTracker.startBuild({
+      buildId: "cmake-client-1",
+      tool: "cmake",
+      projectName: "OrionGame",
+      workspace: projDir,
+      targetName: "Client",
+      branch: "dev-server",
+      buildRevision: 3,
+    });
+    longTracker.finishBuild("cmake-client-1", { ok: true, exitCode: 0 });
+    await ledger.flush();
+    expect(ledger.getProject(proj.projectId)?.targets["Client"]?.status).toBe("succeeded");
+
+    const uniWatcher = new UniversalBuildWatcher({
+      projectWatchLedger: ledger,
+      allowedWorkspaces: [projDir],
+    });
+    uniWatcher.pinJob({
+      id: "pytest-net",
+      label: "OrionGame",
+      kind: "pytest",
+      workspaceDir: projDir,
+      targetName: "PyTests",
+      branch: "dev-server",
+    });
+    uniWatcher.recordExitResult("pytest-net", {
+      exitCode: 1,
+      output: "tests/test_net.py:55: AssertionError: timeout",
+    });
+    await ledger.flush();
+    expect(ledger.getProject(proj.projectId)?.targets["PyTests"]?.status).toBe("failed");
+  });
+
+  it("supports user inspect/edit/retire/forget via daemon RPCs, Settings IPC channels (with lock guard), and Memory settings UI", async () => {
+    const root = await makeTempDir("astra-sky-settings-ui-");
+    const wsA = join(root, "ws-a", "OrionGame");
+    const wsB = join(root, "ws-b", "OrionGame");
+    await mkdir(wsA, { recursive: true });
+    await mkdir(wsB, { recursive: true });
+
+    const enc = new EncryptedStore({
+      dataDir: join(root, "data"),
+      passphrase: "settings-ui-passphrase",
+    });
+    let locked = false;
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"), {
+      encryptedStore: enc,
+      isLocked: () => locked,
+    });
+
+    // Exercise inspect/edit/retire/forget directly + verify lock guard fail-closed.
+    const a = await ledger.selectProject({
+      canonicalPath: wsA,
+      branch: "main",
+      commitSha: "aaa111",
+      selectedTarget: "Server",
+    });
+    const b = await ledger.selectProject({
+      canonicalPath: wsB,
+      branch: "staging",
+      commitSha: "bbb222",
+      selectedTarget: "Editor",
+    });
+    expect(a.ok && b.ok).toBe(true);
+    const projAId = a.project?.projectId ?? "";
+    const projBId = b.project?.projectId ?? "";
+    expect(projAId && projBId).toBeTruthy();
+
+    const edited: ProjectWatchUpdateMemoryResult = await ledger.updateMemory({
+      projectId: projAId,
+      branch: "release/3.0",
+      commitSha: "ccc333",
+      userNotes: "Track Server replication build first",
+      quietDuringGame: false,
+    });
+    expect(edited.ok).toBe(true);
+    expect(edited.project?.branch).toBe("release/3.0");
+    expect(edited.project?.commitSha).toBe("ccc333");
+    expect(edited.project?.userNotes).toBe("Track Server replication build first");
+    expect(edited.project?.quietDuringGame).toBe(false);
+
+    // Fail closed while encrypted vault is locked.
+    locked = true;
+    const lockedUpdate = await ledger.updateMemory({
+      projectId: projAId,
+      userNotes: "must fail while locked",
+    });
+    expect(lockedUpdate.ok).toBe(false);
+    expect(lockedUpdate.reason).toBe("vault_locked");
+    const lockedForget = await ledger.forget({ projectId: projBId });
+    expect(lockedForget.ok).toBe(false);
+    expect(lockedForget.reason).toBe("vault_locked");
+
+    // Unlock and forget ws-b cleanly.
+    locked = false;
+    const forgotten = await ledger.forget({ projectId: projBId });
+    expect(forgotten.ok).toBe(true);
+    expect(forgotten.removed).toBe(true);
+    expect(ledger.list().projects.map((p) => p.projectId)).toEqual([projAId]);
+
+    // Exercise live daemon RPCs for raw Unreal logText ingestion, user memory edit, and forget.
+    const rig = await makeRig("astra-sky-rpc-edit-", tempDirs);
+    const wsRpc = join(rig.workspace, "OrionGame");
+    await mkdir(wsRpc, { recursive: true });
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    const parsedViaRpc = (await rpc(daemon, "projectWatch.recordBuild", {
+      canonicalPath: wsRpc,
+      displayName: "OrionGame",
+      branch: "main",
+      commitSha: "f00ba701",
+      buildRevision: 1,
+      logTimestampMs: 1_700_030_000_000,
+      logText: [
+        "Building OrionGameServer...",
+        `${join(wsRpc, "Source", "OrionGame", "Server", "ActorChannel.cpp")}(77,4): error C2065: 'MaxChannels': undeclared identifier`,
+        "Result: Failed (OtherCompilationError)",
+      ].join("\n"),
+    })) as ProjectWatchRecordBuildResult;
+    expect(parsedViaRpc.accepted).toBe(true);
+    expect(parsedViaRpc.targetName).toBe("Server");
+    expect(parsedViaRpc.target?.firstError?.file).toBe("Source/OrionGame/Server/ActorChannel.cpp");
+    expect(parsedViaRpc.target?.firstError?.line).toBe(77);
+
+    const rpcProjectId = parsedViaRpc.project?.projectId ?? "";
+    expect(rpcProjectId).toBeTruthy();
+
+    const editedViaRpc = (await rpc(daemon, "projectWatch.updateMemory", {
+      projectId: rpcProjectId,
+      branch: "release/hotfix",
+      commitSha: "f00ba702",
+      userNotes: "Investigating ActorChannel limit",
+      targetName: "Server",
+      targetPatch: { outcome: "Pinned for server hotfix" },
+    })) as ProjectWatchUpdateMemoryResult;
+    expect(editedViaRpc.ok).toBe(true);
+    expect(editedViaRpc.project?.branch).toBe("release/hotfix");
+    expect(editedViaRpc.project?.targets["Server"]?.outcome).toBe("Pinned for server hotfix");
+
+    const forgottenViaRpc = (await rpc(daemon, "projectWatch.forget", {
+      projectId: rpcProjectId,
+    })) as { ok: boolean; removed: boolean };
+    expect(forgottenViaRpc.ok).toBe(true);
+    expect(forgottenViaRpc.removed).toBe(true);
+    expect(((await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot).projects).toEqual(
+      [],
+    );
+
+    // Verify preload & settingsIpc expose all 6 `settings:project-watch-*` channels and guard windows & locks.
+    const preloadSrc = readFileSync(join(process.cwd(), "src/preload/settings.ts"), "utf8");
+    const settingsIpcSrc = readFileSync(join(process.cwd(), "src/main/settingsIpc.ts"), "utf8");
+    const memoryUiSrc = readFileSync(
+      join(process.cwd(), "src/renderer/src/settings/memory.ts"),
+      "utf8",
+    );
+    for (const channel of [
+      "settings:project-watch-list",
+      "settings:project-watch-select",
+      "settings:project-watch-update-memory",
+      "settings:project-watch-retire-alert",
+      "settings:project-watch-game-summary",
+      "settings:project-watch-forget",
+    ]) {
+      expect(preloadSrc).toContain(channel);
+      expect(settingsIpcSrc).toContain(channel);
+    }
+    expect(memoryUiSrc).toContain("project-watch-section");
+    expect(memoryUiSrc).toContain("renderProjectWatchSection");
+    expect(memoryUiSrc).toContain("refreshProjectWatch");
+    expect(memoryUiSrc).toContain("bridge.projectWatch");
+  }, 60_000);
+});
