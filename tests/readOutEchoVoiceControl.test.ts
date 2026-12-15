@@ -55,6 +55,8 @@ const WRITTEN_OUT = "Astra has written it out for you.";
 const ASK = "read me the exact command";
 /** Under G17's 3-word floor: never dropped as an echo. */
 const TWO_WORDS = "go ahead";
+/** A question #217's talker opt-in works out without the brain. */
+const SUM = "What is 37 times 23?";
 const SET_PASTA = "set a 10 minute timer for pasta";
 /** Two words with an edit marker: a follow-up to the timer just set. */
 const RETIME = "actually fourteen";
@@ -402,6 +404,47 @@ describe("speech that starts inside a read-out is flagged", () => {
       expect(await again.say("cancel", INSIDE)).toMatchObject({ noReply: true });
       expect(again.fastResults.at(-1)).toMatchObject({ matched: true, commandKind: "stop" });
       expect(again.controller.lastControlReceipt()).toBeNull();
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "a sum heard over the read-out is not worked out here: the brain gets it flagged (#217's opt-in)",
+    async () => {
+      const delegated: string[] = [];
+      let delegatedNext: ((tool: string) => void) | null = null;
+      const nextDelegation = (): Promise<string> =>
+        new Promise<string>((resolve) => {
+          delegatedNext = resolve;
+        });
+      const v = await readOutVoice({
+        deps: {
+          talkerReasonerConfig: () => ({ enabled: true, totalVramGb: 32 }),
+          onTalkerAutoDelegation: (snap) => {
+            delegated.push(snap.toolName);
+            const done = delegatedNext;
+            delegatedNext = null;
+            done?.(snap.toolName);
+          },
+        },
+      });
+      await readOut(v);
+
+      // A line of the text she reads may come back through the microphone as a question.
+      const inside = await Promise.race([
+        v.sayToBrain(SUM, INSIDE),
+        nextDelegation().then((tool): never => {
+          throw new Error(`worked out here over her read-out with ${tool}`);
+        }),
+      ]);
+      expect(inside).toMatchObject({ text: SUM, options: { spoken: true, overReadOut: true } });
+      expect(delegated).toEqual([]);
+
+      // After the read-out the opt-in works it out here, so the switch really is on in this rig.
+      const answered = nextDelegation();
+      await v.say(SUM, AFTER);
+      expect(await answered).toBe("calculate");
+      expect(v.sends).toHaveLength(1);
     },
     testLimit(20_000),
   );

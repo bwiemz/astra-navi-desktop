@@ -2562,8 +2562,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
+      // Words begun over a read-out may be her own read-out heard back: they only stop, quiet or
+      // read here, and anything else goes to the brain flagged (next's read-out echo rule).
       const autoIntent =
-        !isDryRun && !isHandsOff && !isLocked && !pendingApproval
+        !isDryRun && !isHandsOff && !isLocked && !pendingApproval && !overReadOut
           ? detectDelegatableSpokenIntent(said)
           : null;
       const started = talkerState.orchestrator.beginTurn({
