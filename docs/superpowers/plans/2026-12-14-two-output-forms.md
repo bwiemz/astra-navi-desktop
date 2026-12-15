@@ -586,15 +586,33 @@ onClientsChanged(listener: () => void): () => void;
   - (G30) `"a build-root file opens in the window that has it open"`: the same client, and an extra root covering that
     folder → `openSessionFor` gives that client. A file under the extra root but in no folder the client advertises →
     `ok: false`. The same folder with the extra root no longer passed → `ok: false`.
+  - (G30 conditions, votes by 5f0faf and 3cfb4f) `"the most specific window wins a build-root file"`: two clients,
+    one advertising a broad parent P (like `$HOME`) and heard last, one advertising P/proj → P/proj gets the open. Ties
+    go by `lastSeenAt` (latest first), then `sessionId`. A client whose folder sits inside the file's folder (reverse
+    containment) never qualifies. `"a build-root open sends only the file and its place"`: the `ide/openLocation`
+    request carries `file`, `line`, `column` and today's two flags, and nothing else (no `workspace`).
+    `"a link out of a build root does not open"`: a symlink, or a `..` path, inside the presence folder and the extra
+    root that resolves outside the extra root → refused, `callSessionRpc` never called.
+    `"a file outside every root sends nothing"`: `callSessionRpc` never called.
+    `"the IDE's reply must stay in the build root"`: on this path the reply's file must be inside the extra root and inside that client's presence folder, or it is refused as today.
+    `"a remote window does not take a build-root file"`: a presence folder that came from a remote URI never qualifies
+    on this path in 8B-3b.
 - [ ] **Step 2: Run** `npx vitest run tests/ideBridge.test.ts`. Expected: the new cases FAIL.
 - [ ] **Step 3: Implement.** Write an async twin of `resolveCanonicalPathSync` for the file half. `openLocation` runs the
       two halves, then its RPC and response check, unchanged. (re-check, then G30) The session half qualifies a session
       as today: the file is inside one of its permission workspaces (`session.workspaces`, kept inside the allowed roots).
       Only for a file under one of the `extraRoots` (approved build roots) may it also qualify a session whose
       `presenceWorkspaces` (#187's list) holds a folder containing the file. Keep that rule in one small named predicate,
-      so the group's G30 answer changes one place. Reword #187's "It grants nothing" doc line to "It grants nothing by
-      itself: for a file already under an approved build root, it says which IDE window has it open." #187's lines sit
-      nearby: merge beside them.
+      so the group's G30 answer changes one place. Order of checks: approved root, canonical path, the async
+      regular-file check, then the session. The extra roots are used for this call only, never through
+      `getAllowedWorkspaces()`. A code comment says that every bridge session is authenticated by the bearer token in
+      the user-only state file and that there is no separate pairing (3cfb4f's D). Update all three doc comments on
+      #187's presence data in `ideBridge.ts` (the session field, `presenceWorkspaceList`, `listPresenceClients`) and the
+      avatar spec's RB38 line. The accessor's text: "Which IDE has which folders open. Her presence reads it to pick the
+      window she goes to, and `openLocation` reads it only to choose which session opens a file that an approved build
+      root already permits (G30). That request carries only the file's path, line and column. These folders grant
+      nothing by themselves: never use them for a permission, a tool's workspace, a context answer or a log line." The
+      other two comments say the same in their place. #187's other lines sit nearby: merge beside them.
 - [ ] **Step 4: Run** the file and `tests/ideBridge*.test.ts`. Expected: PASS.
 - [ ] **Step 5: Commit** `refactor(ide-bridge): one check in two halves, so "can open" matches "open"`.
 
