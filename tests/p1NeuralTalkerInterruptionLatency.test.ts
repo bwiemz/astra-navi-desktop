@@ -510,7 +510,175 @@ describe("P1-1: Neural Animation Real GPU Telemetry + Production Inference Sourc
     });
     expect(await timeoutGesture.requestNeuralGestureFrame({ speakingLevel: 0.8 })).toBe(false);
     expect(timeoutGesture.getTelemetry().consecutiveFailures).toBe(1);
+    expect(timeoutGesture.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+    expect(timeoutFace.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
     expect(abortCount).toBe(2);
+  });
+
+  it("resets framesProcessed on provider switch, reports honest heuristic-zero-vram on failing loopback, and routes Stage loopback calls through Main IPC bridge", async () => {
+    const modUrl = pathToFileURL(
+      join(process.cwd(), "src/renderer/src/neuralFaceGestureAdapters.ts"),
+    ).href;
+    const { Audio2Face3DAdapter, StreamingCoSpeechGestureAdapter } = (await import(modUrl)) as {
+      Audio2Face3DAdapter: new (opts: Record<string, unknown>) => {
+        updateEligibility(patch: Record<string, unknown>): unknown;
+        processAudioChunk(pcm: Float32Array): Promise<{ source: string; inferenceSource?: string }>;
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
+      };
+      StreamingCoSpeechGestureAdapter: new (opts: Record<string, unknown>) => {
+        updateEligibility(patch: Record<string, unknown>): unknown;
+        feedSpeechProsody(input: { speakingLevel: number }): boolean;
+        requestNeuralGestureFrame(input: { speakingLevel: number }): Promise<boolean>;
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
+      };
+    };
+
+    const failingFetch = vi.fn(async () => {
+      throw new Error("CSP blocked direct renderer loopback fetch");
+    }) as unknown as typeof fetch;
+
+    const face = new Audio2Face3DAdapter({
+      eligibility: { userOptIn: true, totalVramGb: 32, freeVramGb: 24 },
+      fetchImpl: failingFetch,
+    });
+    await face.processAudioChunk(makeSine(16_000, 0.04, 240, 0.3));
+    expect(face.getTelemetry().inferenceSource).toBe("audio-dsp-arkit52");
+    expect(face.getTelemetry().framesProcessed).toBe(1);
+
+    // Switching to loopback-neural MUST reset framesProcessed so DSP frames are never misattributed!
+    face.updateEligibility({ inferenceEndpointUrl: "http://127.0.0.1:9201/infer" });
+    expect(face.getTelemetry().framesProcessed).toBe(0);
+    await face.processAudioChunk(makeSine(16_000, 0.04, 240, 0.3));
+    expect(face.getTelemetry().consecutiveFailures).toBe(1);
+    expect(face.getTelemetry().framesProcessed).toBe(0);
+    expect(face.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+
+    const gesture = new StreamingCoSpeechGestureAdapter({
+      engine: "gesturelsm",
+      eligibility: { userOptIn: true, totalVramGb: 32, freeVramGb: 24 },
+      fetchImpl: failingFetch,
+    });
+    expect(gesture.feedSpeechProsody({ speakingLevel: 0.75 })).toBe(true);
+    expect(gesture.getTelemetry().inferenceSource).toBe("prosody-smplx-stream");
+    expect(gesture.getTelemetry().framesProcessed).toBe(1);
+
+    gesture.updateEligibility({ inferenceEndpointUrl: "http://127.0.0.1:9202/gesture" });
+    expect(gesture.getTelemetry().framesProcessed).toBe(0);
+    expect(await gesture.requestNeuralGestureFrame({ speakingLevel: 0.75 })).toBe(false);
+    expect(gesture.getTelemetry().consecutiveFailures).toBe(1);
+    expect(gesture.getTelemetry().framesProcessed).toBe(0);
+    expect(gesture.getTelemetry().inferenceSource).toBe("heuristic-zero-vram");
+
+    // Verify Stage.setNeuralLoopbackBridge routes both face & gesture calls through Main IPC bridge!
+    const win = new Window({ url: "http://127.0.0.1/index.html" });
+    const target = globalThis as Record<string, unknown>;
+    const keys = [
+      "window",
+      "document",
+      "HTMLElement",
+      "HTMLCanvasElement",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "devicePixelRatio",
+    ] as const;
+    const saved = keys.map((k) => ({
+      k,
+      had: Object.prototype.hasOwnProperty.call(target, k),
+      v: target[k],
+    }));
+    try {
+      target["window"] = win;
+      target["document"] = win.document;
+      target["HTMLElement"] = win.HTMLElement;
+      target["HTMLCanvasElement"] = win.HTMLCanvasElement;
+      target["devicePixelRatio"] = 1;
+      target["requestAnimationFrame"] = () => 1;
+      target["cancelAnimationFrame"] = () => undefined;
+
+      const canvas = win.document.createElement("canvas") as unknown as {
+        width: number;
+        height: number;
+        toDataURL: () => string;
+      };
+      canvas.width = 320;
+      canvas.height = 420;
+      canvas.toDataURL = () => "data:image/png;base64,AA==";
+
+      const stageUrl = pathToFileURL(join(process.cwd(), "src/renderer/src/stage.ts")).href;
+      const { Stage } = (await import(stageUrl)) as {
+        Stage: {
+          create(c: unknown): Promise<{
+            setNeuralLoopbackBridge(
+              bridge: (
+                kind: "audio2face" | "gesturelsm",
+                bodyJson: string,
+              ) => Promise<{ ok: boolean; status: number; bodyJson: string }>,
+            ): void;
+            configureNeuralFaceGesture(opts: Record<string, unknown>): unknown;
+            feedNeuralAudioChunk(samples: Float32Array, sampleRate?: number): Promise<boolean>;
+            feedNeuralSpeechProsody(input?: Record<string, unknown>): Promise<boolean>;
+            getNeuralAnimationTelemetry(): {
+              faceProvider: string;
+              faceFramesProcessed: number;
+              gestureProvider: string;
+              gestureFramesProcessed: number;
+            };
+            dispose(): void;
+          }>;
+        };
+      };
+
+      const stage = await Stage.create(canvas);
+      const bridgeKinds: string[] = [];
+      try {
+        stage.setNeuralLoopbackBridge(async (kind) => {
+          bridgeKinds.push(kind);
+          if (kind === "audio2face") {
+            return {
+              ok: true,
+              status: 200,
+              bodyJson: JSON.stringify({
+                timestampMs: Date.now(),
+                arkit52: { jawOpen: 0.7 },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            bodyJson: JSON.stringify({
+              timestampMs: Date.now(),
+              engine: "gesturelsm",
+              bones: { chest: { pitchDeg: 2, yawDeg: 3, rollDeg: 0 } },
+            }),
+          };
+        });
+        stage.configureNeuralFaceGesture({
+          userOptIn: true,
+          totalVramGb: 32,
+          freeVramGb: 24,
+          gpuName: "NVIDIA RTX PRO 4500",
+          audio2FaceEndpointUrl: "http://127.0.0.1:9201/infer",
+          gestureEndpointUrl: "http://127.0.0.1:9202/gesture",
+        });
+        expect(await stage.feedNeuralAudioChunk(makeSine(16_000, 0.04, 240, 0.3), 16_000)).toBe(true);
+        expect(await stage.feedNeuralSpeechProsody({ speakingLevel: 0.8 })).toBe(true);
+        const tel = stage.getNeuralAnimationTelemetry();
+        expect(tel.faceProvider).toBe("loopback-neural");
+        expect(tel.faceFramesProcessed).toBe(1);
+        expect(tel.gestureProvider).toBe("loopback-neural");
+        expect(tel.gestureFramesProcessed).toBe(1);
+        expect(bridgeKinds).toEqual(["audio2face", "gesturelsm"]);
+      } finally {
+        stage.dispose();
+      }
+    } finally {
+      for (const entry of saved) {
+        if (entry.had) target[entry.k] = entry.v;
+        else Reflect.deleteProperty(target, entry.k);
+      }
+      await win.happyDOM.close();
+    }
   });
 });
 
