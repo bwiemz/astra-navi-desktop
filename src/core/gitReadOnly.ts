@@ -84,14 +84,22 @@ export async function gitGrepFixed(
   return hits;
 }
 
-/** A file's text as HEAD has it (path relative to the repo root), or null: no such file, too large, or git failing. */
+/**
+ * A file's text as HEAD has it (path relative to the repo root), or null: no such file, not a file
+ * (a folder or a submodule), too large, or git failing. `cat-file` reads one object name and takes
+ * no paths, so a working-tree file named like `HEAD:x` cannot be mistaken for it, and a folder is
+ * refused instead of listed.
+ */
 export async function gitShowHead(
   repo: string,
   file: string,
   exec: GitExec = defaultReadOnlyGitExec,
 ): Promise<string | null> {
   try {
-    const { stdout } = await exec(["--no-optional-locks", "show", `HEAD:${file}`], repo);
+    const { stdout } = await exec(
+      ["--no-optional-locks", "cat-file", "blob", `HEAD:${file}`],
+      repo,
+    );
     return stdout;
   } catch {
     return null;

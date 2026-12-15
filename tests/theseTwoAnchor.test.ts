@@ -916,20 +916,20 @@ describe("round 2: log follow, time base and hint confinement", () => {
       const elsewhere = join(root, "elsewhere.txt");
       writeFileSync(elsewhere, `${FILL}\n${WARN}\n`);
       const escape = join(logsDir, "..", "..", "elsewhere.txt");
-      const viaDots = await anchorLog(PANEL, deps(), { file: escape, line: 2 });
-      expect(viaDots?.path).toBe(join(logsDir, "Shooter.log"));
+      // R53: the hint's own folder cannot be told, so the active project's same line is not taken.
+      expect(await anchorLog(PANEL, deps(), { file: escape, line: 2 })).toBeNull();
       expect(
         await anchorLog("not a log line at all", deps(), { file: escape, line: 2 }),
       ).toBeNull();
+      const active = (await anchorLog(PANEL, deps())) as LogAnchor;
+      expect(active.path).toBe(join(logsDir, "Shooter.log"));
       if (process.platform !== "win32") {
         const fifo = join(logsDir, "pipe.log");
         execFileSync("mkfifo", [fifo]);
         try {
-          expect(
-            await anchorLog("not a log line at all", deps(), { file: fifo, line: 1 }),
-          ).toBeNull();
+          expect(await anchorLog(PANEL, deps(), { file: fifo, line: 1 })).toBeNull();
           const stale = markOf(PANEL, {
-            ...(viaDots as LogAnchor),
+            ...active,
             path: fifo,
             line: 1,
           });
@@ -949,6 +949,8 @@ describe("round 3: header-less selections", () => {
     git(repo, "add", name);
   };
   const drop = (name: string): void => git(repo, "rm", "-q", "-f", name);
+  const commit = (msg: string): void =>
+    git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg);
 
   it(
     "a cut-off last line of YAML or `--` comments is plain text, side new",
@@ -965,12 +967,24 @@ describe("round 3: header-less selections", () => {
         "-- and their open orders",
         "COMMIT;",
       ]);
-      const yaml = await anchorCode("- name: checkout the sources\n- name: compile the wh", deps());
-      expect(yaml).toMatchObject({ shownPath: "ci.yaml", startLine: 2, endLine: 3, side: "new" });
-      const sql = await anchorCode("-- load every active customer\n-- and their open ord", deps());
-      expect(sql).toMatchObject({ shownPath: "q.sql", startLine: 2, endLine: 3, side: "new" });
-      drop("ci.yaml");
-      drop("q.sql");
+      // In HEAD too, so a removed-side reading of the `-` lines could also find them there.
+      commit("nb2");
+      try {
+        const yaml = await anchorCode(
+          "- name: checkout the sources\n- name: compile the wh",
+          deps(),
+        );
+        expect(yaml).toMatchObject({ shownPath: "ci.yaml", startLine: 2, endLine: 3, side: "new" });
+        const sql = await anchorCode(
+          "-- load every active customer\n-- and their open ord",
+          deps(),
+        );
+        expect(sql).toMatchObject({ shownPath: "q.sql", startLine: 2, endLine: 3, side: "new" });
+      } finally {
+        drop("ci.yaml");
+        drop("q.sql");
+        commit("drop nb2");
+      }
     },
     testLimit(60_000),
   );
@@ -979,15 +993,19 @@ describe("round 3: header-less selections", () => {
     "a header-less diff takes its new side from the working tree, not the removed lines",
     async () => {
       reset();
+      // The context line is the longest, with removed lines before it: a raw-line grep keys on it
+      // at raw index 2, so its one hit (line 4) puts a five-line window at line 2. The new side,
+      // with the removed lines left out, is lines 4-6.
       const text = [
-        "   int total = base + bonus;",
         "-  int old = 1;",
         "-  int older = 2;",
+        "   int total = base + bonus;",
         "+  return total * 2;",
         " }",
       ].join("\n");
       const a = await anchorCode(text, deps());
       expect(a).toMatchObject({ startLine: 4, endLine: 6, side: "new" });
+      expect(a?.linesHash).toBe(linesHash(SOURCE.slice(3, 6)));
     },
     testLimit(60_000),
   );
@@ -1049,7 +1067,7 @@ describe("round 3: a log's own folder, FIFOs and indented lines", () => {
   );
 
   it(
-    "a hint into a non-active project's Saved/Logs anchors; two .uproject files leave it unused",
+    "a hint into a non-active project's Saved/Logs anchors; two .uproject files give null",
     async () => {
       const proj = join(root, "Second");
       const logs = join(proj, "Saved", "Logs");
@@ -1062,7 +1080,9 @@ describe("round 3: a log's own folder, FIFOs and indented lines", () => {
         path: file,
       });
       writeFileSync(join(proj, "Third.uproject"), "{}\n");
-      expect(await anchorLog("not a log line at all", deps(), { file, line: 2 })).toBeNull();
+      // R53: the active project's Shooter.log has the same line, and it is not taken instead.
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      expect(await anchorLog(WARN, deps(), { file, line: 2 })).toBeNull();
     },
     testLimit(30_000),
   );
@@ -1104,6 +1124,246 @@ describe("round 3: a log's own folder, FIFOs and indented lines", () => {
       const r = await recheck(mark(a), deps());
       expect(r.followed).toMatchObject({ path: backup, line: 2 });
       rmSync(backup);
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 4: tabs a terminal shows as spaces (R52)", () => {
+  const commit = (msg: string): void =>
+    git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg);
+  // Unreal C++ is indented with tabs, and line 5 ends in one.
+  const HEAD_TABS = [
+    "void AShooterCharacter::Fire()",
+    "{",
+    "\tif (CurrentWeapon != nullptr)",
+    "\t{",
+    "\t\tCurrentWeapon->StartFire();\t",
+    "\t\tCurrentWeapon->PlayFireSound();",
+    "\t}",
+    "}",
+  ];
+  const TREE_TABS = [
+    "void AShooterCharacter::Fire()",
+    "{",
+    "\tif (CurrentWeapon != nullptr)",
+    "\t{",
+    "\t\tCurrentWeapon->StartFire(this);\t",
+    "\t}",
+    "}",
+  ];
+  /** A line as Konsole shows it: a tab is spaces to the next 8th column; trailing blanks are lost. */
+  const shown = (line: string): string => {
+    let out = "";
+    for (const ch of line) out += ch === "\t" ? " ".repeat(8 - (out.length % 8)) : ch;
+    return out.trimEnd();
+  };
+  const markOf = (anchor: FileAnchor | null): Mark => ({
+    label: "A",
+    route: "clipboard",
+    source: "Konsole",
+    text: "x",
+    takenAt: 0,
+    windowRect: null,
+    textRect: null,
+    anchor,
+    stale: null,
+  });
+
+  beforeAll(() => {
+    writeFileSync(join(repo, "tabs.cpp"), `${HEAD_TABS.join("\n")}\n`);
+    git(repo, "add", "tabs.cpp");
+    commit("tabs");
+    writeFileSync(join(repo, "tabs.cpp"), `${TREE_TABS.join("\n")}\n`);
+  });
+  afterAll(() => {
+    git(repo, "rm", "-q", "-f", "tabs.cpp");
+    commit("drop tabs");
+  });
+
+  it(
+    "tab-indented code copied with spaces anchors as plain text (step 1), hashed as the file has it",
+    async () => {
+      const whole = TREE_TABS.slice(2, 6).map(shown);
+      // A cut-off first line carries no diff marker, so only the plain reading can take it.
+      const cut = ["(CurrentWeapon != nullptr)", ...whole.slice(1)];
+      for (const sel of [whole, cut]) {
+        const a = await anchorCode(sel.join("\n"), deps());
+        expect(a).toMatchObject({ shownPath: "tabs.cpp", startLine: 3, endLine: 6, side: "new" });
+        expect(a?.linesHash).toBe(linesHash(TREE_TABS.slice(2, 6)));
+        expect(a?.linesHash).not.toBe(linesHash(sel));
+        // the stored hash is the file's, so the file still matches it exactly
+        expect(await recheck(markOf(a), deps())).toEqual({ stale: null });
+      }
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a header-less diff copied from a terminal anchors its new side in the working tree (step 2)",
+    async () => {
+      const sel = [
+        ` ${TREE_TABS[3]}`,
+        `-${HEAD_TABS[4]}`,
+        `-${HEAD_TABS[5]}`,
+        `+${TREE_TABS[4]}`,
+        ` ${TREE_TABS[5]}`,
+      ].map(shown);
+      const a = await anchorCode(sel.join("\n"), deps());
+      expect(a).toMatchObject({ shownPath: "tabs.cpp", startLine: 4, endLine: 6, side: "new" });
+      expect(a?.linesHash).toBe(linesHash(TREE_TABS.slice(3, 6)));
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a removed-only diff copied from a terminal anchors its old side in HEAD (step 3), hashed as HEAD has it",
+    async () => {
+      const sel = [`-${HEAD_TABS[4]}`, `-${HEAD_TABS[5]}`].map(shown);
+      const a = await anchorCode(sel.join("\n"), deps());
+      expect(a).toMatchObject({
+        shownPath: "tabs.cpp",
+        startLine: 5,
+        endLine: 6,
+        side: "removed",
+      });
+      expect(a?.linesHash).toBe(linesHash(HEAD_TABS.slice(4, 6)));
+      expect(a?.linesHash).not.toBe(linesHash(sel.map((l) => l.slice(1))));
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("round 4: deleted logs, hints with no project, odd .uproject entries", () => {
+  const WARN = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Overlap handler missing";
+  const PACKAGED = "[2026.12.15-09.00.00:000][  5]LogShooter: Warning: Overlap handler missing";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+  const older = (): string => join(logsDir, "Shooter-backup-2026.12.15-16.00.00.log");
+  const newer = (): string => join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+  const mark = (anchor: LogAnchor | null): Mark => ({
+    label: "A",
+    route: "ide",
+    source: "Rider",
+    text: "x",
+    takenAt: 0,
+    windowRect: null,
+    textRect: null,
+    anchor,
+    stale: null,
+  });
+  /** `<root>/<name>/Saved/Logs`, with `<name>.uproject` unless told otherwise. */
+  const project = (name: string, uproject = true): string => {
+    const logs = join(root, name, "Saved", "Logs");
+    mkdirSync(logs, { recursive: true });
+    if (uproject) writeFileSync(join(root, name, `${name}.uproject`), "{}\n");
+    return logs;
+  };
+  const cleanup = (): void => {
+    rmSync(older(), { force: true });
+    rmSync(newer(), { force: true });
+  };
+
+  it(
+    "a deleted backup whose line is nowhere else is gone",
+    async () => {
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n`);
+      writeFileSync(older(), `${FILL}\n${WARN}\n`);
+      try {
+        const a = (await anchorLog(WARN, deps(), { file: older(), line: 2 })) as LogAnchor;
+        expect(a.path).toBe(older());
+        rmSync(older());
+        expect(await recheck(mark(a), deps())).toEqual({ stale: { gone: true } });
+      } finally {
+        cleanup();
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a deleted backup whose line survives in another backup is followed there",
+    async () => {
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n`);
+      writeFileSync(older(), `${FILL}\n${WARN}\n`);
+      try {
+        const a = (await anchorLog(WARN, deps(), { file: older(), line: 2 })) as LogAnchor;
+        writeFileSync(newer(), `${FILL}\n${FILL}\n${WARN}\n`);
+        rmSync(older());
+        const r = await recheck(mark(a), deps());
+        expect(r.stale).toBeNull();
+        expect(r.followed).toMatchObject({ path: newer(), line: 3 });
+        expect(r.anchor).toEqual(r.followed);
+      } finally {
+        cleanup();
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a log whose whole Saved/Logs is gone is not stale, and is not looked for in the active project",
+    async () => {
+      const logs = project("Wiped");
+      const file = join(logs, "Wiped.log");
+      writeFileSync(file, `${FILL}\n${WARN}\n`);
+      const a = (await anchorLog(WARN, deps(), { file, line: 2 })) as LogAnchor;
+      expect(a.path).toBe(file);
+      // the active project has the very same line
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      rmSync(join(root, "Wiped", "Saved"), { recursive: true, force: true });
+      expect(await recheck(mark(a), deps())).toEqual({ stale: null });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a packaged game's log (no .uproject) gives null, not the editor's line with that message (R53)",
+    async () => {
+      const logs = project(join("Packaged", "Shooter"), false);
+      const file = join(logs, "Shooter.log");
+      writeFileSync(file, `${FILL}\n${PACKAGED}\n`);
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      expect(await anchorLog(PACKAGED, deps(), { file, line: 2 })).toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a hinted line that cannot be read is looked for in the hint's own project, never the active one",
+    async () => {
+      const logs = project("Own");
+      writeFileSync(join(logs, "Own.log"), `${FILL}\n`);
+      const backup = join(logs, "Own-backup-2026.12.15-17.00.00.log");
+      writeFileSync(backup, `${FILL}\n${WARN}\n`);
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      // past the end of the file, and a file that is no longer there
+      for (const hint of [
+        { file: join(logs, "Own.log"), line: 5 },
+        { file: join(logs, "Purged.log"), line: 2 },
+      ]) {
+        expect(await anchorLog(WARN, deps(), hint)).toMatchObject({ path: backup, line: 2 });
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a dangling .uproject link is skipped, and off Windows a .UPROJECT name is not a project file",
+    async () => {
+      const logs = project("Dangle");
+      symlinkSync(join(root, "Dangle", "nowhere"), join(root, "Dangle", "Broken.uproject"));
+      const file = join(logs, "Dangle.log");
+      writeFileSync(file, `${FILL}\n${WARN}\n`);
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      expect(await anchorLog(WARN, deps(), { file, line: 2 })).toMatchObject({
+        path: file,
+        line: 2,
+      });
+      writeFileSync(join(root, "Dangle", "Upper.UPROJECT"), "{}\n");
+      expect(await anchorLog(WARN, deps(), { file, line: 2 })).toMatchObject({
+        path: file,
+        line: 2,
+      });
     },
     testLimit(30_000),
   );

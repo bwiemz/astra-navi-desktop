@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -55,6 +55,9 @@ beforeAll(() => {
   const lines = ["one", "two", "three", "four", "five", "six", "-x", "a.*b", "axxb"];
   writeFileSync(join(repo, "a.txt"), `${lines.join("\n")}\n`);
   writeFileSync(join(repo, "clean.txt"), "clean\n");
+  writeFileSync(join(repo, "x.txt"), "in x\n");
+  mkdirSync(join(repo, "sub"));
+  writeFileSync(join(repo, "sub", "in.txt"), "in sub\n");
   git(repo, "add", ".");
   dates = { GIT_AUTHOR_DATE: FIRST, GIT_COMMITTER_DATE: FIRST };
   git(repo, "commit", "-q", "-m", "first");
@@ -100,7 +103,23 @@ describe("gitReadOnly", () => {
     expect(await gitShowHead(repo, "clean.txt")).toBe("clean\n");
     expect(await gitShowHead(repo, "untracked.txt")).toBeNull();
     expect(await gitShowHead(plain, "a.txt")).toBeNull();
+    // a folder is not a file: refused, not listed
+    expect(await gitShowHead(repo, "sub")).toBeNull();
+    expect(await gitShowHead(repo, "sub/in.txt")).toBe("in sub\n");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "show head is not confused by a working-tree file named like HEAD:x.txt",
+    async () => {
+      const decoy = join(repo, "HEAD:x.txt");
+      writeFileSync(decoy, "decoy\n");
+      try {
+        expect(await gitShowHead(repo, "x.txt")).toBe("in x\n");
+      } finally {
+        rmSync(decoy);
+      }
+    },
+  );
 
   it("a file with an edit is uncommitted; a clean one is not", async () => {
     expect(await gitFileUncommitted(repo, "a.txt")).toBe(true);
@@ -142,11 +161,12 @@ describe("gitReadOnly", () => {
     await gitGrepFixed(repo, "x", {}, spy);
     await gitFileUncommitted(repo, "a.txt", spy);
     await gitLinesChanged(repo, "a.txt", 1, 2, spy);
+    await gitShowHead(repo, "a.txt", spy);
     const subs = new Set(seen.map((args) => args[1]));
-    for (const want of ["rev-parse", "grep", "diff", "ls-files", "blame"]) {
+    for (const want of ["rev-parse", "grep", "diff", "ls-files", "blame", "cat-file"]) {
       expect(subs.has(want)).toBe(true);
     }
-    expect(seen.length).toBeGreaterThanOrEqual(7);
+    expect(seen.length).toBeGreaterThanOrEqual(8);
     for (const args of seen) expect(args[0]).toBe("--no-optional-locks");
   });
 
