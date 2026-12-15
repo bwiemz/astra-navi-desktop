@@ -187,7 +187,7 @@ export interface SettingsIpcDeps {
   searchBudget(): SearchBudget | null;
   designedVoices(): string[];
   /** Her saying a word as a WAV data address (Listen). Absent in tests that never hear it. */
-  sayWord?(shown: string, voiceText: string): Promise<string | null>;
+  sayWord?(shown: string, voiceText: string, heardAs: readonly string[]): Promise<string | null>;
   fullVoiceReady(): boolean;
   createVoice(): Promise<void>;
   chooseBrain(choice: string): void;

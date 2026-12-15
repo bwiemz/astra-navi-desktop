@@ -94,7 +94,7 @@ async function rig(options: RigOptions = {}) {
   const config = new ConfigStore(join(dir, "config.json"));
   await config.load();
   if (options.vocabulary) await config.setVocabulary(options.vocabulary);
-  const spoken: [string, string][] = [];
+  const spoken: [string, string, readonly string[]][] = [];
   const controller = createSettingsController({
     appOrigin: "app://astra-navi",
     config,
@@ -107,8 +107,8 @@ async function rig(options: RigOptions = {}) {
     reach: () => null,
     searchBudget: () => null,
     designedVoices: () => [],
-    sayWord: async (shown, voiceText) => {
-      spoken.push([shown, voiceText]);
+    sayWord: async (shown, voiceText, heardAs) => {
+      spoken.push([shown, voiceText, heardAs]);
       return "data:audio/wav;base64,AAAA";
     },
     fullVoiceReady: () => false,
@@ -285,7 +285,7 @@ describe("settings:say-word", () => {
   it("says the say-as form, shown as the term", async () => {
     const { call, spoken } = await rig({ vocabulary: [NSL] });
     expect(await call("settings:say-word", NSL.id)).toBe("data:audio/wav;base64,AAAA");
-    expect(spoken).toEqual([["NSL", "N S L"]]);
+    expect(spoken).toEqual([["NSL", "N S L", ["en es el"]]]);
   });
 
   it("says the term when there is no say-as", async () => {
@@ -293,7 +293,7 @@ describe("settings:say-word", () => {
     delete plain.sayAs;
     const { call, spoken } = await rig({ vocabulary: [plain] });
     await call("settings:say-word", "plain");
-    expect(spoken).toEqual([["Qwen", "Qwen"]]);
+    expect(spoken).toEqual([["Qwen", "Qwen", ["en es el"]]]);
   });
 
   it("works without the data lock check, in attached mode, from the desktop's copy", async () => {
@@ -304,7 +304,7 @@ describe("settings:say-word", () => {
       vocabulary: [NSL],
     });
     expect(await invoke("settings:say-word", NSL.id)).not.toBeNull();
-    expect(spoken).toEqual([["NSL", "N S L"]]);
+    expect(spoken).toEqual([["NSL", "N S L", ["en es el"]]]);
     expect(call).not.toHaveBeenCalled();
   });
 });

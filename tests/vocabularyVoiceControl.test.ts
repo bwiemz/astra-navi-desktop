@@ -464,14 +464,34 @@ describe("sayWord, the Listen clip", () => {
     expect(await v.controller.sayWord("NSL", "N S L")).toBeNull();
   });
 
-  it("takes the voice's words for her own while the clip plays", async () => {
+  it("drops each form of the word, whole, while the clip plays", async () => {
+    for (const form of ["en es el", "NSL", "N S L"]) {
+      const v = await voiceWith([nsl]);
+      await v.controller.sayWord("NSL", "N S L", ["en es el"]);
+      // The mock clip lasts 1 s from T0.
+      v.say(form, 100, 400);
+      v.say("tell me more about the second option", 20_000);
+      await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+      expect(v.sends[0]?.text, form).toBe("tell me more about the second option");
+    }
+  });
+
+  it("does not drop words that only begin with a form (control)", async () => {
     const v = await voiceWith([nsl]);
-    await v.controller.sayWord("NSL", "N S L");
-    // The mock clip lasts 1 s from T0.
-    v.say("N S L", 100, 400);
-    v.say("tell me more about the second option", 20_000);
+    await v.controller.sayWord("NSL", "N S L", ["en es el"]);
+    v.say("en es el please", 100, 400);
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
-    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+    expect(v.sends[0]?.text).toBe("NSL please");
+  });
+
+  it("stops dropping the first word's forms after a Listen click on another word", async () => {
+    const other = entry({ term: "Qwen", heardAs: ["kwen"] });
+    const v = await voiceWith([nsl, other]);
+    await v.controller.sayWord("NSL", "N S L", ["en es el"]);
+    await v.controller.sayWord("Qwen", "Qwen", ["kwen"]);
+    v.say("en es el", 100, 400);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]).toMatchObject({ text: "NSL", options: { heardRaw: "en es el" } });
   });
 
   it("does not take the same words for hers after the clip and its tail (control)", async () => {

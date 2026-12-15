@@ -4,7 +4,7 @@
 // the voice controller all use the OS wall clock).
 
 /** How long after her audio ends a word that starts is still taken as the echo of it. */
-const START_GRACE_MS = 250;
+export const START_GRACE_MS = 250;
 /** How far before the utterance's start her words are still compared. */
 const LOOKBACK_MS = 800;
 /** How long a segment or an unacked chunk is kept. */

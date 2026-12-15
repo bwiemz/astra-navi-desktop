@@ -18,7 +18,7 @@ export interface VocabularyIpcDeps {
   attachedClient?: () => {
     call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   } | null;
-  sayWord?: (shown: string, voiceText: string) => Promise<string | null>;
+  sayWord?: (shown: string, voiceText: string, heardAs: readonly string[]) => Promise<string | null>;
 }
 
 const NOT_UNDERSTOOD = "That word could not be understood.";
@@ -89,6 +89,6 @@ export function registerVocabularyIpc(deps: VocabularyIpcDeps): void {
     if (typeof id !== "string") return null;
     const entry = config.value.voice.vocabulary.find((known) => known.id === id);
     if (!entry) return null;
-    return (await deps.sayWord?.(entry.term, entry.sayAs ?? entry.term)) ?? null;
+    return (await deps.sayWord?.(entry.term, entry.sayAs ?? entry.term, entry.heardAs)) ?? null;
   });
 }

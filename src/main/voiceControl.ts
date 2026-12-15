@@ -122,7 +122,7 @@ import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
-import { echoWords, SelfEcho } from "../core/voice/selfEchoWords.ts";
+import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
@@ -1066,9 +1066,10 @@ export interface VoiceController {
   /**
    * Makes a clip of her saying `voiceText` for Settings to play ("Listen"), as a WAV data address,
    * and notes `shown` and `voiceText` as her own line for the clip's length. Null when no voice
-   * is loaded or it cannot speak her language.
+   * is loaded or it cannot speak her language. While the clip plays (and the echo tail after it),
+   * an utterance that is wholly `shown`, `voiceText` or one of `heardAs` is her echo, at any length.
    */
-  sayWord(shown: string, voiceText: string): Promise<string | null>;
+  sayWord(shown: string, voiceText: string, heardAs?: readonly string[]): Promise<string | null>;
   /**
    * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
    * hold, or when a held pause becomes a real stop.
@@ -1906,7 +1907,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
   let listenChunkId = 0;
 
-  async function sayWord(shown: string, voiceText: string): Promise<string | null> {
+  /** The newest Listen clip's window and the forms of its word, as echo words. One at a time. */
+  let listenWindow: { from: number; to: number; forms: Set<string> } | null = null;
+
+  /** True when his whole utterance is a form of the word she is saying, inside its window. */
+  function isListenEcho(text: string, speechStartAt: number | undefined): boolean {
+    const window = listenWindow;
+    if (window === null || speechStartAt === undefined) return false;
+    if (speechStartAt < window.from || speechStartAt > window.to) return false;
+    return window.forms.has(echoWords(text).join(" "));
+  }
+
+  async function sayWord(
+    shown: string,
+    voiceText: string,
+    heardAs: readonly string[] = [],
+  ): Promise<string | null> {
     const backend = voiceBackend;
     const { language } = deps.config.value;
     if (backend === null || !backend.supports(language)) return null;
@@ -1922,6 +1938,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     selfEchoDetector.notePlaybackStarted({ chunkId, startedAtMs, durationMs });
     selfEcho.noteSent(chunkId, shown, durationMs, { alsoSaid: voiceText });
     selfEcho.ack({ chunkId, startedAtMs, durationMs, phase: "started" });
+    // The same echo tail her lines get (both echo checks use 250 ms).
+    listenWindow = {
+      from: startedAtMs,
+      to: startedAtMs + durationMs + START_GRACE_MS,
+      forms: new Set(
+        [shown, voiceText, ...heardAs].map((form) => echoWords(form).join(" ")).filter(Boolean),
+      ),
+    };
     return `data:audio/wav;base64,${wavFromPcm16le(floatToPcm16le(samples), sampleRate).toString("base64")}`;
   }
 
@@ -2072,6 +2096,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // either form is an echo. The corrected copy is for these two checks only.
     const echoCopy = correctedEchoCopy(text);
     if (
+      isListenEcho(text, speechStartAt) ||
       selfEcho.isEcho(text, speechStartAt, speechEndAt) ||
       (echoCopy !== null && selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt))
     ) {
