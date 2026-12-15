@@ -1207,12 +1207,16 @@ export class DurableExecutionStore {
           { cause: error },
         );
       }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        // It opened but is not a record of her jobs: she starts with none, and the next
-        // save keeps his copy aside. (A damaged file is refused above and left alone.)
+      const notARecord = typeof parsed !== "object" || parsed === null || Array.isArray(parsed);
+      const version = notARecord ? undefined : (parsed as Record<string, unknown>)["schemaVersion"];
+      const newer = typeof version === "number" && version > DURABLE_EXECUTION_SCHEMA_VERSION;
+      if (notARecord || newer) {
+        // It opened but is not a record of her jobs she can read (not a record at all, or
+        // written by a newer version): she starts with none, and the next save keeps his
+        // copy aside. (A damaged file is refused above and left alone.)
         this.sealedDoc?.keepAsideOnNextWrite();
       }
-      this.snapshot = normalizeSnapshot(parsed, nowIso);
+      this.snapshot = newer ? createEmptySnapshot(nowIso) : normalizeSnapshot(parsed, nowIso);
     } else {
       this.snapshot = createEmptySnapshot(nowIso);
     }

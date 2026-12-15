@@ -2,7 +2,11 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DurableExecutionStore, type DurableJobRecord } from "../src/core/durableCheckpoints.ts";
+import {
+  DURABLE_EXECUTION_SCHEMA_VERSION,
+  DurableExecutionStore,
+  type DurableJobRecord,
+} from "../src/core/durableCheckpoints.ts";
 import { MissionInboxStore } from "../src/core/missionInbox.ts";
 import { OfflineCoordinator } from "../src/core/offlineCoordinator.ts";
 import { ProjectWatchLedger } from "../src/core/projectWatchLedger.ts";
@@ -271,6 +275,26 @@ describe("durable execution sealed file that won't parse", () => {
       expect(jobCount()).toBe(2);
     },
   );
+  it("durable execution: a newer version is kept aside, not read as hers", async () => {
+    const seed = make();
+    await seed.load();
+    await seed.upsertJob(job("job-future"));
+    const valid = JSON.parse(liveText(NAME)) as { schemaVersion: number };
+    await rig.cleanup();
+    rig = await sealedRig();
+    const original = await put(
+      NAME,
+      JSON.stringify({ ...valid, schemaVersion: DURABLE_EXECUTION_SCHEMA_VERSION + 1 }),
+    );
+    const store = make();
+    expect((await store.load()).jobs).toEqual({});
+    await store.upsertJob(job("job-one"));
+    expectKeptAsideOnce(rig.dir, NAME, original);
+    expect(jobCount()).toBe(1);
+    await store.upsertJob(job("job-two"));
+    expectKeptAsideOnce(rig.dir, NAME, original);
+    expect(jobCount()).toBe(2);
+  });
   it("durable execution: bad JSON still refuses to load and copies nothing", async () => {
     await put(NAME, "{not json");
     const store = make();
