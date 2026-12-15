@@ -1876,4 +1876,612 @@ describe("BuildWatchSupervisor", () => {
     expect(after.upsertTask).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
   });
+
+  describe("next-branch consistency regressions (partial progress, monotonic order, branch provenance, honest delivery)", () => {
+    it("1. no false all-clear when Editor succeeds while Server remains failed on the same branch", async () => {
+      const h = await harness({ ubtApproved: true });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      const id = await startWatching(h, orbit);
+
+      // Server fails via UBT at Source/Orbit/Server.cpp:42 and is told.
+      const serverFailLines = [
+        "Log started at 12/11/2026 09:01:00 (2026-12-11T09:01:00Z)",
+        `Command line: /opt/UE/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll OrbitServer Linux Development -Project="${orbit.projectPath}" -WaitMutex`,
+        "Building UnrealEditor - OrbitServer - Linux - Development",
+        `${orbit.projectDir}/Source/Orbit/Server.cpp(42): error C2065: 'NetSession': undeclared identifier`,
+        "Result: Failed (OtherCompilationError)",
+      ];
+      await writeUbtLog(h.ubtLog, serverFailLines, T0 + MINUTE);
+      h.time.now = T0 + MINUTE + 1_000;
+      await h.sup.tick();
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+      expect(h.ledger.get(id)?.status).toBe("needs_you");
+      expect(h.setNextDecision).toHaveBeenCalledTimes(1);
+
+      // Editor succeeds while Server is STILL broken on main.
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.03.00", "passed", orbit.projectDir),
+          T0 + 3 * MINUTE,
+        ),
+      );
+      h.time.now = T0 + 3 * MINUTE + 1_000;
+      await h.sup.tick();
+      await h.sup.tick();
+
+      // Must NOT emit "green again" or clear the decision card or flip back to watching.
+      expect(h.raise).toHaveBeenCalledTimes(1);
+      expect(h.clearTaskDecision).not.toHaveBeenCalled();
+      expect(h.ledger.get(id)?.status).toBe("needs_you");
+      const summary = h.sup.list().find((w) => w.id === id);
+      expect(summary?.status).toBe("needs_you");
+      expect(summary?.unresolvedTargets).toEqual([
+        expect.objectContaining({
+          target: "OrbitServer",
+          branch: "main",
+          fileLine: "Source/Orbit/Server.cpp:42",
+        }),
+      ]);
+      // Digest and Mission Inbox summary explicitly report partial progress, never all-clear.
+      const expectedPartial =
+        "Orbit: OrbitEditor succeeded on main; OrbitServer still failing at Source/Orbit/Server.cpp:42.";
+      expect(h.holdInDigest.mock.calls.at(-1)?.[0].text).toBe(expectedPartial);
+      expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).toBe(expectedPartial);
+      expect(h.upsertTask.mock.calls.at(-1)?.[0].summary).not.toMatch(/last build passed|green again/i);
+    });
+
+    it("1b. Editor passing after being told never emits all-clear while Server failure is in grace hold", async () => {
+      const h = await harness({ ubtApproved: true, deps: { graceMs: 10_000 } });
+      const orbit = await makeProject(h.root, "Orbit");
+      await h.sup.start();
+      const id = await startWatching(h, orbit);
+
+      // Editor fails and is told.
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.01.00", "failed", orbit.projectDir),
+          T0 + MINUTE,
+        ),
+      );
+      h.time.now = T0 + MINUTE + 15_000;
+      await h.sup.tick();
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+
+      // Server fails (held inside 10s grace).
+      await writeUbtLog(
+        h.ubtLog,
+        [
+          "Log started at 12/11/2026 09:02:00 (2026-12-11T09:02:00Z)",
+          `Command line: /opt/UE/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll OrbitServer Linux Development -Project="${orbit.projectPath}"`,
+          "Building UnrealEditor - OrbitServer - Linux - Development",
+          `${orbit.projectDir}/Source/Orbit/Server.cpp(88): error C2065: 'Srv': undeclared identifier`,
+          "Result: Failed (OtherCompilationError)",
+        ],
+        T0 + 2 * MINUTE,
+      );
+      h.time.now = T0 + 2 * MINUTE + 2_000;
+      await h.sup.tick();
+
+      // Editor passes BEFORE Server's grace ends: MUST NOT emit green_again or flip to watching!
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit_2.log",
+          editorLog("09.02.05", "passed", orbit.projectDir),
+          T0 + 2 * MINUTE + 5_000,
+        ),
+      );
+      h.time.now = T0 + 2 * MINUTE + 6_000;
+      await h.sup.tick();
+      expect(h.raise).toHaveBeenCalledTimes(1);
+      expect(h.ledger.get(id)?.status).toBe("needs_you");
+      expect(h.clearTaskDecision).not.toHaveBeenCalled();
+      expect(h.holdInDigest.mock.calls.at(-1)?.[0].text).toBe(
+        "Orbit: OrbitEditor succeeded on main; OrbitServer still failing at Source/Orbit/Server.cpp:88.",
+      );
+    });
+
+    it("2. older failure logs never overwrite or reopen a newer successful build (live and across restarts)", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root, ubtApproved: true });
+      const orbit = await makeProject(root, "Orbit");
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+
+      // Newer successful build at T0 + 10 min (BuildRevision: 5).
+      await writeUbtLog(
+        before.ubtLog,
+        [
+          "BuildRevision: 5",
+          ...ubtLines(orbit.projectPath, { started: "2026-12-11T09:10:00Z", outcome: "passed" }),
+        ],
+        T0 + 10 * MINUTE,
+      );
+      before.time.now = T0 + 10 * MINUTE + 1_000;
+      await before.sup.tick();
+      expect(before.ledger.get(id)?.last?.outcome).toBe("passed");
+      expect(before.ledger.get(id)?.status).toBe("watching");
+
+      // Late-arriving older failure log (earlier mtime T0 + 5 min) via editor watcher.
+      before.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit_old.log",
+          editorLog("09.05.00", "failed", orbit.projectDir),
+          T0 + 5 * MINUTE,
+        ),
+      );
+      before.time.now = T0 + 11 * MINUTE;
+      await before.sup.tick();
+      expect(before.raise).not.toHaveBeenCalled();
+      expect(before.ledger.get(id)?.status).toBe("watching");
+      expect(before.ledger.get(id)?.last?.outcome).toBe("passed");
+      expect(before.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["passed"]);
+
+      // Late-arriving older BuildRevision: 4 failure even with a newer file mtime via UBT.
+      await writeUbtLog(
+        before.ubtLog,
+        [
+          "BuildRevision: 4",
+          ...ubtLines(orbit.projectPath, { started: "2026-12-11T09:04:00Z", outcome: "failed" }),
+        ],
+        T0 + 12 * MINUTE,
+      );
+      before.time.now = T0 + 12 * MINUTE + 1_000;
+      await before.sup.tick();
+      expect(before.raise).not.toHaveBeenCalled();
+      expect(before.ledger.get(id)?.status).toBe("watching");
+      expect(before.ledger.get(id)?.last?.outcome).toBe("passed");
+      expect(before.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["passed"]);
+      await before.sup.stop();
+
+      // Restart supervisor: stale failure after restart STILL cannot reopen the newer green build.
+      const after = await harness({
+        root,
+        ledgerFile: before.ledgerFile,
+        now: T0 + 20 * MINUTE,
+      });
+      await after.sup.start();
+      after.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit_older_after_restart.log",
+          editorLog("09.03.00", "failed", orbit.projectDir),
+          T0 + 3 * MINUTE,
+        ),
+      );
+      after.time.now = T0 + 21 * MINUTE;
+      await after.sup.tick();
+      expect(after.raise).not.toHaveBeenCalled();
+      expect(after.ledger.get(id)?.status).toBe("watching");
+      expect(after.ledger.get(id)?.last?.outcome).toBe("passed");
+      expect(after.ledger.get(id)?.history.map((r) => r.outcome)).toEqual(["passed"]);
+    });
+
+    it("3a. offline failure with log branch header is attributed to log metadata, not subsequently checked-out HEAD", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root });
+      const orbit = await makeProject(root, "Orbit", { branch: "feature/broken" });
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+      await before.sup.stop();
+
+      // Offline failure written on feature/broken with explicit Branch header.
+      const logWithHeader = `Branch: feature/broken\n${editorLog("09.30.00", "failed", orbit.projectDir)}`;
+      await editorEvent(orbit, "Orbit.log", logWithHeader, T0 + 30 * MINUTE);
+
+      // User checks out main before daemon restarts (no reflog).
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, T0 + 40 * MINUTE);
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+      await after.sup.start();
+      await after.sup.tick();
+
+      const recorded = after.ledger.get(id)?.history[0];
+      expect(recorded).toMatchObject({
+        outcome: "failed",
+        branch: "feature/broken",
+        branchAttribution: "log_metadata",
+      });
+      expect(after.holdInDigest.mock.calls[0]?.[0].text).toBe(
+        `The Orbit build failed on feature/broken at ${clock(T0 + 30 * MINUTE)}, while I was off.`,
+      );
+      expect(after.holdInDigest.mock.calls[0]?.[0].text).not.toContain("on main");
+    });
+
+    it("3b. offline failure without header uses .git/logs/HEAD reflog timestamps to recover pre-switch branch", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root });
+      const orbit = await makeProject(root, "Orbit", { branch: "feature/broken" });
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+      await before.sup.stop();
+
+      // Offline failure written at T0 + 30m with NO branch header in log.
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.30.00", "failed", orbit.projectDir),
+        T0 + 30 * MINUTE,
+      );
+
+      // User switches from feature/broken -> main at T0 + 40m, recorded in .git/logs/HEAD.
+      const gitLogsDir = join(orbit.projectDir, ".git", "logs");
+      await mkdir(gitLogsDir, { recursive: true });
+      const switchSec = Math.floor((T0 + 40 * MINUTE) / 1000);
+      await writeFile(
+        join(gitLogsDir, "HEAD"),
+        `1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 Dev <dev@example.com> ${switchSec} +0000\tcheckout: moving from feature/broken to main\n`,
+      );
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, T0 + 40 * MINUTE);
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+      await after.sup.start();
+      await after.sup.tick();
+
+      const recorded = after.ledger.get(id)?.history[0];
+      expect(recorded).toMatchObject({
+        outcome: "failed",
+        branch: "feature/broken",
+        branchAttribution: "git_reflog",
+      });
+      expect(after.holdInDigest.mock.calls[0]?.[0].text).toBe(
+        `The Orbit build failed on feature/broken at ${clock(T0 + 30 * MINUTE)}, while I was off.`,
+      );
+      expect(after.holdInDigest.mock.calls[0]?.[0].text).not.toContain("on main");
+    });
+
+    it("3c. offline failure without header or reflog fails closed to historical_mismatch instead of stamping current HEAD", async () => {
+      const root = await tempRoot();
+      const before = await harness({ root });
+      const orbit = await makeProject(root, "Orbit", { branch: "feature/broken" });
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+      await before.sup.stop();
+
+      // Offline failure written at T0 + 30m with NO branch header and NO reflog.
+      await editorEvent(
+        orbit,
+        "Orbit.log",
+        editorLog("09.30.00", "failed", orbit.projectDir),
+        T0 + 30 * MINUTE,
+      );
+
+      // User switches .git/HEAD to main at T0 + 40m with no reflog.
+      const headPath = join(orbit.projectDir, ".git", "HEAD");
+      await writeFile(headPath, "ref: refs/heads/main\n");
+      await setMtime(headPath, T0 + 40 * MINUTE);
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + HOUR });
+      await after.sup.start();
+      await after.sup.tick();
+
+      const recorded = after.ledger.get(id)?.history[0];
+      expect(recorded).toMatchObject({
+        outcome: "failed",
+        branch: "unknown",
+        branchAttribution: "historical_mismatch",
+      });
+      const digestText = after.holdInDigest.mock.calls[0]?.[0].text ?? "";
+      expect(digestText).toContain("historical branch mismatch");
+      expect(digestText).not.toContain("on main");
+      // Also verify fresh watch() confirmation does not misattribute pre-switch lastBuild to main.
+      const fresh = await harness({ now: T0 + HOUR });
+      await fresh.sup.start();
+      const startOut = await fresh.sup.watch({ subject: orbit });
+      expect(startOut.ok && startOut.lastBuild).toMatchObject({
+        branch: "unknown",
+        branchAttribution: "historical_mismatch",
+      });
+    });
+
+    it.each([
+      ["returns false", () => vi.fn(() => false)],
+      [
+        "throws synchronously",
+        () =>
+          vi.fn(() => {
+            throw new Error("desktop notification permission denied");
+          }),
+      ],
+      [
+        "rejects asynchronously",
+        () => vi.fn(() => Promise.reject(new Error("async notify IPC closed"))),
+      ],
+      [
+        "resolves to declined outcome",
+        () =>
+          vi.fn(() =>
+            Promise.resolve({ delivered: false, status: "declined" as const, reason: "user denied" }),
+          ),
+      ],
+    ])(
+      "4a. desktop raise %s is recorded as rejected (delivered: false), never told, and persists across restarts",
+      async (_label, makeRaise) => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const root = await tempRoot();
+        const before = await harness({ root, deps: { raise: makeRaise() } });
+        const orbit = await makeProject(root, "Orbit");
+        await before.sup.start();
+        const id = await startWatching(before, orbit);
+
+        before.deliver(
+          orbit,
+          await editorEvent(
+            orbit,
+            "Orbit.log",
+            editorLog("09.00.10", "failed", orbit.projectDir),
+            T0 + 10,
+          ),
+        );
+        before.time.now = T0 + 1_000;
+        await before.sup.tick();
+
+        expect(before.ledger.get(id)).toMatchObject({
+          status: "needs_you",
+          notificationDeliveryStatus: "rejected",
+          notificationDelivered: false,
+          lastNotification: { status: "rejected", delivered: false, channel: "desktop" },
+        });
+        expect(before.ledger.get(id)?.told).toBeUndefined();
+        await before.sup.stop();
+
+        const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2_000 });
+        await after.sup.start();
+        expect(after.ledger.get(id)).toMatchObject({
+          notificationDeliveryStatus: "rejected",
+          notificationDelivered: false,
+          lastNotification: { status: "rejected", delivered: false, channel: "desktop" },
+        });
+        expect(after.ledger.get(id)?.told).toBeUndefined();
+        expect(after.sup.list().find((w) => w.id === id)).toMatchObject({
+          notificationDeliveryStatus: "rejected",
+          notificationDelivered: false,
+        });
+        warn.mockRestore();
+      },
+    );
+
+    it("4b. policy evaluation without notifier, async rejecting callback hook, and rejected showNotice never record delivered", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      // (i) Policy evaluation with NO raise and NO notify configured -> not_attempted, delivered: false.
+      const noNotifier = await harness({ deps: { raise: undefined } });
+      const orbitA = await makeProject(noNotifier.root, "Orbit");
+      await noNotifier.sup.start();
+      const idA = await startWatching(noNotifier, orbitA);
+      noNotifier.deliver(
+        orbitA,
+        await editorEvent(
+          orbitA,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbitA.projectDir),
+          T0 + 10,
+        ),
+      );
+      noNotifier.time.now = T0 + 1_000;
+      await noNotifier.sup.tick();
+      expect(noNotifier.ledger.get(idA)).toMatchObject({
+        notificationDeliveryStatus: "not_attempted",
+        notificationDelivered: false,
+        lastNotification: { status: "not_attempted", delivered: false, channel: "none" },
+      });
+      expect(noNotifier.ledger.get(idA)?.told).toBeUndefined();
+
+      // (ii) Async rejecting callback hook even when raise returns true -> rejected, delivered: false.
+      const rejectHook = vi.fn(async () => {
+        throw new Error("SSE sink rejected");
+      });
+      const hookRejected = await harness({ deps: { notify: rejectHook } });
+      const orbitB = await makeProject(hookRejected.root, "Orbit");
+      await hookRejected.sup.start();
+      const idB = await startWatching(hookRejected, orbitB);
+      hookRejected.deliver(
+        orbitB,
+        await editorEvent(
+          orbitB,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbitB.projectDir),
+          T0 + 10,
+        ),
+      );
+      hookRejected.time.now = T0 + 1_000;
+      await hookRejected.sup.tick();
+      expect(rejectHook).toHaveBeenCalledTimes(1);
+      expect(hookRejected.ledger.get(idB)).toMatchObject({
+        notificationDeliveryStatus: "rejected",
+        notificationDelivered: false,
+        lastNotification: { status: "rejected", delivered: false, channel: "callback" },
+      });
+      expect(hookRejected.ledger.get(idB)?.told).toBeUndefined();
+
+      // (iii) showNotice rejecting in game-mode deadline breakthrough -> rejected, delivered: false.
+      const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+      const badNotice = vi.fn(async () => ({
+        delivered: false,
+        status: "rejected" as const,
+        reason: "overlay permission denied",
+      }));
+      const gameRejected = await harness({
+        now: at17,
+        moment: "game",
+        deps: { showNotice: badNotice },
+      });
+      const orbitC = await makeProject(gameRejected.root, "Orbit");
+      await gameRejected.sup.start();
+      const idC = await startWatching(gameRejected, orbitC, { until: "18:00" });
+      gameRejected.time.now = new Date(2026, 11, 11, 17, 50).getTime();
+      gameRejected.deliver(
+        orbitC,
+        await editorEvent(
+          orbitC,
+          "Orbit.log",
+          editorLog("17.50.00", "failed", orbitC.projectDir),
+          gameRejected.time.now,
+        ),
+      );
+      await vi.waitFor(() => expect(badNotice).toHaveBeenCalledTimes(1));
+      await gameRejected.sup.tick();
+      expect(gameRejected.ledger.get(idC)).toMatchObject({
+        notificationDeliveryStatus: "rejected",
+        notificationDelivered: false,
+        lastNotification: { status: "rejected", delivered: false, channel: "notice" },
+      });
+      expect(gameRejected.ledger.get(idC)?.told).toBeUndefined();
+      warn.mockRestore();
+    });
+
+    it("4c. Hands-Off, DND, and Game Mode suppress notifications honestly (delivered: false) and deliver once lifted", async () => {
+      let handsOff = true;
+      let dnd = false;
+      const root = await tempRoot();
+      const h = await harness({
+        root,
+        moment: "free",
+        deps: { handsOff: () => handsOff, doNotDisturb: () => dnd },
+      });
+      const orbit = await makeProject(root, "Orbit");
+      await h.sup.start();
+      const id = await startWatching(h, orbit);
+
+      h.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          T0 + 10,
+        ),
+      );
+      h.time.now = T0 + 1_000;
+      await h.sup.tick();
+
+      // Suppressed during Hands-Off: raise not called, delivered: false, status: "suppressed", pendingTell retained.
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.ledger.get(id)).toMatchObject({
+        status: "needs_you",
+        notificationDeliveryStatus: "suppressed",
+        notificationDelivered: false,
+        lastNotification: { status: "suppressed", delivered: false, channel: "none" },
+      });
+      expect(h.ledger.get(id)?.told).toBeUndefined();
+
+      // Switch from Hands-Off to DND: still suppressed, raise not called.
+      handsOff = false;
+      dnd = true;
+      h.time.now = T0 + 1_500;
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.ledger.get(id)).toMatchObject({
+        notificationDeliveryStatus: "suppressed",
+        notificationDelivered: false,
+        notificationDeliveryReason: "Suppressed while Do-Not-Disturb is active.",
+      });
+
+      // Switch from DND to Game Mode (outside deadline window): still suppressed, raise not called.
+      dnd = false;
+      h.attention.moment = "game";
+      h.time.now = T0 + 1_800;
+      await h.sup.tick();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.ledger.get(id)).toMatchObject({
+        notificationDeliveryStatus: "suppressed",
+        notificationDelivered: false,
+        notificationDeliveryReason: "Suppressed during Game Mode.",
+      });
+
+      // Persists suppressed status across restart.
+      await h.sup.stop();
+      const reloaded = await harness({
+        root,
+        ledgerFile: h.ledgerFile,
+        now: T0 + 2_000,
+        moment: "game",
+        deps: { handsOff: () => handsOff, doNotDisturb: () => dnd },
+      });
+      await reloaded.sup.start();
+      expect(reloaded.ledger.get(id)).toMatchObject({
+        notificationDeliveryStatus: "suppressed",
+        notificationDelivered: false,
+      });
+
+      // Return to free moment -> notification is now genuinely delivered!
+      reloaded.attention.moment = "free";
+      reloaded.time.now = T0 + 3_000;
+      await reloaded.sup.tick();
+      expect(reloaded.raise).toHaveBeenCalledTimes(1);
+      expect(reloaded.ledger.get(id)).toMatchObject({
+        notificationDeliveryStatus: "delivered",
+        notificationDelivered: true,
+        lastNotification: { status: "delivered", delivered: true, channel: "desktop" },
+      });
+      expect(reloaded.ledger.get(id)?.told).toBeDefined();
+    });
+
+    it("4d. async rejecting phone alert is recorded as rejected (delivered: false), never told, and persists across restarts", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const root = await tempRoot();
+      const alert = vi.fn(async () => {
+        throw new Error("Station SSE disconnected");
+      });
+      const before = await harness({
+        root,
+        moment: "away",
+        deps: { phone: { reachable: () => true, alert } },
+      });
+      const orbit = await makeProject(root, "Orbit");
+      await before.sup.start();
+      const id = await startWatching(before, orbit);
+
+      before.deliver(
+        orbit,
+        await editorEvent(
+          orbit,
+          "Orbit.log",
+          editorLog("09.00.10", "failed", orbit.projectDir),
+          T0 + 10,
+        ),
+      );
+      before.time.now = T0 + 1_000;
+      await before.sup.tick();
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(before.ledger.get(id)).toMatchObject({
+        status: "needs_you",
+        notificationDeliveryStatus: "rejected",
+        notificationDelivered: false,
+        lastNotification: { status: "rejected", delivered: false, channel: "phone" },
+      });
+      expect(before.ledger.get(id)?.told).toBeUndefined();
+      expect(before.holdInDigest.mock.calls.some(([item]) => /sent it to your phone/.test(item.text))).toBe(
+        false,
+      );
+      await before.sup.stop();
+
+      const after = await harness({ root, ledgerFile: before.ledgerFile, now: T0 + 2_000 });
+      await after.sup.start();
+      expect(after.ledger.get(id)).toMatchObject({
+        notificationDeliveryStatus: "rejected",
+        notificationDelivered: false,
+        lastNotification: { status: "rejected", delivered: false, channel: "phone" },
+      });
+      expect(after.ledger.get(id)?.told).toBeUndefined();
+      warn.mockRestore();
+    });
+  });
 });

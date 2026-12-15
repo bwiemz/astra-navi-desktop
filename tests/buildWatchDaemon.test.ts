@@ -6,6 +6,10 @@ import type { CommitmentSubject } from "../src/core/commitments.ts";
 import { BuildWatchSupervisor, type WatchSummary } from "../src/core/buildWatchSupervisor.ts";
 import type { MissionInboxStore } from "../src/core/missionInbox.ts";
 import type { Station } from "../src/core/station.ts";
+import {
+  createWatchSupervisorHandlers,
+  phoneReachable,
+} from "../src/daemon/handlers/watchSupervisorHandlers.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -490,5 +494,197 @@ describe("build watches in the daemon", () => {
     expect(inbox.snapshot().items.find((t) => t.taskId === "watch:cmt-000000000000")?.status).toBe(
       "stopped",
     );
+  });
+
+  it("never records a rejected desktop tell as delivered and persists rejected status sealed across daemon restarts", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const root = await tempDir();
+    const first = makeDaemon(root);
+    await first.start();
+    const initiative = first.getInitiative();
+    if (!initiative) throw new Error("expected the initiative");
+    // Simulate Initiative declining/quieting the notification.
+    vi.spyOn(initiative, "raise").mockReturnValue(false);
+    const subject = await makeProject(root, "Orbit");
+    const started = await first.getBuildWatch()?.watch({ subject });
+    if (!started?.ok) throw new Error("expected the watch to start");
+    const id = started.commitment.id;
+
+    await failBuild(subject);
+    await first.getBuildWatch()?.tick();
+    const beforeRestart = (await listWatches(first)).find((w) => w.id === id);
+    expect(beforeRestart).toMatchObject({
+      id,
+      status: "needs_you",
+      notificationDeliveryStatus: "rejected",
+      notificationDelivered: false,
+    });
+    await first.stop();
+
+    const second = makeDaemon(root);
+    await second.start();
+    const afterRestart = (await listWatches(second)).find((w) => w.id === id);
+    expect(afterRestart).toMatchObject({
+      id,
+      status: "needs_you",
+      notificationDeliveryStatus: "rejected",
+      notificationDelivered: false,
+    });
+    warn.mockRestore();
+  });
+
+  it("enforces partial progress and honest rejection/suppression directly through createWatchSupervisorHandlers", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const root = await tempDir();
+    const dataDir = join(root, "data");
+    const workspace = join(root, "workspace");
+    const ubtDir = join(root, "ubt");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await mkdir(ubtDir, { recursive: true });
+    const subject = await makeProject(workspace, "Orbit");
+    const ubtLog = join(ubtDir, "Log.txt");
+
+    let handsOff = false;
+    let holding = false;
+    let stationRunning = false;
+    let stationDevices: unknown[] = [];
+    let attentionState: "idle_at_desk" | "away_from_desk" = "idle_at_desk";
+    const recordedAlerts: unknown[] = [];
+    const raise = vi.fn(() => true);
+    let initiativeAvailable = true;
+
+    const handlers = createWatchSupervisorHandlers({
+      dataPath: dataDir,
+      getEncryptedStore: () => null,
+      getInitiative: () =>
+        initiativeAvailable
+          ? ({
+              get holding() {
+                return holding;
+              },
+              raise,
+              attentionArbiter: {
+                currentState: () => attentionState,
+                holdInDigest: () => undefined,
+                noteBuildResult: () => undefined,
+                onObserved: () => () => undefined,
+              },
+            } as unknown as NonNullable<ReturnType<AstraDaemon["getInitiative"]>>)
+          : null,
+      getMissionInbox: () => null,
+      getReach: () =>
+        ({
+          get station() {
+            return { running: stationRunning, devices: () => stationDevices };
+          },
+          recordAlert: (alert: unknown) => {
+            recordedAlerts.push(alert);
+            return alert;
+          },
+          updateMissionInbox: () => undefined,
+        }) as unknown as NonNullable<ReturnType<AstraDaemon["getReach"]>>,
+      getWorkspace: () => workspace,
+      getIdeBridgeServer: () => ({ listWorkspaces: () => [workspace] }),
+      isHandsOff: () => handsOff,
+      overrides: {
+        graceMs: 20,
+        tickMs: 60_000,
+        pollIntervalMs: 30,
+        ubtLogPaths: [ubtLog],
+      },
+    });
+    cleanups.push(() => handlers.stop());
+    await handlers.start();
+
+    // Approve project folder + UBT log via the handler's service.
+    await handlers.services().approve(subject.projectDir);
+    const started = await handlers.services().watch(subject);
+    if (!started.ok) throw new Error("expected watch to start");
+    const id = started.commitment.id;
+
+    // 1. Server fails via UBT while Hands-Off is active -> suppressed (delivered: false), raise NOT called.
+    handsOff = true;
+    await writeFile(
+      ubtLog,
+      [
+        "Log started at 12/11/2026 09:01:00 (2026-12-11T09:01:00Z)",
+        `Command line: /opt/UE/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll OrbitServer Linux Development -Project="${subject.projectPath}"`,
+        "Building UnrealEditor - OrbitServer - Linux - Development",
+        `${subject.projectDir}/Source/Orbit/Server.cpp(42): error C2065: 'Srv': undeclared identifier`,
+        "Result: Failed (OtherCompilationError)",
+      ].join("\n"),
+    );
+    const tFail = new Date();
+    await utimes(ubtLog, tFail, tFail);
+    await vi.waitFor(
+      async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        await handlers.supervisor()?.tick();
+        const w = handlers.services().list().find((item) => item.id === id);
+        expect(w?.status).toBe("needs_you");
+      },
+      { timeout: 3_000, interval: 40 },
+    );
+    expect(raise).not.toHaveBeenCalled();
+    expect(handlers.services().list().find((w) => w.id === id)).toMatchObject({
+      status: "needs_you",
+      notificationDeliveryStatus: "suppressed",
+      notificationDelivered: false,
+      unresolvedTargets: [
+        expect.objectContaining({ target: "OrbitServer", fileLine: "Source/Orbit/Server.cpp:42" }),
+      ],
+    });
+
+    // 2. Turn Hands-Off off while away with unreachable Station -> phoneReachable is false -> still suppressed.
+    handsOff = false;
+    attentionState = "away_from_desk";
+    stationRunning = false;
+    expect(phoneReachable({ holding: false }, { station: { running: false, devices: () => [] } })).toBe(
+      false,
+    );
+    await handlers.supervisor()?.tick();
+    expect(recordedAlerts).toEqual([]);
+    expect(handlers.services().list().find((w) => w.id === id)?.notificationDelivered).toBe(false);
+
+    // 3. Return to desk -> Server failure delivered honestly.
+    attentionState = "idle_at_desk";
+    await handlers.supervisor()?.tick();
+    expect(raise).toHaveBeenCalledTimes(1);
+    expect(handlers.services().list().find((w) => w.id === id)).toMatchObject({
+      status: "needs_you",
+      notificationDeliveryStatus: "delivered",
+      notificationDelivered: true,
+    });
+
+    // 4. Editor succeeds while Server is STILL failing -> stays needs_you with Server unresolved (no all-clear!).
+    const editorLogPath = join(subject.logsDir, "Orbit.log");
+    await writeFile(editorLogPath, passedBuild());
+    const tPass = new Date(Date.now() + 500);
+    await utimes(editorLogPath, tPass, tPass);
+    await vi.waitFor(
+      async () => {
+        await handlers.supervisor()?.tick();
+        const w = handlers.services().list().find((item) => item.id === id);
+        expect(w?.last?.outcome).toBe("passed");
+      },
+      { timeout: 3_000, interval: 50 },
+    );
+    expect(raise).toHaveBeenCalledTimes(1);
+    expect(handlers.services().list().find((w) => w.id === id)).toMatchObject({
+      status: "needs_you",
+      unresolvedTargets: [
+        expect.objectContaining({ target: "OrbitServer", fileLine: "Source/Orbit/Server.cpp:42" }),
+      ],
+    });
+
+    // 5. Missing Initiative transport never claims delivered.
+    initiativeAvailable = false;
+    holding = false;
+    stationDevices = [];
+    expect(phoneReachable({ holding: true }, { station: { running: true, devices: () => [{}] } })).toBe(
+      false,
+    );
+    warn.mockRestore();
   });
 });
