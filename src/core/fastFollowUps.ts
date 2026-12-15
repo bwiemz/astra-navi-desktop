@@ -254,6 +254,25 @@ function editOf(words: string): { value: string; firm: boolean } | null {
   return { value, firm: instead || FIRM_MARKER_RE.test(lead) };
 }
 
+/** A bare number is placed as against a ten-minute timer, so "no one" is a pause, as when bound. */
+const SHAPE_REFERENCE = { ms: 10 * 60_000, unit: "m" } as const;
+
+/**
+ * Whether his words have the shape of a timer edit ("make that fifteen", "25 minutes instead")
+ * with no timer bound: what `read` would take for one once a timer is. Used where no memory is
+ * held (an attached desktop) or nothing is bound yet (a word he teaches). "Which one?" answers
+ * are not shapes: they are only answers while her question is open.
+ */
+export function isTimerEditShape(utterance: string): boolean {
+  const words = cleanUtterance(ownerWordsOf(utterance));
+  if (!words || words.length > MAX_FOLLOW_UP_CHARS) return false;
+  if (parseFastVoiceCommand(words) !== null) return false;
+  const edit = editOf(words);
+  if (edit === null) return false;
+  const time = readTimeValue(edit.value, SHAPE_REFERENCE);
+  return time !== null && !isHoldOn(edit, time);
+}
+
 /**
  * "Actually, one sec", "no, a minute": a pause, not a new length, so it never binds. A second is
  * never a sensible edit after any marker; a minute binds only behind a firm marker ("make that

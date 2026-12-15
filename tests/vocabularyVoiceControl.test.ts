@@ -630,6 +630,21 @@ describe("no word he taught makes his command her echo (anti-goal 1)", () => {
   }
 });
 
+// Attached, the desktop holds no follow-up memory: the daemon reads "make that fifteen" (on his
+// raw words). Its shape alone must keep the corrected copy from taking it for hers.
+describe("attached, a timer edit is not made her echo by a word he taught", () => {
+  for (const taught of [true, false]) {
+    it(`"make that fifteen" reaches her daemon${taught ? "" : " (control: no entry)"}`, async () => {
+      const fiftene = entry({ term: "Fiftene", heardAs: ["fifteen"] });
+      const v = await voiceWith(taught ? [fiftene] : [], { attached: true });
+      await sheSays(v, "Make that Fiftene.");
+      v.say("make that fifteen", 1_000);
+      await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+      expect(v.sends[0]?.text).toMatch(/^make that (?:fifteen|Fiftene)$/);
+    });
+  }
+});
+
 /** What the brain or daemon is sent for `words` with the given entries, as a fresh voice. */
 async function sentFor(
   words: string,
