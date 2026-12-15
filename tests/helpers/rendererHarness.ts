@@ -21,11 +21,14 @@ import type { EncryptedStore } from "../../src/core/encryptedStore.ts";
 import type { HardwareProfile } from "../../src/core/hardwareTuner.ts";
 import type { MemoryStore } from "../../src/core/memory.ts";
 import type { Reach } from "../../src/core/reach.ts";
-import type { SpatialContextBinderOptions } from "../../src/core/spatialBinding.ts";
+import type {
+  SpatialContextBinderOptions,
+  SpatialCoordinates,
+} from "../../src/core/spatialBinding.ts";
 import type { PairedDevice, Station } from "../../src/core/station.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
-import type { VoiceController } from "../../src/main/voiceControl.ts";
+import type { VoiceController, VoiceControllerDeps } from "../../src/main/voiceControl.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
 import type {
   ActiveWindowDirection,
@@ -1380,6 +1383,12 @@ export interface CompanionPageOptions {
   stageCrop?: StageCropState;
   /** Her window keeps one size (`AppState.fixedSize`), as on Wayland without the KWin helper. */
   fixedSize?: boolean;
+  /**
+   * The opt-in spoken auto-answer (`voice.talkerReasoner`): a set graphics card, so whether it
+   * may run does not depend on the card of the computer running the test, and what runs its
+   * tools.
+   */
+  voice?: Pick<VoiceControllerDeps, "talkerReasonerConfig" | "talkerReasonerExecutor">;
 }
 
 /** The page's microphone: what a test makes it hear reaches the page's own capture code. */
@@ -1629,16 +1638,20 @@ export async function openCompanionPage(
     const { SpatialContextBinder } = await import("../../src/core/spatialBinding.ts");
     const { createVoiceController } = await import("../../src/main/voiceControl.ts");
     const nothingThere = (): Promise<null> => Promise.resolve(null);
+    // Given no pointer, the binder asks the desktop itself (xdotool, then X11 from Python):
+    // a set spot, with nothing there, keeps it from reading this computer's pointer.
+    const pointerOnNothing = (): Promise<SpatialCoordinates> => Promise.resolve({ x: 0, y: 0 });
     const controller = createVoiceController({
       config,
       mainWindow: () => browserWindow as unknown as Electron.BrowserWindow | null,
       brain: () => daemon.getBrain(),
       guidedCoach: () => daemon.getGuidedCoach(),
       spatialBinder: new SpatialContextBinder({
-        getCursorPosition: options.pointer?.getCursorPosition ?? nothingThere,
+        getCursorPosition: options.pointer?.getCursorPosition ?? pointerOnNothing,
         getWindowAt: options.pointer?.getWindowAt ?? nothingThere,
         getElementAtPoint: options.pointer?.getElementAtPoint ?? nothingThere,
       }),
+      ...options.voice,
       sendToWindow,
       interruptBrain,
       rebuildTrayMenu: () => undefined,
