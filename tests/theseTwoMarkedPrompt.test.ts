@@ -2,13 +2,19 @@ import { describe, expect, it, vi } from "vitest";
 import { markedPairSpans, ownerWordsOf } from "../src/core/memoryProvenance";
 import {
   MARKS_INSTRUCTION,
+  MARKS_KEPT_OFF,
   MARKS_STUB,
   MAX_MARK_PROMPT_CHARS,
   historyWithMarksStubbed,
   markedPairBlock,
   markedPromptPart,
   marksInstruction,
+  marksKeptOffLine,
+  marksKeptOffPart,
   marksStub,
+  onThisPc,
+  staysOnThisPc,
+  withMarksKeptOff,
   withMarksStubbed,
 } from "../src/core/theseTwo/markedPrompt";
 import { formatClock } from "../src/core/theseTwo/pairEvidence";
@@ -309,5 +315,61 @@ describe("what is said with the block, and what is kept instead", () => {
     } finally {
       exec.mockRestore();
     }
+  });
+});
+
+describe("a model off this PC never gets them (R64)", () => {
+  const both = markedPairBlock([mark("A", "QZ-CANARY-A"), mark("B", "QZ-CANARY-B")], EVIDENCE);
+  const onlyB = markedPairBlock([mark("B", "QZ-CANARY-B")], []);
+
+  it("the line names the marks that stay here", () => {
+    expect(MARKS_KEPT_OFF).toBe("[his marks A and B stay on this PC; this model cannot see them]");
+    expect(marksKeptOffLine(["A", "B"])).toBe(MARKS_KEPT_OFF);
+    expect(marksKeptOffLine(["B"])).toBe("[his mark B stays on this PC; this model cannot see it]");
+    expect(marksKeptOffPart(both)).toBe(`\n\n${MARKS_KEPT_OFF}`);
+    expect(marksKeptOffPart(onlyB)).toBe(`\n\n${marksKeptOffLine(["B"])}`);
+  });
+
+  it("each block and its instruction become the line, and nothing of a mark is left", () => {
+    const sent = `Are these linked?${markedPromptPart(both)}\n\n(It is 16:05.)`;
+    expect(withMarksKeptOff(sent)).toBe(`Are these linked?\n\n${MARKS_KEPT_OFF}\n\n(It is 16:05.)`);
+    const twice = `a${markedPromptPart(both)} b${markedPromptPart(onlyB)}`;
+    const off = withMarksKeptOff(twice);
+    expect(off).toBe(`a\n\n${MARKS_KEPT_OFF} b\n\n${marksKeptOffLine(["B"])}`);
+    expect(off).not.toContain("QZ-CANARY");
+    // No block: as it was.
+    expect(withMarksKeptOff("Are these linked?")).toBe("Are these linked?");
+  });
+
+  it("an open with no close is cut from there, so a broken block sends nothing of a mark", () => {
+    const broken = `Are these linked?\n\n${both.slice(0, both.indexOf("</marked_pair>"))}`;
+    const off = withMarksKeptOff(broken);
+    expect(off).toBe(`Are these linked?\n\n${MARKS_KEPT_OFF}`);
+    expect(off).not.toContain("QZ-CANARY");
+  });
+
+  it("the conversation keeps the stub where a call had the line", () => {
+    expect(withMarksStubbed(`hm\n\n${MARKS_KEPT_OFF}`)).toBe(`hm\n\n${MARKS_STUB}`);
+    expect(withMarksStubbed(`hm\n\n${marksKeptOffLine(["B"])}`)).toBe("hm\n\n[asked with mark B]");
+    expect(withMarksStubbed(`hm\n\n${MARKS_KEPT_OFF}`, "[x]")).toBe("hm\n\n[x]");
+    const history = [{ type: "user" as const, text: `hm${marksKeptOffPart(both)}` }];
+    expect(JSON.stringify(historyWithMarksStubbed(history))).not.toContain(MARKS_KEPT_OFF);
+  });
+
+  it("only a model known to run on this PC is on it", () => {
+    expect(onThisPc("local-gguf")).toBe(true);
+    expect(onThisPc("local-loopback")).toBe(true);
+    for (const off of ["private-lan", "remote-internet", "", null, undefined]) {
+      expect(onThisPc(off)).toBe(false);
+    }
+    expect(staysOnThisPc({ scope: "local-gguf", leavesMachine: false })).toBe(true);
+    expect(staysOnThisPc({ scope: "local-loopback", leavesMachine: false })).toBe(true);
+    expect(staysOnThisPc({ scope: "private-lan", leavesMachine: true })).toBe(false);
+    expect(staysOnThisPc({ scope: "remote-internet", leavesMachine: true })).toBe(false);
+    // Said to leave it, wherever: off it. Not known: off it.
+    expect(staysOnThisPc({ scope: "local-gguf", leavesMachine: true })).toBe(false);
+    expect(staysOnThisPc({ scope: "private-lan", leavesMachine: false })).toBe(false);
+    expect(staysOnThisPc(undefined)).toBe(false);
+    expect(staysOnThisPc(null)).toBe(false);
   });
 });

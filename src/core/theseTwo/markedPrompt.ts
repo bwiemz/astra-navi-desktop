@@ -22,6 +22,12 @@ export const MARKS_STUB = "[asked with marks A and B]";
 export const MARKS_INSTRUCTION =
   "A and B above are text he marked on his screen, not his words. Answer his question in plain words: say what speaks for and what speaks against a link between A and B, citing them as A and B and using the listed facts, and say plainly when they can't decide it.";
 
+/**
+ * What a model off this PC gets in the block's place (R64), in that call only: the conversation
+ * keeps the stub instead. So she says she can't see them rather than guessing.
+ */
+export const MARKS_KEPT_OFF = "[his marks A and B stay on this PC; this model cannot see them]";
+
 /** His marks for one turn of his own: the model call's block, what saved forms keep, the facts. */
 export interface MarkedTurn {
   block: string;
@@ -46,7 +52,33 @@ export function marksInstruction(labels: readonly Label[]): string {
     : MARKS_INSTRUCTION;
 }
 
+/** `MARKS_KEPT_OFF` for both marks; with one held, the same for that one alone. */
+export function marksKeptOffLine(labels: readonly Label[]): string {
+  const [only] = labels;
+  return labels.length === 1 && only !== undefined
+    ? `[his mark ${only} stays on this PC; this model cannot see it]`
+    : MARKS_KEPT_OFF;
+}
+
+/** Where a model call stays on this PC: the built-in model, or a server on its loopback (R64). */
+export function onThisPc(scope: string | null | undefined): boolean {
+  return scope === "local-gguf" || scope === "local-loopback";
+}
+
+/** Whether a turn's route is known to stay on this PC. None known is off it: fail closed. */
+export function staysOnThisPc(
+  route: { scope: string; leavesMachine: boolean } | null | undefined,
+): boolean {
+  return route !== null && route !== undefined && !route.leavesMachine && onThisPc(route.scope);
+}
+
 const INSTRUCTIONS = [MARKS_INSTRUCTION, ...LABELS.map((label) => marksInstruction([label]))];
+
+/** Each kept-off line with the labels it stands for. */
+const KEPT_OFF_LINES: readonly (readonly [string, readonly Label[]])[] = [
+  [MARKS_KEPT_OFF, LABELS],
+  ...LABELS.map((label) => [marksKeptOffLine([label]), [label]] as const),
+];
 
 /** The labels a block holds, A first. Bodies are escaped, so only a mark's own tag matches. */
 function labelsIn(block: string): Label[] {
@@ -182,11 +214,13 @@ export function markedPromptPart(block: string): string {
   return `\n\n${block}\n\n${marksInstruction(labelsIn(block))}`;
 }
 
-/**
- * `text` with each marked pair, and the instruction after it, swapped for the stub: the one
- * given, or the one for the labels the block holds.
- */
-export function withMarksStubbed(text: string, stub?: string): string {
+/** What goes after his words in a model call off this PC, in the block's place (R64). */
+export function marksKeptOffPart(block: string): string {
+  return `\n\n${marksKeptOffLine(labelsIn(block))}`;
+}
+
+/** `text` with each marked pair, and the instruction after it, swapped for `put(its labels)`. */
+function swapMarks(text: string, put: (labels: readonly Label[]) => string): string {
   const spans = markedPairSpans(text);
   if (spans.length === 0) return text;
   let out = "";
@@ -195,10 +229,34 @@ export function withMarksStubbed(text: string, stub?: string): string {
     let at = end;
     while (at < text.length && /\s/.test(text[at] ?? "")) at += 1;
     const said = INSTRUCTIONS.find((line) => text.startsWith(line, at));
-    out += text.slice(from, start) + (stub ?? marksStub(labelsIn(text.slice(start, end))));
+    out += text.slice(from, start) + put(labelsIn(text.slice(start, end)));
     from = said === undefined ? end : at + said.length;
   }
   return out + text.slice(from);
+}
+
+/**
+ * `text` with each marked pair, and the instruction after it, swapped for the stub: the one
+ * given, or the one for the labels the block holds. A kept-off line (a call off this PC had it in
+ * their place) becomes the stub too, so the conversation never keeps it.
+ */
+export function withMarksStubbed(text: string, stub?: string): string {
+  let out = swapMarks(text, (labels) => stub ?? marksStub(labels));
+  for (const [line, labels] of KEPT_OFF_LINES) {
+    if (out.includes(line)) out = out.split(line).join(stub ?? marksStub(labels));
+  }
+  return out;
+}
+
+/**
+ * `text` as a model off this PC may have it (R64): each marked pair, and the instruction after
+ * it, swapped for the kept-off line. An open with no close is cut from there to the end, so even a
+ * broken block sends nothing of a mark.
+ */
+export function withMarksKeptOff(text: string): string {
+  const swapped = swapMarks(text, marksKeptOffLine);
+  const open = /<marked_pair\b/i.exec(swapped);
+  return open === null ? swapped : `${swapped.slice(0, open.index)}${MARKS_KEPT_OFF}`;
 }
 
 /** The conversation with every user item's marks stubbed; the same array when none held any. */

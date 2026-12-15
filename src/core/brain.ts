@@ -130,6 +130,10 @@ import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "
 import {
   historyWithMarksStubbed,
   markedPromptPart,
+  marksKeptOffPart,
+  onThisPc,
+  staysOnThisPc,
+  withMarksKeptOff,
   withMarksStubbed,
   type MarkedTurn,
 } from "./theseTwo/markedPrompt.ts";
@@ -186,6 +190,7 @@ import {
 } from "./modelCallGate.ts";
 import {
   offMachineConsentKey,
+  scrubJsonValueStrings,
   stripThinkingBlocks,
   type BeforeModelStepContext,
   type BeforeModelStepResult,
@@ -1285,6 +1290,8 @@ export class Brain {
    * read them as evidence; nothing saved does, and neither does a note's evidence.
    */
   private turnMarks: MarkedTurn | null = null;
+  /** Whether the turn's model call has them: only a model on this PC gets them (R64). */
+  private turnMarksSent = false;
   /** The call of hers that is running now, past its wait for his words (8B-1). */
   private inFlight: { tool: string; startedAt: number } | null = null;
   /** A call that came back after its answer was stopped, and did not go through (8B-1). */
@@ -2048,7 +2055,7 @@ export class Brain {
     }
     // His marks (8A) as that model call had them, and the facts worked out between them: so her
     // reply may quote them. Never for a note: text he only marked grounds nothing she keeps.
-    const marks = this.turnMarks;
+    const marks = this.turnMarksSent ? this.turnMarks : null;
     if (marks !== null && !forMemoryWrite) {
       parts.push(marks.block, ...marks.evidence.map((line) => line.text));
     }
@@ -3569,6 +3576,7 @@ export class Brain {
     }
     this.tracedCalls = [];
     this.turnMarks = null;
+    this.turnMarksSent = false;
     this.segmentHolds = [];
     this.untracedRuns = [];
     this.turnDetail = message.detail ? message.detail.map((item) => ({ ...item })) : [];
@@ -3730,16 +3738,13 @@ export class Brain {
       // His marks A and B (8A) go with his own words at this PC only: never with an event, a
       // queued job, a second go of hers, words heard over her read-out or only heard, nor with
       // a message from his phone or another device (they never leave this PC). They are text
-      // from his screen, not his words: outside text from here on, and kept out of a job "carry
-      // on" would start.
+      // from his screen, not his words, kept out of a job "carry on" would start; outside text
+      // once a model on this PC has them (below, where the route is known: R64).
       const marksFor = deps.marksForTurn;
       if (ownTurn && !isQueuedTurn(message) && message.away !== true && marksFor) {
         this.turnMarks = await this.marksForThisTurn(marksFor, signal);
         if (signal.aborted) return;
-        if (this.turnMarks !== null) {
-          this.noteMarkedOutsideText();
-          if (this.turnAsk) this.turnAsk.keptOut = true;
-        }
+        if (this.turnMarks !== null && this.turnAsk) this.turnAsk.keptOut = true;
       }
 
       const activeExclusion =
@@ -3811,7 +3816,9 @@ export class Brain {
         const pulseClear = canClearContextPulseTaintForNextTurn({
           history: deps.engine.getHistory(),
           nextTurnHasPulse: Boolean(pendingContextPulseAside),
-          nextTurnReadOutsideText: Boolean(message.outsideText) || this.turnMarks !== null,
+          nextTurnReadOutsideText:
+            Boolean(message.outsideText) ||
+            (this.turnMarks !== null && staysOnThisPc(preliminaryLocality)),
           nextTurnVisualTaint: visualTaintedNow,
           nextTurnAudioTaint: this.audioTaint,
           nextTurnOfferedMcp: false,
@@ -3840,6 +3847,8 @@ export class Brain {
       const cacheBypassActive =
         message.event ||
         this.readOutsideText ||
+        // His marks are for a model to weigh, wherever it runs: never a cached answer.
+        this.turnMarks !== null ||
         preTurnPulsePolicy.cacheBypassActive ||
         visualTaintedNow ||
         this.turnAway ||
@@ -4111,6 +4120,32 @@ export class Brain {
       }
       const activeLocality =
         deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality?.();
+      // His marks (8A) go to a model on this PC only (R64). A route off it, or one whose place
+      // is not known, gets one line in their place, and they make nothing of the turn outside
+      // text. Sent, they are outside text from here on, as a pulse is (below).
+      const marksKept = { off: false };
+      const keepMarksOff = (): void => {
+        if (marksKept.off) return;
+        marksKept.off = true;
+        console.warn("[brain] marks: kept off an off-machine call");
+      };
+      if (this.turnMarks !== null) {
+        if (staysOnThisPc(activeLocality)) {
+          this.turnMarksSent = true;
+          this.noteMarkedOutsideText();
+          turnProvenance.add("outside_tainted");
+          deps.engine.setActiveTask?.(turnTaskId, {
+            paths: [...turnPaths],
+            apps: [...turnApps],
+            urls: [...turnUrls],
+            titles: [...turnTitles],
+            provenance: [...turnProvenance],
+            dataKinds: [...turnDataKinds],
+          });
+        } else {
+          keepMarksOff();
+        }
+      }
       // Her instructions only describe the abilities, character & locality that are active.
       // When one changes mid-conversation they are written afresh; local memory stays excluded off-machine.
       const characterOverride = characterOverrideFromConfig(deps.config.value.character);
@@ -4879,8 +4914,15 @@ export class Brain {
           })
         : "";
       // His marks (8A), after his words and in this model call only: once it settles, the
-      // conversation keeps the stub in their place (below, in `promptRun`'s `finally`).
-      const marked = this.turnMarks === null ? "" : markedPromptPart(this.turnMarks.block);
+      // conversation keeps the stub in their place (below, in `promptRun`'s `finally`). A model
+      // off this PC gets the line saying they stay here instead (R64).
+      const turnMarks = this.turnMarks;
+      const marked =
+        turnMarks === null
+          ? ""
+          : this.turnMarksSent
+            ? markedPromptPart(turnMarks.block)
+            : marksKeptOffPart(turnMarks.block);
       const rawPrompt = `${mark}${effectiveMessageText}${marked}${aside ? `\n\n${aside}` : ""}${record}${notes?.text ?? ""}${form}`;
       const prompt = activeLocality?.leavesMachine
         ? scrubTextForCloud(rawPrompt, new Map(), deps.environment.home, deps.environment.userName)
@@ -4892,6 +4934,10 @@ export class Brain {
           ctx.provider ?? toProviderKind(activeLocality?.provider);
         const targetLeavesMachine =
           targetLocality !== "local-gguf" && targetLocality !== "local-loopback";
+        // His marks (8A) never go to a model off this PC (R64): from the first step to one, or to
+        // one whose place is not known, this step and every later one has the line in their place.
+        if (turnMarks !== null && !onThisPc(ctx.locality ?? activeLocality?.scope)) keepMarksOff();
+        const marksOff = turnMarks !== null && marksKept.off ? withMarksKeptOff : null;
         const effectiveSystem =
           targetLeavesMachine && !activeLocality?.leavesMachine
             ? this.instructions({
@@ -4937,7 +4983,10 @@ export class Brain {
         try {
           await assertOffMachineStepAllowed(
             { provider: targetProvider, locality: targetLocality },
-            [effectiveSystem, ctx.messages],
+            [
+              effectiveSystem,
+              marksOff ? scrubJsonValueStrings(ctx.messages, marksOff) : ctx.messages,
+            ],
           );
           // Consent is per model: one given for the route the turn started on does not
           // carry it on to a different model it escalates to. It is looked at again at every
@@ -4988,7 +5037,10 @@ export class Brain {
           }
         }
         if (!targetLeavesMachine) {
-          return injectedLedgerDirective ? { systemPrompt: stepSystem } : {};
+          return {
+            ...(injectedLedgerDirective ? { systemPrompt: stepSystem } : {}),
+            ...(marksOff ? { scrubText: marksOff } : {}),
+          };
         }
         // Allowed and consented: this step's prompt now goes, its attempt written first (if
         // that cannot be written, nothing goes).
@@ -5014,7 +5066,12 @@ export class Brain {
           going.sent = true;
         }
         const scrub = (text: string): string =>
-          scrubTextForCloud(text, new Map(), deps.environment.home, deps.environment.userName);
+          scrubTextForCloud(
+            marksOff ? marksOff(text) : text,
+            new Map(),
+            deps.environment.home,
+            deps.environment.userName,
+          );
         return {
           systemPrompt: scrub(stepSystem),
           scrubText: scrub,
@@ -6160,6 +6217,7 @@ export class Brain {
       // (in `finishReply`, below) never sees his marks.
       if (this.turnMarks !== null) this.leaveMarksStub(this.turnMarks.stub);
       this.turnMarks = null;
+      this.turnMarksSent = false;
       this.currentTurnMessageText = "";
       this.currentTurnIsEvent = false;
       this.conformalEvaluatedInTurn = false;

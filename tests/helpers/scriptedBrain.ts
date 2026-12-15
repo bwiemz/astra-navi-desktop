@@ -10,11 +10,16 @@ import type { LocalEngine } from "../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../src/core/environment.ts";
 import type { HoldTimers } from "../../src/core/talkOverHold.ts";
 import { MemoryStore } from "../../src/core/memory.ts";
+import type {
+  BeforeModelStepContext,
+  BeforeModelStepHook,
+  BeforeModelStepResult,
+} from "../../src/core/openaiBackend.ts";
 import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
 import type { TurnHookPipeline } from "../../src/core/turnHooks.ts";
 import { DEFAULT_TURN_BUDGETS } from "../../src/core/turnBudget.ts";
-import type { BrainEvent } from "../../src/shared/ipc.ts";
+import type { BrainEvent, InferenceLocalityView } from "../../src/shared/ipc.ts";
 
 /*
  * A copy of `rig()` in `tests/turnBudgetBrain.test.ts`: a brain whose model says whatever the
@@ -29,6 +34,8 @@ export interface Prompted {
   signal: AbortSignal;
   /** Whether that signal was already aborted when the prompt began. */
   abortedAtStart: boolean;
+  /** Asks the brain's step check about one model step, as a backend does before each request. */
+  step(ctx: BeforeModelStepContext): Promise<BeforeModelStepResult | undefined>;
 }
 
 /** What the fake session throws to unwind a script once the session has stopped the prompt. */
@@ -86,6 +93,8 @@ export async function scriptedBrain(
      * item as sent and her reply after it, even when the prompt is stopped or fails.
      */
     history?: boolean;
+    /** Where the engine says her model runs; none known by default. */
+    locality?: InferenceLocalityView;
     /** More of the brain's deps (a learner, an archive, a span verifier...). */
     deps?: Partial<Omit<BrainDeps, "config" | "memory" | "environment" | "engine" | "emit">>;
   } = {},
@@ -118,6 +127,7 @@ export async function scriptedBrain(
         onTextChunk(chunk: string): void;
         signal: AbortSignal;
         stopOnAbortSignal?: boolean;
+        beforeModelStep?: BeforeModelStepHook;
       },
     ): Promise<string> => {
       const functions: Prompted["functions"] = {};
@@ -143,6 +153,8 @@ export async function scriptedBrain(
         },
         signal: opts.signal,
         abortedAtStart: opts.signal.aborted,
+        step: async (ctx: BeforeModelStepContext) =>
+          (await opts.beforeModelStep?.(ctx)) ?? undefined,
       };
       prompts.push(prompt);
       if (options.history) history.push({ type: "user", text });
@@ -174,6 +186,9 @@ export async function scriptedBrain(
         activeTasks.push(taskId);
       },
       ...(options.hooks ? { hooks: () => options.hooks } : {}),
+      ...(options.locality
+        ? { inferenceLocality: () => options.locality, effectiveLocality: () => options.locality }
+        : {}),
     } as Record<string, unknown>,
     {
       get: (target, key: string) =>
