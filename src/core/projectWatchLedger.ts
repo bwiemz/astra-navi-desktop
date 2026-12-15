@@ -198,7 +198,10 @@ export interface ProjectWatchUpdateMemoryResult {
   project: WatchedProjectRecord | null;
   branchSwitched?: boolean;
   previousBranch?: string;
-  reason?: "project_not_found" | "target_not_found" | "vault_locked";
+  retiredAlertId?: string | null;
+  retiredNow?: boolean;
+  targetName?: string | null;
+  reason?: "project_not_found" | "target_not_found" | "invalid_target" | "vault_locked";
 }
 
 export interface ProjectWatchRetireAlertInput {
@@ -522,8 +525,33 @@ function cloneProject(p: WatchedProjectRecord): WatchedProjectRecord {
   };
 }
 
+const RESERVED_TARGET_KEYS = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+  "tostring",
+  "valueof",
+  "hasownproperty",
+  "isprototypeof",
+  "propertyisenumerable",
+  "tolocalestring",
+  "__definegetter__",
+  "__definesetter__",
+  "__lookupgetter__",
+  "__lookupsetter__",
+]);
+
 function sanitizeTargetName(raw: string): string {
-  return scrubText(raw, MAX_TARGET_NAME_CHARS);
+  const cleaned = scrubText(raw, MAX_TARGET_NAME_CHARS);
+  if (!cleaned || RESERVED_TARGET_KEYS.has(cleaned.toLowerCase())) return "";
+  return cleaned;
+}
+
+function getOwnTarget(
+  targets: Record<string, ProjectTargetState>,
+  key: string,
+): ProjectTargetState | null {
+  return key && Object.hasOwn(targets, key) ? (targets[key] ?? null) : null;
 }
 
 function resolveTargetKey(
@@ -803,6 +831,120 @@ export class ProjectWatchLedger {
     return this.list();
   }
 
+  /** Lazily loads persisted state once unlocked if `load()` was skipped during locked boot. */
+  async ensureLoaded(): Promise<void> {
+    if (!this.loaded && !this.isLockedFn()) {
+      await this.load().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Synchronous acceptance pre-check for build events (used by synchronous watchers like
+   * `UniversalBuildWatcher.recordExitResult` before raising alerts).
+   */
+  checkBuildAcceptanceSync(input: {
+    projectId?: string;
+    canonicalPath?: string;
+    displayName?: string;
+    targetName: string;
+    status: ProjectTargetBuildStatus;
+    buildRevision?: number;
+    logTimestampMs?: number;
+    branch?: string;
+    alertId?: string;
+  }): {
+    accepted: boolean;
+    reason?: ProjectWatchRejectReason;
+    heldQuietInGame: boolean;
+  } {
+    if (this.isLockedFn()) {
+      return { accepted: false, reason: "vault_locked", heldQuietInGame: false };
+    }
+    const cleanTargetRaw = sanitizeTargetName(input.targetName ?? "");
+    if (!cleanTargetRaw) {
+      return { accepted: false, reason: "invalid_target", heldQuietInGame: false };
+    }
+    const resolved = this.resolveExistingOrAmbiguous(input);
+    if (resolved.status === "ambiguous") {
+      return { accepted: false, reason: "ambiguous_project", heldQuietInGame: false };
+    }
+    if (resolved.status === "mismatch") {
+      return { accepted: false, reason: "project_path_mismatch", heldQuietInGame: false };
+    }
+    const project = resolved.status === "found" ? resolved.project : null;
+    const heldQuietInGame = this.gameModeActive && (project ? project.quietDuringGame : true);
+    if (!project) {
+      return { accepted: true, heldQuietInGame };
+    }
+    const targetKey = resolveTargetKey(project.targets, cleanTargetRaw);
+    const existing = getOwnTarget(project.targets, targetKey);
+    const incomingBranch =
+      input.branch !== undefined ? scrubText(input.branch, MAX_BRANCH_CHARS) : undefined;
+    if (project.branch && incomingBranch !== undefined && incomingBranch !== project.branch) {
+      return { accepted: false, reason: "branch_mismatch", heldQuietInGame };
+    }
+    const incomingAlertId =
+      typeof input.alertId === "string" && input.alertId.trim()
+        ? scrubText(input.alertId, 120)
+        : undefined;
+    if (incomingAlertId && this.retiredAlertIds.has(incomingAlertId)) {
+      return {
+        accepted: false,
+        reason:
+          input.status === "failed" ? "retired_alert_resurrection_blocked" : "alert_already_retired",
+        heldQuietInGame,
+      };
+    }
+    const incomingRevision =
+      typeof input.buildRevision === "number" &&
+      Number.isFinite(input.buildRevision) &&
+      input.buildRevision >= 0
+        ? Math.trunc(input.buildRevision)
+        : undefined;
+    const incomingTs =
+      typeof input.logTimestampMs === "number" && Number.isFinite(input.logTimestampMs)
+        ? Math.trunc(input.logTimestampMs)
+        : this.nowFn();
+    if (existing) {
+      if (incomingRevision !== undefined && incomingRevision < existing.buildRevision) {
+        return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
+      }
+      if (
+        incomingRevision !== undefined &&
+        existing.lastRetiredRevision !== undefined &&
+        incomingRevision < existing.lastRetiredRevision
+      ) {
+        return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
+      }
+      if (
+        incomingRevision !== undefined &&
+        existing.lastRetiredRevision !== undefined &&
+        incomingRevision === existing.lastRetiredRevision &&
+        input.status === "failed"
+      ) {
+        return { accepted: false, reason: "retired_alert_resurrection_blocked", heldQuietInGame };
+      }
+      if (incomingTs < existing.logTimestampMs) {
+        return { accepted: false, reason: "stale_log_timestamp", heldQuietInGame };
+      }
+      if (
+        existing.lastRetiredTimestampMs !== undefined &&
+        incomingTs < existing.lastRetiredTimestampMs
+      ) {
+        return { accepted: false, reason: "stale_log_timestamp", heldQuietInGame };
+      }
+      if (incomingRevision === existing.buildRevision) {
+        if (existing.status === "succeeded" && input.status === "failed") {
+          return { accepted: false, reason: "stale_build_revision", heldQuietInGame };
+        }
+        if (existing.status === input.status && incomingTs <= existing.logTimestampMs) {
+          return { accepted: false, reason: "duplicate_build_event", heldQuietInGame };
+        }
+      }
+    }
+    return { accepted: true, heldQuietInGame };
+  }
+
   async flush(): Promise<void> {
     await this.writeChain.catch(() => undefined);
   }
@@ -953,8 +1095,22 @@ export class ProjectWatchLedger {
     return { status: "not_found" };
   }
 
-  /** Lists all tracked projects, active selection, and ledger telemetry (zero disk writes). */
+  /** Lists all tracked projects, active selection, and ledger telemetry (zero disk writes; fail-closed when locked). */
   list(): ProjectWatchListSnapshot {
+    if (this.isLockedFn()) {
+      return {
+        projects: [],
+        selectedProjectId: null,
+        gameModeActive: this.gameModeActive,
+        stats: {
+          totalProjects: 0,
+          unresolvedFailures: 0,
+          heldDuringGame: 0,
+          retiredAlertsTotal: 0,
+          duplicateRetirementsSuppressed: 0,
+        },
+      };
+    }
     const projects = [...this.projects.values()]
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.projectId.localeCompare(b.projectId))
       .map(cloneProject);
@@ -983,11 +1139,13 @@ export class ProjectWatchLedger {
   }
 
   getProject(projectId: string): WatchedProjectRecord | null {
+    if (this.isLockedFn()) return null;
     const found = this.projects.get(projectId);
     return found ? cloneProject(found) : null;
   }
 
   getSelectedProject(): WatchedProjectRecord | null {
+    if (this.isLockedFn()) return null;
     if (!this.selectedProjectId) return null;
     return this.getProject(this.selectedProjectId);
   }
@@ -1228,7 +1386,7 @@ export class ProjectWatchLedger {
     }
 
     const targetKey = resolveTargetKey(project.targets, cleanTargetRaw);
-    const existing = project.targets[targetKey] ?? null;
+    const existing = getOwnTarget(project.targets, targetKey);
 
     // 1. Branch validation: once an active branch is set, reject any build log from another branch!
     const incomingBranch =
@@ -1566,12 +1724,20 @@ export class ProjectWatchLedger {
       project.userNotes = scrubText(input.userNotes, MAX_USER_NOTES_CHARS);
     }
 
+    let retiredAlertId: string | null = null;
+    let retiredNow = false;
+    let updatedTargetName: string | null = null;
+
     if (input.targetName && input.targetPatch) {
       const key = resolveTargetKey(project.targets, input.targetName);
-      const target = key ? project.targets[key] : undefined;
+      if (!key) {
+        return { ok: false, project: cloneProject(project), reason: "invalid_target" };
+      }
+      const target = getOwnTarget(project.targets, key);
       if (!target) {
         return { ok: false, project: cloneProject(project), reason: "target_not_found" };
       }
+      updatedTargetName = key;
       if (input.targetPatch.outcome !== undefined) {
         target.outcome = scrubText(input.targetPatch.outcome, MAX_OUTCOME_CHARS);
       }
@@ -1591,6 +1757,8 @@ export class ProjectWatchLedger {
             target.lastRetiredAlertId = target.alertId;
             target.lastRetiredRevision = target.buildRevision;
             target.lastRetiredTimestampMs = target.logTimestampMs;
+            retiredAlertId = target.alertId;
+            retiredNow = true;
           }
         }
       }
@@ -1606,6 +1774,7 @@ export class ProjectWatchLedger {
       ok: true,
       project: cloneProject(project),
       ...(branchSwitched ? { branchSwitched: true, previousBranch } : {}),
+      ...(retiredNow ? { retiredNow: true, retiredAlertId, targetName: updatedTargetName } : {}),
     };
   }
 
@@ -1659,7 +1828,7 @@ export class ProjectWatchLedger {
       if (input.targetName) {
         const key = resolveTargetKey(project.targets, input.targetName);
         targetKey = key || null;
-        target = key ? (project.targets[key] ?? null) : null;
+        target = key ? getOwnTarget(project.targets, key) : null;
       } else if (input.alertId) {
         for (const [k, t] of Object.entries(project.targets)) {
           if (t.alertId === input.alertId || t.lastRetiredAlertId === input.alertId) {
@@ -1835,6 +2004,20 @@ export class ProjectWatchLedger {
   async buildPostGameSummary(
     options: { projectId?: string; markSurfaced?: boolean } = {},
   ): Promise<ProjectWatchGameSummary> {
+    if (this.isLockedFn()) {
+      return {
+        gameModeActive: this.gameModeActive,
+        selectedProjectId: null,
+        generatedAtMs: this.nowFn(),
+        unresolvedCount: 0,
+        unresolvedFailures: [],
+        suppressedSucceededTargets: [],
+        summaryText: "Project watch ledger is locked.",
+      };
+    }
+    if (!this.loaded) {
+      await this.load().catch(() => undefined);
+    }
     const scopeProjects = options.projectId
       ? [this.projects.get(options.projectId)].filter(
           (p): p is WatchedProjectRecord => Boolean(p),

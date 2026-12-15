@@ -2627,15 +2627,14 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     let fallbackProjectLedger: ProjectWatchLedger | null = null;
     const resolveProjectLedger = async (): Promise<ProjectWatchLedger> => {
       const injected = deps.projectWatchLedger?.() ?? null;
-      if (injected) return injected;
-      if (!fallbackProjectLedger) {
-        fallbackProjectLedger = new ProjectWatchLedger(
+      const target =
+        injected ??
+        (fallbackProjectLedger ??= new ProjectWatchLedger(
           join(deps.dataDir?.() || dataDir(), "project-watch-ledger.json"),
           { encryptedStore: deps.encryptedStore?.() ?? null, isLocked: isDataLocked },
-        );
-        if (!isDataLocked()) await fallbackProjectLedger.load().catch(() => undefined);
-      }
-      return fallbackProjectLedger;
+        ));
+      if (!isDataLocked()) await target.ensureLoaded();
+      return target;
     };
     const asRecord = (raw: unknown): Record<string, unknown> =>
       raw && typeof raw === "object" && !Array.isArray(raw)
@@ -2644,6 +2643,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
     ipcMain.handle("settings:project-watch-list", async (event) => {
       assertSettingsWindow(event);
+      assertDataUnlocked("reading tracked projects");
       const client = deps.attachedClient?.() ?? null;
       if (client) return client.call("projectWatch.list", {});
       return (await resolveProjectLedger()).list();
@@ -2682,6 +2682,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     });
     ipcMain.handle("settings:project-watch-game-summary", async (event, raw: unknown) => {
       assertSettingsWindow(event);
+      assertDataUnlocked("reading tracked project game summary");
       const params = asRecord(raw);
       const client = deps.attachedClient?.() ?? null;
       if (client) return client.call("projectWatch.gameSummary", params);

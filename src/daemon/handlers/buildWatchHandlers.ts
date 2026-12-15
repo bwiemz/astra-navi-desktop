@@ -42,6 +42,8 @@ export interface BuildWatchHandlers {
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
 
+const MAX_RPC_LOG_TEXT_CHARS = 256 * 1024;
+
 const VALID_BUILD_STATUSES = new Set<ProjectTargetBuildStatus>([
   "unknown",
   "queued",
@@ -117,6 +119,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
     outcome: string;
   }): Promise<void> => {
     if (!params.retiredNow || !params.alertId) return;
+    if (deps.isHandsOff() || deps.isLocked()) return;
     if (verifiedRetiredAlertIds.has(params.alertId)) return;
     verifiedRetiredAlertIds.add(params.alertId);
     if (verifiedRetiredAlertIds.size > 512) {
@@ -247,6 +250,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
     "projectWatch.list": async () => {
       const activeLedger = ensureLedger();
+      await activeLedger.ensureLoaded();
       return activeLedger.list();
     },
 
@@ -293,9 +297,16 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
       const activeLedger = ensureLedger();
       const canonicalPath = parseOptionalString(params["canonicalPath"]);
       const rawLogText = parseOptionalString(params["logText"]);
+      const boundedLogText =
+        rawLogText && rawLogText.length > MAX_RPC_LOG_TEXT_CHARS
+          ? rawLogText.slice(-MAX_RPC_LOG_TEXT_CHARS)
+          : rawLogText;
       const parsedLog =
-        rawLogText && rawLogText.trim().length > 0
-          ? parseUnrealBuildLog(rawLogText, canonicalPath ? { projectDir: canonicalPath } : undefined)
+        boundedLogText && boundedLogText.trim().length > 0
+          ? parseUnrealBuildLog(
+              boundedLogText,
+              canonicalPath ? { projectDir: canonicalPath } : undefined,
+            )
           : null;
 
       const rawStatus = parseOptionalString(params["status"]) as ProjectTargetBuildStatus | undefined;
@@ -443,6 +454,18 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           : {}),
       });
       if (res.ok) {
+        if (res.retiredNow && res.retiredAlertId && res.project) {
+          await syncRetirementToInboxOnce({
+            alertId: res.retiredAlertId,
+            retiredNow: true,
+            projectId: res.project.projectId,
+            displayName: res.project.displayName,
+            targetName: res.targetName ?? null,
+            outcome:
+              (res.targetName ? res.project.targets[res.targetName]?.outcome : undefined) ??
+              "Build alert retired",
+          });
+        }
         deps.getIpcServer()?.broadcastEvent("projectWatch:changed", {
           action: "updateMemory",
           projectId,
@@ -493,6 +516,14 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
 
     "projectWatch.gameSummary": async (params) => {
       const activeLedger = ensureLedger();
+      if (deps.isLocked()) {
+        return activeLedger.buildPostGameSummary({
+          ...(parseOptionalString(params["projectId"])
+            ? { projectId: parseOptionalString(params["projectId"]) }
+            : {}),
+        });
+      }
+      await activeLedger.ensureLoaded();
       if (typeof params["gameActive"] === "boolean") {
         const transitioned = await onGameTransition(params["gameActive"]);
         if (transitioned) return transitioned;

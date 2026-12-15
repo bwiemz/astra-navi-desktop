@@ -922,4 +922,208 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(memoryUiSrc).toContain("refreshProjectWatch");
     expect(memoryUiSrc).toContain("bridge.projectWatch");
   }, 60_000);
+
+  it("enforces fail-closed vault-lock reads, locked-boot unlock lazy load, prototype-key targetName defense, and UniversalBuildWatcher stale suppression", async () => {
+    const root = await makeTempDir("astra-sky-security-audit-");
+    const projDir = join(root, "OrionGame");
+    await mkdir(projDir, { recursive: true });
+    const dataDir = join(root, "data");
+    const enc = new EncryptedStore({
+      dataDir,
+      passphrase: "security-audit-passphrase",
+    });
+
+    // 1. Seed a tracked failing Server target while unlocked, then test locked read & locked-boot -> unlock lazy load.
+    let locked = false;
+    const writer = new ProjectWatchLedger(join(dataDir, "project-watch-ledger.json"), {
+      encryptedStore: enc,
+      isLocked: () => locked,
+    });
+    const sel = await writer.selectProject({
+      canonicalPath: projDir,
+      branch: "feature/netcode",
+      commitSha: "abcdef1234567",
+      selectedTarget: "Server",
+      userNotes: "SecretBranchNotesCanary",
+    });
+    expect(sel.ok).toBe(true);
+    const projectId = sel.project?.projectId ?? "";
+    expect(projectId).toBeTruthy();
+
+    const fail = await writer.recordBuild({
+      projectId,
+      targetName: "Server",
+      status: "failed",
+      buildRevision: 10,
+      logTimestampMs: 1_700_050_000_000,
+      branch: "feature/netcode",
+      firstError: {
+        file: "Source/OrionGame/Server/SecretVault.cpp",
+        line: 51,
+        message: "undeclared identifier 'VaultKey'",
+      },
+    });
+    expect(fail.accepted).toBe(true);
+
+    // Lock vault -> list(), getProject(), getSelectedProject(), and buildPostGameSummary() MUST leak nothing!
+    locked = true;
+    const lockedList = writer.list();
+    expect(lockedList.projects).toEqual([]);
+    expect(lockedList.selectedProjectId).toBeNull();
+    expect(lockedList.stats.totalProjects).toBe(0);
+    expect(writer.getProject(projectId)).toBeNull();
+    expect(writer.getSelectedProject()).toBeNull();
+    const lockedSummary = await writer.buildPostGameSummary();
+    expect(lockedSummary.unresolvedCount).toBe(0);
+    expect(lockedSummary.unresolvedFailures).toEqual([]);
+    expect(lockedSummary.summaryText).not.toContain("SecretVault.cpp");
+
+    // 2. Locked-boot -> unlock lazy load: fresh ledger booted locked skips load(), then unlocks and reads cleanly.
+    let readerLocked = true;
+    const reader = new ProjectWatchLedger(join(dataDir, "project-watch-ledger.json"), {
+      encryptedStore: enc,
+      isLocked: () => readerLocked,
+    });
+    await reader.load(); // skipped while locked
+    expect(reader.list().projects).toEqual([]);
+    readerLocked = false;
+    await reader.ensureLoaded();
+    expect(reader.list().projects).toHaveLength(1);
+    expect(reader.list().projects[0]?.branch).toBe("feature/netcode");
+    const unlockedSummary = await reader.buildPostGameSummary();
+    expect(unlockedSummary.unresolvedCount).toBe(1);
+    expect(unlockedSummary.unresolvedFailures[0]?.targetName).toBe("Server");
+
+    // 3. Prototype-key (`__proto__`, `toString`, `constructor`, `hasOwnProperty`) targetName defense.
+    for (const badTarget of ["__proto__", "toString", "constructor", "prototype", "valueOf", "hasOwnProperty"]) {
+      const rejectedBuild = await reader.recordBuild({
+        projectId,
+        targetName: badTarget,
+        status: "failed",
+        buildRevision: 20,
+        logTimestampMs: 1_700_060_000_000,
+        branch: "feature/netcode",
+      });
+      expect(rejectedBuild.accepted).toBe(false);
+      expect(rejectedBuild.reason).toBe("invalid_target");
+
+      const rejectedEdit = await reader.updateMemory({
+        projectId,
+        targetName: badTarget,
+        targetPatch: { status: "succeeded" },
+      });
+      expect(rejectedEdit.ok).toBe(false);
+      expect(rejectedEdit.reason).toBe("invalid_target");
+    }
+    expect(Object.keys(reader.getProject(projectId)?.targets ?? {})).toEqual(["Server"]);
+
+    // 4. UniversalBuildWatcher awaits ledger & suppresses stale/out-of-branch alerts (both pollPinnedLog & recordExitResult).
+    const raisedEvents: string[] = [];
+    const uni = new UniversalBuildWatcher({
+      projectWatchLedger: reader,
+      allowedWorkspaces: [projDir],
+      onEvent: (ev) => raisedEvents.push(`${ev.job.id}:${ev.status}`),
+    });
+
+    // Out-of-branch pinned log ("main" vs active "feature/netcode") -> suppressed with 0 events!
+    const oldBranchLog = join(projDir, "old-branch.log");
+    await writeFile(oldBranchLog, "Source/OrionGame/Server/Fail.cpp(12): error C2065: bad\n", "utf8");
+    const futureSec = Math.floor(Date.now() / 1000) + 120;
+    await utimes(oldBranchLog, futureSec, futureSec);
+    uni.pinJob({
+      id: "old-branch-server",
+      label: "OrionGame",
+      kind: "unreal",
+      logFile: oldBranchLog,
+      workspaceDir: projDir,
+      targetName: "Server",
+      branch: "main",
+    });
+    const pollOldBranch = await uni.pollPinnedLog("old-branch-server");
+    expect(pollOldBranch.ignored).toBe(true);
+    expect(pollOldBranch.reason).toBe("branch_mismatch");
+    expect(raisedEvents).toEqual([]);
+
+    // Stale mtimeMs pinned log (< existing 1_700_050_000_000) -> suppressed with 0 events!
+    const staleMtimeLog = join(projDir, "stale-time.log");
+    await writeFile(staleMtimeLog, "Source/OrionGame/Server/Old.cpp(9): error C2065: old\n", "utf8");
+    await utimes(staleMtimeLog, 1_699_000_000, 1_699_000_000);
+    uni.pinJob({
+      id: "stale-mtime-server",
+      label: "OrionGame",
+      kind: "unreal",
+      logFile: staleMtimeLog,
+      workspaceDir: projDir,
+      targetName: "Server",
+      branch: "feature/netcode",
+    });
+    const pollStaleMtime = await uni.pollPinnedLog("stale-mtime-server");
+    expect(pollStaleMtime.ignored).toBe(true);
+    expect(pollStaleMtime.reason).toBe("stale_log_timestamp");
+    expect(raisedEvents).toEqual([]);
+
+    // Synchronous recordExitResult on out-of-branch job -> suppressed with 0 events!
+    const syncRes = uni.recordExitResult("old-branch-server", {
+      exitCode: 1,
+      output: "Source/OrionGame/Server/Fail.cpp(12): error C2065: bad",
+      logTimestampMs: 1_700_090_000_000,
+    });
+    expect(syncRes.ignored).toBe(true);
+    expect(syncRes.reason).toBe("branch_mismatch");
+    expect(raisedEvents).toEqual([]);
+
+    // 5. Daemon RPC lock gate (refuses gameActive mutation while screenLocked), oversized logText tail-cap, & updateMemory retirement sync.
+    const rig = await makeRig("astra-sky-daemon-lock-", tempDirs);
+    const wsDaemon = join(rig.workspace, "OrionGame");
+    await mkdir(wsDaemon, { recursive: true });
+    const daemon = newDaemon(rig);
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    // Oversized > 256 KB logText is safely tail-capped before parsing.
+    const padding = "LogCompile: Display: compiling shader chunk\n".repeat(7_000); // > 300 KB
+    const tailLog = [
+      "Building OrionGameServer...",
+      `${join(wsDaemon, "Source", "OrionGame", "Server", "BigLog.cpp")}(404,2): error C2065: 'TailErr': undeclared`,
+      "Result: Failed (OtherCompilationError)",
+    ].join("\n");
+    const bigRes = (await rpc(daemon, "projectWatch.recordBuild", {
+      canonicalPath: wsDaemon,
+      displayName: "OrionGame",
+      branch: "main",
+      buildRevision: 1,
+      logTimestampMs: 1_700_080_000_000,
+      logText: `${padding}${tailLog}`,
+    })) as ProjectWatchRecordBuildResult;
+    expect(bigRes.accepted).toBe(true);
+    expect(bigRes.targetName).toBe("Server");
+    expect(bigRes.target?.firstError?.line).toBe(404);
+    const daemonProjId = bigRes.project?.projectId ?? "";
+    const daemonAlertId = bigRes.alertId ?? "";
+    expect(daemonProjId && daemonAlertId).toBeTruthy();
+
+    // Lock screen -> projectWatch.list & projectWatch.gameSummary leak nothing and refuse gameActive toggle!
+    await rpc(daemon, "screenLock.set", { locked: true });
+    const daemonLockedList = (await rpc(daemon, "projectWatch.list", {})) as ProjectWatchListSnapshot;
+    expect(daemonLockedList.projects).toEqual([]);
+    const daemonLockedSummary = (await rpc(daemon, "projectWatch.gameSummary", {
+      gameActive: true,
+    })) as ProjectWatchGameSummary;
+    expect(daemonLockedSummary.unresolvedCount).toBe(0);
+    expect(daemonLockedSummary.gameModeActive).toBe(false);
+
+    // Unlock screen -> updateMemory retiring Server alert syncs verified outcome once to MissionInboxStore.
+    await rpc(daemon, "screenLock.set", { locked: false });
+    const retiredByEdit = (await rpc(daemon, "projectWatch.updateMemory", {
+      projectId: daemonProjId,
+      targetName: "Server",
+      targetPatch: { status: "succeeded", outcome: "Fixed manually by user" },
+    })) as ProjectWatchUpdateMemoryResult;
+    expect(retiredByEdit.ok).toBe(true);
+    expect(retiredByEdit.retiredNow).toBe(true);
+    const inboxOutcomes = (daemon.getMissionInbox()?.snapshot().verifiedOutcomes ?? []).filter(
+      (o) => o.id === `pw-retired:${daemonAlertId}`,
+    );
+    expect(inboxOutcomes).toHaveLength(1);
+  }, 60_000);
 });
