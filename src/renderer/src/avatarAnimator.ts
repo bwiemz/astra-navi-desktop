@@ -653,9 +653,15 @@ export class ProceduralAvatarController {
   }
 
   /** Lazily configures the opt-in `Audio2Face-3D v2.3.1` adapter (stays 0-VRAM heuristic until opted in). */
-  configureNeuralFaceAdapter(eligibility: NeuralAdapterEligibilityOptions): Audio2Face3DAdapter {
+  configureNeuralFaceAdapter(
+    eligibility: NeuralAdapterEligibilityOptions,
+    options?: { fetchImpl?: typeof fetch },
+  ): Audio2Face3DAdapter {
     if (!this.neuralFaceAdapter) {
-      this.neuralFaceAdapter = new Audio2Face3DAdapter({ eligibility });
+      this.neuralFaceAdapter = new Audio2Face3DAdapter({
+        eligibility,
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
     } else {
       this.neuralFaceAdapter.updateEligibility(eligibility);
     }
@@ -671,9 +677,14 @@ export class ProceduralAvatarController {
   configureNeuralGestureAdapter(
     eligibility: NeuralAdapterEligibilityOptions,
     engine?: NeuralGestureEngineId,
+    options?: { fetchImpl?: typeof fetch },
   ): StreamingCoSpeechGestureAdapter {
     if (!this.neuralGestureAdapter) {
-      this.neuralGestureAdapter = new StreamingCoSpeechGestureAdapter({ engine, eligibility });
+      this.neuralGestureAdapter = new StreamingCoSpeechGestureAdapter({
+        engine,
+        eligibility,
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
     } else {
       if (engine) this.neuralGestureAdapter.setEngine(engine);
       this.neuralGestureAdapter.updateEligibility(eligibility);

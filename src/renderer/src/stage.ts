@@ -1175,6 +1175,12 @@ export class Stage {
   private neuralGestureEngine: NeuralGestureEngineId = "gesturelsm";
   private neuralAudio2FaceEndpointUrl = "";
   private neuralGestureEndpointUrl = "";
+  private neuralLoopbackBridge:
+    | ((
+        kind: "audio2face" | "gesturelsm",
+        bodyJson: string,
+      ) => Promise<{ ok: boolean; status: number; bodyJson: string }>)
+    | null = null;
   private neuralGestureInFlight = false;
   private lastNeuralGestureRequestMs = 0;
   private lastNeuralTelemetryEmitMs = 0;
@@ -1947,6 +1953,31 @@ export class Stage {
     this.lastPeripheralCue = null;
   }
 
+  /** Wires the Main-process loopback neural IPC bridge so renderer CSP stays strictly locked down. */
+  setNeuralLoopbackBridge(
+    bridge:
+      | ((
+          kind: "audio2face" | "gesturelsm",
+          bodyJson: string,
+        ) => Promise<{ ok: boolean; status: number; bodyJson: string }>)
+      | null,
+  ): void {
+    this.neuralLoopbackBridge = bridge;
+  }
+
+  private buildNeuralLoopbackFetch(kind: "audio2face" | "gesturelsm"): typeof fetch | undefined {
+    const bridge = this.neuralLoopbackBridge;
+    if (!bridge) return undefined;
+    return (async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const bodyJson = typeof init?.body === "string" ? init.body : "";
+      const res = await bridge(kind, bodyJson);
+      return new Response(res.bodyJson, {
+        status: res.status || (res.ok ? 200 : 502),
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+  }
+
   /**
    * Configures opt-in `H2.3b` neural facial lip-sync (`Audio2Face-3D`) & upper-body co-speech
    * gesture (`DiffSHEG`/`GestureLSM`) adapters. Strictly defaults to 0-VRAM heuristics when off.
@@ -2006,10 +2037,13 @@ export class Stage {
       gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
       inferenceEndpointUrl: this.neuralGestureEndpointUrl,
     };
-    this.neuralFaceAdapter = this.procedural.configureNeuralFaceAdapter(faceEligOpts);
+    this.neuralFaceAdapter = this.procedural.configureNeuralFaceAdapter(faceEligOpts, {
+      fetchImpl: this.buildNeuralLoopbackFetch("audio2face"),
+    });
     this.neuralGestureAdapter = this.procedural.configureNeuralGestureAdapter(
       gestureEligOpts,
       this.neuralGestureEngine,
+      { fetchImpl: this.buildNeuralLoopbackFetch("gesturelsm") },
     );
     this.emitNeuralTelemetry(true);
     return this.getNeuralAdapterStatus();

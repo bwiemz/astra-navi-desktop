@@ -3482,6 +3482,10 @@ async function start(): Promise<void> {
     stage = await Stage.create(canvas, { canvas2d });
     stage.setAudioClock?.(() => voice.currentAudioTime());
     stage.onReachReady?.((targetId) => bridge.reportWorkPresenceReady?.(targetId));
+    const requestNeuralLoopback = window.aichan.requestNeuralLoopback;
+    if (typeof requestNeuralLoopback === "function") {
+      stage.setNeuralLoopbackBridge?.((kind, bodyJson) => requestNeuralLoopback(kind, bodyJson));
+    }
     if (pendingPerchTelemetry) {
       stage.setPerchTelemetry(pendingPerchTelemetry);
     }
