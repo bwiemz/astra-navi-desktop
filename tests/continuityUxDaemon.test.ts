@@ -6,6 +6,7 @@ import type { AttentionArbiter, AttentionRouteDecision } from "../src/core/atten
 import type { CoachOverlayPayload } from "../src/core/guidedCoach.ts";
 import type { DaemonRpcContext } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { NO_SUCH_PID } from "./helpers/pointerOffDesktop.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -46,7 +47,7 @@ function decisionOn(arbiter: AttentionArbiter, text: string): Promise<AttentionR
 function frontWindow(app: string, title: string, fullScreen: boolean): Record<string, unknown> {
   return {
     id: "win-1",
-    pid: 4242,
+    pid: NO_SUCH_PID,
     app,
     title,
     active: true,
@@ -149,7 +150,7 @@ describe("attention digest through AstraDaemon", () => {
     // no controls to read. The real one costs a window manager call and a program or two for
     // each step, which on a loaded runner took longer than the test. On Linux the binder still
     // asks AT-SPI what is under the pointer, through a program given 0.75 s; it looks only in
-    // the stand-in's process (4242), so on a real desktop it normally finds nothing.
+    // the stand-in's process, which no program can be (NO_SUCH_PID), so it finds nothing.
     const adapter = daemon.getPlatformAdapter();
     const binder = daemon.getSpatialBinder();
     if (!adapter || !binder) throw new Error("Expected the daemon's adapter and spatial binder");

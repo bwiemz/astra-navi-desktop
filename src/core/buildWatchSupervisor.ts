@@ -12,6 +12,9 @@ import {
   onResumeResult,
   onTick,
   parsePolicyState,
+  partialProgressText,
+  unresolvedFailuresOf,
+  unresolvedSameBranchFailures,
   type BuildResult,
   type PendingTell,
   type PolicyEffect,
@@ -23,16 +26,29 @@ import {
 import {
   DEFAULT_WATCH_LIFETIME_MS,
   MAX_ACTIVE_WATCHES,
+  sanitizeNotificationDelivery,
   type Commitment,
   type CommitmentLedger,
   type CommitmentSubject,
   type EndReason,
+  type UnresolvedTargetFailure,
+  type WatchBranchAttribution,
+  type WatchNotificationDeliveryRecord,
+  type WatchNotificationDeliveryStatus,
   type WatchResultRecord,
 } from "./commitments.ts";
 import { branchLabel, readGitBranch } from "./gitBranch.ts";
+import { gitDirOfWorkTree } from "./gitRepoSafety.ts";
 import type { ShipEvent } from "./initiative.ts";
 import { detailFromUnrealError } from "./detailItems.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "./missionInbox.ts";
+import {
+  extractBuildLogBranchMetadata,
+  normalizeBuildNotificationOutcome,
+  resolveBuildLogBranchProvenance,
+  type BuildNotificationDispatchOutcome,
+  type BuildNotificationDispatcher,
+} from "./projectWatchLedger.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
 import { deadlineWords, parseWatchUntil } from "./watchDeadline.ts";
 import {
@@ -52,9 +68,23 @@ import {
  * Every change of state goes through one queue, so no two steps ever start from the same state.
  */
 
+export type BuildWatchShowNotice =
+  | ((text: string) => void)
+  | ((
+      text: string,
+    ) =>
+      | boolean
+      | BuildNotificationDispatchOutcome
+      | Promise<boolean | BuildNotificationDispatchOutcome>);
+
 export interface BuildWatchSupervisorDeps {
   ledger: CommitmentLedger;
-  raise(event: ShipEvent): boolean;
+  raise?(
+    event: ShipEvent,
+  ):
+    | boolean
+    | BuildNotificationDispatchOutcome
+    | Promise<boolean | BuildNotificationDispatchOutcome>;
   holdInDigest(item: AttentionItem): void;
   noteBuildResult(lineage: BuildLineage, id: string): void;
   /**
@@ -63,13 +93,27 @@ export interface BuildWatchSupervisorDeps {
    */
   moment(): TellMoment;
   /** Shows a line on screen without speaking. A deadline break-through in a game uses it. */
-  showNotice?(text: string): void;
+  showNotice?: BuildWatchShowNotice;
   /** The paired phone on the Station: a standing failure goes there while Captain is away. */
   phone?: {
     reachable(): boolean;
-    /** True only when the alert was recorded. */
-    alert(alert: { title: string; body: string }): boolean;
+    /** True / confirmed outcome only when the alert was actually delivered/recorded. */
+    alert(alert: {
+      title: string;
+      body: string;
+    }):
+      | boolean
+      | BuildNotificationDispatchOutcome
+      | Promise<boolean | BuildNotificationDispatchOutcome>;
   };
+  /** Optional external notification hook whose confirmed/rejected result is recorded honestly. */
+  notify?: BuildNotificationDispatcher;
+  /** True when Hands-Off kill-switch is active (suppresses all live notifications). */
+  handsOff?(): boolean;
+  /** True when Do-Not-Disturb is active (suppresses non-breakthrough and phone alerts). */
+  doNotDisturb?(): boolean;
+  /** Optional observer invoked with every honest notification delivery record. */
+  onNotificationDelivery?(watchId: string, record: WatchNotificationDeliveryRecord): void;
   /**
    * Whether the paired phone may answer a card with this prompt. The Station refuses a decision
    * whose prompt looks PC-only, so a failure's own words (a "signing key" error) could leave the
@@ -140,6 +184,11 @@ export interface WatchSummary {
   deadline?: string;
   promise: string;
   last?: WatchResultRecord;
+  unresolvedTargets?: UnresolvedTargetFailure[];
+  lastNotification?: WatchNotificationDeliveryRecord;
+  notificationDeliveryStatus?: WatchNotificationDeliveryStatus;
+  notificationDelivered?: boolean;
+  notificationDeliveryReason?: string;
 }
 
 const DEFAULT_TICK_MS = 20_000;
@@ -193,7 +242,23 @@ interface ResultInput {
   target: string | null;
   firstError: WatchResultRecord["firstError"];
   detail?: DetailItem;
+  buildRevision?: number;
+  logTimestampMs?: number;
+  completedAtMs?: number;
+  logText?: string;
+  explicitBranch?: string;
 }
+
+interface ResolvedBuildBranch {
+  branch: string;
+  currentHead: string;
+  branchAttribution: WatchBranchAttribution;
+  mismatchedWithHead: boolean;
+  headMtimeMs: number | null;
+}
+
+const LOG_META_SAMPLE_BYTES = 16 * 1024;
+const BUILD_REVISION_RE = /\b(?:BuildRevision|build_revision)\s*[:=]\s*(\d{1,12})\b/i;
 
 interface UbtRunOnDisk {
   path: string;
@@ -294,16 +359,30 @@ export class BuildWatchSupervisor {
   }
 
   list(): WatchSummary[] {
-    return this.ledger.list().map((c) => ({
-      id: c.id,
-      projectName: c.subject.projectName,
-      branch: this.branchOf(c),
-      status: c.status,
-      endsAt: c.endsAt,
-      ...(c.deadline === undefined ? {} : { deadline: c.deadline }),
-      promise: this.promiseNow(c),
-      ...(c.last ? { last: c.last } : {}),
-    }));
+    return this.ledger.list().map((c) => {
+      const unresolved = c.unresolvedTargets ?? unresolvedFailuresOf(parsePolicyState(c.policy));
+      return {
+        id: c.id,
+        projectName: c.subject.projectName,
+        branch: this.branchOf(c),
+        status: c.status,
+        endsAt: c.endsAt,
+        ...(c.deadline === undefined ? {} : { deadline: c.deadline }),
+        promise: this.promiseNow(c),
+        ...(c.last ? { last: c.last } : {}),
+        ...(unresolved.length > 0 ? { unresolvedTargets: unresolved } : {}),
+        ...(c.lastNotification ? { lastNotification: c.lastNotification } : {}),
+        ...(c.notificationDeliveryStatus !== undefined
+          ? { notificationDeliveryStatus: c.notificationDeliveryStatus }
+          : {}),
+        ...(c.notificationDelivered !== undefined
+          ? { notificationDelivered: c.notificationDelivered }
+          : {}),
+        ...(c.notificationDeliveryReason !== undefined
+          ? { notificationDeliveryReason: c.notificationDeliveryReason }
+          : {}),
+      };
+    });
   }
 
   /** The project folders he approved, as held in memory: no disk (8B-3b's jump). */
@@ -465,6 +544,8 @@ export class BuildWatchSupervisor {
     const ubtKey = newestUbt?.run.runKey;
     const ubtOutcome = newestUbt ? outcomeOf(newestUbt.run.parse.status) : null;
     if (newestUbt && ubtKey && ubtOutcome && newestUbt.mtimeMs > after && !known.has(ubtKey)) {
+      const logText = await readLogMetadataSample(newestUbt.path);
+      const buildRevision = extractBuildRevision(logText);
       missed.push({
         at: newestUbt.mtimeMs,
         outcome: ubtOutcome,
@@ -473,6 +554,8 @@ export class BuildWatchSupervisor {
         target: newestUbt.run.target,
         firstError: firstErrorOf(newestUbt.run.parse.firstError),
         ...detailOf(newestUbt.run.parse.firstError, c.subject.projectDir),
+        ...(logText !== undefined ? { logText } : {}),
+        ...(buildRevision !== undefined ? { buildRevision } : {}),
       });
     }
     // An open editor keeps writing its log, so the time alone says little: the key decides.
@@ -482,6 +565,7 @@ export class BuildWatchSupervisor {
       // The editor watcher took it first: it is already on its way.
       if (!rt.seen.has(editorKey)) {
         rt.seen.add(editorKey);
+        const buildRevision = extractBuildRevision(editor.logText);
         missed.push({
           at: editor.atMs,
           outcome: editor.record.outcome,
@@ -490,6 +574,8 @@ export class BuildWatchSupervisor {
           target: null,
           firstError: editor.record.firstError,
           ...(editor.detail ? { detail: editor.detail } : {}),
+          ...(editor.logText !== undefined ? { logText: editor.logText } : {}),
+          ...(buildRevision !== undefined ? { buildRevision } : {}),
         });
       }
     }
@@ -524,6 +610,8 @@ export class BuildWatchSupervisor {
     if (editor) sources.push("editor");
     if (ubt) sources.push("ubt");
     const branch = await this.readBranch(subject.projectDir);
+    const repoRoot = await findGitWorkTreeRoot(subject.projectDir);
+    const headMtimeMs = repoRoot ? await mtimeOf(join(repoRoot.gitDir, "HEAD")) : null;
     const endsAt = deadline ?? input.endsAt ?? new Date(now + DEFAULT_WATCH_LIFETIME_MS);
     const words = editor && ubt ? SOURCE_WORDS.both : ubt ? SOURCE_WORDS.ubt : SOURCE_WORDS.editor;
     const ending = deadline
@@ -531,6 +619,17 @@ export class BuildWatchSupervisor {
       : `It ends by itself at ${clockTime(endsAt.getTime())}.`;
     const promise = `Watching the ${subject.projectName} build${onBranch(branch)}: ${words}. ${ending}`;
     const seen = await this.editorLogsNow(subject, branch);
+    if (seen.last) {
+      const resolved = await this.resolveBuildBranch(subject.projectDir, seen.last.atMs, {
+        logText: seen.last.logText,
+        whileOff: true,
+      });
+      seen.last.record = {
+        ...seen.last.record,
+        branch: resolved.branch,
+        branchAttribution: resolved.branchAttribution,
+      };
+    }
     // The editor build already in the logs is known from the start, so a restart never takes
     // it for one that ran while she was off.
     const knownRuns = seen.last?.runKey ? [seen.last.runKey] : [];
@@ -539,7 +638,12 @@ export class BuildWatchSupervisor {
       promise,
       endsAt,
       ...(deadline ? { deadline } : {}),
-      policy: toRecord({ ...initialPolicyState(), ...(knownRuns.length > 0 ? { knownRuns } : {}) }),
+      policy: toRecord({
+        ...initialPolicyState(),
+        ...(knownRuns.length > 0 ? { knownRuns } : {}),
+        ...(branch !== "-" ? { observedBranch: branch } : {}),
+        ...(headMtimeMs !== null ? { observedHeadMtimeMs: headMtimeMs } : {}),
+      }),
     });
     if (!started.ok) {
       return {
@@ -563,7 +667,15 @@ export class BuildWatchSupervisor {
       newestUbt = await this.resume(commitment, branch);
     }
     this.refreshUbtPoller();
-    const fromUbt = newestUbt ? ubtRecord(newestUbt, branch, subject.projectDir) : null;
+    let fromUbt: TimedRecord | null = null;
+    if (newestUbt) {
+      const ubtSample = await readLogMetadataSample(newestUbt.path);
+      const ubtBranch = await this.resolveBuildBranch(subject.projectDir, newestUbt.mtimeMs, {
+        logText: ubtSample,
+        whileOff: true,
+      });
+      fromUbt = ubtRecord(newestUbt, ubtBranch.branch, subject.projectDir, ubtBranch.branchAttribution);
+    }
     const lastBuild =
       seen.last && (!fromUbt || seen.last.atMs >= fromUbt.atMs) ? seen.last : fromUbt;
     await this.syncInbox(commitment.id, { changed: true, summary: promise });
@@ -601,23 +713,48 @@ export class BuildWatchSupervisor {
     const c = this.ledger.get(id);
     if (!c || c.status === "ended") return;
     const rt = this.runtimeFor(id);
-    const branch = await this.readBranch(c.subject.projectDir);
-    rt.branch = branch;
+    const prevState = parsePolicyState(c.policy);
+    const resolvedBranch = await this.resolveBuildBranch(
+      c.subject.projectDir,
+      input.completedAtMs ?? input.logTimestampMs ?? input.at,
+      {
+        logText: input.logText,
+        explicitBranch: input.explicitBranch,
+        whileOff: options.whileOff,
+        observedBranch: prevState.observedBranch,
+        observedHeadMtimeMs: prevState.observedHeadMtimeMs,
+      },
+    );
+    rt.branch = resolvedBranch.currentHead;
     rt.sourceSeenAt = this.now();
     const result: BuildResult = {
       at: input.at,
       outcome: input.outcome,
-      branch,
+      branch: resolvedBranch.branch,
       // An editor compile builds the editor target, as a Rider build of `<Name>Editor` does, so
       // the two share a chain.
       target: input.target ?? `${c.subject.projectName}Editor`,
       runKey: input.runKey,
       source: input.source,
+      ...(input.buildRevision !== undefined ? { buildRevision: input.buildRevision } : {}),
+      ...(input.logTimestampMs !== undefined ? { logTimestampMs: input.logTimestampMs } : {}),
+      ...(input.completedAtMs !== undefined ? { completedAtMs: input.completedAtMs } : {}),
+      branchAttribution: resolvedBranch.branchAttribution,
       ...(input.firstError ? { firstError: input.firstError } : {}),
       ...(input.detail ? { detail: input.detail } : {}),
     };
     const step = options.whileOff ? onResumeResult : onResult;
-    const next = step(parsePolicyState(c.policy), result, this.policyWatch(c));
+    const next = step(prevState, result, this.policyWatch(c));
+    // Stale/older result rejected by monotonic target watermark: never overwrite or reopen.
+    if (next.effects.length === 0) return;
+    if (!options.whileOff && !resolvedBranch.mismatchedWithHead) {
+      if (resolvedBranch.currentHead !== "-") {
+        next.state.observedBranch = resolvedBranch.currentHead;
+      }
+      if (resolvedBranch.headMtimeMs !== null) {
+        next.state.observedHeadMtimeMs = resolvedBranch.headMtimeMs;
+      }
+    }
     await this.apply(c, next);
     // A failure with no grace (the last 15 minutes) is waiting now: tell it without waiting for
     // the next tick.
@@ -627,8 +764,11 @@ export class BuildWatchSupervisor {
   private async tickStep(): Promise<void> {
     if (this.phase !== "running") return;
     const now = this.now();
-    const moment = this.currentMoment();
-    const phone = this.phoneReachable();
+    const rawMoment = this.currentMoment();
+    const handsOff = this.isHandsOff();
+    const dnd = this.isDoNotDisturb();
+    const moment: TellMoment = dnd && rawMoment === "free" ? "busy" : rawMoment;
+    const phone = handsOff || dnd ? false : this.phoneReachable();
     const ubtReadable = this.ledger.ubtLogApproved() && this.ubtReadable;
     for (const c of this.ledger.list({ active: true })) {
       if (this.phase !== "running") return;
@@ -641,8 +781,11 @@ export class BuildWatchSupervisor {
         phone,
         sourceSeenAt: rt.sourceSeenAt,
       });
-      // No effect means no change: nothing to save.
-      if (step.effects.length > 0) await this.apply(c, step, { moment });
+      if (step.effects.length > 0) {
+        await this.apply(c, step, { moment, phone, handsOff, dnd });
+      } else if (step.state.pendingTell) {
+        await this.recordPendingSuppression(c, step.state, { now, moment, phone, handsOff, dnd });
+      }
     }
     // An ended watch can still owe its end or lost-source line until it is told.
     for (const c of this.ledger.list({ active: false })) {
@@ -655,8 +798,42 @@ export class BuildWatchSupervisor {
         phone,
         sourceSeenAt: null,
       });
-      if (step.effects.length > 0) await this.apply(c, step, { moment });
+      if (step.effects.length > 0) {
+        await this.apply(c, step, { moment, phone, handsOff, dnd });
+      } else if (step.state.pendingTell) {
+        await this.recordPendingSuppression(c, step.state, { now, moment, phone, handsOff, dnd });
+      }
     }
+  }
+
+  private async recordPendingSuppression(
+    c: Commitment,
+    state: WatchPolicyState,
+    ctx: { now: number; moment: TellMoment; phone: boolean; handsOff: boolean; dnd: boolean },
+  ): Promise<void> {
+    const pending = state.pendingTell;
+    if (!pending) return;
+    const reason = suppressionReasonFor(ctx.moment, ctx.phone, ctx.handsOff, ctx.dnd);
+    if (
+      c.lastNotification?.tellKey === pending.key &&
+      c.notificationDeliveryStatus === "suppressed" &&
+      c.notificationDeliveryReason === reason
+    ) {
+      return;
+    }
+    const delivery: WatchNotificationDeliveryRecord = sanitizeNotificationDelivery({
+      status: "suppressed",
+      delivered: false,
+      channel: "none",
+      reason,
+      tellKey: pending.key,
+      tellReason: pending.reason,
+      recordedAt: new Date(ctx.now).toISOString(),
+    });
+    await this.ledger.recordNotificationDelivery(c.id, delivery);
+    this.safely("report notification delivery", () => {
+      this.deps.onNotificationDelivery?.(c.id, delivery);
+    });
   }
 
   /**
@@ -679,28 +856,122 @@ export class BuildWatchSupervisor {
     return { ok: true, commitment: this.ledger.get(c.id) ?? c };
   }
 
-  /** Saves the policy's new state with the record and status, then carries out the effects. */
+  /**
+   * Executes any delivery effect first so we only record `"delivered"` / `told` when the delivery
+   * primitive actually confirmed delivery, then saves the policy's state and runs remaining effects.
+   */
   private async apply(
     c: Commitment,
     step: PolicyStep,
-    options: { leaveInboxItem?: boolean; moment?: TellMoment } = {},
+    options: {
+      leaveInboxItem?: boolean;
+      moment?: TellMoment;
+      phone?: boolean;
+      handsOff?: boolean;
+      dnd?: boolean;
+    } = {},
   ): Promise<void> {
-    const { state, effects } = step;
+    const { effects } = step;
     const { id } = c;
+    const label = c.subject.projectName;
+    const prevState = parsePolicyState(c.policy);
+    const finalState = structuredClone(step.state);
+    const nowIso = new Date(this.now()).toISOString();
+
+    let delivery: WatchNotificationDeliveryRecord | undefined;
+    let phoneDigestItem: AttentionItem | null = null;
+    for (const effect of effects) {
+      if (effect.kind === "tell") {
+        delivery = await this.deliverTell(
+          c,
+          effect.tell,
+          label,
+          effect.breakThrough === true && options.moment === "game",
+          options.handsOff === true,
+        );
+        if (!delivery.delivered) {
+          restoreToldAfterUndelivered(finalState, prevState, effect.tell, delivery.status);
+        }
+      } else if (effect.kind === "phone") {
+        const res = await this.deliverPhone(c, effect.tell, label, options.handsOff === true);
+        delivery = res.delivery;
+        phoneDigestItem = res.digestItem;
+        if (!delivery.delivered) {
+          restoreToldAfterUndelivered(finalState, prevState, effect.tell, delivery.status);
+        }
+      }
+    }
+
+    if (!delivery) {
+      if (finalState.pendingTell && options.moment !== undefined) {
+        delivery = sanitizeNotificationDelivery({
+          status: "suppressed",
+          delivered: false,
+          channel: "none",
+          reason: suppressionReasonFor(
+            options.moment,
+            options.phone ?? false,
+            options.handsOff ?? false,
+            options.dnd ?? false,
+          ),
+          tellKey: finalState.pendingTell.key,
+          tellReason: finalState.pendingTell.reason,
+          recordedAt: nowIso,
+        });
+      } else if (
+        !finalState.pendingTell &&
+        effects.some((effect) => effect.kind === "record" || effect.kind === "quiet")
+      ) {
+        const hasQuiet = effects.some((effect) => effect.kind === "quiet");
+        delivery = sanitizeNotificationDelivery({
+          status: "not_attempted",
+          delivered: false,
+          channel: hasQuiet ? "digest" : "none",
+          reason: hasQuiet
+            ? "Held in digest only; live notification not attempted."
+            : "No live notification attempted for this build event.",
+          recordedAt: nowIso,
+        });
+      }
+    }
+
+    const unresolved = unresolvedFailuresOf(finalState);
     const saved = await this.ledger.update(id, (draft) => {
-      draft.policy = toRecord(state);
-      if (state.told) {
+      draft.policy = toRecord(finalState);
+      if (finalState.told) {
         draft.told = {
-          run: state.told.chain,
-          at: new Date(state.told.at).toISOString(),
-          firstErrorKey: state.told.errorKey,
+          run: finalState.told.chain,
+          at: new Date(finalState.told.at).toISOString(),
+          firstErrorKey: finalState.told.errorKey,
         };
       } else {
         delete draft.told;
       }
+      if (finalState.targetWatermarks && Object.keys(finalState.targetWatermarks).length > 0) {
+        draft.targetWatermarks = structuredClone(finalState.targetWatermarks);
+      } else {
+        delete draft.targetWatermarks;
+      }
+      if (unresolved.length > 0) {
+        draft.unresolvedTargets = unresolved;
+      } else {
+        delete draft.unresolvedTargets;
+      }
+      if (delivery) {
+        const clean = sanitizeNotificationDelivery(delivery);
+        draft.lastNotification = clean;
+        draft.notificationDeliveryStatus = clean.status;
+        draft.notificationDelivered = clean.delivered;
+        if (clean.reason !== undefined) draft.notificationDeliveryReason = clean.reason;
+        else delete draft.notificationDeliveryReason;
+      }
       for (const effect of effects) {
         if (effect.kind === "record") {
-          draft.last = effect.record;
+          const prevLastMs = draft.last ? Date.parse(draft.last.at) : -Infinity;
+          const nextLastMs = Date.parse(effect.record.at);
+          if (!draft.last || !Number.isFinite(prevLastMs) || !Number.isFinite(nextLastMs) || nextLastMs >= prevLastMs) {
+            draft.last = effect.record;
+          }
           draft.history.push(effect.record);
         } else if (effect.kind === "status" && draft.status !== "ended") {
           draft.status = effect.status;
@@ -708,7 +979,11 @@ export class BuildWatchSupervisor {
       }
     });
     if (!saved) return;
-    const label = saved.subject.projectName;
+    if (delivery) {
+      this.safely("report notification delivery", () => {
+        this.deps.onNotificationDelivery?.(id, delivery);
+      });
+    }
     const inbox: InboxChange = { changed: false };
     for (const effect of effects) {
       switch (effect.kind) {
@@ -718,7 +993,22 @@ export class BuildWatchSupervisor {
             this.deps.noteBuildResult(lineage, lineageId(id, lineage));
           });
           inbox.changed = true;
-          inbox.summary = resultSummary(effect.record);
+          const sameBranchOpen =
+            effect.record.outcome === "passed"
+              ? unresolvedSameBranchFailures(
+                  finalState,
+                  effect.record.branch,
+                  effect.lineage.target,
+                )
+              : [];
+          inbox.summary =
+            sameBranchOpen.length > 0
+              ? partialProgressText(
+                  { projectName: label },
+                  { branch: effect.record.branch, target: effect.lineage.target },
+                  sameBranchOpen,
+                )
+              : resultSummary(effect.record);
           break;
         }
         case "quiet": {
@@ -738,16 +1028,25 @@ export class BuildWatchSupervisor {
           break;
         }
         case "tell":
-          this.tell(effect.tell, label, effect.breakThrough === true && options.moment === "game");
-          if (effect.tell.reason === "failure") inbox.decision = effect.tell.text;
+          if (effect.tell.reason === "failure" && delivery?.status !== "suppressed") {
+            inbox.decision = effect.tell.text;
+          }
           break;
         case "phone":
-          this.sendToPhone(id, effect.tell, label);
-          inbox.decision = effect.tell.text;
+          if (phoneDigestItem) {
+            this.safely("keep a line for the digest", () => {
+              this.deps.holdInDigest(phoneDigestItem);
+            });
+          }
+          if (delivery?.status !== "suppressed") {
+            inbox.decision = effect.tell.text;
+          }
           break;
         case "status":
           inbox.changed = true;
-          if (effect.status === "watching") inbox.clearDecision = true;
+          if (effect.status === "watching" && unresolved.length === 0) {
+            inbox.clearDecision = true;
+          }
           break;
         case "end":
           await this.end(id, effect.reason);
@@ -764,19 +1063,70 @@ export class BuildWatchSupervisor {
   }
 
   /** The failure goes to the phone, and a line in the digest tells Captain on return. */
-  private sendToPhone(id: string, tell: PendingTell, label: string): void {
+  private async deliverPhone(
+    c: Commitment,
+    tell: PendingTell,
+    label: string,
+    handsOff: boolean,
+  ): Promise<{ delivery: WatchNotificationDeliveryRecord; digestItem: AttentionItem | null }> {
+    const nowMs = this.now();
+    const recordedAt = new Date(nowMs).toISOString();
+    if (handsOff || this.isHandsOff()) {
+      return {
+        delivery: sanitizeNotificationDelivery({
+          status: "suppressed",
+          delivered: false,
+          channel: "none",
+          reason: "Hands-Off mode active.",
+          tellKey: tell.key,
+          tellReason: tell.reason,
+          recordedAt,
+        }),
+        digestItem: null,
+      };
+    }
     const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
-    let sent = false;
-    this.safely("send a build failure to the phone", () => {
-      sent =
-        this.deps.phone?.alert({
+    let delivery: WatchNotificationDeliveryRecord;
+    if (!this.deps.phone) {
+      delivery = sanitizeNotificationDelivery({
+        status: "not_attempted",
+        delivered: false,
+        channel: "phone",
+        reason: "Phone transport is not configured.",
+        tellKey: tell.key,
+        tellReason: tell.reason,
+        recordedAt,
+      });
+    } else {
+      let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
+      try {
+        rawOutcome = await this.deps.phone.alert({
           title: `The ${label} build failed`,
           body: tell.text.slice(0, PHONE_BODY_MAX),
-        }) === true;
-    });
+        });
+      } catch (error) {
+        console.warn("[build-watch] could not send a build failure to the phone:", error);
+        rawOutcome = error instanceof Error ? error : new Error(String(error));
+      }
+      const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
+      delivery = sanitizeNotificationDelivery({
+        status: norm.notificationDeliveryStatus,
+        delivered: norm.delivered,
+        channel: "phone",
+        ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
+        tellKey: tell.key,
+        tellReason: tell.reason,
+        recordedAt,
+      });
+    }
+    if (delivery.delivered && this.deps.notify) {
+      const hookDelivery = await this.invokeNotifyHook(c, tell, label, nowMs, recordedAt);
+      if (!hookDelivery.delivered) delivery = hookDelivery;
+    }
+    const sent = delivery.delivered;
     // The digest reaches the brain untainted, and the failure line quotes the compiler, which
     // quotes the project's source: so the line names the build, never the error. Only claim the
-    // send when it happened.
+    // send when it actually succeeded.
     const when = tell.lineage ? ` at ${clockTime(tell.lineage.sequence)}` : "";
     const named = `The ${label} build failed${onBranch(tell.lineage?.branch ?? "-")}${when}`;
     const text = sent
@@ -784,16 +1134,15 @@ export class BuildWatchSupervisor {
       : this.deps.inbox
         ? `${named}; the error is on its Mission Inbox item.`
         : `${named}.`;
-    this.safely("keep a line for the digest", () => {
-      this.deps.holdInDigest({
-        id: lineage ? lineageId(id, lineage) : `${TASK_PREFIX}${id}:phone`,
-        kind: "mission",
-        urgency: "digestible",
-        text,
-        plain: text,
-        ...(lineage ? { buildLineage: lineage } : {}),
-      });
-    });
+    const digestItem: AttentionItem = {
+      id: lineage ? lineageId(c.id, lineage) : `${TASK_PREFIX}${c.id}:phone`,
+      kind: "mission",
+      urgency: "digestible",
+      text,
+      plain: text,
+      ...(lineage ? { buildLineage: lineage } : {}),
+    };
+    return { delivery, digestItem };
   }
 
   private phoneReachable(): boolean {
@@ -805,30 +1154,183 @@ export class BuildWatchSupervisor {
     }
   }
 
-  private tell(tell: PendingTell, label: string, asNotice = false): void {
+  private isHandsOff(): boolean {
+    try {
+      return this.deps.handsOff?.() === true;
+    } catch (error) {
+      this.warnOnce("hands-off", "could not check Hands-Off state", error);
+      return true;
+    }
+  }
+
+  private isDoNotDisturb(): boolean {
+    try {
+      return this.deps.doNotDisturb?.() === true;
+    } catch (error) {
+      this.warnOnce("dnd", "could not check Do-Not-Disturb state", error);
+      return true;
+    }
+  }
+
+  private async invokeNotifyHook(
+    c: Commitment,
+    tell: PendingTell,
+    label: string,
+    nowMs: number,
+    recordedAt: string,
+  ): Promise<WatchNotificationDeliveryRecord> {
+    const notify = this.deps.notify;
+    if (!notify) {
+      return sanitizeNotificationDelivery({
+        status: "not_attempted",
+        delivered: false,
+        channel: "callback",
+        reason: "Notification callback is not configured.",
+        tellKey: tell.key,
+        tellReason: tell.reason,
+        recordedAt,
+      });
+    }
+    let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
+    try {
+      rawOutcome = await notify({
+        projectId: c.id,
+        projectName: label,
+        targetName: tell.lineage?.target ?? `${label}Editor`,
+        status: tell.reason,
+        title: `Build watch: ${label}`,
+        summary: tell.text,
+        alertId: tell.key,
+        branch: tell.lineage?.branch ?? null,
+      });
+    } catch (error) {
+      console.warn("[build-watch] notification callback rejected:", error);
+      rawOutcome = error instanceof Error ? error : new Error(String(error));
+    }
+    const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
+    return sanitizeNotificationDelivery({
+      status: norm.notificationDeliveryStatus,
+      delivered: norm.delivered,
+      channel: "callback",
+      ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
+      tellKey: tell.key,
+      tellReason: tell.reason,
+      recordedAt,
+    });
+  }
+
+  private async deliverTell(
+    c: Commitment,
+    tell: PendingTell,
+    label: string,
+    asNotice = false,
+    handsOff = false,
+  ): Promise<WatchNotificationDeliveryRecord> {
+    const nowMs = this.now();
+    const recordedAt = new Date(nowMs).toISOString();
+    if (handsOff || this.isHandsOff()) {
+      return sanitizeNotificationDelivery({
+        status: "suppressed",
+        delivered: false,
+        channel: "none",
+        reason: "Hands-Off mode active.",
+        tellKey: tell.key,
+        tellReason: tell.reason,
+        recordedAt,
+      });
+    }
     const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
     const showNotice = this.deps.showNotice;
+    let primary: WatchNotificationDeliveryRecord | null = null;
     if (asNotice && showNotice) {
       // In a game a voice would talk over it: the line goes on screen, and the card is in the inbox.
-      this.safely("show a build result", () => {
-        showNotice.call(this.deps, tell.text);
+      try {
+        const res = await showNotice.call(this.deps, tell.text);
+        if (res === undefined) {
+          primary = sanitizeNotificationDelivery({
+            status: "delivered",
+            delivered: true,
+            channel: "notice",
+            tellKey: tell.key,
+            tellReason: tell.reason,
+            recordedAt,
+          });
+        } else {
+          const norm = normalizeBuildNotificationOutcome(res, { nowMs });
+          primary = sanitizeNotificationDelivery({
+            status: norm.notificationDeliveryStatus,
+            delivered: norm.delivered,
+            channel: "notice",
+            ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
+            tellKey: tell.key,
+            tellReason: tell.reason,
+            recordedAt,
+          });
+        }
+      } catch (error) {
+        console.warn("[build-watch] could not show a build result:", error);
+        const norm = normalizeBuildNotificationOutcome(
+          error instanceof Error ? error : new Error(String(error)),
+          { nowMs },
+        );
+        primary = sanitizeNotificationDelivery({
+          status: norm.notificationDeliveryStatus,
+          delivered: norm.delivered,
+          channel: "notice",
+          ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
+          tellKey: tell.key,
+          tellReason: tell.reason,
+          recordedAt,
+        });
+      }
+    } else if (this.deps.raise) {
+      let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
+      try {
+        rawOutcome = await this.deps.raise({
+          kind: "mission",
+          urgency: "timely",
+          requested: true,
+          key: tell.key,
+          text: tell.text,
+          plain: tell.text,
+          // A failure line quotes the compiler, which quotes the project's source.
+          ...(tell.reason === "failure" ? { outsideText: true } : {}),
+          ...(tell.reason === "failure" && tell.detail ? { detail: [tell.detail] } : {}),
+          ...(lineage ? { buildLineage: lineage } : {}),
+        });
+      } catch (error) {
+        console.warn("[build-watch] could not tell a build result:", error);
+        rawOutcome = error instanceof Error ? error : new Error(String(error));
+      }
+      const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
+      if (!norm.delivered) console.warn(`[build-watch] a ${tell.reason} line was not told`);
+      primary = sanitizeNotificationDelivery({
+        status: norm.notificationDeliveryStatus,
+        delivered: norm.delivered,
+        channel: "desktop",
+        ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
+        tellKey: tell.key,
+        tellReason: tell.reason,
+        recordedAt,
       });
-      return;
     }
-    this.safely("tell a build result", () => {
-      const told = this.deps.raise({
-        kind: "mission",
-        urgency: "timely",
-        requested: true,
-        key: tell.key,
-        text: tell.text,
-        plain: tell.text,
-        // A failure line quotes the compiler, which quotes the project's source.
-        ...(tell.reason === "failure" ? { outsideText: true } : {}),
-        ...(tell.reason === "failure" && tell.detail ? { detail: [tell.detail] } : {}),
-        ...(lineage ? { buildLineage: lineage } : {}),
-      });
-      if (!told) console.warn(`[build-watch] a ${tell.reason} line was not told`);
+
+    if (this.deps.notify) {
+      const hookDelivery = await this.invokeNotifyHook(c, tell, label, nowMs, recordedAt);
+      if (primary === null) return hookDelivery;
+      if (primary.delivered && !hookDelivery.delivered) return hookDelivery;
+      return primary;
+    }
+
+    if (primary !== null) return primary;
+    return sanitizeNotificationDelivery({
+      status: "not_attempted",
+      delivered: false,
+      channel: "none",
+      reason: "No notification transport configured.",
+      tellKey: tell.key,
+      tellReason: tell.reason,
+      recordedAt,
     });
   }
 
@@ -982,6 +1484,8 @@ export class BuildWatchSupervisor {
     const detail = detailOf(parse.firstError, this.ledger.get(id)?.subject.projectDir);
     this.enqueueInBackground(async () => {
       const at = (await mtimeOf(event.logFile)) ?? this.now();
+      const logText = await readLogMetadataSample(event.logFile);
+      const buildRevision = extractBuildRevision(logText);
       await this.applyResult(id, {
         at,
         outcome,
@@ -990,6 +1494,8 @@ export class BuildWatchSupervisor {
         target: null,
         firstError,
         ...detail,
+        ...(logText !== undefined ? { logText } : {}),
+        ...(buildRevision !== undefined ? { buildRevision } : {}),
       });
     });
   }
@@ -1079,12 +1585,13 @@ export class BuildWatchSupervisor {
     }
     this.warned.delete(warnKey);
     this.ubtSeen.set(path, { size: info.size, mtimeMs: info.mtimeMs });
-    this.takeUbtRun(run, info.mtimeMs);
+    const logText = await readLogMetadataSample(path);
+    this.takeUbtRun(run, info.mtimeMs, logText);
     return true;
   }
 
   /** A run for no watched project, or of no outcome, is dropped here and never written anywhere. */
-  private takeUbtRun(run: UbtRun, mtimeMs: number): void {
+  private takeUbtRun(run: UbtRun, mtimeMs: number, logText?: string): void {
     if (this.phase !== "running") return;
     const outcome = outcomeOf(run.parse.status);
     if (!outcome || !run.projectPath) return;
@@ -1097,6 +1604,7 @@ export class BuildWatchSupervisor {
     if (rt.seen.has(runKey)) return;
     rt.seen.add(runKey);
     const { id } = c;
+    const buildRevision = extractBuildRevision(logText);
     const input: ResultInput = {
       at,
       outcome,
@@ -1105,6 +1613,8 @@ export class BuildWatchSupervisor {
       target: run.target,
       firstError: firstErrorOf(run.parse.firstError),
       ...detailOf(run.parse.firstError, c.subject.projectDir),
+      ...(logText !== undefined ? { logText } : {}),
+      ...(buildRevision !== undefined ? { buildRevision } : {}),
     };
     this.enqueueInBackground(() => this.applyResult(id, input));
   }
@@ -1193,6 +1703,163 @@ export class BuildWatchSupervisor {
     }
   }
 
+  /**
+   * Resolves honest branch provenance for a build log without blindly stamping current `.git/HEAD`
+   * onto an offline/historical failure written before a branch switch:
+   * (1) explicit caller/log metadata (`Branch:`, `GitBranch=`, `[branch=...]`),
+   * (2) `.git/logs/HEAD` reflog timestamps compared against `logTimestampMs`,
+   * (3) fail-closed `"historical_mismatch"` (`branch: "unknown"`) if HEAD switched after the log
+   *     was written (or since the watch last ran) and the original branch cannot be verified.
+   */
+  private async resolveBuildBranch(
+    projectDir: string,
+    logTimestampMs: number,
+    options: {
+      logText?: string;
+      explicitBranch?: string;
+      whileOff?: boolean;
+      observedBranch?: string;
+      observedHeadMtimeMs?: number;
+    } = {},
+  ): Promise<ResolvedBuildBranch> {
+    const currentHead = await this.readBranch(projectDir);
+    const repoRoot = await findGitWorkTreeRoot(projectDir);
+    const headMtimeMs = repoRoot ? await mtimeOf(join(repoRoot.gitDir, "HEAD")) : null;
+
+    if (options.explicitBranch && options.explicitBranch.trim() !== "") {
+      const branch = options.explicitBranch.trim();
+      return {
+        branch,
+        currentHead,
+        branchAttribution: "explicit",
+        mismatchedWithHead: currentHead !== "-" && branch !== currentHead,
+        headMtimeMs,
+      };
+    }
+
+    const logMeta = extractBuildLogBranchMetadata(options.logText);
+    if (logMeta.branch) {
+      return {
+        branch: logMeta.branch,
+        currentHead,
+        branchAttribution: "log_metadata",
+        mismatchedWithHead: currentHead !== "-" && logMeta.branch !== currentHead,
+        headMtimeMs,
+      };
+    }
+
+    if (!repoRoot) {
+      if (this.deps.readBranch && currentHead !== "-") {
+        if (
+          options.whileOff &&
+          options.observedBranch &&
+          options.observedBranch !== "-" &&
+          currentHead !== options.observedBranch
+        ) {
+          return {
+            branch: "unknown",
+            currentHead,
+            branchAttribution: "historical_mismatch",
+            mismatchedWithHead: true,
+            headMtimeMs: null,
+          };
+        }
+        return {
+          branch: currentHead,
+          currentHead,
+          branchAttribution: "current_head",
+          mismatchedWithHead: false,
+          headMtimeMs: null,
+        };
+      }
+      return {
+        branch: "-",
+        currentHead: "-",
+        branchAttribution: "unknown",
+        mismatchedWithHead: false,
+        headMtimeMs: null,
+      };
+    }
+
+    const prov = resolveBuildLogBranchProvenance({
+      projectDir: repoRoot.worktreeDir,
+      logText: options.logText,
+      logTimestampMs,
+    });
+    const headMtimeInFutureOfClock = headMtimeMs !== null && headMtimeMs > this.now() + 5_000;
+    const observedSwitched =
+      options.observedBranch !== undefined &&
+      options.observedBranch !== "-" &&
+      currentHead !== "-" &&
+      currentHead !== options.observedBranch;
+    const headFileTouchedSinceWatch =
+      options.observedHeadMtimeMs !== undefined &&
+      headMtimeMs !== null &&
+      Math.trunc(headMtimeMs) > Math.trunc(options.observedHeadMtimeMs);
+
+    if (prov.branchAttribution === "git_reflog" && prov.branch) {
+      return {
+        branch: prov.branch,
+        currentHead,
+        branchAttribution: "git_reflog",
+        mismatchedWithHead: currentHead !== "-" && prov.branch !== currentHead,
+        headMtimeMs,
+      };
+    }
+
+    if (prov.branchAttribution === "historical_mismatch") {
+      const fromReflog =
+        prov.reason !== undefined &&
+        /\b(?:reflog|checkout|checkouts)\b/i.test(prov.reason);
+      if (fromReflog || !headMtimeInFutureOfClock || observedSwitched || headFileTouchedSinceWatch) {
+        return {
+          branch: "unknown",
+          currentHead,
+          branchAttribution: "historical_mismatch",
+          mismatchedWithHead: true,
+          headMtimeMs,
+        };
+      }
+      return {
+        branch: currentHead,
+        currentHead,
+        branchAttribution: "current_head",
+        mismatchedWithHead: false,
+        headMtimeMs,
+      };
+    }
+
+    if (prov.branchAttribution === "current_head") {
+      if (options.whileOff && observedSwitched) {
+        const hasReflog = await isFile(join(repoRoot.gitDir, "logs", "HEAD"));
+        if (!hasReflog) {
+          return {
+            branch: "unknown",
+            currentHead,
+            branchAttribution: "historical_mismatch",
+            mismatchedWithHead: true,
+            headMtimeMs,
+          };
+        }
+      }
+      return {
+        branch: currentHead,
+        currentHead,
+        branchAttribution: "current_head",
+        mismatchedWithHead: false,
+        headMtimeMs,
+      };
+    }
+
+    return {
+      branch: currentHead === "-" ? "-" : "unknown",
+      currentHead,
+      branchAttribution: "unknown",
+      mismatchedWithHead: false,
+      headMtimeMs,
+    };
+  }
+
   private policyWatch(c: Commitment): PolicyWatch {
     const deadline = c.deadline === undefined ? Number.NaN : Date.parse(c.deadline);
     return {
@@ -1253,7 +1920,9 @@ export class BuildWatchSupervisor {
       const file = await findLatestUnrealBuildLog(subject.projectDir);
       const at = file === null ? null : await mtimeOf(file);
       if (file === null || at === null) return { newestAt, last: null };
-      const parse = parseUnrealBuildLog(await readTail(file, MAX_UNREAL_LOG_TAIL_BYTES), {
+      const tail = await readTail(file, MAX_UNREAL_LOG_TAIL_BYTES);
+      const headSample = await readLogMetadataSample(file);
+      const parse = parseUnrealBuildLog(tail, {
         projectDir: subject.projectDir,
       });
       const outcome = outcomeOf(parse.status);
@@ -1266,6 +1935,7 @@ export class BuildWatchSupervisor {
         last: {
           atMs: at,
           runKey,
+          logText: headSample ?? tail,
           record: {
             at: new Date(at).toISOString(),
             outcome,
@@ -1304,6 +1974,92 @@ interface TimedRecord {
   record: WatchResultRecord;
   /** The failure's card item, kept beside the record so the record's words stay as they were. */
   detail?: DetailItem;
+  /** Bounded head+tail sample used for branch/revision provenance. */
+  logText?: string;
+}
+
+function restoreToldAfterUndelivered(
+  finalState: WatchPolicyState,
+  prevState: WatchPolicyState,
+  tell: PendingTell,
+  status: WatchNotificationDeliveryStatus,
+): void {
+  if (prevState.told) finalState.told = structuredClone(prevState.told);
+  else delete finalState.told;
+  if (prevState.lastFailureTellAt !== undefined) {
+    finalState.lastFailureTellAt = prevState.lastFailureTellAt;
+  } else {
+    delete finalState.lastFailureTellAt;
+  }
+  if (status === "suppressed") {
+    finalState.pendingTell = structuredClone(tell);
+  }
+}
+
+function suppressionReasonFor(
+  moment: TellMoment,
+  phone: boolean,
+  handsOff: boolean,
+  dnd: boolean,
+): string {
+  if (handsOff) return "Suppressed while Hands-Off mode is active.";
+  if (dnd) return "Suppressed while Do-Not-Disturb is active.";
+  if (moment === "game") return "Suppressed during Game Mode.";
+  if (moment === "away" && !phone) return "Suppressed while away with no reachable phone.";
+  if (moment === "busy") return "Suppressed while busy / Do-Not-Disturb.";
+  return "Suppressed by notification cooldown or policy.";
+}
+
+function extractBuildRevision(logText?: string): number | undefined {
+  if (!logText) return undefined;
+  const match = BUILD_REVISION_RE.exec(logText);
+  if (!match?.[1]) return undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+async function findGitWorkTreeRoot(
+  startDir: string,
+): Promise<{ worktreeDir: string; gitDir: string } | null> {
+  let dir = startDir;
+  for (;;) {
+    const gitDir = await gitDirOfWorkTree(dir);
+    if (gitDir === null) return null;
+    if (gitDir !== "none") return { worktreeDir: dir, gitDir };
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+async function readLogMetadataSample(path: string): Promise<string | undefined> {
+  try {
+    const fh = await open(path, "r");
+    try {
+      const { size } = await fh.stat();
+      if (size <= 0) return "";
+      const readChunk = async (start: number, length: number): Promise<string> => {
+        const buf = Buffer.allocUnsafe(length);
+        let offset = 0;
+        while (offset < length) {
+          const { bytesRead } = await fh.read(buf, offset, length - offset, start + offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        return buf.subarray(0, offset).toString("utf8");
+      };
+      if (size <= LOG_META_SAMPLE_BYTES * 2) {
+        return await readChunk(0, size);
+      }
+      const head = await readChunk(0, LOG_META_SAMPLE_BYTES);
+      const tail = await readChunk(size - LOG_META_SAMPLE_BYTES, LOG_META_SAMPLE_BYTES);
+      return `${head}\n${tail}`;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return undefined;
+  }
 }
 
 /** `{ detail }` for a failure's full error, built with the watch's approved project root. */
@@ -1366,7 +2122,12 @@ function firstErrorOf(e: UnrealBuildError | null): WatchResultRecord["firstError
   return { ...(file ? { file, line: e.line } : {}), phase: e.phase, message: e.message };
 }
 
-function ubtRecord(found: UbtRunOnDisk, branch: string, projectDir: string): TimedRecord | null {
+function ubtRecord(
+  found: UbtRunOnDisk,
+  branch: string,
+  projectDir: string,
+  branchAttribution?: WatchBranchAttribution,
+): TimedRecord | null {
   const outcome = outcomeOf(found.run.parse.status);
   if (!outcome) return null;
   const firstError = firstErrorOf(found.run.parse.firstError);
@@ -1378,6 +2139,7 @@ function ubtRecord(found: UbtRunOnDisk, branch: string, projectDir: string): Tim
       branch,
       run: found.run.runKey ?? `ubt:${found.mtimeMs}`,
       source: "ubt",
+      ...(branchAttribution !== undefined ? { branchAttribution } : {}),
       ...(firstError ? { firstError } : {}),
     },
     ...detailOf(found.run.parse.firstError, projectDir),

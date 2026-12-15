@@ -109,6 +109,12 @@ export interface PlatformAdapter {
   };
   readonly screenCapture: {
     captureWindow(window: WindowDetail, outPath: string): Promise<void>;
+    /**
+     * Optional strictly window-bounded capture that NEVER requests a full-screen screenshot
+     * (used by application-scoped co-working sessions so pixels outside the permitted window
+     * are never captured).
+     */
+    captureWindowRegion?(window: WindowDetail, outPath: string): Promise<void>;
     captureScreen(outPath: string): Promise<void>;
   };
   readonly audioLoopback: {

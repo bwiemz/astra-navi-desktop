@@ -972,7 +972,14 @@ export function asksToKeep(said: string): boolean {
  * Where she keeps things for him. Only a `remember` call puts anything there. Not "the memory"
  * or "the journal" (a computer's), nor "your memory" (his, or his PC's).
  */
-const KEEPING_PLACE = String.raw`(?:(?:your|my|her|our|${NAVI_NAME}'s)\s+(?:own\s+)?(?:notes?|notebook|records?)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?(?:long[- ]term\s+)?(?:memory|memories|memory bank)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?long[- ]term\s+storage|the ship's log)`;
+const KEEPING_PLACE = String.raw`(?:(?:your|my|her|our|${NAVI_NAME}'s)\s+(?:own\s+)?(?:notes?|notebook|records?)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?(?:long[- ]term\s+)?(?:memory|memories|memory bank)|(?:my|her|${NAVI_NAME}'s)\s+(?:own\s+)?long[- ]term\s+storage|the ship's (?:log|memory\b(?!\s+(?:usage|use|is at|load|pressure)\b)))`;
+/**
+ * "Saved to memory", "committed to memory": "memory" with no "my" or "the", next to one of her
+ * keeping words. Not a computer's ("memory usage", "a memory card", "loaded into memory"), nor
+ * "from memory" or "if memory serves", which no pattern here pairs with a keeping word.
+ */
+const BARE_MEMORY = String.raw`memory\b(?!\s+(?:usage|use|leaks?|pressure|footprint|limits?|cards?|sticks?|slots?|bandwidth|allocation|address(?:es)?|management|mapped|safety|chips?|modules?|banks?|dumps?|space|regions?|pools?|cache|consumption)\b)`;
+const KEEPS_IN_MEMORY = String.raw`(?:saved|locked|committed|tucked away|filed away|added)\s+(?:(?:it|that|this|them)\s+)?(?:to|into)\s+(?:${KEEPING_PLACE}|${BARE_MEMORY})|(?:locked|set)\s+in\s+${BARE_MEMORY}`;
 
 /**
  * Her word that she kept it, or will: "Saved to your notes", "Got it saved", "I've noted that",
@@ -980,16 +987,34 @@ const KEEPING_PLACE = String.raw`(?:(?:your|my|her|our|${NAVI_NAME}'s)\s+(?:own\
  */
 const SAYS_SHE_KEPT: readonly RegExp[] = [
   new RegExp(
-    String.raw`\b(?:saved|noted|stored|logged|recorded|written|wrote|jotted|filed|put|added|tucked|placed|entered)\b[^.!?]{0,40}?\b(?:in|into|to|onto)\s+${KEEPING_PLACE}\b`,
+    String.raw`\b(?:saved|noted|stored|logged|recorded|written|wrote|jotted|filed|put|added|tucked|placed|entered|locked|committed)\b[^.!?]{0,40}?\b(?:in|into|to|onto)\s+${KEEPING_PLACE}\b`,
+    "i",
+  ),
+  // "Saved to memory.", "Got it, Captain, saved to memory.", "I've committed it to memory": she,
+  // or no one named, did the keeping.
+  new RegExp(
+    String.raw`^\W*(?:(?:got it|okay|ok|done|sure|right|alright|all right)\b[^.!?]{0,20}?(?:[,:;\u2013\u2014]|\s-)\s*)?(?:captain,?\s+)?(?:${KEEPS_IN_MEMORY})|\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just\s+|now\s+)?(?:${KEEPS_IN_MEMORY})`,
+    "i",
+  ),
+  // "Astra saves that for you": her name, in the present, for what she does now.
+  new RegExp(
+    String.raw`\b${NAVI_NAME}\s+(?:now\s+)?(?:saves|stores|logs|files|records|memori[sz]es)\s+(?:it|that|this|them|your)\b`,
+    "i",
+  ),
+  // "Astra is noting that down", "I'm marking Skyfall as your big project", "I'm noting this:
+  // your sister is Mira". Not "noting that he approved…" or "noting this is slow" (seeing it)
+  // nor "writing it for you" (a file or a draft).
+  new RegExp(
+    String.raw`\b(?:i'm|i am|${NAVI_NAME}\s+is|${NAVI_NAME}'s)\s+(?:now\s+|just\s+)?(?:(?:saving|storing|logging|recording|filing|memori[sz]ing)\s+(?:it|that|this|them|your)\b|(?:noting|jotting|writing)\s+(?:(?:it|that|this|them)\s+)?down\b|noting\s+(?:it|this|them)\s*(?:for\s+you\b|[.!,:;\u2013\u2014]|\s-|$)|marking\b[^.!?]{1,40}?\bas\s+(?:your|his|the|a|an)\b)`,
     "i",
   ),
   /\bgot\s+(?:it|that|this)\s+(?:all\s+)?(?:saved|noted|stored|logged|recorded|written down|jotted down|down)\b/i,
   new RegExp(
-    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just\s+|now\s+)?(?:memori[sz]ed|saved|noted|stored|logged|recorded|jotted|filed|tucked|written)\s+(?:it|that|this|them|your|down)\b`,
+    String.raw`\b(?:i(?:'ve| have)?|${NAVI_NAME}(?: has|'s)?)\s+(?:just\s+|now\s+)?(?:memori[sz]ed|saved|noted|stored|logged|recorded|jotted|filed|tucked(?:\s+away)?|written)\s+(?:it|that|this|them|your|down)\b`,
     "i",
   ),
   new RegExp(
-    String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:(?:remember|note|save|store|memori[sz]e)\s+(?:that|it|this|them)\b|remember\s*[.!,]|keep (?:that|it|this) in mind\b|make a note\b|(?:jot|write) (?:that|it|this) down\b)`,
+    String.raw`\b(?:i'll|i will|${NAVI_NAME}\s+will|${NAVI_NAME}'ll)\s+(?:always\s+)?(?:(?:remember|note|save|store|memori[sz]e)\s+(?:that|it|this|them)\b|remember\s*[.!,]|(?:remember|memori[sz]e|note|save|store)\s+(?!(?:to|if|when|whether|how|what|why|where|who|you|yourself)\b)[\w'"]|keep (?:that|it|this) in mind\b|make a note\b|(?:jot|write) (?:that|it|this) down\b)`,
     "i",
   ),
   /^\W*(?:captain,?\s+)?(?:saved|stored|memori[sz]ed)\s*[.!]+\s*$/i,
@@ -1014,6 +1039,27 @@ const SAYS_IT_IS_THERE: readonly RegExp[] = [
     "i",
   ),
   /^\W*(?:captain,?\s+)?remembered\s*[.!]+\s*$/i,
+  // "Remembered that, Captain."
+  /^\W*(?:captain,?\s+)?remembered\s+(?:that|it|this|them)\b/i,
+  // "Astra remembers that…": also the plain answer to "do you remember…?", so only "there".
+  new RegExp(String.raw`\b(?:i|${NAVI_NAME})\s+(?:now\s+)?remembers?\b(?!\s+to\b)`, "i"),
+  // "Astra has it saved", "Astra has that locked away", "Astra has your sister's name saved".
+  new RegExp(
+    String.raw`\b(?:i|${NAVI_NAME})(?:'ve\s+got|'s\s+got|\s+(?:now\s+)?(?:has|have)(?:\s+got)?)\s+(?:it|that|this|them|[^.!?,]{1,40}?)\s+(?:saved|noted|stored|logged|recorded|written down|jotted down|locked (?:away|in|up)|tucked away|filed away|memori[sz]ed)\b`,
+    "i",
+  ),
+  // A thing as the subject: "Your Skyfall project is now in my memory", "Skyfall's committed
+  // to memory", ", locked into memory". As true of a note read back or of another tool's work
+  // ("your file got saved"), so it decides alone only when nothing at all was done.
+  new RegExp(
+    String.raw`\b(?:is|are|'s|'re)\s+(?:now\s+|safely\s+|all\s+)?(?:(?:saved|stored|locked|kept|noted|filed|tucked away|written down)\s+)?(?:in|into)\s+${KEEPING_PLACE}\b`,
+    "i",
+  ),
+  new RegExp(String.raw`\b(?:${KEEPS_IN_MEMORY})`, "i"),
+  // "Skyfall got saved", not "got saved by a firefighter".
+  /\bgot\s+(?:saved|noted|stored|logged|recorded|jotted down|written down|memori[sz]ed)\b(?!\s+(?:by|from)\b)/i,
+  // "Skyfall is now noted as your project".
+  /\b(?:is|are|'s|'re)\s+(?:now\s+)?(?:noted|saved|logged|filed|recorded|stored)\s+as\s+(?:your|his|the|a|an)\b/i,
 ];
 const SAYS_SHE_KEPT_OTHER_LANGUAGES =
   /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住|记入)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心)里|保存好了|(?<![你您长長][^，,、。！？的我]{0,4})会记(?:住|得)/;

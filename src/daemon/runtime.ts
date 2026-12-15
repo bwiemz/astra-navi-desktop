@@ -18,7 +18,7 @@ import type { BuildWatchSupervisor } from "../core/buildWatchSupervisor.ts";
 import { ConversationArchive } from "../core/archive.ts";
 import { takeAwayMessage } from "../core/awayMessage.ts";
 import { BackgroundBrowserHands } from "../core/backgroundBrowserHands.ts";
-import { Brain, TurnTicket, type BrainDeps, type TurnModelOverride } from "../core/brain.ts";
+import { Brain, TurnTicket, type TurnModelOverride } from "../core/brain.ts";
 import { gameOnCard as cardGameOnCard, gpuUtilization } from "../core/cardWatch.ts";
 import { CloudProfileCardStore } from "../core/cloudProfileCard.ts";
 import { CommunityPublisherKeyStore, type CommunityPublisherKeyring } from "../core/communityPublisherKeys.ts";
@@ -62,7 +62,6 @@ import {
   registerContinuityAndUxSubsystem,
   type CrossDeviceDispatcher,
 } from "../core/crossDevice.ts";
-import type { PhoneRunner } from "../core/phone.ts";
 import { DataRoutingPolicy } from "../core/dataRoutingPolicy.ts";
 import { CausalDryRunner } from "../core/dryRun.ts";
 import { LocalEmbedder } from "../core/embedder.ts";
@@ -72,9 +71,8 @@ import {
   EncryptedStore,
   KeyUnavailableError,
   RECOVERY_KEY_PENDING_NOTICE,
-  type KeyringSecretBackend,
 } from "../core/encryptedStore.ts";
-import { LocalEngine, type EngineStatus } from "../core/engine.ts";
+import { LocalEngine } from "../core/engine.ts";
 import { detectEnvironment, type EnvironmentFacts } from "../core/environment.ts";
 import { EpisodicGraph } from "../core/episodic.ts";
 import { ExclusionPolicy } from "../core/exclusionPolicy.ts";
@@ -83,15 +81,12 @@ import { FastVoiceTimerManager, warmFastVoiceEarcons, type FastVoiceAudioFrame, 
 import type { DesktopApp } from "../core/apps.ts";
 import { Fleet } from "../core/fleet.ts";
 import { GameWatch } from "../core/gameWatch.ts";
-import { GuidedCoach, type CoachOverlayPayload } from "../core/guidedCoach.ts";
+import { GuidedCoach } from "../core/guidedCoach.ts";
 import { HybridPipeline } from "../core/hybridPipeline.ts";
 import type { IsolatedWorkspaceManager } from "../core/isolatedWorkspace.ts";
 import { Initiative } from "../core/initiative.ts";
 import { TacticalOfficerController } from "../core/tacticalOfficer.ts";
-import {
-  WindowsAgentPlatformController,
-  type WindowsAgentPlatformControllerDeps,
-} from "../core/windowsAgentPlatform/index.ts";
+import { WindowsAgentPlatformController } from "../core/windowsAgentPlatform/index.ts";
 import { createOffTacticalOfficerStatus, type TacticalOfficerStatus } from "../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
@@ -113,23 +108,19 @@ import type {
   PluginConnectionsView,
 } from "../shared/pluginConnections.ts";
 import { MemoryStore } from "../core/memory.ts";
-import { MemoryConnectorManager, ScreenTimelineConnector, type ConnectorKind, type ActiveWindowInfo, type ConnectorOptInState, type ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
+import { MemoryConnectorManager, ScreenTimelineConnector, type ConnectorKind, type ConnectorOptInState, type ConnectorPurgeResult } from "../core/memoryConnectors/index.ts";
 import { registerMemorySubsystem } from "../core/memoryExport.ts";
-import {
-  MemoryDreamer,
-  type DreamingReport,
-  type DreamingWindowState,
-} from "../core/memoryDreamer.ts";
-import { ApprovalDesk, type ApprovalCard } from "../core/missionApproval.ts";
+import { MemoryDreamer, type DreamingReport } from "../core/memoryDreamer.ts";
+import { ApprovalDesk } from "../core/missionApproval.ts";
 import { getDefaultMissionInbox, MissionInboxStore, setDefaultMissionInbox, type MissionInboxSource } from "../core/missionInbox.ts";
-import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type PinnedMissionView, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
+import { describeFrom, describeMission, failedStep, MissionBoard, pinnedMissionView, printedBy, stepKindOf, type AnsweredFrom, type DurableMission, type MissionRecoveryProposalInput, type MissionStep, type StepResult, type StepVerdict } from "../core/missionPlan.ts";
 import { noteStepRan, runStep, stepFingerprint } from "../core/missionRules.ts";
 import { MissionControl } from "../core/missions.ts";
 import { consentRequiredMessage, createModelCallGate, OffMachineRefusedError, type ModelCallGate } from "../core/modelCallGate.ts";
 import { ModelRouter, type TaskRoutingContext } from "../core/modelRouter.ts";
 import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import { NoticeWatch } from "../core/notices.ts";
-import { hasRoutableNetworkInterface, OfflineCoordinator, type DeferredOutboxJob, type NetworkInterfacesProvider, type OfflineState } from "../core/offlineCoordinator.ts";
+import { hasRoutableNetworkInterface, OfflineCoordinator, type DeferredOutboxJob, type OfflineState } from "../core/offlineCoordinator.ts";
 import { classifyInferenceEndpoint, offMachineConsentKey, type EffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import { orderGuard, orderReader } from "../core/orderChecks.ts";
 import { buildActionPreview, type PolicyContext } from "../core/permissions.ts";
@@ -139,19 +130,15 @@ import { OpenLoopTracker } from "../core/openLoops.ts";
 import { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
-import type { PluginSandboxPlatformSummary, WasmtimeProbeStatus } from "../shared/wasmPluginSandbox.ts";
+import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
 import { killActiveWorkflows } from "../core/wasmWorkflowRunner.ts";
 import { ToolSequenceGuard, type PluginActionTraits } from "../core/riskRules.ts";
 import { actionsFile, agendaFile, archiveFile, configFile, dataDir, deckLogFile, distilledSftFile, exportsDir, fleetDir, herPrivateDirs, historyFile, journalFile, memoryFile, missionInboxFile, missionsFile, modelsDir, ordersFile, playLogFile, remindersFile, resolveBundledRoot, routinesFile, searchCountFile, stationDir, tracesFile, trainingPairsFile, voiceTimersFile, workspaceDir } from "../core/paths.ts";
-import {
-  createPlatformAdapter,
-  type PlatformAdapter,
-  type PlatformCompanionOverlay,
-} from "../core/platform/adapter.ts";
+import { createPlatformAdapter, type PlatformAdapter } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import { type ProviderAdapter } from "../core/providers/index.ts";
 import { sealPreRestoreBackups } from "../core/profileBackup.ts";
-import { Reach, type ReachDeps } from "../core/reach.ts";
+import { Reach } from "../core/reach.ts";
 import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
@@ -159,10 +146,7 @@ import { ResearchDesk, researchReport } from "../core/research.ts";
 import { RoutineWatch } from "../core/routines.ts";
 import { StartupGuard, type BootStartStatus } from "../core/safeMode.ts";
 import { SearchBudget } from "../core/searchBudget.ts";
-import {
-  resolveDefaultEncryptedStoreOptions,
-  type LocalSecretBackendProbe,
-} from "../core/secrets.ts";
+import { resolveDefaultEncryptedStoreOptions } from "../core/secrets.ts";
 import {
   createLiveSemanticBridgeStack,
   McpSemanticBridge,
@@ -227,17 +211,10 @@ import {
 } from "../core/voice/callHushing.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../shared/nativeVoiceIpc.ts";
 import { type HeardAudioFormat } from "../core/voice/heardAudio.ts";
-import type { KokoroLikeEngine } from "../core/voice/onnxVoice.ts";
 import { readWebPage, type SearchResult } from "../core/web.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import { registerWorkspaceWorkflowSubsystem, type WorkflowRunner } from "../core/workflowRunner.ts";
-import type { SelfCheckResult } from "../core/selfCheck.ts";
-import type {
-  BrainEvent,
-  PeripheralCueSignal,
-  SharedAttentionGazeSignal,
-  StageEmbodimentConfig,
-} from "../shared/ipc.ts";
+import type { BrainEvent, StageEmbodimentConfig } from "../shared/ipc.ts";
 import {
   DaemonIpcServer,
   resolveDaemonSocketPath,
@@ -248,7 +225,7 @@ import {
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
 import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
-import { registerSelfRepairSubsystem, type SelfRepairOptions } from "./selfRepairSubsystem.ts";
+import { registerSelfRepairSubsystem } from "./selfRepairSubsystem.ts";
 import {
   createAgencyMissionHandlers,
   type AgencyMissionController,
@@ -265,9 +242,6 @@ import {
   mirrorPendingMissionRecoveryToInbox,
   openHerStoreWithAbort,
   type EvolutionSdftController,
-  type SdftOvernightCandidateEvaluator,
-  type SdftOvernightTrainerExec,
-  type SdftOvernightWindowProbe,
 } from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
@@ -281,7 +255,6 @@ import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerCh
 import {
   createWatchSupervisorHandlers,
   type WatchSupervisorHandlers,
-  type BuildWatchOverrides,
 } from "./handlers/watchSupervisorHandlers.ts";
 import {
   answerFastVoiceFirst,
@@ -318,9 +291,16 @@ import {
   type VoiceAudioController,
 } from "./handlers/voiceAudioHandlers.ts";
 
-import { daemonWorkPresence, type WorkPresenceUiBridge } from "./workPresence.ts";
+import { daemonWorkPresence } from "./workPresence.ts";
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
+import type {
+  DaemonSubsystemContext,
+  SubsystemLifecycleHooks,
+  DaemonUiBridge,
+  AstraDaemonOptions,
+} from "./runtimeTypes.ts";
+export type { DaemonSubsystemContext, SubsystemLifecycleHooks, DaemonUiBridge, AstraDaemonOptions };
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -331,211 +311,11 @@ const WATCH_EVERY_MS = 2 * 60 * 1000;
 const CONVERSATION_SAVE_WAIT_MS = 3_000;
 const SUBSYSTEM_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-export interface DaemonSubsystemContext {
-  daemon: AstraDaemon;
-  config: ConfigStore;
-  encryptedStore?: EncryptedStore;
-  store: HerStore;
-  memory: MemoryStore;
-  recall: Recall;
-  engine: LocalEngine;
-  modelRouter: ModelRouter;
-  dataRoutingPolicy: DataRoutingPolicy;
-  offlineCoordinator: OfflineCoordinator;
-  brain: Brain;
-  reach: Reach;
-  mcpHub: McpHub;
-  dataDir: string;
-  workspaceDir: string;
-}
-
-export interface SubsystemLifecycleHooks {
-  start?(ctx: DaemonSubsystemContext): Promise<void> | void;
-  stop?(ctx: DaemonSubsystemContext): Promise<void> | void;
-  health?(): Promise<{ ok: boolean; detail?: string }> | { ok: boolean; detail?: string };
-  rpcHandlers?: Record<string, (params: Record<string, unknown>, ctx: DaemonRpcContext) => Promise<unknown> | unknown>;
-}
-
 interface RegisteredSubsystem {
   name: string;
   hooks: SubsystemLifecycleHooks;
   started: boolean;
   lastError?: string;
-}
-
-export interface DaemonUiBridge extends WorkPresenceUiBridge {
-  onBrainEvent?: (event: BrainEvent) => void;
-  onEngineStatus?: (status: EngineStatus) => void;
-  onDownloadUpdate?: (state: ReturnType<LocalEngine["downloadState"]>) => void;
-  onShowNotice?: (text: string) => void;
-  onPresenceChanged?: () => void;
-  onStageReaction?: (event: string, detail?: string) => void;
-  onAskUserStep?: (card: ApprovalCard, sensitive: boolean, signal: AbortSignal) => Promise<boolean | null>;
-  onResetAsked?: (message: string) => void;
-  onError?: (source: string, error: unknown) => void;
-  onFullscreenGameStarted?: (game: string) => void;
-  onFullscreenGameEnded?: (game: string) => void;
-  onVoiceSpeak?: (text: string, fromDevice: string) => void;
-  onVoiceStopSpeaking?: () => void;
-  onVoiceMuteChanged?: (state: { mic: boolean; voice: boolean }) => void;
-  onAwayStop?: () => void;
-  onDeliverAlertFallback?: (options: { plain: string }) => void;
-  onGameEnded?: (game: string, minutes: number) => void;
-  onBrowserSearch?: (words: string, stop?: AbortSignal) => Promise<SearchResult[]>;
-  onBrowserRead?: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
-  onNeedsHuman?: (message: string) => void;
-  onRunSelfCheck?: () => Promise<SelfCheckResult>;
-  getTtsMsThisTurn?: () => number;
-  setTraceForTurn?: (trace: TurnTrace | null) => void;
-  stationUsername?: () => string | null;
-  noteResetAsked?: (device: { name: string; pairedAt: string }) => string;
-  setHandsAbilities?: (abilities: { controls: boolean; controlsProblem: string; input: boolean }) => void;
-  setPhoneLink?: (available: boolean) => void;
-  setCanAskPassword?: (available: boolean) => void;
-  rereadStationAccount?: () => Promise<void>;
-  detectFirewall?: () => Promise<void>;
-  onCoachStep?: (payload: CoachOverlayPayload | null) => void;
-  onTacticalStatusChange?: (status: TacticalOfficerStatus) => void;
-  onWindowsAgentStatusChange?: (status: WindowsAgentPlatformStatus) => void;
-  onFocusCompanyMode?: (active: boolean) => void;
-  onStageYield2D?: (req: { yield: boolean }) => void;
-  onStageSuspend?: (suspended: boolean) => void;
-  onMissionChanged?: (pinned: PinnedMissionView | null) => void;
-  onRouteChanged?: () => void;
-  onPeripheralCue?: (cue: PeripheralCueSignal) => void;
-  onSharedAttentionGaze?: (signal: SharedAttentionGazeSignal) => void;
-  onStageEmbodimentChanged?: (cfg: StageEmbodimentConfig) => void;
-  supportsPermissionPrompts?: boolean;
-  onReady?: () => Promise<void> | void;
-}
-
-export interface AstraDaemonOptions {
-  appRoot?: string;
-  appName?: string;
-  bundledRoot?: string;
-  config?: ConfigStore;
-  dataDirOverride?: string;
-  workspaceDirOverride?: string;
-  turnBudgets?: BrainDeps["turnBudgets"]; // per-turn time limits; off unless given
-  selfRepair?: SelfRepairOptions; // her self-repair host; off unless given (R5)
-  /** Where files of the moment go instead of the system's runtime folder (never the data folder). */
-  runtimeDirOverride?: string;
-  /** Optional dependency overrides for Windows Agent Platform (ODR / Agent Workspace tests). */
-  windowsAgentPlatformOverride?: Partial<
-    Pick<
-      WindowsAgentPlatformControllerDeps,
-      "platform" | "env" | "exists" | "exec" | "odrPathOverride" | "skipMsixProbe" | "hostProbe"
-    >
-  >;
-  /** The cache folder for workspaces, instead of the user's own (never the data folder). */
-  cacheDirOverride?: string;
-  /** For tests: how often her transient folders are touched and a crash's cleared (ms). */
-  transientHeartbeatMs?: number;
-  /** For tests: how long a stop waits for her conversation to be saved (ms; 3 s otherwise). */
-  conversationSaveWaitMs?: number;
-  pluginsDir?: string;
-  pluginSandboxOptions?: {
-    platform?: NodeJS.Platform;
-    probeBwrap?: () => Promise<boolean>;
-    probeWasmtime?: () => Promise<WasmtimeProbeStatus>;
-    wasmtimeBin?: string;
-    wasmFuel?: number;
-    wasmMemoryMb?: number;
-    trustedPublicKeysPem?: readonly string[];
-    /** Name resolution for a plugin's destinations and connection tests (tests replace it). */
-    resolveHost?: (host: string) => Promise<string[]>;
-  };
-  socketPath?: string;
-  tokenFile?: string;
-  principal?: string;
-  encryptedStore?: EncryptedStore;
-  keyring?: KeyringSecretBackend;
-  secretBackend?: LocalSecretBackendProbe;
-  encryptionPassphrase?: string;
-  startIpcServer?: boolean;
-  /**
-   * When true, booting a headless daemon whose data store is locked (`KeyUnavailableError`) binds
-   * the local `DaemonIpcServer` + `authUnlockController` so Electron/CLI clients can unlock it
-   * live via `auth.unlockStatus` / `auth.unlockWithPassphrase` without restarting the daemon.
-   */
-  serveIpcWhileLocked?: boolean;
-  skipBackgroundTimers?: boolean;
-  /**
-   * For tests: keeps the station for other devices on this machine (no mDNS announcement, a
-   * certificate for the given addresses only) and makes its password hash quick.
-   */
-  stationOptions?: ReachDeps["stationOptions"];
-  /** For tests: replaces `kdeconnect-cli` in phone camera handoff without reaching real hardware. */
-  phoneRunner?: PhoneRunner;
-  companionOverlay?: PlatformCompanionOverlay;
-  fetchImpl?: typeof fetch;
-  offlineProbe?: () => Promise<boolean>;
-  networkInterfaces?: NetworkInterfacesProvider;
-  dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
-  sdftOvernightProbe?: () => Promise<SdftOvernightWindowProbe>;
-  sdftTrainerExec?: SdftOvernightTrainerExec;
-  sdftCandidateEvaluator?: SdftOvernightCandidateEvaluator;
-  /** Replaces the desktop's window list for the screen timeline observer (tests). */
-  activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
-  /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
-  weatherAllowedPlaces?: readonly string[] | (() => readonly string[]);
-  /**
-   * Opt-in loopback IDE bridge listener (`O-1a`). Strictly `false` by default so cold headless
-   * `AstraDaemon` boot binds zero TCP listening sockets (F08/F13 zero-footprint guarantee).
-   * The Electron desktop shell (`src/main/index.ts`) enables this for interactive IDE sessions.
-   */
-  enableIdeBridge?: boolean;
-  noticeWatchConfig?: {
-    startManually?: boolean;
-  };
-  agendaConfig?: {
-    sources: () => ConfigStore["value"]["agenda"]["calendars"];
-    minutes: () => number;
-    startManually?: boolean;
-  };
-  initiativeOverrides?: {
-    inGame: () => string | null;
-    brainAwake: () => boolean;
-  };
-  brainOverrides?: {
-    notices?: () => NoticeWatch | null;
-    shipAgenda?: () => { agenda: Agenda | undefined };
-    onServicesReady?: (refs: {
-      agenda: Agenda | null;
-      agendaWatch: AgendaWatch | null;
-      gameWatch: GameWatch | null;
-      initiative: Initiative | null;
-      noticeWatch: NoticeWatch | null;
-    }) => void;
-  };
-  briefingDayEnd?: (now: Date) => number;
-  formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
-  /** Replaces parts of her voice (tests). */
-  voiceOverrides?: {
-    /** Stands in for loading the Kokoro model: no model file is read, nothing is fetched. */
-    loadEngine?: (cacheDir: string) => Promise<KokoroLikeEngine>;
-    /** The user's yes to fetching the voice model, in place of the daemon's own answer. */
-    mayDownload?: () => boolean;
-    /** How long without a request before the voice model is freed. */
-    idleRestMs?: number;
-  };
-  /** Replaces parts of the build watch (tests): its timings and where UnrealBuildTool logs. */
-  buildWatchOverrides?: BuildWatchOverrides;
-  /** Replaces parts of her hearing (tests). */
-  hearingOverrides?: {
-    /** Stands in for the Whisper model: no model file is read, nothing is fetched. */
-    transcriber?: HearingTranscriber;
-  };
-  /**
-   * How starting waits for her.db while another program of hers holds it (the background
-   * service bringing it up to date, say). Unset, the thread itself waits, up to two minutes, as
-   * the `astra` command and the service do. With `yielding` (the app: `APP_HER_STORE_OPEN`), no
-   * try holds the thread for more than half a second, she says she is waiting
-   * (`uiBridge.onShowNotice`), and stopping her gives the wait up. `waitMs` replaces the two
-   * minutes (tests).
-   */
-  herStoreOpen?: { yielding?: boolean; waitMs?: number };
-  uiBridge?: DaemonUiBridge;
 }
 
 /**

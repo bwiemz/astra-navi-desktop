@@ -207,28 +207,25 @@ interface InternalPendingUiInput {
   execute: (signal: AbortSignal) => Promise<unknown> | unknown;
 }
 
-const CANCEL_TASK_RE =
-  /\b(?:stop\s+everything|cancel\s+everything|abort\s+everything|kill\s+everything|cancel\s+all\s+(?:tasks|jobs|work)|stop\s+all\s+(?:tasks|jobs|work)|cancel\s+(?:the\s+)?(?:task|job)|abort\s+(?:the\s+)?(?:task|job))\b/i;
+const CANCEL_TASK_CORE_RE =
+  /^(?:stop\s+everything|cancel\s+everything|abort\s+everything|kill\s+everything|cancel\s+all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work)|stop\s+all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work)|abort\s+all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:tasks|jobs|work)|cancel\s+(?:the\s+|this\s+|current\s+|running\s+|active\s+)?(?:task|job)|abort\s+(?:the\s+|this\s+|current\s+|running\s+|active\s+)?(?:task|job))(?=$|[\s,;:.!\-—–])/i;
 
 // A takeover holds her hands back, so a sentence that only mentions his mouse ("move my mouse to
 // …") or a plain "I've got it" is not one.
-const POINTER_TAKEOVER_RE =
-  /\b(?:leave\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer|keyboard)\s+alone|hands\s+off\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)\s+take\s+over(?:\s+(?:the\s+)?(?:mouse|keyboard|pointer|cursor|controls?|now|from\s+here))?|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|do\s+not\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|stop\s+(?:clicking|typing|moving\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer)|using\s+(?:my\s+|the\s+)?(?:mouse|keyboard))|give\s+me\s+(?:back\s+)?(?:my\s+|the\s+)?(?:mouse|cursor|pointer|controls?)|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|cursor|pointer|controls?)|pointer\s+takeover)\b/i;
+const POINTER_TAKEOVER_CORE_RE =
+  /^(?:leave\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer|keyboard)\s+alone|hands\s+off\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over(?:\s+(?:the\s+)?(?:mouse|keyboard|pointer|cursor|controls?|now|from\s+here))?|i(?:'ll|’ll|\s+will)\s+take\s+over(?:\s+(?:the\s+)?(?:mouse|keyboard|pointer|cursor|controls?|now|from\s+here))?|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|do\s+not\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|stop\s+(?:clicking|typing|moving\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer)|using\s+(?:my\s+|the\s+)?(?:mouse|keyboard))|give\s+me\s+(?:back\s+)?(?:my\s+|the\s+)?(?:mouse|cursor|pointer|controls?)|i(?:'ve|’ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|cursor|pointer|controls?)|pointer\s+takeover)(?=$|[\s,;:.!\-—–])/i;
 
-const SILENCE_VOICE_RE =
-  /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|quit\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet|work\s+quietly|keep\s+(?:working|going|watching)\s+quietly)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
+const SILENCE_VOICE_CORE_RE =
+  /^(?:be\s+quiet|shh+|hush|quiet\s+please|quiet\s+down|shut\s+up|stay\s+quiet|work\s+quietly|mute\s+voice|silence\s+voice|keep\s+(?:working|going|watching|monitoring)\s+quietly|(?:stop|quit)\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate)(?:\s+(?:out\s+loud|aloud))?|quiet|silence)(?=$|[\s,;:.!\-—–])/i;
 
-const DONT_SPEAK_SILENCE_RE =
-  /\b(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate)(?:\s+(?:out\s+loud|aloud))?\b/i;
+const SILENCE_HINT_RE =
+  /\b(?:be\s+quiet|shh+|hush|quiet\s+down|stay\s+quiet|work\s+quietly|quietly|(?:stop|quit)\s+(?:talking|speaking|reading|narrating)|(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate))\b/i;
 
 const KEEP_WATCHING_RE =
   /\b(?:keep\s+watching|watch\s+quietly|keep\s+monitoring|while\s+i\s+play|keep\s+tracking|keep\s+working|keep\s+going)\b/i;
 
-const NEGATION_BEFORE_VERB_RE =
-  /(?:^|[\s,;:.!?])(?:please\s+)?(?:don['’]?t|do\s+not|never|not\s+to|no\s+need\s+to|shouldn['’]?t|should\s+not|won['’]?t|will\s+not)\s+(?:please\s+)?$/i;
-
 const INTERROGATIVE_LEADIN_RE =
-  /^(?:(?:hey|ok|okay|um|uh|so|well|wait|actually|by\s+the\s+way|quick\s+question|just\s+wondering|i(?:'m|\s+am)\s+wondering|tell\s+me)[,\s]+)*(?:would|what(?:['’]?s|s)?|why(?:['’]?s|s)?|how(?:['’]?s|s)?|when(?:['’]?s|s)?|where(?:['’]?s|s)?|who(?:['’]?s|s)?|whose|which|should|could|can|is|isn['’]?t|are|aren['’]?t|do(?!\s+not\b)|does|doesn['’]?t|did|didn['’]?t|will|won['’]?t|was|were|has|have|had)\b/i;
+  /^(?:(?:hey|ok|okay|um|uh|so|well|wait|actually|by\s+the\s+way|quick\s+question|just\s+wondering|i(?:'m|’m|\s+am)\s+wondering|tell\s+me)[,\s]+)*(?:would|what(?:['’]?s|s)?|why(?:['’]?s|s)?|how(?:['’]?s|s)?|when(?:['’]?s|s)?|where(?:['’]?s|s)?|who(?:['’]?s|s)?|whose|which|should|could|can|is|isn['’]?t|are|aren['’]?t|do(?!\s+not\b)|does|doesn['’]?t|did|didn['’]?t|will|won['’]?t|was|were|has|have|had)\b/i;
 
 const HYPOTHETICAL_OR_META_RE =
   /^\s*(?:what\s+if\b|if\b|when\s+i\s+(?:say|tell|ask|speak|type|use|press|click)\b|suppose\b|assuming\b|imagine\b|pretend\b|say\s+i\b|let['’]?s\s+say\b|in\s+case\b)|\b(?:if\s+(?:i|we|you|someone|somebody|a\s+user)\s+(?:say|said|tell|told|ask|asked|type|typed|speak|spoke|utter|use|call|hit|press|trigger|run|switch|change|stop|cancel)|when\s+(?:i|we|you|someone|somebody)\s+(?:say|said|tell|told|type|speak|use|trigger)|what\s+happens\s+(?:if|when)|suppose\s+(?:i|we|you)|imagine\s+(?:i|we|you)|let['’]?s\s+say\s+(?:i|we)|for\s+example|e\.g\.|such\s+as|testing\s+the\s+(?:phrase|command)|the\s+(?:phrase|command|words?)\s+|(?:i|you|he|she|they)\s+said|told\s+(?:me|you|her|him|us|them)\s+to|asked\s+(?:me|you|her|him|us|them)\s+to|explain(?:ing)?\s+(?:what|how)|describe\s+(?:what|how)|wonder(?:ing)?\s+(?:if|whether|what)|asking\s+(?:if|whether|what)|curious\s+(?:if|whether|what))\b/i;
@@ -236,17 +233,87 @@ const HYPOTHETICAL_OR_META_RE =
 const DIAGNOSTIC_OR_DESCRIPTIVE_RE =
   /\b(?:(?:mouse|cursor|pointer|trackpad|keyboard)\s+(?:is|was|feels?|seems?|keeps?|started|got|became|has\s+been)\s+(?:lagging|laggy|slow|sluggish|broken|stuck|frozen|jumping|drifting|glitching|stuttering|skipping|unresponsive|dead|disconnected|acting\s+up|not\s+working|weird)|switching\s+branches|(?:would|could|might|may|will|can|should|does|did|going\s+to|gonna)\s+(?:accidentally\s+|also\s+|still\s+|probably\s+|possibly\s+)?(?:cancel|abort|stop|kill))\b/i;
 
-const META_OR_MODAL_BEFORE_CMD_RE =
-  /(?:^|[\s,;:.!?])(?:say|saying|said|mean|means|meant|quote|quoting|quoted|mention|mentioning|mentioned|type|typing|typed|write|writing|wrote|hear|hearing|heard|about|regarding|like|called|named|phrase|command|trigger|triggers|triggering|might|may|could|would|will|can|should|going\s+to|gonna|supposed\s+to|trying\s+to|try\s+to|wants?\s+to|wanted\s+to|need(?:s|ed)?\s+to|have\s+to|had\s+to|used\s+to|able\s+to|about\s+to|likely\s+to|whether\s+to|how\s+to|when\s+to|accidentally|almost|nearly|probably|possibly|maybe|apparently|seems?\s+to)\s+(?:the\s+(?:phrase|command|words?)\s+)?(?:to\s+)?$/i;
+/**
+ * Conditional, deferred, temporal, or hypothetical modifiers that disqualify an utterance from
+ * executing as an immediate voice control directive.
+ */
+const CONDITIONAL_OR_DEFERRED_RE =
+  /\b(?:only\s+if|even\s+if|if|unless|in\s+case|provided\s+(?:that\b)?|assuming\s+(?:that\b)?|should\s+(?:it|this|that|the)\b|otherwise|after|once|when|whenever|as\s+soon\s+as|until|till|before|next\s+time|later|afterwards?|eventually|someday|tomorrow|tonight|in\s+(?:a\s+few|\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|sixty)\s+(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|when\s+(?:this|that|it|the\s+\w+)\s+(?:finishes?|ends?|completes?|fails?|crashes?|hangs?|stops?)|after\s+(?:this|that|the)\s+\w+)\b/i;
 
-const IMPERATIVE_CANCEL_PREFIX_RE =
-  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|actually|wait|hold\s+on|no|nope|alright|all\s+right|just|now|right\s+now|immediately|seriously|listen|sorry|uh|um|and|then|go\s+ahead\s+and)[\s,;:\-—–]+)*$/i;
+/**
+ * UI-element nouns and descriptive/copula state predicates that turn an apparent command prefix
+ * into a statement ABOUT a UI element or feature (e.g. `"Cancel the job button is greyed out"`).
+ */
+const UI_OR_DESCRIPTIVE_CONTINUATION_RE =
+  /\b(?:buttons?|options?|icons?|labels?|tabs?|menus?|keys?|hotkeys?|shortcuts?|commands?|links?|features?|modes?|settings?|switch(?:es)?|toggles?|checkbox(?:es)?|dialogs?|modals?|prompts?|banners?|badges?|toasts?|widgets?|tooltips?|items?|entries|is|was|were|are|looks|seems|appears|feels|keeps|says|reads|shows|means|doesn['’]?t|does\s+not|won['’]?t|will\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not|wasn['’]?t|was\s+not|can['’]?t|cannot|couldn['’]?t|wouldn['’]?t|shouldn['’]?t|has|had|have|greyed\s+out|grayed\s+out|disabled|enabled|missing|broken|stuck|hidden|clickable|unclickable|visible|invisible)\b/i;
 
-const CONDITIONAL_AFTER_CANCEL_RE = /^\s*(?:,?\s*)?(?:if|unless|whenever)\b/i;
+const QUOTED_SPAN_PATTERNS: readonly RegExp[] = [
+  /"[^"]*"/g,
+  /“[^”]*”/g,
+  /`[^`]*`/g,
+  /(?:^|[\s([{:,\-—–])‘(?:[^’]|(?<=\w)’(?=\w))+’(?=$|[\s)\]}:;,.!?—–])/g,
+  /(?:^|[\s([{:,\-—–])'(?:[^']|(?<=\w)'(?=\w))+'(?=$|[\s)\]}:;,.!?—–])/g,
+];
 
-function isNegatedAt(text: string, matchIndex: number): boolean {
-  const prefix = text.slice(0, Math.max(0, matchIndex));
-  return NEGATION_BEFORE_VERB_RE.test(prefix);
+function hasQuotedSpan(text: string): boolean {
+  for (const re of QUOTED_SPAN_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+const BUILTIN_CONTROL_OPENERS: readonly RegExp[] = [
+  /^(?:hey|hi|hello|yo|ok|okay)\s+(?:astra(?:\s+navi)?|ai-?chan)(?=$|[\s,;:\-—–!])/i,
+  /^(?:astra(?:\s+navi)?|ai-?chan)(?=$|[\s,;:\-—–!])/i,
+  /^(?:go\s+ahead\s+and|all\s+right|hold\s+on|right\s+now|excuse\s+me)(?=$|[\s,;:\-—–!])/i,
+  /^(?:please|actually|okay|ok|hey|alright|wait|just|now|immediately|seriously|listen|sorry|uh|um)(?=$|[\s,;:\-—–!])/i,
+  /^(?:no|nope)(?=[,;:\-—–!])/i,
+];
+
+const CANCEL_SAFE_TAIL_TOKENS: readonly RegExp[] = [
+  /^(?:right\s+now|at\s+once|for\s+now|thank\s+you|astra\s+navi)(?=$|[\s,;:.!\-—–])/i,
+  /^(?:now|immediately|please|thanks|astra|ai-?chan)(?=$|[\s,;:.!\-—–])/i,
+];
+
+const SHARED_COMPANION_TAIL_TOKENS: readonly RegExp[] = [
+  /^(?:just\s+)?keep\s+(?:watching|monitoring|tracking|working|going|listening)(?:\s+(?:quietly|silently|in\s+the\s+background))?(?=$|[\s,;:.!\-—–])/i,
+  /^(?:watch\s+quietly|work\s+quietly|stay\s+quiet|be\s+quiet|quiet\s+please)(?=$|[\s,;:.!\-—–])/i,
+  /^(?:stop|quit)\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?(?=$|[\s,;:.!\-—–])/i,
+  /^(?:don['’]?t|do\s+not|no\s+need\s+to)\s+(?:talk|speak|read|narrate)(?:\s+(?:out\s+loud|aloud))?(?=$|[\s,;:.!\-—–])/i,
+  /^while\s+i(?:\s+(?:play|work|type|read|think|listen|game|drive|finish|handle\s+(?:this|it)|do\s+this|take\s+over)|(?:'m|’m|\s+am)\s+(?:on\s+a\s+call|in\s+a\s+meeting|playing|working|typing))(?=$|[\s,;:.!\-—–])/i,
+  /^(?:from\s+here|right\s+now|for\s+now|thank\s+you|astra\s+navi)(?=$|[\s,;:.!\-—–])/i,
+  /^(?:quietly|now|immediately|please|thanks|astra|ai-?chan)(?=$|[\s,;:.!\-—–])/i,
+];
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+}
+
+function buildCustomWakeOpenerPatterns(wakeNames?: readonly string[]): readonly RegExp[] {
+  if (!wakeNames || wakeNames.length === 0) return [];
+  const patterns: RegExp[] = [];
+  for (const raw of wakeNames) {
+    const trimmed = raw.trim();
+    if (trimmed.length < 2) continue;
+    const escaped = escapeRegexLiteral(trimmed);
+    patterns.push(
+      new RegExp(`^(?:(?:hey|hi|hello|yo|ok|okay)\\s+)?${escaped}(?=$|[\\s,;:\\-—–!])`, "i"),
+    );
+  }
+  return patterns;
+}
+
+function buildCustomWakeTailPatterns(wakeNames?: readonly string[]): readonly RegExp[] {
+  if (!wakeNames || wakeNames.length === 0) return [];
+  const patterns: RegExp[] = [];
+  for (const raw of wakeNames) {
+    const trimmed = raw.trim();
+    if (trimmed.length < 2) continue;
+    const escaped = escapeRegexLiteral(trimmed);
+    patterns.push(new RegExp(`^${escaped}(?=$|[\\s,;:.!\\-—–])`, "i"));
+  }
+  return patterns;
 }
 
 function isInterrogativeUtterance(text: string): boolean {
@@ -255,14 +322,7 @@ function isInterrogativeUtterance(text: string): boolean {
 }
 
 function isInsideQuotedSpan(text: string, start: number, end: number): boolean {
-  const quotePatterns: readonly RegExp[] = [
-    /"[^"]*"/g,
-    /“[^”]*”/g,
-    /`[^`]*`/g,
-    /‘[^’]*’/g,
-    /(?:^|[\s([{:,\-—–])'(?:[^']|(?<=\w)'(?=\w))+'(?=$|[\s)\]}:;,.!?—–])/g,
-  ];
-  for (const re of quotePatterns) {
+  for (const re of QUOTED_SPAN_PATTERNS) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
@@ -276,25 +336,88 @@ function isInsideQuotedSpan(text: string, start: number, end: number): boolean {
   return false;
 }
 
-function hasMetaOrModalBefore(text: string, matchIndex: number): boolean {
-  const prefix = text.slice(0, Math.max(0, matchIndex));
-  return META_OR_MODAL_BEFORE_CMD_RE.test(prefix);
+/**
+ * Strips leading polite/conversational openers (`"please"`, `"hey astra"`, `"astra,"`,
+ * `"actually,"`, `"okay,"`, etc.) strictly from the start of the utterance in linear O(n) time.
+ * Never strips negations (`"don't"`, `"never"`), articles (`"the"`), or conditional clauses.
+ */
+function stripControlOpeners(text: string, extraOpeners: readonly RegExp[] = []): string {
+  let remaining = text.trimStart();
+  const openers =
+    extraOpeners.length > 0 ? [...extraOpeners, ...BUILTIN_CONTROL_OPENERS] : BUILTIN_CONTROL_OPENERS;
+  // Cap iterations to guard against zero-width matches; every match consumes >= 1 char.
+  for (let steps = 0; steps < 12 && remaining.length > 0; steps += 1) {
+    let matched = false;
+    for (const re of openers) {
+      const m = re.exec(remaining);
+      if (!m || m[0].length === 0) continue;
+      const after = remaining.slice(m[0].length);
+      // An opener must be followed by separator punctuation/whitespace before the core command.
+      const sep = /^[\s,;:\-—–!]+/.exec(after);
+      if (!sep || sep[0].length === 0) continue;
+      remaining = after.slice(sep[0].length);
+      matched = true;
+      break;
+    }
+    if (!matched) break;
+  }
+  return remaining;
 }
 
-function isDirectImperativeCancel(text: string, match: RegExpExecArray): boolean {
-  const start = match.index;
-  const end = start + match[0].length;
-  const before = text.slice(0, start);
-  const clauseStart = Math.max(
-    before.lastIndexOf("."),
-    before.lastIndexOf("!"),
-    before.lastIndexOf(";"),
+/**
+ * Consumes the ENTIRE trailing substring after a core control phrase using ONLY explicitly
+ * allowed immediate/polite/companion tail tokens in linear O(n) time.
+ * Any unconsumed condition, deferral, temporal modifier, UI noun, or description fails closed (`false`).
+ */
+function consumeSafeTail(
+  tail: string,
+  allowedTokens: readonly RegExp[],
+  options: { allowConjunctions: boolean },
+): boolean {
+  // Reject any conditional/deferred/temporal modifier or UI/descriptive continuation in the tail.
+  if (CONDITIONAL_OR_DEFERRED_RE.test(tail) || UI_OR_DESCRIPTIVE_CONTINUATION_RE.test(tail)) {
+    return false;
+  }
+  // Strip ONLY terminal sentence punctuation (`.` / `!`, never `?`) in linear O(n) time.
+  let remaining = tail.trim();
+  while (remaining.endsWith(".") || remaining.endsWith("!")) {
+    remaining = remaining.slice(0, -1);
+  }
+  remaining = remaining.trim();
+  for (let steps = 0; steps < 16 && remaining.length > 0; steps += 1) {
+    // Strip leading delimiter between the core phrase (or previous tail token) and the next token.
+    remaining = remaining.replace(/^[,;:\-—–!\s]+/, "");
+    if (remaining.length === 0) return true;
+    if (options.allowConjunctions) {
+      remaining = remaining.replace(/^(?:and|but)\s+/i, "");
+    }
+    let matched = false;
+    for (const re of allowedTokens) {
+      const m = re.exec(remaining);
+      if (!m || m[0].length === 0) continue;
+      remaining = remaining.slice(m[0].length).trimStart();
+      matched = true;
+      break;
+    }
+    if (!matched) return false;
+  }
+  return remaining.length === 0;
+}
+
+/**
+ * True when an utterance contains any conditional, deferred, temporal, hypothetical, interrogative,
+ * or quoted-meta framing that disqualifies it from immediate destructive control execution.
+ */
+export function hasDisqualifyingControlModifier(utterance: string): boolean {
+  const clean = sanitizeText(utterance, 320);
+  if (!clean) return false;
+  return (
+    isInterrogativeUtterance(clean) ||
+    HYPOTHETICAL_OR_META_RE.test(clean) ||
+    DIAGNOSTIC_OR_DESCRIPTIVE_RE.test(clean) ||
+    CONDITIONAL_OR_DEFERRED_RE.test(clean) ||
+    hasQuotedSpan(clean)
   );
-  const clausePrefix = (clauseStart >= 0 ? before.slice(clauseStart + 1) : before).trimStart();
-  if (!IMPERATIVE_CANCEL_PREFIX_RE.test(clausePrefix)) return false;
-  const after = text.slice(end);
-  if (CONDITIONAL_AFTER_CANCEL_RE.test(after)) return false;
-  return true;
 }
 
 function sanitizeText(value: string | undefined, maxChars = 180): string {
@@ -306,98 +429,114 @@ function sanitizeText(value: string | undefined, maxChars = 180): string {
  * Classifies a spoken/text control directive strictly into one of the 3 separated control planes:
  * `silence_voice`, `pointer_takeover`, or `cancel_task` (or `null` for ordinary conversation).
  *
- * Precedence and safety invariants prevent destructive over-cancellation and accidental triggers:
+ * Whole-utterance validation & fail-closed safety invariants:
+ * - Validates the ENTIRE utterance (after stripping polite/address openers like `please`,
+ *   `hey astra`, `astra,`, `actually,`, `okay,`) rather than substring-matching a command prefix.
  * - Questions / interrogatives (`"Would switching branches cancel the job?"`, `"What happens if I
  *   say stop everything?"`, `"Why is my mouse lagging?"`), hypothetical/meta framing (`"if I say"`,
- *   `"when I say"`, `"suppose I say"`, quoted phrases `"..."`/`'...'`), and diagnostic/descriptive
- *   statements (`"my mouse is lagging"`, `"switching branches"`) ALWAYS return `null`.
+ *   `"when I say"`, `"suppose I say"`, quoted phrases `"..."`/`'...'`), diagnostic statements
+ *   (`"my mouse is lagging"`, `"switching branches"`), conditional/deferred/temporal modifiers
+ *   (`"Cancel the job if it fails"`, `"Cancel the job only if it fails"`, `"Stop everything after
+ *   this build finishes"`, `"in 5 minutes"`, `"once this completes"`, `"unless"`, `"until"`), and
+ *   UI-element/descriptive noun-phrase continuations (`"Cancel the job button is greyed out"`,
+ *   `"Stop everything hotkey doesn't work"`) ALWAYS return `null`.
  * - Negated directives (`"Don't stop everything"`, `"do not stop"`, `"never cancel"`,
  *   `"please don't stop everything"`) -> `null` (NEVER `cancel_task`!).
+ * - Once the core imperative phrase + optional safe companion tail (`and keep watching quietly`,
+ *   `for now`, `right now`, `please`, `thanks`) is consumed, ANY unconsumed trailing text fails
+ *   closed to `null`.
  * - `"Actually, leave my mouse alone and keep watching quietly while I play."` -> `pointer_takeover`
  *   (with `preservePassiveWatch: true`, `alsoSilenceVoice: true`), NEVER `cancel_task`!
  * - `"be quiet"` / `"shh"` / `"Stop reading, keep working"` / `"Stop talking and keep going"` ->
  *   `silence_voice`, NEVER `cancel_task`!
- * - `"stop everything"` / `"cancel the job"` / `"cancel all tasks"` (direct non-interrogative,
- *   non-hypothetical, non-quoted imperatives) -> `cancel_task`.
+ * - `"stop everything"` / `"cancel the job"` / `"cancel all tasks"` (direct whole-utterance
+ *   imperatives) -> `cancel_task`.
  */
-export function classifyControlCommand(utterance: string): ClassifiedControlCommand | null {
+export function classifyControlCommand(
+  utterance: string,
+  options?: { wakeNames?: readonly string[] },
+): ClassifiedControlCommand | null {
   const clean = sanitizeText(utterance, 320);
   if (!clean) return null;
 
-  // Reject questions/interrogatives, hypothetical/meta mentions, and diagnostic statements
-  // before evaluating any destructive or pointer-takeover control plane.
+  // Whole-utterance pre-check: reject questions/interrogatives, hypothetical/meta mentions,
+  // diagnostic statements, and conditional/deferred/temporal modifiers before matching any plane.
   if (
     isInterrogativeUtterance(clean) ||
     HYPOTHETICAL_OR_META_RE.test(clean) ||
-    DIAGNOSTIC_OR_DESCRIPTIVE_RE.test(clean)
+    DIAGNOSTIC_OR_DESCRIPTIVE_RE.test(clean) ||
+    CONDITIONAL_OR_DEFERRED_RE.test(clean)
   ) {
     return null;
   }
 
-  const cancelMatch = CANCEL_TASK_RE.exec(clean);
+  const customOpeners = buildCustomWakeOpenerPatterns(options?.wakeNames);
+  const customTails = buildCustomWakeTailPatterns(options?.wakeNames);
+  const stripped = stripControlOpeners(clean, customOpeners);
+  if (!stripped) return null;
+
+  const strippedOffset = clean.length - stripped.length;
+  const cancelTailTokens =
+    customTails.length > 0 ? [...CANCEL_SAFE_TAIL_TOKENS, ...customTails] : CANCEL_SAFE_TAIL_TOKENS;
+  const companionTailTokens =
+    customTails.length > 0
+      ? [...SHARED_COMPANION_TAIL_TOKENS, ...customTails]
+      : SHARED_COMPANION_TAIL_TOKENS;
+
+  // 1. Destructive `cancel_task`: strict whole-utterance match (opener + core + safe immediate/polite tail).
+  const cancelMatch = CANCEL_TASK_CORE_RE.exec(stripped);
   if (
     cancelMatch &&
-    !isNegatedAt(clean, cancelMatch.index) &&
-    !hasMetaOrModalBefore(clean, cancelMatch.index) &&
-    !isInsideQuotedSpan(clean, cancelMatch.index, cancelMatch.index + cancelMatch[0].length) &&
-    isDirectImperativeCancel(clean, cancelMatch)
+    !isInsideQuotedSpan(clean, strippedOffset, strippedOffset + cancelMatch[0].length)
   ) {
-    return {
-      kind: "cancel_task",
-      preservePassiveWatch: false,
-      alsoSilenceVoice: true,
-      matchedPhrase: cancelMatch[0],
-    };
+    const tail = stripped.slice(cancelMatch[0].length);
+    if (consumeSafeTail(tail, cancelTailTokens, { allowConjunctions: false })) {
+      return {
+        kind: "cancel_task",
+        preservePassiveWatch: false,
+        alsoSilenceVoice: true,
+        matchedPhrase: cancelMatch[0],
+      };
+    }
+    return null;
   }
 
-  const takeoverMatch = POINTER_TAKEOVER_RE.exec(clean);
+  // 2. `pointer_takeover`: strict whole-utterance match (opener + core + optional safe companion tail).
+  const takeoverMatch = POINTER_TAKEOVER_CORE_RE.exec(stripped);
   if (
     takeoverMatch &&
-    !isNegatedAt(clean, takeoverMatch.index) &&
-    !hasMetaOrModalBefore(clean, takeoverMatch.index) &&
-    !isInsideQuotedSpan(clean, takeoverMatch.index, takeoverMatch.index + takeoverMatch[0].length)
+    !isInsideQuotedSpan(clean, strippedOffset, strippedOffset + takeoverMatch[0].length)
   ) {
-    const keepWatching = KEEP_WATCHING_RE.test(clean);
-    const silenceHit = SILENCE_VOICE_RE.exec(clean);
-    const quietHint =
-      (silenceHit !== null && !isNegatedAt(clean, silenceHit.index)) ||
-      DONT_SPEAK_SILENCE_RE.test(clean) ||
-      /\bquietly\b/i.test(clean);
-    return {
-      kind: "pointer_takeover",
-      preservePassiveWatch: keepWatching || true,
-      alsoSilenceVoice: quietHint,
-      matchedPhrase: takeoverMatch[0],
-    };
+    const tail = stripped.slice(takeoverMatch[0].length);
+    if (consumeSafeTail(tail, companionTailTokens, { allowConjunctions: true })) {
+      const keepWatching = KEEP_WATCHING_RE.test(stripped);
+      const quietHint = SILENCE_HINT_RE.test(tail);
+      return {
+        kind: "pointer_takeover",
+        preservePassiveWatch: keepWatching || true,
+        alsoSilenceVoice: quietHint,
+        matchedPhrase: takeoverMatch[0],
+      };
+    }
+    return null;
   }
 
-  const silenceMatch = SILENCE_VOICE_RE.exec(clean);
+  // 3. `silence_voice`: strict whole-utterance match (opener + core + optional safe companion tail).
+  const silenceMatch = SILENCE_VOICE_CORE_RE.exec(stripped);
   if (
     silenceMatch &&
-    !isNegatedAt(clean, silenceMatch.index) &&
-    !hasMetaOrModalBefore(clean, silenceMatch.index) &&
-    !isInsideQuotedSpan(clean, silenceMatch.index, silenceMatch.index + silenceMatch[0].length)
+    !isInsideQuotedSpan(clean, strippedOffset, strippedOffset + silenceMatch[0].length)
   ) {
-    return {
-      kind: "silence_voice",
-      preservePassiveWatch: true,
-      alsoSilenceVoice: true,
-      matchedPhrase: silenceMatch[0],
-    };
-  }
-
-  const dontSpeakMatch = DONT_SPEAK_SILENCE_RE.exec(clean);
-  if (
-    dontSpeakMatch &&
-    !hasMetaOrModalBefore(clean, dontSpeakMatch.index) &&
-    !isInsideQuotedSpan(clean, dontSpeakMatch.index, dontSpeakMatch.index + dontSpeakMatch[0].length)
-  ) {
-    return {
-      kind: "silence_voice",
-      preservePassiveWatch: true,
-      alsoSilenceVoice: true,
-      matchedPhrase: dontSpeakMatch[0],
-    };
+    const tail = stripped.slice(silenceMatch[0].length);
+    if (consumeSafeTail(tail, companionTailTokens, { allowConjunctions: true })) {
+      return {
+        kind: "silence_voice",
+        preservePassiveWatch: true,
+        alsoSilenceVoice: true,
+        matchedPhrase: silenceMatch[0],
+      };
+    }
+    return null;
   }
 
   return null;

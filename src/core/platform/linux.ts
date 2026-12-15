@@ -778,9 +778,89 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     throw new Error(`Linux screen capture failed; tried: ${attempted.join(", ") || "none"}.`);
   }
 
+  /**
+   * Strictly window-bounded Linux capture that NEVER invokes fullscreen capture (`-f`,
+   * `-window root`, bare `grim`, or full-desktop portal frames). Used when observation is
+   * restricted to a permitted application window so out-of-window pixels are never requested.
+   */
+  private async captureWindowRegionTo(window: WindowDetail, outPath: string): Promise<void> {
+    const x = Math.round(window.x);
+    const y = Math.round(window.y);
+    const width = Math.round(window.width);
+    const height = Math.round(window.height);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      throw new Error("Linux window-scoped capture refused: invalid window bounds.");
+    }
+
+    const isWayland =
+      (this.env["XDG_SESSION_TYPE"] ?? "").toLowerCase() === "wayland" ||
+      Boolean(this.env["WAYLAND_DISPLAY"]) ||
+      Boolean(this.env["HYPRLAND_INSTANCE_SIGNATURE"]) ||
+      Boolean(this.env["SWAYSOCK"]);
+    const display = this.env["DISPLAY"] ?? "";
+    const winId = window.id?.trim() ?? "";
+    const isX11WindowId = /^0x[0-9a-fA-F]+$/i.test(winId);
+    const attempted: string[] = [];
+
+    const tryCmd = async (program: string, args: readonly string[]): Promise<boolean> => {
+      attempted.push(program);
+      try {
+        await this.runner(program, args, 10_000);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (isWayland) {
+      if (await tryCmd("grim", ["-g", `${x},${y} ${width}x${height}`, outPath])) return;
+      if (await tryCmd("spectacle", ["-b", "-n", "-a", "-o", outPath])) return;
+      if (display && isX11WindowId) {
+        if (await tryCmd("import", ["-window", winId, outPath])) return;
+      }
+    } else {
+      if (isX11WindowId) {
+        if (await tryCmd("import", ["-window", winId, outPath])) return;
+      }
+      if (display) {
+        if (
+          await tryCmd("ffmpeg", [
+            "-y",
+            "-f",
+            "x11grab",
+            "-video_size",
+            `${width}x${height}`,
+            "-i",
+            `${display}+${x},${y}`,
+            "-frames:v",
+            "1",
+            outPath,
+          ])
+        ) {
+          return;
+        }
+      }
+      if (await tryCmd("spectacle", ["-b", "-n", "-a", "-o", outPath])) return;
+    }
+
+    throw new Error(
+      `Linux window-scoped capture failed without whole-screen fallback; tried: ${attempted.join(", ") || "none"}.`,
+    );
+  }
+
   readonly screenCapture: PlatformAdapter["screenCapture"] = {
     captureScreen: async (outPath: string) => {
       await this.captureFullScreenTo(outPath);
+    },
+    captureWindowRegion: async (window: WindowDetail, outPath: string) => {
+      await this.captureWindowRegionTo(window, outPath);
     },
     captureWindow: async (window: WindowDetail, outPath: string) => {
       const fullTmp = `${outPath}.${randomBytes(6).toString("hex")}.full.png`;

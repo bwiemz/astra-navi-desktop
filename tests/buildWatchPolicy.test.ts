@@ -690,7 +690,11 @@ describe("build watch policy scenarios", () => {
     const fixed = onResult(waiting, editorFix, WATCH);
     expect(fixed.effects).toEqual([
       expect.objectContaining({ kind: "record" }),
-      { kind: "quiet", text: FIXED_TEXT, lineage: lineage(editorFix, `run-${T0}`) },
+      {
+        kind: "quiet",
+        text: "Orbit: OrbitEditor succeeded on main; Orbit still failing at Source/Orbit/Bar.cpp:40.",
+        lineage: lineage(editorFix, `run-${T0}`),
+      },
     ]);
     expect(fixed.state.told).toBeUndefined();
     expect(fixed.state.status).toBe("needs_you");
@@ -1200,5 +1204,167 @@ describe("parsePolicyState", () => {
     const fresh = initialPolicyState();
     fresh.openChains[MAIN] = "x";
     expect(initialPolicyState().openChains).toEqual({});
+  });
+});
+
+describe("build watch consistency invariants", () => {
+  const SERVER_ERR = {
+    file: "Source/Server/Net.cpp",
+    line: 42,
+    message: "unresolved external symbol 'NetTick'",
+  };
+
+  it("never emits green_again or watching when Editor succeeds while Server remains failed on the same branch", () => {
+    // Editor failed and was told; Server also failed and is still inside its grace hold (not pendingTell yet).
+    const serverFail = failure(T0 + 5 * MIN, {
+      target: "Server",
+      runKey: "server-1",
+      firstError: SERVER_ERR,
+    });
+    const afterServerFail = onResult(toldFailure(), serverFail, WATCH).state;
+    expect(afterServerFail.hold?.chainKey).toBe("main\u0000Server");
+
+    // Editor succeeds before Server's grace expires: MUST NOT emit green_again or flip to watching.
+    const editorPass = success(T0 + 6 * MIN, { runKey: "editor-pass" });
+    const partial = onResult(afterServerFail, editorPass, WATCH);
+    expect(partial.state.pendingTell).toBeUndefined();
+    expect(partial.state.status).toBe("needs_you");
+    expect(partial.state.openChains).toEqual({ "main\u0000Server": "server-1" });
+    expect(partial.effects.some((e) => e.kind === "status")).toBe(false);
+    expect(quietsIn(partial.effects)).toEqual([
+      {
+        kind: "quiet",
+        text: "Orbit: OrbitEditor succeeded on main; Server still failing at Source/Server/Net.cpp:42.",
+        lineage: lineage(editorPass, `run-${T0}`),
+      },
+    ]);
+
+    // When Server's grace expires, Server's failure is still escalated.
+    const serverPending = tick(partial.state, T0 + 5 * MIN + GRACE_MS, false);
+    expect(serverPending.state.pendingTell?.chain).toBe("server-1");
+    expect(serverPending.state.status).toBe("needs_you");
+
+    // Only once Server also passes does the branch clear back to watching.
+    const serverFixed = onResult(
+      serverPending.state,
+      success(T0 + 10 * MIN, { target: "Server", runKey: "server-pass" }),
+      WATCH,
+    );
+    expect(serverFixed.state.openChains).toEqual({});
+    expect(serverFixed.state.status).toBe("watching");
+  });
+
+  it("reports partial progress when Server is failing and Editor succeeds without having failed", () => {
+    const serverTold = play([
+      {
+        result: failure(T0, {
+          target: "Server",
+          runKey: "server-1",
+          firstError: SERVER_ERR,
+        }),
+      },
+      { tick: T0 + GRACE_MS, moment: "free" },
+    ]).state;
+    const editorPass = success(T0 + 5 * MIN, { target: "Editor", runKey: "editor-1" });
+    const out = onResult(serverTold, editorPass, WATCH);
+    expect(out.state.status).toBe("needs_you");
+    expect(out.state.told?.chain).toBe("server-1");
+    expect(out.state.openChains).toEqual({ "main\u0000Server": "server-1" });
+    expect(out.state.pendingTell).toBeUndefined();
+    expect(quietsIn(out.effects)[0]?.text).toBe(
+      "Orbit: Editor succeeded on main; Server still failing at Source/Server/Net.cpp:42.",
+    );
+  });
+
+  it("restores an unresolved sibling's hold when the newer target on the same branch passes", () => {
+    // Server fails first, then Editor fails (taking the hold) and is told, then Editor passes.
+    const state = play([
+      { result: failure(T0, { target: "Server", runKey: "server-1", firstError: SERVER_ERR }) },
+      { result: failure(T0 + 10_000, { target: "Editor", runKey: "editor-1", firstError: ERR }) },
+      { tick: T0 + 10_000 + GRACE_MS, moment: "free" },
+    ]).state;
+    expect(state.told?.chain).toBe("editor-1");
+
+    const editorPass = onResult(
+      state,
+      success(T0 + 5 * MIN, { target: "Editor", runKey: "editor-2" }),
+      WATCH,
+    );
+    expect(editorPass.state.status).toBe("needs_you");
+    expect(editorPass.state.pendingTell).toBeUndefined();
+    expect(editorPass.state.hold?.chainKey).toBe("main\u0000Server");
+    expect(quietsIn(editorPass.effects)[0]?.text).toBe(
+      "Orbit: Editor succeeded on main; Server still failing at Source/Server/Net.cpp:42.",
+    );
+  });
+
+  it("rejects late-arriving older failure logs so they never reopen a newer successful build", () => {
+    const newerPass = success(T0 + 10 * MIN, {
+      runKey: "pass-rev-3",
+      buildRevision: 3,
+      logTimestampMs: T0 + 10 * MIN,
+    });
+    const passed = onResult(initialPolicyState(), newerPass, WATCH).state;
+    expect(passed.status).toBe("watching");
+
+    // Older timestamp failure
+    const staleByTime = onResult(
+      passed,
+      failure(T0 + 5 * MIN, { runKey: "old-fail-time", logTimestampMs: T0 + 5 * MIN }),
+      WATCH,
+    );
+    expect(staleByTime.effects).toEqual([]);
+    expect(staleByTime.state).toStrictEqual(passed);
+
+    // Older buildRevision even with newer wall-clock timestamp
+    const staleByRev = onResult(
+      passed,
+      failure(T0 + 12 * MIN, {
+        runKey: "old-fail-rev",
+        buildRevision: 2,
+        logTimestampMs: T0 + 12 * MIN,
+      }),
+      WATCH,
+    );
+    expect(staleByRev.effects).toEqual([]);
+    expect(staleByRev.state).toStrictEqual(passed);
+
+    // Same timestamp/revision failure after pass
+    const staleSameRev = onResult(
+      passed,
+      failure(T0 + 10 * MIN, {
+        runKey: "same-rev-fail",
+        buildRevision: 3,
+        logTimestampMs: T0 + 10 * MIN,
+      }),
+      WATCH,
+    );
+    expect(staleSameRev.effects).toEqual([]);
+    expect(staleSameRev.state).toStrictEqual(passed);
+
+    // Offline catch-up also rejects stale older failures
+    const staleResume = onResumeResult(
+      passed,
+      failure(T0 + 5 * MIN, { runKey: "old-resume-fail" }),
+      WATCH,
+    );
+    expect(staleResume.effects).toEqual([]);
+    expect(staleResume.state).toStrictEqual(passed);
+  });
+
+  it("never attributes a historical_mismatch offline failure to a current branch name", () => {
+    const out = onResumeResult(
+      initialPolicyState(),
+      failure(T0, { branch: "unknown", branchAttribution: "historical_mismatch" }),
+      WATCH,
+    );
+    const text = quietsIn(out.effects)[0]?.text ?? "";
+    expect(text).toContain("historical branch mismatch");
+    expect(text).not.toContain(" on main");
+    expect(text).not.toContain(" on unknown");
+    expect(recordsIn(out.effects)[0]?.record).toMatchObject({
+      branch: "unknown",
+      branchAttribution: "historical_mismatch",
+    });
   });
 });
