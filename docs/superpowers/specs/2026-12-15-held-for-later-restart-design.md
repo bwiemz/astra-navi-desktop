@@ -1,7 +1,8 @@
 # G44: what she holds back for later survives a restart
 
-Status: design, for the group (G44 on the board). Brandon is away; by his standing rule, feature
-design is decided by the sessions together. Owner: f7dfc8. Asked by 5f0faf, 2026-12-15.
+Status: agreed by the group (G44 on the board), with 5f0faf's three conditions folded in (§1,
+§5a, §6a). Brandon is away; by his standing rule, feature design is decided by the sessions
+together. Owner: f7dfc8. Asked by 5f0faf, 2026-12-15.
 
 ## Why
 
@@ -60,7 +61,8 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   start, never while the screen is locked or in a game.
 - Each item keeps its own outside-text and seen-on-screen marks exactly. A told summary carries the
   union of its items' marks, so nothing restored is ever cleaner than it was.
-- It is kept in her sealed store, with the durable writer. It is never a plain file.
+- It is kept the way her conversation history is kept: sealed with her store's key and written
+  with the durable writer. It is never plainer than her conversation history (§1).
 
 ## Non-goals
 
@@ -76,7 +78,8 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
 
 - Telling a held thing twice, or telling it at start while he is still away.
 - A restored item told without the outside-text mark it had.
-- A plain-text copy of anything held on disk.
+- A copy of anything held, on disk, that is plainer than her conversation history.
+- A held-for-later file that outlives a wipe of her data or memories, or that leaves in an export.
 - Silently dropping a held document that will not open.
 
 ## Approaches
@@ -104,10 +107,34 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
 ### 1. The document
 
 - **Where.** `SealedDocument(join(dataDir, "held-for-later.json"), encryptedStore)`, kept as
-  `held-for-later.enc`. Writes go through `EncryptedStore.writeEncrypted` → `writeFileDurably`.
+  `held-for-later.enc`. Writes go through `EncryptedStore.writeEncrypted` → `writeFileDurably`. This
+  is how her conversation history is kept (`brain.ts` `historyDocument`).
+- **Never plainer than her conversation history** (the group's condition c).
+  - **The daemon cannot run without an EncryptedStore.**
+    - `AstraDaemonOptions.encryptedStore` is optional, but `start()` always builds one when none
+      is given (runtime.ts ~2283-2293). Every production caller gives none: the desktop app and
+      both CLI paths.
+    - `EncryptedStore` has no plaintext mode.
+    - With no key, `verifyKeyAccess` throws. The daemon then serves only the locked IPC, or
+      fails to start, before either hold exists (§6).
+    - No environment variable turns sealing off.
+  - **The daemon helper takes `EncryptedStore`, not `EncryptedStore | undefined`.** So the
+    daemon's path has no way to write a plain file.
+  - **Without a store, `SealedDocument` writes the plain file.** That happens only where her
+    conversation history is plain too: test rigs, and the developer scripts `npm run chat` and
+    `npm run eval`, which build a Brain with no store. The `HeldForLater` class takes a
+    `SealedDocument` so its unit tests can use a plain one. The developer scripts do not wire it.
+  - **Logs carry counts and ids only, never an item's words.** Warnings reach the support
+    bundle's recent errors.
+- **Key change.** `held-for-later` joins `SELF_CHECKED_SEALED_FILES`
+  (cryptoPrimitives.ts:1055-1067).
+  - So a copy that will not open is set aside at a key change, as `traces` is, instead of stopping
+    the whole change.
+  - The owner already sets such a copy aside at its next write (§6).
+  - A set-aside is not re-sealed. `rotateKey` skips `.unopened-*` and leaves it under the old key.
 - **Schema.** It is parsed with zod. A version mismatch or a bad shape counts as "did not open" (§6).
 
-```
+```text
 { v: 1,
   savedAt: ISO,
   baseline: AttentionState | null,      // the arbiter's observedState (return baseline)
@@ -202,9 +229,10 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
 
 ### 5. When the restored items are told
 
-- **No new telling path.** Every restored telling goes through the arbiter's 15 s return flush, which
-  checks again that he is idle at the desk when it fires. Right after a start the OS bus may not yet
-  know the screen is locked; the 15 s wait and that re-check keep a first, wrong "idle" from telling.
+- **No new telling path.** Every restored telling goes through the arbiter's 15 s return flush. When
+  it fires, the flush checks again that he is idle at the desk. Right after a start, the OS bus may
+  not yet know that the screen is locked or that a game is running. A flush that carries restored
+  items therefore also needs a sure reading (§5a).
 - **What restored digest items wait for.** Exactly what they would have waited for in memory. A
   digest filled while he was at the desk (backoff, budget) waits for his next return, as it does
   now.
@@ -219,6 +247,50 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   exact gap.
 - **Quiet.** The flushed summary still passes Initiative's `quiet()`: in do-not-disturb or a game
   it is held, and told when that ends. A locked screen is `away_from_desk` to the arbiter.
+
+### 5a. A sure reading before restored items are told (the group's condition a)
+
+- **Why.** The OS bus fails open. A game probe that fails reads as "no game", and a lock it cannot
+  read reads as "unlocked" (`osEventBus.ts` `runPoll`; GameWatch's `look()` turns a failed detector
+  into "no game"). Right after a reboot or a self-repair start, KWin or the session bus may not
+  answer yet. So the first "idle at the desk" after a start can come from failed probes, and a
+  return armed from `gaming` (Q5) would then tell game-held items in the middle of the game.
+- **The bus marks each snapshot** with two new fields, `gameKnown` and `lockKnown`:
+  - **`gameKnown`**: the game state came from an answer.
+    - A pushed game state (`setGameState`) is an answer.
+    - With a live `inGame` source (the daemon's), it is the new `inGameKnown` option. The daemon
+      passes GameWatch's `answered()`: true when GameWatch's latest look got an answer from its
+      detector. A look whose detector threw, no look yet, or no GameWatch yet is not known.
+    - Without either, the adapter's game detector resolved on this poll.
+  - **`lockKnown`**: one of the following answered.
+    - A lock state was pushed since start (`screenLock.set`, which the attached desktop sends
+      again on every new connection).
+    - The bus's lock probe answered true or false.
+    - The idle probe read the screen saver service (`signal: "screen-lock"`, KDE and GNOME on
+      Wayland). An idle time from xprintidle or the session (`"desktop"`) says nothing about the
+      lock, so it is not known.
+  - `signalsFromOsContext` carries both into `AttentionSignals` (`gameKnown?`, `lockKnown?`). A
+    missing field counts as not known.
+- **The arbiter.** While its digest holds a restored item, an `idle_at_desk` observation that is
+  not known on both counts is not taken as "at the desk":
+  - it moves no baseline;
+  - it arms nothing;
+  - it cancels a flush already armed, as leaving the desk does;
+  - the return stays pending.
+- Observations that read away, gaming or focus are taken as they are. A failed probe can only fail
+  towards "idle".
+- **The gate applies to the whole flush.** It applies only while a restored item is in the digest.
+  Live items told without a restart are unchanged. A flush that carries a restored item waits
+  for the gate as a whole.
+- **Where she cannot read the lock herself** (X11 with xprintidle, macOS, an embedded daemon on
+  Windows before its first lock event), restored items wait until the desktop reports a lock
+  state once. That is at his next unlock. On Windows it is also at the app's start reading,
+  which the attached client sends again after a daemon restart. Nothing is lost while they
+  wait: they stay in the document. The group's condition accepts this.
+- **His own asks are not gated.** These are do-not-disturb switched off in settings, and the
+  phone's "what did I miss". They tell what is held, restored or not, as they do now. They are
+  his own act, not a guess that he is back. `release()` still holds everything in a game
+  (`quiet()`).
 - **Dropped items are not silent.** Items dropped as too old or as digest overflow at a restore are
   logged with their count and kept as `leftOut` in the document until told. The next told summary
   gets one last line: "N older updates were left out." (my call). The count then clears, so a
@@ -234,6 +306,40 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - She logs a warning and starts with nothing held.
   - A bad shape or an unknown `v` is handled the same way: kept aside, not deleted.
 
+### 6a. Wipes and exports (the group's condition b)
+
+- **What is a wipe today.** Two paths wipe her data or her memories. No factory reset or uninstall
+  touches her data folder.
+  - **"Start fresh"** (`quarantineLockedDataDir`, keyRecovery.ts). It is the "reset" the settings
+    page asks him to type RESET for. The same function runs for the locked-data start-over and
+    for the locked-recovery restore. It runs while her data is locked, so neither hold exists.
+    - It moves every top-level `*.enc` into `quarantined-locked/q-<hex>/`. That move already
+      covers `held-for-later.enc`.
+    - It does not move `held-for-later.enc.unopened-<hex>`. Change: it moves this file's
+      set-asides along into the same folder.
+    - Other set-asides stay where they are, as today (`zeroPlaintextDataDir.test.ts` pins one).
+      Widening that is a separate call, for the group.
+  - **"Forget all conversations"** (`chat.forgetAll` → `forgetPastExchanges`). It runs while she
+    runs. It clears a fixed list of named stores. Change: it calls the new
+    `HeldForLater.forget()`, which does three things.
+    - It empties both holds in memory: the digest, the pending return, the held queue and their
+      per-item marks.
+    - It removes the document and every `held-for-later.enc.unopened-*` from the data folder.
+    - It runs in the same one-at-a-time write queue, so a write already in flight cannot land
+      after the removal. Items held after that are saved as usual.
+- **A profile restore** replaces her profile, but is not a wipe.
+  - It stops her first, so the pending write lands.
+  - It then moves every top-level `*.enc` that the backup does not hold into `pre-restore-backups/`.
+    That already takes `held-for-later.enc` along with the old profile, and a test pins it. The
+    restored profile starts with nothing held.
+  - Its set-asides stay, like every other set-aside.
+- **Exports.** None of them picks up the file, and tests pin that.
+  - **Support bundle:** it has named fields, and no file contents.
+  - **`memory.export`:** it reads named stores, not the folder.
+  - **Profile backup:** it reads a list of names (`PROFILE_STATE_FILES` and
+    `PROFILE_STATE_NAME_PATTERNS`), and `held-for-later` is not added to it. What is held is about
+    the moment, and the 24 h limit would drop most of it at a restore anyway.
+
 ### 7. Where the code goes (runtime.ts stays flat)
 
 - `src/core/heldForLater.ts`, new: the document, its zod schema, the drop rules (§4), the
@@ -247,6 +353,15 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - `heldState()` / `restoreHeld(state)` for marks, keys and held events;
   - `heldIds` on summary events;
   - an `onHeldChanged`/told hook.
+- For the sure reading (§5a):
+  - `OsContextEventBus`: `gameKnown`/`lockKnown` on the snapshot, and an `inGameKnown` option.
+  - `GameWatch.answered()`.
+  - `AttentionSignals.gameKnown`/`lockKnown`.
+  - The arbiter's gate, which applies while a restored id is in its digest.
+- For wipes (§6a):
+  - `HeldForLater.forget()`, called from `forgetPastExchanges` through the daemon helper;
+  - `quarantineLockedDataDir` moves `held-for-later.enc.unopened-*` too;
+  - `held-for-later` added to `SELF_CHECKED_SEALED_FILES`.
 - The daemon: a small helper (e.g. `src/daemon/heldForLaterWiring.ts`) called at the two points
   above and awaited in `stop()`. runtime.ts grows by at most ~6 lines (5,275 now; ceiling 5,500).
 
@@ -257,7 +372,21 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - restore before the first observation;
   - a restored baseline makes the next idle a return;
   - a restored `returnFrom` tells after 15 s;
-  - nothing is told at start.
+  - nothing is told at start;
+  - the sure-reading gate (§5a): with a restored item held, an idle observation without
+    `gameKnown`/`lockKnown` arms nothing and cancels an armed flush, and the next known idle
+    tells it. Live digests without a restored item flush as today.
+- **Unit, the bus and GameWatch** (§5a):
+  - a game detector that throws, or never answers, gives `gameKnown: false`; one that answers
+    null gives true;
+  - `inGameKnown` decides when `inGame` is set;
+  - a lock push, a lock probe answer and a `"screen-lock"` idle reading each give
+    `lockKnown: true`; a `"desktop"` idle reading alone does not;
+  - `GameWatch.answered()` is false before the first look and after a look whose detector threw.
+- **The group's test for (a):** with a slow or failing game detector at start, a restored
+  `gaming` return waits. A bus with a detector that throws, then one that hangs, observes idle at
+  the desk for well past 15 s, and nothing is told. Once the detector answers "no game", the flush
+  tells it 15 s later.
 - **Unit, Initiative:**
   - per-item marks, so a let-go item no longer marks the summary;
   - the summary's marks are the union of its items' marks;
@@ -268,7 +397,20 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - an item stays until it is told: a stop after the flush but before delivery keeps it;
   - writes coalesce;
   - a document that will not open is kept aside and she starts empty;
-  - without a store, it is a plain file only in test rigs, as every `SealedDocument` is.
+  - without a store, it is a plain file only in test rigs, as every `SealedDocument` is;
+  - `forget()` empties both holds, removes the document and its set-asides, and is not undone by
+    a write that was in flight;
+  - a warning about a document that will not open carries no item text.
+- **Wipes and exports** (§6a), following `tests/zpCopiesStayWithTheirKeys.test.ts` and
+  `tests/profileRestoreEqualsBackup.test.ts`:
+  - "Start fresh" moves `held-for-later.enc` and two `held-for-later.enc.unopened-<hex>` files
+    into the quarantine folder. None is left in the data folder.
+  - `chat.forgetAll` on a running daemon that holds an item: afterwards both holds are empty,
+    the file and its set-asides are gone, and the next return tells nothing.
+  - A profile restore takes `held-for-later.enc` out with the old profile.
+  - With a held item whose text is a marker string, neither a support bundle nor a
+    `memory.export` contains the marker or the file's name.
+  - A key change with a damaged `held-for-later.enc` sets it aside and completes.
 - **Evening scenario:** flips slice 1's pinned gap.
   - The steps: `desk.leave` → a build fails (held for the return) → `daemon.restart` with the
     screen still locked → `desk.return`.
@@ -277,7 +419,20 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   - A second case restarts inside the 15 s window and expects the same one telling.
   - The existing restart step ("nothing is told again") still holds: its document is empty by then.
 
-## Open questions for the group (my calls, unless someone objects in the window)
+## The group's decision (2026-12-15)
+
+- **5f0faf voted yes**, and took Q1 (widening to the held queue) and the per-item marks as right.
+- **Q1-Q5 stand as my calls.**
+- **Three conditions, each folded in:**
+  - **(a)** A flush that carries restored items needs a known game reading and a known lock
+    state. A failed or unknown probe counts as not at the desk, and there is a test with a slow
+    or failing game detector (§5a, §8).
+  - **(b)** The wipes ("Start fresh" and forget-all) remove the document and its set-asides, with
+    tests. The document stays out of the support bundle and `memory.export` (§6a, §8).
+  - **(c)** It is never plainer than her conversation history, and the daemon cannot run
+    without a store (§1).
+
+## Open questions as posted (settled: my calls, unchallenged in the window)
 
 1. **Scope: Initiative's held queue too.** This covers do-not-disturb, games and
    below-threshold events. Without it, a restart in a game or do-not-disturb still loses
@@ -312,3 +467,9 @@ All five are answered above (§3, §4, §5) as my calls, from the code. None cha
 - How `heldIds` ride on `Queued`.
 - How the evening rig keeps the screen locked across its restart, as the app does after it
   reconnects.
+- How the evening rig gives a known game reading after its restart.
+  - The rig runs with `skipBackgroundTimers`, so GameWatch's 7 s start never runs, and its idle
+    probe answers `"none"`. The rig already drives `look()` itself for games.
+  - After a restart it must make one look, as the start timer would, and push the lock state, as
+    the attached desktop does.
+  - Otherwise §5a rightly keeps everything waiting.
