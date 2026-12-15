@@ -1570,11 +1570,16 @@ async function forceReleaseVram(): Promise<void> {
   sendPresence();
 }
 
-async function restartInSafeMode(): Promise<void> {
-  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
+/** Starts the app again at once; nothing else runs first (safe mode, the Repair log's Restart now). */
+function relaunchNow(): void {
   quitting = true;
   app.relaunch();
   app.exit(0);
+}
+
+async function restartInSafeMode(): Promise<void> {
+  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
+  relaunchNow();
 }
 
 async function exportSupportBundleFromTray(): Promise<void> {
@@ -2430,6 +2435,14 @@ const workbench = createWorkbenchController({
       ? attachedClient.call("repair.retry", { target: "brain" })
       : (daemon?.invokeRpc("repair.retry", { target: "brain" }) ??
         Promise.reject(new Error("AstraDaemon is not running."))),
+  codeFixCall: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  // Attached, `daemon` is null: restarting the app would not restart the daemon that runs her.
+  daemonEmbedded: () => daemon !== null,
+  relaunchApp: relaunchNow,
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({

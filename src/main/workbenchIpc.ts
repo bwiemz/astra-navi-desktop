@@ -20,7 +20,7 @@ import type { PluginTrustVerifier } from "../core/pluginSigning.ts";
 import type { VaultReindexStats } from "../core/vaultRag.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
-import { createMissionControlIpc } from "./missionControlIpc.ts";
+import { createMissionControlIpc, type MissionControlDeps } from "./missionControlIpc.ts";
 import { createStudioToolsIpc } from "./studioToolsIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
 import { attachNavigationGuards, buildHardenedWebPreferences } from "./windowSecurity.ts";
@@ -65,6 +65,12 @@ export interface WorkbenchDeps {
   retryBrainRepair?(): Promise<unknown>;
   /** The clock the Retry's deadline runs on (tests pin it). */
   repairClock?: RepairClock;
+  /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
+  codeFixCall?: MissionControlDeps["codeFixCall"];
+  /** True while her daemon runs inside the app: the card offers Restart now only then. */
+  daemonEmbedded?(): boolean;
+  /** Restarts the app at once (the card's Restart now, once her code built). */
+  relaunchApp?(): void;
 }
 
 export interface WorkbenchController {

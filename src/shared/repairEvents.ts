@@ -30,6 +30,10 @@ export type RepairPhase =
 export const BRAIN_RETRY_WAITING =
   "Asking her daemon to try her brain's server again. This can take up to a minute.";
 
+/** The status line when his answer to a code fix of hers (part 3) did not reach her daemon. */
+export const CODE_FIX_NOT_SENT =
+  "That didn't reach her daemon. The Repair log shows how it stands.";
+
 export interface RepairChangedEvent {
   jobId: string;
   kind: RepairTargetKind;
@@ -81,6 +85,8 @@ export interface RepairLogView {
    * a Retry that sends her replies back to the server. Never a path.
    */
   engineHold?: { line: string };
+  /** Part 3: her code fixes, from `repair.codeFix.list`; left out when it gave no answer. */
+  codeFixes?: CodeFixCardView;
 }
 
 /** Where a code-fix job stands (part 3). */
@@ -133,4 +139,22 @@ export interface CodeFixList {
   /** Why queued work is waiting (he is at the PC, say), in one plain sentence. */
   waiting?: string;
   jobs: CodeFixView[];
+}
+
+/**
+ * One code-fix job as the card draws it: `ready` only while the fix waits for his OK, and the
+ * detached-HEAD sentence worded in main.
+ */
+export interface CodeFixRowView extends CodeFixView {
+  detachedNote?: string;
+}
+
+/** The Repair log card's code fixes (part 3), built in main from `repair.codeFix.list`. */
+export interface CodeFixCardView {
+  /** Why her code fixes do not run here (D12): the card says so and draws no code-fix button. */
+  off?: string;
+  waiting?: string;
+  /** Restart now is offered: her daemon runs inside the app, not as a separate daemon. */
+  canRestart: boolean;
+  jobs: CodeFixRowView[];
 }

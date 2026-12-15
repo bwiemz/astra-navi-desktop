@@ -51,6 +51,27 @@ const missionControl: MissionControlBridge = {
     ipcRenderer.invoke("mc:replay-inspect", bundlePath) as Promise<ReplayInspectResult>,
   retryBrainServer: () =>
     ipcRenderer.invoke("mc:brain-server-retry") as Promise<{ ok: boolean; message: string }>,
+  applyCodeFix: (jobId: string, digest: string) =>
+    ipcRenderer.invoke("mc:code-fix-apply", { jobId, digest }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  undoCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-undo", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  discardCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-discard", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  stopCodeFix: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-stop", { jobId }) as Promise<{ ok: boolean; message: string }>,
+  tryCodeFixAgain: (jobId: string) =>
+    ipcRenderer.invoke("mc:code-fix-try-again", { jobId }) as Promise<{
+      ok: boolean;
+      message: string;
+    }>,
+  restartAfterCodeFix: () =>
+    ipcRenderer.invoke("mc:code-fix-restart") as Promise<{ ok: boolean; message: string }>,
 };
 
 const studioTools: StudioToolsBridge = {
