@@ -33,6 +33,8 @@ interface FakeFolder {
   gone: boolean;
   files: Map<string, { size: number; mtimeMs: number }>;
   growing: boolean;
+  /** When set, the check's waits hold here until it resolves. */
+  gate: Promise<void> | null;
 }
 
 function fakeDeps(folder: FakeFolder): OutcomeDeps {
@@ -60,7 +62,9 @@ function fakeDeps(folder: FakeFolder): OutcomeDeps {
     },
     dataDir: "/nowhere/data",
     exclusionPolicy: () => null,
-    wait: async () => undefined,
+    wait: async () => {
+      if (folder.gate) await folder.gate;
+    },
     platform: "linux",
     insideDataDir: async () => false,
   };
@@ -107,6 +111,7 @@ async function makeRig(
     gone: false,
     files: new Map([["hero.fbx", { size: 100, mtimeMs: 20_000 }]]),
     growing: false,
+    gate: null,
   };
   const saveDeps: OutcomeDeps = {
     fs: {
@@ -129,27 +134,29 @@ async function makeRig(
 
   const payloads: CoachOverlayPayload[] = [];
   const layoutCalls = { n: 0 };
-  const coach = new GuidedCoach({
-    spatialBinder: {
-      capture: async () => ({ window: null, excluded: false }),
-    } as unknown as SpatialContextBinder,
-    platformAdapter: {
-      platform: "linux",
-      windowManager: { layout: async () => ({ windows: [] }) },
-      accessibilityTree: {
-        controls: async () => ({ window: "w", more: 0, text: [], controls: [] }),
+  const newCoach = (): GuidedCoach =>
+    new GuidedCoach({
+      spatialBinder: {
+        capture: async () => ({ window: null, excluded: false }),
+      } as unknown as SpatialContextBinder,
+      platformAdapter: {
+        platform: "linux",
+        windowManager: { layout: async () => ({ windows: [] }) },
+        accessibilityTree: {
+          controls: async () => ({ window: "w", more: 0, text: [], controls: [] }),
+        },
+      } as unknown as NonNullable<GuidedCoachOptions["platformAdapter"]>,
+      onHighlight: (p) => {
+        if (p) payloads.push(p);
       },
-    } as unknown as NonNullable<GuidedCoachOptions["platformAdapter"]>,
-    onHighlight: (p) => {
-      if (p) payloads.push(p);
-    },
-    ...opts.coachExtra,
-  });
+      ...opts.coachExtra,
+    });
+  const coach = newCoach();
   const deps = fakeDeps(folder);
-  const makeRuns = (s: LessonsStore = store) =>
+  const makeRuns = (c: GuidedCoach = coach) =>
     new PracticeRuns({
-      store: s,
-      coach,
+      store,
+      coach: c,
       outcomeDeps: deps,
       layout: async () => {
         layoutCalls.n += 1;
@@ -187,6 +194,7 @@ async function makeRig(
     coach,
     runs,
     makeRuns,
+    newCoach,
     clock,
     folder,
     payloads,
@@ -258,7 +266,9 @@ describe("PracticeRuns", () => {
     expect(await r.runs.command("again")).toBe(true);
     expect(r.runs.active()?.asking).toBe("which-part");
     expect(r.last().practice?.asking).toBe("which-part");
-    expect(r.last().instruction).toBe("1. Open File 2. Choose Export 3. Name it 4. Save");
+    expect(r.last().instruction).toBe(
+      "1. Open File 2. Choose Export 3. Name it 4. Save Say its number.",
+    );
     expect(await r.runs.command("pick", "zebra")).toBe(true);
     expect(r.last().label).toBe(PRACTICE_LINES.whichPartRetry);
     expect(r.runs.active()?.asking).toBe("which-part");
@@ -304,7 +314,7 @@ describe("PracticeRuns", () => {
       PRACTICE_LINES.saidNo,
     ];
     for (const line of lines) {
-      expect(line).not.toMatch(/that worked|you did it|well done|done right|nailed/i);
+      expect(line).not.toMatch(/that worked|you did it|well done|done right|nailed|it worked/i);
     }
     expect(PRACTICE_LINES.passed("a.fbx", "Exports")).toMatch(/^That worked: /);
   });
@@ -452,9 +462,12 @@ describe("PracticeRuns", () => {
   it("stores nothing for a dropped run, and the next start reports the same attempt number", async () => {
     const r = await makeRig();
     await r.runs.start(r.lesson.id);
-    const again = r.makeRuns();
+    // A real restart has no old listener: the restarted instance gets its own coach.
+    const again = r.makeRuns(r.newCoach());
     const res = await again.start(r.lesson.id);
     expect(res).toEqual({ started: true, attemptNumber: 1 });
+    await r.runs.settled();
+    await again.settled();
     expect(r.attempts()).toHaveLength(0);
   });
 
@@ -519,5 +532,121 @@ describe("PracticeRuns", () => {
     const r = await makeRig({ windows: [WIN()] });
     await r.runs.start(r.lesson.id);
     expect(r.layoutCalls.n).toBe(0);
+  });
+  it("closes the question as none on any other command, so a later yes is not recorded", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(await r.runs.command("next")).toBe(false);
+    expect(await r.runs.command("yes")).toBe(false);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.runs.active()).toBeNull();
+  });
+
+  it("says nothing and closes the card when stopped during the check; the verdict is kept", async () => {
+    const r = await makeRig();
+    let release: () => void = () => undefined;
+    r.folder.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await r.runs.start(r.lesson.id);
+    const done = r.runs.command("done");
+    await Promise.resolve();
+    expect(await r.runs.command("stop")).toBe(true);
+    expect(r.coach.isPracticeActive()).toBe(false);
+    release();
+    await done;
+    await r.runs.settled();
+    expect(r.last().practice?.say).toBeUndefined();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "passed" })]);
+  });
+
+  it("stores a question as none, with no question, when stopped during the check", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    r.folder.gone = true;
+    const done = r.runs.command("done");
+    r.runs.endAsStopped();
+    await done;
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.coach.isPracticeActive()).toBe(false);
+  });
+
+  it("puts the quiet card back and leaves no which-part on the end card", async () => {
+    const r = await makeRig();
+    await r.seed(2);
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("hint");
+    expect(r.last().practice?.asking).toBe("which-part");
+    await r.runs.command("done");
+    expect(r.runs.active()).toBeNull();
+    expect(r.last().practice?.say).toBe("That worked: I can see hero.fbx in Exports.");
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.last().label).toBe("Practising Export the hero");
+  });
+
+  it("closes the card when endAsStopped ends a run, and for a late stop", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    r.runs.endAsStopped();
+    await r.runs.settled();
+    expect(r.coach.isPracticeActive()).toBe(false);
+
+    const q = await makeRig({ lesson: { outcome: null } });
+    await q.runs.start(q.lesson.id);
+    await q.runs.command("done");
+    q.clock.t += 60_001;
+    expect(await q.runs.command("stop")).toBe(true);
+    expect(q.coach.isPracticeActive()).toBe(false);
+    expect(q.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+  });
+
+  it("leaves no practice card when the coach refuses a start after ending a run", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    vi.spyOn(r.coach, "start").mockRejectedValue(new Error("no"));
+    expect((await r.runs.start(r.lesson.id)).started).toBe(false);
+    expect(r.coach.isPracticeActive()).toBe(false);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "stopped" })]);
+  });
+
+  it("fits twenty long step titles on the which-part card, every number present", async () => {
+    const steps = Array.from({ length: 20 }, (_v, i) => ({
+      title: `${"word ".repeat(15)}${i}`.slice(0, 80),
+      instruction: "Do it.",
+    }));
+    const r = await makeRig({ lesson: { steps } });
+    await r.seed(2);
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("hint");
+    const text = r.last().instruction;
+    expect(text.length).toBeLessThanOrEqual(280);
+    for (let n = 1; n <= 20; n += 1) expect(text).toContain(`${n}. `);
+    expect(text.endsWith("Say its number.")).toBe(true);
+    // The voice match still uses the full title.
+    expect(await r.runs.command("pick", "word word word")).toBe(true);
+    expect(r.runs.active()?.asking).toBeNull();
+  });
+
+  it("stamps endedAt at done, moves it to the answer time on yes, and keeps it when unanswered", async () => {
+    const a = await makeRig({ lesson: { outcome: null } });
+    await a.runs.start(a.lesson.id);
+    a.clock.t = 11_000;
+    await a.runs.command("done");
+    a.clock.t = 15_000;
+    await a.runs.command("yes");
+    expect(a.attempts()[0]).toEqual(
+      expect.objectContaining({ startedAt: 10_000, endedAt: 15_000 }),
+    );
+
+    const b = await makeRig({ lesson: { outcome: null } });
+    await b.runs.start(b.lesson.id);
+    b.clock.t = 11_000;
+    await b.runs.command("done");
+    b.clock.t = 90_000;
+    await b.runs.command("yes");
+    expect(b.attempts()[0]).toEqual(expect.objectContaining({ check: "none", endedAt: 11_000 }));
   });
 });

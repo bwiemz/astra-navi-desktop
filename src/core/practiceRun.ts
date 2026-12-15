@@ -31,6 +31,7 @@ export const PRACTICE_LINES = {
   /** The question that asks which step he means, and its retry. */
   whichPart: "Which part?",
   whichPartRetry: "Which part? Say its number.",
+  sayItsNumber: "Say its number.",
   /** The end lines. Only `passed` may say anything worked. */
   passed: (fileName: string, folder: string): string =>
     `That worked: I can see ${fileName} in ${folder}.`,
@@ -115,6 +116,28 @@ function words(text: string): string[] {
   return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
+/** The coach keeps at most this many characters of an instruction. */
+const CARD_LIMIT = 280;
+
+function shortened(title: string, room: number): string {
+  if (title.length <= room) return title;
+  const cut = title.slice(0, Math.max(room - 1, 0));
+  const space = cut.lastIndexOf(" ");
+  const head = (space > 0 ? cut.slice(0, space) : cut).trim();
+  return `${head}…`;
+}
+
+/** Every step as "k. title", the titles shortened evenly so that all the numbers fit the card. */
+function partList(lesson: Lesson): string {
+  const tail = PRACTICE_LINES.sayItsNumber;
+  const n = lesson.steps.length;
+  const prefixes = lesson.steps.map((_s, i) => `${i + 1}. `);
+  const fixed = prefixes.reduce((sum, p) => sum + p.length, 0) + (n - 1) + 1 + tail.length;
+  const room = Math.max(Math.floor((CARD_LIMIT - fixed) / n), 1);
+  const entries = lesson.steps.map((st, i) => `${prefixes[i] ?? ""}${shortened(st.title, room)}`);
+  return `${entries.join(" ")} ${tail}`;
+}
+
 export class PracticeRuns {
   private run: Run | null = null;
   /** Everything an end has still to write, so a start or a test can wait for it. */
@@ -192,6 +215,13 @@ export class PracticeRuns {
     const run = this.run;
     if (!run) return false;
     if (run.phase === "asking") return this.commandWhileAsking(run, action);
+    if (run.phase === "ending") {
+      if (action !== "stop") return false;
+      // Stopped during the check: the card closes and nothing is said.
+      run.closedEarly = true;
+      await this.deps.coach.stop(run.sessionId);
+      return true;
+    }
     if (run.phase !== "running") return false;
     switch (action) {
       case "done":
@@ -222,6 +252,8 @@ export class PracticeRuns {
     if (run.phase === "running") this.endStopped(run);
     else if (run.phase === "ending") run.closedEarly = true;
     else if (run.phase === "asking") void this.closeQuestion(run);
+    else return;
+    this.closeCard(run);
   }
 
   // ---- the coach's events ----
@@ -246,7 +278,9 @@ export class PracticeRuns {
     if (!held) return false;
     if (this.deps.now() - held.askedAt > ANSWER_WINDOW_MS) {
       await this.closeQuestion(run);
-      return false;
+      if (action !== "stop") return false;
+      await this.stopCard(run);
+      return true;
     }
     if (YES_NO_ACTIONS.has(action)) {
       const yes = action === "yes";
@@ -256,17 +290,16 @@ export class PracticeRuns {
         this.store(run, {
           ended: "done",
           check: yes ? "said-yes" : "said-no",
-          endedAt: held.endedAt,
+          endedAt: Math.max(this.deps.now(), held.endedAt),
         }),
       );
       return true;
     }
-    if (action === "stop") {
-      await this.closeQuestion(run);
-      await this.deps.coach.stop(run.sessionId);
-      return true;
-    }
-    return false;
+    // Anything else is his next utterance and closes the question unanswered.
+    await this.closeQuestion(run);
+    if (action !== "stop") return false;
+    await this.stopCard(run);
+    return true;
   }
 
   private async commandNext(run: Run): Promise<boolean> {
@@ -367,12 +400,19 @@ export class PracticeRuns {
   private endDone(run: Run): Promise<void> {
     if (run.phase !== "running") return Promise.resolve();
     run.phase = "ending";
+    const restoreCard = run.shape === "quiet" && (run.picking !== null || run.quietShowing);
     run.picking = null;
+    run.quietShowing = false;
     const endedAt = this.deps.now();
-    return this.track(this.finishDone(run, endedAt));
+    return this.track(this.finishDone(run, endedAt, restoreCard));
   }
 
-  private async finishDone(run: Run, endedAt: number): Promise<void> {
+  private async finishDone(run: Run, endedAt: number, restoreCard: boolean): Promise<void> {
+    if (restoreCard) {
+      // The end line stands on the quiet card, not on a step list or a shown part.
+      this.deps.coach.setPracticeNote(run.sessionId, null);
+      await this.deps.coach.replaceStep(run.sessionId, 0, this.quietCard(run.lesson));
+    }
     const outcome = run.lesson.outcome;
     if (!outcome) {
       this.hold(run, endedAt, PRACTICE_LINES.cannotCheck);
@@ -393,11 +433,11 @@ export class PracticeRuns {
     }
     if (verdict.kind === "passed") {
       run.phase = "over";
-      this.say(run, PRACTICE_LINES.passed(verdict.fileName, folder), false);
+      if (!run.closedEarly) this.say(run, PRACTICE_LINES.passed(verdict.fileName, folder), false);
       await this.store(run, { ended: "done", check: "passed", endedAt });
     } else if (verdict.kind === "failed") {
       run.phase = "over";
-      this.say(run, PRACTICE_LINES.failed(outcome.pattern, folder), false);
+      if (!run.closedEarly) this.say(run, PRACTICE_LINES.failed(outcome.pattern, folder), false);
       await this.store(run, { ended: "done", check: "failed", endedAt });
     } else if (verdict.reason === "still-writing") {
       this.hold(run, endedAt, PRACTICE_LINES.stillWriting(verdict.fileName ?? "A file", folder));
@@ -432,11 +472,28 @@ export class PracticeRuns {
   /** Ends whatever is open before another run starts. */
   private async closeOpenRun(): Promise<void> {
     const run = this.run;
-    if (!run) return;
-    if (run.phase === "ending") await this.work;
+    if (!run || run.phase === "over") return;
+    if (run.phase === "ending") {
+      run.closedEarly = true;
+      await this.work;
+    }
     if (run.phase === "running") this.endStopped(run);
     else if (run.phase === "asking") await this.closeQuestion(run);
+    await this.stopCard(run);
     await this.work;
+  }
+
+  /** Closes the coach's card for a run the run itself ended; the listener ignores the echo. */
+  private closeCard(run: Run): void {
+    void this.stopCard(run);
+  }
+
+  private async stopCard(run: Run): Promise<void> {
+    try {
+      await this.deps.coach.stop(run.sessionId);
+    } catch {
+      console.warn("[practice] the card could not be closed");
+    }
   }
 
   private say(run: Run, line: string, clearQuestion: boolean): void {
@@ -482,10 +539,9 @@ export class PracticeRuns {
   }
 
   private async showWhichPart(run: Run, label: string): Promise<void> {
-    const list = run.lesson.steps.map((s, i) => `${i + 1}. ${s.title}`).join("  ");
     await this.deps.coach.replaceStep(run.sessionId, 0, {
       label,
-      instruction: list,
+      instruction: partList(run.lesson),
       highlight: false,
     });
   }
