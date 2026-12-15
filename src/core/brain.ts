@@ -167,7 +167,7 @@ import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
-import { stillThinking } from "./stillThinking.ts";
+import { stillThinking, type StillThinking } from "./stillThinking.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
@@ -876,6 +876,8 @@ export class Brain {
   private readonly allowedForChat = new Set<string>();
   private replyOpen = false;
   private replyHasText = false;
+  /** The turn's "still thinking" note (G25), ended by her first words that reach the window. */
+  private stillThinkingNote: StillThinking | null = null;
   /** What she has written in the reply so far, for the follow-through check. */
   private replyText = "";
   /** One message is answered at a time; anything sent meanwhile waits here. */
@@ -1064,6 +1066,7 @@ export class Brain {
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
+          this.stillThinkingNote?.end();
           this.openReply();
           this.replyHasText = true;
           this.firstWordAt ??= Date.now();
@@ -3830,9 +3833,13 @@ export class Brain {
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
       // A brain on the processor alone reads a long request for a minute or more before it writes
-      // anything: past a few seconds of that, the surfaces say she is still thinking (G25), until
-      // her reply begins or the prompt ends, however it ends.
+      // anything: past a few seconds of that, the surfaces say she is still thinking (G25). It
+      // lasts until her first words reach the window, not her first token: the sentence gate
+      // holds those back until the sentence ends, seconds later on the processor (#201). A thought
+      // or a tool call ends it too, as do the checks after the prompt letting out or dropping
+      // what was held, and a failure, before its error is shown.
       const waiting = stillThinking((event) => deps.emit(event));
+      this.stillThinkingNote = waiting;
       const strictCfg = this.readStrictVerifiedConfig();
       const wantsConformalCapture =
         !isNonCorrectionEvent &&
@@ -3923,7 +3930,6 @@ export class Brain {
           }
         },
         onTextChunk: (chunk) => {
-          waiting.end();
           receivedTextChunk = true;
           if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
             this.openReply();
@@ -3935,7 +3941,7 @@ export class Brain {
           this.moodStream.push(chunk);
         },
       });
-      const rawPromptReturn: unknown = await promptRun.finally(waiting.end);
+      const rawPromptReturn: unknown = await promptRun;
       const promptWallMs = Date.now() - promptBegan;
       this.lastStepTelemetries = [...stepTelemetries];
       // P0-1 & P0-2: Build cryptographically hashed tool receipts (including dryRun status)
@@ -4088,6 +4094,8 @@ export class Brain {
           }
         }
       }
+      // What she held back is out or dropped by now: a reply with no words ends the note here.
+      waiting.end();
 
       // Follow-through: what she said is read against what was done while she said it
       // (see `followThrough.ts`), and what that calls for is carried out in order.
@@ -4812,6 +4820,8 @@ export class Brain {
       }
     } catch (error) {
       turnFailure = error;
+      // Before its error is shown.
+      this.stillThinkingNote?.end();
       const call = offMachine.call;
       if (call && !call.sent && !call.settled) {
         // Stopped before anything was sent: no consent, policy kept the data here, or a failure.
@@ -4824,6 +4834,8 @@ export class Brain {
         deps.emit({ type: "error", message: plainTurnError(error) });
       }
     } finally {
+      this.stillThinkingNote?.end();
+      this.stillThinkingNote = null;
       this.currentTurnMessageText = "";
       this.currentTurnOwnerText = "";
       this.currentTurnIsEvent = false;
