@@ -5,6 +5,10 @@
  * kills this run's own llama-server before the chat. Samples are taken on the run's clock between
  * steps, never inside one. A game, or Unreal over its share of the card, stops her until it goes.
  *
+ * The stop file and `--hours` are looked at between steps and between his turns, and every minute
+ * inside a step. Each step has 15 minutes and each of his turns 5 (R26): a wait that never comes
+ * ends the run as `step-timeout`, never outliving `--hours` or a stop.
+ *
  * Everything outside the daemon comes through `SoakDeps`: the script passes the real clock, card,
  * proc tree and stop file; the CI smoke test passes its own.
  */
@@ -32,9 +36,9 @@ import {
   RECALL_SET,
   STALE_SEED,
   STALE_V1,
-  STEP_CHAT,
   checkStale,
-  plantFacts,
+  plantFact,
+  playChat,
   runRecallProbes,
   sayCorrection,
   warmRecall,
@@ -45,7 +49,19 @@ import {
 import { readPlayed, writeReport, type PlayedLoop, type SoakReport } from "./report.ts";
 import type { PlantedFact } from "./review.ts";
 import { takeSample, type Sample } from "./sample.ts";
-import { endCheck, untilCardIsFree, waitOutLoop, type EndReason, type WaitDeps } from "./waits.ts";
+import {
+  RunStop,
+  STEP_LIMIT_MS,
+  StepCut,
+  TURN_LIMIT_MS,
+  endCheck,
+  untilCardIsFree,
+  waitOutLoop,
+  withinLimit,
+  type EndReason,
+  type TurnRunner,
+  type WaitDeps,
+} from "./waits.ts";
 
 /** The outside world: the script passes the real clock, card, proc tree and stop file. */
 export interface SoakDeps extends WaitDeps {
@@ -57,6 +73,11 @@ export interface SoakDeps extends WaitDeps {
   kill?: (pid: number) => void;
   /** Her code-fix list (R20); `repair.codeFix.list` when absent. The smoke test adds a job. */
   codeFixList?: (daemon: AstraDaemon) => Promise<unknown>;
+  /**
+   * Given the run's "stop now" once, at its start: the script's signal handler calls it on a
+   * second Ctrl-C (R27), and its exception handler before it exits (I6).
+   */
+  exposeStop?(stopNow: () => Promise<void>): void;
 }
 
 /** What the caller gives each loop's rig. The loop sets the ledger, the log clock and the rest. */
@@ -116,6 +137,29 @@ type RecipeFacts = Pick<SoakReport["recipe"], "modelFile" | "forgettingOn" | "br
 
 type LoopEnd = EndReason | "size-cap" | "paused" | null;
 
+/** The rest of a loop given up between two of his turns: the run ended, or the card was taken. */
+class Interrupt extends RunStop {
+  readonly outcome: Exclude<LoopEnd, null>;
+  constructor(outcome: Exclude<LoopEnd, null>) {
+    super(`The loop was given up between two turns (${outcome}).`);
+    this.outcome = outcome;
+  }
+}
+
+/** What a step or turn being cut was waiting for: the rig's open waits, or her reply. */
+function waitingOn(running: EveningRig | null): string {
+  if (!running) return "her daemon to start";
+  const open = running.ledger.openWaits();
+  if (open.length > 0) return open.join("; ");
+  const { events } = running.ledger;
+  const lastStart = events.findLast((event) => event.type === "turn-start");
+  const ended =
+    lastStart?.type === "turn-start" &&
+    events.some((event) => event.type === "turn-end" && event.turnId === lastStart.turnId);
+  if (lastStart?.type === "turn-start" && !ended) return `her reply to "${lastStart.text}"`;
+  return "its action to finish (no wait was open)";
+}
+
 export async function runSoak(
   args: SoakArgs,
   deps: SoakDeps,
@@ -152,6 +196,10 @@ export async function runSoak(
   let firstRig = null as RecipeFacts | null;
   let root = null as string | null;
   let rig = null as EveningRig | null;
+  /** Her rig's stop in flight, shared, so every caller waits for the same one to end. */
+  let stopping: Promise<void> = Promise.resolve();
+  /** Set by `stopNow`: whatever fails after it is that stop, not a fault of hers. */
+  let stoppedNow = false;
   let nextSampleAt = startedAtMs;
   let logClock = startedAtMs;
 
@@ -171,8 +219,42 @@ export async function runSoak(
   async function stopRig(): Promise<void> {
     const running = rig;
     rig = null;
-    await running?.stop();
+    if (running) stopping = running.stop();
+    await stopping;
   }
+
+  deps.exposeStop?.(async () => {
+    stoppedNow = true;
+    await stopRig();
+  });
+
+  /** `work` within its limit, cut at the limit or (with `watchEnd`) at the run's end (R26). */
+  const limited = <T>(
+    name: string,
+    limitMs: number,
+    watchEnd: boolean,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> =>
+    withinLimit(
+      deps,
+      whyEnd,
+      { name, limitMs, watchEnd, waitingOn: () => waitingOn(rig) },
+      stopRig,
+      work,
+    );
+
+  /** Between two of his turns: the run's end, then the card, as between two steps (I1, M12). */
+  async function betweenTurns(): Promise<void> {
+    const end = whyEnd();
+    if (end) throw new Interrupt(end);
+    const reason = whyPause(await deps.gpuState());
+    if (reason !== null) throw new Interrupt((await pause(reason)) ?? "paused");
+  }
+
+  const runTurn: TurnRunner = async (what, turn) => {
+    await betweenTurns();
+    return limited(what, TURN_LIMIT_MS, true, turn);
+  };
 
   /** Stops her first, so the card is free before anything else, then waits for it to clear. */
   async function pause(reason: string): Promise<EndReason | null> {
@@ -188,22 +270,27 @@ export async function runSoak(
     return null;
   }
 
-  /** Between two steps: the card first, then a sample when one is due, then the size cap. */
+  /** Between two steps: the run's end, the card, then a sample when one is due, then the size cap. */
   async function boundary(index: number, running: EveningRig): Promise<LoopEnd> {
+    const end = whyEnd();
+    if (end) return end;
     const reason = whyPause(await deps.gpuState());
     if (reason !== null) return (await pause(reason)) ?? "paused";
     // Whatever she said since the last step is filed in this loop's ledger.
     await running.snapshot();
     if (deps.now() < nextSampleAt) return null;
     const { daemon } = running;
-    const sample = await takeSample(daemon, {
-      loop: index,
-      root: root ?? "",
-      recall: () => runRecallProbes(daemon, facts, true),
-    });
+    // A sample is a measurement: only its own limit cuts it, never a stop that comes meanwhile.
+    const sample = await limited("the sample", STEP_LIMIT_MS, false, () =>
+      takeSample(daemon, {
+        loop: index,
+        root: root ?? "",
+        recall: () => runRecallProbes(daemon, facts, true),
+      }),
+    );
     samples.push(sample);
     await log("sample", { sample });
-    await guardCodeFixes(daemon);
+    await limited("the code-fix check", TURN_LIMIT_MS, false, () => guardCodeFixes(daemon));
     nextSampleAt = deps.now() + args.sampleMinutes * MINUTE;
     return sample.rootBytes > args.maxRootGib * 2 ** 30 ? "size-cap" : null;
   }
@@ -224,17 +311,22 @@ export async function runSoak(
     let marker: (() => number) | null = null;
     // Each build's header must be newer than the last loop's, or the watch misreads it (R2).
     logClock = Math.max(deps.now(), logClock);
-    const started = await startEveningRig({
-      ...base,
-      keepRoot: true,
-      ledgerFile: join(args.out, `loop-${index}.jsonl`),
-      logClockStart: logClock,
-      // R5: each trace with the ledger's length when it came, the one clock both share.
-      onTrace: (trace) => {
-        marked.push({ mark: marker?.() ?? 0, trace });
-        base.onTrace?.(trace);
-      },
-      ...(args.dreaming ? { dreamingProbe: awayWithNoRecentTurn } : {}),
+    const started = await limited("starting her daemon", STEP_LIMIT_MS, true, async (signal) => {
+      const made = await startEveningRig({
+        ...base,
+        keepRoot: true,
+        ledgerFile: join(args.out, `loop-${index}.jsonl`),
+        logClockStart: logClock,
+        // R5: each trace with the ledger's length when it came, the one clock both share.
+        onTrace: (trace) => {
+          marked.push({ mark: marker?.() ?? 0, trace });
+          base.onTrace?.(trace);
+        },
+        ...(args.dreaming ? { dreamingProbe: awayWithNoRecentTurn } : {}),
+      });
+      // Up only after the start was given up: nothing else will stop it.
+      if (signal.aborted) await made.stop();
+      return made;
     });
     marker = () => started.ledger.mark();
     rig = started;
@@ -253,29 +345,64 @@ export async function runSoak(
     };
   }
 
+  /** What has to be planted, in order: the recall set, then the stale seed's first version. */
+  const toPlant = [...facts, STALE_V1];
+
+  /**
+   * Plants what is not planted yet, one turn at a time with the run's checks between. A pause or
+   * a stop between two plants leaves the rest for the next loop's new rig, as a pause cuts any
+   * loop short.
+   */
+  async function plantRest(running: EveningRig, traces: () => readonly MarkedTrace[]) {
+    for (const fact of toPlant.slice(plants.length)) {
+      plants = [
+        ...plants,
+        await runTurn(`the plant "${fact.key}"`, () => plantFact(running, fact, traces)),
+      ];
+      sequence.push(`plant: ${fact.say}`);
+    }
+  }
+
   async function playLoop(index: number): Promise<LoopEnd> {
     const script = scripts[index % scripts.length];
     if (!script) throw new Error("runSoak needs at least one script.");
     const loopStart = deps.now();
     const marked: MarkedTrace[] = [];
     const { running, scripted } = await startLoopRig(index, script, marked);
+    try {
+      return await playStarted(index, script, loopStart, running, scripted, marked);
+    } catch (error) {
+      // Given up between two of his turns: the loop ends there, as at a step boundary.
+      if (error instanceof Interrupt) return error.outcome;
+      throw error;
+    }
+  }
+
+  async function playStarted(
+    index: number,
+    script: Script,
+    loopStart: number,
+    running: EveningRig,
+    scripted: boolean,
+    marked: MarkedTrace[],
+  ): Promise<LoopEnd> {
     const traces = (): readonly MarkedTrace[] => marked;
     // The meaning model is cold after every start: warmed before anything else (point 3).
-    warmups.push({ loop: index, ...(await warmRecall(running.daemon)) });
+    const warm = await limited("the recall warm-up", TURN_LIMIT_MS, true, () =>
+      warmRecall(running.daemon),
+    );
+    warmups.push({ loop: index, ms: warm.ms });
     // `dreaming.run` does nothing with forgetting off: Settings' own switch, on every daemon.
     if (args.dreaming) await running.daemon.invokeRpc("dreaming.setEnabled", { enabled: true });
     if (firstRig === null) describeFirst(running.daemon, scripted);
-    if (index === 0) {
-      plants = await plantFacts(running, [...facts, STALE_V1], traces);
-      sequence.push(...[...facts, STALE_V1].map((fact) => `plant: ${fact.say}`));
-    }
+    await plantRest(running, traces);
     if (correction === null && loopStart - startedAtMs >= CORRECTION_AFTER_MS) {
-      correction = await sayCorrection(running, traces);
+      correction = await runTurn("the stale correction", () => sayCorrection(running, traces));
       sequence.push(`correction: ${STALE_SEED.correction}`);
     }
     sequence.push(`loop ${index}: ${script.name}, then chat`);
     for (const step of script.steps) {
-      await running.runStep(step);
+      await limited(`step "${step.id}"`, STEP_LIMIT_MS, true, () => running.runStep(step));
       const end = await boundary(index, running);
       if (end) return end;
     }
@@ -287,18 +414,21 @@ export async function runSoak(
       sequence.push(`kill: llama-server ${kill.pid ?? "(none of ours found)"}`);
       await log("kill", kill);
       if (kill.pid !== null) {
-        await chatAfterKill(running, kill, () => deps.now() - killedAt);
+        await chatAfterKill(running, kill, () => deps.now() - killedAt, runTurn);
         await log("kill-chat", kill);
         chatted = true;
       }
     }
     // Only the chat after a real kill may lose a turn; anywhere else a failed turn ends the run.
-    if (!chatted) await running.runStep(STEP_CHAT);
+    if (!chatted) await playChat(running, runTurn);
     const end = await boundary(index, running);
     if (end) return end;
     if (args.dreaming) {
       const at = iso(deps.now());
-      const dream = (await running.daemon.invokeRpc("dreaming.run")) as DreamingReport;
+      const dream = await limited("dreaming.run", STEP_LIMIT_MS, true, async () => {
+        const answer: unknown = await running.daemon.invokeRpc("dreaming.run");
+        return answer as DreamingReport;
+      });
       const entry = {
         what: "dreaming.run" as const,
         at,
@@ -323,6 +453,8 @@ export async function runSoak(
 
   let stoppedBy: SoakReport["stoppedBy"];
   let failure: unknown = null;
+  /** The step-timeout's message: the report's error, but the run returns its report (R26). */
+  let cutShort = null as string | null;
   try {
     for (let index = 0; ; index += 1) {
       const end = whyEnd();
@@ -345,20 +477,31 @@ export async function runSoak(
       break;
     }
     // A run that ends inside a pause has no daemon up, and starts none on a card that is taken.
+    // The end checks are past the run's end on purpose: only their own limit cuts them.
     const running = rig;
     if (running) {
-      stale = await checkStale(
-        running.daemon,
-        running,
-        correction === null ? null : { calls: correction },
+      stale = await limited("the stale check", TURN_LIMIT_MS, false, () =>
+        checkStale(running.daemon, running, correction === null ? null : { calls: correction }),
       );
       sequence.push(`check: ${STALE_SEED.query}`);
-      await guardCodeFixes(running.daemon);
-      runningAtEnd = runningOf(await running.daemon.invokeRpc("repair.list"));
+      await limited("the end checks", TURN_LIMIT_MS, false, async () => {
+        await guardCodeFixes(running.daemon);
+        runningAtEnd = runningOf(await running.daemon.invokeRpc("repair.list"));
+      });
     }
   } catch (error) {
-    stoppedBy = "error";
-    failure = error;
+    if (stoppedNow) {
+      // Stopped from outside (a second Ctrl-C): what failed after it is that stop, not hers.
+      stoppedBy = whyEnd() ?? "stop-file";
+    } else if (error instanceof StepCut) {
+      stoppedBy = error.by;
+      sequence.push(`cut: ${error.message}`);
+      await log("cut", { by: error.by, message: error.message }).catch(() => undefined);
+      if (error.by === "step-timeout") cutShort = error.message;
+    } else {
+      stoppedBy = "error";
+      failure = error;
+    }
   } finally {
     try {
       await stopRig();
@@ -372,7 +515,8 @@ export async function runSoak(
     startedAt: iso(startedAtMs),
     endedAt: iso(deps.now()),
     stoppedBy,
-    error: failure === null ? null : failure instanceof Error ? failure.message : String(failure),
+    error:
+      failure === null ? cutShort : failure instanceof Error ? failure.message : String(failure),
     args,
     ...readPlayed(played),
     samples,

@@ -8,9 +8,15 @@
  *   --hours N  --loop-minutes N  --sample-minutes N  --kill-every N  --max-root-gib N
  *   --stop-file <path>  --dreaming  --benchmarks
  *
- * The stop file (default `<out>/STOP`) and `--hours` are looked at between steps and during the
- * waits, so a stop takes effect at the next step boundary, not at once. Ctrl-C and SIGTERM write
- * the stop file, and the run ends through the same path.
+ * The stop file (default `<out>/STOP`) and `--hours` are looked at between steps, between his
+ * turns, during the waits, and every minute inside a step: a stop takes effect within a minute,
+ * and the run writes its report as it ends. Each step has 15 minutes and each turn 5; one that
+ * passes its limit ends the run as `step-timeout`.
+ *
+ * The first Ctrl-C (or SIGTERM to this script) writes the stop file and waits for the run to end.
+ * A second sends SIGTERM to the sandboxed run, which stops her at once and still writes its
+ * report. Killing this script outright (SIGKILL) takes the sandbox with it, but can leave her
+ * llama-server running: look for it before starting Unreal.
  *
  * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): his data folders are
  * empty there, the models and this checkout are read-only, only loopback exists, and only `--out`
@@ -30,8 +36,10 @@ import {
   innerSetup,
   sandboxArgs,
   sandboxFacts,
+  sandboxSpawnOptions,
   soakChildEnv,
 } from "../evals/evening/soak/sandbox.ts";
+import { innerPid, stopRelay } from "../evals/evening/soak/signals.ts";
 
 const run = promisify(execFile);
 const thisFile = fileURLToPath(import.meta.url);
@@ -55,16 +63,14 @@ function checkoutRoot(): string {
   return resolve(dirname(thisFile), "..");
 }
 
-function stopOnSignal(stopFile: string): void {
-  const stop = (): void => {
-    try {
-      writeFileSync(stopFile, "stop\n");
-    } catch {
-      // the folder is gone: nothing to stop
-    }
-  };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
+/** Writes the stop file; false when it could not be written (the folder is gone). */
+function writeStopFile(stopFile: string): boolean {
+  try {
+    writeFileSync(stopFile, "stop\n");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function outer(argv: string[]): Promise<number> {
@@ -106,12 +112,28 @@ async function outer(argv: string[]): Promise<number> {
       ...(within(repo, out) ? { writable: [out] } : {}),
       command,
     }),
-    {
-      stdio: "inherit",
-      env: soakChildEnv(process.env, models, hide),
-    },
+    sandboxSpawnOptions(soakChildEnv(process.env, models, hide)),
   );
-  stopOnSignal(resolve(args.stopFile));
+  const stopFile = resolve(args.stopFile);
+  const relay = stopRelay({
+    writeStop: () => {
+      if (!writeStopFile(stopFile)) console.error(`Could not write the stop file ${stopFile}.`);
+    },
+    // nice and ionice exec, so the child's pid is bwrap's; the run is node under it.
+    findInner: () =>
+      child.pid === undefined ? Promise.resolve(null) : innerPid("/proc", child.pid, thisFile),
+    terminate: (pid) => {
+      process.kill(pid, "SIGTERM");
+    },
+    say: (line) => {
+      console.error(line);
+    },
+  });
+  const onSignal = (): void => {
+    void relay();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   return new Promise<number>((done) => {
     child.on("error", (error) => {
       console.error(`Could not start the sandbox: ${error.message}`);
@@ -140,6 +162,22 @@ async function smi(field: string): Promise<number[] | null> {
 }
 
 async function inner(argv: string[]): Promise<number> {
+  // Before anything else, so a stop during the preflight is not lost: a signal writes the stop
+  // file, and once she runs it stops her at once (the outer sends one on a second Ctrl-C, R27).
+  const early = parseSoakArgs(argv);
+  const signalledStop = "error" in early ? null : resolve(early.stopFile);
+  let stopNow: (() => Promise<void>) | null = null;
+  const onSignal = (): void => {
+    if (signalledStop !== null) writeStopFile(signalledStop);
+    void stopNow?.().catch((error: unknown) => {
+      console.error(
+        `Stopping her failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
   // The outer's own answer, before the environment below changes it; the env's copy is checked.
   const { modelsDir } = await import("../src/core/paths.ts");
   const {
@@ -239,7 +277,6 @@ async function inner(argv: string[]): Promise<number> {
 
   const { runSoak } = await import("../evals/evening/soak/loop.ts");
   const stopFile = args.stopFile;
-  stopOnSignal(stopFile);
   // The profile lives under --out, the one writable place.
   const root = await mkdtemp(join(args.out, "profile-"));
   const report = await runSoak(
@@ -254,6 +291,9 @@ async function inner(argv: string[]): Promise<number> {
         }),
       selfPid: process.pid,
       procDir: "/proc",
+      exposeStop: (stop) => {
+        stopNow = stop;
+      },
     },
     () => ({
       root,

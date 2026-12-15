@@ -30,7 +30,14 @@ import {
   withoutProbes,
 } from "../evals/evening/soak/probes.ts";
 import { awayRepairLines, percentile } from "../evals/evening/soak/report.ts";
-import { GONE_POLL_MS, untilGone } from "../evals/evening/soak/waits.ts";
+import { stopRelay } from "../evals/evening/soak/signals.ts";
+import {
+  GONE_POLL_MS,
+  StepCut,
+  WATCH_MS,
+  untilGone,
+  withinLimit,
+} from "../evals/evening/soak/waits.ts";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
 import { STEP_DESK, type Script } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
@@ -622,5 +629,124 @@ describe("waiting for a killed server to be gone (R22)", () => {
       expect(Math.max(...waits)).toBe(1_000 + 30_000);
     },
     testLimit(5_000),
+  );
+});
+
+describe("the outer's two Ctrl-Cs (R27)", () => {
+  it(
+    "writes the stop file at the first, and sends the run SIGTERM at each later one",
+    async () => {
+      const done: string[] = [];
+      let inner: number | null = 101;
+      const relay = stopRelay({
+        writeStop: () => done.push("stop file"),
+        findInner: () => Promise.resolve(inner),
+        terminate: (pid) => done.push(`SIGTERM ${pid}`),
+        say: () => undefined,
+      });
+      await relay();
+      expect(done).toEqual(["stop file"]);
+      await relay();
+      await relay();
+      expect(done).toEqual(["stop file", "SIGTERM 101", "SIGTERM 101"]);
+      inner = null;
+      await relay();
+      expect(done).toHaveLength(3);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("a step's limit (R26)", () => {
+  /** A clock that moves only when the test says, and the waits still open on it. */
+  function heldClock(): {
+    deps: { now: () => number; until: (ms: number) => Promise<void> };
+    advance(ms: number): void;
+  } {
+    let at = 1_000;
+    const open: { ms: number; go: () => void }[] = [];
+    return {
+      deps: {
+        now: () => at,
+        until: (ms) => new Promise<void>((go) => open.push({ ms, go })),
+      },
+      advance(ms) {
+        at += ms;
+        for (const wait of open.filter((w) => w.ms <= at)) {
+          open.splice(open.indexOf(wait), 1);
+          wait.go();
+        }
+      },
+    };
+  }
+
+  const watched = { name: "step x", limitMs: 2 * WATCH_MS, watchEnd: true, waitingOn: () => "y" };
+
+  it(
+    "passes a failure of the work up unchanged, and never cuts work that has finished",
+    async () => {
+      const clock = heldClock();
+      let cuts = 0;
+      const cut = (): Promise<void> => {
+        cuts += 1;
+        return Promise.resolve();
+      };
+      await expect(
+        withinLimit(
+          clock.deps,
+          () => null,
+          watched,
+          cut,
+          () => Promise.reject(new Error("hers")),
+        ),
+      ).rejects.toThrow("hers");
+      expect(
+        await withinLimit(
+          clock.deps,
+          () => null,
+          watched,
+          cut,
+          () => Promise.resolve(7),
+        ),
+      ).toBe(7);
+      clock.advance(10 * WATCH_MS);
+      await Promise.resolve();
+      expect(cuts).toBe(0);
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "cuts at the limit, and at the run's end only when told to watch it",
+    async () => {
+      const clock = heldClock();
+      let cuts = 0;
+      const cut = (): Promise<void> => {
+        cuts += 1;
+        return Promise.resolve();
+      };
+      const never = (): Promise<never> => new Promise<never>(() => undefined);
+      const timedOut = withinLimit(clock.deps, () => null, watched, cut, never);
+      clock.advance(2 * WATCH_MS);
+      await expect(timedOut).rejects.toMatchObject({ by: "step-timeout" });
+      await expect(timedOut).rejects.toBeInstanceOf(StepCut);
+
+      const ended = withinLimit(clock.deps, () => "stop-file", watched, cut, never);
+      clock.advance(WATCH_MS);
+      await expect(ended).rejects.toMatchObject({ by: "stop-file" });
+
+      const measuring = withinLimit(
+        clock.deps,
+        () => "stop-file",
+        { ...watched, watchEnd: false },
+        cut,
+        never,
+      );
+      clock.advance(WATCH_MS);
+      clock.advance(WATCH_MS);
+      await expect(measuring).rejects.toMatchObject({ by: "step-timeout" });
+      expect(cuts).toBe(3);
+    },
+    testLimit(5_000), // pure
   );
 });

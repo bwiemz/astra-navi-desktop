@@ -5,20 +5,30 @@
  * in-process daemon and its scripted model are real. The proc tree (pid 10 is this run's
  * llama-server), the card, the waits and the stop file are stand-ins, and the kill only records
  * and takes pid 10 out of the fake tree: nothing is ever killed.
+ *
+ * The run's clock is the test's own (`testClock`): the run sitting out a look at the card passes
+ * at once, but a step's limit passes only when a test moves the clock.
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { readLedgerFile, type EveningLedger } from "../evals/evening/ledger.ts";
+import { readLedgerFile, type EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
 import type { ScriptedModel } from "../evals/evening/rig.ts";
-import { EVENING, STEP_TIMERS, type Script } from "../evals/evening/scenario.ts";
+import {
+  EVENING,
+  STEP_TIMERS,
+  STEP_WATCH,
+  type Script,
+  type Step,
+} from "../evals/evening/scenario.ts";
 import type { SoakArgs } from "../evals/evening/soak/args.ts";
 import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/soak/loop.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
-import { RECALL_SET } from "../evals/evening/soak/probes.ts";
+import { CHAT_TURNS, RECALL_SET } from "../evals/evening/soak/probes.ts";
 import type { SoakReport } from "../evals/evening/soak/report.ts";
+import { POLL_MS, STEP_LIMIT_MS, TURN_LIMIT_MS, WATCH_MS } from "../evals/evening/soak/waits.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
@@ -78,15 +88,89 @@ const REPORT_FIELDS: Record<keyof SoakReport, true> = {
   held: true,
 };
 
-/** The soak's own log of samples so far, read as the run writes it. */
-function loggedSampleLoops(out: string): number[] {
-  const file = join(out, "soak.jsonl");
+/** A step that waits for a line she never says, nudging the watch's check (so pokes show it waiting). */
+const NEVER: Step = {
+  id: "never-said",
+  title: "A spoken timer, then a wait for a line that never comes",
+  actions: [{ do: "voice.say", text: "set a 5 minute timer for tea" }],
+  waits: [{ after: "voice.say", said: /the line she never says/, poke: true }],
+  expect: {},
+};
+
+/**
+ * The run's clock in a test, with no fake timers: real time plus what the run has sat out. A wait
+ * of `POLL_MS` or less (a look at the card, a loop's rest, a killed server going) passes at once,
+ * the clock moving to its end. A longer one (a step's watch, its limit) waits for `advance`, so a
+ * step that runs as it should is never cut by a clock no test moved.
+ */
+function testClock(): {
+  now(): number;
+  until(ms: number): Promise<void>;
+  advance(ms: number): void;
+} {
+  let offset = 0;
+  const waiting: { at: number; go: () => void }[] = [];
+  const now = (): number => Date.now() + offset;
+  const release = (): void => {
+    for (const waiter of [...waiting]) {
+      if (waiter.at > now()) continue;
+      waiting.splice(waiting.indexOf(waiter), 1);
+      waiter.go();
+    }
+  };
+  return {
+    now,
+    until: (ms) =>
+      new Promise<void>((go) => {
+        if (ms - now() > POLL_MS) {
+          waiting.push({ at: ms, go });
+          return;
+        }
+        offset += Math.max(0, ms - now());
+        release();
+        go();
+      }),
+    advance: (ms) => {
+      offset += ms;
+      release();
+    },
+  };
+}
+
+/** A promise and the function that keeps it. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((keep) => {
+    resolve = keep;
+  });
+  return { promise, resolve };
+}
+
+/** A loop's ledger as written so far; [] before it exists. */
+function loopEvents(out: string, loop: number): LedgerEvent[] {
+  const file = join(out, `loop-${loop}.jsonl`);
   if (!existsSync(file)) return [];
   return readFileSync(file, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as { type: string; sample?: { loop: number } })
-    .flatMap((entry) => (entry.type === "sample" && entry.sample ? [entry.sample.loop] : []));
+    .map((line) => JSON.parse(line) as LedgerEvent);
+}
+
+/** His turns that ended under `stepId` in a loop's ledger so far. */
+function turnsEndedIn(out: string, loop: number, stepId: string): number {
+  let inStep = false;
+  let ended = 0;
+  for (const event of loopEvents(out, loop)) {
+    if (event.type === "step") inStep = event.stepId === stepId;
+    if (inStep && event.type === "turn-end") ended += 1;
+  }
+  return ended;
+}
+
+/** True once the soak's own log has an entry of `type`. */
+function soakLogHas(out: string, type: string): boolean {
+  const file = join(out, "soak.jsonl");
+  return existsSync(file) && readFileSync(file, "utf8").includes(`"type":"${type}"`);
 }
 
 /** True once the loop's ledger has marked `stepId`. */
@@ -159,13 +243,14 @@ describe("the evening soak's loop (CI smoke)", () => {
   });
 
   function deps(over: Partial<SoakDeps>): SoakDeps {
+    const clock = testClock();
     return {
-      now: () => Date.now(),
+      now: clock.now,
       gpuState: () => Promise.resolve(freeCard()),
       procDir: proc,
       selfPid: SELF,
       stopRequested: () => false,
-      until: () => Promise.resolve(),
+      until: clock.until,
       kill: () => {
         throw new Error("This test kills nothing.");
       },
@@ -189,8 +274,8 @@ describe("the evening soak's loop (CI smoke)", () => {
       const report = await runSoak(
         args,
         deps({
-          // The stop file appears once loop 1 has taken its first sample.
-          stopRequested: () => loggedSampleLoops(args.out).includes(1),
+          // The stop file appears once loop 1's chat after the kill is done.
+          stopRequested: () => soakLogHas(args.out, "kill-chat"),
           kill: recordingKill(killed),
         }),
         rigOptions,
@@ -279,7 +364,8 @@ describe("the evening soak's loop (CI smoke)", () => {
             }
             return Promise.resolve(freeCard());
           },
-          stopRequested: () => existsSync(join(args.out, "loop-1.jsonl")),
+          // Loop 1 reaches its chat, then stops at the next look.
+          stopRequested: () => ledgerHasStep(args.out, 1, "chat"),
           kill: () => undefined,
         }),
         rigOptions,
@@ -381,7 +467,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       const args = await setUp({ dreaming: true, benchmarks: true });
       const report = await runSoak(
         args,
-        deps({ stopRequested: () => existsSync(join(args.out, "loop-0.jsonl")) }),
+        deps({ stopRequested: () => soakLogHas(args.out, "scheduled") }),
         rigOptions,
         [SMOKE],
         FACTS,
@@ -488,7 +574,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       const report = await runSoak(
         args,
         deps({
-          stopRequested: () => existsSync(join(args.out, "loop-0.jsonl")),
+          stopRequested: () => soakLogHas(args.out, "kill-chat"),
           kill: (pid) => {
             record(pid);
             failNextTurn = true;
@@ -554,6 +640,229 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(onDisk.kills).toEqual([]);
     },
     // Under 1 s alone: one daemon, one loop that ends at its first chat turn.
+    testLimit(30_000),
+  );
+
+  /** The rig options with the rig's ledger handed out as soon as it is made. */
+  function rigOptionsHanding(ledger: { resolve: (ledger: EveningLedger) => void }) {
+    return (): SoakRigOptions => ({
+      ...rigOptions(),
+      scriptedModel: (made: EveningLedger) => {
+        ledger.resolve(made);
+        return scriptedModel(made);
+      },
+    });
+  }
+
+  /** Resolves once `step` is in its wait: its action's snapshot, then a poke's. */
+  async function stuckIn(ledger: EveningLedger, step: Step): Promise<void> {
+    const marked = await ledger.waitFor((e) => e.type === "step" && e.stepId === step.id, {
+      label: `step ${step.id}`,
+    });
+    let snapshots = 0;
+    await ledger.waitFor((e) => e.type === "snapshot" && (snapshots += 1) === 2, {
+      since: ledger.events.indexOf(marked),
+      label: "a poke's snapshot",
+    });
+  }
+
+  it(
+    "ends the loop at the next step when the stop file comes during one, her daemon still up (I1)",
+    async () => {
+      const args = await setUp();
+      const report = await runSoak(
+        args,
+        // Written while the timers step plays.
+        deps({ stopRequested: () => ledgerHasStep(args.out, 0, STEP_TIMERS.id) }),
+        rigOptions,
+        [{ ...EVENING, steps: [STEP_TIMERS, STEP_WATCH], openAtEnd: [] }],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(ledgerHasStep(args.out, 0, STEP_TIMERS.id)).toBe(true);
+      expect(ledgerHasStep(args.out, 0, STEP_WATCH.id)).toBe(false);
+      expect(ledgerHasStep(args.out, 0, "chat")).toBe(false);
+      // Ended at a step boundary, so the end checks still had her to ask.
+      expect(report.stale).not.toBeNull();
+      expect(report.repairJobsRunningAtEnd).toBe(0);
+    },
+    // Under 1 s alone: one daemon, one step and the end checks.
+    testLimit(30_000),
+  );
+
+  it(
+    "gives up a step whose wait never comes at its limit, naming the step and the line (R26)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      const ledger = deferred<EveningLedger>();
+      const run = runSoak(
+        args,
+        deps({ now: clock.now, until: clock.until }),
+        rigOptionsHanding(ledger),
+        [{ ...EVENING, steps: [NEVER], openAtEnd: [] }],
+        FACTS,
+      );
+      await stuckIn(await ledger.promise, NEVER);
+      // Her daemon is up and waiting; only the run's clock reaching the limit ends it.
+      expect(process.env["ASTRA_NAVI_DATA_DIR"]).toBe(join(args.out, "root", "data"));
+      clock.advance(STEP_LIMIT_MS);
+      const report = await run;
+      expect(report.stoppedBy).toBe("step-timeout");
+      expect(report.error).toMatch(/step "never-said" did not finish within 15 minutes/);
+      expect(report.error).toContain("her to say /the line she never says/");
+      // Stopped, so nothing of hers outlives the run.
+      expect(process.env["ASTRA_NAVI_DATA_DIR"]).not.toBe(join(args.out, "root", "data"));
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("step-timeout");
+      expect(onDisk.error).toBe(report.error);
+      expect(onDisk.loops.map((loop) => loop.index)).toEqual([0]);
+    },
+    // About 1 s alone: one daemon, three plants and one step cut by the clock.
+    testLimit(30_000),
+  );
+
+  it(
+    "cuts a step short when the stop file comes while it waits, at the next watch (R26)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      const ledger = deferred<EveningLedger>();
+      let stop = false;
+      const run = runSoak(
+        args,
+        deps({ now: clock.now, until: clock.until, stopRequested: () => stop }),
+        rigOptionsHanding(ledger),
+        [{ ...EVENING, steps: [NEVER], openAtEnd: [] }],
+        FACTS,
+      );
+      await stuckIn(await ledger.promise, NEVER);
+      stop = true;
+      // One watch later, well inside the step's 15 minutes.
+      clock.advance(WATCH_MS);
+      const report = await run;
+      expect(report.stoppedBy).toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(report.recipe.sequence.at(-1)).toMatch(
+        /^cut: step "never-said" was cut short by the run's end \(stop-file\)/,
+      );
+      expect(process.env["ASTRA_NAVI_DATA_DIR"]).not.toBe(join(args.out, "root", "data"));
+    },
+    // About 1 s alone: one daemon, three plants and one step cut by the stop.
+    testLimit(30_000),
+  );
+
+  it(
+    "gives up a chat turn she never answers at its limit, naming her reply (R26)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      const asked = deferred<EveningLedger>();
+      const run = runSoak(
+        args,
+        deps({ now: clock.now, until: clock.until }),
+        () => ({
+          ...rigOptions(),
+          scriptedModel: (made: EveningLedger): ScriptedModel => {
+            const own = scriptedModel(made);
+            return {
+              queue: own.queue,
+              fetchImpl: (input, init) => {
+                const inChat = made.events.some((e) => e.type === "step" && e.stepId === "chat");
+                if (!inChat) return own.fetchImpl(input, init);
+                asked.resolve(made);
+                // Her model never answers; only the turn's own abort ends this.
+                return new Promise<Response>((_, reject) => {
+                  init?.signal?.addEventListener("abort", () => {
+                    reject(new Error("aborted"));
+                  });
+                });
+              },
+            };
+          },
+        }),
+        [SMOKE],
+        FACTS,
+      );
+      await asked.promise;
+      clock.advance(TURN_LIMIT_MS);
+      const report = await run;
+      expect(report.stoppedBy).toBe("step-timeout");
+      expect(report.error).toMatch(/^chat turn 0 did not finish within 5 minutes/);
+      expect(report.error).toContain(`her reply to "${CHAT_TURNS[0]}"`);
+    },
+    // About 1 s alone: one daemon, three plants, one step and one turn cut by the clock.
+    testLimit(30_000),
+  );
+
+  it(
+    "pauses for a game started between two chat turns before the next turn (M12)",
+    async () => {
+      const args = await setUp();
+      let shown = false;
+      const report = await runSoak(
+        args,
+        deps({
+          gpuState: () => {
+            if (!shown && turnsEndedIn(args.out, 0, "chat") >= 1) {
+              shown = true;
+              return Promise.resolve(gameOnCard());
+            }
+            return Promise.resolve(freeCard());
+          },
+          stopRequested: () => existsSync(join(args.out, "loop-1.jsonl")),
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.pauses).toEqual([
+        {
+          from: expect.any(String),
+          to: expect.any(String),
+          reason: expect.stringMatching(/Orbit Racer/),
+        },
+      ]);
+      // One turn, then the pause: never the other eleven on a card he is playing on.
+      expect(turnsEndedIn(args.out, 0, "chat")).toBe(1);
+    },
+    // About 1 s alone: two daemon starts and one loop cut after one chat turn.
+    testLimit(30_000),
+  );
+
+  it(
+    "pauses for a game between two plants, and the next loop's new daemon plants the rest",
+    async () => {
+      const args = await setUp();
+      let shown = false;
+      const report = await runSoak(
+        args,
+        deps({
+          gpuState: () => {
+            if (!shown && turnsEndedIn(args.out, 0, "probe:plant") >= 1) {
+              shown = true;
+              return Promise.resolve(gameOnCard());
+            }
+            return Promise.resolve(freeCard());
+          },
+          stopRequested: () => ledgerHasStep(args.out, 1, STEP_TIMERS.id),
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.pauses).toHaveLength(1);
+      expect(turnsEndedIn(args.out, 0, "probe:plant")).toBe(1);
+      expect(turnsEndedIn(args.out, 1, "probe:plant")).toBe(2);
+      expect(report.plants.map((plant) => plant.key)).toEqual([
+        FACTS[0]?.key,
+        FACTS[1]?.key,
+        "stale-v1",
+      ]);
+    },
+    // About 1 s alone: two daemon starts and three plants across them.
     testLimit(30_000),
   );
 });

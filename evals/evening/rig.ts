@@ -105,6 +105,29 @@ function initiativeDrained(daemon: AstraDaemon): boolean {
   return initiative.waiting.length === 0 && !initiative.draining;
 }
 
+/**
+ * The key of the first approval card opened from `since` on, which must be for `command`. The rig
+ * answers only the scenario's own cards, never one of hers (R20): any other card that opens
+ * first ends the step instead of taking the scenario's answer.
+ */
+export async function cardFor(
+  ledger: EveningLedger,
+  since: number,
+  command: string,
+): Promise<string> {
+  const opened = await ledger.waitFor((event) => event.type === "decision-opened", {
+    since,
+    label: `the approval card for ${command}`,
+  });
+  if (opened.type !== "decision-opened") throw new Error("Expected an approval card.");
+  if (opened.title !== command) {
+    throw new Error(
+      `An approval card the scenario did not open came up first (${opened.title}); the rig answers only its own.`,
+    );
+  }
+  return opened.key;
+}
+
 export async function readSnapshot(daemon: AstraDaemon): Promise<Snapshot> {
   const listed = (await daemon.invokeRpc("watches.list")) as { watches: WatchSummary[] };
   return {
@@ -313,7 +336,13 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
               ? watch.last.errorFile === basename(error.file)
               : watch.last.outcome === "passed"),
         ),
-      { since, poke: tickAndLook },
+      {
+        since,
+        poke: tickAndLook,
+        label: error
+          ? `the build watch to see ${basename(error.file)} fail`
+          : "the build watch to see the build pass",
+      },
     );
   }
 
@@ -345,12 +374,10 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
     );
     if ("problem" in planned) throw new Error(planned.problem);
     const answer = async (allowed: boolean | undefined): Promise<void> => {
-      const since = ledger.mark();
-      const opened = await ledger.waitFor((event) => event.type === "decision-opened", { since });
-      if (opened.type !== "decision-opened") return;
+      const key = await cardFor(ledger, ledger.mark(), STUB_BUILD);
       await snapshot();
       if (allowed === undefined) throw new Error("The scenario gave no answer for this card.");
-      ledger.answer(opened.key, allowed);
+      ledger.answer(key, allowed);
     };
     const asked = answer(answers[0]);
     const mission = await board.add(planned.mission);
@@ -360,7 +387,10 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
       event.snapshot.missions.some(
         (m) => m.id === mission.id && m.state === "blocked" && m.steps[0]?.state === state,
       );
-    await ledger.waitFor(settled(answers[0] ? "failed" : "refused"), { poke: snapshot });
+    await ledger.waitFor(settled(answers[0] ? "failed" : "refused"), {
+      poke: snapshot,
+      label: `the retried build's step to be ${answers[0] ? "failed" : "refused"}`,
+    });
     if (answers.length < 2) return;
     // Her offer to try again, made explicit: never the 60 s automatic retry (`retries: 0`).
     const askedAgain = answer(answers[1]);
@@ -369,6 +399,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
     await ledger.waitFor(settled(answers[1] ? "failed" : "refused"), {
       since: ledger.mark(),
       poke: snapshot,
+      label: `the retried build's step to be ${answers[1] ? "failed" : "refused"} again`,
     });
   }
 
@@ -490,6 +521,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
             since,
             ...(wait.poke === true ? { poke: tickAndLook } : {}),
             ...(wait.everyMs === undefined ? {} : { everyMs: wait.everyMs }),
+            label: `her to say ${String(wait.said)}`,
           });
         }
         await after?.(action);
@@ -507,6 +539,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
         since: ledger.mark(),
         poke: snapshot,
         everyMs: 250,
+        label: "Initiative to tell what it still holds",
       });
       await daemon.getBrain()?.whenIdle();
       const held = daemon.getInitiative()?.heldCount ?? 0;

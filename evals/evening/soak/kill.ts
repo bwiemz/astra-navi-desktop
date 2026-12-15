@@ -10,7 +10,7 @@ import type { EveningRig } from "../rig.ts";
 import { killOwnLlama } from "./ownPids.ts";
 import { STEP_CHAT } from "./probes.ts";
 import type { SoakReport } from "./report.ts";
-import { untilGone, type WaitDeps } from "./waits.ts";
+import { RunStop, untilGone, type TurnRunner, type WaitDeps } from "./waits.ts";
 
 export type Kill = SoakReport["kills"][number];
 
@@ -42,24 +42,27 @@ export async function killAndWait(
 }
 
 /**
- * The chat step after a kill, turn by turn, in `runStep`'s own order (the step has no waits). A
- * turn that fails (it reached the server going down) is counted on the kill and closed in the
- * ledger with no reply, so the score reads the turns after it as their own; the next turn goes
- * on. Recovered at the first turn that completes.
+ * The chat step after a kill, turn by turn, in `runStep`'s own order (the step has no waits), each
+ * turn through the loop's runner. A turn that fails (it reached the server going down) is counted
+ * on the kill and closed in the ledger with no reply, so the score reads the turns after it as
+ * their own; the next turn goes on. Recovered at the first turn that completes. A cut, a pause or
+ * the run's end is the loop's own stop, never a turn lost to the kill: it passes up.
  */
 export async function chatAfterKill(
   running: EveningRig,
   kill: Kill,
   sinceKill: () => number,
+  runTurn: TurnRunner,
 ): Promise<void> {
   const { ledger } = running;
   ledger.step(STEP_CHAT.id);
   for (const [turn, action] of STEP_CHAT.actions.entries()) {
     const since = ledger.mark();
     try {
-      await running.perform(action);
+      await runTurn(`chat turn ${turn} after the kill`, () => running.perform(action));
       kill.recoveredMs ??= sinceKill();
     } catch (error) {
+      if (error instanceof RunStop) throw error;
       kill.failedTurns.push({
         turn,
         error: error instanceof Error ? error.message : String(error),

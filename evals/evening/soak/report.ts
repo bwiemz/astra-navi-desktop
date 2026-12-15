@@ -29,8 +29,13 @@ interface Percentiles {
 export interface SoakReport {
   startedAt: string;
   endedAt: string;
-  stoppedBy: "time" | "stop-file" | "size-cap" | "error";
-  /** What went wrong when `stoppedBy` is "error"; the run then throws it after writing this. */
+  /**
+   * `step-timeout`: a step or turn passed its limit and the run gave it up (R26); `error` names
+   * it and what it waited for, and the run returns this report. "error": the run throws `error`
+   * after writing this.
+   */
+  stoppedBy: "time" | "stop-file" | "size-cap" | "step-timeout" | "error";
+  /** What went wrong when `stoppedBy` is "error" or "step-timeout". */
   error: string | null;
   args: SoakArgs;
   /** Each loop scored on its own ledger, without the probes' turns (see `withoutProbes`). */

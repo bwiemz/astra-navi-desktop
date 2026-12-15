@@ -111,6 +111,18 @@ export async function sandboxFacts(
   return { modelsWritable, hiddenVisible };
 }
 
+/**
+ * How the outer spawns the sandbox: in its own session (`detached`), so a Ctrl-C in the terminal
+ * reaches only the outer, which writes the stop file instead of bwrap dying of it (R27).
+ */
+export function sandboxSpawnOptions(env: NodeJS.ProcessEnv): {
+  stdio: "inherit";
+  env: NodeJS.ProcessEnv;
+  detached: true;
+} {
+  return { stdio: "inherit", env, detached: true };
+}
+
 /** Variables that point at sockets the sandbox must not hand on (R25). */
 const DROPPED_ENV = [
   "DBUS_SESSION_BUS_ADDRESS",

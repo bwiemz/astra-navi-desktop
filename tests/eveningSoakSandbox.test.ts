@@ -13,6 +13,7 @@ import {
   innerSetup,
   sandboxArgs,
   sandboxFacts,
+  sandboxSpawnOptions,
   soakChildEnv,
 } from "../evals/evening/soak/sandbox.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -82,6 +83,20 @@ describe("sandboxArgs", () => {
     },
     testLimit(5_000),
   ); // pure string work
+});
+
+describe("sandboxSpawnOptions (R27)", () => {
+  it(
+    "spawns the sandbox in its own session, so a Ctrl-C in the terminal reaches only the outer",
+    () => {
+      expect(sandboxSpawnOptions({ PATH: "/bin" })).toEqual({
+        stdio: "inherit",
+        env: { PATH: "/bin" },
+        detached: true,
+      });
+    },
+    testLimit(5_000), // pure
+  );
 });
 
 describe.skipIf(!bwrapAvailable)("the soak's sandbox (bwrap)", () => {

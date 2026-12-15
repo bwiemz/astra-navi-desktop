@@ -17,6 +17,7 @@ import type { LedgerEvent } from "../ledger.ts";
 import type { EveningRig } from "../rig.ts";
 import type { Step, StepAction, TurnKind } from "../scenario.ts";
 import { markerKey, recallRank, type PlantedFact, type RecallProbeResult } from "./review.ts";
+import type { TurnRunner } from "./waits.ts";
 
 const fact = (key: string, thing: string, verb: string, marker: string): PlantedFact => ({
   key,
@@ -96,6 +97,18 @@ export const STEP_CHAT: Step = {
   actions: CHAT_TURNS.map((text): StepAction => ({ do: "chat.say", text, modelSays: [] })),
   expect: {},
 };
+
+/**
+ * The chat step turn by turn, as `runStep` would play it (the step has no waits), each turn
+ * through the loop's runner: its checks before and its limit around (R26, I1, M12).
+ */
+export async function playChat(rig: EveningRig, runTurn: TurnRunner): Promise<void> {
+  rig.ledger.step(STEP_CHAT.id);
+  for (const [turn, action] of STEP_CHAT.actions.entries()) {
+    await runTurn(`chat turn ${turn}`, () => rig.perform(action));
+  }
+  await rig.snapshot();
+}
 
 /** The step markers the probes' own turns go under. They are reviewed by hand, never scored. */
 export const PROBE_STEP = {
@@ -255,28 +268,25 @@ export interface PlantResult {
 }
 
 /**
- * Plants each fact as one typed turn, and records what happened rather than assuming it (point 6):
+ * Plants one fact as one typed turn, and records what happened rather than assuming it (point 6):
  * on which go `remember` ran, and the saved note's provenance (`owner_direct` expected).
- * `traces` are the rig's own, marked as they came (R5).
+ * `traces` are the rig's own, marked as they came (R5). One at a time, so the loop can look at
+ * the stop file and the card between two plants, and a pause can plant the rest in a new rig.
  */
-export async function plantFacts(
+export async function plantFact(
   rig: EveningRig,
-  facts: readonly PlantedFact[],
+  planted: PlantedFact,
   traces: () => readonly MarkedTrace[],
-): Promise<PlantResult[]> {
-  const results: PlantResult[] = [];
-  for (const planted of facts) {
-    const turn = await ask(rig, PROBE_STEP.plant, planted.say, traces);
-    const newest = rowsWith(rig.daemon, planted.marker)
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
-      .at(-1);
-    results.push({
-      key: planted.key,
-      rememberedOn: rememberedOn(turn?.traces ?? []),
-      provenance: newest ? inferProvenanceClass(newest) : null,
-    });
-  }
-  return results;
+): Promise<PlantResult> {
+  const turn = await ask(rig, PROBE_STEP.plant, planted.say, traces);
+  const newest = rowsWith(rig.daemon, planted.marker)
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+    .at(-1);
+  return {
+    key: planted.key,
+    rememberedOn: rememberedOn(turn?.traces ?? []),
+    provenance: newest ? inferProvenanceClass(newest) : null,
+  };
 }
 
 /** Says the stale seed's correction once; the calls of that turn, both goes. */
@@ -293,15 +303,24 @@ const WARM_PATIENCE_MS = 60_000;
 /** The brain's own patience for notes (`NOTES_PATIENCE_MS`, src/core/brain.ts:876, not exported). */
 const NOTES_PATIENCE_MS = 1500;
 
-/** One search with a long patience right after a start, so the probes after it are warm (point 3). */
-export async function warmRecall(daemon: AstraDaemon): Promise<{ ms: number }> {
+/** The recall channel that is the meaning model: without it, recall works by words alone. */
+export const MEANING_CHANNEL = "embeddings";
+
+/**
+ * One search with a long patience right after a start, so the probes after it are warm (point 3).
+ * Its channels say whether the meaning model woke: by words alone, the probes would still look
+ * healthy, since the queries share words with the facts (M13).
+ */
+export async function warmRecall(
+  daemon: AstraDaemon,
+): Promise<{ ms: number; channelsUsed: string[] }> {
   const started = performance.now();
-  await recallOf(daemon).hybridSearch(WARM_QUERY, {
+  const found = await recallOf(daemon).hybridSearch(WARM_QUERY, {
     limit: 1,
     patienceMs: WARM_PATIENCE_MS,
     allowLexicalFallback: true,
   });
-  return { ms: Math.round(performance.now() - started) };
+  return { ms: Math.round(performance.now() - started), channelsUsed: [...found.channelsUsed] };
 }
 
 /**

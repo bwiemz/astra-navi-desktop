@@ -6,9 +6,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { startEveningRig, type EveningRig } from "../evals/evening/rig.ts";
+import { EveningLedger } from "../evals/evening/ledger.ts";
+import { cardFor, startEveningRig, type EveningRig } from "../evals/evening/rig.ts";
+import { STUB_BUILD } from "../evals/evening/scenario.ts";
 import { killOwnLlama, ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
 import { takeSample } from "../evals/evening/soak/sample.ts";
+import { descendants, innerPid } from "../evals/evening/soak/signals.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -66,6 +69,60 @@ describe("own llama-server pids", () => {
       const again: number[] = [];
       expect(await killOwnLlama(proc, SELF, (pid) => again.push(pid))).toBeNull();
       expect(again).toEqual([]);
+    },
+    testLimit(10_000), // a few small reads
+  );
+});
+
+describe("the rig's build-retry card (M1)", () => {
+  it(
+    "takes the card for its own command, and never answers one of hers that opens first",
+    async () => {
+      const ledger = new EveningLedger();
+      const own = cardFor(ledger, ledger.mark(), STUB_BUILD);
+      ledger.record({ type: "decision-opened", key: "approval:a", title: STUB_BUILD });
+      expect(await own).toBe("approval:a");
+      const hers = cardFor(ledger, ledger.mark(), STUB_BUILD);
+      ledger.record({ type: "decision-opened", key: "approval:b", title: "git push --force" });
+      await expect(hers).rejects.toThrow(/did not open/);
+      expect(ledger.openApprovals()).toEqual([]);
+      expect(ledger.events.filter((e) => e.type === "decision-answered")).toEqual([]);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("the sandboxed run under bwrap (R27)", () => {
+  const SCRIPT = "/checkout/scripts/evening-soak.ts";
+  let proc = "";
+
+  /** A process with its command line and the children its one thread lists. */
+  async function made(pid: number, args: string[], children: number[]): Promise<void> {
+    const task = join(proc, String(pid), "task", String(pid));
+    await mkdir(task, { recursive: true });
+    await writeFile(join(proc, String(pid), "cmdline"), `${args.join("\0")}\0`);
+    await writeFile(join(task, "children"), children.length > 0 ? `${children.join(" ")} ` : "");
+  }
+
+  beforeAll(async () => {
+    proc = await mkdtemp(join(tmpdir(), "astra-proc-"));
+    // bwrap's own command line names the script too, as the command it runs.
+    await made(100, ["bwrap", "--ro-bind", "/", "/", "node", SCRIPT, "--out", "o"], [101]);
+    await made(101, ["node", SCRIPT, "--out", "o"], [102]);
+    await made(102, ["/usr/local/lib/ollama/llama-server", "-m", "brain.gguf"], []);
+    await made(200, ["node", SCRIPT, "--out", "other"], []);
+  }, testLimit(10_000)); // a few small files in a temp folder
+  afterAll(async () => {
+    await rm(proc, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }, testLimit(10_000)); // removing a temp folder
+
+  it(
+    "finds the node that runs the script under bwrap, never bwrap itself or a run outside it",
+    async () => {
+      expect(await descendants(proc, 100)).toEqual([101, 102]);
+      expect(await innerPid(proc, 100, SCRIPT)).toBe(101);
+      expect(await innerPid(proc, 100, "/elsewhere/evening-soak.ts")).toBeNull();
+      expect(await innerPid(proc, 999, SCRIPT)).toBeNull();
     },
     testLimit(10_000), // a few small reads
   );
