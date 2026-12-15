@@ -52,7 +52,7 @@ the decided choices.
 4. **A resumed read-out losing its tag.** After a pause and resume, the re-sent sentences must still be tagged (Task
    2 tests this).
 5. **A flagged turn consuming his save-task offer or his repair aside.** Both must wait for his next real message
-   (Task 4 tests the save offer; the repair aside follows from `ownTurn` being false).
+   (Task 4 tests both).
 
 ---
 
@@ -191,6 +191,9 @@ the decided choices.
     `"released"` (C1).
   - **Save offer.** After her save-task offer, a flagged turn, then his unflagged "yes" → `save_task` is on offer
     for the "yes".
+  - **Repair aside (f7dfc8).** With a repair aside waiting, a flagged turn → the aside is not in that turn's prompt.
+    His next unflagged turn → it appears exactly once. Follow the "waits through…" test in
+    `tests/selfRepairHints.test.ts`.
 - [ ] **Step 2: Run** `npx vitest run tests/readOutEchoBrain.test.ts`. Expected: FAIL. TypeScript is lenient in
       vitest, so the cases fail on behaviour.
 - [ ] **Step 3: Implement** the changes listed under Interfaces. `send()` passes `overReadOut` into
