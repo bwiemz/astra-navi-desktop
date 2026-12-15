@@ -1206,12 +1206,6 @@ export class UnrealBuildWatcher {
               notifyErr instanceof Error ? notifyErr : new Error(String(notifyErr)),
             );
           }
-        } else if (evaluation?.action === "emit") {
-          deliveryRecord = {
-            notificationDeliveryStatus: "delivered",
-            delivered: true,
-            recordedAtMs: Date.now(),
-          };
         } else {
           deliveryRecord = {
             notificationDeliveryStatus: "not_attempted",
@@ -1224,8 +1218,7 @@ export class UnrealBuildWatcher {
           this.options.projectWatchLedger &&
           !this.options.projectWatchLedger.isLocked() &&
           (this.options.notify ||
-            deliveryRecord.notificationDeliveryStatus === "suppressed" ||
-            deliveryRecord.notificationDeliveryStatus === "delivered")
+            deliveryRecord.notificationDeliveryStatus === "suppressed")
         ) {
           await this.options.projectWatchLedger
             .recordNotificationDelivery({

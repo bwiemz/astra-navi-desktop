@@ -1112,32 +1112,33 @@ export class UniversalBuildWatcher {
 
     const quietInGame = opts?.holdQuiet === true || Boolean(ledger?.isGameModeActive());
     const dndActive = this.doNotDisturb?.() === true;
-    if (!opts?.skipLedgerSync && ledger && !ledger.isLocked() && job.workspaceDir) {
-      void ledger
-        .recordBuild({
-          canonicalPath: job.workspaceDir,
-          displayName: job.label,
-          targetName: effectiveTarget,
-          status: status === "red" ? "failed" : "succeeded",
-          ...(opts?.syncLedger?.buildRevision !== undefined
-            ? { buildRevision: opts.syncLedger.buildRevision }
-            : {}),
-          logTimestampMs: opts?.syncLedger?.logTimestampMs ?? this.now().getTime(),
-          ...(effectiveBranch ? { branch: effectiveBranch } : {}),
-          ...(job.commitSha ? { commitSha: job.commitSha } : {}),
-          firstError: firstError
-            ? {
-                file: firstError.file ?? "",
-                line: firstError.line ?? 1,
-                ...(firstError.column !== undefined ? { column: firstError.column } : {}),
-                ...(firstError.code ? { code: firstError.code } : {}),
-                message: firstError.message,
-              }
-            : null,
-          outcome: plain,
-        })
-        .catch(() => undefined);
-    }
+    const recordBuildPromise: Promise<unknown> =
+      !opts?.skipLedgerSync && ledger && !ledger.isLocked() && job.workspaceDir
+        ? ledger
+            .recordBuild({
+              canonicalPath: job.workspaceDir,
+              displayName: job.label,
+              targetName: effectiveTarget,
+              status: status === "red" ? "failed" : "succeeded",
+              ...(opts?.syncLedger?.buildRevision !== undefined
+                ? { buildRevision: opts.syncLedger.buildRevision }
+                : {}),
+              logTimestampMs: opts?.syncLedger?.logTimestampMs ?? this.now().getTime(),
+              ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+              ...(job.commitSha ? { commitSha: job.commitSha } : {}),
+              firstError: firstError
+                ? {
+                    file: firstError.file ?? "",
+                    line: firstError.line ?? 1,
+                    ...(firstError.column !== undefined ? { column: firstError.column } : {}),
+                    ...(firstError.code ? { code: firstError.code } : {}),
+                    message: firstError.message,
+                  }
+                : null,
+              outcome: plain,
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
 
     let evaluation: ProactiveEvaluationResult | undefined;
     let shouldRaise = !quietInGame && !dndActive;
@@ -1166,6 +1167,23 @@ export class UniversalBuildWatcher {
     }
 
     const raised = shouldRaise && this.initiative ? this.initiative.raise(shipEvent) : false;
+    const persistDeliveryRecord = (rec: BuildNotificationDeliveryRecord): void => {
+      if (ledger && !ledger.isLocked() && job.workspaceDir) {
+        const workspaceDir = job.workspaceDir;
+        void recordBuildPromise
+          .then(() =>
+            ledger.recordNotificationDelivery({
+              canonicalPath: workspaceDir,
+              targetName: effectiveTarget,
+              status: rec.notificationDeliveryStatus,
+              delivered: rec.delivered,
+              ...(rec.reason ? { reason: rec.reason } : {}),
+            }),
+          )
+          .catch(() => undefined);
+      }
+    };
+
     let deliveryRecord: BuildNotificationDeliveryRecord;
     if (quietInGame) {
       deliveryRecord = normalizeBuildNotificationOutcome(null, {
@@ -1179,18 +1197,19 @@ export class UniversalBuildWatcher {
       deliveryRecord = normalizeBuildNotificationOutcome(null, {
         suppressedReason: evaluation.reason,
       });
+    } else if (this.notify) {
+      // Explicit notifier is authoritative; never emit delivered: true before it confirms.
+      deliveryRecord = {
+        notificationDeliveryStatus: "not_attempted",
+        delivered: false,
+        recordedAtMs: this.now().getTime(),
+      };
     } else if (this.initiative) {
       deliveryRecord = raised
         ? { notificationDeliveryStatus: "delivered", delivered: true, recordedAtMs: this.now().getTime() }
         : normalizeBuildNotificationOutcome(null, {
             suppressedReason: "Initiative suppressed build notification (quiet/dedup/backoff).",
           });
-    } else if (evaluation?.action === "emit") {
-      deliveryRecord = {
-        notificationDeliveryStatus: "delivered",
-        delivered: true,
-        recordedAtMs: this.now().getTime(),
-      };
     } else {
       deliveryRecord = {
         notificationDeliveryStatus: "not_attempted",
@@ -1199,6 +1218,7 @@ export class UniversalBuildWatcher {
       };
     }
 
+    let notifySettledAsync = false;
     if (this.notify && shouldRaise && !quietInGame && !dndActive) {
       try {
         const raw = this.notify({
@@ -1210,34 +1230,23 @@ export class UniversalBuildWatcher {
           branch: effectiveBranch ?? null,
         });
         if (raw instanceof Promise) {
+          notifySettledAsync = true;
+          // Keep synchronous event status strictly non-delivered until the Promise settles.
+          deliveryRecord = {
+            notificationDeliveryStatus: "not_attempted",
+            delivered: false,
+            recordedAtMs: this.now().getTime(),
+          };
           void raw
             .then((resolved) => {
-              const rec = normalizeBuildNotificationOutcome(resolved);
-              if (ledger && !ledger.isLocked() && job.workspaceDir) {
-                return ledger.recordNotificationDelivery({
-                  canonicalPath: job.workspaceDir,
-                  targetName: effectiveTarget,
-                  status: rec.notificationDeliveryStatus,
-                  delivered: rec.delivered,
-                  ...(rec.reason ? { reason: rec.reason } : {}),
-                });
-              }
-              return undefined;
+              persistDeliveryRecord(normalizeBuildNotificationOutcome(resolved));
             })
             .catch((err: unknown) => {
-              const rec = normalizeBuildNotificationOutcome(
-                err instanceof Error ? err : new Error(String(err)),
+              persistDeliveryRecord(
+                normalizeBuildNotificationOutcome(
+                  err instanceof Error ? err : new Error(String(err)),
+                ),
               );
-              if (ledger && !ledger.isLocked() && job.workspaceDir) {
-                return ledger.recordNotificationDelivery({
-                  canonicalPath: job.workspaceDir,
-                  targetName: effectiveTarget,
-                  status: rec.notificationDeliveryStatus,
-                  delivered: rec.delivered,
-                  ...(rec.reason ? { reason: rec.reason } : {}),
-                });
-              }
-              return undefined;
             });
         } else {
           deliveryRecord = normalizeBuildNotificationOutcome(raw);
@@ -1247,6 +1256,13 @@ export class UniversalBuildWatcher {
           err instanceof Error ? err : new Error(String(err)),
         );
       }
+    }
+
+    if (
+      !notifySettledAsync &&
+      deliveryRecord.notificationDeliveryStatus !== "not_attempted"
+    ) {
+      persistDeliveryRecord(deliveryRecord);
     }
 
     const event: BuildWatcherEvent = {

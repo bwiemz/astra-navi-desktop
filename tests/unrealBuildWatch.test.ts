@@ -1386,4 +1386,192 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
     expect(realProv.branchAttribution).toBe("git_reflog");
     expect(realProv.mismatchedWithHead).toBe(true);
   }, testLimit(30_000));
+
+  it(
+    "never records delivered:true for proactiveEngine-only watchers without a notifier or before an async rejecting notify settles",
+    async () => {
+      const root = await makeTempDir("astra-p1-3-delivery-honesty-");
+      const projDir = join(root, "OrionHonest");
+      const logsDir = join(projDir, "Saved", "Logs");
+      await mkdir(logsDir, { recursive: true });
+      await mkdir(join(projDir, ".git", "refs", "heads"), { recursive: true });
+      await writeFile(join(projDir, "OrionHonest.uproject"), '{"FileVersion":3}', "utf8");
+      await writeFile(join(projDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+      await writeFile(join(projDir, ".git", "refs", "heads", "main"), "b".repeat(40) + "\n", "utf8");
+      const nowSec = Math.floor(Date.now() / 1000);
+      await utimes(join(projDir, ".git", "HEAD"), nowSec - 60, nowSec - 60);
+
+      const ledger = new ProjectWatchLedger(join(root, "data"));
+      await ledger.selectProject({
+        canonicalPath: projDir,
+        displayName: "OrionHonest",
+        branch: "main",
+      });
+
+      // 1. UniversalBuildWatcher with proactiveEngine ONLY (no initiative, no notify) -> NOT delivered!
+      const uniEventsNoNotifier: Array<{
+        raised: boolean;
+        status?: string;
+        delivered?: boolean;
+      }> = [];
+      const uniNoNotifier = new UniversalBuildWatcher({
+        proactiveEngine: new ProactiveTuningEngine(),
+        projectWatchLedger: ledger,
+        allowedWorkspaces: [projDir],
+        onEvent: (ev) =>
+          uniEventsNoNotifier.push({
+            raised: ev.raised,
+            status: ev.notificationDeliveryStatus,
+            delivered: ev.delivered,
+          }),
+      });
+      uniNoNotifier.pinJob({
+        id: "uni-no-notifier",
+        label: "OrionHonest",
+        kind: "unreal",
+        workspaceDir: projDir,
+        targetName: "Server",
+        branch: "main",
+      });
+      uniNoNotifier.recordExitResult("uni-no-notifier", {
+        exitCode: 1,
+        output: "Source/OrionHonest/Server/Net.cpp(10): error C2065: 'X': undeclared",
+        buildRevision: 1,
+        logTimestampMs: nowSec * 1000,
+        branch: "main",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await ledger.flush();
+      expect(uniEventsNoNotifier).toHaveLength(1);
+      expect(uniEventsNoNotifier[0]?.raised).toBe(false);
+      expect(uniEventsNoNotifier[0]?.status).toBe("not_attempted");
+      expect(uniEventsNoNotifier[0]?.delivered).toBe(false);
+      expect(ledger.getSelectedProject()?.targets["Server"]?.notificationDeliveryStatus).not.toBe(
+        "delivered",
+      );
+      expect(ledger.getSelectedProject()?.targets["Server"]?.notificationDelivered).not.toBe(true);
+
+      // 2. UnrealBuildWatcher with proactiveEngine ONLY (no notify) -> NOT delivered, ledger stays non-delivered!
+      const unrealEvents: UnrealWatchedBuildEvent[] = [];
+      const uWatcher = await watchNextBuild({
+        projectPath: join(projDir, "OrionHonest.uproject"),
+        pollIntervalMs: 60_000,
+        branch: "main",
+        proactiveEngine: new ProactiveTuningEngine(),
+        projectWatchLedger: ledger,
+        onBuildDetected: (ev) => unrealEvents.push(ev),
+      });
+      cleanups.push(async () => uWatcher.stop());
+
+      const editorLog = join(logsDir, "UBT-Editor-ProactiveOnly.log");
+      await writeFile(
+        editorLog,
+        "Building OrionHonestEditor...\nSource/OrionHonest/Editor/UI.cpp(18): error C2065: 'Y': undeclared\nResult: Failed\n",
+        "utf8",
+      );
+      await utimes(editorLog, nowSec + 5, nowSec + 5);
+      await uWatcher.checkNow();
+      await ledger.flush();
+      expect(unrealEvents).toHaveLength(1);
+      expect(unrealEvents[0]?.notificationDeliveryStatus).toBe("not_attempted");
+      expect(unrealEvents[0]?.delivered).toBe(false);
+      expect(ledger.getSelectedProject()?.targets["Editor"]?.notificationDeliveryStatus).not.toBe(
+        "delivered",
+      );
+      expect(ledger.getSelectedProject()?.targets["Editor"]?.notificationDelivered).not.toBe(true);
+
+      // 3. UniversalBuildWatcher with proactiveEngine + async rejecting notify -> NEVER emits delivered:true synchronously,
+      //    and settles honestly in ProjectWatchLedger as rejected / delivered:false!
+      let resolveRejectNotify!: (v: {
+        delivered: boolean;
+        status: "rejected";
+        reason: string;
+      }) => void;
+      const asyncNotifyPromise = new Promise<{
+        delivered: boolean;
+        status: "rejected";
+        reason: string;
+      }>((resolveFn) => {
+        resolveRejectNotify = resolveFn;
+      });
+      const asyncEvents: Array<{ status?: string; delivered?: boolean }> = [];
+      const uniAsyncReject = new UniversalBuildWatcher({
+        proactiveEngine: new ProactiveTuningEngine(),
+        projectWatchLedger: ledger,
+        allowedWorkspaces: [projDir],
+        notify: () => asyncNotifyPromise,
+        onEvent: (ev) =>
+          asyncEvents.push({
+            status: ev.notificationDeliveryStatus,
+            delivered: ev.delivered,
+          }),
+      });
+      uniAsyncReject.pinJob({
+        id: "uni-async-reject",
+        label: "OrionHonest",
+        kind: "unreal",
+        workspaceDir: projDir,
+        targetName: "Client",
+        branch: "main",
+      });
+      uniAsyncReject.recordExitResult("uni-async-reject", {
+        exitCode: 1,
+        output: "Source/OrionHonest/Client/Hud.cpp(22): error C2065: 'Z': undeclared",
+        buildRevision: 2,
+        logTimestampMs: (nowSec + 10) * 1000,
+        branch: "main",
+      });
+      // Immediately upon emit (BEFORE async notify settles): MUST NOT claim delivered!
+      expect(asyncEvents).toHaveLength(1);
+      expect(asyncEvents[0]?.delivered).toBe(false);
+      expect(asyncEvents[0]?.status).toBe("not_attempted");
+
+      // Now settle the async notifier with permission_denied rejection -> ledger records honest "rejected"!
+      resolveRejectNotify({ delivered: false, status: "rejected", reason: "permission_denied" });
+      await new Promise((r) => setTimeout(r, 40));
+      await ledger.flush();
+      const clientTarget = ledger.getSelectedProject()?.targets["Client"];
+      expect(clientTarget?.notificationDeliveryStatus).toBe("rejected");
+      expect(clientTarget?.notificationDelivered).toBe(false);
+
+      // 4. Async throwing `notify` (even alongside an Initiative) MUST NEVER emit delivered:true synchronously
+      //    and MUST settle into ledger as `"rejected"` / `notificationDelivered: false`.
+      const throwEvents: Array<{ status?: string; delivered?: boolean }> = [];
+      const uniAsyncThrow = new UniversalBuildWatcher({
+        initiative: { raise: () => true } as unknown as Initiative,
+        projectWatchLedger: ledger,
+        allowedWorkspaces: [projDir],
+        notify: () => Promise.reject(new Error("EPERM: notification permission refused")),
+        onEvent: (ev) =>
+          throwEvents.push({
+            status: ev.notificationDeliveryStatus,
+            delivered: ev.delivered,
+          }),
+      });
+      uniAsyncThrow.pinJob({
+        id: "uni-async-throw",
+        label: "OrionHonest",
+        kind: "unreal",
+        workspaceDir: projDir,
+        targetName: "LinuxServer",
+        branch: "main",
+      });
+      uniAsyncThrow.recordExitResult("uni-async-throw", {
+        exitCode: 1,
+        output: "Source/OrionHonest/Server/Net.cpp(99): error C2065: 'Q': undeclared",
+        buildRevision: 3,
+        logTimestampMs: (nowSec + 15) * 1000,
+        branch: "main",
+      });
+      expect(throwEvents).toHaveLength(1);
+      expect(throwEvents[0]?.delivered).toBe(false);
+      expect(throwEvents[0]?.status).toBe("not_attempted");
+      await new Promise((r) => setTimeout(r, 40));
+      await ledger.flush();
+      const linuxTarget = ledger.getSelectedProject()?.targets["LinuxServer"];
+      expect(linuxTarget?.notificationDeliveryStatus).toBe("rejected");
+      expect(linuxTarget?.notificationDelivered).toBe(false);
+    },
+    testLimit(30_000),
+  );
 });

@@ -297,6 +297,13 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           status: lr.target?.status ?? null,
           heldDuringGame: lr.heldDuringGame,
           retiredNow: lr.retiredNow,
+          ...(event.allClearSuppressed ? { allClearSuppressed: true } : {}),
+          ...(event.notificationDeliveryStatus
+            ? {
+                notificationDeliveryStatus: event.notificationDeliveryStatus,
+                delivered: event.delivered === true,
+              }
+            : {}),
         });
         if (lr.retiredNow && lr.retiredAlertId && lr.project) {
           deps.getIpcServer()?.broadcastEvent("projectWatch:alertRetired", {
