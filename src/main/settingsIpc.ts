@@ -860,6 +860,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       advancedSettings: config.value.advancedSettings,
       windowMode: config.value.windowMode,
       lowPowerStage: config.value.lowPowerStage,
+      stageFullFrameRate: config.value.stageFullFrameRate,
       webcamPresence: config.value.webcamPresence,
       hologramMode: config.value.hologramMode,
       windowPerching: config.value.windowPerching,
@@ -1481,6 +1482,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         : {}),
       ...(patch.windowMode !== undefined ? { windowMode: patch.windowMode } : {}),
       ...(patch.lowPowerStage !== undefined ? { lowPowerStage: patch.lowPowerStage } : {}),
+      ...(patch.stageFullFrameRate !== undefined
+        ? { stageFullFrameRate: patch.stageFullFrameRate }
+        : {}),
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
@@ -1841,6 +1845,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     if (
       patch.windowMode !== undefined ||
       patch.lowPowerStage !== undefined ||
+      patch.stageFullFrameRate !== undefined ||
       patch.webcamPresence !== undefined ||
       patch.hologramMode !== undefined ||
       patch.windowPerching !== undefined ||

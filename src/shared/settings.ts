@@ -288,6 +288,8 @@ export interface SettingsView {
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode (off-axis 3D camera + eye contact / active-window glancing; off by default, RAM-only). */
@@ -904,6 +906,7 @@ export interface SettingsPatch {
   advancedSettings?: boolean;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
+  stageFullFrameRate?: boolean;
   webcamPresence?: boolean;
   hologramMode?: boolean;
   windowPerching?: boolean;

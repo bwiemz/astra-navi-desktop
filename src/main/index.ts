@@ -1307,6 +1307,7 @@ function appState(showNotice: boolean): AppState {
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage || stageYieldLowPower,
+    stageFullFrameRate: config.value.stageFullFrameRate,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
     hologramShader: config.value.hologramShader,

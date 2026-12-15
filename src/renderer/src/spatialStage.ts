@@ -1195,6 +1195,15 @@ export type StageFpsCap = (typeof STAGE_FPS_CAPS)[number];
 export const STAGE_EXTENDED_FPS_CAPS = [15, 30, 60, 120] as const;
 export type ExtendedStageFpsCap = (typeof STAGE_EXTENDED_FPS_CAPS)[number];
 export type StagePace = "lively" | "idle" | "asleep";
+/**
+ * How frames are spaced. `strict`: a frame only after a full `1000 / fps` ms since the last one (the
+ * power-saving default; on a 144 Hz display it draws 48 of 60). `average`: the target rate on any
+ * refresh, by carrying the fraction forward (G28, phase 7c).
+ */
+export type StageFramePacing = "strict" | "average";
+
+/** How early a refresh may come and still count as due, in average pacing: under half a 240 Hz refresh. */
+const AVERAGE_PACING_SLACK_MS = 2;
 
 export interface HighRefreshPacingPolicyInput {
   requestedCap: number;
@@ -1302,6 +1311,10 @@ export class StrictFrameRateLimiter {
   private vramTier: string;
   private lastRenderedAtMs: number | null = null;
   private renderedCount = 0;
+  private pacing: StageFramePacing;
+  /** Average pacing: when the next frame is due, and the interval it was counted with. */
+  private nextDueMs: number | null = null;
+  private dueIntervalMs = 0;
 
   constructor(
     options: {
@@ -1310,9 +1323,11 @@ export class StrictFrameRateLimiter {
       highRefresh120Hz?: boolean;
       onBattery?: boolean;
       vramTier?: string;
+      pacing?: StageFramePacing;
     } = {},
   ) {
     this.cap = normalizeFpsCap(options.cap, 60);
+    this.pacing = options.pacing === "average" ? "average" : "strict";
     this.lowPower = options.lowPower ?? false;
     this.highRefresh120Hz = options.highRefresh120Hz === true;
     this.onBattery = options.onBattery === true;
@@ -1379,9 +1394,50 @@ export class StrictFrameRateLimiter {
     return this.renderedCount;
   }
 
+  getPacing(): StageFramePacing {
+    return this.pacing;
+  }
+
+  /** The chosen pacing; it applies only while neither low power nor battery is on. */
+  setPacing(pacing: StageFramePacing): StageFramePacing {
+    this.pacing = pacing === "average" ? "average" : "strict";
+    return this.pacing;
+  }
+
+  /** The pacing in force: average only when chosen and no power-saving state is on. */
+  activePacing(): StageFramePacing {
+    return this.pacing === "average" && !this.lowPower && !this.onBattery ? "average" : "strict";
+  }
+
   reset(): void {
     this.lastRenderedAtMs = null;
     this.renderedCount = 0;
+    this.nextDueMs = null;
+  }
+
+  /**
+   * How long until the next frame may be drawn (0 when it already may). The stage sleeps this long
+   * on its timer path in average pacing, so the frame is not refused for waking a little early.
+   */
+  msUntilNextFrame(nowMs: number, pace: StagePace): number {
+    if (this.lastRenderedAtMs === null || !Number.isFinite(nowMs)) return 0;
+    const intervalMs = 1000 / Math.max(1, this.effectiveFps(pace));
+    if (this.activePacing() === "strict") {
+      return Math.max(0, this.lastRenderedAtMs + intervalMs - nowMs);
+    }
+    return Math.max(0, this.averageDueMs(intervalMs) - AVERAGE_PACING_SLACK_MS - nowMs);
+  }
+
+  /**
+   * When the next frame is due in average pacing. It counts on from the last due time while the
+   * interval holds; a new interval (pace, cap, clamp) or a switch from strict counts from the last
+   * frame drawn, so no change makes frames bunch up.
+   */
+  private averageDueMs(intervalMs: number): number {
+    if (this.nextDueMs === null || this.dueIntervalMs !== intervalMs) {
+      return (this.lastRenderedAtMs ?? 0) + intervalMs;
+    }
+    return this.nextDueMs;
   }
 
   /** Effective target FPS for the current pace, never exceeding the user's strict cap or hardware clamp. */
@@ -1406,12 +1462,40 @@ export class StrictFrameRateLimiter {
     if (this.lastRenderedAtMs === null) {
       this.lastRenderedAtMs = nowMs;
       this.renderedCount += 1;
+      this.nextDueMs = nowMs + minIntervalMs;
+      this.dueIntervalMs = minIntervalMs;
       return true;
     }
+    if (this.activePacing() === "average") {
+      return this.shouldRenderAverage(nowMs, minIntervalMs);
+    }
+    // Strict: average pacing must count from here again if it is switched back on.
+    this.nextDueMs = null;
     const elapsed = nowMs - this.lastRenderedAtMs;
     if (elapsed < minIntervalMs - 1e-3) {
       return false;
     }
+    this.lastRenderedAtMs = nowMs;
+    this.renderedCount += 1;
+    return true;
+  }
+
+  /**
+   * Average pacing: draw when within the slack of the due time, then move the due time on by one
+   * interval, carrying the fraction. A frame a whole interval late (a stall) sets the next due time
+   * from now instead, so missed frames are skipped rather than drawn in a burst.
+   */
+  private shouldRenderAverage(nowMs: number, intervalMs: number): boolean {
+    const dueMs = this.averageDueMs(intervalMs);
+    if (nowMs < dueMs - AVERAGE_PACING_SLACK_MS) {
+      this.nextDueMs = dueMs;
+      this.dueIntervalMs = intervalMs;
+      return false;
+    }
+    let nextDueMs = dueMs + intervalMs;
+    if (nowMs >= nextDueMs) nextDueMs = nowMs + intervalMs;
+    this.nextDueMs = nextDueMs;
+    this.dueIntervalMs = intervalMs;
     this.lastRenderedAtMs = nowMs;
     this.renderedCount += 1;
     return true;

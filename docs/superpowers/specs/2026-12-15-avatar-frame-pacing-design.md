@@ -1,6 +1,8 @@
 # Avatar frame pacing (phase 7c): design
 
-Status: proposed as G28 (2026-12-15). Owner: avatar presence session (3cfb4f), as agreed at G1.
+Status: approved as G28 (2026-12-15, no objection; 5f0faf and d9bb79 voted yes on Q1-Q3). Owner: avatar
+presence session (3cfb4f), as agreed at G1. As built, the setting is `stageFullFrameRate`, shown as "Full frame
+rate on any refresh rate" with d9bb79's wording, and the stage method is `setFullFrameRate`.
 
 ## Why
 
@@ -58,11 +60,12 @@ battery clamp exists, but nothing feeds it today); per-monitor refresh detection
 2. **Stage timer path** (`scheduleNextTick` when not lively 3D at 60+): in average mode it waits
    for the limiter's due time (timer to just before due, then one rAF; a direct rAF when due
    within ~4 ms). Strict mode keeps today's fixed delay, byte for byte.
-3. **A setting**, off by default: `smoothStagePacing` in config, shown on the settings page next to
-   "Low-power 3D stage" as "Smooth pacing on fast displays", with this explanation: "On 144, 165
-   or 200 Hz screens her stage reaches its full frame rate instead of the nearest even step. Uses
-   a little more power; low-power mode still wins." It reaches the stage through the app state the
-   same way `lowPowerStage` does (`stage.setSmoothPacing(on)`).
+3. **A setting**, off by default: `stageFullFrameRate` in config, shown on the settings page right
+   after "Low-power 3D stage" as "Full frame rate on any refresh rate", with d9bb79's explanation:
+   "On screens like 144, 165 or 200 Hz, her stage keeps its full frame rate instead of dropping to a
+   lower one (48 FPS on 144 Hz). Frames are spaced a little less evenly there, and it uses a bit
+   more power. Off while Low-power 3D stage is on." It reaches the stage through the app state the
+   same way `lowPowerStage` does (`stage.setFullFrameRate(on)`).
    - Files: `spatialStage.ts`, `stage.ts`, `config.ts`, `shared/settings.ts`, `shared/ipc.ts`
      (AppState), `main/settingsIpc.ts`, `main/index.ts` (one AppState line), `settings.html`,
      `settings.ts`, renderer `main.ts` (one line). Not renderer-only, because without the setting
@@ -75,6 +78,26 @@ battery clamp exists, but nothing feeds it today); per-monitor refresh detection
 - Average through the due-time timer path: idle 20, asleep 6, low-power 30 and 2D 60 all hit their
   targets at every refresh, with 1-2 wake-ups per drawn frame.
 - Stall: 6 frames in the 100 ms after a 250 ms stall at 144 Hz (the 60 FPS rate; no burst).
+
+## Measured after, in the real stage loop
+
+Headless stage (NullEngine) with fake timers and a simulated vsync that answers each rAF at the next
+refresh; frames counted from `shouldRender`, first second skipped. `tests/stageFramePacing.test.ts`
+pins the idle rows at every refresh and the 2D rows at 144 and 165 Hz in this loop, and the lively
+3D figures through the limiter with an injected clock; the other cells are from the same harness run.
+
+| Path (target)  | Pacing  | 60 Hz | 120 Hz | 144 Hz | 165 Hz | 200 Hz | 240 Hz |
+| -------------- | ------- | ----- | ------ | ------ | ------ | ------ | ------ |
+| Lively 3D (60) | strict  | 60    | 60     | 48     | 55     | 50     | 60     |
+| Lively 3D (60) | average | 60    | 60     | 60     | 60     | 60     | 60     |
+| Idle (20)      | strict  | 20    | 20     | 10.3   | 10.3   | 20     | 20     |
+| Idle (20)      | average | 20    | 20     | 20     | 20     | 20     | 20     |
+| 2D (60)        | strict  | 60    | 60     | 36     | 55     | 33.3   | 48.7   |
+| 2D (60)        | average | 60    | 60     | 60     | 60     | 60     | 60     |
+
+Without the stage timer change, average 2D at 165 Hz stays at 55, so that change is needed and has
+its own test. The strict 2D figure at 240 Hz (48.7) is new. It is strict's existing behaviour,
+unchanged by this work; I did not trace its cause further, and it goes in the Q3 follow-up.
 
 ## The trade-off
 
