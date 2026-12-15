@@ -257,10 +257,14 @@ void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does
 - **Holders:** a `Hands` instance holds from its first request that needs accessibility (`controls`, `press`,
   `fill`: the hands.py handlers that call `prepare()`) until its `rest()` or its helper's death, which is when the
   switch is on today. Following windows (`followWindows` / `watch`) doesn't need the switch and doesn't hold it. The
-  hold is taken in `Hands` (TypeScript) whatever helper runs behind it, so the native `linux-hands` helper (RB64)
-  is covered without changes of its own. The helper is started with `ASTRA_NAVI_A11Y_SWITCH_OWNED=1`, under which
-  `hands.py` no longer sets or clears the switch itself. "These two" holds while its setting is on, and for the
-  length of one capture when it is off.
+  hold is taken in `Hands` (TypeScript) whatever helper runs behind it, so the native `linux-hands` helper (RB64) is
+  covered without changes of its own. The owner turns the switch on itself before the request or capture goes out,
+  and never relies on what a helper reports (`switchOn`). This also closes a gap found by adbb97: the native helper
+  (opt-in, `ASTRA_NAVI_PREFER_NATIVE_HANDS=1`) never turns the switch on, so today Chromium, Firefox and Electron
+  programs show it no controls unless something else switched it on first. adbb97 reviews the switch-owner task and
+  removes the native helper's dead `enabled_by_us` / `switch_off` (atspi.rs) then. The helper is started with
+  `ASTRA_NAVI_A11Y_SWITCH_OWNED=1`, under which `hands.py` no longer sets or clears the switch itself. "These two"
+  holds while its setting is on, and for the length of one capture when it is off.
 - **Today there is one writer, and there would be two.** reach.ts and the Linux platform adapter each build a
   `Hands`, but Reach's is given the daemon's adapter, so every accessibility request goes through the adapter's
   one `hands.py`; Reach's own helper only follows windows. With "these two" a second user of the switch arrives,
