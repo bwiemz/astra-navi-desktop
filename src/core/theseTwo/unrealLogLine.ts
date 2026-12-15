@@ -160,7 +160,9 @@ interface FileScan {
   base: TimeBase;
 }
 
-async function scanFile(file: string, key: string): Promise<FileScan> {
+type LineMatch = (line: string, parsed: UnrealLogLine | null) => boolean;
+
+async function scanFile(file: string, matches: LineMatch): Promise<FileScan> {
   let header: number | null = null;
   let firstStamp: RegExpExecArray | null = null;
   let count = 0;
@@ -185,7 +187,7 @@ async function scanFile(file: string, key: string): Promise<FileScan> {
     }
     if (firstStamp === null) firstStamp = STAMPED.exec(line);
     const p = parseWith(line, "utc");
-    if (p?.category && matchKey(p) === key) {
+    if (matches(line, p)) {
       count++;
       lastLine = n;
       lastRaw = line;
@@ -256,7 +258,7 @@ export async function findLogLine(
   for (const file of files) {
     let scan: FileScan;
     try {
-      scan = await scanFile(file, key);
+      scan = await scanFile(file, (_l, p) => p?.category != null && matchKey(p) === key);
     } catch {
       continue;
     }
@@ -269,50 +271,96 @@ export async function findLogLine(
   return { path: best.path, line: best.scan.lastLine, occurrences, parsed };
 }
 
-function squash(line: string): string {
-  return line.replace(/\s+/g, " ").trim();
-}
-
 /**
- * Finds a line whose whitespace-normalised raw text, timestamp included, equals `rawLine`: the
- * backups newest first, then the current log, within the same file limit as findLogLine. In the
- * first file that has it, the last match is taken. `occurrences` counts matches in every file read.
+ * Finds the line that `matchesHash` accepts (the anchor's own line hash), in the backups newest
+ * first and then the current log, within the same file limit as findLogLine. Only lines of the
+ * anchored category and verbosity are hashed. In the first file that has a match the last one is
+ * taken; `occurrences` counts matches in every file read. `parsed` is read in the file's own time base.
  */
-export async function findExactLogLine(
+export async function findHashedLogLine(
   logsDir: string,
   projectName: string,
-  rawLine: string,
+  want: { category: string | null; verbosity: string | null },
+  matchesHash: (rawLine: string) => boolean,
   opts: { maxFiles?: number } = {},
-): Promise<{ path: string; line: number; occurrences: number } | null> {
-  const want = squash(rawLine);
-  if (want === "") return null;
+): Promise<{ path: string; line: number; occurrences: number; parsed: UnrealLogLine } | null> {
   const all = (await orderedLogs(logsDir, projectName)).slice(
     0,
     Math.max(1, opts.maxFiles ?? DEFAULT_MAX_FILES),
   );
   const current = path.join(logsDir, `${projectName}.log`);
   const files = [...all.filter((f) => f !== current), ...all.filter((f) => f === current)];
+  const test: LineMatch = (line, p) => {
+    if (want.category !== null && p?.category !== want.category) return false;
+    if (want.verbosity !== null && p?.verbosity !== want.verbosity) return false;
+    return matchesHash(line);
+  };
   let occurrences = 0;
-  let best: { path: string; line: number } | null = null;
+  let best: { path: string; scan: FileScan } | null = null;
   for (const file of files) {
-    let n = 0;
-    let last = 0;
-    let count = 0;
+    let scan: FileScan;
     try {
-      for await (let line of readLines(file)) {
-        n++;
-        if (line === null) continue;
-        if (n === 1) line = line.replace(/^\uFEFF/, "");
-        if (squash(line) === want) {
-          count++;
-          last = n;
-        }
-      }
+      scan = await scanFile(file, test);
     } catch {
       continue;
     }
-    occurrences += count;
-    if (count > 0 && best === null) best = { path: file, line: last };
+    occurrences += scan.count;
+    if (scan.count > 0 && best === null) best = { path: file, scan };
   }
-  return best ? { ...best, occurrences } : null;
+  if (!best) return null;
+  const parsed = parseWith(best.scan.lastRaw, best.scan.base);
+  if (!parsed) return null;
+  return { path: best.path, line: best.scan.lastLine, occurrences, parsed };
+}
+
+/**
+ * The line at `lineNo` of one log, parsed in that file's own time base (UTC unless its header
+ * shows local time), or null when it is missing or the file cannot be read.
+ */
+export async function describeLogLine(
+  file: string,
+  lineNo: number,
+): Promise<{ raw: string; parsed: UnrealLogLine | null } | null> {
+  if (!Number.isInteger(lineNo) || lineNo < 1) return null;
+  const upTo = Math.max(lineNo, 64); // the header and first stamp sit at the top
+  let raw: string | null = null;
+  let header = false;
+  let firstStamp: RegExpExecArray | null = null;
+  let headerMs: number | null = null;
+  try {
+    let n = 0;
+    for await (let line of readLines(file)) {
+      n++;
+      if (n > upTo) break;
+      if (line === null) continue;
+      if (n === 1) line = line.replace(/^\uFEFF/, "");
+      if (!header) {
+        const h = HEADER.exec(line);
+        if (h) {
+          header = true;
+          headerMs = new Date(
+            2000 + Number(h[3]),
+            Number(h[1]) - 1,
+            Number(h[2]),
+            Number(h[4]),
+            Number(h[5]),
+            Number(h[6]),
+          ).getTime();
+        }
+      }
+      if (firstStamp === null) firstStamp = STAMPED.exec(line);
+      if (n === lineNo) raw = line;
+      if (n >= lineNo && header && firstStamp) break;
+    }
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  let base: TimeBase = "utc";
+  if (headerMs !== null && firstStamp) {
+    const [y = 0, mo = 1, d = 1, h = 0, mi = 0, sec = 0] = firstStamp.slice(1, 7).map(Number);
+    if (Math.abs(toMs("local", y, mo, d, h, mi, sec, 0) - headerMs) <= HEADER_AGREE_MS)
+      base = "local";
+  }
+  return { raw, parsed: parseWith(raw, base) };
 }

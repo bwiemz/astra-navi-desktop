@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -28,6 +29,7 @@ import { testLimit } from "./helpers/testLimit";
 
 let root = "";
 let repo = "";
+let realRepo = "";
 let logsDir = "";
 const dates = {
   GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z",
@@ -93,6 +95,7 @@ beforeAll(() => {
   repo = join(root, "repo");
   logsDir = join(root, "Saved", "Logs");
   mkdirSync(repo);
+  realRepo = realpathSync.native(repo);
   mkdirSync(logsDir, { recursive: true });
   git(repo, "init", "-q", "-b", "main");
   writeFileSync(join(repo, "game.cpp"), `${SOURCE.join("\n")}\n`);
@@ -177,7 +180,7 @@ describe("anchorCode", () => {
         endLine: 5,
         side: "new",
       });
-      expect(a?.path).toBe(join(repo, "game.cpp"));
+      expect(a?.path).toBe(join(realRepo, "game.cpp"));
       expect(a?.linesHash).toBe(linesHash(SOURCE.slice(3, 5)));
     },
     testLimit(30_000),
@@ -369,12 +372,16 @@ describe("logs", () => {
     testLimit(30_000),
   );
 
-  it("no Unreal project and no hint gives null; a hint anchors directly", async () => {
-    const file = join(root, "ide.log");
+  it("no Unreal project gives null, even with a hint", async () => {
+    const file = join(logsDir, "ide.log");
     writeFileSync(file, `${FILLER}\n${WARN}\n`);
     expect(await anchorLog(WARN, deps({ unrealProject: () => null }))).toBeNull();
-    const a = await anchorLog(WARN, deps({ unrealProject: () => null }), { file, line: 2 });
+    expect(
+      await anchorLog(WARN, deps({ unrealProject: () => null }), { file, line: 2 }),
+    ).toBeNull();
+    const a = await anchorLog(WARN, deps(), { file, line: 2 });
     expect(a).toMatchObject({ line: 2, path: file, category: "LogShooter" });
+    rmSync(file);
   });
 
   it(
@@ -583,7 +590,7 @@ describe("round 1: paths stay inside the repository", () => {
         const text = `--- a/x\n+++ b/${target}\n@@ -1 +1 @@\n+a secret line of text here`;
         expect(await anchorCode(text, d)).toBeNull();
       }
-      expect(read.filter((f) => !f.startsWith(repo))).toEqual([]);
+      expect(read.filter((f) => !f.startsWith(realRepo))).toEqual([]);
     },
     testLimit(30_000),
   );
@@ -641,10 +648,15 @@ describe("round 1: unsaved text, grep cap, contract", () => {
       const saved = [...SOURCE];
       saved[4] = "  return total * 3;";
       writeFileSync(join(repo, "game.cpp"), `${saved.join("\n")}\n`);
-      expect(await recheck(m, deps())).toEqual({ stale: null });
-      expect(a.unsaved).toBe(false);
+      // the input is frozen: recheck must not touch it, and hands back the new anchor
+      Object.freeze(a);
+      Object.freeze(m);
+      const r = await recheck(m, deps());
+      expect(r).toEqual({ stale: null, anchor: { ...a, unsaved: false } });
+      expect(a.unsaved).toBe(true);
+      const m2: Mark = { ...m, anchor: r.anchor ?? null };
       writeFileSync(join(repo, "game.cpp"), `// a\n// b\n// c\n${saved.join("\n")}\n`);
-      expect(await recheck(m, deps())).toEqual({ stale: { moved: { from: 4, to: 7 } } });
+      expect(await recheck(m2, deps())).toEqual({ stale: { moved: { from: 4, to: 7 } } });
       reset();
     },
     testLimit(30_000),
@@ -688,6 +700,7 @@ describe("round 1: unsaved text, grep cap, contract", () => {
         line: 1,
         lineHash: "x",
         occurrences: 1,
+        loggedAtMs: null,
         loggedAt: "2026.12.15-16.04.33:123",
         frame: 42,
         category: "LogShooter",
@@ -733,6 +746,175 @@ describe("round 1: following a rotated log", () => {
       expect(r.followed).toMatchObject({ path: backup, line: 3, occurrences: 2 });
       rmSync(backup);
       expect(await recheck(m, deps())).toEqual({ stale: { gone: true } });
+    },
+    testLimit(30_000),
+  );
+});
+
+describe("round 2: header-less non-diff text", () => {
+  const lines = (r: string[]): string => `${r.join("\n")}\n`;
+  const add = async (name: string, body: string[]): Promise<void> => {
+    writeFileSync(join(repo, name), lines(body));
+    git(repo, "add", name);
+  };
+  const drop = (name: string): void => git(repo, "rm", "-q", "-f", name);
+
+  it(
+    "a YAML steps list, a Markdown bullet and `--` comment SQL anchor to all their lines",
+    async () => {
+      await add("ci.yaml", [
+        "name: build",
+        "steps:",
+        "- name: checkout",
+        "  uses: actions/checkout",
+        "- name: compile the game",
+        "  run: make all",
+        "done: true",
+      ]);
+      const yaml = await anchorCode(
+        "- name: checkout\n  uses: actions/checkout\n- name: compile the game\n  run: make all",
+        deps(),
+      );
+      expect(yaml).toMatchObject({ shownPath: "ci.yaml", startLine: 3, endLine: 6 });
+      await add("notes.md", [
+        "# Notes",
+        "",
+        "- first thing to remember",
+        "  continued on the next line",
+        "  and one more continuation",
+        "",
+      ]);
+      const md = await anchorCode(
+        "- first thing to remember\n  continued on the next line\n  and one more continuation",
+        deps(),
+      );
+      expect(md).toMatchObject({ shownPath: "notes.md", startLine: 3, endLine: 5 });
+      await add("q.sql", [
+        "BEGIN;",
+        "-- load every active customer",
+        "  SELECT id, name FROM customers",
+        "  WHERE active = 1;",
+        "COMMIT;",
+      ]);
+      const sql = await anchorCode(
+        "-- load every active customer\n  SELECT id, name FROM customers\n  WHERE active = 1;",
+        deps(),
+      );
+      expect(sql).toMatchObject({ shownPath: "q.sql", startLine: 2, endLine: 4 });
+      drop("ci.yaml");
+      drop("notes.md");
+      drop("q.sql");
+    },
+    testLimit(60_000),
+  );
+});
+
+describe("round 2: log follow, time base and hint confinement", () => {
+  const WARN = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Overlap handler missing";
+  const OTHER = "[2026.12.15-17.30.00:001][  7]LogShooter: Warning: Overlap handler missing";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+  const PANEL = "LogShooter: Warning: Overlap handler missing";
+
+  function markOf(text: string, anchor: LogAnchor | null): Mark {
+    return {
+      label: "A",
+      route: "clipboard",
+      source: "Unreal log",
+      text,
+      takenAt: 0,
+      windowRect: null,
+      textRect: null,
+      anchor,
+      stale: null,
+    };
+  }
+
+  async function rotate(): Promise<string> {
+    const backup = join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+    writeFileSync(backup, readFileSync(join(logsDir, "Shooter.log")));
+    writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${OTHER}\n`);
+    return backup;
+  }
+
+  it(
+    "a panel copy and a redacted mark are still followed into the backup by the line's hash",
+    async () => {
+      for (const text of [PANEL, "[redacted]"]) {
+        writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+        const a = (await anchorLog(PANEL, deps())) as LogAnchor;
+        expect(a.line).toBe(2);
+        const backup = await rotate();
+        const r = await recheck(markOf(text, a), deps());
+        expect(r.stale).toBeNull();
+        expect(r.followed).toMatchObject({ path: backup, line: 2 });
+        expect(r.anchor).toEqual(r.followed);
+        // the recurring warning at another time is a different line: not followed
+        rmSync(backup);
+        expect(await recheck(markOf(text, a), deps())).toEqual({ stale: { gone: true } });
+      }
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "loggedAtMs: a UTC file, a local-time file and the IDE hint path",
+    async () => {
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      const utc = (await anchorLog(PANEL, deps())) as LogAnchor;
+      expect(utc.loggedAtMs).toBe(Date.UTC(2026, 11, 15, 16, 4, 33, 123));
+      const hint = await anchorLog(WARN, deps(), { file: join(logsDir, "Shooter.log"), line: 2 });
+      expect(hint?.loggedAtMs).toBe(utc.loggedAtMs);
+      writeFileSync(
+        join(logsDir, "Shooter.log"),
+        `Log file open, 12/15/26 16:04:30\n${FILL}\n${WARN}\n`,
+      );
+      const local = (await anchorLog(PANEL, deps())) as LogAnchor;
+      expect(local.loggedAtMs).toBe(new Date(2026, 11, 15, 16, 4, 33, 123).getTime());
+      const hintLocal = await anchorLog(WARN, deps(), {
+        file: join(logsDir, "Shooter.log"),
+        line: 3,
+      });
+      expect(hintLocal?.loggedAtMs).toBe(local.loggedAtMs);
+      // a followed anchor keeps the file's own base too
+      const backup = join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+      writeFileSync(backup, readFileSync(join(logsDir, "Shooter.log")));
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n`);
+      const r = await recheck(markOf(PANEL, local), deps());
+      expect(r.followed?.loggedAtMs).toBe(local.loggedAtMs);
+      rmSync(backup);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a hint outside Saved/Logs, or a FIFO, is not used and nothing hangs",
+    async () => {
+      writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+      const elsewhere = join(root, "elsewhere.txt");
+      writeFileSync(elsewhere, `${FILL}\n${WARN}\n`);
+      const escape = join(logsDir, "..", "..", "elsewhere.txt");
+      const viaDots = await anchorLog(PANEL, deps(), { file: escape, line: 2 });
+      expect(viaDots?.path).toBe(join(logsDir, "Shooter.log"));
+      expect(
+        await anchorLog("not a log line at all", deps(), { file: escape, line: 2 }),
+      ).toBeNull();
+      if (process.platform !== "win32") {
+        const fifo = join(logsDir, "pipe.log");
+        execFileSync("mkfifo", [fifo]);
+        try {
+          expect(
+            await anchorLog("not a log line at all", deps(), { file: fifo, line: 1 }),
+          ).toBeNull();
+          const stale = markOf(PANEL, {
+            ...(viaDots as LogAnchor),
+            path: fifo,
+            line: 1,
+          });
+          expect((await recheck(stale, deps())).stale).toBeNull();
+        } finally {
+          rmSync(fifo);
+        }
+      }
     },
     testLimit(30_000),
   );

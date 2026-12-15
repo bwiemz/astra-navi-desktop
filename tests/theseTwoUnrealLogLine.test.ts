@@ -4,7 +4,7 @@ import path from "node:path";
 import { testLimit } from "./helpers/testLimit";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  findExactLogLine,
+  findHashedLogLine,
   findLogLine,
   looksLikeUnrealLogLine,
   parseUnrealLogLine,
@@ -243,27 +243,31 @@ describe("readLogLine", () => {
   );
 });
 
-describe("findExactLogLine", () => {
+describe("findHashedLogLine", () => {
   it(
-    "matches the whole line, time included, backups first",
+    "matches by a predicate on the raw line, backups first, within the category",
     async () => {
-      const dir = mkdtempSync(path.join(tmpdir(), "fel-"));
+      const dir = mkdtempSync(path.join(tmpdir(), "fhl-"));
       try {
         const a = "[2026.12.15-16.04.33:123][ 42]LogX: Warning: same words";
         const b = "[2026.12.15-17.00.00:001][  7]LogX: Warning: same words";
         writeFileSync(path.join(dir, "P.log"), `${a}\n`);
         writeFileSync(path.join(dir, "P-backup-2026.12.15-17.00.00.log"), `${b}\n${a}\n`);
-        const hit = await findExactLogLine(dir, "P", `  ${a}  `);
-        expect(hit).toEqual({
+        const want = { category: "LogX", verbosity: "Warning" };
+        const hit = await findHashedLogLine(dir, "P", want, (raw) => raw === a);
+        expect(hit).toMatchObject({
           path: path.join(dir, "P-backup-2026.12.15-17.00.00.log"),
           line: 2,
           occurrences: 2,
         });
+        expect(hit?.parsed.loggedAtMs).toBe(Date.UTC(2026, 11, 15, 16, 4, 33, 123));
+        expect(await findHashedLogLine(dir, "P", want, () => false)).toBeNull();
         expect(
-          await findExactLogLine(
+          await findHashedLogLine(
             dir,
             "P",
-            "[2026.12.15-18.00.00:000][  1]LogX: Warning: same words",
+            { category: "LogY", verbosity: null },
+            (raw) => raw === a,
           ),
         ).toBeNull();
       } finally {

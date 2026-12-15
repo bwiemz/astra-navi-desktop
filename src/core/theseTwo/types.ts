@@ -33,6 +33,8 @@ export interface LogAnchor {
   /** How many times the line appears in the logs searched (1 when anchored by the IDE). */
   occurrences: number;
   loggedAt: string | null;
+  /** The warning's time in ms, read in the log file's own time base (UTC unless its header says local). */
+  loggedAtMs: number | null;
   frame: number | null;
   category: string | null;
   verbosity: "Error" | "Warning" | "Display" | "Log" | null;
