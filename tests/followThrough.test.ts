@@ -1084,6 +1084,15 @@ describe("a false word that something was kept, when he asked her to keep it", (
       "你的话我记住了。",
       "舰长说的话，阿斯特拉都记下了。",
       "只要是舰长说的，阿斯特拉都记住了。",
+      "舰长的话，阿斯特拉都记住了。",
+      "それなら、メモしておいたよ。",
+      // "If you ever forget, ask me" after the claim.
+      "已经帮你记下了，以后忘了随时问我。",
+      "メモしておいたから、忘れた時はいつでも聞いてね。",
+      // "Your …" as the object, or "don't worry" before her, is not him as the subject.
+      "你的生日我会记住的！",
+      "舰长的生日我会记住的。",
+      "你放心我会记住的。",
     ]) {
       expect(saysSheKeptIt(line), line).toBe(true);
     }
