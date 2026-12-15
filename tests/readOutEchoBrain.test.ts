@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 const ASIDE_LINE =
-  "He spoke while you were reading text aloud, so these words may be your own voice heard back.";
+  "Captain spoke while you were reading text aloud, so these words may be your own voice heard back.";
 const OVER = { overReadOut: true } as const;
 
 type Fns = Record<string, { handler(input: unknown): Promise<string> }>;
@@ -49,6 +49,7 @@ interface Prompted {
 
 type Rig = {
   brain: Brain;
+  config: ConfigStore;
   memory: MemoryStore;
   prompts: Prompted[];
   /** The words the tools' policy held as his, for each turn that built tools. */
@@ -163,7 +164,7 @@ async function brainRig(
   brainRef = brain;
   cleanups.push(() => brain.dispose());
   if (options.sink !== undefined) brain.setRepairHints(options.sink);
-  return { brain, memory, prompts, ownTurnWords, asked, cautions };
+  return { brain, config, memory, prompts, ownTurnWords, asked, cautions };
 }
 
 async function said(rig: Rig, text: string, options: Parameters<Brain["send"]>[1] = {}) {
@@ -232,8 +233,25 @@ describe("a flagged turn is not his words", () => {
     await said(rig, "yes", OVER);
     await said(rig, "yes");
     expect(rig.prompts[0]?.text).toContain(ASIDE_LINE);
-    expect(rig.prompts[0]?.text).toContain("If he wants something done, ask him to say it again.");
+    expect(rig.prompts[0]?.text).toContain(
+      "If Captain wants something done, ask them to say it again.",
+    );
     expect(rig.prompts[1]?.text).not.toContain(ASIDE_LINE);
+  });
+
+  it("names him as her other lines do when he goes by another address", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    await rig.config.update({
+      character: { ...rig.config.value.character, userAddress: "Sam" },
+    });
+    await said(rig, "yes", OVER);
+    expect(rig.prompts[0]?.text).toContain(
+      "The user spoke while you were reading text aloud, so these words may be your own voice heard back.",
+    );
+    expect(rig.prompts[0]?.text).toContain(
+      "If the user wants something done, ask them to say it again.",
+    );
+    expect(rig.prompts[0]?.text).not.toContain("Captain spoke");
   });
 
   it("records no words of his as the request", async () => {

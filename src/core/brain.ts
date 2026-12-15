@@ -306,10 +306,10 @@ import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
 const MAX_REPLY_TOKENS = 8192;
-/** What a call answers that was to start after the reply was stopped: nothing of it ran. */
 /** Beside his words on a turn heard over her read-out, never in them. */
 const READ_OUT_HEARD_BACK =
-  "He spoke while you were reading text aloud, so these words may be your own voice heard back. Answer in words only. If he wants something done, ask him to say it again.";
+  "Captain spoke while you were reading text aloud, so these words may be your own voice heard back. Answer in words only. If Captain wants something done, ask them to say it again.";
+/** What a call answers that was to start after the reply was stopped: nothing of it ran. */
 const NOT_STARTED_AFTER_STOP = "Not done: the reply was stopped before this call started.";
 
 export interface BrainDeps {
@@ -4508,7 +4508,9 @@ export class Brain {
         onScreen,
         savedTaskAside,
         repairAside,
-        message.overReadOut === true ? READ_OUT_HEARD_BACK : null,
+        message.overReadOut === true
+          ? replaceInternalCaptain(READ_OUT_HEARD_BACK, deps.config.value.character.userAddress)
+          : null,
         rapportAside,
         toneAside,
         contextPulseAside?.text ?? null,
