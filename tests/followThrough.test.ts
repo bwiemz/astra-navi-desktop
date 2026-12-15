@@ -1070,6 +1070,20 @@ describe("a false word that something was kept, when he asked her to keep it", (
       "没问题，阿斯特拉已经记下了。",
       "不用担心，我已经记下来了。",
       "心配ないよ、メモしておいたから。",
+      "心配いらないよ、記録しておいたから。",
+      "ずっと忘れないよ、メモしておいたから。",
+      "ちゃんと忘れないように記録しておいたよ。",
+      // An "if you need anything" closer after the claim, or a "lest you forget" before it.
+      "已经帮你记下了，有需要的话随时告诉我。",
+      "好的，已经记住了，如果需要随时问我。",
+      "メモしておいたよ、何かあったら言ってね。",
+      "覚えました、必要なら聞いてね。",
+      "怕你忘了，我已经记下来了。",
+      "免得忘记，阿斯特拉已经记下了。",
+      // 的话 as "words" and 要是 inside 只要是 are no condition.
+      "你的话我记住了。",
+      "舰长说的话，阿斯特拉都记下了。",
+      "只要是舰长说的，阿斯特拉都记住了。",
     ]) {
       expect(saysSheKeptIt(line), line).toBe(true);
     }
@@ -1105,6 +1119,12 @@ describe("a false word that something was kept, when he asked her to keep it", (
       "時間を教えてくれたら、記録しておくね。",
       "スマホにメモしておくと忘れないよ。",
       "パスワードマネージャーに保存しておくといいよ。",
+      "記録しておくのを忘れました。",
+      "メモしておくのを忘れてしまいました。",
+      "覚えていたけど、忘れてしまった。",
+      "舰长一定会记得的！",
+      "你肯定会记得的。",
+      "你到时候会记得带医保卡的。",
     ]) {
       expect(saysItIsKept(line), line).toBe(false);
     }

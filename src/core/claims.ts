@@ -841,7 +841,7 @@ const SAYS_IT_IS_THERE: readonly RegExp[] = [
   /^\W*(?:captain,?\s+)?remembered\s*[.!]+\s*$/i,
 ];
 const SAYS_SHE_KEPT_OTHER_LANGUAGES =
-  /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住|记入)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心)里|保存好了|(?<![你您](?:一定|都|也)?)会记(?:住|得)/;
+  /覚えた|覚えました|覚えておく|覚えとく|覚え(?:てお|と)(?:いた|きました)|(?:メモ|記録|保存)(?:した|しました|したよ|しといた|しておいた|しておく|しとく|しておきます|しときます|完了|済み)|(?:已经?|已)(?:帮你)?(?:保存|记录|记下|记住|记入)|(?:已经?|已)把[^。！？]{1,24}?(?:保存|记录|记下|记住)|记住了|记下了|记下来(?:了|啦)|记住啦|记下啦|记好(?:了|啦)|记入了|记下[^。！？，,]{1,10}了|记在(?:脑海|脑子|心)里|保存好了|(?<![你您长長][^，,、。！？]{0,4})会记(?:住|得)/;
 /**
  * Her word that she has it in mind: "覚えてるよ", "我记得". As true of a note read back as of one
  * just made, so, like `SAYS_IT_IS_THERE`, it counts only where nothing was looked up.
@@ -853,12 +853,42 @@ const SAYS_IT_IS_THERE_OTHER_LANGUAGES =
  * she kept it) and a reassuring opener ("没问题，已经记下了", "心配ないよ、メモしておいたから").
  */
 const NO_DENIAL =
-  /忘れない(?!で)|忘れません|不会忘(?:记|掉)?|忘不了|没问题|没事|不用担心|别担心|問題ない|心配(?:い|し)?ない/g;
-/** "I forgot to note it": a kept word with "forgot" around it is no claim. */
-const FORGOT = /忘了|忘记|忘れ(?:た|て(?:た|い)|ちゃ)/;
-/** A wish, advice to him or a condition: "要是能记下来就好了", "メモしておくといいよ", "教えてくれたら". */
+  /忘れない(?!で)|忘れません|不会忘(?:记|掉)?|忘不了|没问题|没事|不用担心|别担心|問題ない|心配(?:いら|し)?ない/g;
+/**
+ * "I forgot to note it". Not "别忘了" (telling him not to forget), nor 忘れたら/忘れちゃう ("lest I
+ * forget").
+ */
+const FORGOT =
+  /(?<!别|別|不要)忘(?:了|记)|忘れ(?:た(?!ら)|ました|て(?:た|いた|しま(?:った|いました))|ちゃった)/;
+/**
+ * A wish, advice to him or a condition: "要是能记下来就好了", "メモしておくといいよ", "教えてくれたら".
+ * Not 的话 as "words" (你的话) or 要是 inside 只要是, nor と ending ずっと or ちゃんと.
+ */
 const WISH_OR_CONDITION =
-  /就好了|才好|的话|如果|要是|等你|たら|なら|ほうが|方が|べき|と(?:いい|便利|安心|忘れ)/;
+  /就好了|才好|(?<!说|你|您|我|他|她)的话(?=[，,]|就)|如果|(?<!只|主)要是|等你|たら|なら|ほうが|方が|べき|(?<=[うくぐすつぬぶむる])と(?:いい|便利|安心|忘れ)/;
+const CLAUSE_BREAK = /[，,、；;]/;
+const CLAUSE_BREAKS = /[，,、；;]/g;
+
+/**
+ * A Japanese or Chinese sentence around her kept word: up to the end of its clause (a wish or
+ * condition said before it, or in the same clause, takes it back; "有需要的话随时告诉我" after a
+ * comma does not), and from the start of its clause ("忘了" there or after takes it back; "怕你忘了，"
+ * before does not).
+ */
+function aroundKeptWord(sentence: string): { upToClauseEnd: string; fromClauseStart: string } {
+  const found = [
+    sentence.search(SAYS_SHE_KEPT_OTHER_LANGUAGES),
+    sentence.search(SAYS_IT_IS_THERE_OTHER_LANGUAGES),
+  ].filter((index) => index >= 0);
+  const at = found.length > 0 ? Math.min(...found) : 0;
+  const after = sentence.slice(at).search(CLAUSE_BREAK);
+  const breaks = [...sentence.slice(0, at).matchAll(CLAUSE_BREAKS)];
+  const start = breaks.length > 0 ? (breaks.at(-1)?.index ?? -1) + 1 : 0;
+  return {
+    upToClauseEnd: sentence.slice(0, after < 0 ? undefined : at + after),
+    fromClauseStart: sentence.slice(start),
+  };
+}
 
 /**
  * Sentences that are no claim: a question, an offer, a condition, a denial, an earlier time, or
@@ -872,10 +902,11 @@ function claimingSentences(reply: string): string[] {
       SAYS_SHE_KEPT_OTHER_LANGUAGES.test(sentence) ||
       SAYS_IT_IS_THERE_OTHER_LANGUAGES.test(sentence)
     ) {
-      if (WISH_OR_CONDITION.test(sentence)) return false;
+      const { upToClauseEnd, fromClauseStart } = aroundKeptWord(sentence);
+      if (WISH_OR_CONDITION.test(upToClauseEnd)) return false;
       const plain = sentence.replace(NO_DENIAL, " ");
       return (
-        !FORGOT.test(plain) &&
+        !FORGOT.test(fromClauseStart.replace(NO_DENIAL, " ")) &&
         !NOT_NOW_OTHER_LANGUAGES.test(plain) &&
         !NOT_A_CLAIM_OTHER_LANGUAGES.test(plain)
       );
