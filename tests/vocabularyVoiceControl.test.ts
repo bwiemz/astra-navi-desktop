@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { VocabularyEntry } from "../src/core/vocabulary.ts";
-import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
@@ -47,6 +47,15 @@ interface ListenerInternal {
       meta?: { speechStartAt?: number; speechEndAt?: number },
     ) => void;
   };
+}
+
+/** A pointer binder that never asks the real desktop; matches main's `pointerOnNothing`. */
+function pointerOnNothing(): SpatialContextBinder {
+  return new SpatialContextBinder({
+    getCursorPosition: async () => ({ x: 0, y: 0 }),
+    getWindowAt: async () => null,
+    getElementAtPoint: async () => null,
+  });
 }
 
 function entry(
@@ -101,15 +110,14 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
           },
         }
       : { brain: () => brain }),
-    ...(rig.pointer === undefined
-      ? {}
-      : {
-          spatialBinder: {
+    spatialBinder:
+      rig.pointer === undefined
+        ? pointerOnNothing()
+        : ({
             // handleUtterance judges freshness against the real clock, not the test's T0.
             capture: async () => ({ capturedAtMs: Date.now(), stale: false }),
             formatForPrompt: () => rig.pointer,
-          } as unknown as SpatialContextBinder,
-        }),
+          } as unknown as SpatialContextBinder),
     sendToWindow: (_channel, event) => events.push(event as VoiceEvent),
     interruptBrain: () => undefined,
     rebuildTrayMenu: () => undefined,
