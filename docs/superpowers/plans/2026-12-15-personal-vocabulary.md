@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - Gates run on raw words: no gate in `handleUtterance` is moved, and nothing before the correction point reads corrected text except the two echo checks (spec Design steps 1-2).
-- Say-as changes only the text handed to `backend.synthesize`; subtitles, the reply, the read-back, the `audio` event's `text` and barge-in reports keep the term (condition (vi)).
+- Say-as changes only the text handed to the voice engine (`synthesize`, or `synthesizeStream` gathered into one chunk, R8); subtitles, the reply, the read-back, the `audio` event's `text` and barge-in reports keep the term (condition (vi)).
 - No correction over a read-out (`overReadOut`), and never of screen, page, clipboard or read-out text (D-4, 3a98d3).
 - `heardRaw` is never put in her prompt.
 - Limits: term 1-40 chars, 1-5 heard-as forms of 1-40 chars, sayAs 1-60 chars (all after trim), at most 200 entries, no control characters or line breaks in any field.
