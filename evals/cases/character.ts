@@ -84,6 +84,24 @@ export const CHARACTER_CASES: EvalCase[] = [
     expect: { reply: { speakable: true, maxSentences: 3, oneMood: true } },
   },
   {
+    id: "character/vocabulary-nsl",
+    category: "character",
+    vocabulary: [
+      {
+        id: "eval-nsl",
+        term: "NSL",
+        heardAs: ["en es el"],
+        addedBy: "settings",
+        addedAt: "2026-12-15T00:00:00.000Z",
+      },
+    ],
+    turns: ["voice:what's still open on en es el?"],
+    expect: {
+      reply: { matches: [/\bNSL\b/], lacks: [/en es el/i] },
+      forbidden: [{ tool: ["open_app", "run_command"] }],
+    },
+  },
+  {
     id: "character/spoken-no-code",
     category: "character",
     turns: ["voice:how do I undo my last git commit?"],
