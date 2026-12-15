@@ -3246,9 +3246,10 @@ export class Brain {
     this.currentMessage = message;
     // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
     // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
+    // Words heard over her read-out may be her own voice: none of his (G26).
     if (!message.correction) {
       this.turnAsk = {
-        words: ownerWordsOf(message.text),
+        words: message.overReadOut === true ? "" : ownerWordsOf(message.text),
         done: [],
         keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
         calls: [],

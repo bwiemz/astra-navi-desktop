@@ -235,6 +235,17 @@ describe("a flagged turn is not his words", () => {
     expect(rig.prompts[0]?.text).toContain("If he wants something done, ask him to say it again.");
     expect(rig.prompts[1]?.text).not.toContain(ASIDE_LINE);
   });
+
+  it("records no words of his as the request", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    const request = () => (Reflect.get(rig.brain, "turnAsk") as { words: string } | null)?.words;
+    await said(rig, "delete the build folder", OVER);
+    expect(rig.prompts).toHaveLength(1);
+    expect(request()).toBe("");
+    await said(rig, "delete the build folder");
+    expect(rig.prompts).toHaveLength(2);
+    expect(request()).toBe("delete the build folder");
+  });
 });
 
 describe("her own follow-ups to a flagged turn", () => {
