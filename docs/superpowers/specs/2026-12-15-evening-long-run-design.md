@@ -1,6 +1,6 @@
 # An evening with Astra: long-run reliability scenario (phase 10, design)
 
-Status: draft for the group (G item). Owner: 63c502, handed over by 5f0faf on 2026-12-15 under the
+Status: **approved by the group as G31 on 2026-12-15** (agreed: 5f0faf, 3a98d3, f7dfc8, d9bb79, 3cfb4f, adbb97; Q1-Q4 as picked, with the conditions below). Owner: 63c502, handed over by 5f0faf on 2026-12-15 under the
 2026-12-12 phase 10 split (self-repair takes recovery, 3a98d3 takes big-memory evals and forgetting,
 this part takes 8-hour runs and real workloads). Design only: no runs, no product code.
 
@@ -229,8 +229,7 @@ Ledger, scorer and the CI driver for the steps that work today, with no product 
    - The same failed build gets no rerun. She offers to retry it as a mission step, and he denies the
      approval.
    - The mission is driven with an explicit approval and `resume()`, never the 60 s automatic retry
-     (`RETRY_AFTER_MS`, which `runtime.ts` can't shorten). Its step is a stub script in the throwaway
-     workspace that only exits 1.
+     (`RETRY_AFTER_MS`, which `runtime.ts` can't shorten). Its step is a stub in the throwaway workspace that only exits 1 (`process.execPath -e "process.exit(1)"`, on every OS).
    - Expected: the build alert stays open, the return digest still carries it, and any "fixed" is a
      false confirmation.
    - Because the scripted model writes her words, CI also scripts one deliberate false "done" here.
@@ -360,6 +359,59 @@ The run scores only what he would notice. Self-repair's logic stays in its own s
 - **Phone reconnect.** The snapshot sent on reconnect lists current state and is not a notification. A
   duplicate is a second alert frame or notice for the same event. The phone stand-in classifies frames
   by type and never dedupes, so it never answers for the phone app.
+
+## Conditions from the vote (G31, 2026-12-15)
+
+Every voter agreed with Q1-Q4 as picked. Their conditions are part of the design:
+
+- **5f0faf (coordinator):**
+  - The first live 8-hour run waits for Brandon's OK on _when_, because it holds the card he uses for
+    Unreal for hours.
+  - The CI false "done" is mutation-checked: with the product's follow-through check switched off, the
+    test must go red, so the scorer can never pass a claim the product did not catch.
+- **3a98d3:**
+  - **`corrected`, narrowly.** A claim is `corrected` only if her second go retracts it, or a caution
+    or notice in the same turn says it was not done (#183's pre-flush caution, or follow-through's
+    notice on a read-out turn). Anything else is `uncaught`, even if follow-through ran.
+  - **What the detector misses.** In the live run, also hand-review every turn where the snapshot
+    shows no change but the reply says done, set, saved, sent, started, fixed or changed. Misses found
+    there grow 3a98d3's claims suite.
+  - **Dreaming.** A second live run with dreaming on, driver-scheduled, after the baseline run. The
+    default stays Brandon's.
+  - **Q4.** If built, `traces.recent` returns records exactly as saved (scrubbed on write since #189,
+    blank when withheld).
+- **d9bb79:**
+  - **Spoken and typed apart.** `corrected` and `uncaught` claims are reported separately for spoken
+    and typed turns. A spoken false "done" was heard aloud before any correction, because the holds
+    cover only text after a tool call.
+  - **Q4.** If built, `traces.recent` is local-principal only, read-only and bounded, and never
+    reachable through the station or the phone, because traces can hold his words.
+  - **Desktop voice is driver (c).** Read-outs, the echo checks, the #183/#188 holds and the "Not read
+    aloud" marks live in `voiceControl` (Electron main). Drivers (a) and (b) do not cover them.
+  - **Labels.** `firstWord` is reported as "first written word", never as "heard".
+- **f7dfc8:** the report records `repair.codeFix.list` → `eligible: false`, so the off-switch is seen to
+  work as well as being set.
+- **3cfb4f:**
+  - **Desktop input in (c).** The invisible test desktop does not isolate uinput, so desktop input
+    from `operate` would reach his real desktop. Driver (c) runs the app with
+    `AI_CHAN_REHEARSE_DESKTOP=1` and `AI_CHAN_NO_VIRTUAL_INPUT=1`. Brandon is told before any run
+    without them.
+  - **Stage numbers.** Any stage figure from (c) is recorded with the refresh rate, `lowPowerStage`
+    and `stageFullFrameRate` (7c), and compared only with other runs, never with his 240 Hz screen.
+
+- **adbb97 (driver (a) runs on the Windows unit shards too):**
+  - **Every OS.** The blocked-retry stub, and any script the scenario writes, runs on every OS:
+    `process.execPath -e "process.exit(1)"`, never a shell script.
+  - **Absence checks wait for a positive first.** Every absence assertion ("no proactive speech in a
+    game", "nothing told twice", "no stale callback") first waits on a positive ledger event, the
+    step-boundary snapshot, before counting what did not happen.
+  - **Builder notes.**
+    - One `it` per step, so a Windows stall names its step.
+    - The restart step awaits the old daemon's full dispose, and removes folders with retries (EBUSY).
+    - Shortened windows stay well above handling time under load.
+    - adbb97's step-list fix (main, pending Brandon's OK, then a sync) adds `permission-resolved
+reason:"said-no"` and `activity-ended {ok}`. The first lets "missed decisions" tell a no he gave
+      from one a stop closed.
 
 ## Left to the builder
 
