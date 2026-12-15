@@ -2,6 +2,7 @@
  * Task 9 of 8B-3b: the sources that read an error word for word hand it to the card as well.
  * What the model and every other path is told does not change.
  */
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -180,14 +181,32 @@ describe("ide_context notes its errors", () => {
 
 // ---------- the coding companion ----------
 
+/** The tool names the shipped, signed manifest declares ("plugin:code.diagnostics", ...). */
+const MANIFEST_TOOLS: string[] = (
+  JSON.parse(
+    readFileSync(join(process.cwd(), "plugins", "coding-companion", "manifest.json"), "utf8"),
+  ) as {
+    tools: { name: string }[];
+  }
+).tools.map((t) => t.name);
+
+/** The manifest's own name for a bare one such as "code.diagnostics". */
+function declared(bare: string): string {
+  const name = MANIFEST_TOOLS.find((n) => n === `plugin:${bare}`);
+  if (!name) throw new Error(`the manifest declares no ${bare}`);
+  return name;
+}
+
 function pluginRig(
   host: ToolHost,
   results: Record<string, string>,
 ): ReturnType<typeof createPluginTools> {
-  const tools = ["code.diagnostics", "code.run_tests", "code.other"].map((name) => ({
-    pluginId: "coding-companion",
-    spec: { name, description: name, requiredScope: "register_tool", readOnly: true },
-  }));
+  const tools = ["code.diagnostics", "code.run_tests", "code.cursor_symbol"]
+    .map(declared)
+    .map((name) => ({
+      pluginId: "coding-companion",
+      spec: { name, description: name, requiredScope: "register_tool", readOnly: true },
+    }));
   const registry = {
     enabled: true,
     listApprovedDeclaredTools: () => tools,
@@ -197,7 +216,7 @@ function pluginRig(
   const executors = new Map(
     tools.map((t) => [
       pluginExecutorKey(t.pluginId, t.spec.name),
-      async () => results[t.spec.name] ?? "{}",
+      async () => results[t.spec.name.replace(/^plugin:/, "")] ?? "{}",
     ]),
   );
   return createPluginTools(host, registry, executors as never);
@@ -207,7 +226,7 @@ async function callPlugin(
   tools: ReturnType<typeof createPluginTools>,
   name: string,
 ): Promise<string> {
-  const tool = tools[`plugin:coding-companion:${name}`];
+  const tool = tools[declared(name)];
   if (!tool) throw new Error(`no tool ${name}`);
   return String(await tool.handler({}));
 }
@@ -268,12 +287,12 @@ describe("the coding companion's diagnostics and failed tests are noted", () => 
       "code.run_tests": JSON.stringify({
         failures: [null, 7, { name: 3 }, { name: "x" }, { name: "y", message: 4 }],
       }),
-      "code.other": JSON.stringify({ items: [diag("/x/y.ts", "error", "ignored tool")] }),
+      "code.cursor_symbol": JSON.stringify({ items: [diag("/x/y.ts", "error", "ignored tool")] }),
     };
     const tools = pluginRig(rig.host, odd);
     expect(await callPlugin(tools, "code.diagnostics")).toBe(odd["code.diagnostics"]);
     expect(await callPlugin(tools, "code.run_tests")).toBe(odd["code.run_tests"]);
-    expect(await callPlugin(tools, "code.other")).toBe(odd["code.other"]);
+    expect(await callPlugin(tools, "code.cursor_symbol")).toBe(odd["code.cursor_symbol"]);
     expect(rig.noted).toEqual([]);
   });
 

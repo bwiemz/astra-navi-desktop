@@ -2167,12 +2167,14 @@ function finiteInt(v: unknown): number | undefined {
 function noteCompanionDetail(host: ToolHost, toolName: string, result: string): void {
   try {
     if (typeof result !== "string" || host.noteDetail === undefined) return;
-    if (toolName !== "code.diagnostics" && toolName !== "code.run_tests") return;
+    // The manifest declares these as "plugin:code.diagnostics" and "plugin:code.run_tests".
+    const bare = toolName.replace(/^plugin:/, "");
+    if (bare !== "code.diagnostics" && bare !== "code.run_tests") return;
     const parsed: unknown = JSON.parse(result);
     if (!isRecord(parsed)) return;
     const roots = [host.policy().workspace];
     const items: DetailItem[] = [];
-    if (toolName === "code.diagnostics") {
+    if (bare === "code.diagnostics") {
       if (!Array.isArray(parsed["items"])) return;
       for (const raw of parsed["items"] as unknown[]) {
         if (!isRecord(raw) || raw["severity"] !== "error") continue;
