@@ -418,6 +418,27 @@ describe("speech that starts inside a read-out is flagged", () => {
   );
 
   it(
+    "with a question waiting, a timer reaches the brain flagged; after it, it is refused here",
+    async () => {
+      // Her own process asking him something: a timer that would act is refused, not set.
+      const v = await readOutVoice({ deps: { hasPendingApproval: () => true } });
+      await readOut(v);
+      const words = "set a 5 minute timer";
+
+      const inside = await v.sayToBrain(words, INSIDE);
+
+      expect(inside).toMatchObject({ text: words, options: { overReadOut: true } });
+      expect(v.timers.listActive()).toEqual([]);
+
+      // His own words meet the refusal: answered here, nothing set, nothing more sent.
+      expect(await v.say(words, AFTER)).toMatchObject({ noReply: true });
+      expect(v.timers.listActive()).toEqual([]);
+      expect(v.sends).toHaveLength(1);
+    },
+    testLimit(20_000),
+  );
+
+  it(
     "a follow-up does not re-time his last timer; after it, it does",
     async () => {
       const v = await readOutVoice();
