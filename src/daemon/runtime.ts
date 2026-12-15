@@ -265,6 +265,7 @@ import {
   openHerStoreWithAbort,
   sealLegacyKeysAndState,
   type EvolutionSdftController,
+  type SdftOvernightCandidateEvaluator,
   type SdftOvernightTrainerExec,
   type SdftOvernightWindowProbe,
 } from "./handlers/evolutionSdftHandlers.ts";
@@ -455,6 +456,7 @@ export interface AstraDaemonOptions {
   dreamingProbe?: () => Promise<Partial<DreamingWindowState>>;
   sdftOvernightProbe?: () => Promise<SdftOvernightWindowProbe>;
   sdftTrainerExec?: SdftOvernightTrainerExec;
+  sdftCandidateEvaluator?: SdftOvernightCandidateEvaluator;
   /** Replaces the desktop's window list for the screen timeline observer (tests). */
   activeWindowProbe?: () => Promise<ActiveWindowInfo | null>;
   /** Explicit closed allowlist of user-configured towns exempt from weather MCP10 egress checks. */
@@ -1017,6 +1019,10 @@ export class AstraDaemon {
         this.characterState.state === "listening",
       probeOvernightWindow: this.options.sdftOvernightProbe,
       trainerExec: this.options.sdftTrainerExec,
+      candidateEvaluator: this.options.sdftCandidateEvaluator,
+      yieldManagedLlamaServer: async () => {
+        await this.cloudCascade.getManagedLlamaServer()?.stop();
+      },
     });
   }
 
@@ -1195,6 +1201,9 @@ export class AstraDaemon {
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
+      for (const watcher of this.unrealBuildWatchers.values()) watcher.dispose();
+      this.unrealBuildWatchers.clear();
+      this.calmFabric?.buildWatcher.dispose();
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
     }
@@ -3282,6 +3291,7 @@ export class AstraDaemon {
       },
     });
     await this.missionInbox.load();
+    await this.ambientContinuity.reconcilePersistedBuildTasks();
     setDefaultMissionInbox(this.missionInbox);
 
     this.sharedAttention = new SharedAttention({
@@ -3322,6 +3332,7 @@ export class AstraDaemon {
         proactiveTuning: this.proactiveTuning,
         agendaWatch: this.agendaWatch,
         routines: this.routines,
+        allowedBuildWorkspaces: [this.getWorkspaceDir()],
         userAddress: () => this.config.value.character.userAddress,
         onPeripheralCue: (cue) => {
           this.uiBridge.onPeripheralCue?.(cue);
@@ -4440,14 +4451,22 @@ export class AstraDaemon {
             : mission.state === "stopped"
               ? "was stopped"
               : "failed";
-        this.calmFabric?.buildWatcher.observeMission(mission);
-        this.initiative?.raise({
-          kind: "mission",
-          requested: true,
-          outsideText: true,
-          text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
-          plain: `The background job "${mission.title}" ${outcome}.`,
-        });
+        const buildWatchRes = this.calmFabric?.buildWatcher.observeMission(mission);
+        const buildWatchHandled =
+          Boolean(buildWatchRes?.event?.raised) ||
+          buildWatchRes?.reason === "duplicate-mission-id" ||
+          (buildWatchRes?.event?.evaluation !== undefined &&
+            buildWatchRes.event.evaluation.action !== "emit");
+        if (!buildWatchHandled) {
+          this.initiative?.raise({
+            kind: "mission",
+            requested: true,
+            outsideText: true,
+            key: `mission:${mission.id}:${mission.state}`,
+            text: `The background job "${mission.title}" ${outcome}. The end of its output: ${mission.output.slice(-600) || "(nothing)"}`,
+            plain: `The background job "${mission.title}" ${outcome}.`,
+          });
+        }
         this.uiBridge.onStageReaction?.(
           mission.state === "succeeded" ? "mission-finished" : "mission-failed",
           mission.title,

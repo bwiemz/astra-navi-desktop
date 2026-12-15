@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { LEGACY_NONCES_FILE, readSealedNoncesSync } from "../../core/a2aTransport.ts";
 import { capturePersonaVoiceSnapshot } from "../../core/autobiographicalMemory.ts";
@@ -27,9 +28,13 @@ import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
+  evaluateSdftCandidateLive,
   hashAdapterFile,
+  splitSdftTrainHeldOut,
+  type SdftCanaryScores,
   type SdftEpochManager,
   type SdftGateDecision,
+  type SdftLiveEvaluationResult,
   type SignedNeuralEpochManifest,
 } from "../../core/sdftEpochManager.ts";
 import type { CompiledSkillStore } from "../../core/skillCompiler.ts";
@@ -63,14 +68,32 @@ export interface SdftOvernightWindowProbe {
   totalVramGb?: number;
 }
 
+export interface SdftOvernightEvaluationSummary {
+  evaluationId: string;
+  measuredExternally: boolean;
+  baselineScores: SdftCanaryScores;
+  candidateScores: SdftCanaryScores;
+  heldOutDeltaPt: number;
+  gateEligible: boolean;
+  failedGates: string[];
+  measurementDigestSha256: string;
+}
+
 export interface SdftOvernightRunResult {
   attempted: boolean;
   ranTrainer: boolean;
+  evaluated?: boolean;
+  promoted?: boolean;
+  promotionStatus?: "promoted" | "rejected" | "skipped";
+  epochId?: string | null;
   gate: SdftGateDecision;
   cleanSampleCount: number;
+  trainSampleCount?: number;
+  heldOutSampleCount?: number;
   skippedTaintedCount: number;
   activeEpochId: string | null;
   activeAdapterPath: string | null;
+  evaluationSummary?: SdftOvernightEvaluationSummary | null;
   detail: string;
   checkedAt: string;
 }
@@ -96,7 +119,19 @@ export interface SdftOvernightTrainerExec {
     datasetPath: string;
     outDir: string;
     samples: readonly SdftExample[];
+    heldOutSamples?: readonly SdftExample[];
   }): Promise<{ ok: boolean; detail: string }>;
+}
+
+export interface SdftOvernightCandidateEvaluator {
+  (input: {
+    adapterPath: string;
+    modelPath: string;
+    trainExamples: readonly SdftExample[];
+    heldOutExamples: readonly SdftExample[];
+    trainIds: readonly string[];
+    heldOutIds: readonly string[];
+  }): Promise<SdftLiveEvaluationResult>;
 }
 
 export interface EvolutionSdftHandlerDeps {
@@ -121,6 +156,8 @@ export interface EvolutionSdftHandlerDeps {
   isConversationActive: () => boolean;
   probeOvernightWindow?: () => Promise<SdftOvernightWindowProbe>;
   trainerExec?: SdftOvernightTrainerExec;
+  candidateEvaluator?: SdftOvernightCandidateEvaluator;
+  yieldManagedLlamaServer?: () => Promise<void>;
   now?: () => Date;
 }
 
@@ -137,8 +174,10 @@ export interface EvolutionSdftController {
   createSkillTurnHook(): TurnHook;
   /** Creates a strictly local-only `SleepTimeDistillerFn` backed by `engine.sideQuestion`. */
   createLocalSleepTimeDistiller(): SleepTimeDistillerFn;
-  /** Evaluates overnight SDFT gates & runs opt-in SDFT training when all safety/hardware checks pass. */
+  /** Evaluates overnight SDFT gates, trains on train split only, runs live baseline-vs-LoRA eval, and promotes only on pass. */
   maybeRunOvernightSdft(options?: { forceCheck?: boolean }): Promise<SdftOvernightRunResult>;
+  /** Alias for `maybeRunOvernightSdft` running the full measured overnight SDFT job. */
+  runOvernightSdftJob(options?: { forceCheck?: boolean }): Promise<SdftOvernightRunResult>;
   /** Returns the verified, Ed25519-signed, SHA-256-checked active LoRA path (or null fail-closed). */
   getActiveVerifiedLoraPath(): Promise<string | null>;
   /** Returns combined opt-in SDFT overnight configuration, gate status, and signed epoch history. */
@@ -163,6 +202,36 @@ function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
     // Malformed model JSON fails closed.
   }
   return null;
+}
+
+function findCandidateGgufAdapter(outDir: string): string | null {
+  for (const preferred of ["small-lora.gguf", "candidate.gguf"]) {
+    const p = join(outDir, preferred);
+    if (existsSync(p)) return p;
+  }
+  try {
+    const ggufs = readdirSync(outDir)
+      .filter((name) => name.toLowerCase().endsWith(".gguf"))
+      .sort();
+    if (ggufs[0]) return join(outDir, ggufs[0]);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function computeBaseModelFingerprintSha256(modelPathOrId: string): string {
+  try {
+    if (modelPathOrId && existsSync(modelPathOrId)) {
+      const st = statSync(modelPathOrId);
+      return createHash("sha256")
+        .update(`${basename(modelPathOrId)}|${st.size}|${Math.trunc(st.mtimeMs)}`, "utf8")
+        .digest("hex");
+    }
+  } catch {
+    // fallback to identifier hash
+  }
+  return createHash("sha256").update(modelPathOrId || "local-llama", "utf8").digest("hex");
 }
 
 export function createEvolutionSdftController(
@@ -571,13 +640,44 @@ export function createEvolutionSdftController(
         return res;
       }
 
+      const split = splitSdftTrainHeldOut(extracted.examples, {
+        heldOutFraction: 0.2,
+        minHeldOut: 4,
+      });
+      if (
+        split.trainExamples.length === 0 ||
+        split.heldOutExamples.length === 0 ||
+        split.overlapCount > 0
+      ) {
+        const res: SdftOvernightRunResult = {
+          attempted: true,
+          ranTrainer: false,
+          evaluated: false,
+          promoted: false,
+          promotionStatus: "rejected",
+          gate,
+          cleanSampleCount: extracted.examples.length,
+          trainSampleCount: split.trainExamples.length,
+          heldOutSampleCount: split.heldOutExamples.length,
+          skippedTaintedCount: extracted.skippedTaintedCount + split.skippedTaintedCount,
+          activeEpochId,
+          activeAdapterPath,
+          detail:
+            "Refused overnight SDFT: could not form strictly disjoint SA-4 clean train and held-out validation splits.",
+          checkedAt,
+        };
+        lastSdftCheck = res;
+        return res;
+      }
+
       const runDir = join(scratchRoot, `sdft-run-${Date.now()}`);
       const datasetPath = join(runDir, "sdft-clean.jsonl");
       const outDir = join(runDir, "adapter-out");
       await mkdir(outDir, { recursive: true, mode: 0o700 });
       let trainerSucceeded = false;
       try {
-        const jsonl = extracted.examples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
+        // Strictly export ONLY `split.trainExamples` — held-out examples NEVER enter training data!
+        const jsonl = split.trainExamples.map((ex) => JSON.stringify(ex)).join("\n") + "\n";
         await writeFileDurably(datasetPath, jsonl);
         const args = buildSdftTrainArgs({
           scriptPath,
@@ -593,29 +693,189 @@ export function createEvolutionSdftController(
             args,
             datasetPath,
             outDir,
-            samples: extracted.examples,
+            samples: split.trainExamples,
+            heldOutSamples: split.heldOutExamples,
           });
         } else {
           await execFileAsync(pythonPath, args, { timeout: 60 * 60_000, maxBuffer: 4 * 1024 * 1024 });
           execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
         }
         trainerSucceeded = execResult.ok;
+        if (!execResult.ok) {
+          const res: SdftOvernightRunResult = {
+            attempted: true,
+            ranTrainer: false,
+            evaluated: false,
+            promoted: false,
+            promotionStatus: "rejected",
+            gate,
+            cleanSampleCount: extracted.examples.length,
+            trainSampleCount: split.trainExamples.length,
+            heldOutSampleCount: split.heldOutExamples.length,
+            skippedTaintedCount: extracted.skippedTaintedCount,
+            activeEpochId,
+            activeAdapterPath: await getActiveVerifiedLoraPath(),
+            detail: execResult.detail,
+            checkedAt,
+          };
+          lastSdftCheck = res;
+          return res;
+        }
+
+        // Locate produced candidate `.gguf` adapter inside outDir.
+        const candidateAdapterPath = findCandidateGgufAdapter(outDir);
+        const managedCfg = deps.config.value.inference.managedLlamaServer;
+        const evalModelPath = managedCfg?.modelPath?.trim() || baseModelDir;
+        const baseModelId =
+          managedCfg?.modelId?.trim() || (evalModelPath ? basename(evalModelPath) : "local-llama");
+        const epochId = `sdft-overnight-${now().toISOString().replace(/[:.]/g, "-")}`;
+        const baseModelSha256 = computeBaseModelFingerprintSha256(evalModelPath || baseModelId);
+        const sdftMgr = deps.getSdftEpochManager();
+
+        if (!candidateAdapterPath) {
+          const res: SdftOvernightRunResult = {
+            attempted: true,
+            ranTrainer: true,
+            evaluated: false,
+            promoted: false,
+            promotionStatus: "rejected",
+            epochId,
+            gate,
+            cleanSampleCount: extracted.examples.length,
+            trainSampleCount: split.trainExamples.length,
+            heldOutSampleCount: split.heldOutExamples.length,
+            skippedTaintedCount: extracted.skippedTaintedCount,
+            activeEpochId,
+            activeAdapterPath: await getActiveVerifiedLoraPath(),
+            detail:
+              "Overnight SDFT candidate rejected fail-closed: trainer did not produce a candidate .gguf adapter.",
+            checkedAt,
+          };
+          lastSdftCheck = res;
+          return res;
+        }
+
+        // Mandatory independent baseline (no --lora) vs candidate (--lora) evaluation (fail-closed!).
+        let liveEval: SdftLiveEvaluationResult | null = null;
+        let evalFailureReason: string | null = null;
+        try {
+          if (deps.candidateEvaluator) {
+            liveEval = await deps.candidateEvaluator({
+              adapterPath: candidateAdapterPath,
+              modelPath: evalModelPath,
+              trainExamples: split.trainExamples,
+              heldOutExamples: split.heldOutExamples,
+              trainIds: split.trainIds,
+              heldOutIds: split.heldOutIds,
+            });
+          } else {
+            if (!evalModelPath || !existsSync(evalModelPath) || !evalModelPath.toLowerCase().endsWith(".gguf")) {
+              throw new Error(
+                "local base GGUF modelPath is not configured for live baseline-vs-LoRA evaluation",
+              );
+            }
+            await deps.yieldManagedLlamaServer?.().catch(() => undefined);
+            liveEval = await evaluateSdftCandidateLive({
+              adapterPath: candidateAdapterPath,
+              modelPath: evalModelPath,
+              heldOutExamples: split.heldOutExamples,
+              trainIds: split.trainIds,
+              managedLlama: {
+                modelPath: evalModelPath,
+                ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
+                ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
+              },
+              now,
+            });
+          }
+        } catch (err) {
+          evalFailureReason = err instanceof Error ? err.message : String(err);
+        }
+
+        if (!liveEval || !liveEval.ok) {
+          // Record fail-closed rejected epoch without signing or activating.
+          await sdftMgr
+            .evaluateAndPromoteCandidate({
+              epochId,
+              baseModelId,
+              baseModelSha256,
+              adapterPath: candidateAdapterPath,
+              samples: split.trainExamples,
+              liveEvaluation: liveEval,
+              measuredExternally: false,
+            })
+            .catch(() => undefined);
+          const res: SdftOvernightRunResult = {
+            attempted: true,
+            ranTrainer: true,
+            evaluated: false,
+            promoted: false,
+            promotionStatus: "rejected",
+            epochId,
+            gate,
+            cleanSampleCount: extracted.examples.length,
+            trainSampleCount: split.trainExamples.length,
+            heldOutSampleCount: split.heldOutExamples.length,
+            skippedTaintedCount: extracted.skippedTaintedCount,
+            activeEpochId,
+            activeAdapterPath: await getActiveVerifiedLoraPath(),
+            evaluationSummary: null,
+            detail: `Overnight SDFT candidate rejected fail-closed: live baseline-vs-LoRA evaluation could not complete (${evalFailureReason ?? liveEval?.error ?? "unknown error"}).`,
+            checkedAt,
+          };
+          lastSdftCheck = res;
+          return res;
+        }
+
+        const promo = await sdftMgr.evaluateAndPromoteCandidate({
+          epochId,
+          baseModelId,
+          baseModelSha256,
+          adapterPath: candidateAdapterPath,
+          samples: split.trainExamples,
+          baselineScores: liveEval.baseline.scores,
+          candidateScores: liveEval.candidate.scores,
+          liveEvaluation: liveEval,
+          measuredExternally: liveEval.measuredExternally,
+        });
+
+        const nextActiveEpochId = promo.promoted ? promo.manifest.epochId : activeEpochId;
+        const nextActiveAdapterPath = await getActiveVerifiedLoraPath();
+        const evaluationSummary: SdftOvernightEvaluationSummary = {
+          evaluationId: liveEval.evaluationId,
+          measuredExternally: promo.gate.measuredExternally,
+          baselineScores: liveEval.baseline.scores,
+          candidateScores: liveEval.candidate.scores,
+          heldOutDeltaPt: promo.gate.heldOutDeltaPt,
+          gateEligible: promo.gate.eligible,
+          failedGates: promo.gate.failedGates,
+          measurementDigestSha256: liveEval.measurementDigestSha256,
+        };
         const res: SdftOvernightRunResult = {
           attempted: true,
-          ranTrainer: execResult.ok,
+          ranTrainer: true,
+          evaluated: true,
+          promoted: promo.promoted,
+          promotionStatus: promo.promoted ? "promoted" : "rejected",
+          epochId: promo.manifest.epochId,
           gate,
           cleanSampleCount: extracted.examples.length,
+          trainSampleCount: split.trainExamples.length,
+          heldOutSampleCount: split.heldOutExamples.length,
           skippedTaintedCount: extracted.skippedTaintedCount,
-          activeEpochId,
-          activeAdapterPath: await getActiveVerifiedLoraPath(),
-          detail: execResult.detail,
+          activeEpochId: nextActiveEpochId,
+          activeAdapterPath: nextActiveAdapterPath,
+          evaluationSummary,
+          detail: promo.promoted
+            ? `Promoted measured overnight SDFT epoch "${promo.manifest.epochId}": ${promo.gate.summary}`
+            : `Rejected overnight SDFT epoch "${promo.manifest.epochId}" (status=rejected): ${promo.gate.summary}`,
           checkedAt,
         };
         lastSdftCheck = res;
         return res;
       } finally {
         // Always delete the ephemeral plaintext dataset JSONL; keep trained `outDir` under scratch
-        // only when training succeeded so downstream canary verification & promotion can read it.
+        // only when training succeeded so promoted adapters / post-mortem inspection remain readable.
         await rm(datasetPath, { force: true }).catch(() => undefined);
         if (!trainerSucceeded) {
           await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
@@ -693,6 +953,71 @@ export function createEvolutionSdftController(
       "sdft.overnightStatus": async () => await getSdftOvernightStatus(),
       "sdft.runOvernight": async (params) =>
         await maybeRunOvernightSdft({ forceCheck: params["forceCheck"] === true }),
+      "sdft.evaluateCandidate": async (params) => {
+        if (deps.isLocked() || deps.config.value.handsOff) {
+          throw new Error("Encrypted storage is locked or Hands-Off is active; cannot evaluate SDFT candidate.");
+        }
+        const adapterPath = typeof params["adapterPath"] === "string" ? params["adapterPath"].trim() : "";
+        if (!adapterPath) {
+          throw new Error('sdft.evaluateCandidate requires "adapterPath".');
+        }
+        const traces = deps.getTraces().list();
+        const extracted = extractSdftData(traces, {
+          from: "daemon-sdft-eval",
+          systemPrompt: deps.getSystemPrompt(),
+          strictExternalToolBan: true,
+        });
+        const split = splitSdftTrainHeldOut(extracted.examples, { heldOutFraction: 0.2, minHeldOut: 4 });
+        if (split.heldOutExamples.length === 0) {
+          throw new Error("Insufficient SA-4 clean traces to form a held-out SDFT validation split.");
+        }
+        const managedCfg = deps.config.value.inference.managedLlamaServer;
+        const modelPath =
+          (typeof params["modelPath"] === "string" && params["modelPath"].trim()) ||
+          managedCfg?.modelPath?.trim() ||
+          "";
+        if (deps.candidateEvaluator) {
+          return await deps.candidateEvaluator({
+            adapterPath,
+            modelPath,
+            trainExamples: split.trainExamples,
+            heldOutExamples: split.heldOutExamples,
+            trainIds: split.trainIds,
+            heldOutIds: split.heldOutIds,
+          });
+        }
+        const baselineUrl =
+          typeof params["baselineUrl"] === "string" ? params["baselineUrl"].trim() : "";
+        const candidateUrl =
+          typeof params["candidateUrl"] === "string" ? params["candidateUrl"].trim() : "";
+        if (baselineUrl && candidateUrl) {
+          return await evaluateSdftCandidateLive({
+            adapterPath,
+            modelPath: modelPath || "loopback-endpoint",
+            heldOutExamples: split.heldOutExamples,
+            trainIds: split.trainIds,
+            baselineEndpoint: { baseUrl: baselineUrl },
+            candidateEndpoint: { baseUrl: candidateUrl },
+            now,
+          });
+        }
+        if (!modelPath) {
+          throw new Error('sdft.evaluateCandidate requires "modelPath" or loopback baselineUrl/candidateUrl.');
+        }
+        await deps.yieldManagedLlamaServer?.().catch(() => undefined);
+        return await evaluateSdftCandidateLive({
+          adapterPath,
+          modelPath,
+          heldOutExamples: split.heldOutExamples,
+          trainIds: split.trainIds,
+          managedLlama: {
+            modelPath,
+            ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
+            ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
+          },
+          now,
+        });
+      },
       "sdft.activeLoraPath": async () => ({
         adapterPath: await getActiveVerifiedLoraPath(),
       }),
@@ -787,6 +1112,7 @@ export function createEvolutionSdftController(
     createSkillTurnHook,
     createLocalSleepTimeDistiller,
     maybeRunOvernightSdft,
+    runOvernightSdftJob: maybeRunOvernightSdft,
     getActiveVerifiedLoraPath,
     getSdftOvernightStatus,
     reset,
