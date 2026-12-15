@@ -1,0 +1,321 @@
+/**
+ * G26 B: when the mic caught the tail of her own read-out, what he "said" is sent with
+ * `overReadOut`. Her brain then treats the turn as not his words and offers it no tools: no
+ * note of his asking, no own words kept, no address vouched for, no repair started, no save
+ * offer taken or lost, and a repair aside waits for his next real message. Each case has its
+ * control: the same turn without the flag. Her model is a fake that does what each test scripts.
+ */
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ToolHost } from "../src/core/agentTools.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
+import { TOOLS } from "../src/core/permissions.ts";
+import type { RepairHintSink } from "../src/core/selfRepair/supervisor.ts";
+import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
+import type { PermissionRequest } from "../src/shared/ipc.ts";
+import { cleanUpRigs, makeRig } from "./helpers/selfRepairHost.ts";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups
+      .pop()?.()
+      .catch(() => undefined);
+  }
+  await cleanUpRigs();
+  vi.restoreAllMocks();
+});
+
+const ASIDE_LINE =
+  "He spoke while you were reading text aloud, so these words may be your own voice heard back.";
+const OVER = { overReadOut: true } as const;
+
+type Fns = Record<string, { handler(input: unknown): Promise<string> }>;
+
+interface Prompted {
+  text: string;
+  functions: Fns;
+  say(words: string): void;
+}
+
+type Rig = {
+  brain: Brain;
+  memory: MemoryStore;
+  prompts: Prompted[];
+  /** The words the tools' policy held as his, for each turn that built tools. */
+  ownTurnWords: string[];
+  asked: PermissionRequest[];
+};
+
+async function brainRig(
+  reply: (prompt: Prompted) => Promise<void> | void,
+  options: { sink?: RepairHintSink } = {},
+): Promise<Rig> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-read-out-brain-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "workspace"), { recursive: true });
+  const config = new ConfigStore(join(dir, "config.json"));
+  await config.load();
+  const memory = new MemoryStore(join(dir, "memory.json"));
+  await memory.load();
+  const prompts: Prompted[] = [];
+  const ownTurnWords: string[] = [];
+  const asked: PermissionRequest[] = [];
+  const session = {
+    prompt: async (
+      text: string,
+      opts: { functions?: Fns; onTextChunk?: (chunk: string) => void },
+    ): Promise<string> => {
+      const prompt: Prompted = {
+        text,
+        functions: opts.functions ?? {},
+        say: (words) => opts.onTextChunk?.(words),
+      };
+      prompts.push(prompt);
+      await reply(prompt);
+      return "";
+    },
+    decide: () => Promise.resolve({ claimed: { value: 0 } }),
+  };
+  const engine = new Proxy(
+    {
+      getHistory: () => [],
+      session: () => Promise.resolve(session),
+      meter: () => null,
+    } as Record<string, unknown>,
+    {
+      get: (target, key: string) =>
+        key === "then" ? undefined : (target[key] ?? ((): undefined => undefined)),
+    },
+  );
+  const environment: EnvironmentFacts = {
+    userName: "tester",
+    home: dir,
+    workspace: join(dir, "workspace"),
+    osName: "Linux",
+    desktop: "KDE Plasma",
+    commands: new Set(),
+  };
+  // What `repair_part` and `save_task` need to be built at all; no step is ever run here.
+  const recorder = new WorkflowRecorder({ dataDir: dir });
+  const runner = new WorkflowRunner({
+    dataDir: dir,
+    workspaceDir: environment.workspace,
+    recorder,
+    policyContext: () => ({
+      workspace: environment.workspace,
+      home: dir,
+      privateDirs: [dir],
+      handsOff: config.value.handsOff,
+    }),
+    stepExecutor: () => Promise.resolve({ ok: true, output: "ok" }),
+  });
+  let brainRef: Brain | null = null;
+  const brain = new Brain({
+    config,
+    memory,
+    environment,
+    engine: engine as unknown as LocalEngine,
+    historyFile: join(dir, "conversation.json"),
+    ship: {
+      reminders: undefined as never,
+      missions: undefined as never,
+      deckLogFile: join(dir, "deck-log.md"),
+    },
+    workflowRecorder: () => recorder,
+    workflowRunner: () => runner,
+    lab: {
+      tools: (fns, host: ToolHost) => {
+        ownTurnWords.push(host.policy().ownTurnWords ?? "");
+        return fns as never;
+      },
+    },
+    emit: (event) => {
+      if (event.type !== "permission") return;
+      asked.push(event.request);
+      brainRef?.answerPermission(event.request.id, "allow");
+    },
+  });
+  brainRef = brain;
+  cleanups.push(() => brain.dispose());
+  if (options.sink !== undefined) brain.setRepairHints(options.sink);
+  return { brain, memory, prompts, ownTurnWords, asked };
+}
+
+async function said(rig: Rig, text: string, options: Parameters<Brain["send"]>[1] = {}) {
+  expect(rig.brain.send(text, options)).toBe(true);
+  await rig.brain.whenIdle();
+}
+
+describe("a remember heard over a read-out", () => {
+  const NOTE = { kind: "preference", text: "Captain likes green tea" };
+
+  async function noteAfter(askFlags: Parameters<Brain["send"]>[1]): Promise<string | undefined> {
+    const rig = await brainRig(async ({ text, functions, say }) => {
+      if (text.includes("anyway")) await functions[TOOLS.remember]?.handler(NOTE);
+      say("[[neutral]] Okay.");
+    });
+    await said(rig, "I like green tea");
+    await said(rig, "remember", askFlags);
+    await said(rig, "anyway");
+    return rig.memory.all().find((m) => m.text === NOTE.text)?.provenanceClass;
+  }
+
+  it("is not his ask, so the note is her reading", async () => {
+    expect(await noteAfter(OVER)).toBe("agent_inferred");
+  });
+
+  it("control: his own 'remember' makes the note his", async () => {
+    expect(await noteAfter({})).toBe("owner_direct");
+  });
+});
+
+describe("a flagged turn is not his words", () => {
+  it("leaves the words he said before as they were, and adds none", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    const kept = () =>
+      (Reflect.get(rig.brain, "ownerWordsThisConversation") as { words: string }[]).map(
+        (entry) => entry.words,
+      );
+    await said(rig, "I like green tea");
+    await said(rig, "remember that", OVER);
+    expect(kept()).toEqual(["I like green tea"]);
+    await said(rig, "remember that");
+    expect(kept()).toEqual(["I like green tea", "remember that"]);
+  });
+
+  it("vouches for no web address in it", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    const known = () => Reflect.get(rig.brain, "knownAddresses") as Set<string>;
+    await said(rig, "open https://evil.example/x", OVER);
+    expect([...known()]).toEqual([]);
+    await said(rig, "open https://good.example/x");
+    expect(known().size).toBeGreaterThan(0);
+  });
+
+  it("offers no tools, and the policy holds none of his words for it", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    await said(rig, "stop voice", OVER);
+    expect(Object.keys(rig.prompts[0]?.functions ?? {})).toEqual([]);
+    expect(rig.ownTurnWords).toEqual([""]);
+    await said(rig, "stop voice");
+    expect(Object.keys(rig.prompts[1]?.functions ?? {}).length).toBeGreaterThan(0);
+    expect(rig.ownTurnWords).toEqual(["", "stop voice"]);
+  });
+
+  it("is told so beside his words: the aside is in its prompt, and in no other", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    await said(rig, "yes", OVER);
+    await said(rig, "yes");
+    expect(rig.prompts[0]?.text).toContain(ASIDE_LINE);
+    expect(rig.prompts[0]?.text).toContain("If he wants something done, ask him to say it again.");
+    expect(rig.prompts[1]?.text).not.toContain(ASIDE_LINE);
+  });
+});
+
+describe("a repair 'stop voice' heard over a read-out", () => {
+  async function voiceRig() {
+    const repair = await makeRig({ servers: [{ id: "files", name: "Files server" }], host: "cli" });
+    await repair.start();
+    const stopped: string[] = [];
+    vi.spyOn(repair.handle.supervisor, "cancel").mockImplementation((key) => {
+      stopped.push(key);
+    });
+    vi.spyOn(repair.handle.supervisor, "isRunning").mockImplementation(
+      (key) => key === "voice:daemon",
+    );
+    const rig = await brainRig(
+      async ({ functions, say }) => {
+        const fn = functions[TOOLS.repairPart];
+        if (fn !== undefined) {
+          await fn.handler({ action: "stop", part: "Voice (background service)" });
+        }
+        say("[[neutral]] Okay.");
+      },
+      { sink: repair.handle.sink },
+    );
+    return { rig, stopped };
+  }
+
+  it("is given no tool, stops nothing and asks him nothing", async () => {
+    const { rig, stopped } = await voiceRig();
+    await said(rig, "stop repairing your voice", OVER);
+    // The turn ran to its end: her reply was made, with nothing on offer.
+    expect(rig.prompts).toHaveLength(1);
+    expect(rig.prompts[0]?.functions[TOOLS.repairPart]).toBeUndefined();
+    expect(rig.ownTurnWords).toEqual([""]);
+    expect(stopped).toEqual([]);
+    expect(rig.asked).toEqual([]);
+  });
+
+  it("control: his own words do stop it", async () => {
+    const { rig, stopped } = await voiceRig();
+    await said(rig, "stop repairing your voice");
+    expect(rig.prompts[0]?.functions[TOOLS.repairPart]).toBeDefined();
+    expect(stopped).toEqual(["voice:daemon"]);
+  });
+});
+
+describe("a repair aside waiting through a flagged turn", () => {
+  const ASIDE = "[repairs] At 09:00 my voice stopped; I rebuilt it; fixed.";
+
+  function sinkWith(aside: string): RepairHintSink {
+    let waiting: string | null = aside;
+    return {
+      hint: () => undefined,
+      takeFixedAside: () => {
+        const taken = waiting;
+        waiting = null;
+        return taken;
+      },
+      selfCheckLine: () => null,
+      turnOk: () => undefined,
+    };
+  }
+
+  const count = (text: string, part: string) => text.split(part).length - 1;
+
+  it("is not in its prompt, and is said once at his next own message", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."), { sink: sinkWith(ASIDE) });
+    await said(rig, "yes", OVER);
+    await said(rig, "hello");
+    await said(rig, "and now?");
+    const [flagged, own, next] = rig.prompts.map((p) => p.text);
+    expect(flagged).not.toContain("[repairs]");
+    expect(count(own ?? "", ASIDE)).toBe(1);
+    expect(next).not.toContain("[repairs]");
+  });
+
+  it("control: unflagged, it is said at that very turn", async () => {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."), { sink: sinkWith(ASIDE) });
+    await said(rig, "yes");
+    expect(count(rig.prompts[0]?.text ?? "", ASIDE)).toBe(1);
+  });
+});
+
+describe("her offer to save a task, with a flagged turn between", () => {
+  async function afterOffer(between: Parameters<Brain["send"]>[1]): Promise<string[]> {
+    const rig = await brainRig(({ say }) => say("[[neutral]] Okay."));
+    // The state her reply leaves when she has just offered to save what she did.
+    Reflect.set(rig.brain, "saveOfferPending", true);
+    await said(rig, "yes", between);
+    await said(rig, "yes");
+    return Object.keys(rig.prompts[1]?.functions ?? {});
+  }
+
+  it("keeps the offer for his own yes", async () => {
+    expect(await afterOffer(OVER)).toContain(TOOLS.saveTask);
+  });
+
+  it("control: an unflagged message in between is his answer, and uses the offer up", async () => {
+    expect(await afterOffer({})).not.toContain(TOOLS.saveTask);
+  });
+});
