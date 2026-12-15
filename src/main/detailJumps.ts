@@ -236,16 +236,23 @@ function plainReason(reason: string, jump: Jump): string {
  * One brain event as desktop main passes it on, for both fan-outs (embedded and attached). A
  * `detail` event loses its paths at once and is handed back for the voice in this same tick, so
  * it still comes before `reply-end`; the window gets it once its jump ids are issued, or without
- * them when issuing fails. Every other event goes to the window as it is, now.
+ * them when issuing fails. Every other event goes to the window as it is, now. A `detail` whose
+ * items are no list of items (from the daemon link, only as well formed as it came) is dropped
+ * for both, logged by its tag alone, and null is handed back: nothing to pass to the voice.
  */
 export function relayBrainEvent(
   event: BrainEvent,
   jumps: DetailJumps,
   toWindow: (event: BrainEvent) => void,
-): BrainEvent {
+): BrainEvent | null {
   if (event.type !== "detail") {
     toWindow(event);
     return event;
+  }
+  const items: unknown = event.items;
+  if (!Array.isArray(items) || !items.every((x) => typeof x === "object" && x !== null)) {
+    console.warn("[detail-jumps] a malformed card was dropped");
+    return null;
   }
   const stripped = { ...event, items: event.items.map(shownItem) };
   void jumps

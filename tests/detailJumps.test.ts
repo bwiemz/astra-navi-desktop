@@ -453,6 +453,30 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
     expectWarnedOnce(warn, "[detail-jumps] issuing failed; the card goes without jumps:", abs);
   });
 
+  it("a malformed card from the daemon is dropped, logged by its tag alone; other events pass", async () => {
+    const abs = "/abs/proj/src/a.cpp";
+    const jumps = new DetailJumps({ bridge: () => null, approvedRoots: () => [] });
+    const warn = watchWarn();
+    const toWindow: BrainEvent[] = [];
+    const send = (shown: BrainEvent): void => {
+      toWindow.push(shown);
+    };
+    const malformed: unknown[] = [`${abs}: undeclared`, { 0: item(abs) }, null, undefined, [null]];
+    for (const items of malformed) {
+      const bad = { type: "detail", reply: "r1", items, more: 0 } as unknown as BrainEvent;
+      // Never thrown into the attached fan-out: nothing for the voice, nothing for the window.
+      expect(relayBrainEvent(bad, jumps, send)).toBeNull();
+    }
+    const end: BrainEvent = { type: "reply-end" };
+    expect(relayBrainEvent(end, jumps, send)).toBe(end);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(toWindow).toEqual([end]);
+    expect(warn.mock.calls).toEqual(
+      malformed.map(() => ["[detail-jumps] a malformed card was dropped"]),
+    );
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(abs);
+  });
+
   it("a window send that throws is logged by name only", async () => {
     const abs = "/abs/proj/src/a.cpp";
     const jumps = new DetailJumps({ bridge: () => null, approvedRoots: () => [] });
@@ -537,11 +561,10 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
       },
       // As desktop main passes each event on: the voice gets what the relay hands back.
       onEmit: (event) => {
-        toVoice.push(
-          relayBrainEvent(event, jumps, (shown) => {
-            toWindow.push(shown);
-          }),
-        );
+        const passed = relayBrainEvent(event, jumps, (shown) => {
+          toWindow.push(shown);
+        });
+        if (passed) toVoice.push(passed);
       },
     });
     r.script.reply = async (prompt) => {

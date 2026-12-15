@@ -3400,8 +3400,10 @@ async function main(): Promise<void> {
           if (event.type === "snapshot-captured") {
             sendToWindow("stage:snapshot-captured", event);
           }
-          voice.onBrainEvent(passed);
-          noteTurnForPresence(passed);
+          if (passed) {
+            voice.onBrainEvent(passed);
+            noteTurnForPresence(passed);
+          }
           if (
             event.type === "reply-end" ||
             (event.type === "status" && event.state === "idle") ||
@@ -3684,8 +3686,11 @@ async function main(): Promise<void> {
         if (brainEv.type === "snapshot-captured") {
           sendToWindow("stage:snapshot-captured", brainEv);
         }
-        voice.onBrainEvent(passed);
-        noteTurnForPresence(passed);
+        // A malformed card from the daemon was dropped: nothing to pass on.
+        if (passed) {
+          voice.onBrainEvent(passed);
+          noteTurnForPresence(passed);
+        }
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
         const tainted = p.tainted === true;

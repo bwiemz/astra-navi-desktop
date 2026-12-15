@@ -785,7 +785,8 @@ describe('"read me the exact error" reads the card under her reply', () => {
       // As desktop main's attached fan-out passes each daemon event on: through the relay, which
       // keeps the paths in desktop main, and then to her voice.
       const fromDaemon = (event: BrainEvent): void => {
-        v.controller.onBrainEvent(relayBrainEvent(event, jumps, (shown) => toWindow.push(shown)));
+        const passed = relayBrainEvent(event, jumps, (shown) => toWindow.push(shown));
+        if (passed) v.controller.onBrainEvent(passed);
       };
       const daemonItem: DetailItem = {
         ...CARD_ITEM,
