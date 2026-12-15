@@ -1831,6 +1831,8 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(starts).toBe(1);
       expect(report.loops.map((loop) => loop.index)).toEqual([0]);
       expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
+      // Logged only once a loop's first look passed: none for the loop that never began.
+      expect(soakLogTypes(args.out).filter((type) => type === "loop")).toHaveLength(1);
     },
     // About 1 s alone: one daemon, two plants, one step and twelve turns.
     testLimit(30_000),

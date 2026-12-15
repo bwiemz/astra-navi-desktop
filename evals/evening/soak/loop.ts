@@ -523,6 +523,8 @@ export async function runSoak(
     // Nothing is started once the run has ended, though the card came free meanwhile (I1).
     const before = lookAtEnd();
     if (before) return before;
+    // Logged only once it begins: a loop the run ended before leaves no entry.
+    await log("loop", { index });
     const loopStart = deps.now();
     const marked: MarkedTrace[] = [];
     const { running, scripted } = await startLoopRig(index, script, marked);
@@ -634,7 +636,6 @@ export async function runSoak(
         stoppedBy = ended;
         break;
       }
-      await log("loop", { index });
       const outcome = await playLoop(index);
       // R29: what the loop measured is on disk before the next one starts.
       await writeRunning();
