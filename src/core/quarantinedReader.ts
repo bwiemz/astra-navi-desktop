@@ -156,6 +156,8 @@ export interface QuarantinedReaderOptions {
   enableGbnfRetry?: boolean;
   /** Optional local GBNF-constrained completion hook used for the single retry attempt. */
   gbnfComplete?: (req: QuarantinedGbnfRetryRequest) => Promise<ProviderResponse>;
+  /** Makes each call's tag nonce. Defaults to {@link readerNonce}; tests pass their own. */
+  nonce?: () => string;
 }
 
 export const DefaultUntrustedSummarySchema = z.object({
@@ -246,6 +248,26 @@ function tryParseJsonCandidate(cleaned: string): unknown {
   }
 }
 
+const NONCE_LETTERS = "abcdefghijklmnop";
+
+/**
+ * A call's tag nonce: 96 random bits written as 24 lowercase letters. It holds no digits, so no
+ * outgoing scrub (card, phone or account numbers) can rewrite part of it. A hex nonce could hold a
+ * 13-19 digit run, which `scrubTextForCloud` redacted as a card number inside the tag.
+ */
+export function readerNonce(): string {
+  let out = "";
+  for (const byte of randomBytes(12)) {
+    out += NONCE_LETTERS.charAt(byte >> 4) + NONCE_LETTERS.charAt(byte & 15);
+  }
+  return out;
+}
+
+/** Whether `text` still holds both exact delimiters of `tag` after any outgoing scrub. */
+export function keepsUntrustedFraming(text: string, tag: string): boolean {
+  return text.includes(`<${tag}>`) && text.includes(`</${tag}>`);
+}
+
 /** Pre-sanitizes raw untrusted text and removes secret shapes before wrapping in nonce tags. */
 export function preSanitizeUntrustedText(
   raw: string,
@@ -254,7 +276,7 @@ export function preSanitizeUntrustedText(
   const safeMax = Math.max(64, Math.min(64_000, Math.floor(maxChars)));
   const stripped = sanitizeVisualText(raw, safeMax);
   const scrubbed = scrubCredentialTokens(stripped);
-  const clean = scrubbed.replace(/<\/?UNTRUSTED_DATA_[a-f0-9]+>/gi, "");
+  const clean = scrubbed.replace(/<\/?UNTRUSTED_DATA_[a-z0-9]+>/gi, "");
   let redactions = 0;
   if (stripped.length !== Math.min(raw.length, safeMax)) redactions += 1;
   if (scrubbed !== stripped) redactions += 1;
@@ -268,7 +290,7 @@ export function sanitizeExtractedValue<T>(value: T, depth = 0): T {
   if (typeof value === "string") {
     let clean = sanitizeVisualText(value, 4000);
     clean = scrubCredentialTokens(clean);
-    clean = clean.replace(/<\/?UNTRUSTED_DATA_[a-f0-9]+>/gi, "");
+    clean = clean.replace(/<\/?UNTRUSTED_DATA_[a-z0-9]+>/gi, "");
     for (;;) {
       const next = clean
         .replace(INJECTION_ROLE_LINE_RE, " ")
@@ -544,6 +566,7 @@ export class QuarantinedReader {
   private readonly gbnfComplete:
     | ((req: QuarantinedGbnfRetryRequest) => Promise<ProviderResponse>)
     | undefined;
+  private readonly makeNonce: () => string;
 
   constructor(options: QuarantinedReaderOptions) {
     this.client = options.client;
@@ -557,6 +580,7 @@ export class QuarantinedReader {
     this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
     this.enableGbnfRetry = options.enableGbnfRetry !== false;
     this.gbnfComplete = options.gbnfComplete;
+    this.makeNonce = options.nonce ?? readerNonce;
   }
 
   async extract<T>(rawReq: QuarantinedExtractRequest<T>): Promise<QuarantinedExtractResult<T>> {
@@ -564,7 +588,7 @@ export class QuarantinedReader {
     // never summarised by an off-machine model.
     const req: QuarantinedExtractRequest<T> =
       rawReq.source === "notice" ? { ...rawReq, classification: "local-only" } : rawReq;
-    const nonce = randomBytes(12).toString("hex");
+    const nonce = this.makeNonce();
     const tag = `UNTRUSTED_DATA_${nonce}`;
     const maxChars = req.maxContentChars ?? this.defaultMaxContentChars;
     const { text: preSanitized, redactions } = preSanitizeUntrustedText(req.content, maxChars);
@@ -582,11 +606,16 @@ export class QuarantinedReader {
         : []),
     ].join("\n");
 
+    // Each tag has a fixed line of ours before it. The cloud scrub hides the value after a label
+    // such as "my password is" or "seed phrase:" even on the next line, so text ending in one
+    // would have its next line hidden: with these lines that is ours, never a tag.
     const userContent = [
       `Extraction goal: ${sanitizeVisualText(req.extractionGoal, 400)}`,
       ...(req.sourceRef ? [`Source reference: ${sanitizeVisualText(req.sourceRef, 240)}`] : []),
+      "The data to read:",
       `<${tag}>`,
       preSanitized,
+      "(end of data)",
       `</${tag}>`,
     ].join("\n");
 
@@ -711,16 +740,23 @@ export class QuarantinedReader {
             );
           }
         }
-        const outboundReq = !isLocalOnlyLocality(effectiveLocality)
+        const cloudBound = !isLocalOnlyLocality(effectiveLocality);
+        const sentSystem = cloudBound
+          ? scrubTextForCloud(systemPrompt, new Map(), this.home, this.userName)
+          : systemPrompt;
+        const sentUser = cloudBound
+          ? scrubTextForCloud(userContent, new Map(), this.home, this.userName)
+          : userContent;
+        // The scrub runs over the tags too. If it ever rewrote part of one, the model would
+        // read delimiters that differ from this call's nonce: refuse before anything is sent.
+        if (!keepsUntrustedFraming(sentSystem, tag) || !keepsUntrustedFraming(sentUser, tag)) {
+          throw new Error("The untrusted-data delimiters did not survive the outgoing scrub.");
+        }
+        const outboundReq = cloudBound
           ? {
               ...completionReq,
-              systemPrompt: scrubTextForCloud(systemPrompt, new Map(), this.home, this.userName),
-              messages: [
-                {
-                  role: "user" as const,
-                  content: scrubTextForCloud(userContent, new Map(), this.home, this.userName),
-                },
-              ],
+              systemPrompt: sentSystem,
+              messages: [{ role: "user" as const, content: sentUser }],
             }
           : completionReq;
         let permit: ModelCallPermit | null = null;
