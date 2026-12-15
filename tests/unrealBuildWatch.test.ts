@@ -622,6 +622,7 @@ function openPhoneBuildSse(
       },
     },
     (res) => {
+      res.on("error", () => undefined);
       let buf = "";
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => {
