@@ -9,7 +9,12 @@ import { z } from "zod";
 import { scrubCredentialTokens } from "../credentialScrub.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
 import { SealedLog } from "../sealedFile.ts";
-import { signatureKey, type ErrorClass, type FailureSignature } from "./signature.ts";
+import {
+  signatureKey,
+  type ErrorClass,
+  type ErrorName,
+  type FailureSignature,
+} from "./signature.ts";
 
 export type AttemptResult = "verified" | "failed" | "crashed" | "interrupted" | "skipped";
 export type JobOutcome = "fixed" | "worked_around" | "gave_up" | "cancelled" | "needs_code_fix";
@@ -46,7 +51,12 @@ export type JournalRecord =
       jobId: string;
       outcome: JobOutcome;
       fixThatWorked: string | null;
-      codeSuspect?: { errorClass: ErrorClass; topFrame: string };
+      codeSuspect?: {
+        errorClass: ErrorClass;
+        topFrame: string;
+        errorName?: ErrorName;
+        callers?: string[];
+      };
       detail?: string;
       quiet?: boolean;
       at: number;
@@ -80,7 +90,12 @@ export type RepairJob = {
   /** Null while the job is still running. */
   outcome: JobOutcome | null;
   fixThatWorked: string | null;
-  codeSuspect?: { errorClass: ErrorClass; topFrame: string };
+  codeSuspect?: {
+    errorClass: ErrorClass;
+    topFrame: string;
+    errorName?: ErrorName;
+    callers?: string[];
+  };
   detail?: string;
   /** A second give-up within 24 h: say nothing new about it. */
   quiet?: boolean;
@@ -148,7 +163,14 @@ const recordSchema: z.ZodType<JournalRecord> = z.discriminatedUnion("t", [
     jobId: z.string(),
     outcome: outcomeSchema,
     fixThatWorked: z.string().nullable(),
-    codeSuspect: z.object({ errorClass: errorClassSchema, topFrame: z.string() }).optional(),
+    codeSuspect: z
+      .object({
+        errorClass: errorClassSchema,
+        topFrame: z.string(),
+        errorName: z.enum(["TypeError", "ReferenceError", "RangeError"]).optional(),
+        callers: z.array(z.string()).optional(),
+      })
+      .optional(),
     detail: z.string().optional(),
     quiet: z.boolean().optional(),
     at,

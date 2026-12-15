@@ -11,6 +11,7 @@ import {
   isOfflineRefusal,
   isPackagedRoot,
   ownCodeFrame,
+  ownCodeFrames,
   signatureKey,
   targetForTool,
 } from "../src/core/selfRepair/signature.ts";
@@ -227,6 +228,47 @@ describe("ownCodeFrame", () => {
       "TypeError: x\n    at f (/repo/src/core/x.ts:12:5)\n    at g (/repo/src/core/y.ts:3:1)",
     );
     expect(ownCodeFrame(e, "/repo/src")).toBe("src/core/x.ts:12");
+  });
+
+  it("ownCodeFrame still returns rootName/rel:line", () => {
+    const e = fail("TypeError: x\n    at f (/repo/src/core/x.ts:12:5)");
+    expect(ownCodeFrame(e, "/repo/src/")).toBe("src/core/x.ts:12");
+    expect(
+      ownCodeFrame(fail("TypeError: x\n    at f (/repo/node_modules/z.js:1:1)"), "/repo/src"),
+    ).toBeNull();
+  });
+
+  it("ownCodeFrames keeps the column and up to five of her caller frames", () => {
+    const lines = Array.from(
+      { length: 7 },
+      (_, i) => `    at f${i} (/repo/src/core/x${i}.ts:${i + 10}:${i + 2})`,
+    );
+    const found = ownCodeFrames(fail(`TypeError: x\n${lines.join("\n")}`), "/repo/src");
+    expect(found?.top).toEqual({ path: "/repo/src/core/x0.ts", line: 10, column: 2 });
+    expect(found?.callers).toHaveLength(5);
+    expect(found?.callers[0]).toEqual({ path: "/repo/src/core/x1.ts", line: 11, column: 3 });
+  });
+
+  it("ownCodeFrames returns null when the top frame is not hers even if a later one is", () => {
+    const e = fail(
+      "TypeError: x\n    at f (/repo/node_modules/z/i.js:1:1)\n    at g (/repo/src/core/y.ts:3:1)",
+    );
+    expect(ownCodeFrames(e, "/repo/src")).toBeNull();
+  });
+
+  it("callers outside srcRoot are left out", () => {
+    const e = fail(
+      "TypeError: x\n    at f (/repo/src/core/x.ts:1:1)\n    at g (/repo/node_modules/z/i.js:2:2)\n    at h (/repo/src/core/y.ts:3:4)",
+    );
+    expect(ownCodeFrames(e, "/repo/src")?.callers).toEqual([
+      { path: "/repo/src/core/y.ts", line: 3, column: 4 },
+    ]);
+  });
+
+  it("ownCodeFrames names the error", () => {
+    const e = fail("RangeError: x\n    at f (/repo/src/core/x.ts:1:1)", () => new RangeError("x"));
+    expect(ownCodeFrames(e, "/repo/src")?.errorName).toBe("RangeError");
+    expect(ownCodeFrames(new Error("x"), "/repo/src")).toBeNull();
   });
 
   it("never in a packaged build, given as a flag or told by the app.asar root (Minor 8)", () => {

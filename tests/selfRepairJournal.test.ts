@@ -120,6 +120,31 @@ describe("RepairJournal folding", () => {
     expect(job?.quiet).toBe(true);
   });
 
+  it("job-end round-trips errorName and callers, and one without them still parses", () => {
+    const base = {
+      t: "job-end",
+      jobId: "j1",
+      outcome: "needs_code_fix",
+      fixThatWorked: null,
+      at: 1,
+    };
+    const full = {
+      ...base,
+      codeSuspect: {
+        errorClass: "programming",
+        topFrame: "src/core/a.ts:12",
+        errorName: "TypeError",
+        callers: ["src/core/b.ts:3"],
+      },
+    };
+    expect(parseJournalRecord(full)).toEqual(full);
+    const plain = {
+      ...base,
+      codeSuspect: { errorClass: "programming", topFrame: "src/core/a.ts:12" },
+    };
+    expect(parseJournalRecord(plain)).toEqual(plain);
+  });
+
   it("shows a job that is still running with outcome null", async () => {
     const { journal } = await makeJournal();
     await put(journal, [hostStart("daemon"), ...openAttempt("j1", "restart")]);
