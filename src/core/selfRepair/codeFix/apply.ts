@@ -22,6 +22,7 @@ import {
   removeWorktree,
   runGit,
   SELF_REPAIR_IDENTITY,
+  type GitResult,
 } from "./git.ts";
 import type { BaseStamp, CodeFixEnv, ReadyFix } from "./types.ts";
 
@@ -33,8 +34,14 @@ export type ApplyResult =
   | { kind: "remake"; reason: string }
   | { kind: "refused"; reason: string };
 export type UndoResult = { kind: "undone"; commit: string } | { kind: "refused"; reason: string };
-/** Test seam: runs once her commit is made and kept, right before HEAD is checked again. */
-export type ApplySeams = { beforeMerge?: () => Promise<void> };
+/**
+ * Test seams: `beforeMerge` runs once her commit is made and kept, right before HEAD is checked
+ * again; `afterMerge` sees the fast-forward's result and may stand in another (a merge cut off).
+ */
+export type ApplySeams = {
+  beforeMerge?: () => Promise<void>;
+  afterMerge?: (merged: GitResult) => Promise<GitResult>;
+};
 
 /** Why his click is refused, one fixed sentence per reason (Apply and Undo alike). */
 export const PC_REFUSALS = {
@@ -88,6 +95,8 @@ const branchTaken = (branch: string): string =>
   `A branch named ${branch} is already in your folder, so she won't overwrite it.`;
 const branchFailed = (branch: string): string =>
   `Git would not make the branch ${branch}, so she didn't change anything.`;
+const leftoverStuck = (branch: string): string =>
+  `Git would not remove ${branch}, left over from an earlier try at this fix, so she didn't change anything.`;
 
 const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const TEST_PATH = /^tests\/selfRepairCodeFix\/[A-Za-z0-9_-]{1,64}\.test\.ts$/;
@@ -105,6 +114,8 @@ const FORBIDDEN_HEADER =
   /^(?:old mode |new mode |deleted file mode |rename (?:from|to) |copy (?:from|to) |similarity index |dissimilarity index |GIT binary patch$|Binary files )/;
 /** A mode git writes for a new or changed file; anything but a plain file (100644) is refused. */
 const MODE_HEADER = /^(?:new file mode (\d+)|index [0-9a-f]+\.\.[0-9a-f]+ (\d+))$/;
+/** A git section's header; both names must be the same file (a rename needs no rename line). */
+const GIT_HEADER = /^diff --git a\/(\S+) b\/(\S+)$/;
 /** What git marks as under way in a folder; she neither adds to nor aborts any of it. */
 const IN_PROGRESS = [
   "MERGE_HEAD",
@@ -173,12 +184,49 @@ function recordProblem(jobId: string, ready: ReadyFix): string | null {
   if (createHash("sha256").update(ready.patch).digest("hex") !== ready.digest) return BAD_DIGEST;
   if (!TEST_PATH.test(ready.testPath)) return BAD_PATHS;
   if (ready.files.length === 0 || !ready.files.every(isSrcFile)) return BAD_PATHS;
-  for (const line of ready.patch.split("\n")) {
+  const lines = ready.patch.split("\n");
+  for (const [i, line] of lines.entries()) {
     if (FORBIDDEN_HEADER.test(line)) return BAD_KIND;
     const mode = MODE_HEADER.exec(line);
     if (mode !== null && (mode[1] ?? mode[2]) !== "100644") return BAD_KIND;
+    if (line.startsWith("diff --git ")) {
+      const names = GIT_HEADER.exec(line);
+      if (names === null || names[1] !== names[2]) return BAD_KIND;
+    }
+    const next = lines[i + 1];
+    if (line.startsWith("--- ") && next?.startsWith("+++ ") === true) {
+      const from = diffName(line);
+      const to = diffName(next);
+      if (from !== null && to !== null && from !== to) return BAD_KIND;
+    }
   }
   return null;
+}
+
+/** The file a `---` or `+++` line names, as `git apply -p1` reads it; null for /dev/null. */
+function diffName(line: string): string | null {
+  const name = line.slice(4).split("\t")[0] ?? "";
+  return name === "/dev/null" ? null : name.replace(/^[^/]*\//, "");
+}
+
+/**
+ * Git's own record of a change from the base (`--raw -z --no-renames`): exactly each of `files`
+ * modified as a plain file, the test added as one, and nothing else. This is what the patch did,
+ * however its text was written.
+ */
+function changeProblem(raw: string, ready: ReadyFix): string | null {
+  const want = new Map<string, string>(ready.files.map((f) => [f, "100644 100644 M"]));
+  want.set(ready.testPath, "000000 100644 A");
+  const seen = new Map<string, string>();
+  const fields = raw.split("\0");
+  for (let i = 0; i + 1 < fields.length && fields[i] !== ""; i += 2) {
+    const meta = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])$/.exec(fields[i] ?? "");
+    const path = fields[i + 1] ?? "";
+    if (meta === null || seen.has(path)) return BAD_KIND;
+    seen.set(path, `${meta[1]} ${meta[2]} ${meta[3]}`);
+  }
+  if (seen.size !== want.size || [...want.keys()].some((p) => !seen.has(p))) return BAD_PATHS;
+  return [...want].every(([p, shape]) => seen.get(p) === shape) ? null : BAD_KIND;
 }
 
 /**
@@ -274,21 +322,90 @@ function excerpt(text: string, root: string): string {
   return line.length <= EXCERPT_MAX ? line : `${line.slice(0, EXCERPT_MAX - 1)}…`;
 }
 
+/** Whether `commit`'s author and committer are both her, and, with `parent`, it has only that one. */
+async function isHers(root: string, commit: string, parent?: string): Promise<boolean> {
+  const r = await runGit(["cat-file", "commit", commit], { cwd: root });
+  if (r.code !== 0) return false;
+  const end = r.stdout.indexOf("\n\n");
+  const header = (end < 0 ? r.stdout : r.stdout.slice(0, end)).split("\n");
+  const who = `${SELF_REPAIR_IDENTITY.name} <${SELF_REPAIR_IDENTITY.email}> `;
+  const author = header.find((l) => l.startsWith("author ")) ?? "";
+  const committer = header.find((l) => l.startsWith("committer ")) ?? "";
+  if (!author.startsWith(`author ${who}`) || !committer.startsWith(`committer ${who}`)) {
+    return false;
+  }
+  if (parent === undefined) return true;
+  const parents = header.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7));
+  return parents.length === 1 && parents[0] === parent;
+}
+
+/**
+ * What is at `astra/fix-<id>` before she makes it (R45). Hers and on the base, it is either a
+ * crash's leftover (not in HEAD's history) or this very fix already in his folder (a crash or a
+ * failed journal write after the fast-forward). Anything else is someone else's.
+ */
+type KeptState =
+  | { kind: "none" }
+  | { kind: "leftover"; commit: string }
+  | { kind: "inHead"; commit: string }
+  | { kind: "foreign" };
+
+async function keptState(root: string, branch: string, ready: ReadyFix): Promise<KeptState> {
+  const at = await runGit(["rev-parse", "-q", "--verify", `refs/heads/${branch}`], { cwd: root });
+  if (at.code !== 0) return { kind: "none" };
+  const commit = at.stdout.trim();
+  if (!isCommitId(commit) || !(await isHers(root, commit, ready.base.commit))) {
+    return { kind: "foreign" };
+  }
+  const inHead = await runGit(["merge-base", "--is-ancestor", commit, "HEAD"], { cwd: root });
+  if (inHead.code === 1) return { kind: "leftover", commit };
+  if (inHead.code !== 0) return { kind: "foreign" };
+  // Already in his folder: only if it is this fix's change.
+  const change = await runGit(
+    ["diff-tree", "-r", "--raw", "-z", "--no-renames", ready.base.commit, commit, "--"],
+    { cwd: root },
+  );
+  return change.code === 0 && changeProblem(change.stdout, ready) === null
+    ? { kind: "inHead", commit }
+    : { kind: "foreign" };
+}
+
+/** Her commit, already in HEAD's history, reported applied so the journal catches up. */
+async function alreadyApplied(root: string, commit: string, branch: string): Promise<ApplyResult> {
+  return { kind: "applied", commit, branch, detachedHead: (await headBranch(root)) === null };
+}
+
+/**
+ * Settles the kept branch's name (R45): her commit already in HEAD gives `applied`; a leftover is
+ * removed (null, or `refused` when git won't); "foreign" is refused by the caller (rule 4).
+ */
+async function settleBranch(
+  root: string,
+  branch: string,
+  ready: ReadyFix,
+): Promise<ApplyResult | "foreign" | null> {
+  const state = await keptState(root, branch, ready);
+  if (state.kind === "inHead") return alreadyApplied(root, state.commit, branch);
+  if (state.kind === "foreign") return "foreign";
+  if (state.kind === "leftover") {
+    const gone = await runGit(["update-ref", "-d", `refs/heads/${branch}`, state.commit], {
+      cwd: root,
+    });
+    if (gone.code !== 0) return refused(leftoverStuck(branch));
+  }
+  return null;
+}
+
 type Kept = { kind: "kept"; commit: string; branch: string };
 
 /** Her commit, made in a temp worktree at the base and kept as `astra/fix-<id>`. */
 async function keepCommit(
   jobId: string,
+  branch: string,
   ready: ReadyFix,
   root: string,
   scratchDir: string,
 ): Promise<Kept | { kind: "refused"; reason: string }> {
-  const branch = `astra/fix-${jobId}`;
-  if (!(await isBranchName(root, branch))) return refused(BAD_RECORD);
-  const there = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], {
-    cwd: root,
-  });
-  if (there.code === 0) return refused(branchTaken(branch));
   const dir = join(scratchDir, "code-fix", `apply-${jobId}`);
   await removeWorktree(root, dir); // a stale one from an earlier crash
   await mkdir(dirname(dir), { recursive: true });
@@ -299,6 +416,14 @@ async function keepCommit(
       input: ready.patch,
     });
     if (applied.code !== 0) return refused(NO_LONGER_APPLIES);
+    // What git staged, whatever the patch text said: the files changed, the test added, no more.
+    const staged = await runGit(
+      ["diff-index", "--cached", "--raw", "-z", "--no-renames", ready.base.commit, "--"],
+      { cwd: dir },
+    );
+    if (staged.code !== 0) return refused(UNREADABLE);
+    const shape = changeProblem(staged.stdout, ready);
+    if (shape !== null) return refused(shape);
     // `--cleanup=whitespace` keeps the note's lines that start with "#", whatever his config says.
     const committed = await runGit(
       [...IDENTITY_FLAGS, "commit", "--no-verify", "--quiet", "--cleanup=whitespace", "-F", "-"],
@@ -314,6 +439,12 @@ async function keepCommit(
   }
 }
 
+/** Whether `commit` is in HEAD's history; null when git can't tell. */
+async function inHead(root: string, commit: string): Promise<boolean | null> {
+  const r = await runGit(["merge-base", "--is-ancestor", commit, "HEAD"], { cwd: root });
+  return r.code === 0 ? true : r.code === 1 ? false : null;
+}
+
 /** His checkout moves to her commit, or nothing of his changes and the kept branch goes again. */
 async function fastForward(
   root: string,
@@ -321,21 +452,27 @@ async function fastForward(
   kept: Kept,
   seams: ApplySeams,
 ): Promise<ApplyResult> {
-  let moved = false;
+  let applied = false;
   try {
     await seams.beforeMerge?.();
     // HEAD may have moved, or his folder changed, while she made her commit.
-    if (await baseMoved(root, ready.base)) return { kind: "remake", reason: REMAKE };
+    if (await baseMoved(root, ready.base)) {
+      if ((await inHead(root, kept.commit)) !== true) return { kind: "remake", reason: REMAKE };
+      applied = true;
+      return await alreadyApplied(root, kept.commit, kept.branch);
+    }
     const folder = await folderProblem(root, ready);
     if (folder !== null) return refused(folder);
-    const merged = await runGit(
+    const ran = await runGit(
       ["merge", "--ff-only", "--no-edit", "--no-autostash", "--quiet", kept.commit],
       { cwd: root },
     );
-    if (merged.code !== 0) {
+    const merged = (await seams.afterMerge?.(ran)) ?? ran;
+    // A merge cut off after it moved HEAD (its time limit) still put her commit in his folder.
+    if (merged.code !== 0 && (await headCommit(root)) !== kept.commit) {
       return refused(`${MERGE_REFUSED}${excerpt(merged.stderr || merged.stdout, root)}`);
     }
-    moved = true;
+    applied = true;
     return {
       kind: "applied",
       commit: kept.commit,
@@ -343,8 +480,9 @@ async function fastForward(
       detachedHead: ready.base.branch === null,
     };
   } finally {
-    // Only while it still holds her commit: a branch someone moved since is left alone.
-    if (!moved) {
+    // Not applied: the branch goes, only while it still holds her commit and only when her commit
+    // is not in HEAD's history (on a detached HEAD it may be her commit's only other name).
+    if (!applied && (await inHead(root, kept.commit)) === false) {
       await runGit(["update-ref", "-d", `refs/heads/${kept.branch}`, kept.commit], { cwd: root });
     }
   }
@@ -368,10 +506,21 @@ export async function applyFix(
       scratchProblem(root, join(scratchDir, "code-fix")) ??
       (await patchProblem(root, ready));
     if (bad !== null) return refused(bad);
-    if (await baseMoved(root, ready.base)) return { kind: "remake", reason: REMAKE };
+    const branch = `astra/fix-${jobId}`;
+    if (!(await isBranchName(root, branch))) return refused(BAD_RECORD);
+    if (await baseMoved(root, ready.base)) {
+      // Her commit may already be in his folder, with the journal behind; a leftover goes.
+      const settled = await settleBranch(root, branch, ready);
+      return settled !== null && settled !== "foreign"
+        ? settled
+        : { kind: "remake", reason: REMAKE };
+    }
     const folder = await folderProblem(root, ready);
     if (folder !== null) return refused(folder);
-    const kept = await keepCommit(jobId, ready, root, scratchDir);
+    const settled = await settleBranch(root, branch, ready);
+    if (settled === "foreign") return refused(branchTaken(branch));
+    if (settled !== null) return settled;
+    const kept = await keepCommit(jobId, branch, ready, root, scratchDir);
     if (kept.kind === "refused") return kept;
     return await fastForward(root, ready, kept, seams);
   } catch (error) {
@@ -403,9 +552,7 @@ export async function undoFix(
     if (dirty.length > 0) return refused(uncommitted(dirty));
     const ancestor = await runGit(["merge-base", "--is-ancestor", commit, "HEAD"], { cwd: root });
     if (ancestor.code !== 0) return refused(UNDO_NOT_IN_HISTORY);
-    const who = await runGit(["log", "-1", "--format=%ae%n%ce", commit, "--"], { cwd: root });
-    const self = `${SELF_REPAIR_IDENTITY.email}\n${SELF_REPAIR_IDENTITY.email}`;
-    if (who.code !== 0 || who.stdout.trim() !== self) return refused(UNDO_NOT_HERS);
+    if (!(await isHers(root, commit))) return refused(UNDO_NOT_HERS);
     const reverted = await runGit([...IDENTITY_FLAGS, "revert", "--no-edit", commit], {
       cwd: root,
       env: identityEnv(),

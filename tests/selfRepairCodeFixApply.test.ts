@@ -27,7 +27,7 @@ import {
   type ApplyRequest,
   type PcState,
 } from "../src/core/selfRepair/codeFix/apply.ts";
-import { SELF_REPAIR_IDENTITY } from "../src/core/selfRepair/codeFix/git.ts";
+import { identityEnv, SELF_REPAIR_IDENTITY } from "../src/core/selfRepair/codeFix/git.ts";
 import { CodeFixJournal } from "../src/core/selfRepair/codeFix/journal.ts";
 import {
   CHECK_MS,
@@ -237,6 +237,19 @@ function people(repo: string, rev: string): string[] {
   return git(repo, "log", "-1", "--format=%an <%ae>%n%cn <%ce>", rev).trim().split("\n");
 }
 const SELF = `${SELF_REPAIR_IDENTITY.name} <${SELF_REPAIR_IDENTITY.email}>`;
+/** A commit of hers on `parent` with `parent`'s tree, as a crash after `git branch` leaves one. */
+function herCommit(repo: string, parent: string): string {
+  return execFileSync(
+    "git",
+    [...FIXTURE_GIT, "commit-tree", `${parent}^{tree}`, "-p", parent, "-m", "her leftover"],
+    { cwd: repo, encoding: "utf8", env: { ...process.env, ...identityEnv() } },
+  ).trim();
+}
+function selfCommits(repo: string): number {
+  return git(repo, "log", "--format=%ae", "--all")
+    .split("\n")
+    .filter((e) => e === SELF_REPAIR_IDENTITY.email).length;
+}
 
 const CLEAN: PcState = { away: false, safety: {} };
 const req = (ready: ReadyFix): ApplyRequest => ({
@@ -493,9 +506,12 @@ function harness(r: Repo) {
   const events: string[] = [];
   const runs: TryCall[] = [];
   const script: TryOutcome[] = [];
+  /** Record kinds whose write fails, as a full disk would make it. */
+  const failOn = new Set<string>();
   const deps: CodeFixDeps = {
     journal: {
       append: async (record) => {
+        if (failOn.has(record.t)) throw new Error("disk full");
         await journal.append(record);
         events.push(record.t);
       },
@@ -534,12 +550,45 @@ function harness(r: Repo) {
     events,
     runs,
     script,
+    failOn,
     /** The journal as a fresh process reads it. */
     onDisk: () => new CodeFixJournal(file).jobs(),
   };
 }
 
 describe("the service's apply and undo", () => {
+  it(
+    "a cf-applied write that fails after the fast-forward is caught up by the next Apply, and Undo then works",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      const h = harness(r);
+      await seed(h.file, "job1", ready);
+      h.failOn.add("cf-applied");
+      await expect(h.service.apply("job1", req(ready), CLEAN)).rejects.toThrow("disk full");
+      // His folder holds her commit, but the journal still says ready.
+      const hers = git(r.checkout, "rev-parse", "astra/fix-job1").trim();
+      expect(head(r.checkout)).toBe(hers);
+      expect((await h.onDisk())[0]?.state).toBe("ready");
+
+      h.failOn.clear();
+      const before = snapshot(r.checkout);
+      expect(await h.service.apply("job1", req(ready), CLEAN)).toEqual({
+        kind: "applied",
+        commit: hers,
+        branch: "astra/fix-job1",
+        detachedHead: false,
+      });
+      expect(snapshot(r.checkout)).toBe(before);
+      expect(selfCommits(r.checkout)).toBe(1);
+      expect((await h.onDisk())[0]).toMatchObject({ state: "applied", applied: { commit: hers } });
+      const undone = await h.service.undo("job1", { channel: "pc_local_console" }, CLEAN);
+      expect(undone.kind).toBe("undone");
+      expect(readFileSync(join(r.checkout, "src/core/calc.ts"), "utf8")).toBe(CALC);
+    },
+    testLimit(30_000),
+  );
+
   it(
     "apply after a reload works from the journaled patch",
     async () => {
@@ -648,7 +697,8 @@ describe("the binding rules", () => {
       const r = makeRepo();
       symlinkSync("calc.ts", join(r.checkout, "src/core/link.ts"));
       put(r.checkout, "tests/selfRepairCodeFix/old.test.ts", "old\n");
-      commitAll(r.checkout, "a link and an old test");
+      put(r.checkout, "package.json", '{ "name": "x" }\n');
+      commitAll(r.checkout, "a link, an old test and a package file");
       const env = { checkoutRoot: r.checkout };
       const good = makeReady(r.checkout);
       const forged = (patch: string, extra: Partial<ReadyFix> = {}): ReadyFix => ({
@@ -664,6 +714,16 @@ describe("the binding rules", () => {
         },
         files: ["src/core/calc.ts", "src/core/other.ts"],
       });
+      const linkFix = makeReady(r.checkout, {
+        change: (c) => {
+          unlinkSync(join(c, "src/core/link.ts"));
+          symlinkSync("other.ts", join(c, "src/core/link.ts"));
+        },
+        files: ["src/core/link.ts"],
+      });
+      expect(linkFix.patch).toMatch(/^index [0-9a-f]+\.\.[0-9a-f]+ 120000$/m);
+      const testSection = good.patch.slice(good.patch.indexOf("diff --git a/tests/"));
+      const toNewFile = '@@ -1 +1 @@\n-{ "name": "x" }\n+export const n = 1;\n';
       // Each case is refused by its own check: the reason says which.
       const DIGEST = /fingerprint/;
       const PATHS = /touches files other than/;
@@ -742,6 +802,38 @@ describe("the binding rules", () => {
           PATHS,
         ],
         ["no files at all", forged(good.patch, { files: [] }), PATHS],
+        // A rename with no rename line: git deletes package.json and adds the new file, while
+        // numstat names only the new file and the summary only the test (review, Critical 1).
+        [
+          "a rename hidden in a git header",
+          forged(
+            `diff --git a/package.json b/src/core/new.ts\n--- a/package.json\n+++ b/src/core/new.ts\n${toNewFile}${testSection}`,
+            { files: ["src/core/new.ts"] },
+          ),
+          KIND,
+        ],
+        [
+          "a rename hidden in a plain diff",
+          forged(`--- a/package.json\n+++ b/src/core/new.ts\n${toNewFile}${testSection}`, {
+            files: ["src/core/new.ts"],
+          }),
+          KIND,
+        ],
+        // A symlink edit whose text shows no mode: only what git staged says it is a link.
+        [
+          "a symlink edit with no mode on its index line",
+          forged(linkFix.patch.replace(/^(index [0-9a-f]+\.\.[0-9a-f]+) 120000$/m, "$1"), {
+            files: ["src/core/link.ts"],
+          }),
+          KIND,
+        ],
+        [
+          "a symlink edit with no index line",
+          forged(linkFix.patch.replace(/^index [0-9a-f]+\.\.[0-9a-f]+ 120000\n/m, ""), {
+            files: ["src/core/link.ts"],
+          }),
+          KIND,
+        ],
       ];
       const before = snapshot(r.checkout);
       for (const [what, ready, reason, jobId] of cases) {
@@ -1048,6 +1140,103 @@ describe("the binding rules", () => {
         "refused",
       );
       expect(h.events).toEqual(["cf-applied", "cf-undone"]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "rule 5: a fast-forward cut off after it moved HEAD is still applied, and the kept branch stays",
+    async () => {
+      // Detached, so the kept branch is her commit's only name besides HEAD.
+      const r = makeRepo();
+      git(r.checkout, "checkout", "-q", "--detach");
+      const ready = makeReady(r.checkout);
+      const result = await applyFix("job1", ready, { checkoutRoot: r.checkout }, r.scratch, {
+        afterMerge: async () => ({ code: 143, stdout: "", stderr: "killed: time limit" }),
+      });
+      expect(result).toEqual({
+        kind: "applied",
+        commit: expect.stringMatching(HEX40),
+        branch: "astra/fix-job1",
+        detachedHead: true,
+      });
+      if (result.kind !== "applied") return;
+      expect(head(r.checkout)).toBe(result.commit);
+      expect(git(r.checkout, "rev-parse", "astra/fix-job1").trim()).toBe(result.commit);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "R45: her own leftover branch is cleared, one already in HEAD is reported applied, and anything else at the name is refused",
+    async () => {
+      const ref = "refs/heads/astra/fix-job1";
+      const r = makeRepo();
+      const env = { checkoutRoot: r.checkout };
+      const ready = makeReady(r.checkout);
+      // A crash between `git branch` and the fast-forward left her branch behind.
+      const leftover = herCommit(r.checkout, ready.base.commit);
+      git(r.checkout, "update-ref", ref, leftover);
+      // When git won't remove it, a plain refusal, and nothing changes.
+      const lock = join(r.checkout, ".git", "refs", "heads", "astra", "fix-job1.lock");
+      writeFileSync(lock, "");
+      let before = snapshot(r.checkout);
+      expect(await applyFix("job1", ready, env, r.scratch)).toEqual({
+        kind: "refused",
+        reason: expect.stringMatching(/^Git would not remove astra\/fix-job1, left over/),
+      });
+      expect(snapshot(r.checkout)).toBe(before);
+      unlinkSync(lock);
+      // Otherwise it goes, and the fix applies under its name.
+      const applied = await applyFix("job1", ready, env, r.scratch);
+      expect(applied).toMatchObject({ kind: "applied", branch: "astra/fix-job1" });
+      if (applied.kind !== "applied") return;
+      expect(applied.commit).not.toBe(leftover);
+      expect(git(r.checkout, "rev-parse", ref).trim()).toBe(applied.commit);
+      // Applied already, with the journal behind: reported applied again, and nothing changes.
+      before = snapshot(r.checkout);
+      expect(await applyFix("job1", ready, env, r.scratch)).toEqual({
+        kind: "applied",
+        commit: applied.commit,
+        branch: "astra/fix-job1",
+        detachedHead: false,
+      });
+      expect(snapshot(r.checkout)).toBe(before);
+
+      // Anything else at the name is refused, never forced: hers on another parent, or his own.
+      const s = makeRepo();
+      const readyS = makeReady(s.checkout);
+      put(s.checkout, "src/core/other.ts", "export const other = 4;\n");
+      const elsewhere = commitAll(s.checkout, "his, then reset away");
+      git(s.checkout, "reset", "-q", "--hard", "HEAD~1");
+      for (const at of [herCommit(s.checkout, elsewhere), readyS.base.commit]) {
+        git(s.checkout, "update-ref", ref, at);
+        before = snapshot(s.checkout);
+        expect(await applyFix("job1", readyS, { checkoutRoot: s.checkout }, s.scratch)).toEqual({
+          kind: "refused",
+          reason: expect.stringContaining("astra/fix-job1"),
+        });
+        expect(snapshot(s.checkout)).toBe(before);
+      }
+      // A leftover when HEAD has moved on: it goes, and the fix is made again.
+      git(s.checkout, "update-ref", ref, herCommit(s.checkout, readyS.base.commit));
+      put(s.checkout, "src/core/other.ts", "export const other = 5;\n");
+      commitAll(s.checkout, "his own work");
+      expect((await applyFix("job1", readyS, { checkoutRoot: s.checkout }, s.scratch)).kind).toBe(
+        "remake",
+      );
+      expect(astraBranches(s.checkout)).toBe("");
+
+      // Hers on the base and in HEAD, but not this fix's change: not claimed as applied.
+      const u = makeRepo();
+      const readyU = makeReady(u.checkout);
+      const empty = herCommit(u.checkout, readyU.base.commit);
+      git(u.checkout, "update-ref", ref, empty);
+      git(u.checkout, "merge", "-q", "--ff-only", empty);
+      expect((await applyFix("job1", readyU, { checkoutRoot: u.checkout }, u.scratch)).kind).toBe(
+        "remake",
+      );
+      expect(git(u.checkout, "rev-parse", ref).trim()).toBe(empty);
     },
     testLimit(30_000),
   );
