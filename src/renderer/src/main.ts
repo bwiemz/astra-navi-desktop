@@ -63,6 +63,7 @@ import {
 import { detailCard, refreshDetailCards } from "./detailCard.ts";
 import { herItem } from "./logEntry.ts";
 import { renderMarkdown } from "./markdown.ts";
+import { ReplyStartTally } from "./replyStartOutcome.ts";
 import {
   deserializeMagneticChatState,
   MagneticChatController,
@@ -288,7 +289,8 @@ let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
 /** What the status line said before a long read took it over; undefined while none is shown. */
 let labelBeforeWaiting: string | null | undefined;
-let toolStepsThisTurn = false;
+/** What this turn's tools really did, for the nod as her reply opens (G32). */
+const replyStartTally = new ReplyStartTally();
 let avatarOnly = false;
 let missionHud: MissionHudController | null = null;
 let liveUndoChips: LiveUndoChipsController | null = null;
@@ -2260,7 +2262,7 @@ function onBrainEvent(event: BrainEvent): void {
         if (editCutIn) finishEntry();
         editCutIn = false;
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
-        toolStepsThisTurn = false;
+        replyStartTally.reset();
         toolReceiptsHud.clear();
         stage?.resetSpeechChoreography?.();
         stage?.setWhisperPeek?.(false);
@@ -2284,7 +2286,7 @@ function onBrainEvent(event: BrainEvent): void {
       } else {
         held = false;
         editCutIn = false;
-        toolStepsThisTurn = false;
+        replyStartTally.reset();
         labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
         setActivity(null);
@@ -2331,10 +2333,8 @@ function onBrainEvent(event: BrainEvent): void {
       hasReceivedReply = true;
       renderWakeUpGreeting();
       refreshAiReportOnNewReply();
-      if (toolStepsThisTurn) {
-        toolStepsThisTurn = false;
-        stage?.applyToolOutcomeChoreography?.("success");
-      }
+      // A nod only when a tool of hers really did something (G32).
+      if (replyStartTally.take() === "success") stage?.applyToolOutcomeChoreography?.("success");
       stage?.resetSpeechChoreography?.();
       setReply("");
       break;
@@ -2360,7 +2360,7 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
-      toolStepsThisTurn = true;
+      replyStartTally.stepShown();
       runningStep = stepDone(steps, event.label);
       stepsChanged();
       setActivity(event.label);
@@ -2370,6 +2370,7 @@ function onBrainEvent(event: BrainEvent): void {
       // How the tool behind that step ended: one that did nothing is not shown as done.
       if (stepEnded(runningStep, event.ok)) stepsChanged();
       runningStep = null;
+      replyStartTally.stepEnded(event.ok);
       break;
     case "waiting":
       // A long read of her brain's: the status line says so, and how far she has read. It never
@@ -2405,6 +2406,8 @@ function onBrainEvent(event: BrainEvent): void {
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }
+      // His yes is acknowledged with a nod; his no is a step that did nothing.
+      replyStartTally.answered(event.allowed);
       stage?.applyToolOutcomeChoreography?.(event.allowed ? "success" : "denied");
       showNextPermission();
       break;
@@ -2431,7 +2434,7 @@ function onBrainEvent(event: BrainEvent): void {
       showDetail(event.reply, { items: event.items, more: event.more });
       break;
     case "error":
-      toolStepsThisTurn = false;
+      replyStartTally.reset();
       setReply(`Something went wrong: ${event.message}`, true);
       setMood("worried");
       stage?.applyToolOutcomeChoreography?.("error");
