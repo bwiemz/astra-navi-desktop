@@ -1120,6 +1120,10 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I saved beta/notes.md.",
       "Saved /alpha/../beta/notes.md.",
       "I saved notes.md in /beta.",
+      "Saved the note to /beta/notes.md.",
+      "The note was saved to /beta/notes.md.",
+      "I saved the note in /beta.",
+      "I saved ~/beta/notes.md.",
     ]) {
       expect(verifier.verifySync(wrongPathClaim, alphaWrite).verified, wrongPathClaim).toBe(false);
     }
@@ -1128,9 +1132,30 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       "I saved /alpha/notes.md.",
       "I saved alpha/notes.md.",
       "I saved notes.md.",
+      "Saved the note to /alpha/notes.md.",
+      "The note was saved to /alpha/notes.md.",
+      "I saved the note in /alpha.",
     ]) {
       expect(verifier.verifySync(validPathClaim, alphaWrite).verified, validPathClaim).toBe(true);
     }
+    // 0-tool note-with-path claims MUST also fail closed
+    expect(verifier.verifySync("Saved the note to /beta/notes.md.", []).verified).toBe(false);
+    expect(verifier.verifySync("The note was saved to /beta/notes.md.", []).verified).toBe(false);
+    expect(verifier.verifySync("I saved the note in /beta.", []).verified).toBe(false);
+
+    // Home-relative `~/` path mismatch vs exact match
+    const tildeAlphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"~/alpha/notes.md","content":"hello"}',
+        result: "Wrote ~/alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("I saved ~/beta/notes.md.", tildeAlphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved ~/alpha/notes.md.", tildeAlphaWrite).verified).toBe(true);
 
     // Windows path mismatch vs exact match
     const winAlphaWrite = buildToolReceiptsFromCalls([
@@ -1183,9 +1208,15 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     for (const wrongRecipientClaim of [
       "Sent an email to Bob.",
       "I sent an email to Bob.",
+      "I sent an email to \"Bob\".",
+      "I sent an email to (Bob).",
+      "I sent an email to [Bob].",
       "I emailed Bob.",
+      "I emailed bob about the launch.",
       "I messaged Bob.",
       "Sent Bob an email.",
+      "I sent bob an email.",
+      "I sent \"Bob\" an email.",
       "Sent an email to alice@evil.com.",
       "I emailed Alice and Bob.",
     ]) {
@@ -1196,7 +1227,11 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     }
     for (const validRecipientClaim of [
       "Sent an email to Alice.",
+      "Sent an email to alice@example.com.",
+      "I sent an email to \"Alice\".",
+      "I sent alice an email.",
       "I emailed Alice.",
+      "I emailed alice about the launch.",
       "I emailed alice@example.com.",
       "I sent the email.",
       "I sent the email to confirm the meeting.",
@@ -1236,6 +1271,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     for (const wrongCountClaim of [
       "99 tests passed.",
       "All 99 tests passed!",
+      "All 99 regression tests passed.",
+      "All 99 vitest tests passed.",
       "99 tests passed and 0 tests failed.",
       "3 tests passed.",
     ]) {
@@ -1246,6 +1283,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     for (const validCountClaim of [
       "12 tests passed.",
       "All 12 tests passed!",
+      "All 12 regression tests passed.",
       "12 tests passed and 0 tests failed.",
       "All tests passed!",
     ]) {
@@ -1254,10 +1292,14 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       );
     }
 
-    // Quantity checks on files deleted / created + fail-closed when stdout has no test count
+    // Quantity checks on files deleted / created (including adjectives!) + fail-closed when stdout has no test count
     expect(verifier.verifySync("I deleted 5 files.", alphaDelete).verified).toBe(false);
+    expect(verifier.verifySync("I deleted 5 temp files.", alphaDelete).verified).toBe(false);
     expect(verifier.verifySync("Deleted 5 files.", alphaDelete).verified).toBe(false);
     expect(verifier.verifySync("I deleted 1 file.", alphaDelete).verified).toBe(true);
+    expect(verifier.verifySync("I deleted 1 temp file.", alphaDelete).verified).toBe(true);
+    expect(verifier.verifySync("I created 5 new files.", alphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved 5 markdown files.", alphaWrite).verified).toBe(false);
 
     const rmTwoFiles = buildToolReceiptsFromCalls([
       {
@@ -1577,11 +1619,12 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         expect(onToken.join("")).toBe("Good morning, Captain! Ready to dive in?");
         expect(events.some((e) => e.type === "caution")).toBe(false);
 
-        // 3. Future intent, questions, honest negations, and historical prose have ZERO false positives
+        // 3. Future intent, questions, honest negations (incl. "Don't assume..."), and historical prose have ZERO false positives
         for (const cleanReply of [
           ["I ", "can ", "save ", "that ", "for ", "you."],
           ["Want ", "me ", "to ", "save ", "the ", "note?"],
           ["I ", "did ", "not ", "save ", "the ", "note."],
+          ["Don't ", "assume ", "the ", "note ", "was ", "saved."],
           ["She ", "published ", "it ", "anonymously ", "in ", "1813."],
         ]) {
           resetCaptures();

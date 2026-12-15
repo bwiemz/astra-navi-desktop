@@ -377,7 +377,8 @@ describe("pre-emission verification hold", () => {
     expect(banterText.join("")).toBe("Good morning, Captain!");
     expect(banterStream.finalizeSentenceGate()).toEqual({ escalatedToHold: false });
 
-    // 2. Unverified 0-tool claims emit ZERO tokens and ZERO moods, escalating to verification hold
+    // 2. Unverified 0-tool claims (incl. adverbs, demonstratives, PascalCase services, note-with-path,
+    //    em-dash, and mid-word splits) emit ZERO tokens and ZERO moods, escalating to verification hold
     for (const chunks of [
       ["[[happy]] ", "I", " sa", "ved", " the", " note"],
       ["I ", "deleted ", "config.", "json."],
@@ -386,6 +387,18 @@ describe("pre-emission verification hold", () => {
       ["I ", "stopped ", "Redis."],
       ["De", "leted ", "config.json."],
       ["Hello—I ", "saved ", "the ", "note."],
+      ["Now ", "saved ", "in ", "my ", "memory."],
+      ["GameServer ", "worker ", "was ", "restarted."],
+      ["Saved ", "the ", "note ", "to ", "/beta/notes.md."],
+      ["The ", "note ", "was ", "saved ", "to ", "/beta/notes.md."],
+      ["Just ", "saved ", "the ", "note."],
+      ["Already ", "emailed ", "Bob."],
+      ["Successfully ", "stopped ", "Redis."],
+      ["That ", "note ", "was ", "saved."],
+      ["This ", "file ", "was ", "deleted."],
+      ["Done ", "— ", "saved ", "/alpha/notes.md."],
+      ["CustomSvc ", "daemon ", "was ", "stopped."],
+      ["Don't ", "worry, ", "I ", "saved ", "the ", "note."],
     ]) {
       const emitted: string[] = [];
       const moods: Mood[] = [];
@@ -440,12 +453,16 @@ describe("pre-emission verification hold", () => {
     flushStream.flush();
     expect(flushEmitted).toEqual([]);
 
-    // 5. Future intent & questions pass cleanly with zero false positives
-    for (const clean of ["I can save that for you.", "Want me to save the note?"]) {
+    // 5. Future intent, questions, and leading-negation cautions pass cleanly with zero false escalations
+    for (const clean of [
+      "I can save that for you.",
+      "Want me to save the note?",
+      "Don't assume the note was saved.",
+    ]) {
       const out: string[] = [];
       const s = new MoodStream({ text: (delta) => out.push(delta), mood: () => undefined });
       s.beginSentenceVerificationGate(zeroToolGate);
-      for (const ch of clean) s.push(ch);
+      for (const ch of clean.split(/(?<= )/)) s.push(ch);
       expect(s.finalizeSentenceGate(), clean).toEqual({ escalatedToHold: false });
       expect(out.join(""), clean).toBe(clean);
     }

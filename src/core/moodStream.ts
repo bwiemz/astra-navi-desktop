@@ -380,6 +380,7 @@ export class MoodStream {
    */
   private sentenceVerifier: PreEmitSentenceVerifier | null = null;
   private sentenceBuf = "";
+  private currentSentencePrefix = "";
   private sentenceHoldActive = false;
   private sentencePendingMoods: Mood[] = [];
   private sentencePendingPostures: PostureHint[] = [];
@@ -614,6 +615,7 @@ export class MoodStream {
     this.trimNextSpace = false;
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
+    this.currentSentencePrefix = "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];
@@ -890,23 +892,43 @@ export class MoodStream {
     this.bufferedCharacterStates.push(...this.sentencePendingCharacterStates);
     this.sentenceVerifier = null;
     this.sentenceBuf = "";
+    this.currentSentencePrefix = "";
     this.sentenceHoldActive = false;
     this.sentencePendingMoods = [];
     this.sentencePendingPostures = [];
     this.sentencePendingCharacterStates = [];
   }
 
+  private advanceSentencePrefix(emittedChunk: string): void {
+    // Track any words already emitted inside the current sentence so `sentenceVerifier` always
+    // sees the full sentence context (never losing leading context/negation), resetting whenever
+    // a sentence/line terminator ends the sentence.
+    let lastTerm = -1;
+    for (let i = 0; i < emittedChunk.length; i += 1) {
+      const ch = emittedChunk[i] ?? "";
+      if (ch === "\n" || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+        lastTerm = i;
+      }
+    }
+    if (lastTerm >= 0) {
+      this.currentSentencePrefix = emittedChunk.slice(lastTerm + 1);
+    } else {
+      this.currentSentencePrefix += emittedChunk;
+    }
+  }
+
   private drainSentenceGate(final: boolean): void {
     if (this.sentenceVerifier === null || this.holdingForVerification) return;
     while (this.sentenceBuf.length > 0) {
       if (!this.sentenceHoldActive) {
-        // Prefix-safe live banter streaming: emit completed non-trigger words immediately,
-        // holding only incomplete trailing words or latching full sentence hold the moment
-        // any potential claim-trigger token appears.
+        // Prefix-safe live banter streaming: emit completed allowlisted greeting/warmth tokens
+        // immediately, holding any incomplete trailing word or latching full sentence hold the
+        // moment any non-banter token appears.
         const safeAdvance = this.scanSafeBanterPrefix(this.sentenceBuf, final);
         if (safeAdvance.emittedLen > 0) {
           const safeChunk = this.sentenceBuf.slice(0, safeAdvance.emittedLen);
           this.sentenceBuf = this.sentenceBuf.slice(safeAdvance.emittedLen);
+          this.advanceSentencePrefix(safeChunk);
           this.flushPendingSentenceMeta();
           this.emittedAnything = true;
           this.sink.text(safeChunk);
@@ -918,6 +940,7 @@ export class MoodStream {
           if (final && this.sentenceBuf.length > 0) {
             const tail = this.sentenceBuf;
             this.sentenceBuf = "";
+            this.advanceSentencePrefix(tail);
             this.flushPendingSentenceMeta();
             this.emittedAnything = true;
             this.sink.text(tail);
@@ -929,12 +952,14 @@ export class MoodStream {
       const cut = findStreamingSentenceEnd(this.sentenceBuf, final);
       if (cut === -1) return;
       const segment = this.sentenceBuf.slice(0, cut);
-      const ok = segment.trim().length === 0 || this.sentenceVerifier(segment);
+      const fullSentence = this.currentSentencePrefix + segment;
+      const ok = fullSentence.trim().length === 0 || this.sentenceVerifier(fullSentence);
       if (!ok) {
         this.escalateSentenceGateToHold();
         return;
       }
       this.sentenceBuf = this.sentenceBuf.slice(cut);
+      this.currentSentencePrefix = "";
       this.sentenceHoldActive = false;
       this.flushPendingSentenceMeta();
       this.emittedAnything = true;

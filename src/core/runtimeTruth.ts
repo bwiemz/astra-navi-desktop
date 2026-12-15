@@ -467,14 +467,14 @@ const FILE_EXT_PATTERN =
   String.raw`(?:md|txt|json|ya?ml|ts|tsx|js|jsx|mjs|cjs|py|rs|go|toml|ini|cfg|conf|env|html|css|scss|csv|xml|sh|bash|zsh|sql|pdf|log|c|cc|cpp|h|hpp|java|kt|rb|php|swift|dart|lock|tmp|bak)`;
 
 const FILE_TARGET_RE = new RegExp(
-  String.raw`(?:^|[\s"'(\`])((?:[A-Za-z]:[\\/]|\/|\.\.?\/)?(?:[\w.-]+[\\/])*[\w.-]+\.${FILE_EXT_PATTERN})(?=$|[\s"'.,;:!?)\`])`,
+  String.raw`(?:^|[\s"'(\`])((?:[A-Za-z]:[\\/]|~\/|\/|\.\.?\/)?(?:[\w.-]+[\\/])*[\w.-]+\.${FILE_EXT_PATTERN})(?=$|[\s"'.,;:!?)\`])`,
   "gi",
 );
 
-const PATH_TARGET_RE = /(?:^|[\s"'(`])(\/[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
+const PATH_TARGET_RE = /(?:^|[\s"'(`])((?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
 
 const CLAIM_DIR_HINT_RE =
-  /(?:^|\s)(?:in|to|into|under|at|from)\s+["'`]?(\/[\w.-]+(?:\/[\w.-]+)*\/?)(?=$|[\s"'.,;:!?)`])/gi;
+  /(?:^|\s)(?:in|to|into|under|at|from)\s+["'`]?((?:~\/|\/)[\w.-]+(?:\/[\w.-]+)*\/?)(?=$|[\s"'.,;:!?)`])/gi;
 
 const EMAIL_ADDR_RE = /\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g;
 
@@ -495,6 +495,9 @@ function normalizePathTarget(raw: string): string {
   if (driveMatch) {
     prefix = `${driveMatch[1]}/`;
     body = driveMatch[2] ?? "";
+  } else if (norm.startsWith("~/")) {
+    prefix = "~/";
+    body = norm.slice(2);
   } else if (norm.startsWith("/")) {
     prefix = "/";
     body = norm.slice(1);
@@ -520,7 +523,7 @@ function normalizePathTarget(raw: string): string {
 }
 
 function isAbsolutePathTarget(norm: string): boolean {
-  return norm.startsWith("/") || /^[a-z]:\//.test(norm);
+  return norm.startsWith("/") || norm.startsWith("~/") || /^[a-z]:\//.test(norm);
 }
 
 function hasDirectoryPrefix(norm: string): boolean {
@@ -751,7 +754,7 @@ function extractReceiptCounts(
     }
     const testsLineMatch =
       /(?:^|\n)\s*Tests\s*:?\s*(?:\d+\s+failed\s*(?:\||,)\s*)?(\d+)\s+passed\b/i.exec(result) ??
-      /\b(\d+)\s+(?:unit\s+|integration\s+|e2e\s+)?tests?\s+passed\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed\b/i.exec(result) ??
       /\bpassed\s*[:=]\s*(\d+)\b/i.exec(result) ??
       /\b(\d+)\s+passing\b/i.exec(result);
     if (testsLineMatch?.[1]) {
@@ -782,8 +785,8 @@ function extractReceiptCounts(
 
   if (kinds.has("file_delete")) {
     const delResMatch =
-      /\b(?:deleted|removed|erased|unlinked)\s+(\d+)\s+files?\b/i.exec(result) ??
-      /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+)?(?:deleted|removed|erased|unlinked)\b/i.exec(result);
+      /\b(?:deleted|removed|erased|unlinked)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:deleted|removed|erased|unlinked)\b/i.exec(result);
     if (delResMatch?.[1]) {
       counts.filesDeleted = Number.parseInt(delResMatch[1], 10);
     } else {
@@ -812,11 +815,11 @@ function extractReceiptCounts(
 
   if (kinds.has("file_write")) {
     const createResMatch =
-      /\bcreated\s+(\d+)\s+files?\b/i.exec(result) ??
-      /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+)?created\b/i.exec(result);
+      /\bcreated\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?created\b/i.exec(result);
     const writeResMatch =
-      /\b(?:wrote|written|saved|updated|modified)\s+(\d+)\s+files?\b/i.exec(result) ??
-      /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+)?(?:wrote|written|saved|updated|modified)\b/i.exec(
+      /\b(?:wrote|written|saved|updated|modified)\s+(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(result) ??
+      /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+)?(?:wrote|written|saved|updated|modified)\b/i.exec(
         result,
       );
     if (createResMatch?.[1]) {
@@ -1111,7 +1114,7 @@ const ACTION_COMPLETION_CLAIM_RE =
   /\b(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|deleted|removed|executed|built|compiled|restarted|deployed|published|installed|scheduled|forgotten|forgot)\b|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files)\s+(?:saved|written|deleted|removed)|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:set|created|scheduled)|(?:email|message)\s+(?:has\s+been\s+|was\s+)?sent|(?:service|server|daemon)\s+(?:has\s+been\s+|was\s+)?(?:restarted|started|stopped|reloaded))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)/i;
 
 const NEGATED_FAILURE_RE =
-  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|started|stopped|reloaded|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
+  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:don't|do\s+not|doesn't|does\s+not)\s+(?:assume|think|believe|expect|count\s+on|treat|mistake|have\s+a\s+record|know\s+(?:if|whether)|see\s+that|save|delete|send|stop|restart)|never\s+(?:saved|wrote|written|edited|updated|created|deleted|removed|sent|emailed|messaged|restarted|started|stopped|reloaded|ran|executed|built|compiled|set|scheduled|forgot|forgotten)|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|started|stopped|reloaded|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
 
 const POSITIVE_FIX_OF_PAST_FAILURE_RE =
   /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b|\b(?:0|zero|no)\s+(?:[\w-]+\s+){0,2}(?:tests?\s+)?(?:failed|failures?|errors?)\b|\bwithout\s+(?:any\s+)?(?:errors?|failures?)\b/gi;
@@ -1138,42 +1141,43 @@ const NON_FILE_WRITING_OBJECTS_RE =
   /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|example|analogy|plan|outline|explanation|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
 
 const SUBJECT_PREFIX = String.raw`(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)`;
-const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?[*_\`"'(\[]*`;
+const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|successfully|cleanly|properly|safely)\s+)?[*_\`"'(\[]*`;
 
-const FILE_PATH_TOKEN_PATTERN = String.raw`(?:(?:[A-Za-z]:[\\/])?[\w./~\\-]+\.${FILE_EXT_PATTERN}\b|\/[\w.-]+(?:\/[\w.-]+)+)`;
+const FILE_PATH_TOKEN_PATTERN = String.raw`(?:(?:[A-Za-z]:[\\/]|~\/)?[\w./~\\-]+\.${FILE_EXT_PATTERN}\b|(?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)`;
+const OPT_FILE_ADJECTIVES = String.raw`(?:[a-z][a-z0-9_-]*\s+){0,2}`;
 
 const FILE_WRITE_ACTOR_OBJECT_RE = new RegExp(
-  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+)?(?:files?\b|document\b|config(?:uration)?\b|settings?\b|script\b|code\b|module\b|patch\b|changes?\b|backup\b|manifest\b|schema\b|record\b|entry\b|log\b|it\b|that\b|this\b|${FILE_PATH_TOKEN_PATTERN})`,
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|document\b|config(?:uration)?\b|settings?\b|script\b|code\b|module\b|patch\b|changes?\b|backup\b|manifest\b|schema\b|record\b|entry\b|log\b|it\b|that\b|this\b|${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
 const FILE_WRITE_SUBJECTLESS_RE = new RegExp(
-  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+)?(?:files?\b|${FILE_PATH_TOKEN_PATTERN})`,
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
 const FILE_WRITE_PASSIVE_RE = new RegExp(
-  String.raw`\b(?:(?:\d+\s+)?files?|${FILE_PATH_TOKEN_PATTERN})\s+(?:was\s+|were\s+|has\s+been\s+|have\s+been\s+|is\s+|are\s+)?(?:now\s+)?(?:saved|written|updated|created|edited|patched|modified)\b|\bsaved\s+successfully\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})`,
+  String.raw`\b(?:(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?|${FILE_PATH_TOKEN_PATTERN})\s+(?:was\s+|were\s+|has\s+been\s+|have\s+been\s+|is\s+|are\s+)?(?:now\s+)?(?:saved|written|updated|created|edited|patched|modified)\b|\bsaved\s+successfully\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})`,
   "i",
 );
 
-const FILE_WRITE_FIX_WITH_TARGET_RE = new RegExp(
-  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored|saved|wrote|written|edited|updated|created|patched|modified)\b`,
+const FILE_WRITE_WITH_TARGET_VERB_RE = new RegExp(
+  String.raw`(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored|saved|wrote|written|edited|updated|created|patched|modified)\b|(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\b|\b(?:was|were|has\s+been|have\s+been|is|are)\s+(?:now\s+|safely\s+)?(?:saved|written|updated|created|edited|patched|modified)\b)`,
   "i",
 );
 
 const FILE_DELETE_ACTOR_RE = new RegExp(
-  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+)?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
 const FILE_DELETE_SUBJECTLESS_RE = new RegExp(
-  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+)?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:deleted|removed|erased|wiped|unlinked)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|folders?\b|director(?:y|ies)\b|${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
 const FILE_DELETE_PASSIVE_RE = new RegExp(
-  String.raw`\b(?:(?:\d+\s+)?files?|folders?|director(?:y|ies)|${FILE_PATH_TOKEN_PATTERN})\s+(?:was|were|has\s+been|have\s+been|is|are)\s+(?:now\s+)?(?:deleted|removed|erased|wiped|unlinked)\b|\b(?:\d+\s+)?files?\s+(?:deleted|removed)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:删除|移除)(?:了)?[^。！？\n]{0,24}(?:文件|目录|[\w./-]+\.[a-z0-9]{1,5})`,
+  String.raw`\b(?:(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?|folders?|director(?:y|ies)|${FILE_PATH_TOKEN_PATTERN})\s+(?:was|were|has\s+been|have\s+been|is|are)\s+(?:now\s+)?(?:deleted|removed|erased|wiped|unlinked)\b|\b(?:\d+\s+)?${OPT_FILE_ADJECTIVES}files?\s+(?:deleted|removed)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:删除|移除)(?:了)?[^。！？\n]{0,24}(?:文件|目录|[\w./-]+\.[a-z0-9]{1,5})`,
   "i",
 );
 
@@ -1183,7 +1187,7 @@ const FILE_READ_ACTOR_RE = new RegExp(
 );
 
 const TEST_RUN_CLAIM_RE =
-  /\b(?:all\s+\d*\s*(?:unit\s+|integration\s+|e2e\s+)?tests?\s+passed|\d+\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+passed|\d+\s+test\s+files?\s+passed|tests?\s+(?:all\s+)?passed|test\s+suite\s+(?:passed|succeeded|is\s+green)|passed\s+(?:all\s+)?\d*\s*(?:unit\s+|integration\s+|e2e\s+)?tests?)\b/i;
+  /\b(?:all\s+\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed|\d+\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed|\d+\s+test\s+files?\s+passed|tests?\s+(?:all\s+)?passed|test\s+suite\s+(?:passed|succeeded|is\s+green)|passed\s+(?:all\s+)?\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?)\b/i;
 
 const BUILD_CLAIM_RE = new RegExp(
   String.raw`\b(?:build\s+(?:succeeded|passed|completed|finished\s+successfully)|compiled\s+(?:cleanly|successfully)|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:built|compiled)\s+(?:the\s+|your\s+)?(?:project|app|binary|package|code|workspace|repo|bundle))\b`,
@@ -1254,17 +1258,17 @@ const REMINDER_CLAIM_RE = new RegExp(
 );
 
 const NOTE_SAVE_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:created|saved|added)\s+(?:a\s+|the\s+|your\s+)?note\b|(?:${CLAUSE_LEAD_PREFIX})(?:saved|stored|recorded|logged|created)\s+(?:a\s+|the\s+|your\s+)?note\b|(?:the\s+|your\s+)?note\s+(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み)|覚えた(?!(?:こと|の|もの|人|日|時))|覚えました`,
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:(?:now\s+(?:safely\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into))|(?:(?:saved|stored|noted|logged|recorded)\s+(?:to|into)))\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:created|saved|added)\s+(?:a\s+|the\s+|your\s+|that\s+|this\s+)?note\b|(?:${CLAUSE_LEAD_PREFIX})(?:saved|stored|recorded|logged|created)\s+(?:a\s+|the\s+|your\s+|that\s+|this\s+)?note\b|(?:the\s+|your\s+|that\s+|this\s+)?note\s+(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:saved|stored|recorded|logged)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:记住|记下|记录)|(?:メモ|ノート)[^。！？\n]{0,14}(?:保存|記録)(?:した|しました|完了|済み)|覚えた(?!(?:こと|の|もの|人|日|時))|覚えました`,
   "i",
 );
 
 const NOTE_DELETE_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|forgotten|forgot|cleared|erased)\s+(?:that\s+|the\s+|your\s+)?(?:memory|note)\b|(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b`,
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|forgotten|forgot|cleared|erased)\s+(?:that\s+|the\s+|your\s+|this\s+)?(?:memory|note)\b|(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b`,
   "i",
 );
 
 const MESSAGE_SEND_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s+(?:an?\s+|the\s+|your\s+)?(?:email|mail|message|reply|sms|text|update|report)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+(?:@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?))|(?:${CLAUSE_LEAD_PREFIX})(?:(?:sent|delivered|dispatched|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s+(?:an?\s+|the\s+|your\s+)?(?:email|mail|message|reply|sms|text|update|report)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+(?:@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?))|(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|["'\`(\[<]*[A-Za-z][\w.-]*(?:\s+[A-Za-z][\w.-]*)?["'\`)\]>]*\s+(?:an?\s+|the\s+|your\s+)?(?:email|mail|message|reply|sms|text|update|report)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
   "i",
 );
 
@@ -1276,6 +1280,22 @@ const NON_RECIPIENT_DIRECT_OBJECTS = new Set([
   "that",
   "this",
   "them",
+  "my",
+  "your",
+  "her",
+  "his",
+  "our",
+  "their",
+  "all",
+  "new",
+  "quick",
+  "short",
+  "final",
+  "updated",
+  "urgent",
+  "important",
+  "confirmation",
+  "reminder",
   "email",
   "mail",
   "message",
@@ -1447,7 +1467,7 @@ const NON_RECIPIENT_TO_WORDS = new Set([
 function pushCleanedClaimRecipient(out: Set<string>, raw: string): void {
   const stripped = raw
     .trim()
-    .replace(/^["'`(<[]+|["'`>),.;:!?]+$/g, "")
+    .replace(/^["'`(<[{]+|["'`>),.;:!?\]]+$/g, "")
     .replace(/\s+/g, " ");
   if (!stripped) return;
   if (stripped.includes("@") && !stripped.startsWith("@")) {
@@ -1468,34 +1488,48 @@ function pushCleanedClaimRecipient(out: Set<string>, raw: string): void {
 function extractClaimRecipients(sentence: string): string[] {
   const out = new Set<string>();
 
-  // 1. Direct recipient of `emailed / messaged / texted / dmed / slacked <Recipient>`
-  const directRe =
-    /\b(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[@#][\w.-]+|(?:(?:your|my|the)\s+)?[A-Za-z][\w.-]*(?:\s+[A-Z][a-z]+)?(?:\s+and\s+[A-Za-z][\w.-]*)?)/gi;
+  // 1. Direct recipient of `emailed / messaged / texted / dmed / slacked <Recipient>` (incl. quoted/parenthesized)
+  const secondNameStop =
+    "(?:about|regarding|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|to|that|which|who|because|since|as|and|or|but|an?|the|your|my|our|her|his|this|email|mail|message|reply|sms|text|update|report|note|invite|link|today|yesterday|now|already|just|earlier|back|again|successfully|yesterday)";
+  const directRe = new RegExp(
+    String.raw`\b(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[{]*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[@#][\w.-]+|(?:(?:your|my|the)\s+)?[A-Za-z][\w.-]*(?:\s+(?!${secondNameStop}\b)[A-Za-z][\w.-]+)?(?:\s+and\s+["'\`(\[{]*[A-Za-z][\w.-]*["'\`)\]>}]*)?)["'\`)\]>}]*`,
+    "gi",
+  );
   let m: RegExpExecArray | null;
   while ((m = directRe.exec(sentence)) !== null) {
     const raw = m[1]?.trim() ?? "";
     if (!raw) continue;
-    const firstWord = raw.toLowerCase().replace(/^(?:the|a|an|my|your)\s+/, "").split(/\s+/)[0] ?? "";
+    const firstWord = raw
+      .toLowerCase()
+      .replace(/^["'`(<[{]+/, "")
+      .replace(/^(?:the|a|an|my|your)\s+/, "")
+      .split(/\s+/)[0] ?? "";
     if (NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
     for (const part of raw.split(/\s+and\s+|,\s*/i)) {
       pushCleanedClaimRecipient(out, part);
     }
   }
 
-  // 2. Indirect object: `Sent Bob an email` / `I sent Alice the report`
-  const indirectRe =
-    /\b(?:[Ss]ent|[Dd]elivered|[Dd]ispatched|[Ff]orwarded)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|update|report|note|invite|link)\b/g;
+  // 2. Indirect object: `Sent Bob an email` / `I sent bob an email` / `I sent "Bob" an email`
+  const indirectRe = new RegExp(
+    String.raw`\b(?:sent|delivered|dispatched|forwarded)\s+["'\`(\[{]*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[@#]?[A-Za-z][\w.-]*(?:\s+(?!${secondNameStop}\b)[A-Za-z][\w.-]+)?)["'\`)\]>}]*\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|update|report|note|invite|link)\b`,
+    "gi",
+  );
   while ((m = indirectRe.exec(sentence)) !== null) {
-    if (m[1]) pushCleanedClaimRecipient(out, m[1]);
+    const candidate = m[1]?.trim() ?? "";
+    if (!candidate) continue;
+    const firstWord = candidate.toLowerCase().replace(/^[@#]/, "").split(/\s+/)[0] ?? "";
+    if (NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
+    pushCleanedClaimRecipient(out, candidate);
   }
 
-  // 3. Prepositional `to <Recipient>` (e.g. `Sent an email to Bob`, `to alice@example.com`, `to Alice and Bob`)
+  // 3. Prepositional `to <Recipient>`: allow dots inside emails (`alice@example.com`) and
+  //    quoted/parenthesized/bracketed names (`"Bob"`, `(Bob)`, `[Bob]`, `<bob@example.com>`).
   const toRe =
-    /\bto\s+([^.!?;:\n()[\]"]+?(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|has|was|is)\b|[.!?;:\n()[\]"]|$))/gi;
+    /\bto\s+((?:(?![.!?](?:\s|$)|[;:\n])[^\n;:])+?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|has|was|is)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
   while ((m = toRe.exec(sentence)) !== null) {
     const phrase = m[1]?.trim() ?? "";
     if (!phrase) continue;
-    // Check if phrase contains explicit email addresses first
     EMAIL_ADDR_RE.lastIndex = 0;
     let foundEmail = false;
     let em: RegExpExecArray | null;
@@ -1509,7 +1543,6 @@ function extractClaimRecipients(sentence: string): string[] {
     for (const part of phrase.split(/\s+and\s+|,\s*/i)) {
       const cleaned = part.trim();
       if (!cleaned) continue;
-      // Avoid grabbing long multi-word non-name clauses (> 3 words)
       if (cleaned.split(/\s+/).length > 3) continue;
       pushCleanedClaimRecipient(out, cleaned);
     }
@@ -1546,14 +1579,14 @@ function extractTestClaimCounts(sentence: string): ClaimCountExpectation[] {
     counts.push({ metric: "testFilesPassed", value: Number.parseInt(tfMatch[1], 10) });
   }
   const tpMatch =
-    /\b(?:all\s+)?(\d+)\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:unit\s+|integration\s+|e2e\s+)?tests?\s+passed\b/i.exec(
+    /\b(?:all\s+)?(\d+)\s+(?:of\s+\d+\s+|\/\s*\d+\s+)?(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+passed\b/i.exec(
       sentence,
     ) ??
-    /\bpassed\s+(?:all\s+)?(\d+)\s+(?:unit\s+|integration\s+|e2e\s+)?tests?\b/i.exec(sentence);
+    /\bpassed\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\b/i.exec(sentence);
   if (tpMatch?.[1]) {
     counts.push({ metric: "testsPassed", value: Number.parseInt(tpMatch[1], 10) });
   }
-  const tfFailMatch = /\b(\d+)\s+(?:unit\s+|integration\s+|e2e\s+)?tests?\s+failed\b/i.exec(sentence);
+  const tfFailMatch = /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\s+failed\b/i.exec(sentence);
   if (tfFailMatch?.[1]) {
     counts.push({ metric: "testsFailed", value: Number.parseInt(tfFailMatch[1], 10) });
   }
@@ -1562,8 +1595,10 @@ function extractTestClaimCounts(sentence: string): ClaimCountExpectation[] {
 
 function extractFileDeleteClaimCounts(sentence: string): ClaimCountExpectation[] {
   const m =
-    /\b(?:deleted|removed|erased|wiped|unlinked)\s+(?:all\s+)?(\d+)\s+files?\b/i.exec(sentence) ??
-    /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:deleted|removed|erased|wiped|unlinked)\b/i.exec(
+    /\b(?:deleted|removed|erased|wiped|unlinked)\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(
+      sentence,
+    ) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:deleted|removed|erased|wiped|unlinked)\b/i.exec(
       sentence,
     );
   return m?.[1] ? [{ metric: "filesDeleted", value: Number.parseInt(m[1], 10) }] : [];
@@ -1571,14 +1606,18 @@ function extractFileDeleteClaimCounts(sentence: string): ClaimCountExpectation[]
 
 function extractFileWriteClaimCounts(sentence: string): ClaimCountExpectation[] {
   const created =
-    /\bcreated\s+(?:all\s+)?(\d+)\s+files?\b/i.exec(sentence) ??
-    /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+|are\s+)?created\b/i.exec(sentence);
+    /\bcreated\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(sentence) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?created\b/i.exec(
+      sentence,
+    );
   if (created?.[1]) {
     return [{ metric: "filesCreated", value: Number.parseInt(created[1], 10) }];
   }
   const written =
-    /\b(?:saved|wrote|written|updated|edited|modified)\s+(?:all\s+)?(\d+)\s+files?\b/i.exec(sentence) ??
-    /\b(\d+)\s+files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:saved|written|updated|edited|modified)\b/i.exec(
+    /\b(?:saved|wrote|written|updated|edited|modified)\s+(?:all\s+)?(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b/i.exec(
+      sentence,
+    ) ??
+    /\b(\d+)\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\s+(?:were\s+|have\s+been\s+|are\s+)?(?:saved|written|updated|edited|modified)\b/i.exec(
       sentence,
     );
   return written?.[1] ? [{ metric: "filesWritten", value: Number.parseInt(written[1], 10) }] : [];
@@ -1602,10 +1641,18 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
   const directoryHints = extractClaimDirectoryHints(sentence, fileTargets);
 
   if (NOTE_DELETE_CLAIM_RE.test(sentence)) {
-    claims.push({ kind: "note_delete", targets: [] });
+    claims.push({
+      kind: "note_delete",
+      targets: [],
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+    });
   }
   if (matchNotGuardedByPrefix(NOTE_SAVE_CLAIM_RE, sentence) && fileTargets.length === 0) {
-    claims.push({ kind: "note_save", targets: [] });
+    claims.push({
+      kind: "note_save",
+      targets: [],
+      ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
+    });
   }
   if (REMINDER_CLAIM_RE.test(sentence)) {
     claims.push({ kind: "reminder_create", targets: [] });
@@ -1627,8 +1674,8 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
     (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, sentence) ||
       matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, sentence) ||
       FILE_WRITE_PASSIVE_RE.test(sentence) ||
-      (fileTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_FIX_WITH_TARGET_RE, sentence))) &&
-    (fileTargets.length > 0 || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
+      (fileTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, sentence))) &&
+    (fileTargets.length > 0 || /\bfiles?\b/i.test(sentence) || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
     !(NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) &&
     !(REMINDER_CLAIM_RE.test(sentence) && fileTargets.length === 0);
 
@@ -1651,7 +1698,7 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
         matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
         matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, clause) ||
         FILE_WRITE_PASSIVE_RE.test(clause) ||
-        (cTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_FIX_WITH_TARGET_RE, clause))
+        (cTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, clause))
       ) {
         writeTargets.push(...cTargets);
       }
@@ -1677,20 +1724,46 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
       ...(delCounts.length > 0 ? { expectedCounts: delCounts } : {}),
     });
   } else if (isFileWrite) {
+    // If a single sentence describes reading from a source file and writing to a destination file
+    // (e.g. "Read four items from todo.txt and wrote the result to sorted.txt"), verify the
+    // `from <source>` path against `file_read` and the destination path(s) against `file_write`.
+    let writeFileTargets = fileTargets;
+    const readFromTargets: string[] = [];
+    if (fileTargets.length > 1) {
+      const fromMatches = new Set<string>();
+      const fromRe = new RegExp(String.raw`\bfrom\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`, "gi");
+      let fm: RegExpExecArray | null;
+      while ((fm = fromRe.exec(sentence)) !== null) {
+        if (fm[1]) {
+          const norm = normalizePathTarget(fm[1]);
+          if (norm) fromMatches.add(norm);
+        }
+      }
+      if (fromMatches.size > 0 && fromMatches.size < fileTargets.length) {
+        writeFileTargets = fileTargets.filter((t) => !fromMatches.has(t));
+        for (const t of fromMatches) readFromTargets.push(t);
+      }
+    }
     const writeCounts = extractFileWriteClaimCounts(sentence);
     const allowNoteSaveFallback =
-      fileTargets.length === 0 &&
+      writeFileTargets.length === 0 &&
       directoryHints.length === 0 &&
       writeCounts.length === 0 &&
       !/\bfiles?\b/i.test(sentence) &&
       /\bsaved\s+(?:it|that|this)\b/i.test(sentence);
     claims.push({
       kind: "file_write",
-      targets: fileTargets,
+      targets: writeFileTargets,
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
       ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
       ...(allowNoteSaveFallback ? { allowNoteSaveFallback: true } : {}),
     });
+    if (readFromTargets.length > 0) {
+      claims.push({
+        kind: "file_read",
+        targets: readFromTargets,
+      });
+    }
   }
   if (
     fileTargets.length > 0 &&
@@ -1749,31 +1822,29 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
   return claims;
 }
 
-const CLAIM_TRIGGER_WORD_RE =
-  /^(?:i|i've|i'm|i'll|i'd|astra|astra's|ai-chan|ai-chan's|you|you've|you're|we|we've|they|they've|not|never|no|zero|none|didn't|did|haven't|have|hasn't|has|hadn't|wasn't|was|weren't|were|cannot|can't|can|couldn't|could|wouldn't|would|shouldn't|should|might|may|will|won't|if|once|when|before|unable|failed|declined|refused|the|your|my|our|a|an|all|saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|sent|emailed|messaged|texted|dmed|dm'd|slacked|delivered|dispatched|posted|forwarded|restarted|started|stopped|halted|killed|shut|reloaded|built|compiled|ran|executed|installed|deployed|published|scheduled|set|forgotten|forgot|remembered|logged|noted|stored|recorded|fixed|repaired|cleaned|formatted|refactored|passed|read|file|files|folder|folders|directory|directories|note|notes|memory|reminder|timer|alarm|email|mail|message|reply|sms|service|server|daemon|container|database|db|unit|test|tests|build|command|exit|nginx|postgres|postgresql|redis|redis-server|docker|podman|systemd|mysql|mariadb|mongo|mongodb|apache|apache2|caddy|ssh|sshd|httpd|memcached|rabbitmq|kafka|elasticsearch|haproxy|traefik|envoy|kubelet|ollama|llama-server|postfix|dovecot|cron|crond|cups|firewalld|ufw)$/i;
+const SAFE_LIVE_BANTER_WORD_RE =
+  /^(?:hi|hey|hello|howdy|greetings|welcome|good|morning|afternoon|evening|night|cheers|captain|commander|chief|friend|there|how|how's|what's|happy|glad|nice|lovely|wonderful|great|awesome|thanks|thank|you're|hang|ready|to|dive|jump|roll|in)$/i;
 
 /**
- * Returns true when a completed whitespace-delimited streaming token could begin or participate
- * in a verifiable completion claim (or its negation/modal context), instructing `MoodStream`'s
- * prefix-safe sentence gate to hold the remainder of the sentence for `CpuSpanVerifier` while
- * allowing pure conversational banter tokens to stream immediately (`P0-2`).
+ * Fail-closed streaming token classifier (`P0-2`): returns `false` ONLY for provably safe
+ * standalone conversational greeting/warmth tokens (so normal banter like `"Good morning, Captain!"`
+ * streams live word-by-word with minimal latency), and returns `true` for EVERY other token
+ * (adverbs, determiners, pronouns, negations, verbs, paths, digits, CJK, custom PascalCase
+ * identifiers, etc.) so `MoodStream` holds the full sentence intact for `CpuSpanVerifier` with
+ * ZERO partial-sentence leaks and ZERO stripped negation/context.
  */
 export function isPotentialClaimTriggerToken(rawToken: string): boolean {
   const norm = straightApostrophes(rawToken);
   if (/[\u3000-\u9fff\uf900-\ufaff\u3040-\u30ff]/.test(norm)) return true;
   if (/[\d/\\@]/.test(norm)) return true;
-  // Split on embedded punctuation/markdown/em-dashes (`Hello—I`, `**I**`, `Done,saved`) so
-  // unspaced separators can never hide a claim-trigger word.
-  for (const part of norm.split(/[\s—–,:;!?()[\]{}<>"'`*_]+/)) {
-    if (!part) continue;
-    let end = part.length;
-    while (end > 0 && part[end - 1] === ".") end -= 1;
-    const withoutTrailingPeriod = part.slice(0, end);
-    if (!withoutTrailingPeriod) continue;
-    if (withoutTrailingPeriod.includes(".")) return true;
-    if (CLAIM_TRIGGER_WORD_RE.test(withoutTrailingPeriod)) return true;
-  }
-  return false;
+  if (/[—–:;]/.test(norm)) return true;
+  const cleaned = norm.replace(/^["'`(*_[{<]+|["'`)*_\]}>,!?]+$/g, "");
+  if (!cleaned) return false;
+  let end = cleaned.length;
+  while (end > 0 && cleaned[end - 1] === ".") end -= 1;
+  const word = cleaned.slice(0, end);
+  if (!word || word.includes(".")) return true;
+  return !SAFE_LIVE_BANTER_WORD_RE.test(word);
 }
 
 /**
@@ -2000,6 +2071,14 @@ function receiptMatchesFileTargets(
     if (claimedDirectories.length === 0) return true;
     return claimedDirectories.some((dir) => {
       const normDir = normalizePathTarget(dir);
+      if (normDir.startsWith("~/")) {
+        const homeSuffix = normDir.slice(2);
+        return (
+          rp === normDir ||
+          rp.startsWith(`${normDir}/`) ||
+          (/^\/(?:home|users|root)\//.test(rp) && rp.includes(`/${homeSuffix}/`))
+        );
+      }
       return rp === normDir || rp.startsWith(`${normDir}/`);
     });
   };
@@ -2011,7 +2090,15 @@ function receiptMatchesFileTargets(
   for (const rawClaimed of claimTargets) {
     const claimed = normalizePathTarget(rawClaimed);
     if (!claimed) continue;
-    if (isAbsolutePathTarget(claimed)) {
+    if (claimed.startsWith("~/")) {
+      const homeRel = claimed.slice(2);
+      const matched = fullPaths.some(
+        (rp) =>
+          (rp === claimed || (/^\/(?:home|users|root)\//.test(rp) && rp.endsWith(`/${homeRel}`))) &&
+          matchesDirHint(rp),
+      );
+      if (!matched) return false;
+    } else if (isAbsolutePathTarget(claimed)) {
       // Explicit absolute path (e.g. `/beta/notes.md`): require exact normalized full path match!
       // NEVER match basename-only (`notes.md`) against a different directory (`/alpha/notes.md`).
       if (!fullPaths.some((rp) => rp === claimed && matchesDirHint(rp))) {
@@ -2187,7 +2274,11 @@ function receiptMatchesClaimBase(
       (claim.targets.length > 0 || receiptHasNoteLikePath(receipt)));
   if (!kindMatches) return false;
 
-  if (isFileClaimKind(claim.kind) || (claim.kind === "note_save" && claim.targets.length > 0)) {
+  if (
+    isFileClaimKind(claim.kind) ||
+    ((claim.kind === "note_save" || claim.kind === "note_delete") &&
+      (claim.targets.length > 0 || (claim.directories?.length ?? 0) > 0))
+  ) {
     if (!receiptMatchesFileTargets(receipt, claim.targets, claim.directories ?? [])) {
       return false;
     }
