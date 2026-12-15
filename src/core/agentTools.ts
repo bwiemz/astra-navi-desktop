@@ -56,6 +56,7 @@ import {
   resolveToolPath,
   TOOLS,
   toolVerdict,
+  worksHisDesktop,
   type PolicyContext,
   type RequestSummary,
 } from "./permissions.ts";
@@ -118,6 +119,8 @@ const MAX_FILE_CHARS = 20_000;
 const MAX_STEPS_PER_REPLY = DEFAULT_MAX_TOOL_STEPS;
 const HANDS_OFF =
   'Not done. Captain has switched on "Hands off the controls" in your tray menu, which stops you from changing anything on the PC. You can still look things up and answer questions. Tell Captain it was not done because that switch is on, and that they can switch it off there whenever they want you to act again.';
+const MOUSE_TAKEN =
+  'Not done. Captain has taken the mouse and keyboard back ("leave my mouse alone"), so you do not click, type, press keys, open programs or move windows now. You can still look, watch and answer. Tell Captain it was not done for that reason, and that saying "resume hands" gives you your hands back.';
 const DECLINED =
   "The user said no to this. Nothing was run or sent. It was Captain who said no: no machine or program refused, and nothing failed. Do not try another way of doing the same thing. Tell them it was not done because they said no, and ask what they would like instead.";
 /**
@@ -686,6 +689,11 @@ function gate<Input>(
         audit("refused", "refused", "hands off the controls");
         return adapt(HANDS_OFF);
       }
+      // His mouse and keyboard while he has taken them back: refused, and he is not asked.
+      if (policySnapshot.pointerTakenOver === true && worksHisDesktop(toolName, input)) {
+        audit("refused", "refused", "he has taken his mouse and keyboard back");
+        return adapt(MOUSE_TAKEN);
+      }
       const ledger = ledgerOf(host);
       const looksOnly = !changesSomething(toolName, input);
       const thisCall = `${toolName}\u0000${JSON.stringify(input)}`;
@@ -791,6 +799,11 @@ function gate<Input>(
             host.nobodyToAsk ? "nobody at the PC to approve" : verdict.reason,
           );
           return host.nobodyToAsk ? adapt(host.nobodyToAskReply ?? DECLINED) : adapt(DECLINED);
+        }
+        // He may have taken his mouse back while the question was up: his yes came before that.
+        if (host.policy().pointerTakenOver === true && worksHisDesktop(toolName, input)) {
+          audit("refused", "refused", "he took his mouse and keyboard back while being asked");
+          return adapt(MOUSE_TAKEN);
         }
         approved = true;
       }
