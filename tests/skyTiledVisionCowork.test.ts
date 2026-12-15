@@ -1317,9 +1317,7 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(started.status.timerRunning).toBe(true);
     expect(started.status.captureUnavailableReason).toBeNull();
 
-    await new Promise((r) => setTimeout(r, 620));
-
-    const liveStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+    type CoworkStatusReply = {
       status: {
         active: boolean;
         frameSamplerConfigured: boolean;
@@ -1331,9 +1329,20 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
         framesCaptured: number;
         framesEvaluated: number;
         visualChangesFlagged: number;
+        capturesSuppressedByGameMode: number;
         vlmCallsIssued: number;
       };
     };
+
+    let liveStatus!: CoworkStatusReply;
+    await vi.waitFor(
+      async () => {
+        liveStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as CoworkStatusReply;
+        expect(liveStatus.status.framesCaptured).toBeGreaterThanOrEqual(2);
+        expect(liveStatus.telemetry.visualChangesFlagged).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
     expect(liveStatus.status.active).toBe(true);
     expect(liveStatus.status.frameSamplerConfigured).toBe(true);
     expect(liveStatus.status.timerRunning).toBe(true);
@@ -1345,9 +1354,17 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(liveStatus.telemetry.vlmCallsIssued).toBe(0);
 
     // Protected Game Mode must immediately suspend surface capture (0 new captures!).
-    const capturesBeforeGame = captureCount;
     guard.enterGame("Valorant", { fullscreen: true });
-    await new Promise((r) => setTimeout(r, 320));
+    // Allow any capture call already mid-flight before enterGame() to finish, then verify 0 new captures across live timer ticks.
+    await new Promise((r) => setTimeout(r, 30));
+    const capturesBeforeGame = captureCount;
+    await vi.waitFor(
+      async () => {
+        const gmStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as CoworkStatusReply;
+        expect(gmStatus.telemetry.capturesSuppressedByGameMode).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
     expect(captureCount).toBe(capturesBeforeGame);
     guard.exitGame();
 
@@ -1381,12 +1398,20 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     };
     expect(hStart.status.frameSamplerConfigured).toBe(true);
     expect(hStart.status.timerRunning).toBe(true);
-    await new Promise((r) => setTimeout(r, 320));
-    const hStatus = (await headlessHandlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+    let hStatus!: {
       status: { framesCaptured: number; captureUnavailableReason: string | null };
     };
+    await vi.waitFor(
+      async () => {
+        hStatus = (await headlessHandlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+          status: { framesCaptured: number; captureUnavailableReason: string | null };
+        };
+        expect(typeof hStatus.status.captureUnavailableReason).toBe("string");
+        expect(hStatus.status.captureUnavailableReason).toMatch(/Headless session/i);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
     expect(hStatus.status.framesCaptured).toBe(0);
-    expect(hStatus.status.captureUnavailableReason).toMatch(/Headless session/i);
     await headlessHandlers["sight.cowork.stop"]?.({}, rpcCtx);
   });
 
