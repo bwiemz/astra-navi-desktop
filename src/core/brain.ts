@@ -3815,11 +3815,11 @@ export class Brain {
           Boolean(deps.conformalCalibrationStore) ||
           Boolean(deps.hiddenStateProbeClient) ||
           Boolean(strictCfg.calibrationPath));
-      // P0-1: In Strict Verified Mode, buffer ALL visible tokens and moods until post-generation
-      // conformal verification (+ KLE / probe) AND OutcomeLedger / CpuSpanVerifier complete so
-      // abstained/rejected text NEVER reaches UI or TTS (including follow-through corrections
-      // and multi-step auto-continuations).
-      if (!isNonCorrectionEvent && strictCfg.enabled) {
+      // P0-1 & P0-2: In Strict Verified Mode and on follow-through correction turns, buffer ALL
+      // visible tokens and moods until post-generation conformal verification (+ KLE / probe) AND
+      // OutcomeLedger / CpuSpanVerifier complete so abstained/rejected text NEVER reaches UI or
+      // TTS (including 0-tool follow-through retry turns and multi-step auto-continuations).
+      if (!isNonCorrectionEvent && (strictCfg.enabled || message.correction === true)) {
         this.moodStream.beginVerificationHold();
       }
       const turnLogprobs: TokenLogprobEntry[] = [];
