@@ -2489,7 +2489,8 @@ export class AstraDaemon {
     memory.setExclusionPolicy(exclusionPolicy);
 
     this.osEventBus = new OsContextEventBus({
-      adapter: this.platformAdapter ?? undefined,
+      // A test daemon's poll (no background timers) must not read his real desktop.
+      adapter: this.options.skipBackgroundTimers ? undefined : (this.platformAdapter ?? undefined),
       exclusionPolicy,
       isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
       inGame: () => this.gameWatch?.current()?.game ?? null,
