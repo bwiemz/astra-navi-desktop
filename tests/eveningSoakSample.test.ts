@@ -9,8 +9,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EveningLedger } from "../evals/evening/ledger.ts";
 import { cardFor, startEveningRig, type EveningRig } from "../evals/evening/rig.ts";
 import { STUB_BUILD } from "../evals/evening/scenario.ts";
-import { killOwnLlama, ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
-import { takeSample } from "../evals/evening/soak/sample.ts";
+import { headCommit } from "../evals/evening/soak/loop.ts";
+import { brainServer, killOwnLlama, ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
+import { repairsOf, takeSample } from "../evals/evening/soak/sample.ts";
 import { descendants, innerPid } from "../evals/evening/soak/signals.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -61,16 +62,103 @@ describe("own llama-server pids", () => {
     "kills only its own, and reads the list afresh at the kill",
     async () => {
       const killed: number[] = [];
-      expect(await killOwnLlama(proc, SELF, (pid) => killed.push(pid))).toBe(10);
+      expect(await killOwnLlama(proc, SELF, (pid) => killed.push(pid))).toEqual({
+        pid: 10,
+        why: null,
+      });
       expect(killed).toEqual([10]);
 
       expect(await ownLlamaPids(proc, SELF)).toEqual([10]);
       await fakeProcess(proc, 10, "llama-server", 999);
       const again: number[] = [];
-      expect(await killOwnLlama(proc, SELF, (pid) => again.push(pid))).toBeNull();
+      expect(await killOwnLlama(proc, SELF, (pid) => again.push(pid))).toEqual({
+        pid: null,
+        why: "no llama-server of this run's own was running",
+      });
       expect(again).toEqual([]);
+      await fakeProcess(proc, 10, "llama-server", SELF);
     },
     testLimit(10_000), // a few small reads
+  );
+
+  it(
+    "kills the brain's own server by its model file, never the vision sidecar (M10)",
+    async () => {
+      const brain = "/models/orbit-brain-Q4.gguf";
+      const cmdline = (pid: number, args: string[]): Promise<void> =>
+        writeFile(join(proc, String(pid), "cmdline"), `${args.join("\0")}\0`);
+      // The vision sidecar comes first in pid order: a "first own server" kill would take it.
+      await cmdline(10, ["llama-server", "--model", "/models/orbit-vision.gguf", "--mmproj", "p"]);
+      await fakeProcess(proc, 14, "llama-server", SELF);
+      await cmdline(14, ["llama-server", `--model=${brain}`, "--port", "0"]);
+      const killed: number[] = [];
+      expect(await killOwnLlama(proc, SELF, (pid) => killed.push(pid), brain)).toEqual({
+        pid: 14,
+        why: null,
+      });
+      expect(killed).toEqual([14]);
+      // Several own and none holding the brain's model: nothing is killed, and the record says why.
+      expect(await brainServer(proc, SELF, "/models/other.gguf")).toEqual({
+        pid: null,
+        why: "no llama-server of this run's own (pids 10, 14) holds the brain model other.gguf",
+      });
+      // The model not known: only a lone own server may be taken.
+      expect(await brainServer(proc, SELF, null)).toEqual({
+        pid: null,
+        why: "2 llama-servers of this run's own (pids 10, 14) and no brain model to tell hers by",
+      });
+      await rm(join(proc, "14"), { recursive: true, force: true });
+    },
+    testLimit(10_000), // a few small reads
+  );
+});
+
+describe("repairsOf (T3)", () => {
+  it(
+    "throws on an answer with no jobs list, and carries an unreadable history",
+    () => {
+      expect(() => repairsOf(null)).toThrow(/no `jobs` list/);
+      expect(() => repairsOf({ jobs: "none" })).toThrow(/no `jobs` list/);
+      expect(repairsOf({ jobs: [] })).toEqual({ repairs: [], repairsHistoryUnreadable: false });
+      expect(
+        repairsOf({
+          jobs: [{ id: "r1", outcome: null, attempts: [{}, {}] }],
+          historyUnreadable: true,
+        }),
+      ).toEqual({
+        repairs: [{ id: "r1", outcome: "open", tries: 2 }],
+        repairsHistoryUnreadable: true,
+      });
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("headCommit (M6)", () => {
+  let outside = "";
+  beforeAll(async () => {
+    outside = await mkdtemp(join(tmpdir(), "astra-no-git-"));
+  }, testLimit(10_000)); // one temp folder
+  afterAll(async () => {
+    await rm(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }, testLimit(10_000)); // removing a temp folder
+
+  it(
+    "reads the soak's own checkout wherever it is started from, and says unknown outside one",
+    async () => {
+      const checkout = process.cwd();
+      const own = await headCommit(checkout);
+      expect(own).toMatch(/^[0-9a-f]{40}$/);
+      expect(await headCommit(outside)).toBe("unknown");
+      // Started from a folder outside any checkout, it still names its own checkout's commit.
+      process.chdir(outside);
+      try {
+        expect(await headCommit()).toBe(own);
+      } finally {
+        process.chdir(checkout);
+      }
+    },
+    testLimit(10_000), // two short git calls
   );
 });
 
@@ -164,6 +252,9 @@ describe("takeSample", () => {
       expect(sample.recall).toEqual([]);
       expect(sample.dreaming.localOnly).toBe(true);
       expect(sample.repairs).toEqual([]);
+      expect(sample.repairsHistoryUnreadable).toBe(false);
+      // Read off her own offline coordinator: a scripted brain is never offline (M11).
+      expect(sample.brainOffline).toBe(false);
     },
     testLimit(30_000), // a count over every table and a walk of the root
   );

@@ -18,6 +18,7 @@ import { readLedgerFile, type EveningLedger, type LedgerEvent } from "../evals/e
 import type { ScriptedModel } from "../evals/evening/rig.ts";
 import {
   EVENING,
+  STEP_RESTART,
   STEP_TIMERS,
   STEP_WATCH,
   type Script,
@@ -86,6 +87,9 @@ const REPORT_FIELDS: Record<keyof SoakReport, true> = {
   recipe: true,
   phone: true,
   held: true,
+  notPassed: true,
+  leftovers: true,
+  unhandledRejections: true,
 };
 
 /** A step that waits for a line she never says, nudging the watch's check (so pokes show it waiting). */
@@ -251,9 +255,8 @@ describe("the evening soak's loop (CI smoke)", () => {
       selfPid: SELF,
       stopRequested: () => false,
       until: clock.until,
-      kill: () => {
-        throw new Error("This test kills nothing.");
-      },
+      // Only ever a record: the end's leftover check (I6) finds pid 10 in most of these runs.
+      kill: recordingKill([]),
       ...over,
     };
   }
@@ -264,6 +267,16 @@ describe("the evening soak's loop (CI smoke)", () => {
       killed.push(pid);
       rmSync(join(proc, String(pid)), { recursive: true, force: true });
     };
+  }
+
+  /** The kinds of entry in the soak's own log, in order. */
+  function soakLogTypes(out: string): string[] {
+    const file = join(out, "soak.jsonl");
+    if (!existsSync(file)) return [];
+    return readFileSync(file, "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .map((line) => (JSON.parse(line) as { type: string }).type);
   }
 
   it(
@@ -295,6 +308,7 @@ describe("the evening soak's loop (CI smoke)", () => {
         {
           loop: 1,
           pid: 10,
+          skipped: null,
           goneMs: expect.any(Number),
           recoveredMs: expect.any(Number),
           failedTurns: [],
@@ -302,6 +316,15 @@ describe("the evening soak's loop (CI smoke)", () => {
       ]);
       expect(report.codeFix).toEqual({ eligible: false, applied: 0, appliedIds: [] });
       expect(report.repairJobsRunningAtEnd).toBe(0);
+      // The kill took pid 10 out, so nothing of hers outlived her stop.
+      expect(report.leftovers).toEqual([]);
+      expect(report.unhandledRejections).toEqual({ count: 0, messages: [] });
+      // CI has no meaning model: every warm-up ran by words, and the report says so (M13, R30).
+      expect(report.warmups.every((warm) => warm.reason === "start")).toBe(true);
+      expect(report.warmups.every((warm) => !warm.channelsUsed.includes("embeddings"))).toBe(true);
+      expect(report.notPassed).toEqual([
+        expect.stringMatching(/2 recall warm-up\(s\) had no meaning channel/),
+      ]);
       expect(report.phone).toBe("not driven");
       expect(report.held).toBe("not measured live");
       // Measured, not assumed: the scripted model calls no tool, so nothing was remembered.
@@ -331,9 +354,11 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(report.recipe).toMatchObject({
         modelFile: "scripted",
         root: join(args.out, "root"),
+        passphrase: "evening-soak-passphrase",
         forgettingOn: false,
         brainOffline: false,
       });
+      expect(report.samples.every((sample) => !sample.brainOffline)).toBe(true);
       expect(report.recipe.commit).toMatch(/^(?:[0-9a-f]{40}|unknown)$/);
       const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
       expect(onDisk.loops.length).toBe(2);
@@ -591,6 +616,7 @@ describe("the evening soak's loop (CI smoke)", () => {
         {
           loop: 0,
           pid: 10,
+          skipped: null,
           goneMs: expect.any(Number),
           recoveredMs: expect.any(Number),
           failedTurns: [{ turn: 0, error: expect.any(String) }],
@@ -863,6 +889,181 @@ describe("the evening soak's loop (CI smoke)", () => {
       ]);
     },
     // About 1 s alone: two daemon starts and three plants across them.
+    testLimit(30_000),
+  );
+
+  it(
+    "warms recall again after the scenario's own restart, before the next sample (I4)",
+    async () => {
+      const args = await setUp();
+      const report = await runSoak(
+        args,
+        deps({
+          stopRequested: () => soakLogTypes(args.out).filter((t) => t === "sample").length >= 2,
+        }),
+        rigOptions,
+        [{ ...EVENING, steps: [STEP_TIMERS, STEP_RESTART], openAtEnd: [] }],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.warmups.map(({ loop, reason }) => ({ loop, reason }))).toEqual([
+        { loop: 0, reason: "start" },
+        { loop: 0, reason: "restart" },
+      ]);
+      // The sample after the restart comes after its warm-up, never on a cold model.
+      const order = soakLogTypes(args.out).filter((t) => t === "warm-up" || t === "sample");
+      expect(order.slice(0, 4)).toEqual(["warm-up", "sample", "warm-up", "sample"]);
+    },
+    // About 1 s alone: one daemon, a restart and two samples.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends the run when no llama-server of its own runs after her first planted turn (R30)",
+    async () => {
+      const args = await setUp();
+      // Her brain answered from somewhere else: the run's own server is not in the tree.
+      await rm(join(proc, "10"), { recursive: true, force: true });
+      await expect(
+        runSoak(
+          args,
+          deps({ stopRequested: () => ledgerHasStep(args.out, 0, STEP_TIMERS.id) }),
+          rigOptions,
+          [SMOKE],
+          FACTS,
+        ),
+      ).rejects.toThrow(/no llama-server of this run's own is running/);
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("error");
+      // The engine is named: here the scripted model's openai-compatible stand-in.
+      expect(onDisk.error).toMatch(/inference openai-compatible/);
+      expect(onDisk.plants).toHaveLength(1);
+      expect(ledgerHasStep(args.out, 0, STEP_TIMERS.id)).toBe(false);
+    },
+    // Under 1 s alone: one daemon and one plant.
+    testLimit(30_000),
+  );
+
+  it(
+    "kills a llama-server of its own that outlives her stop, after the stop, and reports it (I6)",
+    async () => {
+      const args = await setUp();
+      const herDataDir = join(args.out, "root", "data");
+      const killedWhileUp: boolean[] = [];
+      const killed: number[] = [];
+      const record = recordingKill(killed);
+      const report = await runSoak(
+        args,
+        deps({
+          stopRequested: () => ledgerHasStep(args.out, 0, STEP_TIMERS.id),
+          kill: (pid) => {
+            killedWhileUp.push(process.env["ASTRA_NAVI_DATA_DIR"] === herDataDir);
+            record(pid);
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(killed).toEqual([10]);
+      expect(killedWhileUp).toEqual([false]);
+      expect(report.leftovers).toEqual([10]);
+      expect(report.notPassed).toContainEqual(
+        expect.stringMatching(/outlived her stop \(pids 10\)/),
+      );
+      expect(soakLogTypes(args.out)).toContain("leftovers");
+    },
+    // Under 1 s alone: one daemon, three plants and one step.
+    testLimit(30_000),
+  );
+
+  it(
+    "rewrites report.json as running after every sample and loop, so a run that dies keeps it (I7)",
+    async () => {
+      const args = await setUp();
+      const seen: { stoppedBy: string; samples: number; loops: number }[] = [];
+      const report = await runSoak(
+        args,
+        deps({
+          // Read at every look at the card: the loop top and each step boundary.
+          gpuState: () => {
+            const file = join(args.out, "report.json");
+            if (existsSync(file)) {
+              const now = JSON.parse(readFileSync(file, "utf8")) as SoakReport;
+              seen.push({
+                stoppedBy: now.stoppedBy,
+                samples: now.samples.length,
+                loops: now.loops.length,
+              });
+            }
+            return Promise.resolve(freeCard());
+          },
+          stopRequested: () => ledgerHasStep(args.out, 1, STEP_TIMERS.id),
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(seen.length).toBeGreaterThanOrEqual(2);
+      expect(seen.every((reading) => reading.stoppedBy === "running")).toBe(true);
+      // Loop 0's first sample was on disk at the next look, before the loop ended.
+      expect(seen[0]?.samples).toBeGreaterThanOrEqual(1);
+      expect(Math.max(...seen.map((reading) => reading.loops))).toBeGreaterThanOrEqual(1);
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("stop-file");
+    },
+    // About 1 s alone: two daemon starts, the second loop cut after its step.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends on a stop from outside: a second Ctrl-C as a stop, an uncaught exception as its error (R27, I6)",
+    async () => {
+      const runStoppedFromOutside = async (
+        fault: string | undefined,
+      ): Promise<{ out: string; run: Promise<SoakReport> }> => {
+        const args = await setUp();
+        let stopNow = null as ((fault?: string) => Promise<void>) | null;
+        let asked = false;
+        const run = runSoak(
+          args,
+          deps({
+            exposeStop: (stop) => {
+              stopNow = stop;
+            },
+            // Asked once, at the first look after the timers step began: the run is mid-loop.
+            stopRequested: () => {
+              if (!asked && stopNow !== null && ledgerHasStep(args.out, 0, STEP_TIMERS.id)) {
+                asked = true;
+                void stopNow(fault);
+              }
+              return false;
+            },
+          }),
+          rigOptions,
+          [{ ...EVENING, steps: [STEP_TIMERS, STEP_WATCH], openAtEnd: [] }],
+          FACTS,
+        );
+        return { out: args.out, run };
+      };
+      const signalled = await runStoppedFromOutside(undefined);
+      const report = await signalled.run;
+      expect(report.stoppedBy).toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(ledgerHasStep(signalled.out, 0, STEP_WATCH.id)).toBe(false);
+
+      const fault = "An uncaught exception stopped the run: TypeError: boom";
+      const crashed = await runStoppedFromOutside(fault);
+      await expect(crashed.run).rejects.toThrow(fault);
+      const onDisk = JSON.parse(
+        readFileSync(join(crashed.out, "report.json"), "utf8"),
+      ) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("error");
+      expect(onDisk.error).toBe(fault);
+    },
+    // About 1 s alone: two daemon starts, each stopped in its first loop.
     testLimit(30_000),
   );
 });

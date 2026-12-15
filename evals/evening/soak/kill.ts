@@ -25,20 +25,28 @@ export interface KillDeps extends Pick<WaitDeps, "now" | "until"> {
 }
 
 /**
- * Kills this run's own llama-server and waits until its /proc entry is gone: reaped, so her
- * backend has seen it exit and starts a new one for the next turn instead of reusing it.
+ * Kills this run's own brain server (`brainModel` tells it from a vision sidecar, M10) and waits
+ * until its /proc entry is gone: reaped, so her backend has seen it exit and starts a new one for
+ * the next turn instead of reusing it.
  */
 export async function killAndWait(
   loop: number,
   deps: KillDeps,
+  brainModel: string | null,
 ): Promise<{ kill: Kill; killedAt: number }> {
-  const pid = deps.kill
-    ? await killOwnLlama(deps.procDir, deps.selfPid, deps.kill)
-    : await killOwnLlama(deps.procDir, deps.selfPid);
+  const { pid, why } = await killOwnLlama(
+    deps.procDir,
+    deps.selfPid,
+    deps.kill ?? ((target) => process.kill(target, "SIGKILL")),
+    brainModel,
+  );
   const killedAt = deps.now();
   const gone = (): boolean => !existsSync(join(deps.procDir, String(pid)));
   const goneMs = pid === null ? null : await untilGone(gone, deps, GONE_LIMIT_MS);
-  return { kill: { loop, pid, goneMs, recoveredMs: null, failedTurns: [] }, killedAt };
+  return {
+    kill: { loop, pid, skipped: why, goneMs, recoveredMs: null, failedTurns: [] },
+    killedAt,
+  };
 }
 
 /**

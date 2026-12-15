@@ -29,7 +29,13 @@ import {
   turnsOf,
   withoutProbes,
 } from "../evals/evening/soak/probes.ts";
-import { awayRepairLines, percentile } from "../evals/evening/soak/report.ts";
+import { faultHandlers, readOnlyPath } from "../evals/evening/soak/faults.ts";
+import {
+  awayRepairLines,
+  exitCodeOf,
+  notPassed,
+  percentile,
+} from "../evals/evening/soak/report.ts";
 import { stopRelay } from "../evals/evening/soak/signals.ts";
 import {
   GONE_POLL_MS,
@@ -183,6 +189,57 @@ describe("preflight", () => {
       expect(preflight({ ...goodFacts(), gpu: unknown })).not.toEqual([]);
       // The app's own figure wins over the card's total.
       expect(whyNotUnreal(unreal(30 * GIB, 8 * GIB).unreal)).toBeNull();
+    },
+    testLimit(5_000),
+  );
+  it(
+    "never counts her own llama-server as Unreal's when Unreal is found only by its command line (I3, R28)",
+    () => {
+      // The live state: her brain holds 9 GiB, Unreal draws 4 GiB of graphics and is no compute app.
+      const byCommandLine: GpuState["unreal"] = {
+        holders: ["UnrealEditor"],
+        usedMiB: 13 * GIB,
+        totalMiB: 24 * GIB,
+        appsMiB: [{ name: "/opt/llama/llama-server", usedMiB: 9 * GIB }],
+      };
+      expect(whyNotUnreal(byCommandLine)).toBeNull();
+      // The graphics-only rest still counts: Unreal at 14 GiB of graphics is over half.
+      expect(whyNotUnreal({ ...byCommandLine, usedMiB: 23 * GIB })).toMatch(/holds 14\.0 of 24\.0/);
+      // A compute app whose memory is unknown cannot be taken off: it stays on Unreal's side.
+      expect(
+        whyNotUnreal({
+          ...byCommandLine,
+          appsMiB: [{ name: "/opt/llama/llama-server", usedMiB: null }],
+        }),
+      ).toMatch(/holds 13\.0 of 24\.0/);
+    },
+    testLimit(5_000),
+  );
+  it(
+    "takes the same rest when an Unreal compute app's memory is unknown (M2, R28)",
+    () => {
+      const state: GpuState["unreal"] = {
+        holders: ["UnrealEditor"],
+        usedMiB: 22 * GIB,
+        totalMiB: 24 * GIB,
+        appsMiB: [
+          { name: "/opt/llama/llama-server", usedMiB: 9 * GIB },
+          { name: "UnrealEditor", usedMiB: null },
+          { name: "UnrealEditor-Cmd", usedMiB: 1 * GIB },
+        ],
+      };
+      // 22 used less her 9: Unreal's known 1 GiB is not taken off, so 13 GiB counts, over half.
+      expect(whyNotUnreal(state)).toMatch(/holds 13\.0 of 24\.0/);
+      // With every Unreal figure known, only those figures count.
+      expect(
+        whyNotUnreal({
+          ...state,
+          appsMiB: [
+            { name: "/opt/llama/llama-server", usedMiB: 9 * GIB },
+            { name: "UnrealEditor", usedMiB: 3 * GIB },
+          ],
+        }),
+      ).toBeNull();
     },
     testLimit(5_000),
   );
@@ -746,6 +803,164 @@ describe("a step's limit (R26)", () => {
       clock.advance(WATCH_MS);
       await expect(measuring).rejects.toMatchObject({ by: "step-timeout" });
       expect(cuts).toBe(3);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("what a run did not measure (R30)", () => {
+  const measured = (): Parameters<typeof notPassed>[0] => ({
+    kills: [{ loop: 1, pid: 10, skipped: null, goneMs: 40, recoveredMs: 900, failedTurns: [] }],
+    repairJobsRunningAtEnd: 0,
+    codeFix: { eligible: false, applied: 0, appliedIds: [] },
+    warmups: [{ loop: 0, reason: "start", ms: 30, channelsUsed: ["temporal", "embeddings"] }],
+    pauses: [],
+    leftovers: [],
+    unhandledRejections: { count: 0, messages: [] },
+    samples: [{}],
+  });
+  it(
+    "passes a run that measured everything, and names each thing it did not",
+    () => {
+      expect(notPassed(measured())).toEqual([]);
+      const items = notPassed({
+        ...measured(),
+        kills: [
+          {
+            loop: 1,
+            pid: null,
+            skipped: "no llama-server of this run's own (pids 10, 14) holds the brain model b.gguf",
+            goneMs: null,
+            recoveredMs: null,
+            failedTurns: [],
+          },
+          { loop: 3, pid: 12, skipped: null, goneMs: 40, recoveredMs: null, failedTurns: [] },
+        ],
+        repairJobsRunningAtEnd: null,
+        codeFix: { eligible: null, applied: null, appliedIds: [] },
+        warmups: [
+          { loop: 0, reason: "start", ms: 30, channelsUsed: ["temporal"] },
+          { loop: 0, reason: "restart", ms: 30, channelsUsed: ["temporal"] },
+        ],
+        pauses: [{ from: "a", to: "b", reason: "a game" }],
+        leftovers: [12],
+        unhandledRejections: { count: 2, messages: ["x", "y"] },
+        samples: [],
+      });
+      expect(items).toEqual([
+        expect.stringMatching(/loop 1 killed nothing: no llama-server .* holds the brain model/),
+        expect.stringMatching(/After the kill in loop 3, no chat turn of hers completed/),
+        expect.stringMatching(/repair jobs were not read at the end/),
+        "No sample was taken.",
+        expect.stringMatching(/code-fix list was never read/),
+        expect.stringMatching(/^2 recall warm-up\(s\) had no meaning channel \(loops 0\)/),
+        expect.stringMatching(/^1 pause\(s\)/),
+        expect.stringMatching(/outlived her stop \(pids 12\)/),
+        expect.stringMatching(/^2 unhandled rejection\(s\)/),
+      ]);
+      expect(notPassed({ ...measured(), repairJobsRunningAtEnd: 2 })).toEqual([
+        "2 repair job(s) were still running at the end.",
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "exits 1 for an error, 3 for a step given up or anything not passed, else 0",
+    () => {
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: [] })).toBe(0);
+      expect(exitCodeOf({ stoppedBy: "stop-file", notPassed: [] })).toBe(0);
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: ["No sample was taken."] })).toBe(3);
+      expect(exitCodeOf({ stoppedBy: "step-timeout", notPassed: [] })).toBe(3);
+      expect(exitCodeOf({ stoppedBy: "error", notPassed: ["No sample was taken."] })).toBe(1);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("a fault nothing in the run caught (I6)", () => {
+  const rig = (
+    stop: ((fault: string) => Promise<void>) | null,
+  ): {
+    handlers: ReturnType<typeof faultHandlers>;
+    logged: object[];
+    steps: string[];
+    waited: number[];
+  } => {
+    const logged: object[] = [];
+    const steps: string[] = [];
+    const waited: number[] = [];
+    const handlers = faultHandlers({
+      now: () => Date.UTC(2026, 11, 15),
+      log: (entry) => logged.push(entry),
+      stopNow: () => stop,
+      killLeftovers: () => {
+        steps.push("leftovers");
+        return Promise.resolve([10]);
+      },
+      wait: (ms) => {
+        waited.push(ms);
+        // Never resolves unless the stop also never does: then the race's other side wins.
+        return new Promise(() => undefined);
+      },
+      exit: (code) => steps.push(`exit ${code}`),
+    });
+    return { handlers, logged, steps, waited };
+  };
+  it(
+    "logs and counts an unhandled rejection, and the run goes on",
+    () => {
+      const { handlers, logged, steps } = rig(null);
+      handlers.onRejection(new Error("a promise nobody awaited"));
+      handlers.onRejection("a bare string");
+      expect(handlers.faults().map((fault) => fault.message)).toEqual([
+        "Error: a promise nobody awaited",
+        "a bare string",
+      ]);
+      expect(logged).toEqual([
+        expect.objectContaining({ type: "unhandled-rejection", readOnlyPath: null }),
+        expect.objectContaining({ type: "unhandled-rejection", message: "a bare string" }),
+      ]);
+      expect(steps).toEqual([]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "on an uncaught exception stops her rig, then kills leftovers, then exits 1",
+    async () => {
+      const order: string[] = [];
+      const { handlers, steps, waited, logged } = rig((fault) => {
+        order.push(fault);
+        return Promise.resolve();
+      });
+      await handlers.onException(new TypeError("boom"));
+      // The run's report gives this as its error.
+      expect(order).toEqual(["An uncaught exception stopped the run: TypeError: boom"]);
+      expect(steps).toEqual(["leftovers", "exit 1"]);
+      expect(waited).toEqual([60_000]);
+      expect(logged).toEqual([
+        expect.objectContaining({ type: "uncaught-exception", message: "TypeError: boom" }),
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "exits 3 for a write the sandbox refused, naming the path, and exits even with no rig",
+    async () => {
+      const refused = Object.assign(new Error("EROFS: read-only file system, open '/h/.nv/x'"), {
+        code: "EROFS",
+        path: "/h/.nv/x",
+      });
+      const { handlers, steps, logged } = rig(null);
+      await handlers.onException(refused);
+      expect(steps).toEqual(["leftovers", "exit 3"]);
+      expect(logged).toEqual([expect.objectContaining({ readOnlyPath: "/h/.nv/x" })]);
+      // Named by its message alone, or inside a cause, it is still read.
+      expect(readOnlyPath(new Error("EROFS: read-only file system, mkdir '/h/.cache/y'"))).toBe(
+        "/h/.cache/y",
+      );
+      expect(readOnlyPath(new Error("start failed", { cause: refused }))).toBe("/h/.nv/x");
+      expect(readOnlyPath(new Error("EROFS"))).toBe("(not named)");
+      expect(readOnlyPath(new Error("ENOENT: no such file"))).toBeNull();
     },
     testLimit(5_000), // pure
   );

@@ -14,7 +14,8 @@
  */
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { Config } from "../../../src/core/config.ts";
 import {
@@ -30,7 +31,9 @@ import { startEveningRig, type EveningRig, type EveningRigOptions } from "../rig
 import { EVENING, EVENING_BLOCKED_RETRY, type Script } from "../scenario.ts";
 import type { SoakArgs } from "./args.ts";
 import { codeFixBreach, readCodeFix } from "./codeFix.ts";
+import type { Fault } from "./faults.ts";
 import { chatAfterKill, killAndWait } from "./kill.ts";
+import { ownLlamaPids } from "./ownPids.ts";
 import { whyPause } from "./preflight.ts";
 import {
   RECALL_SET,
@@ -46,7 +49,7 @@ import {
   type PlantResult,
   type StaleCheck,
 } from "./probes.ts";
-import { readPlayed, writeReport, type PlayedLoop, type SoakReport } from "./report.ts";
+import { notPassed, readPlayed, writeReport, type PlayedLoop, type SoakReport } from "./report.ts";
 import type { PlantedFact } from "./review.ts";
 import { takeSample, type Sample } from "./sample.ts";
 import {
@@ -75,9 +78,12 @@ export interface SoakDeps extends WaitDeps {
   codeFixList?: (daemon: AstraDaemon) => Promise<unknown>;
   /**
    * Given the run's "stop now" once, at its start: the script's signal handler calls it on a
-   * second Ctrl-C (R27), and its exception handler before it exits (I6).
+   * second Ctrl-C (R27), and its exception handler before it exits (I6), naming the fault, which
+   * the report then gives as the run's error.
    */
-  exposeStop?(stopNow: () => Promise<void>): void;
+  exposeStop?(stopNow: (fault?: string) => Promise<void>): void;
+  /** What the process's unhandled-rejection handler has caught so far (the script's, I6). */
+  unhandledRejections?(): readonly Fault[];
 }
 
 /** What the caller gives each loop's rig. The loop sets the ledger, the log clock and the rest. */
@@ -105,23 +111,27 @@ const builds = (script: Script): number =>
     .flatMap((step) => step.actions)
     .filter((action) => action.do === "build.fail" || action.do === "build.pass").length;
 
-async function headCommit(): Promise<string> {
+/** This file's own folder, inside the checkout the soak runs from. */
+const OWN_DIR = dirname(fileURLToPath(import.meta.url));
+
+/** The commit of the checkout at `cwd` (this soak's own by default, wherever it was started from). */
+export async function headCommit(cwd: string = OWN_DIR): Promise<string> {
   try {
-    const { stdout } = await promisify(execFile)("git", ["rev-parse", "HEAD"]);
+    const { stdout } = await promisify(execFile)("git", ["rev-parse", "HEAD"], { cwd });
     return stdout.trim() || "unknown";
   } catch {
     return "unknown";
   }
 }
 
-/** The brain's model file by name (no folder): the managed server's own, or the `brain` choice's. */
-function modelFileOf(config: Config): string {
+/** The brain's model file: the managed server's own, or the `brain` choice's; null when unknown. */
+function brainModelOf(config: Config): string | null {
   const managed = config.inference.managedLlamaServer?.modelPath ?? "";
-  if (managed !== "") return basename(managed);
+  if (managed !== "") return managed;
   try {
-    return basename(resolveBrain(config.brain, modelsDir(), null).path);
+    return resolveBrain(config.brain, modelsDir(), null).path;
   } catch {
-    return config.brain;
+    return null;
   }
 }
 
@@ -194,12 +204,20 @@ export async function runSoak(
   let codeFix: SoakReport["codeFix"] = { eligible: null, applied: null, appliedIds: [] };
   let runningAtEnd = null as number | null;
   let firstRig = null as RecipeFacts | null;
+  /** The brain's model file, which the kill looks for in a server's command line (M10). */
+  let brainModel = null as string | null;
+  let passphrase = null as string | null;
+  /** The daemon the meaning model was last warmed in: a new one (a restart) is cold (I4). */
+  let warmedDaemon = null as AstraDaemon | null;
+  let leftovers: number[] = [];
   let root = null as string | null;
   let rig = null as EveningRig | null;
   /** Her rig's stop in flight, shared, so every caller waits for the same one to end. */
   let stopping: Promise<void> = Promise.resolve();
   /** Set by `stopNow`: whatever fails after it is that stop, not a fault of hers. */
   let stoppedNow = false;
+  /** A fault outside the run that stopped it (the script's uncaught exception, I6). */
+  let outsideFault = null as string | null;
   let nextSampleAt = startedAtMs;
   let logClock = startedAtMs;
 
@@ -223,8 +241,9 @@ export async function runSoak(
     await stopping;
   }
 
-  deps.exposeStop?.(async () => {
+  deps.exposeStop?.(async (fault) => {
     stoppedNow = true;
+    if (fault !== undefined) outsideFault ??= fault;
     await stopRig();
   });
 
@@ -242,6 +261,42 @@ export async function runSoak(
       stopRig,
       work,
     );
+
+  /** One recall with a long patience, so the probes after it are warm (point 3, I4, M13). */
+  async function warm(index: number, running: EveningRig, reason: "start" | "restart") {
+    const { daemon } = running;
+    const warmed = await limited(`the recall warm-up after a ${reason}`, TURN_LIMIT_MS, true, () =>
+      warmRecall(daemon),
+    );
+    warmedDaemon = daemon;
+    const entry = { loop: index, reason, ...warmed };
+    warmups.push(entry);
+    await log("warm-up", entry);
+  }
+
+  /** R30: once she has answered, her brain must be on a llama-server of this run's own. */
+  async function requireOwnServer(daemon: AstraDaemon): Promise<void> {
+    if ((await ownLlamaPids(deps.procDir, deps.selfPid)).length > 0) return;
+    const { inference } = daemon.getConfigStore().value;
+    throw new Error(
+      `After her first planted turn no llama-server of this run's own is running (inference ${inference.provider}, local engine ${inference.localEngine ?? "(default)"}): her brain did not run on the run's own server, so nothing measured would be hers on it. The product may have fallen back to its built-in engine.`,
+    );
+  }
+
+  /** I6: own llama-servers still alive after her stop are SIGKILLed and reported. */
+  async function killLeftovers(): Promise<number[]> {
+    const left = await ownLlamaPids(deps.procDir, deps.selfPid);
+    const kill = deps.kill ?? ((pid: number) => process.kill(pid, "SIGKILL"));
+    for (const pid of left) {
+      try {
+        kill(pid);
+      } catch (error) {
+        await log("leftover-kill-failed", { pid, error: String(error) }).catch(() => undefined);
+      }
+    }
+    if (left.length > 0) await log("leftovers", { pids: left }).catch(() => undefined);
+    return left;
+  }
 
   /** Between two of his turns: the run's end, then the card, as between two steps (I1, M12). */
   async function betweenTurns(): Promise<void> {
@@ -278,6 +333,8 @@ export async function runSoak(
     if (reason !== null) return (await pause(reason)) ?? "paused";
     // Whatever she said since the last step is filed in this loop's ledger.
     await running.snapshot();
+    // The scenario's own restart left a cold meaning model: warmed before any sample (I4).
+    if (running.daemon !== warmedDaemon) await warm(index, running, "restart");
     if (deps.now() < nextSampleAt) return null;
     const { daemon } = running;
     // A sample is a measurement: only its own limit cuts it, never a stop that comes meanwhile.
@@ -291,6 +348,7 @@ export async function runSoak(
     samples.push(sample);
     await log("sample", { sample });
     await limited("the code-fix check", TURN_LIMIT_MS, false, () => guardCodeFixes(daemon));
+    await writeReport(args.out, reportNow("running", null));
     nextSampleAt = deps.now() + args.sampleMinutes * MINUTE;
     return sample.rootBytes > args.maxRootGib * 2 ** 30 ? "size-cap" : null;
   }
@@ -308,6 +366,7 @@ export async function runSoak(
       );
     }
     root = base.root;
+    passphrase ??= base.passphrase;
     let marker: (() => number) | null = null;
     // Each build's header must be newer than the last loop's, or the watch misreads it (R2).
     logClock = Math.max(deps.now(), logClock);
@@ -338,8 +397,9 @@ export async function runSoak(
   /** What the first daemon says of itself, for the recipe. */
   function describeFirst(daemon: AstraDaemon, scripted: boolean): void {
     const config = daemon.getConfigStore().value;
+    brainModel = scripted ? null : brainModelOf(config);
     firstRig = {
-      modelFile: scripted ? "scripted" : modelFileOf(config),
+      modelFile: scripted ? "scripted" : brainModel === null ? config.brain : basename(brainModel),
       forgettingOn: config.tier10.nightlyHygiene,
       brainOffline: daemon.getOfflineCoordinator()?.shouldUseLexicalFallback() === true,
     };
@@ -360,6 +420,7 @@ export async function runSoak(
         await runTurn(`the plant "${fact.key}"`, () => plantFact(running, fact, traces)),
       ];
       sequence.push(`plant: ${fact.say}`);
+      if (plants.length === 1) await requireOwnServer(running.daemon);
     }
   }
 
@@ -388,10 +449,7 @@ export async function runSoak(
   ): Promise<LoopEnd> {
     const traces = (): readonly MarkedTrace[] => marked;
     // The meaning model is cold after every start: warmed before anything else (point 3).
-    const warm = await limited("the recall warm-up", TURN_LIMIT_MS, true, () =>
-      warmRecall(running.daemon),
-    );
-    warmups.push({ loop: index, ms: warm.ms });
+    await warm(index, running, "start");
     // `dreaming.run` does nothing with forgetting off: Settings' own switch, on every daemon.
     if (args.dreaming) await running.daemon.invokeRpc("dreaming.setEnabled", { enabled: true });
     if (firstRig === null) describeFirst(running.daemon, scripted);
@@ -409,9 +467,9 @@ export async function runSoak(
     let chatted = false;
     if (index % args.killEvery === args.killEvery - 1) {
       // R22: waits until the server is gone, so her next turn starts a new one (kill.ts).
-      const { kill, killedAt } = await killAndWait(index, deps);
+      const { kill, killedAt } = await killAndWait(index, deps, brainModel);
       kills.push(kill);
-      sequence.push(`kill: llama-server ${kill.pid ?? "(none of ours found)"}`);
+      sequence.push(`kill: llama-server ${kill.pid ?? `(none: ${kill.skipped ?? "?"})`}`);
       await log("kill", kill);
       if (kill.pid !== null) {
         await chatAfterKill(running, kill, () => deps.now() - killedAt, runTurn);
@@ -472,6 +530,8 @@ export async function runSoak(
       }
       await log("loop", { index });
       const outcome = await playLoop(index);
+      // R29: what the loop measured is on disk before the next one starts.
+      await writeReport(args.out, reportNow("running", null));
       if (outcome === "paused" || outcome === null) continue;
       stoppedBy = outcome;
       break;
@@ -509,38 +569,58 @@ export async function runSoak(
       failure ??= error;
       stoppedBy = "error";
     }
+    leftovers = await killLeftovers();
+  }
+  if (outsideFault !== null) {
+    stoppedBy = "error";
+    failure ??= new Error(outsideFault);
   }
 
-  const report: SoakReport = {
-    startedAt: iso(startedAtMs),
-    endedAt: iso(deps.now()),
+  const report = reportNow(
     stoppedBy,
-    error:
-      failure === null ? cutShort : failure instanceof Error ? failure.message : String(failure),
-    args,
-    ...readPlayed(played),
-    samples,
-    stale,
-    kills,
-    pauses,
-    codeFix,
-    repairJobsRunningAtEnd: runningAtEnd,
-    plants,
-    warmups,
-    scheduled,
-    recipe: {
-      commit,
-      modelFile: firstRig?.modelFile ?? "(no loop started)",
-      args,
-      sequence,
-      root: root ?? "(no loop started)",
-      forgettingOn: firstRig?.forgettingOn ?? false,
-      brainOffline: firstRig?.brainOffline ?? false,
-    },
-    phone: "not driven",
-    held: "not measured live",
-  };
+    failure === null ? cutShort : failure instanceof Error ? failure.message : String(failure),
+  );
   await writeReport(args.out, report);
   if (failure !== null) throw failure;
   return report;
+
+  /** The report as it stands: "running" after each loop and sample (R29), whole at the end. */
+  function reportNow(state: SoakReport["stoppedBy"], error: string | null): SoakReport {
+    const faults = deps.unhandledRejections?.() ?? [];
+    const body: Omit<SoakReport, "notPassed"> = {
+      startedAt: iso(startedAtMs),
+      endedAt: iso(deps.now()),
+      stoppedBy: state,
+      error,
+      args,
+      ...readPlayed(played),
+      samples,
+      stale,
+      kills,
+      pauses,
+      codeFix,
+      repairJobsRunningAtEnd: runningAtEnd,
+      leftovers,
+      unhandledRejections: {
+        count: faults.length,
+        messages: faults.slice(0, 50).map((fault) => fault.message),
+      },
+      plants,
+      warmups,
+      scheduled,
+      recipe: {
+        commit,
+        modelFile: firstRig?.modelFile ?? "(no loop started)",
+        args,
+        sequence,
+        root: root ?? "(no loop started)",
+        passphrase: passphrase ?? "(no loop started)",
+        forgettingOn: firstRig?.forgettingOn ?? false,
+        brainOffline: firstRig?.brainOffline ?? false,
+      },
+      phone: "not driven",
+      held: "not measured live",
+    };
+    return { ...body, notPassed: state === "running" ? [] : notPassed(body) };
+  }
 }

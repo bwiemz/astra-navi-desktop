@@ -24,7 +24,13 @@ export interface GpuState {
   unreal: UnrealCardState;
 }
 
-/** Why Unreal has too much of the card, in plain words, or null when it has not. */
+/**
+ * Why Unreal has too much of the card, in plain words, or null when it has not.
+ * Unreal's share is its own compute apps' figures when every one is known. Otherwise (Unreal
+ * draws graphics only, or one of its figures is unknown) it is the card's use less every other
+ * compute app with a known figure, her own llama-server included (R28), so her brain never
+ * counts as Unreal's; an app whose figure is unknown stays on Unreal's side (fails closed).
+ */
 export function whyNotUnreal(
   state: UnrealCardState,
   share: number = UNREAL_VRAM_SHARE,
@@ -33,8 +39,15 @@ export function whyNotUnreal(
   const holder = (state.holders ?? []).find((name) => UNREAL_HOLDER.test(name));
   if (apps.length === 0 && holder === undefined) return null;
   const name = apps[0]?.name ?? holder ?? "Unreal";
-  const known = apps.map((app) => app.usedMiB).filter((mib): mib is number => mib !== null);
-  const used = known.length > 0 ? known.reduce((a, b) => a + b, 0) : state.usedMiB;
+  const sum = (mibs: readonly (number | null)[]): number =>
+    mibs.reduce<number>((total, mib) => total + (mib ?? 0), 0);
+  const allKnown = apps.length > 0 && apps.every((app) => app.usedMiB !== null);
+  const others = state.appsMiB.filter((app) => !UNREAL_HOLDER.test(app.name));
+  const used = allKnown
+    ? sum(apps.map((app) => app.usedMiB))
+    : state.usedMiB === null
+      ? null
+      : Math.max(0, state.usedMiB - sum(others.map((app) => app.usedMiB)));
   if (used === null || state.totalMiB === null || state.totalMiB <= 0) {
     return `Unreal (${name}) is using the graphics card, but how much of it could not be read. Not running, so the editor is not starved. Close it or run this again.`;
   }

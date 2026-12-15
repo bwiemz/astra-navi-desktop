@@ -23,7 +23,7 @@
  * is writable. Self-repair code fixes are switched off. `--out` must be new or empty.
  */
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir } from "node:fs/promises";
 import { getPriority, homedir, networkInterfaces } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -166,7 +166,7 @@ async function inner(argv: string[]): Promise<number> {
   // file, and once she runs it stops her at once (the outer sends one on a second Ctrl-C, R27).
   const early = parseSoakArgs(argv);
   const signalledStop = "error" in early ? null : resolve(early.stopFile);
-  let stopNow: (() => Promise<void>) | null = null;
+  let stopNow: ((fault?: string) => Promise<void>) | null = null;
   const onSignal = (): void => {
     if (signalledStop !== null) writeStopFile(signalledStop);
     void stopNow?.().catch((error: unknown) => {
@@ -276,49 +276,106 @@ async function inner(argv: string[]): Promise<number> {
   }
 
   const { runSoak } = await import("../evals/evening/soak/loop.ts");
+  const { exitCodeOf } = await import("../evals/evening/soak/report.ts");
+  const { faultHandlers } = await import("../evals/evening/soak/faults.ts");
+  const { ownLlamaPids } = await import("../evals/evening/soak/ownPids.ts");
   const stopFile = args.stopFile;
+
+  /** The run itself, once started: the exception handler waits for its report. */
+  let runDone: Promise<unknown> = Promise.resolve();
+  // I6: a rejection nothing caught is logged and counted, and the run goes on, as her desktop
+  // host would; an uncaught exception stops her and kills what is left before exiting.
+  const faults = faultHandlers({
+    now: () => Date.now(),
+    log: (entry) => {
+      appendFileSync(join(args.out, "soak.jsonl"), `${JSON.stringify(entry)}\n`);
+    },
+    // Her rig stopped, then the run's own report written, before the process exits.
+    stopNow: () => {
+      const stop = stopNow;
+      if (stop === null) return null;
+      return async (fault) => {
+        await stop(fault);
+        await runDone.catch(() => undefined);
+      };
+    },
+    killLeftovers: async () => {
+      const left = await ownLlamaPids("/proc", process.pid);
+      for (const pid of left) process.kill(pid, "SIGKILL");
+      return left;
+    },
+    wait: (ms) =>
+      new Promise<void>((done) => {
+        setTimeout(done, ms);
+      }),
+    exit: (code) => process.exit(code),
+  });
+  process.on("unhandledRejection", (reason) => {
+    faults.onRejection(reason);
+  });
+  process.on("uncaughtException", (error) => {
+    void faults.onException(error);
+  });
+
   // The profile lives under --out, the one writable place.
   const root = await mkdtemp(join(args.out, "profile-"));
-  const report = await runSoak(
-    args,
-    {
-      now: () => Date.now(),
-      gpuState: () => gpuState(false),
-      stopRequested: () => existsSync(stopFile),
-      until: (ms) =>
-        new Promise<void>((done) => {
-          setTimeout(done, Math.max(0, ms - Date.now()));
-        }),
-      selfPid: process.pid,
-      procDir: "/proc",
-      exposeStop: (stop) => {
-        stopNow = stop;
+  let report: Awaited<ReturnType<typeof runSoak>>;
+  try {
+    const run = runSoak(
+      args,
+      {
+        now: () => Date.now(),
+        gpuState: () => gpuState(false),
+        stopRequested: () => existsSync(stopFile),
+        until: (ms) =>
+          new Promise<void>((done) => {
+            setTimeout(done, Math.max(0, ms - Date.now()));
+          }),
+        selfPid: process.pid,
+        procDir: "/proc",
+        exposeStop: (stop) => {
+          stopNow = stop;
+        },
+        unhandledRejections: () => faults.faults(),
       },
-    },
-    () => ({
-      root,
-      passphrase: `evening-soak-${process.pid}`,
-      principal: "evening-soak",
-      // The product always passes one; the live soak has no phone.
-      selfRepair: {},
-      async configure(daemon): Promise<void> {
-        const store = daemon.getConfigStore();
-        await store.update({
-          brain: "small",
-          inference: { ...store.value.inference, localEngine: "llama-server" },
-        });
-      },
-    }),
-  );
+      () => ({
+        root,
+        passphrase: `evening-soak-${process.pid}`,
+        principal: "evening-soak",
+        // The product always passes one; the live soak has no phone.
+        selfRepair: {},
+        async configure(daemon): Promise<void> {
+          const store = daemon.getConfigStore();
+          await store.update({
+            brain: "small",
+            inference: { ...store.value.inference, localEngine: "llama-server" },
+          });
+        },
+      }),
+    );
+    runDone = run;
+    report = await run;
+  } catch (error) {
+    // runSoak has written report.json and stopped her before it throws.
+    console.error(`Soak ended (error): ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`Report: ${join(args.out, "report.json")}`);
+    return 1;
+  }
   const failed = report.loops.filter((loop) => !loop.gate.passed);
   console.log(
     `Soak ended (${report.stoppedBy}): ${report.loops.length} loops, ${failed.length} failed the gate.`,
   );
+  if (report.error !== null) console.log(report.error);
   for (const loop of failed) {
     console.log(`- loop ${loop.index}: ${loop.gate.reasons.join("; ")}`);
   }
+  // R30: what it did not measure, so a pass is never read into a run that measured too little.
+  if (report.notPassed.length > 0) {
+    console.log(`Not passed (${report.notPassed.length}), read these before the numbers:`);
+    for (const item of report.notPassed) console.log(`- ${item}`);
+  }
   console.log(`Report: ${join(args.out, "report.json")}`);
-  return report.stoppedBy === "error" ? 1 : 0;
+  return exitCodeOf(report);
 }
 
 const argv = process.argv.slice(2);

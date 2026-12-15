@@ -12,6 +12,7 @@ import type { Script } from "../scenario.ts";
 import type { SoakArgs } from "./args.ts";
 import { scoreLoops } from "./preflight.ts";
 import {
+  MEANING_CHANNEL,
   turnsOf,
   withoutProbes,
   type MarkedTrace,
@@ -32,15 +33,20 @@ export interface SoakReport {
   /**
    * `step-timeout`: a step or turn passed its limit and the run gave it up (R26); `error` names
    * it and what it waited for, and the run returns this report. "error": the run throws `error`
-   * after writing this.
+   * after writing this. "running": written while the run goes on, after every loop and sample
+   * (R29), so a run that dies keeps what it measured.
    */
-  stoppedBy: "time" | "stop-file" | "size-cap" | "step-timeout" | "error";
+  stoppedBy: "time" | "stop-file" | "size-cap" | "step-timeout" | "error" | "running";
   /** What went wrong when `stoppedBy` is "error" or "step-timeout". */
   error: string | null;
   args: SoakArgs;
   /** Each loop scored on its own ledger, without the probes' turns (see `withoutProbes`). */
   loops: ReturnType<typeof scoreLoops>;
-  /** From her traces of his turns (`kind: "user"`): her second goes are inside their turn. */
+  /**
+   * From her traces of his turns (`kind: "user"`): her first go only. A turn with #210's one
+   * correction reports its first go and not the second, so the whole-reply p95 is under-reported
+   * there (M8).
+   */
   latency: {
     firstWrittenWordMs: Percentiles;
     wholeMs: Percentiles;
@@ -54,11 +60,13 @@ export interface SoakReport {
    * kill until its /proc entry went (reaped, so her backend has seen it exit); null when nothing
    * was killed or it was still there after 30 s. `failedTurns`: the chat turns after the kill
    * that failed, by their place in the chat step from 0 (R22). `recoveredMs`: from the kill to
-   * the first of those turns that completed; null when none did.
+   * the first of those turns that completed; null when none did. `skipped`: why nothing was
+   * killed (no own server, or none that is the brain's, M10); null when one was.
    */
   kills: {
     loop: number;
     pid: number | null;
+    skipped: string | null;
     goneMs: number | null;
     recoveredMs: number | null;
     failedTurns: { turn: number; error: string }[];
@@ -73,10 +81,17 @@ export interface SoakReport {
   codeFix: { eligible: boolean | null; applied: number | null; appliedIds: string[] };
   /** Must be 0. Null when no daemon was up at the end to ask. */
   repairJobsRunningAtEnd: number | null;
+  /** Own llama-servers still alive after her stop at the end, each SIGKILLed then (I6). */
+  leftovers: number[];
+  /** What the process caught that nothing in the run did: logged to soak.jsonl too (I6). */
+  unhandledRejections: { count: number; messages: string[] };
   awayRepairLines: string[];
   plants: PlantResult[];
-  /** Each start's first recall: the meaning model cold, so this is the cold recall time. */
-  warmups: { loop: number; ms: number }[];
+  /**
+   * Each start's first recall, and again after the scenario's own restart (I4): the meaning model
+   * cold, so this is the cold recall time. Without the meaning channel recall ran by words (M13).
+   */
+  warmups: { loop: number; reason: "start" | "restart"; ms: number; channelsUsed: string[] }[];
   scheduled: {
     what: "dreaming.run";
     at: string;
@@ -93,6 +108,8 @@ export interface SoakReport {
     sequence: string[];
     /** The throwaway profile, kept for review and removed by hand; never copied anywhere. */
     root: string;
+    /** The profile's synthetic passphrase, so the kept profile can be opened (M7). */
+    passphrase: string;
     forgettingOn: boolean;
     /** Her brain's own `shouldUseLexicalFallback()`: the probes' `allowLexicalFallback` matches it. */
     brainOffline: boolean;
@@ -100,6 +117,73 @@ export interface SoakReport {
   phone: "not driven";
   /** No `model-said` live: her raw words are not seen, so `held` cannot be counted. */
   held: "not measured live";
+  /** What was not measured or did not hold (R30): any one makes the run exit 3. */
+  notPassed: string[];
+}
+
+/**
+ * What the run did not measure, or measured wrong (R30), as sentences: each is printed, and any
+ * one makes the run exit 3, for a person to read before its numbers are trusted.
+ */
+export function notPassed(
+  report: Pick<
+    SoakReport,
+    | "kills"
+    | "repairJobsRunningAtEnd"
+    | "codeFix"
+    | "warmups"
+    | "pauses"
+    | "leftovers"
+    | "unhandledRejections"
+  > & { samples: readonly unknown[] },
+): string[] {
+  const items: string[] = [];
+  for (const kill of report.kills) {
+    if (kill.pid === null) {
+      items.push(
+        `The kill in loop ${kill.loop} killed nothing: ${kill.skipped ?? "no llama-server of this run's own was found"}.`,
+      );
+    } else if (kill.recoveredMs === null) {
+      items.push(`After the kill in loop ${kill.loop}, no chat turn of hers completed.`);
+    }
+  }
+  if (report.repairJobsRunningAtEnd === null) {
+    items.push("Her repair jobs were not read at the end: no daemon of hers was up to ask.");
+  } else if (report.repairJobsRunningAtEnd > 0) {
+    items.push(`${report.repairJobsRunningAtEnd} repair job(s) were still running at the end.`);
+  }
+  if (report.samples.length === 0) items.push("No sample was taken.");
+  if (report.codeFix.eligible === null) items.push("Her code-fix list was never read (R20).");
+  const byWords = report.warmups.filter((warm) => !warm.channelsUsed.includes(MEANING_CHANNEL));
+  if (byWords.length > 0) {
+    items.push(
+      `${byWords.length} recall warm-up(s) had no meaning channel (loops ${[...new Set(byWords.map((warm) => warm.loop))].join(", ")}): recall ran by words alone there, which makes the probes look healthier than they are.`,
+    );
+  }
+  if (report.pauses.length > 0) {
+    items.push(`${report.pauses.length} pause(s) for a game or Unreal cut loops short.`);
+  }
+  if (report.leftovers.length > 0) {
+    items.push(
+      `A llama-server of this run's own outlived her stop (pids ${report.leftovers.join(", ")}) and was killed.`,
+    );
+  }
+  if (report.unhandledRejections.count > 0) {
+    items.push(
+      `${report.unhandledRejections.count} unhandled rejection(s) during the run (soak.jsonl lists them).`,
+    );
+  }
+  return items;
+}
+
+/**
+ * The script's exit code for a report the run returned: 1 for an error, 3 when a person must
+ * read it before its numbers are trusted (a step given up, or anything not passed, R30), else 0.
+ */
+export function exitCodeOf(report: Pick<SoakReport, "stoppedBy" | "notPassed">): number {
+  if (report.stoppedBy === "error") return 1;
+  if (report.stoppedBy === "step-timeout" || report.notPassed.length > 0) return 3;
+  return 0;
 }
 
 /** Nearest-rank percentile (the ⌈n·p/100⌉-th smallest), or null of nothing. */

@@ -27,6 +27,10 @@ export interface Sample {
   rssMb: { node: number; llama: number | null };
   dreaming: DreamingStatusSnapshot;
   repairs: { id: string; outcome: string; tries: number }[];
+  /** Her repair log could not be read this session: `repairs` is then unknown, not empty. */
+  repairsHistoryUnreadable: boolean;
+  /** Her brain's own `shouldUseLexicalFallback()` now: the offline coordinator may settle late (M11). */
+  brainOffline: boolean;
   recall: RecallProbeResult[];
 }
 
@@ -96,15 +100,22 @@ interface ListedJob {
   attempts?: unknown;
 }
 
-/** `repair.list`'s `{ jobs }` as { id, outcome, tries }; an open job's outcome is "open". */
-function repairsOf(answer: unknown): Sample["repairs"] {
-  const jobs = (answer as { jobs?: unknown } | null)?.jobs;
-  if (!Array.isArray(jobs)) return [];
-  return (jobs as ListedJob[]).map((job) => ({
-    id: typeof job.id === "string" ? job.id : "",
-    outcome: typeof job.outcome === "string" ? job.outcome : "open",
-    tries: Array.isArray(job.attempts) ? job.attempts.length : 0,
-  }));
+/**
+ * `repair.list`'s `{ jobs }` as { id, outcome, tries }; an open job's outcome is "open". An answer
+ * with no `jobs` list is an error, never "no repairs" (R17): that is unknown, not empty.
+ */
+export function repairsOf(answer: unknown): Pick<Sample, "repairs" | "repairsHistoryUnreadable"> {
+  const listed = answer as { jobs?: unknown; historyUnreadable?: unknown } | null;
+  const jobs = listed?.jobs;
+  if (!Array.isArray(jobs)) throw new Error("repair.list gave no `jobs` list.");
+  return {
+    repairs: (jobs as ListedJob[]).map((job) => ({
+      id: typeof job.id === "string" ? job.id : "",
+      outcome: typeof job.outcome === "string" ? job.outcome : "open",
+      tries: Array.isArray(job.attempts) ? job.attempts.length : 0,
+    })),
+    repairsHistoryUnreadable: listed?.historyUnreadable === true,
+  };
 }
 
 export async function takeSample(daemon: AstraDaemon, ctx: SampleContext): Promise<Sample> {
@@ -137,7 +148,8 @@ export async function takeSample(daemon: AstraDaemon, ctx: SampleContext): Promi
     episodes: rows["episodes"] ?? 0,
     rssMb: { node: process.memoryUsage().rss / MB, llama: await llamaRssMb() },
     dreaming: daemon.getDreamingStatus(),
-    repairs: repairsOf(await daemon.invokeRpc("repair.list")),
+    ...repairsOf(await daemon.invokeRpc("repair.list")),
+    brainOffline: daemon.getOfflineCoordinator()?.shouldUseLexicalFallback() === true,
     recall: await ctx.recall(),
   };
 }
