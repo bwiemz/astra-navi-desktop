@@ -635,10 +635,11 @@ function openFailure(
   chain: string,
   result: BuildResult,
 ): void {
+  const wasOpen = Object.hasOwn(s.openChains, chainKey);
   s.openChains = { ...s.openChains, [chainKey]: chain };
   s.failedAt = { ...s.failedAt, [chainKey]: result.at };
   s.openFailureResults = { ...(s.openFailureResults ?? {}), [chainKey]: plainResult(result) };
-  extendChainLog(s, chainKey, result);
+  extendChainLog(s, chainKey, result, wasOpen);
   if (result.firstError) {
     s.openErrors = { ...(s.openErrors ?? {}), [chainKey]: plainError(result.firstError) };
   } else if (s.openErrors && Object.hasOwn(s.openErrors, chainKey)) {
@@ -655,9 +656,16 @@ function itemKey(item: DetailItem): string {
   return `${item.code ?? ""}|${item.file ?? ""}|${item.line ?? ""}|${item.text}`;
 }
 
-function extendChainLog(s: WatchPolicyState, chainKey: string, result: BuildResult): void {
+function extendChainLog(
+  s: WatchPolicyState,
+  chainKey: string,
+  result: BuildResult,
+  wasOpen: boolean,
+): void {
   const old =
     s.chainLogs && Object.hasOwn(s.chainLogs, chainKey) ? s.chainLogs[chainKey] : undefined;
+  // A chain open before logs existed keeps none: a log begun midway would tell a false story.
+  if (!old && wasOpen) return;
   const log: ChainLog = old ?? { startedAt: result.at, failedRuns: 0, items: [], steps: [] };
   log.failedRuns += 1;
   log.steps.push({ at: result.at, outcome: "failed", branch: result.branch });

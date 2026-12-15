@@ -1509,6 +1509,18 @@ describe("the chain log", () => {
     expect(quiet.state.chainLogs).toBeUndefined();
   });
 
+  it("a chain already open before the log existed gets no log and no fixed", () => {
+    const saved = toldFailure();
+    delete saved.chainLogs;
+    expect(saved.openChains[MAIN]).toBeDefined();
+    const again = onResult(saved, failing(T0 + 5 * MIN, item("B")), WATCH).state;
+    expect(again.chainLogs).toBeUndefined();
+    const passed = onResult(again, success(T0 + 10 * MIN), WATCH).state;
+    expect(passed.pendingTell?.reason).toBe("green_again");
+    expect(passed.pendingTell?.fixed).toBeUndefined();
+    expect(passed.chainLogs).toBeUndefined();
+  });
+
   it("a state saved without chainLogs parses", () => {
     const saved: unknown = JSON.parse(JSON.stringify(toldFailure()));
     expect(saved).not.toHaveProperty("chainLogs.nothing");
