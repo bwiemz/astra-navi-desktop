@@ -133,7 +133,7 @@ Around them:
   - `export interface OutcomeFs { realpath(p: string): Promise<string>; readdir(p: string): Promise<string[]>; lstat(p: string): Promise<{ isFile(): boolean; isSymbolicLink(): boolean; isDirectory(): boolean; size: number; mtimeMs: number }> }`
   - `export interface OutcomeDeps { fs: OutcomeFs; dataDir: string; exclusionPolicy: () => ExclusionPolicy | null; wait: (ms: number) => Promise<void>; platform: NodeJS.Platform }`
   - `export async function validateOutcomeAtSave(raw: { folder: string; pattern: string }, deps: OutcomeDeps): Promise<LessonOutcome>`, which throws `LessonRefusedError` (exported from here, `.message` = the spec's refusal text).
-  - `export type OutcomeVerdict = { kind: "passed"; fileName: string } | { kind: "failed"; stillWriting: boolean } | { kind: "none"; reason: "folder-gone" | "folder-excluded" | "folder-too-big" };`
+  - `export type OutcomeVerdict = { kind: "passed"; fileName: string } | { kind: "failed" } | { kind: "none"; reason: "folder-gone" | "folder-excluded" | "folder-too-big" | "still-writing"; fileName?: string };`
   - `export async function checkOutcome(outcome: LessonOutcome, startedAt: number, deps: OutcomeDeps): Promise<OutcomeVerdict>`
   - `export function matchesPattern(name: string, pattern: string, platform: NodeJS.Platform): boolean`
 
@@ -147,7 +147,7 @@ Around them:
     - a matching name that is a link (`isSymbolicLink` true) → skipped, so `failed`;
     - a match only inside a subfolder (`readdir` returns the folder's name only) → `failed`, and `readdir` is called once, with the outcome folder;
     - a size that changes between look 1 and look 2 and holds at look 3 → `passed` with `wait` called twice with 1500;
-    - a size that changes at every look → `failed` with `stillWriting: true`;
+    - a file that grows across all three looks → `none` with `reason: "still-writing"` and its `fileName` (5f0faf: not `failed`);
     - more than 2,000 names → `none` / `folder-too-big`;
     - the folder now excluded → `none` / `folder-excluded`;
     - `realpath` throws ENOENT → `none` / `folder-gone`;
@@ -209,7 +209,7 @@ Around them:
     - keeps the last 20 `done` and the last 5 `stopped`, in order;
     - on an unknown id it returns `false` and writes nothing (Review Focus 1);
     - on an edited lesson, step ids no longer present are dropped from `helpAsked` / `shownAgain` (Review Focus 1).
-  - **forgetLessonAttemptsSince:** drops attempts with `startedAt ≥ cut` and keeps lessons.
+  - **forgetLessonAttemptsSince:** drops attempts with `endedAt ≥ cut` and keeps lessons; an attempt started before the cut that ended after it is dropped (d9bb79); one that ended before the cut is kept.
   - **resetLessonProgress / deleteLesson / deleteAllLessons:** as named; `deleteAllLessons` removes the sealed file.
   - **Sealed:**
     - the file on disk is `lessons.enc` and does not contain the lesson name in plain text;
@@ -301,6 +301,7 @@ Around them:
   - **Second attempt:** step 1's label is "Step 1 of 4" and its instruction is the hint copy. "hint" swaps in the step title with no stop, and the stored attempt has `helpAsked: [step1]`. "again" shows the full step with `shownAgain: [step1]`.
   - **The quiet run:** after two clean attempts, the coach starts with one step "Practising <name>. Say "done" when you've finished.". "again" sets `asking: "which-part"` and the card lists the numbered titles. `command("pick", "2")` shows step 2 in full and records it. `command("pick", "zebra")` gives "Which part? Say its number.".
   - **Each verdict's line** comes exactly from the spec's table. For `failed`, `none`, `said-yes` and `said-no`, no `say` contains "worked" in the "That worked" sense, "did it", "well done", "done right" or "nailed" (assert against the `PRACTICE_LINES` values; "it worked" appears only in the yes-word list, never in a `say`).
+  - **Still being written:** verdict `none` / `still-writing` gives the spec's "was still being written. Did it work?" line and `asking: "did-it-work"`; `said-yes` after it fades like no check.
   - **"Did it work?":** for a lesson with no outcome, `done` sets `asking: "did-it-work"`. `command("yes")` → `said-yes`. A new `start` while asking → the old attempt is stored with `check: "none"`. `now` advanced past 60 s, then `command("yes")` → `false` and the stored `check` is `none`.
   - **Stop and overlay Next:**
     - `endAsStopped()` and the coach's `stop` (from the listener) each store `{ ended: "stopped", check: "none" }` and set no `say`;
