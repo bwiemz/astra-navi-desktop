@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { DetailItem } from "../shared/ipc.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
 import {
   findProtectedGameTarget,
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import { scrubCredentialTokens } from "./credentialScrub.ts";
+import { detailFromDiagnostic } from "./detailItems.ts";
 import { desktopLayout, matchWindows, type WindowDetail } from "./desktop.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
@@ -158,6 +161,8 @@ export type ReadOnlyIdeBridge = Pick<
   IdeBridgeServer,
   "isRunning" | "listClients" | "getDiagnostics" | "getCursorContext"
 > & {
+  /** The workspaces the bridge may read; the roots a card shows a file relative to. */
+  getAllowedWorkspaces?: () => string[];
   getCachedDiagnostics?: () => IdeDiagnostic[];
   /** Her presence's view of what each IDE has open; grants nothing (see IdeBridgeServer). */
   listPresenceClients?: IdeBridgeServer["listPresenceClients"];
@@ -220,6 +225,18 @@ export interface IdeContextResult {
   redactedSecretCount: number;
   formattedText: string;
   reason?: string;
+  /** One item per error the model was shown (same filter, same cut); for the card under her reply. */
+  detail?: DetailItem[];
+}
+
+/** A path from an editor URI; a URI that is not a local file is left as the editor gave it. */
+function cardFileOf(file: string): string {
+  if (!file.startsWith("file://")) return file;
+  try {
+    return fileURLToPath(file);
+  } catch {
+    return file;
+  }
 }
 
 function defaultReadOnlyGitExec(
@@ -373,6 +390,7 @@ export async function readIdeContext(
   }
 
   const diagnostics: IdeContextDiagnosticEntry[] = [];
+  const detail: DetailItem[] = [];
   if (includeDiagnostics) {
     const rawDiags: IdeDiagnostic[] = [];
     if (services.ideBridge && services.ideBridge.isRunning()) {
@@ -416,6 +434,15 @@ export async function readIdeContext(
       }
     }
 
+    const cardRoots = (): string[] => {
+      let allowed: string[];
+      try {
+        allowed = services.ideBridge?.getAllowedWorkspaces?.() ?? [];
+      } catch {
+        allowed = [];
+      }
+      return services.workspace ? [...allowed, services.workspace] : allowed;
+    };
     for (const d of rawDiags) {
       if (diagnostics.length >= maxDiagnostics) break;
       if (query.severity && d.severity !== query.severity) continue;
@@ -429,6 +456,9 @@ export async function readIdeContext(
         severity: d.severity,
         message: sanitizeVisualText(cleanMsg.text, 300),
       });
+      // Only what the model was shown: past the filter and the cut above.
+      const item = detailFromDiagnostic({ ...d, file: cardFileOf(d.file) }, cardRoots());
+      if (item) detail.push(item);
     }
   }
 
@@ -511,6 +541,7 @@ export async function readIdeContext(
     git,
     redactedSecretCount,
     formattedText: lines.join("\n"),
+    ...(detail.length > 0 ? { detail } : {}),
   };
 }
 
@@ -922,6 +953,7 @@ export function createDirectHandTools(
             host.noteOutsideText();
             host.noteLocalOnly?.(["direct-hand:ide_context"]);
           }
+          if (result.detail) host.noteDetail?.(result.detail);
           return result.formattedText;
         },
       ),

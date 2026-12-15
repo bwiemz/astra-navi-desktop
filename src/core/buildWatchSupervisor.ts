@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { dirname, join, win32 } from "node:path";
+import type { DetailItem } from "../shared/ipc.ts";
 import type { AttentionItem, BuildLineage } from "./attention.ts";
 import {
   cancelled,
@@ -30,6 +31,7 @@ import {
 } from "./commitments.ts";
 import { branchLabel, readGitBranch } from "./gitBranch.ts";
 import type { ShipEvent } from "./initiative.ts";
+import { detailFromUnrealError } from "./detailItems.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "./missionInbox.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
 import { deadlineWords, parseWatchUntil } from "./watchDeadline.ts";
@@ -190,6 +192,7 @@ interface ResultInput {
   source: BuildResult["source"];
   target: string | null;
   firstError: WatchResultRecord["firstError"];
+  detail?: DetailItem;
 }
 
 interface UbtRunOnDisk {
@@ -464,6 +467,7 @@ export class BuildWatchSupervisor {
         source: "ubt",
         target: newestUbt.run.target,
         firstError: firstErrorOf(newestUbt.run.parse.firstError),
+        ...detailOf(newestUbt.run.parse.firstError, c.subject.projectDir),
       });
     }
     // An open editor keeps writing its log, so the time alone says little: the key decides.
@@ -480,6 +484,7 @@ export class BuildWatchSupervisor {
           source: "editor",
           target: null,
           firstError: editor.record.firstError,
+          ...(editor.detail ? { detail: editor.detail } : {}),
         });
       }
     }
@@ -553,7 +558,7 @@ export class BuildWatchSupervisor {
       newestUbt = await this.resume(commitment, branch);
     }
     this.refreshUbtPoller();
-    const fromUbt = newestUbt ? ubtRecord(newestUbt, branch) : null;
+    const fromUbt = newestUbt ? ubtRecord(newestUbt, branch, subject.projectDir) : null;
     const lastBuild =
       seen.last && (!fromUbt || seen.last.atMs >= fromUbt.atMs) ? seen.last : fromUbt;
     await this.syncInbox(commitment.id, { changed: true, summary: promise });
@@ -604,6 +609,7 @@ export class BuildWatchSupervisor {
       runKey: input.runKey,
       source: input.source,
       ...(input.firstError ? { firstError: input.firstError } : {}),
+      ...(input.detail ? { detail: input.detail } : {}),
     };
     const step = options.whileOff ? onResumeResult : onResult;
     const next = step(parsePolicyState(c.policy), result, this.policyWatch(c));
@@ -814,6 +820,7 @@ export class BuildWatchSupervisor {
         plain: tell.text,
         // A failure line quotes the compiler, which quotes the project's source.
         ...(tell.reason === "failure" ? { outsideText: true } : {}),
+        ...(tell.reason === "failure" && tell.detail ? { detail: [tell.detail] } : {}),
         ...(lineage ? { buildLineage: lineage } : {}),
       });
       if (!told) console.warn(`[build-watch] a ${tell.reason} line was not told`);
@@ -967,6 +974,7 @@ export class BuildWatchSupervisor {
       rt.seenSegments.add(segment);
     }
     const firstError = firstErrorOf(parse.firstError);
+    const detail = detailOf(parse.firstError, this.ledger.get(id)?.subject.projectDir);
     this.enqueueInBackground(async () => {
       const at = (await mtimeOf(event.logFile)) ?? this.now();
       await this.applyResult(id, {
@@ -976,6 +984,7 @@ export class BuildWatchSupervisor {
         source: "editor",
         target: null,
         firstError,
+        ...detail,
       });
     });
   }
@@ -1090,6 +1099,7 @@ export class BuildWatchSupervisor {
       source: "ubt",
       target: run.target,
       firstError: firstErrorOf(run.parse.firstError),
+      ...detailOf(run.parse.firstError, c.subject.projectDir),
     };
     this.enqueueInBackground(() => this.applyResult(id, input));
   }
@@ -1259,6 +1269,7 @@ export class BuildWatchSupervisor {
             source: "editor",
             ...(firstError ? { firstError } : {}),
           },
+          ...detailOf(parse.firstError, subject.projectDir),
         },
       };
     } catch {
@@ -1286,6 +1297,13 @@ export class BuildWatchSupervisor {
 interface TimedRecord {
   atMs: number;
   record: WatchResultRecord;
+  /** The failure's card item, kept beside the record so the record's words stay as they were. */
+  detail?: DetailItem;
+}
+
+/** `{ detail }` for a failure's full error, built with the watch's approved project root. */
+function detailOf(e: UnrealBuildError | null, root: string | undefined): { detail?: DetailItem } {
+  return e ? { detail: detailFromUnrealError(e, root) } : {};
 }
 
 function toRecord(state: WatchPolicyState): Record<string, unknown> {
@@ -1343,7 +1361,7 @@ function firstErrorOf(e: UnrealBuildError | null): WatchResultRecord["firstError
   return { ...(file ? { file, line: e.line } : {}), phase: e.phase, message: e.message };
 }
 
-function ubtRecord(found: UbtRunOnDisk, branch: string): TimedRecord | null {
+function ubtRecord(found: UbtRunOnDisk, branch: string, projectDir: string): TimedRecord | null {
   const outcome = outcomeOf(found.run.parse.status);
   if (!outcome) return null;
   const firstError = firstErrorOf(found.run.parse.firstError);
@@ -1357,6 +1375,7 @@ function ubtRecord(found: UbtRunOnDisk, branch: string): TimedRecord | null {
       source: "ubt",
       ...(firstError ? { firstError } : {}),
     },
+    ...detailOf(found.run.parse.firstError, projectDir),
   };
 }
 

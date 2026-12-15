@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { DetailItem } from "../shared/ipc.ts";
 import type { BuildLineage } from "./attention.ts";
 import type { EndReason, WatchResultRecord } from "./commitments.ts";
 
@@ -44,6 +45,8 @@ export interface BuildResult {
   runKey: string;
   source: "editor" | "ubt";
   firstError?: WatchResultRecord["firstError"];
+  /** The error as the card shows it (absolute path and root included); never in the record or the words. */
+  detail?: DetailItem;
 }
 
 export interface PendingTell {
@@ -53,6 +56,8 @@ export interface PendingTell {
   lineage?: BuildLineage;
   errorKey?: string;
   chain?: string;
+  /** A failure's card item, told with it; the text above is what every other path uses. */
+  detail?: DetailItem;
 }
 
 /** Plain JSON values only: the ledger stores it as an opaque record. */
@@ -128,6 +133,18 @@ const FirstErrorSchema = z.object({
   message: z.string(),
 });
 
+const DetailItemSchema: z.ZodType<DetailItem> = z.object({
+  source: z.enum(["build", "diagnostics", "tests"]),
+  file: z.string().optional(),
+  line: z.number().optional(),
+  column: z.number().optional(),
+  text: z.string(),
+  severity: z.enum(["error", "warning"]).optional(),
+  openPath: z.string().optional(),
+  root: z.string().optional(),
+  jumpId: z.string().optional(),
+});
+
 const OutcomeSchema = z.enum(["failed", "passed"]);
 
 const BuildResultSchema = z.object({
@@ -138,6 +155,7 @@ const BuildResultSchema = z.object({
   runKey: z.string(),
   source: z.enum(["editor", "ubt"]),
   firstError: FirstErrorSchema.optional(),
+  detail: DetailItemSchema.optional(),
 });
 
 const LineageSchema = z.object({
@@ -170,6 +188,7 @@ const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
       lineage: LineageSchema.optional(),
       errorKey: z.string().optional(),
       chain: z.string().optional(),
+      detail: DetailItemSchema.optional(),
     })
     .optional(),
   told: z.object({ chain: z.string(), errorKey: z.string(), at: z.number() }).optional(),
@@ -468,6 +487,7 @@ function expireHold(s: WatchPolicyState, watch: PolicyWatch, effects: PolicyEffe
     lineage,
     errorKey: key,
     chain,
+    ...(result.detail ? { detail: result.detail } : {}),
   };
   s.status = "needs_you";
   effects.push({ kind: "status", status: "needs_you" });
@@ -501,7 +521,7 @@ function plainError(
 
 /** A copy holding only the result's own fields, none of them undefined, so it saves as JSON. */
 function plainResult(result: BuildResult): BuildResult {
-  const { at, outcome, branch, target, runKey, source, firstError } = result;
+  const { at, outcome, branch, target, runKey, source, firstError, detail } = result;
   return {
     at,
     outcome,
@@ -510,6 +530,7 @@ function plainResult(result: BuildResult): BuildResult {
     runKey,
     source,
     ...(firstError ? { firstError: plainError(firstError) } : {}),
+    ...(detail ? { detail } : {}),
   };
 }
 
