@@ -161,15 +161,19 @@ function functionsOf(ts: TsApi, sf: tsTypes.SourceFile): FunctionLike[] {
 /**
  * The span in `after` of the function `fn` of `before`, or null when it cannot be told: the one
  * of the same kind starting at the same place when the text up to there is unchanged, else the
- * one with the same kind and header in the same place among those that share it.
+ * one with the same kind and header in the same place among those that share it. That place is
+ * trusted only when `fn` is the one such twin the edits touch, on each side: with two or more in
+ * the changed text, one may have gone and another come, and the places no longer line up
+ * (close round, T3-66).
  */
 function spanInAfter(
   ts: TsApi,
   beforeSf: tsTypes.SourceFile,
   afterSf: tsTypes.SourceFile,
   fn: FunctionLike,
-  prefix: number,
+  changed: { prefix: number; endBefore: number; endAfter: number },
 ): Span | null {
+  const { prefix } = changed;
   const start = fn.getStart(beforeSf);
   const afterFns = functionsOf(ts, afterSf);
   if (start < prefix) {
@@ -184,6 +188,15 @@ function spanInAfter(
   );
   const twinsAfter = afterFns.filter((f) => f.kind === fn.kind && headerOf(afterSf, f) === header);
   if (twinsBefore.length !== twinsAfter.length) return null;
+  // Touching the changed text, its ends included: the safe side.
+  const touched = (twins: FunctionLike[], sf: tsTypes.SourceFile, end: number): number =>
+    twins.filter((f) => f.getStart(sf) <= end && f.getEnd() >= prefix).length;
+  if (
+    touched(twinsBefore, beforeSf, changed.endBefore) !== 1 ||
+    touched(twinsAfter, afterSf, changed.endAfter) !== 1
+  ) {
+    return null;
+  }
   const twin = twinsAfter[twinsBefore.indexOf(fn)];
   return twin === undefined ? null : { start: twin.getStart(afterSf), end: twin.getEnd() };
 }
@@ -224,7 +237,11 @@ export function newSwallowingCatches(
     const span = { start: fn.getStart(beforeSf), end: fn.getEnd() };
     // Wholly before or after what the edits changed: the same text, so the same catches.
     if (span.end <= prefix || span.start >= changedEndBefore) continue;
-    const mapped = spanInAfter(ts, beforeSf, afterSf, fn, prefix);
+    const mapped = spanInAfter(ts, beforeSf, afterSf, fn, {
+      prefix,
+      endBefore: changedEndBefore,
+      endAfter: changedEndAfter,
+    });
     if (mapped !== null) {
       pairs.push({ before: span, after: mapped });
       continue;

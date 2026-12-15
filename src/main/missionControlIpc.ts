@@ -479,6 +479,8 @@ const CODE_FIX_STOPPED = "Stopped her work on that fix.";
 const CODE_FIX_TRYING_AGAIN = "She will try again while you're away.";
 const CODE_FIX_NOTHING_CHANGED =
   "Nothing changed: that fix had already moved on. The Repair log shows how it stands.";
+const CODE_FIX_ALREADY_IN_FOLDER =
+  "Her fix was already in your folder, so there was nothing to discard. It shows as applied now: Undo takes it out.";
 const NOT_A_CODE_FIX = "That isn't one of her code fixes.";
 const NO_CODE_FIXES = "Her code fixes are not available.";
 const CODE_FIX_ODD_ANSWER =
@@ -533,7 +535,7 @@ const appliedAnswer = z.object({ kind: z.literal("applied") });
 const undoneAnswer = z.object({ kind: z.literal("undone") });
 const refusedAnswer = z.object({ kind: z.enum(["refused", "remake"]), reason: z.string() });
 const builtAnswer = z.object({ ok: z.boolean(), output: z.string() });
-const doneAnswer = z.object({ ok: z.boolean() });
+const doneAnswer = z.object({ ok: z.boolean(), applied: z.literal(true).optional() });
 
 /** `repair.codeFix.list`'s answer, or null when it is not one. A job it cannot read is left out. */
 export function readCodeFixList(raw: unknown): CodeFixList | null {
@@ -1408,6 +1410,8 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           // Her daemon says whether anything changed; a job in no state for it changes nothing (T12-292).
           const said = doneAnswer.safeParse(await call(method, { jobId, channel: PC_CHANNEL }));
           if (!said.success) return { ok: false, message: CODE_FIX_ODD_ANSWER };
+          // A Discard that found her fix already in his folder recorded it applied (close round).
+          if (said.data.applied === true) return { ok: false, message: CODE_FIX_ALREADY_IN_FOLDER };
           return said.data.ok
             ? { ok: true, message: done }
             : { ok: false, message: CODE_FIX_NOTHING_CHANGED };

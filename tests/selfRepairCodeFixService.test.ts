@@ -1002,11 +1002,11 @@ describe("the code-fix service", () => {
     // A ready job cannot be stopped or tried again; it can be discarded once.
     expect(await t.service.stopJob("jobA")).toBe(false);
     expect(await t.service.tryAgain("jobA")).toBe(false);
-    expect(await t.service.discard("jobA")).toBe(true);
-    expect(await t.service.discard("jobA")).toBe(false);
+    expect(await t.service.discard("jobA")).toBe("discarded");
+    expect(await t.service.discard("jobA")).toBe("unchanged");
     expect(await t.service.tryAgain("jobA")).toBe(true);
     expect(await t.service.stopJob("jobA")).toBe(true);
-    expect(await t.service.discard("no-such-job")).toBe(false);
+    expect(await t.service.discard("no-such-job")).toBe("unchanged");
   });
 
   it("a start whose first read fails can be tried again, and then works (T9-207)", async () => {

@@ -205,6 +205,15 @@ describe("the card's code-fix buttons in main", () => {
     );
   });
 
+  it("a Discard that finds her fix already in his folder says so, and that Undo takes it out (close round)", async () => {
+    const main = await handlers({ answer: () => ({ ok: false, applied: true }) });
+    expect(await main.invoke("mc:code-fix-discard", "workbench", { jobId: "fix1abcd" })).toEqual({
+      ok: false,
+      message:
+        "Her fix was already in your folder, so there was nothing to discard. It shows as applied now: Undo takes it out.",
+    });
+  });
+
   it("a refusal comes back as her sentence, whether her daemon returns it or throws it", async () => {
     const refused =
       "Your folder has a change in src/core/x.ts that isn't committed, so she won't apply it.";

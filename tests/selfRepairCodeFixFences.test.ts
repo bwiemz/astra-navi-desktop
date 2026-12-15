@@ -1708,6 +1708,33 @@ describe("tsParser", () => {
     expect(newSwallowingCatches(ts, before, otherGains, [3])).toBe(0);
   });
 
+  it("newSwallowingCatches widens rather than trust a twin's place when the twins around it changed (close round, T3-66)", () => {
+    // The re-reviewer's probe: X removed before C, C gains a swallowing catch, a twin Y after C.
+    const before = [
+      "export const handlers = [",
+      "  () => {",
+      "    x();",
+      "  },",
+      "  () => {",
+      "    crash();",
+      "  },",
+      "];",
+      "",
+    ].join("\n");
+    const after = [
+      "export const handlers = [",
+      "  () => {",
+      "    try { crash(); } catch {}",
+      "  },",
+      "  () => {",
+      "    y();",
+      "  },",
+      "];",
+      "",
+    ].join("\n");
+    expect(newSwallowingCatches(ts, before, after, [6])).toBe(1);
+  });
+
   it("newSwallowingCatches widens to the changed span when it cannot tell where the function went", () => {
     const before = "function run() {\n  return work();\n}\n";
     // Its header changed, so neither its start nor its header finds it: the whole change counts.

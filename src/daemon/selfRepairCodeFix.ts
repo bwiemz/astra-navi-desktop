@@ -161,8 +161,11 @@ export interface CodeFixHost {
   list(): Promise<CodeFixList>;
   apply(params: Params, ctx: DaemonRpcContext): Promise<ApplyResult>;
   undo(params: Params, ctx: DaemonRpcContext): Promise<UndoResult>;
-  /** `ok` false when the job was in no state for it, so nothing changed (T12-292). */
-  discard(params: Params): Promise<{ ok: boolean }>;
+  /**
+   * `ok` false when the job was in no state for it, so nothing changed (T12-292); `applied` when
+   * her fix was already in his folder and is now recorded applied, not discarded (close round).
+   */
+  discard(params: Params): Promise<{ ok: boolean; applied?: true }>;
   stopJob(params: Params): Promise<{ ok: boolean }>;
   tryAgain(params: Params): Promise<{ ok: boolean }>;
   build(params: Params, ctx: DaemonRpcContext): Promise<{ ok: boolean; output: string }>;
@@ -742,7 +745,8 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     },
     discard: async (params) => {
       const live = running();
-      return { ok: await answer(live.discard(textParam(params, "jobId"))) };
+      const done = await answer(live.discard(textParam(params, "jobId")));
+      return done === "applied" ? { ok: false, applied: true } : { ok: done === "discarded" };
     },
     stopJob: async (params) => {
       const live = running();

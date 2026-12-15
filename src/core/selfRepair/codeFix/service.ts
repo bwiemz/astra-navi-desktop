@@ -17,6 +17,7 @@ import type { RepairClock } from "../clock.ts";
 import {
   applyFix,
   applyRefusal,
+  appliedInHead,
   removeLeftoverBranch,
   undoFix,
   undoRefusal,
@@ -65,6 +66,9 @@ const SERVICE_STOPPED = "Her code fixes have stopped, so she won't change your f
 const TRY_RUNNING = "She is working on this fix right now.";
 const NO_NEW_BASE =
   "Your folder has moved on, but she could not read where it is now, so she didn't change anything.";
+
+/** What his Discard did (T12-292; close round for "applied"). */
+export type DiscardResult = "discarded" | "applied" | "unchanged";
 
 export type CodeFixDeps = {
   journal: Pick<CodeFixJournal, "append" | "jobs">;
@@ -227,22 +231,35 @@ export class CodeFixService {
   }
 
   /**
-   * A ready fix he does not want. Waits for an Apply or Undo already under way. True when it was
-   * discarded, false when it was not ready (T12-292).
+   * A ready fix he does not want. Waits for an Apply or Undo already under way. "discarded" when
+   * it was, "unchanged" when it was not ready (T12-292), and "applied" when her commit was already
+   * in his folder (an Apply cut off after the fast-forward): then it is recorded applied, so Undo
+   * is the way back, and never declined (close round). Git failing here throws: no decline unless
+   * it is known the fix is not in his folder.
    */
-  discard(id: string): Promise<boolean> {
+  discard(id: string): Promise<DiscardResult> {
     return this.track(
-      this.underCheckoutLock(async () => {
-        if (this.stopped) return false;
+      this.underCheckoutLock(async (): Promise<DiscardResult> => {
+        if (this.stopped) return "unchanged";
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
-        if (job?.state !== "ready") return false;
+        if (job?.state !== "ready" || job.ready === null) return "unchanged";
+        const inHead = await appliedInHead(id, job.ready, this.deps.env);
+        if (inHead !== null) {
+          await this.write({
+            t: "cf-applied",
+            jobId: id,
+            at: this.deps.clock.now(),
+            commit: inHead.commit,
+            branch: inHead.branch,
+            detachedHead: inHead.detachedHead,
+          });
+          return "applied";
+        }
         await this.write({ t: "cf-declined", jobId: id, at: this.deps.clock.now() });
         // A declined fix leaves nothing in his folder: her branch from a crashed Apply goes (M3).
-        if (job.ready !== null) {
-          const kept = await removeLeftoverBranch(id, job.ready, this.deps.env);
-          if (kept !== null) console.warn(`[self-repair] after Discard: ${kept}`);
-        }
-        return true;
+        const kept = await removeLeftoverBranch(id, job.ready, this.deps.env);
+        if (kept !== null) console.warn(`[self-repair] after Discard: ${kept}`);
+        return "discarded";
       }),
     );
   }
@@ -256,7 +273,11 @@ export class CodeFixService {
     return this.track(this.underCheckoutLock(() => this.applyJob(id, req, pc)));
   }
 
-  /** Reverts an applied fix, under Apply's PC checks without the digest; `cf-undone` first. */
+  /**
+   * Reverts an applied fix, under Apply's PC checks without the digest. `cf-undone` is written
+   * after the revert and before the answer; a lost write is caught up by the next Undo, which
+   * finds her revert still standing in HEAD (M2).
+   */
   undo(id: string, req: UndoRequest, pc: PcState): Promise<UndoResult> {
     return this.track(this.underCheckoutLock(() => this.undoJob(id, req, pc)));
   }

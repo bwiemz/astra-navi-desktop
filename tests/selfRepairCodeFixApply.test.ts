@@ -612,6 +612,37 @@ function harness(r: Repo) {
 
 describe("the service's apply and undo", () => {
   it(
+    "Discard of a fix already in his folder records it applied, never declined, and Undo then works (close round)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      const h = harness(r);
+      await seed(h.file, "job1", ready);
+      // A crash after the fast-forward, before cf-applied: her commit is in HEAD, the log says ready.
+      h.failOn.add("cf-applied");
+      await expect(h.service.apply("job1", req(ready), CLEAN)).rejects.toThrow("disk full");
+      h.failOn.clear();
+      const hers = head(r.checkout);
+      expect((await h.onDisk())[0]?.state).toBe("ready");
+
+      const before = snapshot(r.checkout);
+      expect(await h.service.discard("job1")).toBe("applied");
+      expect(h.events).toEqual(["cf-applied"]);
+      expect((await h.onDisk())[0]).toMatchObject({
+        state: "applied",
+        applied: { commit: hers, branch: "astra/fix-job1", detachedHead: false },
+      });
+      expect(snapshot(r.checkout)).toBe(before);
+      expect(git(r.checkout, "rev-parse", "astra/fix-job1").trim()).toBe(hers);
+      // Undo is the way back.
+      const undone = await h.service.undo("job1", { channel: "pc_local_console" }, CLEAN);
+      expect(undone.kind).toBe("undone");
+      expect(readFileSync(join(r.checkout, "src/core/calc.ts"), "utf8")).toBe(CALC);
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "Discard clears her leftover astra/fix-<id> from a crash, and nothing else at that name (M3)",
     async () => {
       const r = makeRepo();
@@ -637,9 +668,9 @@ describe("the service's apply and undo", () => {
       git(r.checkout, "branch", "astra/fix-jobC", elsewhere);
       const headBefore = head(r.checkout);
 
-      expect(await h.service.discard("jobA")).toBe(true);
-      expect(await h.service.discard("jobB")).toBe(true);
-      expect(await h.service.discard("jobC")).toBe(true);
+      expect(await h.service.discard("jobA")).toBe("discarded");
+      expect(await h.service.discard("jobB")).toBe("discarded");
+      expect(await h.service.discard("jobC")).toBe("discarded");
       expect(gitOk(r.checkout, "rev-parse", "-q", "--verify", "refs/heads/astra/fix-jobA")).toBe(
         false,
       );

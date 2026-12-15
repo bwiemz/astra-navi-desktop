@@ -410,6 +410,25 @@ async function dropLeftover(root: string, branch: string, commit: string): Promi
 }
 
 /**
+ * Her fix already in his folder, as an Apply that crashed after the fast-forward and before
+ * `cf-applied` leaves it (R45's catch-up), or null. Discard asks first, so a fix in HEAD is
+ * recorded applied, with Undo the way back, and never declined (close round).
+ */
+export async function appliedInHead(
+  jobId: string,
+  ready: ReadyFix,
+  env: Pick<CodeFixEnv, "checkoutRoot">,
+): Promise<Extract<ApplyResult, { kind: "applied" }> | null> {
+  if (!JOB_ID.test(jobId) || !isCommitId(ready.base.commit)) return null;
+  const root = env.checkoutRoot;
+  const branch = `astra/fix-${jobId}`;
+  const state = await keptState(root, branch, ready);
+  if (state.kind !== "inHead") return null;
+  const applied = await alreadyApplied(root, state.commit, branch);
+  return applied.kind === "applied" ? applied : null;
+}
+
+/**
  * On Discard, her leftover `astra/fix-<id>` from a crash goes, so a declined fix leaves nothing in
  * his folder (§5.1, M3). The same tests as R45: hers, on the fix's base, and not in HEAD's history.
  * Anything else at that name stays. Null when nothing of hers was left or it went; otherwise why
@@ -584,10 +603,6 @@ export async function applyFix(
 }
 
 /**
- * Reverts her commit in his checkout under her identity. `files` are the fix's files and its
- * test; `detachedHead` is how HEAD was when it went in, so the revert lands where the card says.
- */
-/**
  * Her own revert of `commit` in HEAD's history that still stands, or null (M2): a commit of hers
  * after it whose message says it reverts `commit`, with `files` in HEAD as that revert left them.
  * A revert of his, or one whose files have changed since, is not hers to report.
@@ -616,6 +631,10 @@ async function ownRevert(
   return null;
 }
 
+/**
+ * Reverts her commit in his checkout under her identity. `files` are the fix's files and its
+ * test; `detachedHead` is how HEAD was when it went in, so the revert lands where the card says.
+ */
 export async function undoFix(
   commit: string,
   files: readonly string[],
