@@ -461,10 +461,28 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
 ## Known limits (also for the PR body)
 
 - **Where she cannot read the lock herself, restored items wait for the desktop's next lock
-  report.** That covers X11 with xprintidle, macOS, and an embedded daemon on Windows before its
-  first lock event. The items are nothing lost; they wait for his next unlock, or on Windows for
-  the app's start reading. KDE and GNOME on Wayland read the lock from the start. Accepted by
-  5f0faf: never telling in the middle of a game is worth the wait.
+  report.** The items are nothing lost; they wait for his next unlock, or on Windows for the
+  app's start reading. KDE and GNOME on Wayland read the lock from the start. Accepted by 5f0faf:
+  never telling in the middle of a game is worth the wait. The real reach (found in the final
+  review, wider than §5a says):
+  - **Every X11 desktop that reports idle time**, not only xprintidle. `desktopIdle`
+    (idleCheck.ts:93-96) returns `"desktop"` as soon as `GetSessionIdleTime` or xprintidle
+    answers, which GNOME and KDE on X11 do, and then never asks the screen saver about the lock.
+    So `lockKnown` stays false there until a push.
+  - **macOS, and an embedded daemon on Windows before its first lock event.**
+  - **On Linux the push comes late.** Electron's `lock-screen`/`unlock-screen` fire only on macOS
+    and Windows. On Linux X11 the push is the one the app sends on `resume`, so the wait ends at
+    his next suspend and resume.
+  - **The gate is on the whole flush** (§5a), so live items in the same digest wait with the
+    restored ones.
+  - A possible follow-up for the group, not built here: when idle time is known, also ask the
+    screen saver's `GetActive`, so the desktops that answer it give a known lock state from the
+    start.
+- **A wake or unlock does not tell restored items** (settled in the fix wave). The desktop app
+  calls `continuity.wake` on resume and unlock, and it used to flush the whole digest. A wake is
+  no sure reading: on Linux the lock screen may still be up. While restored items wait, it now
+  flushes nothing and leaves them, and any live items with them, to the arbiter's gated return
+  flush. A digest with only live items is flushed by the wake as before.
 - **His own asks are not gated** (§5a).
 - **A restored build failure loses its error card** (Q4).
 - **The told ledger cannot see items without keys** (§4). Their double-telling window is one
