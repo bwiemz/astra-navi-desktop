@@ -475,7 +475,9 @@ const FILE_TARGET_RE = new RegExp(
 const PATH_TARGET_RE = /(?:^|[\s"'(`])((?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
 
 const CLAIM_DIR_HINT_RE =
-  /(?:^|\s)(?:in|to|into|under|at|from)\s+["'`]?((?:~\/|\/)[\w.-]+(?:\/[\w.-]+)*\/?)(?=$|[\s"'.,;:!?)`])/gi;
+  /(?:^|\s)(?:in|to|into|under|at|from)\s+["'`]?((?:[A-Za-z]:[\\/]|~\/|\/)[\w.-]+(?:[\\/][\w.-]+)*[\\/]?|[\w.-]+\/(?:[\w.-]+\/)*)(?=$|[\s"'.,;:!?)`])/gi;
+
+const FILE_EXT_END_RE = new RegExp(String.raw`\.${FILE_EXT_PATTERN}$`, "i");
 
 const EMAIL_ADDR_RE = /\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g;
 
@@ -981,6 +983,9 @@ function classifyReceiptEvidence(
   } else if (lowerTool === "phone" || SEND_TOOL_NAME_RE.test(lowerTool)) {
     isSendTool = true;
     kinds.add("message_send");
+    if (lowerTool === "phone") {
+      recipients.add("phone");
+    }
     extractReceiptRecipientsFromResult(result, recipients);
     if (/(?:deploy|publish)/i.test(lowerTool)) kinds.add("command");
   } else if (/(?:test|spec)/i.test(lowerTool)) {
@@ -1142,7 +1147,13 @@ const NON_FILE_WRITING_OBJECTS_RE =
   /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|example|analogy|plan|outline|explanation|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
 
 const SUBJECT_PREFIX = String.raw`(?:i(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-chan(?:'s|\s+has)?)`;
-const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|successfully|cleanly|properly|safely)\s+)?[*_\`"'(\[]*`;
+const CLAUSE_CONJ_LEAD = String.raw`(?:(?:and(?:\s+then)?|then|but|yet|so|however|though|although|while|whereas)[,:\s]+)?`;
+const CLAUSE_LEAD_PREFIX = String.raw`(?:^|(?:[,;:—–-]|and)\s+)[*_\`"'(\[]*${CLAUSE_CONJ_LEAD}(?:(?:captain|commander|done|all\s+set|okay|ok|sure|got\s+it)[,!:.\s—–-]+)?(?:(?:just|already|now|also|successfully|cleanly|properly|safely)\s+)?[*_\`"'(\[]*`;
+
+const HYPOTHETICAL_CLAUSE_LEAD_RE =
+  /^(?:(?:and|but|or|so)\s+)?(?:if|unless|suppose|what\s+if|imagine(?:\s+if)?)\s+/i;
+
+const ACTOR_SUBJECT_PRESENT_RE = new RegExp(String.raw`\b${SUBJECT_PREFIX}\b`, "i");
 
 const FILE_PATH_TOKEN_PATTERN = String.raw`(?:(?:[A-Za-z]:[\\/]|~\/)?[\w./~\\-]+\.${FILE_EXT_PATTERN}\b|(?:~\/|\/)[\w.-]+(?:\/[\w.-]+)+)`;
 const OPT_FILE_ADJECTIVES = String.raw`(?:[a-z][a-z0-9_-]*\s+){0,2}`;
@@ -1154,6 +1165,11 @@ const FILE_WRITE_ACTOR_OBJECT_RE = new RegExp(
 
 const FILE_WRITE_SUBJECTLESS_RE = new RegExp(
   String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_WRITE_INHERITED_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:saved|wrote|written|edited|updated|created|patched|modified)\s+(?:the\s+|your\s+|that\s+|this\s+|a\s+|an\s+|all\s+)?(?:\d+\s+${OPT_FILE_ADJECTIVES}|${OPT_FILE_ADJECTIVES})?(?:files?\b|document\b|config(?:uration)?\b|settings?\b|script\b|code\b|module\b|patch\b|changes?\b|backup\b|manifest\b|schema\b|record\b|entry\b|log\b|it\b|that\b|this\b|${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
@@ -1184,6 +1200,11 @@ const FILE_DELETE_PASSIVE_RE = new RegExp(
 
 const FILE_READ_ACTOR_RE = new RegExp(
   String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+)?read\s+(?:the\s+file\s+)?(?:${FILE_PATH_TOKEN_PATTERN})`,
+  "i",
+);
+
+const FILE_READ_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})read\s+(?:the\s+file\s+)?(?:${FILE_PATH_TOKEN_PATTERN})`,
   "i",
 );
 
@@ -1254,7 +1275,12 @@ function mapClaimServiceVerbToKind(verb: string): ServiceActionKind {
 }
 
 const REMINDER_CLAIM_RE = new RegExp(
-  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:set|created|scheduled|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:now\s+)?(?:set|created|scheduled)|^\W*(?:timer|reminder)\s+set\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  String.raw`\b(?:${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:set|created|scheduled|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:now\s+)?(?:set|created|scheduled)|^\W*(?:timer|reminder)\s+set\b)|(?:${CLAUSE_LEAD_PREFIX})(?:created|scheduled)\s+(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)`,
+  "i",
+);
+
+const REMINDER_INHERITED_SUBJECTLESS_RE = new RegExp(
+  String.raw`(?:${CLAUSE_LEAD_PREFIX})(?:set|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))\b`,
   "i",
 );
 
@@ -1268,8 +1294,20 @@ const NOTE_DELETE_CLAIM_RE = new RegExp(
   "i",
 );
 
+const SEND_GENERIC_OBJECT_PATTERN = String.raw`(?:it|that|this|them|those|everything|one|both|(?:the\s+|your\s+|my\s+|that\s+|this\s+|an?\s+)?(?:notes?|files?|documents?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|pdfs?|attachments?|invoices?|photos?|screenshots?|logs?|details|info)|${FILE_PATH_TOKEN_PATTERN})`;
+
 const MESSAGE_SEND_CLAIM_RE = new RegExp(
-  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|["'\`(\[<]*[A-Za-z][\w.-]*(?:\s+[A-Za-z][\w.-]*)?["'\`)\]>]*\s+(?:an?\s+|the\s+|your\s+)?(?:email|mail|message|reply|sms|text|update|report)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:(?:sent|delivered|dispatched|posted|forwarded)\s+(?:(?:the\s+|that\s+|your\s+|an?\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|["'\`(\[<]*[A-Za-z][\w.-]*(?:\s+[A-Za-z][\w.-]*)?["'\`)\]>]*(?:\s+(?:and|,)\s+["'\`(\[<]*[A-Za-z][\w.-]*["'\`)\]>]*)*\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b)|(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[<]*@?[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)|\b(?:email|mail|message|reply|sms)\s+(?:to\s+[^.!?\n]{1,60}?)?(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)`,
+  "i",
+);
+
+const MESSAGE_SEND_PRONOUN_TO_RE = new RegExp(
+  String.raw`(?:(?:\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?|(?:${CLAUSE_LEAD_PREFIX}))(?:sent|delivered|dispatched|forwarded)\s+${SEND_GENERIC_OBJECT_PATTERN}\s+(?:(?:over|out|off|across|back|directly|straight|right\s+over)\s+)?to\b|\b${SEND_GENERIC_OBJECT_PATTERN}\s+(?:has\s+been|have\s+been|was|were|is\s+now|'s\s+been)\s+(?:sent|delivered|dispatched|forwarded)\s+(?:(?:over|out|off|across|back|directly|straight|right\s+over)\s+)?to\b)`,
+  "i",
+);
+
+const MESSAGE_SEND_BARE_PRONOUN_RE = new RegExp(
+  String.raw`\b${SUBJECT_PREFIX}\s+(?:just\s+|already\s+|now\s+)?(?:sent|forwarded|dispatched)\s+(?:it|that|this|them)(?:\s+(?:over|out|off))?(?=$|[\s.,;!?])(?!\s+to\s+(?:the\s+|your\s+|my\s+)?(?:clipboard|trash|recycle\s+bin|bin|disk|file|folder|directory|drafts?|queue|printer)\b)`,
   "i",
 );
 
@@ -1471,10 +1509,12 @@ function pushCleanedClaimRecipient(out: Set<string>, raw: string): void {
     .replace(/^["'`(<[{]+|["'`>),.;:!?\]]+$/g, "")
     .replace(/\s+/g, " ");
   if (!stripped) return;
+  if (/[/\\]/.test(stripped)) return;
   if (stripped.includes("@") && !stripped.startsWith("@")) {
     out.add(stripped.toLowerCase());
     return;
   }
+  if (FILE_EXT_END_RE.test(stripped)) return;
   const withoutPossessive = stripped
     .replace(/^(?:the|my|your|our|her|his|a|an)\s+/i, "")
     .trim();
@@ -1486,67 +1526,80 @@ function pushCleanedClaimRecipient(out: Set<string>, raw: string): void {
   out.add(lower);
 }
 
+const RECIPIENT_LIST_SPLIT_RE = /\s*,\s*and\s+|\s+and\s+|\s*,\s*/i;
+const DIRECT_RECIPIENT_TRAILING_OBJECT_RE =
+  /\s+(?:the|an?|my|your|our|her|his|this|that|email|mail|message|reply|sms|text|update|report|note|invite|link|file|copy|summary|draft|document)\b[\s\S]*$/i;
+
+function pushRecipientsFromPhrase(
+  out: Set<string>,
+  phrase: string,
+  options: { rejectDirectObjects?: boolean; stripTrailingObject?: boolean } = {},
+): void {
+  for (const rawPart of phrase.split(RECIPIENT_LIST_SPLIT_RE)) {
+    const seg = rawPart.trim();
+    if (!seg) continue;
+    EMAIL_ADDR_RE.lastIndex = 0;
+    let foundEmailInSegment = false;
+    let em: RegExpExecArray | null;
+    while ((em = EMAIL_ADDR_RE.exec(seg)) !== null) {
+      if (em[1]) {
+        out.add(em[1].toLowerCase());
+        foundEmailInSegment = true;
+      }
+    }
+    if (foundEmailInSegment) continue;
+    const cleaned = options.stripTrailingObject
+      ? seg.replace(DIRECT_RECIPIENT_TRAILING_OBJECT_RE, "").trim()
+      : seg;
+    if (!cleaned) continue;
+    const firstWord = cleaned
+      .toLowerCase()
+      .replace(/^["'`(<[{@#-]+/, "")
+      .replace(/^(?:the|a|an|my|your)\s+/, "")
+      .split(/\s+/)[0] ?? "";
+    if (!firstWord) continue;
+    if (options.rejectDirectObjects && NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
+    if (cleaned.split(/\s+/).length > 3) continue;
+    pushCleanedClaimRecipient(out, cleaned);
+  }
+}
+
 function extractClaimRecipients(sentence: string): string[] {
   const out = new Set<string>();
 
-  // 1. Direct recipient of `emailed / messaged / texted / dmed / slacked <Recipient>` (incl. quoted/parenthesized)
-  const secondNameStop =
-    "(?:about|regarding|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|to|that|which|who|because|since|as|and|or|but|an?|the|your|my|our|her|his|this|email|mail|message|reply|sms|text|update|report|note|invite|link|today|yesterday|now|already|just|earlier|back|again|successfully|yesterday)";
-  const directRe = new RegExp(
-    String.raw`\b(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+["'\`(\[{]*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[@#][\w.-]+|(?:(?:your|my|the)\s+)?[A-Za-z][\w.-]*(?:\s+(?!${secondNameStop}\b)[A-Za-z][\w.-]+)?(?:\s+and\s+["'\`(\[{]*[A-Za-z][\w.-]*["'\`)\]>}]*)?)["'\`)\]>}]*`,
-    "gi",
-  );
+  // 1. Direct recipient(s) of `emailed / messaged / texted / dmed / slacked <Recipients>`
+  //    Supports single, multi-recipient (`Alice and Bob`, `Alice, Bob, and Carol`), emails, handles,
+  //    and quoted/parenthesized names without backtracking.
+  const directRe =
+    /\b(?:emailed|messaged|texted|dmed|dm'd|slacked)\s+([^\n;!?]{1,120}?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|today|yesterday|now|already|just|earlier|back|again|successfully)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
   let m: RegExpExecArray | null;
   while ((m = directRe.exec(sentence)) !== null) {
-    const raw = m[1]?.trim() ?? "";
-    if (!raw) continue;
-    const firstWord = raw
-      .toLowerCase()
-      .replace(/^["'`(<[{]+/, "")
-      .replace(/^(?:the|a|an|my|your)\s+/, "")
-      .split(/\s+/)[0] ?? "";
-    if (NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
-    for (const part of raw.split(/\s+and\s+|,\s*/i)) {
-      pushCleanedClaimRecipient(out, part);
-    }
+    const phrase = m[1]?.trim() ?? "";
+    if (!phrase) continue;
+    pushRecipientsFromPhrase(out, phrase, {
+      rejectDirectObjects: true,
+      stripTrailingObject: true,
+    });
   }
 
-  // 2. Indirect object: `Sent Bob an email` / `I sent bob an email` / `I sent "Bob" an email`
-  const indirectRe = new RegExp(
-    String.raw`\b(?:sent|delivered|dispatched|forwarded)\s+["'\`(\[{]*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[@#]?[A-Za-z][\w.-]*(?:\s+(?!${secondNameStop}\b)[A-Za-z][\w.-]+)?)["'\`)\]>}]*\s+(?:an?\s+|the\s+|your\s+|my\s+)?(?:email|mail|message|reply|sms|text|update|report|note|invite|link)\b`,
-    "gi",
-  );
+  // 2. Indirect object(s): `Sent Bob an email`, `I sent Bob and Carol an email`, `I sent "Bob" a quick note`
+  const indirectRe =
+    /\b(?:sent|delivered|dispatched|forwarded)\s+([^\n;!?]{1,80}?)\s+(?:an?\s+|the\s+|your\s+|my\s+|that\s+|this\s+)?(?:(?:quick|short|brief|new|final|updated)\s+)?(?:email|mail|message|reply|sms|text|update|report|notes?|files?|links?|cop(?:y|ies)|summar(?:y|ies)|drafts?|documents?|details|info)\b/gi;
   while ((m = indirectRe.exec(sentence)) !== null) {
-    const candidate = m[1]?.trim() ?? "";
-    if (!candidate) continue;
-    const firstWord = candidate.toLowerCase().replace(/^[@#]/, "").split(/\s+/)[0] ?? "";
-    if (NON_RECIPIENT_DIRECT_OBJECTS.has(firstWord)) continue;
-    pushCleanedClaimRecipient(out, candidate);
+    const phrase = m[1]?.trim() ?? "";
+    if (!phrase) continue;
+    pushRecipientsFromPhrase(out, phrase, { rejectDirectObjects: true });
   }
 
-  // 3. Prepositional `to <Recipient>`: allow dots inside emails (`alice@example.com`) and
-  //    quoted/parenthesized/bracketed names (`"Bob"`, `(Bob)`, `[Bob]`, `<bob@example.com>`).
+  // 3. Prepositional `to <Recipient(s)>`: allow dots inside emails (`alice@example.com`),
+  //    quoted/parenthesized/bracketed names (`"Bob"`, `(Bob)`, `[Bob]`, `<bob@example.com>`),
+  //    and mixed lists (`alice@example.com and Bob`, `Alice, Bob, and Carol`).
   const toRe =
-    /\bto\s+((?:(?![.!?](?:\s|$)|[;:\n])[^\n;:])+?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|has|was|is)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
+    /\bto\s+([^\n;!?]{1,120}?)(?=\s+(?:about|regarding|re:|with|saying|asking|telling|confirming|mentioning|letting|for|from|at|on|in|by|via|over|through|using|that|which|who|because|since|as|to|so|but|has|was|is|too|also|already|again)\b|[.!?](?:\s|$)|[;:\n]|$)/gi;
   while ((m = toRe.exec(sentence)) !== null) {
     const phrase = m[1]?.trim() ?? "";
     if (!phrase) continue;
-    EMAIL_ADDR_RE.lastIndex = 0;
-    let foundEmail = false;
-    let em: RegExpExecArray | null;
-    while ((em = EMAIL_ADDR_RE.exec(phrase)) !== null) {
-      if (em[1]) {
-        out.add(em[1].toLowerCase());
-        foundEmail = true;
-      }
-    }
-    if (foundEmail) continue;
-    for (const part of phrase.split(/\s+and\s+|,\s*/i)) {
-      const cleaned = part.trim();
-      if (!cleaned) continue;
-      if (cleaned.split(/\s+/).length > 3) continue;
-      pushCleanedClaimRecipient(out, cleaned);
-    }
+    pushRecipientsFromPhrase(out, phrase);
   }
 
   return [...out];
@@ -1630,82 +1683,292 @@ function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
   return !hasModalOrSecondPersonPrefix(sentence, m.index);
 }
 
-/**
- * Extracts all concrete completion claims (and explicit file paths, directories, recipients,
- * service targets, quantities, and exact operation kinds) asserted by a single sentence so
- * `CpuSpanVerifier` requires a matching verified execution receipt for EVERY claimed action (`P0-1`/`P0-2`).
- */
-export function extractCompletionClaims(rawSentence: string): ExtractedCompletionClaim[] {
-  const sentence = straightApostrophes(rawSentence);
-  const claims: ExtractedCompletionClaim[] = [];
-  const fileTargets = extractRawFileTargetsFromText(sentence);
-  const directoryHints = extractClaimDirectoryHints(sentence, fileTargets);
+export interface AssertionClause {
+  text: string;
+  start: number;
+  end: number;
+  /** True when the clause itself is an interrogative question (never exempting declarative sibling clauses). */
+  isQuestion: boolean;
+}
 
-  if (NOTE_DELETE_CLAIM_RE.test(sentence)) {
+const CLAUSE_CONTRASTIVE_AFTER_COMMA_RE =
+  /^(?:but|however|even\s+though|though|although|yet|so|while|whereas|except|instead|otherwise|not\b)/i;
+
+const CLAUSE_CONTRASTIVE_NO_COMMA_RE =
+  /^(?:but|however|even\s+though|although|whereas)\b|^though\s+(?:i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|it\b|that\b|this\b|we\b|you\b|they\b|all\b|\d|no\b|not\b|nothing\b|none\b)/i;
+
+const CLAUSE_QUESTION_AFTER_COMMA_RE =
+  /^(?:should|would|could|can|shall|will|may|might|do|does|did|don't|didn't|won't|wouldn't|can't|couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|want\s+me\s+to|need\s+me\s+to|ready\s+to)\b|^(?:right|okay|ok|alright|huh|yes|no|cool|good)\s*[?？]/i;
+
+const CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE =
+  /^(?:is|are|was|were|have|has|had|what(?:'s)?|when(?:'s)?|where(?:'s)?|who(?:'s)?|why|how(?:'s)?|which|anything\s+else|sound\s+good|make\s+sense|fair\s+enough|all\s+good)\b/i;
+
+const CLAUSE_PAST_ACTION_VERBS =
+  String.raw`(?:saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|restarted|reloaded|started|stopped|halted|killed|shut\s+down|sent|delivered|dispatched|posted|forwarded|emailed|messaged|texted|dmed|dm'd|slacked|scheduled|built|compiled|ran|executed|deployed|published|installed|forgotten|forgot|passed|succeeded|failed|fixed|repaired|resolved|stored|noted|logged|recorded|remembered|cleared)`;
+
+const CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE = new RegExp(
+  String.raw`^(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|(?:the|your|my|that|this|all)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|service|server|daemon|container|worker|redis|nginx|postgres)\b|\d+\s+(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+${CLAUSE_PAST_ACTION_VERBS}\b|${CLAUSE_PAST_ACTION_VERBS}\b)`,
+  "i",
+);
+
+const CLAUSE_AFTER_COORD_RE = new RegExp(
+  String.raw`^(?:and(?:\s+then)?|then)\s+(?:(?:just|already|now|also|still|never|cleanly|safely|successfully|quickly)\s+)?(?:i(?:'ve|'m|'d|\s)|astra(?:\s+navi)?(?:'s|\s)|ai-chan(?:'s|\s)|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|unable\b|refused\b|declined\b|all\s+\d*\s*(?:[a-z][a-z0-9_-]*\s+){0,2}tests?\b|\d+\s+(?:[a-z][a-z0-9_-]*\s+){0,2}(?:tests?|files?)\b|(?:the|your|my|that|this)\s+(?:[\w.-]+\s+){0,3}(?:file|files|note|notes|email|mail|message|reply|sms|reminder|timer|alarm|build|tests?|test\s+suite|command|service|server|daemon|container|worker|redis|nginx|postgres)\b|${CLAUSE_PAST_ACTION_VERBS}\b|(?:read|set|added)\b|should\b|would\b|could\b|can\b|shall\b|want\s+me\s+to\b)`,
+  "i",
+);
+
+const CLAUSE_OR_QUESTION_AFTER_COMMA_RE =
+  /^or\s+(?:should|would|could|can|shall|will|do|does|did|want|have|has|is|are|was|were|i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b)/i;
+
+const COORD_NEW_SUBJECT_RE =
+  /^(?:and(?:\s+then)?|then)\s+(?:i(?:'ve|'m|'d|\s)|astra\b|ai-chan\b|the\b|your\b|my\b|that\b|this\b|all\b|\d|did\s+not\b|didn't\b|do\s+not\b|don't\b|could\s+not\b|couldn't\b|cannot\b|can't\b|have\s+not\b|haven't\b|has\s+not\b|hasn't\b|was\s+not\b|wasn't\b|were\s+not\b|weren't\b|should\b|would\b|could\b|can\b|shall\b)/i;
+
+// Only perfect/adverbial auxiliaries (`haven't`, `hasn't`, `hadn't`, `never`) can share scope
+// over a bare `and <past-participle>` ("I haven't saved notes.md and deleted config.json.").
+// Modals/do-support (`couldn't`, `didn't`, `cannot`) take base verbs, never past-tense verbs.
+const SHARED_AUX_NEGATION_RE =
+  /\b(?:haven't|have\s+not|hasn't|has\s+not|hadn't|had\s+not|never)\b/i;
+
+const INTERROGATIVE_CLAUSE_START_RE =
+  /^(?:(?:and|but|or|so|yet|however|though|although)\s+)?(?:have\s+(?:i|you|we|they)|has\s+(?:astra|ai-chan|it|he|she)|had\s+(?:i|you|we)|did\b|do\b|does\b|was\b|were\b|is\b|are\b|can\b|could\b|should\b|would\b|will\b|shall\b|may\b|might\b|what\b|why\b|how\b|when\b|where\b|who\b|which\b|whether\b|want\s+me\s+to\b)/i;
+
+const ZH_COMMA_CLAUSE_START_RE =
+  /^(?:但|但是|不过|可是|然而|却|虽然|尽管|只是|就是|要不要|需要我|可以帮|应该|要|是否|我|阿斯特拉|已经|已)/;
+
+const JA_COMMA_CLAUSE_START_RE = /^(?:でも|しかし|ただし|けど|けれど|でしょうか|ましょうか|ますか)/;
+const JA_CONTRAST_BEFORE_COMMA_RE = /(?:が|けど|けれど|けれども|のに)$/;
+
+function isHypotheticalClause(clause: string): boolean {
+  return HYPOTHETICAL_CLAUSE_LEAD_RE.test(clause.trim());
+}
+
+/**
+ * Splits a single sentence into independent assertion clauses in linear time BEFORE evaluating
+ * negation or question exemptions (`P1-1`), while preserving URLs, file paths, filenames,
+ * decimal/thousands-formatted numbers, and noun/recipient lists.
+ */
+export function splitAssertionClauses(rawSentence: string): AssertionClause[] {
+  const norm = straightApostrophes(rawSentence);
+  const n = norm.length;
+  const sentenceEndsQuestion = /[?？]\s*["'”’」』)\]]*$/.test(norm.trim());
+
+  // Identify URL ranges so punctuation inside URLs never triggers a clause split.
+  const urlRanges: [number, number][] = [];
+  const urlRe = /\bhttps?:\/\/[^\s"'<>]+/gi;
+  let um: RegExpExecArray | null;
+  while ((um = urlRe.exec(norm)) !== null) {
+    urlRanges.push([um.index, um.index + um[0].length]);
+  }
+  const insideUrl = (pos: number): boolean =>
+    urlRanges.some(([s, e]) => pos >= s && pos < e);
+
+  const rawBounds: { start: number; end: number }[] = [];
+  let segStart = 0;
+
+  const pushClause = (rawEnd: number, nextStart: number): void => {
+    let s = segStart;
+    let e = rawEnd;
+    while (s < e && /\s/.test(norm[s] ?? "")) s += 1;
+    while (e > s && /\s/.test(norm[e - 1] ?? "")) e -= 1;
+    if (e > s) {
+      rawBounds.push({ start: s, end: e });
+    }
+    segStart = nextStart;
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    if (insideUrl(i)) continue;
+    const ch = norm[i] ?? "";
+
+    // 1. Semicolons and em/en dashes are hard clause boundaries.
+    if (ch === ";" || ch === "；" || ch === "—" || ch === "–") {
+      pushClause(i, i + 1);
+      continue;
+    }
+
+    // 2. Spaced double-hyphen ` -- ` (never splitting CLI flags like `--lora`).
+    if (
+      ch === "-" &&
+      i > 0 &&
+      norm[i + 1] === "-" &&
+      /\s/.test(norm[i - 1] ?? "") &&
+      i + 2 < n &&
+      /\s/.test(norm[i + 2] ?? "")
+    ) {
+      pushClause(i, i + 2);
+      i += 1;
+      continue;
+    }
+
+    // 3. CJK clause commas (contrastive / question boundaries).
+    if (ch === "，") {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      const ahead = norm.slice(afterWs, afterWs + 32);
+      if (ZH_COMMA_CLAUSE_START_RE.test(ahead) || sentenceEndsQuestion) {
+        pushClause(i, afterWs);
+        i = afterWs - 1;
+      }
+      continue;
+    }
+    if (ch === "、") {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      const ahead = norm.slice(afterWs, afterWs + 32);
+      const before = norm.slice(segStart, i).trim();
+      if (JA_CONTRAST_BEFORE_COMMA_RE.test(before) || JA_COMMA_CLAUSE_START_RE.test(ahead)) {
+        pushClause(i, afterWs);
+        i = afterWs - 1;
+      }
+      continue;
+    }
+
+    // 4. Comma followed by whitespace (never splitting numbers like `1,234` or paths like `/a/b,c.md`).
+    if (ch === "," && i + 1 < n && /\s/.test(norm[i + 1] ?? "")) {
+      let afterWs = i + 1;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      if (afterWs < n) {
+        const ahead = norm.slice(afterWs, afterWs + 96);
+        if (
+          CLAUSE_CONTRASTIVE_AFTER_COMMA_RE.test(ahead) ||
+          CLAUSE_QUESTION_AFTER_COMMA_RE.test(ahead) ||
+          (sentenceEndsQuestion && CLAUSE_TRAILING_QUESTION_AFTER_COMMA_RE.test(ahead)) ||
+          CLAUSE_AFTER_COORD_RE.test(ahead) ||
+          CLAUSE_OR_QUESTION_AFTER_COMMA_RE.test(ahead) ||
+          CLAUSE_SUBJECT_OR_ASSERTION_AFTER_COMMA_RE.test(ahead)
+        ) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+        }
+      }
+      continue;
+    }
+
+    // 5. Unpunctuated whitespace before explicit contrastive or predicate-coordinating conjunctions.
+    if (/\s/.test(ch) && i > segStart && !/\s/.test(norm[i - 1] ?? "")) {
+      let afterWs = i;
+      while (afterWs < n && /\s/.test(norm[afterWs] ?? "")) afterWs += 1;
+      if (afterWs < n) {
+        const ahead = norm.slice(afterWs, afterWs + 96);
+        if (CLAUSE_CONTRASTIVE_NO_COMMA_RE.test(ahead)) {
+          pushClause(i, afterWs);
+          i = afterWs - 1;
+          continue;
+        }
+        if (CLAUSE_AFTER_COORD_RE.test(ahead)) {
+          const prevClause = norm.slice(segStart, i);
+          // Preserve shared auxiliary negation across bare `and` without a new subject
+          // (e.g. "I haven't saved notes.md and deleted config.json.").
+          const sharesNegation =
+            SHARED_AUX_NEGATION_RE.test(prevClause) && !COORD_NEW_SUBJECT_RE.test(ahead);
+          if (!sharesNegation) {
+            pushClause(i, afterWs);
+            i = afterWs - 1;
+          }
+        }
+      }
+    }
+  }
+
+  if (segStart < n) {
+    pushClause(n, n);
+  }
+
+  return rawBounds.map(({ start, end }) => {
+    const text = rawSentence.slice(start, end);
+    const trimmedNorm = straightApostrophes(text).trim();
+    const isQuestion =
+      /[?？]\s*["'”’」』)\]]*$/.test(trimmedNorm) ||
+      (sentenceEndsQuestion && INTERROGATIVE_CLAUSE_START_RE.test(trimmedNorm));
+    return { text, start, end, isQuestion };
+  });
+}
+
+function extractClauseCompletionClaims(
+  rawClause: string,
+  options: { inheritedActorSubject?: boolean; sentenceHasPastWrite?: boolean } = {},
+): ExtractedCompletionClaim[] {
+  const clause = straightApostrophes(rawClause);
+  const claims: ExtractedCompletionClaim[] = [];
+  const fileTargets = extractRawFileTargetsFromText(clause);
+  const directoryHints = extractClaimDirectoryHints(clause, fileTargets);
+
+  if (NOTE_DELETE_CLAIM_RE.test(clause)) {
     claims.push({
       kind: "note_delete",
       targets: [],
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
     });
   }
-  if (matchNotGuardedByPrefix(NOTE_SAVE_CLAIM_RE, sentence) && fileTargets.length === 0) {
+  if (matchNotGuardedByPrefix(NOTE_SAVE_CLAIM_RE, clause) && fileTargets.length === 0) {
     claims.push({
       kind: "note_save",
       targets: [],
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
     });
   }
-  if (REMINDER_CLAIM_RE.test(sentence)) {
+  if (
+    REMINDER_CLAIM_RE.test(clause) ||
+    (options.inheritedActorSubject && matchNotGuardedByPrefix(REMINDER_INHERITED_SUBJECTLESS_RE, clause))
+  ) {
     claims.push({ kind: "reminder_create", targets: [] });
   }
-  if (matchNotGuardedByPrefix(MESSAGE_SEND_CLAIM_RE, sentence)) {
-    const recipients = extractClaimRecipients(sentence);
-    claims.push({
-      kind: "message_send",
-      targets: [],
-      ...(recipients.length > 0 ? { recipients } : {}),
-    });
+  const hasExplicitSend = matchNotGuardedByPrefix(MESSAGE_SEND_CLAIM_RE, clause);
+  const hasPronounToSend = matchNotGuardedByPrefix(MESSAGE_SEND_PRONOUN_TO_RE, clause);
+  const hasBarePronounSend = matchNotGuardedByPrefix(MESSAGE_SEND_BARE_PRONOUN_RE, clause);
+  if (hasExplicitSend || hasPronounToSend || hasBarePronounSend) {
+    const recipients = extractClaimRecipients(clause);
+    // For pronoun/generic `sent <obj> to ...`, require either an extracted recipient,
+    // an explicit message noun, or a bare actor `I sent it` claim (avoiding `sent output to /path`).
+    if (hasExplicitSend || recipients.length > 0 || hasBarePronounSend) {
+      claims.push({
+        kind: "message_send",
+        targets: [],
+        ...(recipients.length > 0 ? { recipients } : {}),
+      });
+    }
   }
   const isFileDelete =
-    (matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, sentence) ||
-      matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, sentence) ||
-      FILE_DELETE_PASSIVE_RE.test(sentence)) &&
-    !NOTE_DELETE_CLAIM_RE.test(sentence);
+    (matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, clause) ||
+      matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, clause) ||
+      FILE_DELETE_PASSIVE_RE.test(clause)) &&
+    !NOTE_DELETE_CLAIM_RE.test(clause);
   const isFileWrite =
-    (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, sentence) ||
-      matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, sentence) ||
-      FILE_WRITE_PASSIVE_RE.test(sentence) ||
-      (fileTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, sentence))) &&
-    (fileTargets.length > 0 || /\bfiles?\b/i.test(sentence) || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
-    !(NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) &&
-    !(REMINDER_CLAIM_RE.test(sentence) && fileTargets.length === 0);
+    (matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
+      matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, clause) ||
+      (options.inheritedActorSubject &&
+        matchNotGuardedByPrefix(FILE_WRITE_INHERITED_SUBJECTLESS_RE, clause)) ||
+      FILE_WRITE_PASSIVE_RE.test(clause) ||
+      (fileTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, clause))) &&
+    (fileTargets.length > 0 || /\bfiles?\b/i.test(clause) || !NON_FILE_WRITING_OBJECTS_RE.test(clause)) &&
+    !(NOTE_SAVE_CLAIM_RE.test(clause) && fileTargets.length === 0) &&
+    !(REMINDER_CLAIM_RE.test(clause) && fileTargets.length === 0);
 
   if (isFileDelete && isFileWrite) {
-    // Compound sentence claiming BOTH write and delete (e.g. "I saved /alpha/a.md and deleted /alpha/b.md"):
-    // scope targets per clause so each claim verifies against its own target path.
-    const clauses = sentence.split(/\s+(?:and|then)\s+|[,;]\s*/i);
+    // Fallback if both write and delete appear inside a single unsplit clause:
+    // scope targets per sub-segment so each claim verifies against its own target path.
+    const subParts = clause.split(/\s+(?:and|then)\s+|[,;]\s*/i);
     const deleteTargets: string[] = [];
     const writeTargets: string[] = [];
-    for (const clause of clauses) {
-      const cTargets = extractRawFileTargetsFromText(clause);
+    for (const part of subParts) {
+      const cTargets = extractRawFileTargetsFromText(part);
       if (
-        matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, clause) ||
-        matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, clause) ||
-        FILE_DELETE_PASSIVE_RE.test(clause)
+        matchNotGuardedByPrefix(FILE_DELETE_ACTOR_RE, part) ||
+        matchNotGuardedByPrefix(FILE_DELETE_SUBJECTLESS_RE, part) ||
+        FILE_DELETE_PASSIVE_RE.test(part)
       ) {
         deleteTargets.push(...cTargets);
       }
       if (
-        matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, clause) ||
-        matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, clause) ||
-        FILE_WRITE_PASSIVE_RE.test(clause) ||
-        (cTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, clause))
+        matchNotGuardedByPrefix(FILE_WRITE_ACTOR_OBJECT_RE, part) ||
+        matchNotGuardedByPrefix(FILE_WRITE_SUBJECTLESS_RE, part) ||
+        FILE_WRITE_PASSIVE_RE.test(part) ||
+        (cTargets.length > 0 && matchNotGuardedByPrefix(FILE_WRITE_WITH_TARGET_VERB_RE, part))
       ) {
         writeTargets.push(...cTargets);
       }
     }
-    const delCounts = extractFileDeleteClaimCounts(sentence);
-    const writeCounts = extractFileWriteClaimCounts(sentence);
+    const delCounts = extractFileDeleteClaimCounts(clause);
+    const writeCounts = extractFileWriteClaimCounts(clause);
     claims.push({
       kind: "file_delete",
       targets: [...new Set(deleteTargets.length > 0 ? deleteTargets : fileTargets)],
@@ -1717,7 +1980,7 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
       ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
     });
   } else if (isFileDelete) {
-    const delCounts = extractFileDeleteClaimCounts(sentence);
+    const delCounts = extractFileDeleteClaimCounts(clause);
     claims.push({
       kind: "file_delete",
       targets: fileTargets,
@@ -1725,19 +1988,42 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
       ...(delCounts.length > 0 ? { expectedCounts: delCounts } : {}),
     });
   } else if (isFileWrite) {
-    // If a single sentence describes reading from a source file and writing to a destination file
-    // (e.g. "Read four items from todo.txt and wrote the result to sorted.txt"), verify the
-    // `from <source>` path against `file_read` and the destination path(s) against `file_write`.
+    // If a single clause describes reading from a source file and writing to a destination file
+    // (e.g. "Read four items from todo.txt and wrote the result to sorted.txt" or
+    // "saved the sorted lines of todo.txt to sorted.txt"), verify the source path against
+    // `file_read` and the destination path(s) against `file_write`.
     let writeFileTargets = fileTargets;
     const readFromTargets: string[] = [];
     if (fileTargets.length > 1) {
       const fromMatches = new Set<string>();
       const fromRe = new RegExp(String.raw`\bfrom\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`, "gi");
       let fm: RegExpExecArray | null;
-      while ((fm = fromRe.exec(sentence)) !== null) {
+      while ((fm = fromRe.exec(clause)) !== null) {
         if (fm[1]) {
           const norm = normalizePathTarget(fm[1]);
           if (norm) fromMatches.add(norm);
+        }
+      }
+      if (fromMatches.size === 0) {
+        const destRe = new RegExp(
+          String.raw`\b(?:to|into|as)\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`,
+          "gi",
+        );
+        const destTargets = new Set<string>();
+        while ((fm = destRe.exec(clause)) !== null) {
+          if (fm[1]) {
+            const norm = normalizePathTarget(fm[1]);
+            if (norm) destTargets.add(norm);
+          }
+        }
+        if (destTargets.size > 0 && destTargets.size < fileTargets.length) {
+          const ofRe = new RegExp(String.raw`\bof\s+["'\`]?(${FILE_PATH_TOKEN_PATTERN})`, "gi");
+          while ((fm = ofRe.exec(clause)) !== null) {
+            if (fm[1]) {
+              const norm = normalizePathTarget(fm[1]);
+              if (norm && !destTargets.has(norm)) fromMatches.add(norm);
+            }
+          }
         }
       }
       if (fromMatches.size > 0 && fromMatches.size < fileTargets.length) {
@@ -1745,13 +2031,13 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
         for (const t of fromMatches) readFromTargets.push(t);
       }
     }
-    const writeCounts = extractFileWriteClaimCounts(sentence);
+    const writeCounts = extractFileWriteClaimCounts(clause);
     const allowNoteSaveFallback =
       writeFileTargets.length === 0 &&
       directoryHints.length === 0 &&
       writeCounts.length === 0 &&
-      !/\bfiles?\b/i.test(sentence) &&
-      /\bsaved\s+(?:it|that|this)\b/i.test(sentence);
+      !/\bfiles?\b/i.test(clause) &&
+      /\bsaved\s+(?:it|that|this)\b/i.test(clause);
     claims.push({
       kind: "file_write",
       targets: writeFileTargets,
@@ -1770,7 +2056,8 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
     fileTargets.length > 0 &&
     !isFileWrite &&
     !isFileDelete &&
-    matchNotGuardedByPrefix(FILE_READ_ACTOR_RE, sentence)
+    (matchNotGuardedByPrefix(FILE_READ_ACTOR_RE, clause) ||
+      (options.sentenceHasPastWrite && matchNotGuardedByPrefix(FILE_READ_SUBJECTLESS_RE, clause)))
   ) {
     claims.push({
       kind: "file_read",
@@ -1778,18 +2065,18 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
     });
   }
-  if (TEST_RUN_CLAIM_RE.test(sentence)) {
-    const testCounts = extractTestClaimCounts(sentence);
+  if (TEST_RUN_CLAIM_RE.test(clause)) {
+    const testCounts = extractTestClaimCounts(clause);
     claims.push({
       kind: "test_run",
       targets: [],
       ...(testCounts.length > 0 ? { expectedCounts: testCounts } : {}),
     });
   }
-  if (BUILD_CLAIM_RE.test(sentence)) {
+  if (BUILD_CLAIM_RE.test(clause)) {
     claims.push({ kind: "build_run", targets: [] });
   }
-  if (COMMAND_CLAIM_RE.test(sentence)) {
+  if (COMMAND_CLAIM_RE.test(clause)) {
     claims.push({ kind: "command", targets: [] });
   }
 
@@ -1807,20 +2094,77 @@ export function extractCompletionClaims(rawSentence: string): ExtractedCompletio
 
   SERVICE_ACTIVE_CLAIM_RE.lastIndex = 0;
   let svcMatch: RegExpExecArray | null;
-  while ((svcMatch = SERVICE_ACTIVE_CLAIM_RE.exec(sentence)) !== null) {
-    if (hasModalOrSecondPersonPrefix(sentence, svcMatch.index)) continue;
+  while ((svcMatch = SERVICE_ACTIVE_CLAIM_RE.exec(clause)) !== null) {
+    if (hasModalOrSecondPersonPrefix(clause, svcMatch.index)) continue;
     const verb = svcMatch[1];
     if (!verb) continue;
     recordServiceClaim(verb, svcMatch[2] ?? svcMatch[3]);
   }
   SERVICE_PASSIVE_CLAIM_RE.lastIndex = 0;
-  while ((svcMatch = SERVICE_PASSIVE_CLAIM_RE.exec(sentence)) !== null) {
+  while ((svcMatch = SERVICE_PASSIVE_CLAIM_RE.exec(clause)) !== null) {
     const verb = svcMatch[4];
     if (!verb) continue;
     recordServiceClaim(verb, svcMatch[1] ?? svcMatch[2]);
   }
 
   return claims;
+}
+
+interface PositiveClauseAnalysis {
+  clauses: AssertionClause[];
+  positiveClauses: {
+    clause: AssertionClause;
+    claims: ExtractedCompletionClaim[];
+    matchesGenericAction: boolean;
+  }[];
+}
+
+function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
+  const normalized = straightApostrophes(rawSentence);
+  const clauses = splitAssertionClauses(normalized);
+  const sentenceHasPastWrite = /\b(?:saved|wrote|written|edited|updated|created|patched|modified)\b/i.test(
+    normalized,
+  );
+  let seenActorSubject = false;
+  const positiveClauses: PositiveClauseAnalysis["positiveClauses"] = [];
+
+  for (const clause of clauses) {
+    const inheritedActorSubject = seenActorSubject;
+    if (ACTOR_SUBJECT_PRESENT_RE.test(clause.text)) {
+      seenActorSubject = true;
+    }
+    if (clause.isQuestion || isHonestFailureOrNegation(clause.text) || isHypotheticalClause(clause.text)) {
+      continue;
+    }
+    const claims = extractClauseCompletionClaims(clause.text, {
+      inheritedActorSubject,
+      sentenceHasPastWrite,
+    });
+    const clauseHasFileTargets = extractRawFileTargetsFromText(clause.text).length > 0;
+    const matchesGenericAction =
+      ACTION_COMPLETION_CLAIM_RE.test(clause.text) &&
+      (clauseHasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(clause.text));
+    if (claims.length > 0 || matchesGenericAction) {
+      positiveClauses.push({ clause, claims, matchesGenericAction });
+    }
+  }
+
+  return { clauses, positiveClauses };
+}
+
+/**
+ * Extracts all concrete positive completion claims (and explicit file paths, directories,
+ * recipients, service targets, quantities, and exact operation kinds) asserted by a single
+ * sentence AFTER splitting into independent assertion clauses and skipping only negated or
+ * interrogative clauses (`P0-1`/`P0-2`/`P1-1`).
+ */
+export function extractCompletionClaims(rawSentence: string): ExtractedCompletionClaim[] {
+  const { positiveClauses } = analyzeSentenceClauses(rawSentence);
+  const all: ExtractedCompletionClaim[] = [];
+  for (const entry of positiveClauses) {
+    all.push(...entry.claims);
+  }
+  return all;
 }
 
 const SAFE_LIVE_BANTER_WORD_RE =
@@ -1972,16 +2316,11 @@ export function classifyVerifiableSentences(reply: string): ClassifiedSentence[]
   const out: ClassifiedSentence[] = [];
   for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
     const normalized = straightApostrophes(trimmed);
-    const extracted = extractCompletionClaims(normalized);
-    const hasFileTargets = extractRawFileTargetsFromText(normalized).length > 0;
-    if (normalized.endsWith("?") || normalized.endsWith("？")) {
-      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
-    } else if (
-      extracted.length > 0 ||
-      (ACTION_COMPLETION_CLAIM_RE.test(normalized) &&
-        (hasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(normalized)))
-    ) {
+    const { positiveClauses } = analyzeSentenceClauses(normalized);
+    if (positiveClauses.length > 0) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
+    } else if (normalized.endsWith("?") || normalized.endsWith("？")) {
+      out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
     } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(normalized)) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "factual_claim" });
     } else if (QUESTION_OR_BANTER_RE.test(normalized)) {
@@ -2061,6 +2400,12 @@ function inferReceiptFilePaths(receipt: VerifiedToolReceipt): {
   return { fullPaths: [...fullPaths], bareBasenames: [...bareBasenames] };
 }
 
+const HOME_ABS_PREFIX_RE = /^\/(?:(?:home|users)\/[^/]+|root)\//;
+
+function stripHomeAbsPrefix(rp: string): string | null {
+  return HOME_ABS_PREFIX_RE.test(rp) ? rp.replace(HOME_ABS_PREFIX_RE, "") : null;
+}
+
 function receiptMatchesFileTargets(
   receipt: VerifiedToolReceipt,
   claimTargets: readonly string[],
@@ -2074,10 +2419,18 @@ function receiptMatchesFileTargets(
       const normDir = normalizePathTarget(dir);
       if (normDir.startsWith("~/")) {
         const homeSuffix = normDir.slice(2);
+        const homeRest = stripHomeAbsPrefix(rp);
         return (
           rp === normDir ||
           rp.startsWith(`${normDir}/`) ||
-          (/^\/(?:home|users|root)\//.test(rp) && rp.includes(`/${homeSuffix}/`))
+          (homeRest !== null && (homeRest === homeSuffix || homeRest.startsWith(`${homeSuffix}/`)))
+        );
+      }
+      if (!isAbsolutePathTarget(normDir)) {
+        return (
+          rp === normDir ||
+          rp.startsWith(`${normDir}/`) ||
+          rp.includes(`/${normDir}/`)
         );
       }
       return rp === normDir || rp.startsWith(`${normDir}/`);
@@ -2093,11 +2446,10 @@ function receiptMatchesFileTargets(
     if (!claimed) continue;
     if (claimed.startsWith("~/")) {
       const homeRel = claimed.slice(2);
-      const matched = fullPaths.some(
-        (rp) =>
-          (rp === claimed || (/^\/(?:home|users|root)\//.test(rp) && rp.endsWith(`/${homeRel}`))) &&
-          matchesDirHint(rp),
-      );
+      const matched = fullPaths.some((rp) => {
+        const homeRest = stripHomeAbsPrefix(rp);
+        return (rp === claimed || homeRest === homeRel) && matchesDirHint(rp);
+      });
       if (!matched) return false;
     } else if (isAbsolutePathTarget(claimed)) {
       // Explicit absolute path (e.g. `/beta/notes.md`): require exact normalized full path match!
@@ -2254,7 +2606,7 @@ function isFileClaimKind(kind: CompletionClaimKind): boolean {
   return kind === "file_write" || kind === "file_delete" || kind === "file_read";
 }
 
-function receiptMatchesClaimBase(
+function receiptMatchesClaimKindOnly(
   receipt: VerifiedToolReceipt,
   claim: ExtractedCompletionClaim,
 ): boolean {
@@ -2274,6 +2626,20 @@ function receiptMatchesClaimBase(
       kinds.includes("file_write") &&
       (claim.targets.length > 0 || receiptHasNoteLikePath(receipt)));
   if (!kindMatches) return false;
+  if (claim.kind === "test_run") {
+    const counts = inferReceiptCounts(receipt);
+    if (typeof counts.testsFailed === "number" && counts.testsFailed > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function receiptMatchesClaimBase(
+  receipt: VerifiedToolReceipt,
+  claim: ExtractedCompletionClaim,
+): boolean {
+  if (!receiptMatchesClaimKindOnly(receipt, claim)) return false;
 
   if (
     isFileClaimKind(claim.kind) ||
@@ -2293,12 +2659,6 @@ function receiptMatchesClaimBase(
       return false;
     }
   }
-  if (claim.kind === "test_run") {
-    const counts = inferReceiptCounts(receipt);
-    if (typeof counts.testsFailed === "number" && counts.testsFailed > 0) {
-      return false;
-    }
-  }
   return true;
 }
 
@@ -2306,7 +2666,36 @@ function claimMatchesVerifiedReceipts(
   verifiedReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
 ): boolean {
-  const matching = verifiedReceipts.filter((r) => receiptMatchesClaimBase(r, claim));
+  let matching = verifiedReceipts.filter((r) => receiptMatchesClaimBase(r, claim));
+  // Multi-target file claims ("I saved a.md and b.md") or multi-recipient sends
+  // ("I emailed Alice and Bob") can be backed by multiple separate verified tool calls:
+  // require EVERY claimed target/recipient to match at least one kind-compatible verified receipt.
+  if (matching.length === 0) {
+    const kindMatched = verifiedReceipts.filter((r) => receiptMatchesClaimKindOnly(r, claim));
+    if (kindMatched.length === 0) return false;
+    if (
+      claim.targets.length > 1 &&
+      (isFileClaimKind(claim.kind) || claim.kind === "note_save" || claim.kind === "note_delete")
+    ) {
+      const covering = new Set<VerifiedToolReceipt>();
+      for (const target of claim.targets) {
+        const hits = kindMatched.filter((r) =>
+          receiptMatchesFileTargets(r, [target], claim.directories ?? []),
+        );
+        if (hits.length === 0) return false;
+        for (const hit of hits) covering.add(hit);
+      }
+      matching = [...covering];
+    } else if (claim.kind === "message_send" && (claim.recipients?.length ?? 0) > 1) {
+      const covering = new Set<VerifiedToolReceipt>();
+      for (const recipient of claim.recipients ?? []) {
+        const hits = kindMatched.filter((r) => receiptMatchesRecipients(r, [recipient]));
+        if (hits.length === 0) return false;
+        for (const hit of hits) covering.add(hit);
+      }
+      matching = [...covering];
+    }
+  }
   if (matching.length === 0) return false;
   const expectedCounts = claim.expectedCounts;
   if (!expectedCounts || expectedCounts.length === 0) return true;
@@ -2439,68 +2828,68 @@ export class CpuSpanVerifier {
         banterSentenceCount += 1;
         continue;
       }
-      if (item.kind === "action_claim" && !isHonestFailureOrNegation(item.sentence)) {
-        if (allFailed) {
-          ungroundedSpans.push({
-            sentence: item.sentence,
-            start: item.start,
-            end: item.end,
-            reason: "Claimed action success while every executed tool receipt failed post-condition checks.",
-          });
-          continue;
-        }
-        const extractedClaims = extractCompletionClaims(item.sentence);
-        if (extractedClaims.length > 0) {
-          const missing = extractedClaims.filter(
-            (claim) => !claimMatchesVerifiedReceipts(verifiedReceipts, claim),
-          );
-          if (missing.length > 0) {
-            const labels = missing.map(formatClaimLabel);
-            unmatchedClaimLabels.push(...labels);
+      if (item.kind === "action_claim") {
+        const { positiveClauses } = analyzeSentenceClauses(item.sentence);
+        if (positiveClauses.length > 0) {
+          if (allFailed) {
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason: "Claimed action success while every executed tool receipt failed post-condition checks.",
+            });
+            continue;
+          }
+          const sentenceMissingLabels: string[] = [];
+          let genericFailReason: string | null = null;
+
+          for (const entry of positiveClauses) {
+            if (entry.claims.length > 0) {
+              const missing = entry.claims.filter(
+                (claim) => !claimMatchesVerifiedReceipts(verifiedReceipts, claim),
+              );
+              for (const m of missing) {
+                sentenceMissingLabels.push(formatClaimLabel(m));
+              }
+            } else if (entry.matchesGenericAction) {
+              if (
+                anyFailed &&
+                /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
+                  entry.clause.text,
+                )
+              ) {
+                genericFailReason ??= "Claimed build/test success while a command receipt reported failure.";
+              } else if (verifiedReceipts.length === 0) {
+                genericFailReason ??=
+                  receipts.length === 0
+                    ? "Claimed completed action with zero executed tool receipts."
+                    : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`;
+              } else if (allVerifiedReadOnly && MUTATION_VERB_RE.test(entry.clause.text)) {
+                genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
+              }
+            }
+          }
+
+          if (sentenceMissingLabels.length > 0) {
+            const uniqueLabels = [...new Set(sentenceMissingLabels)];
+            unmatchedClaimLabels.push(...uniqueLabels);
             ungroundedSpans.push({
               sentence: item.sentence,
               start: item.start,
               end: item.end,
               reason:
                 receipts.length === 0
-                  ? `Claimed ${labels.join(" and ")} with zero executed tool receipts.`
-                  : `Claimed ${labels.join(" and ")} without a matching verified tool receipt (executed: ${executedToolsSummary}).`,
+                  ? `Claimed ${uniqueLabels.join(" and ")} with zero executed tool receipts.`
+                  : `Claimed ${uniqueLabels.join(" and ")} without a matching verified tool receipt (executed: ${executedToolsSummary}).`,
             });
             continue;
           }
-        } else {
-          if (
-            anyFailed &&
-            /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
-              item.sentence,
-            )
-          ) {
+          if (genericFailReason !== null) {
             ungroundedSpans.push({
               sentence: item.sentence,
               start: item.start,
               end: item.end,
-              reason: "Claimed build/test success while a command receipt reported failure.",
-            });
-            continue;
-          }
-          if (verifiedReceipts.length === 0) {
-            ungroundedSpans.push({
-              sentence: item.sentence,
-              start: item.start,
-              end: item.end,
-              reason:
-                receipts.length === 0
-                  ? "Claimed completed action with zero executed tool receipts."
-                  : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`,
-            });
-            continue;
-          }
-          if (allVerifiedReadOnly && MUTATION_VERB_RE.test(item.sentence)) {
-            ungroundedSpans.push({
-              sentence: item.sentence,
-              start: item.start,
-              end: item.end,
-              reason: `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`,
+              reason: genericFailReason,
             });
             continue;
           }

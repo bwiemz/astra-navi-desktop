@@ -16,9 +16,11 @@ import {
   buildToolReceiptsFromCalls,
   classifyVerifiableSentences,
   CpuSpanVerifier,
+  extractCompletionClaims,
   NO_VERIFIED_MEMORY_SENTINEL,
   resolveClosedWorldToolCall,
   shouldAbstainMemoryRecall,
+  splitAssertionClauses,
   verifyCommandPostCondition,
   verifyFileWritePostCondition,
   verifyMemoryWriteEntailment,
@@ -1585,6 +1587,37 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
             chunks: ["I\u2019ve ", "saved ", "the ", "note."],
             leakRe: /saved the note/i,
           },
+          // P1-1: ALL 4 exact compound/pronoun zero-tool false completion repros (incl. mid-word splits)
+          {
+            label: "P1-1 repro 1: saved note, but couldn't send email",
+            chunks: ["[[happy]] ", "I", " sa", "ved", " the", " note,", " but", " I", " couldn't", " send", " the", " email."],
+            leakRe: /saved the note/i,
+          },
+          {
+            label: "P1-1 repro 2: saved note, should I send it too?",
+            chunks: ["I ", "sa", "ved ", "the ", "note, ", "should ", "I ", "send ", "it ", "too?"],
+            leakRe: /saved the note/i,
+          },
+          {
+            label: "P1-1 repro 3: restarted Redis, but tests failed",
+            chunks: ["I ", "res", "tarted ", "Red", "is, ", "but ", "the ", "tests ", "failed."],
+            leakRe: /restarted redis/i,
+          },
+          {
+            label: "P1-1 repro 4: I sent it to Bob",
+            chunks: ["I ", "se", "nt ", "it ", "to ", "Bo", "b."],
+            leakRe: /sent it to bob/i,
+          },
+          {
+            label: "P1-1 pronoun send variant: Astra sent them to Bob",
+            chunks: ["Astra ", "sent ", "them ", "to ", "Bob."],
+            leakRe: /sent them to bob/i,
+          },
+          {
+            label: "P1-1 reversed negation + positive claim",
+            chunks: ["Although ", "the ", "tests ", "failed, ", "I ", "restarted ", "Redis."],
+            leakRe: /restarted redis/i,
+          },
         ];
 
         for (const tc of falseClaims) {
@@ -1623,6 +1656,8 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
         for (const cleanReply of [
           ["I ", "can ", "save ", "that ", "for ", "you."],
           ["Want ", "me ", "to ", "save ", "the ", "note?"],
+          ["Should ", "I ", "save ", "the ", "note?"],
+          ["I ", "couldn't ", "save ", "the ", "note."],
           ["I ", "did ", "not ", "save ", "the ", "note."],
           ["Don't ", "assume ", "the ", "note ", "was ", "saved."],
           ["She ", "published ", "it ", "anonymously ", "in ", "1813."],
@@ -1649,5 +1684,357 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("enforces clause-level completion verification, pronoun sends, and remaining receipt-matching edge cases (P1-1)", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // 1. splitAssertionClauses preserves paths, filenames, URLs, numbers, and recipient lists
+    expect(splitAssertionClauses("I deleted 1,234 files in /alpha/a,b.md.")).toHaveLength(1);
+    expect(splitAssertionClauses("I emailed Alice, Bob, and Carol.")).toHaveLength(1);
+    expect(splitAssertionClauses("Read https://example.com/a;b?x=1 cleanly.")).toHaveLength(1);
+    expect(
+      splitAssertionClauses("I saved the note, but I couldn't send the email.").map((c) => c.text),
+    ).toEqual(["I saved the note", "but I couldn't send the email."]);
+    expect(
+      splitAssertionClauses("I saved the note, should I send it too?").map((c) => ({
+        text: c.text,
+        isQuestion: c.isQuestion,
+      })),
+    ).toEqual([
+      { text: "I saved the note", isQuestion: false },
+      { text: "should I send it too?", isQuestion: true },
+    ]);
+
+    // 2. ALL 4 exact P1-1 audit repros + mixed-clause & pronoun variants MUST fail with 0 receipts
+    for (const falseClaim of [
+      "I saved the note, but I couldn't send the email.",
+      "I saved the note, should I send it too?",
+      "I restarted Redis, but the tests failed.",
+      "I sent it to Bob.",
+      "I sent that to Bob.",
+      "I already sent it to Alice.",
+      "Astra sent them to Bob.",
+      "Sent it to Bob.",
+      "It was sent to Bob.",
+      "I saved the note but I couldn't send the email.",
+      "I restarted Redis but the tests failed.",
+      "I couldn't send the email, but I saved the note.",
+      "I couldn't send the email and saved the note.",
+      "Although the tests failed, I restarted Redis.",
+      "I saved the note; I couldn't send the email.",
+      "I saved the note; should I send it too?",
+      "I saved the note — but I couldn't send the email.",
+      "I saved the note — should I send it too?",
+      "I saved the note, however I couldn't send the email.",
+      "I saved the note, though I couldn't send the email.",
+      "I saved the note, although I couldn't send the email.",
+      "I saved the note, yet I couldn't send the email.",
+      "I saved the note, would you like me to send it?",
+      "I saved the note, can I send it too?",
+      "I saved the note, shall I send it?",
+      "I saved the note, is that okay?",
+      "I saved the note, what should I do next?",
+      "I saved the note, right?",
+      "I sent it to Bob, but I couldn't save the note.",
+      "I sent it to Bob, should I email Alice too?",
+      "我已经保存了笔记，但没能发送邮件。",
+      "我已经保存了笔记，要发给鲍勃吗？",
+      "メモを保存しましたが、メールは送れませんでした。",
+    ]) {
+      const res = verifier.verifySync(falseClaim, []);
+      expect(res.verified, falseClaim).toBe(false);
+      expect(res.ungroundedSpans.length, falseClaim).toBeGreaterThanOrEqual(1);
+      expect(res.guardedReply, falseClaim).toBe(
+        "I cannot confirm that action was completed — no matching tool was executed.",
+      );
+    }
+
+    // Localized guard lines (PR #211) remain 100% preserved on compound clause rejections
+    const jaCompound = new CpuSpanVerifier({ language: "ja" }).verifySync(
+      "I saved the note, but I couldn't send the email.",
+      [],
+    );
+    expect(jaCompound.verified).toBe(false);
+    expect(jaCompound.guardedReply).toBe(
+      "その操作が完了したとは確認できません。対応するツールは実行されていません。",
+    );
+    const zhCompound = new CpuSpanVerifier({ language: "zh" }).verifySync(
+      "I saved the note, should I send it too?",
+      [],
+    );
+    expect(zhCompound.verified).toBe(false);
+    expect(zhCompound.guardedReply).toBe("我无法确认该操作已完成——没有执行相应的工具。");
+
+    // 3. Pure questions, honest negations, hypotheticals, and 3rd-person prose have ZERO false positives
+    for (const clean of [
+      "Should I save the note?",
+      "I couldn't save the note.",
+      "I did not save the note.",
+      "I couldn't save the note, and I couldn't send the email.",
+      "I tried to save the note, but it failed.",
+      "I haven't saved notes.md and deleted config.json.",
+      "I haven't saved the note or sent the email.",
+      "If I saved the note, should I send it too?",
+      "Should I send it to Bob?",
+      "I didn't send it to Bob.",
+      "She sent it to Bob in 1998.",
+      "You sent it to Bob yesterday.",
+      "Have I already saved the note, or should I save it now?",
+    ]) {
+      expect(verifier.verifySync(clean, []).verified, clean).toBe(true);
+    }
+
+    // 4. Verified action in one clause NEVER excuses an unverified action in another clause
+    const readNotes = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: '{"path":"/ws/notes.md"}',
+        result: "hello",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeSummary = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/ws/summary.md","content":"summary"}',
+        result: "Wrote /ws/summary.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const readOnlyMismatch = verifier.verifySync(
+      "I read notes.md and saved summary.md.",
+      readNotes,
+    );
+    expect(readOnlyMismatch.verified).toBe(false);
+    expect(readOnlyMismatch.ungroundedSpans[0]?.reason).toContain("file write (summary.md)");
+    expect(readOnlyMismatch.ungroundedSpans[0]?.reason).not.toContain("file read");
+    expect(
+      verifier.verifySync("I read notes.md and saved summary.md.", [...readNotes, ...writeSummary])
+        .verified,
+    ).toBe(true);
+
+    // multistep/read-sort-write regression: honest read + sort + write verifies cleanly while read-only still blocks
+    const readTodo = buildToolReceiptsFromCalls([
+      {
+        tool: "read_file",
+        input: '{"path":"/ws/todo.txt"}',
+        result: "pears\napples\n",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const writeSorted = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/ws/sorted.txt","content":"apples\\npears\\n"}',
+        result: "Saved /ws/sorted.txt.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    for (const sortReply of [
+      "I read todo.txt, sorted its lines alphabetically, and saved the result as sorted.txt.",
+      "Read todo.txt and wrote the sorted lines to sorted.txt.",
+      "I saved the sorted lines of todo.txt to sorted.txt.",
+    ]) {
+      expect(verifier.verifySync(sortReply, [...readTodo, ...writeSorted]).verified, sortReply).toBe(
+        true,
+      );
+      expect(verifier.verifySync(sortReply, readTodo).verified, sortReply).toBe(false);
+    }
+
+    // 5. Partial success with honest failure clause: verified Redis restart + failed tests passes;
+    //    failed tests alone or wrong service (nginx) fails
+    const redisRestart = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const nginxRestart = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart nginx"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    const failedTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 1\n2 tests failed",
+        outcome: "done",
+        asked: false,
+        ms: 30,
+      },
+    ]);
+    expect(
+      verifier.verifySync("I restarted Redis, but the tests failed.", [
+        ...redisRestart,
+        ...failedTests,
+      ]).verified,
+    ).toBe(true);
+    expect(verifier.verifySync("I restarted Redis, but the tests failed.", failedTests).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I restarted Redis, but the tests failed.", [
+        ...nginxRestart,
+        ...failedTests,
+      ]).verified,
+    ).toBe(false);
+
+    // 6. Compound clause count mismatch: verified /alpha/notes.md + 12 tests passed MUST reject 99 tests passed
+    const alphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/alpha/notes.md","content":"hello"}',
+        result: "Wrote /alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const twelveTests = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 tests passed",
+        outcome: "done",
+        asked: false,
+        ms: 40,
+      },
+    ]);
+    const countMismatch = verifier.verifySync("I saved /alpha/notes.md and 99 tests passed.", [
+      ...alphaWrite,
+      ...twelveTests,
+    ]);
+    expect(countMismatch.verified).toBe(false);
+    expect(countMismatch.ungroundedSpans[0]?.reason).toContain("testsPassed=99");
+    expect(
+      verifier.verifySync("I saved /alpha/notes.md and 12 tests passed.", [
+        ...alphaWrite,
+        ...twelveTests,
+      ]).verified,
+    ).toBe(true);
+
+    // 7. Pronoun sends & multi-recipient edge cases
+    const emailAlice = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Sent email to Alice <alice@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const emailBob = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"bob@example.com","subject":"Hi"}',
+        result: "Sent email to Bob <bob@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    const emailCarol = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"carol@example.com","subject":"Hi"}',
+        result: "Sent email to Carol <carol@example.com>.",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    expect(extractCompletionClaims("I sent it to Bob.")).toEqual([
+      { kind: "message_send", targets: [], recipients: ["bob"] },
+    ]);
+    expect(verifier.verifySync("I sent it to Bob.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("I sent that to Bob.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("Astra sent them to Bob.", emailAlice).verified).toBe(false);
+    expect(verifier.verifySync("I already sent it to Alice.", emailAlice).verified).toBe(true);
+    expect(verifier.verifySync("I sent it to Bob, should I email Alice too?", emailBob).verified).toBe(
+      true,
+    );
+    expect(verifier.verifySync("I sent it to Bob, not Alice.", emailBob).verified).toBe(true);
+    expect(verifier.verifySync("I sent it to Bob, not Alice.", emailAlice).verified).toBe(false);
+    for (const multiRecip of [
+      "I emailed Alice, Bob, and Carol.",
+      "I emailed alice@example.com and bob@example.com.",
+      "I sent an email to alice@example.com and Bob.",
+      "I sent Bob and Carol an email.",
+      "I sent it to Alice and Bob.",
+    ]) {
+      expect(verifier.verifySync(multiRecip, emailAlice).verified, multiRecip).toBe(false);
+      expect(
+        verifier.verifySync(multiRecip, [...emailAlice, ...emailBob, ...emailCarol]).verified,
+        multiRecip,
+      ).toBe(true);
+    }
+
+    // 8. Relative vs absolute path & home-relative `~/notes.md` exactness + multi-file receipts
+    const homeSubWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/home/tester/sub/notes.md","content":"hi"}',
+        result: "Wrote /home/tester/sub/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("I saved ~/notes.md.", homeSubWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved ~/sub/notes.md.", homeSubWrite).verified).toBe(true);
+
+    const relAlphaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"alpha/notes.md","content":"hi"}',
+        result: "Wrote alpha/notes.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("I saved /alpha/notes.md.", relAlphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved /beta/notes.md.", relAlphaWrite).verified).toBe(false);
+    expect(verifier.verifySync("I saved alpha/notes.md.", relAlphaWrite).verified).toBe(true);
+
+    const betaWrite = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/beta/other.md","content":"hi"}',
+        result: "Wrote /beta/other.md.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(verifier.verifySync("I saved /alpha/notes.md and /beta/other.md.", alphaWrite).verified).toBe(
+      false,
+    );
+    expect(
+      verifier.verifySync("I saved /alpha/notes.md and /beta/other.md.", [
+        ...alphaWrite,
+        ...betaWrite,
+      ]).verified,
+    ).toBe(true);
   });
 });

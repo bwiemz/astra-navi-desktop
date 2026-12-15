@@ -906,7 +906,15 @@ export class MoodStream {
     let lastTerm = -1;
     for (let i = 0; i < emittedChunk.length; i += 1) {
       const ch = emittedChunk[i] ?? "";
-      if (ch === "\n" || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+      if (
+        ch === "\n" ||
+        ch === "!" ||
+        ch === "?" ||
+        ch === "。" ||
+        ch === "！" ||
+        ch === "？" ||
+        (ch === "." && (i + 1 === emittedChunk.length || /\s/.test(emittedChunk[i + 1] ?? "")))
+      ) {
         lastTerm = i;
       }
     }
