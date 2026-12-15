@@ -110,8 +110,8 @@ interface Rig {
   localPrompts: string[];
 }
 
-/** A daemon with OpenAI set up, bound to it or not, holding his two marks. */
-async function holdingMarks(options: { bindToOpenAi: boolean }): Promise<Rig> {
+/** A daemon with OpenAI set up, bound to it or not, holding his two marks (or none). */
+async function holdingMarks(options: { bindToOpenAi: boolean; marks?: boolean }): Promise<Rig> {
   const cloud = await startRecordingCloud();
   cleanups.push(() => cloud.close());
   const dir = await mkdtemp(join(tmpdir(), "astra-these-two-off-pc-"));
@@ -161,7 +161,7 @@ async function holdingMarks(options: { bindToOpenAi: boolean }): Promise<Rig> {
   const wiring = daemon as unknown as {
     theseTwo: { marksForTurn: () => Promise<MarkedTurn | null> };
   };
-  wiring.theseTwo.marksForTurn = () => Promise.resolve(HELD);
+  wiring.theseTwo.marksForTurn = () => Promise.resolve(options.marks === false ? null : HELD);
   return { daemon, cloud, localPrompts };
 }
 
@@ -194,27 +194,37 @@ describe("his marks never reach a model off this PC", () => {
     expect(keptOf(daemon)).not.toContain(MARKS_KEPT_OFF);
   });
 
-  it("a cascade from the model on this PC to the cloud sends the cloud no marks", async () => {
-    const { daemon, cloud, localPrompts } = await holdingMarks({ bindToOpenAi: false });
-    const router = daemon.getModelRouter();
+  /** The same daemon on the model on this PC, whose turns escalate to OpenAI, consented. */
+  async function escalating(marks: boolean): Promise<Rig> {
+    const rig = await holdingMarks({ bindToOpenAi: false, marks });
+    const router = rig.daemon.getModelRouter();
     if (!router) throw new Error("no model router");
     router.setCascadeConfig({ enabled: true }, { provider: "openai", modelId: "gpt-4.1" });
-    daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    rig.daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    return rig;
+  }
 
-    await daemon.sendChat({
-      taskId: "default",
-      text: "Plan the fix for these two and then the test, step by step.",
-    });
+  const PLAN = "Plan the fix for these two and then the test, step by step.";
 
-    // The model on this PC had them; the cascade's call to the cloud did not.
+  it("a cascade off this PC after the call here carried the marks is refused, and her answer stands", async () => {
+    const { daemon, cloud, localPrompts } = await escalating(true);
+
+    const answer = await daemon.sendChat({ taskId: "default", text: PLAN });
+
+    // The model on this PC had them; nothing at all went to the cloud.
     expect(localPrompts[0]).toContain(HELD.block);
     expect(cloud.escapes()).toEqual([]);
-    expect(cloud.modelRequests().length).toBeGreaterThan(0);
-    expect(bodiesWith(cloud, "marked_pair")).toEqual([]);
-    expect(bodiesWith(cloud, CANARY)).toEqual([]);
-    expect(bodiesWith(cloud, MARKS_KEPT_OFF).length).toBeGreaterThan(0);
-    // The conversation, the cloud's turns in it too, keeps only the stub.
+    expect(cloud.requests()).toEqual([]);
+    expect(answer.reply).toContain("Here is a start, Captain.");
     expect(keptOf(daemon)).not.toContain(CANARY);
-    expect(keptOf(daemon)).not.toContain(MARKS_KEPT_OFF);
+  });
+
+  it("the same cascade with no marks held still goes to the cloud (control)", async () => {
+    const { daemon, cloud, localPrompts } = await escalating(false);
+
+    await daemon.sendChat({ taskId: "default", text: PLAN });
+
+    expect(localPrompts[0]).not.toContain("marked_pair");
+    expect(bodiesWith(cloud, "Plan the fix").length).toBeGreaterThan(0);
   });
 });

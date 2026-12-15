@@ -4123,11 +4123,22 @@ export class Brain {
       // His marks (8A) go to a model on this PC only (R64). A route off it, or one whose place
       // is not known, gets one line in their place, and they make nothing of the turn outside
       // text. Sent, they are outside text from here on, as a pulse is (below).
-      const marksKept = { off: false };
+      const marksKept = { off: false, here: false };
       const keepMarksOff = (): void => {
         if (marksKept.off) return;
         marksKept.off = true;
         console.warn("[brain] marks: kept off an off-machine call");
+      };
+      // Once a call on this PC carried them, her draft and what her tools read may quote them:
+      // no step of the turn leaves this PC after that (R67), refused as any escalation is.
+      const keepTurnHere = (): never => {
+        if (!marksKept.here) {
+          marksKept.here = true;
+          console.warn("[brain] marks: kept this turn on this PC");
+        }
+        throw new OffMachineRefusedError(
+          "Nothing was sent: this turn read his marks on this PC, so the rest of it stays here.",
+        );
       };
       if (this.turnMarks !== null) {
         if (staysOnThisPc(activeLocality)) {
@@ -4936,7 +4947,9 @@ export class Brain {
           targetLocality !== "local-gguf" && targetLocality !== "local-loopback";
         // His marks (8A) never go to a model off this PC (R64): from the first step to one, or to
         // one whose place is not known, this step and every later one has the line in their place.
-        if (turnMarks !== null && !onThisPc(ctx.locality ?? activeLocality?.scope)) keepMarksOff();
+        // A turn whose call here carried them is refused such a step instead (R67, below).
+        const stepOffPc = !onThisPc(ctx.locality ?? activeLocality?.scope);
+        if (turnMarks !== null && stepOffPc && !this.turnMarksSent) keepMarksOff();
         const marksOff = turnMarks !== null && marksKept.off ? withMarksKeptOff : null;
         const effectiveSystem =
           targetLeavesMachine && !activeLocality?.leavesMachine
@@ -4981,6 +4994,7 @@ export class Brain {
           }
         }
         try {
+          if (stepOffPc && this.turnMarksSent) keepTurnHere();
           await assertOffMachineStepAllowed(
             { provider: targetProvider, locality: targetLocality },
             [

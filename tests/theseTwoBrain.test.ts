@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import type { ConversationArchive } from "../src/core/archive.ts";
+import { EscalationRefusedError } from "../src/core/cascade.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import type { Brain } from "../src/core/brain.ts";
 import type { Learner } from "../src/core/learner.ts";
@@ -900,12 +901,21 @@ describe("his marks stay on this PC (R64)", () => {
           budgets: false,
           history: true,
           locality: place,
-          deps: { marksForTurn },
+          deps: { marksForTurn, costAudit: new CostAuditLog() },
         });
-        r.script.reply = (prompt) => prompt.say("[[neutral]] I can't see them from here, Captain.");
+        const stepped: string[] = [];
+        r.script.reply = async (prompt) => {
+          // Its own model's step goes: the block was never in it, so nothing keeps the turn here.
+          const res = await prompt.step(stepTo(prompt, 0, place));
+          stepped.push(sentAs(res, prompt.text));
+          prompt.say("[[neutral]] I can't see them from here, Captain.");
+        };
         r.brain.send(ASK, { cloudConsent: true });
         await r.brain.whenIdle();
 
+        expect(stepped).toHaveLength(1);
+        expect(stepped[0]).not.toContain("<marked_pair");
+        expect(stepped[0]).toContain(MARKS_KEPT_OFF);
         const sent = r.prompts[0]?.text ?? "";
         expect(sent).not.toContain("<marked_pair");
         expect(sent).not.toContain("AmmoPoolExhausted");
@@ -935,38 +945,63 @@ describe("his marks stay on this PC (R64)", () => {
     },
   );
 
-  it("a step that goes off this PC mid-turn has no marks, nor has any step after it", async () => {
+  it("a step off this PC after a call here carried the marks is refused, and her answer stands", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
-      const { marksForTurn } = holding([A, B]);
+      /** Here first, then a cascade's first step to the cloud, then one to the LAN, as the router starts them. */
+      const cascade = (r: ScriptedBrain, outcomes: string[]): void => {
+        for (const place of [OFF_THIS_PC, ON_THE_LAN]) {
+          r.brain.grantOffMachineConsent(offMachineConsentKey({ ...place, provider: "openai" }));
+        }
+        r.script.reply = async (prompt) => {
+          const here = await prompt.step(stepTo(prompt, 0, ON_THIS_PC));
+          outcomes.push(
+            `here: ${sentAs(here, prompt.text).includes("<marked_pair") ? "marks" : "none"}`,
+          );
+          for (const place of [OFF_THIS_PC, ON_THE_LAN]) {
+            await prompt.step(stepTo(prompt, 0, place)).then(
+              () => outcomes.push(`${place.scope}: sent`),
+              (error: unknown) =>
+                outcomes.push(
+                  `${place.scope}: ${error instanceof EscalationRefusedError ? "refused" : String(error)}`,
+                ),
+            );
+          }
+          prompt.say("[[thinking]] They may be linked, Captain.");
+        };
+      };
+      const { held, marksForTurn } = holding([A, B]);
       const costAudit = new CostAuditLog();
       const r = await atThisPc(dir, { budgets: false, deps: { marksForTurn, costAudit } });
-      r.brain.grantOffMachineConsent(offMachineConsentKey(OFF_THIS_PC));
-      const wire: { where: string; text: string }[] = [];
-      r.script.reply = async (prompt) => {
-        // Here first, then a cascade to the model off this PC, then here again.
-        const places = [ON_THIS_PC, OFF_THIS_PC, ON_THIS_PC];
-        for (const [step, place] of places.entries()) {
-          const res = await prompt.step(stepTo(prompt, step, place));
-          wire.push({ where: place.scope, text: sentAs(res, prompt.text) });
-        }
-        prompt.say("[[thinking]] They may be linked, Captain.");
-      };
+      const outcomes: string[] = [];
+      cascade(r, outcomes);
       r.brain.send(ASK);
       await r.brain.whenIdle();
 
-      expect(wire.map((w) => w.where)).toEqual(["local-gguf", "remote-internet", "local-gguf"]);
-      const [first, off, after] = wire;
-      expect(first?.text).toContain(markedPairBlock([A, B], EVIDENCE));
-      for (const later of [off, after]) {
-        expect(later?.text).not.toContain("<marked_pair");
-        expect(later?.text).not.toContain("AmmoPoolExhausted");
-        expect(later?.text).toContain(`${ASK}\n\n${MARKS_KEPT_OFF}`);
-      }
-      // The call on this PC carried them: the turn read outside text.
-      expect(latchesOf(r.brain).readOutsideText).toBe(true);
-      expect(marksLines(warn)).toEqual([["[brain] marks: kept off an off-machine call"]]);
+      expect(outcomes).toEqual(["here: marks", "remote-internet: refused", "private-lan: refused"]);
+      // Nothing went: no attempt was written, and each was kept as held back.
+      expect(costAudit.query({ kind: "model_call_attempt" })).toEqual([]);
+      expect(costAudit.query({ kind: "model_call_blocked" })).toHaveLength(2);
+      expect(JSON.stringify(costAudit.query())).not.toContain("AmmoPoolExhausted");
+      expect(replies(r.events).at(-1)).toBe("They may be linked, Captain.");
+      expect(r.events.filter((event) => event.type === "error")).toEqual([]);
+      expect(marksLines(warn)).toEqual([["[brain] marks: kept this turn on this PC"]]);
       await r.brain.dispose();
+
+      // The control: the same turn with no marks held goes to both.
+      held.marks = [];
+      warn.mockClear();
+      const plain = await atThisPc(await mkdtemp(join(dir, "plain-")), {
+        budgets: false,
+        deps: { marksForTurn, costAudit: new CostAuditLog() },
+      });
+      const went: string[] = [];
+      cascade(plain, went);
+      plain.brain.send(ASK);
+      await plain.brain.whenIdle();
+      expect(went).toEqual(["here: none", "remote-internet: sent", "private-lan: sent"]);
+      expect(marksLines(warn)).toEqual([]);
+      await plain.brain.dispose();
     } finally {
       warn.mockRestore();
     }
