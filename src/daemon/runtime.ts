@@ -5117,6 +5117,7 @@ export class AstraDaemon {
             ? { vocalToneConfidence: params.vocalToneConfidence }
             : {}),
           ...(params.overReadOut === true ? { overReadOut: true } : {}),
+          ...(params.showsCards === true ? { showsCards: true } : {}),
           away: params.away === true,
           taskId,
           ticket,

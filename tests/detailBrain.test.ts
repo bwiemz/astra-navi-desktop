@@ -17,8 +17,10 @@ import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import { parseChatSendParams } from "../src/daemon/handlers/chatHoldHandlers.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { BrainEvent, DetailItem } from "../src/shared/ipc.ts";
 import { resetElectronBus, type IpcMainHandler } from "./helpers/electronStandIn.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import {
   expectNoThrownErrors,
   scriptedBrain,
@@ -629,4 +631,98 @@ describe("the brain carries a tool's exact words to the screen", () => {
     expect(JSON.stringify(r.traces)).not.toContain(DETAIL_SHOWN_NOTE);
     await r.brain.dispose();
   });
+});
+
+describe("attached to her daemon", () => {
+  const cleanups: (() => Promise<void> | void)[] = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await Promise.resolve(fn()).catch(() => undefined);
+    }
+  });
+
+  /** Her daemon on its real socket, on a temp home, asking a fake loopback model. */
+  async function startDaemon(): Promise<{ daemon: AstraDaemon; attached: AttachedDaemonClient }> {
+    const root = await mkdtemp(join(tmpdir(), "aichan-detail-daemon-"));
+    const prevKeyring = process.env["ASTRA_NAVI_NO_OS_KEYRING"];
+    const prevDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
+    process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
+    process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
+    cleanups.push(() => {
+      for (const [key, prev] of [
+        ["ASTRA_NAVI_NO_OS_KEYRING", prevKeyring],
+        ["ASTRA_NAVI_DATA_DIR", prevDataDir],
+      ] as const) {
+        if (prev === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = prev;
+      }
+      return rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    });
+    const socketPath = join(root, "daemon.sock");
+    const tokenFile = join(root, "daemon.token");
+    const sse = JSON.stringify({ choices: [{ delta: { content: "[[neutral]] Building it." } }] });
+    const daemon = new AstraDaemon({
+      dataDirOverride: join(root, "data"),
+      workspaceDirOverride: join(root, "workspace"),
+      cacheDirOverride: join(root, "cache"),
+      socketPath,
+      tokenFile,
+      // Given so that no `whoami.exe` runs on Windows.
+      principal: "test",
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "detail-daemon-test-passphrase",
+      fetchImpl: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes('"stream":false')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"claimed":0.0}' } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(`data: ${sse}\n\ndata: [DONE]\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    await daemon.getConfigStore().update({
+      inference: {
+        provider: "openai-compatible",
+        preset: "ollama",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        model: "test-model",
+        apiKey: "",
+      },
+    });
+    await daemon.getEngine()?.setInferenceBackend(daemon.getConfigStore().value.inference);
+    daemon.syncRoutingAndOfflineFromConfig();
+    // The desktop's own client, as index.ts attaches it.
+    const attached = new AttachedDaemonClient({ socketPath, tokenFile });
+    cleanups.push(() => attached.detach());
+    await attached.connectAndVerify();
+    return { daemon, attached };
+  }
+
+  it(
+    "a chat.send that is not held keeps showsCards on the way to her brain",
+    async () => {
+      const { daemon, attached } = await startDaemon();
+      const brain = daemon.getBrain();
+      if (!brain) throw new Error("no brain");
+      expect(brain.isHeldForWords()).toBe(false);
+      const send = vi.spyOn(brain, "send");
+
+      await attached.sendChat({ text: "Build the game.", showsCards: true });
+      await attached.sendChat({ text: "Build it from the CLI." });
+
+      // The queued path: chat.send, then the daemon's sendChat, then her brain.
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0]?.[1]).toMatchObject({ showsCards: true });
+      expect(send.mock.calls[1]?.[1]).not.toHaveProperty("showsCards");
+    },
+    testLimit(30_000),
+  );
 });
