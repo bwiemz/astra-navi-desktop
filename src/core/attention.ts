@@ -820,6 +820,14 @@ export class AttentionArbiter {
     });
   }
 
+  /**
+   * True while restored items are still in the digest, waiting for a known reading at the desk:
+   * a flush other than his own asks leaves them to the gated return flush (see `restoredIds`).
+   */
+  holdsRestored(): boolean {
+    return this.restoredIds.size > 0;
+  }
+
   /** Registers a listener told after each change to `heldState()`; returns its unsubscribe. */
   onHeldChanged(listener: () => void): () => void {
     this.heldListeners.add(listener);

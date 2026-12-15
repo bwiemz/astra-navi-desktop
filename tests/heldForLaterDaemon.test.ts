@@ -3,6 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_FOCUS_FLUSH_DELAY_MS, type AttentionSignals } from "../src/core/attention.ts";
 import { HELD_FOR_LATER_FILE, HELD_FOR_LATER_PLAIN } from "../src/core/heldForLaterFiles.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -16,6 +17,17 @@ import { testLimit } from "./helpers/testLimit.ts";
 const MARKER = "held-marker-7f3a9c51";
 const TEXT = `The nightly export finished (${MARKER}).`;
 const HELD_TEXT = `The backup check passed (${MARKER}).`;
+
+/** He is at the desk, idle, and both the game and the lock readings really answered. */
+const SURE_IDLE: AttentionSignals = {
+  gameActive: false,
+  voiceActive: false,
+  screenLocked: false,
+  gameKnown: true,
+  lockKnown: true,
+  idleSeconds: 0,
+  phoneOnLan: false,
+};
 
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 
@@ -89,6 +101,22 @@ async function filesUnder(dir: string): Promise<string[]> {
   return entries
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name));
+}
+
+/**
+ * He is back at the desk with a sure reading: the arbiter's return flush is armed and its 15 s
+ * wait run out at once (only that timer is faked, and only while it is armed and fired).
+ */
+function sureReturn(daemon: AstraDaemon): void {
+  const { arbiter } = partsOf(daemon);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    arbiter.observeSignals(SURE_IDLE);
+    expect(arbiter.hasPendingAutoFlush()).toBe(true);
+    vi.advanceTimersByTime(DEFAULT_FOCUS_FLUSH_DELAY_MS);
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 /** Raises one update while she reads him away, and waits until it is in the digest. */
@@ -177,6 +205,57 @@ describe("what she holds for later, in the daemon", () => {
       // No write still under way brings it back: a clean stop leaves no document.
       await stop();
       expect(existsSync(document)).toBe(false);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a wake or unlock (continuity.wake) leaves restored items to the gated return flush",
+    async () => {
+      const root = await tempRoot();
+      const first = await boot(root);
+      await holdOneForLater(first.daemon);
+      await first.stop();
+
+      const second = await boot(root);
+      const { arbiter } = partsOf(second.daemon);
+      expect(arbiter.holdsRestored()).toBe(true);
+      // The lock state is not known yet (nothing pushed it), as after a restart on Linux X11.
+      const woke = (await second.daemon.invokeRpc("continuity.wake", { screenLocked: false })) as {
+        flushedDigestCount: number;
+      };
+      expect(woke.flushedDigestCount).toBe(0);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(second.told).not.toHaveBeenCalled();
+      expect(arbiter.queuedDigest().map((item) => item.text)).toEqual([TEXT]);
+      expect(arbiter.holdsRestored()).toBe(true);
+
+      // A sure reading at the desk: the return flush tells it, once.
+      sureReturn(second.daemon);
+      await vi.waitFor(() => expect(second.told).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      expect(second.told.mock.calls[0]?.[0].plain).toContain(TEXT);
+      expect(arbiter.queuedDigest()).toEqual([]);
+      expect(arbiter.holdsRestored()).toBe(false);
+      await second.daemon.invokeRpc("continuity.wake", { screenLocked: false });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(second.told).toHaveBeenCalledTimes(1);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "continuity.wake still tells a digest that holds only live items, as before",
+    async () => {
+      const root = await tempRoot();
+      const { daemon, told } = await boot(root);
+      await holdOneForLater(daemon);
+      expect(partsOf(daemon).arbiter.holdsRestored()).toBe(false);
+      const woke = (await daemon.invokeRpc("continuity.wake", { screenLocked: false })) as {
+        flushedDigestCount: number;
+      };
+      expect(woke.flushedDigestCount).toBe(1);
+      await vi.waitFor(() => expect(told).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      expect(told.mock.calls[0]?.[0].plain).toContain(TEXT);
     },
     testLimit(60_000),
   );
