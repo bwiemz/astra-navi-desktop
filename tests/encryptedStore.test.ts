@@ -1525,7 +1525,11 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
         /Refused symlink/i,
       );
     }
-  });
+    // About 1.8 s of the 2.3 s this takes here is the busy-reader step (2.), not key derivation:
+    // its strict vacuum waits out SQLite's busy_timeout (WRITE_WAIT_MS, 2 s, in store.ts) on the
+    // read transaction held above, then rotateKey() refuses. It took 5.5 s on a loaded CI runner,
+    // past Linux's 5 s default (job 152755371186). 20 s still fails a hang.
+  }, testLimit(20_000));
 });
 
 function dirnamePlaceholder(filePath: string): string {
