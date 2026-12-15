@@ -22,6 +22,7 @@ import {
   AsyncLongBuildTracker,
   detectActiveUnrealProject,
   diagnoseRedBuild,
+  extractUnrealBuildTarget,
   parseUnrealBuildLog,
   resolveActiveUnrealProject,
   watchNextBuild,
@@ -48,7 +49,7 @@ afterEach(async () => {
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }
 
@@ -140,6 +141,22 @@ describe("Unreal Build Log Parser & Red-Build Diagnosis", () => {
     const greenParsed = parseUnrealBuildLog(appendedGreen);
     expect(greenParsed.status).toBe("green");
     expect(greenParsed.firstError).toBeNull();
+
+    // 5. `Building 4 actions with 16 processes...` MUST NOT overwrite detected canonical targets,
+    //    and `-Target=` / log filename fallbacks resolve Server/Editor cleanly.
+    expect(
+      extractUnrealBuildTarget(
+        "Building OrionGameServer...\nBuilding 4 actions with 16 processes...\nResult: Failed",
+      ),
+    ).toBe("Server");
+    expect(
+      extractUnrealBuildTarget(
+        "UnrealBuildTool -Target=OrionGameEditor Win64 Development\nBuilding 8 actions with 16 processes...",
+      ),
+    ).toBe("Editor");
+    expect(extractUnrealBuildTarget("Result: Succeeded\nTotal execution time: 1.1s", "UBT-Server.log")).toBe(
+      "Server",
+    );
   });
 
   it("diagnoses a red build from SharedAttention, navigates IDE to file:line:col, and watches next builds with proactive rules", async () => {

@@ -199,7 +199,7 @@ afterEach(async () => {
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }
 
@@ -589,15 +589,21 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       measuredExternally: true,
     });
     expect(promoted.promoted).toBe(true);
-    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(adapterFile);
+    const managedAdapterPath = promoted.manifest.adapterPath;
+    expect(managedAdapterPath).not.toBe(adapterFile);
+    expect(managedAdapterPath).toContain("sdft-adapters");
+    expect(managedAdapterPath.startsWith(dataDir)).toBe(true);
+    // Deleting the temporary source file MUST NOT break the promoted permanent adapter!
+    await rm(adapterFile, { force: true });
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(managedAdapterPath);
 
-    // Tampering with adapter file on disk causes fail-closed null return!
-    await writeFile(adapterFile, "tampered-weights");
+    // Tampering with the promoted permanent adapter file on disk causes fail-closed null return!
+    await writeFile(managedAdapterPath, "tampered-weights");
     expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
 
     // Restore file and verify 1-click atomic rollback via real daemon RPC returns to base model.
-    await writeFile(adapterFile, "mock-gguf-lora-weights-v1");
-    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(adapterFile);
+    await writeFile(managedAdapterPath, "mock-gguf-lora-weights-v1");
+    expect(await daemon.getActiveVerifiedSdftLoraPath()).toBe(managedAdapterPath);
     const rolled = (await rollbackRpc({}, { emitEvent: () => undefined })) as { ok: boolean };
     expect(rolled.ok).toBe(true);
     expect(await daemon.getActiveVerifiedSdftLoraPath()).toBeNull();
@@ -660,8 +666,8 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(firstCall.args).toContain("--mode");
     expect(firstCall.args).toContain("sdft");
     expect(existsSync(firstCall.datasetPath)).toBe(false); // plaintext JSONL unconditionally wiped!
-    expect(firstCall.outDir.startsWith(dataDir)).toBe(false); // trained adapter stays outside dataDir
-    expect(existsSync(join(firstCall.outDir, "candidate.gguf"))).toBe(true); // trained output preserved!
+    expect(firstCall.outDir.startsWith(dataDir)).toBe(false); // temporary training dir stays outside dataDir
+    expect(existsSync(firstCall.outDir)).toBe(false); // temporary training scratch dir cleaned up on rejection!
 
     // End-to-end overnight SDFT with real loopback baseline-vs-LoRA evaluator: promotes improved safe adapter!
     const root2 = await makeTempDir("astra-int-sdft-measured-");
@@ -739,7 +745,11 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(measuredOvernight.promotionStatus).toBe("promoted");
     expect(measuredOvernight.evaluationSummary?.measuredExternally).toBe(true);
     expect(measuredOvernight.evaluationSummary?.heldOutDeltaPt).toBeGreaterThan(0);
-    expect(await evalDaemon.getActiveVerifiedSdftLoraPath()).toContain("small-lora.gguf");
+    const activeMeasuredPath = await evalDaemon.getActiveVerifiedSdftLoraPath();
+    expect(activeMeasuredPath).toBeTruthy();
+    expect(activeMeasuredPath).toContain("sdft-adapters");
+    expect(activeMeasuredPath?.endsWith(".gguf")).toBe(true);
+    expect(activeMeasuredPath?.startsWith(join(root2, "data"))).toBe(true);
 
     // Verify `sdft.evaluateCandidate` enforces the `sdftRunning` GPU mutex and releases it in `finally`.
     let releaseFirstEval: () => void = () => undefined;
@@ -1076,13 +1086,16 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
       activeAdapterVerified: boolean;
       activeAdapterPath: string | null;
     };
+    const promotedManagedPath = promotedLocal.manifest.adapterPath;
+    expect(promotedManagedPath).toContain("sdft-adapters");
+    expect(promotedManagedPath).not.toBe(adapterFile);
     expect(sdftStatusValid.enabled).toBe(false);
     expect(sdftStatusValid.epochCount).toBe(1);
     expect(sdftStatusValid.activeAdapterVerified).toBe(true);
-    expect(sdftStatusValid.activeAdapterPath).toBe(adapterFile);
+    expect(sdftStatusValid.activeAdapterPath).toBe(promotedManagedPath);
 
-    // Tampering adapter bytes MUST cause local settings:sdft-status fallback to fail closed!
-    await writeFile(adapterFile, "TAMPERED-ADAPTER-BYTES");
+    // Tampering permanent managed adapter bytes MUST cause local settings:sdft-status fallback to fail closed!
+    await writeFile(promotedManagedPath, "TAMPERED-ADAPTER-BYTES");
     const sdftStatusTampered = (await invoke("settings:sdft-status")) as {
       activeAdapterVerified: boolean;
       activeAdapterPath: string | null;
