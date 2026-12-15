@@ -17,7 +17,7 @@ import {
   type ReviewTurn,
 } from "../evals/evening/soak/review.ts";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
-import type { Script, Step } from "../evals/evening/scenario.ts";
+import { STEP_DESK, type Script } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { TracedCall } from "../src/core/trace.ts";
@@ -167,19 +167,29 @@ describe("preflight", () => {
 });
 
 describe("scoreLoops", () => {
-  const alertStep: Step = { id: "s1", title: "s1", actions: [], expect: {} };
-  const script: Script = { name: "evening", steps: [alertStep], openAtEnd: [] };
-  const events: LedgerEvent[] = [];
+  const script: Script = { name: "evening", steps: [STEP_DESK], openAtEnd: [] };
+  const loopEvents = (offset: number): LedgerEvent[] => [
+    { at: offset, type: "step", stepId: STEP_DESK.id },
+    {
+      at: offset + 1,
+      type: "said",
+      channel: "digest",
+      text: "While you were away, the Orbit build failed and was fixed.",
+    },
+  ];
   it(
-    "scores each loop on its own ledger",
+    "scores each loop on its own ledger, so the same alert in two loops is no duplicate",
     () => {
+      const a = loopEvents(0);
+      const b = loopEvents(1_000);
       const scored = scoreLoops([
-        { index: 0, script, events },
-        { index: 1, script, events },
+        { index: 0, script, events: a },
+        { index: 1, script, events: b },
       ]);
       expect(scored.map((s) => s.index)).toEqual([0, 1]);
-      expect(scored.every((s) => s.name === "evening" && s.score.duplicates === 0)).toBe(true);
-      expect(scored[0]?.gate.passed).toBe(scoreEvening(events, script).duplicates === 0);
+      expect(scored.map((s) => s.score.duplicates)).toEqual([0, 0]);
+      // The same two ledgers read as one evening are a duplicate: that is what isolation avoids.
+      expect(scoreEvening([...a, ...b], script).duplicates).toBe(1);
     },
     testLimit(5_000),
   );
