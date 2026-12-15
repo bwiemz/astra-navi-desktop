@@ -1,7 +1,16 @@
 import type { FastVoiceMarks, MarkLabel } from "../core/fastVoiceCommands.ts";
 import { HANDED_CLIPBOARD_MAX } from "../core/theseTwo/clipboardMark.ts";
-import type { BrainEvent, DetailItem, EvidenceLine, MarkView, MarksView } from "../shared/ipc.ts";
+import {
+  MARKS_NOT_CHANGED,
+  type BrainEvent,
+  type DetailItem,
+  type EvidenceLine,
+  type MarkView,
+  type MarksView,
+} from "../shared/ipc.ts";
 import type { DetailJumps } from "./detailJumps.ts";
+
+export { MARKS_NOT_CHANGED };
 
 /**
  * "These two" (8A) in desktop main: the mark and dismiss keys, his marks by voice, and the
@@ -13,9 +22,6 @@ import type { DetailJumps } from "./detailJumps.ts";
 
 /** Where the daemon asks desktop main for his clipboard; on Linux it reads Klipper itself. */
 const HANDS_OVER_CLIPBOARD: ReadonlySet<NodeJS.Platform> = new Set(["win32", "darwin"]);
-
-/** What the page is told when the panel's change failed: never the daemon's words (a path, say). */
-export const MARKS_NOT_CHANGED = "Her marks could not be changed.";
 
 const NO_MARKS: MarksView = { marks: [], evidence: [], notice: null, awaitingCopy: false };
 

@@ -6493,7 +6493,8 @@ export class Brain {
   /**
    * `cardError`: the segment's card holds an error so far (G37), so the window plays no success
    * nod as this reply opens. Read from the items noted before it opens; one noted later comes with
-   * the card.
+   * the card. `marked` (8A, R66): only when the turn's call on this PC carried his marks, never
+   * when they were kept off it (R64): the evidence lines it was given, and nothing of the marks.
    */
   private openReply(cardError = cardHoldsError(this.turnDetail)): void {
     if (this.replyOpen) {
@@ -6501,7 +6502,14 @@ export class Brain {
     }
     this.replyOpen = true;
     this.replyHasText = false;
-    this.deps.emit({ type: "reply-start", ...(cardError ? { cardError: true } : {}) });
+    const carried = this.turnMarksSent ? this.turnMarks : null;
+    this.deps.emit({
+      type: "reply-start",
+      ...(cardError ? { cardError: true } : {}),
+      ...(carried === null
+        ? {}
+        : { marked: { evidence: carried.evidence.map(({ tag, text }) => ({ tag, text })) } }),
+    });
   }
 
   /** Text of the reply being written goes out, and is kept for the checks that read it. */

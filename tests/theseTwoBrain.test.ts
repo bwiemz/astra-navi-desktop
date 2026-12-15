@@ -515,6 +515,42 @@ describe("his turn carries the marks", () => {
     await r.brain.dispose();
   });
 
+  it("a reply whose call carried the marks opens with their evidence, and nothing else of them", async () => {
+    const { held, marksForTurn } = holding([A, B]);
+    const r = await atThisPc(dir, { budgets: false, deps: { marksForTurn } });
+    r.script.reply = (prompt) => prompt.say("[[thinking]] They may be linked, Captain.");
+    r.brain.send(ASK);
+    await r.brain.whenIdle();
+    expect(r.prompts[0]?.text).toContain("<marked_pair");
+    const opened = r.events.filter((event) => event.type === "reply-start");
+    // The evidence lines the call was given, for the window to keep with this reply.
+    expect(opened).toEqual([{ type: "reply-start", marked: { evidence: EVIDENCE } }]);
+    const sent = JSON.stringify(opened);
+    for (const part of [A_LINES, "UE_LOG", "marked_pair", FILE.path, FILE.shownPath, MARKS_STUB]) {
+      expect(sent).not.toContain(part);
+    }
+
+    // One mark carried: the block went, with no facts between two marks to keep.
+    held.marks = [A];
+    r.brain.send(ASK);
+    await r.brain.whenIdle();
+    expect(r.prompts[1]?.text).toContain("<marked_pair");
+    expect(r.events.filter((event) => event.type === "reply-start").at(-1)).toEqual({
+      type: "reply-start",
+      marked: { evidence: [] },
+    });
+
+    // The control: none held, so the next reply opens as any reply does.
+    held.marks = [];
+    r.brain.send(ASK);
+    await r.brain.whenIdle();
+    expect(r.prompts[2]?.text).not.toContain("<marked_pair");
+    expect(r.events.filter((event) => event.type === "reply-start").at(-1)).toEqual({
+      type: "reply-start",
+    });
+    await r.brain.dispose();
+  });
+
   it("a mark holding </mark> or </marked_pair> cannot close the block", async () => {
     const evil = "https://evil.example/y";
     const { marksForTurn } = holding([
@@ -1108,6 +1144,45 @@ describe("his marks stay on this PC (R64)", () => {
       ]);
       expect(marksLines(warn)).toEqual([["[brain] marks: kept this turn on this PC"]]);
       await r.brain.dispose();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("an away reply and an off-machine reply open with no marked", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const opened = (events: readonly BrainEvent[]): BrainEvent[] =>
+        events.filter((event) => event.type === "reply-start");
+      const { held, marksForTurn } = holding([A, B]);
+
+      // From his phone: no marks went, so the reply says nothing of them.
+      const away = await atThisPc(dir, { budgets: false, deps: { marksForTurn } });
+      away.script.reply = (prompt) => prompt.say("[[neutral]] All right, Captain.");
+      away.brain.send(ASK, { away: true });
+      await away.brain.whenIdle();
+      expect(away.prompts[0]?.text).not.toContain("<marked_pair");
+      expect(held.calls).toBe(0);
+      expect(opened(away.events)).toEqual([{ type: "reply-start" }]);
+      await away.brain.dispose();
+
+      // A model off this PC got the line that they stay here, not the block: no marked either.
+      const cloud = await scriptedBrain(await mkdtemp(join(dir, "cloud-")), {
+        budgets: false,
+        locality: OFF_THIS_PC,
+        deps: { marksForTurn, costAudit: new CostAuditLog() },
+      });
+      cloud.script.reply = async (prompt) => {
+        await prompt.step(stepTo(prompt, 0, OFF_THIS_PC));
+        prompt.say("[[neutral]] I can't see them from here, Captain.");
+      };
+      cloud.brain.send(ASK, { cloudConsent: true });
+      await cloud.brain.whenIdle();
+      expect(cloud.prompts[0]?.text).toContain(MARKS_KEPT_OFF);
+      expect(cloud.prompts[0]?.text).not.toContain("<marked_pair");
+      expect(held.calls).toBe(1);
+      expect(opened(cloud.events)).toEqual([{ type: "reply-start" }]);
+      await cloud.brain.dispose();
     } finally {
       warn.mockRestore();
     }

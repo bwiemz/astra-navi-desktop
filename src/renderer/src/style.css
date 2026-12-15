@@ -848,6 +848,210 @@ body[data-mood="sad"] {
   color: var(--nebula);
 }
 
+/*
+  His marks A and B ("these two", 8A): a card pinned above the conversation, at the head of her
+  balloon or of the conversation's list. Each row is edged in cyan, amber while stale, quiet while
+  hidden; places and text in code font; "for" in green, "against" in red. Nothing moves, so it
+  reads the same with reduced motion. A long card scrolls inside itself, never past her window.
+*/
+.marks-panel {
+  flex: none;
+}
+
+.marks-card {
+  margin: 10px 12px 0 16px;
+  padding: 8px 10px;
+  max-height: calc(var(--window-height, 100vh) * 0.35);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--void);
+  font-size: 0.86em;
+}
+
+.log > .marks-panel .marks-card {
+  margin: 10px 14px 0;
+}
+
+.marks-notice {
+  margin: 0 0 6px;
+  color: var(--starlight);
+}
+
+.marks-waiting {
+  margin: 0;
+  color: var(--beacon);
+}
+
+.marks-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.marks-row {
+  padding: 5px 0 6px 8px;
+  border-left: 3px solid var(--holo);
+}
+
+.marks-row + .marks-row {
+  margin-top: 6px;
+}
+
+.marks-row[data-stale="true"] {
+  border-left-color: var(--beacon);
+}
+
+.marks-row[data-hidden="true"] {
+  border-left-color: var(--nebula-dim);
+}
+
+.marks-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.marks-label {
+  color: var(--holo-hi);
+  font-family: var(--font-display);
+  font-weight: 700;
+}
+
+.marks-where,
+.marks-hidden-line {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--nebula);
+}
+
+.marks-place {
+  color: var(--holo-hi);
+  font-family: var(--font-code);
+}
+
+.marks-taken {
+  color: var(--nebula-dim);
+}
+
+.marks-more {
+  margin: 0;
+  color: var(--nebula-dim);
+}
+
+.marks-preview {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--starlight);
+  font-family: var(--font-code);
+}
+
+.marks-stale {
+  margin: 4px 0 0;
+  color: var(--beacon);
+}
+
+.marks-stale-actions,
+.marks-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.marks-card button {
+  padding: 1px 9px;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--hull);
+  color: var(--starlight);
+  font: inherit;
+  font-family: var(--font-display);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.marks-card button:hover {
+  border-color: var(--holo);
+  color: var(--holo);
+}
+
+.marks-card button:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 1px;
+}
+
+.marks-card .marks-forget {
+  padding: 0 7px;
+  color: var(--nebula);
+}
+
+.marks-card .marks-open,
+.marks-card .marks-reanchor {
+  border-color: var(--edge-strong);
+  color: var(--holo);
+}
+
+.marks-evidence {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hull-line);
+}
+
+/* In a reply's log entry, the evidence it was asked with stands as a small card of its own. */
+.log-her .marks-evidence {
+  margin: 8px 0 2px;
+  padding: 6px 10px;
+  border: 1px solid var(--hull-line);
+  border-radius: 8px;
+  background: var(--void);
+  font-size: 0.86em;
+}
+
+.marks-evidence-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.marks-evidence-list li {
+  display: grid;
+  grid-template-columns: 4.6em 1fr;
+  gap: 6px;
+}
+
+.marks-evidence-tag {
+  color: var(--nebula);
+  font-family: var(--font-display);
+  font-weight: 600;
+}
+
+.marks-evidence-list li[data-tag="for"] .marks-evidence-tag {
+  color: var(--signal);
+}
+
+.marks-evidence-list li[data-tag="against"] .marks-evidence-tag {
+  color: var(--flare);
+}
+
+.marks-ride {
+  margin: 6px 0 0;
+  color: var(--nebula-dim);
+}
+
+.marks-status {
+  margin: 0;
+  color: var(--beacon);
+}
+
+.marks-status:not(:empty) {
+  margin-top: 6px;
+}
+
 /* ---------- what she is doing right now ---------- */
 
 .activity {
