@@ -69,11 +69,11 @@ export function vocabularyRefusal(
   if (everyField.some((f) => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(f))) {
     return "Line breaks and hidden characters can't be used.";
   }
-  if ([...trimmed.term].length > 40) return "Keep the word under 40 letters.";
-  if (trimmed.heardAs.length > 5 || trimmed.heardAs.some((f) => [...f].length > 40)) {
-    return "Give up to 5 ways it's heard, each under 40 letters.";
+  if (trimmed.term.length > 40) return "Keep the word to 40 letters or fewer.";
+  if (trimmed.heardAs.length > 5 || trimmed.heardAs.some((f) => f.length > 40)) {
+    return "Give up to 5 ways it's heard, each 40 letters or fewer.";
   }
-  if ((trimmed.sayAs ?? "").length > 60) return "Keep how it's said under 60 letters.";
+  if ((trimmed.sayAs ?? "").length > 60) return "Keep how it's said to 60 letters or fewer.";
 
   if (ADDRESS.test(trimmed.term) || ADDRESS.test(trimmed.sayAs ?? "")) {
     return "Web addresses can't be taught; use a plain word.";

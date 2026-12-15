@@ -85,17 +85,24 @@ describe("vocabularyRefusal", () => {
 
   it("gives one short reason for each limit", () => {
     expect(refusal({ term: "x".repeat(41), heardAs: ["a"] })).toBe(
-      "Keep the word under 40 letters.",
+      "Keep the word to 40 letters or fewer.",
     );
-    const heard = "Give up to 5 ways it's heard, each under 40 letters.";
+    const heard = "Give up to 5 ways it's heard, each 40 letters or fewer.";
     expect(refusal({ term: "A", heardAs: ["a1", "a2", "a3", "a4", "a5", "a6"] })).toBe(heard);
     expect(refusal({ term: "A", heardAs: ["h".repeat(41)] })).toBe(heard);
     expect(refusal({ term: "A", heardAs: ["b"], sayAs: "s".repeat(61) })).toBe(
-      "Keep how it's said under 60 letters.",
+      "Keep how it's said to 60 letters or fewer.",
     );
     const hidden = "Line breaks and hidden characters can't be used.";
     expect(refusal({ term: "A\nB", heardAs: ["ab"] })).toBe(hidden);
     expect(refusal({ term: "A", heardAs: ["a\u2028b"] })).toBe(hidden);
+  });
+
+  it("lets a 40-character term pass and refuses 41", () => {
+    expect(refusal({ term: "x".repeat(40), heardAs: ["a"] })).toBeNull();
+    expect(refusal({ term: "x".repeat(41), heardAs: ["a"] })).toBe(
+      "Keep the word to 40 letters or fewer.",
+    );
   });
 
   it("treats a say-as of only blanks as none", () => {
