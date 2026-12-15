@@ -83,6 +83,7 @@ export interface AttachedChatSendParams {
   spoken?: boolean;
   vocalTone?: string;
   vocalToneConfidence?: number;
+  overReadOut?: boolean;
   away?: boolean;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -759,6 +760,7 @@ export class AttachedDaemonClient {
     if (params.vocalToneConfidence !== undefined) {
       payload["vocalToneConfidence"] = params.vocalToneConfidence;
     }
+    if (params.overReadOut === true) payload["overReadOut"] = true;
     if (params.away !== undefined) payload["away"] = params.away;
     if (params.dryRun !== undefined) payload["dryRun"] = params.dryRun;
     if (params.cloudConsent !== undefined) payload["cloudConsent"] = params.cloudConsent;

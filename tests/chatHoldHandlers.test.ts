@@ -22,6 +22,7 @@ import {
 } from "../src/core/spatialBinding.ts";
 import {
   createChatHoldHandlers,
+  parseChatSendParams,
   type ChatHoldHandlerDeps,
   type ChatSendInput,
   type ChatSendResult,
@@ -495,6 +496,112 @@ describe("the hold's own calls", () => {
       released: false,
     });
     expect(r.holdEvents()).toEqual([HELD, settled("not-for-her")]);
+    await r.finish();
+    await r.brain.dispose();
+  });
+});
+
+describe("overReadOut", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "astra-chat-hold-echo-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  /** The rig's fast path, as the daemon wires it: the flag and the hands switch both reach it. */
+  function withHandsSwitch(r: Rig): Mock<(enabled: boolean) => void> {
+    const setHandsOff = vi.fn<(enabled: boolean) => void>();
+    r.fast = (text, opts): Promise<FastVoiceCommandResult> =>
+      tryHandleFastVoiceCommand(text, {
+        source: opts.source,
+        dryRun: opts.dryRun,
+        ...(opts.overReadOut === true ? { overReadOut: true } : {}),
+        setHandsOff,
+        interruptTurn: () => r.brain.interrupt(),
+      });
+    return setHandsOff;
+  }
+
+  it("is read only as the boolean true", () => {
+    expect(parseChatSendParams({ text: "x", overReadOut: true })).toMatchObject({
+      overReadOut: true,
+    });
+    for (const value of ["true", 1, null, false, undefined]) {
+      expect(parseChatSendParams({ text: "x", overReadOut: value })).not.toHaveProperty(
+        "overReadOut",
+      );
+    }
+    expect(parseChatSendParams({ text: "x" })).not.toHaveProperty("overReadOut");
+  });
+
+  it("a flagged 'resume hands' while held does not switch hands on, and the brain gets the flag", async () => {
+    const r = await rig(dir);
+    const setHandsOff = withHandsSwitch(r);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    await r.send({ text: "resume hands", spoken: true, overReadOut: true });
+
+    // The send is the proof the utterance was handled: only now can "never called" mean anything.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toMatchObject({ overReadOut: true });
+    expect(setHandsOff).not.toHaveBeenCalled();
+    await r.turn(2).started;
+    r.turn(2).finish();
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("the same words unflagged while held do switch hands on", async () => {
+    const r = await rig(dir);
+    const setHandsOff = withHandsSwitch(r);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    await r.send({ text: "resume hands", spoken: true });
+
+    expect(setHandsOff).toHaveBeenCalledWith(false);
+    expect(send).not.toHaveBeenCalled();
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("a flagged 'stop' while held still interrupts her", async () => {
+    const r = await rig(dir);
+    withHandsSwitch(r);
+    await heldAnswer(r);
+
+    const result = await r.send({ text: "stop", spoken: true, overReadOut: true });
+
+    expect(result).toEqual({ ok: true, taskId: "default", reply: "Stopped." });
+    expect(r.holdEvents()).toEqual([HELD, settled("aborted")]);
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("a flagged send while held reaches the brain with the flag and leaves the follow-up memory alone", async () => {
+    const r = await rig(dir);
+    const clear = vi.fn();
+    const handlers = createChatHoldHandlers({
+      getBrain: () => r.brain,
+      getSpatialBinder: () => null,
+      sendChat: r.sendChat,
+      handleFastVoiceUtterance: (text, opts) => r.fast(text, opts),
+      clearFastFollowUps: clear,
+    }).buildRpcHandlers();
+    const call = async (params: Record<string, unknown>): Promise<unknown> =>
+      handlers["chat.send"]?.(params, { emitEvent: () => undefined });
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    await call({ text: EDIT, spoken: true, overReadOut: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toMatchObject({ overReadOut: true });
+    expect(clear).not.toHaveBeenCalled();
+    await r.turn(2).started;
+    r.turn(2).finish();
     await r.finish();
     await r.brain.dispose();
   });

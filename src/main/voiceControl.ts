@@ -6,6 +6,7 @@ import type { Brain } from "../core/brain.ts";
 import type { CompanionStateData } from "../core/companionState.ts";
 import type { Config, ConfigStore } from "../core/config.ts";
 import {
+  actsOverReadOut,
   classifyVoiceCommandOwnership,
   isLockScreenRefusal,
   parseFastVoiceCommand,
@@ -784,6 +785,8 @@ export interface VoiceControllerDeps {
       sttMs?: number;
       vocalTone?: UserVocalTone;
       vocalToneConfidence?: number;
+      /** His speech started while she read text aloud: the words may be that text heard back. */
+      overReadOut?: true;
     },
   ): void;
   /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
@@ -919,6 +922,8 @@ export interface VoiceControllerDeps {
     sttMs?: number;
     vocalTone?: UserVocalTone;
     vocalToneConfidence?: number;
+    /** His speech started while she read text aloud: the words may be that text heard back. */
+    overReadOut?: true;
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
   talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
@@ -1788,9 +1793,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     );
   }
 
-  /** Reads out the exact text "read me the exact …" asked for: the reader's only way to speak. */
+  /**
+   * Reads out the exact text "read me the exact …" asked for: the reader's only way to speak. The
+   * text may be anyone's (a tool's own words), so its audio is marked as outside text.
+   */
   function speakReadOut(line: string): void {
-    speaker?.say(line);
+    speaker?.say(line, { outsideText: true });
   }
 
   /**
@@ -1831,6 +1839,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
       return notForHer();
     }
+    // Speech that starts while she reads outside text aloud may be that text heard back, at any
+    // length: it may only stop, quiet or read, and the brain gets it as words that may not be his.
+    // Decided here, before anything acts or cuts her audio.
+    const overReadOut = selfEcho.startsInOutsideText(speechStartAt);
     if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] heard: ${JSON.stringify(text)}`);
     let said = text;
     if (nameRequired()) {
@@ -1921,8 +1933,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const timers = resolveFastVoiceTimers();
     const followUps = resolveFastFollowUps();
     // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
-    // it stands for, so every gate below meets it as that command. Reading changes nothing.
-    const parsedFast = parseFastVoiceCommand(said) ?? followUps?.read(said, timers)?.parsed ?? null;
+    // it stands for, so every gate below meets it as that command. Reading changes nothing. Over a
+    // read-out it is not read: the words may be hers.
+    const parsedFast =
+      parseFastVoiceCommand(said) ??
+      (overReadOut ? null : followUps?.read(said, timers)?.parsed) ??
+      null;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
     // Answered here, his words release a hold on her work; a stop ends that work instead.
     const stopWord = parsedFast?.kind === "stop";
@@ -1935,17 +1951,22 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return "answered-here";
     }
 
+    // Over a read-out, a command that would do more than stop, quiet or read acts neither here nor
+    // at her daemon: the words go to the brain, flagged.
+    const actingFast =
+      parsedFast !== null && overReadOut && !actsOverReadOut(parsedFast) ? null : parsedFast;
+
     // Unified Voice Command Contract across standalone & attached modes:
     // When desktop is attached to a running daemon, daemon-owned service commands (timers, undo,
     // task_status, app_launch — plus handsOff if no local unified bridge is wired) MUST NOT be
     // consumed locally; route them cleanly through `onSpokenSend` to the service owning state.
     const routeFastToAttachedDaemon =
-      parsedFast !== null &&
+      actingFast !== null &&
       fastOwnership !== null &&
       isAttached &&
       fastOwnership.owner === "daemon_service" &&
       (!fastOwnership.requiresDesktopLocalHook ||
-        (parsedFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
+        (actingFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
 
     const activeCoach = resolveGuidedCoach();
     const coachActive = activeCoach?.getSession()?.active === true;
@@ -1971,8 +1992,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         ...deps.voiceCommandHandlers,
       };
-      const cmdResult = await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun });
-      if (cmdResult.handled) {
+      // Over a read-out the dispatcher is first asked, without acting, what the words would do: it
+      // runs a command's handler before it names the command, so asking afterwards is too late.
+      const overReadOutMatch = overReadOut
+        ? await dispatchVoiceCommand(said, commandHandlers, { dryRun: true })
+        : null;
+      const mayDispatch =
+        overReadOutMatch === null ||
+        !overReadOutMatch.matched ||
+        (overReadOutMatch.command !== undefined && actsOverReadOut(overReadOutMatch.command));
+      const cmdResult = mayDispatch
+        ? await dispatchVoiceCommand(said, commandHandlers, { dryRun: isDryRun })
+        : null;
+      if (cmdResult?.handled) {
         deps.hearing?.setRoute("fast");
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
@@ -1992,18 +2024,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Zero-LLM desktop fast voice command path (< 30 ms): handles desktop-local hardware/UI commands
     // (always) and daemon-owned commands (only in standalone mode; attached mode routes them to daemon),
     // with preview / dry-run resolved BEFORE any mutation.
-    if (parsedFast && !routeFastToAttachedDaemon) {
+    if (actingFast && !routeFastToAttachedDaemon) {
       const blockedMutation =
         !isDryRun &&
-        ((parsedFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
-          (parsedFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
+        ((actingFast.kind === "undo" && (isHandsOff || pendingApproval)) ||
+          (actingFast.kind === "timer" && fastOwnership?.mutating === true && pendingApproval));
       if (blockedMutation) {
         deps.hearing?.setRoute("fast");
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
       }
 
-      const inboxWithheld = isLocked || (pendingApproval && parsedFast.kind !== "task_status");
+      const inboxWithheld = isLocked || (pendingApproval && actingFast.kind !== "task_status");
       const missionInbox = inboxWithheld ? null : resolveMissionInbox();
       // Attached, the inbox is the daemon's: "stop" asks it there, under the same conditions.
       const stopTaskElsewhere =
@@ -2019,6 +2051,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const fastResult = await tryHandleFastVoiceCommand(said, {
         source: "voice",
         dryRun: isDryRun,
+        ...(overReadOut ? { overReadOut: true } : {}),
         nowMs: Date.now,
         ...(speechEndAt !== undefined ? { eosAtMs: speechEndAt } : {}),
         isScreenLocked: () => isLocked,
@@ -2109,8 +2142,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       } else {
         deps.hearing?.setRoute("fast");
         deps.fastVoice?.onResult?.(fastResult);
-        // Attached, this desktop holds no fast memory: her daemon's must hear of it too.
-        if (isAttached && !isDryRun) deps.clearAttachedFollowUps?.();
+        // Attached, this desktop holds no fast memory: her daemon's must hear of it too. Over a
+        // read-out it is left as it was, as her own process leaves it.
+        if (isAttached && !isDryRun && !overReadOut) deps.clearAttachedFollowUps?.();
         answeredWithoutBrain(said, hereRelease);
         return "answered-here";
       }
@@ -2213,10 +2247,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       ...(toneRes && toneRes.tone !== "neutral" && toneRes.confidence > 0
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
+      ...(overReadOut ? { overReadOut: true as const } : {}),
     };
     // His words are the brain's now: what the fast memory held is not what he is talking
-    // about. A preview is not his turn, so it leaves the memory.
-    if (localBrain && !isDryRun) followUps?.clear();
+    // about. A preview is not his turn, so it leaves the memory, and so do words that may be
+    // her read-out heard back.
+    if (localBrain && !isDryRun && !overReadOut) followUps?.clear();
 
     // Opt-in `H2.3a` Talker–Reasoner full-duplex turn start (System-1 backchannel only;
     // System-2 Brain ALWAYS owns tool execution, ToolSequenceGuard, and OutcomeLedger).
@@ -2314,6 +2350,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 sttMs,
                 vocalTone: spokenOpts.vocalTone,
                 vocalToneConfidence: spokenOpts.vocalToneConfidence,
+                ...(overReadOut ? { overReadOut: true as const } : {}),
               });
             }
             if (!localBrain) {
@@ -2560,7 +2597,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.chunkId !== undefined && meta.text) {
-          selfEcho.noteSent(meta.chunkId, meta.text, durationMs);
+          // A read-out's chunk stays marked as outside text, so speech over it can be told.
+          selfEcho.noteSent(
+            meta.chunkId,
+            meta.text,
+            durationMs,
+            meta.outsideText ? { outsideText: true } : {},
+          );
         }
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {

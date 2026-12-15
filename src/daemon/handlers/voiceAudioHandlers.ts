@@ -103,6 +103,7 @@ export interface VoiceAudioController {
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -310,6 +311,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       source?: MissionInboxSource;
       deviceName?: string;
       dryRun?: boolean;
+      overReadOut?: boolean;
       onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
       listApps?: () => Promise<DesktopApp[]>;
       openApp?: (id: string) => Promise<DesktopApp>;
@@ -321,6 +323,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       eosAtMs: options.eosAtMs,
       source: options.source ?? "voice",
       dryRun: effectiveDryRun,
+      ...(options.overReadOut === true ? { overReadOut: true } : {}),
       isScreenLocked: () => deps.isScreenLocked?.() === true,
       ...(deps.setHandsOff ? { setHandsOff: (enabled) => deps.setHandsOff?.(enabled) } : {}),
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),

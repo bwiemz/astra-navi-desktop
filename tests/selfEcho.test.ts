@@ -303,3 +303,82 @@ describe("SelfEcho", () => {
     expect(parsing).toEqual([]);
   });
 });
+
+describe("startsInOutsideText", () => {
+  const LINE = "Line 142. Expected 3 got 4. Yes.";
+  const T0 = 10_000;
+
+  it("is true from the start of tagged audio to its end plus the grace, and no further", () => {
+    const { clock, echo } = setup();
+    clock.t = T0;
+    echo.noteSent(1, LINE, 2000, { outsideText: true });
+    echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    expect(echo.startsInOutsideText(T0)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 1000)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 2000 + 250)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 2000 + 251)).toBe(false);
+    expect(echo.startsInOutsideText(T0 - 1)).toBe(false);
+  });
+
+  it("is false for the same line sent without the option, and isEcho is the same either way", () => {
+    const tagged = setup();
+    tagged.clock.t = T0;
+    tagged.echo.noteSent(1, LINE, 2000, { outsideText: true });
+    tagged.echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    const plain = setup();
+    plain.clock.t = T0;
+    plain.echo.noteSent(1, LINE, 2000);
+    plain.echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    expect(plain.echo.startsInOutsideText(T0 + 1000)).toBe(false);
+    tagged.clock.t = T0 + 2000;
+    plain.clock.t = T0 + 2000;
+    const heard = "expected 3 got 4 yes";
+    expect(tagged.echo.isEcho(heard, T0 + 500, T0 + 2000)).toBe(
+      plain.echo.isEcho(heard, T0 + 500, T0 + 2000),
+    );
+    expect(plain.echo.isEcho(heard, T0 + 500, T0 + 2000)).toBe(true);
+    expect(tagged.echo.isEcho("nothing like it at all", T0 + 500, T0 + 2000)).toBe(
+      plain.echo.isEcho("nothing like it at all", T0 + 500, T0 + 2000),
+    );
+  });
+
+  it("stays true when the ack names the chunk by text only", () => {
+    const { clock, echo } = setup();
+    clock.t = T0;
+    echo.noteSent(1, LINE, 2000, { outsideText: true });
+    echo.ack({ text: LINE, startedAtMs: T0, durationMs: 2000 });
+    expect(echo.startsInOutsideText(T0 + 1000)).toBe(true);
+  });
+
+  it("follows a cut(): true to the cut plus the grace, then false", () => {
+    const { clock, echo } = setup();
+    clock.t = T0;
+    echo.noteSent(1, LINE, 2000, { outsideText: true });
+    echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    clock.t = T0 + 500;
+    echo.cut();
+    expect(echo.startsInOutsideText(T0 + 500 + 250)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 500 + 251)).toBe(false);
+  });
+
+  it("is false when the speech start is unknown", () => {
+    const { clock, echo } = setup();
+    clock.t = T0;
+    echo.noteSent(1, LINE, 2000, { outsideText: true });
+    echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    expect(echo.startsInOutsideText(undefined)).toBe(false);
+  });
+
+  it("with a tagged and an untagged segment back to back, is true only inside the tagged span", () => {
+    const { clock, echo } = setup();
+    clock.t = T0;
+    echo.noteSent(1, LINE, 2000, { outsideText: true });
+    echo.ack({ chunkId: 1, startedAtMs: T0, durationMs: 2000 });
+    echo.noteSent(2, "Okay then here we go again", 2000);
+    echo.ack({ chunkId: 2, startedAtMs: T0 + 2000, durationMs: 2000 });
+    expect(echo.startsInOutsideText(T0 + 1000)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 2000 + 250)).toBe(true);
+    expect(echo.startsInOutsideText(T0 + 2000 + 251)).toBe(false);
+    expect(echo.startsInOutsideText(T0 + 3000)).toBe(false);
+  });
+});

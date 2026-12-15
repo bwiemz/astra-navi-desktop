@@ -306,6 +306,9 @@ import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
 const MAX_REPLY_TOKENS = 8192;
+/** Beside his words on a turn heard over her read-out, never in them. */
+const READ_OUT_HEARD_BACK =
+  "Captain spoke while you were reading text aloud, so these words may be your own voice heard back. Answer in words only. If Captain wants something done, ask them to say it again.";
 /** What a call answers that was to start after the reply was stopped: nothing of it ran. */
 const NOT_STARTED_AFTER_STOP = "Not done: the reply was stopped before this call started.";
 
@@ -546,6 +549,11 @@ export interface SendOptions {
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicitly latches WhisperInject `audioTaint` on this turn (e.g. ambient/voice audio input). */
   audioTaint?: boolean;
+  /**
+   * What he said may be her own read-out heard back (the mic caught its tail). It is then not
+   * his words and has no tools. This only ever takes trust away.
+   */
+  overReadOut?: boolean;
 }
 
 interface QueuedMessage {
@@ -594,6 +602,8 @@ interface QueuedMessage {
   omniAudio?: OmniAudioTransportEnvelope | null;
   /** Explicit WhisperInject `audioTaint` latch on this turn. */
   audioTaint?: boolean;
+  /** He may have been heard over her read-out: see `SendOptions.overReadOut`. */
+  overReadOut?: boolean;
   /**
    * His words that a background job "carry on" started is finishing. Set only by the brain,
    * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.
@@ -1020,13 +1030,49 @@ function splitHistoryExchanges(items: readonly ChatHistoryItem[]): {
   return { leading, exchanges };
 }
 
-/** Whether this message's turn is offered no tools: an event being told, a retry that already used tools, a wrap-up. */
+/** Whether this message's turn is offered no tools: an event being told, a retry that already used tools, a wrap-up, words heard over her read-out. */
 function offersNoTools(message: QueuedMessage): boolean {
   return (
     (message.event && !message.correction) ||
     (message.emptyRetry === true && message.emptyRetryHadTools === true) ||
-    message.wrapUp === true
+    message.wrapUp === true ||
+    message.overReadOut === true
   );
+}
+
+/**
+ * What a message the brain queues to follow this one (a correction, the wrap-up, an empty
+ * reply's retry, a continuation) keeps of it: its task and ticket, one-off model, consent and
+ * dry-run choice, and words heard over her read-out, so the follow-up offers no tools either.
+ */
+function keptForFollowUp(
+  message: QueuedMessage,
+): Pick<
+  QueuedMessage,
+  | "taskId"
+  | "ticket"
+  | "modelOverride"
+  | "cloudConsent"
+  | "cloudConsentTarget"
+  | "allowHistoryTransfer"
+  | "dryRun"
+  | "overReadOut"
+> {
+  return {
+    ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
+    ...(message.ticket ? { ticket: message.ticket } : {}),
+    ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
+    ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
+    // The consent covers the model it was given for, in the follow-up as in the reply.
+    ...(message.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: message.cloudConsentTarget }
+      : {}),
+    ...(message.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: message.allowHistoryTransfer }
+      : {}),
+    ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+    ...(message.overReadOut === true ? { overReadOut: true } : {}),
+  };
 }
 
 /** Whether this is a background job's turn (`queue`, or `queue:<job id>`). */
@@ -2048,6 +2094,7 @@ export class Brain {
       ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
       ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
+      ...(options.overReadOut === true ? { overReadOut: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
       seq: (this.sent += 1),
     };
@@ -3199,9 +3246,10 @@ export class Brain {
     this.currentMessage = message;
     // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
     // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
+    // Words heard over her read-out may be her own voice: none of his (G26).
     if (!message.correction) {
       this.turnAsk = {
-        words: ownerWordsOf(message.text),
+        words: message.overReadOut === true ? "" : ownerWordsOf(message.text),
         done: [],
         keptOut: carriesFiles(message.text) || pointsAtScreen(message.text),
         calls: [],
@@ -3231,7 +3279,8 @@ export class Brain {
       !message.correction &&
       !message.lookup &&
       !message.emptyRetry &&
-      !message.omniAudio;
+      !message.omniAudio &&
+      message.overReadOut !== true;
     let ownWords = "";
     let ownWordsEntry: OwnerWordsEntry | null = null;
     if (ownTurn) {
@@ -3282,8 +3331,8 @@ export class Brain {
       this.savedTasks.noteUserRequest();
       this.savedTasks.noteLatches(this.currentLatchState());
       // A queued job can run between her offer and his reply: it is not his answer, so the
-      // offer stays for his next message.
-      if (!isQueueTaskId(turnTaskId)) {
+      // offer stays for his next message. So does a read-out heard back: not his answer either.
+      if (!isQueueTaskId(turnTaskId) && message.overReadOut !== true) {
         offerSaveTask = this.saveOfferPending;
         this.saveOfferPending = false;
       }
@@ -3311,7 +3360,7 @@ export class Brain {
     // what rides along with his words (what was under his pointer, what she was saying when
     // he cut in, a dropped file's text): an address there is read only once he says yes. A
     // queued job's text vouches only as `queuedWordsOf` allows, whoever wrote it.
-    if (!message.event) {
+    if (!message.event && message.overReadOut !== true) {
       const vouched = isQueuedTurn(message)
         ? this.queuedWordsOf(message)
         : ownerWordsOf(message.text);
@@ -4459,6 +4508,9 @@ export class Brain {
         onScreen,
         savedTaskAside,
         repairAside,
+        message.overReadOut === true
+          ? replaceInternalCaptain(READ_OUT_HEARD_BACK, deps.config.value.character.userAddress)
+          : null,
         rapportAside,
         toneAside,
         contextPulseAside?.text ?? null,
@@ -4965,18 +5017,7 @@ export class Brain {
             event: true,
             correction: true,
             ...(followUp.correction.lookup ? { lookup: true } : {}),
-            ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-            ...(message.ticket ? { ticket: message.ticket } : {}),
-            ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-            ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-            // The consent covers the model it was given for, in the correction as in the reply.
-            ...(message.cloudConsentTarget !== undefined
-              ? { cloudConsentTarget: message.cloudConsentTarget }
-              : {}),
-            ...(message.allowHistoryTransfer !== undefined
-              ? { allowHistoryTransfer: message.allowHistoryTransfer }
-              : {}),
-            ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+            ...keptForFollowUp(message),
           });
         }
       }
@@ -4987,17 +5028,7 @@ export class Brain {
           event: true,
           correction: true,
           wrapUp: true,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       if (
@@ -5053,17 +5084,7 @@ export class Brain {
           correction: true,
           emptyRetry: true,
           emptyRetryHadTools: this.toolsDone > 0,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       // Bounded multi-segment auto-continuation: when a productive, non-spoken multi-step
@@ -5111,17 +5132,7 @@ export class Brain {
           correction: true,
           continuation: true,
           continuationIndex: nextIndex,
-          ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
-          ...(message.ticket ? { ticket: message.ticket } : {}),
-          ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
-          ...(message.cloudConsent !== undefined ? { cloudConsent: message.cloudConsent } : {}),
-          ...(message.cloudConsentTarget !== undefined
-            ? { cloudConsentTarget: message.cloudConsentTarget }
-            : {}),
-          ...(message.allowHistoryTransfer !== undefined
-            ? { allowHistoryTransfer: message.allowHistoryTransfer }
-            : {}),
-          ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
+          ...keptForFollowUp(message),
         });
       }
       // After every check of this reply is settled, so the offer is never read as a claim.
@@ -6481,11 +6492,17 @@ export class Brain {
    * His next message of his own after her offer: "carry on" within the lapse starts the
    * background job and is answered here (true); anything else drops the offer and goes on as
    * usual. A message he sent before she offered (it waited in line) cannot have answered it,
-   * so it is put to her as usual too. Events, messages from another device and background
-   * jobs' turns leave it alone.
+   * so it is put to her as usual too. Events, messages from another device, background
+   * jobs' turns and words heard over her read-out leave it alone.
    */
   private async takeUpOffer(message: QueuedMessage, dryRun: boolean): Promise<boolean> {
-    if (message.event || message.correction || message.away || isQueuedTurn(message)) {
+    if (
+      message.event ||
+      message.correction ||
+      message.away ||
+      isQueuedTurn(message) ||
+      message.overReadOut === true
+    ) {
       return false;
     }
     const offer = this.pendingOffer;
