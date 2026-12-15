@@ -394,12 +394,6 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
     await snapshot();
   }
 
-  /** A kept profile may already watch the project: the product's own watch then stands. */
-  async function watchingProject(): Promise<boolean> {
-    const listed = (await daemon.invokeRpc("watches.list")) as { watches: WatchSummary[] };
-    return listed.watches.some((watch) => watch.projectName === PROJECT);
-  }
-
   async function perform(action: StepAction): Promise<void> {
     switch (action.do) {
       case "voice.say":
@@ -408,9 +402,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
         return chat(action.text, action.modelSays);
       case "build.watch": {
         const started = await daemon.getBuildWatch()?.watch({ subject });
-        if (!started?.ok && !(await watchingProject())) {
-          throw new Error("Expected the Orbit watch to start");
-        }
+        if (!started?.ok) throw new Error("Expected the Orbit watch to start");
         await snapshot();
         return;
       }
