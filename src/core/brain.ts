@@ -618,7 +618,10 @@ interface QueuedMessage {
   overReadOut?: boolean;
   /** From a surface that draws the detail card: see `SendOptions.showsCards`. */
   showsCards?: boolean;
-  /** An event's items for the card under the reply that tells it (a build tell's errors). */
+  /**
+   * An event's items for the card under the reply that tells it (a build tell's errors), or the
+   * items a segment of the same message noted, carried to this follow-up told after it.
+   */
   detail?: readonly DetailItem[];
   /**
    * His words that a background job "carry on" started is finishing. Set only by the brain,
