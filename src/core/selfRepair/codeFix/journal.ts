@@ -43,7 +43,8 @@ const hex = (...lengths: number[]): z.ZodString =>
   z.string().regex(new RegExp(`^(?:${lengths.map((l) => `[0-9a-f]{${l}}`).join("|")})$`));
 const baseSchema = z.object({ commit: hex(40, 64), branch: z.string().nullable() });
 const stageSchema = z.enum(["brain", "isolate", "patch", "verify"]);
-const faultSchema = z.object({
+/** A crash record as `cf-queued` holds it; the service checks a new fault with it too. */
+export const codeFaultSchema = z.object({
   tool: z.string(),
   errorName: z.enum(["TypeError", "ReferenceError", "RangeError"]),
   topFrame: z.string(),
@@ -66,7 +67,7 @@ const readySchema = z.object({
 });
 
 const recordSchema = z.discriminatedUnion("t", [
-  z.object({ t: z.literal("cf-queued"), jobId, at, fault: faultSchema }),
+  z.object({ t: z.literal("cf-queued"), jobId, at, fault: codeFaultSchema }),
   z.object({ t: z.literal("cf-joined"), jobId, at }),
   z.object({ t: z.literal("cf-try-start"), jobId, at, n, brain: z.string() }),
   z.object({

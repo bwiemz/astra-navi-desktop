@@ -61,6 +61,7 @@ import {
 } from "../../core/universalClipboard.ts";
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import type { Recall } from "../../core/recall.ts";
+import { isCodeFixWorking } from "../../core/selfRepair/codeFix/busy.ts";
 import {
   defaultSkillSearchRoots,
   type SkillIndexEntry,
@@ -818,6 +819,24 @@ export function createSyncConnectorsHandlers(
         ran: false,
         localOnly: true,
         reason: "Deferred: an idle dreaming pass is already running.",
+        episodeId: null,
+        mergedGroups: [],
+        supersededIds: [],
+        invalidatedIds: [],
+        skippedOutsideTaintedIds: [],
+        quarantinedIds: [],
+        conflictsForOwner: [],
+        reviewQueued: [],
+        edgesConsolidated: 0,
+        vacuumed: false,
+      };
+    }
+    // Dreaming never starts while she is fixing her own code (they share the away slot).
+    if (isCodeFixWorking(deps.dataPath)) {
+      return {
+        ran: false,
+        localOnly: true,
+        reason: "Deferred: she is fixing her own code.",
         episodeId: null,
         mergedGroups: [],
         supersededIds: [],

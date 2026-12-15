@@ -1,0 +1,608 @@
+/**
+ * The code-fix service: runs her own-code fix jobs one at a time, only in the window memory
+ * dreaming uses (he is away, no game, dreaming done), and stops the moment he is back.
+ *
+ * Like part 2's supervisor, every step is written to the journal before it runs, and every timer
+ * goes through the `RepairClock`, so `stop()` ends them all. While a job is queued the window is
+ * checked every `CHECK_MS`; once it opens, a pass runs tries back to back while a watch checks
+ * every `WATCH_MS` whether he is back. The fix brain is started once per window, lazily, and
+ * stopped when the window or the queue ends.
+ */
+import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { DreamingWindowState } from "../../memoryDreamer.ts";
+import type { ProviderCompletionRequest } from "../../providers/types.ts";
+import type { RepairClock } from "../clock.ts";
+import { managedServerBrain, startChildBrain } from "./brainHost.ts";
+import { pickFixBrain, type FixBrainCandidate } from "./brainPick.ts";
+import { markCodeFixWorking } from "./busy.ts";
+import { runGit } from "./git.ts";
+import { codeFaultSchema, type CodeFixJournal, type CodeFixRecord } from "./journal.ts";
+import { admit, countedTries, nextQueued, nextTryNumber } from "./queue.ts";
+import { createSandboxRunner, type SandboxRunner } from "./sandbox.ts";
+import { runTry as realRunTry, type TryOutcome } from "./tryRunner.ts";
+import { loadTypeScript, type TsApi } from "./tsParser.ts";
+import type { CodeFault, CodeFixEnv, CodeFixJob, FixBrain, TryStage } from "./types.ts";
+import { DREAMING_RUNNING, shouldStop, windowOpen } from "./window.ts";
+
+/** How often the window is checked while a job is queued. */
+export const CHECK_MS = 5 * 60_000;
+/** How often, while working, she checks that he is still away. */
+export const WATCH_MS = 15_000;
+
+const STOPPED_FROM_LOG = "Stopped from the Repair log.";
+const MANAGED_SERVER = "managed server";
+const WAIT_VRAM_UNKNOWN =
+  "Deferred: she can't tell how much graphics memory is free, and she runs in process, so no brain can write the fix.";
+const WAIT_NO_FIT =
+  "Deferred: no local brain fits in the free graphics memory beside her, and she runs in process.";
+const WAIT_NO_TS = "Deferred: the TypeScript compiler is missing from her folder.";
+const WATCH_PROBE_FAILED = "Stopped: could not tell whether he is still away.";
+
+export type CodeFixDeps = {
+  journal: Pick<CodeFixJournal, "append" | "jobs">;
+  env: CodeFixEnv;
+  scratchDir: string;
+  dataDir: string;
+  clock: RepairClock;
+  maxAttempts: () => number;
+  probe: () => Promise<DreamingWindowState>;
+  dreaming: () => { enabled: boolean; running: boolean; lastCheckedAt: number | null };
+  freeVramBytes: () => Promise<number | null>;
+  candidates: () => FixBrainCandidate[];
+  /** The managed llama-server when she runs on it, else null. Structural: core never imports the daemon. */
+  managedServer: () => {
+    complete(req: ProviderCompletionRequest): Promise<{ text: string }>;
+  } | null;
+  /** Test seams. */
+  runTry?: typeof realRunTry;
+  startBrain?: (candidate: FixBrainCandidate) => Promise<FixBrain>;
+  loadTs?: (checkoutRoot: string) => TsApi | null;
+  onChanged: (jobs: CodeFixJob[]) => void;
+  onReady: (job: CodeFixJob) => void;
+  onGaveUp: (job: CodeFixJob) => void;
+};
+
+/** The try running now. `cause` says who cut it off: his Stop on it, the window, or `stop()`. */
+type Running = {
+  jobId: string;
+  ctl: AbortController;
+  cause: "job" | "window" | "stop" | null;
+  /** Settles once the try's records are written and the pass has moved on from it. */
+  done: Promise<void>;
+};
+/** After a job's step, whether the pass goes on to the next job or ends. */
+type Step = "next" | "end";
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Matches the journal's job id rule, `[A-Za-z0-9_-]{1,64}`. */
+function newJobId(now: number): string {
+  return `cf-${Math.max(0, Math.floor(now)).toString(36)}-${randomBytes(4).toString("hex")}`;
+}
+
+function isPending(job: CodeFixJob): boolean {
+  return job.state === "queued" || job.state === "working";
+}
+
+export class CodeFixService {
+  private readonly deps: CodeFixDeps;
+  private readonly runTryImpl: typeof realRunTry;
+  private readonly startBrainImpl: (candidate: FixBrainCandidate) => Promise<FixBrain>;
+  private readonly loadTs: (checkoutRoot: string) => TsApi | null;
+  private readonly sandbox: SandboxRunner;
+  private readonly stopCtl = new AbortController();
+  private starting = false;
+  private started = false;
+  private stopped = false;
+  private stopping: Promise<void> | null = null;
+  private cache: CodeFixJob[] = [];
+  private reason: string | null = null;
+  /** The last failed try's feedback, per job, for its next try. In memory only. */
+  private readonly feedback = new Map<string, string>();
+  /** Jobs his Stop is ending: no pass picks them. */
+  private readonly cancelling = new Set<string>();
+  /** The check loop, while a job is pending; aborting `ctl` ends its sleep early. */
+  private checking: { ctl: AbortController } | null = null;
+  private inPass = false;
+  private pass: Promise<void> = Promise.resolve();
+  /** Why the window closed during this pass, once it has. */
+  private closed: string | null = null;
+  private brain: FixBrain | null = null;
+  private readonly brainStops = new Set<Promise<void>>();
+  private running: Running | null = null;
+  private admitting: Promise<void> = Promise.resolve();
+  private readonly ops = new Set<Promise<unknown>>();
+
+  constructor(deps: CodeFixDeps) {
+    this.deps = deps;
+    this.runTryImpl = deps.runTry ?? realRunTry;
+    this.startBrainImpl =
+      deps.startBrain ??
+      ((candidate) =>
+        startChildBrain({
+          nodeBinary: deps.env.nodeBinary,
+          checkoutRoot: deps.env.checkoutRoot,
+          candidate,
+        }));
+    this.loadTs = deps.loadTs ?? loadTypeScript;
+    this.sandbox = createSandboxRunner(deps.env);
+  }
+
+  /**
+   * Clears what a crash left (her try folders and git's record of their worktrees), reads the
+   * journal and, when a job is queued, starts checking the window.
+   */
+  async start(): Promise<void> {
+    if (this.starting || this.stopped) return;
+    this.starting = true;
+    try {
+      await rm(join(this.deps.scratchDir, "code-fix"), { recursive: true, force: true });
+    } catch {
+      // A folder that will not go is cleared again at the next start; the prune still runs.
+    }
+    await runGit(["worktree", "prune"], { cwd: this.deps.env.checkoutRoot });
+    if (this.stopped) return;
+    this.started = true;
+    await this.refresh();
+  }
+
+  /** Ends everything: the running try (its end is written), the brain, every timer, the mark. */
+  stop(): Promise<void> {
+    this.stopping ??= this.shutdown();
+    return this.stopping;
+  }
+
+  enqueue(fault: CodeFault): Promise<void> {
+    const run = this.admitting.then(() => this.admitFault(fault));
+    this.admitting = run.catch(() => undefined);
+    return this.track(run);
+  }
+
+  jobs(): CodeFixJob[] {
+    return [...this.cache];
+  }
+
+  /** Why the queued work is waiting, or null. Shown by the Repair log; never journaled. */
+  waitingReason(): string | null {
+    return this.reason;
+  }
+
+  /** His Stop: a queued or working job ends cancelled; a working one frees the window. */
+  stopJob(id: string): Promise<void> {
+    return this.track(this.cancelJob(id));
+  }
+
+  /** A ready fix he does not want. */
+  discard(id: string): Promise<void> {
+    return this.track(
+      (async () => {
+        if (this.stopped) return;
+        const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+        if (job?.state !== "ready") return;
+        await this.write({ t: "cf-declined", jobId: id, at: this.deps.clock.now() });
+      })(),
+    );
+  }
+
+  /** A declined or given-up job goes back in the queue, its try count starting afresh. */
+  tryAgain(id: string): Promise<void> {
+    return this.track(
+      (async () => {
+        if (this.stopped) return;
+        const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+        if (job?.state !== "declined" && job?.state !== "gave_up") return;
+        this.feedback.delete(id);
+        await this.write({ t: "cf-try-again", jobId: id, at: this.deps.clock.now() });
+      })(),
+    );
+  }
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.ops.add(work);
+    const forget = (): void => {
+      this.ops.delete(work);
+    };
+    work.then(forget, forget);
+    return work;
+  }
+
+  private async shutdown(): Promise<void> {
+    this.stopped = true;
+    this.stopCtl.abort();
+    this.checking = null;
+    const run = this.running;
+    if (run !== null) {
+      run.cause ??= "stop";
+      run.ctl.abort();
+    }
+    await Promise.allSettled([this.stopBrain(), this.pass, ...this.ops]);
+    await this.stopBrain();
+    markCodeFixWorking(this.deps.dataDir, false);
+  }
+
+  private async admitFault(fault: CodeFault): Promise<void> {
+    if (this.stopped) return;
+    const parsed = codeFaultSchema.safeParse(fault);
+    if (!parsed.success) return;
+    const now = this.deps.clock.now();
+    const admission = admit(await this.deps.journal.jobs(), parsed.data, now);
+    if (admission.kind === "join") {
+      await this.write({ t: "cf-joined", jobId: admission.jobId, at: now });
+    } else if (admission.kind === "new") {
+      await this.write({ t: "cf-queued", jobId: newJobId(now), at: now, fault: parsed.data });
+    }
+  }
+
+  private async cancelJob(id: string): Promise<void> {
+    if (this.stopped || this.cancelling.has(id)) return;
+    this.cancelling.add(id);
+    try {
+      const before = (await this.deps.journal.jobs()).find((j) => j.id === id);
+      if (before === undefined || !isPending(before)) return;
+      const run = this.running;
+      if (run !== null && run.jobId === id) {
+        run.cause ??= "job";
+        run.ctl.abort();
+        await run.done;
+      }
+      const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
+      if (job === undefined || !isPending(job)) return;
+      this.feedback.delete(id);
+      await this.write({
+        t: "cf-ended",
+        jobId: id,
+        at: this.deps.clock.now(),
+        outcome: "cancelled",
+        detail: STOPPED_FROM_LOG,
+      });
+    } finally {
+      this.cancelling.delete(id);
+    }
+  }
+
+  /** Appends, then reads the jobs back (R25: the live-try set moves once the write resolves). */
+  private async write(record: CodeFixRecord): Promise<CodeFixJob[]> {
+    await this.deps.journal.append(record);
+    return this.refresh();
+  }
+
+  private async refresh(): Promise<CodeFixJob[]> {
+    const jobs = await this.deps.journal.jobs();
+    this.cache = jobs;
+    this.safely(() => this.deps.onChanged([...jobs]));
+    this.syncChecking();
+    return jobs;
+  }
+
+  private safely(callback: () => void): void {
+    try {
+      callback();
+    } catch {
+      // A broken listener must not stop a fix or leave the service half-way through a step.
+    }
+  }
+
+  private pending(): boolean {
+    return this.cache.some(isPending);
+  }
+
+  /** Checks the window while a job is pending, and only then. A pass ends its own loop. */
+  private syncChecking(): void {
+    if (!this.started || this.stopped) return;
+    if (this.pending()) {
+      if (this.checking === null) {
+        const entry = { ctl: new AbortController() };
+        this.checking = entry;
+        void this.checkLoop(entry);
+      }
+    } else {
+      this.reason = null;
+      if (this.checking !== null && !this.inPass) {
+        this.checking.ctl.abort();
+        this.checking = null;
+      }
+    }
+  }
+
+  private async checkLoop(entry: { ctl: AbortController }): Promise<void> {
+    const signal = AbortSignal.any([this.stopCtl.signal, entry.ctl.signal]);
+    try {
+      for (;;) {
+        await this.deps.clock.sleep(CHECK_MS, signal);
+        if (signal.aborted) return;
+        this.pass = this.runPass();
+        await this.pass;
+        if (this.stopped || !this.pending()) return;
+      }
+    } finally {
+      if (this.checking === entry) this.checking = null;
+    }
+  }
+
+  /** One window: checks it, then runs tries back to back until the queue or the window ends. */
+  private async runPass(): Promise<void> {
+    this.inPass = true;
+    this.closed = null;
+    const passCtl = new AbortController();
+    let watching: Promise<void> = Promise.resolve();
+    let marked = false;
+    try {
+      if (!this.pending()) return;
+      const { deps } = this;
+      const check = await windowOpen(deps.probe, deps.dreaming(), deps.clock.now());
+      if (this.stopped) return;
+      if (!check.open) {
+        this.reason = check.reason;
+        return;
+      }
+      // Dreaming may have started while the window was probed. Read again right before the mark:
+      // dreaming checks the mark the same way before it starts, so one of the two always yields.
+      if (deps.dreaming().running) {
+        this.reason = DREAMING_RUNNING;
+        return;
+      }
+      this.reason = null;
+      markCodeFixWorking(deps.dataDir, true);
+      marked = true;
+      watching = this.watch(AbortSignal.any([this.stopCtl.signal, passCtl.signal]));
+      for (;;) {
+        if (this.stopped || this.closed !== null) return;
+        const jobs = await deps.journal.jobs();
+        this.cache = jobs;
+        const job = nextQueued(jobs.filter((j) => !this.cancelling.has(j.id)));
+        if (job === null) return;
+        if ((await this.runJob(job)) === "end") return;
+      }
+    } catch (error) {
+      this.reason = `Deferred: something went wrong on her side: ${messageOf(error)}`;
+    } finally {
+      passCtl.abort();
+      await watching;
+      // The mark stays until the brain is gone, so dreaming never loads beside it.
+      await this.stopBrain();
+      if (marked) markCodeFixWorking(this.deps.dataDir, false);
+      this.inPass = false;
+    }
+  }
+
+  /** Every `WATCH_MS` while working: he is back, a game, a chat or a hot GPU closes the window. */
+  private async watch(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      await this.deps.clock.sleep(WATCH_MS, signal);
+      if (signal.aborted) return;
+      let reason: string | null;
+      try {
+        reason = shouldStop(await this.deps.probe());
+      } catch {
+        reason = WATCH_PROBE_FAILED;
+      }
+      if (signal.aborted) return;
+      if (reason !== null) {
+        this.closeWindow(reason);
+        return;
+      }
+    }
+  }
+
+  private closeWindow(reason: string): void {
+    if (this.closed !== null) return;
+    this.closed = reason;
+    this.reason = reason;
+    const run = this.running;
+    if (run !== null) {
+      run.cause ??= "window";
+      run.ctl.abort();
+    }
+    void this.stopBrain();
+  }
+
+  private async runJob(job: CodeFixJob): Promise<Step> {
+    let settle = (): void => undefined;
+    const run: Running = {
+      jobId: job.id,
+      ctl: new AbortController(),
+      cause: null,
+      done: new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
+    };
+    this.running = run;
+    try {
+      return await this.tryJob(job, run);
+    } finally {
+      this.running = null;
+      settle();
+    }
+  }
+
+  private limit(): number {
+    const raw = Math.floor(Number(this.deps.maxAttempts()));
+    return Number.isFinite(raw) ? Math.max(1, raw) : 1;
+  }
+
+  private async tryJob(job: CodeFixJob, run: Running): Promise<Step> {
+    const { deps } = this;
+    const limit = this.limit();
+    if (countedTries(job) >= limit) {
+      await this.giveUp(job.id);
+      return "next";
+    }
+    const ts = this.loadTs(deps.env.checkoutRoot);
+    if (ts === null) {
+      this.reason = WAIT_NO_TS;
+      return "end";
+    }
+    // A re-made job replays its ready fix on the moved base: no brain is needed (R30).
+    const replay = job.remake;
+    const brain = replay === null ? await this.ensureBrain() : null;
+    if (replay === null && brain === null) return "end";
+    // Cut off before the try started (his Stop, the window closing, or stop()): nothing is written.
+    if (run.ctl.signal.aborted || this.closed !== null || this.stopped) {
+      return this.afterCutOff(run);
+    }
+    const n = nextTryNumber(job);
+    await this.write({
+      t: "cf-try-start",
+      jobId: job.id,
+      at: deps.clock.now(),
+      n,
+      brain: brain?.label ?? replay?.brain ?? "",
+    });
+    let outcome: TryOutcome;
+    try {
+      outcome = await this.runTryImpl(
+        {
+          jobId: job.id,
+          fault: job.fault,
+          base: job.base,
+          n,
+          limit,
+          feedback: this.feedback.get(job.id) ?? null,
+          ...(replay === null ? {} : { replay }),
+          env: deps.env,
+          scratchDir: deps.scratchDir,
+        },
+        { brain, run: this.sandbox, ts, signal: run.ctl.signal, now: () => deps.clock.now() },
+      );
+    } catch (error) {
+      const summary = `Something went wrong on her side: ${messageOf(error)}`;
+      outcome = { kind: "failed", stage: "isolate", summary, feedback: summary };
+    }
+    if (run.ctl.signal.aborted) outcome = { kind: "interrupted" };
+    return this.settleTry(job.id, n, limit, outcome, run);
+  }
+
+  private tryEnd(
+    jobId: string,
+    n: number,
+    result: "failed" | "passed" | "interrupted",
+    stage: TryStage | null = null,
+    summary: string | null = null,
+  ): CodeFixRecord {
+    return { t: "cf-try-end", jobId, at: this.deps.clock.now(), n, result, stage, summary };
+  }
+
+  private async settleTry(
+    jobId: string,
+    n: number,
+    limit: number,
+    outcome: TryOutcome,
+    run: Running,
+  ): Promise<Step> {
+    const now = (): number => this.deps.clock.now();
+    switch (outcome.kind) {
+      case "interrupted":
+        // An explicit end keeps this process's live-try set clean; the try is not counted (R31).
+        await this.write(this.tryEnd(jobId, n, "interrupted"));
+        return this.afterCutOff(run);
+      case "passed": {
+        await this.write(this.tryEnd(jobId, n, "passed"));
+        this.feedback.delete(jobId);
+        const jobs = await this.write({ t: "cf-ready", jobId, at: now(), ready: outcome.ready });
+        const job = jobs.find((j) => j.id === jobId);
+        if (job?.state === "ready") this.safely(() => this.deps.onReady(job));
+        return "next";
+      }
+      case "failed": {
+        const jobs = await this.write(
+          this.tryEnd(jobId, n, "failed", outcome.stage, outcome.summary),
+        );
+        this.feedback.set(jobId, outcome.feedback);
+        // Her brain's timeout abandons the ask without stopping it: a fresh one takes the next try.
+        if (outcome.stage === "brain") await this.stopBrain();
+        const job = jobs.find((j) => j.id === jobId);
+        if (job?.state === "queued" && countedTries(job) >= limit) await this.giveUp(jobId);
+        return "next";
+      }
+      case "gone":
+        // The try reached no verdict on a fix, so it is closed uncounted; the job ends.
+        await this.write(this.tryEnd(jobId, n, "interrupted"));
+        this.feedback.delete(jobId);
+        await this.write({
+          t: "cf-ended",
+          jobId,
+          at: now(),
+          outcome: "cancelled",
+          detail: outcome.reason,
+        });
+        return "next";
+    }
+  }
+
+  /** His Stop on this job frees the window for the next; any other cut-off ends the pass. */
+  private afterCutOff(run: Running): Step {
+    return run.cause === "job" && !this.stopped && this.closed === null ? "next" : "end";
+  }
+
+  private async giveUp(jobId: string): Promise<void> {
+    this.feedback.delete(jobId);
+    const jobs = await this.write({
+      t: "cf-ended",
+      jobId,
+      at: this.deps.clock.now(),
+      outcome: "gave_up",
+    });
+    const job = jobs.find((j) => j.id === jobId);
+    if (job?.state === "gave_up") this.safely(() => this.deps.onGaveUp(job));
+  }
+
+  /**
+   * The window's brain, started on first need: the biggest local brain that fits, else the
+   * managed server she runs on. Null, with a waiting reason, when there is neither.
+   */
+  private async ensureBrain(): Promise<FixBrain | null> {
+    if (this.brain !== null) return this.brain;
+    let free: number | null;
+    let candidates: FixBrainCandidate[];
+    try {
+      free = await this.deps.freeVramBytes();
+    } catch {
+      free = null;
+    }
+    try {
+      candidates = this.deps.candidates();
+    } catch {
+      candidates = [];
+    }
+    const pick = pickFixBrain(candidates, free);
+    if (pick === null) {
+      const server = this.deps.managedServer();
+      if (server === null) {
+        this.reason = free === null ? WAIT_VRAM_UNKNOWN : WAIT_NO_FIT;
+        return null;
+      }
+      this.brain = managedServerBrain(server, MANAGED_SERVER);
+      return this.brain;
+    }
+    let brain: FixBrain;
+    try {
+      brain = await this.startBrainImpl(pick);
+    } catch (error) {
+      this.reason = `Deferred: the fix brain could not start: ${messageOf(error)}`;
+      return null;
+    }
+    // The window closed or she stopped while it started: it must not outlive them.
+    if (this.stopped || this.closed !== null) {
+      await brain.stop().catch(() => undefined);
+      return null;
+    }
+    this.brain = brain;
+    return brain;
+  }
+
+  /** Stops the window's brain, and waits for every stop already under way. */
+  private async stopBrain(): Promise<void> {
+    const brain = this.brain;
+    this.brain = null;
+    if (brain !== null) {
+      const stopping = brain.stop().catch(() => undefined);
+      this.brainStops.add(stopping);
+      void stopping.then(() => this.brainStops.delete(stopping));
+    }
+    await Promise.all([...this.brainStops]);
+  }
+}
