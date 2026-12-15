@@ -548,9 +548,9 @@ export class HeldForLater {
       const turn = this.forgetChain.then(async () => {
         while (this.running) await this.running;
         await this.document.remove();
-        await this.removeSetAsides();
-        // Nothing on disk reads as nothing held.
+        // Nothing on disk reads as nothing held, even if removing a set-aside fails next.
         this.lastWritten = contentOf(emptyDocument(""));
+        await this.removeSetAsides();
         this.setAsideFirst = false;
       });
       this.forgetChain = turn.catch(() => undefined);
