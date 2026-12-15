@@ -367,9 +367,9 @@ export async function startEvening(): Promise<EveningRig> {
       case "desk.return": {
         await daemon.invokeRpc("screenLock.set", { locked: false });
         ledger.record({ type: "quiet", state: "away", on: false });
-        // What `continuity.wake` calls. Driver-scheduled: the arbiter's own 15 s return flush has
-        // no daemon seam (spec Q2).
-        daemon.getInitiative()?.flushAttentionDigest("While you were away:");
+        // The lock reaches the arbiter through the OS event bus, so the return digest is the
+        // arbiter's own: told 15 s after he is back, when anything waited. Not the driver's to
+        // schedule (spec Q2 assumed it had to be).
         return;
       }
       case "mission.retryBuild":

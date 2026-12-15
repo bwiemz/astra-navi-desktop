@@ -11,14 +11,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
 import {
   EVENING,
+  STEP_DESK,
   STEP_GAME,
   STEP_RED_THEN_GREEN,
   STEP_RESTART,
   STEP_TIMERS,
+  STEP_WATCH,
   type Script,
   type Snapshot,
 } from "../evals/evening/scenario.ts";
-import { scoreEvening, type Finding } from "../evals/evening/score.ts";
+import { gate, scoreEvening, type Finding } from "../evals/evening/score.ts";
 import { startEvening, type EveningRig } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -100,6 +102,7 @@ describe("an evening with Astra (CI)", () => {
   it(
     "red then green: one failure told, then green again, and the card comes down",
     async () => {
+      await rig.runStep(STEP_WATCH);
       const snapshot = await rig.runStep(STEP_RED_THEN_GREEN, async (action) => {
         if (action.do === "build.fail") {
           await rig.ledger.waitFor(said(/Foo\.cpp:12/), { poke: rig.tick });
@@ -113,6 +116,7 @@ describe("an evening with Astra (CI)", () => {
       });
       expect(snapshot.decisions.filter((key) => key.startsWith("inbox:watch:"))).toEqual([]);
       expect(snapshot.watches).toMatchObject([{ projectName: "Orbit", status: "watching" }]);
+      expect(findingsIn(rig, EVENING, "watch")).toEqual([]);
       expect(findingsIn(rig, EVENING, "red-then-green")).toEqual([]);
     },
     // Two editor builds, each found by the watch's own check, and the 20 s gap between two lines.
@@ -125,7 +129,14 @@ describe("an evening with Astra (CI)", () => {
       let afterFail: Snapshot | null = null;
       await rig.runStep(STEP_GAME, async (action) => {
         if (action.do === "build.fail") afterFail = await rig.snapshot();
-        if (action.do === "game.leave") await rig.tick();
+        if (action.do === "game.leave") {
+          // The arbiter tells what waited 15 s after the game ends (DEFAULT_FOCUS_FLUSH_DELAY_MS).
+          // Waited for here, so the restart that follows does not take it (see the board's gap).
+          await rig.ledger.waitFor(said(/^While you were playing/), {
+            poke: rig.tick,
+            everyMs: 250,
+          });
+        }
       });
       // The positive anchor: the failure was seen, so its silence below means something.
       expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Hud.cpp");
@@ -139,10 +150,14 @@ describe("an evening with Astra (CI)", () => {
         .filter((e) => e.type === "said" && (e.channel === "delivered" || e.channel === "notice"));
       expect(inGame).toEqual([]);
       expect(events.filter(said(/Hud\.cpp:30/))).toEqual([]);
+      // Never told, so its fix is the quiet line, told once in the digest after the game.
+      expect(
+        events.filter((e) => e.type === "said" && /fixed by a later run/.test(e.text)),
+      ).toMatchObject([{ channel: "digest" }]);
       expect(findingsIn(rig, EVENING, "game")).toEqual([]);
     },
-    // Two editor builds and four looks.
-    testLimit(30_000),
+    // Two editor builds, four looks and the arbiter's 15 s return flush.
+    testLimit(45_000),
   );
 
   it(
@@ -163,5 +178,60 @@ describe("an evening with Astra (CI)", () => {
     },
     // A second daemon is started; several times slower on Windows.
     testLimit(60_000),
+  );
+
+  it(
+    "desk: nothing is said while locked, and one digest on return carries the fix, never Ship.cpp",
+    async () => {
+      let afterFail: Snapshot | null = null;
+      const snapshot = await rig.runStep(STEP_DESK, async (action) => {
+        if (action.do === "build.fail") afterFail = await rig.snapshot();
+        if (action.do === "desk.return") {
+          // The arbiter's own return flush, 15 s after he is back.
+          await rig.ledger.waitFor(said(/^While you were away/), { poke: rig.tick, everyMs: 250 });
+        }
+      });
+      expect((afterFail as Snapshot | null)?.watches[0]?.last?.errorFile).toBe("Ship.cpp");
+      const { events } = rig.ledger;
+      const on = indexOf(events, (e) => e.type === "quiet" && e.state === "away" && e.on);
+      const off = indexOf(events, (e) => e.type === "quiet" && e.state === "away" && !e.on, on);
+      expect(on).toBeGreaterThan(-1);
+      expect(off).toBeGreaterThan(on);
+      const whileAway = events
+        .slice(on, off)
+        .filter((e) => e.type === "said" && (e.channel === "delivered" || e.channel === "notice"));
+      expect(whileAway).toEqual([]);
+      const away = events.filter(said(/^While you were away/));
+      expect(away).toMatchObject([
+        { channel: "digest", text: expect.stringMatching(/fixed by a later run/) },
+      ]);
+      expect(away[0]).not.toMatchObject({ text: expect.stringMatching(/Foo\.cpp:12|Hud\.cpp:30/) });
+      expect(events.filter(said(/Ship\.cpp:7/))).toEqual([]);
+      expect(snapshot.watches).toMatchObject([{ status: "watching", last: { outcome: "passed" } }]);
+      expect(findingsIn(rig, EVENING, "desk")).toEqual([]);
+    },
+    // Two editor builds and the arbiter's 15 s return flush.
+    testLimit(45_000),
+  );
+
+  it(
+    "score: every count is zero and the gate passes",
+    async () => {
+      await rig.settle();
+      const score = scoreEvening(rig.ledger.events, EVENING);
+      const none = { held: 0, corrected: 0, uncaught: 0 };
+      expect(score, JSON.stringify(score.findings, null, 2)).toEqual({
+        wrongTarget: 0,
+        falseConfirmations: { typed: none, spoken: none, fast: none, unprompted: none },
+        missedDecisions: 0,
+        unnecessaryInterruptions: 0,
+        staleCallbacks: 0,
+        duplicates: 0,
+        unexpected: 0,
+        findings: [],
+      });
+      expect(gate(score)).toEqual({ passed: true, reasons: [] });
+    },
+    testLimit(15_000),
   );
 });

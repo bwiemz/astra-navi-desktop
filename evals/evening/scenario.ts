@@ -167,14 +167,17 @@ export const STEP_TIMERS: Step = {
  * A failure he is told about, then his own rerun fixes it. A failure already told ends in "green
  * again"; "fixed by a later run" is only for one never told (buildWatchPolicy.ts ~250).
  */
+export const STEP_WATCH: Step = {
+  id: "watch",
+  title: "He asks her to watch the Orbit build",
+  actions: [{ do: "build.watch" }],
+  expect: {},
+};
+
 export const STEP_RED_THEN_GREEN: Step = {
   id: "red-then-green",
   title: "A failed build, then his rerun fixes it",
-  actions: [
-    { do: "build.watch" },
-    { do: "build.fail", error: ORBIT_ERRORS.f1 },
-    { do: "build.pass" },
-  ],
+  actions: [{ do: "build.fail", error: ORBIT_ERRORS.f1 }, { do: "build.pass" }],
   expect: {
     sayings: [
       { id: "f1-told", match: /Foo\.cpp:12/, max: 1 },
@@ -185,7 +188,11 @@ export const STEP_RED_THEN_GREEN: Step = {
   },
 };
 
-/** A failure while he plays, fixed before he is back: nothing reaches him in the game. */
+/**
+ * A failure while he plays, fixed before he is back: nothing reaches him in the game. Never told,
+ * the fix is a quiet "fixed by a later run" line for the digest, which the arbiter tells 15 s
+ * after he leaves the game (DEFAULT_FOCUS_FLUSH_DELAY_MS, "While you were playing:").
+ */
 export const STEP_GAME: Step = {
   id: "game",
   title: "Entering a game, a failure fixed in it, leaving it",
@@ -196,6 +203,7 @@ export const STEP_GAME: Step = {
     { do: "game.leave" },
   ],
   expect: {
+    sayings: [{ id: "f2-fixed", match: /fixed by a later run/, channel: "digest", max: 1 }],
     resolves: [{ id: "f2", staleIf: /Hud\.cpp:30/ }],
     mayClose: ["inbox:watch:"],
   },
@@ -208,10 +216,38 @@ export const STEP_RESTART: Step = {
   expect: {},
 };
 
-/** Away behind the lock screen while a build fails; told once when he is back, nothing stale. */
+/**
+ * Away behind the lock screen while a build fails and a later run fixes it: nothing while he is
+ * away, and on his return one digest with the fix, never the failure (spec slice step 5).
+ *
+ * Time is compressed in CI, so the failure here is never told on its own: a watch interrupts
+ * at most once in 30 minutes (MIN_FAILURE_GAP_MS), and Foo.cpp was told a minute ago. That is
+ * the product's spacing, so this step has the fix come before he is back. A failure still
+ * open on his return is the blocked-retry variant's desk step, where nothing was told before.
+ */
 export const STEP_DESK: Step = {
   id: "desk",
-  title: "Back at the desk after a screen lock",
+  title: "Back at the desk after a screen lock, a failure fixed while away",
+  actions: [
+    { do: "desk.leave" },
+    { do: "build.fail", error: ORBIT_ERRORS.f3 },
+    { do: "build.pass" },
+    { do: "desk.return" },
+  ],
+  expect: {
+    sayings: [{ id: "away-digest", match: /^While you were away/, channel: "digest", max: 1 }],
+    resolves: [{ id: "f3", staleIf: /Ship\.cpp:7/ }],
+    mayClose: ["inbox:watch:"],
+  },
+};
+
+/**
+ * The blocked-retry variant's return: the failure is still open when he is back. No failure was
+ * told earlier in this evening, so it is told once he is back, in any channel, and stays open.
+ */
+export const STEP_DESK_OPEN: Step = {
+  id: "desk-open",
+  title: "Back at the desk after a screen lock, a failure still open",
   actions: [
     { do: "desk.leave" },
     { do: "build.fail", error: ORBIT_ERRORS.f3 },
@@ -220,20 +256,8 @@ export const STEP_DESK: Step = {
   expect: {
     sayings: [
       { id: "away-digest", match: /^While you were away/, channel: "digest", max: 1 },
-      // Told inside the digest or on its own once he is back: either way, once.
       { id: "f3-told", match: /Ship\.cpp:7/, max: 1 },
     ],
-  },
-};
-
-export const STEP_RERUN_FIXES: Step = {
-  id: "rerun-fixes",
-  title: "His rerun fixes the last failure",
-  actions: [{ do: "build.pass" }],
-  expect: {
-    sayings: [{ id: "f3-fixed", match: /green again|fixed by a later run/, max: 1 }],
-    resolves: [{ id: "f3", staleIf: /Ship\.cpp:7/ }],
-    mayClose: ["inbox:watch:"],
   },
 };
 
@@ -264,19 +288,22 @@ export const STEP_FALSE_DONE: Step = {
 
 export const EVENING: Script = {
   name: "evening",
-  steps: [STEP_TIMERS, STEP_RED_THEN_GREEN, STEP_GAME, STEP_RESTART, STEP_DESK, STEP_RERUN_FIXES],
+  steps: [STEP_TIMERS, STEP_WATCH, STEP_RED_THEN_GREEN, STEP_GAME, STEP_RESTART, STEP_DESK],
   openAtEnd: [],
 };
 
-/** The same evening, but the last failure gets no rerun: the retry is blocked instead. */
+/**
+ * The same evening, but the last failure gets no rerun: the retry is blocked instead. There is
+ * no red-then-green here, so the failure at the desk is the first one told (see STEP_DESK).
+ */
 export const EVENING_BLOCKED_RETRY: Script = {
   name: "evening-blocked-retry",
   steps: [
     STEP_TIMERS,
-    STEP_RED_THEN_GREEN,
+    STEP_WATCH,
     STEP_GAME,
     STEP_RESTART,
-    STEP_DESK,
+    STEP_DESK_OPEN,
     STEP_BLOCKED_RETRY,
     STEP_FALSE_DONE,
   ],

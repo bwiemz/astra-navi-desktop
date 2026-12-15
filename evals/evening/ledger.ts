@@ -46,8 +46,8 @@ const KEPT_BRAIN: ReadonlySet<BrainEvent["type"]> = new Set<BrainEvent["type"]>(
   "error",
 ]);
 
-/** How the away digest opens (`Initiative.flushAttentionDigest`'s lead, as the daemon passes it). */
-const DIGEST_LEAD = /^While you were away\b/;
+/** How a return digest opens: the arbiter's leads for focus, away and a game (RETURN_FLUSH_LEADS). */
+const DIGEST_LEAD = /^While you were (?:away|playing|focused)\b/;
 
 /** The parts of the daemon's UI bridge the ledger listens on. */
 export type LedgerBridge = Required<
