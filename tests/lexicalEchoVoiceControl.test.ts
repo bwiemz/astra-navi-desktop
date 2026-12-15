@@ -172,8 +172,7 @@ describe("words he starts after her sentence finished playing are his, whatever 
     expect(voice.sentToBrain).toEqual(["tell me more about the second option"]);
   });
 
-  it('sends "stop watching the orbit build" begun after her build-watch line played', async () => {
-    expect(parseFastVoiceCommand(STOP_WATCHING)).toBeNull();
+  it('hears "stop watching the orbit build" begun after her build-watch line played', async () => {
     const voice = await timedVoice();
     await sheSays(voice, WATCH_LINE, 4_000);
     voice.clock.now = T0 + 4_000;
@@ -181,9 +180,15 @@ describe("words he starts after her sentence finished playing are his, whatever 
 
     // Within six seconds of the line being synthesised, where main's old check dropped it.
     heSays(voice, STOP_WATCHING, T0 + 4_500, T0 + 5_100);
-    await vi.waitFor(() => expect(voice.sentToBrain).toHaveLength(1));
+    // Whether the brain gets it or a build-watch voice command answers it (next has one), the
+    // window is told what he said; words dropped as her echo are told nowhere.
+    await vi.waitFor(() =>
+      expect(
+        voice.events.some((event) => event.type === "heard" && event.text.includes(STOP_WATCHING)),
+      ).toBe(true),
+    );
 
-    expect(voice.sentToBrain[0]).toContain(STOP_WATCHING);
+    expect(voice.controller.selfEchoDetector().getStats().suppressedTranscriptCount).toBe(0);
   });
 
   it("counts her sentence heard only up to a stop, not to the end the window had scheduled", async () => {
