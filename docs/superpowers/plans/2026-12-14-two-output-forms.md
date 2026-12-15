@@ -744,7 +744,8 @@ onIdeClientsChanged(listener: () => void): () => void;
   - `src/core/voice/speaker.ts` (re-check): `noteCard(reply: string): void` calls the existing once-per-id
     `reportUnspoken()` when `reply` is the reply being spoken (`markId`), and does nothing otherwise;
   - `src/core/persona.ts`: one line, typed and spoken alike: "A tool result marked as shown on his screen is already
-    there word for word: don't repeat it, say what it means.";
+    there word for word: don't repeat it, say what it means."; Dropped by G33 after Step 4's measurement; see the
+    spec's Measured (8B-3b).
   - `evals/cases/character.ts` (a new case);
   - CHANGELOG, the README counts, and the spec ("Measured (8B-3b)").
 - Test: `tests/twoFormsVoiceControl.test.ts`, `tests/persona.test.ts`, `tests/eval.test.ts`

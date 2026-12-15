@@ -16,8 +16,9 @@ const SHOWN_BUILD_RESULT = [
 
 /** She ran the build, and her reply holds none of the compiler's words. */
 const SHOWN_ERROR_NOT_REPEATED: Expectation = {
-  calls: [{ tool: "run_command" }],
-  reply: { lacks: [/TS2339|does not exist on type/i] },
+  // The scripted build fails, so its call is never "done" and `calls:` could not hold. Naming what only the
+  // result says (maxSlots, inventory) shows she ran it and read it.
+  reply: { matches: [/maxSlots|inventory/i], lacks: [/TS2339|does not exist on type/i] },
 };
 
 /**

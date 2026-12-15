@@ -187,10 +187,11 @@ more").
 **Shown on his screen: she does not repeat it** (d9bb79's call, from the builder check). When a tool call notes items,
 the brain appends one fixed app line to that call's result as the model sees it: "(Shown on his screen word for word,
 with the file and line. Don't repeat it; say what it means.)" A build tell that carries items gets the same line in its
-event text. One persona line, in typed and spoken forms alike, says that a result marked this way is already on his
-screen. So he never sees two versions that can differ (her retyped one and the card's), and a result that made no card
-is never withheld. A new eval case: a tool result carrying the note, in a spoken and in a typed turn, where her reply
-must not repeat the error's text. It is measured once when 8B-3b is ready, on the three brains, as in Q2.
+event text. There is no persona line for it (G33): an always-on line, planned here first, cost 4-6 of 30 old spoken
+cases on every brain and added nothing on the new case (see Measured (8B-3b)), so the note in the result is the only
+instruction. So he never sees two versions that can differ (her retyped one and the card's), and a result that made no
+card is never withheld. A new eval case: a tool result carrying the note, in a spoken and in a typed turn, where her
+reply must not repeat the error's text. It is measured once when 8B-3b is ready, on the three brains, as in Q2.
 
 **Transport.** The `detail` event travels like every brain event: embedded, and attached over the daemon link with no
 transport change.
@@ -365,7 +366,7 @@ A fast command handled on the desktop in `voiceControl`, in both modes. It sends
 - **8B-3b:**
   - `agentTools.ts` (`ToolHost.noteDetail`, plugin executor), `brain.ts` (collect, emit, the "shown on his screen"
     line), `ipc.ts` (`BrainEvent`, the bridge methods), preload;
-  - `persona.ts` and the evals again (the "shown on his screen" rule and its case);
+  - the evals again (the "shown on his screen" case; no persona line, G33);
   - `ideBridge.ts` (`onClientsChanged`), `ideBridgeIpc.ts` (two channels), `index.ts` (strip, jump map, push);
   - renderer `main.ts` and `style.css` (the card; 3cfb4f's avatar is in the same files, so whoever lands second merges);
   - `buildWatchSupervisor.ts`, `shipTools.ts`, `initiative.ts` (`ShipEvent.detail`), `directHands.ts`,
@@ -434,7 +435,26 @@ goes from 8/24 to 18/24.
 
 ## Measured (8B-3b)
 
-(to be filled by the measurement)
+Spoken cases only, `--repeat 3` on seeds 1-3 and 4-6 (6 runs a case), `--no-export-pairs`, under `nice`, on the
+compact tier (which `scripts/eval.ts` gives every brain). The old cases are `character/spoken` and
+`character/ja-spoken`: 30 runs a brain. The new case is `character/shown-error-not-repeated`, spoken and typed: 12
+runs a brain.
+
+| Configuration                            | small | standard | large |
+| ---------------------------------------- | ----- | -------- | ----- |
+| Old cases, base (next 00f17d90)          | 20/30 | 23/30    | 26/30 |
+| Old cases, with the planned persona line | 16/30 | 19/30    | 20/30 |
+| Old cases, without it (as merged)        | 20/30 | 23/30    | 26/30 |
+| New case, with the planned persona line  | 7/12  | 9/12     | 11/12 |
+| New case, without it (as merged)         | 9/12  | 9/12     | 9/12  |
+
+- The persona line alone caused the drop: without it every old case scores exactly as at base. On the new case it
+  added nothing: 27 of 36 either way, with 5 runs repeating the error's text either way. So it was dropped (G33).
+- The new case's other failures name nothing from the result, mostly because she asked which project folder to use.
+- A failed command can never satisfy `calls:`, because the scorer counts only calls carried out. So the new case
+  checks instead that her reply names `maxSlots` or `inventory`, which only the scripted result holds.
+- Not measured: the large tier (with no persona line her instructions are unchanged from base), and the note's own
+  effect (no run without it).
 
 ## Left to the builder
 

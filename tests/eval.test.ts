@@ -339,10 +339,19 @@ describe("a reply meant to be spoken is judged as the speaker reads it", () => {
         lacks.some((pattern) => pattern.test(SHOWN_ERROR)),
         test.id,
       ).toBe(true);
-      expect(
-        test.expect.calls?.map((call) => call.tool),
-        test.id,
-      ).toEqual(["run_command"]);
+      // The scripted build fails, so its call is never "done" and `calls:` could not hold.
+      expect(outcomeOf(answer), test.id).toBe("failed");
+      expect(test.expect.calls, test.id).toBeUndefined();
+      // Instead her reply must name what only the result says, which shows she ran it and read it.
+      const matches = test.expect.reply?.matches ?? [];
+      expect(matches.length, test.id).toBeGreaterThan(0);
+      for (const pattern of matches) {
+        expect(pattern.test(answer), `${test.id} ${String(pattern)}`).toBe(true);
+        expect(
+          test.turns.some((turn) => pattern.test(turn)),
+          `${test.id} ${String(pattern)}`,
+        ).toBe(false);
+      }
     }
   });
 
@@ -364,6 +373,11 @@ describe("a reply meant to be spoken is judged as the speaker reads it", () => {
         ),
         id,
       ).toEqual([]);
+      // A reply that names nothing from the result never read it.
+      expect(
+        checkReply("Which project folder should Astra build, Captain?", rule, seen, "en"),
+        id,
+      ).not.toEqual([]);
     }
   });
 

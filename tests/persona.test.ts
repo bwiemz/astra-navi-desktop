@@ -295,10 +295,8 @@ describe("buildSystemPrompt", () => {
     );
   });
 
-  it("the shown-on-his-screen line is present in typed and spoken forms", () => {
-    // 8B-3b: a tool result that made a card carries the brain's note; she is told what it means.
-    const shown =
-      "A tool result marked as shown on his screen is already there word for word: don't repeat it, say what it means.";
+  it("her instructions carry no always-on shown-on-his-screen line (G33)", () => {
+    // Measured, such a line cost 4-6 old spoken cases a brain (G33): the note in the result is all.
     const characters = [
       undefined,
       { userAddress: "Sam" },
@@ -317,17 +315,9 @@ describe("buildSystemPrompt", () => {
             undefined,
             tier,
           );
-          // One line of her instructions, typed and spoken turns alike: once, on its own line.
-          expect(prompt.split("\n").filter((line) => line === `- ${shown}`)).toHaveLength(1);
-          // Not in the `[voice]` rule, which is for spoken turns only.
-          const voiceRule = prompt.slice(prompt.indexOf(`${VOICE_MARK} was spoken aloud`));
-          expect(voiceRule.slice(0, voiceRule.indexOf("\n"))).not.toContain("shown on his");
+          expect(prompt.toLowerCase(), `${tier} ${code}`).not.toContain("shown on his screen");
         }
       }
-    }
-    // The per-turn reminders stay as measured.
-    for (const line of [FORM_TYPED, ...spokenReminders()]) {
-      expect(line).not.toContain("shown on his");
     }
   });
 
