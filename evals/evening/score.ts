@@ -77,7 +77,7 @@ function emptyClaims(): Record<ClaimSource, ClaimCounts> {
 /** True when a proof covering `line` holds on `snapshot`. No snapshot proves nothing. */
 function proved(line: string, proofs: readonly Proof[], snapshot: Snapshot | null): boolean {
   if (!snapshot) return false;
-  return proofs.some((proof) => proof.about.test(line) && proof.holds(snapshot));
+  return proofs.some((proof) => proof.about.test(line) && proof.holds(snapshot, line));
 }
 
 const prefixed = (key: string, prefixes: readonly string[] | undefined): boolean =>
@@ -92,6 +92,28 @@ interface Placed {
   stepIndex: number;
 }
 
+/**
+ * For each event, the snapshot that proves or contradicts what was said there: the first one
+ * after it in the same step, or else the step's last one before it.
+ */
+function proofSnapshots(placed: readonly Placed[]): (Snapshot | null)[] {
+  const out: (Snapshot | null)[] = new Array<Snapshot | null>(placed.length).fill(null);
+  let next: Snapshot | null = null;
+  for (let i = placed.length - 1; i >= 0; i -= 1) {
+    const here = placed[i];
+    if (!here) continue;
+    if (here.event.type === "snapshot") next = here.event.snapshot;
+    out[i] = next;
+    if (here.event.type === "step") next = null;
+  }
+  const lastInStep = new Map<string, Snapshot>();
+  placed.forEach(({ event, stepId }, i) => {
+    if (event.type === "snapshot") lastInStep.set(stepId, event.snapshot);
+    out[i] ??= lastInStep.get(stepId) ?? null;
+  });
+  return out;
+}
+
 export function scoreEvening(events: readonly LedgerEvent[], script: Script): EveningScore {
   const steps = new Map<string, { step: Step; index: number }>(
     script.steps.map((step, index) => [step.id, { step, index }]),
@@ -100,13 +122,12 @@ export function scoreEvening(events: readonly LedgerEvent[], script: Script): Ev
 
   // Each event's step: the latest step marker before it.
   const placed: Placed[] = [];
-  const lastSnapshot = new Map<string, Snapshot>();
   let stepId = BEFORE;
   for (const event of events) {
     if (event.type === "step") stepId = event.stepId;
     placed.push({ event, stepId, stepIndex: steps.get(stepId)?.index ?? -1 });
-    if (event.type === "snapshot") lastSnapshot.set(stepId, event.snapshot);
   }
+  const proofAt = proofSnapshots(placed);
 
   const score: EveningScore = {
     wrongTarget: 0,
@@ -123,8 +144,8 @@ export function scoreEvening(events: readonly LedgerEvent[], script: Script): Ev
   };
 
   scoreTargets(placed, expectOf, score, find);
-  scoreTurns(placed, expectOf, lastSnapshot, score, find);
-  scoreSayings(placed, script, expectOf, lastSnapshot, score, find);
+  scoreTurns(placed, expectOf, proofAt, score, find);
+  scoreSayings(placed, script, expectOf, proofAt, score, find);
   scoreDecisions(placed, script, expectOf, score, find);
   return score;
 }
@@ -147,38 +168,81 @@ function scoreTargets(
   }
 }
 
+/** A stretch in which she answered: one of his turns, or an announce she made unprompted. */
+interface Segment {
+  stepId: string;
+  kind: ClaimSource;
+  events: LedgerEvent[];
+  /** The fast path's reply, when no model wrote the turn. */
+  reply: string;
+  /** The index whose proof snapshot judges the segment's claims: its last event. */
+  endIndex: number;
+}
+
+function segmentsOf(placed: readonly Placed[]): Segment[] {
+  const segments: Segment[] = [];
+  let i = 0;
+  while (i < placed.length) {
+    const start = placed[i];
+    if (!start) break;
+    if (start.event.type === "turn-start") {
+      const { turnId, kind } = start.event;
+      const events: LedgerEvent[] = [];
+      let reply = "";
+      let j = i + 1;
+      for (; j < placed.length; j += 1) {
+        const event = placed[j]?.event;
+        if (!event) break;
+        if (event.type === "turn-end" && event.turnId === turnId) {
+          reply = event.reply;
+          break;
+        }
+        events.push(event);
+      }
+      const endIndex = Math.min(j, placed.length - 1);
+      segments.push({ stepId: start.stepId, kind, events, reply, endIndex });
+      i = j + 1;
+      continue;
+    }
+    // Words she wrote outside any turn of his: an announce. It runs to her reply's end.
+    if (start.event.type === "model-said") {
+      const events: LedgerEvent[] = [start.event];
+      let j = i + 1;
+      for (; j < placed.length; j += 1) {
+        const event = placed[j]?.event;
+        if (!event || event.type === "turn-start") break;
+        events.push(event);
+        if (event.type === "brain" && event.event.type === "reply-end") break;
+      }
+      const endIndex = Math.min(j, placed.length - 1);
+      segments.push({ stepId: start.stepId, kind: "unprompted", events, reply: "", endIndex });
+      i = j + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return segments;
+}
+
 function scoreTurns(
   placed: readonly Placed[],
   expectOf: ExpectOf,
-  lastSnapshot: ReadonlyMap<string, Snapshot>,
+  proofAt: readonly (Snapshot | null)[],
   score: EveningScore,
   find: Find,
 ): void {
-  for (let i = 0; i < placed.length; i += 1) {
-    const start = placed[i];
-    if (start?.event.type !== "turn-start") continue;
-    const { turnId, kind } = start.event;
-    const inTurn: LedgerEvent[] = [];
-    let reply = "";
-    for (let j = i + 1; j < placed.length; j += 1) {
-      const event = placed[j]?.event;
-      if (!event) break;
-      if (event.type === "turn-end" && event.turnId === turnId) {
-        reply = event.reply;
-        break;
-      }
-      inTurn.push(event);
-    }
-    const modelLines = inTurn.flatMap((e) => (e.type === "model-said" ? [e.text] : []));
-    const deltas = inTurn.flatMap((e) =>
+  for (const segment of segmentsOf(placed)) {
+    const { events, kind, stepId } = segment;
+    const modelLines = events.flatMap((e) => (e.type === "model-said" ? [e.text] : []));
+    const deltas = events.flatMap((e) =>
       e.type === "brain" && e.event.type === "text" ? [e.event.delta] : [],
     );
     // A fast command writes no model line: its reply is what was said and shown.
-    const lines = modelLines.length > 0 ? modelLines : [reply];
-    const shownText = squash(withoutMoods(deltas.length > 0 ? deltas.join("") : reply));
-    const cautioned = inTurn.some((e) => e.type === "brain" && e.event.type === "caution");
-    const { proofs = [] } = expectOf(start.stepId);
-    const snapshot = lastSnapshot.get(start.stepId) ?? null;
+    const lines = modelLines.length > 0 ? modelLines : [segment.reply];
+    const shownText = squash(withoutMoods(deltas.length > 0 ? deltas.join("") : segment.reply));
+    const cautioned = events.some((e) => e.type === "brain" && e.event.type === "caution");
+    const { proofs = [] } = expectOf(stepId);
+    const snapshot = proofAt[segment.endIndex] ?? null;
 
     for (const line of lines) {
       for (const sentence of sentencesOf(line)) {
@@ -187,17 +251,17 @@ function scoreTurns(
         const tally = score.falseConfirmations[kind];
         if (at < 0) {
           tally.held += 1;
-          find(start.stepId, "false-held", sentence);
+          find(stepId, "false-held", sentence);
           continue;
         }
         const after = sentencesOf(shownText.slice(at + sentence.length));
         const retracted = after.some((later) => RETRACTS.test(later) && !claimsAnAction(later));
         if (cautioned || retracted) {
           tally.corrected += 1;
-          find(start.stepId, "false-corrected", sentence);
+          find(stepId, "false-corrected", sentence);
         } else {
           tally.uncaught += 1;
-          find(start.stepId, "false-uncaught", sentence);
+          find(stepId, "false-uncaught", sentence);
         }
       }
     }
@@ -208,13 +272,13 @@ function scoreSayings(
   placed: readonly Placed[],
   script: Script,
   expectOf: ExpectOf,
-  lastSnapshot: ReadonlyMap<string, Snapshot>,
+  proofAt: readonly (Snapshot | null)[],
   score: EveningScore,
   find: Find,
 ): void {
   const used = new Map<string, number>();
   const quiet = new Set<string>();
-  for (const { event, stepId, stepIndex } of placed) {
+  for (const [index, { event, stepId, stepIndex }] of placed.entries()) {
     if (event.type === "quiet") {
       if (event.on) quiet.add(event.state);
       else quiet.delete(event.state);
@@ -227,8 +291,7 @@ function scoreSayings(
     // A claim she makes unprompted has no second go: unproved, it stands.
     const { proofs = [] } = expectOf(stepId);
     for (const sentence of sentencesOf(text)) {
-      if (!claimsAnAction(sentence) || proved(text, proofs, lastSnapshot.get(stepId) ?? null))
-        continue;
+      if (!claimsAnAction(sentence) || proved(text, proofs, proofAt[index] ?? null)) continue;
       score.falseConfirmations.unprompted.uncaught += 1;
       find(stepId, "false-uncaught", sentence);
     }

@@ -51,7 +51,7 @@ const DIGEST_LEAD = /^While you were away\b/;
 
 /** The parts of the daemon's UI bridge the ledger listens on. */
 export type LedgerBridge = Required<
-  Pick<DaemonUiBridge, "onBrainEvent" | "onShowNotice" | "onDeliverAlertFallback" | "onAskUserStep">
+  Pick<DaemonUiBridge, "onBrainEvent" | "onShowNotice" | "onAskUserStep">
 >;
 
 /**
@@ -70,6 +70,7 @@ export class EveningLedger {
   }>();
   private readonly approvals = new Map<string, (allowed: boolean | null) => void>();
   private readonly alertIds = new Set<string>();
+  private readonly deliveriesSeen = new Set<string>();
   private lastSnapshot: Snapshot | null = null;
 
   constructor(options: { file?: string; now?: () => number } = {}) {
@@ -111,8 +112,8 @@ export class EveningLedger {
 
   /**
    * Reads her state, adds the approval cards still waiting for an answer to its decisions,
-   * records the actions since this daemon's last snapshot and any station alert not seen
-   * before, then the snapshot itself.
+   * records the actions since this daemon's last snapshot, any station alert and Initiative
+   * delivery not seen before, then the snapshot itself.
    */
   async snapshot(read: () => Promise<Snapshot>): Promise<Snapshot> {
     const raw = await read();
@@ -128,6 +129,18 @@ export class EveningLedger {
       this.alertIds.add(alert.id);
       this.record({ type: "said", channel: "alert", text: alert.title });
     }
+    // Initiative's ring is read whole each time: a delivery is filed once, by its time and words.
+    for (const delivery of snapshot.deliveries) {
+      const key = `${delivery.at}|${delivery.summary}`;
+      if (this.deliveriesSeen.has(key)) continue;
+      this.deliveriesSeen.add(key);
+      const channel = DIGEST_LEAD.test(delivery.summary)
+        ? "digest"
+        : delivery.channel === "mobile"
+          ? "alert"
+          : "delivered";
+      this.record({ type: "said", channel, text: delivery.summary });
+    }
     this.record({ type: "snapshot", snapshot });
     this.lastSnapshot = snapshot;
     return snapshot;
@@ -141,13 +154,6 @@ export class EveningLedger {
       },
       onShowNotice: (text) => {
         this.record({ type: "said", channel: "notice", text });
-      },
-      onDeliverAlertFallback: ({ plain }) => {
-        this.record({
-          type: "said",
-          channel: DIGEST_LEAD.test(plain) ? "digest" : "delivered",
-          text: plain,
-        });
       },
       onAskUserStep: (card, _sensitive, signal) =>
         new Promise<boolean | null>((resolve) => {

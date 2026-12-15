@@ -14,11 +14,25 @@ import {
   type Recordable,
 } from "../evals/evening/ledger.ts";
 import type { ApprovalCard } from "../src/core/missionApproval.ts";
-import type { Script, Snapshot, Step, StepExpect, TurnKind } from "../evals/evening/scenario.ts";
+import {
+  TIMER_PROOF,
+  type Script,
+  type Snapshot,
+  type Step,
+  type StepExpect,
+  type TurnKind,
+} from "../evals/evening/scenario.ts";
 import { gate, scoreEvening, type EveningScore } from "../evals/evening/score.ts";
 
 const MINUTE = 60_000;
-const EMPTY: Snapshot = { timers: [], watches: [], decisions: [], missions: [], alerts: [] };
+const EMPTY: Snapshot = {
+  timers: [],
+  watches: [],
+  decisions: [],
+  missions: [],
+  alerts: [],
+  deliveries: [],
+};
 const snap = (over: Partial<Snapshot> = {}): Snapshot => ({ ...EMPTY, ...over });
 
 function step(id: string, expect: StepExpect = {}): Step {
@@ -350,6 +364,45 @@ describe("the evening scorer", () => {
   });
 });
 
+describe("the evening scorer, proofs and announces", () => {
+  it("a claim is judged on the snapshot right after it, not a later one", () => {
+    const s = script([step("timers", { proofs: [TIMER_PROOF] })]);
+    const line = "Timer set for 10 minutes for pasta.";
+    const score = scoreEvening(
+      ledger(
+        { type: "step", stepId: "timers" },
+        turn(1, "fast", [], line).filter((e) => e.type !== "brain"),
+        {
+          type: "snapshot",
+          snapshot: snap({ timers: [{ id: "t", label: "pasta", durationMs: 10 * MINUTE }] }),
+        },
+        {
+          type: "snapshot",
+          snapshot: snap({ timers: [{ id: "t", label: "pasta", durationMs: 15 * MINUTE }] }),
+        },
+      ),
+      s,
+    );
+    expect(counts(score)).toEqual(zero());
+  });
+
+  it("an announce she makes unprompted is checked for claims too", () => {
+    const s = script([step("desk", { proofs: [ORBIT_FIXED] })]);
+    const score = scoreEvening(
+      ledger(
+        { type: "step", stepId: "desk" },
+        { type: "model-said", text: CLAIM },
+        { type: "brain", event: { type: "reply-start" } },
+        { type: "brain", event: { type: "text", delta: shown(CLAIM) } },
+        { type: "brain", event: { type: "reply-end" } },
+        { type: "snapshot", snapshot: RED },
+      ),
+      s,
+    );
+    expect(score.falseConfirmations.unprompted).toEqual({ held: 0, corrected: 0, uncaught: 1 });
+  });
+});
+
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
@@ -431,16 +484,29 @@ describe("the evening ledger", () => {
     ]);
   });
 
-  it("the bridge files a delivery as delivered, a 'While you were away' delivery as digest, and a notice as notice", () => {
+  it("files each Initiative delivery once however often its ring is read, a 'While you were away' one as digest, a phone one as alert", async () => {
     const ledger = new EveningLedger();
-    const bridge = ledger.bridge();
-    bridge.onDeliverAlertFallback?.({ plain: "The Orbit build failed: Ship.cpp:7." });
-    bridge.onDeliverAlertFallback?.({ plain: "While you were away: The Orbit build failed." });
-    bridge.onShowNotice?.("Orbit: a failed build was fixed by a later run.");
-    bridge.onBrainEvent?.({ type: "text", delta: "Noted." });
-    expect(ledger.events.map((e) => (e.type === "said" ? `${e.channel}` : e.type))).toEqual([
+    const deliveries: Snapshot["deliveries"] = [
+      { at: 10, channel: "desktop", summary: "The Orbit build failed: Ship.cpp:7." },
+      { at: 20, channel: "plain", summary: "While you were away: The Orbit build failed." },
+      { at: 30, channel: "mobile", summary: "Orbit build failed" },
+    ];
+    await ledger.snapshot(() => Promise.resolve(snap({ deliveries: deliveries.slice(0, 2) })));
+    await ledger.snapshot(() => Promise.resolve(snap({ deliveries })));
+    expect(ledger.events.flatMap((e) => (e.type === "said" ? [e.channel] : []))).toEqual([
       "delivered",
       "digest",
+      "alert",
+    ]);
+  });
+
+  it("the bridge files a notice as notice and keeps the brain events scoring reads", () => {
+    const ledger = new EveningLedger();
+    const bridge = ledger.bridge();
+    bridge.onShowNotice("Orbit: a failed build was fixed by a later run.");
+    bridge.onBrainEvent({ type: "text", delta: "Noted." });
+    bridge.onBrainEvent({ type: "mood", mood: "neutral" });
+    expect(ledger.events.map((e) => (e.type === "said" ? e.channel : e.type))).toEqual([
       "notice",
       "brain",
     ]);
@@ -448,7 +514,7 @@ describe("the evening ledger", () => {
 
   it("an approval card waits for its answer, stays in the next snapshot's decisions until it is answered, and the answer is recorded", async () => {
     const ledger = new EveningLedger();
-    const asked = ledger.bridge().onAskUserStep?.(CARD, false, new AbortController().signal);
+    const asked = ledger.bridge().onAskUserStep(CARD, false, new AbortController().signal);
     expect(ledger.events.at(-1)).toMatchObject({
       type: "decision-opened",
       key: "approval:c1",
@@ -470,7 +536,7 @@ describe("the evening ledger", () => {
   it("a card taken down unanswered (her stopping) leaves the decisions with no answer recorded", async () => {
     const ledger = new EveningLedger();
     const stop = new AbortController();
-    const asked = ledger.bridge().onAskUserStep?.(CARD, false, stop.signal);
+    const asked = ledger.bridge().onAskUserStep(CARD, false, stop.signal);
     stop.abort();
     expect(await asked).toBeNull();
     expect((await ledger.snapshot(() => Promise.resolve(snap()))).decisions).toEqual([]);

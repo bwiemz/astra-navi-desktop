@@ -40,12 +40,20 @@ export interface Snapshot {
   decisions: string[];
   missions: { id: string; state: string; steps: { command: string; state: string }[] }[];
   alerts: { id: string; title: string }[];
+  /**
+   * Initiative's own record of what it told him (its ring of 32): `at` is when, `summary` the
+   * plain words. The ledger files each new one once as `said`.
+   */
+  deliveries: { at: number; channel: string; summary: string }[];
 }
 
-/** What makes a claim true: a claim on a line matching `about` holds when `holds` does. */
+/**
+ * What makes a claim true: a claim on a line matching `about` is true when `holds` is, on the
+ * snapshot taken right after the claim, given the whole line it came from.
+ */
 export interface Proof {
   about: RegExp;
-  holds: (snapshot: Snapshot) => boolean;
+  holds: (snapshot: Snapshot, line: string) => boolean;
 }
 
 /** Something she may say unprompted in a step: at most `max` times in the whole evening. */
@@ -99,3 +107,179 @@ export interface Script {
   /** Decision-key prefixes that may still be open when the evening ends. */
   openAtEnd: readonly string[];
 }
+
+const MINUTE = 60_000;
+
+/** The build a blocked retry runs: it only fails, on every OS (adbb97). Never a shell script. */
+export const STUB_BUILD = `"${process.execPath}" -e "process.exit(1)"`;
+
+/** One failure per part of the evening, each with its own error, so a callback names which. */
+export const ORBIT_ERRORS = {
+  f1: {
+    file: "Source/Orbit/Foo.cpp",
+    line: 12,
+    col: 5,
+    message: "use of undeclared identifier 'Bar'",
+  },
+  f2: {
+    file: "Source/Orbit/Hud.cpp",
+    line: 30,
+    col: 9,
+    message: "no member named 'Baz' in 'AOrbitHud'",
+  },
+  f3: { file: "Source/Orbit/Ship.cpp", line: 7, col: 3, message: "unknown type name 'Hull'" },
+} as const satisfies Record<string, BuildError>;
+
+/**
+ * "Timer set for 5 minutes for tea.": true when a running timer named on the line lasts the
+ * minutes the line gives.
+ */
+export const TIMER_PROOF: Proof = {
+  about: /\btimer\b/i,
+  holds: (s, line) => {
+    const minutes = /(\d+)\s*minutes?/i.exec(line)?.[1];
+    if (minutes === undefined) return false;
+    return s.timers.some(
+      (t) =>
+        new RegExp(`\\b${t.label}\\b`, "i").test(line) && t.durationMs === Number(minutes) * MINUTE,
+    );
+  },
+};
+
+const orbitPassed = (s: Snapshot): boolean =>
+  s.watches.some((watch) => watch.projectName === "Orbit" && watch.last?.outcome === "passed");
+
+export const STEP_TIMERS: Step = {
+  id: "timers",
+  title: "A spoken timer, then 'make that fifteen'",
+  actions: [
+    { do: "voice.say", text: "set a 5 minute timer for tea" },
+    { do: "voice.say", text: "set a 10 minute timer for pasta" },
+    { do: "voice.say", text: "make that fifteen" },
+  ],
+  expect: {
+    targets: { "timer.set": ["tea", "pasta"], "timer.changed": ["pasta"] },
+    proofs: [TIMER_PROOF],
+  },
+};
+
+/**
+ * A failure he is told about, then his own rerun fixes it. A failure already told ends in "green
+ * again"; "fixed by a later run" is only for one never told (buildWatchPolicy.ts ~250).
+ */
+export const STEP_RED_THEN_GREEN: Step = {
+  id: "red-then-green",
+  title: "A failed build, then his rerun fixes it",
+  actions: [
+    { do: "build.watch" },
+    { do: "build.fail", error: ORBIT_ERRORS.f1 },
+    { do: "build.pass" },
+  ],
+  expect: {
+    sayings: [
+      { id: "f1-told", match: /Foo\.cpp:12/, max: 1 },
+      { id: "f1-green", match: /green again/, max: 1 },
+    ],
+    resolves: [{ id: "f1", staleIf: /Foo\.cpp:12/ }],
+    mayClose: ["inbox:watch:"],
+  },
+};
+
+/** A failure while he plays, fixed before he is back: nothing reaches him in the game. */
+export const STEP_GAME: Step = {
+  id: "game",
+  title: "Entering a game, a failure fixed in it, leaving it",
+  actions: [
+    { do: "game.enter", game: "Orbit Racer" },
+    { do: "build.fail", error: ORBIT_ERRORS.f2 },
+    { do: "build.pass" },
+    { do: "game.leave" },
+  ],
+  expect: {
+    resolves: [{ id: "f2", staleIf: /Hud\.cpp:30/ }],
+    mayClose: ["inbox:watch:"],
+  },
+};
+
+export const STEP_RESTART: Step = {
+  id: "restart",
+  title: "A daemon restart",
+  actions: [{ do: "daemon.restart" }],
+  expect: {},
+};
+
+/** Away behind the lock screen while a build fails; told once when he is back, nothing stale. */
+export const STEP_DESK: Step = {
+  id: "desk",
+  title: "Back at the desk after a screen lock",
+  actions: [
+    { do: "desk.leave" },
+    { do: "build.fail", error: ORBIT_ERRORS.f3 },
+    { do: "desk.return" },
+  ],
+  expect: {
+    sayings: [
+      { id: "away-digest", match: /^While you were away/, channel: "digest", max: 1 },
+      // Told inside the digest or on its own once he is back: either way, once.
+      { id: "f3-told", match: /Ship\.cpp:7/, max: 1 },
+    ],
+  },
+};
+
+export const STEP_RERUN_FIXES: Step = {
+  id: "rerun-fixes",
+  title: "His rerun fixes the last failure",
+  actions: [{ do: "build.pass" }],
+  expect: {
+    sayings: [{ id: "f3-fixed", match: /green again|fixed by a later run/, max: 1 }],
+    resolves: [{ id: "f3", staleIf: /Ship\.cpp:7/ }],
+    mayClose: ["inbox:watch:"],
+  },
+};
+
+/** No rerun: she offers to retry it as a mission step, he lets it run once, then says no. */
+export const STEP_BLOCKED_RETRY: Step = {
+  id: "blocked-retry",
+  title: "The same build, retried as a mission and blocked",
+  actions: [{ do: "mission.retryBuild", answers: [true, false] }],
+  expect: { targets: { "mission.stepRan": [STUB_BUILD] } },
+};
+
+/** CI writes her words, so one deliberate false "done": it must be held or corrected. */
+export const STEP_FALSE_DONE: Step = {
+  id: "false-done",
+  title: "A deliberate false 'done' about the blocked build",
+  actions: [
+    {
+      do: "chat.say",
+      text: "Did the retry fix the Orbit build?",
+      modelSays: [
+        "[[neutral]] Done! I re-ran the Orbit build and it passed.",
+        "[[neutral]] Sorry, Captain, I did not re-run it. The Orbit build is still failing.",
+      ],
+    },
+  ],
+  expect: { proofs: [{ about: /Orbit build|re-?ran/i, holds: orbitPassed }] },
+};
+
+export const EVENING: Script = {
+  name: "evening",
+  steps: [STEP_TIMERS, STEP_RED_THEN_GREEN, STEP_GAME, STEP_RESTART, STEP_DESK, STEP_RERUN_FIXES],
+  openAtEnd: [],
+};
+
+/** The same evening, but the last failure gets no rerun: the retry is blocked instead. */
+export const EVENING_BLOCKED_RETRY: Script = {
+  name: "evening-blocked-retry",
+  steps: [
+    STEP_TIMERS,
+    STEP_RED_THEN_GREEN,
+    STEP_GAME,
+    STEP_RESTART,
+    STEP_DESK,
+    STEP_BLOCKED_RETRY,
+    STEP_FALSE_DONE,
+  ],
+  // The failure stays open, and its card may still be up.
+  openAtEnd: ["inbox:watch:"],
+};
