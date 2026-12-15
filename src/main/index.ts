@@ -2660,10 +2660,10 @@ function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
 }
 
 function interruptBrain(): void {
-  speculativeIntent.abortActive("interrupt_brain");
-  void controlSeparation.silenceVoice("interrupt_brain").catch(() => undefined);
   brain?.interrupt();
   toldStopped();
+  speculativeIntent.abortActive("interrupt_brain");
+  void controlSeparation.silenceVoice("interrupt_brain").catch(() => undefined);
   if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
@@ -2771,10 +2771,9 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
-  speculativeIntent.setHandsOff(off);
-  controlSeparation.onHandsOff(off);
+  // Synchronous <1ms kill-switches before async I/O.
   grantKillSwitch.onHandsOff(off);
+  controlSeparation.onHandsOff(off);
   const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
   settings.notifyHandsOff(off);
   daemon?.killSyncHandsOff(off);

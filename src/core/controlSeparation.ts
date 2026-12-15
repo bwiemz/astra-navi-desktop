@@ -552,15 +552,15 @@ export class ControlSeparationController {
   }
 
   /**
-   * Synchronously aborts queued & in-flight UI inputs, revokes active unified target bindings,
-   * settles any active interruption hold, and aborts speculative prep when Hands-Off toggles on.
+   * Synchronously propagates Hands-Off to speculative prep, and when toggled ON aborts queued &
+   * in-flight UI inputs, revokes active unified target bindings, and settles any active hold.
    */
   onHandsOff(off: boolean): { abortedInputs: string[]; revokedBindings: string[] } {
+    this.options.speculativeCoordinator?.()?.setHandsOff(off);
     if (!off) return { abortedInputs: [], revokedBindings: [] };
     if (this.activeHold?.isHeld()) {
       this.activeHold.settle("stop");
     }
-    this.options.speculativeCoordinator?.()?.setHandsOff(true);
     const abortedInputs: string[] = [];
     for (const [id, item] of this.pendingUiInputs.entries()) {
       item.record.status = "blocked_hands_off";
