@@ -23,7 +23,7 @@
 - No other config write changes `voice.vocabulary`: `ConfigStore.update` keeps the stored list and `setAtPath` refuses the path (G39).
 - A web address is never a term or say-as, and `correctTranscript` skips an entry whose term holds `://` (G39).
 - `src/daemon/runtime.ts` is at 5,493 of 5,500 lines: the daemon calls go in `src/daemon/handlers/configRecoveryHandlers.ts`.
-- Do not touch `voiceCloneStudio.ts`, `voiceStudioPack.ts`, `setReferenceClip`, anything under `plugins/`, or `src/daemon/runtime.ts`.
+- Do not touch `voiceCloneStudio.ts`, `voiceStudioPack.ts`, `setReferenceClip`, anything under `plugins/`, or `src/daemon/runtime.ts` (except R5's one in-place edit in Task 5, with no net lines).
 - `src/main/settingsIpc.ts` is at 2,751 of its 2,800-line ceiling: new handlers go in `src/main/settingsHandlers/vocabularyIpc.ts`, and settingsIpc.ts gains only the register call and deps.
 - Prettier only on your own lines (never `--write` a whole existing file; new files are fine).
 - Copy, verbatim: section title "Words she knows"; intro "Teach her how a word is spelled and said. Only what you add here is used."; row label "You set this"; stop-word refusal "That's one of her stop words; it always keeps its meaning."
@@ -211,7 +211,9 @@
 - Modify: `src/core/trace.ts`: `TurnTrace.heardRaw?: string`
 - Modify: `src/main/index.ts` (~2042): `sendChat` carries `heardRaw`
 - Modify: `src/daemon/attachedClient.ts` (~86, ~778): the param and payload
-- Modify: `src/daemon/handlers/chatHoldHandlers.ts` (~33, 79, 132, 171-256): parse a string `heardRaw` (at most 4,000 chars, else dropped) and pass it on every path `overReadOut` takes
+- Modify: `src/daemon/handlers/chatHoldHandlers.ts` (~33, 79, 132, 171-256): parse `heardRaw` (a present non-string refuses the call; no length cap beyond the text's) and pass it on every path `overReadOut` takes; the held path's stop check, fast-first and `holdSettleFor` read `heardRaw ?? text` (R5)
+- Modify: `src/daemon/runtime.ts` `sendChat` (~4937): the fast-first reads `heardRaw ?? text`, as one in-place edit with no net lines (R5; the file is at 5,493 of 5,500)
+- Modify: `src/core/brain.ts`: `holdSettleFor` (called from `send`) and the carry-on match (`matchesCarryOn`, ~6996) read `heardRaw ?? text` (R5)
 - Test: `tests/vocabularyBrain.test.ts` (pattern: `tests/readOutEchoBrain.test.ts`), add cases to `tests/chatHoldHandlers.test.ts`
 
 **Interfaces:**
@@ -222,6 +224,7 @@
 - [ ] **Step 1: Write the failing tests.**
   - `brain.send("what's open on NSL", { spoken: true, heardRaw: "what's open on en es el" })`: the turn's trace has `said: "what's open on NSL"` and `heardRaw: "what's open on en es el"`, and the prompt the engine received contains `"NSL"` and does not contain `"en es el"`.
   - chatHoldHandlers: `chat.send` with `heardRaw` reaches `brain.send` options; a non-string `heardRaw` or one over 4,000 chars is dropped; the held-turn path keeps it.
+  - R5 gates, each with a control that has no `heardRaw`: while her work is held, `brain.send("keep going", { spoken: true, heardRaw: "keep goin" })` is an edit, not a release; `send("carry on", { heardRaw: "carry ion" })` after her carry-on offer starts no job; daemon `chat.send({ text: "undo that", spoken: true, heardRaw: "undo dat" })` runs no fast command and reaches the brain, and the held path does the same; `chat.send` with a non-string `heardRaw` is refused;
   - `forShow([traceWithHeardRaw])` holds no `heardRaw` key and no raw text (G39, 5f0faf (b): the station serves `forShow` for phone turns);
   - `tests/readOutEchoDaemon.test.ts` pattern, in `tests/vocabularyBrain.test.ts`: `client.sendChat({ text: "open on NSL", spoken: true, heardRaw: "open on en es el" })` puts `heardRaw` in the payload; without it, no key.
 

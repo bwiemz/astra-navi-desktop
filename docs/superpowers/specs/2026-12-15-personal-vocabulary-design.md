@@ -152,7 +152,8 @@ Today the daemon's `config.set` takes any path and `config.patch` any top-level 
 3. **Just before `let promptText = said`:** `const fixed = overReadOut ? null : correctTranscript(said, entries)`. When `fixed.changed`:
    - the corrected text becomes the start of `promptText` (the barge-in prefix and the pointer context are added around it as now; the barge-in prefix quotes her words, not his, and is not corrected);
    - the `heard` line shows the corrected text and carries `raw: said`;
-   - `spokenOpts` gains `heardRaw: said`.
+   - `spokenOpts` gains `heardRaw`: the message as it would have been sent without the correction, built from raw `said` with the same barge-in prefix and pointer context (R5, from the Task 4 review).
+   - A command routed to the daemon in attached mode is not corrected: its words and its `heard` line stay raw.
    - `said` itself stays raw. The prefetcher (`inferSpeculativeReadOnlyKind`, `consumeForUtterance`) keeps raw `said`, because its read-only fetch was started from the raw partial transcript.
    - An utterance flagged `overReadOut` is **not** corrected: those words may be her own read-out of outside text (D-4).
 4. **The brain receives `heardRaw` with the message.**
@@ -160,6 +161,7 @@ Today the daemon's `config.set` takes any path and `config.patch` any top-level 
    - Attached mode: `onSpokenSend` carries the same field to the daemon's chat intake.
    - The opt-in Omni ear path carries it too: `onOmniAudioDispatch` gets `heardRaw` beside `promptText`, and the direct path spreads `spokenOpts` as now.
    - The turn trace records the corrected words and `heardRaw`. `heardRaw` is not copied into the trace view (`forShow`), which the station serves for paired-device turns.
+   - **Every check after the correction point that acts on his words without the model reads `heardRaw ?? text`** (R5): the daemon's fast commands on a spoken `chat.send` (`sendChat` and the held path, its stop check included), the brain's hold settle (`holdSettleFor`, in `send` and in the held path) and its carry-on acceptance (`matchesCarryOn`). Those checks see byte for byte what they would see with no words taught, in both modes. The model, the tool router, recall and vouching read the corrected words. A `heardRaw` that is present but not a string refuses the call; it is never silently dropped, because those checks read it.
    - `heardRaw` is never put in her prompt: she reads the corrected words, as he meant them.
 5. **The `heard` event gains an optional `raw`.** The window's log entry shows the corrected words, then a muted "heard as "en es el"" when `raw` is present.
 
