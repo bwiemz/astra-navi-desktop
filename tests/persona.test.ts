@@ -295,6 +295,42 @@ describe("buildSystemPrompt", () => {
     );
   });
 
+  it("the shown-on-his-screen line is present in typed and spoken forms", () => {
+    // 8B-3b: a tool result that made a card carries the brain's note; she is told what it means.
+    const shown =
+      "A tool result marked as shown on his screen is already there word for word: don't repeat it, say what it means.";
+    const characters = [
+      undefined,
+      { userAddress: "Sam" },
+      { displayName: "Nova", speakInThirdPerson: false },
+    ];
+    for (const tier of ["compact", "large", "frontier"] as const) {
+      for (const character of characters) {
+        for (const code of LANGUAGE_CODES) {
+          const prompt = buildSystemPrompt(
+            env,
+            "(none)",
+            code,
+            1,
+            NONE,
+            character,
+            undefined,
+            tier,
+          );
+          // One line of her instructions, typed and spoken turns alike: once, on its own line.
+          expect(prompt.split("\n").filter((line) => line === `- ${shown}`)).toHaveLength(1);
+          // Not in the `[voice]` rule, which is for spoken turns only.
+          const voiceRule = prompt.slice(prompt.indexOf(`${VOICE_MARK} was spoken aloud`));
+          expect(voiceRule.slice(0, voiceRule.indexOf("\n"))).not.toContain("shown on his");
+        }
+      }
+    }
+    // The per-turn reminders stay as measured.
+    for (const line of [FORM_TYPED, ...spokenReminders()]) {
+      expect(line).not.toContain("shown on his");
+    }
+  });
+
   it("keeps the rules that hold whatever she can do", () => {
     const bare = buildSystemPrompt(env, "(none)", "en", 1, NONE);
     for (const rule of [

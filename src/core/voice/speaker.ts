@@ -330,6 +330,14 @@ export class Speaker {
     }
   }
 
+  /**
+   * A card came under reply `reply` (8B-3b). It is shown and never read, as a block is, so the
+   * reply being spoken is marked, once; any other reply, or one not spoken, is left as it is.
+   */
+  noteCard(reply: string): void {
+    if (reply === this.markId) this.reportUnspoken();
+  }
+
   /** Whether the reply was only a block, so nothing of it is read aloud and a fixed line is due. */
   writtenLineDue(): boolean {
     if (this.currentReply === null) return false;

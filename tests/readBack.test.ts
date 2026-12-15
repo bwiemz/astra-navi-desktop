@@ -24,6 +24,42 @@ describe("readBackAsk", () => {
       expect(readBackAsk(said), said).toBeNull();
     }
   });
+
+  it("asks it understands in Japanese and Chinese", () => {
+    for (const [said, want] of [
+      ["エラーをそのまま読んで", "error"],
+      ["エラーメッセージを読み上げてください。", "error"],
+      ["そのエラー、正確に読んで", "error"],
+      ["エラー読んで", "error"],
+      ["コマンドを読み上げて", "command"],
+      ["そのままよみあげてくれる？", "any"],
+      ["正確に読んでください", "any"],
+      ["读一下错误", "error"],
+      ["请把报错原样读出来", "error"],
+      ["把錯誤讀出來", "error"],
+      ["念一下那个命令", "command"],
+      ["帮我读出来", "any"],
+      ["原样读一下", "any"],
+    ] as const) {
+      expect(readBackAsk(said), said).toBe(want);
+    }
+  });
+
+  it("Japanese and Chinese words it leaves to the model", () => {
+    for (const said of [
+      "読んで",
+      "メールを読んで",
+      "ニュースを読み上げて",
+      "このファイルを読んで",
+      "エラーの意味を教えて",
+      "读一下",
+      "读一下新闻",
+      "把这个文件读出来",
+      "这个错误是什么意思",
+    ]) {
+      expect(readBackAsk(said), said).toBeNull();
+    }
+  });
 });
 
 function memory(): { m: ReadBackMemory; clock: { t: number } } {
@@ -111,6 +147,48 @@ describe("ReadBackMemory", () => {
     m.noteDetail("r1", [{ text: "expected 3, got 4" }], 0);
     m.endReply();
     expect(m.lineFor("error")).toBe("expected 3, got 4");
+  });
+
+  it("the file name is read exactly too, so an underscore is said as a gap", () => {
+    // Speech drops "_", so "My_Inventory.cpp" would be heard as "MyInventory.cpp".
+    const { m } = memory();
+    m.beginReply("r1");
+    m.noteDetail("r1", [{ file: "Source/My_Inventory.cpp", line: 142, text: "boom" }], 0);
+    m.endReply();
+    expect(m.lineFor("error")).toBe("My Inventory.cpp, line 142. boom");
+  });
+
+  it("a card of only a count says the count on its own", () => {
+    const { m } = memory();
+    m.beginReply("r1");
+    m.noteDetail("r1", [], 3);
+    m.endReply();
+    expect(m.lineFor("error")).toBe("There are 3 more written down.");
+
+    const one = memory();
+    one.m.beginReply("r1");
+    one.m.noteDetail("r1", [], 1);
+    one.m.endReply();
+    expect(one.m.lineFor("any")).toBe("There is 1 more written down.");
+  });
+
+  it("the count is said in her language", () => {
+    const { m } = memory();
+    m.beginReply("r1");
+    m.noteDetail("r1", [CARD], 2);
+    m.endReply();
+    const exact = "Inv.cpp, line 142. error C2065: 'Foo': undeclared identifier";
+    expect(m.lineFor("error")).toBe(`${exact} There are 2 more written down.`);
+    expect(m.lineFor("error", "en")).toBe(`${exact} There are 2 more written down.`);
+    expect(m.lineFor("error", "ja")).toBe(`${exact} あと2件、書いてあるよ。`);
+    expect(m.lineFor("error", "zh")).toBe(`${exact} 还有2条也写出来了。`);
+
+    const one = memory();
+    one.m.beginReply("r1");
+    one.m.noteText("```\none\n```\nand\n```\ntwo\n```");
+    one.m.endReply();
+    expect(one.m.lineFor("command", "ja")).toBe("one あと1件、書いてあるよ。");
+    expect(one.m.lineFor("command", "zh")).toBe("one 还有1条也写出来了。");
   });
 
   it("accepts a detail that arrives after the reply ended", () => {

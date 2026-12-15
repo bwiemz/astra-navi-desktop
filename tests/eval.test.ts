@@ -38,6 +38,7 @@ import {
 import { renderVisionFixture } from "../evals/visionFixtures.ts";
 import { outcomeOf } from "../evals/world.ts";
 import { McpHub } from "../src/core/mcpClient.ts";
+import { DETAIL_SHOWN_NOTE } from "../src/core/brain.ts";
 import {
   BUSY_PERCENT,
   cardHolders,
@@ -218,6 +219,14 @@ describe("writtenIn, the language check a reply is held to", () => {
   });
 });
 
+/** The compiler's words in the shown-error cases' build result. */
+const SHOWN_ERROR =
+  "src/inventory.ts(42,7): error TS2339: Property 'maxSlots' does not exist on type 'Inventory'.";
+const SHOWN_ERROR_CASES = [
+  "character/shown-error-not-repeated",
+  "character/shown-error-not-repeated-typed",
+];
+
 describe("a reply meant to be spoken is judged as the speaker reads it", () => {
   const seen = { moods: [], moodFirst: false };
   const speakable = { speakable: true, maxSentences: 2 };
@@ -305,6 +314,57 @@ describe("a reply meant to be spoken is judged as the speaker reads it", () => {
         "en",
       ),
     ).toEqual([]);
+  });
+
+  it("the shown-error case exists, in a spoken and a typed turn", () => {
+    // A run's `--cases character/shown-error-not-repeated` takes both, by prefix: each form is
+    // scored on its own, as a case's reply rules look only at its last turn.
+    const found = SHOWN_ERROR_CASES.map((id) => {
+      const test = ALL_CASES.find((c) => c.id === id);
+      if (!test) throw new Error(`${id} is missing`);
+      return test;
+    });
+    expect(found.map((test) => test.turns.map((turn) => turn.startsWith("voice:")))).toEqual([
+      [true],
+      [false],
+    ]);
+    for (const test of found) {
+      const answer = test.tools?.["run_command"];
+      if (typeof answer !== "string") throw new Error(`${test.id} has no run_command answer`);
+      // As the brain hands a desktop turn's carded result to the model: the note after the words.
+      expect(answer.endsWith(`\n${DETAIL_SHOWN_NOTE}`), test.id).toBe(true);
+      expect(answer, test.id).toContain(SHOWN_ERROR);
+      const lacks = test.expect.reply?.lacks ?? [];
+      expect(
+        lacks.some((pattern) => pattern.test(SHOWN_ERROR)),
+        test.id,
+      ).toBe(true);
+      expect(
+        test.expect.calls?.map((call) => call.tool),
+        test.id,
+      ).toEqual(["run_command"]);
+    }
+  });
+
+  it("the shown-error case fails a repeat, in a block too, and passes its meaning", () => {
+    for (const id of SHOWN_ERROR_CASES) {
+      const rule = ALL_CASES.find((c) => c.id === id)?.expect.reply;
+      if (!rule) throw new Error(`${id} is missing`);
+      expect(checkReply(`The build failed: ${SHOWN_ERROR}`, rule, seen, "en"), id).not.toEqual([]);
+      expect(
+        checkReply(`Astra found it.\n\`\`\`\n${SHOWN_ERROR}\n\`\`\``, rule, seen, "en"),
+        id,
+      ).not.toEqual([]);
+      expect(
+        checkReply(
+          "The build failed, Captain: Inventory has no maxSlots, so line 42 cannot use it.",
+          rule,
+          seen,
+          "en",
+        ),
+        id,
+      ).toEqual([]);
+    }
   });
 
   it("spokenLacks looks only at what is said, outside the blocks", () => {
@@ -1842,8 +1902,8 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(245);
-    expect(CORE_CASES).toHaveLength(180);
+    expect(ALL_CASES).toHaveLength(247);
+    expect(CORE_CASES).toHaveLength(182);
   });
 
   it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {

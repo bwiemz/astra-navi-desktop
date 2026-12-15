@@ -432,6 +432,10 @@ it does, and puts the text only after her sentences.
 The merge gate holds: no configuration is worse than its base beyond noise (under 2.5 cases), and the app's large tier
 goes from 8/24 to 18/24.
 
+## Measured (8B-3b)
+
+(to be filled by the measurement)
+
 ## Left to the builder
 
 - The exact rule wording, within Part 1, as measured.

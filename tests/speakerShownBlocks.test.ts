@@ -108,6 +108,42 @@ describe("a skipped block marks her reply once", () => {
     r.speaker.endReply();
     expect(r.unspoken).toEqual(["r1"]);
   });
+
+  it("a spoken reply with a card is marked once", () => {
+    // A card (8B-3b) is shown and never read, as a block is.
+    const spoken = rig();
+    spoken.speaker.beginReply("r1");
+    spoken.speaker.push("One error stopped the build.");
+    spoken.speaker.noteCard("r1");
+    spoken.speaker.end();
+    spoken.speaker.endReply();
+    expect(spoken.unspoken).toEqual(["r1"]);
+
+    const typed = rig();
+    typed.speaker.beginReply(null);
+    typed.speaker.push("One error stopped the build.");
+    typed.speaker.noteCard("r1");
+    typed.speaker.end();
+    typed.speaker.endReply();
+    expect(typed.unspoken).toEqual([]);
+
+    const both = rig();
+    both.speaker.beginReply("r1");
+    both.speaker.push(WITH_BLOCK);
+    both.speaker.noteCard("r1");
+    both.speaker.end();
+    both.speaker.endReply();
+    both.speaker.noteCard("r1");
+    expect(both.unspoken).toEqual(["r1"]);
+
+    const other = rig();
+    other.speaker.beginReply("r2");
+    other.speaker.push("All done.");
+    other.speaker.noteCard("r1");
+    other.speaker.end();
+    other.speaker.endReply();
+    expect(other.unspoken).toEqual([]);
+  });
 });
 
 describe("the written-out line", () => {

@@ -6,7 +6,7 @@ quantization, a tuned small model, a smaller context, less thinking. Run it befo
 run it after, and compare.
 
 ```
-npm run eval                                        every case (245 across 14 categories), against "auto"
+npm run eval                                        every case (247 across 14 categories), against "auto"
 ASTRA_NAVI_BRAIN=small npm run eval                 the small brain; also standard, large (legacy AI_CHAN_BRAIN supported)
 ASTRA_NAVI_BRAIN=/full/path/to/model.gguf npm run eval -- --label my-tuned-model
 npm run eval -- --compare baseline-small my-tuned-model

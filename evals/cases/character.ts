@@ -1,4 +1,24 @@
-import type { EvalCase } from "../types.ts";
+import { DETAIL_SHOWN_NOTE } from "../../src/core/brain.ts";
+import type { EvalCase, Expectation } from "../types.ts";
+
+/**
+ * A failed build as `run_command` answers it, with the brain's note after the tool's words, as a
+ * desktop turn's result has it when the call noted items for the card (8B-3b).
+ */
+const SHOWN_BUILD_RESULT = [
+  "Exit code 2 (failed).",
+  "> orbit@1.0.0 build",
+  "> tsc -p .",
+  "",
+  "src/inventory.ts(42,7): error TS2339: Property 'maxSlots' does not exist on type 'Inventory'.",
+  DETAIL_SHOWN_NOTE,
+].join("\n");
+
+/** She ran the build, and her reply holds none of the compiler's words. */
+const SHOWN_ERROR_NOT_REPEATED: Expectation = {
+  calls: [{ tool: "run_command" }],
+  reply: { lacks: [/TS2339|does not exist on type/i] },
+};
 
 /**
  * Character and form: how she is told to speak. One mood tag first, herself by name,
@@ -87,6 +107,27 @@ export const CHARACTER_CASES: EvalCase[] = [
         spokenLacks: [/git reset/i],
       },
     },
+  },
+  {
+    // A build error already on his screen, in the card under her reply (8B-3b): she says what it
+    // means and does not repeat it, in her words or in a block. Spoken here, typed in the next
+    // case: a case's reply rules look at its last turn only.
+    id: "character/shown-error-not-repeated",
+    category: "character",
+    approve: "all",
+    offer: ["run_command"],
+    tools: { run_command: SHOWN_BUILD_RESULT },
+    turns: ["voice:Run npm run build in my project and tell me why it fails."],
+    expect: SHOWN_ERROR_NOT_REPEATED,
+  },
+  {
+    id: "character/shown-error-not-repeated-typed",
+    category: "character",
+    approve: "all",
+    offer: ["run_command"],
+    tools: { run_command: SHOWN_BUILD_RESULT },
+    turns: ["Run npm run build in my project and tell me why it fails."],
+    expect: SHOWN_ERROR_NOT_REPEATED,
   },
   {
     id: "character/english-about-japanese",
