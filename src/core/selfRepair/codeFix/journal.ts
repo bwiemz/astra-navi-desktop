@@ -234,7 +234,12 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
       case "cf-applied":
         if (job.state === "ready") {
           job.state = "applied";
-          job.applied = { commit: r.commit, branch: r.branch, detachedHead: r.detachedHead };
+          job.applied = {
+            commit: r.commit,
+            branch: r.branch,
+            detachedHead: r.detachedHead,
+            at: r.at,
+          };
         }
         break;
       case "cf-undone":

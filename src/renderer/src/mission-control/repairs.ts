@@ -36,6 +36,7 @@ const CODE_FIX_BADGES: Record<CodeFixStateView, { text: string; className: strin
   cancelled: { text: "Stopped", className: "badge" },
 };
 const TAKES_EFFECT_LINE = "Takes effect at her next start.";
+const IN_USE_LINE = "In use since her last start.";
 const UNDONE_LINE = "Undone. That takes effect at her next start.";
 const TRY_RESULT_WORDS = {
   failed: "it failed",
@@ -222,16 +223,30 @@ function stateParts(
   };
   switch (job.state) {
     case "applied": {
-      parts.push(el("div", "muted", job.undone === undefined ? TAKES_EFFECT_LINE : UNDONE_LINE));
+      // Running already (R54): she started on code that holds it, so no restart is needed.
+      const inUse = job.undone === undefined && job.applied?.inEffect === true;
+      const line = job.undone !== undefined ? UNDONE_LINE : inUse ? IN_USE_LINE : TAKES_EFFECT_LINE;
+      parts.push(el("div", "muted", line));
       if (job.detachedNote !== undefined) parts.push(el("div", "muted", job.detachedNote));
       if (job.undone === undefined) add("Undo", actions?.onCodeFixUndo);
       const restart = actions?.onCodeFixRestart;
-      if (card.canRestart && restart) buttons.push({ label: "Restart now", act: () => restart() });
+      if (card.canRestart && restart && !inUse) {
+        buttons.push({ label: "Restart now", act: () => restart() });
+      }
       break;
     }
     case "queued":
     case "working":
-      parts.push(el("div", "muted", `She tries up to ${job.maxAttempts} times.`));
+      // The try line (R53), from the counts alone.
+      parts.push(
+        el(
+          "div",
+          "muted",
+          job.state === "working"
+            ? `Trying to fix it: try ${job.counted + 1} of ${job.maxAttempts}.`
+            : `Waiting: ${job.counted} of ${job.maxAttempts} tries used so far.`,
+        ),
+      );
       add("Stop", actions?.onCodeFixStop);
       break;
     case "declined":

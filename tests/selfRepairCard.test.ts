@@ -479,6 +479,7 @@ const FIX_NOTE = [
 ].join("\n");
 const BRANCH = "astra/fix-fix1abcd";
 const TAKES_EFFECT = "Takes effect at her next start.";
+const IN_USE = "In use since her last start.";
 
 type ReadyFix = NonNullable<CodeFixView["ready"]>;
 
@@ -508,6 +509,7 @@ function fix(over: Partial<CodeFixView> = {}): CodeFixView {
       { n: 1, result: "failed", stage: "verify", summary: "Her new test still failed." },
       { n: 2, result: "passed", stage: null, summary: null },
     ],
+    counted: 2,
     maxAttempts: 10,
     ready: readyPart(),
     ...over,
@@ -657,6 +659,37 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     expect(labelsOf(row)).toEqual(["Restart now"]);
   });
 
+  it("an applied fix she already runs says it is in use, keeps Undo and offers no Restart now (R54)", async () => {
+    const applied = (inEffect: boolean | undefined): CodeFixView =>
+      fix({
+        state: "applied",
+        summary: "Code fix for web search: applied",
+        applied: {
+          branch: BRANCH,
+          detachedHead: false,
+          ...(inEffect === undefined ? {} : { inEffect }),
+        },
+      });
+    const shown = async (job: CodeFixView): Promise<DomNode> => {
+      const { container } = newPage();
+      await renderRepairLog(container, fixesView([job]), spyActions());
+      return fixRow(container);
+    };
+
+    let row = await shown(applied(true));
+    expect(row.textContent).toContain(IN_USE);
+    expect(row.textContent).not.toContain(TAKES_EFFECT);
+    expect(labelsOf(row)).toEqual(["Undo"]);
+
+    // Not yet in the code she runs, or a daemon that cannot tell: her next start brings it.
+    for (const notYet of [false, undefined]) {
+      row = await shown(applied(notYet));
+      expect(row.textContent).toContain(TAKES_EFFECT);
+      expect(row.textContent).not.toContain(IN_USE);
+      expect(labelsOf(row)).toEqual(["Undo", "Restart now"]);
+    }
+  });
+
   it("queued and working show the try line and Stop; declined and gave_up show Try again", async () => {
     const { container } = newPage();
     const actions = spyActions();
@@ -668,12 +701,27 @@ describe("her code fixes on the Repair log card (part 3)", () => {
         { n: 1, result: "failed", stage: "brain", summary: "Her brain's answer was not a patch." },
         { n: 2, result: null, stage: null, summary: null },
       ],
+      counted: 1,
     });
     const queued = fix({
       id: "queued1",
       state: "queued",
       summary: "Code fix for web search: queued at 14:02",
       tries: [],
+      counted: 0,
+    });
+    // After his Try again: three tries on record, none of them counted any more.
+    const again = fix({
+      id: "again1",
+      state: "queued",
+      summary: "Code fix for web search: queued at 15:30",
+      tries: [1, 2, 3].map((n) => ({
+        n,
+        result: "failed" as const,
+        stage: "verify" as const,
+        summary: "Her new test still failed.",
+      })),
+      counted: 0,
     });
     const declined = fix({
       id: "declined1",
@@ -692,14 +740,20 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     });
     await renderRepairLog(
       container,
-      fixesView([working, queued, declined, gaveUp, stopped], {
+      fixesView([working, queued, again, declined, gaveUp, stopped], {
         waiting: "She waits until you're away.",
       }),
       actions,
     );
-    for (const id of ["working1", "queued1"]) {
+    // The try line (R53), from the counted tries and the limit.
+    const tryLines: [string, string][] = [
+      ["working1", "Trying to fix it: try 2 of 10."],
+      ["queued1", "Waiting: 0 of 10 tries used so far."],
+      ["again1", "Waiting: 0 of 10 tries used so far."],
+    ];
+    for (const [id, line] of tryLines) {
       const row = fixRow(container, id);
-      expect(row.textContent).toContain("She tries up to 10 times.");
+      expect(row.textContent).toContain(line);
       expect(labelsOf(row)).toEqual(["Stop"]);
       // Only what waited for his OK carries the diff.
       expect(row.querySelector("pre")).toBeNull();
@@ -815,6 +869,13 @@ describe("the view main builds from repair.codeFix.list", () => {
     });
     expect(list?.jobs.map((j) => j.id)).toEqual(["fix1abcd", "extra"]);
     expect(list?.jobs[1]).not.toHaveProperty("stray");
+    // Whether an applied fix is in the code she runs comes through as her daemon judged it.
+    const applied = fix({
+      state: "applied",
+      applied: { branch: BRANCH, detachedHead: false, inEffect: true },
+    });
+    const read = readCodeFixList({ enabled: true, eligible: true, jobs: [applied] });
+    expect(read?.jobs[0]?.applied?.inEffect).toBe(true);
   });
 
   it("carries the fix only while it waits for his OK, words the detached note in main, and says if Restart now may show", () => {
@@ -840,6 +901,7 @@ describe("the view main builds from repair.codeFix.list", () => {
     expect(ready?.ready?.digest).toBe(DIGEST);
     expect(applied).not.toHaveProperty("ready");
     expect(applied?.detachedNote).toBe(detachedNote(BRANCH));
+    expect(ready?.counted).toBe(2);
     expect(declined).not.toHaveProperty("ready");
     expect(declined).not.toHaveProperty("detachedNote");
   });

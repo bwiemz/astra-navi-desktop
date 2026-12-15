@@ -272,6 +272,39 @@ describe("code-fix journal and queue", () => {
     });
   });
 
+  it("an applied fix keeps when it went in, from its cf-applied record (R54)", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    const pass: CodeFixRecord[] = [
+      { t: "cf-try-start", jobId: "job1", at: 2, n: 1, brain: "small" },
+      { t: "cf-try-end", jobId: "job1", at: 3, n: 1, result: "passed", stage: null, summary: null },
+      { t: "cf-ready", jobId: "job1", at: 4, ready: READY },
+    ];
+    const applied = (at: number): CodeFixRecord => ({
+      t: "cf-applied",
+      jobId: "job1",
+      at,
+      commit: "d".repeat(40),
+      branch: "astra/fix-job1",
+      detachedHead: true,
+    });
+    // A second cf-applied once applied makes no move, so the first time stands.
+    await put(
+      j,
+      queued("job1", 1),
+      ...pass,
+      applied(1_765_000_000_000),
+      applied(1_765_000_999_000),
+    );
+    const job = (await new CodeFixJournal(file).jobs())[0];
+    expect(job?.applied).toEqual({
+      commit: "d".repeat(40),
+      branch: "astra/fix-job1",
+      detachedHead: true,
+      at: 1_765_000_000_000,
+    });
+  });
+
   it("told is for the outcome it follows: a fix made again after Try again or a re-make is untold (R47)", async () => {
     const file = await fileIn();
     const j = new CodeFixJournal(file);

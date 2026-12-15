@@ -94,7 +94,8 @@ export type CodeFixJob = {
    * interrupted replay keeps it, so it is retried as a replay.
    */
   remake: ReadyFix | null;
-  applied: { commit: string; branch: string; detachedHead: boolean } | null;
+  /** His OK, applied: `at` is when (the `cf-applied` record's time), so a start can tell it ran. */
+  applied: { commit: string; branch: string; detachedHead: boolean; at: number } | null;
   undone: { commit: string } | null;
   told: boolean;
   detail: string | null;

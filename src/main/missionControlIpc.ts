@@ -492,6 +492,7 @@ const codeFixViewSchema = z.object({
       summary: z.string().nullable(),
     }),
   ),
+  counted: z.number(),
   maxAttempts: z.number(),
   ready: z
     .object({
@@ -504,7 +505,9 @@ const codeFixViewSchema = z.object({
       digest: z.string(),
     })
     .optional(),
-  applied: z.object({ branch: z.string(), detachedHead: z.boolean() }).optional(),
+  applied: z
+    .object({ branch: z.string(), detachedHead: z.boolean(), inEffect: z.boolean().optional() })
+    .optional(),
   undone: z.object({ commit: z.string() }).optional(),
   detail: z.string().optional(),
 });

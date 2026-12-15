@@ -780,6 +780,96 @@ describe("his OK, only at the PC", () => {
   });
 });
 
+describe("what the card is told of each job (R53, R54)", () => {
+  const appliedAt = (jobId: string, at: number): CodeFixRecord => ({
+    t: "cf-applied",
+    jobId,
+    at,
+    commit: "d".repeat(40),
+    branch: `astra/fix-${jobId}`,
+    detachedHead: false,
+  });
+  const SOURCE_ROOT = "/home/him/astra/src/";
+  const BUNDLE_ROOT = "/home/him/astra/out/";
+
+  /**
+   * Two applied fixes, one applied before this daemon started (START_MS) and one after, and what
+   * repair.codeFix.list says of each; with how often the bundle's time was asked.
+   */
+  async function inEffect(
+    ownCodeRoot: string,
+    bundleMtime: number | null,
+  ): Promise<{ seen: Record<string, boolean | undefined>; asked: number }> {
+    const f = await fixture();
+    let asked = 0;
+    const rig = await makeRig({
+      codeFix: {
+        ...f.seams,
+        ownCodeRoot,
+        bundleMtime: () => {
+          asked += 1;
+          return bundleMtime;
+        },
+      },
+    });
+    await seed(rig, [
+      queued("before"),
+      ready("before"),
+      appliedAt("before", START_MS - 10_000),
+      queued("after"),
+      ready("after"),
+      appliedAt("after", START_MS + 10_000),
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const { jobs } = await list(rig);
+    return { seen: Object.fromEntries(jobs.map((j) => [j.id, j.applied?.inEffect])), asked };
+  }
+
+  it("from her source, a fix is in effect once this daemon started after it was applied", async () => {
+    expect(await inEffect(SOURCE_ROOT, null)).toEqual({
+      seen: { before: true, after: false },
+      // Her source is what runs: no bundle to ask about.
+      asked: 0,
+    });
+  });
+
+  it("from a bundle, it is in effect only when that bundle was also built after the fix", async () => {
+    expect(await inEffect(BUNDLE_ROOT, START_MS - 5_000)).toEqual({
+      seen: { before: true, after: false },
+      asked: 1,
+    });
+    // Started after the fix, but on a bundle built before it: the fix is not in what runs.
+    expect((await inEffect(BUNDLE_ROOT, START_MS - 20_000)).seen).toEqual({
+      before: false,
+      after: false,
+    });
+    // A bundle whose time cannot be read is not known to hold it.
+    expect((await inEffect(BUNDLE_ROOT, null)).seen).toEqual({ before: false, after: false });
+  });
+
+  it("counts the tries toward the limit since his last Try again", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    await seed(rig, [
+      queued("q1"),
+      ...failedTry("q1", 1),
+      ...failedTry("q1", 2),
+      queued("q2", { topFrame: "src/core/apps.ts:40" }),
+      ...failedTry("q2", 1),
+      { t: "cf-ended", jobId: "q2", at: START_MS - 20_000, outcome: "gave_up" },
+      { t: "cf-try-again", jobId: "q2", at: START_MS - 10_000 },
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const { jobs } = await list(rig);
+    expect(jobs.map((j) => [j.id, j.tries.length, j.counted])).toEqual([
+      ["q2", 1, 0],
+      ["q1", 2, 2],
+    ]);
+  });
+});
+
 describe("self_check", () => {
   it("self_check gains one line for the newest code-fix job", async () => {
     const f = await fixture();
@@ -872,7 +962,7 @@ describe("her code-fix words", () => {
       job({
         state: "applied",
         ready: READY,
-        applied: { commit: "e".repeat(40), branch: "b", detachedHead: true },
+        applied: { commit: "e".repeat(40), branch: "b", detachedHead: true, at: START_MS },
       }),
       job({ state: "declined", endedAt: START_MS }),
       job({ state: "gave_up", tries: tries(10), endedAt: START_MS }),

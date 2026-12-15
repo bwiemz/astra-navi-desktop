@@ -52,6 +52,7 @@ function readyFix(digest: string, over: Partial<CodeFixView> = {}): CodeFixView 
     frame: "src/core/tools/webSearch.ts:42",
     errorName: "TypeError",
     tries: [{ n: 1, result: "passed", stage: null, summary: null }],
+    counted: 1,
     maxAttempts: 10,
     ready: {
       diff: "--- a/src/core/tools/webSearch.ts\n+++ b/src/core/tools/webSearch.ts\n",

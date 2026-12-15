@@ -114,6 +114,8 @@ export interface CodeFixView {
     stage: "brain" | "isolate" | "patch" | "verify" | null;
     summary: string | null;
   }[];
+  /** The tries that count toward `maxAttempts` (since his last Try again). */
+  counted: number;
   maxAttempts: number;
   /** The fix waiting for his OK; `digest` is what Apply sends back. */
   ready?: {
@@ -125,7 +127,11 @@ export interface CodeFixView {
     swallowsError: boolean;
     digest: string;
   };
-  applied?: { branch: string; detachedHead: boolean };
+  /**
+   * `inEffect`: the code she runs now holds the fix (this daemon started after it was applied,
+   * from source or from a bundle built after it). Left out by a daemon that cannot tell.
+   */
+  applied?: { branch: string; detachedHead: boolean; inEffect?: boolean };
   undone?: { commit: string };
   detail?: string;
 }

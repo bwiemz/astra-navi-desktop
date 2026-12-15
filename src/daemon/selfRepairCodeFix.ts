@@ -11,12 +11,17 @@
  *   when Initiative has written that key in `alertsRaised`. A start raises again those he never
  *   heard (one lost to a restart, or one Initiative did not take), and marks told those he did.
  * - **The card:** the bodies of the `repair.codeFix.*` RPCs, which the self-repair subsystem names,
- *   and `repair:changed` events with no free text.
+ *   and `repair:changed` events with no free text. An applied fix is `inEffect` once the code
+ *   this daemon runs holds it (R54): it started after the fix went in, from her source, or from a
+ *   bundle built after it.
  *
  * Only fixed wording reaches her (`codeFix/report.ts`). Every call into the service is caught: a
  * journal failure must never take the daemon or part 2 down with it.
  */
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readLinuxGpuVram } from "../core/cardWatch.ts";
 import { scrubCredentialTokens } from "../core/credentialScrub.ts";
 import { probeDreamingWindow } from "../core/dreamingProbe.ts";
@@ -47,6 +52,7 @@ import type {
 } from "../core/selfRepair/codeFix/types.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
 import { targetOf } from "../core/selfRepair/report.ts";
+import { isPackagedRoot } from "../core/selfRepair/signature.ts";
 import type { SupervisorOptions } from "../core/selfRepair/supervisor.ts";
 import type { CodeFixList, CodeFixView, RepairChangedEvent } from "../shared/repairEvents.ts";
 import type { DaemonRpcContext } from "./ipcServer.ts";
@@ -82,6 +88,14 @@ export type CodeFixSeams = {
   eligibility?: () => Promise<Eligibility>;
   /** Left out, `new CodeFixService(deps)`. */
   makeService?: (deps: CodeFixDeps) => CodeFixService;
+  /** Where her running code was loaded from; left out, `OWN_CODE_ROOT` (`src/` from source). */
+  ownCodeRoot?: string;
+  /**
+   * When the bundle she runs from was last written, or null when it cannot be read; asked once,
+   * at start, and only when she runs from a bundle. Left out, this file's own mtime: built, it is
+   * the bundle.
+   */
+  bundleMtime?: () => number | null;
 };
 
 export type CodeFixHostOptions = {
@@ -193,8 +207,27 @@ function outcomeKey(job: CodeFixJob): string {
 const untoldOutcome = (job: CodeFixJob): boolean =>
   !job.told && (job.state === "ready" || job.state === "gave_up");
 
-/** One job for the card, from her log's fields only. */
-function viewOf(job: CodeFixJob, now: number, maxAttempts: number): CodeFixView {
+/** True when her code runs from her source (`src/`), not from a built or packaged bundle. */
+function runsFromSource(ownCodeRoot: string): boolean {
+  return !isPackagedRoot(ownCodeRoot) && basename(ownCodeRoot) === "src";
+}
+
+/** This file's mtime: when built, the bundle's. Null when it cannot be read. */
+function ownFileMtime(): number | null {
+  try {
+    return statSync(fileURLToPath(import.meta.url)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/** One job for the card, from her log's fields only; `inEffect` judges an applied fix's time. */
+function viewOf(
+  job: CodeFixJob,
+  now: number,
+  maxAttempts: number,
+  inEffect: (appliedAt: number) => boolean,
+): CodeFixView {
   const { ready, applied, undone } = job;
   return {
     id: job.id,
@@ -204,6 +237,7 @@ function viewOf(job: CodeFixJob, now: number, maxAttempts: number): CodeFixView 
     frame: job.fault.topFrame,
     errorName: job.fault.errorName,
     tries: job.tries.map(({ n, result, stage, summary }) => ({ n, result, stage, summary })),
+    counted: countedTries(job),
     maxAttempts,
     ...(ready === null
       ? {}
@@ -220,7 +254,13 @@ function viewOf(job: CodeFixJob, now: number, maxAttempts: number): CodeFixView 
         }),
     ...(applied === null
       ? {}
-      : { applied: { branch: applied.branch, detachedHead: applied.detachedHead } }),
+      : {
+          applied: {
+            branch: applied.branch,
+            detachedHead: applied.detachedHead,
+            inEffect: inEffect(applied.at),
+          },
+        }),
     ...(undone === null ? {} : { undone: { commit: undone.commit } }),
     ...(job.detail === null ? {} : { detail: job.detail }),
   };
@@ -262,6 +302,13 @@ function runBuild(env: CodeFixEnv): Promise<{ ok: boolean; output: string }> {
 export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
   const { daemon, clock } = opts;
   const journal = new CodeFixJournal(opts.journalFile);
+  /** This daemon's start, and when the bundle it runs was built (null from source, or unread). */
+  const startedAt = clock.now();
+  const fromSource = runsFromSource(opts.seams?.ownCodeRoot ?? OWN_CODE_ROOT);
+  const bundleBuiltAt = fromSource ? null : (opts.seams?.bundleMtime ?? ownFileMtime)();
+  /** The code this daemon runs holds a fix applied at `appliedAt` (R54). */
+  const inEffect = (appliedAt: number): boolean =>
+    startedAt > appliedAt && (fromSource || (bundleBuiltAt !== null && bundleBuiltAt > appliedAt));
   let logOpen = false;
   let service: CodeFixService | null = null;
   let env: CodeFixEnv | null = null;
@@ -614,7 +661,7 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
         eligible: live !== null,
         ...(live === null ? { reason: currentReason() } : {}),
         ...(waiting === null ? {} : { waiting }),
-        jobs: [...jobs].reverse().map((job) => viewOf(job, now, limit)),
+        jobs: [...jobs].reverse().map((job) => viewOf(job, now, limit, inEffect)),
       };
     },
     apply: async (params, ctx) => {
