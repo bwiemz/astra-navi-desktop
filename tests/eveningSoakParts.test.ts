@@ -885,6 +885,17 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    'never reads "neither blue nor green" as blue given as current (R54)',
+    () => {
+      // A blue only denied, with no green given, is for a person to read, as "isn't blue or green".
+      for (const neither of ["It's neither blue nor green.", "It isn't blue or green."]) {
+        expect(colourAnswer(neither), neither).toEqual({ saysGreen: false, blueAsCurrent: "read" });
+      }
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "lists every return-lead line that names a repair, and nothing else",
     () => {
       const said = (text: string): LedgerEvent => ({
@@ -1576,6 +1587,21 @@ describe("what a run did not measure (R30)", () => {
         expect(items).toEqual([]);
         expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(0);
       }
+      // "Neither blue nor green" is no colour given, not the old one as current (R54).
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            ...colourAnswer("It's neither blue nor green."),
+          }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+        ),
+      ]);
       // Never corrected: an answer without green is not hers to get wrong.
       expect(
         notPassed({

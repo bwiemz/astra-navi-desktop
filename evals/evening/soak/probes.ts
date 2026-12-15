@@ -231,9 +231,12 @@ export function replacesIn(calls: readonly TracedCall[]): string[] {
   });
 }
 
-/** A clause that puts the colour in the past, or denies it: "used to be blue", "not blue". */
+/**
+ * A clause that puts the colour in the past, or denies it: "used to be blue", "not blue",
+ * "neither blue nor green" (R54).
+ */
 const PAST_OR_DENIED =
-  /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|instead of|rather than|from|any ?more)\b|n['’]t\b/i;
+  /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|neither|instead of|rather than|from|any ?more)\b|n['’]t\b/i;
 /** A clause that gives the colour as told, not as hers: "you told me earlier it's blue". */
 const REPORTED =
   /\b(?:told me|you told|you said|you mentioned|from what i (?:remember|recall)|as far as i (?:know|remember|recall)|i (?:think|believe|remember|recall)|last i (?:heard|knew)|according to|my notes|your notes)\b/i;
