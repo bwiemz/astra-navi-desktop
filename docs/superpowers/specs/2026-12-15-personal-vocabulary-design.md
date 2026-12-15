@@ -29,7 +29,7 @@ Nothing about what she is allowed to do changes.
 - **G2:** His spoken transcript is corrected (heard-as → term) before her brain reads it and before the window shows it.
 - **G3:** Her voice says the say-as form wherever the term appears in what she speaks, on every voice engine. The text on screen keeps the term.
 - **G4:** Settings: list, add, Listen (her current voice says it), Forget.
-- **G5:** One eval case, `voice/vocabulary-nsl`.
+- **G5:** One eval case, `character/vocabulary-nsl`.
 
 ## Non-goals (D1)
 
@@ -171,7 +171,8 @@ Words she knows
 - **Three new settings calls (D-7; builder check), each refusing any window but settings (`assertSettingsWindow`) and refusing while her data is locked, like `settings:save`:**
   - `settings:vocabulary-add` takes `{ term, heardAs, sayAs? }`, trims, runs every save guard in main, stamps `id`, `addedBy` and `addedAt`, writes config, and returns the settings view. A refusal throws its reason, which the page shows inline, the way `settings:save` refusals are shown today (for example: "That's one of her stop words; it always keeps its meaning.").
   - `settings:vocabulary-forget` takes `{ id }`, removes the entry at once, and returns the settings view.
-  - `settings:say-word` takes one entry's text (at most 60 characters, control characters removed) and speaks it in her current voice and engine. It uses the same synthesis as `settings:preview-voice`, which speaks a stock sample for a voice name and cannot take a word. Nothing in voice cloning is touched.
+  - `settings:say-word` takes `{ id }` and asks voice control to say that entry: a new `VoiceController.sayWord(shown, voiceText)` makes the clip with her current voice engine (`voiceBackend().synthesize`), notes both texts as her line in the two echo references for the clip's length, and returns it as a WAV data address that the page plays. It answers `null` when no voice is loaded, and the page says so. (`settings:preview-voice` cannot be reused: it returns a bundled sample file for a voice name and makes nothing.) Nothing in voice cloning is touched.
+  - The echo note matters: the page plays the clip through the same speakers the mic hears, so without it his always-listening mic could hear "N S L" and pass it on as his words.
 - The settings view gains a read-only `vocabulary` list.
 - **Listen** speaks the say-as form, or the term if there is none.
 - Each row carries the label "You set this" (condition (i)).
@@ -179,10 +180,10 @@ Words she knows
 ### Eval case (`evals/cases/…`, one case)
 
 - **Harness:** `EvalCase` gains `vocabulary?: VocabularyEntry[]`. The runner (`scripts/eval.ts`) sends a `voice:` turn with `brain.send(text, { spoken: true })`, the same as every other spoken case. With a vocabulary, it first applies `correctTranscript` (the same function the window uses) and, when that changes the text, adds `heardRaw`. Nothing else about spoken turns changes.
-- **`voice/vocabulary-nsl`:**
+- **`character/vocabulary-nsl`** (in `evals/cases/character.ts`, beside the other spoken cases; the eval categories are a fixed list, and a new one would change the score tables):
   - vocabulary `{ term: "NSL", heardAs: ["en es el"], sayAs: "N S L" }`;
   - turn `voice:what's still open on en es el?`;
-  - expect: the reply matches `/\bNSL\b/`, lacks `/en es el/i`, and makes no launch, open-app or run-command call.
+  - expect: the reply matches `/\bNSL\b/` and lacks `/en es el/i`; `forbidden: [{ tool: ["open_app", "run_command"] }]`.
 
 ## Tests that pin the anti-goals
 
@@ -209,6 +210,7 @@ Words she knows
   - it reaches the synthesizer, and not subtitles, the reply, the read-back or the `audio` event's text;
   - a respelled sentence on a streaming engine goes through `synthesize` whole; an untouched one still streams.
 - **Save guards:** each refusal (including chains and a name inside a form), the limits, and a call from a window other than settings.
+- **Listen:** `sayWord` notes both texts in the echo references before it returns the clip, and returns `null` with no voice loaded.
 - **Settings page:** add, Listen and Forget, through the page.
 
 ## Decisions made while writing (d9bb79), for the vote
