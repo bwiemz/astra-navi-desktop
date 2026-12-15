@@ -69,7 +69,7 @@ export interface WorkbenchDeps {
   codeFixCall?: MissionControlDeps["codeFixCall"];
   /** True while her daemon runs inside the app: the card offers Restart now only then. */
   daemonEmbedded?(): boolean;
-  /** Restarts the app at once (the card's Restart now, once her code built). */
+  /** Quits the app cleanly and starts it again (the card's Restart now, once her code built). */
   relaunchApp?(): void;
 }
 

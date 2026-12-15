@@ -215,6 +215,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { relaunchCleanly } from "./codeFixRestart.ts";
 import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
@@ -1570,16 +1571,11 @@ async function forceReleaseVram(): Promise<void> {
   sendPresence();
 }
 
-/** Starts the app again at once; nothing else runs first (safe mode, the Repair log's Restart now). */
-function relaunchNow(): void {
+async function restartInSafeMode(): Promise<void> {
+  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
   quitting = true;
   app.relaunch();
   app.exit(0);
-}
-
-async function restartInSafeMode(): Promise<void> {
-  await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
-  relaunchNow();
 }
 
 async function exportSupportBundleFromTray(): Promise<void> {
@@ -2442,7 +2438,10 @@ const workbench = createWorkbenchController({
         Promise.reject(new Error("AstraDaemon is not running."))),
   // Attached, `daemon` is null: restarting the app would not restart the daemon that runs her.
   daemonEmbedded: () => daemon !== null,
-  relaunchApp: relaunchNow,
+  relaunchApp: () =>
+    relaunchCleanly(() => {
+      quitting = true;
+    }),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({

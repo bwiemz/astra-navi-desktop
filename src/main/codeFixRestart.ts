@@ -4,6 +4,7 @@
  * refused build relaunches nothing and says so, so the code she runs is never one that did not
  * build.
  */
+import { app } from "electron";
 
 const RESTARTING = "The build passed. She is restarting now.";
 const BUILD_FAILED =
@@ -11,6 +12,19 @@ const BUILD_FAILED =
 const NOT_RESTARTED = "She wasn't restarted.";
 /** Characters of the build's output kept for the log: its end says what broke. */
 const LOGGED_OUTPUT_CHARS = 2_000;
+
+/**
+ * Restart now's relaunch (R56): a clean quit, never `app.exit`. The app's quitting flag is set
+ * first, so no window close handler hides the window instead of closing it; `will-quit` then runs
+ * the shutdown (her daemon disposed, her brain's server and sidecars stopped, durable writes
+ * flushed), and the relaunch `app.relaunch` scheduled happens when the app exits. Run after every
+ * applied fix, it must not leave her old brain server holding the graphics card.
+ */
+export function relaunchCleanly(markQuitting: () => void): void {
+  markQuitting();
+  app.relaunch();
+  app.quit();
+}
 
 export async function buildThenRelaunch(deps: {
   build(): Promise<{ ok: boolean; output: string }>;

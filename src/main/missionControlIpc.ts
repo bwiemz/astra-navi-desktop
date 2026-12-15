@@ -623,7 +623,7 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   codeFixCall?: CodeFixCall;
   /** True while her daemon runs inside this app, not as a separate one: Restart now shows then. */
   daemonEmbedded?(): boolean;
-  /** Restarts the app at once, as the tray's safe-mode restart does (Restart now). */
+  /** Quits the app cleanly, through its shutdown, and starts it again (Restart now, R56). */
   relaunchApp?(): void;
   runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */

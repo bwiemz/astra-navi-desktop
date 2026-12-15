@@ -7,13 +7,15 @@
  * call it would make is on record. Apply and the refresh also run on the real Workbench page
  * (`helpers/rendererHarness.ts`): what the card drew is what main sends.
  */
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { app } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
-import { buildThenRelaunch } from "../src/main/codeFixRestart.ts";
+import { buildThenRelaunch, relaunchCleanly } from "../src/main/codeFixRestart.ts";
 import { createMissionControlIpc, type CodeFixMethod } from "../src/main/missionControlIpc.ts";
 import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
 import {
@@ -73,6 +75,7 @@ const listOf = (jobs: CodeFixView[]): CodeFixList => ({ enabled: true, eligible:
 async function handlers(opts: {
   answer?: (call: DaemonCall) => unknown;
   embedded?: boolean;
+  relaunchApp?: () => void;
 }): Promise<{
   calls: DaemonCall[];
   relaunched: () => number;
@@ -108,6 +111,7 @@ async function handlers(opts: {
     daemonEmbedded: () => opts.embedded ?? true,
     relaunchApp: () => {
       relaunches += 1;
+      opts.relaunchApp?.();
     },
   }).registerIpc();
   return {
@@ -230,6 +234,53 @@ describe("the card's code-fix buttons in main", () => {
     expect(refused.ok).toBe(false);
     expect(attached.calls).toEqual([]);
     expect(attached.relaunched()).toBe(0);
+  });
+
+  it("Restart now quits the app cleanly: the quitting flag, then relaunch() and quit(), never exit() (R56)", async () => {
+    // exit() would skip will-quit's shutDown(): her daemon, its llama-server and sidecars would
+    // be left running and unflushed writes lost.
+    const relaunch = vi.spyOn(app, "relaunch");
+    const quit = vi.spyOn(app, "quit");
+    const exit = vi.spyOn(app, "exit");
+    cleanups.push(async () => {
+      for (const spy of [relaunch, quit, exit]) spy.mockRestore();
+    });
+    const markQuitting = vi.fn();
+    let built = { ok: false, output: "error TS2304" };
+    const main = await handlers({
+      answer: () => built,
+      relaunchApp: () => relaunchCleanly(markQuitting),
+    });
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    expect((await main.invoke("mc:code-fix-restart", "workbench")).ok).toBe(false);
+    logged.mockRestore();
+    expect([markQuitting, relaunch, quit, exit].map((spy) => spy.mock.calls.length)).toEqual([
+      0, 0, 0, 0,
+    ]);
+
+    built = { ok: true, output: "" };
+    expect((await main.invoke("mc:code-fix-restart", "workbench")).ok).toBe(true);
+    expect(markQuitting).toHaveBeenCalledTimes(1);
+    expect(relaunch).toHaveBeenCalledTimes(1);
+    expect(quit).toHaveBeenCalledTimes(1);
+    expect(exit).not.toHaveBeenCalled();
+    const [flagged] = markQuitting.mock.invocationCallOrder;
+    const [relaunched] = relaunch.mock.invocationCallOrder;
+    const [quitAt] = quit.mock.invocationCallOrder;
+    expect(flagged).toBeLessThan(relaunched ?? 0);
+    expect(relaunched).toBeLessThan(quitAt ?? 0);
+    expect(electronBus().app.relaunched).toBe(1);
+  });
+
+  it("main wires Restart now to the clean quit, with its own quitting flag; the safe-mode restart keeps exit()", () => {
+    const src = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    expect(src).toMatch(
+      /relaunchApp: \(\) =>\s+relaunchCleanly\(\(\) => \{\s+quitting = true;\s+\}\),/,
+    );
+    const safeMode = src.slice(src.indexOf("async function restartInSafeMode"));
+    expect(safeMode.slice(0, safeMode.indexOf("\n}\n"))).toMatch(
+      /quitting = true;\s+app\.relaunch\(\);\s+app\.exit\(0\);/,
+    );
   });
 });
 
