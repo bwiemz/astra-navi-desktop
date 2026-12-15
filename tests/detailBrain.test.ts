@@ -822,7 +822,8 @@ describe("the brain carries a tool's exact words to the screen", () => {
       r.brain.send("Build the game.", { showsCards: true });
       await r.brain.whenIdle();
 
-      // Too late for the reply's opening: the window answers the card when it comes (G37 (i)).
+      // Too late for the reply's opening. Her words before a tool open it before the tool's step is
+      // shown, so the window has no nod there to take back.
       expect(starts(r.events)).toStrictEqual([{ type: "reply-start" }]);
       expect(details(r.events)).toEqual([
         { type: "detail", reply: replyIds(r.events)[0], items: [item(1)], more: 0 },

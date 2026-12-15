@@ -52,7 +52,9 @@ export class ReplyStartTally {
 
   /**
    * The card of reply `reply` came: true, once, when it holds an error and she nodded as that
-   * reply opened, the error having been noted too late for the brain's flag.
+   * reply opened, the error having been noted too late for the brain's flag. A safety net (G37
+   * (i)): today her words after a step are held until every tool has run, so a reply she can nod
+   * at opens with the flag already complete.
    */
   lateErrorCard(reply: string, items: readonly DetailItem[]): boolean {
     if (this.nodded === null || reply !== this.nodded || !cardHoldsError(items)) return false;
