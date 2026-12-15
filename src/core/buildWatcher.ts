@@ -541,6 +541,7 @@ export class UniversalBuildWatcher {
   private readonly nonceGenerator: () => string;
   private readonly now: () => Date;
   private readonly onEvent?: (event: BuildWatcherEvent) => void;
+  private paused = false;
   private disposed = false;
 
   constructor(options: UniversalBuildWatcherOptions = {}) {
@@ -639,13 +640,13 @@ export class UniversalBuildWatcher {
 
   /** Starts an unref'd background poll loop for a pinned log-file job. */
   startPolling(jobId: string, intervalMs = 500): boolean {
-    if (this.disposed) return false;
+    if (this.disposed || this.paused) return false;
     const job = this.jobs.get(jobId);
     if (!job || !job.logFile) return false;
     this.stopPolling(jobId);
     const ms = Math.max(50, Math.trunc(intervalMs));
     const timer = setInterval(() => {
-      if (this.disposed || !this.jobs.has(jobId)) {
+      if (this.disposed || this.paused || !this.jobs.has(jobId)) {
         this.stopPolling(jobId);
         return;
       }
@@ -665,13 +666,36 @@ export class UniversalBuildWatcher {
     }
   }
 
-  /** Stops all active polling timers cleanly (e.g. on Hands-Off or daemon stop). */
-  dispose(): void {
-    this.disposed = true;
+  /** Stops all active polling timers without disposing the watcher. */
+  stopAllPolling(): void {
     for (const timer of this.pollTimers.values()) {
       clearInterval(timer);
     }
     this.pollTimers.clear();
+  }
+
+  /** Pauses observation and stops all active polling timers (reversibly, e.g. Hands-Off ON). */
+  pause(): void {
+    this.paused = true;
+    this.stopAllPolling();
+  }
+
+  /** Resumes observation and polling after `pause()` (no-op if permanently disposed). */
+  resume(): void {
+    if (this.disposed) return;
+    this.paused = false;
+  }
+
+  /** True while paused via `pause()` (e.g. Hands-Off privacy kill-switch active). */
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  /** Permanently disposes the watcher and stops all active polling timers (for daemon shutdown). */
+  dispose(): void {
+    this.disposed = true;
+    this.paused = false;
+    this.stopAllPolling();
   }
 
   /** Number of active log polling timers currently held. */
@@ -740,6 +764,9 @@ export class UniversalBuildWatcher {
     if (this.disposed) {
       return { ignored: true, reason: "watcher-disposed" };
     }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
+    }
     if (mission.state === "running" || mission.state === "stopped") {
       return { ignored: true, reason: `mission-${mission.state}` };
     }
@@ -777,6 +804,9 @@ export class UniversalBuildWatcher {
     if (this.disposed) {
       return { ignored: true, reason: "watcher-disposed" };
     }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
+    }
     const job = this.jobs.get(jobId);
     if (!job) {
       return { ignored: true, reason: "unregistered-or-unpinned" };
@@ -801,6 +831,7 @@ export class UniversalBuildWatcher {
     jobId: string,
   ): Promise<{ ignored: boolean; reason?: string; event?: BuildWatcherEvent }> {
     if (this.disposed) return { ignored: true, reason: "watcher-disposed" };
+    if (this.paused) return { ignored: true, reason: "watcher-paused" };
     const job = this.jobs.get(jobId);
     if (!job) return { ignored: true, reason: "unregistered-or-unpinned" };
     if (!job.logFile) return { ignored: true, reason: "no-log-file" };
@@ -817,6 +848,9 @@ export class UniversalBuildWatcher {
     }
     if (this.disposed || !this.jobs.has(jobId)) {
       return { ignored: true, reason: "watcher-disposed" };
+    }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
     }
     const parsed = parseBuildLogOutput(tail, job.kind);
     if (parsed.status === "unknown") {

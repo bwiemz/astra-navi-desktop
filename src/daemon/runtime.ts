@@ -1203,9 +1203,11 @@ export class AstraDaemon {
       this.missions?.abortAllSubWorkers("hands-off");
       for (const watcher of this.unrealBuildWatchers.values()) watcher.dispose();
       this.unrealBuildWatchers.clear();
-      this.calmFabric?.buildWatcher.dispose();
+      this.calmFabric?.buildWatcher.pause();
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
+    } else {
+      this.calmFabric?.buildWatcher.resume();
     }
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
@@ -3339,6 +3341,7 @@ export class AstraDaemon {
           this.ipcServer?.broadcastEvent("proactivity:peripheral-cue", cue);
         },
       });
+      if (this.config.value.handsOff) this.calmFabric.buildWatcher.pause();
     }
 
     this.fastVoiceTimers = new FastVoiceTimerManager({

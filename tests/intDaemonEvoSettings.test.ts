@@ -741,6 +741,91 @@ describe("Area B Runtime Integration (Daemon Lifecycle, Evolution, Dreaming, Hip
     expect(measuredOvernight.evaluationSummary?.heldOutDeltaPt).toBeGreaterThan(0);
     expect(await evalDaemon.getActiveVerifiedSdftLoraPath()).toContain("small-lora.gguf");
 
+    // Verify `sdft.evaluateCandidate` enforces the `sdftRunning` GPU mutex and releases it in `finally`.
+    let releaseFirstEval: () => void = () => undefined;
+    const firstEvalGate = new Promise<void>((resolveGate) => {
+      releaseFirstEval = resolveGate;
+    });
+    let evalCallCount = 0;
+    const root3 = await makeTempDir("astra-int-sdft-mutex-");
+    const mutexAdapter = join(root3, "mutex-lora.gguf");
+    await writeFile(mutexAdapter, "mutex-adapter-bytes");
+    const mutexDaemon = new AstraDaemon({
+      dataDirOverride: join(root3, "data"),
+      workspaceDirOverride: join(root3, "ws"),
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      encryptionPassphrase: "sdft-mutex-passphrase",
+      sdftCandidateEvaluator: async ({ adapterPath, trainExamples, heldOutExamples }) => {
+        evalCallCount += 1;
+        if (evalCallCount === 1) {
+          await firstEvalGate;
+        }
+        return await measureMockCandidateLive(adapterPath, trainExamples, heldOutExamples);
+      },
+    });
+    await mutexDaemon.start();
+    cleanups.push(() => mutexDaemon.stop());
+    for (let i = 0; i < 6; i += 1) {
+      const at1 = new Date(Date.now() - (20 - i * 2) * 1000).toISOString();
+      const at2 = new Date(Date.now() - (19 - i * 2) * 1000).toISOString();
+      mutexDaemon.traces.add({
+        at: at1,
+        said: `Check mutex workspace file ${i}`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [],
+        reply: `Initial attempt ${i}`,
+        ms: { whole: 40, firstWord: 15 },
+        tokens: { read: 80, written: 20, held: 100 },
+        checks: [],
+      });
+      mutexDaemon.traces.add({
+        at: at2,
+        said: `No, actually check mutex workspace file ${i} accurately`,
+        kind: "user",
+        spoken: false,
+        withheld: false,
+        brain: "qwen3.5-9b",
+        offered: ["read_file"],
+        calls: [
+          {
+            tool: "read_file",
+            input: JSON.stringify({ path: `mutex_${i}.txt` }),
+            outcome: "done",
+            result: "clean mutex workspace content",
+            ms: 5,
+            asked: false,
+          },
+        ],
+        reply: `Checked mutex workspace file ${i} accurately.`,
+        ms: { whole: 50, firstWord: 20 },
+        tokens: { read: 90, written: 30, held: 120 },
+        checks: [],
+      });
+    }
+    const evalCandidateRpc = must(
+      mutexDaemon.getRegisteredRpcHandler("sdft.evaluateCandidate"),
+      "sdft.evaluateCandidate",
+    );
+    const rpcCtx = { signal: new AbortController().signal, emitEvent: () => undefined };
+    const firstEvalPromise = evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx);
+    await new Promise((r) => setTimeout(r, 15));
+    expect((await mutexDaemon.getEvolutionSdft().getSdftOvernightStatus()).running).toBe(true);
+    await expect(evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx)).rejects.toThrow(
+      /already running/i,
+    );
+    releaseFirstEval();
+    const firstEvalRes = (await firstEvalPromise) as SdftLiveEvaluationResult;
+    expect(firstEvalRes.ok).toBe(true);
+    expect((await mutexDaemon.getEvolutionSdft().getSdftOvernightStatus()).running).toBe(false);
+    // Mutex released in finally -> subsequent call succeeds cleanly.
+    const secondEvalRes = (await evalCandidateRpc({ adapterPath: mutexAdapter }, rpcCtx)) as SdftLiveEvaluationResult;
+    expect(secondEvalRes.ok).toBe(true);
+
     // Reject dangerous pythonPath starting with '-' or containing NUL before spawning trainer.
     await daemon.getConfigStore().update({
       sdft: { ...daemon.getConfigStore().value.sdft, pythonPath: "-evil" },

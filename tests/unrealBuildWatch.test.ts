@@ -1106,9 +1106,59 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
       });
       expect(diag.watcher?.active).toBe(true);
 
+      const daemonBuildWatcher = daemon.getCalmProactivityFabric()?.buildWatcher;
+      if (!daemonBuildWatcher) throw new Error("Expected calmFabric.buildWatcher");
+      const resumedLog = join(projDir, "resumed-cargo.log");
+      await writeFile(resumedLog, "Finished dev [unoptimized] target(s) in 0.4s\n", "utf8");
+      daemonBuildWatcher.pinJob({
+        id: "handsoff-resume-job",
+        label: "HandsOff Resume Cargo",
+        kind: "cargo",
+        logFile: resumedLog,
+        notifyOnInitialGreen: true,
+      });
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(1);
+
       await daemon.setHandsOff(true);
       expect(diag.watcher?.active).toBe(false);
-      expect(daemon.getCalmProactivityFabric()?.buildWatcher.activePollTimerCount()).toBe(0);
+      expect(daemonBuildWatcher.isPaused()).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(0);
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(false);
+      expect((await daemonBuildWatcher.pollPinnedLog("handsoff-resume-job")).reason).toBe(
+        "watcher-paused",
+      );
+      expect(
+        daemonBuildWatcher.observeMission({
+          id: "m-paused-1",
+          title: "Paused Cargo",
+          command: "cargo build",
+          state: "failed",
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          output: "error[E0308]: mismatched types\n  --> src/main.rs:5:2",
+        }).reason,
+      ).toBe("watcher-paused");
+
+      // Toggling Hands-Off back OFF resumes buildWatcher cleanly without daemon restart!
+      await daemon.setHandsOff(false);
+      expect(daemonBuildWatcher.isPaused()).toBe(false);
+      expect(daemonBuildWatcher.startPolling("handsoff-resume-job", 5_000)).toBe(true);
+      expect(daemonBuildWatcher.activePollTimerCount()).toBe(1);
+      const resumedPoll = await daemonBuildWatcher.pollPinnedLog("handsoff-resume-job");
+      expect(resumedPoll.ignored).toBe(false);
+      const resumedMission = daemonBuildWatcher.observeMission({
+        id: "m-resumed-1",
+        title: "Resumed Cargo",
+        command: "cargo build",
+        state: "failed",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        output: "error[E0308]: mismatched types\n  --> src/main.rs:8:4",
+      });
+      expect(resumedMission.ignored).toBe(false);
+      expect(resumedMission.event?.firstError?.line).toBe(8);
+      daemonBuildWatcher.stopPolling("handsoff-resume-job");
     },
     testLimit(30_000),
   );

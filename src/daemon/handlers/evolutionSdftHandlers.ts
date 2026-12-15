@@ -28,6 +28,7 @@ import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
+  DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS,
   evaluateSdftCandidateLive,
   hashAdapterFile,
   splitSdftTrainHeldOut,
@@ -784,6 +785,7 @@ export function createEvolutionSdftController(
                 modelPath: evalModelPath,
                 ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
                 ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
+                extraBinDirs: [join(deps.dataPath, "bin"), ...DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS],
               },
               now,
             });
@@ -961,62 +963,71 @@ export function createEvolutionSdftController(
         if (!adapterPath) {
           throw new Error('sdft.evaluateCandidate requires "adapterPath".');
         }
-        const traces = deps.getTraces().list();
-        const extracted = extractSdftData(traces, {
-          from: "daemon-sdft-eval",
-          systemPrompt: deps.getSystemPrompt(),
-          strictExternalToolBan: true,
-        });
-        const split = splitSdftTrainHeldOut(extracted.examples, { heldOutFraction: 0.2, minHeldOut: 4 });
-        if (split.heldOutExamples.length === 0) {
-          throw new Error("Insufficient SA-4 clean traces to form a held-out SDFT validation split.");
+        if (sdftRunning) {
+          throw new Error("An overnight SDFT training or evaluation job is already running.");
         }
-        const managedCfg = deps.config.value.inference.managedLlamaServer;
-        const modelPath =
-          (typeof params["modelPath"] === "string" && params["modelPath"].trim()) ||
-          managedCfg?.modelPath?.trim() ||
-          "";
-        if (deps.candidateEvaluator) {
-          return await deps.candidateEvaluator({
-            adapterPath,
-            modelPath,
-            trainExamples: split.trainExamples,
-            heldOutExamples: split.heldOutExamples,
-            trainIds: split.trainIds,
-            heldOutIds: split.heldOutIds,
+        sdftRunning = true;
+        try {
+          const traces = deps.getTraces().list();
+          const extracted = extractSdftData(traces, {
+            from: "daemon-sdft-eval",
+            systemPrompt: deps.getSystemPrompt(),
+            strictExternalToolBan: true,
           });
-        }
-        const baselineUrl =
-          typeof params["baselineUrl"] === "string" ? params["baselineUrl"].trim() : "";
-        const candidateUrl =
-          typeof params["candidateUrl"] === "string" ? params["candidateUrl"].trim() : "";
-        if (baselineUrl && candidateUrl) {
+          const split = splitSdftTrainHeldOut(extracted.examples, { heldOutFraction: 0.2, minHeldOut: 4 });
+          if (split.heldOutExamples.length === 0) {
+            throw new Error("Insufficient SA-4 clean traces to form a held-out SDFT validation split.");
+          }
+          const managedCfg = deps.config.value.inference.managedLlamaServer;
+          const modelPath =
+            (typeof params["modelPath"] === "string" && params["modelPath"].trim()) ||
+            managedCfg?.modelPath?.trim() ||
+            "";
+          if (deps.candidateEvaluator) {
+            return await deps.candidateEvaluator({
+              adapterPath,
+              modelPath,
+              trainExamples: split.trainExamples,
+              heldOutExamples: split.heldOutExamples,
+              trainIds: split.trainIds,
+              heldOutIds: split.heldOutIds,
+            });
+          }
+          const baselineUrl =
+            typeof params["baselineUrl"] === "string" ? params["baselineUrl"].trim() : "";
+          const candidateUrl =
+            typeof params["candidateUrl"] === "string" ? params["candidateUrl"].trim() : "";
+          if (baselineUrl && candidateUrl) {
+            return await evaluateSdftCandidateLive({
+              adapterPath,
+              modelPath: modelPath || "loopback-endpoint",
+              heldOutExamples: split.heldOutExamples,
+              trainIds: split.trainIds,
+              baselineEndpoint: { baseUrl: baselineUrl },
+              candidateEndpoint: { baseUrl: candidateUrl },
+              now,
+            });
+          }
+          if (!modelPath) {
+            throw new Error('sdft.evaluateCandidate requires "modelPath" or loopback baselineUrl/candidateUrl.');
+          }
+          await deps.yieldManagedLlamaServer?.().catch(() => undefined);
           return await evaluateSdftCandidateLive({
             adapterPath,
-            modelPath: modelPath || "loopback-endpoint",
+            modelPath,
             heldOutExamples: split.heldOutExamples,
             trainIds: split.trainIds,
-            baselineEndpoint: { baseUrl: baselineUrl },
-            candidateEndpoint: { baseUrl: candidateUrl },
+            managedLlama: {
+              modelPath,
+              ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
+              ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
+              extraBinDirs: [join(deps.dataPath, "bin"), ...DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS],
+            },
             now,
           });
+        } finally {
+          sdftRunning = false;
         }
-        if (!modelPath) {
-          throw new Error('sdft.evaluateCandidate requires "modelPath" or loopback baselineUrl/candidateUrl.');
-        }
-        await deps.yieldManagedLlamaServer?.().catch(() => undefined);
-        return await evaluateSdftCandidateLive({
-          adapterPath,
-          modelPath,
-          heldOutExamples: split.heldOutExamples,
-          trainIds: split.trainIds,
-          managedLlama: {
-            modelPath,
-            ...(managedCfg?.modelId ? { modelId: managedCfg.modelId } : {}),
-            ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
-          },
-          now,
-        });
       },
       "sdft.activeLoraPath": async () => ({
         adapterPath: await getActiveVerifiedLoraPath(),
