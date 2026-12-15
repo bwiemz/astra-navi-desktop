@@ -39,7 +39,7 @@ function shownFile(file: string, roots: readonly string[] | undefined): string {
   const fold = (x: string): string => (windows ? x.toLowerCase() : x);
   let best: string | undefined;
   for (const root of roots ?? []) {
-    const r = root.replaceAll("\\", "/").replace(/\/+$/, "");
+    const r = root.replaceAll("\\", "/").replace(/(?<!\/)\/+$/, "");
     if (r === "" || !fold(slashed).startsWith(`${fold(r)}/`)) continue;
     if (best === undefined || r.length > best.length) best = r;
   }
