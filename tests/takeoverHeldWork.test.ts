@@ -103,8 +103,9 @@ describe("leave my mouse alone over held work", () => {
       try {
         clickResult = await click;
       } catch (error) {
-        // The prompt was stopped under the call, and its result dropped with it.
-        clickResult = "stopped";
+        // The prompt was stopped under the call, and its result dropped with it; any other throw
+        // is not that.
+        clickResult = prompt.signal.aborted ? "stopped" : `threw: ${String(error)}`;
         throw error;
       }
     };
