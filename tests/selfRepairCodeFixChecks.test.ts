@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -67,22 +76,85 @@ describe("createSandboxRunner", () => {
         return Promise.resolve(OK);
       },
     );
-    await runner(["a.js", "--x"], { worktree: "/tmp/wt", wallMs: 5000 });
+    const wt = scratch();
+    await runner(["a.js", "--x"], { worktree: wt, wallMs: 5000 });
     const has = (...seq: string[]): boolean =>
       seen.some((_, i) => seq.every((s, j) => seen[i + j] === s));
     expect(has("--ro-bind", "/repo/node_modules", "/work/node_modules")).toBe(true);
     expect(has("--ro-bind", "/opt/node24/bin/node", "/mounts/node/bin/node")).toBe(true);
-    expect(has("--bind", "/tmp/wt", "/work")).toBe(true);
+    expect(has("--bind", wt, "/work")).toBe(true);
     // The gitfile is read-only, bound after the worktree so it covers the writable copy (R21).
     const at = (...seq: string[]): number =>
       seen.findIndex((_, i) => seq.every((s, j) => seen[i + j] === s));
-    expect(at("--ro-bind", "/tmp/wt/.git", "/work/.git")).toBeGreaterThan(
-      at("--bind", "/tmp/wt", "/work"),
-    );
+    expect(at("--ro-bind", `${wt}/.git`, "/work/.git")).toBeGreaterThan(at("--bind", wt, "/work"));
     expect(has("--unshare-net")).toBe(true);
     expect(has("--setenv", "PATH", "/mounts/node/bin:/usr/bin:/bin")).toBe(true);
     expect(seen.slice(-4)).toEqual(["--", "node", "a.js", "--x"]);
-    expect(seenOpts).toEqual({ scratchDir: "/tmp/wt", wallMs: 5000 });
+    expect(seenOpts).toEqual({ scratchDir: wt, wallMs: 5000 });
+  });
+
+  it("sees /work read-only except the scratch folders, bound writable before the remount (R24)", async () => {
+    let seen: readonly string[] = [];
+    const runner = createSandboxRunner(
+      { checkoutRoot: "/repo", nodeBinary: "/opt/node24/bin/node" },
+      (args) => {
+        seen = args;
+        return Promise.resolve(OK);
+      },
+    );
+    const wt = scratch();
+    await runner(["a.js"], { worktree: wt, wallMs: 5000 });
+    const at = (...seq: string[]): number =>
+      seen.findIndex((_, i) => seq.every((s, j) => seen[i + j] === s));
+    const remount = at("--remount-ro", "/work");
+    expect(remount).toBeGreaterThan(-1);
+    expect(remount).toBeLessThan(seen.indexOf("--"));
+    // Every mount under /work comes before the remount, which leaves submounts as they are.
+    const mounts = seen.flatMap((arg, i) =>
+      (arg === "--bind" || arg === "--ro-bind") && (seen[i + 2] ?? "").startsWith("/work")
+        ? [{ i, rw: arg === "--bind", dest: seen[i + 2] }]
+        : [],
+    );
+    expect(mounts.every((m) => m.i < remount)).toBe(true);
+    // Writable: /work itself, until the remount, and the scratch folders, each bound after it.
+    expect(mounts.filter((m) => m.rw).map((m) => m.dest)).toEqual([
+      "/work",
+      "/work/.codefix",
+      "/work/.local",
+      "/work/.config",
+    ]);
+    for (const dir of [".codefix", ".local", ".config"]) {
+      expect(at("--bind", `${wt}/${dir}`, `/work/${dir}`)).toBeGreaterThan(
+        at("--bind", wt, "/work"),
+      );
+    }
+  });
+
+  it("makes each scratch folder a real folder before the run, never following a symlink (R24)", async () => {
+    const wt = scratch();
+    const target = scratch();
+    writeFileSync(path.join(target, "keep.txt"), "keep");
+    symlinkSync(target, path.join(wt, ".codefix"));
+    writeFileSync(path.join(wt, ".local"), "a file");
+    mkdirSync(path.join(wt, ".config"));
+    writeFileSync(path.join(wt, ".config", "inner.txt"), "inner");
+    const realAtRun: boolean[] = [];
+    const runner = createSandboxRunner(
+      { checkoutRoot: "/repo", nodeBinary: "/opt/node24/bin/node" },
+      () => {
+        for (const dir of [".codefix", ".local", ".config"]) {
+          const stat = lstatSync(path.join(wt, dir));
+          realAtRun.push(stat.isDirectory() && !stat.isSymbolicLink());
+        }
+        return Promise.resolve(OK);
+      },
+    );
+    await runner(["a.js"], { worktree: wt, wallMs: 5000 });
+    expect(realAtRun).toEqual([true, true, true]);
+    expect(readdirSync(path.join(wt, ".codefix"))).toEqual([]);
+    expect(readdirSync(target)).toEqual(["keep.txt"]);
+    expect(readFileSync(path.join(target, "keep.txt"), "utf8")).toBe("keep");
+    expect(readFileSync(path.join(wt, ".config", "inner.txt"), "utf8")).toBe("inner");
   });
 });
 

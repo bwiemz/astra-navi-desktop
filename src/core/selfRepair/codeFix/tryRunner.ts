@@ -26,7 +26,7 @@ import {
 } from "./checks.ts";
 import { applyEdit, checkEdits, type Edit } from "./fences.ts";
 import { addDetachedWorktree, removeWorktree, runGit, type GitResult } from "./git.ts";
-import type { SandboxRunner } from "./sandbox.ts";
+import { SANDBOX_SCRATCH_DIRS, type SandboxRunner } from "./sandbox.ts";
 import { newSwallowingCatches, type TsApi } from "./tsParser.ts";
 import type { BaseStamp, CodeFault, CodeFixEnv, FixBrain, ReadyFix, TryStage } from "./types.ts";
 
@@ -61,10 +61,11 @@ const DIFF_FLAGS = [
   "--dst-prefix=b/",
 ];
 /**
- * What a sandbox run may leave in the worktree besides her test: the reports, the folders HOME
- * and XDG point at, and the `node_modules` mountpoint. Each must be a plain folder.
+ * What a sandbox run may leave in the worktree besides her test: the folders it may write (R24)
+ * and the `node_modules` mountpoint. Each must be a plain folder. The sandbox already keeps every
+ * other path read-only; this audit is the second line.
  */
-const SCRATCH_DIRS: readonly string[] = [".codefix", ".local", ".config", "node_modules"];
+const SCRATCH_DIRS: readonly string[] = [...SANDBOX_SCRATCH_DIRS, "node_modules"];
 const BRAIN_TIMEOUT = `The brain did not answer within ${BRAIN_MS / 60_000} minutes.`;
 
 /** Where her test for a job lives, relative to the repo. */
@@ -145,10 +146,11 @@ function readText(file: string): string | null {
 }
 
 /**
- * Host git on her worktree. The sandbox can write the worktree, so git must never find its gitdir
- * or attributes there: the gitdir is the one read before any sandbox run, and `.gitattributes`
- * come from the base commit only. Otherwise a planted gitfile or attributes file could make host
- * git run a filter command outside the sandbox, or hide a change.
+ * Host git on her worktree. The sandbox can write its scratch folders, and git must never find
+ * its gitdir or attributes in the worktree: the gitdir is the one read before any sandbox run,
+ * and `.gitattributes` come from the base commit only. Otherwise a planted gitfile or attributes
+ * file could make host git run a filter command outside the sandbox, or hide a change. (The
+ * sandbox keeps the rest of /work read-only, R24; this holds even if that ever fails.)
  */
 function gitIn(
   t: Try,
@@ -437,7 +439,8 @@ async function isolate(t: Try, test: string, isReplay: boolean): Promise<string>
     signal: deps.signal,
   });
   if (deps.signal.aborted) throw new Stop({ kind: "interrupted" });
-  // Her test ran with the worktree writable: what the fences read next must still be the base.
+  // What the fences read next must still be the base. The sandbox kept /work read-only outside
+  // the scratch folders (R24); this audit is the second line.
   const stray = (await strayChange(t, [])) ?? (readText(file) === test ? null : t.testPath);
   if (stray !== null) {
     const sentence = "The test changed files in the worktree when it ran.";
@@ -628,7 +631,8 @@ async function finish(
     );
   }
   // The checks must have checked the fix as staged: nothing a test wrote while they ran may
-  // differ from the index, and nothing new may sit outside the scratch folders.
+  // differ from the index, and nothing new may sit outside the scratch folders. The read-only
+  // /work (R24) already stops a write that a later check undoes; this audit is the second line.
   const stray = await strayChange(t, [testPath, ...files]);
   if (stray !== null) {
     const sentence = "The checks changed files in the worktree.";
