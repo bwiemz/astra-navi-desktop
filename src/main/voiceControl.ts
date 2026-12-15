@@ -2245,7 +2245,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         : classifyControlCommand(said, { wakeNames: controlWakeNames });
     const controlCmd =
       classified?.kind === "silence_voice" &&
-      !(voiceWasOut && opensWithPhrase(said, classified.matchedPhrase, herName))
+      !(
+        voiceWasOut &&
+        opensWithPhrase(
+          afterWakeName(said, deps.config.value.voice.otherNames, herName) ?? said,
+          classified.matchedPhrase,
+          herName,
+        )
+      )
         ? null
         : classified;
     if (controlCmd && (!overReadOut || controlCmd.kind === "silence_voice")) {
