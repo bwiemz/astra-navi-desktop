@@ -3390,6 +3390,9 @@ export class Brain {
                 const tracedBefore = this.tracedCalls.length;
                 const callBegan = Date.now();
                 const result = await origHandler(params as never);
+                // A call whose handler writes no trace record still gets one, so the reply's
+                // receipts can back a true claim about it. Kept the way `traced` keeps a record:
+                // secrets taken out before the cut, a never-saved tool's result blank.
                 if (this.tracedCalls.length === tracedBefore) {
                   const resStr =
                     typeof result === "string"
@@ -3413,8 +3416,8 @@ export class Brain {
                   );
                   this.tracedCalls.push({
                     tool: toolName,
-                    input: clipForTrace(inpStr),
-                    result: clipForTrace(resStr),
+                    input: clipForTrace(withoutSecrets(inpStr)),
+                    result: NEVER_SAVED.has(toolName) ? "" : clipForTrace(withoutSecrets(resStr)),
                     outcome: failedPrefix ? "failed" : "done",
                     asked: false,
                     ms: Math.max(0, Date.now() - callBegan),
@@ -3889,6 +3892,10 @@ export class Brain {
           receivedTextChunk = true;
           if (!this.moodStream.isHoldingForVerification()) {
             this.openReply();
+          } else if (!this.replyOpen) {
+            // What `openReply` does first, for text held after a tool call (#183): a reply not
+            // yet open has no text, and the last turn's flag must not stop the empty-reply retry.
+            this.replyHasText = false;
           }
           this.moodStream.push(chunk);
         },
