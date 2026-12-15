@@ -4616,6 +4616,8 @@ function buildDaemonPolicyContext(daemon: AstraDaemon): PolicyContext {
     home,
     privateDirs: daemon.getPrivateDirs(),
     handsOff,
+    // A background run's steps stop at his mouse and keyboard too while he has taken them back.
+    ...(daemon.isPointerTakenOver?.() === true ? { pointerTakenOver: true } : {}),
     sight: daemon.getSight() ?? undefined,
     maySeeScreen: cfg.sight.withoutAsking,
     pictureModel: () => daemon.getSight()?.pictureModelState() ?? "here",

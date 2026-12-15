@@ -604,6 +604,8 @@ export class AstraDaemon {
   private episodicOsBusUnsub: (() => void) | null = null;
   private lastFocusCompanyActive = false;
   private screenLocked = false;
+  /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
+  private pointerTakenOver = false;
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
@@ -1639,6 +1641,18 @@ export class AstraDaemon {
   isLocked(): boolean {
     return this.lockedError !== null && this.encryptedStore === null;
   }
+  /** True while her tools that work his mouse, keyboard or windows are held back for him. */
+  isPointerTakenOver(): boolean {
+    return this.pointerTakenOver;
+  }
+  /**
+   * His takeover ("leave my mouse alone") or its end ("resume hands"). Only her tools that work
+   * his mouse, keyboard or windows stop: her watching, missions and other work go on.
+   */
+  setPointerTakeover(active: boolean): boolean {
+    this.pointerTakenOver = active;
+    return this.pointerTakenOver;
+  }
   async startLockedIpcServer(): Promise<void> {
     if (this.options.startIpcServer === false) return;
     const localPrincipal = this.options.principal?.trim() || resolveLocalIpcPrincipal();
@@ -1856,7 +1870,11 @@ export class AstraDaemon {
     await Promise.resolve(this.vmcBridge?.setHandsOff(off)).catch(() => undefined);
     await this.config.update({ handsOff: off });
     await this.tacticalOfficer?.syncGates().catch(() => undefined);
-    if (!off) return;
+    if (!off) {
+      // Her hands given back ("resume hands", from the desktop or the phone) end a takeover too.
+      this.pointerTakenOver = false;
+      return;
+    }
     this.spatialBinder?.clearCursorPosition();
     this.brain?.interrupt();
     await this.guidedCoach?.stop().catch(() => undefined);
@@ -3886,6 +3904,7 @@ export class AstraDaemon {
         ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
+      isPointerTakenOver: () => this.pointerTakenOver,
       hands: this.reach.handsServices
         ? {
             ...this.reach.handsServices,
@@ -5167,6 +5186,15 @@ export class AstraDaemon {
         this.ipcServer?.broadcastEvent("presence:changed", {});
         this.uiBridge.onPresenceChanged?.();
         return { ok: true, handsOff: off };
+      },
+      // "Leave my mouse alone" (true) and "resume hands" (false), said to the desktop app.
+      "pointerTakeover.set": (params) => {
+        const active = params["active"] === true;
+        // As "resume hands": a takeover is not ended from behind the lock screen.
+        if (!active && (this.isLocked() || this.screenLocked)) {
+          return { ok: false, takenOver: this.pointerTakenOver };
+        }
+        return { ok: true, takenOver: this.setPointerTakeover(active) };
       },
       "screenLock.set": (params) => {
         const locked = params["locked"] === true;

@@ -21,7 +21,11 @@ import type { UnifiedTargetBindingRegistry } from "./unifiedTargetBinding.ts";
  *    suspends ALL pending UI inputs, invalidates ALL queued clicks/keystrokes, marks active bound
  *    UI targets as `"discarded_takeover"`, and blocks any new UI dispatches until explicit release
  *    (`postTakeoverInputs === 0`, `newUiDispatchesAfterTakeover === 0`), while PRESERVING passive
- *    read-only build monitoring & project tracking!
+ *    read-only build monitoring & project tracking! Her own tools do not use this controller's
+ *    queue: they are held back by the caller's `stopHands` (the app tells her daemon, whose tool
+ *    gate then refuses whatever works his mouse, keyboard or windows), and the receipt's
+ *    `handsStopped` says whether that took. Switching her hands back on (`onHandsOff(false)`, as
+ *    "resume hands" does) ends the takeover and calls `releaseHands`.
  * 3. `cancel_task` (`"stop everything"`): terminates pending work cleanly and returns an explicit
  *    receipt listing EVERY already-committed side effect (never hiding committed effects).
  * 4. Protected Game Mode: refuses ALL game-surface UI dispatches synchronously (`0` dispatches).
@@ -121,7 +125,14 @@ export interface PointerTakeoverReceipt {
   discardedBindingIds: string[];
   preservedPassiveMonitors: string[];
   preservedBackgroundJobs: string[];
+  /**
+   * True only when the caller's `stopHands` held her own tools back for this takeover and that
+   * took. False when there was no such hold, it failed, or it did not take.
+   */
+  handsStopped: boolean;
+  /** Inputs sent through this controller's own queue only (`enqueueUiInput` / `dispatch*`). */
   postTakeoverInputs: number;
+  /** As `postTakeoverInputs`: this controller's own queue only, which her tools do not use. */
   newUiDispatchesAfterTakeover: number;
   wrongWorkStopped: number;
   atMs: number;
@@ -183,6 +194,8 @@ export interface ControlSeparationControllerOptions {
   antiCheatGuard?: () => AntiCheatBoundaryGuard | null | undefined;
   isProtectedGameActive?: () => boolean;
   isHandsOff?: () => boolean;
+  /** Gives her hands back where a takeover held them (her daemon), when the takeover ends. */
+  releaseHands?: () => Promise<unknown> | unknown;
   onCancelExtraTasks?: (reason: string) => Promise<readonly string[]> | readonly string[];
   holdTimers?: Partial<HoldTimers>;
   nowMs?: () => number;
@@ -197,8 +210,10 @@ interface InternalPendingUiInput {
 const CANCEL_TASK_RE =
   /\b(?:stop\s+everything|cancel\s+everything|abort\s+everything|kill\s+everything|cancel\s+all\s+(?:tasks|jobs|work)|stop\s+all\s+(?:tasks|jobs|work)|cancel\s+(?:the\s+)?(?:task|job)|abort\s+(?:the\s+)?(?:task|job))\b/i;
 
+// A takeover holds her hands back, so a sentence that only mentions his mouse ("move my mouse to
+// …") or a plain "I've got it" is not one.
 const POINTER_TAKEOVER_RE =
-  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|my\s+mouse|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|it)|pointer\s+takeover)\b/i;
+  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|keyboard)|pointer\s+takeover)\b/i;
 
 const SILENCE_VOICE_RE =
   /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|quit\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet|work\s+quietly|keep\s+(?:working|going|watching)\s+quietly)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
@@ -585,7 +600,12 @@ export class ControlSeparationController {
    */
   onHandsOff(off: boolean): { abortedInputs: string[]; revokedBindings: string[] } {
     this.options.speculativeCoordinator?.()?.setHandsOff(off);
-    if (!off) return { abortedInputs: [], revokedBindings: [] };
+    if (!off) {
+      // Her hands given back ("resume hands", or the tray switch) end a takeover too, even one
+      // this controller no longer remembers (her daemon may hold it from before).
+      this.releasePointerTakeover();
+      return { abortedInputs: [], revokedBindings: [] };
+    }
     if (this.activeHold?.isHeld()) {
       this.activeHold.settle("stop");
     }
@@ -671,10 +691,17 @@ export class ControlSeparationController {
    * Synchronously blocks new UI dispatches, invalidates ALL queued & in-flight clicks/keystrokes,
    * marks active bound targets `"discarded_takeover"`, and suspends UI-interactive queue jobs
    * while preserving passive read-only build monitoring & project tracking.
+   *
+   * `stopHands` holds her own tools back (they never use this controller's queue) and says
+   * whether that took; it runs once the takeover has taken hold.
    */
   async pointerTakeover(
     source: PointerTakeoverSource = "voice_command",
-    options: { reason?: string; alsoSilenceVoice?: boolean } = {},
+    options: {
+      reason?: string;
+      alsoSilenceVoice?: boolean;
+      stopHands?: () => Promise<boolean> | boolean;
+    } = {},
   ): Promise<PointerTakeoverReceipt> {
     const atMs = this.nowMs();
     const reason = sanitizeText(options.reason, 140) || `pointer_takeover:${source}`;
@@ -720,6 +747,16 @@ export class ControlSeparationController {
       this.activeHold.settle("pointer_takeover");
     }
 
+    // 4b. Her own hands, before anything slower: only a hold that took counts.
+    let handsStopped = false;
+    if (options.stopHands) {
+      try {
+        handsStopped = (await options.stopHands()) === true;
+      } catch (error) {
+        console.warn("[control] a takeover could not hold her hands back:", error);
+      }
+    }
+
     // 5. Optionally silence voice if the utterance also requested quietness ("keep watching quietly").
     let audioStopped = false;
     if (options.alsoSilenceVoice && this.options.stopTtsAudio) {
@@ -762,6 +799,7 @@ export class ControlSeparationController {
       discardedBindingIds,
       preservedPassiveMonitors,
       preservedBackgroundJobs: queueResult.preservedBackgroundJobIds,
+      handsStopped,
       postTakeoverInputs: this.postTakeoverInputs,
       newUiDispatchesAfterTakeover: this.newUiDispatchesAfterTakeover,
       wrongWorkStopped: stoppedWrong,
@@ -777,6 +815,13 @@ export class ControlSeparationController {
     this.pointerTakeoverActive = false;
     this.pointerTakeoverSinceMs = null;
     this.options.agentQueue?.()?.resumeUiAfterTakeover?.();
+    if (this.options.releaseHands) {
+      void Promise.resolve()
+        .then(() => this.options.releaseHands?.())
+        .catch((error: unknown) => {
+          console.warn("[control] her hands could not be given back after a takeover:", error);
+        });
+    }
   }
 
   /**

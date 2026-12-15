@@ -837,6 +837,11 @@ export class AttachedDaemonClient {
     return res;
   }
 
+  /** His takeover ("leave my mouse alone") or its end ("resume hands"): her daemon holds it. */
+  setPointerTakeover(active: boolean): Promise<{ ok: boolean; takenOver: boolean }> {
+    return this.call<{ ok: boolean; takenOver: boolean }>("pointerTakeover.set", { active });
+  }
+
   /** Queries the daemon's `T-5a` encrypted storage unlock status. */
   authUnlockStatus(): Promise<DaemonUnlockStatus> {
     return this.call<DaemonUnlockStatus>("auth.unlockStatus");

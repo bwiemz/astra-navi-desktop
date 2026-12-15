@@ -813,6 +813,11 @@ export interface VoiceControllerDeps {
   talkerReasonerExecutor?: System2ToolExecutor;
   /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
   onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
+  /**
+   * Tells her daemon his mouse and keyboard are his (true, "leave my mouse alone") or hers to use
+   * again (false, "resume hands"); resolves true when her daemon now holds it so.
+   */
+  holdHands?: (held: boolean) => Promise<boolean> | boolean;
   /** Optional unified 3-way `ControlSeparationController` (`silence_voice` | `pointer_takeover` | `cancel_task`). */
   controlSeparation?: ControlSeparationController | (() => ControlSeparationController | null);
   /** Optional observer invoked whenever a spoken control command dispatches via `ControlSeparationController`. */
@@ -1765,6 +1770,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
             alsoSilenceVoice: controlCmd.alsoSilenceVoice,
+            // Her hands stop for real: her daemon holds back whatever works his mouse, keyboard
+            // or windows. "Resume hands" gives them back (not while the PC is locked).
+            stopHands: async () => (await deps.holdHands?.(true)) === true,
           });
           if (controlCmd.alsoSilenceVoice) {
             stopSpeaking({ preserveActiveTurn: true });
