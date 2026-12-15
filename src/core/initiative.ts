@@ -1510,15 +1510,21 @@ export class Initiative {
     return { ...event, heldIds: [id] };
   }
 
-  /** Writes down, for the next start, that these have now been told, and lets their records go. */
+  /**
+   * Writes down, for the next start, that these have now been told, and lets their records go,
+   * even when writing it down throws: told already, a record left behind would be told again.
+   */
   private told(events: readonly Queued[]): void {
-    for (const event of events) {
-      if (event.kind === "tactical") continue;
-      for (const key of keysOf(event)) {
-        this.deps.onRaised?.(key, this.now());
+    try {
+      for (const event of events) {
+        if (event.kind === "tactical") continue;
+        for (const key of keysOf(event)) {
+          this.deps.onRaised?.(key, this.now());
+        }
       }
+    } finally {
+      this.letGo(events);
     }
-    this.letGo(events);
   }
 
   /** Lets go of the records these events tell: they were told, or will never be. */
