@@ -108,6 +108,7 @@ class Settings:
     sdft_ce_weight: float = 0.25
     min_vram_gb: float = 16.0
     convert_gguf: str = ""
+    gguf_out: str = ""
     embedder_data: str = ""
     embedder_out: str = ""
     force: bool = False
@@ -412,6 +413,11 @@ def parse(argv: list[str]) -> Settings:
         help="path to convert_lora_to_gguf.py to export GGUF adapter beside best weights",
     )
     parser.add_argument(
+        "--gguf-out",
+        default="",
+        help="exact output path for the converted GGUF LoRA adapter (defaults to <out>/small-lora.gguf)",
+    )
+    parser.add_argument(
         "--embedder-data",
         default="",
         help="JSONL of {domain, vector} teacher routing samples for embedder calibration",
@@ -478,12 +484,46 @@ def distill_embedder_router(data_path: Path, out_path: Path) -> int:
     return 0
 
 
+def validate_base_model_dir(base_path: Path) -> str | None:
+    """Validates that `--base` is a HuggingFace safetensors directory, never a `.gguf` file."""
+    raw = str(base_path).strip()
+    if not raw:
+        return "ERROR: --base must be a non-empty path to a HuggingFace safetensors model directory."
+    if raw.lower().endswith(".gguf"):
+        return (
+            f"ERROR: Refused GGUF file '{base_path}' as --base. "
+            "transformers.from_pretrained requires a HuggingFace safetensors model directory "
+            "(containing config.json and *.safetensors, e.g. ~/.local/share/ai-chan-train/<model>)."
+        )
+    if not base_path.exists():
+        return f"ERROR: HuggingFace base model directory does not exist: {base_path}"
+    if not base_path.is_dir():
+        return f"ERROR: --base must be a HuggingFace safetensors directory (not a file): {base_path}"
+    if not (base_path / "config.json").is_file():
+        return f"ERROR: HuggingFace base model directory '{base_path}' is missing config.json."
+    safetensors = [
+        p
+        for p in base_path.iterdir()
+        if p.is_file() and p.name.lower().endswith(".safetensors") and p.stat().st_size > 0
+    ]
+    if not safetensors:
+        return (
+            f"ERROR: HuggingFace base model directory '{base_path}' contains no non-empty "
+            "*.safetensors weight files."
+        )
+    return None
+
+
 def convert_adapter_to_gguf(
     converter_script: Path, base_dir: Path, best_dir: Path, out_gguf: Path
 ) -> bool:
-    """Invokes local llama.cpp LoRA-to-GGUF converter with fixed arguments and verifies output."""
-    if not converter_script.exists() or not best_dir.exists():
+    """Invokes local llama.cpp LoRA-to-GGUF converter with fixed arguments and verifies non-empty output."""
+    if not converter_script.is_file() or not best_dir.is_dir():
+        say(
+            f"GGUF adapter conversion failed: missing converter ({converter_script}) or adapter dir ({best_dir})."
+        )
         return False
+    out_gguf.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         [
             sys.executable,
@@ -498,8 +538,11 @@ def convert_adapter_to_gguf(
         text=True,
         timeout=300,
     )
-    if proc.returncode != 0 or not out_gguf.exists():
-        say(f"GGUF adapter conversion skipped/failed: {proc.stderr.strip()[:240]}")
+    if proc.returncode != 0 or not out_gguf.is_file() or out_gguf.stat().st_size <= 0:
+        detail = (proc.stderr or proc.stdout or "empty or missing output file").strip()[:240]
+        if out_gguf.exists() and out_gguf.is_file() and out_gguf.stat().st_size == 0:
+            out_gguf.unlink(missing_ok=True)
+        say(f"GGUF adapter conversion failed (rc={proc.returncode}): {detail}")
         return False
     digest = hashlib.sha256(out_gguf.read_bytes()).hexdigest()
     manifest = out_gguf.with_suffix(".manifest.json")
@@ -531,6 +574,13 @@ def train(settings: Settings) -> int:
             Path(settings.embedder_data or settings.data),
             Path(settings.embedder_out or Path(settings.out) / "router_adapter.json"),
         )
+    base_err = validate_base_model_dir(Path(settings.base))
+    if base_err is not None:
+        say(base_err)
+        return 2
+    if settings.convert_gguf and not Path(settings.convert_gguf).is_file():
+        say(f"ERROR: --convert-gguf script not found: {settings.convert_gguf}")
+        return 2
     if settings.device == "cuda" and not settings.force:
         if settings.mode == "sdft":
             detected_vram = gpu_vram_gb()
@@ -814,13 +864,22 @@ def train(settings: Settings) -> int:
         say(
             f"{skipped} examples were skipped as longer than {settings.max_tokens} tokens."
         )
+    if not best_dir.exists():
+        model.save_pretrained(str(best_dir))
+    gguf_written: Path | None = None
     if settings.convert_gguf:
-        convert_adapter_to_gguf(
+        gguf_target = (
+            Path(settings.gguf_out) if settings.gguf_out.strip() else (out / "small-lora.gguf")
+        )
+        if not convert_adapter_to_gguf(
             Path(settings.convert_gguf),
             Path(settings.base),
             best_dir,
-            out / "small-lora.gguf",
-        )
+            gguf_target,
+        ):
+            say(f"ERROR: Failed to convert trained LoRA adapter to GGUF at {gguf_target}.")
+            return 5
+        gguf_written = gguf_target
     if settings.embedder_data:
         distill_embedder_router(
             Path(settings.embedder_data),
@@ -841,6 +900,7 @@ def train(settings: Settings) -> int:
             "sdft_temp": settings.sdft_temp,
             "sdft_ce_weight": settings.sdft_ce_weight,
             "best_dir": str(best_dir),
+            **({"gguf_path": str(gguf_written)} if gguf_written is not None else {}),
         }
         (out / "sdft_report.json").write_text(
             json.dumps(sdft_report, indent=2, allow_nan=False), encoding="utf-8"

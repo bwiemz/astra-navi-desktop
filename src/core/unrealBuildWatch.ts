@@ -166,10 +166,12 @@ export interface UnrealRedBuildDiagnosis {
   ok: boolean;
   status: UnrealBuildStatus;
   project: UnrealProjectInfo | null;
+  targetName?: string;
   logFile?: string;
   parseResult?: UnrealBuildParseResult;
   firstError: UnrealBuildError | null;
   navigation?: IdeOpenLocationResponse;
+  ledgerResult?: ProjectWatchRecordBuildResult;
   attentionSummary: string;
   summary: string;
   watcher?: UnrealBuildWatcher;
@@ -231,11 +233,39 @@ const MSVC_LINK_ERROR_RE =
 // LLD Linker: `ld.lld: error: undefined symbol: ...`
 const LLD_LINK_ERROR_RE = /^(?:ld\.lld|lld-link|ld):\s*error:\s*(.+)$/i;
 
+const CANONICAL_UNREAL_TARGETS = new Set(["Editor", "Server", "Client", "Game"]);
+const NON_TARGET_BUILDING_WORDS = new Set([
+  "actions",
+  "action",
+  "all",
+  "for",
+  "from",
+  "in",
+  "into",
+  "on",
+  "target",
+  "targets",
+  "the",
+  "to",
+  "using",
+  "with",
+]);
+
+function extractTargetFromLogFileName(logFileName?: string): string | undefined {
+  if (!logFileName) return undefined;
+  const stem = basename(logFileName).replace(/\.log$/i, "");
+  const explicit = /(?:^|[-_.\s])(Editor|Server|Client|Game)(?:$|[-_.\s])/i.exec(stem);
+  if (explicit?.[1]) return capitalizeTarget(explicit[1]);
+  const suffix = /[A-Za-z0-9]+(Editor|Server|Client|Game)(?:$|[-_.\s])/i.exec(stem);
+  if (suffix?.[1]) return capitalizeTarget(suffix[1]);
+  return undefined;
+}
+
 /**
  * Extracts a normalized Unreal build target name (`Editor`, `Server`, `Client`, `Game`, etc.)
- * from UBT/UHT build segment headers or explicit `Target:` lines.
+ * from UBT/UHT build segment headers, explicit `Target:` lines, or optional log filename fallback.
  */
-export function extractUnrealBuildTarget(logText: string): string | undefined {
+export function extractUnrealBuildTarget(logText: string, logFileName?: string): string | undefined {
   const clean = stripAnsi(logText);
   const lines = clean.split(/\r?\n/);
   let detected: string | undefined;
@@ -247,15 +277,26 @@ export function extractUnrealBuildTarget(logText: string): string | undefined {
       detected = normalizeUnrealTargetSuffix(explicit[1]);
       continue;
     }
+    const targetFlag = /\B-Target\s*=\s*"?([A-Za-z0-9_-]{2,64})\b/i.exec(trimmed);
+    if (targetFlag?.[1]) {
+      detected = normalizeUnrealTargetSuffix(targetFlag[1]);
+      continue;
+    }
     const building =
       /^Building\s+([A-Za-z0-9_-]+)(?:\s+(Editor|Server|Client|Game))?(?:\.\.\.|\s|$)/i.exec(
         trimmed,
       );
     if (building?.[1]) {
-      detected = building[2]
-        ? capitalizeTarget(building[2])
-        : normalizeUnrealTargetSuffix(building[1]);
-      continue;
+      const token = building[1];
+      if (!/^\d+$/.test(token) && !NON_TARGET_BUILDING_WORDS.has(token.toLowerCase())) {
+        const candidate = building[2]
+          ? capitalizeTarget(building[2])
+          : normalizeUnrealTargetSuffix(token);
+        if (CANONICAL_UNREAL_TARGETS.has(candidate) || !detected || !CANONICAL_UNREAL_TARGETS.has(detected)) {
+          detected = candidate;
+        }
+        continue;
+      }
     }
     const ubt =
       /\bUnrealBuildTool\b.*?\b([A-Za-z0-9_-]+(?:Editor|Server|Client|Game))\b(?:\s+(?:Win64|Linux|Mac|Android|IOS))?/i.exec(
@@ -265,7 +306,7 @@ export function extractUnrealBuildTarget(logText: string): string | undefined {
       detected = normalizeUnrealTargetSuffix(ubt[1]);
     }
   }
-  return detected;
+  return detected ?? extractTargetFromLogFileName(logFileName);
 }
 
 function capitalizeTarget(word: string): string {
@@ -377,7 +418,7 @@ function classifyErrorPath(
  */
 export function parseUnrealBuildLog(
   logText: string,
-  options?: { projectDir?: string },
+  options?: { projectDir?: string; logFileName?: string },
 ): UnrealBuildParseResult {
   const { segment, startLine, headerLine } = extractLatestBuildSegmentInfo(logText);
   const segmentHash = createHash("sha256").update(segment, "utf8").digest("hex").slice(0, 16);
@@ -543,7 +584,7 @@ export function parseUnrealBuildLog(
     };
   }
 
-  const targetName = extractUnrealBuildTarget(segment);
+  const targetName = extractUnrealBuildTarget(segment, options?.logFileName);
   return {
     status,
     ...(targetName ? { targetName } : {}),
@@ -773,7 +814,10 @@ export class UnrealBuildWatcher {
         const st = statSync(file);
         const text = await readLogTail(file);
         const segInfo = extractLatestBuildSegmentInfo(text);
-        const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
+        const parsed = parseUnrealBuildLog(text, {
+          projectDir: this.project.projectDir,
+          logFileName: basename(file),
+        });
         this.baselines.set(file, {
           size: st.size,
           mtimeMs: st.mtimeMs,
@@ -868,7 +912,10 @@ export class UnrealBuildWatcher {
         if (!this.running) break;
 
         const segInfo = extractLatestBuildSegmentInfo(text);
-        const parsed = parseUnrealBuildLog(text, { projectDir: this.project.projectDir });
+        const parsed = parseUnrealBuildLog(text, {
+          projectDir: this.project.projectDir,
+          logFileName: basename(file),
+        });
         const nextBaseline: LogBaseline = {
           size: st.size,
           mtimeMs: st.mtimeMs,
@@ -1130,10 +1177,14 @@ export async function diagnoseRedBuild(
   }
 
   const rawLog = await readLogTail(logFile);
-  const parseResult = parseUnrealBuildLog(rawLog, { projectDir: project.projectDir });
+  const parseResult = parseUnrealBuildLog(rawLog, {
+    projectDir: project.projectDir,
+    logFileName: basename(logFile),
+  });
   const firstError = parseResult.firstError;
   const targetName = ctx.targetName ?? parseResult.targetName ?? "Editor";
 
+  let ledgerResult: ProjectWatchRecordBuildResult | undefined;
   if (
     ctx.projectWatchLedger &&
     !ctx.projectWatchLedger.isLocked() &&
@@ -1147,7 +1198,7 @@ export async function diagnoseRedBuild(
         return Date.now();
       }
     })();
-    await ctx.projectWatchLedger.recordBuild({
+    ledgerResult = await ctx.projectWatchLedger.recordBuild({
       canonicalPath: project.projectDir,
       displayName: project.projectName,
       targetName,
@@ -1238,10 +1289,12 @@ export async function diagnoseRedBuild(
     ok: parseResult.status === "red" ? Boolean(firstError) : parseResult.status === "green",
     status: parseResult.status,
     project,
+    targetName,
     logFile,
     parseResult,
     firstError,
     ...(navigation ? { navigation } : {}),
+    ...(ledgerResult ? { ledgerResult } : {}),
     attentionSummary,
     summary,
     ...(watcher ? { watcher } : {}),
@@ -1970,6 +2023,13 @@ export class AsyncLongBuildTracker {
     }
 
     let changed = false;
+
+    if (b.tool === "unreal" && !b.targetName) {
+      const detectedTarget = extractUnrealBuildTarget(clean);
+      if (detectedTarget) {
+        b.targetName = detectedTarget.slice(0, 64);
+      }
+    }
 
     // 1. Progress extraction across UBT/Ninja, CMake, CTest, Gradle, Maven
     const frac = FRACTION_PROGRESS_RE.exec(clean);

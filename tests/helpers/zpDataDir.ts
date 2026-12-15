@@ -723,6 +723,7 @@ export function readableProblems(bytes: Buffer, shape: Shape): string[] {
 type Kind =
   | "folder"
   | "public-folder"
+  | "binary-adapter"
   | "sealed"
   | "sealed-or-note"
   | "snapshot-manifest"
@@ -916,6 +917,19 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     reason:
       "Downloaded public models and helper programs (the same bytes for everyone). The tests " +
       "download nothing, so after them each must be absent or empty.",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}sdft-adapters$`),
+    kind: "folder",
+    reason:
+      "Permanent local-only binary GGUF LoRA weights promoted by opt-in overnight SDFT (zero plaintext JSON or keys).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}sdft-adapters\/[A-Za-z0-9._-]+\.gguf$`),
+    kind: "binary-adapter",
+    viaTemp: true,
+    reason:
+      "Promoted local-only SDFT LoRA binary GGUF adapter weights (0600, SHA-256 and Ed25519 manifest bound in sdft-epochs.enc).",
   },
   // her.db.
   {
@@ -1345,6 +1359,23 @@ export async function judgeFile(
       case "socket":
         findings.push({ rel, rule: "not-regular", detail: `a file where a ${entry.kind} belongs` });
         break;
+      case "binary-adapter": {
+        readable = false;
+        const head = bytes.subarray(0, 64).toString("utf8").trimStart();
+        if (
+          bytes.length === 0 ||
+          head.startsWith("{") ||
+          head.startsWith("[") ||
+          head.startsWith("-----BEGIN")
+        ) {
+          findings.push({
+            rel,
+            rule: "readable-field",
+            detail: "SDFT adapter file must hold non-empty binary weights, never plaintext JSON or PEM keys",
+          });
+        }
+        break;
+      }
       case "sealed":
       case "snapshot-manifest":
       case "snapshot-piece":
