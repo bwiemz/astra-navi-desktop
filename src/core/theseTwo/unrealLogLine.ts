@@ -28,7 +28,7 @@ const DEFAULT_MAX_FILES = 5;
 const HEADER_AGREE_MS = 60_000;
 
 const STAMPED = /^\[(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2}):(\d{3})\]\[\s*(\d+)\](.*)$/;
-const CATEGORY = /^([A-Za-z_]\w*):[ \t]?(.*)$/;
+const CATEGORY = /^([A-Za-z_]\w*):(?!:)[ \t]?(.*)$/;
 const VERBOSITY = /^(Error|Warning|Display|Log|Verbose):[ \t]?(.*)$/;
 const HEADER = /^Log file open, (\d{2})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})/;
 const BACKUP_NAME = /-backup-(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})\.log$/;
@@ -147,9 +147,10 @@ async function scanFile(file: string, key: string): Promise<FileScan> {
   let lastLine = 0;
   let lastRaw = "";
   let n = 0;
-  for await (const line of readLines(file)) {
+  for await (let line of readLines(file)) {
     n++;
     if (line === null) continue;
+    if (n === 1) line = line.replace(/^\uFEFF/, "");
     if (n === 1 || header === null) {
       const h = HEADER.exec(line);
       if (h && header === null)

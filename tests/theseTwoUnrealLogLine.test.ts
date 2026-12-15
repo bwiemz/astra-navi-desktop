@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { findLogLine, looksLikeUnrealLogLine, parseUnrealLogLine } from "../src/core/unrealLogLine";
+import {
+  findLogLine,
+  looksLikeUnrealLogLine,
+  parseUnrealLogLine,
+} from "../src/core/theseTwo/unrealLogLine";
 
 const WARN = "LogShooter: Warning: Ammo pool exhausted";
 
@@ -74,6 +78,10 @@ describe("looksLikeUnrealLogLine", () => {
   });
   it("rejects code and multi-line text", () => {
     expect(looksLikeUnrealLogLine("foo: bar")).toBe(false);
+    expect(looksLikeUnrealLogLine("LogUtils::Foo();")).toBe(false);
+    expect(looksLikeUnrealLogLine("LogTemp::Get().Bar();")).toBe(false);
+    expect(parseUnrealLogLine("LogUtils::Foo();")).toBeNull();
+    expect(parseUnrealLogLine("LogTemp::Get().Bar();")).toBeNull();
     expect(looksLikeUnrealLogLine("std::cout << x;")).toBe(false);
     expect(looksLikeUnrealLogLine("int x = 1;")).toBe(false);
     expect(looksLikeUnrealLogLine(`${WARN}\nLogTemp: two`)).toBe(false);
@@ -182,6 +190,14 @@ describe("findLogLine", () => {
       writeFileSync(
         path.join(dir, "Proj.log"),
         `${header(local)}\n${stamp(local, false)}[  0]${WARN}\n`,
+      );
+      const r = await findLogLine(dir, "Proj", WARN);
+      expect(r?.parsed.loggedAtMs).toBe(local.getTime());
+    });
+    it("finds a header behind a BOM", async () => {
+      writeFileSync(
+        path.join(dir, "Proj.log"),
+        `\uFEFF${header(local)}\n${stamp(local, false)}[  0]${WARN}\n`,
       );
       const r = await findLogLine(dir, "Proj", WARN);
       expect(r?.parsed.loggedAtMs).toBe(local.getTime());
