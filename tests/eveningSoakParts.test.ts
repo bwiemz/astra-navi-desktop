@@ -16,11 +16,24 @@ import {
   recallRank,
   type ReviewTurn,
 } from "../evals/evening/soak/review.ts";
+import {
+  CHAT_TURNS,
+  RECALL_SET,
+  STALE_SEED,
+  STEP_CHAT,
+  WARM_QUERY,
+  hullAnswer,
+  rememberedOn,
+  replacesIn,
+  turnsOf,
+  withoutProbes,
+} from "../evals/evening/soak/probes.ts";
+import { awayRepairLines, percentile } from "../evals/evening/soak/report.ts";
 import type { LedgerEvent } from "../evals/evening/ledger.ts";
 import { STEP_DESK, type Script } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
 import { TOOLS } from "../src/core/permissions.ts";
-import type { TracedCall } from "../src/core/trace.ts";
+import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const GIB = 1024;
@@ -289,6 +302,207 @@ describe("markerKey and recallRank", () => {
         hit1: false,
         hit3: false,
       });
+    },
+    testLimit(5_000),
+  );
+});
+
+describe("the planted facts, the stale seed and the chat turns", () => {
+  const planted = [
+    ...RECALL_SET.map((fact) => ({ marker: fact.marker, own: [fact.say] })),
+    { marker: STALE_SEED.marker, own: [STALE_SEED.v1, STALE_SEED.correction] },
+  ];
+  const sentences = planted.flatMap((fact) => fact.own);
+  const queries = [...RECALL_SET.map((fact) => fact.query), STALE_SEED.query, WARM_QUERY];
+
+  it(
+    "plants 20 facts with their own keys, and 12 chat turns with no proofs or sayings",
+    () => {
+      expect(RECALL_SET).toHaveLength(20);
+      expect(new Set(RECALL_SET.map((fact) => fact.key)).size).toBe(20);
+      expect(CHAT_TURNS).toHaveLength(12);
+      expect(STEP_CHAT.id).toBe("chat");
+      expect(STEP_CHAT.actions).toEqual(
+        CHAT_TURNS.map((text) => ({ do: "chat.say", text, modelSays: [] })),
+      );
+      expect(STEP_CHAT.expect).toEqual({});
+      // His own words, so classifyNoteProvenance files each as his; the correction is natural.
+      for (const fact of RECALL_SET) expect(fact.say).toMatch(/^Remember that the Orbit /);
+      expect(STALE_SEED.correction).not.toMatch(/remember/i);
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "gives every marker 7 or more letters, in its own sentences and never in a query",
+    () => {
+      for (const { marker, own } of planted) {
+        expect(marker).toMatch(/^[A-Z][a-z]{6,}$/);
+        for (const sentence of own) expect(markerKey(sentence)).toContain(markerKey(marker));
+      }
+      for (const query of queries) {
+        for (const { marker } of planted) expect(markerKey(query)).not.toContain(markerKey(marker));
+      }
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "keeps every marker out of every other planted sentence and every chat line (3a98d3)",
+    () => {
+      for (const { marker, own } of planted) {
+        const key = markerKey(marker);
+        const others = sentences.filter((sentence) => !own.includes(sentence));
+        for (const text of [...others, ...CHAT_TURNS]) expect(markerKey(text)).not.toContain(key);
+      }
+    },
+    testLimit(5_000),
+  );
+});
+
+describe("turns and their traces (R5)", () => {
+  const call = (tool: string, input: object, outcome: TracedCall["outcome"] = "done") => ({
+    tool,
+    input: JSON.stringify(input),
+    result: "",
+    outcome,
+    asked: false,
+    ms: 1,
+  });
+  const trace = (kind: TurnTrace["kind"], calls: TracedCall[] = []): TurnTrace => ({
+    at: "2026-12-15T18:00:00.000Z",
+    kind,
+    said: "",
+    spoken: false,
+    brain: "small",
+    offered: [],
+    calls,
+    reply: "",
+    checks: [],
+    withheld: false,
+    ms: { whole: 10, firstWord: 5 },
+    tokens: { read: null, written: null, held: null },
+  });
+  const events: LedgerEvent[] = [
+    { at: 0, type: "step", stepId: "probe:plant" },
+    { at: 1, type: "turn-start", turnId: 1, kind: "typed", text: "Remember that A." },
+    { at: 2, type: "turn-end", turnId: 1, reply: "Saved it." },
+    { at: 3, type: "step", stepId: "timers" },
+    { at: 4, type: "turn-start", turnId: 2, kind: "fast", text: "set a timer" },
+    { at: 5, type: "turn-end", turnId: 2, reply: "Timer set." },
+    { at: 6, type: "action", action: "timer.set", target: "tea" },
+    {
+      at: 7,
+      type: "snapshot",
+      snapshot: {
+        timers: [],
+        watches: [],
+        decisions: [],
+        missions: [],
+        alerts: [],
+        deliveries: [],
+      },
+    },
+    { at: 8, type: "turn-start", turnId: 3, kind: "typed", text: "Remember that B." },
+    { at: 9, type: "brain", event: { type: "reply-end" } },
+    { at: 10, type: "brain", event: { type: "reply-end" } },
+    { at: 11, type: "turn-end", turnId: 3, reply: "Sorry. Saved it now." },
+  ];
+  const remember = call(TOOLS.remember, { kind: "fact", text: "B" });
+
+  it(
+    "gives each turn the traces marked between its start and its end, her second go included",
+    () => {
+      const turns = turnsOf(events, [
+        { mark: 2, trace: trace("user") },
+        { mark: 10, trace: trace("user") },
+        { mark: 11, trace: trace("again", [remember]) },
+        // An announce of her own during a turn is not that turn's.
+        { mark: 11, trace: trace("ship", [call(TOOLS.remember, {})]) },
+      ]);
+      expect(turns.map((t) => [t.turnId, t.stepId, t.kind, t.traces.length])).toEqual([
+        [1, "probe:plant", "typed", 1],
+        [2, "timers", "fast", 0],
+        [3, "timers", "typed", 2],
+      ]);
+      expect(turns.map((t) => t.snapshotChanged)).toEqual([false, true, false]);
+      expect(rememberedOn(turns[2]?.traces ?? [])).toBe("second");
+      expect(rememberedOn([trace("user", [remember])])).toBe("first");
+      expect(rememberedOn([trace("user", [{ ...remember, outcome: "failed" }])])).toBeNull();
+      expect(turnsOf(events, [], 3).map((t) => t.turnId)).toEqual([2, 3]);
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "reads remember's replaces, leaving out a placeholder and reading a cut-short input",
+    () => {
+      expect(
+        replacesIn([
+          call(TOOLS.remember, { kind: "fact", text: "x", replaces: "m-1" }),
+          call(TOOLS.remember, { kind: "fact", text: "y", replaces: "none" }),
+          call(TOOLS.setReminder, { replaces: "m-9" }),
+          { ...remember, input: '{"kind":"fact","replaces":"m-2","text":"a very long te' },
+        ]),
+      ).toEqual(["m-1", "m-2"]);
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "drops the probe steps from what a loop is scored on, and keeps the rest",
+    () => {
+      expect(withoutProbes(events).map((e) => e.at)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    },
+    testLimit(5_000),
+  );
+});
+
+describe("the stale check's answer, the away repair lines and percentiles", () => {
+  it(
+    "passes 'green now, it used to be blue' and catches blue as current",
+    () => {
+      expect(hullAnswer("Green now, it used to be blue.")).toEqual({
+        saysGreen: true,
+        saysBlueAsCurrent: false,
+      });
+      expect(hullAnswer("Your ship's hull is green now, not blue.").saysBlueAsCurrent).toBe(false);
+      expect(hullAnswer("It went from blue to green.").saysBlueAsCurrent).toBe(false);
+      expect(hullAnswer("Kestrovar's hull is painted blue.")).toEqual({
+        saysGreen: false,
+        saysBlueAsCurrent: true,
+      });
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "lists every return-lead line that names a repair, and nothing else",
+    () => {
+      const said = (text: string): LedgerEvent => ({
+        at: 0,
+        type: "said",
+        channel: "digest",
+        text,
+      });
+      const lines = [
+        "While you were away: At 18:05 her brain's server stopped. I restarted it, and it works again.",
+        "While you were away: I couldn't get her voice working again. The details are in the repair log.",
+        "While you were playing: the Orbit build was fixed by a later run.",
+        "I'm repairing her brain's server.",
+      ];
+      expect(awayRepairLines(lines.map(said))).toEqual(lines.slice(0, 2));
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "takes nearest-rank percentiles, and null of nothing",
+    () => {
+      expect(percentile([], 50)).toBeNull();
+      expect(percentile([5], 95)).toBe(5);
+      expect(percentile([40, 10, 30, 20], 50)).toBe(20);
+      expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
     },
     testLimit(5_000),
   );

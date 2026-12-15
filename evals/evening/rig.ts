@@ -52,6 +52,8 @@ export interface EveningRigOptions {
   configure?(daemon: AstraDaemon): Promise<void>;
   /** The product always passes one; the live soak passes `{}` (no phone). Absent: no self-repair. */
   selfRepair?: SelfRepairOptions;
+  /** What the dreaming window is told (the live soak's `--dreaming`). Absent: the product's own. */
+  dreamingProbe?: AstraDaemonOptions["dreamingProbe"];
   /** Each turn's trace, as the desktop's UI bridge would receive it. */
   onTrace?(trace: TurnTrace): void;
   /** The first build header's time; each build adds five minutes. Default 2026-12-15 18:00 UTC. */
@@ -198,6 +200,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
     },
     ...(model ? { fetchImpl: model.fetchImpl } : {}),
     ...(options.selfRepair ? { selfRepair: options.selfRepair } : {}),
+    ...(options.dreamingProbe ? { dreamingProbe: options.dreamingProbe } : {}),
     buildWatchOverrides: {
       // No grace: a failure is told in the step that sees it, so nothing races a clock.
       graceMs: 0,
