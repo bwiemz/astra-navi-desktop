@@ -540,6 +540,37 @@ describe("a bug in her own code", () => {
     expect((await onDisk(again)).map((j) => j.told)).toEqual([true]);
   });
 
+  it("a ready fix raised while he is away is told with the attention digest when he is back, then marked told, and not raised again after a restart", async () => {
+    const f = await fixture();
+    // The daemon's path: continuity-ux's arbiter keeps a digestible alert in its digest while he
+    // is away, and tells it as one briefing when he is back.
+    const rig = await makeRig({ codeFix: f.seams, attention: true });
+    rig.state.away = true;
+    await seed(rig, [queued("seed1"), ...passedTry("seed1", 1), ready("seed1")]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const key = outcomeKey("seed1", 1);
+    expect(rig.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: true }]);
+    expect(rig.attention?.queuedDigest().map((item) => item.text)).toEqual([READY_WORDS]);
+    expect(rig.delivered).toEqual([]);
+    expect((await onDisk(rig)).map((j) => j.told)).toEqual([false]);
+
+    rig.state.away = false;
+    rig.observeAttention();
+    await until(() => rig.delivered.length === 1, "the digest to be told");
+    await rig.handle.whenReported();
+    expect(rig.delivered[0]?.text).toContain("While you were away:");
+    expect(rig.delivered[0]?.text).toContain(READY_WORDS);
+    expect(Object.keys(rig.config.value.alertsRaised)).toEqual([key]);
+    expect((await onDisk(rig)).map((j) => j.told)).toEqual([true]);
+
+    await rig.stop();
+    const again = await makeRig({ restartOf: rig, codeFix: f.seams, attention: true });
+    await again.start();
+    await again.handle.whenReported();
+    expect(again.raised).toEqual([]);
+  });
+
   it("a fix she gave up on is told once, with how many times she tried", async () => {
     const f = await fixture();
     const rig = await makeRig({ codeFix: f.seams });

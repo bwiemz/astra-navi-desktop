@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AttentionArbiter, type AttentionSignals } from "../../src/core/attention.ts";
 import { ConfigStore } from "../../src/core/config.ts";
 import { EncryptedStore } from "../../src/core/encryptedStore.ts";
 import { EpisodicGraph } from "../../src/core/episodic.ts";
@@ -131,6 +132,10 @@ export type Rig = {
   hub: FakeHub;
   voiceAudio: FakeVoiceAudio;
   initiative: Initiative;
+  /** With `attention`: the real arbiter on her Initiative, as continuity-ux attaches it. */
+  attention: AttentionArbiter | null;
+  /** With `attention`: the arbiter sees the signals now (`state.away` reads as a locked screen). */
+  observeAttention(): void;
   episodic: EpisodicGraph;
   /** What Initiative handed on to be told, with its options. */
   delivered: Delivery[];
@@ -225,6 +230,11 @@ export type RigOptions = {
    * dreaming's status, as AstraDaemon does, so her code fixes may be built, with these seams.
    */
   codeFix?: CodeFixSeams;
+  /**
+   * A real `AttentionArbiter` on her Initiative, as the daemon's continuity-ux attaches one: with
+   * `state.away`, a digestible alert waits in its digest until `observeAttention` sees him back.
+   */
+  attention?: boolean;
 };
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -339,6 +349,15 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
           managedServerBinary: () => state.serverBinary,
         }
       : {};
+  const attention =
+    options.attention === true ? new AttentionArbiter({ focusFlushDelayMs: 0 }) : null;
+  const signals = (): AttentionSignals => ({
+    gameActive: state.game !== null,
+    voiceActive: false,
+    screenLocked: state.away,
+    idleSeconds: 0,
+    phoneOnLan: false,
+  });
   const alertsRaised = options.alertsRaised ?? options.restartOf?.config.value.alertsRaised;
   if (alertsRaised !== undefined) await config.update({ alertsRaised });
   const initiative = new Initiative({
@@ -356,6 +375,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     doNotDisturb: () => state.dnd,
     inGame: () => state.game,
     episodic,
+    ...(attention === null ? {} : { attentionArbiter: attention, attentionSignals: signals }),
     // As the daemon does: what he was told before, and each alert written down once told.
     raisedBefore: config.value.alertsRaised,
     onRaised: (key, at) => {
@@ -444,6 +464,10 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     hub,
     voiceAudio,
     initiative,
+    attention,
+    observeAttention: () => {
+      attention?.observeSignals(signals());
+    },
     episodic,
     delivered,
     nextDelivery: () =>

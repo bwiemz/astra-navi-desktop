@@ -328,6 +328,12 @@ export class Initiative {
     outsideText: false,
     seenOnScreen: [],
   };
+  /**
+   * The keys of each event put in the attention digest, by its id there, so the digest's telling
+   * writes them down as told once it is delivered. Bounded by the digest: an item it let go is
+   * forgotten, and all of it is cleared at a flush.
+   */
+  private readonly digestKeys = new Map<string, string[]>();
 
   constructor(deps: InitiativeDeps) {
     this.deps = deps;
@@ -754,13 +760,20 @@ export class Initiative {
   private bindArbiterAutoFlush(arbiter: AttentionArbiter): void {
     this.arbiterAutoFlushUnsub?.();
     this.arbiterAutoFlushUnsub = arbiter.onAutoFlush((event: AutoFlushDigestEvent) => {
-      this.enqueueFlushedDigest(event.summary, event.count);
+      this.enqueueFlushedDigest(event);
     });
   }
 
-  private enqueueFlushedDigest(summary: string, count: number): void {
+  private enqueueFlushedDigest(flushed: {
+    summary: string;
+    count: number;
+    items: readonly DigestItem[];
+  }): void {
+    const { summary, count } = flushed;
     const carries = this.digestCarries;
     this.digestCarries = { outsideText: false, seenOnScreen: [] };
+    // Its items' keys go with the telling, so `told` writes them down only once it is delivered.
+    const keys = this.takeDigestKeys(flushed.items);
     if (count <= 0 || !summary) return;
     if (this.quiet()) {
       this.hold({
@@ -771,6 +784,7 @@ export class Initiative {
         digestSummary: true,
         ...(carries.outsideText ? { outsideText: true } : {}),
         ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
+        ...(keys.length > 0 ? { keys } : {}),
       });
       return;
     }
@@ -782,8 +796,37 @@ export class Initiative {
       digestSummary: true,
       ...(carries.outsideText ? { outsideText: true } : {}),
       ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
+      ...(keys.length > 0 ? { keys } : {}),
     });
     void this.drain();
+  }
+
+  /**
+   * The keys of the flushed items. Every other item remembered was let go by the arbiter's full
+   * digest: it was never told, so, as in `hold`, it may be raised again.
+   */
+  private takeDigestKeys(items: readonly DigestItem[]): string[] {
+    const flushed = new Set(items.map((item) => item.id));
+    const keys = new Set<string>();
+    for (const [id, itemKeys] of this.digestKeys) {
+      for (const key of itemKeys) {
+        if (flushed.has(id)) keys.add(key);
+        else this.lastRaised.delete(key);
+      }
+    }
+    this.digestKeys.clear();
+    return [...keys];
+  }
+
+  /** Forgets the items the arbiter's full digest let go since: never told, they may be raised again. */
+  private forgetLetGoDigestKeys(): void {
+    if (this.arbiter === null || this.digestKeys.size === 0) return;
+    const queued = new Set(this.arbiter.queuedDigest().map((item) => item.id));
+    for (const [id, keys] of this.digestKeys) {
+      if (queued.has(id)) continue;
+      this.digestKeys.delete(id);
+      for (const key of keys) this.lastRaised.delete(key);
+    }
   }
 
   /** Attaches or replaces the `AttentionArbiter` and focus-signal provider dynamically. */
@@ -796,7 +839,10 @@ export class Initiative {
     },
   ): void {
     // Another arbiter's digest is not this one's: what the old one held is never told.
-    if (arbiter !== this.arbiter) this.digestCarries = { outsideText: false, seenOnScreen: [] };
+    if (arbiter !== this.arbiter) {
+      this.digestCarries = { outsideText: false, seenOnScreen: [] };
+      this.takeDigestKeys([]);
+    }
     this.arbiter = arbiter;
     this.bindArbiterAutoFlush(arbiter);
     if (getSignals) this.getSignals = getSignals;
@@ -882,7 +928,7 @@ export class Initiative {
   flushAttentionDigest(lead?: string): { count: number; summary: string; items: DigestItem[] } {
     if (!this.arbiter) return { count: 0, summary: "", items: [] };
     const flushed = this.arbiter.flushDigest(lead);
-    this.enqueueFlushedDigest(flushed.summary, flushed.count);
+    this.enqueueFlushedDigest(flushed);
     return flushed;
   }
 
@@ -1063,13 +1109,16 @@ export class Initiative {
     }
   }
 
-  /** Remembers what an event put in the attention digest carries, for when it is told. */
-  private digested(event: ShipEvent): void {
+  /** Remembers what an event put in the attention digest (as `item`) carries, for when it is told. */
+  private digested(event: Queued, item: AttentionItem): void {
     if (event.outsideText) this.digestCarries.outsideText = true;
     this.digestCarries.seenOnScreen = mergeSeen(
       this.digestCarries.seenOnScreen,
       event.seenOnScreen,
     );
+    const keys = event.keys ?? (event.key ? [event.key] : []);
+    if (keys.length > 0) this.digestKeys.set(item.id, keys);
+    this.forgetLetGoDigestKeys();
   }
 
   private defaultSignals(): AttentionSignals {
@@ -1160,7 +1209,7 @@ export class Initiative {
             return false;
           }
           if (decision.action === "queue_digest") {
-            this.digested(event);
+            this.digested(event, item);
             return true;
           }
           if (decision.action === "route_mobile") {
@@ -1171,7 +1220,7 @@ export class Initiative {
             } else {
               // Nothing can take it to the phone: it waits in the digest rather than being lost.
               this.arbiter.holdInDigest(item);
-              this.digested(event);
+              this.digested(event, item);
             }
             return true;
           }
@@ -1189,7 +1238,7 @@ export class Initiative {
               this.logProactiveDeliveries([event], "plain", probeResult);
             } else {
               this.arbiter.holdInDigest(item);
-              this.digested(event);
+              this.digested(event, item);
             }
             return true;
           }
@@ -1421,7 +1470,7 @@ export class Initiative {
                 continue;
               }
               if (decision.action === "queue_digest") {
-                this.digested(event);
+                this.digested(event, item);
                 continue;
               }
               if (decision.action === "route_mobile") {
@@ -1432,7 +1481,7 @@ export class Initiative {
                 } else {
                   // Nothing can take it to the phone: it waits in the digest rather than being lost.
                   this.arbiter.holdInDigest(item);
-                  this.digested(event);
+                  this.digested(event, item);
                 }
                 continue;
               }
@@ -1450,7 +1499,7 @@ export class Initiative {
                   this.logProactiveDeliveries([event], "plain", signals);
                 } else {
                   this.arbiter.holdInDigest(item);
-                  this.digested(event);
+                  this.digested(event, item);
                 }
                 continue;
               }
