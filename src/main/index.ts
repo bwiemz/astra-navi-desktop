@@ -167,6 +167,7 @@ import { registerAgendaIpc } from "./agendaIpc.ts";
 import { BrowserDeck } from "./browser.ts";
 import { scheduleDebugAids } from "./debugAids.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
+import { DetailJumps, relayBrainEvent } from "./detailJumps.ts";
 import { registerFleetIpc } from "./fleetIpc.ts";
 import { autoStartIdeBridge, type IdeBridgeServer } from "../core/ideBridge.ts";
 import {
@@ -316,6 +317,13 @@ let ttsThisTurn = 0;
 let traceForTurn: TurnTrace | null = null;
 let ideBridge: IdeBridgeServer | null = null;
 let ideBridgeOwnedByMain = false;
+let stopWatchingIdeClients: (() => void) | null = null;
+/** Her cards' jumps: each item's path stays here, and the window gets only an id (8B-3b). */
+const detailJumps = new DetailJumps({
+  bridge: () => ideBridge,
+  // Held in memory. Attached, desktop main has no build watch, so none (it fails closed).
+  approvedRoots: () => daemon?.getBuildWatch()?.approvedRoots() ?? [],
+});
 let latestMicHotplugState: MicHotplugState | null = null;
 let desktopCursorGazeTimer: NodeJS.Timeout | null = null;
 let lastDesktopCursorDir = { dx: 0, dy: 0 };
@@ -1337,6 +1345,13 @@ function stageContents(): Electron.WebContents | null {
 
 function sendToWindow(channel: string, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) stageContents()?.send(channel, payload);
+}
+
+/** Tells the window whenever IDE sessions come or go, so its cards ask "can open" again. */
+function watchIdeClients(bridge: IdeBridgeServer | null): void {
+  stopWatchingIdeClients?.();
+  stopWatchingIdeClients =
+    bridge?.onClientsChanged(() => sendToWindow("ide-bridge:clients-changed")) ?? null;
 }
 
 /** Tells the page which part of itself her window shows. */
@@ -3123,6 +3138,7 @@ async function shutDown(): Promise<void> {
     clearInterval(desktopCursorGazeTimer);
     desktopCursorGazeTimer = null;
   }
+  watchIdeClients(null);
   if (ideBridgeOwnedByMain) {
     await ideBridge?.stop().catch(() => undefined);
   }
@@ -3294,12 +3310,14 @@ async function main(): Promise<void> {
             ttsThisTurn = 0;
             traceForTurn = null;
           }
-          sendToWindow("brain:event", event);
+          const passed = relayBrainEvent(event, detailJumps, (shown) =>
+            sendToWindow("brain:event", shown),
+          );
           if (event.type === "snapshot-captured") {
             sendToWindow("stage:snapshot-captured", event);
           }
-          voice.onBrainEvent(event);
-          noteTurnForPresence(event);
+          voice.onBrainEvent(passed);
+          noteTurnForPresence(passed);
           if (
             event.type === "reply-end" ||
             (event.type === "status" && event.state === "idle") ||
@@ -3575,12 +3593,14 @@ async function main(): Promise<void> {
           ttsThisTurn = 0;
           traceForTurn = null;
         }
-        sendToWindow("brain:event", brainEv);
+        const passed = relayBrainEvent(brainEv, detailJumps, (shown) =>
+          sendToWindow("brain:event", shown),
+        );
         if (brainEv.type === "snapshot-captured") {
           sendToWindow("stage:snapshot-captured", brainEv);
         }
-        voice.onBrainEvent(brainEv);
-        noteTurnForPresence(brainEv);
+        voice.onBrainEvent(passed);
+        noteTurnForPresence(passed);
       } else if (ev.event === "chat:context-taint" && ev.params && typeof ev.params === "object") {
         const p = ev.params as { tainted?: unknown };
         const tainted = p.tainted === true;
@@ -4190,11 +4210,14 @@ async function main(): Promise<void> {
       ideBridgeOwnedByMain = false;
     }
   }
+  watchIdeClients(ideBridge);
   registerIdeBridgeIpc({
     bridge: () => ideBridge,
     workspaceDir: () => workspaceDir(),
     fromTrustedWindow: (event) =>
       settings.fromSettingsWindow(event) || event.sender === stageContents(),
+    fromMainWindow: (event) => event.sender === stageContents(),
+    jumps: detailJumps,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {

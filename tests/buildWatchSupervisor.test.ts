@@ -286,6 +286,16 @@ async function startWatching(
 }
 
 describe("BuildWatchSupervisor", () => {
+  it("gives the approved roots as the ledger holds them, a copy each time", async () => {
+    const h = await harness();
+    expect(h.sup.approvedRoots()).toEqual([]);
+    await h.ledger.approveRoot("/w/projects");
+    const roots = h.sup.approvedRoots();
+    expect(roots).toEqual(["/w/projects"]);
+    roots.length = 0;
+    expect(h.sup.approvedRoots()).toEqual(["/w/projects"]);
+  });
+
   it("stays quiet when a retry fixes the build", async () => {
     const h = await harness();
     const orbit = await makeProject(h.root, "Orbit");

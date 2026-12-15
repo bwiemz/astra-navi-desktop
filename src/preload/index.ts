@@ -10,6 +10,8 @@ import type {
   CoachOverlayStepState,
   CustomBrainDebugTelemetry,
   DropFilesResult,
+  IdeCanOpenAnswer,
+  IdeOpenAnswer,
   LiveSubtitlesTelemetry,
   MagneticChatStatePayload,
   ModelFraming,
@@ -278,6 +280,14 @@ const bridge: AichanBridge = {
     ipcRenderer.on("stage:embodiment-config", (_event, cfg: StageEmbodimentConfig) =>
       listener(cfg),
     );
+  },
+  ideCanOpen: (ids) => ipcRenderer.invoke("ide-bridge:can-open", ids) as Promise<IdeCanOpenAnswer>,
+  ideOpenLocation: (id) =>
+    ipcRenderer.invoke("ide-bridge:open-location", id) as Promise<IdeOpenAnswer>,
+  onIdeClientsChanged: (listener) => {
+    const heard = (): void => listener();
+    ipcRenderer.on("ide-bridge:clients-changed", heard);
+    return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
   },
 };
 

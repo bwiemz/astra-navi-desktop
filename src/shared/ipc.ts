@@ -271,6 +271,12 @@ export interface DetailItem {
   jumpId?: string;
 }
 
+/** For each jump id asked about: the editor that would open it now, or null. */
+export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
+
+/** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
+export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
+
 export type BrainEvent =
   | { type: "status"; state: "idle" }
   /** `spoken` is true when the message being answered was said aloud. */
@@ -972,6 +978,12 @@ export interface AichanBridge {
   onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
   /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
   onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
+  /** For each card item's `jumpId`: the editor that would open it now, or null (8B-3b). */
+  ideCanOpen(ids: string[]): Promise<IdeCanOpenAnswer>;
+  /** Opens a card item in his editor, by the `jumpId` desktop main gave it; never by a path. */
+  ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
+  /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
+  onIdeClientsChanged(listener: () => void): () => void;
 }
 
 export interface MainWindowClickThroughInput {

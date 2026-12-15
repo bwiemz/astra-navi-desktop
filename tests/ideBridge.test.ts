@@ -53,6 +53,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
+import { DetailJumps, UNKNOWN_JUMP } from "../src/main/detailJumps.ts";
 import { registerIdeBridgeIpc } from "../src/main/ideBridgeIpc.ts";
 import { AstraBridgeWsClient } from "../ide-bridge/vscode/src/bridgeClient.ts";
 import {
@@ -841,6 +842,8 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       bridge: () => bridge,
       workspaceDir: () => wsDir,
       fromTrustedWindow: (event) => event.sender === (trustedSender as unknown),
+      fromMainWindow: () => false,
+      jumps: new DetailJumps({ bridge: () => bridge, approvedRoots: () => [] }),
     });
 
     for (const channel of [
@@ -865,6 +868,68 @@ test("plugin bridge test", () => { assert.equal(10 + 5, 15); });
       { command: "node --test", target: "ipc.test.mjs" },
     );
     expect(runRes).toMatchObject({ ok: true, exitCode: 0, passed: 1, failed: 0, via: "direct" });
+  });
+
+  it("ide-bridge:open-location from another window is refused", async () => {
+    ipcHandlers.clear();
+    const wsDir = await makeTempDir("astra-ide-jump-ipc-");
+    await writeFile(join(wsDir, "a.cpp"), "// a source file\n", "utf8");
+    const bridge = await startBridge(null, [wsDir]);
+    const mainSender = { id: 7 };
+    const settingsSender = { id: 99 };
+    const otherSender = { id: 1 };
+    const jumps = new DetailJumps({ bridge: () => bridge, approvedRoots: () => [] });
+    const [shown] = await jumps.issue([
+      { source: "build", file: "a.cpp", line: 1, text: "error", openPath: join(wsDir, "a.cpp") },
+    ]);
+    const id = shown?.jumpId ?? "";
+    const canOpen = vi.spyOn(jumps, "canOpen");
+    const open = vi.spyOn(jumps, "open");
+
+    registerIdeBridgeIpc({
+      bridge: () => bridge,
+      workspaceDir: () => wsDir,
+      fromTrustedWindow: (event) => event.sender === settingsSender || event.sender === mainSender,
+      fromMainWindow: (event) => event.sender === mainSender,
+      jumps,
+    });
+    const canOpenHandler = ipcHandlers.get("ide-bridge:can-open");
+    const openHandler = ipcHandlers.get("ide-bridge:open-location");
+
+    // Settings may use the bridge's other channels, but neither it nor any other window may jump.
+    for (const sender of [settingsSender, otherSender]) {
+      await expect(Promise.resolve().then(() => openHandler?.({ sender }, id))).rejects.toThrow(
+        "Not allowed from here.",
+      );
+      await expect(
+        Promise.resolve().then(() => canOpenHandler?.({ sender }, [id])),
+      ).rejects.toThrow("Not allowed from here.");
+    }
+    expect(open).not.toHaveBeenCalled();
+    expect(canOpen).not.toHaveBeenCalled();
+    expect(await ipcHandlers.get("ide-bridge:status")?.({ sender: settingsSender })).toMatchObject({
+      running: true,
+    });
+
+    // Her own window is answered; anything not shaped as ids is answered with nothing.
+    expect(await canOpenHandler?.({ sender: mainSender }, [id])).toEqual({ [id]: null });
+    expect(await openHandler?.({ sender: mainSender }, id)).toEqual({
+      ok: false,
+      reason: "No IDE extension is currently connected to Astra's IDE Bridge.",
+    });
+    expect(await canOpenHandler?.({ sender: mainSender }, id)).toEqual({});
+    expect(await canOpenHandler?.({ sender: mainSender }, [id, 42])).toEqual({});
+    expect(await canOpenHandler?.({ sender: mainSender }, Array(201).fill(id))).toEqual({});
+    expect(await openHandler?.({ sender: mainSender }, 42)).toEqual({
+      ok: false,
+      reason: UNKNOWN_JUMP,
+    });
+    expect(await openHandler?.({ sender: mainSender }, "x".repeat(65))).toEqual({
+      ok: false,
+      reason: UNKNOWN_JUMP,
+    });
+    expect(canOpen).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("blocks leading-dash target rewrite RCE (./--import, traversal, %2d, backslash, symlinks) across bridge, plugin, and VS Code runner", async () => {

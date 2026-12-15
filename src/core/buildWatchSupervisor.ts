@@ -306,6 +306,11 @@ export class BuildWatchSupervisor {
     }));
   }
 
+  /** The project folders he approved, as held in memory: no disk (8B-3b's jump). */
+  approvedRoots(): string[] {
+    return this.ledger.approvedRoots();
+  }
+
   /**
    * The promise as it reads now. Stored at the start, "until 06:00 tomorrow" is wrong after
    * midnight, so a deadline's end is worded again from the stored time.
