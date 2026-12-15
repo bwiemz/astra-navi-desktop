@@ -48,3 +48,11 @@ export function countedTries(job: CodeFixJob): number {
     .slice(job.countFrom)
     .filter((t) => t.result === "failed" || t.result === "passed").length;
 }
+
+/**
+ * The number for a job's next try: one past the highest used, or 1 for none. Try numbers are
+ * unique per job (R29); the runner (Task 9) takes its next `n` from here, never from a count.
+ */
+export function nextTryNumber(job: CodeFixJob): number {
+  return job.tries.reduce((max, t) => Math.max(max, t.n), 0) + 1;
+}

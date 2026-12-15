@@ -169,14 +169,22 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
     const job = byId.get(r.jobId);
     if (!job) continue;
     // A try's own end closes it before it can be judged cut off.
+    if (r.t === "cf-try-start") {
+      // The same number started again: a still-open try with it was cut off, even when this
+      // instance's live set holds that number (the live key cannot tell the two starts apart).
+      for (const t of job.tries) if (t.n === r.n && t.result === null) t.result = "interrupted";
+    }
     if (r.t !== "cf-try-end") settle(job);
     const open = job.state === "queued" || job.state === "working" || job.state === "ready";
     switch (r.t) {
       case "cf-joined":
         if (open) job.joined += 1;
         break;
-      case "cf-try-start":
-        if (job.state === "queued" && !job.tries.some((t) => t.n === r.n)) {
+      case "cf-try-start": {
+        // Try numbers are unique per job (R29): a start that reuses the number of a try a restart
+        // cut off supersedes it, and one that repeats a try with a real result is ignored.
+        const same = job.tries.findIndex((t) => t.n === r.n);
+        if (job.state === "queued" && (same < 0 || job.tries[same]?.result === "interrupted")) {
           const t: CodeFixTry = {
             n: r.n,
             brain: r.brain,
@@ -186,10 +194,12 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
             stage: null,
             summary: null,
           };
-          job.tries.push(t);
+          if (same < 0) job.tries.push(t);
+          else job.tries[same] = t;
           job.state = "working";
         }
         break;
+      }
       case "cf-try-end": {
         const t = job.tries.find((x) => x.n === r.n);
         if (!t || t.result !== null) break;

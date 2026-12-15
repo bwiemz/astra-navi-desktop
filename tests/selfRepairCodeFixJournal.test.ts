@@ -9,6 +9,7 @@ import {
   DECLINE_QUIET_MS,
   faultKey,
   nextQueued,
+  nextTryNumber,
 } from "../src/core/selfRepair/codeFix/queue.ts";
 import type { CodeFault, ReadyFix } from "../src/core/selfRepair/codeFix/types.ts";
 
@@ -302,5 +303,64 @@ describe("code-fix journal and queue", () => {
     await appendFile(file, "not json\n");
     await put(j, { t: "cf-joined", jobId: "job1", at: 2 });
     expect((await new CodeFixJournal(file).jobs())[0]?.joined).toBe(1);
+  });
+
+  it("after a restart a start that reuses the interrupted try's number is live and its end applies", async () => {
+    const file = await fileIn();
+    await put(new CodeFixJournal(file), queued("job1", 1), {
+      t: "cf-try-start",
+      jobId: "job1",
+      at: 2,
+      n: 1,
+      brain: "small",
+    });
+    const second = new CodeFixJournal(file);
+    expect(nextTryNumber((await second.jobs())[0] as never)).toBe(2);
+    await second.append({ t: "cf-try-start", jobId: "job1", at: 3, n: 1, brain: "large" });
+    let job = (await second.jobs())[0];
+    expect(job?.state).toBe("working");
+    expect(job?.tries).toHaveLength(1);
+    expect(job?.tries[0]).toMatchObject({ n: 1, brain: "large", result: null, startedAt: 3 });
+    await second.append({
+      t: "cf-try-end",
+      jobId: "job1",
+      at: 4,
+      n: 1,
+      result: "failed",
+      stage: "patch",
+      summary: null,
+    });
+    job = (await second.jobs())[0];
+    expect(job?.tries[0]).toMatchObject({ result: "failed", endedAt: 4 });
+    expect(job?.state).toBe("queued");
+    // A repeat of a try that has a real result stays ignored.
+    await second.append({ t: "cf-try-start", jobId: "job1", at: 5, n: 1, brain: "x" });
+    expect((await second.jobs())[0]?.tries[0]?.brain).toBe("large");
+  });
+
+  it("nextTryNumber is one past the highest, and Try again does not reuse numbers", async () => {
+    const file = await fileIn();
+    const j = new CodeFixJournal(file);
+    await put(j, queued("job1", 1));
+    expect(nextTryNumber((await j.jobs())[0] as never)).toBe(1);
+    await put(
+      j,
+      { t: "cf-try-start", jobId: "job1", at: 2, n: 1, brain: "small" },
+      {
+        t: "cf-try-end",
+        jobId: "job1",
+        at: 3,
+        n: 1,
+        result: "interrupted",
+        stage: null,
+        summary: null,
+      },
+      { t: "cf-ended", jobId: "job1", at: 4, outcome: "gave_up" },
+      { t: "cf-try-again", jobId: "job1", at: 5 },
+    );
+    const job = (await j.jobs())[0];
+    expect(job?.tries).toHaveLength(1);
+    expect(job && nextTryNumber(job)).toBe(2);
+    expect(job && countedTries(job)).toBe(0);
   });
 });
