@@ -9,7 +9,22 @@ import type {
   SettingsPatch,
   SettingsView,
   SkillEvolutionStatusBridgeView,
+  StageNeuralAnimationTelemetry,
 } from "../../../shared/settings.ts";
+
+function isLoopbackNeuralUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
 
 export interface RoadmapV3PanelsHandle {
   syncView(view: SettingsView): void;
@@ -74,6 +89,9 @@ export function mountRoadmapV3Panels(
   let voiceTalkerToggle: HTMLInputElement | null = null;
   let gazeToggle: HTMLInputElement | null = null;
   let neuralFaceToggle: HTMLInputElement | null = null;
+  let audio2FaceEndpointInput: HTMLInputElement | null = null;
+  let gestureLsmEndpointInput: HTMLInputElement | null = null;
+  let neuralAnimationStatusEl: HTMLElement | null = null;
   let skillEvoStatusEl: HTMLElement | null = null;
   let skillRollbackSelect: HTMLSelectElement | null = null;
   let skillRollbackBtn: HTMLButtonElement | null = null;
@@ -222,8 +240,69 @@ export function mountRoadmapV3Panels(
     );
     neuralFaceToggle = neuralFaceRow.input;
     neuralFaceToggle.addEventListener("change", () => {
-      void options.save({ stageNeuralFaceGesture: neuralFaceRow.input.checked });
+      void options.save({ stageNeuralFaceGesture: neuralFaceRow.input.checked }).then(() => {
+        void refreshNeuralStatus();
+      });
     });
+
+    const a2fEndpointRow = el("label", "row");
+    const a2fWhat = el("span", "what", "Audio2Face-3D loopback endpoint (optional)");
+    audio2FaceEndpointInput = el("input");
+    audio2FaceEndpointInput.type = "url";
+    audio2FaceEndpointInput.id = "stage-audio2face-endpoint";
+    audio2FaceEndpointInput.placeholder = "http://127.0.0.1:8123/infer";
+    const a2fWhy = el(
+      "span",
+      "why",
+      "Strictly loopback-only (127.0.0.1, ::1, localhost). Leave blank for local audio-dsp-arkit52 fallback.",
+    );
+    audio2FaceEndpointInput.addEventListener("change", () => {
+      const val = audio2FaceEndpointInput?.value.trim() ?? "";
+      if (!isLoopbackNeuralUrl(val)) {
+        if (neuralAnimationStatusEl) {
+          neuralAnimationStatusEl.textContent =
+            "Neural Animation: Audio2Face-3D endpoint rejected (loopback http/https only: 127.0.0.1, ::1, localhost).";
+        }
+        return;
+      }
+      void options.save({ stageAudio2FaceEndpoint: val }).then(() => {
+        void refreshNeuralStatus();
+      });
+    });
+    a2fEndpointRow.append(a2fWhat, audio2FaceEndpointInput, a2fWhy);
+
+    const gestureEndpointRow = el("label", "row");
+    const gestureWhat = el("span", "what", "GestureLSM / DiffSHEG loopback endpoint (optional)");
+    gestureLsmEndpointInput = el("input");
+    gestureLsmEndpointInput.type = "url";
+    gestureLsmEndpointInput.id = "stage-gesturelsm-endpoint";
+    gestureLsmEndpointInput.placeholder = "http://127.0.0.1:8124/gesture";
+    const gestureWhy = el(
+      "span",
+      "why",
+      "Strictly loopback-only (127.0.0.1, ::1, localhost). Leave blank for local prosody-smplx-stream fallback.",
+    );
+    gestureLsmEndpointInput.addEventListener("change", () => {
+      const val = gestureLsmEndpointInput?.value.trim() ?? "";
+      if (!isLoopbackNeuralUrl(val)) {
+        if (neuralAnimationStatusEl) {
+          neuralAnimationStatusEl.textContent =
+            "Neural Animation: GestureLSM endpoint rejected (loopback http/https only: 127.0.0.1, ::1, localhost).";
+        }
+        return;
+      }
+      void options.save({ stageGestureLsmEndpoint: val }).then(() => {
+        void refreshNeuralStatus();
+      });
+    });
+    gestureEndpointRow.append(gestureWhat, gestureLsmEndpointInput, gestureWhy);
+
+    neuralAnimationStatusEl = el(
+      "p",
+      "why",
+      "Neural Animation: heuristic-zero-vram (0 face frames · 0 gesture frames).",
+    );
+    neuralAnimationStatusEl.id = "stage-neural-animation-status";
 
     // 4. Skill Evolution & MCP Schema Pin Lockfile
     skillEvoStatusEl = el("p", "why", "Skill Evolution: loading…");
@@ -295,6 +374,9 @@ export function mountRoadmapV3Panels(
       voiceTalkerRow.row,
       gazeRow.row,
       neuralFaceRow.row,
+      a2fEndpointRow,
+      gestureEndpointRow,
+      neuralAnimationStatusEl,
       skillEvoStatusEl,
       skillActions,
       mcpPinStatusEl,
@@ -500,21 +582,46 @@ export function mountRoadmapV3Panels(
     innerThoughtsStatusEl.textContent = `InnerThoughts (RAM-only): ${status.thoughtCount} recent covert thought(s), ${status.pendingBreakpointCount} queued for breakpoint.`;
   }
 
+  function renderNeuralAnimationStatus(status: StageNeuralAnimationTelemetry): void {
+    if (!neuralAnimationStatusEl) return;
+    const gpuLabel = status.gpuName
+      ? `${status.gpuName} (${status.gpuVramGb.toFixed(1)} GB VRAM)`
+      : `${status.gpuVramGb.toFixed(1)} GB VRAM`;
+    const stateLabel = !status.enabled
+      ? "off"
+      : status.eligible
+        ? "eligible"
+        : "fallback";
+    const reasonSuffix = !status.eligible && status.reason ? ` · ${status.reason}` : "";
+    neuralAnimationStatusEl.textContent =
+      `Neural Animation (${stateLabel} · ${gpuLabel}): ` +
+      `Face ${status.faceProvider} (${status.faceFramesProcessed} frames) · ` +
+      `Gesture ${status.gestureProvider} (${status.gestureFramesProcessed} frames)` +
+      reasonSuffix;
+  }
+
+  async function refreshNeuralStatus(): Promise<void> {
+    const status = await bridge.roadmapV3?.getNeuralAnimationStatus?.().catch(() => null);
+    if (status) renderNeuralAnimationStatus(status);
+  }
+
   async function refreshStatuses(): Promise<void> {
     if (!bridge.roadmapV3) return;
     const api = bridge.roadmapV3;
-    const [conformal, sdft, skillEvo, mcpPins, innerThoughts] = await Promise.all([
+    const [conformal, sdft, skillEvo, mcpPins, innerThoughts, neuralStatus] = await Promise.all([
       api.getConformalStatus().catch(() => null),
       api.getSdftStatus().catch(() => null),
       api.getSkillEvolutionStatus().catch(() => null),
       api.getMcpPinStatus().catch(() => null),
       api.getInnerThoughtsStatus(10).catch(() => null),
+      api.getNeuralAnimationStatus?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     if (conformal) renderConformalStatus(conformal);
     if (sdft) renderSdftStatus(sdft);
     if (skillEvo) renderSkillEvolutionStatus(skillEvo);
     if (mcpPins) renderMcpPinStatus(mcpPins);
     if (innerThoughts) renderInnerThoughtsStatus(innerThoughts);
+    if (neuralStatus) renderNeuralAnimationStatus(neuralStatus);
   }
 
   function syncView(view: SettingsView): void {
@@ -526,7 +633,20 @@ export function mountRoadmapV3Panels(
     if (voiceTalkerToggle) voiceTalkerToggle.checked = view.voiceTalkerReasoner === true;
     if (gazeToggle) gazeToggle.checked = view.stageOculesicsGaze !== false;
     if (neuralFaceToggle) neuralFaceToggle.checked = view.stageNeuralFaceGesture === true;
+    if (audio2FaceEndpointInput && document.activeElement !== audio2FaceEndpointInput) {
+      audio2FaceEndpointInput.value = view.stageAudio2FaceEndpoint ?? "";
+    }
+    if (gestureLsmEndpointInput && document.activeElement !== gestureLsmEndpointInput) {
+      gestureLsmEndpointInput.value = view.stageGestureLsmEndpoint ?? "";
+    }
+    if (view.stageNeuralAnimationStatus) {
+      renderNeuralAnimationStatus(view.stageNeuralAnimationStatus);
+    }
   }
+
+  bridge.onNeuralAnimationStatus?.((status) => {
+    renderNeuralAnimationStatus(status);
+  });
 
   if (options.autoLoad !== false && bridge.roadmapV3) {
     void refreshStatuses();

@@ -110,6 +110,7 @@ import type {
   ProjectWatchRetireAlertRequest,
   ProjectWatchSelectRequest,
   ProjectWatchUpdateMemoryRequest,
+  StageNeuralAnimationTelemetry,
   SyncPendingOutgoingView,
   SyncRunResultView,
   SyncSettingsSummaryView,
@@ -885,6 +886,16 @@ const bridge: SettingsBridge = {
       ipcRenderer.invoke("settings:persona-snapshot-verify", { snapshot }),
     getInnerThoughtsStatus: (limit?: number) =>
       ipcRenderer.invoke("settings:inner-thoughts-status", { limit: limit ?? 15 }),
+    getNeuralAnimationStatus: () =>
+      ipcRenderer.invoke(
+        "settings:neural-animation-status",
+      ) as Promise<StageNeuralAnimationTelemetry>,
+  },
+  onNeuralAnimationStatus: (listener) => {
+    ipcRenderer.on(
+      "settings:neural-animation-status",
+      (_event, status: StageNeuralAnimationTelemetry) => listener(status),
+    );
   },
   projectWatch: {
     list: () =>

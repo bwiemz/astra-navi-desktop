@@ -1105,11 +1105,58 @@ export const ConfigSchema = z.object({
    * Embodied 3D stage settings (`H1.4c` / `H2.3b`):
    * - `oculesicsGaze`: 0-VRAM procedural eye/head/blink oculesics with 0 Hz idle settle (default on).
    * - `neuralFaceGesture`: opt-in GPU Audio2Face-3D / StreamingCoSpeechGesture adapters (default off).
+   * - `audio2faceEndpoint` / `gestureLsmEndpoint`: optional strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) URLs.
    */
   stage: z
     .object({
       oculesicsGaze: z.boolean().default(true),
       neuralFaceGesture: z.boolean().default(false),
+      audio2faceEndpoint: z
+        .string()
+        .max(300)
+        .transform((val) => val.trim())
+        .refine(
+          (val) => {
+            if (!val) return true;
+            try {
+              const u = new URL(val);
+              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+              if (u.username || u.password) return false;
+              const h = u.hostname.toLowerCase();
+              return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+            } catch {
+              return false;
+            }
+          },
+          {
+            message:
+              "stage.audio2faceEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
+          },
+        )
+        .default(""),
+      gestureLsmEndpoint: z
+        .string()
+        .max(300)
+        .transform((val) => val.trim())
+        .refine(
+          (val) => {
+            if (!val) return true;
+            try {
+              const u = new URL(val);
+              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+              if (u.username || u.password) return false;
+              const h = u.hostname.toLowerCase();
+              return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+            } catch {
+              return false;
+            }
+          },
+          {
+            message:
+              "stage.gestureLsmEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
+          },
+        )
+        .default(""),
     })
     .prefault({}),
 });
