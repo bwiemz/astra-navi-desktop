@@ -2175,11 +2175,13 @@ function noteCompanionDetail(host: ToolHost, toolName: string, result: string): 
       for (const raw of parsed["items"] as unknown[]) {
         if (!isRecord(raw) || raw["severity"] !== "error") continue;
         if (typeof raw["file"] !== "string" || typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        const column = finiteInt(raw["column"]);
         const item = detailFromDiagnostic(
           {
             file: raw["file"],
-            line: finiteInt(raw["line"]) ?? 0,
-            column: finiteInt(raw["column"]) ?? 0,
+            line: line ?? 0,
+            column: column ?? 0,
             endLine: 0,
             endColumn: 0,
             severity: "error",
@@ -2187,7 +2189,11 @@ function noteCompanionDetail(host: ToolHost, toolName: string, result: string): 
           },
           roots,
         );
-        if (item) items.push(item);
+        if (!item) continue;
+        // A place the plugin did not give is left out: never shown as "file:0", read as "line 0".
+        if (line === undefined) delete item.line;
+        if (column === undefined) delete item.column;
+        items.push(item);
       }
     } else {
       if (!Array.isArray(parsed["failures"])) return;

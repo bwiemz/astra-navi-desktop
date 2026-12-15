@@ -323,6 +323,26 @@ describe("the coding companion's diagnostics and failed tests are noted", () => 
     await callPlugin(pluginRig(rig.host, { "code.diagnostics": body }), "code.diagnostics");
     expect(rig.noted.at(-1)?.map((i) => i.text)).toEqual(["kept"]);
   });
+
+  it("an error with no line or column has none, never line 0", async () => {
+    const repo = await tempRoot();
+    const rig = hostRig(repo);
+    const body = JSON.stringify({
+      items: [
+        { file: "a.ts", message: "no place", severity: "error" },
+        { file: "b.ts", message: "a line only", severity: "error", line: 4 },
+        { file: "c.ts", message: "both", severity: "error", line: 9, column: 2 },
+      ],
+    });
+    await callPlugin(pluginRig(rig.host, { "code.diagnostics": body }), "code.diagnostics");
+    const [none, lineOnly, both] = rig.noted.at(-1) ?? [];
+    expect(none).toMatchObject({ file: "a.ts", text: "no place" });
+    expect(none).not.toHaveProperty("line");
+    expect(none).not.toHaveProperty("column");
+    expect(lineOnly).toMatchObject({ file: "b.ts", line: 4 });
+    expect(lineOnly).not.toHaveProperty("column");
+    expect(both).toMatchObject({ file: "c.ts", line: 9, column: 2 });
+  });
 });
 
 // ---------- the build watch ----------
