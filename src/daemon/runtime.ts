@@ -307,6 +307,7 @@ import {
 } from "./handlers/voiceAudioHandlers.ts";
 
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
+import { PointerTakeover } from "./pointerTakeover.ts";
 export type { HearingTranscriber, RecallModelStatus };
 
 const WATCH_EVERY_MS = 2 * 60 * 1000;
@@ -573,7 +574,7 @@ export class AstraDaemon {
   private lastFocusCompanyActive = false;
   private screenLocked = false;
   /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
-  private pointerTakenOver = false;
+  private readonly takeover = new PointerTakeover(() => this.isLocked() || this.screenLocked);
   private attentionArbiter: AttentionArbiter | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
@@ -790,7 +791,7 @@ export class AstraDaemon {
       getSemanticBridgeStack: () => this.semanticBridgeStack,
       getIdeBridgeServer: () => this.ideBridgeServer,
       getReach: () => this.reach,
-      isPointerTakenOver: () => this.pointerTakenOver,
+      isPointerTakenOver: () => this.takeover.takenOver,
       getBoard: () => this.board,
       getMissions: () => this.missions,
       getApprovalDesk: () => this.approvalDesk,
@@ -1612,19 +1613,11 @@ export class AstraDaemon {
   }
   /** True while her tools that work his mouse, keyboard or windows are held back for him. */
   isPointerTakenOver(): boolean {
-    return this.pointerTakenOver;
+    return this.takeover.takenOver;
   }
-  /**
-   * His takeover ("leave my mouse alone") or its end ("resume hands"). Only her tools that work
-   * his mouse, keyboard or windows stop: her watching, missions and other work go on. As "resume
-   * hands", it is not ended from behind the lock screen: `ok` is then false and it stays held.
-   */
+  /** His takeover or its end ("resume hands"), which is refused behind the lock screen. */
   setPointerTakeover(active: boolean): { ok: boolean; takenOver: boolean } {
-    if (!active && (this.isLocked() || this.screenLocked)) {
-      return { ok: false, takenOver: this.pointerTakenOver };
-    }
-    this.pointerTakenOver = active;
-    return { ok: true, takenOver: this.pointerTakenOver };
+    return this.takeover.set(active);
   }
   async startLockedIpcServer(): Promise<void> {
     if (this.options.startIpcServer === false) return;
@@ -1845,7 +1838,7 @@ export class AstraDaemon {
     await this.tacticalOfficer?.syncGates().catch(() => undefined);
     if (!off) {
       // Her hands given back ("resume hands", from the desktop or the phone) end a takeover too.
-      this.pointerTakenOver = false;
+      this.takeover.release();
       return;
     }
     this.spatialBinder?.clearCursorPosition();
@@ -3877,7 +3870,7 @@ export class AstraDaemon {
         ...(this.mcpSemanticBridge ? { mcpBridge: this.mcpSemanticBridge } : {}),
         ...this.reach.desktopExtras,
       },
-      isPointerTakenOver: () => this.pointerTakenOver,
+      isPointerTakenOver: () => this.takeover.takenOver,
       hands: this.reach.handsServices
         ? {
             ...this.reach.handsServices,

@@ -653,6 +653,16 @@ describe("her missions, while he has the mouse", () => {
     expect(held.decision).toBe("refuse");
     expect(JSON.stringify(held)).toContain("taken the mouse and keyboard back");
 
+    // Her other mission work goes on: reading a page in her own browser is not his mouse.
+    const read: MissionStep = {
+      ...approvedPressStep(),
+      kind: "browser",
+      command: "browser read",
+      toolCall: { kind: "browser", tool: "read", args: {} },
+      approved: null,
+    };
+    expect((await steps.judgeHybridMissionStep(read)).decision).toBe("allow");
+
     takenOver.value = false;
     expect((await steps.judgeHybridMissionStep(approvedPressStep())).decision).toBe("ask");
   });
@@ -701,7 +711,7 @@ describe("her missions, while he has the mouse", () => {
         approvedPressStep(),
         new AbortController().signal,
       );
-      expect(freed.output).not.toContain("taken the mouse and keyboard back");
+      expect(freed.output).toBe("Desktop hands are unavailable or disabled in Settings.");
     },
     testLimit(30_000),
   );
