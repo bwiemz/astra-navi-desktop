@@ -744,6 +744,25 @@ async function loadPage(
     }
   };
 
+  /**
+   * A click as his own hand makes it. happy-dom has no `isTrusted`, so the click is marked trusted
+   * as it reaches the element, before the page's listeners, the way Chromium marks a real press.
+   * Page code cannot do this in Chromium, where `isTrusted` is an unforgeable own property of every
+   * event, so the Repair log card's check that a press came from him (R65) holds there.
+   */
+  const clickByHand = (element: HTMLElement): void => {
+    const mark = (event: object): void => {
+      Object.defineProperty(event, "isTrusted", { value: true });
+    };
+    element.addEventListener("click", mark, { capture: true });
+    try {
+      element.click();
+    } finally {
+      // happy-dom's removeEventListener finds a capturing listener without being told.
+      element.removeEventListener("click", mark);
+    }
+  };
+
   const settle = async (ms = 20_000): Promise<void> => {
     const deadline = Date.now() + ms;
     let quietTurns = 0;
@@ -807,7 +826,7 @@ async function loadPage(
     click: (target) => {
       const element = find(target);
       usable(element, "click");
-      element.click();
+      clickByHand(element);
     },
     fill: (target, text) => {
       const element = find(target) as HTMLInputElement;
@@ -823,7 +842,7 @@ async function loadPage(
       if (element.type !== "checkbox") throw new Error(`${describe(element)} is not a checkbox.`);
       if (element.checked === on) return;
       usable(element, "switch");
-      element.click();
+      clickByHand(element);
     },
     choose: (target, value) => {
       const element = find(target) as HTMLSelectElement;
@@ -1540,6 +1559,7 @@ export async function openCompanionPage(
         fixedSize: options.fixedSize ?? false,
         windowMode: config.value.windowMode,
         lowPowerStage: config.value.lowPowerStage,
+        stageFullFrameRate: config.value.stageFullFrameRate,
         webcamPresence: config.value.webcamPresence,
         hologramMode: config.value.hologramMode,
         windowPerching: config.value.windowPerching,

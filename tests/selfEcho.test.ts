@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { parseFastVoiceCommand } from "../src/core/fastVoiceCommands.ts";
 import type { LanguageCode } from "../src/core/languages.ts";
-import { echoWords, SelfEcho } from "../src/core/voice/selfEcho.ts";
+import { echoWords, SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { buildCharacterVoicedFillerPhrases } from "../src/main/voiceControl.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());

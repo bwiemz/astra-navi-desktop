@@ -32,7 +32,7 @@ import {
   isHelperModelNotDownloaded,
   type HelperModelKey,
 } from "./helperModels.ts";
-import { forbidden, rememberListed, rememberSomMarks } from "./operateRules.ts";
+import { forbidden, forgetListed, rememberListed, rememberSomMarks } from "./operateRules.ts";
 import { TOOLS } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import {
@@ -381,6 +381,9 @@ export function createDesktopTools(
                                 .then((res) => res.controls)
                                 .catch(() => [])
                             : [];
+                        // RB56: she is shown marks, not this numbered list, and it renumbered the
+                        // helper's.
+                        forgetListed();
                         let somSeen;
                         const looked = await showAt("look", chosen);
                         if (stopped()) return "Nothing was looked at: stopped.";
@@ -611,6 +614,8 @@ export function createDesktopTools(
                             .catch(() => null)
                         : null;
                     if (!list || (list.controls.length === 0 && list.text.length === 0)) {
+                      // RB56: nothing of it is shown to her, and it renumbered the helper's.
+                      forgetListed();
                       return null;
                     }
                     host.noteOutsideText();

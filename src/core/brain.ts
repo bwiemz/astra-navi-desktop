@@ -125,11 +125,7 @@ import {
   findExclusionPolicyViolation,
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
-import {
-  createInterruptionHold,
-  type HoldTimers,
-  type InterruptionHold,
-} from "./interruptionHold.ts";
+import { createInterruptionHold, type HoldTimers, type InterruptionHold } from "./talkOverHold.ts";
 import {
   buildInterruptionRecord,
   doneLine,

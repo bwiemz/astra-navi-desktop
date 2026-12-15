@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { ipcMain } from "electron";
 import { join, resolve } from "node:path";
+import { z } from "zod";
 import {
   getDefaultWorkspaceWorkflowRuntime,
   type AgentJobState,
@@ -45,6 +46,8 @@ import {
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
 import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
+import { detachedNote, detachedUndoneNote } from "../core/selfRepair/codeFix/report.ts";
+import { toolPhrase } from "../core/selfRepair/labels.ts";
 import {
   REPAIR_GLANCE_MS,
   RepairCallLate,
@@ -69,7 +72,12 @@ import {
 import { compareText } from "../core/textDiff.ts";
 import type { CallGate, TraceKeeper, TurnTrace } from "../core/trace.ts";
 import type { MissionInboxActRequest, MissionInboxSnapshot } from "../shared/missionInbox.ts";
-import type { RepairLogView } from "../shared/repairEvents.ts";
+import {
+  CODE_FIX_NOT_SENT,
+  type CodeFixCardView,
+  type CodeFixList,
+  type RepairLogView,
+} from "../shared/repairEvents.ts";
 import {
   buildMissionDagEdges,
   buildPolicyConflictGraph,
@@ -86,6 +94,7 @@ import {
   type ReplayTurnView,
   type StandingOrderInspectorItem,
 } from "../shared/missionControl.ts";
+import { buildThenRelaunch } from "./codeFixRestart.ts";
 
 /**
  * Backend IPC controller and hardened BrowserWindow lifecycle for the standalone
@@ -422,12 +431,8 @@ export async function readRepairLog(
   waitMs = REPAIR_LOG_WAIT_MS,
 ): Promise<RepairLogView | undefined> {
   if (!repairList) return undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<typeof LATE>((resolve) => {
-    timer = setTimeout(() => resolve(LATE), waitMs);
-  });
   try {
-    const raw = await Promise.race([repairList(), late]);
+    const raw = await withinWait(repairList(), waitMs);
     if (raw === LATE) {
       return { enabled: true, safeMode: false, jobs: [], older: 0, unavailable: true };
     }
@@ -435,9 +440,169 @@ export async function readRepairLog(
     return list === null ? undefined : repairLogView(list, Date.now());
   } catch {
     return undefined;
+  }
+}
+
+/** `work`'s answer, or LATE when it has not come within `waitMs`; its timer never outlives it. */
+async function withinWait<T>(work: Promise<T>, waitMs: number): Promise<T | typeof LATE> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<typeof LATE>((resolve) => {
+    timer = setTimeout(() => resolve(LATE), waitMs);
+  });
+  try {
+    return await Promise.race([work, late]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+// ---------- part 3: her code fixes on the Repair log card ----------
+
+/** Her daemon's `repair.codeFix.*` RPCs, as the card's list and buttons reach them. */
+export type CodeFixMethod =
+  | "repair.codeFix.list"
+  | "repair.codeFix.apply"
+  | "repair.codeFix.undo"
+  | "repair.codeFix.discard"
+  | "repair.codeFix.stop"
+  | "repair.codeFix.tryAgain"
+  | "repair.codeFix.build";
+type CodeFixCall = (method: CodeFixMethod, params: Record<string, unknown>) => Promise<unknown>;
+
+/** The channel his click comes on: her window on this PC. Her daemon checks the caller too (R40). */
+const PC_CHANNEL = "pc_local_console";
+const CODE_FIXES_OFF = "Her code fixes don't run here.";
+const CODE_FIX_APPLIED = "Applied. It takes effect at her next start.";
+const CODE_FIX_UNDONE = "Undone. That takes effect at her next start.";
+const CODE_FIX_DISCARDED = "Discarded her fix.";
+const CODE_FIX_STOPPED = "Stopped her work on that fix.";
+const CODE_FIX_TRYING_AGAIN = "She will try again while you're away.";
+const CODE_FIX_NOTHING_CHANGED =
+  "Nothing changed: that fix had already moved on. The Repair log shows how it stands.";
+const CODE_FIX_ALREADY_IN_FOLDER =
+  "Her fix was already in your folder, so there was nothing to discard. It shows as applied now: Undo takes it out.";
+const NOT_A_CODE_FIX = "That isn't one of her code fixes.";
+const NO_CODE_FIXES = "Her code fixes are not available.";
+const CODE_FIX_ODD_ANSWER =
+  "Her daemon's answer wasn't one the card can read. The Repair log shows how it stands.";
+const RESTART_NOT_HERE =
+  "Restart now is only for when her daemon runs inside the app. Restart her daemon yourself.";
+
+const codeFixViewSchema = z.object({
+  id: z.string(),
+  state: z.enum(["queued", "working", "ready", "applied", "declined", "gave_up", "cancelled"]),
+  summary: z.string(),
+  tool: z.string(),
+  frame: z.string(),
+  errorName: z.string(),
+  tries: z.array(
+    z.object({
+      n: z.number(),
+      result: z.enum(["failed", "passed", "interrupted"]).nullable(),
+      stage: z.enum(["brain", "isolate", "patch", "verify"]).nullable(),
+      summary: z.string().nullable(),
+    }),
+  ),
+  counted: z.number(),
+  maxAttempts: z.number(),
+  ready: z
+    .object({
+      diff: z.string(),
+      test: z.string(),
+      note: z.string(),
+      checks: z.array(z.string()),
+      brain: z.string(),
+      swallowsError: z.boolean(),
+      digest: z.string(),
+    })
+    .optional(),
+  applied: z
+    .object({ branch: z.string(), detachedHead: z.boolean(), inEffect: z.boolean().optional() })
+    .optional(),
+  undone: z.object({ commit: z.string(), inEffect: z.boolean().optional() }).optional(),
+  detail: z.string().optional(),
+});
+const codeFixListSchema = z.object({
+  enabled: z.boolean(),
+  eligible: z.boolean(),
+  reason: z.string().optional(),
+  waiting: z.string().optional(),
+  jobs: z.array(z.unknown()),
+});
+const jobInput = z.object({ jobId: z.string().min(1) });
+const applyInput = jobInput.extend({ digest: z.string().min(1) });
+const appliedAnswer = z.object({ kind: z.literal("applied") });
+const undoneAnswer = z.object({ kind: z.literal("undone") });
+const refusedAnswer = z.object({ kind: z.enum(["refused", "remake"]), reason: z.string() });
+const builtAnswer = z.object({ ok: z.boolean(), output: z.string() });
+const doneAnswer = z.object({ ok: z.boolean(), applied: z.literal(true).optional() });
+
+/** `repair.codeFix.list`'s answer, or null when it is not one. A job it cannot read is left out. */
+export function readCodeFixList(raw: unknown): CodeFixList | null {
+  const read = codeFixListSchema.safeParse(raw);
+  if (!read.success) return null;
+  const { jobs, ...list } = read.data;
+  return {
+    ...list,
+    jobs: jobs.flatMap((job) => {
+      const one = codeFixViewSchema.safeParse(job);
+      return one.success ? [one.data] : [];
+    }),
+  };
+}
+
+/**
+ * The card's code fixes, from her code-fix log's fields. The diff, the test and the note reach
+ * the page only while the fix waits for his OK; the detached-HEAD sentence is worded here, as the
+ * page cannot import her wording. The page shows all of it as text.
+ */
+export function codeFixCardView(list: CodeFixList, canRestart: boolean): CodeFixCardView {
+  const off = list.enabled && list.eligible ? undefined : (list.reason ?? CODE_FIXES_OFF);
+  return {
+    ...(off === undefined ? {} : { off }),
+    ...(list.waiting === undefined ? {} : { waiting: list.waiting }),
+    canRestart,
+    jobs: list.jobs.map(({ ready, ...job }) => ({
+      ...job,
+      toolWords: toolPhrase(job.tool),
+      ...(job.state === "ready" && ready !== undefined ? { ready } : {}),
+      ...(job.applied?.detachedHead === true
+        ? { detachedNote: detachedNote(job.applied.branch) }
+        : {}),
+      ...(job.applied?.detachedHead === true && job.undone !== undefined
+        ? { detachedUndoneNote: detachedUndoneNote() }
+        : {}),
+    })),
+  };
+}
+
+/** Her code fixes for a snapshot, within the repair log's wait; none without an answer in time. */
+async function readCodeFixCard(
+  call: CodeFixCall | undefined,
+  canRestart: boolean,
+  waitMs = REPAIR_LOG_WAIT_MS,
+): Promise<CodeFixCardView | undefined> {
+  if (!call) return undefined;
+  try {
+    const raw = await withinWait(call("repair.codeFix.list", {}), waitMs);
+    const list = raw === LATE ? null : readCodeFixList(raw);
+    return list === null ? undefined : codeFixCardView(list, canRestart);
+  } catch {
+    // Her code-fix log could not be read (her daemon logs why), or her daemon has none.
+    return undefined;
+  }
+}
+
+/** A refusal her daemon returned, as its sentence; an answer of no known kind says so. */
+function refusalOf(raw: unknown): { ok: boolean; message: string } {
+  const refused = refusedAnswer.safeParse(raw);
+  return { ok: false, message: refused.success ? refused.data.reason : CODE_FIX_ODD_ANSWER };
+}
+
+/** A refusal her daemon threw: its fixed sentence, shown on the card as text. */
+function thrownSentence(error: unknown): string {
+  const said = error instanceof Error ? error.message.trim() : "";
+  return said === "" ? CODE_FIX_NOT_SENT : said;
 }
 
 export interface MissionControlSnapshotDeps {
@@ -470,6 +635,12 @@ export interface MissionControlDeps extends MissionControlSnapshotDeps {
   retryBrainRepair?(): Promise<unknown>;
   /** The clock the Retry's deadline runs on (tests pin it). */
   repairClock?: RepairClock;
+  /** Part 3: her daemon's `repair.codeFix.*` RPCs, for the Repair log card's code fixes. */
+  codeFixCall?: CodeFixCall;
+  /** True while her daemon runs inside this app, not as a separate one: Restart now shows then. */
+  daemonEmbedded?(): boolean;
+  /** Quits the app cleanly, through its shutdown, and starts it again (Restart now, R56). */
+  relaunchApp?(): void;
   runTask?: WorkspaceWorkflowRuntimeRef["runTask"];
   /** External sender-authorization guard provided by the single Workbench window controller. */
   isAuthorizedSender?(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
@@ -830,8 +1001,17 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       snapshot: MissionControlM4Snapshot | Promise<MissionControlM4Snapshot>,
     ): MissionControlM4Snapshot | Promise<MissionControlM4Snapshot> =>
       deps.repairList
-        ? Promise.all([snapshot, readRepairLog(deps.repairList)]).then(([built, repairs]) =>
-            repairs ? { ...built, repairs } : built,
+        ? Promise.all([
+            snapshot,
+            readRepairLog(deps.repairList),
+            readCodeFixCard(
+              deps.codeFixCall,
+              deps.daemonEmbedded?.() === true && deps.relaunchApp !== undefined,
+            ),
+          ]).then(([built, repairs, codeFixes]) =>
+            repairs
+              ? { ...built, repairs: codeFixes ? { ...repairs, codeFixes } : repairs }
+              : built,
           )
         : snapshot;
 
@@ -1173,6 +1353,87 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           return { ok: false, message: BRAIN_RETRY_FAILED };
         }
       },
+    );
+
+    // Part 3: the Repair log card's code-fix buttons. From his Workbench window only, checked
+    // before any call to her daemon; each call states the PC's channel. A refusal her daemon
+    // returns or throws comes back as its sentence, for the card's status line.
+    const codeFix = async (
+      event: Electron.IpcMainInvokeEvent,
+      act: (call: CodeFixCall) => Promise<{ ok: boolean; message: string }>,
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
+      const call = deps.codeFixCall;
+      if (!call) return { ok: false, message: NO_CODE_FIXES };
+      try {
+        return await act(call);
+      } catch (error) {
+        return { ok: false, message: thrownSentence(error) };
+      }
+    };
+    const jobOf = (input: unknown): string | null => {
+      const read = jobInput.safeParse(input);
+      return read.success ? read.data.jobId : null;
+    };
+
+    ipcMain.handle("mc:code-fix-apply", (event, input: unknown) =>
+      codeFix(event, async (call) => {
+        const read = applyInput.safeParse(input);
+        if (!read.success) return { ok: false, message: NOT_A_CODE_FIX };
+        // The digest of the fix his card drew (D3): never looked up again here.
+        const { jobId, digest } = read.data;
+        const answer = await call("repair.codeFix.apply", { jobId, digest, channel: PC_CHANNEL });
+        return appliedAnswer.safeParse(answer).success
+          ? { ok: true, message: CODE_FIX_APPLIED }
+          : refusalOf(answer);
+      }),
+    );
+    ipcMain.handle("mc:code-fix-undo", (event, input: unknown) =>
+      codeFix(event, async (call) => {
+        const jobId = jobOf(input);
+        if (jobId === null) return { ok: false, message: NOT_A_CODE_FIX };
+        const answer = await call("repair.codeFix.undo", { jobId, channel: PC_CHANNEL });
+        return undoneAnswer.safeParse(answer).success
+          ? { ok: true, message: CODE_FIX_UNDONE }
+          : refusalOf(answer);
+      }),
+    );
+    for (const [channel, method, done] of [
+      ["mc:code-fix-discard", "repair.codeFix.discard", CODE_FIX_DISCARDED],
+      ["mc:code-fix-stop", "repair.codeFix.stop", CODE_FIX_STOPPED],
+      ["mc:code-fix-try-again", "repair.codeFix.tryAgain", CODE_FIX_TRYING_AGAIN],
+    ] as const) {
+      ipcMain.handle(channel, (event, input: unknown) =>
+        codeFix(event, async (call) => {
+          const jobId = jobOf(input);
+          if (jobId === null) return { ok: false, message: NOT_A_CODE_FIX };
+          // Her daemon says whether anything changed; a job in no state for it changes nothing (T12-292).
+          const said = doneAnswer.safeParse(await call(method, { jobId, channel: PC_CHANNEL }));
+          if (!said.success) return { ok: false, message: CODE_FIX_ODD_ANSWER };
+          // A Discard that found her fix already in his folder recorded it applied (close round).
+          if (said.data.applied === true) return { ok: false, message: CODE_FIX_ALREADY_IN_FOLDER };
+          return said.data.ok
+            ? { ok: true, message: done }
+            : { ok: false, message: CODE_FIX_NOTHING_CHANGED };
+        }),
+      );
+    }
+    ipcMain.handle("mc:code-fix-restart", (event) =>
+      codeFix(event, async (call) => {
+        const relaunch = deps.relaunchApp;
+        if (deps.daemonEmbedded?.() !== true || !relaunch) {
+          return { ok: false, message: RESTART_NOT_HERE };
+        }
+        return buildThenRelaunch({
+          build: async () => {
+            const built = builtAnswer.safeParse(
+              await call("repair.codeFix.build", { channel: PC_CHANNEL }),
+            );
+            return built.success ? built.data : { ok: false, output: "" };
+          },
+          relaunch,
+        });
+      }),
     );
 
     ipcMain.handle(

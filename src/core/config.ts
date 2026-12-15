@@ -490,6 +490,11 @@ export const ConfigSchema = z.object({
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
   /**
+   * "Full frame rate on any refresh rate" (G28): average frame pacing for the stage, so a 144 or
+   * 165 Hz display gets the full rate instead of 48 or 55. Off by default; low power wins.
+   */
+  stageFullFrameRate: z.boolean().default(false),
+  /**
    * Opt-in local webcam presence & gentle head-parallax tracking on the real stage.
    * Strictly off by default; frames stay in volatile renderer RAM only (zero disk writes, zero network egress).
    */

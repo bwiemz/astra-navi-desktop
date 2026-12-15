@@ -21,9 +21,9 @@ import {
 } from "../src/core/permissions.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
 import {
-  createBuildWatchHandlers,
-  type BuildWatchHandlers,
-} from "../src/daemon/handlers/buildWatchHandlers.ts";
+  createWatchSupervisorHandlers,
+  type WatchSupervisorHandlers,
+} from "../src/daemon/handlers/watchSupervisorHandlers.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -77,7 +77,7 @@ interface Rig {
   ubtDir: string;
   dataDir: string;
   ideFolders: string[];
-  handlers: BuildWatchHandlers;
+  handlers: WatchSupervisorHandlers;
   inbox: MissionInboxStore;
   policy: PolicyContext;
   asked: { title: string; detail: string }[];
@@ -105,7 +105,7 @@ async function rig(options: { ubtApproved?: boolean; withPreview?: boolean } = {
   const inbox = new MissionInboxStore({ file: join(dataDir, "mission-inbox.json") });
   await inbox.load();
   const ideFolders: string[] = [];
-  const handlers = createBuildWatchHandlers({
+  const handlers = createWatchSupervisorHandlers({
     dataPath: dataDir,
     getEncryptedStore: () => null,
     getInitiative: () => null,
@@ -185,7 +185,9 @@ async function rig(options: { ubtApproved?: boolean; withPreview?: boolean } = {
   };
 }
 
-function activeWatches(r: Rig): ReturnType<ReturnType<BuildWatchHandlers["services"]>["list"]> {
+function activeWatches(
+  r: Rig,
+): ReturnType<ReturnType<WatchSupervisorHandlers["services"]>["list"]> {
   return r.handlers
     .services()
     .list()

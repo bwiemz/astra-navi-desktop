@@ -52,9 +52,7 @@ function errorMessage(error: unknown): string {
 }
 
 function isProgrammingError(error: unknown): boolean {
-  return (
-    error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
-  );
+  return errorNameOf(error) !== null;
 }
 
 export function classifyError(error: unknown): ErrorClass {
@@ -158,36 +156,85 @@ export function isPackagedRoot(root: string): boolean {
   return /(?:^|\/)app\.asar(?:\/|$)/i.test(root.replaceAll("\\", "/"));
 }
 
+/** The errors that mean a bug in her own code; the code-fix journal's schema is built from this list. */
+export const ERROR_NAMES = ["TypeError", "ReferenceError", "RangeError"] as const;
+export type ErrorName = (typeof ERROR_NAMES)[number];
+
+/** One stack frame: an absolute path with 1-based line and column. */
+export type RawFrame = { path: string; line: number; column: number };
+
+/** How many of her caller frames a fault keeps beside its top frame. */
+const MAX_CALLER_FRAMES = 5;
+
+function errorNameOf(error: unknown): ErrorName | null {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof ReferenceError) return "ReferenceError";
+  if (error instanceof RangeError) return "RangeError";
+  return null;
+}
+
+function parseFrame(raw: string): RawFrame | null {
+  const match = /^\s*at\s+(?:.*?\()?(.+?):(\d+):(\d+)\)?\s*$/.exec(raw.replaceAll("\\", "/"));
+  if (!match) return null;
+  const where = match[1] ?? "";
+  // An ES module's frame is a file URL, escaped: a space in the path is `%20` there.
+  const path = where.startsWith("file://") ? unescapeUrlPath(where.slice(7)) : where;
+  return {
+    path: path.replace(/^\/(?=[A-Za-z]:)/, ""),
+    line: Number(match[2]),
+    column: Number(match[3]),
+  };
+}
+
+/**
+ * The top stack frame, with its column, and up to five further frames, all under `srcRoot`, for
+ * a TypeError, ReferenceError or RangeError, with the error's name. Only the top frame counts
+ * for whose fault it is: if it is not under `srcRoot`, null. Never in a packaged build (Minor 8):
+ * there her code and the dependencies bundled with it share one folder, so a frame cannot be
+ * told to be hers, and a false "bug in my own code" would be spoken.
+ */
+export function ownCodeFrames(
+  error: unknown,
+  srcRoot: string,
+  packaged = isPackagedRoot(srcRoot),
+): { errorName: ErrorName; top: RawFrame; callers: RawFrame[] } | null {
+  const errorName = errorNameOf(error);
+  if (packaged || errorName === null || isFetchFailure(error)) return null;
+  const stack = (error as Error).stack;
+  if (typeof stack !== "string") return null;
+  let root = srcRoot.replaceAll("\\", "/");
+  while (root.endsWith("/")) root = root.slice(0, -1);
+  const prefix = `${root}/`;
+  const frames = stack
+    .split("\n")
+    .slice(1)
+    .map(parseFrame)
+    .filter((f): f is RawFrame => f !== null);
+  const [top, ...rest] = frames;
+  if (top === undefined || !top.path.startsWith(prefix)) return null;
+  const callers = rest.filter((f) => f.path.startsWith(prefix)).slice(0, MAX_CALLER_FRAMES);
+  return { errorName, top, callers };
+}
+
 /**
  * `src/...:line` of the top stack frame when it lies under `srcRoot`, for a TypeError,
- * ReferenceError or RangeError. Never in a packaged build (Minor 8): there her code and the
- * dependencies bundled with it share one folder, so a frame cannot be told to be hers, and a
- * false "bug in my own code" would be spoken.
+ * ReferenceError or RangeError (see `ownCodeFrames`).
  */
 export function ownCodeFrame(
   error: unknown,
   srcRoot: string,
   packaged = isPackagedRoot(srcRoot),
 ): string | null {
-  if (packaged || !isProgrammingError(error) || isFetchFailure(error)) return null;
-  const stack = (error as Error).stack;
-  if (typeof stack !== "string") return null;
+  const found = ownCodeFrames(error, srcRoot, packaged);
+  return found === null ? null : ownCodeFrameLabel(found.top, srcRoot);
+}
+
+/** `rootName/rel:line` for a frame under `srcRoot`, as `ownCodeFrame` gives it. */
+export function ownCodeFrameLabel(frame: RawFrame, srcRoot: string): string {
   let root = srcRoot.replaceAll("\\", "/");
   while (root.endsWith("/")) root = root.slice(0, -1);
   const rootName = root.slice(root.lastIndexOf("/") + 1);
-  for (const raw of stack.split("\n").slice(1)) {
-    const match = /^\s*at\s+(?:.*?\()?(.+?):(\d+):\d+\)?\s*$/.exec(raw.replaceAll("\\", "/"));
-    if (!match) continue;
-    // Only the top frame counts: if it is not ours, the fault is not ours.
-    const where = match[1] ?? "";
-    // An ES module's frame is a file URL, escaped: a space in the path is `%20` there.
-    const path = where.startsWith("file://") ? unescapeUrlPath(where.slice(7)) : where;
-    const full = path.replace(/^\/(?=[A-Za-z]:)/, "");
-    const prefix = `${root}/`;
-    if (!full.startsWith(prefix)) return null;
-    return `${rootName}/${full.slice(prefix.length)}:${match[2]}`;
-  }
-  return null;
+  return `${rootName}/${frame.path.slice(root.length + 1)}:${frame.line}`;
 }
 
 /**

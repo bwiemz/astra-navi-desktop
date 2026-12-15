@@ -181,6 +181,14 @@ export function productionEntrypoints(): string[] {
   for (const cmd of Object.values(pkg.scripts ?? {})) {
     for (const m of cmd.matchAll(/scripts\/[\w.-]+\.(?:ts|mjs|js)/g)) entries.add(m[0]);
   }
+  // Child processes she spawns by path and runs from source, never bundled: each names its entry in
+  // one exported constant that its host spawns, so this follows that constant and cannot rot.
+  const hostSource = readFileSync(
+    join(REPO_ROOT, "src/core/selfRepair/codeFix/brainHost.ts"),
+    "utf8",
+  );
+  const childEntry = /export const BRAIN_CHILD_ENTRY\s*=\s*"([^"]+)"/.exec(hostSource)?.[1];
+  if (childEntry) entries.add(childEntry);
   return [...entries].filter((e) => existsSync(join(REPO_ROOT, e))).sort();
 }
 

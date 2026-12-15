@@ -722,3 +722,85 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
     expect(arbiter.queuedCount).toBe(0);
   });
 });
+
+describe("a keyed alert told with the digest is written down as told, and one let go is not (R51)", () => {
+  type Signals = {
+    gameActive: boolean;
+    voiceActive: boolean;
+    screenLocked: boolean;
+    idleSeconds: number;
+    phoneOnLan: boolean;
+  };
+  const atDesk = (): Signals => ({
+    gameActive: false,
+    voiceActive: false,
+    screenLocked: false,
+    idleSeconds: 0,
+    phoneOnLan: false,
+  });
+
+  function setup(asyncSignals: boolean, maxDigest?: number) {
+    let signals: Signals = { ...atDesk(), screenLocked: true };
+    const delivered: string[] = [];
+    const told: string[] = [];
+    const arbiter = new AttentionArbiter({
+      interruptionBudget: 5,
+      focusFlushDelayMs: 10,
+      ...(maxDigest === undefined ? {} : { maxDigest }),
+    });
+    const initiative = new Initiative({
+      deliver: (text) => delivered.push(text),
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+      attentionArbiter: arbiter,
+      attentionSignals: asyncSignals ? async () => signals : () => signals,
+      onRaised: (key) => told.push(key),
+    });
+    const alert = (key: string, text: string) =>
+      initiative.raise({ kind: "alert", urgency: "digestible", requested: false, text, key });
+    /** He unlocks the screen: back at the desk, which tells what waited. */
+    const comeBack = async (): Promise<void> => {
+      signals = atDesk();
+      expect(arbiter.observeSignals(signals).autoFlushScheduled).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+    };
+    return { arbiter, initiative, delivered, told, alert, comeBack };
+  }
+
+  for (const asyncSignals of [false, true]) {
+    it(`writes a digested keyed alert down only once the digest is told (${asyncSignals ? "async" : "sync"} signals)`, async () => {
+      const { arbiter, delivered, told, alert, comeBack } = setup(asyncSignals);
+      expect(alert("code-fix:a:1:ready", "I fixed a bug.")).toBe(true);
+      expect(alert("repair:tool:web_search", "Web search stopped.")).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(arbiter.queuedCount).toBe(2);
+      expect(delivered).toEqual([]);
+      expect(told).toEqual([]);
+
+      await comeBack();
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toContain("While you were away:");
+      expect(delivered[0]).toContain("I fixed a bug.");
+      expect(delivered[0]).toContain("Web search stopped.");
+      expect(told).toEqual(["code-fix:a:1:ready", "repair:tool:web_search"]);
+    });
+  }
+
+  it("never writes down a keyed alert the full digest let go, and lets it be raised again", async () => {
+    const { arbiter, initiative, delivered, told, alert, comeBack } = setup(false, 1);
+    expect(alert("old", "The older alert.")).toBe(true);
+    expect(alert("new", "The newer alert.")).toBe(true);
+    expect(arbiter.queuedDigest().map((item) => item.text)).toEqual(["The newer alert."]);
+
+    await comeBack();
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain("The newer alert.");
+    expect(delivered[0]).not.toContain("The older alert.");
+    expect(told).toEqual(["new"]);
+    // It was never told, so it is not a repeat; the one told is.
+    expect(alert("old", "The older alert.")).toBe(true);
+    expect(initiative.raise({ kind: "alert", requested: false, text: "x", key: "new" })).toBe(
+      false,
+    );
+  });
+});

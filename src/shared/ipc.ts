@@ -600,6 +600,8 @@ export interface AppState {
   windowMode: "floating" | "solid-docked";
   /** Battery-conscious 3D stage mode (reduced FPS and scaled pixel density). */
   lowPowerStage: boolean;
+  /** Average frame pacing for the stage (G28); off means strict, the default. */
+  stageFullFrameRate: boolean;
   /** Opt-in local webcam presence & head-parallax tracking (off by default, RAM-only). */
   webcamPresence: boolean;
   /** Opt-in Hologram Mode: off-axis 3D projection camera + eye contact / active-window glancing (off by default). */
@@ -984,6 +986,165 @@ export interface AichanBridge {
   ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
   /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
   onIdeClientsChanged(listener: () => void): () => void;
+}
+
+export type ProjectWatchTargetStatus =
+  | "unknown"
+  | "queued"
+  | "building"
+  | "failed"
+  | "succeeded"
+  | "cancelled";
+
+export interface ProjectWatchBuildErrorView {
+  file: string;
+  line: number;
+  column?: number;
+  code?: string;
+  message: string;
+}
+
+export interface ProjectWatchTargetView {
+  status: ProjectWatchTargetStatus;
+  buildRevision: number;
+  logTimestampMs: number;
+  firstError: ProjectWatchBuildErrorView | null;
+  alertId: string | null;
+  alertRetired: boolean;
+  outcome: string;
+  updatedAtMs: number;
+  retiredAtMs?: number | null;
+  heldDuringGame?: boolean;
+}
+
+export interface ProjectWatchEntryView {
+  projectId: string;
+  displayName: string;
+  canonicalPath: string;
+  branch: string;
+  commitSha: string;
+  selectedTarget: string | null;
+  targets: Record<string, ProjectWatchTargetView>;
+  quietDuringGame: boolean;
+  userNotes: string;
+  updatedAtMs: number;
+}
+
+export interface ProjectWatchListSnapshotView {
+  projects: ProjectWatchEntryView[];
+  selectedProjectId: string | null;
+  gameModeActive: boolean;
+  stats: {
+    totalProjects: number;
+    unresolvedFailures: number;
+    heldDuringGame: number;
+    retiredAlertsTotal: number;
+    duplicateRetirementsSuppressed: number;
+  };
+}
+
+export interface ProjectWatchSelectRequest {
+  projectId?: string;
+  canonicalPath?: string;
+  displayName?: string;
+  branch?: string;
+  commitSha?: string;
+  selectedTarget?: string | null;
+  quietDuringGame?: boolean;
+  userNotes?: string;
+}
+
+export interface ProjectWatchUpdateMemoryRequest {
+  projectId: string;
+  displayName?: string;
+  branch?: string;
+  commitSha?: string;
+  selectedTarget?: string | null;
+  quietDuringGame?: boolean;
+  userNotes?: string;
+  targetName?: string;
+  targetPatch?: {
+    outcome?: string;
+    status?: ProjectWatchTargetStatus;
+    clearError?: boolean;
+  };
+}
+
+export interface ProjectWatchRetireAlertRequest {
+  projectId?: string;
+  canonicalPath?: string;
+  targetName?: string;
+  alertId?: string;
+  buildRevision?: number;
+  logTimestampMs?: number;
+  outcome?: string;
+}
+
+export interface ProjectWatchGameSummaryView {
+  gameModeActive: boolean;
+  selectedProjectId: string | null;
+  generatedAtMs: number;
+  unresolvedCount: number;
+  unresolvedFailures: Array<{
+    projectId: string;
+    displayName: string;
+    canonicalPath: string;
+    branch: string;
+    commitSha: string;
+    targetName: string;
+    buildRevision: number;
+    logTimestampMs: number;
+    firstError: ProjectWatchBuildErrorView | null;
+    fileLine: string | null;
+    alertId: string | null;
+    outcome: string;
+    heldDuringGame: boolean;
+    updatedAtMs: number;
+  }>;
+  suppressedSucceededTargets: Array<{
+    projectId: string;
+    displayName: string;
+    targetName: string;
+    buildRevision: number;
+  }>;
+  summaryText: string;
+}
+
+export interface ProjectWatchBridge {
+  list(): Promise<ProjectWatchListSnapshotView>;
+  select(input: ProjectWatchSelectRequest): Promise<{
+    ok: boolean;
+    project: ProjectWatchEntryView | null;
+    selectedProjectId: string | null;
+    reason?: string;
+  }>;
+  updateMemory(input: ProjectWatchUpdateMemoryRequest): Promise<{
+    ok: boolean;
+    project: ProjectWatchEntryView | null;
+    reason?: string;
+  }>;
+  retireAlert(input: ProjectWatchRetireAlertRequest): Promise<{
+    ok: boolean;
+    retiredNow: boolean;
+    alreadyRetired: boolean;
+    duplicateOperations: number;
+    alertId: string | null;
+    projectId: string | null;
+    targetName: string | null;
+    reason?: string;
+  }>;
+  gameSummary(input?: {
+    projectId?: string;
+    gameActive?: boolean;
+    markSurfaced?: boolean;
+  }): Promise<ProjectWatchGameSummaryView>;
+  forget(input: { projectId: string; targetName?: string }): Promise<{
+    ok: boolean;
+    removed: boolean;
+    projectId: string;
+    selectedProjectId: string | null;
+    reason?: string;
+  }>;
 }
 
 export interface MainWindowClickThroughInput {

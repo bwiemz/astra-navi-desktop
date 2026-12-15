@@ -270,6 +270,7 @@ import {
 } from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
+import { createBuildWatchHandlers, type BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
 import {
   createCloudCascadeHandlers,
   type CloudCascadeController,
@@ -277,10 +278,10 @@ import {
 } from "./handlers/cloudCascadeHandlers.ts";
 import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerChoices.ts";
 import {
-  createBuildWatchHandlers,
-  type BuildWatchHandlers,
+  createWatchSupervisorHandlers,
+  type WatchSupervisorHandlers,
   type BuildWatchOverrides,
-} from "./handlers/buildWatchHandlers.ts";
+} from "./handlers/watchSupervisorHandlers.ts";
 import {
   answerFastVoiceFirst,
   createChatHoldHandlers,
@@ -735,10 +736,11 @@ export class AstraDaemon {
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
   private readonly chatHold: ChatHoldController;
-  private readonly buildWatch: BuildWatchHandlers;
+  private readonly watchSupervisor: WatchSupervisorHandlers;
   private readonly voiceAudio: VoiceAudioController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
+  private readonly buildWatch: BuildWatchHandlers;
   private readonly evolutionSdft: EvolutionSdftController;
 
   constructor(options: AstraDaemonOptions = {}) {
@@ -926,7 +928,7 @@ export class AstraDaemon {
       handleFastVoiceUtterance: (text, options) => this.handleFastVoiceUtterance(text, options),
       clearFastFollowUps: () => this.fastFollowUps?.clear(),
     });
-    this.buildWatch = createBuildWatchHandlers({
+    this.watchSupervisor = createWatchSupervisorHandlers({
       dataPath: this.dataPath,
       getEncryptedStore: () => this.encryptedStore,
       getInitiative: () => this.initiative,
@@ -950,7 +952,7 @@ export class AstraDaemon {
       getFastFollowUps: () => this.fastFollowUps,
       getMissionInbox: () => this.missionInbox,
       getGameWatch: () => this.gameWatch,
-      getBuildWatch: () => this.buildWatch.supervisor(),
+      getBuildWatch: () => this.watchSupervisor.supervisor(),
       getStandingOrders: () => this.orders,
       getIpcServer: () => this.ipcServer,
       setHandsOff: (off) => this.setHandsOff(off),
@@ -1001,6 +1003,13 @@ export class AstraDaemon {
           status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
         );
       },
+      onGameTransitionHook: (active) => this.buildWatch.onGameTransition(active),
+    });
+    this.buildWatch = createBuildWatchHandlers({
+      dataPath: this.dataPath, getEncryptedStore: () => this.encryptedStore,
+      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true,
+      getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
+      unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
     });
     this.evolutionSdft = createEvolutionSdftController({
       dataPath: this.dataPath,
@@ -1185,9 +1194,8 @@ export class AstraDaemon {
   getP6AmbientAndAncs(): P6AmbientAndAncsSubsystems | null {
     return this.ambientContinuity.getP6Subsystems();
   }
-  getLongBuildTracker(): AsyncLongBuildTracker {
-    return this.ambientContinuity.getLongBuildTracker();
-  }
+  getLongBuildTracker(): AsyncLongBuildTracker { return this.ambientContinuity.getLongBuildTracker(); }
+  getProjectWatchLedger() { return this.buildWatch.getLedger(); }
   private emitClearedGaze(handsOff: boolean, locked: boolean): void {
     const signal = deriveSharedAttentionGazeSignal(null, { handsOff, locked });
     this.uiBridge.onSharedAttentionGaze?.(signal);
@@ -1210,13 +1218,11 @@ export class AstraDaemon {
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
-      for (const watcher of this.unrealBuildWatchers.values()) watcher.dispose();
-      this.unrealBuildWatchers.clear();
-      this.calmFabric?.buildWatcher.pause();
+      this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
     } else {
-      this.calmFabric?.buildWatcher.resume();
+      this.buildWatch.onHandsOff(false);
     }
   }
   getCalmProactivityFabric(): CalmProactivityFabricHandle | null {
@@ -1493,7 +1499,7 @@ export class AstraDaemon {
     return this.proactiveTuning;
   }
   getBuildWatch(): BuildWatchSupervisor | null {
-    return this.buildWatch.supervisor();
+    return this.watchSupervisor.supervisor();
   }
   getFastVoiceTimers(): FastVoiceTimerManager | null {
     return this.fastVoiceTimers;
@@ -3239,10 +3245,10 @@ export class AstraDaemon {
         this.uiBridge.onVoiceStopSpeaking?.();
         this.voiceAudio.interruptSpeaking();
         this.brain?.interrupt();
-        return this.buildWatch.onInboxStop(task);
+        return this.watchSupervisor.onInboxStop(task);
       },
       onDecisionResolved: (decision, resolution) =>
-        this.buildWatch.onDecisionResolved(decision, resolution),
+        this.watchSupervisor.onDecisionResolved(decision, resolution),
       stopMission: async (missionId, ctx) =>
         (await this.board?.cancel(
           missionId,
@@ -3369,6 +3375,7 @@ export class AstraDaemon {
       });
       if (this.config.value.handsOff) this.calmFabric.buildWatcher.pause();
     }
+    await this.buildWatch.start();
 
     this.fastVoiceTimers = new FastVoiceTimerManager({
       file: voiceTimersFile(this.dataPath),
@@ -3388,7 +3395,7 @@ export class AstraDaemon {
     await this.fastVoiceTimers.start();
     // One memory of her last fast timer action for every route: a phone timer is edited at the PC.
     this.fastFollowUps = new FastFollowUps();
-    await this.buildWatch.start();
+    await this.watchSupervisor.start();
     warmFastVoiceEarcons();
 
     this.reach = new Reach({
@@ -4043,7 +4050,7 @@ export class AstraDaemon {
                   : Promise.resolve({ lines: [], storage: [], freeBytes: null }),
               orders: this.orders ?? undefined,
               games: this.gameWatch ?? undefined,
-              buildWatch: this.buildWatch.services(),
+              buildWatch: this.watchSupervisor.services(),
               agenda: this.options.brainOverrides?.shipAgenda
                 ? this.options.brainOverrides.shipAgenda().agenda
                 : (this.agenda ?? undefined),
@@ -4127,6 +4134,7 @@ export class AstraDaemon {
       });
       this.guidedCoach = new GuidedCoach({
         spatialBinder: this.spatialBinder,
+        bindingRegistry: this.sharedAttention?.getUnifiedBindingRegistry(),
         antiCheatGuard: this.antiCheatGuard,
         exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
         platformAdapter: this.platformAdapter ?? undefined,
@@ -5225,7 +5233,7 @@ export class AstraDaemon {
       },
       ...this.companion.buildRpcHandlers(),
       ...this.chatHold.buildRpcHandlers(),
-      ...this.buildWatch.buildRpcHandlers(),
+      ...this.watchSupervisor.buildRpcHandlers(),
       ...this.cloudCascade.buildRpcHandlers(),
       ...this.agencyMission.buildRpcHandlers(),
       ...this.pluginLifecycle.buildRpcHandlers(),
@@ -5233,6 +5241,7 @@ export class AstraDaemon {
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
+      ...this.buildWatch.buildRpcHandlers(),
     };
   }
 
@@ -5359,12 +5368,9 @@ export class AstraDaemon {
       await this.ipcServer?.stop().catch(() => undefined);
       this.ipcServer = null;
 
-      for (const watcher of this.unrealBuildWatchers.values()) {
-        watcher.dispose();
-      }
-      this.unrealBuildWatchers.clear();
-      await this.ambientContinuity.stop().catch(() => undefined);
       await this.buildWatch.stop().catch(() => undefined);
+      await this.ambientContinuity.stop().catch(() => undefined);
+      await this.watchSupervisor.stop().catch(() => undefined);
       this.evolutionSdft.reset();
       this.disconnectCharacterState?.();
       this.disconnectCharacterState = null;

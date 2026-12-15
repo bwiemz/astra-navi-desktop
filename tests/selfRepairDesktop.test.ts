@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { HelperModelNotDownloadedError } from "../src/core/helperModels.ts";
-import { HOLD_CAP_MS } from "../src/core/interruptionHold.ts";
+import { HOLD_CAP_MS } from "../src/core/talkOverHold.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import { REPAIR_CALL_DEADLINE_MS, RepairCallLate } from "../src/core/selfRepair/deadline.ts";
 import {

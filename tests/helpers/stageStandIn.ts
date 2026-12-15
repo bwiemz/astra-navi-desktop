@@ -158,6 +158,9 @@ export class StandInStage {
   setLowPowerMode(...args: unknown[]): void {
     this.note("setLowPowerMode", ...args);
   }
+  setFullFrameRate(...args: unknown[]): void {
+    this.note("setFullFrameRate", ...args);
+  }
   setMood(...args: unknown[]): void {
     this.note("setMood", ...args);
   }

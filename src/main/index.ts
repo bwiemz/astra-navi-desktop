@@ -175,6 +175,12 @@ import {
   VmcBridge,
   type VmcBridgeIpcRegistration,
 } from "../core/vmcBridge.ts";
+import {
+  createRevisionPinnedPrefetchExecutors,
+  SpeculativeIntentCoordinator,
+} from "../core/speculativeIntent.ts";
+import { computeUnifiedTargetGazeSignal } from "../core/unifiedTargetBinding.ts";
+import { ControlSeparationController } from "../core/controlSeparation.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
   NATIVE_VOICE_IPC_CHANNELS,
@@ -217,6 +223,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
@@ -723,6 +730,7 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
   dy: number;
   confidence: number;
   holdSec?: number;
+  bindingId?: string | null;
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
@@ -752,12 +760,20 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
     typeof rec["holdSec"] === "number" && Number.isFinite(rec["holdSec"])
       ? Math.max(0.35, Math.min(3.0, rec["holdSec"]))
       : undefined;
+  const rawBindingId = rec["bindingId"];
+  const bindingId =
+    typeof rawBindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(rawBindingId)
+      ? rawBindingId
+      : rawBindingId === null
+        ? null
+        : undefined;
   return {
     targetKind: kind,
     dx,
     dy,
     confidence,
     ...(holdSec !== undefined ? { holdSec } : {}),
+    ...(bindingId !== undefined ? { bindingId } : {}),
   };
 }
 
@@ -1315,6 +1331,7 @@ function appState(showNotice: boolean): AppState {
     fixedSize: !canResize && effectiveWindowMode !== "solid-docked",
     windowMode: effectiveWindowMode,
     lowPowerStage: config.value.lowPowerStage || stageYieldLowPower,
+    stageFullFrameRate: config.value.stageFullFrameRate,
     webcamPresence: config.value.webcamPresence,
     hologramMode: config.value.hologramMode,
     hologramShader: config.value.hologramShader,
@@ -1917,6 +1934,8 @@ async function loadAndBindCharacterBundle(bundlePath: string): Promise<{ name: s
 }
 
 const hearing = createHearingTimeline();
+const speculativeIntent = new SpeculativeIntentCoordinator();
+
 const voice = createVoiceController({
   hearing,
   config,
@@ -1974,7 +1993,7 @@ const voice = createVoiceController({
       sendToWindow("stage:shared-attention-gaze", gazeSignal);
     }
   },
-  speculativePrefetchExecutors: {
+  speculativePrefetchExecutors: createRevisionPinnedPrefetchExecutors(speculativeIntent, {
     active_window_context: async () => daemon?.getSharedAttention()?.getState().current ?? null,
     calendar_read: async () => {
       if (!agenda) return [];
@@ -1984,7 +2003,7 @@ const voice = createVoiceController({
     },
     memory_recall: async ({ query }) =>
       daemon?.getEpisodicGraph()?.queryEpisodes({ query, limit: 4 }) ?? [],
-  },
+  }),
   getActiveBrainModelId: () =>
     config.value.inference.managedLlamaServer?.modelId || config.value.brain,
   fastVoiceTimers: () => daemon?.getFastVoiceTimers() ?? null,
@@ -2662,6 +2681,17 @@ const workbench = createWorkbenchController({
       ? attachedClient.call("repair.retry", { target: "brain" })
       : (daemon?.invokeRpc("repair.retry", { target: "brain" }) ??
         Promise.reject(new Error("AstraDaemon is not running."))),
+  codeFixCall: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  // Attached, `daemon` is null: restarting the app would not restart the daemon that runs her.
+  daemonEmbedded: () => daemon !== null,
+  relaunchApp: () =>
+    relaunchCleanly(() => {
+      quitting = true;
+    }),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -2832,9 +2862,61 @@ function toldStopped(): void {
   sendToWindow("chat:dropped", typedTaken);
 }
 
+const controlSeparation = new ControlSeparationController({
+  stopTtsAudio: () => {
+    voice.stopSpeaking();
+  },
+  agentQueue: () => daemon?.getAgentQueue() ?? null,
+  bindingRegistry: () => daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null,
+  speculativeCoordinator: () => speculativeIntent,
+  antiCheatGuard: () => daemon?.getAntiCheatGuard() ?? null,
+  isProtectedGameActive: () =>
+    fullscreenGameActive || Boolean(daemon?.getAntiCheatGuard()?.isVirtualHidLocked()),
+  isHandsOff: () => config.value.handsOff,
+});
+
+function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
+  if (!payload || !payload.active || !payload.targetRect || !payload.targetVerified) {
+    sendToWindow("stage:shared-attention-gaze", null);
+    return;
+  }
+  if (config.value.handsOff || screenLocked || fullscreenGameActive) {
+    sendToWindow("stage:shared-attention-gaze", null);
+    return;
+  }
+  const stageBounds =
+    windowPerchController?.getLiveStageBounds() ??
+    (mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null);
+  if (!stageBounds) return;
+  const registry = daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null;
+  const binding = payload.bindingId ? registry?.get(payload.bindingId) ?? null : registry?.getActive() ?? null;
+  const safePayloadBindingId =
+    typeof payload.bindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(payload.bindingId)
+      ? payload.bindingId
+      : null;
+  const gazeSignal = computeUnifiedTargetGazeSignal({
+    binding,
+    targetRect: payload.targetRect,
+    stageRect: stageBounds,
+    handsOff: config.value.handsOff,
+    ...(binding === null && /\b(?:error|fail)/i.test(payload.label) ? { buildFailing: true } : {}),
+  });
+  sendToWindow(
+    "stage:shared-attention-gaze",
+    gazeSignal.targetKind === "none"
+      ? null
+      : {
+          ...gazeSignal,
+          bindingId: gazeSignal.bindingId ?? safePayloadBindingId,
+        },
+  );
+}
+
 function interruptBrain(): void {
   brain?.interrupt();
   toldStopped();
+  speculativeIntent.abortActive("interrupt_brain");
+  void controlSeparation.silenceVoice("interrupt_brain").catch(() => undefined);
   if (!brain && attachedClient) {
     void attachedClient.interruptChat().catch(() => undefined);
   }
@@ -2965,8 +3047,9 @@ function ensureCoachOverlay(): GuidedCoachOverlayWindow {
 }
 
 async function setHandsOff(off: boolean): Promise<void> {
-  // Synchronous <1ms grant, Station/AudioPlane & WASM workflow kill-switch before async I/O.
+  // Synchronous <1ms kill-switches before async I/O.
   grantKillSwitch.onHandsOff(off);
+  controlSeparation.onHandsOff(off);
   const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
   settings.notifyHandsOff(off);
   daemon?.killSyncHandsOff(off);
@@ -3219,7 +3302,8 @@ async function main(): Promise<void> {
       ]).finally(() => app.exit(0));
       return;
     }
-    void shutDown().finally(() => app.quit());
+    // Bounded, so a shutdown that hangs still lets the quit (and Restart now's relaunch) go on.
+    void boundedShutdown(shutDown).finally(() => app.quit());
   });
 
   app.on("web-contents-created", (_event, contents) => {
@@ -3449,6 +3533,7 @@ async function main(): Promise<void> {
           } else {
             void coachOverlayWindow?.showStep(null).catch(() => undefined);
           }
+          emitCoachUnifiedTargetGaze(payload);
           sendToWindow(
             "coach:step",
             payload && payload.active
@@ -3644,6 +3729,7 @@ async function main(): Promise<void> {
         } else {
           void coachOverlayWindow?.showStep(null).catch(() => undefined);
         }
+        emitCoachUnifiedTargetGaze(payload);
         sendToWindow(
           "coach:step",
           payload && payload.active
