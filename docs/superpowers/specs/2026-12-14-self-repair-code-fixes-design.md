@@ -9,6 +9,9 @@ nothing is built before he approves it. Author: session f7dfc8.
 `docs/superpowers/plans/2026-12-14-self-repair-code-fixes.md` at 8fa0dc8f, with its seven planning calls. On the one
 question in it, he chose the same switch as part 2 (D12, §7).
 
+The seven planning calls are folded into §5.7, §5.8, §6.1 and §7, each marked "(decided while planning, approved with
+the plan)". What changed while building is in §10, and the known limits are in §11.
+
 A fresh builder check read the design against the code on 2026-12-14. Its corrections are folded in (§4, §5.1, §5.2,
 §5.5-§5.8). None of its questions needed Brandon; each answer is marked "my call" where it appears.
 
@@ -106,8 +109,7 @@ Shown to him on 2026-12-14. He chose A (D8).
   - git runs with hooks and fsmonitor off;
   - a single-use, diff-bound, HMAC-signed `pcOnly` token, refused when he is away, remote, hands-off or tainted.
 
-  Three things in it don't fit part 3, so part 3 has its own apply step (§5.8). It still uses the manager's git
-  safety settings and its token:
+  Three things in it don't fit part 3, so part 3 has its own apply step (§5.8):
   - worktrees, used tokens and the signing key live only as long as the process (`missionWorktree.ts:338-351`). A
     worktree is deleted when the daemon stops;
   - its merge commits as "Astra Mission", flattens the message to one line of at most 200 characters, and runs
@@ -115,6 +117,9 @@ Shown to him on 2026-12-14. He chose A (D8).
   - its `dirty_base_repo` check refuses if `git status --porcelain` prints anything, untracked files included
     (`missionWorktree.ts:885-895`). His shared checkout always has untracked `.claude/` and `.vscode/`, so it
     would always refuse.
+
+  It still uses the manager's git safety settings. (It was to use its token too; the plan replaced that with its own
+  check, §5.8, step 1.)
 
 - **The sandbox.** `buildWorkspaceSandboxArgs` (`isolatedWorkspace.ts`) is bubblewrap with no network, its own
   namespaces, system folders read-only, chosen mounts, and a clean environment.
@@ -310,15 +315,19 @@ has finished. Dreaming never starts while a code-fix job is working.
   verified, or his own files.
 - **The fit test:** free VRAM, with her running brain still loaded, minus a 10% margin. Her running brain stays loaded
   so a phone turn can still be answered at once.
-- If none fits beside her, her running brain does the work. This is my call; the alternative is not working at all.
-  A 4B rarely writes a good fix. The try limit still bounds it, and the report says which brain worked on it.
+- **If none fits beside her** (decided while planning, approved with the plan):
+  - when she runs on the managed llama-server, that server writes the fix, through its JSON-schema support. The report
+    says which brain worked on it, and the try limit still bounds it;
+  - when she runs in process, the job waits for a later window, and the Repair log says why.
+
+  On his 32 GB card a 27B fits beside a 9B, so waiting should be rare.
+
 - **How it's loaded: in its own child process** (my call). Her daemon runs inside the Electron main process, where a
   CUDA abort would take down the whole app.
-  - It runs as a second llama-server on loopback when the managed llama-server binary is set up.
-  - Otherwise it runs as a small Node child process with node-llama-cpp, asking for JSON by grammar.
+  - **It runs only as a small Node child process with node-llama-cpp,** asking for JSON by grammar (decided while
+    planning, approved with the plan). The second-llama-server route isn't built: the managed server is off by
+    default, and there's no `llama-server` on PATH on his PC.
   - It is started at the start of a window, stopped when the window ends, and never started while a game runs.
-- **When her running brain does the work** (nothing bigger fits), it is asked through its own path: the server's
-  JSON schema support, or the grammar when she runs in process.
 
 ### 5.8 His OK and applying the fix (D3, D7)
 
@@ -330,15 +339,26 @@ has finished. Dreaming never starts while a code-fix job is working.
 - the note written for the branch, and which brain wrote the fix;
 - three buttons: **Apply**, **Not now**, and **Discard**.
 
-The buttons work only at the PC. Apply mints the `pcOnly` token for exactly that diff.
+The buttons work only at the PC. Apply carries the SHA-256 of exactly the diff the card showed (step 1).
 
 **She tells him at once when he's back** (the 2026-12-12 rule), once per fix. For example: "While you were away I
 fixed a bug in my own code. It's in the Repair log, waiting for your OK."
 
 **Apply** is part 3's own step (§4 says why it isn't `mergeWorktreeIntoBase`). It runs in one go, on his click:
 
-1. **The token.** The click mints a `pcOnly` token for exactly the stored diff, and the same call spends it. A token
-   never has to outlive the process.
+1. **At the PC, for this diff, once** (decided while planning, approved with the plan). Apply has its own check
+   instead of the mission manager's `pcOnly` token: that token can only be spent inside the manager's own merge, and
+   nothing in the app calls it. The check refuses under exactly the token's conditions:
+   - the request didn't come from her window on this PC (`pc_local_console`);
+   - he's away, the PC is locked, or hands-off is on;
+   - any taint flag is set (from `getEffectiveSafetyState()`).
+
+   The click carries the SHA-256 of the exact diff the card showed. If the stored diff differs, nothing is applied.
+   Single use comes from the job itself: its `ready` → `applied` step can only happen once. A token minted and spent
+   in the same call would add nothing to that. (The plan called that step write-ahead. As built, one Apply per job
+   runs at a time, and `applied` is written once the fast-forward is done; a crash in between is caught up at the
+   next Apply, see R45 in §10.)
+
 2. **Check the base.** The base is stamped at daemon start as two things: the `HEAD` commit, and the branch it is on,
    or "detached". If either has changed, nothing is applied:
    - the stored edits are re-made on the new `HEAD`, and the checks re-run in the next away window;
@@ -412,7 +432,8 @@ test, and can't rename or move one. A fence can't be dodged by moving code.
 ### 6.1 The fence list
 
 **It is one exported constant** in `src/core/selfRepair/codeFix/fences.ts` (coordinator's condition 2). Every check
-reads it, and no prompt carries it. It holds three kinds of entry.
+reads it, and no prompt carries it. It holds four kinds of entry (the fourth was decided while planning, approved
+with the plan).
 
 **1. Paths and globs.** Any edit to a matching file is refused.
 
@@ -452,6 +473,12 @@ be byte-identical, or the edit is refused. This covers:
 **3. Content markers.** An edit is refused to any file whose text contains `setReferenceClip`, before or after the
 patch. That bars anything that defines or calls it, wherever it lives.
 
+**4. Guarded words** (decided while planning, approved with the plan). Some gates are spread over many files:
+hands-off, taint, own words, `pcOnly`, the owner checks. Rather than list every function, an edit is refused if any
+line it removes or adds contains one of a fixed list of identifiers (`FENCES.guardedWords`, for example `handsOff`,
+`isScreenLocked`, `tainted`, `requestOwnWords`, `pcOnly` and `isAuthorizedSender`). It's stricter than the three kinds
+above, never looser.
+
 **The plan pins every entry** by reading the code, including the ones named here by role ("the avatar and voice pack
 audits", "the hands-off gates", the keyring and store files).
 
@@ -480,14 +507,29 @@ The list names what she may not touch, so everything else in `src/` is open. Tha
 
 ## 7. Constraints
 
-- **Features go to `next`.** `src/daemon/runtime.ts` is at 5,452 of its 5,500-line cap, so part 3 adds no net lines
-  there. The code-fix work lives in `src/core/selfRepair/codeFix/` and is wired through `selfRepairSubsystem.ts`.
+- **Features go to `next`.** `src/daemon/runtime.ts` is at 5,455 of its 5,500-line cap (after sync 19), so part 3 adds
+  no net lines there. The code-fix work lives in `src/core/selfRepair/codeFix/` and is wired through
+  `selfRepairSubsystem.ts` and `src/daemon/selfRepairCodeFix.ts`.
 - **Local only:** no network in the sandbox, no hosted AI, no telemetry.
 - **D12 (2026-12-14, his answer on the plan): code fixes follow part 2's switch** (`selfRepair.enabled`, on by
   default). There is no separate setting. (An earlier draft said "off by default and opt-in, like part 2"; part 2 is on
   by default, so the sentence was wrong.) Code fixes also need a git checkout and Linux.
 - **Tests:** everything that runs a sandbox or a brain has a fake for the unit suite. The real path gets a live run on
   the small brain, in a throwaway data folder, before the PR.
+
+**Decisions made while planning** (each one decided while planning, approved with the plan). Three are folded in
+above: Apply's own PC check (§5.8, step 1), the node-llama-cpp child as the only fix-brain route (§5.7), and the
+guarded words (§6.1). The other four change sections outside this list, and are recorded here:
+
+- **Source maps are written `hidden`:** separate `.map` files, and no `sourceMappingURL` comment in the bundle. They're
+  left out of packaged builds. Nothing reads them while she runs (§5.2).
+- **Each try's working copy is a detached worktree** under her scratch folder, from part 3's own small git layer, not
+  from `MissionWorktreeManager` as §5.4 says (§8 left this to the builder). With the mission manager, each try would
+  create an `astra/mission-*` branch in his repository; with this layer, his repository gains a branch only at Apply.
+- **Dreaming doesn't start while a code fix is working** (§5.6). A two-line check in the dreaming runner reads a small
+  shared "code fix busy" flag, so `runtime.ts` gains no lines.
+- **Faults also record the error's name** (TypeError, ReferenceError or RangeError). Part 2's class ("programming") is
+  too coarse for "the test fails with the recorded error" (§5.2, §5.4).
 
 ## 8. Left to the builder
 
@@ -526,3 +568,29 @@ The list names what she may not touch, so everything else in `src/` is open. Tha
   brain (§5.7)?
 - **Changes to part 2's hint** (§5.2: a column, caller frames, translation at record time, a base commit stamped at
   start). These are mine, but they sit in `agentTools.ts`'s fault path, which 3a98d3 reads closely.
+
+## 10. Changes made while building
+
+Rulings made during the build that change what this spec says, one line each:
+
+- **R24:** the sandbox's `/work` is read-only, apart from `.codefix`, `.local` and `.config` (§5.5 said read-write).
+- **R33 and Task 10's fix:** before his checkout is touched, a fix is judged by its digest, the paths it touches, and
+  what git actually staged in a temp worktree.
+- **R45:** a leftover `astra/fix-<id>` branch of hers from a crash is cleared, or caught up when his checkout already
+  holds it. Anything else at that name is refused.
+- **R48:** a report counts as told only once he has heard it, with one key per outcome.
+- **R49:** her part 2 aside says she'll try to fix the bug while he's away, when code fixes will take it.
+- **R51:** Initiative keeps an alert's keys through the attention digest. This also covers part 2's alerts.
+- **R40:** Apply, Undo and the build count as from the PC only when the caller is local, not a phone, station or other
+  remote principal.
+- **The dreaming guard:** dreaming skips a tick while she is fixing her code. It is in
+  `src/daemon/handlers/syncConnectorsHandlers.ts`.
+
+## 11. Known limits
+
+- **The fences are a deny-list, not a proof.** The backstop is the full checks plus his one OK on the diff he is shown.
+- **A reflective write gets past any word fence.** For example, `Reflect.set(ctx, "isScreen" + "Locked", …)` from code
+  that holds no guarded word.
+- **The 30 s git time limit on Apply's fast-forward** can leave a partly updated tree if git is killed mid-checkout.
+- **`inEffect` trusts a bundle's mtime** to tell whether the code she runs holds an applied fix.
+- **Linux only** (D11).
