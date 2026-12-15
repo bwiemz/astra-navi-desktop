@@ -49,6 +49,9 @@ export async function startChildBrain(opts: {
     pending.clear();
   };
 
+  // Decode as UTF-8 across chunk boundaries: a character split between two chunks must not break.
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
   // Stderr is always drained, so a chatty child can never fill the pipe and block.
   child.stderr?.on("data", (d: Buffer | string) => {
     stderrTail = (stderrTail + d.toString()).slice(-STDERR_TAIL_CHARS);

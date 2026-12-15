@@ -4,13 +4,14 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import type { spawn } from "node:child_process";
+import { spawnSync, type spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleRequest, type ChildModel } from "../src/core/selfRepair/codeFix/brainChild.ts";
 import {
@@ -31,6 +32,11 @@ const cand = (label: string, gib: number): FixBrainCandidate => ({
   label,
   path: `/m/${label}.gguf`,
   sizeBytes: gib * GIB,
+});
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 describe("pickFixBrain", () => {
@@ -56,11 +62,6 @@ describe("pickFixBrain", () => {
 });
 
 describe("listFixBrainCandidates", () => {
-  const dirs: string[] = [];
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-
   it("lists downloaded catalog brains and on-disk custom brains, never mmproj files", () => {
     const dir = mkdtempSync(join(tmpdir(), "fixbrain-"));
     dirs.push(dir);
@@ -188,8 +189,16 @@ describe("handleRequest", () => {
     expect(controllers.size).toBe(0);
   });
 
-  it("is safe to import: no model load, no stdin loop", () => {
-    expect(typeof handleRequest).toBe("function");
+  it("is safe to import, and runs as the program even through a symlinked path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fixbrain-link-"));
+    dirs.push(dir);
+    const link = join(dir, "link");
+    symlinkSync(join(REPO_ROOT, "src/core/selfRepair/codeFix"), link);
+    // No model argument: the program prints usage and exits 2 before any model is loaded. A no-op
+    // child (guard false) would exit 0 silently.
+    const run = spawnSync(process.execPath, [join(link, "brainChild.ts")], { encoding: "utf8" });
+    expect(run.stderr).toMatch(/usage: brainChild\.ts/);
+    expect(run.status).toBe(2);
   });
 });
 
@@ -264,6 +273,23 @@ describe("startChildBrain", () => {
     await brain.stop();
     expect(child.killed).toEqual(["SIGTERM"]);
     await expect(brain.ask(req())).rejects.toThrow(/stopped|exited/);
+  });
+
+  it("keeps a multibyte character split across two stdout chunks intact", async () => {
+    const child = new FakeChild();
+    const { brain: p, lines } = startWith(child);
+    const brain = await p;
+    const answer = brain.ask(req());
+    await tick();
+    const bytes = Buffer.from(
+      `${JSON.stringify({ id: lines[0]?.id, text: "caf\u00e9 \u2603" })}\n`,
+    );
+    const cut = bytes.indexOf(0xe2) + 1; // inside the 3-byte snowman
+    child.stdout.write(bytes.subarray(0, cut));
+    await tick();
+    child.stdout.write(bytes.subarray(cut));
+    expect(await answer).toBe("caf\u00e9 \u2603");
+    await brain.stop();
   });
 
   it("sends cancel on abort and rejects with an AbortError at once", async () => {

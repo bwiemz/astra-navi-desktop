@@ -7,7 +7,6 @@
  * loaded lazily, and only when this file is the program being run, never when a test imports it.
  */
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
 
 /** What the child needs from a model: one JSON answer under a schema. Hides node-llama-cpp. */
 export interface ChildModel {
@@ -124,8 +123,9 @@ async function main(modelPath: string): Promise<void> {
   rl.on("close", () => process.exit(0));
 }
 
-// Only when run as the program: a test importing this file must neither load a model nor read stdin.
-if (process.argv[1] !== undefined && process.argv[1] === fileURLToPath(import.meta.url)) {
+// `import.meta.main` (Node 24) is true only for the program being run, and survives symlinked
+// paths where comparing argv[1] with import.meta.url does not. Only when run as the program: a test importing this file must neither load a model nor read stdin.
+if (import.meta.main) {
   const modelPath = process.argv[2];
   if (!modelPath) {
     process.stderr.write("usage: brainChild.ts <model.gguf>\n");
