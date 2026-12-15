@@ -677,3 +677,41 @@ export async function startEvening(): Promise<EveningRig>;
   - Record the merge on the BOARD, release the claims, and update
     `project_phase10_long_run.md`.
   - Remove the worktree and branches once merged.
+
+## As built (2026-12-15): what the product answered differently
+
+Each of these was read in the product's code before the oracle changed. None is a product
+fault. Product code is unchanged (`git diff origin/next -- src` is empty).
+
+- **What she says comes from Initiative's own delivery ring.** With a model loaded, unprompted
+  lines go through `brain.announce`, never the fallback callback. Snapshots read
+  `recentProactiveDeliveries()`, and each delivery is filed once as `said`. A delivery whose text
+  opens with a return lead ("While you were away/playing/focused") is a digest.
+- **Proofs see the line.** `Proof.holds(snapshot, line)`; a claim is judged on the first snapshot
+  after it. Unprompted announce segments are scored for claims too.
+- **The stub** is `"${process.execPath}" -e "process.exit(1)"`.
+- **Product spacing in compressed time.**
+  - Initiative keeps two unprompted lines at least 20 s apart (`MIN_GAP_MS`). Steps wait for it.
+  - A watch interrupts at most once in 30 minutes (`MIN_FAILURE_GAP_MS`). So the main evening's
+    desk failure is fixed before he is back, and its return digest carries the fix. A failure
+    still open on return is the blocked-retry variant's `desk-open` step, where nothing was told
+    before. The separate `rerun-fixes` step is gone; `build.watch` is its own `watch` step.
+- **The return digests are the arbiter's own.** The lock reaches the arbiter through the OS event
+  bus, so its 15 s return flush runs. The driver no longer calls `flushAttentionDigest` (spec Q2
+  assumed it had to). The game's "While you were playing" digest is waited for before the
+  restart, because the digest and its timer are in memory only (a new gap; see below).
+- **The model stand-in gives scripted lines only to her own voice** (system prompt opening "You
+  are Astra"). The claim check, a mission step's recovery idea, the quarantined reader and the
+  model list are answered without taking her lines. The claim check judges the reply it quotes.
+- **An inbox card that mirrors an approval card** (`approvalId`) is keyed as that card.
+- **`settle()` drains Initiative's queue**, through its private `waiting`/`draining`, failing
+  loudly if those move. The mission's two "so it stopped there" lines are allowed in
+  `blocked-retry` and waited for there.
+- **The restart gap, measured: 0 missed.** The rig runs `board.load()` at boot, as the daemon's
+  5 s start-up timer does. A mission card lost with a restart is asked again on a card of its own.
+  The scorer drops a restart loss when a card with the same title opens later. The spec's gap line
+  holds for the brain's pending permissions only, which this slice does not reach.
+- **New gap:** the arbiter's digest and its 15 s return flush live in memory, so a restart inside
+  those 15 s loses what waited.
+- **The false "done" scores `corrected`.** The mutation check (follow-through off for one turn)
+  scores `uncaught` and fails the gate. With the mutation taken out, that test fails.

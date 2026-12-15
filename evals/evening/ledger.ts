@@ -67,7 +67,11 @@ export class EveningLedger {
     from: number;
     match: (e: LedgerEvent) => boolean;
     found(e: LedgerEvent): void;
+    cancel(): void;
   }>();
+  /** Snapshots one at a time, so a poke still reading can never land after a newer one. */
+  private snapshots: Promise<unknown> = Promise.resolve();
+  private closed = false;
   private readonly approvals = new Map<string, (allowed: boolean | null) => void>();
   private readonly alertIds = new Set<string>();
   private readonly deliveriesSeen = new Set<string>();
@@ -115,7 +119,20 @@ export class EveningLedger {
    * records the actions since this daemon's last snapshot, any station alert and Initiative
    * delivery not seen before, then the snapshot itself.
    */
-  async snapshot(read: () => Promise<Snapshot>): Promise<Snapshot> {
+  snapshot(read: () => Promise<Snapshot>): Promise<Snapshot> {
+    const taken = this.snapshots.then(() => this.takeSnapshot(read));
+    this.snapshots = taken.catch(() => undefined);
+    return taken;
+  }
+
+  /** Ends the evening: every wait still open is turned down, and its poking stops. */
+  close(): void {
+    this.closed = true;
+    for (const waiter of [...this.waiters]) waiter.cancel();
+    this.waiters.clear();
+  }
+
+  private async takeSnapshot(read: () => Promise<Snapshot>): Promise<Snapshot> {
     const raw = await read();
     const waiting = [...this.approvals.keys()].filter((key) => !raw.decisions.includes(key));
     const snapshot: Snapshot = { ...raw, decisions: [...raw.decisions, ...waiting] };
@@ -202,6 +219,7 @@ export class EveningLedger {
     const from = options.since ?? 0;
     const already = this.list.slice(from).find(match);
     if (already) return Promise.resolve(already);
+    if (this.closed) return Promise.reject(new Error("The evening is over: nothing more comes."));
     return new Promise<LedgerEvent>((resolve, reject) => {
       let done = false;
       const waiter = {
@@ -210,6 +228,10 @@ export class EveningLedger {
         found: (event: LedgerEvent): void => {
           done = true;
           resolve(event);
+        },
+        cancel: (): void => {
+          done = true;
+          reject(new Error("The evening ended before what was waited for came."));
         },
       };
       this.waiters.add(waiter);

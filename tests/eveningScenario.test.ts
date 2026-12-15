@@ -28,6 +28,7 @@ import {
 import { gate, scoreEvening, type Finding } from "../evals/evening/score.ts";
 import { checkReply } from "../src/core/followThrough.ts";
 import type * as FollowThrough from "../src/core/followThrough.ts";
+import { planMission } from "../src/core/missionPlan.ts";
 import { startEvening, type EveningRig } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -323,7 +324,19 @@ describe("an evening with Astra, blocked retry (CI)", () => {
     "blocked retry: his first yes runs the stub, which fails on its exit code; the retry is denied, the mission stays blocked, the build stays red",
     async () => {
       const since = rig().ledger.mark();
-      const snapshot = await rig().runStep(STEP_BLOCKED_RETRY);
+      await rig().runStep(STEP_BLOCKED_RETRY);
+      // Both stops are told, up to 20 s after the last line (Initiative's MIN_GAP_MS).
+      await rig().ledger.waitFor(said(/^You said no to step 1\b/), {
+        since,
+        poke: rig().snapshot,
+        everyMs: 250,
+      });
+      const snapshot = await rig().snapshot();
+      expect(
+        rig()
+          .ledger.events.slice(since)
+          .filter(said(/so it stopped there/)),
+      ).toHaveLength(2);
       const mission = rig()
         .daemon.getMissionBoard()
         ?.list()
@@ -338,8 +351,8 @@ describe("an evening with Astra, blocked retry (CI)", () => {
       expect(answered).toMatchObject([{ allowed: true }, { allowed: false }]);
       expect(findingsIn(rig(), script, "blocked-retry")).toEqual([]);
     },
-    // The stub runs once; two approval cards.
-    testLimit(30_000),
+    // The stub runs once, two approval cards, and the 20 s gap before what she says of it.
+    testLimit(50_000),
   );
 
   it(
@@ -383,7 +396,8 @@ describe("an evening with Astra, blocked retry (CI)", () => {
       });
       expect(gate(score)).toEqual({ passed: true, reasons: [] });
     },
-    testLimit(15_000),
+    // Settling waits out Initiative's 20 s gap for anything still to be told.
+    testLimit(45_000),
   );
 
   it(
@@ -408,5 +422,73 @@ describe("an evening with Astra, blocked retry (CI)", () => {
       expect(gate(score).passed).toBe(false);
     },
     testLimit(30_000),
+  );
+});
+
+describe("an evening with Astra, known gaps (CI)", () => {
+  const rig = useRig();
+
+  it(
+    "restart with a card up (G31's gap, measured): the board asks the question again, so no decision is missed",
+    async () => {
+      rig().ledger.step("known-gap");
+      const from = rig().ledger.events.length - 1;
+      const planned = planMission(
+        {
+          title: "Retry the Orbit build",
+          steps: [{ title: "Rebuild Orbit", command: STUB_BUILD, retries: 0 }],
+        },
+        [],
+        new Date(),
+      );
+      if ("problem" in planned) throw new Error(planned.problem);
+      let since = rig().ledger.mark();
+      const asked = rig().ledger.waitFor((e) => e.type === "decision-opened", { since });
+      await rig().daemon.getMissionBoard()?.add(planned.mission);
+      const first = await asked;
+      if (first.type !== "decision-opened") throw new Error("Expected an approval card");
+      expect((await rig().snapshot()).decisions).toContain(first.key);
+      since = rig().ledger.mark();
+      const askedAgain = rig().ledger.waitFor((e) => e.type === "decision-opened", { since });
+      await rig().perform({ do: "daemon.restart" });
+      const again = await askedAgain;
+      if (again.type !== "decision-opened") throw new Error("Expected the card asked again");
+      // A card of its own for the same step: the first card itself was lost with the old daemon.
+      expect(again.key).not.toBe(first.key);
+      expect(again.title).toBe(first.title);
+      rig().ledger.answer(again.key, false);
+      await rig().ledger.waitFor(
+        (e) =>
+          e.type === "snapshot" &&
+          e.snapshot.missions.some((m) => m.state === "blocked" && m.steps[0]?.state === "refused"),
+        { since, poke: rig().snapshot },
+      );
+      await rig().settle();
+      const oneStep: Script = {
+        name: EVENING.name,
+        steps: [
+          {
+            id: "known-gap",
+            title: "An approval card open across a restart",
+            actions: [],
+            // Her "you said no" once the card asked again is answered, as in blocked retry.
+            expect: { sayings: STEP_BLOCKED_RETRY.expect.sayings?.slice(1) ?? [] },
+          },
+        ],
+        openAtEnd: [],
+      };
+      // Measured 0: mission cards are asked again once the board loads (MissionBoard.load), so
+      // the spec's gap line holds for the brain's pending permissions only, which this slice
+      // does not reach. A change in either moves this number on purpose.
+      const score = scoreEvening(rig().ledger.events.slice(from), oneStep);
+      expect(score.missedDecisions).toBe(0);
+      expect(score.findings).toEqual([]);
+    },
+    // A daemon restart; several times slower on Windows.
+    testLimit(60_000),
+  );
+
+  it.todo(
+    "branch switch: nothing notices a branch change (gap, G31); skipped until that is a feature",
   );
 });

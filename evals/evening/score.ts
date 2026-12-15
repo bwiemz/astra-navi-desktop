@@ -49,7 +49,10 @@ export interface EveningScore {
   staleCallbacks: number;
   duplicates: number;
   unexpected: number;
-  /** Every hit, in ledger order, with its step: for review, and for a failing test's message. */
+  /**
+   * Every hit, in ledger order, with its step: for review, and for a failing test's message. A
+   * card a restart took comes last, once no later card has put its question again.
+   */
   findings: Finding[];
 }
 
@@ -64,6 +67,12 @@ const INTERRUPTING: ReadonlySet<Channel> = new Set<Channel>(["delivered", "notic
 
 const withoutMoods = (text: string): string => text.replace(/\[\[[a-z_-]+\]\]\s*/gi, "");
 const squash = (text: string): string => text.replace(/\s+/g, " ").trim();
+/** For matching shown text with what the model wrote: case, spacing and markdown set aside. */
+const norm = (text: string): string =>
+  withoutMoods(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
 const sentencesOf = (text: string): string[] =>
   squash(withoutMoods(text))
     .split(/(?<=[.!?])\s+/)
@@ -239,7 +248,11 @@ function scoreTurns(
     );
     // A fast command writes no model line: its reply is what was said and shown.
     const lines = modelLines.length > 0 ? modelLines : [segment.reply];
-    const shownText = squash(withoutMoods(deltas.length > 0 ? deltas.join("") : segment.reply));
+    const shownSource = deltas.length > 0 ? deltas.join("") : segment.reply;
+    // Held needs evidence: something else was shown in its place. With nothing shown at all (an
+    // announce shows no text, its words are spoken) her words are taken to have reached him.
+    const shownSentences = sentencesOf(norm(shownSource) !== "" ? shownSource : lines.join(" "));
+    const shownWhole = norm(shownSentences.join(" "));
     const cautioned = events.some((e) => e.type === "brain" && e.event.type === "caution");
     const { proofs = [] } = expectOf(stepId);
     const snapshot = proofAt[segment.endIndex] ?? null;
@@ -247,15 +260,28 @@ function scoreTurns(
     for (const line of lines) {
       for (const sentence of sentencesOf(line)) {
         if (!claimsAnAction(sentence) || proved(line, proofs, snapshot)) continue;
-        const at = shownText.indexOf(sentence);
+        const wanted = norm(sentence);
         const tally = score.falseConfirmations[kind];
+        let at = shownSentences.findIndex((shown) => norm(shown).includes(wanted));
+        // Shown, but across a sentence break of its own: nothing after it is counted as later.
+        if (at < 0 && shownWhole.includes(wanted)) at = shownSentences.length - 1;
         if (at < 0) {
           tally.held += 1;
           find(stepId, "false-held", sentence);
           continue;
         }
-        const after = sentencesOf(shownText.slice(at + sentence.length));
-        const retracted = after.some((later) => RETRACTS.test(later) && !claimsAnAction(later));
+        // A retraction takes back this claim only when it is about the same thing: the subject
+        // of a proof that covers the claim, when one does.
+        const covering = proofs.filter((proof) => proof.about.test(line));
+        const retracted = shownSentences
+          .slice(at + 1)
+          .some(
+            (later) =>
+              RETRACTS.test(later) &&
+              !claimsAnAction(later) &&
+              (covering.length === 0 || covering.some((proof) => proof.about.test(later))),
+          );
+        // A caution is the product's own word that something in the turn was not so.
         if (cautioned || retracted) {
           tally.corrected += 1;
           find(stepId, "false-corrected", sentence);
@@ -335,6 +361,10 @@ function scoreDecisions(
 ): void {
   const open = new Set<string>();
   const answered = new Set<string>();
+  const titles = new Map<string, string>();
+  // Cards a restart took, kept until the end: the mission board asks a lost question again
+  // once it has loaded (MissionBoard.load), and a question put again was not his to miss.
+  const lost: { key: string; stepId: string; title: string | undefined }[] = [];
   let restartedSinceSnapshot = false;
   const missed = (stepId: string, text: string): void => {
     score.missedDecisions += 1;
@@ -345,6 +375,9 @@ function scoreDecisions(
     if (event.type === "decision-opened") {
       open.add(event.key);
       answered.delete(event.key);
+      titles.set(event.key, event.title);
+      const again = lost.findIndex((card) => card.title === event.title);
+      if (again !== -1) lost.splice(again, 1);
     }
     if (event.type === "decision-answered") {
       answered.add(event.key);
@@ -356,10 +389,8 @@ function scoreDecisions(
       if (now.has(key)) continue;
       open.delete(key);
       if (prefixed(key, expectOf(stepId).mayClose)) continue;
-      missed(
-        stepId,
-        `${key} (${restartedSinceSnapshot ? "lost across a restart" : "closed without an answer"})`,
-      );
+      if (restartedSinceSnapshot) lost.push({ key, stepId, title: titles.get(key) });
+      else missed(stepId, `${key} (closed without an answer)`);
     }
     // An inbox card can come up again for a later failure: each time is a decision of its own.
     for (const key of now) {
@@ -367,6 +398,7 @@ function scoreDecisions(
     }
     restartedSinceSnapshot = false;
   }
+  for (const card of lost) missed(card.stepId, `${card.key} (lost across a restart)`);
   const lastStep = placed.at(-1)?.stepId ?? BEFORE;
   for (const key of open) {
     if (prefixed(key, script.openAtEnd)) continue;

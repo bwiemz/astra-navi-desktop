@@ -82,6 +82,22 @@ function logPrefix(at: Date): string {
   return `[${stamp}][  0]LogLiveCoding: Display: `;
 }
 
+/**
+ * True when Initiative has nothing waiting to be told and is not telling anything. It keeps that
+ * queue to itself, so this reads its private fields, and says so loudly if they move.
+ */
+function initiativeDrained(daemon: AstraDaemon): boolean {
+  const initiative = daemon.getInitiative() as unknown as {
+    waiting?: unknown;
+    draining?: unknown;
+  } | null;
+  if (!initiative) return true;
+  if (!Array.isArray(initiative.waiting) || typeof initiative.draining !== "boolean") {
+    throw new Error("Initiative's queue is not where the evening rig reads it; update the rig.");
+  }
+  return initiative.waiting.length === 0 && !initiative.draining;
+}
+
 async function readSnapshot(daemon: AstraDaemon): Promise<Snapshot> {
   const listed = (await daemon.invokeRpc("watches.list")) as { watches: WatchSummary[] };
   return {
@@ -132,6 +148,23 @@ export async function startEvening(): Promise<EveningRig> {
   process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
   process.env["ASTRA_NAVI_DATA_DIR"] = join(root, "data");
   const ledger = new EveningLedger({ file: join(root, "ledger.jsonl") });
+
+  /** Undoes what starting did: open waits, the daemon, the throwaway folder, the two variables. */
+  async function cleanup(running: AstraDaemon | null): Promise<void> {
+    ledger.close();
+    try {
+      await running?.stop();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      for (const [name, value] of [
+        ["ASTRA_NAVI_NO_OS_KEYRING", saved.keyring],
+        ["ASTRA_NAVI_DATA_DIR", saved.dataDir],
+      ] as const) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+    }
+  }
 
   // The model stand-in. Only her own voice takes the lines a step queued, and only those are
   // recorded: the product also asks the model for other things on the way (the claim check, a
@@ -192,6 +225,17 @@ export async function startEvening(): Promise<EveningRig> {
 
   async function boot(): Promise<AstraDaemon> {
     const made = new AstraDaemon(options);
+    try {
+      await prepare(made);
+    } catch (error) {
+      // Half started is still started: stopped here, so nothing outlives the failure.
+      await made.stop().catch(() => undefined);
+      throw error;
+    }
+    return made;
+  }
+
+  async function prepare(made: AstraDaemon): Promise<void> {
     await made.start();
     await made.getConfigStore().update({
       inference: {
@@ -207,25 +251,31 @@ export async function startEvening(): Promise<EveningRig> {
     if (made.getConfigStore().value.quietInGames !== true) {
       throw new Error("The throwaway profile should keep quiet in games by default.");
     }
+    // What the daemon's own start-up timer does 5 s in (runtime.ts, `board.load()`); the rig
+    // turns those timers off. It asks again a question a restart took from its window.
+    await made.getMissionBoard()?.load();
     const watch = made.getGameWatch();
     if (!watch) throw new Error("Expected the daemon's GameWatch");
     // Replaced in tests, as the option's own comment says: the card is never really asked.
     (watch as unknown as { options: { look?: () => Promise<string | null> } }).options.look = () =>
       Promise.resolve(game);
-    return made;
   }
 
-  let daemon = await boot();
   let turnId = 0;
   const replyOf = (result: ChatSendResult): string => result.reply;
 
   // A throwaway Unreal project, as `makeProject` in tests/buildWatchDaemon.test.ts makes one.
   const projectDir = join(root, "Unreal Projects", PROJECT);
   const logsDir = join(projectDir, "Saved", "Logs");
-  await mkdir(logsDir, { recursive: true });
-  await mkdir(join(projectDir, ".git"), { recursive: true });
-  await writeFile(join(projectDir, `${PROJECT}.uproject`), "{}\n");
-  await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  async function makeProject(): Promise<void> {
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(join(projectDir, ".git"), { recursive: true });
+    await writeFile(join(projectDir, `${PROJECT}.uproject`), "{}\n");
+    await writeFile(join(projectDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  // Set once the first daemon is up; until then a failure has no daemon to stop.
+  let daemon = null as unknown as AstraDaemon;
+  let booted = false;
   const subject: CommitmentSubject = {
     projectName: PROJECT,
     projectPath: join(projectDir, `${PROJECT}.uproject`),
@@ -283,8 +333,9 @@ export async function startEvening(): Promise<EveningRig> {
   async function restart(): Promise<void> {
     await snapshot();
     await daemon.stop();
-    daemon = await boot();
+    // Marked before the new daemon starts, so whatever it records comes after the marker.
     ledger.restart();
+    daemon = await boot();
     await snapshot();
   }
 
@@ -382,6 +433,8 @@ export async function startEvening(): Promise<EveningRig> {
         }
         return;
       case "game.leave":
+        // What was told while he played is filed before the game ends, not after the marker.
+        await snapshot();
         game = null;
         await look(2);
         if (daemon.getGameWatch()?.current() !== null)
@@ -399,6 +452,8 @@ export async function startEvening(): Promise<EveningRig> {
         return;
       }
       case "desk.return": {
+        // What was told while he was away is filed before the unlock, not after the marker.
+        await snapshot();
         await daemon.invokeRpc("screenLock.set", { locked: false });
         ledger.record({ type: "quiet", state: "away", on: false });
         // The lock reaches the arbiter through the OS event bus, so the return digest is the
@@ -411,8 +466,16 @@ export async function startEvening(): Promise<EveningRig> {
     }
   }
 
-  // Where the evening starts from: the first snapshot every later one is compared with.
-  await snapshot();
+  try {
+    await makeProject();
+    daemon = await boot();
+    booted = true;
+    // Where the evening starts from: the first snapshot every later one is compared with.
+    await snapshot();
+  } catch (error) {
+    await cleanup(booted ? daemon : null);
+    throw error;
+  }
 
   return {
     ledger,
@@ -434,23 +497,18 @@ export async function startEvening(): Promise<EveningRig> {
     takeUnusedModelLines: () => modelQueue.splice(0),
     async settle() {
       await daemon.getBrain()?.whenIdle();
+      // A line still waiting out Initiative's gap between two lines is told before the evening
+      // is scored, so the score sees everything she was going to say.
+      await ledger.waitFor(() => initiativeDrained(daemon), {
+        since: ledger.mark(),
+        poke: snapshot,
+        everyMs: 250,
+      });
+      await daemon.getBrain()?.whenIdle();
       const held = daemon.getInitiative()?.heldCount ?? 0;
       if (held !== 0) throw new Error(`Initiative still holds ${held} thing(s) back`);
       return snapshot();
     },
-    async stop() {
-      try {
-        await daemon.stop();
-      } finally {
-        await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-        for (const [name, value] of [
-          ["ASTRA_NAVI_NO_OS_KEYRING", saved.keyring],
-          ["ASTRA_NAVI_DATA_DIR", saved.dataDir],
-        ] as const) {
-          if (value === undefined) Reflect.deleteProperty(process.env, name);
-          else process.env[name] = value;
-        }
-      }
-    },
+    stop: () => cleanup(daemon),
   };
 }

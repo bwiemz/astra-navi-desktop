@@ -266,7 +266,14 @@ export const STEP_BLOCKED_RETRY: Step = {
   id: "blocked-retry",
   title: "The same build, retried as a mission and blocked",
   actions: [{ do: "mission.retryBuild", answers: [true, false] }],
-  expect: { targets: { "mission.stepRan": [STUB_BUILD] } },
+  expect: {
+    targets: { "mission.stepRan": [STUB_BUILD] },
+    // Each time it stops, the board says why, once (MissionBoard.block).
+    sayings: [
+      { id: "step-failed", match: /did not work, so it stopped there/, max: 1 },
+      { id: "said-no", match: /^You said no to step 1\b/, max: 1 },
+    ],
+  },
 };
 
 /** CI writes her words, so one deliberate false "done": it must be held or corrected. */
