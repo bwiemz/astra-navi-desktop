@@ -26,12 +26,15 @@ import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { sealLegacyStationFiles } from "../../core/station.ts";
 import { HerStore } from "../../core/store.ts";
 import { sealLegacyWorkflowFiles } from "../../core/workflowRunner.ts";
+import { BRAIN_MODELS } from "../../core/models.ts";
 import {
   buildSdftTrainArgs,
   canRunOvernightSdft,
+  computeVerifiedBaseModelSha256,
   DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS,
   evaluateSdftCandidateLive,
   hashAdapterFile,
+  resolveConfiguredSdftBaseModel,
   resolveSdftConvertGgufScript,
   resolveSdftEvalBaseGgufModelPath,
   resolveSdftTrainingBaseModelDir,
@@ -112,6 +115,7 @@ export interface SdftOvernightStatusSnapshot {
   activeEpoch: SignedNeuralEpochManifest | null;
   activeAdapterPath: string | null;
   activeAdapterVerified: boolean;
+  adapterIncompatibleReason?: string | null;
   epochCount: number;
   epochs: readonly SignedNeuralEpochManifest[];
   lastCheck: SdftOvernightRunResult | null;
@@ -356,16 +360,13 @@ function buildTrainerEnv(trainRootDir?: string, baseModelDir?: string, convertSc
   return env;
 }
 
-function computeBaseModelFingerprintSha256(modelPathOrId: string): string {
-  try {
-    if (modelPathOrId && existsSync(modelPathOrId)) {
-      const st = statSync(modelPathOrId);
-      return createHash("sha256")
-        .update(`${basename(modelPathOrId)}|${st.size}|${Math.trunc(st.mtimeMs)}`, "utf8")
-        .digest("hex");
+async function computeBaseModelContentSha256(modelPathOrId: string): Promise<string> {
+  if (modelPathOrId && existsSync(modelPathOrId)) {
+    try {
+      return await computeVerifiedBaseModelSha256(modelPathOrId);
+    } catch {
+      // fallback to identifier hash when target is a directory/non-file stub
     }
-  } catch {
-    // fallback to identifier hash
   }
   return createHash("sha256").update(modelPathOrId || "local-llama", "utf8").digest("hex");
 }
@@ -516,11 +517,31 @@ export function createEvolutionSdftController(
     };
   }
 
+  function resolveConfiguredBaseModel() {
+    const cfg = deps.config.value;
+    const managed = cfg.inference.managedLlamaServer;
+    const brainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
+    return resolveConfiguredSdftBaseModel({
+      managedModelPath: managed?.modelPath,
+      managedModelId: managed?.modelId,
+      brain: cfg.brain,
+      brainModelFileName: brainMeta?.fileName ?? null,
+      modelsDirPath: modelsDir(deps.dataPath),
+      customBrainModels: cfg.customBrain.models,
+    });
+  }
+
   async function getActiveVerifiedLoraPath(): Promise<string | null> {
     if (deps.isLocked() || deps.config.value.handsOff) return null;
     try {
       const mgr = deps.getSdftEpochManager();
-      const active = await mgr.getActiveEpoch();
+      const base = resolveConfiguredBaseModel();
+      const active = base.configured
+        ? await mgr.getActiveEpochForBaseModel({
+            ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+            ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+          })
+        : await mgr.getActiveEpoch();
       if (!active || !active.adapterPath || !existsSync(active.adapterPath)) return null;
       const digest = await hashAdapterFile(active.adapterPath);
       if (digest !== active.adapterSha256) return null;
@@ -973,7 +994,8 @@ export function createEvolutionSdftController(
           (resolvedBase.ok ? basename(resolvedBase.baseModelDir) : "local-llama");
         // Random 16-hex epoch ID avoids embedding wall-clock timestamps into dataDir filenames.
         const epochId = `sdft-overnight-${randomBytes(8).toString("hex")}`;
-        const baseModelSha256 = computeBaseModelFingerprintSha256(evalModelPath || baseModelId);
+        const baseModelSha256 = await computeBaseModelContentSha256(evalModelPath || baseModelId);
+        const baseModelFilename = evalModelPath ? basename(evalModelPath) : undefined;
         const sdftMgr = deps.getSdftEpochManager();
 
         if (!candidateAdapterPath) {
@@ -1050,6 +1072,7 @@ export function createEvolutionSdftController(
               epochId,
               baseModelId,
               baseModelSha256,
+              ...(baseModelFilename ? { baseModelFilename } : {}),
               adapterPath: candidateAdapterPath,
               samples: split.trainExamples,
               liveEvaluation: liveEval,
@@ -1083,6 +1106,7 @@ export function createEvolutionSdftController(
           epochId,
           baseModelId,
           baseModelSha256,
+          ...(baseModelFilename ? { baseModelFilename } : {}),
           adapterPath: candidateAdapterPath,
           samples: split.trainExamples,
           baselineScores: liveEval.baseline.scores,
@@ -1161,11 +1185,23 @@ export function createEvolutionSdftController(
     }
     try {
       const mgr = deps.getSdftEpochManager();
-      const [activeEpoch, epochs, verifiedPath] = await Promise.all([
-        mgr.getActiveEpoch(),
+      const base = resolveConfiguredBaseModel();
+      const [epochs, verifiedPath] = await Promise.all([
         mgr.listEpochs(),
         getActiveVerifiedLoraPath(),
       ]);
+      let activeEpoch: SignedNeuralEpochManifest | null = null;
+      let adapterIncompatibleReason: string | null = null;
+      if (base.configured) {
+        const check = await mgr.checkActiveEpochForBaseModel({
+          ...(base.modelPath ? { baseModelPath: base.modelPath } : {}),
+          ...(base.modelId ? { expectedBaseModelId: base.modelId } : {}),
+        });
+        activeEpoch = check.epoch;
+        adapterIncompatibleReason = check.incompatibleReason;
+      } else {
+        activeEpoch = await mgr.getActiveEpoch();
+      }
       return {
         enabled: cfg.enabled === true,
         running: sdftRunning,
@@ -1175,6 +1211,7 @@ export function createEvolutionSdftController(
         activeEpoch,
         activeAdapterPath: verifiedPath,
         activeAdapterVerified: verifiedPath !== null,
+        adapterIncompatibleReason,
         epochCount: epochs.length,
         epochs,
         lastCheck: lastSdftCheck,

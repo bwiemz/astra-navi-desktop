@@ -95,6 +95,7 @@ import {
   type ResourceGovernor,
 } from "./resourceGovernor.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
+import { tryComputeVerifiedBaseModelSha256 } from "./sdftEpochManager.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
   runSharedToolLoop,
@@ -1556,6 +1557,8 @@ export interface ManagedLlamaServerConfig {
   loraPath?: string | null;
   /** Optional 64-hex SHA-256 digest of `loraPath` verified fail-closed before passing `--lora`. */
   loraSha256?: string | null;
+  /** Optional 64-hex SHA-256 digest of the base GGUF bound to `loraPath` (verified fail-closed against `modelPath`). */
+  loraBaseModelSha256?: string | null;
   /** Optional LoRA scale override (default standard `1.0` via `--lora`). */
   loraScale?: number | null;
 }
@@ -1563,6 +1566,8 @@ export interface ManagedLlamaServerConfig {
 export interface ResolvedManagedLoraSpec {
   adapterPath: string;
   adapterSha256?: string | null;
+  baseModelSha256?: string | null;
+  baseModelId?: string | null;
   epochId?: string | null;
   scale?: number | null;
 }
@@ -1606,6 +1611,7 @@ export interface ManagedLlamaServerStatus {
   staticBasePrefixFileName?: string | null;
   asymmetricKvActive?: boolean;
   activeLoraPath?: string | null;
+  loraIncompatibleReason?: string | null;
   turboQuantActive?: boolean;
   expectedAttentionActive?: boolean;
   eagle3Enabled?: boolean;
@@ -1668,10 +1674,11 @@ export interface ManagedLlamaServerBackendOptions {
   /** Optional `LlamaRpcTunnelManager` bound to this backend for `--rpc` validation & instant kill-switch on `stop()` / `onPrivacyBoundary()`. */
   rpcTunnelManager?: LlamaRpcTunnelManager;
   /** Optional async/sync resolver supplying the active Ed25519-verified SDFT LoRA GGUF adapter path. */
-  resolveActiveLora?: () =>
-    | Promise<ResolvedManagedLoraSpec | null>
-    | ResolvedManagedLoraSpec
-    | null;
+  resolveActiveLora?: (context?: {
+    modelPath: string;
+    modelId?: string;
+    baseModelSha256: string | null;
+  }) => Promise<ResolvedManagedLoraSpec | null> | ResolvedManagedLoraSpec | null;
   fetchImpl?: typeof fetch;
   spawnImpl?: ManagedLlamaSpawnFn;
   allocatePort?: () => Promise<number>;
@@ -3693,6 +3700,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private runningStaticBasePrefixFileName: string | null = null;
   private runningAsymmetricKvActive = false;
   private runningLoraPath: string | null = null;
+  private runningLoraIncompatibleReason: string | null = null;
   private runningTurboQuantActive = false;
   private runningExpectedAttentionActive = false;
   private runningEagle3Enabled = false;
@@ -3826,6 +3834,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.conn?.staticBasePrefixFileName ?? this.runningStaticBasePrefixFileName,
       asymmetricKvActive: this.runningAsymmetricKvActive,
       activeLoraPath: this.runningLoraPath,
+      loraIncompatibleReason: this.runningLoraIncompatibleReason,
       turboQuantActive: this.runningTurboQuantActive,
       expectedAttentionActive: this.runningExpectedAttentionActive,
       eagle3Enabled: this.runningEagle3Enabled,
@@ -4037,6 +4046,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error(`Configured mmproj file does not exist: ${mmprojPath}`);
     }
 
+    // Compute verified content SHA-256 of the active base model GGUF (cached sub-ms by stat key).
+    const activeBaseModelSha256 = await tryComputeVerifiedBaseModelSha256(modelPath);
+
     // Resolve and cryptographically verify any active SDFT LoRA GGUF adapter before computing desiredKey.
     let resolvedLoraPath: string | null = null;
     let resolvedLoraSha256: string | null = null;
@@ -4044,12 +4056,22 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let loraRejectReason: string | null = null;
     let candidateLoraPath = cfg.loraPath?.trim() || null;
     let candidateLoraSha256 = cfg.loraSha256?.trim().toLowerCase() || null;
+    let candidateBaseModelSha256 = cfg.loraBaseModelSha256?.trim().toLowerCase() || null;
+    let candidateBaseModelId: string | null = null;
+    let candidateRequiresBaseBinding = Boolean(candidateBaseModelSha256);
     if (!candidateLoraPath && this.opts.resolveActiveLora) {
       try {
-        const resolved = await this.opts.resolveActiveLora();
+        const resolved = await this.opts.resolveActiveLora({
+          modelPath,
+          ...(cfg.modelId?.trim() ? { modelId: cfg.modelId.trim() } : {}),
+          baseModelSha256: activeBaseModelSha256,
+        });
         if (resolved?.adapterPath?.trim()) {
           candidateLoraPath = resolved.adapterPath.trim();
           candidateLoraSha256 = resolved.adapterSha256?.trim().toLowerCase() || null;
+          candidateBaseModelSha256 = resolved.baseModelSha256?.trim().toLowerCase() || null;
+          candidateBaseModelId = resolved.baseModelId?.trim() || null;
+          candidateRequiresBaseBinding = Boolean(resolved.epochId || candidateBaseModelSha256);
           if (typeof resolved.scale === "number" && Number.isFinite(resolved.scale)) {
             resolvedLoraScale = resolved.scale;
           }
@@ -4058,6 +4080,38 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         // Vault locked or no active epoch: fall back cleanly to base model weights.
         candidateLoraPath = null;
         candidateLoraSha256 = null;
+        candidateBaseModelSha256 = null;
+      }
+    }
+    if (candidateLoraPath && (candidateRequiresBaseBinding || candidateBaseModelSha256)) {
+      if (!activeBaseModelSha256) {
+        loraRejectReason = `Refused SDFT LoRA adapter: could not compute verified base model hash for "${basename(modelPath)}".`;
+        this.lastError = loraRejectReason;
+        candidateLoraPath = null;
+      } else if (!candidateBaseModelSha256 || !/^[0-9a-f]{64}$/.test(candidateBaseModelSha256)) {
+        loraRejectReason =
+          "Refused SDFT LoRA adapter: missing or invalid verified baseModelSha256 binding.";
+        this.lastError = loraRejectReason;
+        candidateLoraPath = null;
+      } else if (candidateBaseModelSha256 !== activeBaseModelSha256) {
+        loraRejectReason = `Refused SDFT LoRA adapter: base model hash mismatch (adapter bound to ${candidateBaseModelSha256.slice(0, 12)}, active base model "${basename(modelPath)}" is ${activeBaseModelSha256.slice(0, 12)}).`;
+        this.lastError = loraRejectReason;
+        candidateLoraPath = null;
+      } else {
+        const explicitCfgId = cfg.modelId?.trim() || "";
+        const isSpecificCfgId =
+          Boolean(explicitCfgId) &&
+          explicitCfgId.toLowerCase() !== "auto" &&
+          explicitCfgId.toLowerCase() !== "local-llama";
+        if (
+          candidateBaseModelId &&
+          isSpecificCfgId &&
+          candidateBaseModelId.toLowerCase() !== explicitCfgId.toLowerCase()
+        ) {
+          loraRejectReason = `Refused SDFT LoRA adapter: base model ID mismatch (adapter bound to "${candidateBaseModelId}", active base model is "${explicitCfgId}").`;
+          this.lastError = loraRejectReason;
+          candidateLoraPath = null;
+        }
       }
     }
     if (candidateLoraPath) {
@@ -4083,6 +4137,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const desiredKey = JSON.stringify({
       binaryPath,
       modelPath,
+      modelSha256: activeBaseModelSha256,
       mmprojPath,
       loraPath: resolvedLoraPath,
       loraSha256: resolvedLoraSha256,
@@ -4121,6 +4176,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     });
 
     if (this.child && this.conn && this.runningKey === desiredKey) {
+      this.runningLoraIncompatibleReason = loraRejectReason;
       this.scheduleIdleUnload();
       return this.conn;
     }
@@ -4248,6 +4304,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       this.runningStaticBasePrefixFileName = built.staticBasePrefixFileName;
       this.runningAsymmetricKvActive = built.asymmetricKvActive;
       this.runningLoraPath = built.activeLoraPath;
+      this.runningLoraIncompatibleReason = loraRejectReason;
       this.runningTurboQuantActive = built.turboQuantActive;
       this.runningExpectedAttentionActive = built.expectedAttentionActive;
       this.runningEagle3Enabled = built.eagle3Enabled;
@@ -4363,6 +4420,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     this.conn = null;
     this.runningKey = null;
     this.runningLoraPath = null;
+    this.runningLoraIncompatibleReason = null;
     this.runningHiddenStateProbeEnabled = false;
     void this.opts.resourceGovernor?.releaseSlot("llm");
   }
