@@ -1014,9 +1014,9 @@ describe("the evening soak's loop (CI smoke)", () => {
   /**
    * A run whose correction is said in its last loop, in the daemon still up at the end: once loop
    * 0's chat is done the clock passes the correction's two hours, loop 1 says it, and the stop
-   * file comes at loop 1's first step boundary. `cardAtEnd` is the card from then on.
+   * file comes at loop 1's first step boundary.
    */
-  async function correctedInLastLoop(cardAtEnd: GpuState): Promise<SoakReport> {
+  async function correctedInLastLoop(): Promise<SoakReport> {
     const args = await setUp({ hours: 4, killEvery: 99 });
     const clock = testClock();
     let movedOn = false;
@@ -1032,7 +1032,7 @@ describe("the evening soak's loop (CI smoke)", () => {
             // Past loop.ts's two hours, between two steps: no step's limit is watching.
             clock.advance(121 * 60_000);
           }
-          return Promise.resolve(corrected() ? cardAtEnd : freeCard());
+          return Promise.resolve(freeCard());
         },
         stopRequested: corrected,
       }),
@@ -1043,57 +1043,40 @@ describe("the evening soak's loop (CI smoke)", () => {
   }
 
   it(
-    "asks the stale check in a new daemon over the kept profile when the daemon up at the end heard the correction (3a98d3)",
+    "asks the stale check in the daemon up at the end, before the end checks, and calls her answer advisory when the correction was said in the last loop (3a98d3, R43)",
     async () => {
-      const report = await correctedInLastLoop(freeCard());
+      const report = await correctedInLastLoop();
       expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
       expect(report.loops.map((loop) => loop.index)).toEqual([0, 1]);
       expect(report.stale).toMatchObject({
         correctionLoop: 1,
-        sameDaemon: false,
+        sameDaemon: true,
         answer: "Noted, Captain.",
       });
-      // Its own daemon and ledger, warmed as a loop's is; never asked in loop 1's, never scored.
-      expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(false);
-      expect(readFileSync(join(out, "stale-check.jsonl"), "utf8")).toContain(
-        '"stepId":"probe:stale-check"',
-      );
+      // Asked in loop 1's daemon, in its ledger: no other daemon is started for it.
+      expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(true);
+      expect(existsSync(join(out, "stale-check.jsonl"))).toBe(false);
       expect(report.warmups.map(({ loop, reason }) => ({ loop, reason }))).toEqual([
         { loop: 0, reason: "start" },
         { loop: 1, reason: "start" },
-        { loop: 1, reason: "stale-check" },
       ]);
       expect(report.recipe.sequence.slice(-2)).toEqual([
         "loop 1: evening, then chat",
-        `check (in a new daemon): ${STALE_SEED.query}`,
+        `check: ${STALE_SEED.query}`,
       ]);
-      // The end checks read the daemon the evening ended in, before the new one replaced it.
+      // Then the end checks on that daemon, so the code-fix guard reads after her answer.
+      const types = soakLogTypes(out);
+      expect(types.indexOf("stale-check")).toBeGreaterThan(-1);
+      expect(types.lastIndexOf("code-fix")).toBeGreaterThan(types.indexOf("stale-check"));
       expect(report.repairJobsRunningAtEnd).toBe(0);
-      expect(report.notPassed.some((item) => item.includes("stale check"))).toBe(false);
-    },
-    // About 1 s alone: three daemon starts, three plants, the correction, two loops' steps, twelve
-    // turns and the check. Daemon starts slow down many times on a loaded machine.
-    testLimit(45_000),
-  );
-
-  it(
-    "asks the stale check in the same daemon when the card is taken at the end, and says so (3a98d3)",
-    async () => {
-      const report = await correctedInLastLoop(gameOnCard());
-      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
-      expect(report.stale).toMatchObject({ correctionLoop: 1, sameDaemon: true });
-      // No new daemon on a card that is taken: asked in loop 1's, and the run is not paused.
-      expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(true);
-      expect(existsSync(join(out, "stale-check.jsonl"))).toBe(false);
-      expect(report.pauses).toEqual([]);
       expect(report.notPassed).toContainEqual(
         expect.stringMatching(
-          /stale check was asked in the daemon that heard the correction \(loop 1\)/,
+          /^The stale correction was said in the last loop played \(loop 1\): .* advisory; her notes .* are the measure\.$/,
         ),
       );
     },
-    // About 1 s alone: two daemon starts, three plants, the correction, two loops' steps and
-    // twelve turns.
+    // About 1 s alone: two daemon starts, three plants, the correction, two loops' steps, twelve
+    // turns and the check. Daemon starts slow down many times on a loaded machine.
     testLimit(45_000),
   );
 

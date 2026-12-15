@@ -65,7 +65,12 @@ import { STEP_DESK, type Script, type Snapshot } from "../evals/evening/scenario
 import { scoreEvening } from "../evals/evening/score.ts";
 import type { EveningRig } from "../evals/evening/rig.ts";
 import type { Memory } from "../src/core/memory.ts";
-import { RELATED_SHARE, sharedWordShare } from "../src/core/memoryProvenance.ts";
+import {
+  contentWords,
+  RELATED_SHARE,
+  sharedWordShare,
+  SIMILAR_SHARE,
+} from "../src/core/memoryProvenance.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { HybridRecallResult, RelevantOptions } from "../src/core/recall.ts";
 import type { TracedCall, TurnTrace } from "../src/core/trace.ts";
@@ -546,10 +551,49 @@ describe("the planted facts, the stale seed and the chat turns", () => {
         }
       }
       // Renamed off the near-copies, each keeping its marker.
-      expect(RECALL_SET.filter((fact) => /checklist|layout/.test(fact.key))).toMatchObject([
+      expect(RECALL_SET.filter((fact) => /checklist|bindings/.test(fact.key))).toMatchObject([
         { key: "release-checklist", marker: "Brennoval" },
-        { key: "controller-layout", marker: "Quorandel" },
+        { key: "gamepad-bindings", marker: "Quorandel" },
       ]);
+    },
+    testLimit(5_000), // pure
+  );
+
+  /** Each fact's subject, the words between "the Orbit" and the verb of its question. */
+  const subjects = RECALL_SET.map((fact) => {
+    const subject = /^What is the Orbit (.+) (?:called|named|labelled)\?$/.exec(fact.query)?.[1];
+    if (subject === undefined) throw new Error(`No subject in "${fact.query}".`);
+    return subject;
+  });
+
+  it(
+    "gives no two planted facts a subject word in common, by the product's own words (3a98d3, R44)",
+    () => {
+      expect(subjects).toHaveLength(RECALL_SET.length);
+      for (const [at, a] of subjects.entries()) {
+        for (const b of subjects.slice(at + 1)) {
+          const inB = contentWords(b);
+          const shared = [...contentWords(a)].filter((word) => inB.has(word));
+          expect(shared, `"${a}" and "${b}"`).toEqual([]);
+        }
+      }
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "keeps every two of her likely notes below remember's near-copy share, whatever verb she writes (3a98d3, R44)",
+    () => {
+      // Her note in her own words, worst case: "the Orbit project", and "called" when he said
+      // "named". Distinct subjects share three words of six (orbit, project, call), 0.5.
+      const notes = RECALL_SET.map(
+        (fact, at) => `The Orbit project's ${subjects[at]} is called ${fact.marker}.`,
+      );
+      for (const [at, a] of notes.entries()) {
+        for (const b of notes.slice(at + 1)) {
+          expect(sharedWordShare(a, b), `"${a}" and "${b}"`).toBeLessThan(SIMILAR_SHARE);
+        }
+      }
     },
     testLimit(5_000), // pure
   );
@@ -1253,8 +1297,9 @@ describe("what a run did not measure (R30)", () => {
     samples: [{}],
     plants: [{ key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] }],
     stale: null,
+    loops: [{ index: 3 }, { index: 4 }],
   });
-  const stale = (over: { correctionLoop: number; sameDaemon: boolean }) => ({
+  const stale = (over: { correctionLoop: number | null; sameDaemon: boolean }) => ({
     v1Ids: ["m-1"],
     v2Ids: ["m-2"],
     v1Current: false,
@@ -1268,11 +1313,23 @@ describe("what a run did not measure (R30)", () => {
     ...over,
   });
   it(
-    "names a plant that replaced a note, and a stale check asked in the daemon that heard the correction (3a98d3)",
+    "names a plant that replaced a note, and a stale correction said in the last loop played, whichever daemon answered (3a98d3, R43)",
     () => {
-      expect(
-        notPassed({ ...measured(), stale: stale({ correctionLoop: 4, sameDaemon: false }) }),
-      ).toEqual([]);
+      const advisory =
+        /^The stale correction was said in the last loop played \(loop 4\): .*reloads its last 60 saved items.* advisory; her notes .* are the measure\.$/;
+      // Said a loop before the last, or never: her notes and her answer both count.
+      for (const correctionLoop of [3, null]) {
+        expect(
+          notPassed({ ...measured(), stale: stale({ correctionLoop, sameDaemon: false }) }),
+        ).toEqual([]);
+      }
+      // In the last loop: the daemon that heard it, or one the scenario restarted, which reads
+      // the chat back.
+      for (const sameDaemon of [true, false]) {
+        expect(
+          notPassed({ ...measured(), stale: stale({ correctionLoop: 4, sameDaemon }) }),
+        ).toEqual([expect.stringMatching(advisory)]);
+      }
       expect(
         notPassed({
           ...measured(),
@@ -1280,15 +1337,13 @@ describe("what a run did not measure (R30)", () => {
             { key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] },
             { key: "test-map", rememberedOn: "second", provenance: null, replaces: ["m-9"] },
           ],
-          stale: stale({ correctionLoop: 4, sameDaemon: true }),
+          stale: stale({ correctionLoop: 4, sameDaemon: false }),
         }),
       ).toEqual([
         expect.stringMatching(
           /^The plant "test-map" told remember to replace m-9: .* read as lost/,
         ),
-        expect.stringMatching(
-          /stale check was asked in the daemon that heard the correction \(loop 4\)/,
-        ),
+        expect.stringMatching(advisory),
       ]);
     },
     testLimit(5_000), // pure

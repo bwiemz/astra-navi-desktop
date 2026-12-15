@@ -55,9 +55,9 @@ export interface SoakReport {
   };
   samples: Sample[];
   /**
-   * Null when no daemon was up at the end (it ended inside a pause) or the run failed first. When
-   * the daemon up at the end is the one that heard the correction, the check is asked in a new one
-   * over the kept profile (3); `sameDaemon` says when that could not be done.
+   * Null when no daemon was up at the end (it ended inside a pause) or the run failed first. Asked
+   * in the daemon up at the end; when the correction was said in the last loop played, her answer
+   * may come from the chat and only her notes measure her (`notPassed`, R43).
    */
   stale: StaleCheck | null;
   /**
@@ -93,16 +93,10 @@ export interface SoakReport {
   awayRepairLines: string[];
   plants: PlantResult[];
   /**
-   * Each start's first recall, and again after the scenario's own restart (I4), and in the new
-   * daemon the stale check is asked in (3): the meaning model cold, so this is the cold recall
-   * time. Without the meaning channel recall ran by words (M13).
+   * Each start's first recall, and again after the scenario's own restart (I4): the meaning model
+   * cold, so this is the cold recall time. Without the meaning channel recall ran by words (M13).
    */
-  warmups: {
-    loop: number;
-    reason: "start" | "restart" | "stale-check";
-    ms: number;
-    channelsUsed: string[];
-  }[];
+  warmups: { loop: number; reason: "start" | "restart"; ms: number; channelsUsed: string[] }[];
   scheduled: {
     what: "dreaming.run";
     at: string;
@@ -148,7 +142,7 @@ export function notPassed(
     | "unhandledRejections"
     | "plants"
     | "stale"
-  > & { samples: readonly unknown[] },
+  > & { samples: readonly unknown[]; loops: readonly { index: number }[] },
 ): string[] {
   const items: string[] = [];
   for (const kill of report.kills) {
@@ -192,9 +186,12 @@ export function notPassed(
       `The plant "${plant.key}" told remember to replace ${plant.replaces.join(", ")}: it may have retired another planted fact, whose probe would then read as lost.`,
     );
   }
-  if (report.stale?.sameDaemon === true) {
+  // R43: whichever daemon answered, the one that heard it or one the scenario restarted after it,
+  // which reads its last 60 saved items back.
+  const correctionLoop = report.stale?.correctionLoop ?? null;
+  if (correctionLoop !== null && correctionLoop === report.loops.at(-1)?.index) {
     items.push(
-      `The stale check was asked in the daemon that heard the correction (loop ${report.stale.correctionLoop ?? "?"}), as no new one could be started: her answer may come from the chat, not her notes.`,
+      `The stale correction was said in the last loop played (loop ${correctionLoop}): her answer may come from the chat, as a restarted daemon reloads its last 60 saved items, so "answer", "saysGreen" and "blueAsCurrent" are advisory; her notes ("v1Current", "v2Current", "replacesV1") are the measure.`,
     );
   }
   return items;

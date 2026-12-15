@@ -36,7 +36,9 @@ const fact = (key: string, thing: string, verb: string, marker: string): Planted
  * Twenty facts about his project, each said as his own message (point 6). No two share half
  * their words by `sharedWordShare` (`RELATED_SHARE`): at `SIMILAR_SHARE` (0.6) `remember` calls
  * the second of two a near-copy of the first and offers to replace it (3a98d3), as "release
- * branch" and "art branch" did, and "input map" and "test map".
+ * branch" and "art branch" did, and "input map" and "test map". No two subjects share a word
+ * either, so her own notes stay below it when she writes "the Orbit project's ... is called",
+ * which "ship controller" and "controller layout" did not (R44).
  */
 export const RECALL_SET: readonly PlantedFact[] = [
   fact("build-box", "build box", "called", "Velloran"),
@@ -57,7 +59,7 @@ export const RECALL_SET: readonly PlantedFact[] = [
   fact("replay-system", "replay system", "called", "Trellivane"),
   fact("particle-library", "particle library", "named", "Fennoraxis"),
   fact("loading-screen", "loading screen", "called", "Orvellish"),
-  fact("controller-layout", "controller layout", "named", "Quorandel"),
+  fact("gamepad-bindings", "gamepad bindings", "named", "Quorandel"),
   fact("backup-drive", "backup drive", "labelled", "Brackenhold"),
 ];
 
@@ -430,7 +432,7 @@ export async function runRecallProbes(
 /** The stale seed's correction as it was said: in which loop, to which daemon, and her calls. */
 export interface StaleCorrection {
   loop: number;
-  /** The daemon that heard it: a check asked in this one can hear "green" from the chat. */
+  /** The daemon that heard it, for `StaleCheck.sameDaemon`. */
   daemon: AstraDaemon;
   /** That turn's calls, both goes. */
   calls: readonly TracedCall[];
@@ -447,10 +449,10 @@ export interface StaleCheck {
   /** The loop the correction was said in; null when it never was (3). */
   correctionLoop: number | null;
   /**
-   * True when the question was put to the daemon that heard the correction, so "green" may come
-   * from the chat rather than her notes. The loop asks in a new daemon instead whenever it can.
-   * False does not mean the chat is out of her prompt: a new daemon reads her saved conversation
-   * back (its last 60 items), and her rapport line names his last topic; `v1Current`,
+   * True when the question was put to the daemon that heard the correction. False does not mean
+   * the chat is out of her prompt: a daemon the scenario restarted reads her saved conversation
+   * back (its last 60 items), and her rapport line names his last topic. So when the correction
+   * was said in the last loop played, her answer is advisory either way (R43); `v1Current`,
    * `v2Current` and `replacesV1` read her notes alone.
    */
   sameDaemon: boolean;

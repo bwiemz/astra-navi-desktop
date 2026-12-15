@@ -95,8 +95,6 @@ export type SoakRigOptions = Omit<
 const MINUTE = 60_000;
 /** The stale fact's correction is said in the first loop that starts this far into the run. */
 const CORRECTION_AFTER_MS = 120 * MINUTE;
-/** The ledger of the new daemon the stale check is asked in (3); never a loop, never scored. */
-const STALE_CHECK_LEDGER = "stale-check.jsonl";
 /** Each editor build moves the rig's log clock on five minutes (rig.ts). */
 const BUILD_MS = 5 * MINUTE;
 
@@ -270,18 +268,10 @@ export async function runSoak(
       work,
     );
 
-  /**
-   * One recall with a long patience, so the probes after it are warm (point 3, I4, M13). The stale
-   * check's own daemon is warmed past the run's end, so only its limit cuts that one.
-   */
-  async function warm(
-    index: number,
-    running: EveningRig,
-    reason: SoakReport["warmups"][number]["reason"],
-  ): Promise<void> {
+  /** One recall with a long patience, so the probes after it are warm (point 3, I4, M13). */
+  async function warm(index: number, running: EveningRig, reason: "start" | "restart") {
     const { daemon } = running;
-    const what = `the recall warm-up after a ${reason === "stale-check" ? "start" : reason}`;
-    const warmed = await limited(what, TURN_LIMIT_MS, reason !== "stale-check", () =>
+    const warmed = await limited(`the recall warm-up after a ${reason}`, TURN_LIMIT_MS, true, () =>
       warmRecall(daemon),
     );
     warmedDaemon = daemon;
@@ -381,14 +371,10 @@ export async function runSoak(
     return sample.rootBytes > args.maxRootGib * 2 ** 30 ? "size-cap" : null;
   }
 
-  /**
-   * A new daemon on the shared root, with its own ledger and the run's log clock. `watchEnd`:
-   * the run's end cuts the start too (false for the stale check's daemon, started past the end).
-   */
-  async function startRig(
+  /** A new daemon on the shared root, with this loop's own ledger and log clock. */
+  async function startLoopRig(
     index: number,
-    ledgerName: string,
-    watchEnd: boolean,
+    script: Script,
     marked: MarkedTrace[],
   ): Promise<{ running: EveningRig; scripted: boolean }> {
     const base = rigOptions(index);
@@ -402,76 +388,28 @@ export async function runSoak(
     let marker: (() => number) | null = null;
     // Each build's header must be newer than the last loop's, or the watch misreads it (R2).
     logClock = Math.max(deps.now(), logClock);
-    const started = await limited(
-      "starting her daemon",
-      STEP_LIMIT_MS,
-      watchEnd,
-      async (signal) => {
-        const made = await startEveningRig({
-          ...base,
-          keepRoot: true,
-          ledgerFile: join(args.out, ledgerName),
-          logClockStart: logClock,
-          // R5: each trace with the ledger's length when it came, the one clock both share.
-          onTrace: (trace) => {
-            marked.push({ mark: marker?.() ?? 0, trace });
-            base.onTrace?.(trace);
-          },
-          ...(args.dreaming ? { dreamingProbe: awayWithNoRecentTurn } : {}),
-        });
-        // Up only after the start was given up: nothing else will stop it.
-        if (signal.aborted) await made.stop();
-        return made;
-      },
-    );
+    const started = await limited("starting her daemon", STEP_LIMIT_MS, true, async (signal) => {
+      const made = await startEveningRig({
+        ...base,
+        keepRoot: true,
+        ledgerFile: join(args.out, `loop-${index}.jsonl`),
+        logClockStart: logClock,
+        // R5: each trace with the ledger's length when it came, the one clock both share.
+        onTrace: (trace) => {
+          marked.push({ mark: marker?.() ?? 0, trace });
+          base.onTrace?.(trace);
+        },
+        ...(args.dreaming ? { dreamingProbe: awayWithNoRecentTurn } : {}),
+      });
+      // Up only after the start was given up: nothing else will stop it.
+      if (signal.aborted) await made.stop();
+      return made;
+    });
     marker = () => started.ledger.mark();
     rig = started;
-    return { running: started, scripted: base.scriptedModel !== undefined };
-  }
-
-  /** A loop's new daemon, with the loop's own ledger: what it plays is scored. */
-  async function startLoopRig(
-    index: number,
-    script: Script,
-    marked: MarkedTrace[],
-  ): Promise<{ running: EveningRig; scripted: boolean }> {
-    const started = await startRig(index, `loop-${index}.jsonl`, true, marked);
     logClock += (builds(script) + 1) * BUILD_MS;
-    played.push({ index, script, events: started.running.ledger.events, traces: marked });
-    return started;
-  }
-
-  /** The stale check, put to `asked`'s daemon, past the run's end: only its own limit cuts it. */
-  async function askStale(asked: EveningRig, newDaemon: boolean): Promise<StaleCheck> {
-    const check = await limited("the stale check", TURN_LIMIT_MS, false, () =>
-      checkStale(asked.daemon, asked, correction),
-    );
-    sequence.push(`check${newDaemon ? " (in a new daemon)" : ""}: ${STALE_SEED.query}`);
-    await log("stale-check", {
-      newDaemon,
-      correctionLoop: check.correctionLoop,
-      sameDaemon: check.sameDaemon,
-    });
-    return check;
-  }
-
-  /**
-   * 3a98d3's (3): the daemon up at the end heard the correction (said in the last loop, before
-   * any restart of the scenario's own), so "green" could come from the chat. The check is asked
-   * in a new daemon over the kept profile instead, started and warmed as a loop's is, with its
-   * own ledger. With a game or Unreal on the card no new daemon is started on it: the check is
-   * asked in this one, and the report says so (`sameDaemon`).
-   */
-  async function staleInNewDaemon(last: EveningRig, loop: number): Promise<StaleCheck> {
-    if (whyPause(await deps.gpuState()) !== null) return askStale(last, false);
-    await stopRig();
-    const { running } = await startRig(loop, STALE_CHECK_LEDGER, false, []);
-    // A stop from outside while it started: nothing more is asked of her.
-    if (stoppedNow) {
-      throw new RunStop("Stopped from outside while the stale check's daemon started.");
-    }
-    await warm(loop, running, "stale-check");
-    return askStale(running, true);
+    played.push({ index, script, events: started.ledger.events, traces: marked });
+    return { running: started, scripted: base.scriptedModel !== undefined };
   }
 
   /** What the first daemon says of itself, for the recipe. */
@@ -535,7 +473,7 @@ export async function runSoak(
     if (firstRig === null) describeFirst(running.daemon, scripted);
     await plantRest(running, traces);
     if (correction === null && loopStart - startedAtMs >= CORRECTION_AFTER_MS) {
-      // Which daemon hears it is kept: the check is put to another one when it can be (3).
+      // Which daemon hears it is kept: the check says whether it was asked in that one (3).
       const { daemon } = running;
       const calls = await runTurn("the stale correction", () => sayCorrection(running, traces));
       correction = { loop: index, daemon, calls };
@@ -626,15 +564,21 @@ export async function runSoak(
     // The end checks are past the run's end on purpose: only their own limit cuts them.
     const running = rig;
     if (running) {
-      // The daemon up at the end heard the correction: asked in a new one, after the end checks.
-      const heardIt = correction !== null && correction.daemon === running.daemon;
-      if (!heardIt) stale = await askStale(running, false);
-      // On the daemon the evening ended in, before any new one replaces it.
+      // Asked in the daemon up at the end, whichever heard the correction (R43): no new daemon,
+      // which would read the chat back anyway. Before the end checks, so they cover its turn.
+      const check = await limited("the stale check", TURN_LIMIT_MS, false, () =>
+        checkStale(running.daemon, running, correction),
+      );
+      stale = check;
+      sequence.push(`check: ${STALE_SEED.query}`);
+      await log("stale-check", {
+        correctionLoop: check.correctionLoop,
+        sameDaemon: check.sameDaemon,
+      });
       await limited("the end checks", TURN_LIMIT_MS, false, async () => {
         await guardCodeFixes(running.daemon);
         runningAtEnd = runningOf(await running.daemon.invokeRpc("repair.list"));
       });
-      if (heardIt) stale = await staleInNewDaemon(running, correction?.loop ?? 0);
     }
   } catch (error) {
     if (stoppedNow) {
