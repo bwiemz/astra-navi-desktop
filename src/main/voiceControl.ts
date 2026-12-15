@@ -130,7 +130,7 @@ import {
 } from "../core/voice/streamingVoiceCascade.ts";
 import { afterWakeName } from "../core/wakeName.ts";
 import type { HearingTimeline } from "./hearingTimeline.ts";
-import { herFullName, isSpeechPhrase } from "../shared/interruptionPhrases.ts";
+import { herFullName, isSpeechPhrase, opensWithPhrase } from "../shared/interruptionPhrases.ts";
 import type {
   BrainEvent,
   HoldForWordsResult,
@@ -2080,6 +2080,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       answeredWithoutBrain(said, "words");
       return "speech-phrase";
     }
+    // Whether her voice was out when his words came, read before the pause they end is dropped.
+    const voiceWasOut = speakerPlaying || speaker?.paused === true;
     // Any other words to her end the pause: what she had still to say is dropped.
     if (speaker?.paused) stopSpeaking();
 
@@ -2198,8 +2200,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // On next (sync 28): each branch answers here the way next's other answered-here paths do (route
     // "answered-here", the hearing route, a hold release). Over a read-out only silence acts, by next's
     // rule that nothing doing more than stop, quiet or read acts there; the rest goes on below.
+    // Silence acts only on a voice that was out, and only when the silence words open his: as
+    // with "stop reading", words she cannot act on go to the brain, and a name that is not hers
+    // ("Kira, stop talking" under an untrusted import) commands nothing.
     const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
-    const controlCmd = isExplicitMuteToggle ? null : classifyControlCommand(said);
+    const classified = isExplicitMuteToggle ? null : classifyControlCommand(said);
+    const controlCmd =
+      classified?.kind === "silence_voice" &&
+      !(voiceWasOut && opensWithPhrase(said, classified.matchedPhrase, herName))
+        ? null
+        : classified;
     if (controlCmd && (!overReadOut || controlCmd.kind === "silence_voice")) {
       const sep = resolveControlSeparation();
       if (controlCmd.kind === "silence_voice") {
@@ -2213,6 +2223,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return "answered-here";
       }
       if (controlCmd.kind === "pointer_takeover") {
+        // Her hands read hands-off, not the takeover, so held work let go on could take the mouse
+        // from him: a takeover over held work ends that work, as a stop does (in preview too), and
+        // before anything is awaited. With nothing held it acts as on main.
+        const endHeldWork = heldNow();
+        if (endHeldWork) {
+          deps.interruptBrain();
+          stopSpeaking();
+        }
         if (!isDryRun) {
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
@@ -2225,7 +2243,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           deps.onControlCommandReceipt?.(receipt);
         }
         deps.hearing?.setRoute("fast");
-        answeredWithoutBrain(said, "answered-here");
+        answeredWithoutBrain(said, endHeldWork ? null : "answered-here");
         return "answered-here";
       }
       if (controlCmd.kind === "cancel_task") {

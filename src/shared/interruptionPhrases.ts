@@ -105,3 +105,15 @@ export function isWorkPhrase(words: string, herName?: string): boolean {
 export function isSpeechPhrase(words: string, herName?: string): boolean {
   return matches(words, SPEECH_PHRASES, herName);
 }
+
+/**
+ * Whether his words open with this phrase, once her name, "please" and "just" are stripped from
+ * the front as above: "Stop talking and keep going" opens with "stop talking"; "Kira, stop
+ * reading" does not when Kira is not her name (an untrusted import's never is).
+ */
+export function opensWithPhrase(words: string, phrase: string, herName?: string): boolean {
+  const head = trimEnd(normalise(phrase));
+  if (!head) return false;
+  const text = stripLeading(trimEnd(normalise(words)), nameForms(herName));
+  return text.startsWith(head) && !/[\p{L}\p{N}]/u.test(text.charAt(head.length));
+}
