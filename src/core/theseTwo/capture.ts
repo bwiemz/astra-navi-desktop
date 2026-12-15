@@ -1,0 +1,352 @@
+/**
+ * What one press of the mark key (or "mark this") does, in route order (these-two spec §2):
+ * exclusions first, then the IDE, then the accessibility bus, then copy-then-mark. No pointer,
+ * key, click, scroll or focus is ever sent: this only reads. The one line logged holds no text,
+ * no title and no path.
+ */
+import type { ExclusionTarget } from "../exclusionPolicy.ts";
+import type { SelectionRead } from "../platform/adapter.ts";
+import {
+  CANONICAL_PRIVATE_APPS,
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "../privacyDefaults.ts";
+import { withoutSecrets } from "../secrets.ts";
+import { anchorCode, anchorLog, type AnchorDeps } from "./anchor.ts";
+import type { ClipboardMark, ClipboardRefusal } from "./clipboardMark.ts";
+import { MAX_MARK_CHARS, spokenLabel, type Label, type MarkStore } from "./marks.ts";
+import type { FileAnchor, LogAnchor, Mark, Rect } from "./types.ts";
+import { looksLikeUnrealLogLine } from "./unrealLogLine.ts";
+
+export interface ForegroundWindow {
+  app: string;
+  title: string;
+  url?: string;
+  path?: string;
+  isPrivate?: boolean;
+  pid: number | null;
+  rect: Rect | null;
+  clientOrigin: { x: number; y: number } | null;
+}
+
+/** A selection the IDE bridge reports; lines are 1-based and inclusive, 0 when the IDE sent no range. */
+export interface IdeSelection {
+  text: string;
+  file: string;
+  startLine: number;
+  endLine: number;
+  documentVersion: number | null;
+  unsaved: boolean | null;
+  ide: string;
+}
+
+export interface CaptureDeps {
+  /** The active window, read once at the press. */
+  foreground(): Promise<ForegroundWindow | null>;
+  isExcluded(target: ExclusionTarget): boolean;
+  /** Answers only when the focused window is that IDE's; the title only picks among its windows. */
+  ideSelection(appClass: string, title?: string): Promise<IdeSelection | null>;
+  readSelection(): Promise<SelectionRead>;
+  /** The accessibility switch is kept on by the setting, so a capture needs no hold of its own. */
+  keepSwitchOn(): boolean;
+  hold(holder: string): Promise<() => void>;
+  clipboard: ClipboardMark;
+  anchor: AnchorDeps;
+  locked(): boolean;
+  chromeNoteShown(): boolean;
+  noteChromeShown(): void;
+  now(): number;
+  /** The daemon's log; defaults to console.info. Only `traceLine` goes here. */
+  log?(line: string): void;
+}
+
+export type CaptureOutcome =
+  | { taken: Mark; said: string }
+  | { refused: "excluded" | "both-taken" | "locked" | "nothing"; said: string }
+  | { copyThenMark: "chrome" | "firefox-switch-off" | "not-readable"; said: string }
+  | { clipboard: ClipboardRefusal; said: string };
+
+/** Desktop main may hand over its own clipboard (win32/darwin): a hash at the first press, the text at the second. */
+export interface GivenClipboard {
+  clipboardHash?: string;
+  clipboardText?: string;
+}
+
+export const CAPTURE_HOLDER = "these-two:capture";
+export const EXCLUDED_SAID = "That window is one you've kept me out of.";
+export const BOTH_TAKEN_SAID = "You have A and B. Clear one first.";
+export const LOCKED_SAID = "Your screen is locked, so I won't mark anything.";
+export const NO_WINDOW_SAID = "I can't tell which window is in front, so I didn't read anything.";
+export const WINDOW_CHANGED_SAID =
+  "The window in front changed while I was reading, so I didn't take it. Press the key again.";
+/** Said once (G40 d): his launcher is his call, and she never edits it. */
+export const CHROME_LAUNCHER_NOTE =
+  "Starting it with --force-renderer-accessibility, in your own launcher, would change that; that's your call, and I won't touch it.";
+const AGAIN = "Copy it and press the key again.";
+
+/** As the spatial binder's own list: these programs' windows are never read. */
+const PRIVATE_APPS = [...new Set([...CANONICAL_PRIVATE_APPS, "kwalletmanager", "pass"])];
+
+/** The binder's private-window rules (spatialBinding.ts `isWindowExcluded`), before his own exclusions. */
+export function windowIsPrivate(app: string, title: string): boolean {
+  const lower = app.trim().toLowerCase();
+  if (lower !== "" && PRIVATE_APPS.some((name) => lower.includes(name))) return true;
+  if (isPrivateAppName(app)) return true;
+  return title !== "" && (isPrivateWindowTitle(title) || isBankingWindowTitle(title));
+}
+
+const KNOWN_PROGRAMS: Readonly<Record<string, string>> = {
+  konsole: "Konsole",
+  yakuake: "Yakuake",
+  firefox: "Firefox",
+  "firefox-esr": "Firefox",
+  chrome: "Chrome",
+  "google-chrome": "Chrome",
+  chromium: "Chromium",
+  "chromium-browser": "Chromium",
+  code: "VS Code",
+  "code-oss": "VS Code",
+  codium: "VSCodium",
+  kate: "Kate",
+  kwrite: "KWrite",
+  meld: "Meld",
+  dolphin: "Dolphin",
+  okular: "Okular",
+  alacritty: "Alacritty",
+  unrealeditor: "Unreal Editor",
+};
+
+const KNOWN_IDES: Readonly<Record<string, string>> = {
+  vscode: "VS Code",
+  neovim: "Neovim",
+  nvim: "Neovim",
+  "android-studio": "Android Studio",
+  "jetbrains-idea": "IntelliJ IDEA",
+  "jetbrains-clion": "CLion",
+  "jetbrains-rider": "Rider",
+  "jetbrains-pycharm": "PyCharm",
+  "jetbrains-webstorm": "WebStorm",
+  "jetbrains-goland": "GoLand",
+};
+
+/** A program's name as a name and nothing else: no path, no sentence, at most 40 characters. */
+function cleanName(raw: string): string {
+  const parts = raw.trim().split(".");
+  const name = parts.length >= 3 ? (parts[parts.length - 1] ?? raw) : raw;
+  return name
+    .replace(/[^\p{L}\p{N} ._+-]/gu, "")
+    .trim()
+    .slice(0, 40);
+}
+
+function capitalised(name: string): string {
+  return name.length > 0 ? `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}` : name;
+}
+
+/** The program's shown name ("Konsole", "Firefox"), from its window class. */
+export function shownSource(app: string): string {
+  const name = cleanName(app);
+  return KNOWN_PROGRAMS[name.toLowerCase()] ?? (capitalised(name) || "a program");
+}
+
+/** The IDE's shown name ("VS Code", "Rider"), from the bridge's kind. */
+export function ideShownName(ide: string): string {
+  const kind = cleanName(ide).toLowerCase();
+  const known = KNOWN_IDES[kind];
+  if (known) return known;
+  const product = kind.startsWith("jetbrains-") ? kind.slice("jetbrains-".length) : kind;
+  return capitalised(product) || "your IDE";
+}
+
+/** Exactly `mark A: route=… source=… chars=… anchored=… stale=…`: no text, title or path. */
+export function traceLine(mark: Mark): string {
+  const stale = mark.stale === null ? "no" : (Object.keys(mark.stale)[0] ?? "yes");
+  return `mark ${mark.label}: route=${mark.route} source=${mark.source} chars=${mark.text.length} anchored=${mark.anchor?.kind ?? "no"} stale=${stale}`;
+}
+
+function isChromeFamily(app: string): boolean {
+  return /chrom(e|ium)|brave|vivaldi|microsoft-edge/i.test(app);
+}
+
+function isFirefoxFamily(app: string): boolean {
+  return /firefox|librewolf|waterfox/i.test(app);
+}
+
+function firstLine(text: string): string {
+  return text.split(/\r?\n/).find((l) => l.trim() !== "") ?? "";
+}
+
+/** A log line is anchored in the project's logs; anything else in his repositories. */
+function anchorText(text: string, deps: AnchorDeps): Promise<FileAnchor | LogAnchor | null> {
+  return looksLikeUnrealLogLine(firstLine(text)) ? anchorLog(text, deps) : anchorCode(text, deps);
+}
+
+function clipboardSaid(refusal: ClipboardRefusal): string {
+  switch (refusal) {
+    case "password-like":
+      return "That looks like a password; I won't take it.";
+    case "unchanged":
+      return "Nothing new was copied since your first press, so I didn't take anything. Press the key, copy it, and press again.";
+    case "too-late":
+      return "That was more than 30 seconds after your first press, so I didn't take it. Press the key, copy it, and press again.";
+    case "empty":
+      return "The clipboard is empty, so I didn't take anything.";
+    case "unavailable":
+      return "I can't read the clipboard here, so I didn't take anything.";
+    case "no-snapshot":
+      return "Press the key, copy it, and press again.";
+  }
+}
+
+function copyThenMarkSaid(
+  kind: "chrome" | "firefox-switch-off" | "not-readable",
+  source: string,
+  read: SelectionRead,
+  withLauncherNote: boolean,
+): string {
+  if (kind === "chrome") {
+    const note = withLauncherNote ? ` ${CHROME_LAUNCHER_NOTE}` : "";
+    return `I can't see selections in ${source} unless it was started with accessibility on.${note} ${AGAIN}`;
+  }
+  if (kind === "firefox-switch-off") {
+    return `I can't see selections in ${source} unless accessibility is kept on in my settings before you select. ${AGAIN}`;
+  }
+  if ("none" in read && read.none === "no-selection") {
+    return `I don't see anything selected in ${source}. Select it, or copy it, and press the key again.`;
+  }
+  return `I can't see what's selected in ${source}. ${AGAIN}`;
+}
+
+/** The accessibility bus's reading, holding the switch for this one read unless the setting keeps it on. */
+async function readOverBus(deps: CaptureDeps): Promise<SelectionRead> {
+  let release: (() => void) | null = null;
+  try {
+    if (!deps.keepSwitchOn()) release = await deps.hold(CAPTURE_HOLDER).catch(() => null);
+    return await deps.readSelection();
+  } catch {
+    return { none: "not-on-bus" };
+  } finally {
+    release?.();
+  }
+}
+
+interface Taken {
+  route: Mark["route"];
+  source: string;
+  text: string;
+  cut: boolean;
+  anchor: FileAnchor | LogAnchor | null;
+}
+
+/** Redacted first, then cut at 4,000 characters. */
+function kept(raw: string, alreadyCut: boolean): { text: string; cut: boolean } {
+  const clean = withoutSecrets(raw);
+  return { text: clean.slice(0, MAX_MARK_CHARS), cut: alreadyCut || clean.length > MAX_MARK_CHARS };
+}
+
+async function fromIde(sel: IdeSelection, deps: AnchorDeps): Promise<Taken> {
+  // The bridge cuts a selection at 4,000 characters (after redacting it): one that long was cut.
+  const { text, cut } = kept(sel.text, sel.text.length >= MAX_MARK_CHARS);
+  let anchor: FileAnchor | LogAnchor | null;
+  if (/\.log$/i.test(sel.file)) {
+    anchor = await anchorLog(
+      text,
+      deps,
+      sel.startLine >= 1 ? { file: sel.file, line: sel.startLine } : undefined,
+    );
+  } else if (sel.startLine >= 1 && sel.endLine >= sel.startLine) {
+    anchor = await anchorCode(text, deps, {
+      file: sel.file,
+      startLine: sel.startLine,
+      endLine: sel.endLine,
+      documentVersion: sel.documentVersion,
+      unsaved: sel.unsaved,
+    });
+  } else {
+    anchor = await anchorCode(text, deps);
+  }
+  return { route: "ide", source: ideShownName(sel.ide), text, cut, anchor };
+}
+
+export async function capture(
+  store: MarkStore,
+  deps: CaptureDeps,
+  wanted?: Label,
+  given: GivenClipboard = {},
+): Promise<CaptureOutcome> {
+  if (deps.locked()) return { refused: "locked", said: LOCKED_SAID };
+  const label = wanted ?? store.next();
+  if (label === null) return { refused: "both-taken", said: BOTH_TAKEN_SAID };
+
+  // 1. Exclusions, before any read and any hold.
+  const fg = await deps.foreground().catch(() => null);
+  if (fg === null) return { refused: "nothing", said: NO_WINDOW_SAID };
+  const target: ExclusionTarget = {
+    app: fg.app,
+    title: fg.title,
+    ...(fg.url === undefined ? {} : { url: fg.url }),
+    ...(fg.path === undefined ? {} : { path: fg.path }),
+  };
+  if (fg.isPrivate === true || windowIsPrivate(fg.app, fg.title) || deps.isExcluded(target)) {
+    return { refused: "excluded", said: EXCLUDED_SAID };
+  }
+  const source = shownSource(fg.app);
+
+  // 2. The IDE, only when the window in front is that IDE's.
+  let taken: Taken | null = null;
+  const ide = await deps.ideSelection(fg.app, fg.title).catch(() => null);
+  if (ide !== null && ide.text.trim() !== "") taken = await fromIde(ide, deps.anchor);
+
+  // 3. The accessibility bus.
+  let read: SelectionRead = { none: "not-on-bus" };
+  if (taken === null) {
+    read = await readOverBus(deps);
+    if ("text" in read && read.text.trim() !== "") {
+      // The bus read the program it found in front; if that is not the window checked above, the
+      // exclusions were checked for another window, so nothing read here is kept.
+      if (read.pid > 0 && fg.pid !== null && fg.pid > 0 && read.pid !== fg.pid) {
+        return { refused: "nothing", said: WINDOW_CHANGED_SAID };
+      }
+      const { text, cut } = kept(read.text, read.cut);
+      taken = { route: "atspi", source, text, cut, anchor: await anchorText(text, deps.anchor) };
+    }
+  }
+
+  // 4. Copy, then mark: the first press keeps a hash, the second takes what was copied.
+  if (taken === null) {
+    if (!deps.clipboard.pending()) {
+      await deps.clipboard.snapshot(given.clipboardHash);
+      const kind = isChromeFamily(fg.app)
+        ? "chrome"
+        : isFirefoxFamily(fg.app) && !deps.keepSwitchOn()
+          ? "firefox-switch-off"
+          : "not-readable";
+      const withNote = kind === "chrome" && !deps.chromeNoteShown();
+      if (withNote) deps.noteChromeShown();
+      return { copyThenMark: kind, said: copyThenMarkSaid(kind, source, read, withNote) };
+    }
+    const took = await deps.clipboard.take(given.clipboardText);
+    if ("refused" in took) return { clipboard: took.refused, said: clipboardSaid(took.refused) };
+    const { text, cut } = kept(took.text, false);
+    taken = { route: "clipboard", source, text, cut, anchor: await anchorText(text, deps.anchor) };
+  }
+
+  // A lock that came while reading drops what was read.
+  if (deps.locked()) return { refused: "locked", said: LOCKED_SAID };
+  const mark: Mark = {
+    label,
+    route: taken.route,
+    source: taken.source,
+    text: taken.text,
+    takenAt: deps.now(),
+    windowRect: fg.rect,
+    textRect: null,
+    anchor: taken.anchor,
+    stale: null,
+  };
+  store.put(mark, { origin: target, cut: taken.cut });
+  deps.clipboard.clear(); // a copy still awaited is not wanted now
+  (deps.log ?? ((line: string) => console.info(line)))(traceLine(mark));
+  return { taken: mark, said: spokenLabel(mark, taken.cut) };
+}

@@ -282,6 +282,54 @@ export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
 /** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
 export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
 
+/** Why a mark may no longer point at what he marked ("these two", 8A). */
+export type StaleReasonView =
+  | { moved: { from: number; to: number } }
+  | { gone: true }
+  | { branch: { was: string; now: string } };
+
+/**
+ * One of his marks as the panel shows it. Never more of its text than `preview`, and none when
+ * `hidden` (its window is excluded now). Desktop main strips `openPath` and `root`, as for DetailItem.
+ */
+export interface MarkView {
+  label: "A" | "B";
+  source: string;
+  route: "ide" | "atspi" | "clipboard";
+  takenAt: number;
+  /** "Source/Shooter/MyActor.cpp:118-131" or "ShooterGame.log:4212"; null when unanchored or hidden. */
+  place: string | null;
+  /** "main @ 3f2a91c · committed" or "16:04:33 · Warning · LogShooter"; null when unknown or hidden. */
+  revision: string | null;
+  /** The first 3 lines of the redacted text, at most 400 characters; "" when hidden. */
+  preview: string;
+  moreLines: number;
+  cut: boolean;
+  stale: StaleReasonView | null;
+  hidden: boolean;
+  /** Absolute; stripped by desktop main. */
+  openPath?: string;
+  /** Stripped by desktop main. */
+  root?: string;
+  /** Added by desktop main for the renderer. */
+  jumpId?: string;
+}
+
+/** One fact worked out before the question goes to the model, and shown on the card whatever it says. */
+export interface EvidenceLine {
+  tag: "for" | "against" | "neutral";
+  text: string;
+}
+
+/** Both marks, the evidence between them, and what she says about them now (said once). */
+export interface MarksView {
+  marks: MarkView[];
+  evidence: EvidenceLine[];
+  notice: string | null;
+  /** A first press is waiting for him to copy and press again. */
+  awaitingCopy: boolean;
+}
+
 export type BrainEvent =
   | { type: "status"; state: "idle" }
   /** `spoken` is true when the message being answered was said aloud. */
@@ -352,6 +400,8 @@ export type BrainEvent =
   | { type: "detail"; reply: string; items: DetailItem[]; more: number }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
+  /** His marks A and B as they are now ("these two", 8A). Stays on this PC: never sent on. */
+  | { type: "marks"; view: MarksView }
   /** Her work paused while his words are made out (8B-1), and how that pause ended. */
   | { type: "hold"; state: "held" }
   | { type: "hold"; state: "settled"; how: HoldEnd }

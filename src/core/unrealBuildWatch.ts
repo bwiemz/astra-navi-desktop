@@ -46,7 +46,7 @@ export const MAX_UNREAL_LOG_TAIL_BYTES = 2 * 1024 * 1024;
  * Reads at most the trailing `maxBytes` (default 2 MiB) of a UE5 build log so multi-hundred-MB
  * `Saved/Logs/*.log` files never spike memory. When seeking mid-file, skips any partial first line.
  */
-async function readLogTail(
+export async function readLogTail(
   filePath: string,
   maxBytes = MAX_UNREAL_LOG_TAIL_BYTES,
 ): Promise<string> {

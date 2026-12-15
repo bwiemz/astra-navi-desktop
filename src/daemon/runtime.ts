@@ -252,6 +252,8 @@ import {
   type RecallModelStatus,
 } from "./handlers/cloudCascadeHandlers.ts";
 import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerChoices.ts";
+import { buildMarksRpcHandlers } from "./handlers/marksHandlers.ts";
+import { TheseTwoWiring } from "./theseTwoWiring.ts";
 import {
   createWatchSupervisorHandlers,
   type WatchSupervisorHandlers,
@@ -526,6 +528,8 @@ export class AstraDaemon {
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
+  /** "These two" (8A): his marks A and B, kept in memory only. */
+  private readonly theseTwo: TheseTwoWiring;
   private readonly evolutionSdft: EvolutionSdftController;
 
   constructor(options: AstraDaemonOptions = {}) {
@@ -798,6 +802,16 @@ export class AstraDaemon {
       getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
     });
+    this.theseTwo = new TheseTwoWiring({
+      config: this.config,
+      emit: (event) => this.emitBrainEvent(event),
+      locked: () => this.screenLocked || this.isLocked(),
+      adapter: () => this.platformAdapter,
+      accessibilitySwitch: () => this.accessibilitySwitch,
+      ideBridge: () => this.ideBridgeServer,
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      approvedRoots: () => this.getBuildWatch()?.approvedRoots() ?? [],
+    });
     this.evolutionSdft = createEvolutionSdftController({
       dataPath: this.dataPath,
       appRoot: options.appRoot ?? process.cwd(),
@@ -993,6 +1007,7 @@ export class AstraDaemon {
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
     if (next) {
+      this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -2362,6 +2377,7 @@ export class AstraDaemon {
       this.uiBridge.onStageEmbodimentChanged?.(emb);
       this.ipcServer?.broadcastEvent("stage:embodiment-config", emb);
       this.uiBridge.onPresenceChanged?.();
+      this.theseTwo.syncKeepSwitch();
     };
     if (!this.config.value.firstMetAt) {
       await this.config.update({ firstMetAt: new Date().toISOString() });
@@ -2444,6 +2460,7 @@ export class AstraDaemon {
       antiCheatGuard: this.antiCheatGuard,
       accessibilitySwitch: (this.accessibilitySwitch = await createAccessibilitySwitch(this.dataPath)),
     });
+    this.theseTwo.start();
 
     this.dataRoutingPolicy = new DataRoutingPolicy({
       home: this.environment.home,
@@ -5045,6 +5062,7 @@ export class AstraDaemon {
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
       ...this.buildWatch.buildRpcHandlers(),
+      ...buildMarksRpcHandlers(this.theseTwo),
     };
   }
 
@@ -5084,6 +5102,7 @@ export class AstraDaemon {
       handsHeld = true;
       this.uiBridge.onError?.("daemon:stop:hands", error);
     }
+    this.theseTwo.stop(); // his marks go, and the kept switch hold before the switch stops
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;

@@ -1,0 +1,524 @@
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { ConfigSchema, ConfigStore } from "../src/core/config";
+import { CAPTURE_HOLDER, CHROME_LAUNCHER_NOTE, EXCLUDED_SAID } from "../src/core/theseTwo/capture";
+import type { FileAnchor, LogAnchor, Mark } from "../src/core/theseTwo/types";
+import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers";
+import { KEEP_HOLDER, latestBuildAtFor, selectionLines } from "../src/daemon/theseTwoWiring";
+import type { MarksView } from "../src/shared/ipc";
+import { T0, selectedText, windowOf, wiringRig } from "./helpers/theseTwoWiringRig";
+
+/**
+ * "These two" as the daemon runs it (8A): the kept switch, the re-check after each change, what is
+ * shown when a window is excluded since, the honest build time, and the daemon's calls. Every outside
+ * thing is a fake (helpers/theseTwoWiringRig.ts); nothing reaches the desktop, the bus or git.
+ */
+
+const tempDirs: string[] = [];
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "these-two-wiring-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** Lets the switch's hold (a resolved promise) land. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+}
+
+const FILE_ANCHOR: FileAnchor = {
+  kind: "file",
+  path: "/home/him/Shooter/Source/Shooter/MyActor.cpp",
+  shownPath: "Source/Shooter/MyActor.cpp",
+  startLine: 118,
+  endLine: 120,
+  linesHash: "h",
+  branch: "main",
+  commit: "3f2a91c0",
+  uncommitted: true,
+  unsaved: false,
+  documentVersion: null,
+  side: "new",
+};
+
+const LOG_ANCHOR: LogAnchor = {
+  kind: "log",
+  path: "/home/him/Shooter/Saved/Logs/ShooterGame.log",
+  shownName: "ShooterGame.log",
+  line: 4212,
+  lineHash: "l",
+  occurrences: 1,
+  loggedAt: "2026.12.15-16.04.11:208",
+  loggedAtMs: T0,
+  frame: 412,
+  category: "LogShooter",
+  verbosity: "Warning",
+};
+
+function markOf(label: "A" | "B", anchor: FileAnchor | LogAnchor | null, text: string): Mark {
+  return {
+    label,
+    route: "atspi",
+    source: "Konsole",
+    text,
+    takenAt: T0,
+    windowRect: null,
+    textRect: null,
+    anchor,
+    stale: null,
+  };
+}
+
+describe("the kept switch", () => {
+  it("is held from her start while the setting is on, and let go when it is turned off", async () => {
+    const r = wiringRig({ settings: { keepAccessibilityOn: true } });
+    r.wiring.syncKeepSwitch();
+    await settle();
+    expect(r.holds).toEqual([KEEP_HOLDER]);
+
+    // With it held, a capture takes no hold of its own.
+    r.selection.next = selectedText("read with the switch kept on");
+    await r.wiring.capture();
+    expect(r.holds).toEqual([KEEP_HOLDER]);
+    expect(r.wiring.store.get("A")?.route).toBe("atspi");
+
+    r.settings = { ...r.settings, keepAccessibilityOn: false };
+    r.wiring.syncKeepSwitch();
+    expect(r.released).toEqual([KEEP_HOLDER]);
+
+    // Off: each read holds just around itself again.
+    r.selection.next = selectedText("read with the switch off");
+    await r.wiring.capture();
+    expect(r.holds).toEqual([KEEP_HOLDER, CAPTURE_HOLDER]);
+    expect(r.released).toEqual([KEEP_HOLDER, CAPTURE_HOLDER]);
+  });
+
+  it("is taken when the setting is turned on later, and let go at her stop", async () => {
+    const r = wiringRig();
+    r.wiring.syncKeepSwitch();
+    await settle();
+    expect(r.holds).toEqual([]);
+    r.settings = { ...r.settings, keepAccessibilityOn: true };
+    r.wiring.syncKeepSwitch();
+    r.wiring.syncKeepSwitch(); // a second change notice holds nothing more
+    await settle();
+    expect(r.holds).toEqual([KEEP_HOLDER]);
+    r.wiring.stop();
+    expect(r.released).toEqual([KEEP_HOLDER]);
+  });
+
+  it("turned off before the hold lands, the hold is let go as soon as it does", async () => {
+    const r = wiringRig({ settings: { keepAccessibilityOn: true } });
+    r.wiring.syncKeepSwitch();
+    r.settings = { ...r.settings, keepAccessibilityOn: false };
+    r.wiring.syncKeepSwitch();
+    await settle();
+    expect(r.holds).toEqual([KEEP_HOLDER]);
+    expect(r.released).toEqual([KEEP_HOLDER]);
+  });
+
+  it("is never held where selections are not read over the bus", async () => {
+    const r = wiringRig({ settings: { keepAccessibilityOn: true } });
+    r.platform = "win32";
+    r.wiring.syncKeepSwitch();
+    await settle();
+    r.selection.next = selectedText("not read here");
+    await r.wiring.capture();
+    expect(r.holds).toEqual([]);
+  });
+});
+
+describe("before anything is read", () => {
+  it("an excluded window is not read by any route, and nothing is held", async () => {
+    const r = wiringRig();
+    r.front.window = windowOf("code", "secret-project — Visual Studio Code", 7100);
+    r.ide.clients = [
+      {
+        sessionId: "s1",
+        clientId: "vscode-1",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: ["/home/him/secret-project"],
+        capabilities: [],
+        connectedAt: "2026-12-15T19:00:00.000Z",
+        lastSeenAt: "2026-12-15T19:59:00.000Z",
+      },
+    ];
+    r.exclude.test = (t) => t.app === "code";
+    r.selection.next = selectedText("never read", 7100);
+    const view = await r.wiring.capture();
+    expect(view.notice).toBe(EXCLUDED_SAID);
+    expect(view.marks).toEqual([]);
+    expect(r.ide.calls).toBe(0);
+    expect(r.selection.reads).toBe(0);
+    expect(r.clip.reads).toBe(0);
+    expect(r.holds).toEqual([]);
+  });
+
+  it("with no exclusion list to check against, nothing is read (fails closed)", async () => {
+    const r = wiringRig();
+    r.exclude.policy = false;
+    r.selection.next = selectedText("never read");
+    const view = await r.wiring.capture();
+    expect(view.notice).toBe(EXCLUDED_SAID);
+    expect(r.selection.reads).toBe(0);
+    expect(r.holds).toEqual([]);
+  });
+});
+
+describe("at display", () => {
+  it("a mark whose window has been excluded since is shown without its text, and no evidence", async () => {
+    const r = wiringRig();
+    r.selection.next = selectedText("CanaryKonsoleLine");
+    await r.wiring.capture();
+    r.front.window = windowOf("firefox", "Docs — Mozilla Firefox", 6100);
+    r.selection.next = selectedText("CanaryFirefoxLine", 6100);
+    await r.wiring.capture();
+
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    const view = r.wiring.list();
+    const a = view.marks.find((m) => m.label === "A");
+    expect(a).toMatchObject({
+      hidden: true,
+      preview: "",
+      place: null,
+      revision: null,
+      stale: null,
+    });
+    expect(JSON.stringify(view)).not.toContain("CanaryKonsoleLine");
+    expect(view.evidence).toEqual([]);
+    expect(view.marks.find((m) => m.label === "B")?.preview).toBe("CanaryFirefoxLine");
+  });
+
+  it("a mark whose file is in an excluded folder is hidden", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "CanaryFileText"), {
+      origin: { app: "org.kde.konsole", title: "t" },
+    });
+    r.exclude.test = (t) => t.path?.startsWith("/home/him/Shooter/") === true;
+    expect(r.wiring.list().marks[0]?.hidden).toBe(true);
+    expect(JSON.stringify(r.wiring.list())).not.toContain("CanaryFileText");
+  });
+
+  it("with no exclusion list, every mark is hidden (fails closed)", async () => {
+    const r = wiringRig();
+    r.selection.next = selectedText("CanaryShownBefore");
+    await r.wiring.capture();
+    r.exclude.policy = false;
+    expect(r.wiring.list().marks[0]?.hidden).toBe(true);
+    expect(JSON.stringify(r.wiring.list())).not.toContain("CanaryShownBefore");
+  });
+});
+
+describe("re-checking after each change", () => {
+  it("a moved mark is asked about once; yes moves it to its new lines", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    r.recheckAnswer.A = { stale: { moved: { from: 118, to: 130 } } };
+
+    const first = await r.wiring.forget("B");
+    expect(first.notice).toBe("A moved from line 118 to 130. Use the new place?");
+    expect(first.marks[0]?.stale).toEqual({ moved: { from: 118, to: 130 } });
+    const second = await r.wiring.forget("B");
+    expect(second.notice).toBeNull(); // asked once
+
+    r.recheckAnswer.A = { stale: null };
+    const moved = await r.wiring.reanchor("A", true);
+    const anchor = r.wiring.store.get("A")?.anchor;
+    expect(anchor?.kind === "file" && [anchor.startLine, anchor.endLine]).toEqual([130, 132]);
+    expect(moved.marks[0]?.stale).toBeNull();
+  });
+
+  it("no keeps the mark as taken, still shown stale, and she asks no more", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    r.recheckAnswer.A = { stale: { branch: { was: "main", now: "feature/ammo" } } };
+    const asked = await r.wiring.forget("B");
+    expect(asked.notice).toBe(
+      "A was marked on main, and you're on feature/ammo now. Find it on feature/ammo?",
+    );
+    const kept = await r.wiring.reanchor("A", false);
+    expect(kept.notice).toBeNull();
+    expect(kept.marks[0]?.stale).toEqual({ branch: { was: "main", now: "feature/ammo" } });
+    expect(r.wiring.store.get("A")?.anchor).toEqual(FILE_ANCHOR);
+  });
+
+  it("a gone mark is not followed again until he re-anchors or clears it", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    r.recheckAnswer.A = { stale: { gone: true } };
+    const first = await r.wiring.forget("B");
+    expect(first.notice).toBe("A is no longer where it was marked. Look for it again?");
+    await r.wiring.forget("B");
+    await r.wiring.forget("B");
+    expect(r.rechecked).toEqual(["A"]);
+  });
+
+  it("a stale question about a hidden mark is not asked", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"), {
+      origin: { app: "org.kde.konsole", title: "t" },
+    });
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    r.recheckAnswer.A = { stale: { moved: { from: 118, to: 130 } } };
+    const view = await r.wiring.forget("B");
+    expect(view.notice).toBeNull();
+  });
+
+  it("the build time is looked for with the warning's own log, and evidence goes when a mark does", async () => {
+    const asked: (string | null)[] = [];
+    const r = wiringRig({
+      latestBuildAt: (warningPath) => {
+        asked.push(warningPath);
+        return async () => null;
+      },
+    });
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    const both = await r.wiring.reanchor("A", false);
+    expect(asked).toEqual([LOG_ANCHOR.path]);
+    expect(both.evidence.length).toBeGreaterThan(0);
+    const one = await r.wiring.forget("B");
+    expect(one.evidence).toEqual([]);
+    expect(r.wiring.list().evidence).toEqual([]);
+  });
+});
+
+describe("what leaves the wiring", () => {
+  it("only `marks` events and only trace lines; the Chrome note is said once and saved as booleans", async () => {
+    const r = wiringRig();
+    r.front.window = windowOf("google-chrome", "CanaryChromeTitle — Google Chrome", 5100);
+    r.selection.next = { none: "not-on-bus" };
+    const offered = await r.wiring.capture();
+    expect(offered.notice).toContain(CHROME_LAUNCHER_NOTE);
+    expect(offered.awaitingCopy).toBe(true);
+    r.clip.current = "CanaryCopiedFromChrome";
+    const taken = await r.wiring.capture();
+    expect(taken.marks.map((m) => m.route)).toEqual(["clipboard"]);
+    expect(taken.notice).not.toContain(CHROME_LAUNCHER_NOTE);
+
+    await r.wiring.forget("both");
+    const again = await r.wiring.capture();
+    expect(again.notice).not.toContain(CHROME_LAUNCHER_NOTE); // once, ever
+    expect(r.updates).toEqual([
+      { theseTwo: { keepAccessibilityOn: false, chromeNoteShown: true } },
+    ]);
+
+    r.front.window = windowOf("org.kde.konsole", "~/CanaryFolder : bash — Konsole", 4100);
+    r.selection.next = selectedText("CanaryKonsoleSelection");
+    await r.wiring.forget("both");
+    await r.wiring.capture();
+
+    expect(r.events.length).toBeGreaterThan(0);
+    expect(r.events.every((e) => e.type === "marks")).toBe(true);
+    expect(r.logged).toEqual([
+      "mark A: route=clipboard source=Chrome chars=22 anchored=no stale=no",
+      "mark A: route=atspi source=Konsole chars=22 anchored=no stale=no",
+    ]);
+    expect(r.logged.join("\n")).not.toMatch(/Canary/);
+  });
+
+  it("an identical view is not sent twice, and an empty panel is not sent at all", async () => {
+    const r = wiringRig();
+    await r.wiring.forget("both");
+    r.wiring.onLock();
+    expect(r.events).toEqual([]);
+    r.selection.next = selectedText("one");
+    await r.wiring.capture();
+    await r.wiring.forget("both");
+    await r.wiring.forget("both");
+    r.wiring.onLock();
+    expect(r.views().map((v) => v.marks.length)).toEqual([1, 0]);
+  });
+
+  it("starts again after a stop: marks are taken and the kept hold comes back", async () => {
+    const r = wiringRig({ settings: { keepAccessibilityOn: true } });
+    r.wiring.start();
+    await settle();
+    r.wiring.stop();
+    expect(r.released).toEqual([KEEP_HOLDER]);
+    r.wiring.start();
+    await settle();
+    expect(r.holds).toEqual([KEEP_HOLDER, KEEP_HOLDER]);
+    r.selection.next = selectedText("after a restart");
+    await r.wiring.capture();
+    expect(r.wiring.store.get("A")?.text).toBe("after a restart");
+  });
+
+  it("her stop drops both marks and any pending copy, and takes nothing afterwards", async () => {
+    const r = wiringRig();
+    r.selection.next = selectedText("first");
+    await r.wiring.capture();
+    r.wiring.stop();
+    expect(r.wiring.store.all()).toEqual([]);
+    expect(r.views().at(-1)?.marks).toEqual([]);
+    r.selection.next = selectedText("after the stop");
+    await r.wiring.capture();
+    expect(r.wiring.store.all()).toEqual([]);
+  });
+
+  it("a lock while a read is under way takes nothing from it", async () => {
+    let finishRead: (() => void) | undefined;
+    const slow = wiringRig({
+      adapter: () =>
+        ({
+          platform: "linux",
+          windowManager: {
+            layout: async () => ({
+              windows: [windowOf("org.kde.konsole", "t", 4100)],
+              width: 1,
+              height: 1,
+            }),
+          },
+          accessibilityTree: {
+            readSelection: () =>
+              new Promise((resolve) => {
+                finishRead = () => resolve(selectedText("read before the lock"));
+              }),
+          },
+        }) as never,
+    });
+    const pending = slow.wiring.capture();
+    await vi.waitFor(() => expect(finishRead).toBeDefined());
+    slow.wiring.onLock();
+    finishRead?.();
+    const view = await pending;
+    expect(view.marks).toEqual([]);
+    expect(slow.wiring.store.all()).toEqual([]);
+    expect(slow.released).toEqual([CAPTURE_HOLDER]);
+  });
+});
+
+describe("latestBuildAtFor", () => {
+  function project(): string {
+    const dir = tempDir();
+    mkdirSync(join(dir, "Saved", "Logs"), { recursive: true });
+    writeFileSync(join(dir, "ShooterGame.uproject"), "{}");
+    return dir;
+  }
+
+  it("the warning's own log is not a build", async () => {
+    const dir = project();
+    const own = join(dir, "Saved", "Logs", "ShooterGame.log");
+    writeFileSync(own, "LogShooter: Warning: x\nResult: Succeeded\n");
+    expect(await latestBuildAtFor(own)(dir)).toBeNull();
+  });
+
+  it("a log that shows no build that went red or green is not a build", async () => {
+    const dir = project();
+    writeFileSync(join(dir, "Saved", "Logs", "ShooterGame.log"), "LogShooter: Display: hello\n");
+    expect(await latestBuildAtFor(null)(dir)).toBeNull();
+  });
+
+  it("a green build in another log gives that log's time", async () => {
+    const dir = project();
+    const own = join(dir, "Saved", "Logs", "ShooterGame.log");
+    writeFileSync(own, "LogShooter: Warning: x\n");
+    const build = join(dir, "Saved", "Logs", "UnrealBuildTool.log");
+    writeFileSync(build, "Building ShooterGameEditor...\nResult: Succeeded\n");
+    const when = new Date(T0 - 60_000);
+    utimesSync(build, when, when);
+    utimesSync(own, new Date(T0 - 120_000), new Date(T0 - 120_000));
+    expect(await latestBuildAtFor(own)(dir)).toBe(when.getTime());
+  });
+
+  it("no project folder gives nothing rather than an error", async () => {
+    expect(await latestBuildAtFor(null)(join(tempDir(), "missing"))).toBeNull();
+  });
+});
+
+describe("selectionLines", () => {
+  it("an end at column 1 of a later line leaves that line out", () => {
+    expect(selectionLines({ startLine: 118, startColumn: 1, endLine: 121, endColumn: 1 })).toEqual({
+      startLine: 118,
+      endLine: 120,
+    });
+  });
+  it("any other end column keeps the end line", () => {
+    expect(selectionLines({ startLine: 118, startColumn: 3, endLine: 121, endColumn: 2 })).toEqual({
+      startLine: 118,
+      endLine: 121,
+    });
+    expect(selectionLines({ startLine: 5, startColumn: 1, endLine: 5, endColumn: 1 })).toEqual({
+      startLine: 5,
+      endLine: 5,
+    });
+  });
+  it("no range gives 0", () => {
+    expect(selectionLines(null)).toEqual({ startLine: 0, endLine: 0 });
+  });
+});
+
+describe("the daemon's calls", () => {
+  const EMPTY: MarksView = { marks: [], evidence: [], notice: null, awaitingCopy: false };
+  function calls() {
+    const seen: unknown[] = [];
+    const handlers = buildMarksRpcHandlers({
+      capture: async (p) => (seen.push(["capture", p]), EMPTY),
+      forget: async (w) => (seen.push(["forget", w]), EMPTY),
+      list: () => (seen.push(["list"]), EMPTY),
+      reanchor: async (l, a) => (seen.push(["reanchor", l, a]), EMPTY),
+    });
+    const call = (name: string, params: Record<string, unknown>): unknown => {
+      const handler = handlers[name];
+      if (!handler) throw new Error(`no ${name}`);
+      return handler(params, { emitEvent: () => undefined } as never);
+    };
+    return { seen, call };
+  }
+
+  it("pass what is valid through", async () => {
+    const { seen, call } = calls();
+    const hash = "a".repeat(64);
+    await call("marks.capture", {});
+    await call("marks.capture", { label: "B", clipboardHash: hash, clipboardText: "t" });
+    await call("marks.forget", { which: "both" });
+    await call("marks.list", {});
+    await call("marks.reanchor", { label: "A", accept: false });
+    expect(seen).toEqual([
+      ["capture", {}],
+      ["capture", { label: "B", clipboardHash: hash, clipboardText: "t" }],
+      ["forget", "both"],
+      ["list"],
+      ["reanchor", "A", false],
+    ]);
+  });
+
+  it("refuse what is not", () => {
+    const { seen, call } = calls();
+    expect(() => call("marks.capture", { label: "C" })).toThrow(/"A" or "B"/);
+    expect(() => call("marks.capture", { clipboardHash: "not-a-hash" })).toThrow(/sha256/);
+    expect(() => call("marks.capture", { clipboardHash: "A".repeat(64) })).toThrow(/sha256/);
+    expect(() => call("marks.capture", { clipboardText: 3 })).toThrow(/text/);
+    expect(() => call("marks.forget", { which: "all" })).toThrow(/"both"/);
+    expect(() => call("marks.reanchor", { label: "A", accept: "yes" })).toThrow(/true or false/);
+    expect(() => call("marks.reanchor", { accept: true })).toThrow(/"A" or "B"/);
+    expect(seen).toEqual([]);
+  });
+});
+
+describe("the settings", () => {
+  it("both are off by default", () => {
+    expect(ConfigSchema.parse({}).theseTwo).toEqual({
+      keepAccessibilityOn: false,
+      chromeNoteShown: false,
+    });
+  });
+
+  it("the Chrome note's having been said is saved with her settings", async () => {
+    const file = join(tempDir(), "config.json");
+    const store = new ConfigStore(file);
+    await store.load();
+    await store.update({ theseTwo: { ...store.value.theseTwo, chromeNoteShown: true } });
+    const again = new ConfigStore(file);
+    await again.load();
+    expect(again.value.theseTwo).toEqual({ keepAccessibilityOn: false, chromeNoteShown: true });
+  });
+});

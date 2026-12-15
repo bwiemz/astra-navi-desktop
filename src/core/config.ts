@@ -528,6 +528,15 @@ export const ConfigSchema = z.object({
         .prefault({}),
     )
     .default({}),
+  /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
+  theseTwo: z
+    .object({
+      /** Keep the accessibility switch on while she runs, so Firefox selections can be read. Off by default. */
+      keepAccessibilityOn: z.boolean().default(false),
+      /** The one-time line about Chrome's accessibility flag has been said. */
+      chromeNoteShown: z.boolean().default(false),
+    })
+    .prefault({}),
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
   hotkeys: z
     .object({
