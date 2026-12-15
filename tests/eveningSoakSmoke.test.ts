@@ -1145,11 +1145,51 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(readBeforeHerStop).toBe(true);
       expect(report.notPassed).toContainEqual(
         expect.stringMatching(
-          /^The stale check could not be asked: the stale check did not finish within 5 minutes; .*; her notes for it were not read\.$/,
+          /^The stale check could not be asked: the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike\?"\.$/,
         ),
       );
     },
     // About 1 s alone: one daemon, two plants, one step and the check cut by the clock.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends as read-only when a write the sandbox refused fails the stale check, never going on past it (R32, R46)",
+    async () => {
+      const args = await setUp();
+      const refused = Object.assign(
+        new Error("EROFS: read-only file system, open '/h/.cache/nv/stale'"),
+        { code: "EROFS", path: "/h/.cache/nv/stale" },
+      );
+      const report = await runSoak(
+        args,
+        deps({ stopRequested: () => existsSync(join(args.out, "loop-0.jsonl")) }),
+        () => ({
+          ...rigOptions(),
+          scriptedModel: (made: EveningLedger): ScriptedModel => {
+            const own = scriptedModel(made);
+            return {
+              queue: own.queue,
+              fetchImpl: (input, init) => {
+                const checking = made.events.some(
+                  (e) => e.type === "step" && e.stepId === "probe:stale-check",
+                );
+                // Her check's turn meets a write the sandbox refused.
+                return checking ? Promise.reject(refused) : own.fetchImpl(input, init);
+              },
+            };
+          },
+        }),
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("read-only");
+      expect(report.error).toMatch(/^A write to \/h\/\.cache\/nv\/stale was refused/);
+      expect(report.stale).toBeNull();
+      expect(report.staleFailed).toBeNull();
+      expect(soakLogTypes(args.out)).not.toContain("stale-check-failed");
+    },
+    // About 1 s alone: one daemon, two plants, one step and the check.
     testLimit(30_000),
   );
 

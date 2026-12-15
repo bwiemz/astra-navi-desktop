@@ -201,9 +201,7 @@ export function notPassed(
     );
   }
   if (report.staleFailed !== null) {
-    items.push(
-      `The stale check could not be asked: ${report.staleFailed.replace(/\.$/, "")}; her notes for it were not read.`,
-    );
+    items.push(`The stale check could not be asked: ${report.staleFailed.replace(/\.$/, "")}.`);
   }
   return items;
 }

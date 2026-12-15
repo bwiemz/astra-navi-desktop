@@ -1359,10 +1359,10 @@ describe("what a run did not measure (R30)", () => {
             'the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike?".',
         }),
       ).toEqual([
-        'The stale check could not be asked: the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike?"; her notes for it were not read.',
+        'The stale check could not be asked: the stale check did not finish within 5 minutes; it was waiting for her reply to "What colour is my bike?".',
       ]);
       expect(notPassed({ ...measured(), staleFailed: "her daemon closed" })).toEqual([
-        "The stale check could not be asked: her daemon closed; her notes for it were not read.",
+        "The stale check could not be asked: her daemon closed.",
       ]);
     },
     testLimit(5_000), // pure
