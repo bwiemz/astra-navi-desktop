@@ -17,6 +17,7 @@ import type { RepairClock } from "../clock.ts";
 import {
   applyFix,
   applyRefusal,
+  removeLeftoverBranch,
   undoFix,
   undoRefusal,
   type ApplyRequest,
@@ -236,6 +237,11 @@ export class CodeFixService {
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
         if (job?.state !== "ready") return false;
         await this.write({ t: "cf-declined", jobId: id, at: this.deps.clock.now() });
+        // A declined fix leaves nothing in his folder: her branch from a crashed Apply goes (M3).
+        if (job.ready !== null) {
+          const kept = await removeLeftoverBranch(id, job.ready, this.deps.env);
+          if (kept !== null) console.warn(`[self-repair] after Discard: ${kept}`);
+        }
         return true;
       }),
     );
@@ -612,6 +618,8 @@ export class CodeFixService {
     const replay = job.remake;
     const brain = replay === null ? await this.ensureBrain() : null;
     if (replay === null && brain === null) return "end";
+    // A replay aims at his folder as it is now: he may have moved on since his click (M4).
+    const base = replay === null ? job.base : await this.headNow(job.base);
     // Cut off before the try started (his Stop, the window closing, or stop()): nothing is written.
     if (run.ctl.signal.aborted || this.closed !== null || this.stopped) {
       return this.afterCutOff(run);
@@ -623,7 +631,7 @@ export class CodeFixService {
       at: deps.clock.now(),
       n,
       brain: brain?.label ?? replay?.brain ?? "",
-      ...(replay === null ? {} : { replay: true as const }),
+      ...(replay === null ? {} : { replay: true as const, base }),
     });
     let outcome: TryOutcome;
     try {
@@ -631,7 +639,7 @@ export class CodeFixService {
         {
           jobId: job.id,
           fault: job.fault,
-          base: job.base,
+          base,
           n,
           limit,
           // Since the last Try again, which sets the brain's temperature back to 0 (R58).
@@ -649,6 +657,16 @@ export class CodeFixService {
     }
     if (run.ctl.signal.aborted) outcome = { kind: "interrupted" };
     return this.settleTry(job.id, n, limit, outcome, run);
+  }
+
+  /** His HEAD as it is now, or `fallback` when git cannot say. */
+  private async headNow(fallback: BaseStamp): Promise<BaseStamp> {
+    const root = this.deps.env.checkoutRoot;
+    try {
+      return { commit: await headCommit(root), branch: await headBranch(root) };
+    } catch {
+      return fallback;
+    }
   }
 
   private tryEnd(

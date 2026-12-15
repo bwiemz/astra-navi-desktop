@@ -450,6 +450,60 @@ describe("applyFix", () => {
     },
     testLimit(30_000),
   );
+
+  it(
+    "a second Undo after a lost cf-undone finds her own revert in HEAD and gives it back (M2)",
+    async () => {
+      const r = makeRepo();
+      const env = { checkoutRoot: r.checkout };
+      const ready = makeReady(r.checkout);
+      const files = [...ready.files, ready.testPath];
+      const applied = await applyFix("job1", ready, env, r.scratch);
+      if (applied.kind !== "applied") throw new Error(`not applied: ${JSON.stringify(applied)}`);
+      const first = await undoFix(applied.commit, files, env, applied.detachedHead);
+      if (first.kind !== "undone") throw new Error(`not undone: ${JSON.stringify(first)}`);
+      // A commit of his elsewhere after the revert changes nothing.
+      put(r.checkout, "notes.md", "his notes\n");
+      const his = commitAll(r.checkout, "his notes");
+
+      const before = snapshot(r.checkout, true);
+      expect(await undoFix(applied.commit, files, env, applied.detachedHead)).toEqual({
+        kind: "undone",
+        commit: first.commit,
+      });
+      expect(head(r.checkout)).toBe(his);
+      expect(snapshot(r.checkout, true)).toBe(before);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a revert he made himself, or one of hers he has changed since, is not taken for her undo (M2)",
+    async () => {
+      const r = makeRepo();
+      const env = { checkoutRoot: r.checkout };
+      const ready = makeReady(r.checkout);
+      const files = [...ready.files, ready.testPath];
+      const applied = await applyFix("job1", ready, env, r.scratch);
+      if (applied.kind !== "applied") throw new Error(`not applied: ${JSON.stringify(applied)}`);
+
+      // His own revert: her undo has nothing to revert, so it is refused and nothing moves.
+      git(r.checkout, "revert", "--no-edit", applied.commit);
+      const hisRevert = head(r.checkout);
+      expect((await undoFix(applied.commit, files, env, false)).kind).toBe("refused");
+      expect(head(r.checkout)).toBe(hisRevert);
+
+      // Her revert, then a later change of his to a file the fix changed: not hers as it stands.
+      git(r.checkout, "reset", "-q", "--hard", applied.commit);
+      const first = await undoFix(applied.commit, files, env, false);
+      if (first.kind !== "undone") throw new Error(`not undone: ${JSON.stringify(first)}`);
+      put(r.checkout, "src/core/calc.ts", `${CALC}// his line\n`);
+      const his = commitAll(r.checkout, "his change");
+      expect((await undoFix(applied.commit, files, env, false)).kind).toBe("refused");
+      expect(head(r.checkout)).toBe(his);
+    },
+    testLimit(30_000),
+  );
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -558,6 +612,46 @@ function harness(r: Repo) {
 
 describe("the service's apply and undo", () => {
   it(
+    "Discard clears her leftover astra/fix-<id> from a crash, and nothing else at that name (M3)",
+    async () => {
+      const r = makeRepo();
+      const h = harness(r);
+      const readyA = makeReady(r.checkout, { jobId: "jobA" });
+      const readyB = makeReady(r.checkout, { jobId: "jobB" });
+      const readyC = makeReady(r.checkout, { jobId: "jobC" });
+      for (const [id, ready] of [
+        ["jobA", readyA],
+        ["jobB", readyB],
+        ["jobC", readyC],
+      ] as const) {
+        await seed(h.file, id, ready);
+      }
+      // jobA: a commit of hers on the base, not in HEAD, as a crash after `git branch` leaves it.
+      git(r.checkout, "branch", "astra/fix-jobA", herCommit(r.checkout, readyA.base.commit));
+      // jobB: his own commit at her name. jobC: a commit of hers on some other parent.
+      git(r.checkout, "branch", "astra/fix-jobB", readyB.base.commit);
+      put(r.checkout, "notes.md", "his notes\n");
+      const his = commitAll(r.checkout, "his notes");
+      const elsewhere = herCommit(r.checkout, his);
+      git(r.checkout, "reset", "-q", "--hard", readyC.base.commit);
+      git(r.checkout, "branch", "astra/fix-jobC", elsewhere);
+      const headBefore = head(r.checkout);
+
+      expect(await h.service.discard("jobA")).toBe(true);
+      expect(await h.service.discard("jobB")).toBe(true);
+      expect(await h.service.discard("jobC")).toBe(true);
+      expect(gitOk(r.checkout, "rev-parse", "-q", "--verify", "refs/heads/astra/fix-jobA")).toBe(
+        false,
+      );
+      expect(git(r.checkout, "rev-parse", "astra/fix-jobB").trim()).toBe(readyB.base.commit);
+      expect(git(r.checkout, "rev-parse", "astra/fix-jobC").trim()).toBe(elsewhere);
+      expect(head(r.checkout)).toBe(headBefore);
+      expect((await h.onDisk()).map((j) => j.state)).toEqual(["declined", "declined", "declined"]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "a cf-applied write that fails after the fast-forward is caught up by the next Apply, and Undo then works",
     async () => {
       const r = makeRepo();
@@ -661,6 +755,33 @@ describe("the service's apply and undo", () => {
       expect(readFileSync(join(r.checkout, "src/core/calc.ts"), "utf8")).toBe(
         `${FIXED}export const unit = 1;\n`,
       );
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a replay is stamped with HEAD as it starts, not as he clicked (M4)",
+    async () => {
+      const r = makeRepo();
+      const ready = makeReady(r.checkout);
+      const h = harness(r);
+      await seed(h.file, "job1", ready);
+      await h.service.start();
+      put(r.checkout, "src/core/other.ts", "export const other = 3;\n");
+      const atClick: BaseStamp = { commit: commitAll(r.checkout, "his first"), branch: "main" };
+      expect((await h.service.apply("job1", req(ready), CLEAN)).kind).toBe("remake");
+      expect((await h.onDisk())[0]?.base).toEqual(atClick);
+
+      // He goes on working, on another branch, before the next away window.
+      git(r.checkout, "checkout", "-q", "-b", "later");
+      put(r.checkout, "src/core/other.ts", "export const other = 4;\n");
+      const atStart: BaseStamp = { commit: commitAll(r.checkout, "his second"), branch: "later" };
+      h.script.push({ kind: "failed", stage: "patch", summary: "x", feedback: "x" });
+      await h.clock.advance(CHECK_MS);
+      await until(async () => h.events.includes("cf-try-end"), "the replay's end");
+      expect(h.runs[0]?.input.base).toEqual(atStart);
+      expect(h.runs[0]?.input.replay).toEqual(ready);
+      expect((await h.onDisk())[0]?.base).toEqual(atStart);
     },
     testLimit(30_000),
   );

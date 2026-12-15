@@ -20,7 +20,7 @@ import type { BaseStamp, CodeFault, CodeFixJob, CodeFixTry, ReadyFix, TryStage }
 export type CodeFixRecord = { jobId: string; at: number } & (
   | { t: "cf-queued"; fault: CodeFault }
   | { t: "cf-joined" }
-  | { t: "cf-try-start"; n: number; brain: string; replay?: true }
+  | { t: "cf-try-start"; n: number; brain: string; replay?: true; base?: BaseStamp }
   | {
       t: "cf-try-end";
       n: number;
@@ -79,6 +79,8 @@ const recordSchema = z.discriminatedUnion("t", [
     n,
     brain: z.string(),
     replay: z.literal(true).optional(),
+    /** A replay's base, HEAD as it started (M4). */
+    base: baseSchema.optional(),
   }),
   z.object({
     t: z.literal("cf-try-end"),
@@ -223,6 +225,8 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
           if (same < 0) job.tries.push(t);
           else job.tries[same] = t;
           job.state = "working";
+          // A replay runs on his folder as it was when it started, not at his click (M4).
+          if (r.replay === true && r.base !== undefined) job.base = r.base;
         }
         break;
       }

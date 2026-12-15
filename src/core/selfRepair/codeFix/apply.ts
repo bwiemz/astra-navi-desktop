@@ -395,14 +395,43 @@ async function settleBranch(
   const state = await keptState(root, branch, ready);
   if (state.kind === "inHead") return alreadyApplied(root, state.commit, branch);
   if (state.kind === "foreign") return "foreign";
-  if (state.kind === "leftover") {
-    const gone = await runGit(
-      ["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, state.commit],
-      { cwd: root },
-    );
-    if (gone.code !== 0) return refused(leftoverStuck(branch));
+  if (state.kind === "leftover" && !(await dropLeftover(root, branch, state.commit))) {
+    return refused(leftoverStuck(branch));
   }
   return null;
+}
+
+/** Deletes her leftover branch, only while it still names `commit`; true when it went. */
+async function dropLeftover(root: string, branch: string, commit: string): Promise<boolean> {
+  const gone = await runGit(["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, commit], {
+    cwd: root,
+  });
+  return gone.code === 0;
+}
+
+/**
+ * On Discard, her leftover `astra/fix-<id>` from a crash goes, so a declined fix leaves nothing in
+ * his folder (§5.1, M3). The same tests as R45: hers, on the fix's base, and not in HEAD's history.
+ * Anything else at that name stays. Null when nothing of hers was left or it went; otherwise why
+ * it is still there.
+ */
+export async function removeLeftoverBranch(
+  jobId: string,
+  ready: ReadyFix,
+  env: Pick<CodeFixEnv, "checkoutRoot">,
+): Promise<string | null> {
+  if (!JOB_ID.test(jobId) || !isCommitId(ready.base.commit)) return null;
+  const root = env.checkoutRoot;
+  const branch = `astra/fix-${jobId}`;
+  try {
+    const state = await keptState(root, branch, ready);
+    if (state.kind !== "leftover") return null;
+    return (await dropLeftover(root, branch, state.commit))
+      ? null
+      : `Git would not remove ${branch}, left over from an earlier try at this fix.`;
+  } catch (error) {
+    return `Something went wrong on her side: ${excerpt(messageOf(error), root)}`;
+  }
 }
 
 type Kept = { kind: "kept"; commit: string; branch: string };
@@ -558,6 +587,35 @@ export async function applyFix(
  * Reverts her commit in his checkout under her identity. `files` are the fix's files and its
  * test; `detachedHead` is how HEAD was when it went in, so the revert lands where the card says.
  */
+/**
+ * Her own revert of `commit` in HEAD's history that still stands, or null (M2): a commit of hers
+ * after it whose message says it reverts `commit`, with `files` in HEAD as that revert left them.
+ * A revert of his, or one whose files have changed since, is not hers to report.
+ */
+async function ownRevert(
+  root: string,
+  commit: string,
+  files: readonly string[],
+): Promise<string | null> {
+  const log = await runGit(
+    [
+      "log",
+      "--format=%H",
+      "--fixed-strings",
+      `--grep=This reverts commit ${commit}.`,
+      `${commit}..HEAD`,
+    ],
+    { cwd: root },
+  );
+  if (log.code !== 0) return null;
+  for (const id of log.stdout.split("\n").filter(isCommitId)) {
+    if (!(await isHers(root, id))) continue;
+    const since = await runGit(["diff", "--quiet", id, "HEAD", "--", ...files], { cwd: root });
+    if (since.code === 0) return id;
+  }
+  return null;
+}
+
 export async function undoFix(
   commit: string,
   files: readonly string[],
@@ -579,6 +637,9 @@ export async function undoFix(
     const ancestor = await runGit(["merge-base", "--is-ancestor", commit, "HEAD"], { cwd: root });
     if (ancestor.code !== 0) return refused(UNDO_NOT_IN_HISTORY);
     if (!(await isHers(root, commit))) return refused(UNDO_NOT_HERS);
+    // An Undo whose cf-undone write was lost already reverted it; a second revert would be empty.
+    const earlier = await ownRevert(root, commit, files);
+    if (earlier !== null) return { kind: "undone", commit: earlier };
     const reverted = await runGit([...IDENTITY_FLAGS, "revert", "--no-edit", commit], {
       cwd: root,
       env: identityEnv(),
