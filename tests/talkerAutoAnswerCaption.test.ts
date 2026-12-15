@@ -134,7 +134,11 @@ describe("her window: a spoken question she answers herself", () => {
   }, 60_000);
 
   it("goes to her brain when her own answer fails, and is captioned once, on that reply", async () => {
-    const failing: System2ToolExecutor = () => ({ ok: false, result: "the calculator broke" });
+    let tried = 0;
+    const failing: System2ToolExecutor = () => {
+      tried += 1;
+      return { ok: false, result: "the calculator broke" };
+    };
     const { companion, givenToHer } = await listeningPage(failing);
 
     models.transcripts.push(SPOKEN);
@@ -145,6 +149,8 @@ describe("her window: a spoken question she answers herself", () => {
     );
     await companion.daemon.getBrain()?.whenIdle();
     await companion.until(() => captions(companion).length > 0, "her reply to be logged");
+    // She did try to answer it herself first.
+    expect(tried).toBe(1);
     expect(companion.voice.talkerReasonerStatus().lastDelegation).toBeFalsy();
     expect(captions(companion)).toEqual([SPOKEN]);
 
