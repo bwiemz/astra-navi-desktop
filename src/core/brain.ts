@@ -1449,6 +1449,12 @@ export class Brain {
    * length before and after a call, as with `outsideNotes`, to tell whether that call noted any.
    */
   private turnDetail: DetailItem[] = [];
+  /**
+   * The follow-ups of this message queued in the segment being written (a correction, the
+   * wrap-up, an empty reply's retry, a continuation), in the order queued. The segment's card
+   * moves onto one of them (`sendDetail`): never onto a message of his that waits meanwhile.
+   */
+  private segmentFollowUps: QueuedMessage[] = [];
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
   /**
@@ -3492,6 +3498,7 @@ export class Brain {
     this.segmentHolds = [];
     this.untracedRuns = [];
     this.turnDetail = message.detail ? message.detail.map((item) => ({ ...item })) : [];
+    this.segmentFollowUps = [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
     // The offer at the end of her last reply puts `save_task` on offer for this one message
@@ -5345,7 +5352,7 @@ export class Brain {
           // drops it), and the message's ticket settles only once the correction is done.
           // It keeps the message's one-off model, consent and dry-run choice, so the
           // correction goes to the same model under the same terms as the reply it corrects.
-          this.backlog.unshift({
+          this.queueFollowUp({
             text: followUp.correction.text,
             spoken: message.spoken,
             event: true,
@@ -5356,7 +5363,7 @@ export class Brain {
         }
       }
       if (wrapUp) {
-        this.backlog.unshift({
+        this.queueFollowUp({
           text: [...foldedCorrections, BUDGET_WRAP_UP_PROMPT].join("\n\n"),
           spoken: message.spoken,
           event: true,
@@ -5431,7 +5438,7 @@ export class Brain {
           deps.config.value.character.userAddress,
         );
         falseClaim = true;
-        this.backlog.unshift({
+        this.queueFollowUp({
           text: recoveryText,
           spoken: message.spoken,
           event: true,
@@ -5479,7 +5486,7 @@ export class Brain {
           type: "activity",
           label: `Continuing multi-step work (segment ${nextIndex + 1}/${maxAutoContinuations + 1})`,
         });
-        this.backlog.unshift({
+        this.queueFollowUp({
           text: STEP_LIMIT_CONTINUATION_PROMPT,
           spoken: false,
           event: true,
@@ -6105,10 +6112,27 @@ export class Brain {
   private sendDetail(reply: string, finished: boolean): void {
     const noted = this.turnDetail;
     this.turnDetail = [];
+    const followUps = this.segmentFollowUps;
+    this.segmentFollowUps = [];
     if (!finished || noted.length === 0) return;
+    // A follow-up of this message is told after this segment, and the window logs the turn and
+    // the reader binds the card under the last segment's reply: the items go with it, to the one
+    // queued first (unshifted first, so told last), and its own segment sends them. Only one
+    // still waiting: one taken out of line since would take them nowhere.
+    const carrier = followUps.find((followUp) => this.backlog.includes(followUp));
+    if (carrier) {
+      carrier.detail = [...(carrier.detail ?? []), ...noted];
+      return;
+    }
     const { items, more } = capDetail(noted);
     this.openReply();
     this.deps.emit({ type: "detail", reply, items, more });
+  }
+
+  /** Puts a follow-up of this message at the front of the line, kept for this segment's card. */
+  private queueFollowUp(followUp: QueuedMessage): void {
+    this.backlog.unshift(followUp);
+    this.segmentFollowUps.push(followUp);
   }
 
   /** Routes `taskId`'s conversation to `override` for one turn; returns what ends that. */

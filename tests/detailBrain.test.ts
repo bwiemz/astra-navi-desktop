@@ -15,6 +15,7 @@ import { capDetail } from "../src/core/detailItems.ts";
 import { Initiative, type InitiativeDeps } from "../src/core/initiative.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
+import { BUDGET_WRAP_UP_PROMPT, DEFAULT_TURN_BUDGETS } from "../src/core/turnBudget.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import { parseChatSendParams } from "../src/daemon/handlers/chatHoldHandlers.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -551,7 +552,21 @@ describe("the brain carries a tool's exact words to the screen", () => {
     await r.brain.dispose();
   });
 
-  it("a card-only turn still opens its reply", async () => {
+  it("a card-only event turn still opens its reply", async () => {
+    const r = await rig(standIns({}));
+    // An event gets no empty-reply retry: its card goes out under its own segment.
+    r.script.reply = () => undefined;
+    r.brain.announce("A build failed.", { detail: [item(1)] });
+    await r.brain.whenIdle();
+
+    expect(r.prompts).toHaveLength(1);
+    const first = segment(r.events, 0);
+    expect(replyShape(first)).toEqual(["reply-start", "detail", "reply-end"]);
+    expect(details(first)[0]?.reply).toBe(replyIds(r.events)[0]);
+    await r.brain.dispose();
+  });
+
+  it("a card-only turn's card goes under her empty-reply retry, the segment the window logs", async () => {
     const r = await rig(standIns({ [TOOLS.calculate]: noting([item(1)]) }));
     r.script.reply = async (prompt, turn) => {
       if (turn === 1) {
@@ -563,13 +578,85 @@ describe("the brain carries a tool's exact words to the screen", () => {
     r.brain.send("Build it.", { showsCards: true });
     await r.brain.whenIdle();
 
-    const first = segment(r.events, 0);
-    expect(replyShape(first)).toEqual(["reply-start", "detail", "reply-end"]);
-    expect(details(first)[0]?.reply).toBe(replyIds(r.events)[0]);
-    // The empty-reply retry still runs after it, in a segment of its own.
+    // The empty-reply retry still runs after it, in a segment of its own...
     expect(r.prompts).toHaveLength(2);
     expect(r.prompts[1]?.text).toContain("came out empty after running a tool");
-    expect(details(r.events)).toHaveLength(1);
+    const [first, retry] = replyIds(r.events);
+    expect(first).not.toBe(retry);
+    // ...and the one card goes out under it, after her words and before its end; none under the first.
+    expect(details(segment(r.events, 0))).toEqual([]);
+    expect(details(r.events)).toEqual([
+      { type: "detail", reply: retry, items: [item(1)], more: 0 },
+    ]);
+    const shape = replyShape(segment(r.events, 1));
+    expect(shape.slice(shape.indexOf("detail"))).toEqual(["detail", "reply-end"]);
+    await r.brain.dispose();
+  });
+
+  it("a cut empty-reply retry drops the card it carried", async () => {
+    const r = await rig(standIns({ [TOOLS.calculate]: noting([item(1)]) }));
+    const ready = deferred();
+    r.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        return;
+      }
+      prompt.say("[[thinking]] One error stopped the build");
+      ready.resolve();
+      await whenAborted(prompt.signal);
+    };
+    r.brain.send("Build it.", { showsCards: true });
+    await ready.promise;
+    expect(r.prompts[1]?.text).toContain("came out empty after running a tool");
+    r.brain.interrupt();
+    await r.brain.whenIdle();
+
+    expect(details(r.events)).toEqual([]);
+    await r.brain.dispose();
+  });
+
+  it("a message he sends meanwhile never carries the card", async () => {
+    const r = await scriptedBrain(dir, {
+      tools: standIns({ [TOOLS.calculate]: noting([item(1)]) }),
+    });
+    r.script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        r.brain.send("And how is Oslo?", { showsCards: true });
+        // Out of time: the wrap-up goes ahead of his waiting message, and takes the card.
+        r.clock.t += DEFAULT_TURN_BUDGETS.typed + 1;
+        await tool(prompt, TOOLS.calculate)({ expression: "2 + 2" });
+        return;
+      }
+      if (turn === 4) {
+        // A mood tag only: her reply opens with no words in it.
+        prompt.say("[[thinking]]");
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        r.brain.send("And Bergen?", { showsCards: true });
+        return;
+      }
+      prompt.say(
+        turn === 2 ? "[[worried]] The build failed, Captain." : "[[happy]] Mild, Captain.",
+      );
+    };
+    r.brain.send("Build it.", { showsCards: true });
+    await r.brain.whenIdle();
+    // His message waits behind a card-only segment: no retry is queued, so the card stays on it.
+    r.brain.send("Build it again.", { showsCards: true });
+    await r.brain.whenIdle();
+
+    expect(r.prompts.map((p) => p.text)).toEqual([
+      expect.stringContaining("Build it."),
+      expect.stringContaining(BUDGET_WRAP_UP_PROMPT),
+      expect.stringContaining("And how is Oslo?"),
+      expect.stringContaining("Build it again."),
+      expect.stringContaining("And Bergen?"),
+    ]);
+    const ids = replyIds(r.events);
+    expect(details(r.events)).toEqual([
+      { type: "detail", reply: ids[1], items: [item(1)], more: 0 },
+      { type: "detail", reply: ids[3], items: [item(1)], more: 0 },
+    ]);
     await r.brain.dispose();
   });
 

@@ -391,6 +391,29 @@ describe("her tools' exact words in a card under her reply", () => {
   );
 
   it(
+    "a card-only segment's card, sent with her empty-reply retry, is drawn once under the retry",
+    async () => {
+      const companion = await open();
+      canOpen(companion, () => null);
+      // Her card-only segment, then the retry of the same turn: the brain sends the card with
+      // the retry, the last segment, whose id the entry is logged under.
+      reply(companion, "r1", null);
+      brain(companion, thinking("r2"));
+      brain(companion, { type: "reply-start" });
+      brain(companion, detail("r2", [ERROR]));
+      brain(companion, { type: "text", delta: "One error stopped the build." });
+      brain(companion, { type: "reply-end" });
+      brain(companion, IDLE);
+      await companion.settle();
+
+      expect(companion.queryAll("#log-list .detail-card")).toHaveLength(1);
+      expect(herElement(companion, "r1")).toBeUndefined();
+      expect(order(herElement(companion, "r2"))).toEqual(["reply", "detail-card", "log-meta"]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "a detail after the mark still sits straight under her words",
     async () => {
       const companion = await open();
