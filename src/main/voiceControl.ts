@@ -2076,14 +2076,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   /**
-   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
-   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
-   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
-   * and arguments. Words opening with her name count at once; any others reach the gates whole,
-   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
-   * raw echo checks run, as before D1.
-   */
-  /**
    * A timer follow-up as the gate that acts on it would read it. In-process, her fast memory reads
    * it against the bound timer; attached, the desktop holds no memory (her daemon reads his raw
    * words), so the shape alone counts.
@@ -2094,6 +2086,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return followUps.read(text, resolveFastVoiceTimers())?.parsed !== undefined;
   }
 
+  /**
+   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
+   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
+   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
+   * and arguments. Words opening with her name count at once; any others reach the gates whole,
+   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
+   * raw echo checks run, as before D1.
+   */
   async function commandAsHeard(text: string): Promise<boolean> {
     const { character, voice } = deps.config.value;
     if (afterWakeName(text, voice.otherNames, character.displayName) !== null) return true;
