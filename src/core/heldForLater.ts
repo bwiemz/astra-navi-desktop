@@ -437,7 +437,12 @@ export class HeldForLater {
       );
       return null;
     }
-    if (text === null) return null;
+    if (text === null) {
+      // No document reads as nothing held, as if that had been written: a start with nothing held
+      // makes no file, and the first real hold writes one.
+      this.lastWritten = contentOf(emptyDocument(""));
+      return null;
+    }
     let raw: unknown;
     try {
       raw = JSON.parse(text);
@@ -473,6 +478,7 @@ export class HeldForLater {
   /**
    * Puts Initiative's part back (marks, held events, the told ledger), arms a return from a game
    * for game-held items, and starts saving: one write at once, so dropped items leave the file.
+   * With no document at open and nothing held now, that write is skipped (see `load`).
    */
   attachInitiative(initiative: Initiative): void {
     if (this.initiative === initiative) return;

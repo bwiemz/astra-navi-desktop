@@ -451,9 +451,33 @@ describe("HeldForLater (G44)", () => {
     expect(world.deliver).not.toHaveBeenCalled();
   });
 
+  it("a first start with no document and nothing held makes no file", async () => {
+    const dir = await makeDir();
+    const document = plainDocument(dir);
+    const write = vi.spyOn(document, "write");
+    const world = await start(document, dir);
+    // A moved baseline with nothing held is still nothing to save.
+    world.arbiter.observeSignals(AWAY);
+    await settle();
+    await world.owner.stop();
+    expect(write).not.toHaveBeenCalled();
+    expect(readdirSync(dir).filter((name) => name.startsWith("held-for-later"))).toEqual([]);
+
+    // The file appears at the first real hold.
+    const next = await start(document, dir);
+    raiseAway(next, "the first thing held");
+    await next.owner.stop();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect((await readDoc(document))?.items.map((item) => item.text)).toEqual([
+      "the first thing held",
+    ]);
+  });
+
   it("coalesces a burst of changes into at most two writes", async () => {
     const dir = await makeDir();
     const document = plainDocument(dir);
+    // A document from an earlier start, so attaching writes at once.
+    await seed(document, heldDoc([]));
     const first = gate();
     const write = vi.spyOn(document, "write");
     const original = SealedDocument.prototype.write;
@@ -484,10 +508,12 @@ describe("HeldForLater (G44)", () => {
   it("skips a write whose content is what was last written, and retries a failed one at the next change", async () => {
     const dir = await makeDir();
     const document = plainDocument(dir);
+    // A document from an earlier start, so attaching writes at once.
+    await seed(document, heldDoc([]));
     const write = vi.spyOn(document, "write");
     const world = await start(document, dir);
-    await vi.waitFor(async () => expect(await readDoc(document)).not.toBeNull());
-    expect(write).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    await write.mock.results[0]?.value;
 
     // With nothing held, a moved baseline is saved as nothing: no write.
     world.arbiter.observeSignals(AWAY);
