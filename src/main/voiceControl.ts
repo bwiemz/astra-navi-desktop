@@ -111,7 +111,8 @@ import {
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
-import { echoWords, SelfEcho, SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
+import { echoWords, SelfEcho } from "../core/voice/selfEchoWords.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
