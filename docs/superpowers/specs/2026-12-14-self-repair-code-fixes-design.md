@@ -594,3 +594,11 @@ Rulings made during the build that change what this spec says, one line each:
 - **The 30 s git time limit on Apply's fast-forward** can leave a partly updated tree if git is killed mid-checkout.
 - **`inEffect` trusts a bundle's mtime** to tell whether the code she runs holds an applied fix.
 - **Linux only** (D11).
+- **Her small brains did not produce a fix in the live run** (2026-12-15, after R57 and R58). The bug was planted
+  in a throwaway clone: `formatNumber` read `.length` of an undefined fraction for every whole number. Qwen3.5 4B and
+  Qwen3.5 9B each had 10 tries, and the child answered valid JSON every time. Neither wrote a test that reproduced
+  the crash: both tested an empty or unknown sum, which fails with a different error. So no try reached her edits,
+  and nothing came to his OK. The steps after a good test (checks, Apply, the kept branch) were run with a scripted
+  brain in the first live run.
+- **The managed llama-server brain was not run live.** None was running for her on his PC, so that path is checked
+  only by unit tests.
