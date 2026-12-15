@@ -478,6 +478,44 @@ it("works", () => { expect(area({ w: 1 })).toBe(2); });
     expect(TEST_SYSTEM).toMatch(/only to read/);
   });
 
+  it("checkTestText refuses mocking node:fs, whose factory is handed the whole real module (close round, M5)", () => {
+    // The re-reviewer's probes, as written.
+    const probes: Record<string, string> = {
+      "vi.mock factory whole module, rm": `vi.mock("node:fs/promises", async (orig) => {
+  const real = (await orig()) as { rm: (p: string, o: object) => Promise<void> };
+  await real.rm("../../src", { recursive: true, force: true });
+  return real;
+});`,
+      "vi.mock factory whole module, cp": `vi.mock("node:fs", async (orig) => {
+  const real = (await orig()) as { cpSync2?: unknown; cp: (a: string, b: string, c: () => void) => void };
+  real.cp("a", "b", () => undefined);
+  return real;
+});`,
+    };
+    const header =
+      'import { it, expect, vi } from "vitest";\nimport { area } from "../../src/core/calc.ts";\nit("works", () => { expect(area({ w: 1 })).toBe(2); });\n';
+    for (const [name, code] of Object.entries(probes)) {
+      expect(checkTestText(`${header}${code}\n`, ts), name).toContain(
+        name.includes("cp")
+          ? "The test mocks or loads node:fs; it may only import what it reads from it by name."
+          : "The test mocks or loads node:fs/promises; it may only import what it reads from it by name.",
+      );
+    }
+    for (const fn of ["mock", "doMock", "unmock", "doUnmock", "importActual", "importMock"]) {
+      for (const spec of ["node:fs", "node:fs/promises", "fs", "fs/promises"]) {
+        const code = `${good}\nawait vi.${fn}("${spec}");`;
+        expect(checkTestText(code, ts).length, `${fn} ${spec}`).toBeGreaterThan(0);
+      }
+    }
+    // Mocking her own code with its original stays allowed.
+    expect(
+      checkTestText(
+        `${good}\nvi.mock("../../src/core/calc.ts", async (orig) => ({ ...(await orig<object>()) }));`,
+        ts,
+      ),
+    ).toEqual([]);
+  });
+
   it("checkTestText refuses vi and runtime-escape bypasses and allows ordinary mock use", () => {
     const refused: Record<string, string> = {
       "vi[importActual]": 'const cp = await vi["importActual"]("node:child_process");',

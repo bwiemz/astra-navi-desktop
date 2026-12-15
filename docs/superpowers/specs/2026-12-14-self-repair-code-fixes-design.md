@@ -615,6 +615,9 @@ Rulings made during the build that change what this spec says, one line each:
   (`"repair.codeFix." + "apply"`), a template with a substitution, a computed key (`repairActions["onCodeFix" + x]`),
   or a loop over every action (`Object.values(repairActions)`). The backstop is the same: his OK on the diff he is
   shown.
+- **Her test may import a `src/` helper that writes files or runs git**, for example `runGit` in
+  `src/core/selfRepair/codeFix/git.ts`. That reaches what the test-text checks refuse by name, and it is inherent to
+  a deny-list. The backstop is his reading of her test in the diff before his OK.
 - **The 30 s git time limit on Apply's fast-forward** can leave a partly updated tree if git is killed mid-checkout.
 - **`inEffect` trusts a bundle's mtime** to tell whether the code she runs holds an applied fix.
 - **Linux only** (D11).

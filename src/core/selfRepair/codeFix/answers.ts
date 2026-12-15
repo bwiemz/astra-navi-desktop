@@ -120,7 +120,13 @@ const FS_WRITE_IDENTIFIERS: ReadonlySet<string> = new Set([
   "openSync",
   "child_process",
 ]);
-const FS_MODULES: ReadonlySet<string> = new Set(["node:fs", "node:fs/promises"]);
+/** node:fs in each spelling; the bare ones are refused as imports anyway, the safe side. */
+const FS_MODULES: ReadonlySet<string> = new Set([
+  "node:fs",
+  "node:fs/promises",
+  "fs",
+  "fs/promises",
+]);
 /** Names too common to refuse everywhere, refused as imports from node:fs (M5). */
 const FS_WRITE_IMPORTS: ReadonlySet<string> = new Set([
   ...FS_WRITE_IDENTIFIERS,
@@ -237,15 +243,13 @@ export function checkTestText(text: string, ts: TsApi): string[] {
         hasTest = true;
       else if (ts.isPropertyAccessExpression(callee) && VI_MODULE_FNS.has(callee.name.text)) {
         checkSpec(node.arguments[0], `a call to ${callee.name.text}`);
+        // A mock factory is handed the real module whole (its first argument), as importActual
+        // hands it over: either way rm, cp or open is one property away (close round, M5).
         const first = node.arguments[0];
-        const loads = callee.name.text === "importActual" || callee.name.text === "importMock";
-        if (
-          loads &&
-          first !== undefined &&
-          ts.isStringLiteral(first) &&
-          FS_MODULES.has(first.text)
-        ) {
-          reasons.add(`The test loads ${first.text} whole; import what it reads by name.`);
+        if (first !== undefined && ts.isStringLiteral(first) && FS_MODULES.has(first.text)) {
+          reasons.add(
+            `The test mocks or loads ${first.text}; it may only import what it reads from it by name.`,
+          );
         }
       }
     } else if (ts.isMetaProperty(node)) {
