@@ -418,3 +418,124 @@ describe("Initiative's held-for-later records (G44)", () => {
     );
   });
 });
+
+describe("Initiative's held records leave when memory lets the item go (G44 §3)", () => {
+  it("the held queue's overflow lets the oldest record go, and its key may be raised again", () => {
+    const r = rig();
+    r.state.dnd = true;
+    // The held queue keeps 20 (MAX_HELD); the 21st pushes the oldest out.
+    for (let n = 1; n <= 21; n += 1) {
+      r.initiative.raise({ kind: "alert", requested: false, key: `k${n}`, text: `Thing ${n}.` });
+    }
+    expect(r.initiative.heldCount).toBe(20);
+    const ids = r.initiative.heldState().records.map((record) => record.id);
+    expect(ids).toHaveLength(20);
+    expect(ids).not.toContain("held-1");
+    expect(ids[0]).toBe("held-2");
+    expect(ids.at(-1)).toBe("held-21");
+    // Never told: raised again, it is held again rather than dropped as a repeat.
+    expect(
+      r.initiative.raise({ kind: "alert", requested: false, key: "k1", text: "Thing 1." }),
+    ).toBe(true);
+    expect(r.initiative.heldState().records.map((record) => record.text)).toContain("Thing 1.");
+  });
+
+  it("a telling of held things that is quieted lets their records go", async () => {
+    const r = rig();
+    r.state.dnd = true;
+    r.initiative.raise({ kind: "alert", requested: false, key: "disk", text: "Disk nearly full." });
+    expect(r.initiative.heldState().records).toHaveLength(1);
+    // He quiets alerts while it is held; the telling is then suppressed, never told.
+    r.initiative.quietCategory("alert", { durationMs: 3_600_000 });
+    r.state.dnd = false;
+    r.initiative.release();
+    await vi.waitFor(() => expect(r.initiative.heldState().records).toEqual([]));
+    expect(r.initiative.heldCount).toBe(0);
+    expect(r.arbiter.queuedCount).toBe(0);
+    expect(r.deliver).not.toHaveBeenCalled();
+    expect(r.raised).toEqual([]);
+  });
+
+  it("a summary of held things put in the digest is held as that one item, and their records go", async () => {
+    const r = rig();
+    const seen: VisualCaptureTarget = { source: "front_window", app: "kdialog", title: "Update" };
+    r.state.dnd = true;
+    r.initiative.raise({ kind: "alert", requested: false, key: "a", text: "First thing." });
+    r.initiative.raise({
+      kind: "alert",
+      requested: false,
+      key: "b",
+      outsideText: true,
+      seenOnScreen: [seen],
+      text: "Second thing.",
+    });
+    expect(r.initiative.heldState().records).toHaveLength(2);
+    // Do-not-disturb goes off while he is in a meeting: the summary waits in the digest.
+    r.state.dnd = false;
+    r.initiative.release();
+    await vi.waitFor(() => expect(r.arbiter.queuedCount).toBe(1));
+    const state = r.initiative.heldState();
+    expect(state.records).toEqual([]);
+    const [queued] = r.arbiter.queuedDigest();
+    expect(state.digestMarks).toEqual([
+      [
+        queued?.id,
+        { outsideText: true, seenOnScreen: [seen], keys: ["a", "b"], category: "alert" },
+      ],
+    ]);
+    expect(r.deliver).not.toHaveBeenCalled();
+  });
+
+  it("forgetHeld leaves tactical callouts alone", async () => {
+    const r = rig();
+    r.initiative.raise({ kind: "alert", requested: false, key: "a", text: "First thing." });
+    // A digest summary and a tactical callout wait for her to be free.
+    r.busy();
+    r.state.inMeeting = false;
+    r.initiative.flushAttentionDigest();
+    expect(
+      r.initiative.raise({ kind: "tactical", requested: false, text: "Enemy on the left." }),
+    ).toBe(true);
+    r.initiative.forgetHeld();
+    r.free();
+    await vi.waitFor(() => expect(r.deliver).toHaveBeenCalledTimes(1));
+    expect(r.deliver.mock.calls[0]?.[0]).toBe("Enemy on the left.");
+    expect(r.initiative.heldState().records).toEqual([]);
+  });
+
+  it("a restored id moves the item counter past it, so a new item never takes its id", async () => {
+    const r = rig();
+    const marks = { outsideText: false, seenOnScreen: [], keys: ["standup"], category: "agenda" };
+    r.arbiter.restoreHeld({
+      baseline: null,
+      returnFrom: null,
+      lineages: [],
+      items: [
+        {
+          id: "ship-1",
+          kind: "agenda",
+          urgency: "digestible",
+          text: "Stand-up at ten.",
+          plain: "Stand-up at ten.",
+          queuedAt: new Date(NOW_MS - 60_000).toISOString(),
+        },
+      ],
+    });
+    r.initiative.restoreHeld({ digestMarks: [["ship-1", marks]], held: [], raised: [] });
+    // A new keyless item would be "ship-1" too without the bump, and taken for the restored one.
+    r.initiative.raise({
+      kind: "alert",
+      requested: false,
+      outsideText: true,
+      text: "A page said so.",
+    });
+    expect(r.arbiter.queuedDigest().map((item) => item.id)).toEqual(["ship-1", "ship-2"]);
+    expect(new Map(r.initiative.heldState().digestMarks).get("ship-1")).toEqual(marks);
+
+    r.state.inMeeting = false;
+    r.initiative.flushAttentionDigest();
+    await vi.waitFor(() => expect(r.deliver).toHaveBeenCalledTimes(1));
+    expect(r.deliver.mock.calls[0]?.[0]).toContain("Stand-up at ten.");
+    expect(r.deliver.mock.calls[0]?.[0]).toContain("A page said so.");
+  });
+});
