@@ -20,6 +20,8 @@ interface Rig {
   synthesized: string[];
   /** Every piece of audio handed out to play, in order. */
   audio: { chunkId: number; text: string }[];
+  /** Every meta handed out with the audio, whole. */
+  metas: { outsideText?: true }[];
   bargeIns: NonNullable<ReturnType<Speaker["interrupt"]>>[];
   unspoken: string[];
   /** How many times the voice was let go of its memory while idle. */
@@ -40,6 +42,7 @@ function rig(
 ): Rig {
   const synthesized: string[] = [];
   const audio: Rig["audio"] = [];
+  const metas: Rig["metas"] = [];
   const bargeIns: Rig["bargeIns"] = [];
   const unspoken: string[] = [];
   const idleRests = { count: 0 };
@@ -72,7 +75,10 @@ function rig(
     language: "en",
     ...(options.dualLanguage ? { dualLanguage: options.dualLanguage } : {}),
     onAudio: (_samples, _rate, meta) => {
-      if (meta) audio.push({ chunkId: meta.chunkId, text: meta.text });
+      if (meta) {
+        audio.push({ chunkId: meta.chunkId, text: meta.text });
+        metas.push(meta);
+      }
     },
     onBargeIn: (report) => bargeIns.push(report),
     onUnspoken: (reply) => unspoken.push(reply),
@@ -80,7 +86,7 @@ function rig(
       throw new Error(message);
     },
   });
-  return { speaker, synthesized, audio, bargeIns, unspoken, idleRests };
+  return { speaker, synthesized, audio, metas, bargeIns, unspoken, idleRests };
 }
 
 /** The renderer reports that the `index`th piece of audio really began playing at `atMs`. */
@@ -500,5 +506,51 @@ describe("her speech pauses on a barge-in", () => {
       r.speaker.resume();
       await vi.waitFor(() => expect(r.synthesized).toEqual([S1, S2, S3, S2, S3]), WAIT);
     });
+  });
+});
+
+describe("outsideText", () => {
+  it("a tagged say marks every chunk", async () => {
+    const r = rig();
+    r.speaker.say("First sentence. Second sentence.", { outsideText: true });
+    await vi.waitFor(() => expect(r.audio).toHaveLength(2), WAIT);
+    expect(r.metas.map((meta) => meta.outsideText)).toEqual([true, true]);
+  });
+
+  it("a plain say and a streamed reply are never marked", async () => {
+    const r = rig();
+    r.speaker.say("First sentence. Second sentence.");
+    await vi.waitFor(() => expect(r.audio).toHaveLength(2), WAIT);
+    await endedReply(r, `${S1} ${S2}`, 4);
+    expect(r.metas.some((meta) => "outsideText" in meta)).toBe(false);
+  });
+
+  it("a reply streamed after a tagged say is not marked", async () => {
+    const r = rig();
+    r.speaker.say("First sentence.", { outsideText: true });
+    await vi.waitFor(() => expect(r.audio).toHaveLength(1), WAIT);
+    await endedReply(r, S1, 2);
+    expect(r.metas.map((meta) => meta.outsideText)).toEqual([true, undefined]);
+  });
+
+  it("a sentence held back by a pause stays marked after resume", async () => {
+    const r = rig();
+    r.speaker.say(`${S1} ${S2} ${S3}`, { outsideText: true });
+    await vi.waitFor(() => expect(r.audio).toHaveLength(3), WAIT);
+    const t0 = Date.now();
+    play(r, 0, t0);
+    r.speaker.pauseForBargeIn(t0 + 300);
+    r.speaker.resume();
+    await vi.waitFor(() => expect(r.audio).toHaveLength(5), WAIT);
+    expect(r.metas.map((meta) => meta.outsideText)).toEqual([true, true, true, true, true]);
+  });
+
+  it("a plain say after a tagged one is not marked", async () => {
+    const r = rig();
+    r.speaker.say(S1, { outsideText: true });
+    await vi.waitFor(() => expect(r.audio).toHaveLength(1), WAIT);
+    r.speaker.say(S2);
+    await vi.waitFor(() => expect(r.audio).toHaveLength(2), WAIT);
+    expect(r.metas.map((meta) => meta.outsideText)).toEqual([true, undefined]);
   });
 });

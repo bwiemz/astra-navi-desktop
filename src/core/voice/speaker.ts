@@ -116,6 +116,8 @@ export interface SpeakerAudioMeta {
   spokenLanguage?: LanguageCode;
   subtitleText?: string;
   subtitleLanguage?: LanguageCode;
+  /** Set when a `say` marked this text as outside text, so the echo check can tell. */
+  outsideText?: true;
 }
 
 export interface SpeakerOptions {
@@ -163,6 +165,8 @@ interface QueuedSpeechItem {
   needsTranslation?: boolean;
   /** Its place in the reply, so a pause keeps what comes after the sentence he cut into. */
   seq: number;
+  /** Set by a tagged `say`; kept on the item so a sentence a pause held back stays tagged. */
+  outsideText?: true;
 }
 
 interface PlaybackTimelineEntry {
@@ -225,6 +229,8 @@ export class Speaker {
   private nextChunkId = 1;
   /** The `seq` of the last sentence queued. It only grows, so no two sentences share one. */
   private lastSeq = 0;
+  /** True only while a tagged `say` queues its sentences. */
+  private tagQueued = false;
   /** The sentence the work loop is synthesising, for a pause to keep. */
   private synthesising: QueuedSpeechItem | null = null;
   /** While a barge-in has paused her: the sentences to speak on resume, in `seq` order. */
@@ -379,12 +385,19 @@ export class Speaker {
   }
 
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
-  say(text: string): void {
+  say(text: string, options: { outsideText?: boolean } = {}): void {
     this.stop();
     // What is said this way belongs to no reply: cutting it short leaves no reply unread.
     this.currentReply = null;
-    this.push(text);
-    this.end();
+    // Only this call's own push/end queue tagged items; both run synchronously, so a reply
+    // streamed later is never tagged.
+    this.tagQueued = options.outsideText === true;
+    try {
+      this.push(text);
+      this.end();
+    } finally {
+      this.tagQueued = false;
+    }
   }
 
   /** Stops talking at once and forgets anything not yet spoken, paused or not. */
@@ -544,7 +557,12 @@ export class Speaker {
     const lang = this.options.language;
     const into = this.kept ?? this.queue;
     for (const sentence of sentences) {
-      into.push({ spokenText: sentence, spokenLanguage: lang, seq: ++this.lastSeq });
+      into.push({
+        spokenText: sentence,
+        spokenLanguage: lang,
+        seq: ++this.lastSeq,
+        ...(this.tagQueued ? { outsideText: true as const } : {}),
+      });
     }
     this.startWork();
   }
@@ -564,6 +582,7 @@ export class Speaker {
           pair.spokenLanguage !== pair.subtitleLanguage &&
           pair.spokenText === pair.subtitleText,
         seq: ++this.lastSeq,
+        ...(this.tagQueued ? { outsideText: true as const } : {}),
       });
     }
     this.startWork();
@@ -659,6 +678,7 @@ export class Speaker {
         : {}),
       ...(totalPauseMs > 0 ? { pauseMs: totalPauseMs } : {}),
       ...(params.subtitleMeta ?? {}),
+      ...(params.item.outsideText ? { outsideText: true as const } : {}),
     });
   }
 
