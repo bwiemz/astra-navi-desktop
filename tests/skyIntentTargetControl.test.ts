@@ -1481,4 +1481,126 @@ describe("Deliverable 3: Strict 3-Way Control Separation & InterruptionHold", ()
       expect(classifyControlCommand(phrase)?.kind, `expected ${kind}: ${phrase}`).toBe(kind);
     }
   });
+
+  it("HP-1: enforces whole-utterance voice command validation rejecting conditional, deferred, temporal, UI-element, and unconsumed-tail phrases across all 3 planes", () => {
+    // 1. ALL 4 exact audit repros -> strictly null!
+    const exactAuditRepros: readonly string[] = [
+      "Cancel the job if it fails",
+      "Cancel the job only if it fails",
+      "Stop everything after this build finishes",
+      "Cancel the job button is greyed out",
+    ];
+    for (const phrase of exactAuditRepros) {
+      expect(classifyControlCommand(phrase), `audit repro must be null: ${phrase}`).toBeNull();
+    }
+
+    // 2. 25+ additional conditional, deferred, temporal, UI-label, descriptive, and unconsumed-tail phrases -> strictly null!
+    const additionalMustReject: readonly string[] = [
+      // Conditional / hypothetical modifiers (with and without polite openers)
+      "Please cancel the job only if it fails",
+      "Hey Astra, cancel the job unless it passes",
+      "Astra, stop everything in case the deploy hangs",
+      "Actually, cancel the job should it stall",
+      "Okay, abort the task provided that tests fail",
+      "Cancel the job even if it takes a minute",
+      // Deferred / temporal modifiers
+      "Stop everything once this build finishes",
+      "Cancel the job when this finishes",
+      "Stop everything whenever it hangs",
+      "Cancel the job as soon as the upload completes",
+      "Stop everything until I get back",
+      "Cancel the job before shutting down",
+      "Stop everything next time",
+      "Cancel the job later",
+      "Abort the task in 5 minutes",
+      "Stop everything in 30 seconds",
+      "Hey Astra, stop everything after this build",
+      "Please cancel all tasks when the queue finishes",
+      // UI-element & descriptive noun-phrase continuations
+      "Cancel the job button is grayed out",
+      "Cancel the job option is disabled",
+      "Stop everything icon looks broken",
+      "Cancel the job label says pending",
+      "Stop everything tab was closed",
+      "Cancel the job menu doesn't open",
+      "Stop everything hotkey isn't working",
+      "Cancel the job shortcut won't respond",
+      "Stop everything command keeps failing",
+      "Cancel the job link seems dead",
+      "Stop everything feature has a bug",
+      "Cancel the job key can't be rebound",
+      "Pointer takeover mode is active",
+      "Hands off my mouse button is greyed out",
+      "Mute voice option is disabled",
+      "The cancel the job button is greyed out",
+      "Cancel the job button",
+      // Unconsumed trailing clauses on destructive cancel / takeover / silence
+      "Cancel the job and start a new one",
+      "Stop everything except the server build",
+      "Leave my mouse alone only if I launch a game",
+      "Hands off my mouse after this dialog closes",
+      "Let me take over in 2 minutes",
+      "Be quiet after you finish this sentence",
+      "Stop talking once the summary is done",
+      "Cancel the job. Only if it fails.",
+    ];
+    expect(additionalMustReject.length).toBeGreaterThanOrEqual(25);
+    for (const phrase of additionalMustReject) {
+      expect(classifyControlCommand(phrase), `must reject: ${phrase}`).toBeNull();
+    }
+
+    // 3. Valid direct whole-utterance imperatives (with optional polite openers & safe companion tails) MUST still succeed!
+    const validWholeUtterances: ReadonlyArray<{
+      phrase: string;
+      kind: "silence_voice" | "pointer_takeover" | "cancel_task";
+      alsoSilenceVoice?: boolean;
+      wakeNames?: readonly string[];
+    }> = [
+      { phrase: "Stop talking and keep going", kind: "silence_voice", alsoSilenceVoice: true },
+      { phrase: "Stop reading, keep working", kind: "silence_voice", alsoSilenceVoice: true },
+      {
+        phrase: "Leave my mouse alone and keep watching quietly",
+        kind: "pointer_takeover",
+        alsoSilenceVoice: true,
+      },
+      {
+        phrase: "Actually, leave my mouse alone and keep watching quietly while I play.",
+        kind: "pointer_takeover",
+        alsoSilenceVoice: true,
+      },
+      { phrase: "Don’t touch my mouse", kind: "pointer_takeover", alsoSilenceVoice: false },
+      { phrase: "I’ll take over for now, thanks", kind: "pointer_takeover", alsoSilenceVoice: false },
+      { phrase: "Stop everything", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Stop everything right now", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Stop everything, please.", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Cancel the job", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Cancel the job for now, thanks", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Please cancel the job right now!", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Hey Astra, stop everything", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Astra, cancel the job", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Okay, cancel the job", kind: "cancel_task", alsoSilenceVoice: true },
+      { phrase: "Actually, abort the task", kind: "cancel_task", alsoSilenceVoice: true },
+      {
+        phrase: "Lyra, stop everything",
+        kind: "cancel_task",
+        alsoSilenceVoice: true,
+        wakeNames: ["Lyra"],
+      },
+    ];
+    for (const tc of validWholeUtterances) {
+      const classified = classifyControlCommand(
+        tc.phrase,
+        tc.wakeNames ? { wakeNames: tc.wakeNames } : undefined,
+      );
+      expect(classified?.kind, `expected ${tc.kind}: ${tc.phrase}`).toBe(tc.kind);
+      if (tc.alsoSilenceVoice !== undefined) {
+        expect(classified?.alsoSilenceVoice, `silence flag: ${tc.phrase}`).toBe(tc.alsoSilenceVoice);
+      }
+    }
+
+    // Custom wake name with conditional tail MUST still return null!
+    expect(
+      classifyControlCommand("Lyra, cancel the job only if it fails", { wakeNames: ["Lyra"] }),
+    ).toBeNull();
+  });
 });

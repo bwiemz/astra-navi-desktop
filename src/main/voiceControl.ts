@@ -8,6 +8,7 @@ import type { Config, ConfigStore } from "../core/config.ts";
 import {
   classifyControlCommand,
   ControlSeparationController,
+  hasDisqualifyingControlModifier,
   type ControlDispatchReceipt,
 } from "../core/controlSeparation.ts";
 import {
@@ -2130,13 +2131,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       pendingPermissionIds.size > 0 || deps.hasPendingApproval?.() === true;
     const timers = resolveFastVoiceTimers();
     const followUps = resolveFastFollowUps();
+    // #229: a stop with a disqualifying modifier ("stop it if…", "don't stop") is no stop.
+    const disqualifyingControlUtterance = hasDisqualifyingControlModifier(text);
     // A bare follow-up ("make that fifteen") parses to nothing. The memory reads it as the command
     // it stands for, so every gate below meets it as that command. Reading changes nothing. Over a
     // read-out it is not read: the words may be hers.
-    const parsedFast =
+    const rawParsedFast =
       parseFastVoiceCommand(said) ??
       (overReadOut ? null : followUps?.read(said, timers)?.parsed) ??
       null;
+    const parsedFast =
+      rawParsedFast?.kind === "stop" && disqualifyingControlUtterance ? null : rawParsedFast;
     const fastOwnership = parsedFast ? classifyVoiceCommandOwnership(parsedFast) : null;
     // Answered here, his words release a hold on her work; a stop ends that work instead.
     const stopWord = parsedFast?.kind === "stop";
@@ -2230,7 +2235,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // with "stop reading", words she cannot act on go to the brain, and a name that is not hers
     // ("Kira, stop talking" under an untrusted import) commands nothing.
     const isExplicitMuteToggle = parsedFast?.kind === "mute" && /\b(?:mute|unmute)\b/i.test(said);
-    const classified = isExplicitMuteToggle ? null : classifyControlCommand(said);
+    const controlWakeNames = [
+      deps.config.value.character.displayName,
+      ...deps.config.value.voice.otherNames,
+    ].filter((name) => name.trim().length > 0);
+    const classified =
+      isExplicitMuteToggle || disqualifyingControlUtterance
+        ? null
+        : classifyControlCommand(said, { wakeNames: controlWakeNames });
     const controlCmd =
       classified?.kind === "silence_voice" &&
       !(voiceWasOut && opensWithPhrase(said, classified.matchedPhrase, herName))
