@@ -383,8 +383,13 @@ export function createConfigRecoveryHandlers(
         const entry = await addVocabularyEntry(
           deps.config,
           { term, heardAs: heardAs as string[], ...(sayAs !== undefined ? { sayAs } : {}) },
-          // Her name as the voice gates read it: "Astra Navi" when none is set.
-          { herName: herFullName(character), otherNames: voice.otherNames },
+          // Her name as the voice gates read it ("Astra Navi" when none is set), and as her wake
+          // gate is given it.
+          {
+            herName: herFullName(character),
+            otherNames: voice.otherNames,
+            wakeName: character.displayName,
+          },
         );
         deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
         return entry;

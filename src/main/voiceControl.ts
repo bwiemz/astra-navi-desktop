@@ -24,7 +24,7 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
-import type { FastFollowUps } from "../core/fastFollowUps.ts";
+import { isTimerEditShape, type FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
@@ -2076,6 +2076,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   /**
+   * A timer follow-up as the gate that acts on it would read it. In-process, her fast memory reads
+   * it against the bound timer; attached, the desktop holds no memory (her daemon reads his raw
+   * words), so the shape alone counts.
+   */
+  function followUpAsHeard(text: string): boolean {
+    const followUps = resolveFastFollowUps();
+    if (followUps === null) return isTimerEditShape(text);
+    return followUps.read(text, resolveFastVoiceTimers())?.parsed !== undefined;
+  }
+
+  /**
    * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
    * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
    * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
@@ -2092,7 +2103,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return (
       isSpeechPhrase(text, herFullName(character)) ||
       parseFastVoiceCommand(text) !== null ||
-      resolveFastFollowUps()?.read(text, resolveFastVoiceTimers())?.parsed !== undefined ||
+      followUpAsHeard(text) ||
       classifyControlCommand(text, { wakeNames }) !== null ||
       readBackAsk(text) !== null ||
       // Nothing is run: no handlers, and a dry run.
@@ -2227,8 +2238,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Any other words to her end the pause: what she had still to say is dropped.
     if (speaker?.paused) stopSpeaking();
 
-    // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
-    // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    // Snapshot VAD-trimmed utterance PCM before any await of this turn's own, so a subsequent
+    // utterance cannot overwrite or bleed into this turn's vocal tone classification. (The echo
+    // step above may await once, when only the corrected copy would drop his words: microtasks
+    // only, and the listener's audio arrives in macrotasks.)
     deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
     deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
