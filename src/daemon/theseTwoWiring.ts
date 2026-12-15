@@ -225,7 +225,8 @@ export class TheseTwoWiring {
     return this.serial(async () => {
       const mark = this.store.get(label);
       if (mark !== null && !accept) this.store.stopAsking(label);
-      if (mark !== null && accept && mark.stale !== null) {
+      // A hidden mark is not looked for: that would read the place he excluded.
+      if (mark !== null && accept && mark.stale !== null && !this.hiddenNow(label)) {
         const anchor = await this.anchorAgain(mark);
         if (this.store.get(label) === mark) {
           this.store.update(label, { anchor, stale: null });
@@ -313,7 +314,8 @@ export class TheseTwoWiring {
   private async refresh(said: string | null): Promise<MarksView> {
     const check = this.deps.recheck ?? recheck;
     for (const mark of this.store.all()) {
-      if (isGone(mark)) continue;
+      // A gone mark waits for him; a hidden one is not looked at (no re-check, no git).
+      if (isGone(mark) || this.hiddenNow(mark.label)) continue;
       const r = await check(mark, this.anchorDeps);
       if (this.store.get(mark.label) !== mark) continue; // dropped or replaced meanwhile
       this.store.update(mark.label, { stale: r.stale, ...(r.anchor ? { anchor: r.anchor } : {}) });
@@ -329,7 +331,7 @@ export class TheseTwoWiring {
     const a = this.store.get("A");
     const b = this.store.get("B");
     let evidence: EvidenceLine[] = [];
-    if (a !== null && b !== null) {
+    if (a !== null && b !== null && !this.hiddenNow("A") && !this.hiddenNow("B")) {
       evidence = await pairEvidence(a, b, this.evidenceDeps(a, b)).catch(() => []);
       if (this.store.get("A") !== a || this.store.get("B") !== b) evidence = [];
     }
@@ -406,6 +408,7 @@ export class TheseTwoWiring {
       clipboard: this.clipboard,
       anchor: this.anchorDeps,
       locked: () => this.stopped || this.epoch !== epoch || this.deps.locked(),
+      hiddenNow: (mark, origin) => this.hidden(mark, origin),
       chromeNoteShown: () => settings().chromeNoteShown === true,
       noteChromeShown: () => {
         void this.deps.config
@@ -460,10 +463,11 @@ export class TheseTwoWiring {
           return folder !== "" && lowerTitle.includes(folder);
         }),
       );
-    const [chosen] = [...clients].sort(
-      (x, y) =>
-        named(y.workspaces) - named(x.workspaces) || y.lastSeenAt.localeCompare(x.lastSeenAt),
-    );
+    // With several windows of that IDE, only one whose folder the title names is asked: the one
+    // heard from last may not be the one in front. With one, it is that window.
+    const candidates =
+      clients.length > 1 ? clients.filter((c) => named(c.workspaces) === 1) : clients;
+    const [chosen] = [...candidates].sort((x, y) => y.lastSeenAt.localeCompare(x.lastSeenAt));
     if (!chosen) return null;
     const workspace = chosen.workspaces[0];
     const res = await bridge
@@ -489,14 +493,14 @@ export class TheseTwoWiring {
     };
   }
 
-  /** The active Unreal project, without asking him or pinning anything (no shared attention). */
+  /** The active Unreal project, unless its folder is excluded; without asking him or pinning anything. */
   private unrealProject(): ReturnType<AnchorDeps["unrealProject"]> {
     const bridge = this.deps.ideBridge();
     const project = detectActiveUnrealProject({
       ...(bridge === null ? {} : { ideBridge: bridge }),
       allowedWorkspaces: [...this.deps.approvedRoots()],
     });
-    return project === null
+    return project === null || this.excluded({ path: project.projectDir })
       ? null
       : {
           projectName: project.projectName,
@@ -514,6 +518,7 @@ export class TheseTwoWiring {
       ...(project === null ? [] : [project.projectDir]),
       ...this.deps.approvedRoots(),
     ];
-    return [...new Set(all)].slice(0, 3);
+    // A folder he excluded is never searched for a mark's place.
+    return [...new Set(all)].filter((root) => !this.excluded({ path: root })).slice(0, 3);
   }
 }

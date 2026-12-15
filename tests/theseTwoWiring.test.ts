@@ -3,12 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, ConfigStore } from "../src/core/config";
-import { CAPTURE_HOLDER, CHROME_LAUNCHER_NOTE, EXCLUDED_SAID } from "../src/core/theseTwo/capture";
+import type { AnchorDeps } from "../src/core/theseTwo/anchor";
+import {
+  CAPTURE_HOLDER,
+  CHROME_LAUNCHER_NOTE,
+  EXCLUDED_SAID,
+  hiddenMarkSaid,
+  LOCKED_SAID,
+} from "../src/core/theseTwo/capture";
 import type { FileAnchor, LogAnchor, Mark } from "../src/core/theseTwo/types";
+import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
 import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers";
 import { KEEP_HOLDER, latestBuildAtFor, selectionLines } from "../src/daemon/theseTwoWiring";
 import type { MarksView } from "../src/shared/ipc";
-import { T0, selectedText, windowOf, wiringRig } from "./helpers/theseTwoWiringRig";
+import { NO_ANCHOR, T0, selectedText, windowOf, wiringRig } from "./helpers/theseTwoWiringRig";
 
 /**
  * "These two" as the daemon runs it (8A): the kept switch, the re-check after each change, what is
@@ -393,6 +401,220 @@ describe("what leaves the wiring", () => {
     expect(view.marks).toEqual([]);
     expect(slow.wiring.store.all()).toEqual([]);
     expect(slow.released).toEqual([CAPTURE_HOLDER]);
+  });
+});
+
+const VSCODE_CLIENT = {
+  sessionId: "s1",
+  clientId: "vscode-shooter",
+  ide: "vscode",
+  protocolVersion: 1,
+  workspaces: ["/home/him/Shooter"],
+  capabilities: ["cursorContext"],
+  connectedAt: "2026-12-15T19:00:00.000Z",
+  lastSeenAt: "2026-12-15T19:59:00.000Z",
+};
+
+describe("a lock in the middle of a press", () => {
+  it("during the IDE query: nothing is held or read, and no copy is awaited", async () => {
+    const r = wiringRig();
+    r.front.window = windowOf("code", "notes.txt — Shooter — Visual Studio Code", 7100);
+    r.ide.clients = [VSCODE_CLIENT];
+    r.ide.cursor = null; // the IDE has no selection, so the press would go on to the bus
+    r.ide.onQuery = () => r.wiring.onLock();
+    r.selection.next = selectedText("never read", 7100);
+    const view = await r.wiring.capture();
+    expect(view.notice).toBe(LOCKED_SAID);
+    expect(r.holds).toEqual([]);
+    expect(r.selection.reads).toBe(0);
+    expect(r.clip.reads).toBe(0);
+    expect(view.awaitingCopy).toBe(false);
+    expect(r.views().every((v) => !v.awaitingCopy)).toBe(true);
+  });
+
+  it("during the first press's clipboard read: no view ever says a copy is awaited", async () => {
+    const r = wiringRig();
+    r.selection.next = { none: "not-on-bus" };
+    r.clip.onRead = () => r.wiring.onLock();
+    const view = await r.wiring.capture();
+    expect(view.notice).toBe(LOCKED_SAID);
+    expect(view.awaitingCopy).toBe(false);
+    expect(r.wiring.list().awaitingCopy).toBe(false);
+    expect(r.views().every((v) => !v.awaitingCopy)).toBe(true);
+    // The next press after the unlock starts afresh: it takes nothing copied before.
+    r.clip.onRead = undefined;
+    r.clip.current = "copied around the lock";
+    const next = await r.wiring.capture();
+    expect(next.marks).toEqual([]);
+  });
+});
+
+describe("a mark hidden as it is taken", () => {
+  function closedProject(): string {
+    const dir = tempDir();
+    mkdirSync(join(dir, "Saved", "Logs"), { recursive: true });
+    writeFileSync(join(dir, "ClosedGame.uproject"), "{}\n");
+    writeFileSync(
+      join(dir, "Saved", "Logs", "ClosedGame.log"),
+      [
+        "Log file open, 12/15/26 16:00:00",
+        "[2026.12.15-16.00.00:000][  0]LogInit: Display: Starting",
+        "[2026.12.15-16.04.33:123][ 42]LogClosed: Warning: Ammo pool exhausted",
+        "",
+      ].join("\n"),
+    );
+    return dir;
+  }
+
+  it("her words name only the label: no file, line or time", async () => {
+    const project = closedProject();
+    const anchor: AnchorDeps = {
+      ...NO_ANCHOR,
+      readLogLine,
+      unrealProject: () => ({
+        projectName: "ClosedGame",
+        projectDir: project,
+        logsDir: join(project, "Saved", "Logs"),
+      }),
+    };
+    const r = wiringRig({ anchor });
+    // His project is open to her; its Saved folder is not.
+    r.exclude.test = (t) => t.path?.startsWith(join(project, "Saved")) === true;
+    r.selection.next = selectedText(
+      "[2026.12.15-16.04.33:123][ 42]LogClosed: Warning: Ammo pool exhausted",
+    );
+    const view = await r.wiring.capture();
+    expect(r.wiring.store.get("A")?.anchor?.kind).toBe("log"); // it was anchored, in Saved/
+    expect(view.marks[0]).toMatchObject({ hidden: true, place: null });
+    expect(view.notice).toBe(hiddenMarkSaid("A"));
+    for (const shown of ["ClosedGame", "line 3", "16:04", "Ammo"]) {
+      expect(JSON.stringify(r.views())).not.toContain(shown);
+    }
+  });
+});
+
+describe("a mark hidden since it was taken", () => {
+  it("never goes to her turn", async () => {
+    const r = wiringRig();
+    r.selection.next = selectedText("CanaryKonsoleLine");
+    await r.wiring.capture();
+    r.front.window = windowOf("firefox", "Docs — Mozilla Firefox", 6100);
+    r.selection.next = selectedText("shown line", 6100);
+    await r.wiring.capture();
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    expect(r.wiring.store.forTurn().map((m) => m.label)).toEqual(["B"]);
+  });
+
+  it("is not re-checked, and no git or build log is read for the pair", async () => {
+    const linesChanged = vi.fn(async () => ({ newestCommitAt: null, uncommitted: false }));
+    const buildAsked: (string | null)[] = [];
+    const r = wiringRig({
+      linesChanged,
+      latestBuildAt: (warningPath) => {
+        buildAsked.push(warningPath);
+        return async () => null;
+      },
+    });
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+      { origin: { app: "org.kde.konsole", title: "t" } },
+    );
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"), {
+      origin: { app: "code", title: "t" },
+    });
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    const view = await r.wiring.reanchor("B", false);
+    expect(r.rechecked).toEqual(["B"]);
+    expect(linesChanged).not.toHaveBeenCalled();
+    expect(buildAsked).toEqual([]);
+    expect(view.evidence).toEqual([]);
+  });
+
+  it("re-anchoring it does no anchor work", async () => {
+    const root = vi.fn(async () => null);
+    const r = wiringRig({ anchor: { ...NO_ANCHOR, git: { ...NO_ANCHOR.git, root } } });
+    r.wiring.store.put(
+      { ...markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"), stale: { gone: true } },
+      { origin: { app: "org.kde.konsole", title: "t" } },
+    );
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    await r.wiring.reanchor("A", true);
+    expect(root).not.toHaveBeenCalled();
+    expect(r.wiring.store.get("A")?.stale).toEqual({ gone: true });
+  });
+
+  it("folders he excluded are not searched for a mark's place", async () => {
+    const asked: string[] = [];
+    // Everything but `repos`, so the wiring's own list of folders is the one searched.
+    const r = wiringRig({
+      approvedRoots: () => ["/home/him/Secret", "/home/him/Shooter"],
+      anchor: {
+        unrealProject: NO_ANCHOR.unrealProject,
+        readBranch: NO_ANCHOR.readBranch,
+        readFile: NO_ANCHOR.readFile,
+        readLogLine: NO_ANCHOR.readLogLine,
+        git: {
+          ...NO_ANCHOR.git,
+          root: async (dir: string) => {
+            asked.push(dir);
+            return null;
+          },
+        },
+      },
+    });
+    r.exclude.test = (t) => t.path?.startsWith("/home/him/Secret") === true;
+    r.selection.next = selectedText('if (Ammo <= 0) { UE_LOG(LogShooter, Warning, TEXT("x")); }');
+    await r.wiring.capture();
+    expect(asked).toContain("/home/him/Shooter");
+    expect(asked).not.toContain("/home/him/Secret");
+  });
+});
+
+describe("several windows of one IDE", () => {
+  const SECRET_CLIENT = {
+    ...VSCODE_CLIENT,
+    sessionId: "s2",
+    clientId: "vscode-secret",
+    workspaces: ["/home/him/Secret"],
+    lastSeenAt: "2026-12-15T19:59:59.000Z",
+  };
+  const CURSOR = {
+    file: "/home/him/Shooter/Source/A.cpp",
+    languageId: "cpp",
+    line: 3,
+    column: 1,
+    lineText: "int a = 1;",
+    selection: "int a = 1;",
+    symbol: null,
+    selectionRange: { startLine: 3, startColumn: 1, endLine: 3, endColumn: 11 },
+    documentVersion: 1,
+    dirty: false,
+  };
+
+  it("only the one whose folder the title names is asked; none named, none asked", async () => {
+    const r = wiringRig();
+    r.ide.clients = [VSCODE_CLIENT, SECRET_CLIENT];
+    r.ide.cursor = CURSOR;
+    r.front.window = windowOf("code", "notes.txt — Other — Visual Studio Code", 7100);
+    r.selection.next = selectedText("read over the bus", 7100);
+    await r.wiring.capture();
+    expect(r.ide.calls).toBe(0); // the newest window is not guessed at
+    expect(r.wiring.store.get("A")?.route).toBe("atspi");
+
+    r.front.window = windowOf("code", "A.cpp — Shooter — Visual Studio Code", 7100);
+    await r.wiring.capture();
+    expect(r.ide.asked).toEqual(["/home/him/Shooter"]);
+    expect(r.wiring.store.get("B")?.route).toBe("ide");
+  });
+
+  it("with one window of that IDE, it is asked even when the title names no folder", async () => {
+    const r = wiringRig();
+    r.ide.clients = [VSCODE_CLIENT];
+    r.ide.cursor = CURSOR;
+    r.front.window = windowOf("code", "A.cpp — Visual Studio Code", 7100);
+    await r.wiring.capture();
+    expect(r.ide.asked).toEqual(["/home/him/Shooter"]);
+    expect(r.wiring.store.get("A")?.route).toBe("ide");
   });
 });
 

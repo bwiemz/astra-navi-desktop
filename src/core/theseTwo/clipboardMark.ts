@@ -70,6 +70,8 @@ export class ClipboardMark {
   private readonly now: () => number;
   private readonly windowMs: number;
   private snap: Snapshot | null = null;
+  /** Bumped by `clear()`, so a snapshot still reading when it is cleared (a lock) keeps nothing. */
+  private generation = 0;
 
   constructor(deps: { source: ClipboardSource; now?: () => number; windowMs?: number }) {
     this.source = deps.source;
@@ -80,11 +82,13 @@ export class ClipboardMark {
   /** Keeps a hash and the time. `givenHash` comes from the desktop side on win32/darwin. */
   async snapshot(givenHash?: string): Promise<void> {
     this.snap = null;
+    const generation = this.generation;
     let hash: string | null = givenHash ?? null;
     if (givenHash === undefined) {
       const text = await this.source.readCurrent();
       hash = text === null ? null : hashClipboardText(text);
     }
+    if (generation !== this.generation) return; // cleared while reading
     this.snap = { hash, at: this.now() };
   }
 
@@ -108,6 +112,7 @@ export class ClipboardMark {
   }
 
   clear(): void {
+    this.generation += 1;
     this.snap = null;
   }
 }

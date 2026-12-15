@@ -218,9 +218,16 @@ export class MarkStore {
     if (dropped) this.onChange(this.build(this.hiddenNow, [], null), why);
   }
 
-  /** The marks for his turn; that counts as using them. */
+  /**
+   * The marks for his turn; that counts as using them. A mark hidden now (its window or place was
+   * excluded since) never reaches her turn, and one only hidden is not kept alive by it.
+   */
   forTurn(): readonly Mark[] {
-    const marks = this.all();
+    this.expire();
+    const marks = LABELS.flatMap((label) => {
+      const h = this.held.get(label);
+      return h && !this.hiddenNow(h.mark, h.origin) ? [h.mark] : [];
+    });
     if (marks.length > 0) this.touch();
     return marks;
   }

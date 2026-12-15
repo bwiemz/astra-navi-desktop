@@ -53,7 +53,10 @@ export interface CaptureDeps {
   hold(holder: string): Promise<() => void>;
   clipboard: ClipboardMark;
   anchor: AnchorDeps;
+  /** Checked after every wait: a lock seen at any point ends the press, and nothing more is read. */
   locked(): boolean;
+  /** Whether a mark from this window would be hidden on the panel now (its window or its place is excluded). */
+  hiddenNow(mark: Mark, origin: ExclusionTarget): boolean;
   chromeNoteShown(): boolean;
   noteChromeShown(): void;
   now(): number;
@@ -84,6 +87,12 @@ export const WINDOW_CHANGED_SAID =
 export const CHROME_LAUNCHER_NOTE =
   "Starting it with --force-renderer-accessibility, in your own launcher, would change that; that's your call, and I won't touch it.";
 const AGAIN = "Copy it and press the key again.";
+const LOCKED: CaptureOutcome = { refused: "locked", said: LOCKED_SAID };
+
+/** What she says on taking a mark she won't show: the label and nothing of its place or text. */
+export function hiddenMarkSaid(label: Label): string {
+  return `${label}: marked. It's somewhere you've kept me out of, so I won't show it.`;
+}
 
 /** As the spatial binder's own list: these programs' windows are never read. */
 const PRIVATE_APPS = [...new Set([...CANONICAL_PRIVATE_APPS, "kwalletmanager", "pass"])];
@@ -218,17 +227,40 @@ function copyThenMarkSaid(
   return `I can't see what's selected in ${source}. ${AGAIN}`;
 }
 
-/** The accessibility bus's reading, holding the switch for this one read unless the setting keeps it on. */
-async function readOverBus(deps: CaptureDeps): Promise<SelectionRead> {
+/**
+ * The accessibility bus's reading, holding the switch for this one read unless the setting keeps
+ * it on. A lock that lands while the hold is being taken ends it before anything is read.
+ */
+async function readOverBus(deps: CaptureDeps): Promise<SelectionRead | "locked"> {
   let release: (() => void) | null = null;
   try {
     if (!deps.keepSwitchOn()) release = await deps.hold(CAPTURE_HOLDER).catch(() => null);
+    if (deps.locked()) return "locked";
     return await deps.readSelection();
   } catch {
     return { none: "not-on-bus" };
   } finally {
     release?.();
   }
+}
+
+/** A program's name for comparing: lower case, letters and digits only, the last part of a dotted class. */
+function programKey(name: string): string {
+  return cleanName(name)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/**
+ * Whether what the bus read came from the window whose exclusions were checked: by pid when both
+ * are known, else by the program's name. `null`: neither can be compared.
+ */
+function sameWindow(read: { pid: number; app: string }, fg: ForegroundWindow): boolean | null {
+  if (read.pid > 0 && fg.pid !== null && fg.pid > 0) return read.pid === fg.pid;
+  const a = programKey(read.app);
+  const b = programKey(fg.app);
+  if (a === "" || b === "") return null;
+  return a === b;
 }
 
 interface Taken {
@@ -245,9 +277,23 @@ function kept(raw: string, alreadyCut: boolean): { text: string; cut: boolean } 
   return { text: clean.slice(0, MAX_MARK_CHARS), cut: alreadyCut || clean.length > MAX_MARK_CHARS };
 }
 
+/**
+ * The bridge cuts a selection at 4,000 characters (after redacting it) and says nothing of it, so
+ * one of exactly 4,000 was cut only if the IDE's range holds more lines than arrived. With no
+ * range it cannot be told, and she does not claim it.
+ */
+function ideCut(sel: IdeSelection): boolean {
+  if (sel.text.length > MAX_MARK_CHARS) return true;
+  if (sel.text.length < MAX_MARK_CHARS || sel.startLine < 1 || sel.endLine < sel.startLine) {
+    return false;
+  }
+  const parts = sel.text.split("\n");
+  const arrived = sel.text.endsWith("\n") ? parts.length - 1 : parts.length;
+  return arrived < sel.endLine - sel.startLine + 1;
+}
+
 async function fromIde(sel: IdeSelection, deps: AnchorDeps): Promise<Taken> {
-  // The bridge cuts a selection at 4,000 characters (after redacting it): one that long was cut.
-  const { text, cut } = kept(sel.text, sel.text.length >= MAX_MARK_CHARS);
+  const { text, cut } = kept(sel.text, ideCut(sel));
   let anchor: FileAnchor | LogAnchor | null;
   if (/\.log$/i.test(sel.file)) {
     anchor = await anchorLog(
@@ -275,12 +321,14 @@ export async function capture(
   wanted?: Label,
   given: GivenClipboard = {},
 ): Promise<CaptureOutcome> {
-  if (deps.locked()) return { refused: "locked", said: LOCKED_SAID };
+  if (deps.locked()) return LOCKED;
   const label = wanted ?? store.next();
   if (label === null) return { refused: "both-taken", said: BOTH_TAKEN_SAID };
 
-  // 1. Exclusions, before any read and any hold.
+  // 1. Exclusions, before any read and any hold. A press there also drops a copy still awaited,
+  // so what was copied inside it cannot be taken by the next press elsewhere.
   const fg = await deps.foreground().catch(() => null);
+  if (deps.locked()) return LOCKED;
   if (fg === null) return { refused: "nothing", said: NO_WINDOW_SAID };
   const target: ExclusionTarget = {
     app: fg.app,
@@ -288,28 +336,44 @@ export async function capture(
     ...(fg.url === undefined ? {} : { url: fg.url }),
     ...(fg.path === undefined ? {} : { path: fg.path }),
   };
-  if (fg.isPrivate === true || windowIsPrivate(fg.app, fg.title) || deps.isExcluded(target)) {
+  const excluded = (): CaptureOutcome => {
+    deps.clipboard.clear();
     return { refused: "excluded", said: EXCLUDED_SAID };
+  };
+  if (fg.isPrivate === true || windowIsPrivate(fg.app, fg.title) || deps.isExcluded(target)) {
+    return excluded();
   }
   const source = shownSource(fg.app);
 
-  // 2. The IDE, only when the window in front is that IDE's.
+  // 2. The IDE, only when the window in front is that IDE's; a file in an excluded folder is not taken.
   let taken: Taken | null = null;
   const ide = await deps.ideSelection(fg.app, fg.title).catch(() => null);
-  if (ide !== null && ide.text.trim() !== "") taken = await fromIde(ide, deps.anchor);
+  if (deps.locked()) return LOCKED;
+  if (ide !== null && ide.text.trim() !== "") {
+    if (deps.isExcluded({ path: ide.file })) return excluded();
+    taken = await fromIde(ide, deps.anchor);
+    if (deps.locked()) return LOCKED;
+  }
 
   // 3. The accessibility bus.
   let read: SelectionRead = { none: "not-on-bus" };
   if (taken === null) {
-    read = await readOverBus(deps);
+    const bus = await readOverBus(deps);
+    if (bus === "locked" || deps.locked()) return LOCKED;
+    read = bus;
     if ("text" in read && read.text.trim() !== "") {
       // The bus read the program it found in front; if that is not the window checked above, the
-      // exclusions were checked for another window, so nothing read here is kept.
-      if (read.pid > 0 && fg.pid !== null && fg.pid > 0 && read.pid !== fg.pid) {
-        return { refused: "nothing", said: WINDOW_CHANGED_SAID };
+      // exclusions were checked for another window, so nothing read here is kept. When that
+      // cannot be told at all, the bus's text is not used: copy, then mark.
+      const same = sameWindow(read, fg);
+      if (same === false) return { refused: "nothing", said: WINDOW_CHANGED_SAID };
+      if (same === null) {
+        read = { none: "not-on-bus" };
+      } else {
+        const { text, cut } = kept(read.text, read.cut);
+        taken = { route: "atspi", source, text, cut, anchor: await anchorText(text, deps.anchor) };
+        if (deps.locked()) return LOCKED;
       }
-      const { text, cut } = kept(read.text, read.cut);
-      taken = { route: "atspi", source, text, cut, anchor: await anchorText(text, deps.anchor) };
     }
   }
 
@@ -317,6 +381,10 @@ export async function capture(
   if (taken === null) {
     if (!deps.clipboard.pending()) {
       await deps.clipboard.snapshot(given.clipboardHash);
+      if (deps.locked()) {
+        deps.clipboard.clear();
+        return LOCKED;
+      }
       const kind = isChromeFamily(fg.app)
         ? "chrome"
         : isFirefoxFamily(fg.app) && !deps.keepSwitchOn()
@@ -327,13 +395,14 @@ export async function capture(
       return { copyThenMark: kind, said: copyThenMarkSaid(kind, source, read, withNote) };
     }
     const took = await deps.clipboard.take(given.clipboardText);
+    if (deps.locked()) return LOCKED;
     if ("refused" in took) return { clipboard: took.refused, said: clipboardSaid(took.refused) };
     const { text, cut } = kept(took.text, false);
     taken = { route: "clipboard", source, text, cut, anchor: await anchorText(text, deps.anchor) };
   }
 
-  // A lock that came while reading drops what was read.
-  if (deps.locked()) return { refused: "locked", said: LOCKED_SAID };
+  // A lock that came while anchoring drops what was read.
+  if (deps.locked()) return LOCKED;
   const mark: Mark = {
     label,
     route: taken.route,
@@ -348,5 +417,7 @@ export async function capture(
   store.put(mark, { origin: target, cut: taken.cut });
   deps.clipboard.clear(); // a copy still awaited is not wanted now
   (deps.log ?? ((line: string) => console.info(line)))(traceLine(mark));
-  return { taken: mark, said: spokenLabel(mark, taken.cut) };
+  // A mark whose place is excluded is kept but not shown, and nothing of that place is said.
+  const said = deps.hiddenNow(mark, target) ? hiddenMarkSaid(label) : spokenLabel(mark, taken.cut);
+  return { taken: mark, said };
 }

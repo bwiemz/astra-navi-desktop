@@ -11,7 +11,9 @@ import {
   capture,
   CHROME_LAUNCHER_NOTE,
   EXCLUDED_SAID,
+  hiddenMarkSaid,
   LOCKED_SAID,
+  WINDOW_CHANGED_SAID,
   type CaptureDeps,
   type ForegroundWindow,
 } from "../src/core/theseTwo/capture";
@@ -107,6 +109,7 @@ function rig(
     clipboard,
     anchor: anchor ?? NO_ANCHOR,
     locked: () => false,
+    hiddenNow: () => false,
     chromeNoteShown: () => chrome.shown,
     noteChromeShown: () => {
       chrome.shown = true;
@@ -503,6 +506,229 @@ describe("what a mark keeps", () => {
   });
 });
 
+describe("a lock seen after any wait stops the press there", () => {
+  /** A rig whose `locked()` turns true at the named step, while that step is under way. */
+  function lockingRig(at: "foreground" | "ide" | "hold" | "read" | "clipboard") {
+    const state = { locked: false };
+    const lock = (): void => {
+      state.locked = true;
+    };
+    const r = rig({
+      locked: () => state.locked,
+      selection: { none: "not-on-bus" },
+    });
+    const { deps } = r;
+    const foreground = deps.foreground;
+    deps.foreground = async () => {
+      if (at === "foreground") lock();
+      return foreground();
+    };
+    r.ide.mockImplementation(async () => {
+      if (at === "ide") lock();
+      return null;
+    });
+    r.hold.mockImplementation(async (holder) => {
+      if (at === "hold") lock();
+      return () => void r.released.push(holder);
+    });
+    r.read.mockImplementation(async () => {
+      if (at === "read") lock();
+      return selected("read as the lock came");
+    });
+    const readCurrent = { calls: 0 };
+    deps.clipboard = new ClipboardMark({
+      source: {
+        readCurrent: async () => {
+          readCurrent.calls += 1;
+          if (at === "clipboard") lock();
+          return "on the clipboard";
+        },
+      },
+      now: () => r.clock.now,
+    });
+    if (at !== "read") r.read.mockImplementation(async () => ({ none: "not-on-bus" }));
+    return { r, readCurrent };
+  }
+
+  it("during the window read: nothing is asked, held or read", async () => {
+    const { r, readCurrent } = lockingRig("foreground");
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.ide).not.toHaveBeenCalled();
+    expect(r.hold).not.toHaveBeenCalled();
+    expect(r.read).not.toHaveBeenCalled();
+    expect(readCurrent.calls).toBe(0);
+  });
+
+  it("during the IDE query: no hold, no bus read, no clipboard read", async () => {
+    const { r, readCurrent } = lockingRig("ide");
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.hold).not.toHaveBeenCalled();
+    expect(r.read).not.toHaveBeenCalled();
+    expect(readCurrent.calls).toBe(0);
+    expect(r.deps.clipboard.pending()).toBe(false);
+  });
+
+  it("while the switch is being held: the bus is not read, and the hold is let go", async () => {
+    const { r, readCurrent } = lockingRig("hold");
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.read).not.toHaveBeenCalled();
+    expect(r.released).toEqual(["these-two:capture"]);
+    expect(readCurrent.calls).toBe(0);
+  });
+
+  it("during the bus read: what was read is not kept, and the clipboard is not read", async () => {
+    const { r, readCurrent } = lockingRig("read");
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.store.all()).toEqual([]);
+    expect(readCurrent.calls).toBe(0);
+    expect(r.logged).toEqual([]);
+  });
+
+  it("during the first press's clipboard read: no snapshot is left, and no Chrome note", async () => {
+    const { r } = lockingRig("clipboard");
+    r.deps.foreground = async () => ({ ...KONSOLE, app: "google-chrome", title: "Docs" });
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.deps.clipboard.pending()).toBe(false);
+    expect(r.chrome.noted).toBe(0);
+  });
+
+  it("during the second press's clipboard read: nothing is taken", async () => {
+    const state = { locked: false };
+    const r = rig({ locked: () => state.locked, selection: { none: "not-on-bus" } });
+    await capture(r.store, r.deps);
+    expect(r.deps.clipboard.pending()).toBe(true);
+    r.clip.current = "copied, then the lock";
+    const take = r.deps.clipboard.take.bind(r.deps.clipboard);
+    r.deps.clipboard.take = async (given) => {
+      const out = await take(given);
+      state.locked = true;
+      return out;
+    };
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "locked", said: LOCKED_SAID });
+    expect(r.store.all()).toEqual([]);
+    expect(r.deps.clipboard.pending()).toBe(false);
+  });
+});
+
+describe("the same window, without a pid to compare", () => {
+  it("the bus's program name stands in for the pid", async () => {
+    const r = rig({
+      window: { ...KONSOLE, pid: null },
+      selection: selected("from konsole", { pid: 0, app: "konsole" }),
+    });
+    const out = await capture(r.store, r.deps);
+    expect("taken" in out && out.taken.route).toBe("atspi");
+  });
+
+  it("another program's name means the window changed: nothing is kept", async () => {
+    const r = rig({
+      window: { ...KONSOLE, pid: null },
+      selection: selected("from the window behind", { app: "Firefox" }),
+    });
+    expect(await capture(r.store, r.deps)).toEqual({
+      refused: "nothing",
+      said: WINDOW_CHANGED_SAID,
+    });
+    expect(r.store.all()).toEqual([]);
+  });
+
+  it("with neither a pid nor a name to compare, the bus's text is not used: copy, then mark", async () => {
+    const r = rig({
+      window: { ...KONSOLE, pid: null },
+      selection: selected("cannot tell whose", { pid: 0, app: "" }),
+    });
+    const out = await capture(r.store, r.deps);
+    expect("copyThenMark" in out && out.copyThenMark).toBe("not-readable");
+    expect(r.store.all()).toEqual([]);
+    expect(r.deps.clipboard.pending()).toBe(true);
+  });
+});
+
+describe("a press in an excluded window", () => {
+  it("drops a copy still awaited, so the next press elsewhere cannot take it", async () => {
+    const excluded = { now: false };
+    const r = rig({
+      isExcluded: () => excluded.now,
+      selection: { none: "not-on-bus" },
+    });
+    await capture(r.store, r.deps);
+    expect(r.deps.clipboard.pending()).toBe(true);
+    excluded.now = true;
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "excluded", said: EXCLUDED_SAID });
+    expect(r.deps.clipboard.pending()).toBe(false);
+    excluded.now = false;
+    r.clip.current = "copied inside the excluded window";
+    const third = await capture(r.store, r.deps);
+    expect("copyThenMark" in third).toBe(true); // a fresh first press, not a take
+    expect(r.store.all()).toEqual([]);
+  });
+
+  it("an IDE selection in a file of an excluded folder is refused as excluded", async () => {
+    const r = rig({
+      window: { ...KONSOLE, app: "code", title: "Secret.cpp — Visual Studio Code" },
+      isExcluded: (t) => t.path?.startsWith("/home/him/Secret/") === true,
+    });
+    r.ide.mockResolvedValue({
+      text: "int secret = 1;",
+      file: "/home/him/Secret/Secret.cpp",
+      startLine: 3,
+      endLine: 3,
+      documentVersion: 1,
+      unsaved: false,
+      ide: "vscode",
+    });
+    expect(await capture(r.store, r.deps)).toEqual({ refused: "excluded", said: EXCLUDED_SAID });
+    expect(r.store.all()).toEqual([]);
+    expect(r.read).not.toHaveBeenCalled();
+  });
+});
+
+describe("what she says about a mark that is hidden now", () => {
+  it("names only the label", async () => {
+    const r = rig({ selection: selected("CanaryHiddenText"), hiddenNow: () => true });
+    const out = await capture(r.store, r.deps);
+    expect(out.said).toBe(hiddenMarkSaid("A"));
+    expect(out.said).toBe("A: marked. It's somewhere you've kept me out of, so I won't show it.");
+  });
+});
+
+describe("an IDE selection of exactly 4,000 characters", () => {
+  const line = `${"x".repeat(99)}\n`;
+  const ideRig = (startLine: number, endLine: number) => {
+    const r = rig({ window: { ...KONSOLE, app: "code", title: "A.cpp — Visual Studio Code" } });
+    r.ide.mockResolvedValue({
+      text: line.repeat(40),
+      file: "/home/him/Shooter/A.cpp",
+      startLine,
+      endLine,
+      documentVersion: 1,
+      unsaved: false,
+      ide: "vscode",
+    });
+    return r;
+  };
+
+  it("is not called cut when its lines are all there", async () => {
+    const r = ideRig(1, 40);
+    const out = await capture(r.store, r.deps);
+    expect(out.said).not.toContain("4,000");
+    expect(r.store.view(noHide, [], null).marks[0]?.cut).toBe(false);
+  });
+
+  it("is not called cut when the IDE sent no range", async () => {
+    const r = ideRig(0, 0);
+    await capture(r.store, r.deps);
+    expect(r.store.view(noHide, [], null).marks[0]?.cut).toBe(false);
+  });
+
+  it("is called cut when the IDE's range holds more lines than arrived", async () => {
+    const r = ideRig(1, 90);
+    const out = await capture(r.store, r.deps);
+    expect(out.said).toContain("I kept the first 4,000 characters.");
+    expect(r.store.view(noHide, [], null).marks[0]?.cut).toBe(true);
+  });
+});
+
 describe("the mark store", () => {
   function plain(label: "A" | "B", text: string, over: Partial<Mark> = {}): Mark {
     return {
@@ -518,6 +744,36 @@ describe("the mark store", () => {
       ...over,
     };
   }
+
+  it("a mark hidden now never goes to her turn, and does not count as used", () => {
+    const clock = { now: T0 };
+    const hidden = new Set<string>(["A"]);
+    const store = new MarkStore({
+      now: () => clock.now,
+      idleMs: 60_000,
+      onChange: () => undefined,
+      hiddenNow: (mark) => hidden.has(mark.label),
+    });
+    const mark = (label: "A" | "B", text: string): Mark => ({
+      label,
+      route: "atspi",
+      source: "Konsole",
+      text,
+      takenAt: T0,
+      windowRect: null,
+      textRect: null,
+      anchor: null,
+      stale: null,
+    });
+    store.put(mark("A", "CanaryHiddenNow"));
+    store.put(mark("B", "shown"));
+    expect(store.forTurn().map((m) => m.label)).toEqual(["B"]);
+    hidden.add("B");
+    clock.now += 59_000;
+    expect(store.forTurn()).toEqual([]); // nothing shown: not a use
+    clock.now += 2_000;
+    expect(store.all()).toEqual([]); // so both expired on time
+  });
 
   it("marks unused for 15 minutes are dropped", () => {
     const clock = { now: T0 };

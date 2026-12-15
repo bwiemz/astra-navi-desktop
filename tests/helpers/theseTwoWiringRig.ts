@@ -70,11 +70,19 @@ export interface WiringRig {
   selection: { next: SelectionRead; reads: number };
   holds: string[];
   released: string[];
-  clip: { current: string | null; reads: number };
+  /** `onRead` runs while Klipper is being read (a lock landing mid-read, say). */
+  clip: { current: string | null; reads: number; onRead?: () => void };
   clock: { now: number };
   lock: { locked: boolean };
   exclude: { test: (target: ExclusionTarget) => boolean; policy: boolean };
-  ide: { clients: IdeConnectedClientView[]; cursor: IdeCursorContext | null; calls: number };
+  /** `onQuery` runs while the bridge is being asked; `asked` is each query's workspace. */
+  ide: {
+    clients: IdeConnectedClientView[];
+    cursor: IdeCursorContext | null;
+    calls: number;
+    asked: (string | undefined)[];
+    onQuery?: () => void;
+  };
   logged: string[];
   /** Labels re-checked, in order, and what re-checking answers. */
   rechecked: string[];
@@ -102,7 +110,7 @@ export function wiringRig(
     clock: { now: T0 },
     lock: { locked: false },
     exclude: { test: () => false, policy: true },
-    ide: { clients: [], cursor: null, calls: 0 },
+    ide: { clients: [], cursor: null, calls: 0, asked: [] },
     logged: [],
     rechecked: [],
     recheckAnswer: {},
@@ -115,6 +123,9 @@ export function wiringRig(
     listWorkspaces: () => [],
     getCursorContext: async (query: { workspace?: string }) => {
       rig.ide.calls += 1;
+      rig.ide.asked.push(query.workspace);
+      await Promise.resolve();
+      rig.ide.onQuery?.();
       const client = rig.ide.clients.find(
         (c) => query.workspace === undefined || c.workspaces.includes(query.workspace),
       );
@@ -169,7 +180,10 @@ export function wiringRig(
     clipboardSource: {
       readCurrent: async () => {
         rig.clip.reads += 1;
-        return rig.clip.current;
+        const current = rig.clip.current;
+        await Promise.resolve();
+        rig.clip.onRead?.();
+        return current;
       },
     },
     anchor: NO_ANCHOR,

@@ -193,6 +193,27 @@ describe("ClipboardMark", () => {
     expect(mark.pending()).toBe(false);
     expect(await mark.take()).toEqual({ refused: "no-snapshot" });
   });
+
+  it("a clear while a snapshot is still reading leaves no snapshot", async () => {
+    let answer: (text: string) => void = () => undefined;
+    const mark = new ClipboardMark({
+      source: { readCurrent: () => new Promise<string>((resolve) => (answer = resolve)) },
+      now: () => 1_000_000,
+    });
+    const reading = mark.snapshot();
+    mark.clear(); // a screen lock lands while Klipper is being read
+    answer("copied before the lock");
+    await reading;
+    expect(mark.pending()).toBe(false);
+    expect(await mark.take("copied after")).toEqual({ refused: "no-snapshot" });
+  });
+
+  it("a snapshot started after a clear is kept", async () => {
+    const { mark } = makeMark(["a", "b"]);
+    mark.clear();
+    await mark.snapshot();
+    expect(mark.pending()).toBe(true);
+  });
 });
 
 describe("looksLikePassword", () => {
