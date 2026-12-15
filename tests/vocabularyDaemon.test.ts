@@ -91,6 +91,15 @@ describe("the daemon calls that change the words she knows", () => {
     expect(config.value.voice.vocabulary).toEqual([]);
   });
 
+  it("with a default character, refuses her name as a heard-as form", async () => {
+    const { call, config } = await setup();
+    expect(config.value.character.displayName).toBe("");
+    await expect(call("vocabulary.add", { term: "Hello", heardAs: ["astra"] })).rejects.toThrow(
+      "That holds her name. Leave her name out.",
+    );
+    expect(config.value.voice.vocabulary).toEqual([]);
+  });
+
   it("refuses params of the wrong kind", async () => {
     const { call } = await setup();
     await expect(call("vocabulary.add", { term: 3, heardAs: ["a"] })).rejects.toThrow();

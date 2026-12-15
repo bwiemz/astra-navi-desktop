@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_VOCABULARY_ENTRIES, type VocabularyEntry } from "../src/core/vocabulary.ts";
 import { vocabularyRefusal, type VocabularyCandidate } from "../src/core/vocabularyGuards.ts";
+import { herFullName } from "../src/shared/interruptionPhrases.ts";
 
 const names = { herName: "Astra", otherNames: ["Computer"] };
 const STOP = "That's one of her stop words; it always keeps its meaning.";
@@ -80,6 +81,23 @@ describe("vocabularyRefusal", () => {
     expect(
       vocabularyRefusal({ term: "Hi", heardAs: ["hey"] }, [], { herName: "", otherNames: [] }),
     ).toBeNull();
+  });
+
+  // The callers pass her name as the voice gates read it: "Astra Navi" when none is set.
+  it("with a default character, refuses her name as heard-as, term or say-as", () => {
+    const astra = { herName: herFullName({ displayName: "" }), otherNames: [] };
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["astra"] }, [], astra)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Astra", heardAs: ["astro"] }, [], astra)).toBe(NAME);
+    expect(
+      vocabularyRefusal({ term: "NSL", heardAs: ["en es el"], sayAs: "Astra" }, [], astra),
+    ).toBe(NAME);
+  });
+
+  it('with her name "Kira Moon", refuses "kira" and lets "Astra" through (control)', () => {
+    const kira = { herName: herFullName({ displayName: "Kira Moon" }), otherNames: [] };
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["kira"] }, [], kira)).toBe(NAME);
+    expect(vocabularyRefusal({ term: "Hello", heardAs: ["astra"] }, [], kira)).toBeNull();
+    expect(vocabularyRefusal({ term: "Astra", heardAs: ["astro"] }, [], kira)).toBeNull();
   });
 
   it("refuses a 201st entry", () => {

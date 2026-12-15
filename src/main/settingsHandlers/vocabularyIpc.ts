@@ -3,6 +3,7 @@ import { SETTINGS_LOCKED_NOTHING_SAVED, type ConfigStore } from "../../core/conf
 import type { VocabularyEntry } from "../../core/vocabulary.ts";
 import type { VocabularyCandidate } from "../../core/vocabularyGuards.ts";
 import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
+import { herFullName } from "../../shared/interruptionPhrases.ts";
 import type { SettingsView } from "../../shared/settings.ts";
 
 /**
@@ -61,8 +62,9 @@ export function registerVocabularyIpc(deps: VocabularyIpcDeps): void {
       return viewWith([...others, entry]);
     }
     const { character, voice } = config.value;
+    // Her name as the voice gates read it: "Astra Navi" when none is set.
     await addVocabularyEntry(config, candidate, {
-      herName: character.displayName,
+      herName: herFullName(character),
       otherNames: voice.otherNames,
     });
     return settingsView();

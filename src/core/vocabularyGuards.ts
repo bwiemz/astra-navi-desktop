@@ -1,7 +1,7 @@
 import { classifyControlCommand } from "./controlSeparation.ts";
 import { parseFastVoiceCommand } from "./fastVoiceCommands.ts";
 import { MAX_VOCABULARY_ENTRIES, type VocabularyEntry } from "./vocabulary.ts";
-import { isSpeechPhrase } from "../shared/interruptionPhrases.ts";
+import { isSpeechPhrase, nameForms } from "../shared/interruptionPhrases.ts";
 
 /** What he typed on the page, before it is saved. */
 export interface VocabularyCandidate {
@@ -100,18 +100,18 @@ export function vocabularyRefusal(
     }
   }
 
-  for (const form of [trimmed.term, ...trimmed.heardAs]) {
+  // Her name as the voice gates hear it, whole or by its first word, and her other names as set.
+  const namesHeard = [...nameForms(names.herName), ...names.otherNames];
+  // The say-as too: while Listen plays, his words that are a whole form of the word, say-as
+  // included, are taken for hers, so a command or her name as the say-as would drop his own.
+  const taught = [trimmed.term, ...trimmed.heardAs];
+  if (trimmed.sayAs !== undefined) taught.push(trimmed.sayAs);
+  for (const form of taught) {
     const reason = commandReason(form, names.herName);
     if (reason !== null) return reason;
-    for (const name of [names.herName, ...names.otherNames]) {
-      if (holdsWholeWord(form, name)) return "That holds her name. Leave her name out.";
+    if (namesHeard.some((name) => holdsWholeWord(form, name))) {
+      return "That holds her name. Leave her name out.";
     }
-  }
-  // While Listen plays, his words that are a whole form of the word, say-as included, are taken
-  // for hers: a command as the say-as would drop his real command said just after it.
-  if (trimmed.sayAs !== undefined) {
-    const reason = commandReason(trimmed.sayAs, names.herName);
-    if (reason !== null) return reason;
   }
   return null;
 }

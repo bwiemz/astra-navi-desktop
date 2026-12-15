@@ -176,6 +176,15 @@ describe("settings vocabulary calls, embedded", () => {
     expect(config.value.voice.vocabulary).toEqual([]);
   });
 
+  it("with a default character, refuses her name as a heard-as form", async () => {
+    const { config, call } = await rig();
+    expect(config.value.character.displayName).toBe("");
+    await expect(
+      call("settings:vocabulary-add", { term: "Hello", heardAs: ["astra"] }),
+    ).rejects.toThrow("That holds her name. Leave her name out.");
+    expect(config.value.voice.vocabulary).toEqual([]);
+  });
+
   it("refuses a request that is not a candidate", async () => {
     const { config, call } = await rig();
     await expect(call("settings:vocabulary-add", { term: 4, heardAs: [] })).rejects.toThrow(

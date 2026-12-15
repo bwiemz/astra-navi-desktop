@@ -111,7 +111,7 @@ The field defaults to an empty list (`.default([])`), so existing configs need n
 - a heard-as form equal to its own term, compared case-insensitively;
 - **no chains:** a term equal to any entry's heard-as form, or a heard-as form equal to any entry's term. A correction never feeds another, so correcting twice gives the same text as correcting once (step 1 and step 2 below each correct a different string);
 - a term, heard-as or say-as form that, **on its own**, is a control phrase (`classifyControlCommand` gives a result), a speech phrase (`isSpeechPhrase`) or a fast command (`parseFastVoiceCommand` gives a result). A longer form that only contains one ("en es el stop") is allowed: the gates run on raw words, so it cannot change them (condition (ii) holds by construction; this guard is a courtesy). For a say-as it is more than a courtesy: while a Listen clip plays, his words that equal a whole form of the word, say-as included, are taken for hers, so a command as the say-as would drop his real command;
-- a term or heard-as form that holds her name or one of `voice.otherNames` as a whole word;
+- a term, heard-as or say-as form that holds her name or one of `voice.otherNames` as a whole word. Her name is read as the voice gates read it (`herFullName`), whole or by its first word: "Astra Navi" and "Astra" on a default install;
 - **a web address (G39, 3a98d3):** a term or say-as form containing `://`, or anything the brain's address-vouching pattern (`https?://…`) matches. The brain vouches every address in his words (`learnAddress`, brain.ts ~3555), and his words are the corrected text.
 
 ### Who can change the table (G39, 5f0faf)

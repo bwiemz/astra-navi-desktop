@@ -18,6 +18,7 @@ import {
   type LeftBehind,
 } from "../../core/transientDirs.ts";
 import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
+import { herFullName } from "../../shared/interruptionPhrases.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 
 export function restoreMaskedConfigPatch(
@@ -382,7 +383,8 @@ export function createConfigRecoveryHandlers(
         const entry = await addVocabularyEntry(
           deps.config,
           { term, heardAs: heardAs as string[], ...(sayAs !== undefined ? { sayAs } : {}) },
-          { herName: character.displayName, otherNames: voice.otherNames },
+          // Her name as the voice gates read it: "Astra Navi" when none is set.
+          { herName: herFullName(character), otherNames: voice.otherNames },
         );
         deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
         return entry;
