@@ -97,6 +97,7 @@ provenance: {
   fix?: "owner_direct";                      // present only with fix words
   hard: "outside_tainted";                   // never promoted by approval or edits
   steps: "passive_os_event";
+  evidence: "passive_os_event";
   ownerApprovedAt: string;                   // his Save
   ownerCorrectedAt?: string;                 // his last edit
 }
@@ -208,7 +209,7 @@ interface StoryErrorItem {
 - **Paths.** No absolute path is stored except `match.root`. `openPath` and `root` from the items are not kept.
 - **Poisoning.** The goal and fix go through `detectMemoryPoisoning`, as scrapbook titles do. A poisoned save is refused with a plain message.
 - **The file:** `stories.enc` through `SealedDocument`, local only, `{ version: 1, stories: [...] }`.
-  - **D-6:** a file that decrypts but fails `JSON.parse`, or has a version other than 1, is set aside before the next write (`<name>.unopened-<hex>`, the same rename an undecryptable file already gets). It is never overwritten with a fresh default. `SealedDocument` gains a small method for this, for example `keepAsideOnNextWrite()`.
+  - **D-6:** a file that decrypts but fails `JSON.parse`, or has a version other than 1, is set aside before the next write (`<name>.unopened-<hex>`, the same rename an undecryptable file already gets). It is never overwritten with a fresh default. This uses `SealedDocument.keepAsideOnNextWrite()` from 3a98d3's main fix (`fix/sealed-unparsed-set-aside`). C1 cherry-picks that commit byte for byte if it hasn't reached next yet, and calls the method after each failed parse.
   - **D-7:** a record that won't parse is kept raw and written back unchanged. It is inert: no callback, and settings shows "This story couldn't be read."
 - **D-8:** at most 50 stories. Saving a 51st is refused with _"Delete a story first."_
 - **Store API:**
@@ -353,7 +354,7 @@ Each test names the condition or anti-goal it pins.
   - no story exists until `stories.save`;
   - a `stories.save` carrying evidence, items or a root ignores them.
 - **A7:**
-  - story items are passed to no vouching call. The PR lists the vouching call sites. A test saves an item holding a URL and sees no vouch of it through save, callback or line.
+  - no story field is passed to a vouching call. The PR lists the vouching call sites. A test saves a URL in an item and in fix, and sees no vouch of either through save, callback or line (G46, 3a98d3 (5)).
 - **A8 / G45 (d):**
   - a `stories.enc` with an unknown version, or with bad JSON, is kept aside and not overwritten;
   - a malformed record keeps its raw form through a save;
@@ -368,6 +369,42 @@ Each test names the condition or anti-goal it pins.
   - a matched tell adds one `callbacks` entry with its watch id;
   - a notice-only tell adds none;
   - a callback survives a restart: save, then a new runtime on the same data folder, then the matching tell carries the id.
+
+## G46 conditions (accepted by d9bb79, each with a test)
+
+**5f0faf (D-1 yes):** every wipe path reaches `stories.enc`, and exclusion is checked live as in G45 (c). The paths and their tests:
+
+- **Forget today:** both daemon call sites (`companionHandlers.ts:778`, `:792`) and both settings ones (`companionSoulIpc.ts:563`, `:597`) call `forgetSince`.
+- **Clear-all:** `companionHandlers.ts:900` and `companionSoulIpc.ts:537` call `clear`.
+- **Delete from the timeline:** `stories.delete` removes the story. Its callbacks go with it, because they live on the record.
+- **Start fresh, reset and the locked start-over:** these move the data folder's locked files into `quarantined-locked/` (`cryptoPrimitives.ts:266`, `:289`). The test shows `stories.enc` moves with them and the next start lists no stories. If the move works from a list of names, `stories.enc` is added to it.
+- **Backup and restore:** `STORIES_SEALED_FILE` joins `SEALED_SESSION_FILES` (`profileBackup.ts:123`), so a backup carries stories and a restore brings them back. A key change re-seals it like every sealed file in the folder; the test checks that too.
+
+**3a98d3 (provenance shape yes):**
+
+1. **The store decides "edited", not the window.** It compares the sent goal with the held draft's goal after the same cleaning:
+   - goal omitted, or equal to the prefill → `agent_inferred`;
+   - goal different → `owner_direct`.
+
+   A fix that is empty or only whitespace is `null`, with no `provenance.fix`. Clearing fix in settings drops `provenance.fix`, and the line switches to "What fixed it wasn't recorded". Tests: save with the goal omitted, save with goal = prefill, save with an edited goal, and clearing fix.
+
+2. **Changes that aren't his words never promote a field.** These leave `provenance.goal` alone and never set `ownerCorrectedAt`:
+   - `callbacksOff` on or off;
+   - `noteCallback`;
+   - the D-7 raw carry.
+
+   `update` takes the toggle and the text edits as separate inputs. Test: toggle off then on, and the goal stays `agent_inferred`.
+
+3. **Parse with fixed literals.** On read:
+   - `hard` is `z.literal("outside_tainted")`;
+   - `steps` and `evidence` are `z.literal("passive_os_event")`;
+   - `goal` is `z.enum(["agent_inferred", "owner_direct"])`;
+   - `provenance.fix` is present exactly when `fix` is non-null.
+
+   Any other value, or a mismatch, makes the record inert under D-7. It is never normalised upward. The types come from memory.ts, for example `Extract<ProvenanceClass, "agent_inferred" | "owner_direct">`, so a rename there breaks the build.
+
+4. **`evidence` is `passive_os_event`** (branch names come from git, and someone else can name a branch). It is stored as `provenance.evidence`. `match` needs no class, since it never leaves the store.
+5. **A7 covers every story field, not just the items.** No story field reaches a vouching call in C1, his goal and fix included. The A7 test puts a URL in fix as well as in an item.
 
 ## Decisions made while writing (d9bb79), for the vote
 
@@ -390,6 +427,5 @@ Each test names the condition or anti-goal it pins.
 ## Left to the builder
 
 - Whether `isExcluded({ path })` covers a project inside an excluded folder. If it doesn't, also check `isMemoryExcluded` with the root as the source.
-- The exact `SealedDocument` method for D-6.
 - Whether a branch switch with no build in between belongs in the steps. C1 lists runs only.
 - The review card's and the Stories section's layout, inside the existing theme tokens.
