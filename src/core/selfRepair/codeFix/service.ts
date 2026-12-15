@@ -130,20 +130,31 @@ function isPending(job: CodeFixJob): boolean {
 }
 
 /**
- * True once `done` settles, false if `ms` pass first. Real time, not the repair clock: what it
- * waits on is file I/O, which no clock schedules.
+ * True once `done` settles; false if `ms` pass first or `signal` aborts. Real time, not the repair
+ * clock: what it waits on is file I/O, which no clock schedules.
  */
-async function settlesWithin(done: Promise<void>, ms: number): Promise<boolean> {
+async function settlesWithin(
+  done: Promise<void>,
+  ms: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<false>((resolve) => {
+  let onAbort = (): void => undefined;
+  const cut = new Promise<false>((resolve) => {
     timer = setTimeout(() => {
       resolve(false);
     }, ms);
+    onAbort = () => {
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    return await Promise.race([done.then(() => true as const), late]);
+    return await Promise.race([done.then(() => true as const), cut]);
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -354,10 +365,14 @@ export class CodeFixService {
     // in between, on the card it just showed. That try's records are all written: wait it out.
     const run = this.running;
     if (run?.jobId === id) {
-      if (!(await settlesWithin(run.done, this.deps.letGoMs ?? LET_GO_MS))) {
-        return { kind: "refused", reason: TRY_RUNNING };
-      }
+      // stop() ends the wait at once: her stopping must not hold his OK, nor stop() behind it.
+      const settled = await settlesWithin(
+        run.done,
+        this.deps.letGoMs ?? LET_GO_MS,
+        this.stopCtl.signal,
+      );
       if (this.stopped) return { kind: "refused", reason: SERVICE_STOPPED };
+      if (!settled) return { kind: "refused", reason: TRY_RUNNING };
       job = (await this.deps.journal.jobs()).find((j) => j.id === id);
       if (job?.state !== "ready" || job.ready === null) {
         return { kind: "refused", reason: NOT_READY };

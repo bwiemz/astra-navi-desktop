@@ -900,6 +900,40 @@ describe("the service's apply and undo", () => {
     testLimit(30_000),
   );
 
+  it.skipIf(!onLinux)(
+    "her stopping ends his OK's wait for the try at once, and he is told her fixes have stopped",
+    async () => {
+      const r = makeRepo();
+      // A bound far past this test's own limit: only the stop can end the wait in time.
+      const h = harness(r, { letGoMs: 120_000 });
+      const remade = await replayHeldAtReady(r, h);
+      const before = snapshot(r.checkout);
+      try {
+        const answer = h.service.apply("job1", req(remade), CLEAN);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // The try still holds the job, so stop() itself waits for it; his OK must not.
+        const stopping = h.service.stop();
+        const told = await Promise.race([
+          answer,
+          new Promise<"still waiting">((resolve) =>
+            setTimeout(() => resolve("still waiting"), 5_000),
+          ),
+        ]);
+        expect(told).toEqual({
+          kind: "refused",
+          reason: "Her code fixes have stopped, so she won't change your folder now.",
+        });
+        expect(snapshot(r.checkout)).toBe(before);
+        h.release();
+        await stopping;
+      } finally {
+        h.release();
+      }
+      expect((await h.onDisk())[0]?.state).toBe("ready");
+    },
+    testLimit(30_000),
+  );
+
   it(
     "a replay is stamped with HEAD as it starts, not as he clicked (M4)",
     async () => {
