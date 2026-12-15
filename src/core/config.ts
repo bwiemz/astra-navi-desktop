@@ -12,6 +12,7 @@ import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
+import { MAX_VOCABULARY_ENTRIES, VocabularyEntrySchema } from "./vocabulary.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -224,6 +225,24 @@ export const ConfigSchema = z.object({
        * setting when speech recognition keeps mishearing her name in your voice.
        */
       otherNames: z.array(z.string().max(40)).max(5).default([]),
+      /**
+       * Words he taught her in Settings: how they are spelled, misheard and said. One entry
+       * that will not do is left out by itself; it must not cost the other voice settings.
+       */
+      vocabulary: z
+        .preprocess(
+          (given) =>
+            Array.isArray(given)
+              ? given
+                  .flatMap((entry) => {
+                    const taken = VocabularyEntrySchema.safeParse(entry);
+                    return taken.success ? [taken.data] : [];
+                  })
+                  .slice(0, MAX_VOCABULARY_ENTRIES)
+              : [],
+          z.array(VocabularyEntrySchema).max(MAX_VOCABULARY_ENTRIES),
+        )
+        .default([]),
       /** With the microphone on, only answer speech that starts with her name. */
       needsName: z.boolean().default(false),
       /** When she speaks her replies: only when you spoke to her, always, or never. */
