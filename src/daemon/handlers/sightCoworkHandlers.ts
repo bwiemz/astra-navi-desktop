@@ -245,7 +245,38 @@ export function createSightCoworkHandlers(
       const layout = await reachAdapter.windowManager.layout().catch(() => null);
       const active = layout?.windows.find((win) => win.active && !win.minimized);
       if (active) {
-        return { app: active.app, title: active.title };
+        const hasBounds =
+          typeof active.x === "number" &&
+          Number.isFinite(active.x) &&
+          typeof active.y === "number" &&
+          Number.isFinite(active.y) &&
+          typeof active.width === "number" &&
+          Number.isFinite(active.width) &&
+          active.width > 0 &&
+          typeof active.height === "number" &&
+          Number.isFinite(active.height) &&
+          active.height > 0;
+        const desktopBounds =
+          layout && layout.width > 0 && layout.height > 0
+            ? { width: Math.trunc(layout.width), height: Math.trunc(layout.height) }
+            : undefined;
+        return {
+          app: active.app,
+          title: active.title,
+          ...(active.id ? { windowId: active.id } : {}),
+          ...(typeof active.pid === "number" && Number.isFinite(active.pid) ? { pid: active.pid } : {}),
+          ...(hasBounds
+            ? {
+                windowBounds: {
+                  x: Math.round(active.x),
+                  y: Math.round(active.y),
+                  width: Math.round(active.width),
+                  height: Math.round(active.height),
+                },
+              }
+            : {}),
+          ...(desktopBounds ? { desktopBounds } : {}),
+        };
       }
     }
     return null;
