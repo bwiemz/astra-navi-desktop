@@ -127,7 +127,16 @@ export interface AgencyMissionHandlerDeps {
   getCompiledSkills?: () => CompiledSkillStore | null;
   getSkillEvolutionController?: () => SkillEvolutionAdmissionController | null;
   getSkillDistiller?: () => PostMissionSkillDistiller | null;
+  /**
+   * Whether he has taken his mouse and keyboard back ("leave my mouse alone"), read as each
+   * step is judged and again as it runs: a mission already running stops pressing his keys too.
+   */
+  isPointerTakenOver?: () => boolean;
 }
+
+/** Why a step that would press keys in his programs is not done while he has the mouse. */
+const MOUSE_TAKEN_STEP =
+  '"Leave my mouse alone" has taken the mouse and keyboard back, so no keys are pressed in other programs until "resume hands".';
 
 export interface AgencyMissionController {
   confirmBrowserStepUp(req: BrowserStepUpRequest): Promise<boolean>;
@@ -334,6 +343,9 @@ export function createAgencyMissionHandlers(
       };
     }
     if (kind === "operate") {
+      if (deps.isPointerTakenOver?.() === true) {
+        return { decision: "refuse", reason: MOUSE_TAKEN_STEP };
+      }
       if (!deps.config.value.hands.inPrograms) {
         return {
           decision: "refuse",
@@ -609,6 +621,10 @@ export function createAgencyMissionHandlers(
       }
 
       if (kind === "operate") {
+        // Read again as it runs: his yes may have come before he took the mouse back.
+        if (deps.isPointerTakenOver?.() === true) {
+          return { ok: false, output: `Not run: ${MOUSE_TAKEN_STEP}` };
+        }
         const reach = deps.getReach();
         if (!deps.config.value.hands.inPrograms || !reach) {
           return { ok: false, output: "Desktop hands are unavailable or disabled in Settings." };

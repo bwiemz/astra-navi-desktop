@@ -826,6 +826,11 @@ export interface VoiceControllerDeps {
   talkerReasonerExecutor?: System2ToolExecutor;
   /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
   onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
+  /**
+   * Tells her daemon his mouse and keyboard are his (true, "leave my mouse alone") or hers to use
+   * again (false, "resume hands"); resolves true when her daemon now holds it so.
+   */
+  holdHands?: (held: boolean) => Promise<boolean> | boolean;
   /** Optional observer invoked when ordinary desktop voice automatically delegates through System-2. */
   onTalkerAutoDelegation?: (snapshot: TalkerAutoDelegationSnapshot) => void;
   /** Optional unified 3-way `ControlSeparationController` (`silence_voice` | `pointer_takeover` | `cancel_task`). */
@@ -1784,12 +1789,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
             alsoSilenceVoice: controlCmd.alsoSilenceVoice,
+            // Her hands stop for real: her daemon holds back whatever works his mouse, keyboard
+            // or windows. "Resume hands" gives them back (not while the PC is locked).
+            stopHands: async () => (await deps.holdHands?.(true)) === true,
           });
           if (controlCmd.alsoSilenceVoice) {
             stopSpeaking({ preserveActiveTurn: true });
           }
           lastControlReceiptState = receipt;
           deps.onControlCommandReceipt?.(receipt);
+          // Her daemon did not take the hold (it refused, or did not answer): he must not believe
+          // her hands stopped.
+          if (deps.holdHands && !receipt.handsStopped) {
+            sendVoice({
+              type: "error",
+              message:
+                'She could not hold her hands back, so she may still use your mouse and keyboard. To stop her, say "hands off" or switch on "Hands off the controls" in the tray menu.',
+            });
+          }
         }
         answeredWithoutBrain(said);
         return;
