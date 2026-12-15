@@ -1055,6 +1055,8 @@ export function checkSqliteSymlinkError(dbPath: string): Error | null {
 export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
   "mcp-tools.lock.enc",
   "config-rejected.enc",
+  // Its owner (`HeldForLater`) sets a damaged copy aside itself and starts empty.
+  "held-for-later.enc",
 ]);
 
 /**
