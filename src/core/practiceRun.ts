@@ -219,7 +219,7 @@ export class PracticeRuns {
       if (action !== "stop") return false;
       // Stopped during the check: the card closes and nothing is said.
       run.closedEarly = true;
-      await this.deps.coach.stop(run.sessionId);
+      await this.stopCard(run);
       return true;
     }
     if (run.phase === "over") {
@@ -234,7 +234,7 @@ export class PracticeRuns {
         return true;
       case "stop":
         this.endStopped(run);
-        await this.deps.coach.stop(run.sessionId);
+        await this.stopCard(run);
         await this.work;
         return true;
       case "next":
@@ -424,7 +424,12 @@ export class PracticeRuns {
     if (restoreCard) {
       // The end line stands on the quiet card, not on a step list or a shown part.
       this.deps.coach.setPracticeNote(run.sessionId, null);
-      await this.deps.coach.replaceStep(run.sessionId, 0, this.quietCard(run.lesson));
+      try {
+        await this.deps.coach.replaceStep(run.sessionId, 0, this.quietCard(run.lesson));
+      } catch {
+        // The coach refused (hands-off, a lock): its stop notice has set closedEarly. Check on.
+        console.warn("[practice] the quiet card could not be put back");
+      }
     }
     const outcome = run.lesson.outcome;
     if (!outcome) {
@@ -479,13 +484,19 @@ export class PracticeRuns {
   private closeQuestion(run: Run): Promise<void> {
     if (run.phase !== "asking" || !run.held) return Promise.resolve();
     run.phase = "over";
+    // Take the question off the card: the overlay's buttons are refused now, and nothing is said.
+    this.deps.coach.setPracticeNote(run.sessionId, null);
     return this.track(this.store(run, { ended: "done", check: "none", endedAt: run.held.endedAt }));
   }
 
   /** Ends whatever is open before another run starts. */
   private async closeOpenRun(): Promise<void> {
     const run = this.run;
-    if (!run || run.phase === "over") return;
+    if (!run) return;
+    if (run.phase === "over") {
+      if (this.deps.coach.getSession(run.sessionId)?.active === true) await this.stopCard(run);
+      return;
+    }
     if (run.phase === "ending") {
       run.closedEarly = true;
       await this.work;

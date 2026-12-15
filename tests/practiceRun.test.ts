@@ -667,4 +667,51 @@ describe("PracticeRuns", () => {
     expect(r.attempts()).toHaveLength(2);
     expect(await r.runs.command("stop")).toBe(false);
   });
+  it("still checks and stores when putting the quiet card back throws", async () => {
+    const r = await makeRig();
+    await r.seed(2);
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("hint");
+    vi.spyOn(r.coach, "replaceStep").mockRejectedValue(new Error("hands-off"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await expect(r.runs.command("done")).resolves.toBe(true);
+    expect(r.runs.active()).toBeNull();
+    expect(r.attempts()).toHaveLength(3);
+    expect(r.attempts()[2]?.check).toBe("passed");
+  });
+
+  it("closes a lingering end card before a start the coach refuses", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.coach.isPracticeActive()).toBe(true);
+    vi.spyOn(r.coach, "start").mockRejectedValue(new Error("no"));
+    expect((await r.runs.start(r.lesson.id)).started).toBe(false);
+    expect(r.coach.isPracticeActive()).toBe(false);
+    expect(r.attempts()).toHaveLength(1);
+  });
+
+  it("does not throw when the coach's stop throws on a stop command", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    vi.spyOn(r.coach, "stop").mockRejectedValue(new Error("boom"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await expect(r.runs.command("stop")).resolves.toBe(true);
+    expect(r.attempts()[0]?.ended).toBe("stopped");
+  });
+
+  it("takes the question off the card when another command or a late answer closes it", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    await r.runs.command("next");
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.last().practice?.say).toBeUndefined();
+
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    r.clock.t += 60_001;
+    await r.runs.command("yes");
+    expect(r.last().practice?.asking).toBeUndefined();
+  });
 });
