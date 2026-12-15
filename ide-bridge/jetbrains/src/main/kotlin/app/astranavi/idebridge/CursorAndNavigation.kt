@@ -177,8 +177,14 @@ object CursorAndNavigation {
                 .orEmpty()
             val word = extractWordAtOffset(document, offset)
             // Logical positions are 0-based; the wire is 1-based, as for line and column above.
-            val selStart = currentEditor.selectionModel.selectionStartPosition ?: logicalPos
-            val selEnd = currentEditor.selectionModel.selectionEndPosition ?: logicalPos
+            // Offsets, not the selection model's VisualPosition (wrong under folding or soft wrap).
+            // With no selection both offsets are the caret's, which is the empty range.
+            val selStart = currentEditor.offsetToLogicalPosition(
+                currentEditor.selectionModel.selectionStart.coerceIn(0, document.textLength)
+            )
+            val selEnd = currentEditor.offsetToLogicalPosition(
+                currentEditor.selectionModel.selectionEnd.coerceIn(0, document.textLength)
+            )
             val documentVersion = document.modificationStamp.coerceAtLeast(0L)
             val dirty = FileDocumentManager.getInstance().isDocumentUnsaved(document)
 
