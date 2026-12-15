@@ -26,6 +26,7 @@ import {
   type SandboxResult,
   type SandboxRunner,
 } from "../src/core/selfRepair/codeFix/sandbox.ts";
+import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
 
 const cleanups: string[] = [];
 afterEach(() => {
@@ -164,6 +165,77 @@ describe("createSandboxRunner", () => {
     expect(readFileSync(path.join(target, "keep.txt"), "utf8")).toBe("keep");
     expect(readFileSync(path.join(wt, ".config", "inner.txt"), "utf8")).toBe("inner");
   });
+});
+
+/** Machines with no bwrap (or none that may make namespaces) skip the real run. */
+const HAS_BWRAP = await probeBwrapAvailable();
+
+/** Run inside the real sandbox: tries each write and a connection, then prints what happened. */
+const SANDBOX_PROBE = `
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const out = {};
+const tryWrite = (file) => {
+  try {
+    fs.writeFileSync(file, "x");
+    return "written";
+  } catch (error) {
+    return error.code;
+  }
+};
+out.work = tryWrite("/work/outside.txt");
+out.src = tryWrite("/work/src/added.ts");
+out.usr = tryWrite("/usr/astra-probe.txt");
+out.scratch = tryWrite("/work/.codefix/inside.txt");
+out.interfaces = Object.keys(os.networkInterfaces());
+// A documentation address (TEST-NET-1): never anyone's machine, even if the sandbox leaked.
+const socket = net.connect({ host: "192.0.2.1", port: 80 });
+const done = (what) => {
+  out.net = what;
+  socket.destroy();
+  process.stdout.write(JSON.stringify(out));
+};
+socket.setTimeout(3000, () => done("timeout"));
+socket.on("connect", () => done("connected"));
+socket.on("error", (error) => done(error.code));
+`;
+
+describe("the real sandbox (M6)", () => {
+  it.skipIf(!HAS_BWRAP)(
+    "fails a write outside the scratch folders as read-only, and has no network",
+    async () => {
+      const root = scratch();
+      const checkout = path.join(root, "checkout");
+      mkdirSync(path.join(checkout, "node_modules"), { recursive: true });
+      const wt = path.join(root, "wt");
+      mkdirSync(path.join(wt, "src"), { recursive: true });
+      writeFileSync(path.join(wt, ".git"), "gitdir: /nowhere\n");
+      writeFileSync(path.join(wt, "probe.cjs"), SANDBOX_PROBE);
+      const runner = createSandboxRunner({ checkoutRoot: checkout, nodeBinary: process.execPath });
+      const r = await runner(["/work/probe.cjs"], { worktree: wt, wallMs: 30_000 });
+      expect(r, r.stderr).toMatchObject({ exitCode: 0, timedOut: false });
+      const seen = JSON.parse(r.stdout) as Record<string, unknown>;
+      expect(seen).toMatchObject({ work: "EROFS", src: "EROFS", usr: "EROFS", scratch: "written" });
+      expect(seen.net).not.toBe("connected");
+      expect(seen.net).toBe("ENETUNREACH");
+      expect((seen.interfaces as string[]).filter((name) => name !== "lo")).toEqual([]);
+      // Nothing reached his side but the scratch folder's file. (bwrap makes the empty
+      // node_modules mount point itself, before /work is read-only.)
+      expect(readdirSync(wt).sort()).toEqual([
+        ".codefix",
+        ".config",
+        ".git",
+        ".local",
+        "node_modules",
+        "probe.cjs",
+        "src",
+      ]);
+      expect(readdirSync(path.join(wt, "src"))).toEqual([]);
+      expect(readFileSync(path.join(wt, ".codefix", "inside.txt"), "utf8")).toBe("x");
+    },
+    60_000,
+  );
 });
 
 describe("reproduces", () => {
@@ -339,6 +411,31 @@ describe("host reads of what a sandbox run wrote (I4)", () => {
 });
 
 describe("runChecks", () => {
+  it("holds every run to one deadline for the checks as a whole (M1)", async () => {
+    const wt = scratch();
+    mkdirSync(path.join(wt, "src", "core"), { recursive: true });
+    writeFileSync(path.join(wt, "src", "core", "calc.ts"), "const a = 1;\n");
+    let clock = 0;
+    const given: number[] = [];
+    const run: SandboxRunner = (argv, opts) => {
+      given.push(opts.wallMs);
+      clock += 4 * 60_000;
+      if (argv.some((a) => a.includes("vitest"))) {
+        writeReport(wt, "new-test", vitestJson([{ status: "passed" }]));
+      }
+      return Promise.resolve(OK);
+    };
+    const results = await runChecks(ctxWith(run, wt, { wallMs: 10 * 60_000, now: () => clock }));
+    // The new test, then both typechecks: each run gets only what is left of the ten minutes.
+    expect(given).toEqual([10 * 60_000, 6 * 60_000, 2 * 60_000]);
+    expect(results.map((r: CheckResult) => [r.name, r.ok])).toEqual([
+      ["new test", true],
+      ["typecheck", true],
+      ["eslint", false],
+    ]);
+    expect(results[2]?.output).toMatch(/^\[timed out\]/);
+  });
+
   it("stops at the first failing check", async () => {
     const wt = scratch();
     writeFileSync(path.join(wt, "x"), "");

@@ -63,6 +63,77 @@ const BANNED_IDENTIFIERS: ReadonlySet<string> = new Set([
   "XMLHttpRequest",
   "EventSource",
 ]);
+/**
+ * Her test runs outside the sandbox after Apply, in his `npm test` and his CI, so it may only read
+ * files (M5). These names write, delete, rename, link, change modes or open a file, and are refused
+ * wherever they appear; none is a name his code uses.
+ */
+const FS_WRITE_IDENTIFIERS: ReadonlySet<string> = new Set([
+  "writeFile",
+  "writeFileSync",
+  "appendFile",
+  "appendFileSync",
+  "writeSync",
+  "writev",
+  "writevSync",
+  "createWriteStream",
+  "rmSync",
+  "rmdir",
+  "rmdirSync",
+  "unlink",
+  "unlinkSync",
+  "rename",
+  "renameSync",
+  "symlink",
+  "symlinkSync",
+  "linkSync",
+  "chmod",
+  "chmodSync",
+  "lchmod",
+  "lchmodSync",
+  "fchmod",
+  "fchmodSync",
+  "chown",
+  "chownSync",
+  "lchown",
+  "lchownSync",
+  "fchown",
+  "fchownSync",
+  "mkfifo",
+  "mkdir",
+  "mkdirSync",
+  "mkdtemp",
+  "mkdtempSync",
+  "copyFile",
+  "copyFileSync",
+  "cpSync",
+  "truncate",
+  "truncateSync",
+  "ftruncate",
+  "ftruncateSync",
+  "utimes",
+  "utimesSync",
+  "lutimes",
+  "lutimesSync",
+  "futimes",
+  "futimesSync",
+  "openSync",
+  "child_process",
+]);
+const FS_MODULES: ReadonlySet<string> = new Set(["node:fs", "node:fs/promises"]);
+/** Names too common to refuse everywhere, refused as imports from node:fs (M5). */
+const FS_WRITE_IMPORTS: ReadonlySet<string> = new Set([
+  ...FS_WRITE_IDENTIFIERS,
+  "rm",
+  "cp",
+  "link",
+  "open",
+  "write",
+  "promises",
+]);
+/** The option that opens a file for writing through a read API (`readFileSync(p, { flag: "w" })`). */
+const FLAG_OPTIONS: ReadonlySet<string> = new Set(["flag", "flags"]);
+
 /** vitest calls that take a module specifier as their first argument. */
 const VI_MODULE_FNS: ReadonlySet<string> = new Set([
   "mock",
@@ -115,6 +186,23 @@ export function checkTestText(text: string, ts: TsApi): string[] {
     if (ts.isImportDeclaration(node)) {
       checkSpec(node.moduleSpecifier, "an import");
       const clause = node.importClause;
+      if (ts.isStringLiteral(node.moduleSpecifier) && FS_MODULES.has(node.moduleSpecifier.text)) {
+        const bindings = clause?.namedBindings;
+        if (
+          clause?.name !== undefined ||
+          (bindings !== undefined && ts.isNamespaceImport(bindings))
+        ) {
+          reasons.add(
+            `The test imports ${node.moduleSpecifier.text} whole; import what it reads by name.`,
+          );
+        } else if (bindings !== undefined && ts.isNamedImports(bindings)) {
+          for (const e of bindings.elements) {
+            const name = (e.propertyName ?? e.name).text;
+            if (FS_WRITE_IMPORTS.has(name))
+              reasons.add(`The test imports ${name}, which changes files.`);
+          }
+        }
+      }
       if (ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === "vitest") {
         const bindings = clause?.namedBindings;
         if (
@@ -142,10 +230,23 @@ export function checkTestText(text: string, ts: TsApi): string[] {
         if (first !== undefined && ts.isStringLiteral(first) && first.text === "vitest") {
           reasons.add("The test imports vitest dynamically.");
         }
+        if (first !== undefined && ts.isStringLiteral(first) && FS_MODULES.has(first.text)) {
+          reasons.add(`The test loads ${first.text} whole; import what it reads by name.`);
+        }
       } else if (ts.isIdentifier(callee) && (callee.text === "it" || callee.text === "test"))
         hasTest = true;
       else if (ts.isPropertyAccessExpression(callee) && VI_MODULE_FNS.has(callee.name.text)) {
         checkSpec(node.arguments[0], `a call to ${callee.name.text}`);
+        const first = node.arguments[0];
+        const loads = callee.name.text === "importActual" || callee.name.text === "importMock";
+        if (
+          loads &&
+          first !== undefined &&
+          ts.isStringLiteral(first) &&
+          FS_MODULES.has(first.text)
+        ) {
+          reasons.add(`The test loads ${first.text} whole; import what it reads by name.`);
+        }
       }
     } else if (ts.isMetaProperty(node)) {
       const parent = node.parent;
@@ -163,6 +264,9 @@ export function checkTestText(text: string, ts: TsApi): string[] {
 
     if (ts.isIdentifier(node)) {
       if (BANNED_IDENTIFIERS.has(node.text)) reasons.add(`The test uses ${node.text}.`);
+      if (FS_WRITE_IDENTIFIERS.has(node.text)) {
+        reasons.add(`The test uses ${node.text}; her test may only read files.`);
+      }
       const parent = node.parent;
       if (node.text === "vi") {
         const isImportName = ts.isImportSpecifier(parent);
@@ -184,9 +288,20 @@ export function checkTestText(text: string, ts: TsApi): string[] {
     }
     if (
       (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
-      (VI_MODULE_FNS.has(node.text) || BANNED_IDENTIFIERS.has(node.text))
+      (VI_MODULE_FNS.has(node.text) ||
+        BANNED_IDENTIFIERS.has(node.text) ||
+        FS_WRITE_IDENTIFIERS.has(node.text) ||
+        node.text.includes("child_process"))
     ) {
-      reasons.add(`The test has the text "${node.text}" in a string.`);
+      reasons.add(`The test has the text "${clip(node.text)}" in a string.`);
+    }
+    // An object's flag or flags option, in any spelling of its name, opens a file for writing.
+    if (
+      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) &&
+      FLAG_OPTIONS.has(node.name.text)
+    ) {
+      reasons.add("The test sets a flag option, which can open a file for writing.");
     }
     if (
       (ts.isIdentifier(node) ||

@@ -430,6 +430,54 @@ it("works", () => { expect(area({ w: 1 })).toBe(2); });
     }
   });
 
+  it("checkTestText refuses file writes and child_process, since her test runs outside the sandbox after Apply (M5)", () => {
+    const refused: Record<string, string> = {
+      writeFileSync: 'import { writeFileSync } from "node:fs";',
+      "renamed writeFile": 'import { writeFile as w } from "node:fs/promises";',
+      appendFileSync: 'import { appendFileSync } from "node:fs";',
+      createWriteStream: 'import { createWriteStream } from "node:fs";',
+      rm: 'import { rm } from "node:fs/promises";',
+      rmSync: 'import { rmSync } from "node:fs";',
+      unlinkSync: 'import { unlinkSync } from "node:fs";',
+      renameSync: 'import { renameSync } from "node:fs";',
+      symlinkSync: 'import { symlinkSync } from "node:fs";',
+      link: 'import { link } from "node:fs/promises";',
+      chmodSync: 'import { chmodSync } from "node:fs";',
+      chown: 'import { chown } from "node:fs/promises";',
+      mkfifo: "mkfifo();",
+      mkdirSync: 'import { mkdirSync } from "node:fs";',
+      cp: 'import { cp } from "node:fs/promises";',
+      copyFileSync: 'import { copyFileSync } from "node:fs";',
+      truncateSync: 'import { truncateSync } from "node:fs";',
+      utimesSync: 'import { utimesSync } from "node:fs";',
+      open: 'import { open } from "node:fs/promises";',
+      write: 'import { write } from "node:fs";',
+      promises: 'import { promises } from "node:fs";',
+      "namespace fs": 'import * as fs from "node:fs";\nfs.readFileSync("x");',
+      "default fs": 'import fs from "node:fs/promises";',
+      "dynamic fs": 'const fs = await import("node:fs");',
+      "importActual fs": 'const fs = await vi.importActual("node:fs");',
+      "flag option": 'import { readFileSync } from "node:fs";\nreadFileSync("x", { flag: "w" });',
+      "flags option":
+        'import { createReadStream } from "node:fs";\ncreateReadStream("x", { "flags": "w" });',
+      "flag shorthand": 'const flag = "w";\nconst o = { flag };',
+      child_process: 'const c = "node:child_process";',
+      "string writeFileSync": 'const k = "writeFileSync";',
+    };
+    for (const [name, code] of Object.entries(refused)) {
+      expect(checkTestText(`${good}\n${code}`, ts).length, name).toBeGreaterThan(0);
+    }
+    const allowed = [
+      'import { readFileSync, existsSync } from "node:fs";\nexpect(existsSync("x")).toBe(false);',
+      'import { readFile } from "node:fs/promises";\nconst t = readFile;',
+      'import { readFileSync } from "node:fs";\nreadFileSync("x", { encoding: "utf8" });',
+      "const re = /a/g;\nexpect(re.flags).toBe('g');",
+    ];
+    for (const code of allowed) expect(checkTestText(`${good}\n${code}`, ts), code).toEqual([]);
+    expect(TEST_SYSTEM).toMatch(/child_process/);
+    expect(TEST_SYSTEM).toMatch(/only to read/);
+  });
+
   it("checkTestText refuses vi and runtime-escape bypasses and allows ordinary mock use", () => {
     const refused: Record<string, string> = {
       "vi[importActual]": 'const cp = await vi["importActual"]("node:child_process");',

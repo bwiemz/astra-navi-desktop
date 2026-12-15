@@ -297,8 +297,19 @@ type RunContext = {
   testPath: string;
   changed: readonly string[];
   changedLines: ReadonlyMap<string, readonly number[]>;
+  /** The time limit for all the checks together, not for each run in them (M1). */
   wallMs: number;
   signal?: AbortSignal;
+  /** The clock, for tests. */
+  now?: () => number;
+};
+
+/** What a run the checks had no time left for gives back: a timed-out run that never started. */
+const OUT_OF_TIME: SandboxResult = {
+  exitCode: null,
+  timedOut: true,
+  stdout: "",
+  stderr: "The checks' time limit ran out before this run.",
 };
 
 /**
@@ -306,10 +317,17 @@ type RunContext = {
  * typechecks pass, eslint passes on the changed files and the new test, and prettier would not
  * reformat any of their lines in `changedLines`. `changed` holds the changed files only, never the
  * new test, so the importing-tests scan leaves the test out.
- * Stops at the first failure; each output is its last 4,000 characters.
+ * Stops at the first failure; each output is its last 4,000 characters. One deadline holds for
+ * them all: each run gets what is left of `wallMs`, and a run with nothing left fails as timed out.
  */
 export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
+  const now = ctx.now ?? Date.now;
+  const deadline = now() + ctx.wallMs;
+  const run: SandboxRunner = (argv, runOpts) => {
+    const left = deadline - now();
+    return left > 0 ? ctx.run(argv, { ...runOpts, wallMs: left }) : Promise.resolve(OUT_OF_TIME);
+  };
   const opts = { worktree: ctx.worktree, wallMs: ctx.wallMs, signal: ctx.signal };
   const push = (name: CheckName, ok: boolean, output: string): boolean => {
     results.push({ name, ok, output: tail(output) });
@@ -317,7 +335,7 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   };
 
   // 1. The new test.
-  const { result: newRun, json } = await runVitestJson(ctx.run, "new-test", [ctx.testPath], opts);
+  const { result: newRun, json } = await runVitestJson(run, "new-test", [ctx.testPath], opts);
   const problem = testRunProblem(json, newRun);
   if (problem !== null) {
     push("new test", false, `${problem}\n${describeRun(newRun)}`);
@@ -328,13 +346,13 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
   // 2. The tests that import a changed file.
   const importing = findImportingTests(ctx.worktree, ctx.changed).filter((t) => t !== ctx.testPath);
   if (importing.length > 0) {
-    const r = await ctx.run(vitestArgs("importing", importing), opts);
+    const r = await run(vitestArgs("importing", importing), opts);
     if (!push("importing tests", r.exitCode === 0 && !r.timedOut, describeRun(r))) return results;
   }
 
   // 3. Typecheck, both projects.
   for (const project of ["tsconfig.node.json", "tsconfig.web.json"]) {
-    const r = await ctx.run(
+    const r = await run(
       [
         "--max-old-space-size=4096",
         "node_modules/typescript/lib/tsc.js",
@@ -361,7 +379,7 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
     push("prettier", true, "");
     return results;
   }
-  const lint = await ctx.run(["node_modules/eslint/bin/eslint.js", "--no-cache", ...files], opts);
+  const lint = await run(["node_modules/eslint/bin/eslint.js", "--no-cache", ...files], opts);
   if (!push("eslint", lint.exitCode === 0 && !lint.timedOut, describeRun(lint))) return results;
 
   const complaints: string[] = [];
@@ -371,7 +389,7 @@ export async function runChecks(ctx: RunContext): Promise<CheckResult[]> {
     const outName = `prettier-${index}.txt`;
     const outHost = path.join(ctx.worktree, ".codefix", outName);
     rmSync(outHost, { force: true });
-    const r = await ctx.run(["-e", PRETTIER_TO_FILE, file, `/work/.codefix/${outName}`], opts);
+    const r = await run(["-e", PRETTIER_TO_FILE, file, `/work/.codefix/${outName}`], opts);
     if (r.exitCode !== 0 || r.timedOut) {
       push("prettier", false, `${file}\n${describeRun(r)}`);
       return results;
