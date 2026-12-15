@@ -136,13 +136,9 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           ? rawOutcomeId
           : `pw-retired:${createHash("sha256").update(params.alertId, "utf8").digest("hex").slice(0, 24)}`;
       const label = `${params.displayName} (${params.targetName}) recovered`;
-      // Deduplicate: MissionInboxStore.emit() pushes directly to subscribed Station Phone SSE clients.
-      await inbox.recordVerifiedOutcome({
-        id: outcomeId,
-        taskId,
-        label,
-        detail: params.outcome,
-      });
+      // Upsert the completed task BEFORE recording the verified retirement outcome so
+      // `recordVerifiedOutcome` does not synthesize a transient "running" placeholder task
+      // and Phone SSE receives a single `pw-retired:<alertId>` broadcast frame.
       await inbox.upsertTask({
         taskId,
         title: `${params.displayName} ${params.targetName} build`,
@@ -150,6 +146,12 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         status: "completed",
         progress: "Clean retry passed (alert retired)",
         source: "mission",
+      });
+      await inbox.recordVerifiedOutcome({
+        id: outcomeId,
+        taskId,
+        label,
+        detail: params.outcome,
       });
     }
 
