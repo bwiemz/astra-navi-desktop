@@ -391,7 +391,9 @@ describe("the brain carries a tool's exact words to the screen", () => {
     expect(details(r.events)).toEqual([
       { type: "detail", reply: replyIds(r.events)[0], items: [a, b, c], more: 0 },
     ]);
-    // An event's turn is no desktop turn: she is not told it is on his screen.
+    // An event's turn is no desktop turn: she is not told it is on his screen. The prompt is the
+    // text the model reads for it, the event's own words in it (an event's turn calls no tool).
+    expect(r.prompts[0]?.text).toContain(told[0]?.text.trim() ?? "");
     expect(r.prompts[0]?.text).not.toContain(DETAIL_SHOWN_NOTE);
     expect(r.prompts[0]?.text).not.toContain("undeclared");
     await r.brain.dispose();
@@ -681,11 +683,13 @@ describe("the brain carries a tool's exact words to the screen", () => {
     expect(r.prompts[1]?.text).toContain("you did not call the tool for it");
     expect(seen).toEqual([`${WORDS}\n${DETAIL_SHOWN_NOTE}`]);
 
-    // A build tell's turn still has none.
+    // A build tell's turn still has none: not in its prompt, the event's words as the model reads them.
     r.brain.announce("A build failed.", { detail: [item(9)] });
     await r.brain.whenIdle();
-    expect(r.prompts.at(-1)?.text).toContain("A build failed.");
-    expect(r.prompts.at(-1)?.text).not.toContain(DETAIL_SHOWN_NOTE);
+    const told = r.prompts.at(-1)?.text ?? "";
+    expect(told).toContain("A build failed.");
+    expect(told).not.toContain(DETAIL_SHOWN_NOTE);
+    expect(told).not.toContain("Shown on his screen");
     await r.brain.dispose();
   });
 
