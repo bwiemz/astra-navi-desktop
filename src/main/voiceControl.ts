@@ -2267,16 +2267,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         legacyRefRing?.push(samples, sampleRate);
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {
-          if (sampleRate === REF_SAMPLE_RATE) {
-            activeStreamingCascade.pushPlaybackReference(samples);
-          } else {
-            const tempRing = new PlaybackReferenceRing();
-            tempRing.push(samples, sampleRate);
-            const targetLen = Math.max(1, Math.round((samples.length * REF_SAMPLE_RATE) / Math.max(1, sampleRate)));
-            const ref16k = tempRing.pull(targetLen);
-            if (ref16k) activeStreamingCascade.pushPlaybackReference(ref16k);
-            tempRing.clear();
-          }
+          activeStreamingCascade.pushPlaybackReference(samples, sampleRate, {
+            skipSelfEcho: true,
+          });
         }
         if (meta?.text) {
           bargeIn.enqueueSpeaking({
@@ -2544,21 +2537,35 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       mic16k = activeDecimator.process(extracted.samples);
     }
     if (speakerPlaying) {
+      const refForAec3 =
+        activeAec3 && activeAec3RefRing && !legacyAec
+          ? activeAec3RefRing.pull(mic16k.length)
+          : null;
       const refForSelfEcho = selfEcho.consumePlaybackReference(mic16k.length);
-      if (refForSelfEcho && refForSelfEcho.length > 0) {
-        const echoEval = selfEcho.evaluateAcousticEcho(mic16k, refForSelfEcho);
-        scrubAudioBuffer(refForSelfEcho);
-        if (echoEval.isSelfEcho) {
-          return;
+      const activeRef =
+        refForSelfEcho && refForSelfEcho.length > 0
+          ? refForSelfEcho
+          : refForAec3 && refForAec3.length > 0
+            ? refForAec3
+            : null;
+      const echoEval = activeRef ? selfEcho.evaluateAcousticEcho(mic16k, activeRef) : null;
+      if (refForSelfEcho) scrubAudioBuffer(refForSelfEcho);
+      if (echoEval?.isSelfEcho) {
+        if (activeAec3 && refForAec3 && refForAec3.length > 0) {
+          const suppressedOut = activeAec3.process(mic16k, refForAec3);
+          scrubAudioBuffer(suppressedOut);
         }
+        if (refForAec3) scrubAudioBuffer(refForAec3);
+        if (legacyAec && legacyRefRing) {
+          const legacyRef = legacyRefRing.pull(mic16k.length);
+          if (legacyRef) scrubAudioBuffer(legacyRef);
+        }
+        return;
       }
-    }
-    if (activeAec3 && activeAec3RefRing && !legacyAec && speakerPlaying) {
-      const ref = activeAec3RefRing.pull(mic16k.length);
-      if (ref && ref.length > 0) {
-        mic16k = activeAec3.process(mic16k, ref);
-        scrubAudioBuffer(ref);
+      if (activeAec3 && refForAec3 && refForAec3.length > 0) {
+        mic16k = activeAec3.process(mic16k, refForAec3);
       }
+      if (refForAec3) scrubAudioBuffer(refForAec3);
     }
     const copy = mic16k.slice();
     utterancePcmChunks.push(copy);

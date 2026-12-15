@@ -380,20 +380,36 @@ describe("P1-1: Neural Animation Real GPU Telemetry + Production Inference Sourc
     }
   });
 
-  it("enforces strict loopback-only HTTP endpoints for optional neural inference bridges", async () => {
+  it("enforces strict loopback-only HTTP endpoints with redirect:error and bounded abort timeouts for optional neural inference bridges", async () => {
     const modUrl = pathToFileURL(
       join(process.cwd(), "src/renderer/src/neuralFaceGestureAdapters.ts"),
     ).href;
     const {
       Audio2Face3DAdapter,
+      StreamingCoSpeechGestureAdapter,
       createLoopbackAudio2FaceProvider,
+      createLoopbackCoSpeechGestureProvider,
       validateLoopbackNeuralEndpoint,
     } = (await import(modUrl)) as {
       Audio2Face3DAdapter: new (opts: Record<string, unknown>) => {
         processAudioChunk(pcm: Float32Array): Promise<{ source: string; inferenceSource?: string }>;
-        getTelemetry(): { inferenceSource: string; framesProcessed: number };
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
       };
-      createLoopbackAudio2FaceProvider: (url: string, fetchImpl?: typeof fetch) => unknown;
+      StreamingCoSpeechGestureAdapter: new (opts: Record<string, unknown>) => {
+        requestNeuralGestureFrame(input: { speakingLevel: number }): Promise<boolean>;
+        getTelemetry(): { inferenceSource: string; framesProcessed: number; consecutiveFailures: number };
+      };
+      createLoopbackAudio2FaceProvider: (
+        url: string,
+        fetchImpl?: typeof fetch,
+        timeoutMs?: number,
+      ) => unknown;
+      createLoopbackCoSpeechGestureProvider: (
+        url: string,
+        engine?: string,
+        fetchImpl?: typeof fetch,
+        timeoutMs?: number,
+      ) => unknown;
       validateLoopbackNeuralEndpoint: (url?: string) => URL | null;
     };
 
@@ -401,14 +417,20 @@ describe("P1-1: Neural Animation Real GPU Telemetry + Production Inference Sourc
     expect(validateLoopbackNeuralEndpoint("http://user:pass@127.0.0.1:9191/infer")).toBeNull();
     expect(validateLoopbackNeuralEndpoint("http://127.0.0.1:9191/infer")?.hostname).toBe("127.0.0.1");
 
-    const mockFetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        timestampMs: 42,
-        arkit52: { jawOpen: 0.72, mouthSmileLeft: 0.4, mouthSmileRight: 0.4 },
-        inferenceMs: 0.4,
-      }),
-    })) as unknown as typeof fetch;
+    const seenInits: Array<RequestInit | undefined> = [];
+    const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      seenInits.push(init);
+      return {
+        ok: true,
+        json: async () => ({
+          timestampMs: 42,
+          arkit52: { jawOpen: 0.72, mouthSmileLeft: 0.4, mouthSmileRight: 0.4 },
+          engine: "gesturelsm",
+          bones: { chest: { pitchDeg: 3, yawDeg: 4, rollDeg: 1 } },
+          inferenceMs: 0.4,
+        }),
+      };
+    }) as unknown as typeof fetch;
     const provider = createLoopbackAudio2FaceProvider("http://127.0.0.1:9191/infer", mockFetch);
     expect(provider).not.toBeNull();
 
@@ -422,6 +444,73 @@ describe("P1-1: Neural Animation Real GPU Telemetry + Production Inference Sourc
     expect(out.inferenceSource).toBe("loopback-neural");
     expect(adapter.getTelemetry().inferenceSource).toBe("loopback-neural");
     expect(adapter.getTelemetry().framesProcessed).toBe(1);
+
+    const gestureProvider = createLoopbackCoSpeechGestureProvider(
+      "http://127.0.0.1:9192/gesture",
+      "gesturelsm",
+      mockFetch,
+    );
+    expect(gestureProvider).not.toBeNull();
+    const gestureAdapter = new StreamingCoSpeechGestureAdapter({
+      engine: "gesturelsm",
+      eligibility: { userOptIn: true, totalVramGb: 32, freeVramGb: 20 },
+      infer: gestureProvider,
+      inferenceSource: "loopback-neural",
+    });
+    expect(await gestureAdapter.requestNeuralGestureFrame({ speakingLevel: 0.7 })).toBe(true);
+    expect(gestureAdapter.getTelemetry().framesProcessed).toBe(1);
+
+    // Both loopback providers MUST enforce redirect:"error" and attach an AbortSignal!
+    expect(seenInits).toHaveLength(2);
+    for (const init of seenInits) {
+      expect(init?.redirect).toBe("error");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    }
+
+    // Hung loopback servers MUST abort within timeoutMs and degrade cleanly without stalling!
+    let abortCount = 0;
+    const hangingFetch = vi.fn(
+      (_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              abortCount += 1;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        }),
+    ) as unknown as typeof fetch;
+
+    const timeoutFace = new Audio2Face3DAdapter({
+      eligibility: {
+        userOptIn: true,
+        totalVramGb: 32,
+        freeVramGb: 20,
+        inferenceEndpointUrl: "http://127.0.0.1:9191/hang",
+      },
+      fetchImpl: hangingFetch,
+      fetchTimeoutMs: 60,
+    });
+    const fallbackFace = await timeoutFace.processAudioChunk(makeSine(16_000, 0.04, 240, 0.2));
+    expect(fallbackFace.source).toBe("heuristic-zero-vram");
+    expect(timeoutFace.getTelemetry().consecutiveFailures).toBe(1);
+
+    const timeoutGesture = new StreamingCoSpeechGestureAdapter({
+      engine: "gesturelsm",
+      eligibility: {
+        userOptIn: true,
+        totalVramGb: 32,
+        freeVramGb: 20,
+        inferenceEndpointUrl: "http://127.0.0.1:9192/hang",
+      },
+      fetchImpl: hangingFetch,
+      fetchTimeoutMs: 60,
+    });
+    expect(await timeoutGesture.requestNeuralGestureFrame({ speakingLevel: 0.8 })).toBe(false);
+    expect(timeoutGesture.getTelemetry().consecutiveFailures).toBe(1);
+    expect(abortCount).toBe(2);
   });
 });
 
@@ -572,6 +661,51 @@ describe("P1-2: Production Talker–Reasoner Real Tool Executor (Zero Stubs)", (
     expect(daemonCalc.result).toBe(84);
     expect(daemonCalc.outcomeRecord?.kind).toBe("verified_complete");
     expect(daemonCalc.outcomeRecord?.receipt).toMatch(/^sha256:/);
+
+    // Omitting totalVramGb defaults cleanly to daemon VRAM cap (32gb) rather than hardcoded 0 GB!
+    const daemonStatusOmitted = (await rpc("voice.talkerReasoner.status", {
+      userOptIn: true,
+    })) as { eligibility: { allowed: boolean; code: string } };
+    expect(daemonStatusOmitted.eligibility.allowed).toBe(true);
+    expect(daemonStatusOmitted.eligibility.code).toBe("approved-local-text-split");
+
+    const daemonCalcOmittedVram = (await rpc("voice.talkerReasoner.delegate", {
+      userOptIn: true,
+      toolName: "calculate",
+      input: { expression: "6 * 14" },
+      sessionId: "p1-daemon-omitted-vram",
+    })) as { executed: boolean; outcome: string; result?: unknown };
+    expect(daemonCalcOmittedVram.executed).toBe(true);
+    expect(daemonCalcOmittedVram.outcome).toBe("ok");
+    expect(daemonCalcOmittedVram.result).toBe(84);
+
+    // Lowering daemon VRAM budget to 16gb refuses both omitted VRAM AND caller-spoofed 64 GB!
+    await daemon.getConfigStore().update({
+      hardware: { ...daemon.getConfigStore().value.hardware, vramBudgetProfile: "16gb" },
+    });
+    const daemonRefused16Omitted = (await rpc("voice.talkerReasoner.delegate", {
+      userOptIn: true,
+      toolName: "calculate",
+      input: { expression: "6 * 14" },
+    })) as { executed: boolean; outcome: string; blockedBy?: string; reason?: string };
+    expect(daemonRefused16Omitted.executed).toBe(false);
+    expect(daemonRefused16Omitted.outcome).toBe("blocked");
+    expect(daemonRefused16Omitted.blockedBy).toBe("ineligible");
+    expect(daemonRefused16Omitted.reason).toContain("16.0 GB");
+
+    const daemonRefused16Spoofed = (await rpc("voice.talkerReasoner.delegate", {
+      userOptIn: true,
+      totalVramGb: 64,
+      toolName: "calculate",
+      input: { expression: "6 * 14" },
+    })) as { executed: boolean; outcome: string; blockedBy?: string };
+    expect(daemonRefused16Spoofed.executed).toBe(false);
+    expect(daemonRefused16Spoofed.outcome).toBe("blocked");
+    expect(daemonRefused16Spoofed.blockedBy).toBe("ineligible");
+
+    await daemon.getConfigStore().update({
+      hardware: { ...daemon.getConfigStore().value.hardware, vramBudgetProfile: "32gb" },
+    });
 
     const daemonTainted = (await rpc("voice.talkerReasoner.delegate", {
       userOptIn: true,
@@ -789,6 +923,131 @@ describe("P1-3: Interruption Handling Regressions & SelfEchoDetector Non-Interru
     listener.options.onUtterance("Check the failing unit test instead");
     await vi.waitFor(() => expect(brainInputs).toHaveLength(1));
     expect(brainInputs[0]).toContain("Check the failing unit test instead");
+  });
+
+  it("resamples 24 kHz TTS refs once (zero double-push) and keeps activeAec3RefRing in lockstep during self-echo suppression", async () => {
+    // 1. StreamingVoiceCascade.streamReplyToSpeech with 24 kHz TTS resamples playback ref cleanly to 16 kHz
+    const tts24k = makeSine(24_000, 0.1, 310, 0.3); // 2,400 samples @ 24 kHz -> 1,600 samples @ 16 kHz
+    const expected16k = makeSine(16_000, 0.1, 310, 0.3);
+    const echo16k = new Float32Array(expected16k.length);
+    for (let i = 6; i < expected16k.length; i += 1) {
+      echo16k[i] = (expected16k[i - 6] ?? 0) * 0.5;
+    }
+
+    const cascade24k = new StreamingVoiceCascade({
+      inputSampleRate: 16_000,
+      moonshine: { tier: "tiny", hopMs: 64, decodeWindow: async () => "" },
+      ttsBackend: {
+        label: "mock-24k-tts",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async () => ({ samples: tts24k.slice(), sampleRate: 24_000 }),
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      },
+    });
+    cleanups.push(() => cascade24k.dispose());
+
+    let emitted = false;
+    async function* singleChunkHold(): AsyncGenerator<string> {
+      yield "Resampled twenty four kilohertz test sentence. ";
+      await new Promise<void>(() => undefined);
+    }
+    const streamPromise = cascade24k.streamReplyToSpeech(singleChunkHold(), {
+      onChunk: () => {
+        emitted = true;
+      },
+    });
+    await vi.waitFor(() => expect(emitted).toBe(true));
+
+    // Process pure 16 kHz echo WITHOUT explicit refFrame16k -> consumes resampled internal queue!
+    const step24k = await cascade24k.processMicFrame(echo16k);
+    expect(step24k.selfEchoSuppressed).toBe(true);
+    expect(step24k.bargeInTriggered).toBe(false);
+    cascade24k.cancelActiveReply();
+    await streamPromise;
+
+    // 2. voiceControl with streamingCascade:true pushes into shared selfEcho ONCE (no 2x double-push!)
+    //    AND drains activeAec3RefRing in lockstep when feedAudio suppresses pure echo!
+    let brainInterrupts = 0;
+    const chunkA24k = makeSine(24_000, 0.1, 310, 0.3);
+    const chunkB24k = makeSine(24_000, 0.1, 520, 0.3);
+    let synthIdx = 0;
+
+    const vc = createVoiceController({
+      config: makeConfigStore(
+        {
+          voice: {
+            ...ConfigSchema.parse({}).voice,
+            speak: "always",
+            needsName: false,
+            alwaysListening: false,
+            streamingCascade: true,
+          },
+        },
+        { streamingCascade: true },
+      ),
+      mainWindow: () => null,
+      brain: () => null,
+      sendToWindow: () => undefined,
+      interruptBrain: () => {
+        brainInterrupts += 1;
+      },
+      rebuildTrayMenu: () => undefined,
+      getCursorPosition: async () => null,
+      spatialBinder: { capture: async () => null } as unknown as NonNullable<
+        Parameters<typeof createVoiceController>[0]["spatialBinder"]
+      >,
+      createBackendOverride: () => ({
+        label: "mock-24k-seq-tts",
+        supports: () => true,
+        warm: async () => undefined,
+        synthesize: async () => {
+          synthIdx += 1;
+          return {
+            samples: (synthIdx === 1 ? chunkA24k : chunkB24k).slice(),
+            sampleRate: 24_000,
+          };
+        },
+        rest: async () => undefined,
+        dispose: async () => undefined,
+      }),
+    });
+    cleanups.push(() => vc.dispose());
+    await vc.createVoice();
+
+    const listener = vc.listener() as unknown as { warm: () => Promise<void> };
+    listener.warm = async () => undefined;
+    vc.setListening(true);
+    await vi.waitFor(() => expect(vc.listening()).toBe(true));
+
+    // Emit chunk A (2400 @ 24kHz -> 1600 @ 16kHz) and assert single-push (EXACTLY 1600, NOT 3200!)
+    vc.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+    vc.onBrainEvent({ type: "text", delta: "First twenty four kilohertz chunk. " });
+    await vi.waitFor(() => expect(synthIdx).toBe(1));
+    expect(vc.selfEchoDetector().getStats().bufferedRefSamples).toBe(1600);
+
+    // Emit chunk B -> bufferedRefSamples becomes 3200 (2 chunks x 1600), NEVER 6400!
+    vc.onBrainEvent({ type: "text", delta: "Second twenty four kilohertz chunk. " });
+    await vi.waitFor(() => expect(synthIdx).toBe(2));
+    expect(vc.selfEchoDetector().getStats().bufferedRefSamples).toBe(3200);
+
+    // Feed pure echo of chunk A then chunk B via feedAudio while speakerPlaying=true:
+    // both suppress cleanly, ZERO barge-in, AND AEC3 advances in lockstep (framesProcessed > 0)!
+    vc.setSpeakerPlaying(true);
+    const chunkA16kEcho = makeSine(16_000, 0.1, 310, 0.16);
+    const chunkB16kEcho = makeSine(16_000, 0.1, 520, 0.16);
+
+    vc.feedAudio({ samples: chunkA16kEcho, sampleRate: 16_000 });
+    expect(vc.selfEchoDetector().getStats().suppressedAcousticCount).toBe(1);
+    const aecFramesAfterA = vc.aec3()?.getTelemetry().framesProcessed ?? 0;
+    expect(aecFramesAfterA).toBeGreaterThan(0);
+
+    vc.feedAudio({ samples: chunkB16kEcho, sampleRate: 16_000 });
+    expect(vc.selfEchoDetector().getStats().suppressedAcousticCount).toBe(2);
+    expect(vc.aec3()?.getTelemetry().framesProcessed ?? 0).toBeGreaterThan(aecFramesAfterA);
+    expect(vc.selfEchoDetector().getStats().bufferedRefSamples).toBe(0);
+    expect(brainInterrupts).toBe(0);
   });
 });
 

@@ -28,6 +28,7 @@ import {
 } from "../../core/omniAudioInput.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import type { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
+import { probeLocalHardware } from "../../core/hardwareTuner.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { Learned } from "../../core/learner.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
@@ -200,6 +201,30 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
     }
   };
 
+  let cachedDetectedLocalVramGb: number | null | undefined;
+  let pendingDetectedLocalVramProbe: Promise<number | null> | null = null;
+
+  const resolveDetectedLocalVramGb = async (): Promise<number | null> => {
+    if (cachedDetectedLocalVramGb !== undefined) return cachedDetectedLocalVramGb;
+    if (!pendingDetectedLocalVramProbe) {
+      pendingDetectedLocalVramProbe = probeLocalHardware({ measureBandwidth: false })
+        .then((hw) => {
+          const gb =
+            hw.totalVramBytes > 0 ? Number((hw.totalVramBytes / 1024 ** 3).toFixed(1)) : 0;
+          cachedDetectedLocalVramGb = gb;
+          return gb;
+        })
+        .catch(() => {
+          cachedDetectedLocalVramGb = null;
+          return null;
+        })
+        .finally(() => {
+          pendingDetectedLocalVramProbe = null;
+        });
+    }
+    return pendingDetectedLocalVramProbe;
+  };
+
   const ensureVoiceCascade = (): StreamingVoiceCascade => {
     if (!voiceCascade) {
       voiceCascade = new StreamingVoiceCascade({
@@ -235,7 +260,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
 
   const parseTalkerReasonerEligibility = (
     params: Record<string, unknown>,
-  ): TalkerReasonerEligibilityOptions => {
+  ): { options: TalkerReasonerEligibilityOptions; callerSpecifiedVram: boolean } => {
     const rawTransport = params["transport"];
     const transport: TalkerReasonerEligibilityOptions["transport"] =
       rawTransport === "byo-pinned-mtls-lan" || rawTransport === "cloud"
@@ -251,26 +276,57 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       rawTier === "enterprise"
         ? rawTier
         : undefined;
-    const rawVram =
-      typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
-        ? params["totalVramGb"]
-        : typeof params["vramGb"] === "number" && Number.isFinite(params["vramGb"])
-          ? params["vramGb"]
-          : 0;
+    const hasTotalVram =
+      typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"]);
+    const hasVramGb =
+      typeof params["vramGb"] === "number" && Number.isFinite(params["vramGb"]);
+    const callerSpecifiedVram = hasTotalVram || hasVramGb;
+    const rawVram = hasTotalVram
+      ? (params["totalVramGb"] as number)
+      : hasVramGb
+        ? (params["vramGb"] as number)
+        : 0;
     return {
-      userOptIn: params["userOptIn"] === true,
-      totalVramGb: rawVram,
-      ...(vramTier ? { vramTier } : {}),
-      transport,
-      pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
-      ...(typeof params["talkerModelId"] === "string"
-        ? { talkerModelId: params["talkerModelId"] }
-        : {}),
-      ...(typeof params["reasonerModelId"] === "string"
-        ? { reasonerModelId: params["reasonerModelId"] }
-        : {}),
-      requestTalkerAudioTokens: params["requestTalkerAudioTokens"] === true,
-      handsOff: deps.config.value.handsOff || params["handsOff"] === true,
+      callerSpecifiedVram,
+      options: {
+        userOptIn: params["userOptIn"] === true,
+        totalVramGb: rawVram,
+        ...(vramTier ? { vramTier } : {}),
+        transport,
+        pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
+        ...(typeof params["talkerModelId"] === "string"
+          ? { talkerModelId: params["talkerModelId"] }
+          : {}),
+        ...(typeof params["reasonerModelId"] === "string"
+          ? { reasonerModelId: params["reasonerModelId"] }
+          : {}),
+        requestTalkerAudioTokens: params["requestTalkerAudioTokens"] === true,
+        handsOff: deps.config.value.handsOff || params["handsOff"] === true,
+      },
+    };
+  };
+
+  const resolveEffectiveTalkerEligibility = async (
+    params: Record<string, unknown>,
+    handsOff: boolean,
+    locked: boolean,
+  ): Promise<TalkerReasonerEligibilityOptions> => {
+    const { options: parsed, callerSpecifiedVram } = parseTalkerReasonerEligibility(params);
+    const vramCap = resolveDaemonVramGbCap();
+    let effectiveTotalVramGb = parsed.totalVramGb;
+    if (parsed.transport === "local") {
+      if (callerSpecifiedVram) {
+        effectiveTotalVramGb =
+          vramCap !== null ? Math.min(vramCap, parsed.totalVramGb) : parsed.totalVramGb;
+      } else {
+        effectiveTotalVramGb =
+          vramCap !== null ? vramCap : ((await resolveDetectedLocalVramGb()) ?? 0);
+      }
+    }
+    return {
+      ...parsed,
+      totalVramGb: effectiveTotalVramGb,
+      handsOff: handsOff || locked || parsed.handsOff === true,
     };
   };
 
@@ -1151,12 +1207,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           reason: withoutSecrets(result.result.reason),
         };
       },
-      "voice.talkerReasoner.status": (params) => {
+      "voice.talkerReasoner.status": async (params) => {
         const { handsOff, locked } = syncVoiceKillSwitches();
-        const eligibilityOpts = {
-          ...parseTalkerReasonerEligibility(params),
-          handsOff: handsOff || locked || params["handsOff"] === true,
-        };
+        const eligibilityOpts = await resolveEffectiveTalkerEligibility(params, handsOff, locked);
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
         return {
           eligibility,
@@ -1167,16 +1220,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       },
       "voice.talkerReasoner.delegate": async (params) => {
         const { handsOff, locked } = syncVoiceKillSwitches();
-        const vramCap = resolveDaemonVramGbCap();
-        const parsed = parseTalkerReasonerEligibility(params);
-        const eligibilityOpts: TalkerReasonerEligibilityOptions = {
-          ...parsed,
-          totalVramGb:
-            vramCap !== null && parsed.transport === "local"
-              ? Math.min(vramCap, parsed.totalVramGb)
-              : parsed.totalVramGb,
-          handsOff: handsOff || locked || parsed.handsOff === true,
-        };
+        const eligibilityOpts = await resolveEffectiveTalkerEligibility(params, handsOff, locked);
         const eligibility = evaluateTalkerReasonerEligibility(eligibilityOpts);
         if (!eligibility.allowed) {
           return {

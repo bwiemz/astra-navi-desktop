@@ -57,6 +57,24 @@ const MAX_CAPTURE_SAMPLES = CASCADE_SAMPLE_RATE * OMNI_AUDIO_MAX_DURATION_SEC;
 const DEFAULT_PREFETCH_TTL_MS = 8_000;
 const MAX_PREFETCH_ENTRIES = 8;
 
+function resampleTo16k(samples: Float32Array, sampleRate: number): Float32Array {
+  const safeRate = Math.max(1, Math.round(sampleRate));
+  if (safeRate === CASCADE_SAMPLE_RATE || samples.length === 0) {
+    return new Float32Array(samples);
+  }
+  const ratio = safeRate / CASCADE_SAMPLE_RATE;
+  const outLen = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i += 1) {
+    const srcIdx = i * ratio;
+    const lo = Math.min(samples.length - 1, Math.floor(srcIdx));
+    const hi = Math.min(samples.length - 1, lo + 1);
+    const frac = srcIdx - lo;
+    out[i] = (samples[lo] ?? 0) * (1 - frac) + (samples[hi] ?? 0) * frac;
+  }
+  return out;
+}
+
 // --- 1. Strictly Read-Only Mid-Utterance Speculative Prefetcher -----------
 
 export const SPECULATIVE_PREFETCH_ALLOWED_KINDS = [
@@ -657,11 +675,18 @@ export class StreamingVoiceCascade {
     });
   }
 
-  /** Feeds synthesized far-end playback samples (16 kHz) into the AEC3 & self-echo reference queues. */
-  pushPlaybackReference(samples16k: Float32Array): void {
-    if (samples16k.length === 0) return;
-    this.playbackRefQueue.push(new Float32Array(samples16k));
-    this.selfEcho.pushPlaybackReference(samples16k, CASCADE_SAMPLE_RATE);
+  /** Feeds synthesized far-end playback samples (resampled to 16 kHz) into the AEC3 & self-echo reference queues. */
+  pushPlaybackReference(
+    samples: Float32Array,
+    sampleRate = CASCADE_SAMPLE_RATE,
+    options?: { skipSelfEcho?: boolean },
+  ): void {
+    if (samples.length === 0) return;
+    const samples16k = resampleTo16k(samples, sampleRate);
+    this.playbackRefQueue.push(samples16k);
+    if (options?.skipSelfEcho !== true) {
+      this.selfEcho.pushPlaybackReference(samples16k, CASCADE_SAMPLE_RATE);
+    }
     this.playbackActive = true;
   }
 
@@ -932,7 +957,7 @@ export class StreamingVoiceCascade {
           this.selfEcho.recordSpokenText(meta.text);
         }
         // Push reference into AEC3 + SelfEchoDetector for echo cancellation & self-echo suppression
-        this.pushPlaybackReference(samples);
+        this.pushPlaybackReference(samples, sampleRate);
         options.onChunk?.(samples, sampleRate, meta);
         this.onTtsChunk?.(samples, sampleRate, meta);
       },

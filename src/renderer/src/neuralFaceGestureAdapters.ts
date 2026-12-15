@@ -574,42 +574,56 @@ export function synthesizeDspArkit52Frame(input: DspArkit52Input): Audio2Face3DF
   };
 }
 
+export const LOOPBACK_NEURAL_FETCH_TIMEOUT_MS = 1_500;
+
 /**
  * Creates a strict loopback-only HTTP Audio2Face-3D inference provider (`127.0.0.1` / `localhost`).
  * Returns `null` fail-closed for any remote/non-loopback URL.
+ * Enforces `redirect: "error"` and a bounded abort timeout to prevent loopback redirect bypasses
+ * or renderer stalls.
  */
 export function createLoopbackAudio2FaceProvider(
   endpointUrl: string,
   fetchImpl: typeof fetch = globalThis.fetch,
+  timeoutMs = LOOPBACK_NEURAL_FETCH_TIMEOUT_MS,
 ): Audio2Face3DInferenceProvider | null {
   const validated = validateLoopbackNeuralEndpoint(endpointUrl);
   if (!validated || typeof fetchImpl !== "function") return null;
   const targetUrl = validated.toString();
+  const effectiveTimeoutMs = Math.max(50, Math.min(15_000, Math.trunc(timeoutMs)));
   return async (pcm16kChunk: Float32Array, emotionHint?: Audio2FaceEmotionVector) => {
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const response = await fetchImpl(targetUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sampleRate: 16_000,
-        samples: Array.from(pcm16kChunk.subarray(0, Math.min(pcm16kChunk.length, 1600))),
-        emotionHint: emotionHint ?? {},
-      }),
-    });
-    if (!response.ok) {
-      throw new Error(`Audio2Face loopback bridge returned HTTP ${response.status}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+    try {
+      const response = await fetchImpl(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        signal: controller.signal,
+        body: JSON.stringify({
+          sampleRate: 16_000,
+          samples: Array.from(pcm16kChunk.subarray(0, Math.min(pcm16kChunk.length, 1600))),
+          emotionHint: emotionHint ?? {},
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(`Audio2Face loopback bridge returned HTTP ${response.status}`);
+      }
+      const payload = (await response.json()) as Partial<Audio2Face3DFrame>;
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      return {
+        timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
+        arkit52: payload.arkit52 && typeof payload.arkit52 === "object" ? payload.arkit52 : {},
+        ...(payload.emotion ? { emotion: payload.emotion } : {}),
+        inferenceMs:
+          typeof payload.inferenceMs === "number" && Number.isFinite(payload.inferenceMs)
+            ? payload.inferenceMs
+            : Math.max(0.1, Number((t1 - t0).toFixed(3))),
+      };
+    } finally {
+      clearTimeout(timer);
     }
-    const payload = (await response.json()) as Partial<Audio2Face3DFrame>;
-    const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    return {
-      timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
-      arkit52: payload.arkit52 && typeof payload.arkit52 === "object" ? payload.arkit52 : {},
-      ...(payload.emotion ? { emotion: payload.emotion } : {}),
-      inferenceMs:
-        typeof payload.inferenceMs === "number" && Number.isFinite(payload.inferenceMs)
-          ? payload.inferenceMs
-          : Math.max(0.1, Number((t1 - t0).toFixed(3))),
-    };
   };
 }
 
@@ -623,6 +637,8 @@ export type Audio2Face3DInferenceProvider = (
  */
 export class Audio2Face3DAdapter {
   private eligibilityOptions: NeuralAdapterEligibilityOptions;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly fetchTimeoutMs?: number;
   private infer?: Audio2Face3DInferenceProvider;
   private configuredProviderSource: Exclude<NeuralFaceInferenceSource, "heuristic-zero-vram">;
   private latestFrame: Audio2Face3DFrame | null = null;
@@ -639,8 +655,11 @@ export class Audio2Face3DAdapter {
       infer?: Audio2Face3DInferenceProvider;
       inferenceSource?: Exclude<NeuralFaceInferenceSource, "heuristic-zero-vram">;
       fetchImpl?: typeof fetch;
+      fetchTimeoutMs?: number;
     } = {},
   ) {
+    this.fetchImpl = options.fetchImpl;
+    this.fetchTimeoutMs = options.fetchTimeoutMs;
     this.eligibilityOptions = {
       userOptIn: false,
       ...(options.eligibility ?? {}),
@@ -654,6 +673,7 @@ export class Audio2Face3DAdapter {
       const loopback = createLoopbackAudio2FaceProvider(
         options.eligibility.inferenceEndpointUrl,
         options.fetchImpl,
+        options.fetchTimeoutMs,
       );
       if (loopback) {
         this.infer = loopback;
@@ -675,7 +695,11 @@ export class Audio2Face3DAdapter {
       patch.inferenceEndpointUrl !== undefined &&
       patch.inferenceEndpointUrl !== prevUrl
     ) {
-      const loopback = createLoopbackAudio2FaceProvider(patch.inferenceEndpointUrl);
+      const loopback = createLoopbackAudio2FaceProvider(
+        patch.inferenceEndpointUrl,
+        this.fetchImpl,
+        this.fetchTimeoutMs,
+      );
       if (loopback) {
         this.infer = loopback;
         this.configuredProviderSource = "loopback-neural";
@@ -1025,31 +1049,43 @@ export type CoSpeechGestureInferenceProvider = (
 /**
  * Creates a strict loopback-only HTTP DiffSHEG/GestureLSM inference provider (`127.0.0.1` / `localhost`).
  * Returns `null` fail-closed for any remote/non-loopback URL.
+ * Enforces `redirect: "error"` and a bounded abort timeout to prevent loopback redirect bypasses
+ * or renderer stalls.
  */
 export function createLoopbackCoSpeechGestureProvider(
   endpointUrl: string,
   engine: NeuralGestureEngineId = "gesturelsm",
   fetchImpl: typeof fetch = globalThis.fetch,
+  timeoutMs = LOOPBACK_NEURAL_FETCH_TIMEOUT_MS,
 ): CoSpeechGestureInferenceProvider | null {
   const validated = validateLoopbackNeuralEndpoint(endpointUrl);
   if (!validated || typeof fetchImpl !== "function") return null;
   const targetUrl = validated.toString();
+  const effectiveTimeoutMs = Math.max(50, Math.min(15_000, Math.trunc(timeoutMs)));
   return async (input: CoSpeechProsodyInput) => {
-    const response = await fetchImpl(targetUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ engine, ...input }),
-    });
-    if (!response.ok) {
-      throw new Error(`Co-speech gesture loopback bridge returned HTTP ${response.status}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+    try {
+      const response = await fetchImpl(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        signal: controller.signal,
+        body: JSON.stringify({ engine, ...input }),
+      });
+      if (!response.ok) {
+        throw new Error(`Co-speech gesture loopback bridge returned HTTP ${response.status}`);
+      }
+      const payload = (await response.json()) as Partial<NeuralUpperBodyPoseDeltaFrame>;
+      return {
+        timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
+        engine: payload.engine === "diffsheg" || payload.engine === "gesturelsm" ? payload.engine : engine,
+        bones: payload.bones && typeof payload.bones === "object" ? payload.bones : {},
+        ...(typeof payload.energy === "number" ? { energy: payload.energy } : {}),
+      };
+    } finally {
+      clearTimeout(timer);
     }
-    const payload = (await response.json()) as Partial<NeuralUpperBodyPoseDeltaFrame>;
-    return {
-      timestampMs: typeof payload.timestampMs === "number" ? payload.timestampMs : Date.now(),
-      engine: payload.engine === "diffsheg" || payload.engine === "gesturelsm" ? payload.engine : engine,
-      bones: payload.bones && typeof payload.bones === "object" ? payload.bones : {},
-      ...(typeof payload.energy === "number" ? { energy: payload.energy } : {}),
-    };
   };
 }
 
@@ -1117,6 +1153,8 @@ export function retargetSmplxUpperBodyToVrm(
 export class StreamingCoSpeechGestureAdapter {
   private engine: NeuralGestureEngineId;
   private eligibilityOptions: NeuralAdapterEligibilityOptions;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly fetchTimeoutMs?: number;
   private infer?: CoSpeechGestureInferenceProvider;
   private configuredProviderSource: Exclude<NeuralGestureInferenceSource, "heuristic-zero-vram">;
   private targetBones: Partial<Record<UpperBodyGestureBone, EulerDeltaDeg>> = {};
@@ -1136,9 +1174,12 @@ export class StreamingCoSpeechGestureAdapter {
       infer?: CoSpeechGestureInferenceProvider;
       inferenceSource?: Exclude<NeuralGestureInferenceSource, "heuristic-zero-vram">;
       fetchImpl?: typeof fetch;
+      fetchTimeoutMs?: number;
     } = {},
   ) {
     this.engine = options.engine ?? "gesturelsm";
+    this.fetchImpl = options.fetchImpl;
+    this.fetchTimeoutMs = options.fetchTimeoutMs;
     this.eligibilityOptions = {
       userOptIn: false,
       ...(options.eligibility ?? {}),
@@ -1153,6 +1194,7 @@ export class StreamingCoSpeechGestureAdapter {
         options.eligibility.inferenceEndpointUrl,
         this.engine,
         options.fetchImpl,
+        options.fetchTimeoutMs,
       );
       if (loopback) {
         this.infer = loopback;
@@ -1181,6 +1223,8 @@ export class StreamingCoSpeechGestureAdapter {
       const loopback = createLoopbackCoSpeechGestureProvider(
         patch.inferenceEndpointUrl,
         this.engine,
+        this.fetchImpl,
+        this.fetchTimeoutMs,
       );
       if (loopback) {
         this.infer = loopback;
