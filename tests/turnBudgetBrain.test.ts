@@ -529,6 +529,54 @@ describe("a turn that ignores the decline", () => {
     await brain.dispose();
   });
 
+  /** Time runs out on the turn, then she says `claim` with nothing done; the wrap-up says `again`. */
+  function outOfTimeThen(claim: string, again: string, clock: { t: number }) {
+    return async (prompt: Prompted, turn: number): Promise<void> => {
+      if (turn === 1) {
+        const sum = tool(prompt, TOOLS.calculate);
+        await sum({ expression: "((" });
+        clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+        await sum(SUM);
+        prompt.say(claim);
+      } else {
+        prompt.say(again);
+      }
+    };
+  }
+
+  it("a wrap-up after a false word that something was kept still counts as about keeping", async () => {
+    const { brain, prompts, script, clock, events, traces } = await rig(dir);
+    script.reply = outOfTimeThen(
+      "Saved to your notes, Captain.",
+      "Got it, it's in your notes now, Captain.",
+      clock,
+    );
+    brain.send("Remember that my sister is called Dana.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain(WRAP_UP_LINES["claimed"] ?? "missing");
+    expect(traces[0]?.checks).toContainEqual({ found: "claimed", did: "wrap-up" });
+    // The wrap-up has no tools and asks nothing more: the same untrue word gets a notice.
+    expect(events.filter((event) => event.type === "caution")).toHaveLength(1);
+    expect(traces[1]?.checks.map((check) => check.found)).toContain("claimed");
+    await brain.dispose();
+  });
+
+  it("a wrap-up after another false claim does not count as about keeping", async () => {
+    const { brain, prompts, script, clock, events } = await rig(dir);
+    script.reply = outOfTimeThen(
+      "[[happy]] Done, Captain. Screen locked and safe.",
+      "It's in your notes now, Captain.",
+      clock,
+    );
+    brain.send("Lock the screen.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain(WRAP_UP_LINES["claimed"] ?? "missing");
+    expect(events.filter((event) => event.type === "caution")).toEqual([]);
+    await brain.dispose();
+  });
+
   it("a budget-stopped turn never auto-continues", async () => {
     const { brain, prompts, script, clock } = await rig(dir, true, { maxToolSteps: 3 });
     script.reply = async (prompt) => {
