@@ -43,6 +43,13 @@ describe("what a device on the station is shown", () => {
     ).toEqual({ type: "status", state: "thinking" });
   });
 
+  it("shows a reply opening the same whether or not its card holds an error (G37)", () => {
+    // The flag is for the PC's window, which draws the card; a device draws none.
+    expect(toStationEvent({ type: "reply-start", cardError: true })).toStrictEqual({
+      type: "reply-start",
+    });
+  });
+
   it("says only that a question is waiting at the PC, never what it holds", () => {
     const forwarded = toStationEvent({
       type: "permission",

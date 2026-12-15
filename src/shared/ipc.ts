@@ -271,6 +271,11 @@ export interface DetailItem {
   jumpId?: string;
 }
 
+/** Whether a card holds an error: any item that isn't a warning (one naming no severity is one). */
+export function cardHoldsError(items: readonly DetailItem[]): boolean {
+  return items.some((item) => item.severity !== "warning");
+}
+
 /** For each jump id asked about: the editor that would open it now, or null. */
 export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
 
@@ -300,7 +305,12 @@ export type BrainEvent =
       label: string;
       progress: number | null;
     }
-  | { type: "reply-start" }
+  /**
+   * Her reply opens. `cardError`: the items its card holds so far include an error, so the page
+   * plays no success nod beside it (G37). Sent only when true; an error noted after this comes
+   * with the card itself.
+   */
+  | { type: "reply-start"; cardError?: true }
   | { type: "text"; delta: string }
   | { type: "reply-end" }
   | { type: "mood"; mood: Mood }

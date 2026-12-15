@@ -2262,7 +2262,7 @@ function onBrainEvent(event: BrainEvent): void {
         if (editCutIn) finishEntry();
         editCutIn = false;
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
-        replyStartTally.reset();
+        replyStartTally.newReply(event.reply ?? null);
         toolReceiptsHud.clear();
         stage?.resetSpeechChoreography?.();
         stage?.setWhisperPeek?.(false);
@@ -2333,8 +2333,10 @@ function onBrainEvent(event: BrainEvent): void {
       hasReceivedReply = true;
       renderWakeUpGreeting();
       refreshAiReportOnNewReply();
-      // A nod only when a tool of hers really did something (G32).
-      if (replyStartTally.take() === "success") stage?.applyToolOutcomeChoreography?.("success");
+      // A nod only when a tool of hers really did something (G32), and none beside an error card (G37).
+      if (replyStartTally.take(event.cardError === true) === "success") {
+        stage?.applyToolOutcomeChoreography?.("success");
+      }
       stage?.resetSpeechChoreography?.();
       setReply("");
       break;
@@ -2432,6 +2434,10 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "detail":
       showDetail(event.reply, { items: event.items, more: event.more });
+      // An error noted after she nodded: the nod is not her last word beside it (G37).
+      if (replyStartTally.lateErrorCard(event.reply, event.items)) {
+        stage?.applyToolOutcomeChoreography?.("error");
+      }
       break;
     case "error":
       replyStartTally.reset();
