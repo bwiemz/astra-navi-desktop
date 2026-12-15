@@ -290,6 +290,48 @@ export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
 /** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
 export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
 
+/** One error the build watch saw, as a story or its draft keeps it (C1). */
+export interface StoryErrorItemView {
+  code?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  text: string;
+}
+
+/** One run of a failure chain, up to the run that passed. */
+export interface StoryStepView {
+  at: string;
+  outcome: "failed" | "passed";
+  branch: string;
+}
+
+/** The pass a story was offered for. */
+export interface StoryEvidenceView {
+  project: string;
+  target: string;
+  branch: string;
+  run: string;
+  passedAt: string;
+}
+
+/**
+ * A story offer's draft as her review card shows it: built by code from what the watch saw, with
+ * no match key, and the words for when it comes back. Only the goal and the fix are his to write.
+ */
+export interface StoryDraftView {
+  goal: string;
+  items: StoryErrorItemView[];
+  redForMs: number;
+  failedRuns: number;
+  steps: StoryStepView[];
+  evidence: StoryEvidenceView;
+  when: string;
+}
+
+/** How saving a story ended; a refusal's `reason` is the card's own words. */
+export type StorySaveResult = { ok: true } | { ok: false; reason: string };
+
 export type BrainEvent =
   | { type: "status"; state: "idle" }
   /** `spoken` is true when the message being answered was said aloud. */
@@ -1051,6 +1093,17 @@ export interface AichanBridge {
   ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
   /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
   onIdeClientsChanged(listener: () => void): () => void;
+  /** The draft of a card's story offer (C1), or `ended` once the offer is no longer held. */
+  storyDraft(offerId: string): Promise<StoryDraftView | { ended: true }>;
+  /** Saves the offer's story with his own words only: the draft is the one main holds. */
+  storySave(
+    offerId: string,
+    his: { goal?: string; fix?: string },
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** The line under a card item for its saved story; null when there is none to show now. */
+  storyLine(id: string): Promise<{ text: string } | null>;
+  /** "Don't bring this up again": turns the story's callbacks off. */
+  storyCallbacksOff(id: string): Promise<{ ok: boolean }>;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
   reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
   /** Executes a strictly loopback-only, config-authoritative neural animation POST in Main (preserving strict renderer CSP). */
