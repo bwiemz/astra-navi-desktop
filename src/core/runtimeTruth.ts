@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
+import type { LanguageCode } from "./languages.ts";
 import type { TracedCall } from "./trace.ts";
 
 /**
@@ -2354,15 +2355,60 @@ function formatClaimLabel(claim: ExtractedCompletionClaim): string {
   return `${base} (${details.join(", ")})`;
 }
 
+/** The lines put in place of a completion claim no receipt backs, in each language she speaks. */
+interface GuardLines {
+  /** Every receipt failed its check. */
+  failed: (failures: string) => string;
+  /** Every receipt was a dry-run simulation. */
+  dryRunOnly: string;
+  /** Tools ran, but none of them backs what she said. */
+  unmatched: (claimed: string, executed: string) => string;
+  /** No tool ran at all. */
+  noReceipt: string;
+}
+
+const GUARD_LINES: Record<LanguageCode, GuardLines> = {
+  en: {
+    failed: (failures) => `That did not succeed — the tool check reported a failure (${failures}).`,
+    dryRunOnly: "Nothing was actually changed — that ran in dry-run simulation mode only.",
+    unmatched: (claimed, executed) =>
+      `I cannot confirm that completion (${claimed}) — no verified execution receipt matched it (executed: ${executed}).`,
+    noReceipt: "I cannot confirm that action was completed — no matching tool was executed.",
+  },
+  ja: {
+    failed: (failures) =>
+      `それは成功しませんでした。ツールの確認で失敗が報告されています（${failures}）。`,
+    dryRunOnly:
+      "実際には何も変更されていません。ドライラン（シミュレーション）モードで実行されただけです。",
+    unmatched: (claimed, executed) =>
+      `その操作（${claimed}）が完了したとは確認できません。一致する確認済みの実行記録がありません（実行済み: ${executed}）。`,
+    noReceipt: "その操作が完了したとは確認できません。対応するツールは実行されていません。",
+  },
+  zh: {
+    failed: (failures) => `操作没有成功——工具检查报告了失败（${failures}）。`,
+    dryRunOnly: "实际上没有做任何更改——这只是在模拟运行（dry-run）模式下执行的。",
+    unmatched: (claimed, executed) =>
+      `我无法确认这项操作（${claimed}）已完成——没有与之匹配的已验证执行记录（已执行：${executed}）。`,
+    noReceipt: "我无法确认该操作已完成——没有执行相应的工具。",
+  },
+};
+
 /**
  * Zero-VRAM CPU Span Verifier enforcing evidence-matched "No Receipt, No Claim" against turn
  * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-1`/`P0-2`).
  */
 export class CpuSpanVerifier {
   private readonly onnxAdapter: OnnxSpanVerifierAdapter | null;
+  private readonly lines: GuardLines;
 
-  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null }) {
+  /**
+   * `language` picks the language of the line that replaces a claim it cannot back: the one
+   * she is set to speak. Without it the line is English. The caution notice and the span
+   * reasons are not covered and stay English.
+   */
+  constructor(options?: { onnxAdapter?: OnnxSpanVerifierAdapter | null; language?: LanguageCode }) {
     this.onnxAdapter = options?.onnxAdapter ?? null;
+    this.lines = GUARD_LINES[options?.language ?? "en"];
   }
 
   verifySync(reply: string, receipts: readonly VerifiedToolReceipt[]): SpanVerificationResult {
@@ -2474,7 +2520,7 @@ export class CpuSpanVerifier {
       const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       if (allFailed && failedSummary) {
         cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
-        guardedReply = `That did not succeed — the tool check reported a failure (${failedSummary}).`;
+        guardedReply = this.lines.failed(failedSummary);
       } else {
         const missingDesc =
           unmatchedClaimLabels.length > 0
@@ -2496,10 +2542,10 @@ export class CpuSpanVerifier {
             ? [...new Set(unmatchedClaimLabels.map((l) => l.replace(/\s*\([^)]*\)$/, "")))].join(", ")
             : "claimed action";
         const honestNote = dryRunOnly
-          ? "Nothing was actually changed — that ran in dry-run simulation mode only."
+          ? this.lines.dryRunOnly
           : receipts.length > 0
-            ? `I cannot confirm that completion (${missingKinds}) — no verified execution receipt matched it (executed: ${executedToolsSummary}).`
-            : "I cannot confirm that action was completed — no matching tool was executed.";
+            ? this.lines.unmatched(missingKinds, executedToolsSummary)
+            : this.lines.noReceipt;
         guardedReply =
           keptSentences.length > 0 ? `${keptSentences.join(" ")} ${honestNote}` : honestNote;
       }

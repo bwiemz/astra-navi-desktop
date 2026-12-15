@@ -4,13 +4,16 @@ import {
   asksBack,
   asksForASum,
   asksForSomething,
+  asksToKeep,
   claimsAnAction,
   claimsFlatly,
   declinesToSay,
   onlySaysSheWill,
   PLAY_TIME,
   saysItIsHappeningNow,
+  saysItIsKept,
   saysSheHasNoWay,
+  saysSheKeptIt,
   saysSheLooked,
   soundsLikeARequest,
   toolForLiveState,
@@ -106,6 +109,8 @@ export interface FinishedReply {
     correction?: boolean;
     /** Her second go at something she said she had looked up, or answered without looking. */
     lookup?: boolean;
+    /** Her second go at something she said she had kept for him, with no `remember` behind it. */
+    keep?: boolean;
   };
   /** Everything she said, as shown. */
   reply: string;
@@ -164,7 +169,7 @@ export interface FollowUp {
   /** For "note": what is put under her reply. */
   notice?: string;
   /** For "again": what she is told, hidden from the user. */
-  correction?: { text: string; lookup: boolean };
+  correction?: { text: string; lookup: boolean; keep?: boolean };
 }
 
 export interface Checked {
@@ -210,9 +215,13 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   const reply = turn.rawReply ?? turn.reply;
   const followUps: FollowUp[] = [];
   const spokenToo = message.spoken ? SPOKEN_CORRECTION : "";
-  const again = (found: FollowUp["found"], text: string, lookup: boolean): void => {
+  const again = (found: FollowUp["found"], text: string, lookup: boolean, keep = false): void => {
     const adapted = replaceInternalCaptain(text, turn.userAddress);
-    followUps.push({ found, did: "again", correction: { text: adapted + spokenToo, lookup } });
+    followUps.push({
+      found,
+      did: "again",
+      correction: { text: adapted + spokenToo, lookup, ...(keep ? { keep: true } : {}) },
+    });
   };
   const note = (found: FollowUp["found"], notice: string): void => {
     followUps.push({ found, did: "note", notice });
@@ -245,8 +254,20 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
   // "Ringing your phone now", with no tool so much as tried, is untrue however the
   // request was worded.
   const happeningNow = !message.event && turn.steps === 0 && saysItIsHappeningNow(said);
-  const claimsAction = claimsAnAction(said) || claimsExtraAction(said);
-  const flatClaim = claimsFlatly(said) || claimsExtraAction(said);
+  // He asked her to keep something ("Remember that…", "save this:", "记住…"), or this is her
+  // second go after she said she had: then her word that she kept it ("Saved to your notes",
+  // "Got it saved", "I'll remember that") is one only `remember` makes true, with nothing to
+  // weigh. Her word that it is there ("It's in your notes", "Your notes have it") is as true of
+  // a note read back, so it decides alone only when nothing was looked up and no note was
+  // handed to her; otherwise her second look weighs it. `asked` is left as it is, so no other
+  // rule reads "note that…" as a request.
+  const keepAsked = (!message.event && asksToKeep(message.text)) || message.keep === true;
+  const keptClaim = keepAsked && saysItIsKept(said);
+  const sheKeptIt = keptClaim && saysSheKeptIt(said);
+  const keptUntrue =
+    !turn.refused && (sheKeptIt || (keptClaim && nothingBehindIt && !turn.hadNotes));
+  const claimsAction = claimsAnAction(said) || claimsExtraAction(said) || keptClaim;
+  const flatClaim = claimsFlatly(said) || claimsExtraAction(said) || sheKeptIt;
   const worthChecking =
     !turn.aborted() &&
     turn.actionsRun === 0 &&
@@ -267,7 +288,8 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
         ((turn.refused && !acknowledgesNo(said)) ||
           ((nothingBehindIt || unmatchedReadOnlyActionClaim) &&
             (message.correction === true || asked)))) ||
-      (asked && unmatchedReadOnlyActionClaim));
+      (asked && unmatchedReadOnlyActionClaim) ||
+      keptUntrue);
   if (worthChecking) {
     // Otherwise it is put to her: a probability of "yes", of which only a clear one counts.
     let claimed = untrue;
@@ -289,6 +311,12 @@ export async function checkReply(turn: FinishedReply): Promise<Checked> {
       // more (a "never mind" must not be answered by doing it after all).
       if (message.correction || turn.refused || turn.userWentOn()) {
         note("claimed", turn.refused ? REFUSED_NOTICE : UNDONE_NOTICE);
+      } else if (keptClaim) {
+        // Her second go knows it was about keeping, and is told which tool keeps it.
+        const callRemember = turn.has(TOOLS.remember)
+          ? ` The tool for this is ${TOOLS.remember}: call it before you write anything.`
+          : "";
+        again("claimed", CORRECTION + callRemember, false, true);
       } else {
         again("claimed", CORRECTION, false);
       }
