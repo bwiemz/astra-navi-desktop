@@ -150,7 +150,6 @@ function testClock(): {
   };
 }
 
-/** A promise and the function that keeps it. */
 /**
  * A rig whose stop waits for `released` before it begins: a stop as slow as Windows CI's, made
  * certain (R47). Everything else is the real rig's.
@@ -169,6 +168,7 @@ function rigStoppedOnlyAfter(
   };
 }
 
+/** A promise and the function that keeps it. */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((keep) => {
@@ -1423,6 +1423,53 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
     },
     // About 1 s alone: one daemon, two plants, one step and twelve turns.
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no further turn of his after a stop from outside between two of them (R47)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let asked = false;
+      // Her rig's stop is held until the next look at the run's end: the next turn starts unless
+      // the run looks at the stop itself, however slow the stop is.
+      const held = deferred<true>();
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // The stop comes at the look before his fourth chat turn.
+          stopRequested: () => {
+            if (asked) {
+              held.resolve(true);
+              return true;
+            }
+            if (stopNow !== null && turnsEndedIn(args.out, 0, "chat") === 3) {
+              asked = true;
+              void stopNow();
+            }
+            return false;
+          },
+          startRig: rigStoppedOnlyAfter(held.promise),
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(asked).toBe(true);
+      const events = loopEvents(args.out, 0);
+      const chat = events.slice(
+        events.findIndex((event) => event.type === "step" && event.stepId === "chat"),
+      );
+      expect(chat.filter((event) => event.type === "turn-start")).toHaveLength(3);
+      expect(turnsEndedIn(args.out, 0, "chat")).toBe(3);
+    },
+    // About 1 s alone: one daemon, two plants, one step and three turns.
     testLimit(30_000),
   );
 
