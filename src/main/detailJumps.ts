@@ -28,6 +28,14 @@ const PATH_IN_WORDS = /(?:^|[\s"'`(=:,[])(?:\/|[A-Za-z]:[\\/]|\\\\)|[A-Za-z][A-Z
 
 const REASON_MAX = 300;
 
+/**
+ * What main's log is told of an error here: its name only. Its words may name a path, and paths
+ * stay out of logs as they stay out of the window.
+ */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
 export interface DetailJumpsDeps {
   bridge: () => IdeBridgeServer | null;
   /** Build watch's approved roots, read live in memory (`commitments.approvedRoots()`); no disk. */
@@ -107,8 +115,9 @@ export class DetailJumps {
         try {
           const session = bridge.openSessionFor(jump.file.file, roots);
           return [id, session.ok ? { ide: session.ide } : null];
-        } catch {
+        } catch (error) {
           // A throw's words could name a path, and they would reach the window: just no.
+          console.warn("[detail-jumps] can-open's session check threw:", errorName(error));
           return [id, null];
         }
       }),
@@ -169,6 +178,10 @@ export class DetailJumps {
       const file = await bridge.checkOpenFile(openPath, [root]);
       return { ...jump, needsRoot: file.ok, file };
     } catch (error) {
+      console.warn(
+        "[detail-jumps] a card item's file check threw; it gets no jump:",
+        errorName(error),
+      );
       const reason = error instanceof Error ? error.message : String(error);
       return { ...jump, needsRoot: false, file: { ok: false, refused: true, reason } };
     }
@@ -239,11 +252,17 @@ export function relayBrainEvent(
     .issue(event.items)
     .then(
       (items): BrainEvent => ({ ...stripped, items }),
-      (): BrainEvent => stripped,
+      (error: unknown): BrainEvent => {
+        console.warn(
+          "[detail-jumps] issuing failed; the card goes without jumps:",
+          errorName(error),
+        );
+        return stripped;
+      },
     )
     .then(toWindow)
     .catch((error: unknown) => {
-      console.warn("[detail] the card could not reach the window:", error);
+      console.warn("[detail-jumps] the card could not reach the window:", errorName(error));
     });
   return stripped;
 }

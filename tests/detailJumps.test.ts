@@ -5,7 +5,7 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { AstraBridgeWsClient } from "../ide-bridge/vscode/src/bridgeClient.ts";
 import { guarded } from "../src/core/agentTools.ts";
 import { IdeBridgeServer } from "../src/core/ideBridge.ts";
@@ -154,6 +154,26 @@ function idOf(shown: readonly DetailItem[]): string {
   return id;
 }
 
+/** `console.warn`, silenced and watched for the rest of this test. */
+function watchWarn(): MockInstance<typeof console.warn> {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  cleanups.push(() => warn.mockRestore());
+  return warn;
+}
+
+/** Warned once: the fixed line and the error's name, with no path in either (not `path`). */
+function expectWarnedOnce(
+  warn: MockInstance<typeof console.warn>,
+  line: string,
+  path: string,
+): void {
+  expect(warn.mock.calls).toEqual([[line, "Error"]]);
+  expect(JSON.stringify(warn.mock.calls)).not.toContain(path);
+  for (const arg of warn.mock.calls.flat()) {
+    expect(String(arg)).not.toMatch(/(?:^|[\s"'(])(?:\/|[A-Za-z]:[\\/])/);
+  }
+}
+
 type DetailEvent = Extract<BrainEvent, { type: "detail" }>;
 const isDetail = (event: BrainEvent): event is DetailEvent => event.type === "detail";
 
@@ -278,13 +298,6 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
     expect(await jumps.open(id)).toEqual({ ok: false, reason: COULD_NOT_OPEN });
     openLocation.mockRejectedValueOnce("not an Error at all");
     expect(await jumps.open(id)).toEqual({ ok: false, reason: "not an Error at all" });
-
-    // Can-open never passes a throw's words on: it just says no.
-    vi.spyOn(bridge, "openSessionFor").mockImplementationOnce(() => {
-      throw new Error(`Refused ${file}.`);
-    });
-    expect(jumps.canOpen([id])).toEqual({ [id]: null });
-    expect(jumps.canOpen([id])).toEqual({ [id]: VSCODE });
   });
 
   it("an approved build root opens, a path outside every root does not", async () => {
@@ -413,13 +426,83 @@ describe("desktop main keeps the paths and opens by id (8B-3b)", () => {
     expect(toWindow).toEqual([
       { ...stripped, items: [{ ...item(undefined), jumpId: expect.any(String) }] },
     ]);
+  });
 
-    // Issuing failed: the card still shows, with no jump.
-    toWindow.length = 0;
-    vi.spyOn(jumps, "issue").mockRejectedValueOnce(new Error("issuing failed"));
-    expect(relayBrainEvent(detail, jumps, send)).toEqual(stripped);
+  it("a failed issue is logged by name only, and the card goes without jumps", async () => {
+    const abs = "/abs/proj/src/a.cpp";
+    // Reading the approved roots throws inside issue, which then rejects.
+    const jumps = new DetailJumps({
+      bridge: () => null,
+      approvedRoots: () => {
+        throw new Error(`no approved roots for ${abs}`);
+      },
+    });
+    const warn = watchWarn();
+    const toWindow: BrainEvent[] = [];
+    const detail: BrainEvent = {
+      type: "detail",
+      reply: "r1",
+      items: [item(abs, { root: "/abs/proj" })],
+      more: 0,
+    };
+    const stripped = { ...detail, items: [item(undefined)] };
+
+    expect(relayBrainEvent(detail, jumps, (shown) => toWindow.push(shown))).toEqual(stripped);
     await vi.waitFor(() => expect(toWindow).toHaveLength(1));
     expect(toWindow).toEqual([stripped]);
+    expectWarnedOnce(warn, "[detail-jumps] issuing failed; the card goes without jumps:", abs);
+  });
+
+  it("a window send that throws is logged by name only", async () => {
+    const abs = "/abs/proj/src/a.cpp";
+    const jumps = new DetailJumps({ bridge: () => null, approvedRoots: () => [] });
+    const warn = watchWarn();
+    const detail: BrainEvent = { type: "detail", reply: "r1", items: [item(abs)], more: 0 };
+
+    relayBrainEvent(detail, jumps, () => {
+      throw new Error(`could not send ${abs}`);
+    });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+    expectWarnedOnce(warn, "[detail-jumps] the card could not reach the window:", abs);
+  });
+
+  it("a file check that throws is logged by name only, and gives no jump", async () => {
+    const dir = await tempDir();
+    const own = join(dir, "her-workspace");
+    const file = join(own, "src", "a.cpp");
+    await writeSource(file);
+    const bridge = await startBridge(dir, own);
+    await connectIde(bridge, dir, [own]);
+    const jumps = new DetailJumps({ bridge: () => bridge, approvedRoots: () => [] });
+    const warn = watchWarn();
+    vi.spyOn(bridge, "checkOpenFile").mockRejectedValueOnce(new Error(`broken at ${file}`));
+
+    const broken = idOf(await jumps.issue([item(file)]));
+    expect(jumps.canOpen([broken])).toEqual({ [broken]: null });
+    // Only that check was broken: the next item is checked as usual.
+    const fine = idOf(await jumps.issue([item(file)]));
+    expect(jumps.canOpen([fine])).toEqual({ [fine]: VSCODE });
+    expectWarnedOnce(warn, "[detail-jumps] a card item's file check threw; it gets no jump:", dir);
+  });
+
+  it("a session check that throws is logged by name only, and can-open says no", async () => {
+    const dir = await tempDir();
+    const own = join(dir, "her-workspace");
+    const file = join(own, "src", "a.cpp");
+    await writeSource(file);
+    const bridge = await startBridge(dir, own);
+    await connectIde(bridge, dir, [own]);
+    const jumps = new DetailJumps({ bridge: () => bridge, approvedRoots: () => [] });
+    const id = idOf(await jumps.issue([item(file)]));
+    const warn = watchWarn();
+    vi.spyOn(bridge, "openSessionFor").mockImplementationOnce(() => {
+      throw new Error(`Refused ${file}.`);
+    });
+
+    // Can-open never passes a throw's words on: it just says no.
+    expect(jumps.canOpen([id])).toEqual({ [id]: null });
+    expect(jumps.canOpen([id])).toEqual({ [id]: VSCODE });
+    expectWarnedOnce(warn, "[detail-jumps] can-open's session check threw:", dir);
   });
 
   it("the turn trace, her voice and the window never get the paths", async () => {
