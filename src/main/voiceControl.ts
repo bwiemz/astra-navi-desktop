@@ -2521,7 +2521,25 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
 
-    sendVoice({ type: "heard", text: said });
+    // Whether she may answer his words here herself (opt-in `voice.talkerReasoner`). Then the
+    // window is told of them only once she knows: as answered here when she answers them, so it
+    // waits for no reply from the brain, and as plain words when they go to the brain after all.
+    // Told before, it keeps them waiting for a reply that never comes, and captions the next
+    // reply, typed or spoken, with them.
+    const talkerAtStart = ensureTalkerReasoner();
+    const autoIntent =
+      talkerAtStart.orchestrator &&
+      talkerAtStart.eligibility.allowed &&
+      !isDryRun &&
+      !isHandsOff &&
+      !isLocked &&
+      !pendingApproval &&
+      // Words begun over a read-out may be her own read-out heard back: they only stop, quiet or
+      // read here, and anything else goes to the brain flagged (next's read-out echo rule).
+      !overReadOut
+        ? detectDelegatableSpokenIntent(said)
+        : null;
+    if (!autoIntent) sendVoice({ type: "heard", text: said });
     // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
     if (activePrefetcher && !isHandsOff && !isLocked) {
       const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
@@ -2562,12 +2580,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
-      // Words begun over a read-out may be her own read-out heard back: they only stop, quiet or
-      // read here, and anything else goes to the brain flagged (next's read-out echo rule).
-      const autoIntent =
-        !isDryRun && !isHandsOff && !isLocked && !pendingApproval && !overReadOut
-          ? detectDelegatableSpokenIntent(said)
-          : null;
       const started = talkerState.orchestrator.beginTurn({
         turnId,
         ...(autoIntent ? { backchannelText: autoIntent.backchannelText } : {}),
@@ -2611,7 +2623,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           }
           scrubAudioBuffer(capturedPcm);
           // Next's route contract (8B-1): dealt with here, so the hold is released as answered.
-          if (hereRelease !== null) release(hereRelease);
+          deps.hearing?.setRoute("fast");
+          answeredWithoutBrain(said, hereRelease);
           return "answered-here";
         }
         const formattedReply = formatVerifiedDelegatedReply(autoIntent, outcome);
@@ -2638,6 +2651,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           if (canSpeakDelegated && speaker) {
             speakThisReply = true;
             trackTts = true;
+            deps.hearing?.arm();
             speaker.say(replyText);
           }
           if (activeTalkerTurnId === turnId) {
@@ -2645,11 +2659,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
             activeTalkerTurnId = null;
           }
           scrubAudioBuffer(capturedPcm);
-          if (hereRelease !== null) release(hereRelease);
+          deps.hearing?.setRoute("fast");
+          answeredWithoutBrain(said, hereRelease);
           return "answered-here";
         }
       }
     }
+    // She did not answer them here (her tool failed, or the auto-answer went off meanwhile):
+    // they go to the brain, which will reply.
+    if (autoIntent) sendVoice({ type: "heard", text: said });
 
     // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
     // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
