@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -13,11 +14,15 @@ import {
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   ESTIMATED_UNIFIED_CUDA_SAVED_MB,
+  extractExtendedManagedLlamaConfig,
   LOOPBACK_LLAMA_HOST,
   ManagedLlamaServerBackend,
   parseLlamaServerHelpOutput,
+  resolveManagedLlamaAutoConfig,
   StreamingThinkStripper,
   stripThinkingBlocks,
+  type ManagedLlamaSessionPromptOptions,
+  type ManagedLlamaStepTelemetry,
 } from "../src/core/llamaServerBackend.ts";
 import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 
@@ -388,5 +393,358 @@ describe("ManagedLlamaServerBackend (R-7 Unified Loopback llama-server)", () => 
     });
     expect(builtLegacy.args).toContain("--reasoning-budget");
     expect(builtLegacy.args).not.toContain("--reasoning-budget-message");
+  });
+
+  it("auto-promotes llama-server when localEngine is auto or llama-server even with default managedEnabled=false", () => {
+    // Regression guard: Zod default `managedLlamaServer.enabled: false` MUST NOT defeat explicit
+    // `localEngine: "auto"` or `"llama-server"` when both binary and GGUF exist on disk.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "auto",
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: (p) => p === "/models/Qwen3.5-9B-Q4_K_M.gguf",
+      }).useManagedLlama,
+    ).toBe(true);
+
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "llama-server",
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: (p) => p === "/models/Qwen3.5-9B-Q4_K_M.gguf",
+      }).useManagedLlama,
+    ).toBe(true);
+
+    // Explicit `node-llama-cpp` pin ALWAYS overrides even if `managedEnabled: true`.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: "node-llama-cpp",
+        managedEnabled: true,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+
+    // Legacy config with `localEngine: undefined` and explicit `managedEnabled: false` stays on node-llama-cpp.
+    expect(
+      resolveManagedLlamaAutoConfig({
+        localEngine: undefined,
+        managedEnabled: false,
+        discoveredBinaryPath: "/usr/local/bin/llama-server",
+        activeBrainModelPath: "/models/Qwen3.5-9B-Q4_K_M.gguf",
+        fileExists: () => true,
+      }).useManagedLlama,
+    ).toBe(false);
+
+    const ext = extractExtendedManagedLlamaConfig(
+      {
+        speculativeMode: "eagle3",
+        draftModelPath: "/models/draft.gguf",
+        preferTurboQuant: true,
+        preferExpectedAttention: true,
+        asymmetricKv: true,
+        kvCacheKeyPrecision: "q8_0",
+        kvCacheValuePrecision: "q4_0",
+      },
+      { enabled: true, enableHiddenStateProbe: true },
+    );
+    expect(ext).toEqual({
+      speculativeMode: "eagle3",
+      draftModelPath: "/models/draft.gguf",
+      preferTurboQuant: true,
+      preferExpectedAttention: true,
+      asymmetricKv: true,
+      kvCacheKeyPrecision: "q8_0",
+      kvCacheValuePrecision: "q4_0",
+      enableHiddenStateProbe: true,
+    });
+  });
+
+  it("verifies active SDFT LoRA SHA-256, passes --lora on spawn, fails closed on tampered adapter, and scopes loopback probe fetch", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, "llama-server");
+    const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
+    const loraFile = join(dir, "sdft-epoch-1.gguf");
+    await writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(fakeModel, "GGUF-base", "utf8");
+    await writeFile(loraFile, "GGUF-sdft-lora-v1", "utf8");
+    const goodSha = createHash("sha256").update("GGUF-sdft-lora-v1").digest("hex");
+
+    // Reject flag-injection path in arg builder
+    expect(() =>
+      buildManagedLlamaServerArgs({
+        config: { enabled: true, modelPath: fakeModel, loraPath: "--evil-flag" },
+        port: 18099,
+        apiKey: "tok",
+      }),
+    ).toThrow(/invalid adapter path/i);
+
+    let activeLoraSpec: { adapterPath: string; adapterSha256: string } | null = {
+      adapterPath: loraFile,
+      adapterSha256: goodSha,
+    };
+    const spawnCalls: string[][] = [];
+    let seenAuthHeader = "";
+    const httpSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/v1/probe/hidden-state") {
+        seenAuthHeader = String(req.headers["authorization"] ?? "");
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "Hello from LoRA!" } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const srv = { port: (httpSrv.address() as AddressInfo).port };
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({
+        enabled: true,
+        binaryPath: fakeBin,
+        modelPath: fakeModel,
+        modelId: "qwen3.5-9b",
+      }),
+      resolveActiveLora: () => activeLoraSpec,
+      probeCapabilities: async (bin) =>
+        parseLlamaServerHelpOutput("  --lora FILE\n  --jinja\n  -fa\n  -ctk\n  -ctv\n", bin, 1),
+      allocatePort: async () => srv.port,
+      spawnImpl: (_cmd, args) => {
+        spawnCalls.push([...args]);
+        return new FakeChildProcess() as unknown as ChildProcess;
+      },
+    });
+    cleanups.push(() => backend.dispose());
+
+    // 1. Valid SHA-256 -> --lora passed cleanly
+    const r1 = await backend.complete({
+      taskId: "default",
+      dataClassification: "local-only",
+      modelId: "qwen3.5-9b",
+      messages: [{ role: "user", content: "Hi" }],
+    });
+    expect(r1.text).toContain("Hello from LoRA!");
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]).toContain("--lora");
+    expect(spawnCalls[0]?.[spawnCalls[0].indexOf("--lora") + 1]).toBe(loraFile);
+    expect(backend.getActiveLoraPath()).toBe(loraFile);
+    expect(backend.status().activeLoraPath).toBe(loraFile);
+
+    // Loopback probe fetch injects private bearer token strictly for /v1/probe/hidden-state
+    const probeCfg = backend.createLoopbackProbeClientConfig();
+    if (!probeCfg) throw new Error("Expected loopback probe client config");
+    expect(probeCfg.baseUrl).toBe(`http://127.0.0.1:${srv.port}`);
+    const probeResp = await probeCfg.fetchImpl(`${probeCfg.baseUrl}/v1/probe/hidden-state`);
+    expect(probeResp.status).toBe(404);
+    expect(seenAuthHeader).toMatch(/^Bearer [0-9a-f]{64}$/);
+    await expect(probeCfg.fetchImpl(`${probeCfg.baseUrl}/v1/chat/completions`)).rejects.toThrow(
+      /outside loopback hidden-state endpoint/i,
+    );
+
+    // 2. Tampered SHA-256 -> fails closed to base weights without crashing chat!
+    activeLoraSpec = { adapterPath: loraFile, adapterSha256: "0".repeat(64) };
+    await backend.complete({
+      taskId: "default",
+      dataClassification: "local-only",
+      modelId: "qwen3.5-9b",
+      messages: [{ role: "user", content: "Second turn" }],
+    });
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1]).not.toContain("--lora");
+    expect(backend.getActiveLoraPath()).toBeNull();
+    expect(backend.status().lastError).toMatch(/SHA-256 mismatch/i);
+  });
+
+  it("switches to non-streaming JSON when logprobs + tools are active and falls back gracefully on HTTP 400 logprobs rejection", async () => {
+    const dir = await makeTempDir();
+    const fakeBin = join(dir, "llama-server");
+    const fakeModel = join(dir, "Qwen3.5-9B-Q4_K_M.gguf");
+    await writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(fakeModel, "GGUF-base", "utf8");
+
+    const seenRequests: Array<{
+      accept: string;
+      body: Record<string, unknown>;
+    }> = [];
+    let rejectAllLogprobs = false;
+
+    const httpSrv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      let rawBody = "";
+      req.on("data", (chunk) => {
+        rawBody += String(chunk);
+      });
+      req.on("end", () => {
+        const body = JSON.parse(rawBody || "{}") as Record<string, unknown>;
+        seenRequests.push({
+          accept: String(req.headers["accept"] ?? ""),
+          body,
+        });
+
+        const hasTools = Array.isArray(body["tools"]) && body["tools"].length > 0;
+        const wantsLogprobs = body["logprobs"] === true;
+        const wantsStream = body["stream"] === true;
+
+        // Reproduce real CUDA llama-server HTTP 400 when stream + logprobs + tools are combined
+        if (wantsStream && wantsLogprobs && hasTools) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: "logprobs is not supported with tools + stream",
+                type: "invalid_request_error",
+              },
+            }),
+          );
+          return;
+        }
+        // Reproduce a stricter server rejecting logprobs even without streaming
+        if (rejectAllLogprobs && wantsLogprobs) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: "logprobs is not supported with tools",
+                type: "invalid_request_error",
+              },
+            }),
+          );
+          return;
+        }
+
+        if (!wantsStream) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: { role: "assistant", content: "JSON verified answer." },
+                  logprobs: {
+                    content: [
+                      {
+                        token: "JSON",
+                        logprob: -0.05,
+                        top_logprobs: [
+                          { token: "JSON", logprob: -0.05 },
+                          { token: "Text", logprob: -3.1 },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Streamed reply." } }] })}\n\ndata: [DONE]\n\n`,
+        );
+      });
+    });
+    await new Promise<void>((resolve) => httpSrv.listen(0, LOOPBACK_LLAMA_HOST, () => resolve()));
+    const port = (httpSrv.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => httpSrv.close(() => resolve())));
+
+    const backend = new ManagedLlamaServerBackend({
+      config: () => ({
+        enabled: true,
+        binaryPath: fakeBin,
+        modelPath: fakeModel,
+        modelId: "qwen3.5-9b",
+      }),
+      probeCapabilities: async (bin) => parseLlamaServerHelpOutput("  --jinja\n  -fa\n", bin, 1),
+      allocatePort: async () => port,
+      spawnImpl: () => new FakeChildProcess() as unknown as ChildProcess,
+    });
+    cleanups.push(() => backend.dispose());
+
+    const session = backend.createSession({
+      taskId: "default",
+      modelId: "qwen3.5-9b",
+      systemPrompt: "You are helpful.",
+    });
+    const dummyFunctions = {
+      ping_tool: {
+        description: "Ping",
+        params: { type: "object", properties: {} },
+        handler: async () => "pong",
+      },
+    };
+    const promptWithOpts = (
+      text: string,
+      opts: ManagedLlamaSessionPromptOptions,
+    ): Promise<string> =>
+      session.prompt(text, opts as Parameters<typeof session.prompt>[1]);
+
+    // 1. logprobs: true + tools -> switches to non-streaming JSON (no return_progress), captures logprobs cleanly!
+    const telemetries1: ManagedLlamaStepTelemetry[] = [];
+    const reply1 = await promptWithOpts("Check status", {
+      functions: dummyFunctions,
+      logprobs: true,
+      topLogprobs: 5,
+      onStepTelemetry: (t) => telemetries1.push(t),
+    });
+    expect(reply1).toBe("JSON verified answer.");
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.accept).toBe("application/json");
+    expect(seenRequests[0]?.body["stream"]).toBe(false);
+    expect(seenRequests[0]?.body["return_progress"]).toBeUndefined();
+    expect(seenRequests[0]?.body["logprobs"]).toBe(true);
+    expect(seenRequests[0]?.body["top_logprobs"]).toBe(5);
+    expect(telemetries1[0]?.logprobs).toHaveLength(1);
+
+    // 2. HTTP 400 fallback when a server rejects logprobs + tools even non-streaming -> drops logprobs & retries SSE!
+    rejectAllLogprobs = true;
+    seenRequests.length = 0;
+    const reply2 = await promptWithOpts("Fallback test", {
+      functions: dummyFunctions,
+      logprobs: true,
+      topLogprobs: 5,
+    });
+    expect(reply2).toBe("Streamed reply.");
+    expect(seenRequests).toHaveLength(2);
+    expect(seenRequests[0]?.body["stream"]).toBe(false);
+    expect(seenRequests[0]?.body["logprobs"]).toBe(true);
+    expect(seenRequests[1]?.accept).toBe("text/event-stream");
+    expect(seenRequests[1]?.body["stream"]).toBe(true);
+    expect(seenRequests[1]?.body["return_progress"]).toBe(true);
+    expect(seenRequests[1]?.body["logprobs"]).toBeUndefined();
+    expect(seenRequests[1]?.body["top_logprobs"]).toBeUndefined();
+
+    // 3. Default turn without logprobs + tools -> stays SSE streaming with return_progress: true!
+    rejectAllLogprobs = false;
+    seenRequests.length = 0;
+    const reply3 = await promptWithOpts("Default stream test", {
+      functions: dummyFunctions,
+    });
+    expect(reply3).toBe("Streamed reply.");
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]?.accept).toBe("text/event-stream");
+    expect(seenRequests[0]?.body["stream"]).toBe(true);
+    expect(seenRequests[0]?.body["return_progress"]).toBe(true);
+    expect(seenRequests[0]?.body["logprobs"]).toBeUndefined();
   });
 });

@@ -15,10 +15,13 @@ import type {
   ModelFraming,
   PastExchange,
   PerchTelemetry,
+  PeripheralCueSignal,
   PickedMotionClip,
   PluginSandboxPlatformSummary,
   Presence,
+  SharedAttentionGazeSignal,
   SnapshotCapturedEvent,
+  StageEmbodimentConfig,
   StagePresenceEnums,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -243,6 +246,19 @@ const bridge: AichanBridge = {
     ipcRenderer.on(
       "stage:grants-changed",
       (_event, payload: { activeCount: number; reason?: string }) => listener(payload),
+    );
+  },
+  onPeripheralCue: (listener) => {
+    ipcRenderer.on("stage:peripheral-cue", (_event, cue: PeripheralCueSignal) => listener(cue));
+  },
+  onSharedAttentionGaze: (listener) => {
+    ipcRenderer.on("stage:shared-attention-gaze", (_event, signal: SharedAttentionGazeSignal) =>
+      listener(signal),
+    );
+  },
+  onStageEmbodimentConfig: (listener) => {
+    ipcRenderer.on("stage:embodiment-config", (_event, cfg: StageEmbodimentConfig) =>
+      listener(cfg),
     );
   },
 };

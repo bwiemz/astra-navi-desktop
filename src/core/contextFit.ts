@@ -8,6 +8,11 @@ import type {
   LlamaChatSessionContextShiftOptions,
   Tokenizer,
 } from "node-llama-cpp";
+import {
+  DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+  foldChatHistorySubTrajectories,
+  foldWireSubTrajectories,
+} from "./contextFolding.ts";
 
 /**
  * Making a local conversation fit the model's context window when it has grown past it.
@@ -251,6 +256,17 @@ export interface WireContextFitResult<T extends WireContextMessage = WireContext
   trimmed: boolean;
   droppedTurns: number;
   estimatedTokens: number;
+  /** True when Stage 0 pre-rot Context Folding compressed completed sub-trajectories. */
+  folded?: boolean;
+  foldedBranches?: number;
+  foldTokensSaved?: number;
+}
+
+export interface WireContextFitOptions {
+  /** Pre-rot active context ceiling in tokens (default `DEFAULT_PRE_ROT_CONTEXT_TOKENS = 32_768`). */
+  preRotCeilingTokens?: number;
+  /** Enable Stage 0 structured sub-trajectory Context Folding before destructive trimming. */
+  enableContextFolding?: boolean;
 }
 
 /** True when an HTTP wire backend error reports a context-window overflow (e.g. `exceed_context_size_error`). */
@@ -297,7 +313,9 @@ function wireContentChars(content: WireContextMessage["content"]): number {
 
 /**
  * Conservative token estimate for wire messages plus offered tool JSON schemas
- * (code/JSON averages ~3 chars/token).
+ * (calibrated against Qwen/Gemma BPE ~3.74 chars/token on system + 42 hardened tool schemas,
+ * keeping a conservative 3.5 chars/token divisor so 16K full-tool follow-through retries do
+ * not spuriously drop Turn 0 while still triggering fit/folding before real overflows).
  */
 export function estimateWireTokens(
   messages: readonly WireContextMessage[],
@@ -316,7 +334,7 @@ export function estimateWireTokens(
   if (tools.length > 0) {
     chars += JSON.stringify(tools).length;
   }
-  return Math.ceil(chars / 3);
+  return Math.ceil(chars / 3.5);
 }
 
 /**
@@ -335,22 +353,59 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   messages: readonly T[],
   tools: readonly unknown[],
   maxInputTokens: number,
+  options?: WireContextFitOptions,
 ): WireContextFitResult<T> {
   const budget = Math.max(1_024, Math.floor(maxInputTokens));
+  const preRotCeiling = options?.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS;
   const initialTokens = estimateWireTokens(messages, tools);
-  if (initialTokens <= budget) {
+
+  // Stage 0 (FoldAgent 32K Pre-Rot Context Folding): compress completed multi-step tool
+  // sub-trajectories into structured `<folded_branch>` digests before destructive truncation
+  // whenever active context exceeds the 32K pre-rot ceiling OR folding is explicitly enabled.
+  const shouldAttemptFold =
+    options?.enableContextFolding === true || initialTokens > preRotCeiling;
+  let workingMessages: readonly T[] = messages;
+  let folded = false;
+  let foldedBranches = 0;
+  let foldTokensSaved = 0;
+
+  if (shouldAttemptFold) {
+    const foldRes = foldWireSubTrajectories(messages, {
+      preRotCeilingTokens: preRotCeiling,
+      maxInputTokens: budget,
+      tools,
+      forceFold: initialTokens > budget,
+    });
+    if (foldRes.folded) {
+      workingMessages = foldRes.messages;
+      folded = true;
+      foldedBranches = foldRes.branchesFolded;
+      foldTokensSaved = foldRes.tokensSaved;
+    }
+  }
+
+  const afterFoldTokens = folded ? estimateWireTokens(workingMessages, tools) : initialTokens;
+  if (afterFoldTokens <= budget) {
     return {
-      messages: [...messages],
-      trimmed: false,
+      messages: [...workingMessages],
+      trimmed: folded,
       droppedTurns: 0,
-      estimatedTokens: initialTokens,
+      estimatedTokens: afterFoldTokens,
+      ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
     };
   }
 
-  const wire: T[] = messages.map((msg) => structuredClone(msg));
+  const wire: T[] = workingMessages.map((msg) => structuredClone(msg));
   const fits = (): boolean => estimateWireTokens(wire, tools) <= budget;
-  let trimmed = false;
+  let trimmed = folded;
   let droppedTurns = 0;
+  const finishFit = (): WireContextFitResult<T> => ({
+    messages: wire,
+    trimmed,
+    droppedTurns,
+    estimatedTokens: estimateWireTokens(wire, tools),
+    ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
+  });
 
   const first = wire[0]?.role === "system" ? 1 : 0;
   const lastUserIdx = (): number => {
@@ -392,21 +447,25 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
   if (fits()) {
-    return {
-      messages: wire,
-      trimmed,
-      droppedTurns,
-      estimatedTokens: estimateWireTokens(wire, tools),
-    };
+    return finishFit();
   }
 
-  // 2. Drop oldest complete non-system turn groups (never dropping the active turn).
+  // 2. Drop oldest complete non-system turn groups (never dropping the active turn, and never
+  // dropping a sole short earlier turn when doing so yields negligible savings over the
+  // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor).
+  const COMPACTION_NOTICE_FLOOR_TOKENS = 92;
   while (!fits()) {
     const curLastUser = lastUserIdx();
     if (curLastUser <= first) break;
     let groupEnd = first + 1;
     while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") {
       groupEnd += 1;
+    }
+    if (droppedTurns === 0 && groupEnd === curLastUser) {
+      const soleEarlierTokens = estimateWireTokens(wire.slice(first, groupEnd));
+      if (soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) {
+        break;
+      }
     }
     wire.splice(first, groupEnd - first);
     droppedTurns += 1;
@@ -419,12 +478,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     } as T);
   }
   if (fits()) {
-    return {
-      messages: wire,
-      trimmed,
-      droppedTurns,
-      estimatedTokens: estimateWireTokens(wire, tools),
-    };
+    return finishFit();
   }
 
   // 3. Current turn's earlier tool results, reasoning, and long arguments (keep newest tool whole).
@@ -468,12 +522,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     }
   }
   if (fits()) {
-    return {
-      messages: wire,
-      trimmed,
-      droppedTurns,
-      estimatedTokens: estimateWireTokens(wire, tools),
-    };
+    return finishFit();
   }
 
   // 4. Binary-search trim of the newest tool result.
@@ -487,12 +536,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
       trimmed = true;
     }
     if (fits()) {
-      return {
-        messages: wire,
-        trimmed,
-        droppedTurns,
-        estimatedTokens: estimateWireTokens(wire, tools),
-      };
+      return finishFit();
     }
   }
 
@@ -511,6 +555,42 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     trimmed,
     droppedTurns,
     estimatedTokens: estimateWireTokens(wire, tools),
+    ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
+  };
+}
+
+/**
+ * Runs FoldAgent 32K pre-rot sub-trajectory compression on `ChatHistoryItem[]` prior to
+ * `fitChatHistory` so long local conversations retain structured findings instead of dropping turns.
+ */
+export function fitChatHistoryWithFolding(
+  request: ContextFitRequest,
+  offered: OfferedTools = {},
+  options: { preRotCeilingTokens?: number; forceFold?: boolean } = {},
+): {
+  chatHistory: ChatHistoryItem[];
+  folded: boolean;
+  branchesFolded: number;
+  tokensSaved: number;
+  tainted: boolean;
+} {
+  const folded = foldChatHistorySubTrajectories(request.chatHistory, {
+    preRotCeilingTokens: options.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
+    forceFold: options.forceFold,
+  });
+  const fitted = fitChatHistory(
+    {
+      ...request,
+      chatHistory: folded.chatHistory,
+    },
+    offered,
+  );
+  return {
+    chatHistory: fitted,
+    folded: folded.folded,
+    branchesFolded: folded.branchesFolded,
+    tokensSaved: folded.tokensSaved,
+    tainted: folded.tainted,
   };
 }
 

@@ -294,6 +294,12 @@ export interface SentenceSplitterOptions {
   minFirstClauseWords?: number;
   /** Preferred upper spoken-word window for conjunction flush (default 6). */
   maxFirstClauseWords?: number;
+  /**
+   * Aggressive first-clause fallback word cap when streaming an unpunctuated first sentence
+   * with no comma/conjunction (default 9; set 0 to disable). Slashes voice TTFB without waiting
+   * for a full multi-clause reply.
+   */
+  maxFirstClauseFallbackWords?: number;
   /** Minimum CJK characters before flushing Clause 0 at `、，；：` (default 4). */
   minFirstClauseCjkChars?: number;
   /** Keep `[pause ...]`, `[sigh]`, `[whisper]`, `[emphasis]`, `[quiet]` tags for `Speaker` prosody parsing. */
@@ -310,6 +316,7 @@ export class SentenceSplitter {
   private readonly firstClauseFlush: boolean;
   private readonly minFirstClauseWords: number;
   private readonly maxFirstClauseWords: number;
+  private readonly maxFirstClauseFallbackWords: number;
   private readonly minFirstClauseCjkChars: number;
   private readonly preserveProsodyTags: boolean;
   private pending = "";
@@ -323,6 +330,11 @@ export class SentenceSplitter {
       this.minFirstClauseWords,
       Math.trunc(options.maxFirstClauseWords ?? 6),
     );
+    const rawFallback = options.maxFirstClauseFallbackWords;
+    this.maxFirstClauseFallbackWords =
+      rawFallback === 0
+        ? 0
+        : Math.max(this.maxFirstClauseWords + 1, Math.trunc(rawFallback ?? 9));
     this.minFirstClauseCjkChars = Math.max(2, Math.trunc(options.minFirstClauseCjkChars ?? 4));
     this.preserveProsodyTags = options.preserveProsodyTags === true;
   }
@@ -404,6 +416,7 @@ export class SentenceSplitter {
     let cjkCount = 0;
     let inWord = false;
     let wordStart = -1;
+    let sawClausePunctuation = false;
     let i = 0;
 
     while (i < maxIdx) {
@@ -432,6 +445,9 @@ export class SentenceSplitter {
       if (CJK_CHAR_RE.test(char)) {
         cjkCount += 1;
         inWord = false;
+        if (cjkCount >= Math.max(16, this.minFirstClauseCjkChars * 3) && hasNext) {
+          return i + 1;
+        }
       } else if (WORD_CHAR_RE.test(char)) {
         if (!inWord) {
           inWord = true;
@@ -439,8 +455,12 @@ export class SentenceSplitter {
           wordCount += 1;
         }
       } else {
+        if (char === "," || char === ";" || char === ":" || char === "—" || char === "–") {
+          sawClausePunctuation = true;
+        }
         if (inWord) {
-          // A word just finished at `i`: check if it is a clause conjunction after 4-6 words.
+          // A word just finished at `i`: check if it is a clause conjunction after 4-6 words,
+          // or if an unpunctuated first clause hit the aggressive word cap while still streaming.
           if (/\s/.test(char)) {
             const word = this.pending.slice(wordStart, i).toLowerCase();
             const wordsBefore = wordCount - 1;
@@ -451,6 +471,13 @@ export class SentenceSplitter {
               CLAUSE_CONJUNCTIONS.has(word)
             ) {
               return wordStart;
+            }
+            if (
+              !sawClausePunctuation &&
+              this.maxFirstClauseFallbackWords > 0 &&
+              wordCount >= this.maxFirstClauseFallbackWords
+            ) {
+              return i + 1;
             }
           }
           inWord = false;

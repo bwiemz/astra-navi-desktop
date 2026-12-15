@@ -19,6 +19,8 @@ import type { Config } from "../../core/config.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { Reach } from "../../core/reach.ts";
+import type { SharedAttentionGazeSignal, SharedAttentionGazeTargetKind } from "../../shared/ipc.ts";
+import type { SharedAttentionState } from "../../shared/sharedAttention.ts";
 import {
   AsyncLongBuildTracker,
   type AsyncLongBuildTrackerOptions,
@@ -57,6 +59,14 @@ export interface AmbientContinuityController {
   getScheduler(): AmbientPresenceScheduler | null;
   /** Returns the bounded `AsyncLongBuildTracker` wired to `MissionInboxStore` & `Station`. */
   getLongBuildTracker(): AsyncLongBuildTracker;
+  /** Waits for all queued `MissionInboxStore` build-progress writes to settle in order. */
+  flushBuildInboxSync(): Promise<void>;
+  /**
+   * Reconciles persisted `build:*` tasks after daemon restart: settles orphaned `"running"`
+   * builds cleanly to `"stopped"` without fake completions, and seeds already-completed IDs so
+   * reconnects never emit duplicate verified completions. Performs zero disk writes when clean.
+   */
+  reconcilePersistedBuildTasks(): Promise<number>;
   /**
    * Daemon startup hook: starts `BluezAncsManager.start()` (with graceful non-Linux/no-BlueZ
    * fallback) and `AmbientPresenceScheduler` when opted in (`ambientPresence.enabled` or
@@ -166,6 +176,23 @@ export function createAmbientContinuityController(
   let ancsConnected: boolean | undefined = undefined;
   let lastDispatchedKey = "";
 
+  let inboxSyncChain: Promise<void> = Promise.resolve();
+  const verifiedCompletedBuildIds = new Set<string>();
+  const recordVerifiedBuildId = (buildId: string): void => {
+    verifiedCompletedBuildIds.add(buildId);
+    if (verifiedCompletedBuildIds.size > 256) {
+      const oldest = verifiedCompletedBuildIds.values().next().value;
+      if (oldest) verifiedCompletedBuildIds.delete(oldest);
+    }
+  };
+
+  const enqueueInboxSync = (fn: () => Promise<void>): void => {
+    inboxSyncChain = inboxSyncChain
+      .catch(() => undefined)
+      .then(fn)
+      .catch(() => undefined);
+  };
+
   const longBuildTracker = new AsyncLongBuildTracker({
     ...deps.longBuildOptions,
     ideBridge: {
@@ -180,23 +207,66 @@ export function createAmbientContinuityController(
     onCompanionProgress: (update) => {
       deps.onBuildCompanionUpdate?.(update);
       const inbox = deps.getMissionInbox();
-      if (inbox) {
-        void inbox
-          .upsertTask({
+      if (!inbox) return;
+      enqueueInboxSync(async () => {
+        // Deduplicate: MissionInboxStore.emit() already notifies subscribed Station SSE clients
+        // directly; do NOT call reach.updateMissionInbox() redundantly (would double-broadcast!).
+        const isNewVerifiedCompletion =
+          update.status === "succeeded" && !verifiedCompletedBuildIds.has(update.buildId);
+        if (update.status === "succeeded") {
+          recordVerifiedBuildId(update.buildId);
+        }
+        if (isNewVerifiedCompletion) {
+          await inbox.recordVerifiedOutcome({
+            id: `build-verified:${update.buildId}`,
             taskId: update.inboxTask.taskId,
-            title: update.inboxTask.title,
-            summary: update.inboxTask.summary,
-            status: update.inboxTask.status,
-            progress: update.inboxTask.progress,
-            source: "mission",
-          })
-          .then(() => {
-            deps.getReach()?.updateMissionInbox(inbox.snapshot());
-          })
-          .catch(() => undefined);
-      }
+            label: update.cardTitle,
+            detail: update.cardSummary,
+          });
+        }
+        await inbox.upsertTask({
+          taskId: update.inboxTask.taskId,
+          title: update.inboxTask.title,
+          summary: update.inboxTask.summary,
+          status: update.inboxTask.status,
+          progress: update.inboxTask.progress,
+          source: "mission",
+        });
+      });
     },
   });
+
+  const flushBuildInboxSync = async (): Promise<void> => {
+    await inboxSyncChain.catch(() => undefined);
+  };
+
+  const reconcilePersistedBuildTasks = async (): Promise<number> => {
+    const inbox = deps.getMissionInbox();
+    if (!inbox) return 0;
+    const snap = inbox.snapshot();
+    let settledCount = 0;
+    for (const item of snap.items) {
+      if (!item.taskId.startsWith("build:")) continue;
+      const buildId = item.taskId.slice("build:".length);
+      if (item.status === "completed") {
+        recordVerifiedBuildId(buildId);
+        continue;
+      }
+      if (item.status === "running" && !longBuildTracker.getBuild(buildId)) {
+        await inbox.upsertTask({
+          taskId: item.taskId,
+          title: item.title,
+          summary: `${item.summary || item.title} (interrupted by daemon restart; no live build process attached).`,
+          status: "stopped",
+          progress: "Interrupted by daemon restart",
+          source: "mission",
+          makeActionable: false,
+        });
+        settledCount += 1;
+      }
+    }
+    return settledCount;
+  };
 
   const ensureP6Subsystems = (): P6AmbientAndAncsSubsystems | null => {
     if (p6Subsystems) return p6Subsystems;
@@ -373,6 +443,8 @@ export function createAmbientContinuityController(
       return scheduler;
     },
     getLongBuildTracker: () => longBuildTracker,
+    flushBuildInboxSync,
+    reconcilePersistedBuildTasks,
     startStartupServices,
     startAncs,
     stopAncs,
@@ -519,6 +591,7 @@ export function createAmbientContinuityController(
 
     async stop(): Promise<void> {
       longBuildTracker.cancelAll("daemon-stop");
+      await flushBuildInboxSync();
       scheduler?.stop();
       scheduler = null;
       if (p6Subsystems) {
@@ -532,3 +605,37 @@ export function createAmbientContinuityController(
 }
 
 export type { WatchPresenceState };
+
+/**
+ * Pure geometry-and-enum-only projection from `SharedAttentionState` to a
+ * `SharedAttentionGazeSignal` (`H1.4c`). Strips all window titles, URLs, file paths,
+ * and app names so the 60 FPS stage oculesics controller receives strictly safe geometry.
+ */
+export function deriveSharedAttentionGazeSignal(
+  state: SharedAttentionState | null | undefined,
+  options: {
+    handsOff?: boolean;
+    locked?: boolean;
+    direction?: { dx: number; dy: number } | null;
+  } = {},
+): SharedAttentionGazeSignal {
+  if (options.handsOff === true || options.locked === true || !state?.current) {
+    return { targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+  }
+  const current = state.current;
+  let targetKind: SharedAttentionGazeTargetKind = "active_window";
+  if (current.kind === "ide_selection" || current.kind === "ide_file") {
+    targetKind = "text_caret";
+  }
+  const clamp = (n: number): number =>
+    Number.isFinite(n) ? Math.max(-1, Math.min(1, n)) : 0;
+  const dx = options.direction ? clamp(options.direction.dx) : -0.35;
+  const dy = options.direction ? clamp(options.direction.dy) : 0.08;
+  return {
+    targetKind,
+    dx,
+    dy,
+    confidence: current.pinned ? 0.95 : 0.78,
+    holdSec: current.pinned ? 1.8 : 1.2,
+  };
+}

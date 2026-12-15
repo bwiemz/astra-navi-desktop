@@ -996,14 +996,14 @@ export class ProceduralAvatarController {
       ),
       eyeYawDeg: Number(
         clamp(
-          oculesicsFrame ? oculesicsFrame.eyeYawDeg : this.eyeYaw.value,
+          oculesicsFrame ? this.eyeYaw.value + oculesicsFrame.eyeYawDeg : this.eyeYaw.value,
           -this.maxEyeYawDeg,
           this.maxEyeYawDeg,
         ).toFixed(2),
       ),
       eyePitchDeg: Number(
         clamp(
-          oculesicsFrame ? oculesicsFrame.eyePitchDeg : this.eyePitch.value,
+          oculesicsFrame ? this.eyePitch.value + oculesicsFrame.eyePitchDeg : this.eyePitch.value,
           -this.maxEyePitchDeg,
           this.maxEyePitchDeg,
         ).toFixed(2),

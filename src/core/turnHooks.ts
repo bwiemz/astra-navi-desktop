@@ -558,8 +558,11 @@ export interface ConformalCalibrationTurnHookOptions {
   sampleAlternative?: (ctx: TurnHookContext, sampleIndex: number) => Promise<string>;
   /** Local embedder for semantic similarity kernel inside Tier-2 KLE. */
   embedder?: Embedder | null;
-  /** Optional custom `llama.cpp` hidden-state / Lookback Lens loopback probe client. */
-  probeClient?: LlamaHiddenStateProbeClient | null;
+  /** Optional custom `llama.cpp` hidden-state / Lookback Lens loopback probe client (or per-turn getter). */
+  probeClient?:
+    | LlamaHiddenStateProbeClient
+    | null
+    | (() => LlamaHiddenStateProbeClient | null | undefined);
   /** Callback notified with the calibration decision per evaluated turn. */
   onDecision?: (decision: ConformalAbstentionDecision, profile: ConformalCalibrationProfile) => void;
 }
@@ -620,8 +623,10 @@ export function createConformalCalibrationTurnHook(
 
       // Optional custom llama.cpp hidden-state / Lookback Lens probe (graceful stock fallback)
       let probeUncertainty: number | null = null;
-      if (options.probeClient) {
-        const probeEval = await options.probeClient.evaluate({
+      const activeProbeClient =
+        typeof options.probeClient === "function" ? options.probeClient() : options.probeClient;
+      if (activeProbeClient) {
+        const probeEval = await activeProbeClient.evaluate({
           tokenLogprobs,
           kle: kleResult,
           inlineTelemetry,

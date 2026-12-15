@@ -211,6 +211,24 @@ import {
   type StageCompanionTrustTier,
 } from "./avatarAnimator.ts";
 import {
+  Audio2Face3DAdapter,
+  StreamingCoSpeechGestureAdapter,
+  type Audio2Face3DFrame,
+  type Audio2FaceEmotionVector,
+  type NeuralAdapterEligibilityOptions,
+  type NeuralFaceAdapterTelemetry,
+  type NeuralGestureAdapterTelemetry,
+  type NeuralGestureEngineId,
+  type NeuralUpperBodyPoseDeltaFrame,
+} from "./neuralFaceGestureAdapters.ts";
+import {
+  OculesicsGazeController,
+  type OculesicsConversationState,
+  type OculesicsGazeFrame,
+  type SharedAttentionGazeSignal,
+  type SharedAttentionGazeTargetKind,
+} from "./oculesicsGaze.ts";
+import {
   computeComposedIgnoreMouseEvents,
   type ClickThroughArbitrationInput,
   type ClickThroughArbitrationResult,
@@ -336,6 +354,36 @@ export class SpeechBeatDetector {
   }
 }
 
+export interface StagePeripheralCueSignal {
+  thoughtId: string;
+  cue: "head_tilt" | "brow_raise" | "terminal_glance" | "hologram_tint";
+  targetHint: "none" | "viewer" | "active_window" | "terminal";
+  intensity: number;
+  atMs: number;
+}
+
+const VALID_SHARED_ATTENTION_TARGET_KINDS: ReadonlySet<string> = new Set([
+  "none",
+  "viewer",
+  "active_window",
+  "text_caret",
+  "failing_terminal",
+]);
+
+const VALID_PERIPHERAL_CUE_KINDS: ReadonlySet<string> = new Set([
+  "head_tilt",
+  "brow_raise",
+  "terminal_glance",
+  "hologram_tint",
+]);
+
+const VALID_PERIPHERAL_TARGET_HINTS: ReadonlySet<string> = new Set([
+  "none",
+  "viewer",
+  "active_window",
+  "terminal",
+]);
+
 export interface StageRenderLoopStatus {
   visible: boolean;
   occluded: boolean;
@@ -351,6 +399,8 @@ export interface StageRenderLoopStatus {
   twoDRenderCount: number;
   rafScheduled: boolean;
   paceTimerActive: boolean;
+  idleSettled: boolean;
+  recommendedRenderHz: 0 | 60;
 }
 
 export interface StageTransientPropInfo {
@@ -896,6 +946,21 @@ export class Stage {
   private bulletWasmInitPromise: Promise<boolean> | null = null;
   private physicsRegistered = false;
   private readonly procedural = new ProceduralAvatarController();
+  private readonly oculesics = new OculesicsGazeController();
+  private oculesicsEnabled = true;
+  private handsOff = false;
+  private lastOculesicsFrame: OculesicsGazeFrame | null = null;
+  private oculesicsIdleSettled = false;
+  private wasSpeakingForTurnYield = false;
+  private turnYieldUntilMs = 0;
+  private peripheralCueTimer: number | null = null;
+  private lastPeripheralCue: StagePeripheralCueSignal | null = null;
+  private neuralFaceAdapter: Audio2Face3DAdapter | null = null;
+  private neuralGestureAdapter: StreamingCoSpeechGestureAdapter | null = null;
+  private neuralConfigBase: NeuralAdapterEligibilityOptions = { userOptIn: false };
+  private neuralFaceEnabled = false;
+  private neuralGestureEnabled = false;
+  private neuralGestureEngine: NeuralGestureEngineId = "gesturelsm";
   private companionState: StageCompanionStateEnums = { ...DEFAULT_STAGE_COMPANION_STATE };
   private whisperPeekActive = false;
   private whisperPeekSide: "left" | "right" = "right";
@@ -1208,6 +1273,7 @@ export class Stage {
 
     // Our motion has to be written to the bones before any MMD runtime reads them each frame.
     this.scene.onBeforeAnimationsObservable.add(() => this.animate());
+    this.procedural.attachOculesics(this.oculesics);
     this.watchReducedMotionPreference();
     this.layers.attachHost({
       canvas: this.canvas,
@@ -1400,8 +1466,341 @@ export class Stage {
     if (next === this.reducedMotion) return;
     this.reducedMotion = next;
     this.procedural.setReducedMotion(next);
+    this.oculesics.setReducedMotion(next);
     this.cortanaHologram.setReducedMotion(next);
+    this.syncNeuralAdapterGuards();
     this.stir();
+  }
+
+  /** Enables or disables the 60 FPS zero-GPU-overhead `OculesicsGazeController` (`H1.4c`). */
+  setOculesicsGazeEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (next === this.oculesicsEnabled) return;
+    this.oculesicsEnabled = next;
+    this.oculesicsIdleSettled = false;
+    if (next) {
+      this.procedural.attachOculesics(this.oculesics);
+      this.oculesics.setReducedMotion(this.reducedMotion);
+      this.oculesics.setHandsOff(this.handsOff);
+    } else {
+      this.procedural.attachOculesics(null);
+      this.lastOculesicsFrame = null;
+    }
+    this.stir();
+  }
+
+  /** Updates Hands-Off privacy lock across Oculesics gaze, peripheral cues, and opt-in neural adapters. */
+  setHandsOff(handsOff: boolean): void {
+    const next = Boolean(handsOff);
+    this.handsOff = next;
+    this.oculesics.setHandsOff(next);
+    if (next) {
+      this.clearPeripheralCue();
+    }
+    this.syncNeuralAdapterGuards();
+  }
+
+  /**
+   * Feeds a strictly geometry-and-enum-only `SharedAttention` / `SpatialContextBinder` gaze
+   * hint into the live 60 FPS Oculesics controller (zero window titles, paths, or app names).
+   */
+  setSharedAttentionGaze(signal: SharedAttentionGazeSignal | null): void {
+    if (!signal || this.handsOff || !this.oculesicsEnabled) {
+      this.procedural.setSharedAttentionGaze(null);
+      return;
+    }
+    if (!VALID_SHARED_ATTENTION_TARGET_KINDS.has(signal.targetKind)) {
+      this.procedural.setSharedAttentionGaze(null);
+      return;
+    }
+    const targetKind = signal.targetKind as SharedAttentionGazeTargetKind;
+    if (targetKind === "none") {
+      this.procedural.setSharedAttentionGaze(null);
+      return;
+    }
+    const clean: SharedAttentionGazeSignal = {
+      targetKind,
+      dx: Number.isFinite(signal.dx) ? Math.max(-1, Math.min(1, signal.dx)) : 0,
+      dy: Number.isFinite(signal.dy) ? Math.max(-1, Math.min(1, signal.dy)) : 0,
+      confidence: Number.isFinite(signal.confidence)
+        ? Math.max(0, Math.min(1, signal.confidence))
+        : 0.8,
+      ...(typeof signal.holdSec === "number" && Number.isFinite(signal.holdSec)
+        ? { holdSec: Math.max(0.35, Math.min(3.0, signal.holdSec)) }
+        : {}),
+    };
+    this.turnYieldUntilMs = 0;
+    this.procedural.setSharedAttentionGaze(clean);
+    this.stir();
+  }
+
+  /**
+   * Applies a Level-1 `InnerThoughts` peripheral cue (`0` text, `0` audio, strictly closed-set enum)
+   * without breaking `CLM-60` boot silence or `0 Hz` idle settle.
+   */
+  applyPeripheralCue(cue: StagePeripheralCueSignal): boolean {
+    if (
+      this.handsOff ||
+      this.asleep ||
+      this.suspended ||
+      this.reducedMotion ||
+      !cue ||
+      !VALID_PERIPHERAL_CUE_KINDS.has(cue.cue) ||
+      !VALID_PERIPHERAL_TARGET_HINTS.has(cue.targetHint)
+    ) {
+      return false;
+    }
+    const intensity = Number.isFinite(cue.intensity)
+      ? Math.max(0.1, Math.min(1, cue.intensity))
+      : 0.5;
+    const clean: StagePeripheralCueSignal = {
+      thoughtId: typeof cue.thoughtId === "string" ? cue.thoughtId.slice(0, 80) : "",
+      cue: cue.cue,
+      targetHint: cue.targetHint,
+      intensity,
+      atMs: Number.isFinite(cue.atMs) ? cue.atMs : Date.now(),
+    };
+    this.lastPeripheralCue = clean;
+
+    if (this.peripheralCueTimer !== null) {
+      window.clearTimeout(this.peripheralCueTimer);
+      this.peripheralCueTimer = null;
+    }
+
+    switch (clean.cue) {
+      case "head_tilt":
+        this.paralinguisticTarget.headTiltDeg = Number((6.5 * intensity).toFixed(2));
+        break;
+      case "brow_raise":
+        this.speechCueBoost.eyebrowRaise = Math.max(
+          this.speechCueBoost.eyebrowRaise,
+          0.45 * intensity,
+        );
+        if (this.oculesicsEnabled) {
+          this.oculesics.triggerListeningMicroNod(0.4 * intensity);
+        }
+        break;
+      case "terminal_glance": {
+        const dir = this.activeWindowDir ?? { dx: -0.45, dy: 0.12 };
+        this.setSharedAttentionGaze({
+          targetKind: clean.targetHint === "terminal" ? "failing_terminal" : "active_window",
+          dx: dir.dx,
+          dy: dir.dy,
+          confidence: Math.max(0.65, intensity),
+          holdSec: 1.2,
+        });
+        break;
+      }
+      case "hologram_tint":
+        this.triggerPmxExpression("halo", 0.35 * intensity, 1200);
+        break;
+    }
+
+    this.stir();
+    if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      this.peripheralCueTimer = window.setTimeout(() => {
+        this.peripheralCueTimer = null;
+        if (clean.cue === "head_tilt") {
+          this.paralinguisticTarget.headTiltDeg = 0;
+        }
+      }, 1400);
+    }
+    return true;
+  }
+
+  private clearPeripheralCue(): void {
+    if (this.peripheralCueTimer !== null) {
+      window.clearTimeout(this.peripheralCueTimer);
+      this.peripheralCueTimer = null;
+    }
+    this.paralinguisticTarget.headTiltDeg = 0;
+    this.lastPeripheralCue = null;
+  }
+
+  /**
+   * Configures opt-in `H2.3b` neural facial lip-sync (`Audio2Face-3D`) & upper-body co-speech
+   * gesture (`DiffSHEG`/`GestureLSM`) adapters. Strictly defaults to 0-VRAM heuristics when off.
+   */
+  configureNeuralFaceGesture(options: {
+    userOptIn: boolean;
+    faceEnabled?: boolean;
+    gestureEnabled?: boolean;
+    engine?: NeuralGestureEngineId;
+    totalVramGb?: number;
+    freeVramGb?: number | null;
+    gpuName?: string | null;
+    lanPinnedVerified?: boolean;
+    gameModeActive?: boolean;
+    audio2FaceEndpointUrl?: string;
+    gestureEndpointUrl?: string;
+    onnxLocalActive?: boolean;
+  }): { face: NeuralFaceAdapterTelemetry; gesture: NeuralGestureAdapterTelemetry } {
+    this.neuralConfigBase = {
+      ...this.neuralConfigBase,
+      userOptIn: options.userOptIn === true,
+      ...(options.totalVramGb !== undefined ? { totalVramGb: options.totalVramGb } : {}),
+      ...(options.freeVramGb !== undefined ? { freeVramGb: options.freeVramGb } : {}),
+      ...(options.gpuName !== undefined ? { gpuName: options.gpuName } : {}),
+      ...(options.lanPinnedVerified !== undefined
+        ? { lanPinnedVerified: options.lanPinnedVerified }
+        : {}),
+      ...(options.gameModeActive !== undefined ? { gameModeActive: options.gameModeActive } : {}),
+      ...(options.onnxLocalActive !== undefined
+        ? { onnxLocalActive: options.onnxLocalActive }
+        : {}),
+    };
+    this.neuralFaceEnabled = options.userOptIn === true && options.faceEnabled !== false;
+    this.neuralGestureEnabled = options.userOptIn === true && options.gestureEnabled !== false;
+    if (options.engine) {
+      this.neuralGestureEngine = options.engine;
+    }
+    const faceEligOpts: NeuralAdapterEligibilityOptions = {
+      ...this.neuralConfigBase,
+      userOptIn: this.neuralFaceEnabled,
+      handsOff: this.handsOff,
+      reducedMotion: this.reducedMotion,
+      gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
+      ...(options.audio2FaceEndpointUrl !== undefined
+        ? { inferenceEndpointUrl: options.audio2FaceEndpointUrl }
+        : {}),
+    };
+    const gestureEligOpts: NeuralAdapterEligibilityOptions = {
+      ...this.neuralConfigBase,
+      userOptIn: this.neuralGestureEnabled,
+      handsOff: this.handsOff,
+      reducedMotion: this.reducedMotion,
+      gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
+      ...(options.gestureEndpointUrl !== undefined
+        ? { inferenceEndpointUrl: options.gestureEndpointUrl }
+        : {}),
+    };
+    this.neuralFaceAdapter = this.procedural.configureNeuralFaceAdapter(faceEligOpts);
+    this.neuralGestureAdapter = this.procedural.configureNeuralGestureAdapter(
+      gestureEligOpts,
+      this.neuralGestureEngine,
+    );
+    return this.getNeuralAdapterStatus();
+  }
+
+  private syncNeuralAdapterGuards(): void {
+    const sharedPatch: Partial<NeuralAdapterEligibilityOptions> = {
+      handsOff: this.handsOff,
+      reducedMotion: this.reducedMotion,
+      gameModeActive: this.neuralConfigBase.gameModeActive === true || this.gpuYieldedTo2D,
+    };
+    this.neuralFaceAdapter?.updateEligibility({
+      ...sharedPatch,
+      userOptIn: this.neuralFaceEnabled,
+    });
+    this.neuralGestureAdapter?.updateEligibility({
+      ...sharedPatch,
+      userOptIn: this.neuralGestureEnabled,
+    });
+  }
+
+  /** Pushes an opt-in `Audio2Face-3D` ARKit-52 frame into the active facial adapter. */
+  pushAudio2FaceFrame(frame: Audio2Face3DFrame): boolean {
+    if (!this.neuralFaceAdapter) return false;
+    const accepted = this.neuralFaceAdapter.pushNeuralFrame(frame);
+    if (accepted) this.stir();
+    return accepted;
+  }
+
+  /**
+   * Feeds a live TTS PCM audio chunk into the opt-in `Audio2Face-3D` adapter (downsampling
+   * cheaply to 16 kHz when needed) so real audio drives ARKit-52 blendshapes when eligible.
+   */
+  feedNeuralAudioChunk(
+    samples: Float32Array,
+    sampleRate = 16_000,
+    emotionHint?: Audio2FaceEmotionVector,
+  ): Promise<boolean> {
+    if (!this.neuralFaceAdapter || !this.neuralFaceAdapter.getEligibility().eligible) {
+      return Promise.resolve(false);
+    }
+    if (!samples || samples.length === 0) return Promise.resolve(false);
+    let pcm16k = samples;
+    if (sampleRate > 16_500 && samples.length > 160) {
+      const ratio = sampleRate / 16_000;
+      const outLen = Math.min(1600, Math.max(1, Math.floor(samples.length / ratio)));
+      pcm16k = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i += 1) {
+        pcm16k[i] = samples[Math.min(samples.length - 1, Math.floor(i * ratio))] ?? 0;
+      }
+    } else if (samples.length > 1600) {
+      pcm16k = samples.subarray(0, 1600);
+    }
+    return this.neuralFaceAdapter
+      .processAudioChunk(pcm16k, emotionHint)
+      .then((res) => {
+        if (res.source === "audio2face-3d-v2.3.1") {
+          this.stir();
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false);
+  }
+
+  /** Pushes an opt-in `DiffSHEG`/`GestureLSM` upper-body pose-delta frame into the active gesture adapter. */
+  pushCoSpeechGestureFrame(frame: NeuralUpperBodyPoseDeltaFrame): boolean {
+    if (!this.neuralGestureAdapter) return false;
+    const accepted = this.neuralGestureAdapter.pushPoseDeltaFrame(frame);
+    if (accepted) this.stir();
+    return accepted;
+  }
+
+  getOculesicsFrame(): OculesicsGazeFrame | null {
+    return this.lastOculesicsFrame ? { ...this.lastOculesicsFrame } : null;
+  }
+
+  getLastPeripheralCue(): StagePeripheralCueSignal | null {
+    return this.lastPeripheralCue ? { ...this.lastPeripheralCue } : null;
+  }
+
+  getNeuralAdapterStatus(): {
+    face: NeuralFaceAdapterTelemetry;
+    gesture: NeuralGestureAdapterTelemetry;
+  } {
+    const defaultFace =
+      this.neuralFaceAdapter?.getTelemetry() ??
+      new Audio2Face3DAdapter({ eligibility: { userOptIn: false } }).getTelemetry();
+    const defaultGesture =
+      this.neuralGestureAdapter?.getTelemetry() ??
+      new StreamingCoSpeechGestureAdapter({
+        engine: this.neuralGestureEngine,
+        eligibility: { userOptIn: false },
+      }).getTelemetry();
+    return { face: defaultFace, gesture: defaultGesture };
+  }
+
+  private resolveOculesicsConversationState(nowWallMs: number): OculesicsConversationState {
+    if (this.asleep) {
+      this.wasSpeakingForTurnYield = false;
+      return "asleep";
+    }
+    if (this.thinking) {
+      this.wasSpeakingForTurnYield = false;
+      return "thinking";
+    }
+    if (this.listening) {
+      this.wasSpeakingForTurnYield = false;
+      return "listening";
+    }
+    const speakingNow = (this.voiceLevel ?? 0) > 0.04 || this.talkLevel > 0.05;
+    if (speakingNow) {
+      this.wasSpeakingForTurnYield = true;
+      return "speaking";
+    }
+    if (this.wasSpeakingForTurnYield) {
+      this.wasSpeakingForTurnYield = false;
+      this.turnYieldUntilMs = nowWallMs + 900;
+      return "turn_yield";
+    }
+    if (nowWallMs < this.turnYieldUntilMs) {
+      return "turn_yield";
+    }
+    return "idle";
   }
 
   /** Toggles visibility of the transient Mission Datapad prop while an agent mission runs. */
@@ -1757,6 +2156,30 @@ export class Stage {
 
   private scheduleNextTick(pace: "lively" | "idle" | "asleep"): void {
     if (!this.canRunLoop() || typeof requestAnimationFrame !== "function") return;
+    // `H1.4c` 0 Hz idle GPU settle: once Oculesics springs settle cleanly in calm idle/asleep
+    // with zero active clips, gestures, speech, or pending cues, stop scheduling ticks until `stir()`.
+    const sleepAtRest = this.asleep ? this.sleep >= 0.99 : this.sleep <= 0.01;
+    const canZeroHzSettle =
+      this.oculesicsEnabled &&
+      this.lastOculesicsFrame?.idleSettled === true &&
+      this.lastOculesicsFrame.recommendedRenderHz === 0 &&
+      (pace === "idle" || pace === "asleep") &&
+      sleepAtRest &&
+      !this.thinking &&
+      !this.listening &&
+      this.talkLevel <= 0.01 &&
+      this.voiceLevel === null &&
+      !this.gesture &&
+      !this.activeVmd &&
+      !this.vrmaClipName &&
+      !this.isHologramActive() &&
+      !(this.lastMusicFrame?.active ?? false) &&
+      this.peripheralCueTimer === null;
+    if (canZeroHzSettle) {
+      this.oculesicsIdleSettled = true;
+      return;
+    }
+    this.oculesicsIdleSettled = false;
     const targetFps = this.fpsLimiter.effectiveFps(pace);
     // Zero-waste render loop (`A-7`): only spin direct rAF at full 60 FPS when lively in 3D;
     // idle, asleep, focus-company, and 2D-yield modes sleep via paced `setTimeout` -> single `rAF`.
@@ -1819,9 +2242,11 @@ export class Stage {
 
   /** Something is happening: draw responsively for a little while. */
   private stir(): void {
+    const wasSettled = this.oculesicsIdleSettled;
+    this.oculesicsIdleSettled = false;
     this.livelyUntil = performance.now() + LIVELY_FOR_MS;
-    if (this.canRunLoop() && this.paceTimer !== null) {
-      // Wake immediately out of a slow idle/asleep timer on interaction.
+    if (this.canRunLoop() && (this.paceTimer !== null || (wasSettled && this.frameRequest === 0))) {
+      // Wake immediately out of a slow idle/asleep timer or 0 Hz idle settle on interaction.
       this.scheduleImmediateTick();
     }
   }
@@ -2185,6 +2610,8 @@ export class Stage {
       twoDRenderCount: this.twoDRenderCount,
       rafScheduled: this.frameRequest !== 0,
       paceTimerActive: this.paceTimer !== null,
+      idleSettled: this.oculesicsIdleSettled,
+      recommendedRenderHz: this.oculesicsIdleSettled ? 0 : 60,
     };
   }
 
@@ -2229,6 +2656,18 @@ export class Stage {
       energyScale: Math.max(0.6, Math.min(1.6, postureHint.energyScale)),
     };
     this.gazeTarget = { x: gaze.x, y: gaze.y };
+    if (this.oculesicsEnabled && !this.handsOff) {
+      if (cloned.gaze.target === "active_window") {
+        this.procedural.setSharedAttentionGaze({
+          targetKind: "active_window",
+          dx: gaze.x,
+          dy: gaze.y,
+          confidence: 0.8,
+        });
+      } else {
+        this.procedural.setSharedAttentionGaze(null);
+      }
+    }
 
     const canvasDriven = this.visible;
     if (canvasDriven) {
@@ -2828,14 +3267,29 @@ export class Stage {
   /** Updates the purely geometric relative direction `(dx, dy)` toward the active work window. */
   setActiveWindowDirection(dir: ActiveWindowDirection | null): void {
     if (!dir) {
+      const hadDir = this.activeWindowDir !== null;
       this.activeWindowDir = null;
+      if (this.oculesicsEnabled && !this.handsOff) {
+        this.procedural.setSharedAttentionGaze(null);
+        if (hadDir) this.stir();
+      }
       return;
     }
     const dx = Number.isFinite(dir.dx) ? Math.max(-1, Math.min(1, dir.dx)) : 0;
     const dy = Number.isFinite(dir.dy) ? Math.max(-1, Math.min(1, dir.dy)) : 0;
     const windowSeq = Number.isFinite(dir.windowSeq) ? Math.trunc(dir.windowSeq) : 0;
     this.activeWindowDir = { dx, dy, windowSeq };
-    if (this.hologramEnabled) this.stir();
+    let updatedOculesics = false;
+    if (this.oculesicsEnabled && !this.handsOff && !this.hologramEnabled) {
+      this.procedural.setSharedAttentionGaze({
+        targetKind: "active_window",
+        dx,
+        dy,
+        confidence: 0.8,
+      });
+      updatedOculesics = true;
+    }
+    if (this.hologramEnabled || updatedOculesics) this.stir();
   }
 
   /** Updates purely geometric desktop Window Perching telemetry (zero titles or app names). */
@@ -3544,6 +3998,7 @@ export class Stage {
   play(kind: Gesture): void {
     this.gesture = { kind, startedAt: this.clock };
     this.livelyUntil = performance.now() + GESTURES[kind] * 1000 + LIVELY_FOR_MS;
+    this.stir();
   }
 
   /** Returns the loaded rig format (`"vrm"`, `"mmd"`, `"glb"`, `"sprite2d"`, or `null`). */
@@ -4347,6 +4802,9 @@ export class Stage {
         focusCompanyMode: this.focusCompanyMode,
         musicReactive: this.getMusicReactiveState(),
         renderLoop: this.getRenderLoopStatus(),
+        oculesics: this.getOculesicsFrame(),
+        neuralAdapters: this.getNeuralAdapterStatus(),
+        lastPeripheralCue: this.getLastPeripheralCue(),
         bulletPhysicsInitialized: this.bulletWasmInitialized,
         companionState: this.getCompanionStateEnums(),
         transientProps: this.getTransientPropsState(),
@@ -4774,6 +5232,10 @@ export class Stage {
     this.eyeGaze.y = approach(this.eyeGaze.y, desiredEyeY * awake, 26, safeDt);
     this.gaze.x = approach(this.gaze.x, desiredEyeX * awake, 7.5, safeDt);
     this.gaze.y = approach(this.gaze.y, desiredEyeY * awake, 7.5, safeDt);
+    if (this.oculesicsEnabled) {
+      this.oculesics.setConversationState(this.resolveOculesicsConversationState(nowWallMs));
+      this.lastOculesicsFrame = this.oculesics.step(safeDt);
+    }
     this.touchSquishDeg = approach(this.touchSquishDeg, 0, 8.5, safeDt);
     this.paralinguistic.leanForward = approach(
       this.paralinguistic.leanForward,
@@ -5162,22 +5624,123 @@ export class Stage {
     this.procedural.setEdgePeek(isEdgePeek, this.whisperPeekSide);
     this.procedural.setCursorTarget(desiredEyeX * awake, desiredEyeY * awake);
     this.procedural.setMusicReactiveFrame(musicFrame);
+    this.procedural.setSpeakingLevel(this.voiceLevel ?? this.mouthOpen);
+    if (this.oculesicsEnabled) {
+      const oculesicsState = this.resolveOculesicsConversationState(nowWallMs);
+      this.procedural.setOculesicsState(oculesicsState);
+    }
+    if (this.neuralFaceAdapter) {
+      const dominantVowel: VowelViseme | null = visemesDriving
+        ? visemeKeys.reduce<VowelViseme>(
+            (best, key) => (rig.visemeWeights[key] > rig.visemeWeights[best] ? key : best),
+            "A",
+          )
+        : null;
+      const heuristicFrame =
+        dominantVowel && rig.visemeWeights[dominantVowel] > 0.02
+          ? {
+              timeMs: nowWallMs,
+              durationMs: 33,
+              viseme: dominantVowel,
+              weight: rig.visemeWeights[dominantVowel],
+            }
+          : mouth > 0.02
+            ? { timeMs: nowWallMs, durationMs: 33, viseme: "A" as const, weight: mouth }
+            : null;
+      this.neuralFaceAdapter.setHeuristicViseme(heuristicFrame);
+      const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
+      if (this.neuralFaceAdapter.getEligibility().eligible && (liveSpeakEnergy > 0.015 || visemesDriving)) {
+        this.neuralFaceAdapter.feedLiveSpeechEnvelope({
+          visemeWeights: visemesDriving ? rig.visemeWeights : undefined,
+          dominantViseme: heuristicFrame,
+          energy: liveSpeakEnergy,
+          mood: this.mood,
+          emphasis: activeCue?.emphasis ?? 0,
+          laugh: this.audioCueSmoothed.laugh,
+          eyebrowRaise: this.audioCueSmoothed.eyebrowRaise,
+          timestampMs: nowWallMs,
+        });
+      }
+    }
+    if (this.neuralGestureAdapter && this.neuralGestureAdapter.getEligibility().eligible) {
+      const liveSpeakEnergy = Math.max(this.voiceLevel ?? 0, mouth);
+      if (liveSpeakEnergy > 0.015 || visemesDriving) {
+        this.neuralGestureAdapter.feedSpeechProsody({
+          speakingLevel: liveSpeakEnergy,
+          phrasePhaseSec: this.clock,
+          emphasis: activeCue?.emphasis ?? 0,
+          nodDrive: this.audioCueSmoothed.nodDrive,
+          postureEnergy: activeCue?.postureEnergy ?? 1,
+          mood: this.mood,
+          timestampMs: nowWallMs,
+        });
+      }
+    }
     const procPose = this.procedural.step(dt);
+    const oculesicsFrame = procPose.oculesics;
+    this.lastOculesicsFrame = oculesicsFrame ?? null;
 
-    // Sync public gaze diagnostics directly from ProceduralAvatarController's critically damped springs.
+    // Layer asymmetric Oculesics blinks, inviting turn-yield brow lift, and opt-in Audio2Face-3D morphs.
+    if (oculesicsFrame && this.pmxWink <= 0.15) {
+      const ocuBlinkMax = Math.max(oculesicsFrame.blinkLeft, oculesicsFrame.blinkRight);
+      if (rig.morphNames.has("blinkLeft") && rig.morphNames.has("blinkRight")) {
+        rig.setMorphWeight(
+          "blinkLeft",
+          Math.max(applied.get("blinkLeft") ?? 0, oculesicsFrame.blinkLeft, this.sleep),
+        );
+        rig.setMorphWeight(
+          "blinkRight",
+          Math.max(applied.get("blinkRight") ?? 0, oculesicsFrame.blinkRight, this.sleep),
+        );
+      } else if (blinkMorph && ocuBlinkMax > this.currentBlink) {
+        this.currentBlink = Math.max(this.currentBlink, ocuBlinkMax);
+        rig.setMorphWeight(blinkMorph, Math.max(applied.get(blinkMorph) ?? 0, this.currentBlink));
+      }
+      if (oculesicsFrame.browLiftWeight > 0.005) {
+        const browTarget = rig.morphNames.has("browInnerUp") ? "browInnerUp" : browUp;
+        if (browTarget) {
+          rig.setMorphWeight(
+            browTarget,
+            Math.max(applied.get(browTarget) ?? 0, oculesicsFrame.browLiftWeight),
+          );
+        }
+      }
+    }
+    if (this.neuralFaceAdapter && this.neuralFaceAdapter.getEligibility().eligible) {
+      const neuralMorphs = this.neuralFaceAdapter.sampleMorphTargets();
+      if (neuralMorphs.source === "audio2face-3d-v2.3.1") {
+        const table = rig.kind === "mmd" ? neuralMorphs.pmx : neuralMorphs.vrm1;
+        for (const [morphName, weight] of Object.entries(table)) {
+          if (weight > 0.001 && rig.morphNames.has(morphName)) {
+            rig.setMorphWeight(morphName, Math.max(applied.get(morphName) ?? 0, weight));
+          }
+        }
+      }
+    }
+
+    const effectiveHeadYawDeg =
+      !hologramGazeActive && oculesicsFrame
+        ? procPose.headYawDeg + oculesicsFrame.headYawDeg * 0.7
+        : procPose.headYawDeg;
+    const effectiveHeadPitchDeg =
+      !hologramGazeActive && oculesicsFrame
+        ? procPose.headPitchDeg + oculesicsFrame.headPitchDeg * 0.7
+        : procPose.headPitchDeg;
+
+    // Sync public gaze diagnostics directly from ProceduralAvatarController + Oculesics springs.
     this.eyeGaze.x = Math.max(
       -1,
-      Math.min(1, (procPose.eyeYawDeg + procPose.headYawDeg * 0.65) / 42),
+      Math.min(1, (procPose.eyeYawDeg + effectiveHeadYawDeg * 0.65) / 42),
     );
     this.eyeGaze.y = Math.max(
       -1,
-      Math.min(1, (procPose.eyePitchDeg + procPose.headPitchDeg * 0.65) / 26),
+      Math.min(1, (procPose.eyePitchDeg + effectiveHeadPitchDeg * 0.65) / 26),
     );
     this.gaze.x = Math.max(
       -1,
       Math.min(
         1,
-        (procPose.headYawDeg / (42 * 0.72)) * 0.75 +
+        (effectiveHeadYawDeg / (42 * 0.72)) * 0.75 +
           approach(this.gaze.x, desiredHeadX * awake, 7.5, dt) * 0.25,
       ),
     );
@@ -5185,7 +5748,7 @@ export class Stage {
       -1,
       Math.min(
         1,
-        (procPose.headPitchDeg / (26 * 0.7)) * 0.75 +
+        (effectiveHeadPitchDeg / (26 * 0.7)) * 0.75 +
           approach(this.gaze.y, desiredHeadY * awake, 7.5, dt) * 0.25,
       ),
     );
@@ -5407,18 +5970,19 @@ export class Stage {
       rig.setBoneRotation(
         "head",
         Quaternion.RotationYawPitchRoll(
-          (procPose.headYawDeg * 0.42 +
+          (effectiveHeadYawDeg * 0.42 +
             parallaxYaw * 0.4 +
             sway * 1.5 +
             motion.shake * 12 +
             motion.think * 6 +
             seatedPeek.headYawDeg) *
             DEG,
-          (procPose.headPitchDeg * 0.52 +
+          (effectiveHeadPitchDeg * 0.52 +
             this.lookUp * 6 * awake -
             breath * 0.5 -
             (motion.nod * 9 +
               listenNod +
+              (oculesicsFrame?.listeningNodDeg ?? 0) +
               motion.bow * 14 +
               musicNod * 0.65 +
               this.audioCueSmoothed.nodDrive * 4.5) -
@@ -5571,6 +6135,30 @@ export class Stage {
           seatedPeek.rightHand[3],
         ),
       );
+
+      // Layer opt-in DiffSHEG/GestureLSM upper-body co-speech bone rotations when eligible.
+      if (this.neuralGestureAdapter && this.neuralGestureAdapter.getEligibility().eligible) {
+        const boneMap: ReadonlyArray<[string, RigBoneKey]> = [
+          ["leftShoulder", "leftShoulder"],
+          ["rightShoulder", "rightShoulder"],
+          ["leftUpperArm", "leftArm"],
+          ["rightUpperArm", "rightArm"],
+          ["leftLowerArm", "leftElbow"],
+          ["rightLowerArm", "rightElbow"],
+          ["leftHand", "leftHand"],
+          ["rightHand", "rightHand"],
+        ];
+        for (const [vrmBone, rigKey] of boneMap) {
+          const q = procPose.boneRotations[vrmBone];
+          if (!q) continue;
+          const delta = new Quaternion(q[0], q[1], q[2], q[3]);
+          if (rig.multiplyBoneRotation) {
+            rig.multiplyBoneRotation(rigKey, delta);
+          } else {
+            rig.setBoneRotation(rigKey, delta);
+          }
+        }
+      }
     }
 
     this.stepTransientProps(t, musicFrame);
@@ -5636,6 +6224,9 @@ export class Stage {
       window.clearTimeout(this.reactionRevertTimer);
       this.reactionRevertTimer = null;
     }
+    this.clearPeripheralCue();
+    this.neuralFaceAdapter?.reset();
+    this.neuralGestureAdapter?.clearStream();
     this.layers.dispose();
     if (this.yield2DRenderer) {
       void this.yield2DRenderer.dispose();

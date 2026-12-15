@@ -3,7 +3,11 @@ import {
   type InferenceProvider,
   type OpenAiServerPreset,
 } from "../../../shared/openaiPresets.ts";
-import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
+import type {
+  LocalEnginePreference,
+  SettingsPatch,
+  SettingsView,
+} from "../../../shared/settings.ts";
 import { bridge, element, stamp } from "./dom.ts";
 
 function stripIpcError(error: unknown, fallback: string): string {
@@ -19,6 +23,10 @@ export function showInferenceBackend(view: SettingsView): void {
   const isRemoteProvider = inf.provider === "openai-compatible";
   element("inf-remote-group").hidden = !isRemoteProvider;
   element("local-brain-row").hidden = isRemoteProvider;
+  const localEngineRow = document.getElementById("local-engine-row");
+  if (localEngineRow) localEngineRow.hidden = isRemoteProvider;
+  const localEngineEl = document.getElementById("inf-localEngine") as HTMLSelectElement | null;
+  if (localEngineEl) localEngineEl.value = inf.localEngine ?? "auto";
 
   element<HTMLSelectElement>("inf-preset").value = inf.preset;
 
@@ -65,6 +73,7 @@ export function showInferenceBackend(view: SettingsView): void {
 
 export function wireInferenceBackend(save: (patch: SettingsPatch) => Promise<boolean>): void {
   const providerEl = element<HTMLSelectElement>("inf-provider");
+  const localEngineEl = document.getElementById("inf-localEngine") as HTMLSelectElement | null;
   const presetEl = element<HTMLSelectElement>("inf-preset");
   const urlInput = element<HTMLInputElement>("inf-baseUrl");
   const modelInput = element<HTMLInputElement>("inf-model");
@@ -82,6 +91,11 @@ export function wireInferenceBackend(save: (patch: SettingsPatch) => Promise<boo
       if (def) patch.baseUrl = def;
     }
     void save({ inference: patch });
+  });
+
+  localEngineEl?.addEventListener("change", () => {
+    const localEngine = localEngineEl.value as LocalEnginePreference;
+    void save({ inference: { localEngine } });
   });
 
   presetEl.addEventListener("change", () => {

@@ -306,7 +306,20 @@ export function classifyToolSequenceRole(
     };
   }
 
-  if (toolName === "run_command" || toolName === "start_mission") {
+  if (toolName === "spawn_scout") {
+    return {
+      role: "private_read",
+      sensitive: true,
+      target: "spawn_scout",
+      what: "local workspace files via read-only scouts",
+    };
+  }
+
+  if (
+    toolName === "run_command" ||
+    toolName === "start_mission" ||
+    toolName === "spawn_isolated_worker"
+  ) {
     const command = readInputString(input, "command");
     const unwrappedVariants = normalizeShellForPreview(command);
     const unwrappedTokens = extractUnwrappedTokenLists(command).flat();

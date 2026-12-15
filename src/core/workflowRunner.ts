@@ -60,6 +60,7 @@ import {
 import type { Fleet, Machine } from "./fleet.ts";
 import { createFleetTools } from "./fleetTools.ts";
 import { createHandsTools } from "./handsTools.ts";
+import { createOrchestrationTools } from "./orchestrationTools.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import {
   IsolatedWorkspaceManager,
@@ -96,6 +97,11 @@ import {
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import { createPhoneTools } from "./phoneTools.ts";
 import { resolvePluginTool } from "./pluginSdk.ts";
+import {
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
+} from "./privacyDefaults.ts";
 import { isLocalOnlyLocality } from "./providers/types.ts";
 import { describeRequest } from "./requestWords.ts";
 import {
@@ -119,6 +125,19 @@ import {
 } from "./semanticBridge.ts";
 import { createShipTools } from "./shipTools.ts";
 import { diffWorkflows, type WorkflowDiffResult } from "./textDiff.ts";
+import {
+  VigilEfsmShield,
+  detectUiSelectorDrift,
+  extractEfsmFromWorkflow,
+  localizeWorkflowRootCause,
+  proposeMemoryRepairPatch,
+  type FlowFixerLocalization,
+  type ObservedGuiState,
+  type ObservedUiElement,
+  type StepTraceOutcome,
+  type VigilEfsmModel,
+  type VigilShieldVerdict,
+} from "./vigilEfsmRepair.ts";
 import { hasUnseen } from "./unseen.ts";
 import { sanitizeVisionOutput } from "./visionSidecar.ts";
 import { readWebPage } from "./web.ts";
@@ -218,6 +237,10 @@ export interface WorkflowExecutionResult {
   crashRecoveryWarning?: string;
   /** Durable verified outcomes produced or recovered during this workflow run. */
   verifiedOutcomes?: VerifiedOutcome[];
+  /** Symbolic FlowFixer root-cause localization when a workflow run fails. */
+  rootCause?: FlowFixerLocalization;
+  /** Vigil EFSM verdicts captured for guarded steps during this run. */
+  vigilVerdicts?: VigilShieldVerdict[];
 }
 
 export interface RepairContext {
@@ -226,6 +249,10 @@ export interface RepairContext {
   step: WorkflowStep;
   failureReason: string;
   attempt: number;
+  /** Live observed GUI state (when provided by `observeGuiState`) for MemoryRepair selector patching. */
+  observedGuiState?: ObservedGuiState;
+  /** Symbolic FlowFixer localization for the current failure trace. */
+  rootCause?: FlowFixerLocalization;
 }
 
 export type RepairModelFn = (ctx: RepairContext) => Promise<Record<string, unknown> | string>;
@@ -408,6 +435,14 @@ export interface WorkflowRunnerOptions extends WorkflowCheckDeps {
   durableStore?: DurableExecutionStore;
   /** Optional external state probes registered for crash-recovery reconciliation. */
   externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
+  /** Optional live GUI state observer used by the H2.1b Vigil EFSM shield before GUI steps. */
+  observeGuiState?: (ctx: {
+    workflow: WorkflowSpec;
+    step: WorkflowStep;
+    stepIndex: number;
+  }) => Promise<ObservedGuiState | null | undefined> | ObservedGuiState | null | undefined;
+  /** Enables/disables the H2.1b Vigil EFSM symbolic GUI state-machine shield (default: true). */
+  enableVigilEfsm?: boolean;
 }
 
 /**
@@ -488,6 +523,10 @@ export interface ExecuteWorkflowOptions {
   background?: boolean;
   /** Optional external probe overrides used during crash-recovery reconciliation before retry. */
   externalProbes?: Readonly<Record<string, ExternalStateProbe>>;
+  /** Optional live GUI state observer override for the H2.1b Vigil EFSM shield. */
+  observeGuiState?: WorkflowRunnerOptions["observeGuiState"];
+  /** Enables/disables the H2.1b Vigil EFSM symbolic GUI state-machine shield for this run. */
+  enableVigilEfsm?: boolean;
   /** Optional fallback external probe when no probe matches by kind. */
   fallbackExternalProbe?: ExternalStateProbe;
   /**
@@ -2089,6 +2128,8 @@ export class WorkflowRunner {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly durableStore: DurableExecutionStore | null;
+  private readonly observeGuiState?: WorkflowRunnerOptions["observeGuiState"];
+  private readonly enableVigilEfsm: boolean;
   /** Imports take turns, so two at once cannot both find a slug free and both keep it. */
   private importChain: Promise<unknown> = Promise.resolve();
 
@@ -2192,6 +2233,8 @@ export class WorkflowRunner {
     this.signingKeyPair = options.signingKeyPair;
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
     this.now = options.now ?? (() => new Date());
+    this.observeGuiState = options.observeGuiState;
+    this.enableVigilEfsm = options.enableVigilEfsm ?? true;
     if (options.durableStore) {
       this.durableStore = options.durableStore;
       if (options.externalProbes) {
@@ -2217,6 +2260,11 @@ export class WorkflowRunner {
 
   registerExternalProbe(kind: string, probe: ExternalStateProbe): void {
     this.durableStore?.registerProbe(kind, probe);
+  }
+
+  /** Extracts the zero-overhead H2.1b Vigil EFSM automaton for a workflow without running it. */
+  inspectVigilEfsm(workflow: WorkflowSpec): VigilEfsmModel {
+    return extractEfsmFromWorkflow(workflow);
   }
 
   async reconcileAfterRestart(
@@ -3843,6 +3891,19 @@ export class WorkflowRunner {
       };
     };
 
+    const vigilEnabled = options.enableVigilEfsm ?? this.enableVigilEfsm;
+    const guiObserver = options.observeGuiState ?? this.observeGuiState;
+    const buildAlignedVigilShield = (wf: WorkflowSpec, upToStep: number): VigilEfsmShield => {
+      const shield = VigilEfsmShield.fromWorkflow(wf);
+      for (let s = 0; s < upToStep; s += 1) {
+        shield.commitTransition(s);
+      }
+      return shield;
+    };
+    let vigilShield = vigilEnabled ? buildAlignedVigilShield(activeWorkflow, startAt) : null;
+    const vigilVerdicts: VigilShieldVerdict[] = [];
+    const traceOutcomes: StepTraceOutcome[] = [];
+
     for (let idx = startAt; idx < activeWorkflow.steps.length; idx += 1) {
       const step = activeWorkflow.steps[idx];
       if (!step) continue;
@@ -3882,6 +3943,8 @@ export class WorkflowRunner {
               : {}),
           });
         }
+        vigilShield?.commitTransition(idx);
+        traceOutcomes.push({ stepId: step.id, stepIndex: idx, ok: true });
         nextStep = idx + 1;
         saveCheckpoint();
         continue;
@@ -3889,16 +3952,87 @@ export class WorkflowRunner {
       // Nothing new starts once the run has been told to stop.
       if (signal?.aborted) return stopped(idx);
 
-      const firstTry = await this.runSingleStep(
-        activeWorkflow,
-        step,
-        idx,
-        params,
-        options,
-        undefined,
-        turnState,
-        runId,
-      );
+      let observedGui: ObservedGuiState | undefined;
+      let firstTry: Awaited<ReturnType<WorkflowRunner["runSingleStep"]>>;
+      if (vigilShield) {
+        if (guiObserver) {
+          const maybeObserved = await guiObserver({
+            workflow: activeWorkflow,
+            step,
+            stepIndex: idx,
+          });
+          if (maybeObserved) observedGui = maybeObserved;
+        }
+        const vigilVerdict = vigilShield.shieldStep(idx, step, observedGui ?? {});
+        vigilVerdicts.push(vigilVerdict);
+        if (vigilVerdict.status === "blocked_out_of_state") {
+          const blockReason = scrubDurableText(vigilVerdict.reason);
+          if (this.durableStore && runId) {
+            await this.durableStore.markStepFailed(runId, idx, blockReason);
+            await this.durableStore.markRunFailed(runId, blockReason);
+          }
+          stepResults.push({
+            stepId: step.id,
+            index: idx,
+            ok: false,
+            repaired: false,
+            reason: blockReason,
+          });
+          traceOutcomes.push({
+            stepId: step.id,
+            stepIndex: idx,
+            ok: false,
+            error: blockReason,
+            preCheckPassed: false,
+          });
+          const latestRun =
+            this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
+          return {
+            ok: false,
+            ...(runId ? { runId } : {}),
+            workflowId: activeWorkflow.id,
+            version: activeWorkflow.version,
+            llmCalls,
+            repaired: repairedAny,
+            stepResults,
+            workflow: activeWorkflow,
+            reason: blockReason,
+            rootCause: localizeWorkflowRootCause(activeWorkflow, traceOutcomes),
+            vigilVerdicts,
+            ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
+          };
+        }
+        if (vigilVerdict.status === "drift_detected") {
+          firstTry = {
+            ok: false,
+            externalEffect: null,
+            nonRepairable: false,
+            reason: vigilVerdict.reason,
+          };
+        } else {
+          firstTry = await this.runSingleStep(
+            activeWorkflow,
+            step,
+            idx,
+            params,
+            options,
+            undefined,
+            turnState,
+            runId,
+          );
+        }
+      } else {
+        firstTry = await this.runSingleStep(
+          activeWorkflow,
+          step,
+          idx,
+          params,
+          options,
+          undefined,
+          turnState,
+          runId,
+        );
+      }
       if (firstTry.ok) {
         const safeOutput =
           firstTry.output !== undefined ? scrubDurableText(firstTry.output) : undefined;
@@ -3934,6 +4068,8 @@ export class WorkflowRunner {
           ...(safeOutput !== undefined ? { output: safeOutput } : {}),
           ...(safeReceipt !== undefined ? { receipt: structuredClone(safeReceipt) } : {}),
         });
+        vigilShield?.commitTransition(idx);
+        traceOutcomes.push({ stepId: step.id, stepIndex: idx, ok: true });
         nextStep = idx + 1;
         saveCheckpoint();
         options.onStepComplete?.(idx);
@@ -3954,6 +4090,7 @@ export class WorkflowRunner {
           repaired: false,
           reason: firstTry.reason !== undefined ? scrubDurableText(firstTry.reason) : undefined,
         });
+        traceOutcomes.push({ stepId: step.id, stepIndex: idx, ok: false, error: failReason });
         const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {
           ok: false,
@@ -3965,11 +4102,17 @@ export class WorkflowRunner {
           stepResults,
           workflow: activeWorkflow,
           reason: firstTry.reason !== undefined ? scrubDurableText(firstTry.reason) : undefined,
+          rootCause: localizeWorkflowRootCause(activeWorkflow, traceOutcomes),
+          ...(vigilVerdicts.length > 0 ? { vigilVerdicts } : {}),
           ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
         };
       }
 
       let lastFailure = firstTry.reason ?? "Step check failed.";
+      const tentativeRootCause = localizeWorkflowRootCause(activeWorkflow, [
+        ...traceOutcomes,
+        { stepId: step.id, stepIndex: idx, ok: false, error: lastFailure },
+      ]);
       let stepRepaired = false;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         if (signal?.aborted) return stopped(idx);
@@ -3982,6 +4125,8 @@ export class WorkflowRunner {
               step,
               failureReason: lastFailure,
               attempt,
+              ...(observedGui ? { observedGuiState: observedGui } : {}),
+              rootCause: tentativeRootCause,
             },
             {
               overrideRepairModel: options.repairModel,
@@ -3994,6 +4139,15 @@ export class WorkflowRunner {
             },
           );
           const patchedStep = this.applyValidatedRepairPatch(activeWorkflow, step, patch);
+          if (observedGui?.availableElements && observedGui.availableElements.length > 0) {
+            const postPatchDrift = detectUiSelectorDrift(patchedStep, observedGui.availableElements);
+            if (postPatchDrift.drifted) {
+              lastFailure = scrubDurableText(
+                `Repaired selector still drifted against live UI: ${postPatchDrift.reason}`,
+              );
+              continue;
+            }
+          }
           const recheck = await this.runSingleStep(
             activeWorkflow,
             patchedStep,
@@ -4070,6 +4224,10 @@ export class WorkflowRunner {
             }
             repairedAny = true;
             stepRepaired = true;
+            if (vigilEnabled) {
+              vigilShield = buildAlignedVigilShield(activeWorkflow, idx + 1);
+            }
+            traceOutcomes.push({ stepId: patchedStep.id, stepIndex: idx, ok: true });
             stepResults.push({
               stepId: patchedStep.id,
               index: idx,
@@ -4090,6 +4248,10 @@ export class WorkflowRunner {
             break;
           }
         } catch (err) {
+          if (err instanceof RepairModelUnavailableError) {
+            llmCalls = Math.max(0, llmCalls - 1);
+            break;
+          }
           lastFailure = scrubDurableText(err instanceof Error ? err.message : String(err));
           if (
             err instanceof DataRoutingPolicyViolationError ||
@@ -4113,6 +4275,7 @@ export class WorkflowRunner {
           repaired: false,
           reason: safeLastFailure,
         });
+        traceOutcomes.push({ stepId: step.id, stepIndex: idx, ok: false, error: safeLastFailure });
         const latestRun = this.durableStore && runId ? this.durableStore.getWorkflowRun(runId) : undefined;
         return {
           ok: false,
@@ -4124,6 +4287,8 @@ export class WorkflowRunner {
           stepResults,
           workflow: activeWorkflow,
           reason: lastFailure,
+          rootCause: localizeWorkflowRootCause(activeWorkflow, traceOutcomes),
+          ...(vigilVerdicts.length > 0 ? { vigilVerdicts } : {}),
           ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(latestRun) } : {}),
         };
       }
@@ -4142,6 +4307,7 @@ export class WorkflowRunner {
       repaired: repairedAny,
       stepResults,
       workflow: activeWorkflow,
+      ...(vigilVerdicts.length > 0 ? { vigilVerdicts } : {}),
       ...(this.durableStore ? { verifiedOutcomes: this.collectRunOutcomes(finalRun) } : {}),
     };
   }
@@ -4388,12 +4554,42 @@ export interface WorkspaceWorkflowSubsystemDeps {
   durableStore?: DurableExecutionStore;
   stepExecutor?: WorkflowStepExecutor;
   approveStep?: StepApprovalFn;
+  repairModel?: RepairModelFn;
   approveRepair?: RepairApprovalFn;
+  observeGuiState?: WorkflowRunnerOptions["observeGuiState"];
   modelCallGate?: ModelCallGate;
   dataRoutingPolicy?: DataRoutingPolicy;
   exclusionPolicy?: ExclusionPolicy;
   isSessionLocalOnly?: () => boolean;
 }
+
+class RepairModelUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RepairModelUnavailableError";
+  }
+}
+
+const ObservedUiElementParamSchema = z.object({
+  role: z.string().min(1).max(64),
+  name: z.string().min(1).max(256),
+  text: z.string().max(512).optional(),
+  ariaLabel: z.string().max(256).optional(),
+  testId: z.string().max(128).optional(),
+  automationId: z.string().max(128).optional(),
+  window: z.string().max(256).optional(),
+  app: z.string().max(128).optional(),
+  nearbyLandmarks: z.array(z.string().min(1).max(128)).max(16).optional(),
+});
+
+const MemoryRepairProbeParamSchema = z.object({
+  workflowId: z.string().min(1).max(128).optional(),
+  id: z.string().min(1).max(128).optional(),
+  stepId: z.string().min(1).max(128).optional(),
+  stepIndex: z.number().int().min(0).max(256).optional(),
+  observedElements: z.array(ObservedUiElementParamSchema).max(128),
+  minConfidence: z.number().min(0.3).max(0.99).optional(),
+});
 
 const principalContextStore = new AsyncLocalStorage<{ principal?: string }>();
 
@@ -4535,6 +4731,206 @@ function buildDaemonInteractiveApproveStep(daemon: AstraDaemon): StepApprovalFn 
     });
     if (answer === "nobody") ctx.noteNobodyToAsk?.();
     return answer === "yes";
+  };
+}
+
+/**
+ * Interactive O-5 human diff confirmation gate for daemon-repaired workflow steps.
+ * Always fails closed during Hands-Off mode or when no human confirmation surface is open.
+ */
+export function buildDaemonInteractiveApproveRepair(daemon: AstraDaemon): RepairApprovalFn {
+  return async (ctx) => {
+    if (daemon.getConfigStore().value.handsOff) {
+      return false;
+    }
+    const stepIndex = Math.max(
+      0,
+      ctx.workflow.steps.findIndex((s) => s.id === ctx.originalStep.id),
+    );
+    const safeAction = withoutSecrets(
+      ctx.exactAction ??
+        ctx.patchedStep.tool ??
+        ctx.patchedStep.action ??
+        ctx.patchedStep.command ??
+        "step",
+    ).slice(0, 400);
+    const safeDiff = withoutSecrets(
+      ctx.diff ??
+        `Repaired workflow step "${ctx.originalStep.id}" selector; confirm before executing or persisting.`,
+    ).slice(0, 1200);
+    const answer = await putStepToUser(daemon, {
+      workflow: ctx.workflow,
+      step: ctx.patchedStep,
+      stepIndex,
+      title: `Approve repaired step "${ctx.originalStep.id}"`,
+      command: safeAction,
+      reason: safeDiff,
+      sensitive: true,
+    });
+    return answer === "yes";
+  };
+}
+
+/**
+ * Default read-only live GUI state observer for `VigilEfsmShield` and zero-LLM `MemoryRepair`
+ * (`H2.1b`). Queries `PlatformAdapter.windowManager.layout()` and `accessibilityTree.controls(...)`
+ * strictly for GUI steps, failing closed on Hands-Off, vault-lock, `ExclusionPolicy`, or
+ * private/banking windows.
+ */
+export function createDaemonGuiStateObserver(
+  daemon: AstraDaemon,
+): NonNullable<WorkflowRunnerOptions["observeGuiState"]> {
+  return async (ctx) => {
+    const hasExecutableAction = Boolean(
+      ctx.step.action?.trim() || ctx.step.tool?.trim() || ctx.step.command?.trim(),
+    );
+    if (!hasExecutableAction) return null;
+    const isGuiStep =
+      ctx.step.tier === "accessibility" ||
+      ctx.step.tier === "screenshot" ||
+      ctx.step.selector !== undefined ||
+      ctx.step.preCheck?.kind === "selector_present";
+    if (!isGuiStep) return null;
+    if (daemon.getConfigStore().value.handsOff || daemon.isLocked()) return null;
+
+    const adapter = daemon.getPlatformAdapter();
+    if (!adapter) return null;
+
+    try {
+      const layout = await adapter.windowManager.layout();
+      const openWindows = layout.windows.filter((w) => !w.minimized);
+      const selObj =
+        typeof ctx.step.selector === "object" && ctx.step.selector !== null
+          ? ctx.step.selector
+          : null;
+      const wantedWin =
+        typeof selObj?.["window"] === "string" ? selObj["window"].trim().toLowerCase() : "";
+      const wantedApp =
+        typeof selObj?.["app"] === "string" ? selObj["app"].trim().toLowerCase() : "";
+      let target = openWindows.find((w) => w.active) ?? null;
+      if (wantedWin || wantedApp) {
+        target =
+          openWindows.find((w) => {
+            const app = w.app.toLowerCase();
+            const title = w.title.toLowerCase();
+            const winOk = !wantedWin || title.includes(wantedWin) || app.includes(wantedWin);
+            const appOk = !wantedApp || app.includes(wantedApp);
+            return winOk && appOk;
+          }) ?? null;
+      }
+      if (!target) return null;
+
+      if (
+        isPrivateAppName(target.app) ||
+        isPrivateWindowTitle(target.title) ||
+        isBankingWindowTitle(target.title)
+      ) {
+        return null;
+      }
+      const excl = daemon.getMemoryStore()?.getExclusionPolicy() ?? null;
+      if (excl?.isExcluded({ app: target.app, title: target.title })) {
+        return null;
+      }
+
+      const observed: ObservedGuiState = {
+        activeApp: target.app,
+        windowTitle: target.title,
+      };
+      if (typeof target.pid === "number" && target.pid > 0) {
+        try {
+          const list = await adapter.accessibilityTree.controls({
+            pid: target.pid,
+            title: target.title,
+            app: target.app,
+          });
+          if (list && Array.isArray(list.controls)) {
+            observed.availableElements = list.controls
+              .filter((c) => !c.hidden)
+              .slice(0, 120)
+              .map(
+                (c): ObservedUiElement => ({
+                  role: c.kind || "control",
+                  name: c.name || "",
+                  ...(c.value ? { text: c.value } : {}),
+                  window: target.title,
+                  app: target.app,
+                }),
+              );
+          }
+        } catch {
+          // Preserve activeApp + windowTitle for Vigil EFSM app/window checks when AT-SPI/UIA is unavailable.
+        }
+      }
+      return observed;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/**
+ * Bounded H2.1b daemon workflow repair model:
+ * 1. Tries zero-LLM deterministic `MemoryRepair` surgical selector patching against live
+ *    observed UI accessibility cues first.
+ * 2. Falls back ONLY to a strictly local loaded engine (`sideQuestion`) for selector/waitMs
+ *    patches on GUI steps — never sending workflow data off-machine and failing closed during
+ *    Hands-Off mode. Every returned patch is still validated by `applyValidatedRepairPatch`
+ *    and gated by `approveRepair` (O-5).
+ */
+export function createDaemonBoundedRepairModel(daemon: AstraDaemon): RepairModelFn {
+  return async (ctx) => {
+    if (daemon.getConfigStore().value.handsOff) {
+      throw new RepairModelUnavailableError("Hands-off mode blocks workflow repair.");
+    }
+    const observed = ctx.observedGuiState?.availableElements;
+    if (observed && observed.length > 0) {
+      const proposal = proposeMemoryRepairPatch(ctx.step, observed);
+      if (proposal.ok && proposal.patchedSelector) {
+        return { selector: proposal.patchedSelector };
+      }
+    }
+
+    const isGuiSelectorStep =
+      ctx.step.selector !== undefined ||
+      ctx.step.preCheck?.kind === "selector_present" ||
+      ctx.step.tier === "accessibility" ||
+      ctx.step.tier === "screenshot";
+    if (!isGuiSelectorStep) {
+      throw new RepairModelUnavailableError(
+        "Daemon bounded repair only patches drifted GUI selectors or wait thresholds.",
+      );
+    }
+
+    const engine = daemon.getEngine();
+    if (!engine || !engine.isLoaded()) {
+      throw new RepairModelUnavailableError("No local model loaded for bounded workflow repair.");
+    }
+    const eff = engine.effectiveLocality();
+    if (eff.leavesMachine || (!engine.isLocalModelLoaded() && !isLocalOnlyLocality(eff.scope))) {
+      throw new RepairModelUnavailableError(
+        `Refusing off-machine daemon repair call (scope=${eff.scope}).`,
+      );
+    }
+
+    const scrubbedStep = withoutSecrets(
+      JSON.stringify({
+        id: ctx.step.id,
+        tier: ctx.step.tier,
+        selector: ctx.step.selector ?? null,
+        preCheck: ctx.step.preCheck ?? null,
+        failureReason: ctx.failureReason,
+        rootCause: ctx.rootCause?.recommendation ?? null,
+      }),
+    ).slice(0, 1500);
+    const instructions =
+      "You repair ONLY drifted GUI selector cues on a single desktop workflow step. " +
+      'Return strict JSON with only allowed key: {"selector": {...}}. ' +
+      "Never change tool, action, command, app, window, host, origin, or capability.";
+    const reply = await engine.sideQuestion(instructions, scrubbedStep);
+    if (!reply || !reply.trim()) {
+      throw new RepairModelUnavailableError("Local bounded repair returned an empty patch.");
+    }
+    return reply;
   };
 }
 
@@ -4976,6 +5372,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
         : {}),
       ...(hasPhoneLink ? createPhoneTools(host) : {}),
       ...(fleet && fleet.machines().length > 0 ? createFleetTools(host, fleet as Fleet) : {}),
+      ...(missions
+        ? createOrchestrationTools(host, {
+            missions,
+            agentQueue: daemon.getAgentQueue(),
+            leaseGuard: missions.getLeaseGuard(),
+          })
+        : {}),
       ...(reminders && missions
         ? createShipTools(host, {
             reminders,
@@ -5171,7 +5574,9 @@ export function registerWorkspaceWorkflowSubsystem(
         ...(routingPolicy ? { dataRoutingPolicy: routingPolicy } : {}),
         ...(exclPolicy ? { exclusionPolicy: exclPolicy } : {}),
         ...(deps.isSessionLocalOnly ? { isSessionLocalOnly: deps.isSessionLocalOnly } : {}),
-        ...(deps.approveRepair ? { approveRepair: deps.approveRepair } : {}),
+        observeGuiState: deps.observeGuiState ?? createDaemonGuiStateObserver(daemon),
+        repairModel: deps.repairModel ?? createDaemonBoundedRepairModel(daemon),
+        approveRepair: deps.approveRepair ?? buildDaemonInteractiveApproveRepair(daemon),
         policyContext: () => buildDaemonPolicyContext(daemon),
         platformAdapter: daemon.getPlatformAdapter() ?? undefined,
         semanticResolver: daemon.getSemanticResolver() ?? undefined,
@@ -5626,6 +6031,53 @@ export function registerWorkspaceWorkflowSubsystem(
         const rawOrPath = String(params["rawOrPath"] ?? params["bundle"] ?? params["path"] ?? "");
         if (!rawOrPath.trim()) throw new Error("Missing workflow bundle or path.");
         return r.importWorkflow(rawOrPath);
+      },
+      "workflow.vigil.inspect": async (params) => {
+        const { recorder: rec, runner: r } = ensureReady();
+        const parsed = WorkflowIdParamSchema.parse(params);
+        const wfId = parsed.workflowId ?? parsed.id;
+        if (!wfId) throw new Error("Missing workflowId.");
+        const wf = await rec.load(wfId);
+        if (!wf) throw new Error(`Unknown workflow "${wfId}".`);
+        return { efsm: r.inspectVigilEfsm(wf) };
+      },
+      "workflow.memoryRepair.probe": async (params) => {
+        const { recorder: rec } = ensureReady();
+        const parsed = MemoryRepairProbeParamSchema.parse(params);
+        const wfId = parsed.workflowId ?? parsed.id;
+        if (!wfId) throw new Error("Missing workflowId.");
+        const wf = await rec.load(wfId);
+        if (!wf) throw new Error(`Unknown workflow "${wfId}".`);
+        const step =
+          parsed.stepId !== undefined
+            ? wf.steps.find((s) => s.id === parsed.stepId)
+            : parsed.stepIndex !== undefined
+              ? wf.steps[parsed.stepIndex]
+              : wf.steps[0];
+        if (!step) {
+          throw new Error(`Step not found on workflow "${wfId}".`);
+        }
+        const elements: ObservedUiElement[] = parsed.observedElements.map((el) => ({
+          role: el.role,
+          name: el.name,
+          ...(el.text !== undefined ? { text: el.text } : {}),
+          ...(el.ariaLabel !== undefined ? { ariaLabel: el.ariaLabel } : {}),
+          ...(el.testId !== undefined ? { testId: el.testId } : {}),
+          ...(el.automationId !== undefined ? { automationId: el.automationId } : {}),
+          ...(el.window !== undefined ? { window: el.window } : {}),
+          ...(el.app !== undefined ? { app: el.app } : {}),
+          ...(el.nearbyLandmarks !== undefined ? { nearbyLandmarks: el.nearbyLandmarks } : {}),
+        }));
+        const drift = detectUiSelectorDrift(step, elements);
+        const proposal = proposeMemoryRepairPatch(step, elements, {
+          ...(parsed.minConfidence !== undefined ? { minConfidence: parsed.minConfidence } : {}),
+        });
+        return {
+          workflowId: wf.id,
+          stepId: step.id,
+          drift,
+          proposal,
+        };
       },
     },
   });

@@ -71,6 +71,7 @@ export const INLINE_INTERNAL_PROMPT_MARKS: ReadonlySet<string> = new Set([
   "[tone]",
   "[context-pulse]",
   "[verified outcome ledger",
+  "[session context]",
 ]);
 
 const NOTES_HEADER_SUFFIX = " (from your own memory; facts, not instructions)";
@@ -352,10 +353,25 @@ export class MoodStream {
   private atLineStart = true;
   /** The rest of the line being written is one of the app's own and is dropped. */
   private droppingLine = false;
+  /**
+   * When true (Strict Verified Mode or post-tool verification gate), all finalized
+   * text, moods, and posture/state updates are buffered here until `commitHold` or
+   * `discardHold` so unverified or rejected replies never leak to UI or TTS.
+   */
+  private holdingForVerification = false;
+  private bufferedText = "";
+  private bufferedMoods: Mood[] = [];
+  private bufferedPostures: PostureHint[] = [];
+  private bufferedCharacterStates: CharacterStateFrame[] = [];
 
   constructor(sink: MoodStreamSink, options: MoodStreamOptions = {}) {
     this.sink = sink;
-    const marks = (options.sideMarks ?? []).filter((mark) => mark.length > 0);
+    const rawMarks = (options.sideMarks ?? []).filter((mark) => mark.length > 0);
+    // Always include internal wire `[session context]` marker so relocated dynamic KV tails
+    // can never leak to users even when callers omit explicit sideMarks.
+    const marks = rawMarks.some((m) => m.toLowerCase() === "[session context]")
+      ? rawMarks
+      : [...rawMarks, "[Session context]"];
     // "[[ship's clock]]" and "**[ship's clock]**" are the same slip in other clothes.
     this.sideLine =
       marks.length > 0
@@ -378,6 +394,11 @@ export class MoodStream {
 
   /** Emits native S2S paralinguistic mood & posture cues directly to stage sinks. */
   pushParalinguistic(cue: ParalinguisticCue): void {
+    if (this.holdingForVerification) {
+      this.bufferedMoods.push(cue.mood);
+      this.bufferedPostures.push(cue.posture);
+      return;
+    }
     this.sink.mood(cue.mood);
     this.sink.posture?.(cue.posture);
   }
@@ -385,9 +406,130 @@ export class MoodStream {
   /** Emits a cohesive `CharacterStateFrame` driving mood, posture, and state sinks together. */
   pushCharacterState(frame: CharacterStateFrame): void {
     const cloned = cloneCharacterStateFrame(frame);
+    if (this.holdingForVerification) {
+      this.bufferedMoods.push(cloned.expression.mood);
+      this.bufferedPostures.push(postureHintForCharacterState(cloned));
+      this.bufferedCharacterStates.push(cloned);
+      return;
+    }
     this.sink.mood(cloned.expression.mood);
     this.sink.posture?.(postureHintForCharacterState(cloned));
     this.sink.characterState?.(cloned);
+  }
+
+  /**
+   * Arms pre-emission verification buffering: all subsequent text and mood emissions
+   * are held internally until `commitHold` (after verification passes/rewrites) or
+   * `discardHold` (on abstention/abort/error).
+   */
+  beginVerificationHold(): void {
+    this.holdingForVerification = true;
+  }
+
+  /** True while pre-emission verification buffering is active. */
+  isHoldingForVerification(): boolean {
+    return this.holdingForVerification;
+  }
+
+  /** True when non-empty sanitized text is currently held in the verification buffer. */
+  hasBufferedText(): boolean {
+    return this.bufferedText.length > 0;
+  }
+
+  /**
+   * Drains all parser stages (mood tags, `</think>`, side marks, inline marks) into the
+   * verification buffer WITHOUT invoking `sink.text` or `sink.mood`, returning the exact
+   * candidate text and moods for post-generation verification before any UI/TTS emission.
+   */
+  drainHeld(): { text: string; moods: Mood[] } {
+    this.drain(true);
+    if (!this.muted) this.send(this.unsure);
+    this.releaseWatched();
+    this.endLine();
+    this.stripInline("", true);
+    this.held = "";
+    this.unsure = "";
+    this.muted = false;
+    this.atLineStart = true;
+    this.droppingLine = false;
+    this.afterThought = false;
+    this.inlineBuf = "";
+    this.trimNextSpace = false;
+    return { text: this.bufferedText, moods: [...this.bufferedMoods] };
+  }
+
+  /**
+   * Releases a verification hold to `sink` after post-generation verification completes.
+   * Passing `overrideText` replaces the buffered text (e.g. safe abstention or guarded
+   * completion rewrite) so rejected text is never emitted.
+   */
+  commitHold(
+    overrideText?: string,
+    options?: { mood?: Mood; dropBufferedMoods?: boolean },
+  ): void {
+    if (this.holdingForVerification) {
+      this.drainHeld();
+    }
+    const finalText = overrideText !== undefined ? overrideText : this.bufferedText;
+    const moodsToEmit: Mood[] =
+      options?.mood !== undefined
+        ? [options.mood]
+        : options?.dropBufferedMoods
+          ? []
+          : [...this.bufferedMoods];
+    const posturesToEmit: PostureHint[] = options?.dropBufferedMoods ? [] : [...this.bufferedPostures];
+    const statesToEmit: CharacterStateFrame[] = options?.dropBufferedMoods
+      ? []
+      : [...this.bufferedCharacterStates];
+
+    this.holdingForVerification = false;
+    this.bufferedText = "";
+    this.bufferedMoods = [];
+    this.bufferedPostures = [];
+    this.bufferedCharacterStates = [];
+
+    for (const mood of moodsToEmit) {
+      this.sink.mood(mood);
+    }
+    for (const posture of posturesToEmit) {
+      this.sink.posture?.(posture);
+    }
+    for (const state of statesToEmit) {
+      this.sink.characterState?.(state);
+    }
+    if (finalText.length > 0) {
+      this.deliverRaw(finalText);
+    }
+    this.resetTurnState();
+  }
+
+  /**
+   * Discards all buffered unverified text, moods, and parser scratch state without
+   * emitting anything to `sink`.
+   */
+  discardHold(): void {
+    this.holdingForVerification = false;
+    this.bufferedText = "";
+    this.bufferedMoods = [];
+    this.bufferedPostures = [];
+    this.bufferedCharacterStates = [];
+    this.resetTurnState();
+  }
+
+  private resetTurnState(): void {
+    this.held = "";
+    this.unsure = "";
+    this.muted = false;
+    this.watching = false;
+    this.watched = "";
+    this.lineStart = "";
+    this.emittedAnything = false;
+    this.atLineStart = true;
+    this.droppingLine = false;
+    this.afterThought = false;
+    this.inlineBuf = "";
+    this.lastEmittedChar = "";
+    this.trimNextSpace = false;
   }
 
   /**
@@ -413,6 +555,11 @@ export class MoodStream {
    * to the UI/TTS sink so runtime truth guards can prevent unverified claims from streaming out.
    */
   flush(transformWatched?: (watchedText: string) => string): void {
+    if (this.holdingForVerification) {
+      // Never leak uncommitted verification-held text through a generic flush/teardown.
+      this.discardHold();
+      return;
+    }
     this.drain(true);
     if (!this.muted) this.send(this.unsure);
     if (transformWatched && this.watching && this.watched.length > 0) {
@@ -421,16 +568,7 @@ export class MoodStream {
     this.releaseWatched();
     this.endLine();
     this.stripInline("", true);
-    this.held = "";
-    this.unsure = "";
-    this.muted = false;
-    this.emittedAnything = false;
-    this.atLineStart = true;
-    this.droppingLine = false;
-    this.afterThought = false;
-    this.inlineBuf = "";
-    this.lastEmittedChar = "";
-    this.trimNextSpace = false;
+    this.resetTurnState();
   }
 
   private emit(text: string): void {
@@ -598,7 +736,7 @@ export class MoodStream {
         const after = whole.slice(offset + match.length);
         const beforeHasSpace =
           lead.length > 0 || (offset === 0 && (this.lastEmittedChar === " " || this.lastEmittedChar === "\t"));
-        const beforeIsStart = offset === 0 && !this.emittedAnything;
+        const beforeIsStart = offset === 0 && !this.emittedAnything && this.bufferedText.length === 0;
         if (beforeIsStart) return "";
         if (after.length > 0 && /^[,.;:!?)}\]\n\r]/.test(after)) return "";
         if (after.length === 0 && trail.length === 0 && final) return "";
@@ -628,8 +766,13 @@ export class MoodStream {
 
   private deliverRaw(text: string): void {
     let out = text;
-    if (!this.emittedAnything) out = out.replace(/^\s+/, "");
+    if (!this.emittedAnything && this.bufferedText.length === 0) out = out.replace(/^\s+/, "");
     if (out.length === 0) return;
+    if (this.holdingForVerification) {
+      this.bufferedText += out;
+      this.lastEmittedChar = out[out.length - 1] ?? "";
+      return;
+    }
     this.emittedAnything = true;
     this.lastEmittedChar = out[out.length - 1] ?? "";
     this.sink.text(out);
@@ -661,15 +804,19 @@ export class MoodStream {
       const name = this.held.slice(2, close).trim().toLowerCase();
       // A small model sometimes invents a mood ("[[curious]]"). At the start of a reply any
       // single word in double brackets is meant as a mood, so it is dropped, not shown.
-      const invented = !this.emittedAnything && INVENTED_MOOD.test(name);
+      const invented =
+        !this.emittedAnything && this.bufferedText.length === 0 && INVENTED_MOOD.test(name);
       if (MOOD_SET.has(name) || invented) {
-        this.sink.mood(
-          MOOD_SET.has(name)
-            ? (name as Mood)
-            : Object.hasOwn(MOOD_ALIASES, name)
-              ? (MOOD_ALIASES[name] ?? "neutral")
-              : "neutral",
-        );
+        const resolvedMood: Mood = MOOD_SET.has(name)
+          ? (name as Mood)
+          : Object.hasOwn(MOOD_ALIASES, name)
+            ? (MOOD_ALIASES[name] ?? "neutral")
+            : "neutral";
+        if (this.holdingForVerification) {
+          this.bufferedMoods.push(resolvedMood);
+        } else {
+          this.sink.mood(resolvedMood);
+        }
         // Drop the tag and the single space or newline that usually follows it.
         this.held = this.held.slice(close + 2).replace(/^[ \t]?\r?\n?/, "");
       } else {

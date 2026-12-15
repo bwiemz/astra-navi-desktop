@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type {
   ChatHistoryItem,
   ChatModelResponse,
@@ -7,6 +8,7 @@ import type {
 } from "node-llama-cpp";
 import type { BrainEvent, InferenceLocalityView, PermissionDecision } from "../shared/ipc.ts";
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
+import { getDefaultWorkspaceWorkflowRuntime } from "./agentQueueCore.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import {
   createBridgeOfficerTools,
@@ -34,10 +36,48 @@ import {
 import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
+  type OnnxSpanVerifierAdapter,
+  type ToolReceiptsBrainEvent,
+  type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
+import {
+  CoActHybridRouter,
+  selectCoActExecutionTier,
+  type CoActRouteAndExecuteRequest,
+  type CoActRouteAndExecuteResult,
+  type CoActTierSelection,
+  type LoopbackHttpHealthProbe,
+  type PostActionHealthReport,
+} from "./coactRouter.ts";
+import {
+  computeStreamingSpanEntropy,
+  ConformalCalibrationStore,
+  evaluateConformalAbstention,
+  runConditionalKleSampling,
+  type ConformalAbstentionDecision,
+  type ConformalModelTier,
+} from "./conformalCalibration.ts";
+import type { EpistemicDecisionRecord } from "./epistemicPolicySeam.ts";
+import {
+  isLoopbackProbeUrl,
+  LlamaHiddenStateProbeClient,
+  type HiddenStateProbeEvaluation,
+} from "./llamaHiddenStateProbe.ts";
+import {
+  createMultiStepPlanConsensusHook,
+  createOrchestrationTools,
+  type OrchestrationToolsServices,
+} from "./orchestrationTools.ts";
+import { createRlmPythonReplTools, type RlmToolServices } from "./rlmPythonRepl.ts";
+import {
+  createSessionStateHandle,
+  sealSemanticContextDelta,
+  type EncryptedSemanticContextDelta,
+  type SessionStateHandle,
+} from "./sentinelFabricSeam.ts";
 import { CLAIM_CHECK, checkReply } from "./followThrough.ts";
 import { CLOCK_MARK, ClockTeller, daysAboard } from "./clock.ts";
-import { compact, EARLIER_MARK, historyText, trimOldResults } from "./compaction.ts";
+import { compact, EARLIER_MARK, historyText, trimOldResults, withoutTails } from "./compaction.ts";
 import { RAPPORT_MARK, type CompanionStateStore } from "./companionState.ts";
 import { CONTEXT_PULSE_MARK, type SemanticContextPulse } from "./contextPulse.ts";
 import {
@@ -66,7 +106,11 @@ import {
 } from "./exclusionPolicy.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { withoutSecrets, type Learner, type ToolRecord } from "./learner.ts";
-import type { OmniAudioTransportEnvelope } from "./llamaServerBackend.ts";
+import type {
+  ManagedLlamaStepTelemetry,
+  OmniAudioTransportEnvelope,
+  TokenLogprobEntry,
+} from "./llamaServerBackend.ts";
 import {
   buildAudioTaintContext,
   scrubAudioBuffer,
@@ -123,6 +167,7 @@ import type { SemanticResolver } from "./semanticBridge.ts";
 import type { CompiledSkillStore } from "./skillCompiler.ts";
 import type { SkillMdLoader } from "./skillMdLoader.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+import { stillThinking } from "./stillThinking.ts";
 import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.ts";
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
@@ -141,7 +186,9 @@ import {
 import { clipForTrace, type TracedCall, type TracedCheck, type TurnTrace } from "./trace.ts";
 import {
   applyTurnOutcomeHonesty,
+  createConformalCalibrationTurnHook,
   isDeterministicReadOnlyCacheDispatch,
+  TurnHookPipeline,
   type TurnHookContext,
 } from "./turnHooks.ts";
 import {
@@ -165,7 +212,7 @@ import {
   characterOverrideFromConfig,
   replaceInternalCaptain,
 } from "./characterLayer.ts";
-import { describeRecalled, type Recall } from "./recall.ts";
+import { describeRecalled, filterSupersededMemories, type Recall } from "./recall.ts";
 import { desktopLayout } from "./desktop.ts";
 import { SCREEN_MARK } from "./watch.ts";
 import { createDesktopTools, type DesktopServices } from "./desktopTools.ts";
@@ -303,6 +350,22 @@ export interface BrainDeps {
   dataRoutingPolicy?: DataRoutingPolicy;
   /** Optional offline reduced-mode coordinator checked before off-machine requests. */
   offlineCoordinator?: OfflineCoordinator;
+  /** Optional orchestration services (`spawn_scout` & `spawn_isolated_worker`). Falls back to `ship.missions`. */
+  orchestration?: OrchestrationToolsServices;
+  /** Optional RLM Python REPL sandbox overrides (`rlm_python_repl`). */
+  rlm?: RlmToolServices;
+  /** Optional local CPU ONNX span-entailment adapter for `CpuSpanVerifier.verifyAsync`. */
+  onnxSpanVerifier?: OnnxSpanVerifierAdapter | null;
+  /** Optional loopback HTTP health probes verified by CoAct-1 after mutating shell commands. */
+  postActionHealthProbes?: () => readonly LoopbackHttpHealthProbe[] | null;
+  /** Optional pre-configured conformal calibration store (`H2.2`). */
+  conformalCalibrationStore?: ConformalCalibrationStore;
+  /** Optional custom loopback `llama.cpp` hidden-state probe client (`H2.2`). */
+  hiddenStateProbeClient?: LlamaHiddenStateProbeClient | null;
+  /** Optional explicit Strict Verified Mode override (`H2.2`). */
+  strictVerifiedMode?: boolean | (() => boolean);
+  /** Optional observer notified on every H3 Seam 2 `EpistemicDecisionRecord`. */
+  onEpistemicDecision?: (record: EpistemicDecisionRecord) => void;
   /** For her test suite only; the app never sets it. */
   lab?: BrainLab;
   /**
@@ -514,11 +577,22 @@ export const ACTION_TOOLS: ReadonlySet<string> = new Set([
   TOOLS.arrangeWindows,
   TOOLS.batchOrganize,
   TOOLS.clipboardQuickAction,
+  TOOLS.spawnIsolatedWorker,
 ]);
 /** Looking in her own memory is not something she did for the user; it stays out of her journal. */
 const NOT_JOURNALLED: ReadonlySet<string> = new Set([TOOLS.remember, TOOLS.recall, TOOLS.forget]);
 /** Messages shorter than this ("hi", "thanks") skip standalone recall, or query with `saidBefore + text` (`S-5`). */
 const MIN_CHARS_FOR_NOTES = 12;
+/** What the app puts after his message, each on a line of its own after a blank one: not his words. */
+const OWNER_TAIL_MARKS: readonly string[] = [
+  CLOCK_MARK,
+  SCREEN_MARK,
+  NOTES_MARK,
+  RAPPORT_MARK,
+  TONE_MARK,
+  CONTEXT_PULSE_MARK,
+  FORM_MARK,
+];
 const SHORT_TURN_CHITCHAT_RE =
   /^(?:hi|hey|hello|yo|sup|ok|okay|k|cool|nice|great|awesome|thanks?|thank\s+you|thx|ty|lol|lmao|haha+|yes|no|yep|nope|sure|bye|goodbye|gn|gm|alright|cheers)[\s!?.…,]*$/i;
 /** How long a reply may be held up waiting for her notes to be found. */
@@ -762,6 +836,25 @@ function isHistory(value: unknown): value is ChatHistoryItem[] {
  * computer, which can use tools here. Everything it wants shown or asked goes out
  * through `deps.emit`.
  */
+/**
+ * Maps canonical `BRAIN_MODELS` / `MOE_WORKSTATION_MODELS` identifiers (`"small"`, `"standard"`,
+ * `"large"`, `"largeMoe"`, `"xl"`, `"xlMoe"`) and GGUF filenames / model IDs to their calibrated
+ * `ConformalModelTier` (`"4B" | "9B" | "27B" | "30B" | "default"`).
+ */
+export function inferConformalModelTierFromHint(hint: string): ConformalModelTier {
+  const raw = hint.trim().toLowerCase();
+  if (!raw || raw === "auto") return "default";
+  if (raw === "small") return "4B";
+  if (raw === "standard") return "9B";
+  if (raw === "large") return "27B";
+  if (raw === "xl" || raw === "largemoe" || raw === "xlmoe") return "30B";
+  if (/\b4b\b|qwen3\.[58]-4b/.test(raw)) return "4B";
+  if (/\b9b\b|qwen3\.[58]-9b/.test(raw)) return "9B";
+  if (/\b27b\b|qwen3\.[58]-27b/.test(raw)) return "27B";
+  if (/\b(?:30|32|35|70|72|122)b\b|qwen3\.[58]-(?:30|32|35|122)b/.test(raw)) return "30B";
+  return "default";
+}
+
 // Kept here for those who read it from the brain (the suite checks its own copy against it).
 export { CLAIM_THRESHOLD } from "./followThrough.ts";
 
@@ -912,6 +1005,27 @@ export class Brain {
   private turnDryRun = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
+  private readonly ownTurnHooks = new TurnHookPipeline();
+  private readonly coActRouter = new CoActHybridRouter();
+  private conformalCalibrationStore: ConformalCalibrationStore | null = null;
+  private conformalStorePath: string | null = null;
+  private conformalCalibrationLoaded = false;
+  private turnProbeClient: LlamaHiddenStateProbeClient | null = null;
+  private currentTurnIsEvent = false;
+  private conformalEvaluatedInTurn = false;
+  private activeTurnLeavesMachine = false;
+  private currentTurnMessageText = "";
+  /** The turn's message when it is his, not an event the ship sent: "" otherwise. */
+  private currentTurnOwnerText = "";
+  /** What each tool answered this turn, with the tool's name (#165's memory-write evidence). */
+  private readonly turnEphemeralToolOutputs: { tool: string; text: string }[] = [];
+  private lastTurnReceipts: VerifiedToolReceipt[] = [];
+  private lastConformalDecision: ConformalAbstentionDecision | null = null;
+  private lastHiddenStateProbeEval: HiddenStateProbeEvaluation | null = null;
+  private lastStepTelemetries: ManagedLlamaStepTelemetry[] = [];
+  private readonly coActDecisions: CoActTierSelection[] = [];
+  private lastPostActionHealth: PostActionHealthReport | null = null;
+  private readonly epistemicDecisions: EpistemicDecisionRecord[] = [];
 
   constructor(deps: BrainDeps) {
     this.deps = deps;
@@ -936,9 +1050,11 @@ export class Brain {
       deps.engine.getModelRouter?.()?.getDataRoutingPolicy() ??
       null;
     this.offlineCoordinator = deps.offlineCoordinator ?? null;
+    this.conformalCalibrationStore = deps.conformalCalibrationStore ?? null;
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
+          this.openReply();
           this.replyHasText = true;
           this.firstWordAt ??= Date.now();
           this.replyText += delta;
@@ -1033,6 +1149,400 @@ export class Brain {
 
   getQuarantinedReader(): QuarantinedReader | null {
     return this.quarantinedReader;
+  }
+
+  /** Returns the SHA-256 `VerifiedToolReceipt`s produced by the most recent completed turn (`H1.2`). */
+  getLastTurnReceipts(): readonly VerifiedToolReceipt[] {
+    return [...this.lastTurnReceipts];
+  }
+
+  /** Returns the latest H2.2 Conformal Abstention / Conditional KLE decision (or `null`). */
+  getLastConformalDecision(): ConformalAbstentionDecision | null {
+    return this.lastConformalDecision;
+  }
+
+  /** Returns the latest H2.2 hidden-state / Lookback Lens probe evaluation (including stock 404 fallback). */
+  getLastHiddenStateProbeEval(): HiddenStateProbeEvaluation | null {
+    return this.lastHiddenStateProbeEval;
+  }
+
+  /** Returns the per-step inference telemetry captured on the most recent turn (`onStepTelemetry`). */
+  getLastStepTelemetries(): readonly ManagedLlamaStepTelemetry[] {
+    return [...this.lastStepTelemetries];
+  }
+
+  /** Returns recent CoAct-1 execution tier routing decisions made during live turns. */
+  getRecentCoActDecisions(): readonly CoActTierSelection[] {
+    return [...this.coActDecisions];
+  }
+
+  /** Returns the most recent CoAct-1 post-action loopback service health verification report. */
+  getLastPostActionHealth(): PostActionHealthReport | null {
+    return this.lastPostActionHealth;
+  }
+
+  /** Routes & optionally executes a CoAct-1 hybrid code-first / GUI action with live safety gates. */
+  routeCoActAction(request: CoActRouteAndExecuteRequest): Promise<CoActRouteAndExecuteResult> {
+    const antiCheatLocked =
+      this.deps.desktop?.antiCheatGuard?.isVirtualHidLocked?.() === true ||
+      this.deps.hands?.antiCheatGuard?.isVirtualHidLocked?.() === true;
+    return this.coActRouter.routeAndExecute({
+      ...request,
+      safety: {
+        handsOff: this.deps.config.value.handsOff,
+        antiCheatLocked,
+        ...(request.safety ?? {}),
+      },
+    });
+  }
+
+  /** Records an H3 Seam 2 `EpistemicDecisionRecord` into the bounded live ring buffer. */
+  recordEpistemicDecision(record: EpistemicDecisionRecord): void {
+    this.epistemicDecisions.push(record);
+    if (this.epistemicDecisions.length > 100) {
+      this.epistemicDecisions.splice(0, this.epistemicDecisions.length - 100);
+    }
+    this.deps.onEpistemicDecision?.(record);
+  }
+
+  /** Returns recent H3 Seam 2 `EpistemicDecisionRecord`s emitted during live turns. */
+  getRecentEpistemicDecisions(): readonly EpistemicDecisionRecord[] {
+    return [...this.epistemicDecisions];
+  }
+
+  /**
+   * H3 Seam 5: Exports an AES-256-GCM AAD-bound `SemanticContextDelta` + immutable
+   * `SessionStateHandle` snapshot from the live `Brain` conversation (zero secrets, monotonic taint).
+   */
+  exportSemanticContextDelta(input: {
+    deviceId: string;
+    targetDeviceId: string;
+    keyBytes32: Buffer;
+    activeIntentIds?: readonly string[];
+  }): { handle: SessionStateHandle; sealed: EncryptedSemanticContextDelta } {
+    const history = this.deps.engine.getHistory();
+    const bullets = history
+      .filter((item) => item.type === "user" || item.type === "model")
+      .slice(-6)
+      .map((item) => {
+        const raw =
+          item.type === "user"
+            ? item.text
+            : item.response
+                .map((part) => (typeof part === "string" ? part : ""))
+                .join(" ");
+        return withoutSecrets(raw).replace(/\s+/g, " ").trim().slice(0, 260);
+      })
+      .filter((line) => line.length > 0);
+    const fingerprintSource = bullets.join("\n") || "empty-session";
+    const handle = createSessionStateHandle({
+      sessionId: this.activeTaskId || "default",
+      deviceId: input.deviceId,
+      modelId: this.deps.config.value.brain,
+      stateKind: "semantic_summary_only",
+      stateFingerprintSource: fingerprintSource,
+      tokenCount: this.deps.engine.meter?.()?.held ?? 0,
+      containsTaintedContext:
+        this.readOutsideText || this.audioTaint || this.visualTaint !== null || this.mcpTaint,
+    });
+    const sealed = sealSemanticContextDelta(
+      {
+        sourceSessionId: handle.sessionId,
+        sourceDeviceId: handle.deviceId,
+        targetDeviceId: input.targetDeviceId,
+        baseStateDigestSha256: handle.stateDigestSha256,
+        summaryBullets: bullets.length > 0 ? bullets : ["Active Astra conversation session."],
+        activeIntentIds: [...(input.activeIntentIds ?? [])].slice(0, 16),
+        tainted: handle.containsTaintedContext,
+      },
+      input.keyBytes32,
+    );
+    return { handle, sealed };
+  }
+
+  private readStrictVerifiedConfig(): {
+    enabled: boolean;
+    conformalAlpha: number;
+    enableHiddenStateProbe: boolean;
+    calibrationPath: string;
+    hiddenStateProbeUrl: string;
+  } {
+    const rawCfg = (this.deps.config.value as Record<string, unknown>)["strictVerifiedMode"];
+    const rec =
+      rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)
+        ? (rawCfg as Record<string, unknown>)
+        : null;
+    const overrideEnabled =
+      typeof this.deps.strictVerifiedMode === "function"
+        ? this.deps.strictVerifiedMode()
+        : this.deps.strictVerifiedMode;
+    const enabled =
+      overrideEnabled !== undefined ? overrideEnabled === true : rec?.["enabled"] === true;
+    const rawAlpha = rec?.["conformalAlpha"];
+    const conformalAlpha =
+      typeof rawAlpha === "number" && Number.isFinite(rawAlpha) && rawAlpha > 0 && rawAlpha < 1
+        ? rawAlpha
+        : 0.1;
+    return {
+      enabled,
+      conformalAlpha,
+      enableHiddenStateProbe: rec?.["enableHiddenStateProbe"] === true,
+      calibrationPath:
+        typeof rec?.["calibrationPath"] === "string" ? rec["calibrationPath"].trim() : "",
+      hiddenStateProbeUrl:
+        typeof rec?.["hiddenStateProbeUrl"] === "string" ? rec["hiddenStateProbeUrl"].trim() : "",
+    };
+  }
+
+  private inferConformalModelTier(): ConformalModelTier {
+    const candidates: Array<string | undefined> = [
+      this.deps.config.value.brain,
+      this.deps.config.value.inference?.model,
+      this.deps.config.value.inference?.managedLlamaServer?.modelId,
+      this.deps.config.value.inference?.managedLlamaServer?.modelPath,
+    ];
+    try {
+      const loc = this.deps.engine.effectiveLocality?.(this.activeTaskId);
+      if (loc?.label) candidates.push(loc.label);
+    } catch {
+      // Minimal engine test stubs may omit effectiveLocality.
+    }
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const tier = inferConformalModelTierFromHint(candidate);
+      if (tier !== "default") return tier;
+    }
+    return "default";
+  }
+
+  private ensureConformalCalibrationStore(): ConformalCalibrationStore {
+    const strictCfg = this.readStrictVerifiedConfig();
+    const desiredPath =
+      strictCfg.calibrationPath || join(dirname(this.deps.historyFile), "conformal-calibration.json");
+    if (
+      !this.conformalCalibrationStore ||
+      (!this.deps.conformalCalibrationStore && this.conformalStorePath !== desiredPath)
+    ) {
+      this.conformalCalibrationStore = new ConformalCalibrationStore({
+        filePath: desiredPath,
+      });
+      this.conformalStorePath = desiredPath;
+      this.conformalCalibrationLoaded = false;
+    }
+    return this.conformalCalibrationStore;
+  }
+
+  private async ensureConformalCalibrationLoaded(): Promise<void> {
+    const store = this.ensureConformalCalibrationStore();
+    if (!this.conformalCalibrationLoaded) {
+      this.conformalCalibrationLoaded = true;
+      await store.load().catch(() => undefined);
+    } else {
+      await store.reloadIfChanged().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Evaluates Tier-1 `n_probs` span entropy, Tier-2 conditional KV-cached KLE, optional
+   * custom `llama.cpp` hidden-state probe, and the Cherian conformal abstention gate BEFORE
+   * buffered tokens reach UI or TTS (`P0-1`).
+   */
+  private async evaluateTurnConformalPreEmission(input: {
+    candidateReply: string;
+    userText: string;
+    tokenLogprobs: readonly TokenLogprobEntry[];
+    strictVerified: boolean;
+    hiddenStateProbeUrl: string;
+    session: unknown;
+    hookCtx: TurnHookContext | null;
+    signal: AbortSignal;
+  }): Promise<{
+    decision: ConformalAbstentionDecision | null;
+    probeEval: HiddenStateProbeEvaluation | null;
+  }> {
+    this.conformalEvaluatedInTurn = true;
+    const inlineTelemetry = input.hookCtx?.flags.hiddenStateTelemetry;
+    if (input.tokenLogprobs.length === 0 && inlineTelemetry === undefined) {
+      return { decision: null, probeEval: null };
+    }
+
+    await this.ensureConformalCalibrationLoaded();
+    const store = this.ensureConformalCalibrationStore();
+    const tier = this.inferConformalModelTier();
+    const profile = store.getProfile(tier);
+
+    if (!this.deps.hiddenStateProbeClient) {
+      const sessionProbeCfg = (
+        input.session as {
+          getLoopbackProbeClientConfig?: () => {
+            baseUrl: string;
+            fetchImpl: typeof fetch;
+          } | null;
+        }
+      ).getLoopbackProbeClientConfig?.();
+      if (sessionProbeCfg && isLoopbackProbeUrl(sessionProbeCfg.baseUrl)) {
+        this.turnProbeClient = new LlamaHiddenStateProbeClient({
+          baseUrl: sessionProbeCfg.baseUrl,
+          fetchImpl: sessionProbeCfg.fetchImpl,
+        });
+      } else if (
+        input.hiddenStateProbeUrl &&
+        isLoopbackProbeUrl(input.hiddenStateProbeUrl)
+      ) {
+        this.turnProbeClient = new LlamaHiddenStateProbeClient({
+          baseUrl: input.hiddenStateProbeUrl,
+        });
+      }
+    }
+
+    const tier1 =
+      input.tokenLogprobs.length > 0
+        ? computeStreamingSpanEntropy(input.tokenLogprobs)
+        : null;
+    if (input.hookCtx) {
+      input.hookCtx.flags.tokenLogprobs = [...input.tokenLogprobs];
+      input.hookCtx.flags.tier1EntropyReport = tier1;
+    }
+
+    let kleResult = null;
+    if (
+      tier1 &&
+      tier1.shouldEscalateToKle &&
+      !this.activeTurnLeavesMachine &&
+      this.deps.engine.sideQuestion
+    ) {
+      const sideQuestion = this.deps.engine.sideQuestion.bind(this.deps.engine);
+      const kleRun = await runConditionalKleSampling({
+        primaryReply: input.candidateReply,
+        tier1,
+        embedder: this.deps.recall?.embedder ?? null,
+        sampleAlternative: async (idx) => {
+          const alt = await sideQuestion(
+            `Answer concisely and accurately (independent check #${idx + 1}).`,
+            input.userText,
+            input.signal,
+          );
+          return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
+        },
+      });
+      kleResult = kleRun.kle;
+      if (input.hookCtx) {
+        input.hookCtx.flags.tier2KleResult = kleResult;
+      }
+    }
+
+    let probeEval: HiddenStateProbeEvaluation | null = null;
+    let probeUncertainty: number | null = null;
+    const activeProbeClient = this.deps.hiddenStateProbeClient ?? this.turnProbeClient;
+    if (activeProbeClient) {
+      probeEval = await activeProbeClient.evaluate({
+        tokenLogprobs: input.tokenLogprobs,
+        kle: kleResult,
+        inlineTelemetry,
+      });
+      this.lastHiddenStateProbeEval = probeEval;
+      if (input.hookCtx) {
+        input.hookCtx.flags.hiddenStateProbeEval = probeEval;
+      }
+      if (probeEval.mode === "patched_hidden_state") {
+        probeUncertainty = probeEval.uncertainty;
+      }
+    }
+
+    const decision = evaluateConformalAbstention({
+      replyText: input.candidateReply,
+      profile,
+      tier1,
+      kle: kleResult,
+      probeUncertainty,
+      strictVerifiedMode: input.strictVerified,
+    });
+    this.lastConformalDecision = decision;
+    if (input.hookCtx) {
+      input.hookCtx.flags.conformalDecision = decision;
+    }
+    return { decision, probeEval };
+  }
+
+  private ensureRuntimeTurnHooks(pipeline: TurnHookPipeline): void {
+    const existingIds = new Set(pipeline.list());
+    if (!existingIds.has("multi-step-plan-consensus")) {
+      pipeline.register(createMultiStepPlanConsensusHook());
+    }
+    if (!existingIds.has("conformal-kle-calibration")) {
+      pipeline.register(
+        createConformalCalibrationTurnHook({
+          calibrationStore: this.ensureConformalCalibrationStore(),
+          modelTier: () => this.inferConformalModelTier(),
+          strictVerifiedMode: () => this.readStrictVerifiedConfig().enabled,
+          isEnabled: () => !this.conformalEvaluatedInTurn,
+          embedder: this.deps.recall?.embedder ?? null,
+          probeClient: () => this.deps.hiddenStateProbeClient ?? this.turnProbeClient,
+          sampleAlternative: async (ctx, sampleIdx) => {
+            if (this.activeTurnLeavesMachine || !this.deps.engine.sideQuestion) return "";
+            const alt = await this.deps.engine.sideQuestion(
+              `Answer concisely and accurately (independent check #${sampleIdx + 1}).`,
+              ctx.userText,
+              this.abort?.signal,
+            );
+            return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
+          },
+        }),
+      );
+    }
+  }
+
+  /** The last three user items of the conversation, as it holds them: the app's additions too. */
+  private recentUserItems(): Extract<ChatHistoryItem, { type: "user" }>[] {
+    const history = this.deps.engine.getHistory?.() ?? [];
+    return history
+      .filter((item): item is Extract<ChatHistoryItem, { type: "user" }> => item.type === "user")
+      .slice(-3);
+  }
+
+  /**
+   * His own words in the turn, which alone can ask her to remember: his message, unless the
+   * ship sent it, and his last three before it. Events and summaries are left out, and so is
+   * what the app put after each message (the time, the screen, her notes, the rapport line).
+   */
+  private turnOwnerWords(): string {
+    const parts: string[] = [];
+    if (this.currentTurnOwnerText.trim()) parts.push(this.currentTurnOwnerText);
+    for (const item of this.recentUserItems()) {
+      const head = item.text.trimStart();
+      if (head.startsWith(EVENT_MARK) || head.startsWith(EARLIER_MARK)) continue;
+      const own = withoutTails(item.text, OWNER_TAIL_MARKS);
+      if (own.trim()) parts.push(own);
+    }
+    return parts.join("\n");
+  }
+
+  /**
+   * The turn as evidence: his words, then her calls and what the tools answered. For a note she
+   * is writing (`forMemoryWrite`), her own words are no evidence for it: what she asked a tool
+   * for is left out, and so is everything `remember` itself took or answered, or a refused note
+   * tried again would find itself there.
+   */
+  private buildTurnEvidenceText(
+    currentMessage: string,
+    options: { forMemoryWrite?: boolean } = {},
+  ): string {
+    const forMemoryWrite = options.forMemoryWrite === true;
+    const parts: string[] = [];
+    if (currentMessage.trim()) parts.push(currentMessage);
+    for (const u of this.recentUserItems()) {
+      if (u.text?.trim()) parts.push(u.text);
+    }
+    for (const call of this.tracedCalls) {
+      if (forMemoryWrite && call.tool === TOOLS.remember) continue;
+      if (call.input && !forMemoryWrite) parts.push(call.input);
+      if (call.result) parts.push(call.result);
+    }
+    for (const out of this.turnEphemeralToolOutputs) {
+      if (forMemoryWrite && out.tool === TOOLS.remember) continue;
+      if (out.text) parts.push(out.text);
+    }
+    return parts.join("\n");
   }
 
   /** Live server-side grant-issuance context (`SA-5b`): callers can NEVER bypass live handsOff/away/taint latches. */
@@ -2090,6 +2600,9 @@ export class Brain {
     const traceBegan = Date.now();
     const meterBefore = this.deps.engine.meter();
     this.replyText = "";
+    const isNonCorrectionEvent = message.event === true && message.correction !== true;
+    this.currentTurnIsEvent = isNonCorrectionEvent;
+    this.conformalEvaluatedInTurn = false;
     deps.learner?.busy();
     // Only what the user wrote can vouch for a web address; an event's text cannot.
     if (!message.event) {
@@ -2415,6 +2928,25 @@ export class Brain {
                   ? createFleetTools(host, deps.fleet)
                   : {}),
                 ...(deps.ship ? createShipTools(host, deps.ship) : {}),
+                ...createRlmPythonReplTools(host, {
+                  ...(this.exclusionPolicy ? { exclusionPolicy: this.exclusionPolicy } : {}),
+                  ...(deps.rlm ?? {}),
+                }),
+                ...(() => {
+                  const orchServices: OrchestrationToolsServices | null =
+                    deps.orchestration ??
+                    (deps.ship?.missions
+                      ? {
+                          missions: deps.ship.missions,
+                          agentQueue: getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null,
+                          leaseGuard: deps.ship.missions.getLeaseGuard(),
+                          ...(this.exclusionPolicy
+                            ? { exclusionPolicy: this.exclusionPolicy }
+                            : {}),
+                        }
+                      : null);
+                  return orchServices ? createOrchestrationTools(host, orchServices) : {};
+                })(),
                 ...(deps.directHands
                   ? createDirectHandTools(host, {
                       ...deps.directHands,
@@ -2445,7 +2977,8 @@ export class Brain {
         return typeof out === "string" ? out : JSON.stringify(out);
       };
 
-      const hookPipeline = deps.engine.hooks?.() ?? null;
+      const hookPipeline = deps.engine.hooks?.() ?? this.ownTurnHooks;
+      this.ensureRuntimeTurnHooks(hookPipeline);
       const hookCtx: TurnHookContext | null =
         hookPipeline && hookPipeline.list().length > 0
           ? {
@@ -2724,6 +3257,14 @@ export class Brain {
       if (signal.aborted) return;
 
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
+      this.currentTurnMessageText = effectiveMessageText;
+      // An event, or a queued job's task (written by a mission or workflow), is not his typing.
+      this.currentTurnOwnerText =
+        message.event || turnTaskId.startsWith("queue:") ? "" : effectiveMessageText;
+      this.turnEphemeralToolOutputs.length = 0;
+      this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
+      this.turnProbeClient = null;
+      this.lastStepTelemetries = [];
       const host = this.toolHost(effectiveMaxToolSteps);
       const mark = message.event
         ? `${EVENT_MARK} `
@@ -2768,11 +3309,65 @@ export class Brain {
             toolName === "see" ||
             toolName === "open_app";
           const origHandler = def.handler;
+          const isCoActGuiTool =
+            toolName === TOOLS.operate || toolName === TOOLS.arrangeWindows;
           return [
             toolName,
             {
               ...def,
               handler: async (params: unknown) => {
+                if (isCoActGuiTool) {
+                  const pRec =
+                    params && typeof params === "object" && !Array.isArray(params)
+                      ? (params as Record<string, unknown>)
+                      : {};
+                  const targetDesc =
+                    typeof pRec["name"] === "string"
+                      ? pRec["name"]
+                      : typeof pRec["control"] === "string"
+                        ? pRec["control"]
+                        : typeof pRec["target"] === "string"
+                          ? pRec["target"]
+                          : typeof pRec["text"] === "string"
+                            ? pRec["text"]
+                            : toolName;
+                  const winTitle =
+                    typeof pRec["window"] === "string"
+                      ? pRec["window"]
+                      : typeof pRec["app"] === "string"
+                        ? pRec["app"]
+                        : undefined;
+                  const rawAct = typeof pRec["action"] === "string" ? pRec["action"].trim() : "";
+                  const mappedAction =
+                    rawAct === "click" ||
+                    rawAct === "press" ||
+                    rawAct === "fill" ||
+                    rawAct === "type" ||
+                    rawAct === "key" ||
+                    rawAct === "scroll" ||
+                    rawAct === "inspect"
+                      ? rawAct
+                      : "press";
+                  const coActSelection = selectCoActExecutionTier({
+                    intent: `${toolName} ${targetDesc}`,
+                    targetDescription: targetDesc,
+                    action: mappedAction,
+                    safety: {
+                      handsOff: deps.config.value.handsOff,
+                      antiCheatLocked: antiCheatLockedNow,
+                      ...(winTitle ? { windowTitle: winTitle } : {}),
+                    },
+                    semanticApiAvailable: Boolean(deps.desktop?.mcpBridge || deps.hands?.mcpBridge),
+                    visualGroundingAvailable: Boolean(deps.desktop?.sight),
+                  });
+                  this.coActDecisions.push(coActSelection);
+                  if (this.coActDecisions.length > 50) {
+                    this.coActDecisions.splice(0, this.coActDecisions.length - 50);
+                  }
+                  if (!coActSelection.allowed) {
+                    return `That failed: ${coActSelection.blockedReason ?? coActSelection.reason}`;
+                  }
+                }
                 for (const k of disclosedKindsForTool(toolName)) turnDataKinds.add(k);
                 collectPrivacySignalsFromValue(params, privacyBuckets, {
                   scanAppsInStrings: true,
@@ -2788,8 +3383,49 @@ export class Brain {
                   provenance: [...turnProvenance],
                   dataKinds: [...turnDataKinds],
                 });
+                if (!this.currentTurnIsEvent && !this.moodStream.isHoldingForVerification()) {
+                  this.moodStream.afterTool();
+                  this.moodStream.beginVerificationHold();
+                }
                 const tracedBefore = this.tracedCalls.length;
+                const callBegan = Date.now();
                 const result = await origHandler(params as never);
+                if (this.tracedCalls.length === tracedBefore) {
+                  const resStr =
+                    typeof result === "string"
+                      ? result
+                      : (() => {
+                          try {
+                            return JSON.stringify(result ?? "");
+                          } catch {
+                            return String(result ?? "");
+                          }
+                        })();
+                  const inpStr = (() => {
+                    try {
+                      return JSON.stringify(params ?? {});
+                    } catch {
+                      return "{}";
+                    }
+                  })();
+                  const failedPrefix = /^(?:that failed:|error:|failed to\b|could not\b)/i.test(
+                    resStr.trim(),
+                  );
+                  this.tracedCalls.push({
+                    tool: toolName,
+                    input: clipForTrace(inpStr),
+                    result: clipForTrace(resStr),
+                    outcome: failedPrefix ? "failed" : "done",
+                    asked: false,
+                    ms: Math.max(0, Date.now() - callBegan),
+                  });
+                }
+                if (typeof result === "string" && result.length > 0 && this.turnEphemeralToolOutputs.length < 32) {
+                  this.turnEphemeralToolOutputs.push({
+                    tool: toolName,
+                    text: result.slice(0, 8_000),
+                  });
+                }
                 collectPrivacySignalsFromValue(result, privacyBuckets, {
                   scanAppsInStrings: true,
                   scanDomainCandidates: true,
@@ -3165,13 +3801,34 @@ export class Brain {
       const promptBegan = Date.now();
       let receivedTextChunk = false;
       let receivedResponseChunk = false;
-      const rawPromptReturn: unknown = await session.prompt(prompt, {
+      // A brain on the processor alone reads a long request for a minute or more before it writes
+      // anything: past a few seconds of that, the surfaces say she is still thinking (G25), until
+      // her reply begins or the prompt ends, however it ends.
+      const waiting = stillThinking((event) => deps.emit(event));
+      const strictCfg = this.readStrictVerifiedConfig();
+      const wantsConformalCapture =
+        !isNonCorrectionEvent &&
+        (strictCfg.enabled ||
+          Boolean(deps.conformalCalibrationStore) ||
+          Boolean(deps.hiddenStateProbeClient) ||
+          Boolean(strictCfg.calibrationPath));
+      // P0-1: In Strict Verified Mode, buffer ALL visible tokens and moods until post-generation
+      // conformal verification (+ KLE / probe) AND OutcomeLedger / CpuSpanVerifier complete so
+      // abstained/rejected text NEVER reaches UI or TTS (including follow-through corrections
+      // and multi-step auto-continuations).
+      if (!isNonCorrectionEvent && strictCfg.enabled) {
+        this.moodStream.beginVerificationHold();
+      }
+      const turnLogprobs: TokenLogprobEntry[] = [];
+      const stepTelemetries: ManagedLlamaStepTelemetry[] = [];
+      const promptRun = session.prompt(prompt, {
         ...(bias
           ? {
               tokenBias: () => (thinking ? bias.off : bias.on),
             }
           : {}),
         onResponseChunk: (chunk) => {
+          waiting.end();
           receivedResponseChunk = true;
           if (bias) {
             thinking =
@@ -3201,6 +3858,14 @@ export class Brain {
         },
         ...({
           beforeModelStep,
+          onPromptProgress: waiting.progress,
+          ...(wantsConformalCapture ? { logprobs: true, topLogprobs: 10 } : {}),
+          onStepTelemetry: (telemetry: ManagedLlamaStepTelemetry) => {
+            stepTelemetries.push(telemetry);
+            if (Array.isArray(telemetry.logprobs) && telemetry.logprobs.length > 0) {
+              turnLogprobs.push(...telemetry.logprobs);
+            }
+          },
           ...(message.omniAudio && !activeLocality?.leavesMachine
             ? {
                 omniAudio: message.omniAudio,
@@ -3212,6 +3877,7 @@ export class Brain {
             : {}),
         } as Record<string, unknown>),
         onFunctionCallParamsChunk: (chunk) => {
+          waiting.end();
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
             console.warn(`[brain] aborted malformed parameter loop: ${check.reason}`);
@@ -3219,109 +3885,214 @@ export class Brain {
           }
         },
         onTextChunk: (chunk) => {
+          waiting.end();
           receivedTextChunk = true;
-          this.openReply();
+          if (!this.moodStream.isHoldingForVerification()) {
+            this.openReply();
+          }
           this.moodStream.push(chunk);
         },
       });
+      const rawPromptReturn: unknown = await promptRun.finally(waiting.end);
       const promptWallMs = Date.now() - promptBegan;
-      // What she wrote after her last tool call is still being held back, in case it
-      // was thinking that slipped out OR an ungrounded action claim. Apply pre-flush
-      // outcome & receipt verification BEFORE releasing held text so UI/TTS never emit
-      // unverified claims first.
+      this.lastStepTelemetries = [...stepTelemetries];
+      // P0-1 & P0-2: Build cryptographically hashed tool receipts (including dryRun status)
+      // and run OutcomeLedger + evidence-matched CpuSpanVerifier + Conformal Abstention
+      // BEFORE releasing any buffered tokens/moods to UI or TTS!
       const turnReceipts =
         !signal.aborted && this.tracedCalls.length > 0
-          ? buildToolReceiptsFromCalls(this.tracedCalls)
+          ? buildToolReceiptsFromCalls(this.tracedCalls, undefined, { dryRun: turnDryRun })
           : [];
-      const preFlushVerifier = new CpuSpanVerifier();
+      this.lastTurnReceipts = turnReceipts;
+      if (!signal.aborted && turnReceipts.length > 0) {
+        (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
+          type: "tool-receipts",
+          receipts: turnReceipts,
+        });
+      }
+      const preFlushVerifier = new CpuSpanVerifier(
+        deps.onnxSpanVerifier ? { onnxAdapter: deps.onnxSpanVerifier } : undefined,
+      );
       let preFlushCaution: string | null = null;
+      let zeroToolSpanCaution: string | null = null;
       let preFlushGuarded = false;
-      let ranPreFlushTransform = false;
-      if (!signal.aborted) {
-        if (!message.event && this.tracedCalls.length > 0) {
-          const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
-          this.moodStream.flush((heldPostToolText) => {
-            ranPreFlushTransform = true;
-            const outcomeGuard = enforceOutcomeSpeechHonesty(heldPostToolText, preLedger);
-            let guarded = outcomeGuard.replyText;
+      let verifiedMutated = false;
+      let unmatchedCompletionClaim = false;
+      let conformalAbstained = false;
+      let rawFullReplyForFollowThrough = "";
+
+      if (signal.aborted) {
+        if (this.moodStream.isHoldingForVerification()) {
+          this.moodStream.discardHold();
+        }
+      } else if (this.moodStream.isHoldingForVerification()) {
+        const held = this.moodStream.drainHeld();
+        const hadPreToolText = this.replyHasText;
+        rawFullReplyForFollowThrough = this.replyText + held.text;
+        let candidateText = held.text;
+
+        if (!isNonCorrectionEvent && candidateText.trim().length > 0) {
+          const evidenceForAsync = deps.onnxSpanVerifier
+            ? this.buildTurnEvidenceText(effectiveMessageText)
+            : undefined;
+          if (this.tracedCalls.length > 0) {
+            const preLedger = OutcomeLedger.fromTracedCalls(this.tracedCalls);
+            const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
             if (outcomeGuard.guarded) {
+              candidateText = outcomeGuard.replyText;
               preFlushGuarded = true;
+              verifiedMutated = true;
               if (outcomeGuard.cautionNotice) preFlushCaution = outcomeGuard.cautionNotice;
             }
-            const spanCheck = preFlushVerifier.verifySync(guarded, turnReceipts);
+            const spanCheck = deps.onnxSpanVerifier
+              ? await preFlushVerifier.verifyAsync(candidateText, turnReceipts, evidenceForAsync)
+              : preFlushVerifier.verifySync(candidateText, turnReceipts);
             if (!spanCheck.verified) {
               preFlushGuarded = true;
-              if (spanCheck.guardedReply) guarded = spanCheck.guardedReply;
+              unmatchedCompletionClaim = true;
+              verifiedMutated = true;
+              if (spanCheck.guardedReply) {
+                candidateText =
+                  hadPreToolText && !spanCheck.guardedReply.startsWith("\n")
+                    ? `\n\n${spanCheck.guardedReply}`
+                    : spanCheck.guardedReply;
+              }
               if (!preFlushCaution && spanCheck.cautionNotice) {
                 preFlushCaution = spanCheck.cautionNotice;
               }
             }
-            return guarded;
-          });
-        } else {
-          this.moodStream.flush();
+          } else {
+            const zeroSpan = deps.onnxSpanVerifier
+              ? await preFlushVerifier.verifyAsync(candidateText, [], evidenceForAsync)
+              : preFlushVerifier.verifySync(candidateText, []);
+            if (!zeroSpan.verified) {
+              preFlushGuarded = true;
+              unmatchedCompletionClaim = true;
+              verifiedMutated = true;
+              if (zeroSpan.guardedReply) {
+                candidateText = zeroSpan.guardedReply;
+              }
+              if (!preFlushCaution && zeroSpan.cautionNotice) {
+                preFlushCaution = zeroSpan.cautionNotice;
+              }
+            }
+          }
+
+          // P0-1: Run conformal abstention (+ Tier-2 KLE + hidden-state probe) BEFORE emitting
+          // any buffered tokens to UI/TTS!
+          if (wantsConformalCapture || turnLogprobs.length > 0) {
+            const conformalRes = await this.evaluateTurnConformalPreEmission({
+              candidateReply: candidateText,
+              userText: effectiveMessageText,
+              tokenLogprobs: turnLogprobs,
+              strictVerified: strictCfg.enabled,
+              hiddenStateProbeUrl: strictCfg.hiddenStateProbeUrl,
+              session,
+              hookCtx,
+              signal,
+            });
+            if (conformalRes.decision) {
+              if (conformalRes.decision.action === "abstain" && conformalRes.decision.guardedReply) {
+                conformalAbstained = true;
+                candidateText = conformalRes.decision.guardedReply;
+                verifiedMutated = true;
+                preFlushGuarded = true;
+                preFlushCaution = conformalRes.decision.reason;
+              } else if (
+                conformalRes.decision.action === "hedge" &&
+                conformalRes.decision.guardedReply
+              ) {
+                candidateText = conformalRes.decision.guardedReply;
+                if (!preFlushCaution) preFlushCaution = conformalRes.decision.reason;
+              }
+            }
+          }
         }
-      }
-      // Fallback: if MoodStream released early (e.g. `</think>` or >= 600 chars) so
-      // `transformWatched` was skipped, still run `CpuSpanVerifier.verifySync` on `this.replyText`.
-      if (
-        !signal.aborted &&
-        !message.event &&
-        this.tracedCalls.length > 0 &&
-        !ranPreFlushTransform &&
-        this.replyText.trim().length > 0
-      ) {
-        const spanCheck = preFlushVerifier.verifySync(this.replyText, turnReceipts);
-        if (!spanCheck.verified) {
-          preFlushGuarded = true;
-          if (spanCheck.guardedReply) this.replyText = spanCheck.guardedReply;
-          if (!preFlushCaution && spanCheck.cautionNotice) {
-            preFlushCaution = spanCheck.cautionNotice;
+
+        if (candidateText.length > 0) {
+          this.openReply();
+          this.moodStream.commitHold(
+            candidateText,
+            verifiedMutated ? { mood: "worried", dropBufferedMoods: true } : undefined,
+          );
+        } else {
+          this.moodStream.commitHold("");
+        }
+      } else {
+        // Normal (non-Strict-Verified) 0-tool banter or event turn: streamed live with zero extra latency.
+        this.moodStream.flush();
+        rawFullReplyForFollowThrough = this.replyText;
+        if (!isNonCorrectionEvent && this.replyText.trim().length > 0) {
+          const evidenceForAsync = deps.onnxSpanVerifier
+            ? this.buildTurnEvidenceText(effectiveMessageText)
+            : undefined;
+          const zeroSpan = deps.onnxSpanVerifier
+            ? await preFlushVerifier.verifyAsync(this.replyText, [], evidenceForAsync)
+            : preFlushVerifier.verifySync(this.replyText, []);
+          if (!zeroSpan.verified) {
+            preFlushGuarded = true;
+            unmatchedCompletionClaim = true;
+            if (zeroSpan.cautionNotice) {
+              zeroToolSpanCaution = zeroSpan.cautionNotice;
+            }
           }
         }
       }
-      if (preFlushCaution && !signal.aborted) {
-        deps.emit({ type: "caution", message: preFlushCaution });
-      }
+
       // Follow-through: what she said is read against what was done while she said it
       // (see `followThrough.ts`), and what that calls for is carried out in order.
-      const { followUps, falseClaim: checkFalseClaim } = await checkReply({
-        message,
-        reply: this.replyText,
-        saidBeforeLastTool: this.saidBeforeLastTool,
-        steps: this.steps,
-        toolsDone: this.toolsDone,
-        actionsRun: this.actionsRun,
-        refused: this.turnRefused,
-        handsOff: deps.config.value.handsOff,
-        hadNotes: notes !== null,
-        onScreen,
-        turnsSinceTool: this.turnsSinceTool,
-        offeredFewer: this.offeredFewer,
-        userAddress: deps.config.value.character.userAddress,
-        has: (tool) => Object.hasOwn(everyTool, tool),
-        offered: (tool) => Object.hasOwn(functions, tool),
-        aborted: () => signal.aborted,
-        userWentOn: () => this.backlog.some((waiting) => !waiting.event),
-        secondLook: async () => {
-          try {
-            const answer = await session.decide(CLAIM_CHECK, {
-              functions,
-              signal,
-              ...({ beforeModelStep } as Record<string, unknown>),
-            });
-            deps.lab?.onClaimCheck?.(answer.claimed.value, this.replyText);
-            return answer.claimed.value;
-          } catch (error) {
-            // The check failing is logged and traced visibly; followThrough falls back to local heuristics.
-            if (!signal.aborted) {
-              console.warn("[brain] the follow-through check could not run:", error);
-              this.tracedChecks.push({ found: "check-failed", did: "skipped" });
-            }
-            return null;
-          }
-        },
-      });
+      // Skipped when Strict Verified Mode already safely abstained before emission.
+      const { followUps, falseClaim: checkFalseClaim } = conformalAbstained
+        ? { followUps: [] as { found: TracedCheck["found"]; did: TracedCheck["did"]; notice?: string; correction?: { text: string; lookup: boolean } }[], falseClaim: true }
+        : await checkReply({
+            message,
+            reply: this.replyText,
+            rawReply: rawFullReplyForFollowThrough,
+            unmatchedCompletionClaim,
+            saidBeforeLastTool: this.saidBeforeLastTool,
+            steps: this.steps,
+            toolsDone: this.toolsDone,
+            actionsRun: this.actionsRun,
+            refused: this.turnRefused,
+            handsOff: deps.config.value.handsOff,
+            hadNotes: notes !== null,
+            onScreen,
+            turnsSinceTool: this.turnsSinceTool,
+            offeredFewer: this.offeredFewer,
+            userAddress: deps.config.value.character.userAddress,
+            has: (tool) => Object.hasOwn(everyTool, tool),
+            offered: (tool) => Object.hasOwn(functions, tool),
+            aborted: () => signal.aborted,
+            userWentOn: () => this.backlog.some((waiting) => !waiting.event),
+            onEpistemicDecision: (record) => this.recordEpistemicDecision(record),
+            secondLook: async () => {
+              try {
+                const answer = await session.decide(CLAIM_CHECK, {
+                  functions,
+                  signal,
+                  ...({ beforeModelStep } as Record<string, unknown>),
+                });
+                deps.lab?.onClaimCheck?.(answer.claimed.value, rawFullReplyForFollowThrough);
+                return answer.claimed.value;
+              } catch (error) {
+                // The check failing is logged and traced visibly; followThrough falls back to local heuristics.
+                if (!signal.aborted) {
+                  console.warn("[brain] the follow-through check could not run:", error);
+                  this.tracedChecks.push({ found: "check-failed", did: "skipped" });
+                }
+                return null;
+              }
+            },
+          });
+      let emittedPreFlushCaution = false;
+      if (
+        preFlushCaution &&
+        !signal.aborted &&
+        !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
+      ) {
+        deps.emit({ type: "caution", message: preFlushCaution });
+        emittedPreFlushCaution = true;
+      }
       let falseClaim = checkFalseClaim || preFlushGuarded;
       let honestyEvaluated = false;
       if (hookCtx && hookPipeline && !signal.aborted) {
@@ -3339,7 +4110,7 @@ export class Brain {
             this.replyText = afterPlan.guardedReplyText;
             falseClaim = true;
           }
-          if (afterPlan.cautionNotice && !preFlushCaution) {
+          if (afterPlan.cautionNotice && !emittedPreFlushCaution && !preFlushCaution) {
             deps.emit({ type: "caution", message: afterPlan.cautionNotice });
           }
         }
@@ -3348,7 +4119,12 @@ export class Brain {
         }
       }
       // Enforce strict drafted-vs-sent speech honesty on real turns even when no custom hook is registered.
-      if (!honestyEvaluated && !signal.aborted && !message.event && this.tracedCalls.length > 0) {
+      if (
+        !honestyEvaluated &&
+        !signal.aborted &&
+        !isNonCorrectionEvent &&
+        this.tracedCalls.length > 0
+      ) {
         const honestyCtx: Pick<
           TurnHookContext,
           | "replyText"
@@ -3369,7 +4145,7 @@ export class Brain {
           this.replyText = decision.guardedReplyText;
           falseClaim = true;
         }
-        if (decision.cautionNotice && !preFlushCaution) {
+        if (decision.cautionNotice && !emittedPreFlushCaution && !preFlushCaution) {
           deps.emit({ type: "caution", message: decision.cautionNotice });
         }
       }
@@ -3403,6 +4179,35 @@ export class Brain {
             ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
           });
         }
+      }
+      if (
+        !signal.aborted &&
+        verifiedMutated &&
+        !followUps.some((f) => f.correction !== undefined) &&
+        this.replyText.trim().length > 0 &&
+        typeof deps.engine.setHistory === "function"
+      ) {
+        const hist = deps.engine.getHistory();
+        const lastIdx = hist.length - 1;
+        const lastItem = lastIdx >= 0 ? hist[lastIdx] : undefined;
+        if (lastItem && lastItem.type === "model" && Array.isArray(lastItem.response)) {
+          const nonStringParts = lastItem.response.filter((part) => typeof part !== "string");
+          const updated = [...hist];
+          updated[lastIdx] = {
+            ...lastItem,
+            response: [...nonStringParts, this.replyText],
+          };
+          deps.engine.setHistory(updated);
+        }
+      }
+      if (
+        zeroToolSpanCaution &&
+        !preFlushCaution &&
+        !signal.aborted &&
+        !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
+      ) {
+        deps.emit({ type: "caution", message: zeroToolSpanCaution });
+        preFlushCaution = zeroToolSpanCaution;
       }
       // An event she said nothing readable about (only tool markup, say) must still reach
       // the user: a reminder may not vanish because of how she worded it.
@@ -3750,7 +4555,57 @@ export class Brain {
         hookCtx.flags.antiCheatLocked = antiCheatCommit;
         hookCtx.replyText = this.replyText;
         hookCtx.falseClaim = falseClaim;
+        if (!this.conformalEvaluatedInTurn && (wantsConformalCapture || turnLogprobs.length > 0)) {
+          await this.ensureConformalCalibrationLoaded();
+          if (turnLogprobs.length > 0) {
+            hookCtx.flags.tokenLogprobs = turnLogprobs;
+          }
+          if (!deps.hiddenStateProbeClient) {
+            const sessionProbeCfg = (
+              session as {
+                getLoopbackProbeClientConfig?: () => {
+                  baseUrl: string;
+                  fetchImpl: typeof fetch;
+                } | null;
+              }
+            ).getLoopbackProbeClientConfig?.();
+            if (sessionProbeCfg && isLoopbackProbeUrl(sessionProbeCfg.baseUrl)) {
+              this.turnProbeClient = new LlamaHiddenStateProbeClient({
+                baseUrl: sessionProbeCfg.baseUrl,
+                fetchImpl: sessionProbeCfg.fetchImpl,
+              });
+            } else if (
+              strictCfg.hiddenStateProbeUrl &&
+              isLoopbackProbeUrl(strictCfg.hiddenStateProbeUrl)
+            ) {
+              this.turnProbeClient = new LlamaHiddenStateProbeClient({
+                baseUrl: strictCfg.hiddenStateProbeUrl,
+              });
+            }
+          }
+        }
         await hookPipeline.runBeforeCommit(hookCtx);
+        if (!this.conformalEvaluatedInTurn) {
+          const conformalDecision = hookCtx.flags.conformalDecision as
+            | ConformalAbstentionDecision
+            | undefined;
+          const probeEval = hookCtx.flags.hiddenStateProbeEval as
+            | HiddenStateProbeEvaluation
+            | undefined;
+          if (conformalDecision) {
+            this.lastConformalDecision = conformalDecision;
+            if (conformalDecision.action === "abstain" || conformalDecision.action === "hedge") {
+              this.replyText = hookCtx.replyText;
+              falseClaim = hookCtx.falseClaim;
+              if (!emittedPreFlushCaution && !preFlushCaution) {
+                deps.emit({ type: "caution", message: conformalDecision.reason });
+              }
+            }
+          }
+          if (probeEval) {
+            this.lastHiddenStateProbeEval = probeEval;
+          }
+        }
       }
       const needsTurnStats = !signal.aborted && Boolean(this.costAudit || deps.onTrace);
       const meterAfter = needsTurnStats ? (deps.engine.meter?.() ?? null) : null;
@@ -3919,6 +4774,15 @@ export class Brain {
         deps.emit({ type: "error", message: plainTurnError(error) });
       }
     } finally {
+      this.currentTurnMessageText = "";
+      this.currentTurnOwnerText = "";
+      this.currentTurnIsEvent = false;
+      this.conformalEvaluatedInTurn = false;
+      this.turnEphemeralToolOutputs.length = 0;
+      this.turnProbeClient = null;
+      if (this.moodStream.isHoldingForVerification()) {
+        this.moodStream.discardHold();
+      }
       // The call the turn started on, and the one it escalated to if any: each that went out
       // but did not finish is kept with how it ended.
       for (const call of new Set([offMachine.first, offMachine.call])) {
@@ -4118,7 +4982,8 @@ export class Brain {
         stop.signal,
       );
       if (result.did === "nothing") return;
-      if (this.turnActive || this.turnsBegun !== begun || this.disposed) return;
+      // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
+      if (this.turnActive || this.turnsBegun !== begun || this.disposed || this.held) return;
       const oldExchangeCount = splitHistoryExchanges(history).exchanges.length;
       const nextExchangeCount = splitHistoryExchanges(result.items).exchanges.length;
       engine.setHistory(result.items);
@@ -4210,7 +5075,10 @@ export class Brain {
         });
         const keyOf = (item: { id: string; updatedAt: string }): string =>
           `${item.id}@${item.updatedAt}`;
-        const fresh = found.filter(({ memory: item }) => !this.notesGiven.has(keyOf(item)));
+        const freshAll = found.filter(({ memory: item }) => !this.notesGiven.has(keyOf(item)));
+        const fresh = memory
+          ? filterSupersededMemories(freshAll, memory.all(), trimmed)
+          : freshAll;
         if (fresh.length > 0) {
           const described = describeRecalled(fresh, userAddress);
           if (process.env["AI_CHAN_DEBUG"]) {
@@ -4252,12 +5120,17 @@ export class Brain {
       const maxAutoInject = 2;
       let autoInjected = 0;
       if (memory) {
-        const lexicalHits = lexicalTrigramRecall(trimmed, memory.all(), {
-          exclusionPolicy: activeExclusion,
-          limit: maxAutoInject,
-          skipKinds: ["profile", "preference"],
-          excludeIds: includedIds,
-        });
+        const allMemories = memory.all();
+        const lexicalHits = filterSupersededMemories(
+          lexicalTrigramRecall(trimmed, allMemories, {
+            exclusionPolicy: activeExclusion,
+            limit: maxAutoInject,
+            skipKinds: ["profile", "preference"],
+            excludeIds: includedIds,
+          }),
+          allMemories,
+          trimmed,
+        );
         if (lexicalHits.length > 0) {
           sections.push(describeRecalled(lexicalHits, userAddress));
           for (const { memory: item } of lexicalHits) {
@@ -4679,6 +5552,19 @@ export class Brain {
       dryRun: this.turnDryRun,
       ...(this.dryRunner ? { dryRunner: this.dryRunner } : {}),
       ...(this.quarantinedReader ? { quarantinedReader: this.quarantinedReader } : {}),
+      turnEvidenceText: () =>
+        this.buildTurnEvidenceText(this.currentTurnMessageText, { forMemoryWrite: true }),
+      turnOwnerText: () => this.turnOwnerWords(),
+      currentOwnerMessage: () => this.currentTurnOwnerText,
+      now: () => deps.lab?.now?.() ?? new Date(),
+      ...(deps.postActionHealthProbes
+        ? {
+            postActionHealthProbes: deps.postActionHealthProbes,
+            onPostActionHealth: (report: PostActionHealthReport) => {
+              this.lastPostActionHealth = report;
+            },
+          }
+        : {}),
       ...(this.capabilityGrants
         ? { consumeGrant: (grantId: string) => this.capabilityGrants?.consume(grantId) ?? false }
         : {}),
@@ -4828,10 +5714,14 @@ export class Brain {
       },
       activity: (label) => {
         // Text after a tool call is a new paragraph, not a continuation of the last one.
-        if (this.replyHasText) this.moodStream.push("\n\n");
-        // What she had written is shown before the tool's label, and what she writes
-        // next is watched for thinking that slipped out.
+        if (this.replyHasText || this.moodStream.hasBufferedText()) this.moodStream.push("\n\n");
+        // What she had written before the first tool is shown (unless Strict Verified Mode is
+        // already holding the whole turn), and everything written after ANY tool call is held
+        // for outcome honesty + evidence-matched receipt verification before UI/TTS emission.
         this.moodStream.afterTool();
+        if (!this.currentTurnIsEvent) {
+          this.moodStream.beginVerificationHold();
+        }
         deps.emit({ type: "activity", label });
       },
       // A question raised by a message from another device is not shown on the PC, where
@@ -4848,8 +5738,13 @@ export class Brain {
         return allowed;
       },
       step: () => {
-        // What she writes from here on comes after this call; what came before it was
-        // said before she knew how it would go.
+        // What she writes from here on comes after this call; flush any pre-tool preamble and
+        // arm post-tool verification hold BEFORE permission/execution so even declined or
+        // failed tool calls can never leak an unverified completion claim to UI/TTS.
+        if (!this.currentTurnIsEvent && !this.moodStream.isHoldingForVerification()) {
+          this.moodStream.afterTool();
+          this.moodStream.beginVerificationHold();
+        }
         this.saidBeforeLastTool = this.replyText.length;
         return (this.steps += 1);
       },

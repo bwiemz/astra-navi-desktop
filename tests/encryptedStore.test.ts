@@ -600,7 +600,11 @@ describe("F2.1 Secrets Hardening, EncryptedStore, and At-Rest Store Integration"
     ]) {
       expect(rawDb.includes(Buffer.from(secretStr, "utf8"))).toBe(false);
     }
-  });
+    // 15 scrypt runs (about 100-200 ms of blocked CPU each), two key rotations that re-seal every
+    // store, and the stores opened again after each: about 1.2 s here and 2.8 s on a CI runner,
+    // against Linux's 5 s default. On a runner where every file ran 1.7-1.9 times slower it ran past 5 s
+    // (job 151910414668). 20 s still fails a hang.
+  }, testLimit(20_000));
 
   it("covers LocalSecretBackendProbe across darwin/win32/linux and os-keyring key rotation", async () => {
     expect(resolveLocalSecretBackend({ platform: "darwin", safeStorageAvailable: true })).toEqual({

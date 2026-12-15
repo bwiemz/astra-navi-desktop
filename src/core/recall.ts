@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { EpisodeRecord } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { MEMORY_STATUS_NO_VERIFIED_RECORD, runHippoRagPpr } from "./hippoRagPpr.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   ACT_R_DECAY_LAMBDA,
@@ -79,6 +81,10 @@ export interface RelevantOptions {
   proactiveCooldownDays?: number;
   /** Optional reference epoch ms for deterministic ACT-R activation decay & cooldown checks. */
   nowMs?: number;
+  /** Optional clean episodes anchored into HippoRAG-2 passage-anchored dual-node PPR. */
+  episodes?: readonly EpisodeRecord[];
+  /** Optional calibrated HippoRAG-2 PPR floor override for `NO_VERIFIED_RECORD`. */
+  pprVerifiedFloor?: number;
 }
 
 export interface UnifiedSearchResult {
@@ -93,7 +99,11 @@ export interface RecallOptions {
   exclusionPolicy?: ExclusionPolicy;
   vaultRag?: VaultRagIndex;
   connectorManager?: MemoryConnectorManager;
+  /** Optional provider returning recent clean active episodes anchored into HippoRAG-2 Passage PPR. */
+  episodeProvider?: () => readonly EpisodeRecord[];
 }
+
+export { MEMORY_STATUS_NO_VERIFIED_RECORD };
 
 export interface HybridRecallResult {
   results: Recalled[];
@@ -101,6 +111,12 @@ export interface HybridRecallResult {
   abstentionReason: string | null;
   channelsUsed: string[];
   filteredOutCount: number;
+  /** HippoRAG-2 retrieval confidence verdict (`VERIFIED_RECORD` vs `NO_VERIFIED_RECORD`). */
+  verifiedRecordStatus?: "VERIFIED_RECORD" | "NO_VERIFIED_RECORD";
+  /** Emits `[MEMORY_STATUS: NO_VERIFIED_RECORD]` when recall abstains below the verified floor. */
+  statusMarker?: string | null;
+  /** Top HippoRAG-2 Passage-Anchored PPR score observed for this query. */
+  pprTopScore?: number;
 }
 
 export interface AbstentionInput {
@@ -166,20 +182,29 @@ function extractTrigramTerms(query: string): string[] {
 function trigramOverlapScore(queryTerms: readonly string[], haystack: string): number {
   if (queryTerms.length === 0 || !haystack) return 0;
   const lower = haystack.toLowerCase();
+  const hayWords = lower.split(/[^a-z0-9._-]+/).filter((w) => w.length >= 3);
   let matched = 0;
   for (const term of queryTerms) {
     const t = term.toLowerCase();
     if (t.length < 3) continue;
     if (lower.includes(t)) {
       matched += 1;
-    } else if (t.length >= 5) {
-      // Check 3-char sliding trigrams for typo resilience when SQLite trigram isn't available.
-      let subHits = 0;
+    } else if (t.length >= 5 && /^[a-z0-9._-]+$/.test(t)) {
+      // Check 3-char sliding trigrams strictly within individual tokens of comparable length
+      // so scattered trigrams across unrelated words (e.g. "printer" matching "repaint ... spring")
+      // never cause false trigram boosts while preserving typo resilience.
       const totalTri = t.length - 2;
-      for (let i = 0; i < totalTri; i += 1) {
-        if (lower.includes(t.slice(i, i + 3))) subHits += 1;
+      let bestWordRatio = 0;
+      for (const word of hayWords) {
+        if (Math.abs(word.length - t.length) > 3) continue;
+        let subHits = 0;
+        for (let i = 0; i < totalTri; i += 1) {
+          if (word.includes(t.slice(i, i + 3))) subHits += 1;
+        }
+        const ratio = subHits / totalTri;
+        if (ratio > bestWordRatio) bestWordRatio = ratio;
       }
-      if (subHits / totalTri >= 0.6) matched += 0.7;
+      if (bestWordRatio >= 0.6) matched += 0.7;
     }
   }
   return Math.min(1, matched / Math.max(1, Math.min(queryTerms.length, 4)));
@@ -282,6 +307,7 @@ export class Recall {
   private exclusionPolicy: ExclusionPolicy | null;
   private vaultRag: VaultRagIndex | null;
   private connectorManager: MemoryConnectorManager | null;
+  private episodeProvider: (() => readonly EpisodeRecord[]) | null;
   /** Each memory's whole text as something to be found. Kept until the text changes. */
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
@@ -299,6 +325,11 @@ export class Recall {
     this.exclusionPolicy = options.exclusionPolicy ?? store.getExclusionPolicy();
     this.vaultRag = options.vaultRag ?? null;
     this.connectorManager = options.connectorManager ?? null;
+    this.episodeProvider = options.episodeProvider ?? null;
+  }
+
+  setEpisodeProvider(provider: (() => readonly EpisodeRecord[]) | null): void {
+    this.episodeProvider = provider;
   }
 
   setExclusionPolicy(policy: ExclusionPolicy | null): void {
@@ -610,6 +641,9 @@ export class Recall {
         abstentionReason: "chitchat_or_empty_query",
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore: 0,
       };
     }
 
@@ -628,6 +662,9 @@ export class Recall {
         abstentionReason: "embedder_unavailable",
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore: 0,
       };
     }
 
@@ -728,19 +765,92 @@ export class Recall {
       }
     }
 
-    // Channel 3: 1-to-2-hop entity-graph expansion over temporally valid, non-quarantined edges.
-    const seedEntities = this.collectSeedEntities(query, pool, directSeeds, options);
+    // Channel 3: 1-to-2-hop entity-graph expansion + HippoRAG-2 Passage-Anchored Dual-Node PPR.
+    const isAuditQuery =
+      options.includeInvalidated === true ||
+      options.includeQuarantined === true ||
+      options.includeOutsideTainted === true;
+    const semValuesDesc = [...semanticScores.values()].sort((a, b) => b - a);
+    const topSem = semValuesDesc[0] ?? 0;
+    const medianSem = semValuesDesc[Math.floor(semValuesDesc.length / 2)] ?? 0;
+    const isFlatSemanticNoise =
+      semanticAvailable &&
+      lexicalScores.size === 0 &&
+      trigramScores.size === 0 &&
+      pool.length >= 3 &&
+      semValuesDesc.length >= 2 &&
+      topSem < 0.855 &&
+      topSem - medianSem < 0.025;
+
+    const effectiveDirectSeeds = isFlatSemanticNoise ? new Set<string>() : directSeeds;
+    const seedEntities = this.collectSeedEntities(query, pool, effectiveDirectSeeds, options);
     const expansion = this.store.expandEntityGraph(seedEntities, {
       maxHops: options.maxHops ?? 2,
       asOf: options.asOf,
       namespace: options.namespace,
     });
-    const graphByFact = new Map<string, { hops: 1 | 2; weight: number }>();
+    const graphByFact = new Map<string, { hops: 1 | 2 | 3; weight: number }>();
     for (const hit of expansion.factHits) {
       if (!poolIds.has(hit.factId)) continue;
       graphByFact.set(hit.factId, { hops: hit.hops, weight: hit.weight });
     }
+    const activeEdgesForPpr = this.store.getEdges({
+      asOf: options.asOf,
+      namespace: options.namespace,
+      includeInvalidated: false,
+      includeQuarantined: false,
+      includeOutsideTainted: false,
+    });
+    const episodesForPpr =
+      options.episodes ?? (this.episodeProvider ? this.episodeProvider() : []);
+    const hasEntityGraphStructure =
+      activeEdgesForPpr.length > 0 ||
+      episodesForPpr.length > 0 ||
+      pool.some((m) => Boolean(m.subject || m.value || m.field || m.tags.length > 0));
+    let pprTopScore = 0;
+    let pprContributed = false;
+    // Run HippoRAG-2 dual-node PPR only when genuine entity-graph anchors exist, outside
+    // audit-flag queries (where PPR excludes quarantined/tainted/invalidated records and
+    // would asymmetrically evict explicitly audited hits via `best - windowSpread`), and
+    // never on flat low-margin semantic noise (which must reach the abstention gate).
+    if (!isAuditQuery && !isFlatSemanticNoise && hasEntityGraphStructure) {
+      const passageSeedWeights = new Map<string, number>();
+      for (const id of effectiveDirectSeeds) {
+        const semW = semanticScores.get(id) ?? 0;
+        const lexW = lexicalScores.get(id) ?? 0;
+        const triW = trigramScores.get(id) ?? 0;
+        const w = Math.max(semW, lexW, triW);
+        if (w > 0) passageSeedWeights.set(id, w);
+      }
+      const ppr = runHippoRagPpr(query, pool, activeEdgesForPpr, episodesForPpr, {
+        extraSeedEntities: seedEntities,
+        passageSeedWeights,
+        limit: Math.max(limit * 3, 12),
+        ...(options.pprVerifiedFloor !== undefined
+          ? { verifiedFloor: options.pprVerifiedFloor }
+          : {}),
+      });
+      pprTopScore = ppr.topScore;
+      if (ppr.seedEntities.length > 0) {
+        for (const pprHit of ppr.hits) {
+          if (
+            pprHit.sourceType !== "memory" ||
+            !poolIds.has(pprHit.sourceId) ||
+            pprHit.anchoredEntities.length === 0
+          ) {
+            continue;
+          }
+          const prev = graphByFact.get(pprHit.sourceId);
+          const pprWeight = Number((0.45 + 0.55 * pprHit.normalizedScore).toFixed(4));
+          if (!prev || pprWeight > prev.weight) {
+            graphByFact.set(pprHit.sourceId, { hops: pprHit.hops, weight: pprWeight });
+            pprContributed = true;
+          }
+        }
+      }
+    }
     if (graphByFact.size > 0) channelsUsed.push("entity_graph");
+    if (pprContributed) channelsUsed.push("hipporag2_ppr");
 
     // Fuse all 4 channels.
     const scored: Recalled[] = [];
@@ -806,6 +916,9 @@ export class Recall {
         abstentionReason: abstention.reason,
         channelsUsed,
         filteredOutCount,
+        verifiedRecordStatus: "NO_VERIFIED_RECORD",
+        statusMarker: MEMORY_STATUS_NO_VERIFIED_RECORD,
+        pprTopScore,
       };
     }
 
@@ -817,12 +930,16 @@ export class Recall {
       .filter((entry) => entry.score >= best - windowSpread || (entry.graphHops ?? 0) > 0)
       .slice(0, limit);
 
+    const abstained = results.length === 0;
     return {
       results,
-      abstained: results.length === 0,
-      abstentionReason: results.length === 0 ? "below_confidence_threshold" : null,
+      abstained,
+      abstentionReason: abstained ? "below_confidence_threshold" : null,
       channelsUsed,
       filteredOutCount,
+      verifiedRecordStatus: abstained ? "NO_VERIFIED_RECORD" : "VERIFIED_RECORD",
+      statusMarker: abstained ? MEMORY_STATUS_NO_VERIFIED_RECORD : null,
+      pprTopScore,
     };
   }
 
@@ -962,6 +1079,130 @@ export async function onlyNew(
     fresh.push(candidate);
   });
   return fresh;
+}
+
+const HISTORICAL_MEMORY_QUERY_RE =
+  /\b(?:before\b|previously|formerly|used\s+to|earlier\b|prior\b|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d)\b|以前|前に|之前/i;
+
+const SUPERSEDE_TRANSITION_PATTERNS: readonly RegExp[] = [
+  /\b(?:switched|moved|relocated|upgraded|migrated|changed)\b[^.!?\n]{0,60}\bfrom\s+([a-z0-9][a-z0-9 ._-]{1,30}?)\s+to\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
+  /\breplaced\s+(?:the\s+|my\s+|old\s+)?([a-z0-9][a-z0-9 ._-]{1,30}?)\s+with\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
+];
+
+const SUPERSEDE_STOPWORDS = new Set([
+  "captain",
+  "owner",
+  "user",
+  "from",
+  "with",
+  "into",
+  "that",
+  "this",
+  "main",
+  "switched",
+  "moved",
+  "relocated",
+  "upgraded",
+  "migrated",
+  "changed",
+  "replaced",
+  "runs",
+  "uses",
+  "lives",
+]);
+
+function escapeRegExpTerm(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractSupersedeTransition(text: string): { from: string; to: string } | null {
+  for (const re of SUPERSEDE_TRANSITION_PATTERNS) {
+    const m = re.exec(text);
+    const from = m?.[1]?.trim().toLowerCase() ?? "";
+    const to = m?.[2]?.trim().toLowerCase() ?? "";
+    if (from.length >= 2 && to.length >= 2 && from !== to) {
+      return { from, to };
+    }
+  }
+  return null;
+}
+
+/**
+ * Filters out older facts explicitly superseded by a newer active clean transition fact
+ * (e.g. `"switched the main workstation from Ubuntu to Arch Linux"` superseding
+ * `"main workstation runs Ubuntu 22.04"`) for current-state queries while preserving full
+ * historical notes whenever the user asks about the past (`before`, `in January 2026`, etc.).
+ */
+export function filterSupersededMemories<T extends { memory: Memory }>(
+  hits: readonly T[],
+  allMemories: readonly Memory[],
+  query: string,
+): T[] {
+  if (hits.length === 0 || HISTORICAL_MEMORY_QUERY_RE.test(query)) return [...hits];
+
+  const orderById = new Map<string, number>();
+  allMemories.forEach((m, idx) => orderById.set(m.id, idx));
+
+  const transitions: {
+    memory: Memory;
+    updatedMs: number;
+    order: number;
+    fromRe: RegExp;
+    toRe: RegExp;
+    domainTokens: Set<string>;
+  }[] = [];
+
+  for (const mem of allMemories) {
+    if (
+      !isActiveMemory(mem) ||
+      mem.quarantined === true ||
+      isUntrustedOrLocalOnlyMemory({ ...mem, quarantined: false })
+    ) {
+      continue;
+    }
+    const tr = extractSupersedeTransition(mem.text);
+    if (!tr) continue;
+    const updatedMs = Date.parse(mem.updatedAt);
+    const domainTokens = new Set(
+      meaningfulTokens(mem.text)
+        .map((t) => t.toLowerCase())
+        .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t)),
+    );
+    transitions.push({
+      memory: mem,
+      updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0,
+      order: orderById.get(mem.id) ?? -1,
+      fromRe: new RegExp(`\\b${escapeRegExpTerm(tr.from)}\\b`, "i"),
+      toRe: new RegExp(`\\b${escapeRegExpTerm(tr.to)}\\b`, "i"),
+      domainTokens,
+    });
+  }
+
+  if (transitions.length === 0) return [...hits];
+
+  return hits.filter((entry) => {
+    const cand = entry.memory;
+    if ((cand.kind as string) === "owner_rule") return true;
+    const candMs = Date.parse(cand.updatedAt);
+    const candTime = Number.isFinite(candMs) ? candMs : 0;
+    const candOrder = orderById.get(cand.id) ?? -1;
+    const candTokens = meaningfulTokens(cand.text)
+      .map((t) => t.toLowerCase())
+      .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t));
+
+    for (const tr of transitions) {
+      if (tr.memory.id === cand.id) continue;
+      const newer =
+        tr.updatedMs > candTime ||
+        (tr.updatedMs === candTime &&
+          (tr.order > candOrder || extractSupersedeTransition(cand.text) === null));
+      if (!newer) continue;
+      if (!tr.fromRe.test(cand.text) || tr.toRe.test(cand.text)) continue;
+      const sharesDomain = candTokens.some((tok) => tr.domainTokens.has(tok));
+      if (sharesDomain) return false;
+    }
+    return true;
+  });
 }
 
 /** Writes recalled memories as the short block put after the user's message. */

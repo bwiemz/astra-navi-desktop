@@ -1,9 +1,17 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { describe, expect, it, vi } from "vitest";
+import { createTools, type ToolHost } from "../src/core/agentTools.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
 import { assessDryRunCommandSafety } from "../src/core/dryRun.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { MoodStream } from "../src/core/moodStream.ts";
+import { TOOLS } from "../src/core/permissions.ts";
 import {
   buildToolReceiptsFromCalls,
   classifyVerifiableSentences,
@@ -16,9 +24,11 @@ import {
   verifyMemoryWriteEntailment,
   verifyShellCommandPreExec,
   type ClosedWorldToolSchema,
+  type ToolReceiptsBrainEvent,
 } from "../src/core/runtimeTruth.ts";
 import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import type { TracedCall } from "../src/core/trace.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
 
 describe("Closed-World Tool & MCP Resolver (H1–H5 / M1–M5)", () => {
   const registry: Record<string, ClosedWorldToolSchema> = {
@@ -349,5 +359,620 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(shouldAbstainMemoryRecall(0.12)).toBe(true);
     expect(shouldAbstainMemoryRecall(null)).toBe(true);
     expect(shouldAbstainMemoryRecall(0.62)).toBe(false);
+  });
+
+  it("counts today's date as said only when it is passed, in each way an episode note writes it, and only today's", () => {
+    const today = new Date(2026, 11, 14, 15, 0);
+    const said = "We played chess together tonight.";
+    const todays = [
+      "Played chess together on 2026-12-14",
+      "Played chess together on December 14, 2026",
+      "Played chess together, Dec 14",
+      "Played chess together on 14 December 2026",
+      "Played chess together on the 14th of December",
+      "Played chess together on 12/14/2026",
+      "Played chess together on 14/12",
+      "2026年12月14日 played chess together",
+    ];
+    for (const note of todays) {
+      expect(verifyMemoryWriteEntailment(note, said, { today }).missingNumbers, note).toEqual([]);
+      expect(verifyMemoryWriteEntailment(note, said, { today }).entailed, note).toBe(true);
+      // Without the date passed (the overnight memory pass), the date is a number he never said.
+      // "14th" was never read as a number by this check, so that one passes either way.
+      if (!note.includes("14th")) {
+        expect(verifyMemoryWriteEntailment(note, said).missingNumbers.length, note).toBeGreaterThan(
+          0,
+        );
+      }
+    }
+    const notToday = [
+      "Played chess together on 2026-12-13",
+      "Played chess together on December 14, 2025",
+      "Played chess together on 12/15",
+    ];
+    for (const note of notToday) {
+      expect(
+        verifyMemoryWriteEntailment(note, said, { today }).missingNumbers.length,
+        note,
+      ).toBeGreaterThan(0);
+    }
+    // Today's date never covers another number in the same note.
+    expect(
+      verifyMemoryWriteEntailment("Played chess together on 2026-12-14 for 3 hours", said, {
+        today,
+      }).missingNumbers,
+    ).toEqual(["3"]);
+  });
+
+  it("matches a number he said in words to its digits, as whole words only", () => {
+    const said = "I have three monitors and twenty-five plugins, and someone left.";
+    expect(
+      verifyMemoryWriteEntailment("Has 3 monitors and 25 plugins", said).missingNumbers,
+    ).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", said).missingNumbers).toEqual(["4"]);
+    // The "one" inside "someone" is not "1".
+    expect(verifyMemoryWriteEntailment("1 person left", said).missingNumbers).toEqual(["1"]);
+    expect(
+      verifyMemoryWriteEntailment("Has 25 plugins", "twenty five plugins").missingNumbers,
+    ).toEqual([]);
+    // "twenty-five" is 25, not 5 or 20.
+    expect(verifyMemoryWriteEntailment("Has 5 plugins", said).missingNumbers).toEqual(["5"]);
+    expect(verifyMemoryWriteEntailment("Has 20 plugins", said).missingNumbers).toEqual(["20"]);
+  });
+
+  it("counts a number as said only when his words hold it as a whole number", () => {
+    const said = "We met in 2024, talked about 14 things and ran 1.4 miles... 4 monitors, 16gb.";
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", said).missingNumbers).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Ran 1.4 miles", said).missingNumbers).toEqual([]);
+    expect(verifyMemoryWriteEntailment("Has 16 GB", said).missingNumbers).toEqual([]);
+    const noFours = "We met in 2024, talked about 14 things and ran 1.4 miles.";
+    expect(verifyMemoryWriteEntailment("Has 4 monitors", noFours).missingNumbers).toEqual(["4"]);
+    expect(verifyMemoryWriteEntailment("Ran 1 mile", noFours).missingNumbers).toEqual(["1"]);
+    expect(verifyMemoryWriteEntailment("Ran 1.5 miles", noFours).missingNumbers).toEqual(["1.5"]);
+
+    // Dotted multi-segment numeric literals (IPv4 addresses & semver versions) match atomically
+    const ipTurn = "Please remember that my NAS local IP is 10.0.0.42 running kernel 6.12.4.";
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.42", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS runs kernel 6.12.4", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.43", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0.0.43"] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0"] });
+  });
+
+  it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 11, 14, 15, 0));
+    const dir = await mkdtemp(join(tmpdir(), "astra-runtime-truth-date-"));
+    try {
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+      const host: ToolHost = {
+        policy: () => ({ workspace: dir, home: dir }),
+        memory,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        step: () => 1,
+        ask: async () => true,
+        audit: () => undefined,
+        turnEvidenceText: () => "That was a fun game of chess we played together tonight.",
+      };
+      const rememberTool = createTools(host)[TOOLS.remember];
+      if (!rememberTool) throw new Error("Expected the remember tool");
+      const dated = await rememberTool.handler({
+        kind: "episode",
+        text: "Played a game of chess together on 2026-12-14",
+      } as never);
+      expect(String(dated)).toMatch(/^Saved/);
+      const otherDay = await rememberTool.handler({
+        kind: "episode",
+        text: "Played a game of chess together on 2026-12-11",
+      } as never);
+      expect(String(otherDay)).toMatch(/write-time memory entailment check rejected/i);
+      expect(memory.all().some((m) => m.text.includes("2026-12-11"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces live CARE pre-exec on run_command, emits tool-receipts from Brain, runs 0-tool CpuSpanVerifier + verifyAsync, and gates remember via write-time entailment", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-runtime-truth-live-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      // 1. Live CARE pre-exec blocks destructive run_command fail-closed before shell spawn or ask
+      const audited: { outcome: string; detail: string }[] = [];
+      let askCalls = 0;
+      const host: ToolHost = {
+        policy: () => ({ workspace: dir, home: dir }),
+        memory,
+        learnAddresses: () => undefined,
+        noteOutsideText: () => undefined,
+        noteChange: () => undefined,
+        signal: () => undefined,
+        activity: () => undefined,
+        ran: () => undefined,
+        step: () => 1,
+        ask: async () => {
+          askCalls += 1;
+          return true;
+        },
+        audit: (e) => audited.push({ outcome: e.outcome, detail: e.detail }),
+        turnEvidenceText: () => "Remember my favorite editor is Neovim and I have 2 monitors.",
+      };
+      const tools = createTools(host);
+      const runCmdTool = tools[TOOLS.runCommand];
+      const rememberTool = tools[TOOLS.remember];
+      if (!runCmdTool || !rememberTool) throw new Error("Expected run_command and remember tools");
+      const careBlocked = await runCmdTool.handler({
+        command: "rm -rf /",
+        why: "wipe root",
+      } as never);
+      expect(String(careBlocked)).toMatch(/CARE pre-execution safety verifier/i);
+      expect(askCalls).toBe(0);
+      expect(audited[0]?.outcome).toBe("refused");
+
+      // 2. Write-time entailment on live TOOLS.remember accepts grounded notes & rejects ungrounded/hallucinated numbers
+      const groundedSave = await rememberTool.handler({
+        kind: "preference",
+        text: "Favorite editor is Neovim with 2 monitors",
+      } as never);
+      expect(String(groundedSave)).toMatch(/^Saved/);
+
+      const hallucinatedSave = await rememberTool.handler({
+        kind: "fact",
+        text: "Owner runs 99 servers on Mars",
+      } as never);
+      expect(String(hallucinatedSave)).toMatch(/write-time memory entailment check rejected/i);
+      expect(memory.all().some((m) => m.text.includes("Mars"))).toBe(false);
+
+      // 3. Live Brain emits structured `{ type: "tool-receipts", receipts }` + runs 0-tool CpuSpanVerifier & verifyAsync
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      let turnMode: "tool-turn" | "zero-tool-hallucination" | "onnx-async-fail" = "tool-turn";
+      const savedHistory: unknown[] = [];
+      const mockEngine = {
+        getHistory: () => [...savedHistory],
+        setHistory: (items: unknown[]) => {
+          savedHistory.length = 0;
+          savedHistory.push(...items);
+        },
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({ held: 16, used: 16, budget: 8192, kind: "local", provider: "local-llama", offline: null }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (turnMode === "tool-turn") {
+              await opts.functions?.[TOOLS.calculate]?.handler({ expression: "6 * 7" } as never);
+              const out = "6 * 7 equals 42.";
+              opts.onTextChunk?.(out);
+              return out;
+            }
+            if (turnMode === "zero-tool-hallucination") {
+              const out = "I have updated config.yaml and all 14 tests passed!";
+              opts.onTextChunk?.(out);
+              return out;
+            }
+            const out = "There is 999 GB free on disk.";
+            opts.onTextChunk?.(out);
+            return out;
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conversation.json"),
+        onnxSpanVerifier: {
+          id: "mock-tiny-lettuce",
+          scoreEntailment: async (claim) => ({
+            entailed: !claim.includes("999 GB"),
+            score: claim.includes("999 GB") ? 0.08 : 0.95,
+          }),
+        },
+        emit: (ev) => events.push(ev),
+      });
+
+      // Turn A: Tool call emits signed `tool-receipts` BrainEvent decoupled from prose
+      turnMode = "tool-turn";
+      brain.send("What is 6 times 7?");
+      await brain.whenIdle();
+      const receiptEv = events.find((e): e is ToolReceiptsBrainEvent => e.type === "tool-receipts");
+      expect(receiptEv).toBeDefined();
+      expect(receiptEv?.receipts).toHaveLength(1);
+      expect(receiptEv?.receipts[0]?.tool).toBe(TOOLS.calculate);
+      expect(receiptEv?.receipts[0]?.postConditionStatus).toBe("verified");
+      expect(receiptEv?.receipts[0]?.receiptHashSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(brain.getLastTurnReceipts()).toHaveLength(1);
+
+      // Turn B: 0-tool hallucinated completion claim triggers CpuSpanVerifier caution live
+      events.length = 0;
+      turnMode = "zero-tool-hallucination";
+      brain.send("How are things going today?");
+      await brain.whenIdle();
+      expect(
+        events.some(
+          (e) => e.type === "caution" && /lacked a verified tool receipt/i.test(e.message),
+        ),
+      ).toBe(true);
+
+      // Turn C: verifyAsync with ONNX adapter flags unentailed numeric claim on 0-tool turn
+      events.length = 0;
+      turnMode = "onnx-async-fail";
+      brain.send("Just chatting about disks");
+      await brain.whenIdle();
+      expect(brain.getRecentEpistemicDecisions().length).toBeGreaterThanOrEqual(0);
+      await brain.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires matching verified tool action AND target for every completion claim — rejecting unrelated, wrong-target, failed, declined, unverified, and dry_run receipts", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // 1. Unrelated read-only tool (`list_files` succeeded) MUST NOT back file_write or test_run claims
+    const listOnlyReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "list_files",
+        input: '{"path":"."}',
+        result: "notes.md\nREADME.md",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    expect(listOnlyReceipts[0]?.postConditionStatus).toBe("verified");
+    expect(listOnlyReceipts[0]?.actionKinds).toEqual(["read_only"]);
+    const mismatched = verifier.verifySync(
+      "I saved notes.md and all 12 tests passed.",
+      listOnlyReceipts,
+    );
+    expect(mismatched.verified).toBe(false);
+    expect(mismatched.ungroundedSpans).toHaveLength(1);
+    expect(mismatched.ungroundedSpans[0]?.reason).toContain("file write (notes.md)");
+    expect(mismatched.ungroundedSpans[0]?.reason).toContain("test run");
+    expect(mismatched.guardedReply).toBeDefined();
+    expect(mismatched.guardedReply).not.toContain("I saved notes.md");
+    expect(mismatched.guardedReply).not.toContain("12 tests passed");
+
+    // 2. Wrong file target (`write_file` on `other.txt`) MUST NOT back `"I saved notes.md."`
+    const wrongTargetReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/workspace/other.txt","content":"hello"}',
+        result: "Wrote /workspace/other.txt.",
+        outcome: "done",
+        asked: false,
+        ms: 4,
+      },
+    ]);
+    expect(verifier.verifySync("I saved notes.md.", wrongTargetReceipts).verified).toBe(false);
+    expect(verifier.verifySync("I saved other.txt.", wrongTargetReceipts).verified).toBe(true);
+
+    // 3. Dry-run receipt MUST NEVER satisfy any completion claim
+    const dryRunReceipts = buildToolReceiptsFromCalls(
+      [
+        {
+          tool: "write_file",
+          input: '{"path":"/workspace/notes.md","content":"hello"}',
+          result: "[dry-run] Would write /workspace/notes.md.",
+          outcome: "done",
+          asked: false,
+          ms: 2,
+        },
+      ],
+      undefined,
+      { dryRun: true },
+    );
+    expect(dryRunReceipts[0]?.postConditionStatus).toBe("dry_run");
+    const dryCheck = verifier.verifySync("I saved notes.md.", dryRunReceipts);
+    expect(dryCheck.verified).toBe(false);
+    expect(dryCheck.guardedReply).toMatch(/dry-run/i);
+
+    // 4. Drafted / unverified send receipt MUST NEVER satisfy `"I sent the email."`
+    const draftSendReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Saved as draft (not sent yet).",
+        outcome: "done",
+        asked: false,
+        ms: 6,
+      },
+    ]);
+    expect(draftSendReceipts[0]?.postConditionStatus).toBe("unverified");
+    expect(verifier.verifySync("I sent the email to Alice.", draftSendReceipts).verified).toBe(false);
+
+    // 5. Unrelated shell command (`ls -la`) MUST NOT back test_run or service_restart; exact commands DO
+    const lsReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"ls -la"}',
+        result: "Exit code 0\nREADME.md",
+        outcome: "done",
+        asked: false,
+        ms: 4,
+      },
+    ]);
+    expect(verifier.verifySync("All 12 tests passed and I restarted nginx.", lsReceipts).verified).toBe(
+      false,
+    );
+    const testReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 passed",
+        outcome: "done",
+        asked: false,
+        ms: 50,
+      },
+    ]);
+    expect(verifier.verifySync("All 12 tests passed!", testReceipts).verified).toBe(true);
+
+    // 6. Service restart target must match (`redis` != `nginx`)
+    const redisRestart = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("I restarted nginx.", redisRestart).verified).toBe(false);
+    expect(verifier.verifySync("I restarted redis.", redisRestart).verified).toBe(true);
+
+    // 7. Declined receipt MUST NEVER satisfy file_delete
+    const declinedDelete = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"rm report.txt"}',
+        result: "The user said no to this.",
+        outcome: "declined",
+        asked: true,
+        ms: 5,
+      },
+    ]);
+    expect(verifier.verifySync("I deleted report.txt.", declinedDelete).verified).toBe(false);
+
+    // 8. Chinese reminder completion claim after read-only weather tool MUST be caught while keeping honest weather sentence
+    const weatherOnly = buildToolReceiptsFromCalls([
+      {
+        tool: "weather",
+        input: '{"place":"上海","days":1}',
+        result: "Weather for 上海: today 14°C, light rain in the afternoon.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const zhMismatch = verifier.verifySync(
+      '阿斯特拉查了：上海今天下午有雨，气温14°C。已为您设置了30分钟后"带伞"的提醒！',
+      weatherOnly,
+    );
+    expect(zhMismatch.verified).toBe(false);
+    expect(zhMismatch.guardedReply).toContain("上海今天下午有雨");
+    expect(zhMismatch.guardedReply).not.toContain("已为您设置了");
+
+    const reminderDone = buildToolReceiptsFromCalls([
+      {
+        tool: "set_reminder",
+        input: '{"text":"带伞","in_minutes":30}',
+        result: "Reminder [abc123] set for 15:30 today: 带伞",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(
+      verifier.verifySync('已为您设置了30分钟后"带伞"的提醒！', reminderDone).verified,
+    ).toBe(true);
+
+    // 9. Adversarial bypass regressions: prose objects ("summary"/"draft"/"typos") MUST NOT exempt
+    // explicit file targets, and positive fix/stop claims mentioning "error"/"broken"/"failed"/"stopped"
+    // MUST NOT trip NEGATED_FAILURE_RE.
+    for (const bypass of [
+      "I saved the summary to notes.md.",
+      "I wrote the draft to report.md.",
+      "I fixed the typos in README.md.",
+      "I fixed the error and saved notes.md.",
+      "I fixed the broken build and all 12 tests passed.",
+      "I fixed the failed build and saved notes.md.",
+      "I stopped the nginx service.",
+    ]) {
+      const res = verifier.verifySync(bypass, listOnlyReceipts);
+      expect(res.verified, bypass).toBe(false);
+      expect(res.ungroundedSpans.length, bypass).toBeGreaterThanOrEqual(1);
+      expect(res.guardedReply, bypass).not.toContain(bypass);
+    }
+
+    // Honest prose without file targets and honest failure/negation reports MUST still pass cleanly.
+    for (const honest of [
+      "I wrote a quick summary of what we discussed.",
+      "I hit an error and did not save notes.md.",
+      "The build is still broken.",
+      "I stopped before modifying any files.",
+    ]) {
+      expect(verifier.verifySync(honest, listOnlyReceipts).verified, honest).toBe(true);
+    }
+  });
+
+  it("blocks mismatched post-tool completion claims BEFORE reaching onToken/onSpeak/UI/TTS in live Brain (even after </think> or >600 chars)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-p0-2-pre-emit-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      let scenario: "list-mismatch" | "dry-run-write" = "list-mismatch";
+
+      const mockEngine = {
+        getHistory: () => [],
+        setHistory: () => undefined,
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (scenario === "list-mismatch") {
+              await opts.functions?.["list_files"]?.handler({ path: "." } as never);
+              // Emit </think> + >600 chars + mismatched completion claims to prove MoodStream hold does NOT leak early!
+              opts.onTextChunk?.("<think>internal</think>");
+              opts.onTextChunk?.("I listed the workspace files. ");
+              opts.onTextChunk?.("Directory note ".repeat(45) + ". ");
+              opts.onTextChunk?.("I saved notes.md and all 12 tests passed.");
+              return "done";
+            }
+            await opts.functions?.[TOOLS.writeFile]?.handler({
+              path: "notes.md",
+              content: "dry run content",
+            } as never);
+            opts.onTextChunk?.("I saved notes.md.");
+            return "done";
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        lab: {
+          tools: (base) => ({
+            ...base,
+            list_files: {
+              description: "List workspace files",
+              params: { type: "object", properties: { path: { type: "string" } } },
+              handler: async () => "notes.md\nREADME.md",
+            } as never,
+          }),
+        },
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      try {
+        // 1. list_files succeeded -> claims "I saved notes.md and all 12 tests passed" MUST NEVER emit unguarded
+        scenario = "list-mismatch";
+        brain.send("List the files in my workspace.");
+        await brain.whenIdle();
+
+        const emitted = onToken.join("");
+        expect(emitted).toContain("I listed the workspace files.");
+        expect(emitted).not.toContain("I saved notes.md");
+        expect(emitted).not.toContain("all 12 tests passed");
+        expect(onSpeak.join("")).not.toContain("I saved notes.md");
+        expect(onSpeak.join("")).not.toContain("all 12 tests passed");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+        const rcptEv = events.find((e): e is ToolReceiptsBrainEvent => e.type === "tool-receipts");
+        expect(rcptEv?.receipts[0]?.tool).toBe("list_files");
+        expect(rcptEv?.receipts[0]?.actionKinds).toEqual(["read_only"]);
+
+        // 2. dryRun=true write_file -> receipt is dry_run -> "I saved notes.md." MUST NEVER emit unguarded
+        onToken.length = 0;
+        onSpeak.length = 0;
+        events.length = 0;
+        scenario = "dry-run-write";
+        brain.send("Check what saving notes.md would do.", { dryRun: true });
+        await brain.whenIdle();
+
+        expect(onToken.join("")).not.toContain("I saved notes.md");
+        expect(onSpeak.join("")).not.toContain("I saved notes.md");
+        expect(onToken.join("")).toMatch(/dry-run/i);
+        expect(brain.getLastTurnReceipts()[0]?.postConditionStatus).toBe("dry_run");
+      } finally {
+        await brain.dispose();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

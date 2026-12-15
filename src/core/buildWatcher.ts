@@ -44,6 +44,13 @@ export type BuildTransition = "failed" | "still-red" | "recovered" | "green" | "
 export const MAX_BUILD_LOG_TAIL_BYTES = 512 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 180;
 const MAX_JOB_LABEL_CHARS = 80;
+const MAX_OBSERVED_RUN_IDS = 256;
+
+export interface BuildWatcherPersistedSnapshot {
+  version: 1;
+  jobs: WatchedBuildJob[];
+  observedMissionIds: string[];
+}
 
 export interface BuildRootCause {
   file?: string;
@@ -120,11 +127,115 @@ function sanitizeBuildField(raw: string, maxChars: number): string {
 export function inferBuildJobKind(commandOrLabel: string): BuildJobKind {
   const lower = commandOrLabel.toLowerCase();
   if (/\bcargo\b|\brustc\b/.test(lower)) return "cargo";
-  if (/\b(?:npm|pnpm|yarn|bun|vitest|tsc|eslint|vite)\b/.test(lower)) return "npm";
-  if (/\b(?:pytest|py\.test|python\s+-m\s+unittest)\b/.test(lower)) return "pytest";
+  if (/\b(?:npm|pnpm|yarn|bun|vitest|jest|tsc|eslint|vite)\b/.test(lower)) return "npm";
+  if (/\b(?:pytest|py\.test|python3?\s+-m\s+(?:unittest|pytest))\b/.test(lower)) return "pytest";
   if (/\b(?:docker|podman|buildx|dockerfile)\b/.test(lower)) return "docker";
-  if (/\b(?:ubt|uht|unrealbuildtool|ue5|\.uproject)\b/.test(lower)) return "unreal";
+  if (/\b(?:ubt|uht|unrealbuildtool|ue5|\.uproject|msbuild)\b/.test(lower)) return "unreal";
+  if (/\b(?:cmake|ctest|ninja|make)\b/.test(lower)) return "generic";
   return "mission";
+}
+
+function parseUnrealFirstError(lines: readonly string[]): BuildRootCause | null {
+  const summaryNoiseRe =
+    /^(?:ERROR:\s*(?:Failed\s+to\s+produce\s+item|Build\s+failed|UnrealBuildTool\s+failed|Compilation\s+failed)|BUILD\s+FAILED\b|Result:\s*Failed\b|Total\s+execution\s+time:|\d+\s+errors?\s+generated\.)/i;
+  const enginePathRe =
+    /(?:^|[/\\])(?:Engine[/\\]Source|UnrealEngine[/\\]Engine|UE_\d+\.\d+[/\\]Engine|usr[/\\]include)[/\\]/i;
+  let fallbackEngineErr: BuildRootCause | null = null;
+
+  for (const raw of lines) {
+    const line = raw
+      .replace(/^\s*\[\d{4}\.\d{2}\.\d{2}-\d{2}\.\d{2}\.\d{2}:\d{3}\]\[\s*\d+\]/, "")
+      .replace(/^\s*Log[A-Za-z0-9_]+:\s*(?:(?:Display|Warning|Error|Verbose):\s*)?/, "")
+      .trim();
+    if (!line || summaryNoiseRe.test(line)) continue;
+
+    // UHT prefix: `Error: Source/MyGame/Player.h(18): ...`
+    const uhtPrefix = /^Error:\s+(.+?\.(?:h|hpp|inl))\((\d+)(?:,(\d+))?\)\s*:\s*(.+)$/i.exec(line);
+    if (uhtPrefix?.[1] && uhtPrefix[2] && uhtPrefix[4]) {
+      const candidate: BuildRootCause = {
+        file: sanitizeBuildField(uhtPrefix[1], 120),
+        line: Number.parseInt(uhtPrefix[2], 10) || undefined,
+        column: uhtPrefix[3] ? Number.parseInt(uhtPrefix[3], 10) || undefined : undefined,
+        code: "UHT",
+        message: sanitizeBuildField(uhtPrefix[4], MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+      if (!enginePathRe.test(uhtPrefix[1])) return candidate;
+      fallbackEngineErr ??= candidate;
+      continue;
+    }
+
+    // MSVC / UHT suffix: `Source/MyGame/Player.cpp(42,15): error C2065: ...`
+    const msvc =
+      /^(.+?\.(?:cpp|cc|cxx|c|h|hpp|inl|ixx|cs))\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal\s+)?error(?:\s+([A-Z]+\d+))?\s*:\s*(.+)$/i.exec(
+        line,
+      );
+    if (msvc?.[1] && msvc[2] && msvc[5]) {
+      const candidate: BuildRootCause = {
+        file: sanitizeBuildField(msvc[1], 120),
+        line: Number.parseInt(msvc[2], 10) || undefined,
+        column: msvc[3] ? Number.parseInt(msvc[3], 10) || undefined : undefined,
+        ...(msvc[4] ? { code: msvc[4] } : {}),
+        message: sanitizeBuildField(msvc[5], MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+      if (!enginePathRe.test(msvc[1])) return candidate;
+      fallbackEngineErr ??= candidate;
+      continue;
+    }
+
+    // Clang / GCC: `Source/MyGame/Player.cpp:14:9: error: ...`
+    const clang =
+      /^(.+?\.(?:cpp|cc|cxx|c|h|hpp|inl|ixx|cs)):(\d+)(?::(\d+))?:\s*(?:fatal\s+)?error:\s*(.+)$/i.exec(
+        line,
+      );
+    if (clang?.[1] && clang[2] && clang[4]) {
+      const candidate: BuildRootCause = {
+        file: sanitizeBuildField(clang[1], 120),
+        line: Number.parseInt(clang[2], 10) || undefined,
+        column: clang[3] ? Number.parseInt(clang[3], 10) || undefined : undefined,
+        message: sanitizeBuildField(clang[4], MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+      if (!enginePathRe.test(clang[1])) return candidate;
+      fallbackEngineErr ??= candidate;
+      continue;
+    }
+
+    // MSVC Linker: `Player.cpp.obj : error LNK2019: ...`
+    const lnk = /^(.+?\.(?:obj|o|lib|a))\s*:\s*(?:fatal\s+)?error\s+(LNK\d+)\s*:\s*(.+)$/i.exec(line);
+    if (lnk?.[1] && lnk[2] && lnk[3]) {
+      return {
+        file: sanitizeBuildField(lnk[1], 120),
+        code: lnk[2],
+        message: sanitizeBuildField(lnk[3], MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+    }
+  }
+  return fallbackEngineErr;
+}
+
+function parseCmakeFirstError(lines: readonly string[]): BuildRootCause | null {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? "";
+    const cmake = /^CMake Error at\s+(.+?):(\d+)\s*\(([^)]+)\)\s*:\s*(.*)$/.exec(line);
+    if (cmake?.[1] && cmake[2] && cmake[3]) {
+      const nextDetail = !cmake[4]?.trim() ? (lines[i + 1]?.trim() ?? "") : "";
+      const message = sanitizeBuildField(
+        cmake[4]?.trim() || nextDetail || `CMake error in ${cmake[3]}`,
+        MAX_ERROR_MESSAGE_CHARS,
+      );
+      return {
+        file: sanitizeBuildField(cmake[1], 120),
+        line: Number.parseInt(cmake[2], 10) || undefined,
+        code: "CMAKE",
+        message,
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+    }
+  }
+  return null;
 }
 
 function parseCargoFirstError(lines: readonly string[]): BuildRootCause | null {
@@ -160,8 +271,8 @@ function parseCargoFirstError(lines: readonly string[]): BuildRootCause | null {
 }
 
 function parseNpmFirstError(lines: readonly string[]): BuildRootCause | null {
-  for (const raw of lines) {
-    const line = raw.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? "";
     // TypeScript: src/foo.ts(12,5): error TS2322: Type ... OR src/foo.ts:12:5 - error TS2322: ...
     const tsMatch =
       /^(.+?\.[a-z]{1,5})(?:\((\d+),(\d+)\)|:(\d+):(\d+))\s*[-:]\s*error\s+(TS\d+):\s*(.+)$/i.exec(
@@ -177,11 +288,37 @@ function parseNpmFirstError(lines: readonly string[]): BuildRootCause | null {
         rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
       };
     }
-    // Vitest / Jest FAIL or AssertionError
+    // Vitest / Jest FAIL or stack location (`❯ tests/foo.test.ts:42:13`)
+    const vitestLoc = /^❯\s+(.+?\.[a-z]{1,5}):(\d+):(\d+)(?:\s+(.+))?$/i.exec(line);
+    if (vitestLoc?.[1]) {
+      return {
+        file: sanitizeBuildField(vitestLoc[1], 120),
+        line: Number.parseInt(vitestLoc[2] ?? "0", 10) || undefined,
+        column: Number.parseInt(vitestLoc[3] ?? "0", 10) || undefined,
+        message: sanitizeBuildField(vitestLoc[4] ?? line, MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+    }
     const vitestMatch = /^(?:FAIL|❯)\s+(.+?)(?:\s+\[.*\]|\s+>\s+(.+))?$/.exec(line);
     if (vitestMatch?.[1]) {
+      let file = sanitizeBuildField(vitestMatch[1], 120);
+      let lineNo: number | undefined;
+      let colNo: number | undefined;
+      // Look ahead briefly for Vitest's `❯ path:line:col` frame.
+      for (let j = i + 1; j < Math.min(lines.length, i + 8); j += 1) {
+        const ahead = lines[j]?.trim() ?? "";
+        const loc = /^❯\s+(.+?\.[a-z]{1,5}):(\d+):(\d+)/i.exec(ahead);
+        if (loc?.[1]) {
+          file = sanitizeBuildField(loc[1], 120);
+          lineNo = Number.parseInt(loc[2] ?? "0", 10) || undefined;
+          colNo = Number.parseInt(loc[3] ?? "0", 10) || undefined;
+          break;
+        }
+      }
       return {
-        file: sanitizeBuildField(vitestMatch[1], 120),
+        file,
+        ...(lineNo ? { line: lineNo } : {}),
+        ...(colNo ? { column: colNo } : {}),
         message: sanitizeBuildField(vitestMatch[2] ?? line, MAX_ERROR_MESSAGE_CHARS),
         rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
       };
@@ -198,13 +335,41 @@ function parseNpmFirstError(lines: readonly string[]): BuildRootCause | null {
 }
 
 function parsePytestFirstError(lines: readonly string[]): BuildRootCause | null {
-  for (const raw of lines) {
-    const line = raw.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]?.trim() ?? "";
     const failed = /^FAILED\s+([^\s]+)\s*(?:-\s*(.+))?$/.exec(line);
     if (failed?.[1]) {
       return {
         file: sanitizeBuildField(failed[1], 120),
         message: sanitizeBuildField(failed[2] ?? `Test failed: ${failed[1]}`, MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+    }
+    // Pytest short traceback: `tests/test_sync.py:42: AssertionError: expected 200`
+    const shortTb = /^([^\s:]+\.py):(\d+):\s*([A-Za-z_]*Error(?::\s*.+)?|AssertionError.*)$/.exec(line);
+    if (shortTb?.[1] && shortTb[2] && shortTb[3]) {
+      return {
+        file: sanitizeBuildField(shortTb[1], 120),
+        line: Number.parseInt(shortTb[2], 10) || undefined,
+        message: sanitizeBuildField(shortTb[3], MAX_ERROR_MESSAGE_CHARS),
+        rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
+      };
+    }
+    // Standard Python traceback: `File "src/app.py", line 42, in main`
+    const pyTb = /^File\s+"([^"]+\.py)",\s+line\s+(\d+)/.exec(line);
+    if (pyTb?.[1] && pyTb[2]) {
+      let msg = line;
+      for (let j = i + 1; j < Math.min(lines.length, i + 6); j += 1) {
+        const ahead = lines[j]?.trim() ?? "";
+        if (/^[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)(?::\s*.+)?$/.test(ahead)) {
+          msg = ahead;
+          break;
+        }
+      }
+      return {
+        file: sanitizeBuildField(pyTb[1], 120),
+        line: Number.parseInt(pyTb[2], 10) || undefined,
+        message: sanitizeBuildField(msg, MAX_ERROR_MESSAGE_CHARS),
         rawLine: sanitizeBuildField(line, MAX_ERROR_MESSAGE_CHARS),
       };
     }
@@ -264,8 +429,8 @@ function parseGenericFirstError(lines: readonly string[]): BuildRootCause | null
 }
 
 /**
- * Parses build/CI command output across `cargo`, `npm`, `pytest`, `docker`, and `mission`
- * jobs to isolate the concise first root-cause error and build status.
+ * Parses build/CI command output across `unreal`, `cargo`, `npm`, `pytest`, `docker`, `cmake`,
+ * and `mission` jobs to isolate the concise first root-cause error and build status.
  */
 export function parseBuildLogOutput(
   output: string,
@@ -276,13 +441,16 @@ export function parseBuildLogOutput(
   const lines = cleanedText.split(/\r?\n/);
 
   let firstError: BuildRootCause | null = null;
-  if (kind === "cargo") firstError = parseCargoFirstError(lines);
+  if (kind === "unreal") firstError = parseUnrealFirstError(lines);
+  else if (kind === "cargo") firstError = parseCargoFirstError(lines);
   else if (kind === "npm") firstError = parseNpmFirstError(lines);
   else if (kind === "pytest") firstError = parsePytestFirstError(lines);
   else if (kind === "docker") firstError = parseDockerFirstError(lines);
 
   if (!firstError) {
     firstError =
+      parseUnrealFirstError(lines) ??
+      parseCmakeFirstError(lines) ??
       parseCargoFirstError(lines) ??
       parseNpmFirstError(lines) ??
       parsePytestFirstError(lines) ??
@@ -292,7 +460,11 @@ export function parseBuildLogOutput(
 
   let errorCount = 0;
   for (const raw of lines) {
-    if (/(?:^|\b)(?:error(?:\[E\d+\])?:|FAILED\s+|npm\s+ERR!|failed to solve:)/i.test(raw.trim())) {
+    if (
+      /(?:^|\b)(?:error(?:\[E\d+\]|\s+[A-Z]+\d+)?:|FAILED\s+|npm\s+ERR!|failed to solve:|CMake Error at\s+)/i.test(
+        raw.trim(),
+      )
+    ) {
       errorCount += 1;
     }
   }
@@ -301,7 +473,7 @@ export function parseBuildLogOutput(
   if (typeof exitCode === "number") {
     status = exitCode === 0 ? "green" : "red";
   } else if (
-    /\b(?:finished\s+(?:dev|release)|build\s+succeeded|passed\s+in\s+|tests?\s+passed|successfully\s+built|exporting\s+to\s+image\s+done)\b/i.test(
+    /\b(?:finished\s+(?:dev|release)|build\s+succeeded|build\s+successful|result:\s*succeeded|passed\s+in\s+|tests?\s+passed|successfully\s+built|exporting\s+to\s+image\s+done)\b/i.test(
       cleanedText,
     ) &&
     errorCount === 0
@@ -361,12 +533,16 @@ async function readTailBounded(filePath: string, maxBytes = MAX_BUILD_LOG_TAIL_B
 
 export class UniversalBuildWatcher {
   private readonly jobs = new Map<string, WatchedBuildJob>();
+  private readonly pollTimers = new Map<string, NodeJS.Timeout>();
+  private readonly observedMissionIds = new Set<string>();
   private readonly initiative: Initiative | null;
   private readonly proactiveEngine: ProactiveTuningEngine | null;
   private readonly allowedWorkspaces: readonly string[];
   private readonly nonceGenerator: () => string;
   private readonly now: () => Date;
   private readonly onEvent?: (event: BuildWatcherEvent) => void;
+  private paused = false;
+  private disposed = false;
 
   constructor(options: UniversalBuildWatcherOptions = {}) {
     this.initiative = options.initiative ?? null;
@@ -456,9 +632,118 @@ export class UniversalBuildWatcher {
     return { ...job };
   }
 
-  /** Unpins / unregisters a watched job so it is no longer monitored or reported. */
+  /** Unpins / unregisters a watched job and cancels any active poll timer for it. */
   unpinJob(jobId: string): boolean {
+    this.stopPolling(jobId);
     return this.jobs.delete(jobId);
+  }
+
+  /** Starts an unref'd background poll loop for a pinned log-file job. */
+  startPolling(jobId: string, intervalMs = 500): boolean {
+    if (this.disposed || this.paused) return false;
+    const job = this.jobs.get(jobId);
+    if (!job || !job.logFile) return false;
+    this.stopPolling(jobId);
+    const ms = Math.max(50, Math.trunc(intervalMs));
+    const timer = setInterval(() => {
+      if (this.disposed || this.paused || !this.jobs.has(jobId)) {
+        this.stopPolling(jobId);
+        return;
+      }
+      void this.pollPinnedLog(jobId).catch(() => undefined);
+    }, ms);
+    timer.unref();
+    this.pollTimers.set(jobId, timer);
+    return true;
+  }
+
+  /** Stops the background poll timer for one job (safe if none is running). */
+  stopPolling(jobId: string): void {
+    const timer = this.pollTimers.get(jobId);
+    if (timer) {
+      clearInterval(timer);
+      this.pollTimers.delete(jobId);
+    }
+  }
+
+  /** Stops all active polling timers without disposing the watcher. */
+  stopAllPolling(): void {
+    for (const timer of this.pollTimers.values()) {
+      clearInterval(timer);
+    }
+    this.pollTimers.clear();
+  }
+
+  /** Pauses observation and stops all active polling timers (reversibly, e.g. Hands-Off ON). */
+  pause(): void {
+    this.paused = true;
+    this.stopAllPolling();
+  }
+
+  /** Resumes observation and polling after `pause()` (no-op if permanently disposed). */
+  resume(): void {
+    if (this.disposed) return;
+    this.paused = false;
+  }
+
+  /** True while paused via `pause()` (e.g. Hands-Off privacy kill-switch active). */
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  /** Permanently disposes the watcher and stops all active polling timers (for daemon shutdown). */
+  dispose(): void {
+    this.disposed = true;
+    this.paused = false;
+    this.stopAllPolling();
+  }
+
+  /** Number of active log polling timers currently held. */
+  activePollTimerCount(): number {
+    return this.pollTimers.size;
+  }
+
+  /** Exports watched job baselines and observed mission IDs for clean restart continuity. */
+  exportSnapshot(): BuildWatcherPersistedSnapshot {
+    return {
+      version: 1,
+      jobs: this.listJobs(),
+      observedMissionIds: [...this.observedMissionIds],
+    };
+  }
+
+  /** Restores watched job baselines & dedup state across restarts without re-emitting stale completions. */
+  hydrateSnapshot(snapshot: BuildWatcherPersistedSnapshot | null | undefined): void {
+    if (!snapshot || snapshot.version !== 1) return;
+    if (Array.isArray(snapshot.jobs)) {
+      for (const job of snapshot.jobs) {
+        if (!job?.id) continue;
+        if (job.logFile && this.allowedWorkspaces.length > 0) {
+          const absLog = resolve(job.logFile);
+          const roots = [
+            ...(job.workspaceDir ? [resolve(job.workspaceDir)] : []),
+            ...this.allowedWorkspaces.map((w) => resolve(w)),
+          ];
+          if (!roots.some((root) => isPathInsideWorkspace(absLog, root))) continue;
+        }
+        this.jobs.set(job.id, { ...job });
+      }
+    }
+    if (Array.isArray(snapshot.observedMissionIds)) {
+      for (const id of snapshot.observedMissionIds) {
+        if (typeof id === "string" && id.trim()) {
+          this.rememberObservedMissionId(id.trim());
+        }
+      }
+    }
+  }
+
+  private rememberObservedMissionId(id: string): void {
+    this.observedMissionIds.add(id);
+    if (this.observedMissionIds.size > MAX_OBSERVED_RUN_IDS) {
+      const oldest = this.observedMissionIds.values().next().value;
+      if (oldest) this.observedMissionIds.delete(oldest);
+    }
   }
 
   /** True only when `jobId` is an explicitly registered Astra-launched or user-pinned job. */
@@ -473,10 +758,21 @@ export class UniversalBuildWatcher {
   /**
    * Observes a finished `Mission` from `MissionControl`, automatically registering it as
    * `astra-launched` and emitting concise failure root-cause or red→green recovery.
+   * Strictly deduplicates repeated observations of the same `mission.id`.
    */
   observeMission(mission: Mission): { ignored: boolean; reason?: string; event?: BuildWatcherEvent } {
+    if (this.disposed) {
+      return { ignored: true, reason: "watcher-disposed" };
+    }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
+    }
     if (mission.state === "running" || mission.state === "stopped") {
       return { ignored: true, reason: `mission-${mission.state}` };
+    }
+    const missionKey = `${mission.id}:${mission.state}`;
+    if (mission.id && this.observedMissionIds.has(missionKey)) {
+      return { ignored: true, reason: "duplicate-mission-id" };
     }
     const jobId = `mission:${mission.title.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 48) || mission.id}`;
     if (!this.jobs.has(jobId)) {
@@ -487,10 +783,14 @@ export class UniversalBuildWatcher {
         notifyOnInitialGreen: true,
       });
     }
-    return this.recordExitResult(jobId, {
+    const result = this.recordExitResult(jobId, {
       exitCode: mission.state === "succeeded" ? 0 : 1,
       output: mission.output,
     });
+    if (mission.id) {
+      this.rememberObservedMissionId(missionKey);
+    }
+    return result;
   }
 
   /**
@@ -499,23 +799,39 @@ export class UniversalBuildWatcher {
    */
   recordExitResult(
     jobId: string,
-    result: { exitCode: number; output: string; timedOut?: boolean },
+    result: { exitCode: number; output: string; timedOut?: boolean; runId?: string },
   ): { ignored: boolean; reason?: string; event?: BuildWatcherEvent } {
+    if (this.disposed) {
+      return { ignored: true, reason: "watcher-disposed" };
+    }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
+    }
     const job = this.jobs.get(jobId);
     if (!job) {
       return { ignored: true, reason: "unregistered-or-unpinned" };
+    }
+    const runKey = result.runId?.trim() ? `run:${jobId}:${result.runId.trim()}` : null;
+    if (runKey && this.observedMissionIds.has(runKey)) {
+      return { ignored: true, reason: "duplicate-run-id" };
     }
 
     const effectiveExit = result.timedOut ? 124 : result.exitCode;
     const parsed = parseBuildLogOutput(result.output, job.kind, effectiveExit);
     const status: "red" | "green" = parsed.status === "green" ? "green" : "red";
-    return this.applyStatus(job, status, parsed.firstError, parsed.segmentHash);
+    const applied = this.applyStatus(job, status, parsed.firstError, parsed.segmentHash);
+    if (runKey) {
+      this.rememberObservedMissionId(runKey);
+    }
+    return applied;
   }
 
   /** Polls a user-pinned job's workspace-contained log file for red/green transitions. */
   async pollPinnedLog(
     jobId: string,
   ): Promise<{ ignored: boolean; reason?: string; event?: BuildWatcherEvent }> {
+    if (this.disposed) return { ignored: true, reason: "watcher-disposed" };
+    if (this.paused) return { ignored: true, reason: "watcher-paused" };
     const job = this.jobs.get(jobId);
     if (!job) return { ignored: true, reason: "unregistered-or-unpinned" };
     if (!job.logFile) return { ignored: true, reason: "no-log-file" };
@@ -524,7 +840,18 @@ export class UniversalBuildWatcher {
     } catch {
       return { ignored: true, reason: "log-unreadable" };
     }
-    const tail = await readTailBounded(job.logFile);
+    let tail: string;
+    try {
+      tail = await readTailBounded(job.logFile);
+    } catch {
+      return { ignored: true, reason: "log-unreadable" };
+    }
+    if (this.disposed || !this.jobs.has(jobId)) {
+      return { ignored: true, reason: "watcher-disposed" };
+    }
+    if (this.paused) {
+      return { ignored: true, reason: "watcher-paused" };
+    }
     const parsed = parseBuildLogOutput(tail, job.kind);
     if (parsed.status === "unknown") {
       return { ignored: true, reason: "status-unknown" };

@@ -54,6 +54,7 @@ import {
   stepDone,
   takeSaid,
   trimOldest,
+  waitingLabel,
   worthLogging,
 } from "./conversation.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -85,8 +86,25 @@ import {
   setCoachGuideState,
   Stage,
   type StageCompanionStateEnums,
+  type StagePeripheralCueSignal,
 } from "./stage.ts";
+import type { SharedAttentionGazeSignal } from "./oculesicsGaze.ts";
+import {
+  createToolReceiptsBadgeController,
+  isToolReceiptsBrainEvent,
+  type ToolReceiptsBadgeController,
+} from "./toolReceiptsHud.ts";
 import { VoiceIO } from "./voice.ts";
+
+interface RendererStageEmbodimentConfig {
+  oculesicsGaze: boolean;
+  neuralFaceGesture: boolean;
+  gpuVramGb?: number;
+  gpuFreeVramGb?: number | null;
+  gpuName?: string | null;
+  audio2FaceEndpointUrl?: string;
+  gestureEndpointUrl?: string;
+}
 
 /**
  * Optional Phase 1 / Phase 3 / Phase 4 preload bridge hooks wired in `src/preload/index.ts`.
@@ -116,6 +134,9 @@ interface Phase1StageBridgeHooks {
     elapsedMs: number;
   }>;
   onGrantsChanged?: (listener: (payload: { activeCount: number; reason?: string }) => void) => unknown;
+  onPeripheralCue?: (listener: (cue: StagePeripheralCueSignal) => void) => unknown;
+  onSharedAttentionGaze?: (listener: (signal: SharedAttentionGazeSignal | null) => void) => unknown;
+  onStageEmbodimentConfig?: (listener: (cfg: RendererStageEmbodimentConfig) => void) => unknown;
 }
 
 declare global {
@@ -140,6 +161,15 @@ const heard = element<HTMLElement>("heard");
 const caution = element<HTMLElement>("caution");
 const reply = element<HTMLElement>("reply");
 const trail = element<HTMLOListElement>("trail");
+const toolReceiptsEl =
+  document.getElementById("tool-receipts") ??
+  (() => {
+    const el = document.createElement("div");
+    el.id = "tool-receipts";
+    trail.insertAdjacentElement("afterend", el);
+    return el;
+  })();
+const toolReceiptsHud: ToolReceiptsBadgeController = createToolReceiptsBadgeController(toolReceiptsEl);
 const activity = element<HTMLElement>("activity");
 const activityLabel = element<HTMLElement>("activity-label");
 const permissionCard = element<HTMLElement>("permission");
@@ -229,6 +259,8 @@ let asleep = false;
 let asleepFor: string | null = null;
 let activeJobsCount = 0;
 let currentActivityLabel: string | null = null;
+/** What the status line said before a long read took it over; undefined while none is shown. */
+let labelBeforeWaiting: string | null | undefined;
 let toolStepsThisTurn = false;
 let avatarOnly = false;
 let missionHud: MissionHudController | null = null;
@@ -505,7 +537,8 @@ function liveHasContent(): boolean {
     contextTainted ||
     (taintContextPill !== null && !taintContextPill.hidden) ||
     (wakeupCard !== null && !wakeupCard.hidden) ||
-    (liveUndoChips !== null && liveUndoChips.count() > 0)
+    (liveUndoChips !== null && liveUndoChips.count() > 0) ||
+    toolReceiptsHud.count() > 0
   );
 }
 
@@ -1242,6 +1275,7 @@ function clearLive(): void {
   setReply("");
   setHeard(null);
   clearSteps();
+  toolReceiptsHud.clear();
   logLive.hidden = !liveHasContent();
 }
 
@@ -1805,6 +1839,7 @@ function onPresence(presence: Presence): void {
   }
   senses = presence.senses;
   liveSubtitlesActive = presence.senses.liveSubtitles === true;
+  stage?.setHandsOff?.(presence.senses.handsOff === true);
   voice.setHotplugBlockedState({ handsOff: presence.senses.handsOff });
   syncWebcamPresence();
   syncControlsIsland();
@@ -1821,6 +1856,15 @@ function setMood(mood: Mood): void {
 }
 
 function onBrainEvent(event: BrainEvent): void {
+  const rawEvent: unknown = event;
+  if (isToolReceiptsBrainEvent(rawEvent)) {
+    const shown = toolReceiptsHud.setReceipts(rawEvent.receipts);
+    if (shown > 0) {
+      showBalloon();
+      syncLiveFooterVisibility();
+    }
+    return;
+  }
   switch (event.type) {
     case "status":
       busy = event.state === "thinking";
@@ -1828,6 +1872,7 @@ function onBrainEvent(event: BrainEvent): void {
       if (event.state === "thinking") {
         lastProactiveReplyAt = event.initiated ? Date.now() : null;
         toolStepsThisTurn = false;
+        toolReceiptsHud.clear();
         stage?.resetSpeechChoreography?.();
         stage?.setWhisperPeek?.(false);
         syncLiveFooterVisibility();
@@ -1839,9 +1884,11 @@ function onBrainEvent(event: BrainEvent): void {
         setReply("");
         clearSteps();
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+        labelBeforeWaiting = undefined;
         setActivity("Thinking");
       } else {
         toolStepsThisTurn = false;
+        labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
         setActivity(null);
         reply.classList.remove("is-streaming");
@@ -1921,6 +1968,18 @@ function onBrainEvent(event: BrainEvent): void {
       stepsChanged();
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
+      break;
+    case "waiting":
+      // A long read of her brain's: the status line says so, and how far she has read. It never
+      // joins the trail, and what it said before comes back once her reply begins.
+      if (event.label !== null) {
+        if (labelBeforeWaiting === undefined) labelBeforeWaiting = currentActivityLabel;
+        setActivity(waitingLabel(event.label, event.progress));
+      } else if (labelBeforeWaiting !== undefined) {
+        const before = labelBeforeWaiting;
+        labelBeforeWaiting = undefined;
+        setActivity(busy ? before : null);
+      }
       break;
     case "permission":
       permissionQueue.push(event.request);
@@ -2053,6 +2112,9 @@ function onVoiceEvent(event: VoiceEvent): void {
         ...(event.text ? { text: event.text } : {}),
         ...(event.streaming ? { streaming: true } : {}),
       });
+      if (event.samples.length > 0 && typeof stage?.feedNeuralAudioChunk === "function") {
+        void stage.feedNeuralAudioChunk(event.samples, event.sampleRate);
+      }
       if (scheduled && ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))) {
         if (typeof stage?.enqueueVisemeChunk === "function") {
           stage.enqueueVisemeChunk({
@@ -2401,6 +2463,29 @@ async function applyState(state: AppState): Promise<void> {
   if (typeof state.musicReactive === "boolean") {
     stage?.setMusicReactiveEnabled?.(state.musicReactive);
   }
+  const rawEmbodiment = (state as unknown as Record<string, unknown>)["stageEmbodiment"];
+  if (rawEmbodiment && typeof rawEmbodiment === "object") {
+    const emb = rawEmbodiment as Partial<RendererStageEmbodimentConfig>;
+    if (typeof emb.oculesicsGaze === "boolean") {
+      stage?.setOculesicsGazeEnabled?.(emb.oculesicsGaze);
+    }
+    if (typeof emb.neuralFaceGesture === "boolean") {
+      stage?.configureNeuralFaceGesture?.({
+        userOptIn: emb.neuralFaceGesture,
+        faceEnabled: emb.neuralFaceGesture,
+        gestureEnabled: emb.neuralFaceGesture,
+        ...(typeof emb.gpuVramGb === "number" ? { totalVramGb: emb.gpuVramGb } : {}),
+        ...(emb.gpuFreeVramGb !== undefined ? { freeVramGb: emb.gpuFreeVramGb } : {}),
+        ...(emb.gpuName !== undefined ? { gpuName: emb.gpuName } : {}),
+        ...(emb.audio2FaceEndpointUrl !== undefined
+          ? { audio2FaceEndpointUrl: emb.audio2FaceEndpointUrl }
+          : {}),
+        ...(emb.gestureEndpointUrl !== undefined
+          ? { gestureEndpointUrl: emb.gestureEndpointUrl }
+          : {}),
+      });
+    }
+  }
   if (state.magneticChatState !== undefined && !magneticDragActive) {
     initMagneticChat(state.magneticChatState);
   }
@@ -2742,10 +2827,38 @@ async function start(): Promise<void> {
     stageSuspended?: boolean;
     companionState?: Partial<StageCompanionStateEnums>;
     missionPropActive?: boolean;
+    sharedAttentionGaze?: SharedAttentionGazeSignal | null;
+    stageEmbodiment?: RendererStageEmbodimentConfig;
   } = {};
   phase1Bridge.onCompanionStateEnums?.((state) => {
     pendingPhase1.companionState = state;
     stage?.setCompanionStateEnums?.(state);
+  });
+  phase1Bridge.onPeripheralCue?.((cue) => {
+    if (senses?.handsOff || asleep) return;
+    stage?.applyPeripheralCue?.(cue);
+  });
+  phase1Bridge.onSharedAttentionGaze?.((signal) => {
+    pendingPhase1.sharedAttentionGaze = signal;
+    stage?.setSharedAttentionGaze?.(signal);
+  });
+  phase1Bridge.onStageEmbodimentConfig?.((cfg) => {
+    pendingPhase1.stageEmbodiment = cfg;
+    stage?.setOculesicsGazeEnabled?.(cfg.oculesicsGaze);
+    stage?.configureNeuralFaceGesture?.({
+      userOptIn: cfg.neuralFaceGesture,
+      faceEnabled: cfg.neuralFaceGesture,
+      gestureEnabled: cfg.neuralFaceGesture,
+      ...(typeof cfg.gpuVramGb === "number" ? { totalVramGb: cfg.gpuVramGb } : {}),
+      ...(cfg.gpuFreeVramGb !== undefined ? { freeVramGb: cfg.gpuFreeVramGb } : {}),
+      ...(cfg.gpuName !== undefined ? { gpuName: cfg.gpuName } : {}),
+      ...(cfg.audio2FaceEndpointUrl !== undefined
+        ? { audio2FaceEndpointUrl: cfg.audio2FaceEndpointUrl }
+        : {}),
+      ...(cfg.gestureEndpointUrl !== undefined
+        ? { gestureEndpointUrl: cfg.gestureEndpointUrl }
+        : {}),
+    });
   });
   const missionRoot = document.getElementById("mission-hud-pill");
   const missionToggle = document.getElementById("mission-hud-toggle") as HTMLButtonElement | null;
@@ -2950,6 +3063,35 @@ async function start(): Promise<void> {
     }
     if (pendingPhase1.missionPropActive !== undefined) {
       stage.setMissionPropActive?.(pendingPhase1.missionPropActive);
+    }
+    if (pendingPhase1.stageEmbodiment !== undefined) {
+      stage.setOculesicsGazeEnabled?.(pendingPhase1.stageEmbodiment.oculesicsGaze);
+      stage.configureNeuralFaceGesture?.({
+        userOptIn: pendingPhase1.stageEmbodiment.neuralFaceGesture,
+        faceEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
+        gestureEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
+        ...(typeof pendingPhase1.stageEmbodiment.gpuVramGb === "number"
+          ? { totalVramGb: pendingPhase1.stageEmbodiment.gpuVramGb }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gpuFreeVramGb !== undefined
+          ? { freeVramGb: pendingPhase1.stageEmbodiment.gpuFreeVramGb }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gpuName !== undefined
+          ? { gpuName: pendingPhase1.stageEmbodiment.gpuName }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl !== undefined
+          ? { audio2FaceEndpointUrl: pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gestureEndpointUrl !== undefined
+          ? { gestureEndpointUrl: pendingPhase1.stageEmbodiment.gestureEndpointUrl }
+          : {}),
+      });
+    }
+    if (pendingPhase1.sharedAttentionGaze !== undefined) {
+      stage.setSharedAttentionGaze?.(pendingPhase1.sharedAttentionGaze);
+    }
+    if (senses?.handsOff) {
+      stage.setHandsOff?.(true);
     }
     stage.onWebcamStatusChange((status) => {
       const pauseReason = effectiveWebcamPauseReason();

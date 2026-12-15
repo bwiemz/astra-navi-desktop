@@ -69,4 +69,45 @@ describe("her hands' worker on Windows", () => {
       worker.dispose();
     }
   });
+
+  it("handles async stdin write EPIPE during cold-start dispose without an uncaught exception", async () => {
+    let killCalled = false;
+    const worker = new PersistentWinWorker({
+      command: "powershell.exe",
+      args: ["-File", "win_hands.ps1", "-Serve"],
+      requestTimeoutMs: 500,
+      startAllowanceMs: 1_000,
+      spawnProcess: () => {
+        const fake = new EventEmitter() as FakeWorker;
+        fake.stdin = new PassThrough();
+        fake.stdout = new PassThrough();
+        fake.stderr = new PassThrough();
+        fake.killed = false;
+        fake.exitCode = null;
+        fake.kill = () => {
+          killCalled = true;
+          fake.killed = true;
+          fake.exitCode = 1;
+          const epipe = Object.assign(new Error("write EPIPE"), {
+            code: "EPIPE",
+            errno: -4047,
+            syscall: "write",
+          });
+          // Simulate Windows named-pipe async EPIPE firing after proc.kill().
+          queueMicrotask(() => {
+            fake.stdin.emit("error", epipe);
+          });
+          fake.emit("exit", 1, null);
+          return true;
+        };
+        return fake as never;
+      },
+    });
+
+    const pending = worker.call("layout", {});
+    worker.dispose();
+    await expect(pending).rejects.toThrow(/disposed|exited|EPIPE/i);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(killCalled).toBe(true);
+  });
 });

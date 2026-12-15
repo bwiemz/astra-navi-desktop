@@ -13,6 +13,7 @@ import {
   type NlmsEchoCanceller,
 } from "./aec.ts";
 import type { Qwen3AsrMultilingualClient } from "./experimentalMultilingualVoice.ts";
+import type { SelfEchoDetector } from "./selfEcho.ts";
 import {
   HELPER_MODELS,
   HelperModelNotDownloadedError,
@@ -994,6 +995,8 @@ export interface ListenerOptions {
   getRefFrame?: (sampleCount: number) => Float32Array | null;
   /** Optional sub-150ms barge-in controller evaluated per 32ms frame while speaking. */
   bargeIn?: BargeInController;
+  /** Optional acoustic self-echo detector preventing Astra's own loudspeaker voice from self-interrupting. */
+  selfEcho?: SelfEchoDetector;
   /** Optional callback invoked when `bargeIn` triggers an interruption. */
   onBargeIn?: (event: BargeInEvent) => void;
   onUtterance(
@@ -1317,11 +1320,16 @@ export class Listener {
   /** Evaluates one 32ms (512-sample) frame with an externally provided VAD probability (useful in tests/custom VADs). */
   async evaluateScoredFrame(frame: Float32Array, speechProbability: number): Promise<void> {
     let effective = frame;
-    if (this.guarded && this.options.aec && this.options.getRefFrame) {
-      const ref = this.options.getRefFrame(frame.length);
-      if (ref && ref.length > 0) {
-        effective = this.options.aec.process(frame, ref);
+    let refFrame: Float32Array | null = null;
+    if (this.guarded && this.options.getRefFrame) {
+      refFrame = this.options.getRefFrame(frame.length);
+      if (this.options.aec && refFrame && refFrame.length > 0) {
+        effective = this.options.aec.process(frame, refFrame);
       }
+    }
+    if (this.guarded && this.options.selfEcho && refFrame && refFrame.length > 0) {
+      const echo = this.options.selfEcho.evaluateAcousticEcho(frame, refFrame);
+      if (echo.isSelfEcho) return;
     }
     await this.onFrame(effective, speechProbability, this.epoch);
   }
@@ -1347,10 +1355,14 @@ export class Listener {
           this.preRoll = [];
           this.speechMs = FRAME_MS;
           this.silenceMs = 0;
+          this.options.streamingAsrGate?.reset();
         } else {
           this.utterance.push(frame);
           this.speechMs += FRAME_MS;
           this.silenceMs = 0;
+        }
+        if (this.options.streamingAsrGate) {
+          await this.options.streamingAsrGate.pushFrame(frame, speechProbability);
         }
         this.announcedStart = true;
         this.options.onState("hearing");
