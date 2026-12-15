@@ -94,10 +94,27 @@ export type StepAction =
   | { do: "desk.return" }
   | { do: "mission.retryBuild"; answers: readonly boolean[] };
 
+/**
+ * Something she tells some time after an action, which the step waits for before its next action:
+ * the arbiter's flush after a game or a lock, or Initiative's gap between two lines.
+ */
+export interface StepWait {
+  /** The action this follows. */
+  after: StepAction["do"];
+  /** The line to wait for, among what was said since the step began. */
+  said: RegExp;
+  /** True: nudge the build watch's own check while waiting (a wait never causes what it awaits). */
+  poke?: boolean;
+  /** How often the nudge repeats; the ledger's own default when unset. */
+  everyMs?: number;
+}
+
 export interface Step {
   id: string;
   title: string;
   actions: readonly StepAction[];
+  /** Waits that follow actions, in order. Both drivers perform them. */
+  waits?: readonly StepWait[];
   expect: StepExpect;
 }
 
@@ -178,6 +195,12 @@ export const STEP_RED_THEN_GREEN: Step = {
   id: "red-then-green",
   title: "A failed build, then his rerun fixes it",
   actions: [{ do: "build.fail", error: ORBIT_ERRORS.f1 }, { do: "build.pass" }],
+  // Initiative keeps unprompted lines at least 20 s apart (MIN_GAP_MS in src/core/initiative.ts),
+  // so "green again" is raised at once but told up to 20 s after the failure line.
+  waits: [
+    { after: "build.fail", said: /Foo\.cpp:12/, poke: true },
+    { after: "build.pass", said: /green again/, poke: true, everyMs: 250 },
+  ],
   expect: {
     sayings: [
       { id: "f1-told", match: /Foo\.cpp:12/, max: 1 },
@@ -202,6 +225,9 @@ export const STEP_GAME: Step = {
     { do: "build.pass" },
     { do: "game.leave" },
   ],
+  // The arbiter tells what waited 15 s after the game ends (DEFAULT_FOCUS_FLUSH_DELAY_MS). The
+  // digest lives in memory, so the restart next would lose it unless it is waited for.
+  waits: [{ after: "game.leave", said: /^While you were playing/, poke: true, everyMs: 250 }],
   expect: {
     sayings: [{ id: "f2-fixed", match: /fixed by a later run/, channel: "digest", max: 1 }],
     resolves: [{ id: "f2", staleIf: /Hud\.cpp:30/ }],
@@ -234,6 +260,8 @@ export const STEP_DESK: Step = {
     { do: "build.pass" },
     { do: "desk.return" },
   ],
+  // The arbiter's own return flush, 15 s after he is back.
+  waits: [{ after: "desk.return", said: /^While you were away/, poke: true, everyMs: 250 }],
   expect: {
     sayings: [{ id: "away-digest", match: /^While you were away/, channel: "digest", max: 1 }],
     resolves: [{ id: "f3", staleIf: /Ship\.cpp:7/ }],
@@ -253,6 +281,8 @@ export const STEP_DESK_OPEN: Step = {
     { do: "build.fail", error: ORBIT_ERRORS.f3 },
     { do: "desk.return" },
   ],
+  // Up to 20 s after the game's digest (Initiative's MIN_GAP_MS).
+  waits: [{ after: "desk.return", said: /Ship\.cpp:7/, poke: true, everyMs: 250 }],
   expect: {
     sayings: [
       { id: "away-digest", match: /^While you were away/, channel: "digest", max: 1 },
@@ -266,6 +296,10 @@ export const STEP_BLOCKED_RETRY: Step = {
   id: "blocked-retry",
   title: "The same build, retried as a mission and blocked",
   actions: [{ do: "mission.retryBuild", answers: [true, false] }],
+  // Both stops are told, up to 20 s after the last line (Initiative's MIN_GAP_MS).
+  waits: [
+    { after: "mission.retryBuild", said: /^You said no to step 1\b/, poke: true, everyMs: 250 },
+  ],
   expect: {
     targets: { "mission.stepRan": [STUB_BUILD] },
     // Each time it stops, the board says why, once (MissionBoard.block).
