@@ -86,6 +86,8 @@ export function registerVocabularyIpc(deps: VocabularyIpcDeps): void {
 
   ipcMain.handle("settings:say-word", async (event, id: unknown): Promise<string | null> => {
     assertSettingsWindow(event);
+    // Like add and forget: while her data is locked, nothing of it is read or said.
+    if (isDataLocked()) throw new Error(SETTINGS_LOCKED_NOTHING_SAVED);
     if (typeof id !== "string") return null;
     const entry = config.value.voice.vocabulary.find((known) => known.id === id);
     if (!entry) return null;

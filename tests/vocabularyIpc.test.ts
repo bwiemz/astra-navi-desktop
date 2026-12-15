@@ -296,13 +296,28 @@ describe("settings:say-word", () => {
     expect(spoken).toEqual([["Qwen", "Qwen", ["en es el"]]]);
   });
 
-  it("works without the data lock check, in attached mode, from the desktop's copy", async () => {
+  it("refuses while her data is locked, as add and forget do, and says nothing", async () => {
     const call = vi.fn() as unknown as NonNullable<RigOptions["attached"]>["call"];
     const { call: invoke, spoken } = await rig({
       locked: true,
       attached: { call },
       vocabulary: [NSL],
     });
+    await expect(invoke("settings:say-word", NSL.id)).rejects.toThrow(
+      SETTINGS_LOCKED_NOTHING_SAVED,
+    );
+    // The window guard still comes first.
+    const handler = invokeHandlers.get("settings:say-word");
+    await expect(Promise.resolve().then(() => handler?.(attackerEvent, NSL.id))).rejects.toThrow(
+      /Not allowed/i,
+    );
+    expect(spoken).toEqual([]);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("in attached mode, says the word from the desktop's copy and calls nothing", async () => {
+    const call = vi.fn() as unknown as NonNullable<RigOptions["attached"]>["call"];
+    const { call: invoke, spoken } = await rig({ attached: { call }, vocabulary: [NSL] });
     expect(await invoke("settings:say-word", NSL.id)).not.toBeNull();
     expect(spoken).toEqual([["NSL", "N S L", ["en es el"]]]);
     expect(call).not.toHaveBeenCalled();
