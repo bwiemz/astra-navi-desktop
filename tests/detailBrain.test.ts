@@ -722,6 +722,115 @@ describe("the brain carries a tool's exact words to the screen", () => {
     expect(JSON.stringify(r.traces)).not.toContain(DETAIL_SHOWN_NOTE);
     await r.brain.dispose();
   });
+
+  // G37: the window nods as her reply opens when a tool did something, but never beside an error
+  // card; the card itself comes at the segment's end, so the reply's opening says so.
+  describe("her reply opens saying whether its card holds an error", () => {
+    const starts = (events: readonly BrainEvent[]): BrainEvent[] =>
+      events.filter((event) => event.type === "reply-start");
+
+    it("an error noted before her words: the flag", async () => {
+      const r = await rig(standIns({ [TOOLS.calculate]: noting([item(1)]) }));
+      r.script.reply = async (prompt) => {
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        prompt.say("[[thinking]] The build stopped on that, Captain.");
+      };
+      r.brain.send("Build the game.", { showsCards: true });
+      await r.brain.whenIdle();
+
+      expect(starts(r.events)).toEqual([{ type: "reply-start", cardError: true }]);
+      await r.brain.dispose();
+    });
+
+    it("an item that names no severity counts as an error", async () => {
+      const unnamed: DetailItem = { ...item(1) };
+      delete unnamed.severity;
+      const r = await rig(standIns({ [TOOLS.calculate]: noting([unnamed]) }));
+      r.script.reply = async (prompt) => {
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        prompt.say("[[thinking]] One thing failed, Captain.");
+      };
+      r.brain.send("Run the tests.", { showsCards: true });
+      await r.brain.whenIdle();
+
+      expect(starts(r.events)).toEqual([{ type: "reply-start", cardError: true }]);
+      await r.brain.dispose();
+    });
+
+    it("warnings only, or no items: the reply opens as before, with no field", async () => {
+      const r = await rig(
+        standIns({ [TOOLS.calculate]: noting([item(1, { severity: "warning" })]) }),
+      );
+      r.script.reply = async (prompt) => {
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        prompt.say("[[happy]] It built, with one warning, Captain.");
+      };
+      r.brain.send("Build the game.", { showsCards: true });
+      await r.brain.whenIdle();
+      r.script.reply = (prompt) => prompt.say("[[happy]] It comes to two, Captain.");
+      r.brain.send("What is one plus one?", { showsCards: true });
+      await r.brain.whenIdle();
+
+      expect(details(r.events)).toHaveLength(1);
+      // Strictly: no `cardError` key at all, not even one set to undefined.
+      expect(starts(r.events)).toStrictEqual([{ type: "reply-start" }, { type: "reply-start" }]);
+      await r.brain.dispose();
+    });
+
+    it("a build tell's reply opens with it, worded or not", async () => {
+      const r = await rig(standIns({}));
+      r.script.reply = (prompt) => prompt.say("[[worried]] A build failed, Captain.");
+      r.brain.announce("A build failed.", { detail: [item(1)] });
+      await r.brain.whenIdle();
+      // A card-only event turn: the card's own segment opens the reply, its items just taken.
+      r.script.reply = () => undefined;
+      r.brain.announce("Another build failed.", { detail: [item(2)] });
+      await r.brain.whenIdle();
+
+      expect(replyShape(segment(r.events, 1))).toEqual(["reply-start", "detail", "reply-end"]);
+      expect(starts(r.events)).toEqual([
+        { type: "reply-start", cardError: true },
+        { type: "reply-start", cardError: true },
+      ]);
+      await r.brain.dispose();
+    });
+
+    it("a card carried onto her empty-reply retry opens that reply with it", async () => {
+      const r = await rig(standIns({ [TOOLS.calculate]: noting([item(1)]) }));
+      r.script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+          return;
+        }
+        prompt.say("[[thinking]] One error stopped the build, Captain.");
+      };
+      r.brain.send("Build it.", { showsCards: true });
+      await r.brain.whenIdle();
+
+      expect(starts(segment(r.events, 0))).toEqual([]);
+      expect(starts(segment(r.events, 1))).toEqual([{ type: "reply-start", cardError: true }]);
+      await r.brain.dispose();
+    });
+
+    it("an error noted after her first words comes with the card alone", async () => {
+      const r = await rig(standIns({ [TOOLS.calculate]: noting([item(1)]) }));
+      r.script.reply = async (prompt) => {
+        prompt.say("[[thinking]] Let me build it, Captain.");
+        await tool(prompt, TOOLS.calculate)({ expression: "1 + 1" });
+        prompt.say(" It stopped on one error.");
+      };
+      r.brain.send("Build the game.", { showsCards: true });
+      await r.brain.whenIdle();
+
+      // Too late for the reply's opening. Her words before a tool open it before the tool's step is
+      // shown, so the window has no nod there to take back.
+      expect(starts(r.events)).toStrictEqual([{ type: "reply-start" }]);
+      expect(details(r.events)).toEqual([
+        { type: "detail", reply: replyIds(r.events)[0], items: [item(1)], more: 0 },
+      ]);
+      await r.brain.dispose();
+    });
+  });
 });
 
 describe("attached to her daemon", () => {

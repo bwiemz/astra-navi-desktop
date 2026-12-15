@@ -6,15 +6,16 @@ import type {
   ChatModelResponse,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type {
-  BrainEvent,
-  DetailItem,
-  HoldEnd,
-  HoldForWordsResult,
-  HoldListenerState,
-  InferenceLocalityView,
-  PermissionDecision,
-  VoiceHoldRelease,
+import {
+  cardHoldsError,
+  type BrainEvent,
+  type DetailItem,
+  type HoldEnd,
+  type HoldForWordsResult,
+  type HoldListenerState,
+  type InferenceLocalityView,
+  type PermissionDecision,
+  type VoiceHoldRelease,
 } from "../shared/ipc.ts";
 import { herFullName, herShortName, isWorkPhrase } from "../shared/interruptionPhrases.ts";
 import type { WorkPresencePort } from "../shared/workPresence.ts";
@@ -6174,7 +6175,8 @@ export class Brain {
       return;
     }
     const { items, more } = capDetail(noted);
-    this.openReply();
+    // The segment's items have just left `turnDetail`: a reply opened for them alone says so itself.
+    this.openReply(cardHoldsError(noted));
     this.deps.emit({ type: "detail", reply, items, more });
   }
 
@@ -6241,13 +6243,18 @@ export class Brain {
     }
   }
 
-  private openReply(): void {
+  /**
+   * `cardError`: the segment's card holds an error so far (G37), so the window plays no success
+   * nod as this reply opens. Read from the items noted before it opens; one noted later comes with
+   * the card.
+   */
+  private openReply(cardError = cardHoldsError(this.turnDetail)): void {
     if (this.replyOpen) {
       return;
     }
     this.replyOpen = true;
     this.replyHasText = false;
-    this.deps.emit({ type: "reply-start" });
+    this.deps.emit({ type: "reply-start", ...(cardError ? { cardError: true } : {}) });
   }
 
   /** Text of the reply being written goes out, and is kept for the checks that read it. */
