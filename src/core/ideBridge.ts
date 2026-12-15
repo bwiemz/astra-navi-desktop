@@ -452,7 +452,28 @@ function withSystemSeparators(path: string): string {
   return sep === "\\" ? path.replace(/\//g, "\\") : path;
 }
 
-export function resolveCanonicalPathSync(inputPath: string): { path: string; loop: boolean } {
+interface CanonicalPath {
+  path: string;
+  loop: boolean;
+}
+
+/** One look at the disk the canonical walk asks for. */
+type CanonicalLook = { lstat: string } | { readlink: string };
+
+/**
+ * How a runner answers a look: an lstat with "link", "missing" (ENOENT or ENOTDIR) or "other"
+ * (anything else, a failed look included); a readlink with the target, or null when it failed.
+ */
+type CanonicalAnswer = "link" | "missing" | "other" | string | null;
+
+/**
+ * The canonical walk, written once: it yields each lstat and readlink it needs, and a runner
+ * answers it from the disk, sync (`resolveCanonicalPathSync`) or with fs.promises
+ * (`resolveCanonicalPath`), so the two can never disagree.
+ */
+function* canonicalPathWalk(
+  inputPath: string,
+): Generator<CanonicalLook, CanonicalPath, CanonicalAnswer> {
   const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
   if (!isAbsolute(clean)) return { path: clean, loop: false };
   let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
@@ -493,27 +514,20 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
     }
     resolvedSegs.push(seg);
     const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = lstatSync(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        missingDepth = 1;
-        if (dotDotCount === 0 && queue.length > 0) {
-          resolvedSegs.push(...queue);
-          break;
-        }
+    const kind = yield { lstat: candidate };
+    if (kind === "missing") {
+      missingDepth = 1;
+      if (dotDotCount === 0 && queue.length > 0) {
+        resolvedSegs.push(...queue);
+        break;
       }
       continue;
     }
-    if (st.isSymbolicLink()) {
+    if (kind === "link") {
       hops += 1;
       if (hops > 64) return { path: withSystemSeparators(candidate), loop: true };
-      let rawTarget: string;
-      try {
-        rawTarget = readlinkSync(candidate);
-      } catch {
+      const rawTarget = yield { readlink: candidate };
+      if (rawTarget === null) {
         return { path: withSystemSeparators(candidate), loop: true };
       }
       let targetNorm = rawTarget.replace(/\\/g, "/");
@@ -559,116 +573,62 @@ export function resolveCanonicalPathSync(inputPath: string): { path: string; loo
   return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
 }
 
+function lstatFailureKind(err: unknown): CanonicalAnswer {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "other";
+}
+
+export function resolveCanonicalPathSync(inputPath: string): CanonicalPath {
+  const walk = canonicalPathWalk(inputPath);
+  let step = walk.next();
+  while (!step.done) {
+    const look = step.value;
+    let answer: CanonicalAnswer;
+    if ("readlink" in look) {
+      try {
+        answer = readlinkSync(look.readlink);
+      } catch {
+        answer = null;
+      }
+    } else {
+      try {
+        answer = lstatSync(look.lstat).isSymbolicLink() ? "link" : "other";
+      } catch (err) {
+        answer = lstatFailureKind(err);
+      }
+    }
+    step = walk.next(answer);
+  }
+  return step.value;
+}
+
 /**
  * `resolveCanonicalPathSync` with fs.promises, for the file half of `openLocation`, which the
- * main process asks before it shows a jump and must not block on a slow folder. The same walk
- * line for line: a change to one is a change to both.
+ * main process asks before it shows a jump and must not block on a slow folder. Exported only so
+ * a test can hold the two runners to the same answers.
  */
-async function resolveCanonicalPath(inputPath: string): Promise<{ path: string; loop: boolean }> {
-  const clean = decodeFileUriInput(inputPath).replace(/\\/g, "/");
-  if (!isAbsolute(clean)) return { path: clean, loop: false };
-  let currentRoot = (parse(clean).root || "/").replace(/\\/g, "/");
-  let currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-  const buildPath = (segs: readonly string[]): string =>
-    segs.length === 0 ? currentRoot : `${currentRootPrefix}${segs.join("/")}`;
-
-  const queue = clean
-    .slice(currentRoot.length)
-    .split(/\/+/)
-    .filter((s) => s.length > 0 && s !== ".");
-  let dotDotCount = 0;
-  for (const s of queue) {
-    if (s === "..") dotDotCount += 1;
-  }
-
-  const resolvedSegs: string[] = [];
-  let missingDepth = 0;
-  let hops = 0;
-
-  while (queue.length > 0) {
-    const seg = queue.shift();
-    if (seg === undefined || seg === ".") continue;
-    if (seg === "..") {
-      dotDotCount -= 1;
-      if (missingDepth > 0) missingDepth -= 1;
-      if (resolvedSegs.length > 0) resolvedSegs.pop();
-      continue;
-    }
-    if (missingDepth > 0) {
-      if (dotDotCount === 0) {
-        resolvedSegs.push(seg, ...queue);
-        break;
-      }
-      resolvedSegs.push(seg);
-      missingDepth += 1;
-      continue;
-    }
-    resolvedSegs.push(seg);
-    const candidate = buildPath(resolvedSegs);
-    let st;
-    try {
-      st = await lstat(candidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        missingDepth = 1;
-        if (dotDotCount === 0 && queue.length > 0) {
-          resolvedSegs.push(...queue);
-          break;
-        }
-      }
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      hops += 1;
-      if (hops > 64) return { path: withSystemSeparators(candidate), loop: true };
-      let rawTarget: string;
+export async function resolveCanonicalPath(inputPath: string): Promise<CanonicalPath> {
+  const walk = canonicalPathWalk(inputPath);
+  let step = walk.next();
+  while (!step.done) {
+    const look = step.value;
+    let answer: CanonicalAnswer;
+    if ("readlink" in look) {
       try {
-        rawTarget = await readlink(candidate);
+        answer = await readlink(look.readlink);
       } catch {
-        return { path: withSystemSeparators(candidate), loop: true };
+        answer = null;
       }
-      let targetNorm = rawTarget.replace(/\\/g, "/");
-      if (/^\/\/\?\/UNC\//i.test(targetNorm)) {
-        targetNorm = `//${targetNorm.slice(8)}`;
-      } else if (/^\/\/[?.]\//.test(targetNorm)) {
-        targetNorm = targetNorm.slice(4);
-      }
-      const targetRoot = parse(targetNorm).root;
-      if (targetRoot) {
-        currentRoot = targetRoot.replace(/\\/g, "/");
-        currentRootPrefix = currentRoot.endsWith("/") ? currentRoot : `${currentRoot}/`;
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm
-          .slice(targetRoot.length)
-          .split(/\/+/)
-          .filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else if (targetNorm.startsWith("/")) {
-        resolvedSegs.length = 0;
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
-      } else {
-        resolvedSegs.pop();
-        missingDepth = 0;
-        const targetSegs = targetNorm.split(/\/+/).filter((s) => s.length > 0 && s !== ".");
-        for (const ts of targetSegs) {
-          if (ts === "..") dotDotCount += 1;
-        }
-        queue.unshift(...targetSegs);
+    } else {
+      try {
+        answer = (await lstat(look.lstat)).isSymbolicLink() ? "link" : "other";
+      } catch (err) {
+        answer = lstatFailureKind(err);
       }
     }
+    step = walk.next(answer);
   }
-
-  return { path: withSystemSeparators(buildPath(resolvedSegs)), loop: false };
+  return step.value;
 }
 
 export function normalizeCompare(input: string): string {

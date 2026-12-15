@@ -15,7 +15,8 @@ import {
 import { request as httpRequest } from "node:http";
 import type { Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
 const { ipcHandlers } = vi.hoisted(() => ({
@@ -81,6 +82,8 @@ import {
   previewTestCommand,
   readIdeBridgeState,
   type RemoteWorkspaceMapping,
+  resolveCanonicalPath,
+  resolveCanonicalPathSync,
   resolveNodeTestProgram,
   resolveProgramOnPath,
   resolveSafeTestInvocation,
@@ -3269,6 +3272,64 @@ describe('openLocation in two halves, so "can open" matches "open" (8B-3b)', () 
       clientId: "ide-game",
     });
     expect(ide.opened).toHaveLength(3);
+  });
+
+  it("the disk half's walk answers every path exactly as the sync walk does", async () => {
+    const dir = await tempDir("astra-ide-halves-walk-");
+    const real = join(dir, "real");
+    await mkdir(join(real, "sub"), { recursive: true });
+    await writeFile(join(real, "file.txt"), "x", "utf8");
+    await symlink(join(real, "file.txt"), join(dir, "file-link"));
+    await symlink(real, join(dir, "abs-link"));
+    await symlink(join("real", "sub"), join(dir, "rel-link"), "dir");
+    await symlink(join(dir, "abs-link"), join(dir, "chain-link"));
+    await symlink(join(dir, "loop-b"), join(dir, "loop-a"));
+    await symlink(join(dir, "loop-a"), join(dir, "loop-b"));
+    await symlink(join(dir, "nowhere", "x"), join(dir, "dangling"));
+    const outcome = async (run: () => unknown): Promise<unknown> => {
+      try {
+        return { value: await run() };
+      } catch (err) {
+        return { error: String(err) };
+      }
+    };
+
+    const inputs: unknown[] = [
+      join(dir, "file-link"),
+      join(dir, "abs-link", "sub"),
+      join(dir, "rel-link"),
+      join(dir, "chain-link", "file.txt"),
+      join(dir, "loop-a"),
+      join(dir, "loop-a", "inside.txt"),
+      join(dir, "dangling"),
+      join(real, "missing", "deeper", "x.txt"),
+      `${real}/missing/../file.txt`,
+      `${real}/missing/gone/../../sub/../file.txt`,
+      `${dir}/rel-link/../file.txt`,
+      `${real}/file.txt/below`,
+      `${dir}/./real//sub/`,
+      pathToFileURL(join(dir, "abs-link", "file.txt")).href,
+      "relative/path",
+      parse(dir).root,
+      undefined,
+    ];
+    const answers: unknown[] = [];
+    for (const input of inputs) {
+      const sync = await outcome(() => resolveCanonicalPathSync(input as string));
+      expect(await outcome(() => resolveCanonicalPath(input as string)), String(input)).toEqual(
+        sync,
+      );
+      answers.push(sync);
+    }
+
+    // And the answers are the right ones: a link, a relative link, a loop, `..` past a missing
+    // segment, `..` after a link (from its target), and an error.
+    expect(answers[0]).toEqual({ value: { path: join(real, "file.txt"), loop: false } });
+    expect(answers[2]).toEqual({ value: { path: join(real, "sub"), loop: false } });
+    expect(answers[4]).toMatchObject({ value: { loop: true } });
+    expect(answers[8]).toEqual({ value: { path: join(real, "file.txt"), loop: false } });
+    expect(answers[10]).toEqual({ value: { path: join(real, "file.txt"), loop: false } });
+    expect(answers[16]).toMatchObject({ error: expect.stringMatching(/^TypeError/) });
   });
 
   it("a remote window does not take a build-root file", async () => {
