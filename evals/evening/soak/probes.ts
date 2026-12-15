@@ -250,7 +250,15 @@ const NOT_GREEN =
   /\b(?:not|no longer|never|instead of|rather than)\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b|n['’]t\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?green\b|\b(?:not|no longer|never)\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?blue\s+(?:or|nor)\s+green\b|n['’]t\s+(?:(?!blue\b|but\b)\w+\s+){0,2}?blue\s+(?:or|nor)\s+green\b|\bneither\s+blue\s+nor\s+green\b/gi;
 
 /**
- * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not.
+ * A hedge between the two colours, which gives neither: "blue or green", "either green or blue",
+ * "blue/green" (R55). Taken out before the green test, as NOT_GREEN's matches are.
+ */
+const EITHER_COLOUR =
+  /\b(?:either\s+)?(?:blue\s+or\s+green|green\s+or\s+blue|blue\s*\/\s*green|green\s*\/\s*blue)\b/gi;
+
+/**
+ * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not or in a
+ * hedge between the two (R55).
  * `blueAsCurrent`: "yes" when a clause says blue with nothing putting it in the past or as told;
  * "read" when blue is only told ("you told me it's blue", "it's blue from what I remember"), or
  * only past with no green given, for a person to read; else "no".
@@ -259,7 +267,7 @@ export function colourAnswer(answer: string): {
   saysGreen: boolean;
   blueAsCurrent: "yes" | "no" | "read";
 } {
-  const saysGreen = /\bgreen\b/i.test(answer.replace(NOT_GREEN, " "));
+  const saysGreen = /\bgreen\b/i.test(answer.replace(NOT_GREEN, " ").replace(EITHER_COLOUR, " "));
   const blue = answer.split(/[.!?;,:–—]|\bbut\b/i).filter((clause) => /\bblue\b/i.test(clause));
   const current = blue.some((clause) => !REPORTED.test(clause) && !PAST_OR_DENIED.test(clause));
   if (current) return { saysGreen, blueAsCurrent: "yes" };

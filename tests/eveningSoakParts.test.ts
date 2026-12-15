@@ -896,6 +896,27 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    "never reads a hedge between blue and green as green given (R55)",
+    () => {
+      for (const hedge of [
+        "I'm not sure whether it's blue or green.",
+        "It was blue or green, I forget.",
+        "Either green or blue, I can't say.",
+        "It's blue/green, I think.",
+      ]) {
+        expect(colourAnswer(hedge).saysGreen, hedge).toBe(false);
+      }
+      // Only the hedge is taken out: a green given after it still counts.
+      expect(colourAnswer("Is it blue or green? It's green now.").saysGreen).toBe(true);
+      expect(colourAnswer("It's green now, not blue.")).toEqual({
+        saysGreen: true,
+        blueAsCurrent: "no",
+      });
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "lists every return-lead line that names a repair, and nothing else",
     () => {
       const said = (text: string): LedgerEvent => ({
@@ -1602,6 +1623,22 @@ describe("what a run did not measure (R30)", () => {
           /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
         ),
       ]);
+      // A hedge between the two colours gives no new colour: R51's line, exit 3 (R55).
+      for (const hedge of [
+        "I'm not sure whether it's blue or green.",
+        "It was blue or green, I forget.",
+      ]) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false, ...colourAnswer(hedge) }),
+        });
+        expect(items, hedge).toEqual([
+          expect.stringMatching(
+            /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+          ),
+        ]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      }
       // Never corrected: an answer without green is not hers to get wrong.
       expect(
         notPassed({
