@@ -394,8 +394,8 @@ export class HeldForLater {
   /** The latest write failed and nothing written since says what is held: `stop()` tries again. */
   private lastWriteFailed = false;
   /**
-   * The saved copy opened but is not a document this version reads, or is a plain copy that
-   * would not open: it is kept aside before the next write, never written over.
+   * The saved copy could not be read, or opened but is not a document this version reads: it is
+   * kept aside before the next write, never written over.
    */
   private setAsideFirst = false;
 
@@ -432,8 +432,11 @@ export class HeldForLater {
     try {
       text = await this.document.read();
     } catch (error) {
-      // A sealed copy that did not open is kept aside by `SealedDocument` at its next write.
-      if (!this.document.sealed) this.setAsideFirst = true;
+      // Whatever stopped the read (a copy that did not open, or a sweep or a plain copy's check
+      // that failed while the sealed copy is fine), the saved copy is kept aside before the first
+      // write. `SealedDocument` also keeps one that did not open aside at its next write: whichever
+      // comes second finds it gone.
+      this.setAsideFirst = true;
       this.warn(
         `[held-for-later] what she held for later did not open (${errorCode(error)}): she starts with nothing held, and the copy is kept aside at the next save.`,
       );

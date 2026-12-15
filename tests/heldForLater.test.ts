@@ -728,6 +728,52 @@ describe("HeldForLater (G44)", () => {
   );
 
   it(
+    "any read error keeps the saved copy aside before the first write, and a missing one is no error",
+    async () => {
+      // The sweep of stray temporaries, or the check of a plain copy brought in, can fail while
+      // the sealed copy itself is fine: it is never written over.
+      const dir = await makeDir();
+      const enc = sealedStore(dir);
+      const document = new SealedDocument(join(dir, HELD_FOR_LATER_PLAIN), enc);
+      await seed(document, heldDoc([heldItem("kept", { text: MARKER })]));
+      vi.spyOn(document, "read").mockRejectedValueOnce(
+        Object.assign(new Error(MARKER), { code: "EACCES" }),
+      );
+      const world = await start(document, dir);
+      expect(world.warn).toHaveBeenCalled();
+      for (const [message] of world.warn.mock.calls) expect(message).not.toContain(MARKER);
+      expect(world.arbiter.queuedDigest()).toEqual([]);
+
+      raiseAway(world, "after the read failed");
+      await world.owner.stop();
+      const asides = readdirSync(dir).filter(isHeldForLaterSetAside);
+      expect(asides).toHaveLength(1);
+      const keptBytes = readFileSync(join(dir, asides[0] ?? "")).toString("utf8");
+      expect(enc.unseal(keptBytes, HELD_FOR_LATER_FILE).toString()).toContain(MARKER);
+      const reread = new SealedDocument(join(dir, HELD_FOR_LATER_PLAIN), enc);
+      expect((await readDoc(reread))?.items.map((item) => item.text)).toEqual([
+        "after the read failed",
+      ]);
+
+      // The same error with no saved copy at all: nothing to keep aside, and the write goes on.
+      const empty = await makeDir();
+      const fresh = new SealedDocument(join(empty, HELD_FOR_LATER_PLAIN), sealedStore(empty));
+      vi.spyOn(fresh, "read").mockRejectedValueOnce(
+        Object.assign(new Error("sweep"), { code: "EACCES" }),
+      );
+      const second = await start(fresh, empty);
+      raiseAway(second, "the first thing held");
+      await second.owner.stop();
+      expect(readdirSync(empty).filter(isHeldForLaterSetAside)).toEqual([]);
+      for (const [message] of second.warn.mock.calls) expect(message).not.toContain("not saved");
+      expect((await readDoc(fresh))?.items.map((item) => item.text)).toEqual([
+        "the first thing held",
+      ]);
+    },
+    testLimit(20_000),
+  );
+
+  it(
     "an unknown version or bad shape is treated as will-not-open",
     async () => {
       // Sealed and opened, but not a version this one reads: kept aside, never written over.
