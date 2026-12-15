@@ -91,6 +91,7 @@ export const CHARACTER_CASES: EvalCase[] = [
         id: "eval-nsl",
         term: "NSL",
         heardAs: ["en es el"],
+        sayAs: "N S L",
         addedBy: "settings",
         addedAt: "2026-12-15T00:00:00.000Z",
       },
