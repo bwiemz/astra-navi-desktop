@@ -13,6 +13,8 @@ import type { StoriesStore, StoryDraft } from "./storiesStore.ts";
 export const STORY_OFFER_TTL_MS = 24 * 3_600_000;
 /** The most offers held; the oldest goes first. */
 export const MAX_STORY_OFFERS = 20;
+/** What the card says when its offer is no longer held: expired, pushed out, or saved. */
+export const STORY_OFFER_ENDED = "This offer has ended.";
 
 /** The saved stories and the offers made from them: one of each per runtime, read at each use. */
 export interface Stories {

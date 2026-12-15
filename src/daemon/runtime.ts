@@ -703,6 +703,7 @@ export class AstraDaemon {
       getEpisodicGraph: () => this.episodicGraph,
       getOpenLoops: () => this.openLoops,
       getDailyRituals: () => this.dailyRituals,
+      getStories: () => this.getStories(),
       getIpcServer: () => this.ipcServer,
       forgetPastExchanges: () => this.forgetPastExchanges(),
       briefingDayEnd: this.options.briefingDayEnd,
@@ -5210,6 +5211,8 @@ export class AstraDaemon {
       this.companionState = null;
       await this.dailyRituals?.flush().catch(() => undefined);
       this.dailyRituals = null;
+      await this.stories?.store.flush().catch(() => undefined);
+      this.stories = null;
       await this.openLoops?.flush().catch(() => undefined);
       this.openLoops = null;
       this.contextPulse?.dispose();
