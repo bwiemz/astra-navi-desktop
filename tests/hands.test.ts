@@ -13,6 +13,7 @@ import {
   SeveralControls,
   type WindowSeen,
 } from "../src/core/hands.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 // The one program the client runs by itself: busctl, to put the desktop's accessibility
 // switch back when the helper could not. Stood in for, so the real switch is never touched.
@@ -861,26 +862,37 @@ describe("her hands and the owner of the accessibility switch", () => {
   it.runIf(process.platform === "linux")(
     "a helper that keeps dying during its hold fails the call instead of looping",
     async () => {
-      const { owner, hold, release } = fakeOwner();
       let spawned = 0;
+      let exited = 0;
+      const release = vi.fn();
+      // The hold resolves only after the current helper has died, as a slow wake-up would.
+      const hold = vi.fn(async () => {
+        while (exited < spawned) await new Promise<void>((resolve) => setImmediate(resolve));
+        return release;
+      });
       const hands = new Hands({
         script: "/opt/ai-chan/hands/hands.py",
-        accessibilitySwitch: owner,
+        accessibilitySwitch: { hold } as unknown as AccessibilitySwitch,
         start: () => {
           spawned++;
           const helper = new FakeHelper();
-          setImmediate(() => helper.emit("exit", 1));
+          // Dies before its hold resolves.
+          setImmediate(() => {
+            exited++;
+            helper.emit("exit", 1);
+          });
           return helper as unknown as ChildProcessWithoutNullStreams;
         },
       });
       const failure = await hands.controls(TARGET).catch((error: unknown) => error);
       await flush();
       expect(failure).toEqual(new Error("Her hands stopped unexpectedly."));
-      expect(spawned).toBeLessThanOrEqual(2);
-      expect(hold.mock.calls.length).toBeLessThanOrEqual(2);
-      expect(release).toHaveBeenCalledTimes(hold.mock.calls.length);
+      expect(spawned).toBe(2);
+      expect(hold).toHaveBeenCalledTimes(2);
+      expect(release).toHaveBeenCalledTimes(2);
       await hands.dispose();
     },
+    testLimit(10_000),
   );
 
   it("following windows takes no hold", async () => {

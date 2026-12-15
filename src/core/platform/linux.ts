@@ -263,7 +263,9 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
   private readonly accessibilitySwitch: AccessibilitySwitch | null;
   /** Our hold on the switch while controls go to the native helper. */
-  private nativeHold: (() => void) | null = null;
+  private nativeHold: Promise<() => void> | null = null;
+  /** After dispose() no hold is taken again. */
+  private closed = false;
   private readonly pasteSettleMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clipboardReadFn: () => Promise<string>;
@@ -460,18 +462,19 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   /** Holds the switch for the native helper, once, until rest() or dispose(). A failed hold is let pass. */
   private async holdForNative(): Promise<void> {
     const owner = this.accessibilitySwitch;
-    if (!owner || this.nativeHold) return;
+    if (!owner || this.closed) return;
+    const pending = (this.nativeHold ??= owner.hold("adapter-native"));
     try {
-      this.nativeHold = await owner.hold("adapter-native");
+      await pending;
     } catch {
-      this.nativeHold = null;
+      if (this.nativeHold === pending) this.nativeHold = null;
     }
   }
 
   private releaseNativeHold(): void {
-    const release = this.nativeHold;
+    const pending = this.nativeHold;
     this.nativeHold = null;
-    release?.();
+    void pending?.then((release) => release()).catch(() => undefined);
   }
 
   private usableNativeA11y(): NativeSubstrateSupervisor | null {
@@ -546,6 +549,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   }
 
   dispose(): void {
+    this.closed = true;
     this.releaseNativeHold();
     if (this.ownsHands) {
       void this.hands.dispose().catch(() => undefined);

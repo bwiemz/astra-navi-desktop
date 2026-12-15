@@ -1066,19 +1066,25 @@ describe("Phase 5 P5-3b: Swift 6 / macOS 15 SDK contract & AXSecureTextField fai
 });
 
 describe("LinuxPlatformAdapter holds the accessibility switch for the native helper", () => {
-  function nativeAdapter(withOwner: boolean): {
+  function nativeAdapter(
+    withOwner: boolean,
+    late = false,
+  ): {
     adapter: LinuxPlatformAdapter;
     log: string[];
     hold: ReturnType<typeof vi.fn>;
     release: ReturnType<typeof vi.fn>;
+    settle: (() => void)[];
   } {
     const log: string[] = [];
     const release = vi.fn(() => {
       log.push("release");
     });
+    const settle: (() => void)[] = [];
     const hold = vi.fn((holder: string) => {
       log.push(`hold ${holder}`);
-      return Promise.resolve(release);
+      if (!late) return Promise.resolve(release);
+      return new Promise<() => void>((resolve) => settle.push(() => resolve(release)));
     });
     const sup = createMockAnhfSupervisor(
       "linux",
@@ -1106,7 +1112,7 @@ describe("LinuxPlatformAdapter holds the accessibility switch for the native hel
       env: {},
       ...(withOwner ? { accessibilitySwitch: { hold } as unknown as AccessibilitySwitch } : {}),
     });
-    return { adapter, log, hold, release };
+    return { adapter, log, hold, release, settle };
   }
   const TARGET = { pid: 4242, title: "Editor" };
 
@@ -1132,6 +1138,7 @@ describe("LinuxPlatformAdapter holds the accessibility switch for the native hel
     await adapter.accessibilityTree.controls(TARGET);
     expect(hold).toHaveBeenCalledTimes(2);
     adapter.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
     expect(release).toHaveBeenCalledTimes(2);
   });
 
@@ -1156,5 +1163,53 @@ describe("LinuxPlatformAdapter holds the accessibility switch for the native hel
     } finally {
       adapter.dispose();
     }
+  });
+
+  it("overlapping calls share one hold, released once at rest()", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const calls = [
+      adapter.accessibilityTree.controls(TARGET),
+      adapter.accessibilityTree.press(TARGET, { name: "Save" }),
+    ];
+    await new Promise((resolve) => setImmediate(resolve));
+    settle[0]?.();
+    await Promise.all(calls);
+    expect(hold).toHaveBeenCalledTimes(1);
+    await adapter.rest();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    adapter.dispose();
+  });
+
+  it("a hold still pending at rest() is released once it resolves, and the next call holds afresh", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const first = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    await adapter.rest();
+    settle[0]?.();
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    const second = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(hold).toHaveBeenCalledTimes(2);
+    settle[1]?.();
+    await second;
+    adapter.dispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("a hold still pending at dispose() is released once, and a later call takes none", async () => {
+    const { adapter, hold, release, settle } = nativeAdapter(true, true);
+    const first = adapter.accessibilityTree.controls(TARGET);
+    await new Promise((resolve) => setImmediate(resolve));
+    adapter.dispose();
+    settle[0]?.();
+    await first.catch(() => undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(release).toHaveBeenCalledTimes(1);
+    await adapter.accessibilityTree.controls(TARGET).catch(() => undefined);
+    expect(hold).toHaveBeenCalledTimes(1);
   });
 });
