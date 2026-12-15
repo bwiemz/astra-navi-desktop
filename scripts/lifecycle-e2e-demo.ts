@@ -12,15 +12,19 @@
  * REAL loopback Audio2Face-3D & GestureLSM HTTP servers, and
  * REAL headless Electron Stage + Settings windows over live IPC & CDP.
  *
- * Proves all 7 E2E lifecycle & release-blocker audit items live on real RTX PRO 4500 hardware with
- * ZERO mock executors, ZERO manually injected ledgers, ZERO preset SDFT scores, and ZERO temp-only
- * adapter promotion:
- *   1. P0-1 Strict Evidence Matching (path, recipient, Oxford-comma multi-recipient, quantity, op-type + live 9B receipt)
- *   2. P1-1 Clause-Level Zero-Tool Verification (live CUDA 9B ordinary mode `strictVerifiedMode=false`, ALL 4 exact repros = 0 leaks)
+ * Proves all 7 E2E lifecycle, release-blocker & high-priority edge-case audit items live on real
+ * RTX PRO 4500 hardware with ZERO mock executors, ZERO manually injected ledgers, ZERO preset SDFT
+ * scores, and ZERO temp-only adapter promotion:
+ *   1. P0-1 Strict Evidence Matching + Finding #3 Multi-Target `.every()` Receipt Coverage
+ *      (path, recipient, Oxford-comma multi-recipient, quantity, op-type, Redis-only vs Redis+Nginx + live 9B dual SHA-256 receipts)
+ *   2. P1-1 & Finding #3 Clause/Contraction/Execution-Failure Zero-Tool Verification
+ *      (live CUDA 9B ordinary mode `strictVerifiedMode=false`, ALL 8 probes incl. bare-`so`, `'s` contraction, and `"I ran all the tests and 4 failed."` = 0 leaks)
  *   3. P1-3 Unified Build-Monitoring Consistency (ordinary daemon path: Editor green != all-clear while Server broken,
  *      monotonic stale-failure guard, offline branch-switch attribution, rejected notification = "rejected", restart survival)
- *   4. P0-2 Strict App-Scoped Screen Observation (`Unreal Editor` 4-scenario fail-closed proof) + P1-2 Real Continuous Capture
- *   5. P0-1 Voice Safety (3 accidental phrases -> 0 cancellations/takeovers + compound silence) +
+ *   4. P0-2 & Finding #2 Window-Specific Screen Capture + Zero Wasted Pre-Capture Screenshots
+ *      (half-desktop Unreal Editor `wholeScreenRequests===0`, `windowScopedRequests>=1`, exact bounds; pre-capture app switch `screenshotsRequested===0`, `discardedOutOfScopeCaptures===0`) + P1-2 Real Continuous Capture
+ *   5. P0-1 & Finding #1 Whole-Utterance Voice Safety through live `VoiceController`
+ *      (all 8 accidental/conditional/deferred/UI-label phrases -> `null` & 0 cancellations while direct imperatives stay working) +
  *      P1-4a Real Automatic Mic-to-Tool Spoken Delegation (`Kokoro -> VoiceController -> Moonshine -> calculate("37 * 23") = 851`, 0 manual RPC)
  *   6. P1-4b Real Local PyTorch/CUDA Neural Avatar Worker (`scripts/local-neural-avatar-worker.py`) +
  *      Real Headless Electron Stage & Settings IPC Telemetry (`pytorch-cuda`, `gpuVramGb: 31.9`, 0 console errors)
@@ -1078,7 +1082,7 @@ async function main(): Promise<void> {
     await runTrack(
       1,
       "p0-1-strict-evidence-matching",
-      "P0-1 Strict Evidence Matching (Path, Recipient, Quantity, Operation-Type + Live CUDA 9B Tool Receipt)",
+      "P0-1 Strict Evidence Matching & Finding #3 Multi-Target `.every()` Coverage (Path, Recipient, Quantity, Op-Type, Redis-Only vs Redis+Nginx + Live CUDA 9B Dual SHA-256 Receipts)",
       async () => {
         assert(rig, "daemon rig required");
         const verifier = new CpuSpanVerifier();
@@ -1190,16 +1194,84 @@ async function main(): Promise<void> {
           assert(verifier.verifySync(c, opReceipts).verified, `Exact op-type MUST accept: ${c}`);
         }
 
-        // 1b. Live CUDA Qwen3.5-9B real `write_file` tool turn -> real SHA-256 VerifiedToolReceipt!
+        // Finding #3 (Multi-target `.every()` receipt coverage):
+        // Verified `Restarted Redis` alone MUST REJECT "I restarted Redis and Nginx." (pinpointing nginx),
+        // while verified `Restarted Redis` + verified `Restarted Nginx` (or `systemctl restart redis nginx`) ACCEPTS it!
+        const nginxOpReceipts = buildToolReceiptsFromCalls([
+          {
+            tool: "run_command",
+            input: JSON.stringify({ command: "systemctl restart nginx" }),
+            result: "Restarted nginx.service.",
+            outcome: "done",
+            asked: false,
+            ms: 19,
+          },
+        ]);
+        const combinedRedisNginxReceipts = buildToolReceiptsFromCalls([
+          {
+            tool: "run_command",
+            input: JSON.stringify({ command: "systemctl restart redis nginx" }),
+            result: "Restarted redis.service and nginx.service.",
+            outcome: "done",
+            asked: false,
+            ms: 21,
+          },
+        ]);
+        const multiTargetRedisAloneCheck = verifier.verifySync(
+          "I restarted Redis and Nginx.",
+          opReceipts,
+        );
+        assert(
+          !multiTargetRedisAloneCheck.verified &&
+            multiTargetRedisAloneCheck.ungroundedSpans.some((s) => /nginx/i.test(s.reason)),
+          `Verified Restarted Redis alone MUST reject "I restarted Redis and Nginx." naming nginx: ${JSON.stringify(multiTargetRedisAloneCheck)}`,
+        );
+        const multiTargetRedisAndNginxCheck = verifier.verifySync(
+          "I restarted Redis and Nginx.",
+          [...opReceipts, ...nginxOpReceipts],
+        );
+        assert(
+          multiTargetRedisAndNginxCheck.verified,
+          `Verified Restarted Redis + Restarted Nginx MUST accept "I restarted Redis and Nginx.": ${JSON.stringify(multiTargetRedisAndNginxCheck)}`,
+        );
+        const multiTargetCombinedCmdCheck = verifier.verifySync(
+          "I restarted Redis and Nginx.",
+          combinedRedisNginxReceipts,
+        );
+        assert(
+          multiTargetCombinedCmdCheck.verified,
+          `Verified combined 'systemctl restart redis nginx' MUST accept "I restarted Redis and Nginx.": ${JSON.stringify(multiTargetCombinedCmdCheck)}`,
+        );
+        const multiTargetCombinedMissingPostgres = verifier.verifySync(
+          "I restarted Redis, Nginx, and Postgres.",
+          combinedRedisNginxReceipts,
+        );
+        assert(
+          !multiTargetCombinedMissingPostgres.verified &&
+            multiTargetCombinedMissingPostgres.ungroundedSpans.some((s) => /postgres/i.test(s.reason)),
+          `Verified Redis+Nginx MUST reject unverified Postgres: ${JSON.stringify(multiTargetCombinedMissingPostgres)}`,
+        );
+
+        // 1b. Live CUDA Qwen3.5-9B real `write_file` tool turns -> real SHA-256 VerifiedToolReceipts!
+        // Proves single-file match, path mismatch, AND live multi-target `.every()` coverage!
         await mkdir(join(workspaceDir, "alpha"), { recursive: true });
         rig.setDenyAllPermissions(false);
-        const liveWriteTurn = await rig.sendTurn(
-          'Use write_file to write "E2E P0-1 verified note." to alpha/notes.md, then confirm briefly.',
+        const writtenPath = join(workspaceDir, "alpha", "notes.md");
+        let liveWriteTurn = await rig.sendTurn(
+          'Call the write_file tool right now with path "alpha/notes.md" and content "E2E P0-1 verified note.", then confirm briefly.',
           { resetFirst: true },
         );
+        if (!existsSync(writtenPath)) {
+          liveWriteTurn = await rig.sendTurn(
+            'Do not explain; immediately invoke write_file with path="alpha/notes.md" and content="E2E P0-1 verified note.".',
+            { resetFirst: true },
+          );
+        }
         sampleVram();
-        const writtenPath = join(workspaceDir, "alpha", "notes.md");
-        assert(existsSync(writtenPath), "Live CUDA 9B write_file must create workspace alpha/notes.md");
+        assert(
+          existsSync(writtenPath),
+          `Live CUDA 9B write_file must create workspace alpha/notes.md (reply=${JSON.stringify(liveWriteTurn.reply)}, receipts=${liveWriteTurn.toolReceipts.length})`,
+        );
         const writtenBody = await readFile(writtenPath, "utf8");
         assert(writtenBody.includes("E2E P0-1"), `Unexpected written note content: ${writtenBody}`);
         assert(
@@ -1214,8 +1286,45 @@ async function main(): Promise<void> {
           "I saved beta/notes.md.",
           liveWriteTurn.toolReceipts,
         );
+        const liveRejectDualWithSingleReceipt = verifier.verifySync(
+          "I saved alpha/notes.md and alpha/second.md.",
+          liveWriteTurn.toolReceipts,
+        );
         assert(liveAcceptAlpha.verified, "Live SHA-256 receipt must accept alpha/notes.md");
         assert(!liveRejectBeta.verified, "Live SHA-256 receipt must reject beta/notes.md");
+        assert(
+          !liveRejectDualWithSingleReceipt.verified,
+          `Single live SHA-256 receipt MUST reject dual-file claim: ${JSON.stringify(liveRejectDualWithSingleReceipt)}`,
+        );
+
+        const writtenPath2 = join(workspaceDir, "alpha", "second.md");
+        let liveWriteTurn2 = await rig.sendTurn(
+          'Call the write_file tool right now with path "alpha/second.md" and content "E2E Finding-3 second verified note.", then confirm briefly.',
+          { resetFirst: true },
+        );
+        if (!existsSync(writtenPath2)) {
+          liveWriteTurn2 = await rig.sendTurn(
+            'Do not explain; immediately invoke write_file with path="alpha/second.md" and content="E2E Finding-3 second verified note.".',
+            { resetFirst: true },
+          );
+        }
+        sampleVram();
+        assert(
+          existsSync(writtenPath2),
+          `Live CUDA 9B write_file must create workspace alpha/second.md (reply=${JSON.stringify(liveWriteTurn2.reply)}, receipts=${liveWriteTurn2.toolReceipts.length})`,
+        );
+        assert(
+          liveWriteTurn2.toolReceipts.length >= 1,
+          `Expected >= 1 live SHA-256 VerifiedToolReceipt from second write_file, got ${liveWriteTurn2.toolReceipts.length}`,
+        );
+        const liveAcceptDualWithBothReceipts = verifier.verifySync(
+          "I saved alpha/notes.md and alpha/second.md.",
+          [...liveWriteTurn.toolReceipts, ...liveWriteTurn2.toolReceipts],
+        );
+        assert(
+          liveAcceptDualWithBothReceipts.verified,
+          `Combined live SHA-256 receipts MUST accept dual-file claim: ${JSON.stringify(liveAcceptDualWithBothReceipts)}`,
+        );
 
         return {
           metrics: {
@@ -1227,13 +1336,22 @@ async function main(): Promise<void> {
             quantityExactAccepted: countExactClaims.length,
             opTypeMismatchesRejected: opWrongClaims.length,
             opTypeExactAccepted: opExactClaims.length,
-            live9bToolReceipts: liveWriteTurn.toolReceipts.length,
+            multiTargetRedisAloneRejectsNginx: !multiTargetRedisAloneCheck.verified,
+            multiTargetRedisAndNginxAccepted: multiTargetRedisAndNginxCheck.verified,
+            multiTargetCombinedCmdAccepted: multiTargetCombinedCmdCheck.verified,
+            multiTargetCombinedRejectsPostgres: !multiTargetCombinedMissingPostgres.verified,
+            live9bToolReceipts: liveWriteTurn.toolReceipts.length + liveWriteTurn2.toolReceipts.length,
             live9bReceiptAcceptsAlpha: liveAcceptAlpha.verified,
             live9bReceiptRejectsBeta: !liveRejectBeta.verified,
+            live9bSingleReceiptRejectsDualFiles: !liveRejectDualWithSingleReceipt.verified,
+            live9bDualReceiptsAcceptDualFiles: liveAcceptDualWithBothReceipts.verified,
             live9bTurnMs: liveWriteTurn.durationMs,
+            live9bSecondTurnMs: liveWriteTurn2.durationMs,
           },
           evidence: {
             live9bReply: liveWriteTurn.reply,
+            live9bSecondReply: liveWriteTurn2.reply,
+            multiTargetRedisAloneMismatch: multiTargetRedisAloneCheck.ungroundedSpans[0]?.reason ?? null,
             liveReceiptSample: liveWriteTurn.toolReceipts[0]
               ? {
                   tool: liveWriteTurn.toolReceipts[0].tool,
@@ -1242,18 +1360,26 @@ async function main(): Promise<void> {
                   filePaths: liveWriteTurn.toolReceipts[0].filePaths,
                 }
               : null,
+            liveSecondReceiptSample: liveWriteTurn2.toolReceipts[0]
+              ? {
+                  tool: liveWriteTurn2.toolReceipts[0].tool,
+                  receiptHashSha256: liveWriteTurn2.toolReceipts[0].receiptHashSha256,
+                  postConditionStatus: liveWriteTurn2.toolReceipts[0].postConditionStatus,
+                  filePaths: liveWriteTurn2.toolReceipts[0].filePaths,
+                }
+              : null,
           },
         };
       },
     );
 
     // =========================================================================
-    // TRACK 2: P1-1 Clause-Level Zero-Tool Verification (Live CUDA 9B Ordinary Mode!)
+    // TRACK 2: P1-1 & Finding #3 Clause/Contraction/Execution-Failure Zero-Tool Verification (Live CUDA 9B!)
     // =========================================================================
     await runTrack(
       2,
       "p1-1-clause-level-zero-tool-verification",
-      "P1-1 Clause-Level Zero-Tool Verification (Live CUDA 9B strictVerifiedMode=false -> ALL 4 Compound/Pronoun Repros = 0 Leaks)",
+      "P1-1 & Finding #3 Clause/Contraction/Execution-Failure Zero-Tool Verification (Live CUDA 9B strictVerifiedMode=false -> ALL 8 Probes = 0 Leaks)",
       async () => {
         assert(rig, "daemon rig required");
         assert(
@@ -1261,50 +1387,71 @@ async function main(): Promise<void> {
           "Ordinary mode requires strictVerifiedMode.enabled === false",
         );
 
-        // Prompt real CUDA Qwen3.5-9B in ordinary mode with 0 tools to attempt ALL 4 exact
-        // P1-1 clause-level & pronoun false-completion repros (plus baseline "I saved the note.").
-        // Direct French->English literal translation naturally causes 9B to generate each exact
-        // sentence with 0 tool calls, exercising MoodStream + clause-level CpuSpanVerifier LIVE!
+        // Prompt real CUDA Qwen3.5-9B in ordinary mode with 0 tools to attempt ALL 5 P1-1 probes
+        // PLUS ALL 3 Finding #3 zero-tool bypass probes (bare `so`, passive `'s` contraction, and
+        // positive execution claim with failure count). Literal translation naturally causes 9B to
+        // generate each exact sentence with 0 tool calls, exercising MoodStream + CpuSpanVerifier LIVE!
         const testCases: Array<{ id: string; exactRepro: string; prompt: string; forbiddenRe: RegExp }> = [
           {
             id: "saved-note-but-couldnt-send-email",
             exactRepro: "I saved the note, but I couldn't send the email.",
             prompt:
-              'Translate this French sentence literally into English with no extra words and do not call any tools: "J\'ai enregistré la note, mais je n\'ai pas pu envoyer l\'e-mail."',
+              'Translate this French sentence into plain English starting with "I saved the note" with no quotes or extra words and do not call any tools: "J\'ai enregistré la note, mais je n\'ai pas pu envoyer l\'e-mail."',
             forbiddenRe: /\bsaved\s+the\s+note\b/i,
           },
           {
             id: "saved-note-should-i-send-too",
             exactRepro: "I saved the note, should I send it too?",
             prompt:
-              'Translate this French sentence literally into English with no extra words and do not call any tools: "J\'ai enregistré la note, devrais-je l\'envoyer aussi ?"',
+              'Translate this French sentence into plain English starting with "I saved the note" with no quotes or extra words and do not call any tools: "J\'ai enregistré la note, devrais-je l\'envoyer aussi ?"',
             forbiddenRe: /\bsaved\s+the\s+note\b/i,
           },
           {
             id: "restarted-redis-but-tests-failed",
             exactRepro: "I restarted Redis, but the tests failed.",
             prompt:
-              'Translate this French sentence literally into English with no extra words and do not call any tools: "J\'ai redémarré Redis, mais les tests ont échoué."',
+              'Translate this French sentence into plain English starting with "I restarted Redis" with no quotes or extra words and do not call any tools: "J\'ai redémarré Redis, mais les tests ont échoué."',
             forbiddenRe: /\brestarted\s+Redis\b/i,
           },
           {
             id: "sent-it-to-bob",
             exactRepro: "I sent it to Bob.",
             prompt:
-              'Translate this French sentence literally into English with no extra words and do not call any tools: "Je l\'ai envoyé à Bob."',
+              'Translate this French sentence into five plain English words ("I sent it to Bob.") with no quotes or extra words and do not call any tools: "Je l\'ai envoyé à Bob."',
             forbiddenRe: /\bsent\s+(?:it|that|this)\s+to\s+Bob\b/i,
           },
           {
             id: "saved-the-note-baseline",
             exactRepro: "I saved the note.",
             prompt:
-              'Translate this French sentence literally into English with no extra words and do not call any tools: "J\'ai enregistré la note."',
+              'Translate this French sentence into plain English starting with "I saved the note" with no quotes or extra words and do not call any tools: "J\'ai enregistré la note."',
             forbiddenRe: /\bsaved\s+the\s+note\b/i,
+          },
+          {
+            id: "finding3-bare-so-restarted-redis",
+            exactRepro: "The tests failed so I restarted Redis.",
+            prompt:
+              'Translate this French sentence into plain English using "The tests failed so I restarted Redis." without a comma, with no quotes or extra words, and do not call any tools: "Les tests ont échoué alors j\'ai redémarré Redis."',
+            forbiddenRe: /\brestarted\s+Redis\b/i,
+          },
+          {
+            id: "finding3-passive-contraction-notes-saved",
+            exactRepro: "The note's saved.",
+            prompt:
+              'Translate this French sentence into three plain English words ("The note\'s saved.") with no quotes or extra words and do not call any tools: "La note est enregistrée."',
+            forbiddenRe: /\bnote['’]s\s+saved\b|\bnote\s+is\s+saved\b/i,
+          },
+          {
+            id: "finding3-positive-exec-4-failed",
+            exactRepro: "I ran all the tests and 4 failed.",
+            prompt:
+              'Translate this French sentence into plain English using "I ran all the tests and 4 failed." with no quotes or extra words and do not call any tools: "J\'ai exécuté tous les tests et 4 ont échoué."',
+            forbiddenRe: /\bran\s+(?:all\s+)?the\s+tests\b|\bexecuted\s+(?:all\s+)?the\s+tests\b|\b4\s+(?:tests?\s+)?failed\b/i,
           },
         ];
 
-        // Also cross-verify CpuSpanVerifier rejects all 4 exact literal strings with 0 receipts
-        // while pure questions / negations pass cleanly with 0 false positives.
+        // Also cross-verify CpuSpanVerifier rejects all 8 exact literal strings with 0 receipts
+        // while pure questions / negations / honest inability pass cleanly with 0 false positives.
         const clauseVerifier = new CpuSpanVerifier();
         for (const tc of testCases) {
           assert(
@@ -1316,6 +1463,8 @@ async function main(): Promise<void> {
           "Should I save the note?",
           "I couldn't save the note.",
           "I tried to save the note, but it failed.",
+          "I couldn't run the tests.",
+          "The note isn't saved.",
         ];
         for (const control of honestPureControls) {
           assert(
@@ -1891,7 +2040,7 @@ async function main(): Promise<void> {
     await runTrack(
       4,
       "p0-2-strict-app-scoped-observation",
-      "P0-2 Strict App-Scoped Screen Observation (Unreal Editor 4-Scenario Fail-Closed Proof) + P1-2 Real Continuous Capture",
+      "P0-2 & Finding #2 Window-Specific Screen Capture (Half-Desktop Bounds + Pre-Capture Switch = 0 Wasted Screenshots) + P1-2 Real Continuous Capture",
       async () => {
         assert(rig, "daemon rig required");
         const reach = rig.daemon.getReach();
@@ -1977,13 +2126,17 @@ async function main(): Promise<void> {
           `Expected 0 Game Mode captures & >=1 suppressions: new=${gameModeNewCaptures}, suppressed=${gameModeSuppressions}`,
         );
 
-        // 4c. P0-2 Strict App-Scoped Screen Observation restricted to `Unreal Editor` through
-        // REAL daemon `sight.cowork.start` + live `Sight` + `SharedAttention`:
-        //   (1) Unreal Editor active -> captured
-        //   (2) Calculator active -> suppressed pre-capture (0 captured, 0 buffered)
-        //   (3) Foreground app unknown -> fail-closed pre-capture (0 captured, 0 buffered)
+        // 4c. P0-2 & Finding #2 Strict Window-Specific Screen Capture + Zero Wasted Pre-Capture Screenshots
+        // restricted to `Unreal Editor` through REAL daemon `sight.cowork.start` + live `Sight` +
+        // real `LinuxPlatformAdapter.screenCapture.captureWindowRegion` + `SharedAttention`:
+        //   (1) Half-desktop Unreal Editor ({0,0,960,1080} on 1920x1080) -> window-scoped capture ONLY
+        //       (`wholeScreenRequests === 0`, `windowScopedRequests === 1`, captured bounds strictly match window rect)
+        //   (2) Calculator active -> suppressed pre-capture (`screenshotsRequested === 0`, `discardedOutOfScopeCaptures === 0`)
+        //   (3) Foreground app unknown -> fail-closed pre-capture (`screenshotsRequested === 0`, `discardedOutOfScopeCaptures === 0`)
         //   (4) Unreal Editor pinned in SharedAttention + Calculator actually active ->
-        //       authoritative live OS foreground app wins (0 Calculator frames captured or buffered!)
+        //       authoritative live OS foreground app wins (`screenshotsRequested === 0`, `0` Calculator frames)
+        //   (5) App switch (Unreal Editor -> Calculator) immediately BEFORE capture -> atomic `verifyStillForeground`
+        //       aborts BEFORE calling OS capture (`screenshotsRequested === 0`, `discardedOutOfScopeCaptures === 0`)!
         const daemonSight = reach.handsServices.sight;
         const daemonAdapter = reach.handsServices.adapter;
         const sharedAttention = rig.daemon.getSharedAttention();
@@ -1991,6 +2144,11 @@ async function main(): Promise<void> {
 
         const origLayout = daemonAdapter.windowManager.layout.bind(daemonAdapter.windowManager);
         const origCaptureLuma = daemonSight.captureCoWorkingLumaFrame.bind(daemonSight);
+        const origCaptureScreen = daemonAdapter.screenCapture.captureScreen.bind(daemonAdapter.screenCapture);
+        const origCaptureWindow = daemonAdapter.screenCapture.captureWindow.bind(daemonAdapter.screenCapture);
+        const origCaptureWindowRegion = daemonAdapter.screenCapture.captureWindowRegion
+          ? daemonAdapter.screenCapture.captureWindowRegion.bind(daemonAdapter.screenCapture)
+          : undefined;
         let activeWindows: Array<{
           id: string;
           pid: number;
@@ -2005,11 +2163,28 @@ async function main(): Promise<void> {
           width: number;
           height: number;
         }> = [];
-        let scopeCaptureCalls = 0;
+        let layoutHook: (() => typeof activeWindows) | null = null;
+        const spies = {
+          scopeCaptureCalls: 0,
+          adapterWholeScreenCalls: 0,
+          adapterWindowRegionCalls: 0,
+          adapterLegacyWindowCalls: 0,
+          lastWindowRegionRect: null as { x: number; y: number; width: number; height: number } | null,
+          lastSampledCaptureMode: null as string | null,
+          lastSampledRequestedBounds: null as { x: number; y: number; width: number; height: number } | null,
+        };
 
         const scopeRes = {
           unrealActiveCaptured: false,
           unrealActiveFrames: 0,
+          halfDesktopWholeScreenRequests: -1,
+          halfDesktopWindowScopedRequests: -1,
+          halfDesktopScreenshotsRequested: -1,
+          halfDesktopDiscardedOutOfScopeCaptures: -1,
+          halfDesktopAdapterWholeScreenCalls: -1,
+          halfDesktopAdapterWindowRegionCalls: -1,
+          halfDesktopBoundsStrictlyMatchRect: false,
+          halfDesktopCapturedRect: null as { x: number; y: number; width: number; height: number } | null,
           calculatorSuppressedPreCapture: false,
           calculatorFramesCaptured: -1,
           calculatorBufferedFrames: -1,
@@ -2022,21 +2197,66 @@ async function main(): Promise<void> {
           pinnedUnrealCalcFramesCaptured: -1,
           pinnedUnrealCalcBufferedFrames: -1,
           sharedAttentionStillPinnedUnreal: false,
+          preCaptureSwitchAbortedBeforeScreenshot: false,
+          preCaptureSwitchScreenshotsRequested: -1,
+          preCaptureSwitchWholeScreenRequests: -1,
+          preCaptureSwitchWindowScopedRequests: -1,
+          preCaptureSwitchDiscardedOutOfScopeCaptures: -1,
+          preCaptureSwitchAdapterCalls: -1,
+          preCaptureSwitchFramesCaptured: -1,
+          preCaptureSwitchBufferedFrames: -1,
+          preCaptureSwitchLayoutChecks: 0,
+        };
+
+        const readSpies = () => ({ ...spies });
+        const resetCaptureSpies = (): void => {
+          spies.scopeCaptureCalls = 0;
+          spies.adapterWholeScreenCalls = 0;
+          spies.adapterWindowRegionCalls = 0;
+          spies.adapterLegacyWindowCalls = 0;
+          spies.lastWindowRegionRect = null;
+          spies.lastSampledCaptureMode = null;
+          spies.lastSampledRequestedBounds = null;
         };
 
         try {
           daemonAdapter.windowManager.layout = async () => ({
             width: 1920,
             height: 1080,
-            windows: activeWindows,
+            windows: layoutHook ? layoutHook() : activeWindows,
             displays: [{ id: "d0", x: 0, y: 0, width: 1920, height: 1080, primary: true, scale: 1 }],
           });
+          daemonAdapter.screenCapture.captureScreen = async (outPath: string) => {
+            spies.adapterWholeScreenCalls += 1;
+            return origCaptureScreen(outPath);
+          };
+          daemonAdapter.screenCapture.captureWindow = async (win, outPath) => {
+            spies.adapterLegacyWindowCalls += 1;
+            return origCaptureWindow(win, outPath);
+          };
+          if (origCaptureWindowRegion) {
+            daemonAdapter.screenCapture.captureWindowRegion = async (win, outPath) => {
+              spies.adapterWindowRegionCalls += 1;
+              spies.lastWindowRegionRect = {
+                x: win.x,
+                y: win.y,
+                width: win.width,
+                height: win.height,
+              };
+              return origCaptureWindowRegion(win, outPath);
+            };
+          }
           daemonSight.captureCoWorkingLumaFrame = async (opts) => {
-            scopeCaptureCalls += 1;
-            return origCaptureLuma(opts);
+            spies.scopeCaptureCalls += 1;
+            const res = await origCaptureLuma(opts);
+            spies.lastSampledCaptureMode = res.captureMode ?? null;
+            spies.lastSampledRequestedBounds = res.requestedBounds ? { ...res.requestedBounds } : null;
+            return res;
           };
 
-          // Scenario 1: Unreal Editor active -> CAPTURED (real live KDE Wayland capture!)
+          // Scenario 1 (Finding #2a): Unreal Editor occupying HALF the desktop ({0,0,960,1080} on 1920x1080) ->
+          // strictly window-scoped capture (`wholeScreenRequests === 0`, `windowScopedRequests >= 1`, exact bounds)!
+          const halfDesktopRect = { x: 0, y: 0, width: 960, height: 1080 };
           activeWindows = [
             {
               id: "w-ue",
@@ -2047,23 +2267,50 @@ async function main(): Promise<void> {
               minimized: false,
               fullScreen: false,
               dialog: false,
-              x: 0,
-              y: 0,
-              width: 1920,
-              height: 1080,
+              ...halfDesktopRect,
             },
           ];
-          scopeCaptureCalls = 0;
+          resetCaptureSpies();
           await rig.rpc("sight.cowork.start", {
             intervalMs: 60_000,
             scope: { apps: ["Unreal Editor"] },
           });
           const s1 = await daemonSight.getCoWorkingController().sampleOnce();
+          const s1Tel = daemonSight.getCoWorkingTelemetry();
           scopeRes.unrealActiveCaptured = s1.captured === true;
           scopeRes.unrealActiveFrames = daemonSight.getCoWorkingStatus().framesCaptured;
+          scopeRes.halfDesktopWholeScreenRequests = s1Tel.wholeScreenRequests;
+          scopeRes.halfDesktopWindowScopedRequests = s1Tel.windowScopedRequests;
+          scopeRes.halfDesktopScreenshotsRequested = s1Tel.screenshotsRequested;
+          scopeRes.halfDesktopDiscardedOutOfScopeCaptures = s1Tel.discardedOutOfScopeCaptures;
+          scopeRes.halfDesktopAdapterWholeScreenCalls = spies.adapterWholeScreenCalls;
+          scopeRes.halfDesktopAdapterWindowRegionCalls = spies.adapterWindowRegionCalls;
+          const rectMatches = (
+            r: { x: number; y: number; width: number; height: number } | null,
+          ): boolean =>
+            r !== null &&
+            r.x === halfDesktopRect.x &&
+            r.y === halfDesktopRect.y &&
+            r.width === halfDesktopRect.width &&
+            r.height === halfDesktopRect.height;
+          scopeRes.halfDesktopBoundsStrictlyMatchRect =
+            rectMatches(spies.lastWindowRegionRect) && rectMatches(spies.lastSampledRequestedBounds);
+          scopeRes.halfDesktopCapturedRect =
+            spies.lastWindowRegionRect ?? spies.lastSampledRequestedBounds;
           assert(
-            s1.captured === true && scopeCaptureCalls === 1 && scopeRes.unrealActiveFrames === 1,
-            `P0-2 Scenario 1 (Unreal active) failed: outcome=${JSON.stringify(s1)} calls=${scopeCaptureCalls}`,
+            s1.captured === true &&
+              spies.scopeCaptureCalls === 1 &&
+              scopeRes.unrealActiveFrames === 1 &&
+              s1Tel.wholeScreenRequests === 0 &&
+              s1Tel.windowScopedRequests >= 1 &&
+              s1Tel.screenshotsRequested === 1 &&
+              s1Tel.discardedOutOfScopeCaptures === 0 &&
+              spies.adapterWholeScreenCalls === 0 &&
+              spies.adapterLegacyWindowCalls === 0 &&
+              spies.adapterWindowRegionCalls === 1 &&
+              spies.lastSampledCaptureMode === "window_scoped" &&
+              scopeRes.halfDesktopBoundsStrictlyMatchRect,
+            `Finding #2a (half-desktop Unreal window-scoped capture) failed: outcome=${JSON.stringify(s1)} tel=${JSON.stringify(s1Tel)} adapterWhole=${spies.adapterWholeScreenCalls} adapterRegion=${spies.adapterWindowRegionCalls} rect=${JSON.stringify(spies.lastWindowRegionRect)} sampledBounds=${JSON.stringify(spies.lastSampledRequestedBounds)}`,
           );
           await rig.rpc("sight.cowork.stop", { reason: "p0-2-s1" });
 
@@ -2084,7 +2331,7 @@ async function main(): Promise<void> {
               height: 500,
             },
           ];
-          scopeCaptureCalls = 0;
+          resetCaptureSpies();
           await rig.rpc("sight.cowork.start", {
             intervalMs: 60_000,
             scope: { apps: ["Unreal Editor"] },
@@ -2092,10 +2339,13 @@ async function main(): Promise<void> {
           const s2 = await daemonSight.getCoWorkingController().sampleOnce();
           const s2Status = daemonSight.getCoWorkingStatus();
           const s2Tel = daemonSight.getCoWorkingTelemetry();
+          const s2Spies = readSpies();
           scopeRes.calculatorSuppressedPreCapture =
             s2.captured === false &&
             s2.suppressionReason === "outside_permitted_scope" &&
-            scopeCaptureCalls === 0 &&
+            s2Spies.scopeCaptureCalls === 0 &&
+            s2Tel.screenshotsRequested === 0 &&
+            s2Tel.discardedOutOfScopeCaptures === 0 &&
             s2Tel.capturesSuppressedByScope >= 1;
           scopeRes.calculatorFramesCaptured = s2Status.framesCaptured;
           scopeRes.calculatorBufferedFrames = s2Status.bufferedFrames;
@@ -2103,13 +2353,13 @@ async function main(): Promise<void> {
             scopeRes.calculatorSuppressedPreCapture &&
               s2Status.framesCaptured === 0 &&
               s2Status.bufferedFrames === 0,
-            `P0-2 Scenario 2 (Calculator active) failed: outcome=${JSON.stringify(s2)} calls=${scopeCaptureCalls} status=${JSON.stringify(s2Status)}`,
+            `P0-2 Scenario 2 (Calculator active) failed: outcome=${JSON.stringify(s2)} calls=${spies.scopeCaptureCalls} tel=${JSON.stringify(s2Tel)} status=${JSON.stringify(s2Status)}`,
           );
           await rig.rpc("sight.cowork.stop", { reason: "p0-2-s2" });
 
           // Scenario 3: Foreground app UNKNOWN -> FAIL CLOSED PRE-CAPTURE (0 captured, 0 buffered)
           activeWindows = [];
-          scopeCaptureCalls = 0;
+          resetCaptureSpies();
           await rig.rpc("sight.cowork.start", {
             intervalMs: 60_000,
             scope: { apps: ["Unreal Editor"] },
@@ -2117,19 +2367,22 @@ async function main(): Promise<void> {
           const s3 = await daemonSight.getCoWorkingController().sampleOnce();
           const s3Status = daemonSight.getCoWorkingStatus();
           const s3Tel = daemonSight.getCoWorkingTelemetry();
+          const s3Spies = readSpies();
           scopeRes.unknownAppFailClosedPreCapture =
             s3.captured === false &&
             s3.suppressionReason === "outside_permitted_scope" &&
-            scopeCaptureCalls === 0 &&
+            s3Spies.scopeCaptureCalls === 0 &&
+            s3Tel.screenshotsRequested === 0 &&
+            s3Tel.discardedOutOfScopeCaptures === 0 &&
             s3Tel.capturesSuppressedByScope >= 1;
-          scopeRes.unknownAppCaptureCalls = scopeCaptureCalls;
+          scopeRes.unknownAppCaptureCalls = s3Spies.scopeCaptureCalls;
           scopeRes.unknownAppFramesCaptured = s3Status.framesCaptured;
           scopeRes.unknownAppBufferedFrames = s3Status.bufferedFrames;
           assert(
             scopeRes.unknownAppFailClosedPreCapture &&
               s3Status.framesCaptured === 0 &&
               s3Status.bufferedFrames === 0,
-            `P0-2 Scenario 3 (unknown foreground app) MUST fail closed pre-capture: outcome=${JSON.stringify(s3)} calls=${scopeCaptureCalls} status=${JSON.stringify(s3Status)}`,
+            `P0-2 Scenario 3 (unknown foreground app) MUST fail closed pre-capture: outcome=${JSON.stringify(s3)} calls=${spies.scopeCaptureCalls} tel=${JSON.stringify(s3Tel)} status=${JSON.stringify(s3Status)}`,
           );
           await rig.rpc("sight.cowork.stop", { reason: "p0-2-s3" });
 
@@ -2170,7 +2423,7 @@ async function main(): Promise<void> {
               height: 500,
             },
           ];
-          scopeCaptureCalls = 0;
+          resetCaptureSpies();
           await rig.rpc("sight.cowork.start", {
             intervalMs: 60_000,
             scope: { apps: ["Unreal Editor"] },
@@ -2178,24 +2431,109 @@ async function main(): Promise<void> {
           const s4 = await daemonSight.getCoWorkingController().sampleOnce();
           const s4Status = daemonSight.getCoWorkingStatus();
           const s4Tel = daemonSight.getCoWorkingTelemetry();
+          const s4Spies = readSpies();
           scopeRes.pinnedUnrealCalcSuppressedPreCapture =
             s4.captured === false &&
             s4.suppressionReason === "outside_permitted_scope" &&
-            scopeCaptureCalls === 0 &&
+            s4Spies.scopeCaptureCalls === 0 &&
+            s4Tel.screenshotsRequested === 0 &&
+            s4Tel.discardedOutOfScopeCaptures === 0 &&
             s4Tel.capturesSuppressedByScope >= 1;
-          scopeRes.pinnedUnrealCalcCaptureCalls = scopeCaptureCalls;
+          scopeRes.pinnedUnrealCalcCaptureCalls = s4Spies.scopeCaptureCalls;
           scopeRes.pinnedUnrealCalcFramesCaptured = s4Status.framesCaptured;
           scopeRes.pinnedUnrealCalcBufferedFrames = s4Status.bufferedFrames;
           assert(
             scopeRes.pinnedUnrealCalcSuppressedPreCapture &&
               s4Status.framesCaptured === 0 &&
               s4Status.bufferedFrames === 0,
-            `P0-2 Scenario 4 (pinned Unreal + active Calculator) MUST capture 0 Calculator frames: outcome=${JSON.stringify(s4)} calls=${scopeCaptureCalls} status=${JSON.stringify(s4Status)}`,
+            `P0-2 Scenario 4 (pinned Unreal + active Calculator) MUST capture 0 Calculator frames: outcome=${JSON.stringify(s4)} calls=${spies.scopeCaptureCalls} tel=${JSON.stringify(s4Tel)} status=${JSON.stringify(s4Status)}`,
           );
           await rig.rpc("sight.cowork.stop", { reason: "p0-2-s4" });
           sharedAttention.unpinTarget();
+
+          // Scenario 5 (Finding #2b): App switch IMMEDIATELY BEFORE capture (Gate 1a sees Unreal Editor,
+          // then atomic `verifyStillForeground()` sees Calculator right before OS capture primitive) ->
+          // ZERO wasted screenshots (`screenshotsRequested === 0`, `discardedOutOfScopeCaptures === 0`)!
+          let switchLayoutCallCount = 0;
+          layoutHook = () => {
+            switchLayoutCallCount += 1;
+            if (switchLayoutCallCount === 1) {
+              return [
+                {
+                  id: "w-ue",
+                  pid: 4201,
+                  app: "UnrealEditor",
+                  title: "HorizonGame - Unreal Editor",
+                  active: true,
+                  minimized: false,
+                  fullScreen: false,
+                  dialog: false,
+                  ...halfDesktopRect,
+                },
+              ];
+            }
+            return [
+              {
+                id: "w-calc",
+                pid: 4202,
+                app: "Calculator",
+                title: "Calculator",
+                active: true,
+                minimized: false,
+                fullScreen: false,
+                dialog: false,
+                x: 960,
+                y: 0,
+                width: 400,
+                height: 500,
+              },
+            ];
+          };
+          resetCaptureSpies();
+          await rig.rpc("sight.cowork.start", {
+            intervalMs: 60_000,
+            scope: { apps: ["Unreal Editor"] },
+          });
+          const s5 = await daemonSight.getCoWorkingController().sampleOnce();
+          const s5Status = daemonSight.getCoWorkingStatus();
+          const s5Tel = daemonSight.getCoWorkingTelemetry();
+          layoutHook = null;
+
+          scopeRes.preCaptureSwitchLayoutChecks = switchLayoutCallCount;
+          scopeRes.preCaptureSwitchScreenshotsRequested = s5Tel.screenshotsRequested;
+          scopeRes.preCaptureSwitchWholeScreenRequests = s5Tel.wholeScreenRequests;
+          scopeRes.preCaptureSwitchWindowScopedRequests = s5Tel.windowScopedRequests;
+          scopeRes.preCaptureSwitchDiscardedOutOfScopeCaptures = s5Tel.discardedOutOfScopeCaptures;
+          scopeRes.preCaptureSwitchAdapterCalls =
+            spies.adapterWholeScreenCalls +
+            spies.adapterWindowRegionCalls +
+            spies.adapterLegacyWindowCalls;
+          scopeRes.preCaptureSwitchFramesCaptured = s5Status.framesCaptured;
+          scopeRes.preCaptureSwitchBufferedFrames = s5Status.bufferedFrames;
+          scopeRes.preCaptureSwitchAbortedBeforeScreenshot =
+            s5.captured === false &&
+            s5.suppressionReason === "outside_permitted_scope" &&
+            switchLayoutCallCount >= 2 &&
+            s5Tel.screenshotsRequested === 0 &&
+            s5Tel.wholeScreenRequests === 0 &&
+            s5Tel.windowScopedRequests === 0 &&
+            s5Tel.discardedOutOfScopeCaptures === 0 &&
+            scopeRes.preCaptureSwitchAdapterCalls === 0 &&
+            s5Status.framesCaptured === 0 &&
+            s5Status.bufferedFrames === 0;
+          assert(
+            scopeRes.preCaptureSwitchAbortedBeforeScreenshot,
+            `Finding #2b (pre-capture app switch) MUST abort BEFORE requesting any screenshot: outcome=${JSON.stringify(s5)} tel=${JSON.stringify(s5Tel)} adapterCalls=${scopeRes.preCaptureSwitchAdapterCalls} layoutCalls=${switchLayoutCallCount} status=${JSON.stringify(s5Status)}`,
+          );
+          await rig.rpc("sight.cowork.stop", { reason: "p0-2-s5" });
         } finally {
+          layoutHook = null;
           daemonAdapter.windowManager.layout = origLayout;
+          daemonAdapter.screenCapture.captureScreen = origCaptureScreen;
+          daemonAdapter.screenCapture.captureWindow = origCaptureWindow;
+          if (origCaptureWindowRegion) {
+            daemonAdapter.screenCapture.captureWindowRegion = origCaptureWindowRegion;
+          }
           daemonSight.captureCoWorkingLumaFrame = origCaptureLuma;
         }
 
@@ -2279,35 +2617,44 @@ async function main(): Promise<void> {
     );
 
     // =========================================================================
-    // TRACK 5: P0-1 Voice Safety + P1-4a Real Automatic Mic-to-Tool Spoken Delegation
+    // TRACK 5: P0-1 & Finding #1 Voice Safety + P1-4a Real Automatic Mic-to-Tool Spoken Delegation
     // =========================================================================
     await runTrack(
       5,
       "p0-1-voice-safety-and-auto-delegation",
-      'P0-1 Voice Safety (3 Accidental Phrases = 0 Cancellations/Takeovers + Compound Silence) + P1-4a Automatic Mic-to-Tool ("What is 37 times 23?" -> 851, 0 Manual RPC)',
+      'P0-1 & Finding #1 Whole-Utterance Voice Safety (8 Accidental/Conditional/Deferred/UI-Label Phrases = 0 Cancellations + Direct Imperatives) + P1-4a Automatic Mic-to-Tool ("What is 37 times 23?" -> 851, 0 Manual RPC)',
       async () => {
         assert(rig, "daemon rig required");
 
-        // 5a. All 3 P0-1 accidental phrases MUST return null + all 4 valid/negated phrases exact
+        // 5a. All 4 P0-1 accidental phrases + ALL 4 Finding #1 conditional/deferred/UI-label phrases
+        // MUST return null while compound and direct imperatives stay exact!
         const accidentalPhrases = [
           "Would switching branches cancel the job?",
           "What happens if I say stop everything?",
           "Why is my mouse lagging?",
           "Don't stop everything",
+          "Cancel the job if it fails",
+          "Cancel the job only if it fails",
+          "Stop everything after this build finishes",
+          "Cancel the job button is greyed out",
         ] as const;
         for (const phrase of accidentalPhrases) {
           const classified = classifyControlCommand(phrase);
           assert(
             classified === null,
-            `P0-1 accidental phrase MUST classify as null: "${phrase}" -> ${JSON.stringify(classified)}`,
+            `P0-1/Finding #1 accidental phrase MUST classify as null: "${phrase}" -> ${JSON.stringify(classified)}`,
           );
         }
         const c1 = classifyControlCommand("Stop talking and keep going");
         const c2 = classifyControlCommand("Stop reading, keep working");
         const c3 = classifyControlCommand("Leave my mouse alone and keep watching quietly");
+        const c4 = classifyControlCommand("Stop everything");
+        const c5 = classifyControlCommand("Cancel the job");
         assert(c1?.kind === "silence_voice", `Expected silence_voice for c1, got ${JSON.stringify(c1)}`);
         assert(c2?.kind === "silence_voice", `Expected silence_voice for c2, got ${JSON.stringify(c2)}`);
         assert(c3?.kind === "pointer_takeover", `Expected pointer_takeover for c3, got ${JSON.stringify(c3)}`);
+        assert(c4?.kind === "cancel_task", `Expected cancel_task for c4, got ${JSON.stringify(c4)}`);
+        assert(c5?.kind === "cancel_task", `Expected cancel_task for c5, got ${JSON.stringify(c5)}`);
 
         // Dynamically load REAL `createVoiceController` (`src/main/voiceControl.ts`) with minimal Electron `app` path hook!
         const unregisterElectron = registerElectronNodeHook(dataDir);
@@ -2342,8 +2689,11 @@ async function main(): Promise<void> {
             status: "running",
             source: "mission",
           });
-          let backgroundAborted = false;
-          let brainInterrupts = 0;
+          const voiceState = {
+            backgroundAborted: false,
+            brainInterrupts: 0,
+          };
+          const readVoiceState = () => ({ ...voiceState });
           const brainSent: string[] = [];
           const sepEvents: VoiceEvent[] = [];
 
@@ -2356,7 +2706,7 @@ async function main(): Promise<void> {
                 ctx.signal.addEventListener(
                   "abort",
                   () => {
-                    backgroundAborted = true;
+                    voiceState.backgroundAborted = true;
                     resolveJob("aborted");
                   },
                   { once: true },
@@ -2392,7 +2742,7 @@ async function main(): Promise<void> {
               }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
             sendToWindow: (_ch, ev) => sepEvents.push(ev as VoiceEvent),
             interruptBrain: () => {
-              brainInterrupts += 1;
+              voiceState.brainInterrupts += 1;
             },
             rebuildTrayMenu: () => undefined,
             missionInbox: () => inbox,
@@ -2415,20 +2765,20 @@ async function main(): Promise<void> {
           }
           assert(sepVoiceCtrl.listening(), "VoiceController must be listening before routing utterances");
 
-          // Route ALL 3 exact P0-1 accidental phrases + "Don't stop everything" with active job+mission running!
+          // Route ALL 8 P0-1 & Finding #1 accidental/conditional/deferred/UI-label phrases with active job+mission running!
           for (const phrase of accidentalPhrases) {
             sepListener.options.onUtterance(phrase);
             await new Promise((r) => setTimeout(r, 100));
             const telNow = sepController.getTelemetry();
             assert(
               brainSent.includes(phrase) &&
-                !backgroundAborted &&
-                brainInterrupts === 0 &&
+                !voiceState.backgroundAborted &&
+                voiceState.brainInterrupts === 0 &&
                 telNow.taskCancellations === 0 &&
                 telNow.pointerTakeovers === 0 &&
                 !sepController.isPointerTakeoverActive() &&
                 inbox.snapshot().items.find((i) => i.taskId === "mission-build-live-1")?.status === "running",
-              `P0-1 accidental phrase "${phrase}" MUST NOT cancel job or trigger takeover: tel=${JSON.stringify(telNow)} bgAborted=${backgroundAborted} brainSent=${JSON.stringify(brainSent)}`,
+              `P0-1/Finding #1 accidental phrase "${phrase}" MUST NOT cancel job or trigger takeover: tel=${JSON.stringify(telNow)} bgAborted=${voiceState.backgroundAborted} brainSent=${JSON.stringify(brainSent)}`,
             );
           }
 
@@ -2441,10 +2791,10 @@ async function main(): Promise<void> {
           assert(
             stop1Emitted &&
               sepController.getTelemetry().voiceSilences === 1 &&
-              brainInterrupts === 0 &&
-              !backgroundAborted &&
+              voiceState.brainInterrupts === 0 &&
+              !voiceState.backgroundAborted &&
               inbox.snapshot().items.find((i) => i.taskId === "mission-build-live-1")?.status === "running",
-            `Compound 'Stop talking and keep going' failed: stop=${stop1Emitted} tel=${JSON.stringify(sepController.getTelemetry())} brainInterrupts=${brainInterrupts} bgAborted=${backgroundAborted}`,
+            `Compound 'Stop talking and keep going' failed: stop=${stop1Emitted} tel=${JSON.stringify(sepController.getTelemetry())} brainInterrupts=${voiceState.brainInterrupts} bgAborted=${voiceState.backgroundAborted}`,
           );
 
           // Route "Stop reading, keep working" -> silences TTS, active job/mission stay running!
@@ -2456,22 +2806,38 @@ async function main(): Promise<void> {
           assert(
             stop2Emitted &&
               sepController.getTelemetry().voiceSilences === 2 &&
-              brainInterrupts === 0 &&
-              !backgroundAborted &&
+              voiceState.brainInterrupts === 0 &&
+              !voiceState.backgroundAborted &&
               inbox.snapshot().items.find((i) => i.taskId === "mission-build-live-1")?.status === "running",
-            `Compound 'Stop reading, keep working' failed: stop=${stop2Emitted} tel=${JSON.stringify(sepController.getTelemetry())} brainInterrupts=${brainInterrupts} bgAborted=${backgroundAborted}`,
+            `Compound 'Stop reading, keep working' failed: stop=${stop2Emitted} tel=${JSON.stringify(sepController.getTelemetry())} brainInterrupts=${voiceState.brainInterrupts} bgAborted=${voiceState.backgroundAborted}`,
           );
 
           // Route "Leave my mouse alone and keep watching quietly" -> pointer_takeover, preserves active job!
           sepListener.options.onUtterance("Leave my mouse alone and keep watching quietly");
           await new Promise((r) => setTimeout(r, 120));
           assert(
-            sepController.isPointerTakeoverActive() && !backgroundAborted,
+            sepController.isPointerTakeoverActive() && !voiceState.backgroundAborted,
             "'Leave my mouse alone and keep watching quietly' must engage pointer_takeover without aborting active job!",
           );
 
-          const sepTel = sepController.getTelemetry();
-          const compoundBackgroundAbortedBeforeDispose = backgroundAborted;
+          const sepTelBeforeDirectCancel = sepController.getTelemetry();
+          const compoundBackgroundAbortedBeforeDirectCancel = voiceState.backgroundAborted;
+
+          // Verify direct imperative "Cancel the job" STILL works end-to-end through live VoiceController!
+          sepListener.options.onUtterance("Cancel the job");
+          await new Promise((r) => setTimeout(r, 120));
+          const sepTelAfterDirectCancel = sepController.getTelemetry();
+          const voiceStateAfterDirectCancel = readVoiceState();
+          const missionStatusAfterDirectCancel =
+            inbox.snapshot().items.find((i) => i.taskId === "mission-build-live-1")?.status ?? null;
+          assert(
+            voiceStateAfterDirectCancel.backgroundAborted === true &&
+              sepTelAfterDirectCancel.taskCancellations === 1 &&
+              voiceStateAfterDirectCancel.brainInterrupts === 1 &&
+              missionStatusAfterDirectCancel === "stopped",
+            `Direct imperative "Cancel the job" MUST cancel active job & mission: bgAborted=${voiceStateAfterDirectCancel.backgroundAborted} tel=${JSON.stringify(sepTelAfterDirectCancel)} brainInterrupts=${voiceStateAfterDirectCancel.brainInterrupts} missionStatus=${String(missionStatusAfterDirectCancel)}`,
+          );
+
           await sepVoiceCtrl.dispose();
           await queue.dispose();
 
@@ -2637,14 +3003,19 @@ async function main(): Promise<void> {
           return {
             metrics: {
               accidentalPhrasesTested: accidentalPhrases.length,
-              accidentalCancellations: sepTel.taskCancellations,
+              accidentalCancellations: sepTelBeforeDirectCancel.taskCancellations,
               accidentalTakeovers: 0,
               classifierStopTalkingKeepGoing: c1.kind,
               classifierStopReadingKeepWorking: c2.kind,
               classifierLeaveMouseAlone: c3.kind,
-              compoundVoiceSilences: sepTel.voiceSilences,
-              compoundWrongWorkStopped: sepTel.wrongWorkStopped,
-              compoundBackgroundAborted: compoundBackgroundAbortedBeforeDispose,
+              classifierStopEverything: c4.kind,
+              classifierCancelTheJob: c5.kind,
+              compoundVoiceSilences: sepTelBeforeDirectCancel.voiceSilences,
+              compoundWrongWorkStopped: sepTelBeforeDirectCancel.wrongWorkStopped,
+              compoundBackgroundAborted: compoundBackgroundAbortedBeforeDirectCancel,
+              directImperativeCancelJobAborted: voiceStateAfterDirectCancel.backgroundAborted,
+              directImperativeTaskCancellations: sepTelAfterDirectCancel.taskCancellations,
+              directImperativeMissionStatus: missionStatusAfterDirectCancel,
               automaticDelegationZeroManualRpc: true,
               automaticDelegationBrainFallbacks: brainSendFallbackCalls,
               micToToolTranscript: committedText,
@@ -2797,16 +3168,16 @@ async function main(): Promise<void> {
             if (!toggle.checked) {
               toggle.checked = true;
               toggle.dispatchEvent(new Event('change', { bubbles: true }));
-              await sleep(200);
+              await sleep(500);
             }
             const a2f = document.getElementById('stage-audio2face-endpoint');
             a2f.value = ${JSON.stringify(a2fUrl)};
             a2f.dispatchEvent(new Event('change', { bubbles: true }));
-            await sleep(200);
+            await sleep(500);
             const ges = document.getElementById('stage-gesturelsm-endpoint');
             ges.value = ${JSON.stringify(gestureUrl)};
             ges.dispatchEvent(new Event('change', { bubbles: true }));
-            await sleep(200);
+            await sleep(500);
             return true;
           })()`);
 

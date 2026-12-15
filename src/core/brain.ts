@@ -2024,6 +2024,13 @@ export class Brain {
     const forMemoryWrite = options.forMemoryWrite === true;
     const parts: string[] = [];
     if (currentMessage.trim()) parts.push(currentMessage);
+    // #230: a correction's turn carries his words of the request it corrects, so `remember` can
+    // find them. On next they are `requestOwnWords`, which a correction keeps (main carries them as
+    // `correctionSourceOwnerText`): his typed words of a queued job, and "" for an event or for
+    // words heard over her read-out.
+    if (this.requestOwnWords.trim() && this.requestOwnWords.trim() !== currentMessage.trim()) {
+      parts.push(this.requestOwnWords);
+    }
     for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
     }

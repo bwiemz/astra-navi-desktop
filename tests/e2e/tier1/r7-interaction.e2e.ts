@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { AstraDaemon } from "../../../src/daemon/runtime.ts";
+import { pointerOffDesktop } from "../../helpers/pointerOffDesktop.ts";
 import {
   CONTRACT_TARGETS,
   ContractMismatchError,
@@ -1229,7 +1231,11 @@ describe("R7 Interaction & Accessibility — Tier 1 Feature Coverage", () => {
     const sb = await makeSandbox("r7-t1-17");
     await probeContractTarget<GuidedCoachModuleLike>(CONTRACT_TARGETS.guidedCoach);
 
-    const daemon = await startDaemonClient(sb, { mode: "in-process" });
+    // coach.start reads what is under the pointer: a stand-in, not this desktop.
+    const daemon = await startDaemonClient(sb, {
+      mode: "in-process",
+      afterStart: (started) => pointerOffDesktop(started as AstraDaemon),
+    });
     try {
       let started: GuidedCoachSessionLike & Record<string, unknown>;
       try {

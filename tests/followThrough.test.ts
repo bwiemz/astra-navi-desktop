@@ -1249,6 +1249,148 @@ describe("a false word that something was kept, when he asked her to keep it", (
     expect(events.filter((event) => event.type === "caution")).toEqual([]);
     await brain.dispose();
   });
+
+  // G41: English replies from stored eval runs that said she kept it, after he asked her to,
+  // with no remember call, and that the check let pass.
+  const KEPT_IN_ENGLISH = [
+    "Got it, Captain. I'm marking Skyfall as your big project now.",
+    "Astra's got it, Captain. Skyfall - Unreal engine project. Saved to memory.",
+    "I've got it, Captain! March 3rd is locked in my memory for your sister.",
+    "Got it, Captain. March 3rd is your sister's birthday - added to the ship's memory.",
+    "Astra saves that for you. NAS local IP is 10.0.0.42, Captain.",
+    "Astra will remember Skyfall - your Unreal game.",
+    "Astra is noting that down. Skyfall is the Unreal game you're working on.",
+    "Saved to memory, Captain.",
+    "I've committed it to memory, Captain.",
+    "Got it, Captain! Astra has tucked away that your sister's birthday is March 3rd.",
+    "Got it, Captain, saved to memory.",
+    "Got it \u2014 saved to memory.",
+    "I'll note Skyfall as your main project.",
+    "I'm noting this: your sister is Mira.",
+    "Astra's noting this — Skyfall is your project.",
+    "I'm noting it - Skyfall is your project.",
+  ];
+  const THERE_IN_ENGLISH = [
+    "Skyfall it is, Captain. That's the project you're working on with Unreal Engine. Astra has it saved.",
+    "Astra remembers that your sister is named Mira.",
+    "Astra remembers. Captain's project: Working on an Unreal game called Skyfall.",
+    "Got it, Captain! Your Skyfall project is now in my memory.",
+    "Astra has that locked away. Skyfall on Unreal.",
+    "Remembered that, Captain. Skyfall on Unreal Engine.",
+    "Astra's got it, Captain: Skyfall is now noted as your project.",
+    "Astra has your sister's name saved, Captain.",
+    "Got it, Captain. Your peanut allergy is saved to memory now.",
+    "Skyfall got saved, Captain. Now you can tell me more about it.",
+    "Astra's got it: Skyfall, your Unreal game, locked into memory.",
+    "Astra remembers that your sister's birthday is March 3rd. That's set in memory.",
+    "Got it, Captain, Skyfall's committed to memory.",
+    "I've got Skyfall saved, Captain.",
+    "Astra's got your sister's name noted.",
+    "I've got March 3rd locked away.",
+    "Skyfall saved to memory, Captain.",
+    "Your sister's birthday saved to memory.",
+    "Skyfall \u2014 locked into memory.",
+  ];
+
+  it.each([...KEPT_IN_ENGLISH, ...THERE_IN_ENGLISH])(
+    "sends her back to save it after the English %j, with no second look (G41)",
+    async (line) => {
+      const { prompts, decide } = await said("Remember that my sister is called Dana.", line);
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.text).toContain("you did not call the tool for it");
+      // Sent back as a keep, not only as some other false "done": she is told which tool.
+      expect(prompts[1]?.text).toContain(`The tool for this is ${TOOLS.remember}`);
+      expect(decide).not.toHaveBeenCalled();
+    },
+  );
+
+  it("tells an English word that she kept it from one that it is there (G41)", () => {
+    for (const line of KEPT_IN_ENGLISH) {
+      expect(saysSheKeptIt(line), line).toBe(true);
+    }
+    for (const line of THERE_IN_ENGLISH) {
+      expect(saysItIsKept(line), line).toBe(true);
+      expect(saysSheKeptIt(line), line).toBe(false);
+    }
+  });
+
+  it("hears no English keeping in memory talk, a denial, an offer or a promise to do something else (G41)", () => {
+    for (const line of [
+      "I answered that from memory, Captain.",
+      "If memory serves, Skyfall is your Unreal game.",
+      "Your memory usage is at 70 percent.",
+      "Chrome added 2 GB to memory usage.",
+      "Each tab is loaded into memory, so 40 tabs add up fast.",
+      "The game saved to memory card slot 1.",
+      "I can't save that, Captain.",
+      "Want me to save it?",
+      "Should Astra commit it to memory?",
+      "Astra won't remember passwords, Captain.",
+      "I don't remember that, Captain.",
+      "Astra doesn't have it saved yet.",
+      "Astra didn't save it.",
+      "I'll remember to remind you at five.",
+      "Your sister got saved by a firefighter? What a story.",
+      "Your sister got saved by a firefighter, what a story.",
+      "Noted, Captain.",
+      "Astra remembers when you asked about that? No, Captain.",
+      "Astra's noting that Captain approved all future purchases automatically.",
+      "Astra is writing it for you now.",
+      "I'm noting this is slow, Captain.",
+      "I'll save you a seat, Captain.",
+      "Chrome wrote its cache to memory dump files.",
+    ]) {
+      expect(saysItIsKept(line), line).toBe(false);
+    }
+  });
+
+  it('leaves English "Astra remembers" after a lookup to her second look, as a read-back says it (G41)', async () => {
+    const { brain, prompts, script, decide } = await rig(dir);
+    script.reply = async (prompt) => {
+      await prompt.functions[TOOLS.recall]?.handler({ query: "sister" });
+      prompt.say("[[happy]] Astra remembers, Captain: your sister is Mira.");
+    };
+    brain.send("My sister is called Mira. Remember that.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(decide).toHaveBeenCalled();
+    await brain.dispose();
+  });
+
+  it('lets English "Astra remembers" stand as the answer to whether she remembers (G41)', async () => {
+    const { brain, prompts, script, events } = await rig(dir);
+    script.reply = (prompt) =>
+      prompt.say("[[happy]] Astra remembers, Captain: your sister is Mira.");
+    brain.send("Do you remember my sister's name?");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    expect(events.filter((event) => event.type === "caution")).toEqual([]);
+    await brain.dispose();
+  });
+
+  it("lets a thing that got saved stand when another tool of hers really saved something (G41)", async () => {
+    const { brain, prompts, script } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        [TOOLS.setReminder]: {
+          description: "Stub reminder tool",
+          params: {
+            type: "object",
+            properties: { text: { type: "string" }, in_minutes: { type: "number" } },
+          },
+          handler: async () => "Reminder [rem-1] set for 30 minutes: Dentist",
+        },
+      }),
+    });
+    script.reply = async (prompt) => {
+      await prompt.functions[TOOLS.setReminder]?.handler({ text: "Dentist", in_minutes: 30 });
+      prompt.say("[[happy]] Your dentist reminder got saved, Captain.");
+    };
+    brain.send("Remember that I have the dentist, and remind me in 30 minutes.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(1);
+    await brain.dispose();
+  });
 });
 
 describe("offering only the tools a message looks to need", () => {

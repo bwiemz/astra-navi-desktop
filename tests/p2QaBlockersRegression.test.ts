@@ -17,6 +17,7 @@ import { Station } from "../src/core/station.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { MCP_DIRECTORY_IPC } from "../src/shared/mcpDirectoryIpc.ts";
 import { COMMUNITY_PUBLISHER_RPC_METHODS } from "../src/shared/wasmCommunityIpc.ts";
+import { pointerOffDesktop } from "./helpers/pointerOffDesktop.ts";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -535,6 +536,8 @@ describe("Phase 2 Live Hardware QA Audit Regressions (Blockers 1-5, Medium 1, Mi
       },
     });
     await daemon.start();
+    // coach.start reads what is under the pointer: a stand-in, not this desktop.
+    pointerOffDesktop(daemon);
     try {
       // BLOCKER-4: Start an active coach session, then flip handsOff via daemon RPC -> coach stops + emits null!
       const started = (await daemon.invokeRpc("coach.start", {
