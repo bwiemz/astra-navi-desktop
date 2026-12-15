@@ -24,7 +24,7 @@ export async function gitRepoRoot(
   exec: GitExec = defaultReadOnlyGitExec,
 ): Promise<string | null> {
   try {
-    const { stdout } = await exec(["rev-parse", "--show-toplevel"], dir);
+    const { stdout } = await exec(["--no-optional-locks", "rev-parse", "--show-toplevel"], dir);
     const root = stdout.trim();
     return root.length > 0 ? root : null;
   } catch {
@@ -38,7 +38,7 @@ export async function gitHead(
   exec: GitExec = defaultReadOnlyGitExec,
 ): Promise<string | null> {
   try {
-    const { stdout } = await exec(["rev-parse", "--short", "HEAD"], repo);
+    const { stdout } = await exec(["--no-optional-locks", "rev-parse", "--short", "HEAD"], repo);
     const sha = stdout.trim();
     return sha.length > 0 ? sha : null;
   } catch {
@@ -46,7 +46,11 @@ export async function gitHead(
   }
 }
 
-/** Where a fixed string (not a pattern) occurs; file paths are relative to the repo root. */
+/**
+ * Where a fixed string (not a pattern) occurs; file paths are relative to the repo root. An empty
+ * answer means the mark cannot be anchored here: no match, too many hits for git's output limit,
+ * a multi-line needle, or git failing. It never throws.
+ */
 export async function gitGrepFixed(
   repo: string,
   needle: string,
@@ -54,8 +58,9 @@ export async function gitGrepFixed(
   exec: GitExec = defaultReadOnlyGitExec,
 ): Promise<{ file: string; line: number }[]> {
   const maxHits = opts.maxHits ?? DEFAULT_MAX_HITS;
-  if (needle.length === 0 || maxHits <= 0) return [];
-  const args = ["grep", "-F", "-n", "-I", "-z", "--no-color", "-e", needle];
+  // git splits a newline inside -e into several OR-ed patterns, which would give wrong hits.
+  if (needle.length === 0 || maxHits <= 0 || /[\r\n]/.test(needle)) return [];
+  const args = ["--no-optional-locks", "grep", "-F", "-n", "-I", "-z", "--no-color", "-e", needle];
   if (opts.rev === "HEAD") args.push("HEAD");
   args.push("--");
   let stdout: string;
@@ -79,18 +84,30 @@ export async function gitGrepFixed(
   return hits;
 }
 
+/** A file git does not track counts as uncommitted. False outside a repo or on any failure. */
+async function isUntracked(repo: string, file: string, exec: GitExec): Promise<boolean> {
+  try {
+    await exec(["--no-optional-locks", "ls-files", "--error-unmatch", "--", file], repo);
+    return false;
+  } catch (error) {
+    return exitCodeOf(error) === 1;
+  }
+}
+
 /** True when the file differs from HEAD (staged or not). False outside a repo. */
 export async function gitFileUncommitted(
   repo: string,
   file: string,
   exec: GitExec = defaultReadOnlyGitExec,
 ): Promise<boolean> {
+  // Outside a repo `git diff` falls back to a no-index compare and exits 1, so ask first.
+  if ((await gitRepoRoot(repo, exec)) === null) return false;
   try {
-    await exec(["diff", "--quiet", "HEAD", "--", file], repo);
-    return false;
+    await exec(["--no-optional-locks", "diff", "--quiet", "HEAD", "--", file], repo);
   } catch (error) {
     return exitCodeOf(error) === 1;
   }
+  return isUntracked(repo, file, exec);
 }
 
 /**
@@ -108,8 +125,12 @@ export async function gitLinesChanged(
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) return none;
   let stdout: string;
   try {
-    ({ stdout } = await exec(["blame", "--porcelain", "-L", `${start},${end}`, "--", file], repo));
+    ({ stdout } = await exec(
+      ["--no-optional-locks", "blame", "--porcelain", "-L", `${start},${end}`, "--", file],
+      repo,
+    ));
   } catch {
+    if (await isUntracked(repo, file, exec)) return { newestCommitAt: null, uncommitted: true };
     return none;
   }
   let uncommitted = false;

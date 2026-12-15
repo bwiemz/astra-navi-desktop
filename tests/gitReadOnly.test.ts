@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  type GitExec,
   gitFileUncommitted,
   gitGrepFixed,
   gitHead,
@@ -14,6 +15,10 @@ import {
 let root = "";
 let repo = "";
 let plain = "";
+
+let dates: Record<string, string> = {};
+const FIRST = "2020-01-01T00:00:00Z";
+const SECOND = "2020-01-02T00:00:00Z";
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync(
@@ -29,7 +34,12 @@ function git(cwd: string, ...args: string[]): void {
     ],
     {
       cwd,
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        ...dates,
+      },
       stdio: "ignore",
     },
   );
@@ -41,13 +51,17 @@ beforeAll(() => {
   plain = join(root, "plain");
   execFileSync("mkdir", [repo, plain]);
   git(repo, "init", "-q");
-  const lines = ["one", "two", "three", "four", "five", "six", "-x", "a.*b"];
+  const lines = ["one", "two", "three", "four", "five", "six", "-x", "a.*b", "axxb"];
   writeFileSync(join(repo, "a.txt"), `${lines.join("\n")}\n`);
   writeFileSync(join(repo, "clean.txt"), "clean\n");
   git(repo, "add", ".");
+  dates = { GIT_AUTHOR_DATE: FIRST, GIT_COMMITTER_DATE: FIRST };
   git(repo, "commit", "-q", "-m", "first");
+  dates = { GIT_AUTHOR_DATE: SECOND, GIT_COMMITTER_DATE: SECOND };
   writeFileSync(join(repo, "a.txt"), `${["ONE", ...lines.slice(1)].join("\n")}\nonly-last\n`);
   git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-am", "second");
+  dates = {};
+  writeFileSync(join(repo, "untracked.txt"), "new\n");
   // an uncommitted edit on line 3
   writeFileSync(
     join(repo, "a.txt"),
@@ -67,13 +81,15 @@ describe("gitReadOnly", () => {
 
   it("grep finds a fixed string, even one starting with a dash or holding regex characters", async () => {
     expect(await gitGrepFixed(repo, "-x")).toEqual([{ file: "a.txt", line: 7 }]);
-    expect(await gitGrepFixed(repo, "a.*b")).toEqual([{ file: "a.txt", line: 8 }]);
+    expect(await gitGrepFixed(repo, "a.*b")).toEqual([{ file: "a.txt", line: 8 }]); // not 9: "axxb" only matches as a regex
     expect(await gitGrepFixed(repo, "a.*b", { maxHits: 0 })).toEqual([]);
+    expect(await gitGrepFixed(repo, "alpha\nbeta")).toEqual([]);
+    expect(await gitGrepFixed(repo, "one\rtwo")).toEqual([]);
   });
 
   it("grep in HEAD finds a line only the last commit has", async () => {
     expect(await gitGrepFixed(repo, "only-last", { rev: "HEAD" })).toEqual([
-      { file: "a.txt", line: 9 },
+      { file: "a.txt", line: 10 },
     ]);
     expect(await gitGrepFixed(repo, "THREE", { rev: "HEAD" })).toEqual([]);
     expect(await gitGrepFixed(repo, "THREE")).toEqual([{ file: "a.txt", line: 3 }]);
@@ -85,12 +101,36 @@ describe("gitReadOnly", () => {
   });
 
   it("lines changed gives the newest commit time of those lines only, not the file's", async () => {
-    const whole = await gitLinesChanged(repo, "a.txt", 1, 1);
-    const later = await gitLinesChanged(repo, "a.txt", 5, 6);
-    expect(whole.uncommitted).toBe(false);
-    expect(later.uncommitted).toBe(false);
-    expect(whole.newestCommitAt).toBeGreaterThan(1_000_000_000_000);
-    expect(later.newestCommitAt).toBeLessThanOrEqual(whole.newestCommitAt as number);
+    const first = Date.parse(FIRST);
+    const second = Date.parse(SECOND);
+    const changed = await gitLinesChanged(repo, "a.txt", 1, 1);
+    const older = await gitLinesChanged(repo, "a.txt", 5, 6);
+    expect(changed).toEqual({ newestCommitAt: second, uncommitted: false });
+    expect(older).toEqual({ newestCommitAt: first, uncommitted: false });
+    expect(older.newestCommitAt).toBeLessThan(second);
+  });
+
+  it("an untracked file counts as uncommitted", async () => {
+    expect(await gitFileUncommitted(repo, "untracked.txt")).toBe(true);
+    expect(await gitLinesChanged(repo, "untracked.txt", 1, 1)).toEqual({
+      newestCommitAt: null,
+      uncommitted: true,
+    });
+  });
+
+  it("every git call starts with --no-optional-locks", async () => {
+    const seen: (readonly string[])[] = [];
+    const spy: GitExec = (args) => {
+      seen.push(args);
+      return Promise.reject(Object.assign(new Error("x"), { code: 1 }));
+    };
+    await gitRepoRoot(repo, spy);
+    await gitHead(repo, spy);
+    await gitGrepFixed(repo, "x", {}, spy);
+    await gitFileUncommitted(repo, "a.txt", spy);
+    await gitLinesChanged(repo, "a.txt", 1, 2, spy);
+    expect(seen.length).toBeGreaterThanOrEqual(5);
+    for (const args of seen) expect(args[0]).toBe("--no-optional-locks");
   });
 
   it("uncommitted lines are reported as uncommitted and do not count as a commit time", async () => {
@@ -112,6 +152,11 @@ describe("gitReadOnly", () => {
       uncommitted: false,
     });
     expect(await gitGrepFixed(plain, "x")).toEqual([]);
+    expect(await gitFileUncommitted(plain, "a.txt")).toBe(false);
+    expect(await gitLinesChanged(plain, "a.txt", 1, 2)).toEqual({
+      newestCommitAt: null,
+      uncommitted: false,
+    });
   });
 });
 
