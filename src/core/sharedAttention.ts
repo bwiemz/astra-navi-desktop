@@ -33,6 +33,14 @@ import {
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  UnifiedTargetBindingRegistry,
+  type BindUnifiedTargetInput,
+  type UnifiedControlIdentity,
+  type UnifiedTargetBinding,
+  type UnifiedTargetGazeSignal,
+  type UnifiedTargetStateSnapshot,
+} from "./unifiedTargetBinding.ts";
 import { isPrivate } from "./watch.ts";
 
 /**
@@ -556,12 +564,18 @@ export class SharedAttention {
   private candidates: AttentionTarget[] = [];
   private updatedAt: string;
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly unifiedBindings: UnifiedTargetBindingRegistry;
+  private taskRevision = 0;
 
   constructor(options: SharedAttentionOptions = {}) {
     this.options = options;
     this.ownPid = options.ownPid ?? process.pid;
     this.ownApps = (options.ownApps ?? DEFAULT_OWN_APPS).map((a) => a.toLowerCase());
     this.updatedAt = this.now().toISOString();
+    this.unifiedBindings = new UnifiedTargetBindingRegistry({
+      exclusionPolicy: options.exclusionPolicy,
+      nowMs: () => this.now().getTime(),
+    });
     this.refreshDiscoveredProjects();
   }
 
@@ -1845,5 +1859,90 @@ export class SharedAttention {
       dy: dir.dy,
       confidence: targetKind === "failing_terminal" ? 0.95 : 0.85,
     };
+  }
+
+  /** Returns the shared `UnifiedTargetBindingRegistry` carrying targets from Show -> Gaze -> Action. */
+  getUnifiedBindingRegistry(): UnifiedTargetBindingRegistry {
+    return this.unifiedBindings;
+  }
+
+  /** Returns the currently active `UnifiedTargetBinding`, if any. */
+  getActiveUnifiedBinding(): UnifiedTargetBinding | null {
+    return this.unifiedBindings.getActive();
+  }
+
+  /**
+   * Creates and registers a canonical `UnifiedTargetBinding` for the current non-excluded target
+   * (or explicit input), preserving app, window, control identity, revisions, project/branch/target,
+   * and last observed bounds/state across `"show me"` -> gaze -> `"do that one"`.
+   */
+  bindUnifiedTarget(
+    input:
+      | BindUnifiedTargetInput
+      | {
+          controlIdentity: UnifiedControlIdentity;
+          bounds: { x: number; y: number; width: number; height: number };
+          windowBounds?: { x: number; y: number; width: number; height: number };
+          requestRevision: number;
+          taskRevision?: number;
+          branch?: string;
+          targetName?: string;
+          buildStatus?: UnifiedTargetStateSnapshot["buildStatus"];
+          errorSummary?: string;
+          status?: "bound" | "highlighted";
+        },
+  ): UnifiedTargetBinding | null {
+    if (this.lastActiveWindowExcluded) return null;
+    if ("app" in input && "windowId" in input && "windowTitle" in input && "state" in input) {
+      if (
+        this.isExcluded({
+          app: input.app,
+          title: input.windowTitle,
+          path: input.controlIdentity.file ?? input.projectKey,
+        })
+      ) {
+        return null;
+      }
+      this.taskRevision = Math.max(this.taskRevision + 1, input.taskRevision);
+      return this.unifiedBindings.bindTarget(input);
+    }
+
+    const active = this.getState().current;
+    if (!active) return null;
+    if (
+      this.isExcluded({
+        app: active.app,
+        title: active.label,
+        url: active.url,
+        path: active.file ?? active.projectPath,
+      })
+    ) {
+      return null;
+    }
+    this.taskRevision += 1;
+    return this.unifiedBindings.bindFromAttentionTarget({
+      attention: active,
+      controlIdentity: input.controlIdentity,
+      bounds: input.bounds,
+      windowBounds: input.windowBounds,
+      taskRevision: input.taskRevision ?? this.taskRevision,
+      requestRevision: input.requestRevision,
+      branch: input.branch,
+      targetName: input.targetName,
+      buildStatus: input.buildStatus,
+      errorSummary: input.errorSummary,
+      status: input.status,
+    });
+  }
+
+  /** Projects the active `UnifiedTargetBinding` into a strictly geometry-and-enum-only gaze signal. */
+  toUnifiedGazeSignal(
+    stageRect: ScreenRect | null,
+    options: { bindingId?: string; handsOff?: boolean; holdSec?: number } = {},
+  ): UnifiedTargetGazeSignal {
+    if (this.lastActiveWindowExcluded) {
+      return { bindingId: null, targetKind: "none", dx: 0, dy: 0, confidence: 0 };
+    }
+    return this.unifiedBindings.toGeometryOnlyGazeSignal(stageRect, options);
   }
 }

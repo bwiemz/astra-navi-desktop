@@ -765,6 +765,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
   ],
   ["proactive-rules", "her conversationally tuned proactive notification rules"],
+  [
+    "project-watch-ledger",
+    "her inspectable watched projects, per-target build state, and verified alert retirement ledger",
+  ],
   ["update-floor", "her monotonic TUF anti-rollback update floor"],
   ["wasm-registry-floor", "her monotonic TUF anti-rollback WASM registry version floor"],
   [

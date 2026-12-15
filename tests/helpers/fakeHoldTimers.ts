@@ -1,4 +1,4 @@
-import type { HoldTimers } from "../../src/core/interruptionHold.ts";
+import type { HoldTimers } from "../../src/core/talkOverHold.ts";
 
 interface FakeTimer {
   id: number;

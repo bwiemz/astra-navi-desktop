@@ -70,6 +70,7 @@ import {
 } from "../../core/voice/streamingVoiceCascade.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
+import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
 
 const execFileAsync = promisify(execFile);
 const BUSY_GPU_PERCENT = 60;
@@ -1350,6 +1351,13 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           eligibility,
         };
       },
+      ...createSightCoworkHandlers({
+        config: deps.config,
+        getReach: deps.getReach,
+        getEngine: deps.getEngine,
+        getSharedAttention: deps.getSharedAttention,
+        isLocked: isDaemonLocked,
+      }),
     };
   }
 

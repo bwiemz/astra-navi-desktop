@@ -30,6 +30,7 @@ import {
 } from "../src/main/safeStorageKeyring.ts";
 import { runCli, type CliOutputStream } from "../src/cli/index.ts";
 import { expectOwnerOnly } from "./helpers/posixModes.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 /**
  * At-rest key management, driven through the real entry points: `AstraDaemon` with the
@@ -1185,7 +1186,8 @@ describe("At-rest key management", () => {
     };
     expect(memoryEnvelope.kdf).toBe("hkdf");
     expect(await readdir(dataDir)).not.toContain(KEY_UPGRADE_LOCK_FILE);
-  });
+    // ~6 scrypt runs and a full re-seal: 1.7-2.2 s here, past Linux's 5 s twice on loaded CI.
+  }, testLimit(30_000));
 
   it("an upgrade lock left by a process that is gone does not block the upgrade", async () => {
     const passphrase = "abandoned-lock-passphrase";

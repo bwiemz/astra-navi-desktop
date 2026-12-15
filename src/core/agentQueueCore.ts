@@ -38,6 +38,19 @@ export const TERMINAL_AGENT_STATES: ReadonlySet<AgentJobState> = new Set([
   "cancelled",
 ]);
 
+export type AgentJobExecutionPlane = "ui_interactive" | "background_job" | "passive_monitor";
+
+export interface AgentJobCommittedEffect {
+  effectId: string;
+  jobId: string;
+  kind: string;
+  target: string;
+  summary: string;
+  committedAtMs: number;
+  reversible?: boolean;
+  receiptHash?: string;
+}
+
 export interface AgentJob {
   id: string;
   title: string;
@@ -45,6 +58,7 @@ export interface AgentJob {
   priority: number;
   status: AgentJobState;
   state: AgentJobState;
+  executionPlane?: AgentJobExecutionPlane;
   missionId?: string;
   taskId?: string;
   kind?: string;
@@ -127,6 +141,8 @@ export interface AgentJobSpec {
   workflowRunId?: string;
   requiresApproval?: boolean;
   approvalId?: string;
+  /** Optional execution plane separating UI-interactive clicks from background jobs and passive monitors. */
+  executionPlane?: AgentJobExecutionPlane;
   /** Optional external side effect descriptor fenced automatically around `run`. */
   externalEffect?: {
     effectKind: string;
@@ -266,6 +282,8 @@ export class AgentQueueManager {
   private readonly jobs = new Map<string, InternalJobEntry>();
   private readonly workspaceManager?: IsolatedWorkspaceManager;
   private readonly workspaceControls = new Map<string, WorkspaceControl>();
+  private readonly committedEffects = new Map<string, AgentJobCommittedEffect[]>();
+  private uiTakeoverSuspended = false;
   private readonly durableStore: DurableExecutionStore | null;
   private readonly recoverRunner?: (
     record: DurableJobRecord,
@@ -646,7 +664,11 @@ export class AgentQueueManager {
 
     const priority =
       typeof spec.priority === "number" && Number.isFinite(spec.priority) ? spec.priority : 0;
-    const underTakeover = !spec.requiresApproval && this.isWorkspaceUnderUserControl(spec.workspaceId);
+    const executionPlane: AgentJobExecutionPlane = spec.executionPlane ?? "background_job";
+    const underTakeover =
+      !spec.requiresApproval &&
+      (this.isWorkspaceUnderUserControl(spec.workspaceId) ||
+        (this.uiTakeoverSuspended && executionPlane === "ui_interactive"));
     const initialState: AgentJobState = spec.requiresApproval
       ? "waiting_approval"
       : underTakeover
@@ -668,6 +690,7 @@ export class AgentQueueManager {
       priority,
       status: initialState,
       state: initialState,
+      executionPlane,
       ...(spec.missionId ? { missionId: spec.missionId } : {}),
       ...(spec.taskId ? { taskId: spec.taskId } : {}),
       ...(spec.kind ? { kind: spec.kind } : {}),
@@ -721,7 +744,8 @@ export class AgentQueueManager {
           (e) =>
             e.job.state === "queued" &&
             !e.inFlight &&
-            !this.isWorkspaceUnderUserControl(e.job.workspaceId),
+            !this.isWorkspaceUnderUserControl(e.job.workspaceId) &&
+            !(this.uiTakeoverSuspended && e.job.executionPlane === "ui_interactive"),
         )
         .sort((a, b) => b.job.priority - a.job.priority || a.seq - b.seq);
       const next = queued[0];
@@ -1137,6 +1161,148 @@ export class AgentQueueManager {
         await this.persistEntry(entry);
       }
     }
+  }
+
+  /** Records an already-committed side effect for a job so cancellation receipts stay exact. */
+  recordCommittedEffect(
+    jobId: string,
+    effect: Omit<AgentJobCommittedEffect, "effectId" | "jobId" | "committedAtMs"> & {
+      effectId?: string;
+      committedAtMs?: number;
+    },
+  ): AgentJobCommittedEffect {
+    const rec: AgentJobCommittedEffect = {
+      effectId: effect.effectId?.trim() || `job-eff-${randomUUID().slice(0, 12)}`,
+      jobId,
+      kind: effect.kind,
+      target: effect.target,
+      summary: effect.summary,
+      committedAtMs: effect.committedAtMs ?? this.now().getTime(),
+      ...(typeof effect.reversible === "boolean" ? { reversible: effect.reversible } : {}),
+      ...(effect.receiptHash ? { receiptHash: effect.receiptHash } : {}),
+    };
+    const list = this.committedEffects.get(jobId) ?? [];
+    list.push(rec);
+    this.committedEffects.set(jobId, list);
+    return { ...rec };
+  }
+
+  /** Lists all recorded committed side effects (plus verified external outcomes) for a job or the whole queue. */
+  getCommittedEffects(jobId?: string): AgentJobCommittedEffect[] {
+    const byId = new Map<string, AgentJobCommittedEffect>();
+    const addJobEffects = (id: string): void => {
+      for (const eff of this.committedEffects.get(id) ?? []) {
+        byId.set(eff.effectId, { ...eff });
+      }
+      const entry = this.jobs.get(id);
+      for (const outcome of entry?.job.verifiedOutcomes ?? []) {
+        const effId = `verified:${outcome.outcomeId}`;
+        if (!byId.has(effId)) {
+          byId.set(effId, {
+            effectId: effId,
+            jobId: id,
+            kind: outcome.kind,
+            target: outcome.summary,
+            summary: outcome.summary,
+            committedAtMs: Date.parse(outcome.verifiedAt) || this.now().getTime(),
+          });
+        }
+      }
+    };
+
+    if (jobId) {
+      addJobEffects(jobId);
+    } else {
+      for (const id of new Set([...this.committedEffects.keys(), ...this.jobs.keys()])) {
+        addJobEffects(id);
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.committedAtMs - b.committedAtMs);
+  }
+
+  isUiTakeoverSuspended(): boolean {
+    return this.uiTakeoverSuspended;
+  }
+
+  /**
+   * Suspends ONLY `"ui_interactive"` jobs on user pointer takeover while strictly preserving
+   * `"passive_monitor"` (e.g. build/project watches) and non-UI `"background_job"` work.
+   */
+  async suspendUiJobsForTakeover(reason = "User pointer takeover"): Promise<{
+    suspendedUiJobIds: string[];
+    preservedPassiveJobIds: string[];
+    preservedBackgroundJobIds: string[];
+  }> {
+    this.uiTakeoverSuspended = true;
+    const suspendedUiJobIds: string[] = [];
+    const preservedPassiveJobIds: string[] = [];
+    const preservedBackgroundJobIds: string[] = [];
+    const touched: InternalJobEntry[] = [];
+
+    for (const entry of this.jobs.values()) {
+      const state = entry.job.state;
+      if (TERMINAL_AGENT_STATES.has(state)) continue;
+      const plane = entry.job.executionPlane ?? "background_job";
+      if (plane === "ui_interactive") {
+        if (state === "running" || state === "queued") {
+          this.stopRun(entry, reason);
+          this.setState(entry, "takeover");
+          this.emit("takeover", entry.job);
+          suspendedUiJobIds.push(entry.job.id);
+          touched.push(entry);
+        }
+      } else if (plane === "passive_monitor") {
+        preservedPassiveJobIds.push(entry.job.id);
+      } else {
+        preservedBackgroundJobIds.push(entry.job.id);
+      }
+    }
+
+    if (this.durableStore && !this.disposed) {
+      for (const entry of touched) {
+        await this.persistEntry(entry);
+      }
+    }
+
+    return { suspendedUiJobIds, preservedPassiveJobIds, preservedBackgroundJobIds };
+  }
+
+  /** Clears the UI takeover latch without automatically replaying invalidated UI clicks. */
+  resumeUiAfterTakeover(): void {
+    this.uiTakeoverSuspended = false;
+  }
+
+  /**
+   * Terminates all pending/running/paused/takeover jobs cleanly (`cancel_task`) and returns an
+   * explicit receipt listing every already-committed side effect across those jobs.
+   */
+  async cancelAllPendingWithReceipt(reason = "Cancelled by user"): Promise<{
+    cancelledJobIds: string[];
+    committedSideEffects: AgentJobCommittedEffect[];
+  }> {
+    const cancelledJobIds: string[] = [];
+    const touched: InternalJobEntry[] = [];
+
+    for (const entry of this.jobs.values()) {
+      if (TERMINAL_AGENT_STATES.has(entry.job.state)) continue;
+      this.stopRun(entry, reason);
+      this.setState(entry, "cancelled");
+      entry.job.finishedAt = this.now().toISOString();
+      this.emit("cancelled", entry.job);
+      cancelledJobIds.push(entry.job.id);
+      touched.push(entry);
+    }
+
+    if (this.durableStore && !this.disposed) {
+      for (const entry of touched) {
+        await this.persistEntry(entry);
+      }
+    }
+
+    return {
+      cancelledJobIds,
+      committedSideEffects: this.getCommittedEffects(),
+    };
   }
 
   async list(): Promise<AgentJob[]> {
