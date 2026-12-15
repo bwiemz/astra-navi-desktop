@@ -99,7 +99,8 @@ export type CodeFixJob = {
   remake: ReadyFix | null;
   /** His OK, applied: `at` is when (the `cf-applied` record's time), so a start can tell it ran. */
   applied: { commit: string; branch: string; detachedHead: boolean; at: number } | null;
-  undone: { commit: string } | null;
+  /** His Undo: `at` is when (the `cf-undone` record's time), so a start can tell it ran (T12-288). */
+  undone: { commit: string; at: number } | null;
   told: boolean;
   detail: string | null;
   createdAt: number;

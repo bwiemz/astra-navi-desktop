@@ -136,7 +136,8 @@ export interface CodeFixView {
    * from source or from a bundle built after it). Left out by a daemon that cannot tell.
    */
   applied?: { branch: string; detachedHead: boolean; inEffect?: boolean };
-  undone?: { commit: string };
+  /** `inEffect` as for `applied`: the code she runs now is without the fix (T12-288). */
+  undone?: { commit: string; inEffect?: boolean };
   detail?: string;
 }
 
@@ -157,6 +158,10 @@ export interface CodeFixList {
  */
 export interface CodeFixRowView extends CodeFixView {
   detachedNote?: string;
+  /** An undone fix on a detached HEAD: the undo, too, is on no branch (spec §5.8, T12-297). */
+  detachedUndoneNote?: string;
+  /** Her tool in the summary's plain words, e.g. "web search" (T12-298). */
+  toolWords: string;
 }
 
 /** The Repair log card's code fixes (part 3), built in main from `repair.codeFix.list`. */

@@ -266,7 +266,7 @@ function fold(records: CodeFixRecord[], live: ReadonlySet<string>): CodeFixJob[]
         }
         break;
       case "cf-undone":
-        if (job.state === "applied") job.undone = { commit: r.commit };
+        if (job.state === "applied") job.undone = { commit: r.commit, at: r.at };
         break;
       case "cf-declined":
         if (job.state === "ready") {

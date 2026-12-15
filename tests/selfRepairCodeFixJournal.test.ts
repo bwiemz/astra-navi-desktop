@@ -217,6 +217,8 @@ describe("code-fix journal and queue", () => {
     // Undone: the fix is out of his folder again, so the fault is a job of its own.
     await put(j, { t: "cf-undone", jobId: "job1", at: 7, commit: "e".repeat(40) });
     expect(admit(await j.jobs(), f, 8, notRunning)).toEqual({ kind: "new" });
+    // The undo's time is kept, so a start can tell it ran (T12-288).
+    expect((await j.jobs())[0]?.undone).toEqual({ commit: "e".repeat(40), at: 7 });
   });
 
   it("a declined fault is quiet for 30 days, and Try again ends the quiet", async () => {

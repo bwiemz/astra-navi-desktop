@@ -81,3 +81,8 @@ export function codeFixCheckLine(job: CodeFixJob): string {
 export function detachedNote(branch: string): string {
   return `Your folder isn't on a branch. The fix is saved on ${branch}.`;
 }
+
+/** The card's words for such a fix undone: the revert, made there too, is on no branch (§5.8, T12-297). */
+export function detachedUndoneNote(): string {
+  return "Your folder isn't on a branch, so the commit that undoes it is on no branch either.";
+}

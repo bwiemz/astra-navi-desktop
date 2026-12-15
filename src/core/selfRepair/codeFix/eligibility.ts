@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from "node:path";
 import { probeBwrapAvailable } from "../../microSandbox.ts";
 import { isPackagedRoot } from "../signature.ts";
 import { dirtyTracked, headBranch, headCommit } from "./git.ts";
-import type { CodeFixEnv } from "./types.ts";
+import type { BaseStamp, CodeFixEnv } from "./types.ts";
 
 /** Set to "1", code fixes are off for the whole run (R59); another session's long-run driver uses it. */
 export const NO_CODE_FIXES_ENV = "ASTRA_NAVI_NO_CODE_FIXES";
@@ -35,6 +35,28 @@ export function ciNodeMajor(ciYml: string): number | null {
 }
 
 export type Eligibility = { ok: true; env: CodeFixEnv } | { ok: false; reason: string };
+
+/**
+ * HEAD as the daemon started, the commit and the branch (or none, detached), which is what her
+ * running code is from (spec §5.8 step 2, T11-256). Null where code fixes cannot run (turned off,
+ * not Linux, a packaged build, no checkout) or git cannot say.
+ */
+export async function readStartHead(opts: {
+  ownCodeRoot: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+}): Promise<BaseStamp | null> {
+  if ((opts.env ?? process.env)[NO_CODE_FIXES_ENV] === "1") return null;
+  if ((opts.platform ?? process.platform) !== "linux") return null;
+  if (isPackagedRoot(opts.ownCodeRoot)) return null;
+  const checkoutRoot = dirname(opts.ownCodeRoot);
+  if (!existsSync(join(checkoutRoot, ".git"))) return null;
+  try {
+    return { commit: await headCommit(checkoutRoot), branch: await headBranch(checkoutRoot) };
+  } catch {
+    return null;
+  }
+}
 
 function findNode(pathEnv: string): string | null {
   for (const dir of pathEnv.split(delimiter)) {

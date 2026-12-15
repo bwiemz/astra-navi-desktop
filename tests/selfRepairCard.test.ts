@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import { REPAIR_CALL_DEADLINE_MS } from "../src/core/selfRepair/deadline.ts";
-import { detachedNote } from "../src/core/selfRepair/codeFix/report.ts";
+import { detachedNote, detachedUndoneNote } from "../src/core/selfRepair/codeFix/report.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
 import {
@@ -606,7 +606,7 @@ describe("her code fixes on the Repair log card (part 3)", () => {
       "Code fix for web search: ready after 2 tries, waiting for your OK",
     );
     expect(row.textContent).toContain(
-      "What broke: TypeError at src/core/tools/webSearch.ts:42 (her web_search tool)",
+      "What broke: TypeError at src/core/tools/webSearch.ts:42 (in web search)",
     );
     // The exact diff he is asked about, in a <pre>, as text.
     const diff = row.querySelector("pre[data-part='diff']");
@@ -700,6 +700,68 @@ describe("her code fixes on the Repair log card (part 3)", () => {
     const row = fixRow(container);
     expect(row.textContent).toContain("Undone. That takes effect at her next start.");
     expect(labelsOf(row)).toEqual(["Restart now"]);
+  });
+
+  it("an undo she has started without says so and offers no Restart now (T12-288)", async () => {
+    const undone = (inEffect: boolean | undefined): CodeFixView =>
+      fix({
+        state: "applied",
+        summary: "Code fix for web search: applied, then undone",
+        applied: { branch: BRANCH, detachedHead: false, inEffect: true },
+        undone: { commit: "0badc0de", ...(inEffect === undefined ? {} : { inEffect }) },
+      });
+    const shown = async (job: CodeFixView): Promise<DomNode> => {
+      const { container } = newPage();
+      await renderRepairLog(container, fixesView([job]), spyActions());
+      return fixRow(container);
+    };
+    let row = await shown(undone(true));
+    expect(row.textContent).toContain("Undone. Out of use since her last start.");
+    expect(row.textContent).not.toContain("That takes effect at her next start.");
+    expect(labelsOf(row)).toEqual([]);
+    for (const notYet of [false, undefined]) {
+      row = await shown(undone(notYet));
+      expect(row.textContent).toContain("Undone. That takes effect at her next start.");
+      expect(labelsOf(row)).toEqual(["Restart now"]);
+    }
+  });
+
+  it("an undone fix on a detached HEAD says the undo is on no branch either (T12-297)", async () => {
+    const { container } = newPage();
+    await renderRepairLog(
+      container,
+      fixesView([
+        fix({
+          state: "applied",
+          summary: "Code fix for web search: applied, then undone",
+          applied: { branch: BRANCH, detachedHead: true },
+          undone: { commit: "0badc0de" },
+        }),
+      ]),
+      spyActions(),
+    );
+    const row = fixRow(container);
+    expect(row.textContent).toContain(detachedNote(BRANCH));
+    expect(row.textContent).toContain(detachedUndoneNote());
+    expect(detachedUndoneNote()).toBe(
+      "Your folder isn't on a branch, so the commit that undoes it is on no branch either.",
+    );
+  });
+
+  it("shows every hidden character in the diff, the test and the note, so he sees what is there (T12-299)", async () => {
+    const { container } = newPage();
+    const tricky = "if (isAdmin) {\u202E } \u2066// check\u2069\u200B\r\n\tok();\u2028\u0007";
+    await renderRepairLog(
+      container,
+      fixesView([fix({ ready: readyPart({ diff: tricky, test: `a\u200Db`, note: `x\uFEFFy` }) })]),
+      spyActions(),
+    );
+    const row = fixRow(container);
+    expect(row.querySelector("pre[data-part='diff']")?.textContent).toBe(
+      "if (isAdmin) {⟨U+202E⟩ } ⟨U+2066⟩// check⟨U+2069⟩⟨U+200B⟩⟨U+000D⟩\n\tok();⟨U+2028⟩⟨U+0007⟩",
+    );
+    expect(row.querySelector("pre[data-part='test']")?.textContent).toBe("a⟨U+200D⟩b");
+    expect(row.querySelector("pre[data-part='note']")?.textContent).toBe("x⟨U+FEFF⟩y");
   });
 
   it("an applied fix she already runs says it is in use, keeps Undo and offers no Restart now (R54)", async () => {
@@ -944,7 +1006,14 @@ describe("the view main builds from repair.codeFix.list", () => {
     expect(ready?.ready?.digest).toBe(DIGEST);
     expect(applied).not.toHaveProperty("ready");
     expect(applied?.detachedNote).toBe(detachedNote(BRANCH));
+    expect(applied).not.toHaveProperty("detachedUndoneNote");
     expect(ready?.counted).toBe(2);
+    // Her tool in the summary's plain words, worded here (T12-298).
+    expect(ready?.toolWords).toBe("web search");
+    expect(
+      codeFixCardView({ enabled: true, eligible: true, jobs: [fix({ tool: "<b>x</b>" })] }, false)
+        .jobs[0]?.toolWords,
+    ).toBe("one of my tools");
     expect(declined).not.toHaveProperty("ready");
     expect(declined).not.toHaveProperty("detachedNote");
   });

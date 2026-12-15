@@ -46,7 +46,8 @@ import {
 import { isInside } from "../core/riskRules.ts";
 import { auditSecurityRules } from "../core/ruleAudit.ts";
 import { realClock, type RepairClock } from "../core/selfRepair/clock.ts";
-import { detachedNote } from "../core/selfRepair/codeFix/report.ts";
+import { detachedNote, detachedUndoneNote } from "../core/selfRepair/codeFix/report.ts";
+import { toolPhrase } from "../core/selfRepair/labels.ts";
 import {
   REPAIR_GLANCE_MS,
   RepairCallLate,
@@ -476,6 +477,8 @@ const CODE_FIX_UNDONE = "Undone. That takes effect at her next start.";
 const CODE_FIX_DISCARDED = "Discarded her fix.";
 const CODE_FIX_STOPPED = "Stopped her work on that fix.";
 const CODE_FIX_TRYING_AGAIN = "She will try again while you're away.";
+const CODE_FIX_NOTHING_CHANGED =
+  "Nothing changed: that fix had already moved on. The Repair log shows how it stands.";
 const NOT_A_CODE_FIX = "That isn't one of her code fixes.";
 const NO_CODE_FIXES = "Her code fixes are not available.";
 const CODE_FIX_ODD_ANSWER =
@@ -514,7 +517,7 @@ const codeFixViewSchema = z.object({
   applied: z
     .object({ branch: z.string(), detachedHead: z.boolean(), inEffect: z.boolean().optional() })
     .optional(),
-  undone: z.object({ commit: z.string() }).optional(),
+  undone: z.object({ commit: z.string(), inEffect: z.boolean().optional() }).optional(),
   detail: z.string().optional(),
 });
 const codeFixListSchema = z.object({
@@ -530,6 +533,7 @@ const appliedAnswer = z.object({ kind: z.literal("applied") });
 const undoneAnswer = z.object({ kind: z.literal("undone") });
 const refusedAnswer = z.object({ kind: z.enum(["refused", "remake"]), reason: z.string() });
 const builtAnswer = z.object({ ok: z.boolean(), output: z.string() });
+const doneAnswer = z.object({ ok: z.boolean() });
 
 /** `repair.codeFix.list`'s answer, or null when it is not one. A job it cannot read is left out. */
 export function readCodeFixList(raw: unknown): CodeFixList | null {
@@ -558,9 +562,13 @@ export function codeFixCardView(list: CodeFixList, canRestart: boolean): CodeFix
     canRestart,
     jobs: list.jobs.map(({ ready, ...job }) => ({
       ...job,
+      toolWords: toolPhrase(job.tool),
       ...(job.state === "ready" && ready !== undefined ? { ready } : {}),
       ...(job.applied?.detachedHead === true
         ? { detachedNote: detachedNote(job.applied.branch) }
+        : {}),
+      ...(job.applied?.detachedHead === true && job.undone !== undefined
+        ? { detachedUndoneNote: detachedUndoneNote() }
         : {}),
     })),
   };
@@ -1397,8 +1405,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         codeFix(event, async (call) => {
           const jobId = jobOf(input);
           if (jobId === null) return { ok: false, message: NOT_A_CODE_FIX };
-          await call(method, { jobId, channel: PC_CHANNEL });
-          return { ok: true, message: done };
+          // Her daemon says whether anything changed; a job in no state for it changes nothing (T12-292).
+          const said = doneAnswer.safeParse(await call(method, { jobId, channel: PC_CHANNEL }));
+          if (!said.success) return { ok: false, message: CODE_FIX_ODD_ANSWER };
+          return said.data.ok
+            ? { ok: true, message: done }
+            : { ok: false, message: CODE_FIX_NOTHING_CHANGED };
         }),
       );
     }

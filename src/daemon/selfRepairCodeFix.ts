@@ -38,7 +38,11 @@ import {
 } from "../core/selfRepair/codeFix/apply.ts";
 import { listFixBrainCandidates } from "../core/selfRepair/codeFix/brainPick.ts";
 import { safeMessage } from "../core/selfRepair/codeFix/brief.ts";
-import { checkEligibility, type Eligibility } from "../core/selfRepair/codeFix/eligibility.ts";
+import {
+  checkEligibility,
+  readStartHead,
+  type Eligibility,
+} from "../core/selfRepair/codeFix/eligibility.ts";
 import { CodeFixJournal } from "../core/selfRepair/codeFix/journal.ts";
 import { admit, countedTries, type Admission } from "../core/selfRepair/codeFix/queue.ts";
 import { codeFixCheckLine, codeFixRow, codeFixSpoken } from "../core/selfRepair/codeFix/report.ts";
@@ -51,7 +55,7 @@ import type {
   CodeFixJob,
 } from "../core/selfRepair/codeFix/types.ts";
 import type { RepairJob } from "../core/selfRepair/journal.ts";
-import { targetOf } from "../core/selfRepair/report.ts";
+import { DAY_MS, targetOf } from "../core/selfRepair/report.ts";
 import { isPackagedRoot } from "../core/selfRepair/signature.ts";
 import type { SupervisorOptions } from "../core/selfRepair/supervisor.ts";
 import type { CodeFixList, CodeFixView, RepairChangedEvent } from "../shared/repairEvents.ts";
@@ -61,6 +65,8 @@ import type { SelfRepairDaemon } from "./selfRepairSubsystem.ts";
 const OFF = "Self-repair is turned off in settings.";
 const CHECKING = "She is checking whether her code fixes can run here.";
 const CHECK_FAILED = "She could not tell whether her code fixes can run here.";
+/** A throw while her code fixes were being set up; the real error is in the daemon's log (T11-259). */
+const START_FAILED = "Code fixes could not start: something went wrong on her side.";
 const NO_SCRATCH = "Code fixes need her scratch folder.";
 const NO_LOG = "Her code-fix log could not be opened, so her code fixes stay off for now.";
 const LOG_UNREADABLE = "Her code-fix log could not be read just now.";
@@ -86,6 +92,11 @@ type DreamingNow = ReturnType<CodeFixDeps["dreaming"]>;
 export type CodeFixSeams = {
   /** Left out, `checkEligibility` on the folder her own code runs from. */
   eligibility?: () => Promise<Eligibility>;
+  /**
+   * HEAD as the daemon started, read once when the host is made (T11-256). Left out, the real
+   * read of the folder her own code runs from, or none when `eligibility` is a stand-in.
+   */
+  startHead?: () => Promise<BaseStamp | null>;
   /** Left out, `new CodeFixService(deps)`. */
   makeService?: (deps: CodeFixDeps) => CodeFixService;
   /** Where her running code was loaded from; left out, `OWN_CODE_ROOT` (`src/` from source). */
@@ -150,9 +161,10 @@ export interface CodeFixHost {
   list(): Promise<CodeFixList>;
   apply(params: Params, ctx: DaemonRpcContext): Promise<ApplyResult>;
   undo(params: Params, ctx: DaemonRpcContext): Promise<UndoResult>;
-  discard(params: Params): Promise<{ ok: true }>;
-  stopJob(params: Params): Promise<{ ok: true }>;
-  tryAgain(params: Params): Promise<{ ok: true }>;
+  /** `ok` false when the job was in no state for it, so nothing changed (T12-292). */
+  discard(params: Params): Promise<{ ok: boolean }>;
+  stopJob(params: Params): Promise<{ ok: boolean }>;
+  tryAgain(params: Params): Promise<{ ok: boolean }>;
   build(params: Params, ctx: DaemonRpcContext): Promise<{ ok: boolean; output: string }>;
 }
 
@@ -266,7 +278,9 @@ function viewOf(
             inEffect: inEffect(applied.at),
           },
         }),
-    ...(undone === null ? {} : { undone: { commit: undone.commit } }),
+    ...(undone === null
+      ? {}
+      : { undone: { commit: undone.commit, inEffect: inEffect(undone.at) } }),
     ...(job.detail === null ? {} : { detail: job.detail }),
   };
 }
@@ -320,7 +334,22 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
   let logOpen = false;
   let service: CodeFixService | null = null;
   let env: CodeFixEnv | null = null;
-  /** The base stamped by this daemon's first eligible check: the code that runs is from it. */
+  /**
+   * HEAD as this daemon started, read now (spec §5.8 step 2, T11-256): the code that runs is from
+   * it. Unread (null), the first eligible check stamps it instead.
+   */
+  const startHead: Promise<BaseStamp | null> = (async () => {
+    const read =
+      opts.seams?.startHead ??
+      (opts.seams?.eligibility === undefined
+        ? () => readStartHead({ ownCodeRoot: OWN_CODE_ROOT })
+        : () => Promise.resolve(null));
+    try {
+      return await read();
+    } catch {
+      return null;
+    }
+  })();
   let startBase: BaseStamp | null = null;
   /** Why code fixes do not run, while the switch is on. */
   let reason: string | null = null;
@@ -524,18 +553,34 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
       reason = found.reason;
       return;
     }
-    startBase ??= found.env.base;
+    startBase ??= (await startHead) ?? found.env.base;
+    if (stopped || !opts.enabled()) return;
     const runEnv: CodeFixEnv = { ...found.env, base: startBase };
     let made: CodeFixService | null = null;
-    const deps = depsFor(runEnv, scratchDir, () => made);
-    made = (opts.seams?.makeService ?? ((d: CodeFixDeps) => new CodeFixService(d)))(deps);
+    try {
+      const deps = depsFor(runEnv, scratchDir, () => made);
+      made = (opts.seams?.makeService ?? ((d: CodeFixDeps) => new CodeFixService(d)))(deps);
+    } catch (error) {
+      console.warn("[self-repair] her code fixes could not be set up:", messageOf(error));
+      reason = START_FAILED;
+      return;
+    }
     service = made;
     env = runEnv;
     reason = null;
     try {
       await made.start();
     } catch (error) {
-      console.warn("[self-repair] her code fixes did not start cleanly:", messageOf(error));
+      console.warn("[self-repair] her code fixes did not start:", messageOf(error));
+      // Not left half-started: a plain reason, and the next turn-on tries again (T11-259).
+      const failed = made;
+      if (service === failed) {
+        service = null;
+        env = null;
+        reason = START_FAILED;
+      }
+      await failed.stop().catch(() => undefined);
+      return;
     }
     // A fix made, or a give-up, that he has not heard of: a restart came first, or Initiative did
     // not take it. One he did hear, whose note a restart cut off, is only marked told.
@@ -648,6 +693,9 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     checkLine: () => {
       const newest = known.at(-1);
       if (newest === undefined) return null;
+      // Part 2's window: a job that ended more than a day ago has no line (T11-257).
+      const endedAt = newest.undone?.at ?? newest.applied?.at ?? newest.endedAt;
+      if (endedAt !== null && clock.now() - endedAt > DAY_MS) return null;
       return { ok: newest.state !== "gave_up", detail: codeFixCheckLine(newest) };
     },
     settled,
@@ -694,18 +742,15 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     },
     discard: async (params) => {
       const live = running();
-      await answer(live.discard(textParam(params, "jobId")));
-      return { ok: true };
+      return { ok: await answer(live.discard(textParam(params, "jobId"))) };
     },
     stopJob: async (params) => {
       const live = running();
-      await answer(live.stopJob(textParam(params, "jobId")));
-      return { ok: true };
+      return { ok: await answer(live.stopJob(textParam(params, "jobId"))) };
     },
     tryAgain: async (params) => {
       const live = running();
-      await answer(live.tryAgain(textParam(params, "jobId")));
-      return { ok: true };
+      return { ok: await answer(live.tryAgain(textParam(params, "jobId"))) };
     },
     build: async (params, ctx) => {
       const live = running();

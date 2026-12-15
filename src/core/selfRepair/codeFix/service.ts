@@ -217,19 +217,26 @@ export class CodeFixService {
     return this.reason;
   }
 
-  /** His Stop: a queued or working job ends cancelled; a working one frees the window. */
-  stopJob(id: string): Promise<void> {
+  /**
+   * His Stop: a queued or working job ends cancelled; a working one frees the window. True when
+   * it did, false when the job was in no state to stop (T12-292).
+   */
+  stopJob(id: string): Promise<boolean> {
     return this.track(this.cancelJob(id));
   }
 
-  /** A ready fix he does not want. Waits for an Apply or Undo already under way. */
-  discard(id: string): Promise<void> {
+  /**
+   * A ready fix he does not want. Waits for an Apply or Undo already under way. True when it was
+   * discarded, false when it was not ready (T12-292).
+   */
+  discard(id: string): Promise<boolean> {
     return this.track(
       this.underCheckoutLock(async () => {
-        if (this.stopped) return;
+        if (this.stopped) return false;
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
-        if (job?.state !== "ready") return;
+        if (job?.state !== "ready") return false;
         await this.write({ t: "cf-declined", jobId: id, at: this.deps.clock.now() });
+        return true;
       }),
     );
   }
@@ -248,15 +255,19 @@ export class CodeFixService {
     return this.track(this.underCheckoutLock(() => this.undoJob(id, req, pc)));
   }
 
-  /** A declined or given-up job goes back in the queue, its try count starting afresh. */
-  tryAgain(id: string): Promise<void> {
+  /**
+   * A declined or given-up job goes back in the queue, its try count starting afresh. True when it
+   * did, false when the job was neither (T12-292).
+   */
+  tryAgain(id: string): Promise<boolean> {
     return this.track(
       (async () => {
-        if (this.stopped) return;
+        if (this.stopped) return false;
         const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
-        if (job?.state !== "declined" && job?.state !== "gave_up") return;
+        if (job?.state !== "declined" && job?.state !== "gave_up") return false;
         this.feedback.delete(id);
         await this.write({ t: "cf-try-again", jobId: id, at: this.deps.clock.now() });
+        return true;
       })(),
     );
   }
@@ -385,12 +396,12 @@ export class CodeFixService {
     }
   }
 
-  private async cancelJob(id: string): Promise<void> {
-    if (this.stopped || this.cancelling.has(id)) return;
+  private async cancelJob(id: string): Promise<boolean> {
+    if (this.stopped || this.cancelling.has(id)) return false;
     this.cancelling.add(id);
     try {
       const before = (await this.deps.journal.jobs()).find((j) => j.id === id);
-      if (before === undefined || !isPending(before)) return;
+      if (before === undefined || !isPending(before)) return false;
       const run = this.running;
       if (run !== null && run.jobId === id) {
         run.cause ??= "job";
@@ -398,7 +409,7 @@ export class CodeFixService {
         await run.done;
       }
       const job = (await this.deps.journal.jobs()).find((j) => j.id === id);
-      if (job === undefined || !isPending(job)) return;
+      if (job === undefined || !isPending(job)) return false;
       this.feedback.delete(id);
       await this.write({
         t: "cf-ended",
@@ -407,6 +418,7 @@ export class CodeFixService {
         outcome: "cancelled",
         detail: STOPPED_FROM_LOG,
       });
+      return true;
     } finally {
       this.cancelling.delete(id);
     }

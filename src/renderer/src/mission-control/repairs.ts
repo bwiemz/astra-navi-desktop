@@ -38,6 +38,7 @@ const CODE_FIX_BADGES: Record<CodeFixStateView, { text: string; className: strin
 const TAKES_EFFECT_LINE = "Takes effect at her next start.";
 const IN_USE_LINE = "In use since her last start.";
 const UNDONE_LINE = "Undone. That takes effect at her next start.";
+const UNDONE_IN_EFFECT_LINE = "Undone. Out of use since her last start.";
 const TRY_RESULT_WORDS = {
   failed: "it failed",
   passed: "it passed every check",
@@ -137,9 +138,25 @@ export interface RepairLogActions {
   onCodeFixRestart?(): void;
 }
 
-/** A labelled block of her log's text in a `<pre>`, set as text. */
+/**
+ * Characters that change how text looks without being seen (format and bidi controls, line and
+ * paragraph separators, other control characters but tab and newline), so a diff can read one
+ * way and do another (Trojan Source).
+ */
+const HIDDEN_CHARS = /[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu;
+
+/** `text` with each hidden character shown as `⟨U+XXXX⟩`, so what he sees is what is there (T12-299). */
+export function showHiddenChars(text: string): string {
+  return text.replace(HIDDEN_CHARS, (ch) => {
+    if (ch === "\n" || ch === "\t") return ch;
+    const code = ch.codePointAt(0) ?? 0;
+    return `⟨U+${code.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+  });
+}
+
+/** A labelled block of her log's text in a `<pre>`, set as text, every hidden character shown. */
 function textBlock(part: string, label: string, text: string): HTMLElement[] {
-  const pre = el("pre", "code-box", text);
+  const pre = el("pre", "code-box", showHiddenChars(text));
   pre.dataset.part = part;
   return [el("div", "muted", label), pre];
 }
@@ -180,7 +197,7 @@ function readyBody(job: CodeFixRowView, actions: RepairLogActions | null): HTMLE
   });
   body.appendChild(el("summary", "muted", "Her fix"));
   body.appendChild(
-    el("div", "muted", `What broke: ${job.errorName} at ${job.frame} (her ${job.tool} tool)`),
+    el("div", "muted", `What broke: ${job.errorName} at ${job.frame} (in ${job.toolWords})`),
   );
   body.append(
     ...textBlock("diff", "What she changed:", ready.diff),
@@ -224,14 +241,28 @@ function stateParts(
   };
   switch (job.state) {
     case "applied": {
-      // Running already (R54): she started on code that holds it, so no restart is needed.
-      const inUse = job.undone === undefined && job.applied?.inEffect === true;
-      const line = job.undone !== undefined ? UNDONE_LINE : inUse ? IN_USE_LINE : TAKES_EFFECT_LINE;
+      // Running already (R54): she started on code that holds it, so no restart is needed. The
+      // same for an undo she started without the fix (T12-288).
+      const { undone } = job;
+      const inUse = undone === undefined && job.applied?.inEffect === true;
+      const undoneInEffect = undone?.inEffect === true;
+      const line =
+        undone === undefined
+          ? inUse
+            ? IN_USE_LINE
+            : TAKES_EFFECT_LINE
+          : undoneInEffect
+            ? UNDONE_IN_EFFECT_LINE
+            : UNDONE_LINE;
       parts.push(el("div", "muted", line));
       if (job.detachedNote !== undefined) parts.push(el("div", "muted", job.detachedNote));
-      if (job.undone === undefined) add("Undo", actions?.onCodeFixUndo);
+      if (job.detachedUndoneNote !== undefined) {
+        parts.push(el("div", "muted", job.detachedUndoneNote));
+      }
+      if (undone === undefined) add("Undo", actions?.onCodeFixUndo);
       const restart = actions?.onCodeFixRestart;
-      if (card.canRestart && restart && !inUse) {
+      const waitsForStart = undone === undefined ? !inUse : !undoneInEffect;
+      if (card.canRestart && restart && waitsForStart) {
         buttons.push({ label: "Restart now", act: () => restart() });
       }
       break;

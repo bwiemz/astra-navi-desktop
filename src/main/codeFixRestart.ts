@@ -12,6 +12,41 @@ const BUILD_FAILED =
 const NOT_RESTARTED = "She wasn't restarted.";
 /** Characters of the build's output kept for the log: its end says what broke. */
 const LOGGED_OUTPUT_CHARS = 2_000;
+/**
+ * How long the quit waits for the app's shutdown before it goes on anyway (T12-306). Longer than
+ * the locked-encryption quit's 1.5 s: here her daemon, its brain server and her writes all stop.
+ */
+export const SHUTDOWN_BOUND_MS = 20_000;
+
+/**
+ * Waits for `shutDown` at most `boundMs`, then resolves anyway, so a shutdown that hangs cannot
+ * leave the app with no windows and, after Restart now, no relaunch. What `shutDown` does is not
+ * changed: one still running goes on until the app exits. Never rejects.
+ */
+export async function boundedShutdown(
+  shutDown: () => Promise<void>,
+  boundMs: number = SHUTDOWN_BOUND_MS,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), boundMs);
+  });
+  const done = (async (): Promise<"done"> => {
+    try {
+      await shutDown();
+    } catch {
+      // A failed shutdown still lets the quit go on, as it did before.
+    }
+    return "done";
+  })();
+  try {
+    if ((await Promise.race([done, late])) === "late") {
+      console.warn(`[shutdown] still not done after ${boundMs / 1000} s; quitting anyway.`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Restart now's relaunch (R56): a clean quit, never `app.exit`. The app's quitting flag is set

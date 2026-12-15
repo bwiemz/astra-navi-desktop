@@ -995,6 +995,20 @@ describe("the code-fix service", () => {
     expect(declined).toEqual(["jobA", "jobB"]);
   });
 
+  it("Discard, Stop and Try again say whether anything changed (T12-292)", async () => {
+    const t = await harness();
+    await t.journal.append({ t: "cf-queued", jobId: "jobA", at: 1, fault: fault("src/a.ts:1") });
+    await t.journal.append({ t: "cf-ready", jobId: "jobA", at: 2, ready: READY });
+    // A ready job cannot be stopped or tried again; it can be discarded once.
+    expect(await t.service.stopJob("jobA")).toBe(false);
+    expect(await t.service.tryAgain("jobA")).toBe(false);
+    expect(await t.service.discard("jobA")).toBe(true);
+    expect(await t.service.discard("jobA")).toBe(false);
+    expect(await t.service.tryAgain("jobA")).toBe(true);
+    expect(await t.service.stopJob("jobA")).toBe(true);
+    expect(await t.service.discard("no-such-job")).toBe(false);
+  });
+
   it("a start whose first read fails can be tried again, and then works (T9-207)", async () => {
     const t = await harness();
     await t.journal.append({ t: "cf-queued", jobId: "j1", at: 1, fault: fault() });

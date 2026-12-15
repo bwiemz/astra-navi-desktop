@@ -15,7 +15,12 @@ import { app } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
-import { buildThenRelaunch, relaunchCleanly } from "../src/main/codeFixRestart.ts";
+import {
+  boundedShutdown,
+  buildThenRelaunch,
+  relaunchCleanly,
+  SHUTDOWN_BOUND_MS,
+} from "../src/main/codeFixRestart.ts";
 import { createMissionControlIpc, type CodeFixMethod } from "../src/main/missionControlIpc.ts";
 import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
 import {
@@ -184,6 +189,22 @@ describe("the card's code-fix buttons in main", () => {
     expect(main.calls).toHaveLength(4);
   });
 
+  it("Discard, Stop and Try again on a job in no state for them say nothing changed (T12-292)", async () => {
+    let next: unknown = { ok: false };
+    const main = await handlers({ answer: () => next });
+    for (const channel of ["mc:code-fix-discard", "mc:code-fix-stop", "mc:code-fix-try-again"]) {
+      expect(await main.invoke(channel, "workbench", { jobId: "fix1abcd" }), channel).toEqual({
+        ok: false,
+        message:
+          "Nothing changed: that fix had already moved on. The Repair log shows how it stands.",
+      });
+    }
+    next = { kind: "who knows" };
+    expect((await main.invoke("mc:code-fix-discard", "workbench", { jobId: "fix1abcd" })).ok).toBe(
+      false,
+    );
+  });
+
   it("a refusal comes back as her sentence, whether her daemon returns it or throws it", async () => {
     const refused =
       "Your folder has a change in src/core/x.ts that isn't committed, so she won't apply it.";
@@ -219,7 +240,14 @@ describe("the card's code-fix buttons in main", () => {
   it("Restart now builds first, at the PC, and relaunches only once it passed; attached, it does not", async () => {
     let built = { ok: false, output: "src/main/index.ts(12,3): error TS2304" };
     const main = await handlers({ answer: () => built });
+    // What broke goes to her log, not to the test's output (T12-294).
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => logged.mockRestore());
     const failed = await main.invoke("mc:code-fix-restart", "workbench");
+    expect(logged).toHaveBeenCalledWith(
+      "[self-repair] the build before Restart now failed:",
+      "src/main/index.ts(12,3): error TS2304",
+    );
     expect(failed.ok).toBe(false);
     expect(failed.message).toMatch(/build failed/i);
     expect(main.relaunched()).toBe(0);
@@ -280,6 +308,42 @@ describe("the card's code-fix buttons in main", () => {
     const safeMode = src.slice(src.indexOf("async function restartInSafeMode"));
     expect(safeMode.slice(0, safeMode.indexOf("\n}\n"))).toMatch(
       /quitting = true;\s+app\.relaunch\(\);\s+app\.exit\(0\);/,
+    );
+  });
+});
+
+describe("the quit's shutdown has a deadline (T12-306)", () => {
+  it("a shutdown that hangs lets the quit go on after 20 s; one that ends, or fails, at once", async () => {
+    vi.useFakeTimers();
+    const logged = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => {
+      vi.useRealTimers();
+      logged.mockRestore();
+    });
+    expect(SHUTDOWN_BOUND_MS).toBe(20_000);
+    let quit = false;
+    void boundedShutdown(() => new Promise<void>(() => undefined)).then(() => {
+      quit = true;
+    });
+    await vi.advanceTimersByTimeAsync(SHUTDOWN_BOUND_MS - 1);
+    expect(quit).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(quit).toBe(true);
+    expect(logged).toHaveBeenCalledWith("[shutdown] still not done after 20 s; quitting anyway.");
+
+    // Ended, or failed, before the bound: the quit goes on then, and no timer is left behind.
+    await expect(boundedShutdown(() => Promise.resolve())).resolves.toBeUndefined();
+    await expect(boundedShutdown(() => Promise.reject(new Error("x")))).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(logged).toHaveBeenCalledTimes(1);
+  });
+
+  it("main's will-quit waits for shutDown only through the bound; the locked-encryption quit keeps its own", () => {
+    const src = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    expect(src).toMatch(/void boundedShutdown\(shutDown\)\.finally\(\(\) => app\.quit\(\)\);/);
+    expect(src).not.toMatch(/void shutDown\(\)\.finally\(/);
+    expect(src).toMatch(
+      /shutDown\(\)\.catch\(\(\) => undefined\),\s+new Promise<void>\(\(resolve\) => setTimeout\(resolve, 1_500\)\)/,
     );
   });
 });

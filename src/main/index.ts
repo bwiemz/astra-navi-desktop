@@ -216,7 +216,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
-import { relaunchCleanly } from "./codeFixRestart.ts";
+import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
@@ -3213,7 +3213,8 @@ async function main(): Promise<void> {
       ]).finally(() => app.exit(0));
       return;
     }
-    void shutDown().finally(() => app.quit());
+    // Bounded, so a shutdown that hangs still lets the quit (and Restart now's relaunch) go on.
+    void boundedShutdown(shutDown).finally(() => app.quit());
   });
 
   app.on("web-contents-created", (_event, contents) => {

@@ -28,6 +28,7 @@ import {
 import {
   checkEligibility,
   ciNodeMajor,
+  readStartHead,
   REFUSE_BWRAP,
   REFUSE_DIRTY,
   REFUSE_NO_GIT,
@@ -475,6 +476,28 @@ describe("codeFix eligibility", () => {
       REFUSE_PACKAGED,
     ]);
     expect(reasons.size).toBe(8);
+  });
+
+  it("readStartHead reads HEAD's commit and branch, and nothing where code fixes cannot run (T11-256)", async () => {
+    const { root, own } = makeCheckout();
+    const base = { ownCodeRoot: own, platform: "linux" as const, env: {} };
+    expect(await readStartHead(base)).toEqual({
+      commit: git(root, "rev-parse", "HEAD").trim(),
+      branch: "main",
+    });
+    git(root, "checkout", "-q", "--detach");
+    expect(await readStartHead(base)).toEqual({
+      commit: git(root, "rev-parse", "HEAD").trim(),
+      branch: null,
+    });
+    expect(await readStartHead({ ...base, platform: "win32" })).toBeNull();
+    expect(await readStartHead({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "1" } })).toBeNull();
+    expect(
+      await readStartHead({ ...base, ownCodeRoot: "/opt/app/resources/app.asar/out" }),
+    ).toBeNull();
+    const plain = tmp();
+    mkdirSync(join(plain, "src"));
+    expect(await readStartHead({ ...base, ownCodeRoot: join(plain, "src") })).toBeNull();
   });
 
   it("ASTRA_NAVI_NO_CODE_FIXES=1 turns code fixes off, checked before anything else (R59)", async () => {

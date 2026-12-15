@@ -13,7 +13,7 @@ import { partLabel, partPhrase, toolPhrase } from "./labels.ts";
 import type { McpNameLookup, TargetId } from "./labels.ts";
 import { HELD_BACK_NOTE, IN_USE_NOTE, TOO_SLOW_NOTE } from "./supervisor.ts";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 const SAFE_MODE_DETAIL = "Repairs are paused in safe mode.";
 
 const KNOWN_VERIFY_PHRASES: ReadonlySet<string> = new Set([

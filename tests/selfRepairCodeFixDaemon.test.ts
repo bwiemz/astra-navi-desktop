@@ -32,6 +32,7 @@ import { CHECK_MS, CodeFixService } from "../src/core/selfRepair/codeFix/service
 import type { TryOutcome } from "../src/core/selfRepair/codeFix/tryRunner.ts";
 import type { TsApi } from "../src/core/selfRepair/codeFix/tsParser.ts";
 import type {
+  BaseStamp,
   CodeFault,
   CodeFixEnv,
   CodeFixJob,
@@ -911,6 +912,34 @@ describe("what the card is told of each job (R53, R54)", () => {
     expect((await inEffect(BUNDLE_ROOT, null)).seen).toEqual({ before: false, after: false });
   });
 
+  it("an undo is in effect the same way: once this daemon started after it (T12-288)", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: { ...f.seams, ownCodeRoot: SOURCE_ROOT } });
+    const undoneAt = (jobId: string, at: number): CodeFixRecord => ({
+      t: "cf-undone",
+      jobId,
+      at,
+      commit: "e".repeat(40),
+    });
+    await seed(rig, [
+      queued("before"),
+      ready("before"),
+      appliedAt("before", START_MS - 20_000),
+      undoneAt("before", START_MS - 10_000),
+      queued("after"),
+      ready("after"),
+      appliedAt("after", START_MS - 20_000),
+      undoneAt("after", START_MS + 10_000),
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const { jobs } = await list(rig);
+    expect(Object.fromEntries(jobs.map((j) => [j.id, j.undone]))).toEqual({
+      before: { commit: "e".repeat(40), inEffect: true },
+      after: { commit: "e".repeat(40), inEffect: false },
+    });
+  });
+
   it("counts the tries toward the limit since his last Try again", async () => {
     const f = await fixture();
     const rig = await makeRig({ codeFix: f.seams });
@@ -976,6 +1005,93 @@ describe("self_check", () => {
     expect(rig.handle.sink.selfCheckLine()?.detail.endsWith(`; ${codeFixCheckLine(newest)}`)).toBe(
       true,
     );
+  });
+});
+
+describe("self_check's window (T11-257)", () => {
+  it("a code-fix job that ended more than a day ago has no line, as part 2's do", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    const DAY = 24 * 60 * 60 * 1000;
+    await seed(rig, [
+      queued("old"),
+      ...failedTry("old", 1),
+      { t: "cf-ended", jobId: "old", at: START_MS - DAY - 1, outcome: "gave_up" },
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    expect(rig.handle.sink.selfCheckLine()).toBeNull();
+  });
+
+  it("one that ended within the day keeps its line, a give-up not ok", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    await seed(rig, [
+      queued("recent"),
+      ...failedTry("recent", 1),
+      { t: "cf-ended", jobId: "recent", at: START_MS - 60_000, outcome: "gave_up" },
+    ]);
+    await rig.start();
+    await rig.handle.whenReported();
+    expect(rig.handle.sink.selfCheckLine()?.ok).toBe(false);
+  });
+});
+
+describe("her start (T11-256, T11-259)", () => {
+  it("the base is HEAD as the daemon started, read when the host is made, not at the first check", async () => {
+    const f = await fixture();
+    const atStart: BaseStamp = { commit: "c".repeat(40), branch: "as-started" };
+    let reads = 0;
+    f.seams.startHead = () => {
+      reads += 1;
+      return Promise.resolve(atStart);
+    };
+    const make = f.seams.makeService;
+    if (make === undefined) throw new Error("the fixture makes the service");
+    const bases: BaseStamp[] = [];
+    f.seams.makeService = (deps) => {
+      bases.push(deps.env.base);
+      return make(deps);
+    };
+    const rig = await makeRig({ codeFix: f.seams });
+    // Read once, as the host is made, before anything is switched or checked.
+    expect(reads).toBe(1);
+    expect(f.checks).toBe(0);
+    await rig.start();
+    await rig.handle.whenReported();
+    // Her eligibility check saw another HEAD; the base is the one the daemon started on.
+    expect(f.env.base).not.toEqual(atStart);
+    expect(bases).toEqual([atStart]);
+    expect(reads).toBe(1);
+  });
+
+  it("a throw while her code fixes are set up or started gives a plain reason, never one stuck at checking", async () => {
+    for (const how of ["make", "start"] as const) {
+      const f = await fixture();
+      const make = f.seams.makeService;
+      if (make === undefined) throw new Error("the fixture makes the service");
+      f.seams.makeService = (deps) => {
+        if (how === "make") throw new Error(`/home/someone/secret ${how} failed`);
+        const service = make(deps);
+        service.start = () => Promise.reject(new Error(`/home/someone/secret ${how} failed`));
+        return service;
+      };
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const rig = await makeRig({ codeFix: f.seams });
+        await rig.start();
+        await rig.handle.whenReported();
+        expect(await list(rig), how).toEqual({
+          enabled: true,
+          eligible: false,
+          reason: "Code fixes could not start: something went wrong on her side.",
+          jobs: [],
+        });
+        expect(warn).toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    }
   });
 });
 
