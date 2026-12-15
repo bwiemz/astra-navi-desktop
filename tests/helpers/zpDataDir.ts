@@ -761,6 +761,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["daily-rituals", "her opt-in daily rituals, celebrated milestones, and local-only shared scrapbook"],
   ["open-loops", "her local-only soft owner open loops"],
   ["cloud-profile-card", "her opt-in default-off manual static Cloud Profile Card"],
+  ["lessons", "her practice lessons, which only her own functions write"],
   [
     "community-publisher-keys",
     "her PC-only sealed WASM-only community publisher keyring and dev-unsigned WASM pins",
