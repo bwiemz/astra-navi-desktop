@@ -36,6 +36,8 @@ export interface ProviderCompletionRequest {
   dataClassification: DataClassification;
   maxTokens?: number;
   temperature?: number;
+  /** Sampling seed, where the provider takes one (her code-fix tries, R61); others ignore it. */
+  seed?: number;
   signal?: AbortSignal;
   onTextChunk?: (delta: string) => void;
 }

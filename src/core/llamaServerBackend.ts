@@ -5023,6 +5023,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       messages,
       temperature: req.temperature ?? 0.3,
       max_tokens: req.maxTokens ?? 1024,
+      ...(req.seed === undefined ? {} : { seed: req.seed }),
       stream: false,
       ...(tools.length > 0 ? { tools } : {}),
       ...(req.responseSchema

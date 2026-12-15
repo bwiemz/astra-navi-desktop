@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AttentionArbiter, type AttentionSignals } from "../../src/core/attention.ts";
 import { ConfigStore } from "../../src/core/config.ts";
 import { EncryptedStore } from "../../src/core/encryptedStore.ts";
 import { EpisodicGraph } from "../../src/core/episodic.ts";
@@ -18,12 +19,15 @@ import {
   type McpServerRuntimeStatus,
   type McpToolDescriptor,
 } from "../../src/core/mcpClient.ts";
+import type { MissionSafetyState } from "../../src/core/missions.ts";
 import { FakeRepairClock } from "../../src/core/selfRepair/clock.ts";
 import type { ServerFingerprint } from "../../src/core/selfRepair/serverFingerprint.ts";
 import type { ErrorClass } from "../../src/core/selfRepair/signature.ts";
 import type { RepairHintSink } from "../../src/core/selfRepair/supervisor.ts";
 import { HerStore } from "../../src/core/store.ts";
+import type { DaemonRpcContext } from "../../src/daemon/ipcServer.ts";
 import type { DaemonSubsystemContext, SubsystemLifecycleHooks } from "../../src/daemon/runtime.ts";
+import type { CodeFixSeams } from "../../src/daemon/selfRepairCodeFix.ts";
 import {
   registerSelfRepairSubsystem,
   type EngineForRepair,
@@ -128,6 +132,10 @@ export type Rig = {
   hub: FakeHub;
   voiceAudio: FakeVoiceAudio;
   initiative: Initiative;
+  /** With `attention`: the real arbiter on her Initiative, as continuity-ux attaches it. */
+  attention: AttentionArbiter | null;
+  /** With `attention`: the arbiter sees the signals now (`state.away` reads as a locked screen). */
+  observeAttention(): void;
   episodic: EpisodicGraph;
   /** What Initiative handed on to be told, with its options. */
   delivered: Delivery[];
@@ -143,6 +151,8 @@ export type Rig = {
   phone: PhoneAlert[];
   /** Raise calls made on the Initiative. */
   raised: ShipEvent[];
+  /** The same calls, each with whether Initiative took it (false: quieted, or a repeat). */
+  raises: { event: ShipEvent; accepted: boolean }[];
   /** What the host handed her brain, in order: the sink at start, null at stop. */
   brainSinks: (RepairHintSink | null)[];
   state: {
@@ -175,12 +185,21 @@ export type Rig = {
      * own waits for her built-in model to unload (which waits for a load under way to end).
      */
     switchWait: ((held: boolean) => Promise<void>) | null;
+    /** With `codeFix`: what her missions read as the PC's safety (null: no missions). */
+    safety: MissionSafetyState | null;
+    /** With `codeFix`: memory dreaming, as the daemon reports it. */
+    dreaming: { enabled: boolean; running: boolean; lastCheckedAt: string | null };
   };
   hooks: SubsystemLifecycleHooks;
   handle: SelfRepairHandle;
   start(): Promise<void>;
   stop(): Promise<void>;
-  rpc(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** Calls an RPC as a local client would, or as `ctx` says (a phone's principal, say). */
+  rpc(
+    method: string,
+    params?: Record<string, unknown>,
+    ctx?: Partial<DaemonRpcContext>,
+  ): Promise<unknown>;
   events(): RepairChangedEvent[];
 };
 
@@ -201,6 +220,21 @@ export type RigOptions = {
   engineHold?: boolean;
   /** A rig stopped before: this one starts on its data (its folder and key), as a restart does. */
   restartOf?: Rig;
+  /**
+   * The alerts he was told before this start (`alertsRaised`), as the daemon hands Initiative
+   * (`raisedBefore`). Left out, a restart keeps the stopped rig's, and a new rig has none.
+   */
+  alertsRaised?: Record<string, number>;
+  /**
+   * Part 3: the daemon has her scratch folder (under `dir`), her missions' safety state and
+   * dreaming's status, as AstraDaemon does, so her code fixes may be built, with these seams.
+   */
+  codeFix?: CodeFixSeams;
+  /**
+   * A real `AttentionArbiter` on her Initiative, as the daemon's continuity-ux attaches one: with
+   * `state.away`, a digestible alert waits in its digest until `observeAttention` sees him back.
+   */
+  attention?: boolean;
 };
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -249,6 +283,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const broadcasts: Rig["broadcasts"] = [];
   const phone: PhoneAlert[] = [];
   const raised: ShipEvent[] = [];
+  const raises: Rig["raises"] = [];
   const brainSinks: (RepairHintSink | null)[] = [];
   const state: Rig["state"] = {
     game: null,
@@ -269,7 +304,23 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     holdFails: null,
     readServerPrint: null,
     switchWait: null,
+    safety: null,
+    dreaming: { enabled: false, running: false, lastCheckedAt: null },
   };
+  const codeFixSupport: Pick<
+    SelfRepairDaemon,
+    "getScratchDir" | "getMissions" | "getDreamingStatus"
+  > =
+    options.codeFix === undefined
+      ? {}
+      : {
+          getScratchDir: () => join(dir, "scratch"),
+          getMissions: () => {
+            const { safety } = state;
+            return safety === null ? null : { getEffectiveSafetyState: () => ({ ...safety }) };
+          },
+          getDreamingStatus: () => ({ ...state.dreaming }),
+        };
   let managedWhileHeld: ManagedServerForRepair | null = null;
   const holdSupport: Pick<SelfRepairDaemon, "setBuiltInEngineHold" | "managedServerBinary"> =
     options.engineHold === true
@@ -298,6 +349,17 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
           managedServerBinary: () => state.serverBinary,
         }
       : {};
+  const attention =
+    options.attention === true ? new AttentionArbiter({ focusFlushDelayMs: 0 }) : null;
+  const signals = (): AttentionSignals => ({
+    gameActive: state.game !== null,
+    voiceActive: false,
+    screenLocked: state.away,
+    idleSeconds: 0,
+    phoneOnLan: false,
+  });
+  const alertsRaised = options.alertsRaised ?? options.restartOf?.config.value.alertsRaised;
+  if (alertsRaised !== undefined) await config.update({ alertsRaised });
   const initiative = new Initiative({
     deliver: (text, opts) => {
       const delivery: Delivery = {
@@ -313,11 +375,21 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     doNotDisturb: () => state.dnd,
     inGame: () => state.game,
     episodic,
+    ...(attention === null ? {} : { attentionArbiter: attention, attentionSignals: signals }),
+    // As the daemon does: what he was told before, and each alert written down once told.
+    raisedBefore: config.value.alertsRaised,
+    onRaised: (key, at) => {
+      void config
+        .update({ alertsRaised: { ...config.value.alertsRaised, [key]: at } })
+        .catch(() => undefined);
+    },
   });
   const realRaise = initiative.raise.bind(initiative);
   initiative.raise = (event: ShipEvent): boolean => {
     raised.push(event);
-    return realRaise(event);
+    const accepted = realRaise(event);
+    raises.push({ event, accepted });
+    return accepted;
   };
   const station = {
     get running(): boolean {
@@ -338,6 +410,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     getEngine: () => state.engine,
     getManagedLlamaServer: () => state.managed,
     ...holdSupport,
+    ...codeFixSupport,
     getBrain: () => ({
       isTurnActive: () => state.turnActive,
       isHeldForWords: () => state.heldForWords,
@@ -376,6 +449,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     onChanged: (event) => changes.push(event),
     clock,
     readServerFingerprint: () => state.readServerPrint?.() ?? Promise.resolve(state.serverPrint),
+    ...(options.codeFix === undefined ? {} : { codeFix: options.codeFix }),
   });
   if (hooks === null) throw new Error("the self-repair subsystem did not register");
   const registered: SubsystemLifecycleHooks = hooks;
@@ -390,6 +464,10 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     hub,
     voiceAudio,
     initiative,
+    attention,
+    observeAttention: () => {
+      attention?.observeSignals(signals());
+    },
     episodic,
     delivered,
     nextDelivery: () =>
@@ -402,6 +480,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     broadcasts,
     phone,
     raised,
+    raises,
     brainSinks,
     state,
     hooks: registered,
@@ -415,10 +494,10 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
       started = false;
       await registered.stop?.(ctx);
     },
-    async rpc(method, params = {}) {
+    async rpc(method, params = {}, ctx = {}) {
       const fn = registered.rpcHandlers?.[method];
       if (fn === undefined) throw new Error(`no RPC ${method}`);
-      return fn(params, {} as Parameters<typeof fn>[1]);
+      return fn(params, ctx as Parameters<typeof fn>[1]);
     },
     events: () =>
       broadcasts

@@ -10,10 +10,11 @@
  * clock: the host runs on a fake clock, and the page settles when every call is answered.
  */
 import { Window } from "happy-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { ResolvedModel } from "../src/core/models.ts";
 import { FakeRepairClock } from "../src/core/selfRepair/clock.ts";
 import { REPAIR_CALL_DEADLINE_MS } from "../src/core/selfRepair/deadline.ts";
+import { detachedNote, detachedUndoneNote } from "../src/core/selfRepair/codeFix/report.ts";
 import type { RepairAttempt, RepairJob } from "../src/core/selfRepair/journal.ts";
 import { plainReport, plainSummary, summaryRow } from "../src/core/selfRepair/report.ts";
 import {
@@ -23,6 +24,8 @@ import {
 } from "../src/core/selfRepair/supervisor.ts";
 import type { EngineForRepair } from "../src/daemon/selfRepairSubsystem.ts";
 import {
+  codeFixCardView,
+  readCodeFixList,
   readRepairList,
   attachedRepairNotice,
   readRepairLog,
@@ -32,7 +35,7 @@ import {
   repairNotice,
 } from "../src/main/missionControlIpc.ts";
 import type { WorkbenchController } from "../src/main/workbenchIpc.ts";
-import type { RepairLogView } from "../src/shared/repairEvents.ts";
+import type { CodeFixList, CodeFixView, RepairLogView } from "../src/shared/repairEvents.ts";
 import { openWorkbenchPage, type WorkbenchPage } from "./helpers/rendererHarness.ts";
 import {
   cleanUpRigs,
@@ -59,7 +62,27 @@ type DomNode = {
   open?: boolean;
 };
 type Container = DomNode & { replaceChildren(...nodes: unknown[]): void };
-type RenderRepairLog = (container: unknown, view: RepairLogView | undefined) => void;
+type ClickListener = (event: object) => void;
+type ButtonNode = DomNode & {
+  disabled: boolean;
+  click(): void;
+  addEventListener(type: "click", listener: ClickListener, options: { capture: true }): void;
+  removeEventListener(type: "click", listener: ClickListener, options: { capture: true }): void;
+};
+/** The card's code-fix buttons, as the Workbench page wires them (`RepairLogActions`). */
+type CodeFixActions = {
+  onCodeFixApply(jobId: string, digest: string): void;
+  onCodeFixUndo(jobId: string): void;
+  onCodeFixDiscard(jobId: string): void;
+  onCodeFixStop(jobId: string): void;
+  onCodeFixTryAgain(jobId: string): void;
+  onCodeFixRestart(): void;
+};
+type RenderRepairLog = (
+  container: unknown,
+  view: RepairLogView | undefined,
+  actions?: Partial<CodeFixActions>,
+) => void;
 type HerItem = (words: unknown, caution: string | null, meta: unknown) => DomNode;
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -102,11 +125,12 @@ const ENTRY_PATH = "../src/renderer/src/logEntry.ts";
 async function renderRepairLog(
   container: Container,
   view: RepairLogView | undefined,
+  actions?: Partial<CodeFixActions>,
 ): Promise<void> {
   const { renderRepairLog: render } = (await import(CARD_PATH)) as {
     renderRepairLog: RenderRepairLog;
   };
-  render(container, view);
+  render(container, view, actions);
 }
 
 async function herItemOf(): Promise<HerItem> {
@@ -478,6 +502,586 @@ describe("the Repair log card", () => {
     expect(container.querySelectorAll("article.card")).toHaveLength(1);
     await renderRepairLog(container, undefined);
     expect(container.children).toHaveLength(0);
+  });
+});
+
+// ---------- part 3: her code fixes on the card ----------
+
+const DIGEST = "3f9a0c1e7b2d4a6f8e0c2b4d6f8a0c1e3f5a7b9c1d3e5f7a9b0c2d4e6f8a0b1c";
+const FIX_DIFF = [
+  "--- a/src/core/tools/webSearch.ts",
+  "+++ b/src/core/tools/webSearch.ts",
+  "@@ -40,3 +40,3 @@",
+  "-  return answer.items.map(toResult);",
+  "+  return (answer.items ?? []).map(toResult);",
+  "",
+].join("\n");
+const FIX_TEST =
+  'import { it } from "vitest";\nit("searches an answer with no items", () => {});\n';
+const FIX_NOTE = [
+  "Error: TypeError",
+  "Frame: src/core/tools/webSearch.ts:42",
+  "Try 2 of 10",
+  "Checks passed: typecheck, lint, test",
+  "",
+  "The answer had no items, so map ran on undefined. The change maps an empty list instead.",
+].join("\n");
+const BRANCH = "astra/fix-fix1abcd";
+const TAKES_EFFECT = "Takes effect at her next start.";
+const IN_USE = "In use since her last start.";
+
+type ReadyFix = NonNullable<CodeFixView["ready"]>;
+
+function readyPart(over: Partial<ReadyFix> = {}): ReadyFix {
+  return {
+    diff: FIX_DIFF,
+    test: FIX_TEST,
+    note: FIX_NOTE,
+    checks: ["typecheck", "lint", "test"],
+    brain: "Qwen3 8B",
+    swallowsError: false,
+    digest: DIGEST,
+    ...over,
+  };
+}
+
+/** One of her code-fix jobs as `repair.codeFix.list` sends it: ready, after two tries. */
+function fix(over: Partial<CodeFixView> = {}): CodeFixView {
+  return {
+    id: "fix1abcd",
+    state: "ready",
+    summary: "Code fix for web search: ready after 2 tries, waiting for your OK",
+    tool: "web_search",
+    frame: "src/core/tools/webSearch.ts:42",
+    errorName: "TypeError",
+    tries: [
+      { n: 1, result: "failed", stage: "verify", summary: "Her new test still failed." },
+      { n: 2, result: "passed", stage: null, summary: null },
+    ],
+    counted: 2,
+    maxAttempts: 10,
+    ready: readyPart(),
+    ...over,
+  };
+}
+
+/** The card as main builds it with these code fixes and no part 2 jobs. */
+function fixesView(
+  jobs: CodeFixView[],
+  over: Partial<CodeFixList> = {},
+  canRestart = true,
+): RepairLogView {
+  return {
+    ...view([]),
+    codeFixes: codeFixCardView({ enabled: true, eligible: true, jobs, ...over }, canRestart),
+  };
+}
+
+function spyActions(): Record<keyof CodeFixActions, Mock> {
+  return {
+    onCodeFixApply: vi.fn(),
+    onCodeFixUndo: vi.fn(),
+    onCodeFixDiscard: vi.fn(),
+    onCodeFixStop: vi.fn(),
+    onCodeFixTryAgain: vi.fn(),
+    onCodeFixRestart: vi.fn(),
+  };
+}
+
+const fixRow = (container: DomNode, id = "fix1abcd"): DomNode => {
+  const row = container.querySelector(`.step-item[data-fix-id='${id}']`);
+  if (row === null) throw new Error(`no row for ${id}`);
+  return row;
+};
+const buttonsOf = (node: DomNode): ButtonNode[] =>
+  [...node.querySelectorAll("button")] as ButtonNode[];
+const labelsOf = (node: DomNode): (string | null)[] => buttonsOf(node).map((b) => b.textContent);
+const button = (node: DomNode, label: string): ButtonNode => {
+  const found = buttonsOf(node).find((b) => b.textContent === label);
+  if (found === undefined) throw new Error(`no ${label} button`);
+  return found;
+};
+/**
+ * His own press. happy-dom has no `isTrusted`, so the click is marked trusted as it reaches the
+ * button, before the card's listener, the way Chromium marks a real press. Page code cannot do
+ * this in Chromium, where `isTrusted` is an unforgeable own property of every event (R65).
+ */
+const press = (b: ButtonNode): void => {
+  const mark: ClickListener = (event) => {
+    Object.defineProperty(event, "isTrusted", { value: true });
+  };
+  b.addEventListener("click", mark, { capture: true });
+  try {
+    b.click();
+  } finally {
+    b.removeEventListener("click", mark, { capture: true });
+  }
+};
+
+describe("her code fixes on the Repair log card (part 3)", () => {
+  it("ignores a click no hand made, on every card button; only his own press counts (close round 2, R65)", async () => {
+    const { document, container } = newPage();
+    const actions = spyActions();
+    const applied = fix({
+      id: "applied1",
+      state: "applied",
+      summary: "Code fix for web search: applied",
+      applied: { branch: BRANCH, detachedHead: false },
+    });
+    const working = fix({ id: "working1", state: "working", summary: "Code fix: working" });
+    const gaveUp = fix({ id: "gaveup1", state: "gave_up", summary: "Code fix: gave up" });
+    await renderRepairLog(container, fixesView([fix(), applied, working, gaveUp]), actions);
+    // The near-variant the re-check found: a line elsewhere on the page clicks the drawn Apply.
+    (container.querySelector("details[data-part='fix'] .btn-primary") as ButtonNode).click();
+    const row = fixRow(container);
+    button(row, "Apply").click();
+    const win = document.defaultView as unknown as {
+      MouseEvent: new (t: string, o: object) => object;
+    };
+    (button(row, "Apply") as unknown as { dispatchEvent(e: object): void }).dispatchEvent(
+      new win.MouseEvent("click", { bubbles: true }),
+    );
+    button(row, "Discard").click();
+    button(row, "Not now").click();
+    button(fixRow(container, "applied1"), "Undo").click();
+    button(fixRow(container, "applied1"), "Restart now").click();
+    button(fixRow(container, "working1"), "Stop").click();
+    button(fixRow(container, "gaveup1"), "Try again").click();
+    for (const [name, spy] of Object.entries(actions)) expect(spy, name).not.toHaveBeenCalled();
+    for (const b of buttonsOf(container)) expect(b.disabled, b.textContent ?? "").toBe(false);
+    expect(row.querySelector("details[data-part='fix']")?.open).toBe(true);
+
+    press(button(row, "Apply"));
+    expect(actions.onCodeFixApply).toHaveBeenCalledWith("fix1abcd", DIGEST);
+  });
+
+  it("a ready code fix shows the diff as text, the test, the note, the checks and Apply/Not now/Discard", async () => {
+    const { container } = newPage();
+    const actions = spyActions();
+    await renderRepairLog(container, fixesView([fix()]), actions);
+    const row = fixRow(container);
+    expect(row.querySelector(".list-row-top strong")?.textContent).toBe(
+      "Code fix for web search: ready after 2 tries, waiting for your OK",
+    );
+    expect(row.textContent).toContain(
+      "What broke: TypeError at src/core/tools/webSearch.ts:42 (in web search)",
+    );
+    // The exact diff he is asked about, in a <pre>, as text.
+    const diff = row.querySelector("pre[data-part='diff']");
+    expect(diff?.textContent).toBe(FIX_DIFF);
+    expect(diff?.children).toHaveLength(0);
+    expect(row.querySelector("pre[data-part='test']")?.textContent).toBe(FIX_TEST);
+    expect(row.querySelector("pre[data-part='note']")?.textContent).toBe(FIX_NOTE);
+    expect(row.textContent).toContain("Checks passed: typecheck, lint, test");
+    expect(row.textContent).toContain("Written by Qwen3 8B");
+    expect(row.querySelector(".badge.critical")).toBeNull();
+    // Each try's summary, in a details.
+    expect(row.querySelector("details[data-part='tries'] > summary")?.textContent).toBe(
+      "What she tried (2)",
+    );
+    expect(
+      [...row.querySelectorAll("details[data-part='tries'] > div")].map((d) => d.textContent),
+    ).toEqual(["Try 1: Her new test still failed.", "Try 2: it passed every check"]);
+    expect(labelsOf(row)).toEqual(["Apply", "Not now", "Discard"]);
+
+    // Apply sends back the digest of the fix this row shows; one press only.
+    press(button(row, "Apply"));
+    press(button(row, "Apply"));
+    expect(actions.onCodeFixApply).toHaveBeenCalledTimes(1);
+    expect(actions.onCodeFixApply).toHaveBeenCalledWith("fix1abcd", DIGEST);
+    for (const b of buttonsOf(row)) expect(b.disabled).toBe(true);
+
+    await renderRepairLog(container, fixesView([fix()]), actions);
+    press(button(fixRow(container), "Discard"));
+    expect(actions.onCodeFixDiscard).toHaveBeenCalledWith("fix1abcd");
+  });
+
+  it("swallowsError shows the red badge", async () => {
+    const { container } = newPage();
+    await renderRepairLog(
+      container,
+      fixesView([fix({ ready: readyPart({ swallowsError: true }) })]),
+      spyActions(),
+    );
+    const badge = fixRow(container).querySelector(".list-row-top .badge.critical");
+    expect(badge?.textContent).toBe("Swallows an error");
+  });
+
+  it("an applied fix on a detached HEAD shows the detached note, Undo and Restart now", async () => {
+    const applied = fix({
+      state: "applied",
+      summary: "Code fix for web search: applied",
+      applied: { branch: BRANCH, detachedHead: true },
+    });
+    let { container } = newPage();
+    const actions = spyActions();
+    await renderRepairLog(container, fixesView([applied]), actions);
+    let row = fixRow(container);
+    expect(row.textContent).toContain(TAKES_EFFECT);
+    expect(row.textContent).toContain(detachedNote(BRANCH));
+    // The diff waited for his OK; once applied it is not drawn again.
+    expect(row.querySelector("pre")).toBeNull();
+    expect(labelsOf(row)).toEqual(["Undo", "Restart now"]);
+    press(button(row, "Undo"));
+    expect(actions.onCodeFixUndo).toHaveBeenCalledWith("fix1abcd");
+    await renderRepairLog(container, fixesView([applied]), actions);
+    press(button(fixRow(container), "Restart now"));
+    expect(actions.onCodeFixRestart).toHaveBeenCalledTimes(1);
+
+    // On a branch, no note; attached to a separate daemon, no Restart now.
+    ({ container } = newPage());
+    await renderRepairLog(
+      container,
+      fixesView([{ ...applied, applied: { branch: BRANCH, detachedHead: false } }], {}, false),
+      actions,
+    );
+    row = fixRow(container);
+    expect(row.textContent).toContain(TAKES_EFFECT);
+    expect(row.textContent).not.toContain(detachedNote(BRANCH));
+    expect(labelsOf(row)).toEqual(["Undo"]);
+  });
+
+  it("an applied fix he undid offers no Undo again", async () => {
+    const { container } = newPage();
+    await renderRepairLog(
+      container,
+      fixesView([
+        fix({
+          state: "applied",
+          summary: "Code fix for web search: applied, then undone",
+          applied: { branch: BRANCH, detachedHead: false },
+          undone: { commit: "0badc0de" },
+        }),
+      ]),
+      spyActions(),
+    );
+    const row = fixRow(container);
+    expect(row.textContent).toContain("Undone. That takes effect at her next start.");
+    expect(labelsOf(row)).toEqual(["Restart now"]);
+  });
+
+  it("an undo she has started without says so and offers no Restart now (T12-288)", async () => {
+    const undone = (inEffect: boolean | undefined): CodeFixView =>
+      fix({
+        state: "applied",
+        summary: "Code fix for web search: applied, then undone",
+        applied: { branch: BRANCH, detachedHead: false, inEffect: true },
+        undone: { commit: "0badc0de", ...(inEffect === undefined ? {} : { inEffect }) },
+      });
+    const shown = async (job: CodeFixView): Promise<DomNode> => {
+      const { container } = newPage();
+      await renderRepairLog(container, fixesView([job]), spyActions());
+      return fixRow(container);
+    };
+    let row = await shown(undone(true));
+    expect(row.textContent).toContain("Undone. Out of use since her last start.");
+    expect(row.textContent).not.toContain("That takes effect at her next start.");
+    expect(labelsOf(row)).toEqual([]);
+    for (const notYet of [false, undefined]) {
+      row = await shown(undone(notYet));
+      expect(row.textContent).toContain("Undone. That takes effect at her next start.");
+      expect(labelsOf(row)).toEqual(["Restart now"]);
+    }
+  });
+
+  it("an undone fix on a detached HEAD says the undo is on no branch either (T12-297)", async () => {
+    const { container } = newPage();
+    await renderRepairLog(
+      container,
+      fixesView([
+        fix({
+          state: "applied",
+          summary: "Code fix for web search: applied, then undone",
+          applied: { branch: BRANCH, detachedHead: true },
+          undone: { commit: "0badc0de" },
+        }),
+      ]),
+      spyActions(),
+    );
+    const row = fixRow(container);
+    expect(row.textContent).toContain(detachedNote(BRANCH));
+    expect(row.textContent).toContain(detachedUndoneNote());
+    expect(detachedUndoneNote()).toBe(
+      "Your folder isn't on a branch, so the commit that undoes it is on no branch either.",
+    );
+  });
+
+  it("shows every hidden character in the diff, the test and the note, so he sees what is there (T12-299)", async () => {
+    const { container } = newPage();
+    const tricky = "if (isAdmin) {\u202E } \u2066// check\u2069\u200B\r\n\tok();\u2028\u0007";
+    await renderRepairLog(
+      container,
+      fixesView([fix({ ready: readyPart({ diff: tricky, test: `a\u200Db`, note: `x\uFEFFy` }) })]),
+      spyActions(),
+    );
+    const row = fixRow(container);
+    expect(row.querySelector("pre[data-part='diff']")?.textContent).toBe(
+      "if (isAdmin) {⟨U+202E⟩ } ⟨U+2066⟩// check⟨U+2069⟩⟨U+200B⟩⟨U+000D⟩\n\tok();⟨U+2028⟩⟨U+0007⟩",
+    );
+    expect(row.querySelector("pre[data-part='test']")?.textContent).toBe("a⟨U+200D⟩b");
+    expect(row.querySelector("pre[data-part='note']")?.textContent).toBe("x⟨U+FEFF⟩y");
+  });
+
+  it("an applied fix she already runs says it is in use, keeps Undo and offers no Restart now (R54)", async () => {
+    const applied = (inEffect: boolean | undefined): CodeFixView =>
+      fix({
+        state: "applied",
+        summary: "Code fix for web search: applied",
+        applied: {
+          branch: BRANCH,
+          detachedHead: false,
+          ...(inEffect === undefined ? {} : { inEffect }),
+        },
+      });
+    const shown = async (job: CodeFixView): Promise<DomNode> => {
+      const { container } = newPage();
+      await renderRepairLog(container, fixesView([job]), spyActions());
+      return fixRow(container);
+    };
+
+    let row = await shown(applied(true));
+    expect(row.textContent).toContain(IN_USE);
+    expect(row.textContent).not.toContain(TAKES_EFFECT);
+    expect(labelsOf(row)).toEqual(["Undo"]);
+
+    // Not yet in the code she runs, or a daemon that cannot tell: her next start brings it.
+    for (const notYet of [false, undefined]) {
+      row = await shown(applied(notYet));
+      expect(row.textContent).toContain(TAKES_EFFECT);
+      expect(row.textContent).not.toContain(IN_USE);
+      expect(labelsOf(row)).toEqual(["Undo", "Restart now"]);
+    }
+  });
+
+  it("queued and working show the try line and Stop; declined and gave_up show Try again", async () => {
+    const { container } = newPage();
+    const actions = spyActions();
+    const working = fix({
+      id: "working1",
+      state: "working",
+      summary: "Code fix for web search: working on try 2",
+      tries: [
+        { n: 1, result: "failed", stage: "brain", summary: "Her brain's answer was not a patch." },
+        { n: 2, result: null, stage: null, summary: null },
+      ],
+      counted: 1,
+    });
+    const queued = fix({
+      id: "queued1",
+      state: "queued",
+      summary: "Code fix for web search: queued at 14:02",
+      tries: [],
+      counted: 0,
+    });
+    // After his Try again: three tries on record, none of them counted any more.
+    const again = fix({
+      id: "again1",
+      state: "queued",
+      summary: "Code fix for web search: queued at 15:30",
+      tries: [1, 2, 3].map((n) => ({
+        n,
+        result: "failed" as const,
+        stage: "verify" as const,
+        summary: "Her new test still failed.",
+      })),
+      counted: 0,
+    });
+    const declined = fix({
+      id: "declined1",
+      state: "declined",
+      summary: "Code fix for web search: discarded at 14:30",
+    });
+    const gaveUp = fix({
+      id: "gaveup1",
+      state: "gave_up",
+      summary: "Code fix for web search: gave up at 15:10 after 10 tries",
+    });
+    const stopped = fix({
+      id: "stopped1",
+      state: "cancelled",
+      summary: "Code fix for web search: stopped at 15:20 after 1 try",
+    });
+    await renderRepairLog(
+      container,
+      fixesView([working, queued, again, declined, gaveUp, stopped], {
+        waiting: "She waits until you're away.",
+      }),
+      actions,
+    );
+    // The try line (R53), from the counted tries and the limit.
+    const tryLines: [string, string][] = [
+      ["working1", "Trying to fix it: try 2 of 10."],
+      ["queued1", "Waiting: 0 of 10 tries used so far."],
+      ["again1", "Waiting: 0 of 10 tries used so far."],
+    ];
+    for (const [id, line] of tryLines) {
+      const row = fixRow(container, id);
+      expect(row.textContent).toContain(line);
+      expect(labelsOf(row)).toEqual(["Stop"]);
+      // Only what waited for his OK carries the diff.
+      expect(row.querySelector("pre")).toBeNull();
+    }
+    // Open while she is working on it, so what she is doing is on show.
+    expect(fixRow(container, "working1").querySelector("details[data-part='tries']")?.open).toBe(
+      true,
+    );
+    expect(
+      [...fixRow(container, "working1").querySelectorAll("details[data-part='tries'] > div")].map(
+        (d) => d.textContent,
+      ),
+    ).toEqual(["Try 1: Her brain's answer was not a patch.", "Try 2: still going"]);
+    expect(fixRow(container, "queued1").querySelector("details[data-part='tries']")).toBeNull();
+    for (const id of ["declined1", "gaveup1"]) {
+      expect(labelsOf(fixRow(container, id))).toEqual(["Try again"]);
+    }
+    expect(labelsOf(fixRow(container, "stopped1"))).toEqual([]);
+    expect(container.textContent).toContain("She waits until you're away.");
+
+    press(button(fixRow(container, "working1"), "Stop"));
+    press(button(fixRow(container, "gaveup1"), "Try again"));
+    expect(actions.onCodeFixStop).toHaveBeenCalledWith("working1");
+    expect(actions.onCodeFixTryAgain).toHaveBeenCalledWith("gaveup1");
+  });
+
+  it.each([
+    ["off", { enabled: false, eligible: false, reason: "Self-repair is turned off in settings." }],
+    [
+      "not eligible here",
+      { enabled: true, eligible: false, reason: "Code fixes only run on Linux for now." },
+    ],
+  ])(
+    "when her code fixes are %s (D12), the list's reason and no code-fix buttons",
+    async (_name, state) => {
+      const { container } = newPage();
+      const applied = fix({
+        id: "applied1",
+        state: "applied",
+        summary: "Code fix for web search: applied",
+        applied: { branch: BRANCH, detachedHead: true },
+      });
+      await renderRepairLog(container, fixesView([fix(), applied], state), spyActions());
+      expect(container.querySelector("[data-section='code-fixes'] p.muted")?.textContent).toBe(
+        state.reason,
+      );
+      expect(fixRow(container).textContent).toContain(FIX_DIFF.split("\n")[0] ?? "");
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+    },
+  );
+
+  it("everything from her code-fix log is text: markup in it makes no element", async () => {
+    const { container } = newPage();
+    const hostile = fix({
+      tool: HOSTILE,
+      frame: `<b>src/x.ts:1</b>`,
+      errorName: "<i>TypeError</i>",
+      detail: HOSTILE,
+      tries: [{ n: 1, result: "failed", stage: "verify", summary: HOSTILE }],
+      ready: readyPart({
+        diff: `${FIX_DIFF}+  // ${HOSTILE}\n`,
+        test: `// ${HOSTILE}\n`,
+        note: `${HOSTILE}\n\n<script>alert(1)</script>`,
+        checks: [HOSTILE],
+        brain: "<u>brain</u>",
+      }),
+    });
+    await renderRepairLog(container, fixesView([hostile]), spyActions());
+    const row = fixRow(container);
+    expect(row.querySelector("pre[data-part='diff']")?.textContent).toContain(HOSTILE);
+    expect(row.textContent).toContain(`Last error: ${HOSTILE}`);
+    for (const tag of ["img", "b", "i", "u", "script"]) {
+      expect(container.querySelector(tag)).toBeNull();
+    }
+  });
+
+  it("Not now folds the row for this session, sends nothing, and keeps it folded when drawn again", async () => {
+    const { container } = newPage();
+    const actions = spyActions();
+    const later = fix({ id: "notnow01" });
+    await renderRepairLog(container, fixesView([later]), actions);
+    const body = (): DomNode | null =>
+      fixRow(container, "notnow01").querySelector("details[data-part='fix']");
+    expect(body()?.open).toBe(true);
+    press(button(fixRow(container, "notnow01"), "Not now"));
+    expect(body()?.open).toBe(false);
+    // Folded, not gone: the summary row stays, and his OK is still one click away.
+    expect(fixRow(container, "notnow01").querySelector(".list-row-top strong")?.textContent).toBe(
+      later.summary,
+    );
+    for (const spy of Object.values(actions)) expect(spy).not.toHaveBeenCalled();
+    // Unfolded by hand, Apply and Discard still work.
+    for (const b of buttonsOf(fixRow(container, "notnow01"))) expect(b.disabled).toBe(false);
+    await renderRepairLog(container, fixesView([later]), actions);
+    expect(body()?.open).toBe(false);
+  });
+
+  it("says nothing has needed repairing only when there is no code fix either", async () => {
+    const { container } = newPage();
+    await renderRepairLog(container, fixesView([fix()]), spyActions());
+    expect(container.textContent).not.toContain(EMPTY);
+  });
+});
+
+describe("the view main builds from repair.codeFix.list", () => {
+  it("reads only the daemon's answer, leaving out a job it cannot read", () => {
+    expect(readCodeFixList(null)).toBeNull();
+    expect(readCodeFixList({ enabled: true, jobs: [] })).toBeNull();
+    const list = readCodeFixList({
+      enabled: true,
+      eligible: true,
+      jobs: [fix(), { id: "odd", state: "melted" }, { ...fix({ id: "extra" }), stray: "<b>x</b>" }],
+    });
+    expect(list?.jobs.map((j) => j.id)).toEqual(["fix1abcd", "extra"]);
+    expect(list?.jobs[1]).not.toHaveProperty("stray");
+    // Whether an applied fix is in the code she runs comes through as her daemon judged it.
+    const applied = fix({
+      state: "applied",
+      applied: { branch: BRANCH, detachedHead: false, inEffect: true },
+    });
+    const read = readCodeFixList({ enabled: true, eligible: true, jobs: [applied] });
+    expect(read?.jobs[0]?.applied?.inEffect).toBe(true);
+  });
+
+  it("carries the fix only while it waits for his OK, words the detached note in main, and says if Restart now may show", () => {
+    const card = codeFixCardView(
+      {
+        enabled: true,
+        eligible: true,
+        jobs: [
+          fix(),
+          fix({
+            id: "applied1",
+            state: "applied",
+            applied: { branch: BRANCH, detachedHead: true },
+          }),
+          fix({ id: "declined1", state: "declined" }),
+        ],
+      },
+      false,
+    );
+    expect(card.canRestart).toBe(false);
+    expect(card).not.toHaveProperty("off");
+    const [ready, applied, declined] = card.jobs;
+    expect(ready?.ready?.digest).toBe(DIGEST);
+    expect(applied).not.toHaveProperty("ready");
+    expect(applied?.detachedNote).toBe(detachedNote(BRANCH));
+    expect(applied).not.toHaveProperty("detachedUndoneNote");
+    expect(ready?.counted).toBe(2);
+    // Her tool in the summary's plain words, worded here (T12-298).
+    expect(ready?.toolWords).toBe("web search");
+    expect(
+      codeFixCardView({ enabled: true, eligible: true, jobs: [fix({ tool: "<b>x</b>" })] }, false)
+        .jobs[0]?.toolWords,
+    ).toBe("one of my tools");
+    expect(declined).not.toHaveProperty("ready");
+    expect(declined).not.toHaveProperty("detachedNote");
+  });
+
+  it("is off with the list's reason whenever her code fixes do not run", () => {
+    const off = codeFixCardView(
+      { enabled: true, eligible: false, reason: "Code fixes need her scratch folder.", jobs: [] },
+      true,
+    );
+    expect(off.off).toBe("Code fixes need her scratch folder.");
   });
 });
 

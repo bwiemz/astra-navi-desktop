@@ -17,12 +17,13 @@ export default defineConfig({
     build: {
       outDir: "out",
       emptyOutDir: false,
+      sourcemap: "hidden",
       rollupOptions: {
         input: {
           "main/index": resolve(import.meta.dirname, "src/main/index.ts"),
           "cli/index": resolve(import.meta.dirname, "src/cli/index.ts"),
         },
-        external: ["sharp", "onnxruntime-node"],
+        external: ["sharp", "onnxruntime-node", "typescript"],
       },
     },
   },

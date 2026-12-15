@@ -156,9 +156,18 @@ describe("codeFixAside", () => {
     );
   });
 
+  it("says she'll try to fix it while he's away, asking first, when her code fixes will take it", () => {
+    const j = job({ target: "tool:web_search", outcome: "needs_code_fix", attempts: [] });
+    expect(codeFixAside(j, jobPhrase(j), true)).toBe(
+      "[repairs] Web search hit a bug in my own code. I'll try to fix it while you're away, and I'll ask you before I change anything. The details are in the repair log.",
+    );
+    expect(codeFixAside(j, jobPhrase(j), false)).toBe(codeFixAside(j, jobPhrase(j)));
+  });
+
   it("is empty for every other outcome", () => {
     for (const outcome of ["fixed", "worked_around", "gave_up", "cancelled", null] as const) {
       expect(codeFixAside(job({ outcome }), "my voice")).toBe("");
+      expect(codeFixAside(job({ outcome }), "my voice", true)).toBe("");
     }
   });
 });

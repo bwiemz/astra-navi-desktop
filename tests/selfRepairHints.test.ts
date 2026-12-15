@@ -344,6 +344,15 @@ describe("hints from her tools", () => {
           errorClass: "programming",
           topFrame: expect.stringMatching(/^src\/core\/agentTools\.ts:\d+$/) as string,
           message: "Cannot read properties of null (reading 'map')",
+          errorName: "TypeError",
+          frames: {
+            top: {
+              path: expect.stringMatching(/agentTools\.ts$/) as string,
+              line: expect.any(Number) as number,
+              column: expect.any(Number) as number,
+            },
+            callers: expect.any(Array) as unknown[],
+          },
         },
       },
       { kind: "tool-failed", tool: TOOLS.webSearch },

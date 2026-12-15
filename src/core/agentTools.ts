@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "./toolFunction.ts";
 import type { ToolPresence } from "./workPresenceHost.ts";
@@ -36,6 +35,7 @@ import {
 import { renameReplacing } from "./durableFile.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
+import { OWN_CODE_ROOT } from "./ownCodeRoot.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
@@ -108,7 +108,7 @@ import {
   type SkillMdLoader,
 } from "./skillMdLoader.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { classifyError, ownCodeFrame } from "./selfRepair/signature.ts";
+import { classifyError, ownCodeFrameLabel, ownCodeFrames } from "./selfRepair/signature.ts";
 import type { RepairHint } from "./selfRepair/supervisor.ts";
 import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
@@ -717,12 +717,6 @@ async function quarantineGateResult(
   return rawResult;
 }
 
-/**
- * Where her own code runs from: `src` when run from source, the bundle's folder in the built app.
- * A fault whose top frame is under it is a fault in her code, except in a packaged build, where
- * the dependencies bundled with her share that folder and no fault counts (`ownCodeFrame`).
- */
-const OWN_CODE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** How much of a fault's own message is kept, for his repair log only. */
 const OWN_CODE_MESSAGE_CHARS = 300;
 
@@ -734,15 +728,17 @@ const OWN_CODE_MESSAGE_CHARS = 300;
 function hintOwnCodeFault(host: ToolHost, toolName: string, error: unknown): void {
   if (!host.repairHint) return;
   try {
-    const topFrame = ownCodeFrame(error, OWN_CODE_ROOT);
-    if (topFrame === null) return;
+    const found = ownCodeFrames(error, OWN_CODE_ROOT);
+    if (found === null) return;
     const message = error instanceof Error ? withoutSecrets(error.message) : "";
     host.repairHint({
       kind: "own-code",
       tool: toolName,
       codeSuspect: {
         errorClass: classifyError(error),
-        topFrame,
+        topFrame: ownCodeFrameLabel(found.top, OWN_CODE_ROOT),
+        errorName: found.errorName,
+        frames: { top: found.top, callers: found.callers },
         ...(message ? { message: message.slice(0, OWN_CODE_MESSAGE_CHARS) } : {}),
       },
     });

@@ -6,6 +6,7 @@ import { runCli } from "../src/cli/index.ts";
 import { isOnAcPower } from "../src/core/dreamingProbe.ts";
 import { canRunHygieneWindow } from "../src/core/hygiene.ts";
 import { canRunMemoryDreaming } from "../src/core/memoryDreamer.ts";
+import { markCodeFixWorking } from "../src/core/selfRepair/codeFix/busy.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { sealedConfigOnDisk } from "./helpers/sealedConfig.ts";
 
@@ -300,6 +301,54 @@ describe("Idle Dreaming Wiring & Guards (F19a)", () => {
         }
       }
     } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("dreaming skips while a code fix is working", async () => {
+    const dir = await makeTempDir("astra-daemon-dream-codefix-");
+    const otherDir = await makeTempDir("astra-daemon-dream-codefix-other-");
+    const daemon = new AstraDaemon({
+      dataDirOverride: dir,
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      dreamingProbe: async () => ({
+        userAway: true,
+        gameActive: false,
+        onAcPower: true,
+        gpuTempC: 42,
+        vramYielded: false,
+        vramFreeBytes: 12_000_000_000,
+        vramTotalBytes: 16_000_000_000,
+        gpuBusyPercent: 5,
+        idleMinutes: 30,
+      }),
+      fetchImpl: async () => {
+        throw new Error("Dreaming must never make outbound cloud requests");
+      },
+    });
+    await daemon.start();
+    try {
+      await daemon.getRegisteredRpcHandler("dreaming.setEnabled")?.(
+        { enabled: true },
+        { emitEvent: () => undefined },
+      );
+      markCodeFixWorking(dir, true);
+      const skipped = await daemon.runDreamingNow();
+      expect(skipped.ran).toBe(false);
+      expect(skipped.localOnly).toBe(true);
+      expect(skipped.reason).toBe("Deferred: she is fixing her own code.");
+      expect(daemon.getDreamingStatus().running).toBe(false);
+
+      // Her fix is over, and another data folder's fix does not hold this one back.
+      markCodeFixWorking(dir, false);
+      markCodeFixWorking(otherDir, true);
+      const ran = await daemon.runDreamingNow();
+      expect(ran.reason).not.toBe("Deferred: she is fixing her own code.");
+      expect(ran.ran).toBe(true);
+    } finally {
+      markCodeFixWorking(dir, false);
+      markCodeFixWorking(otherDir, false);
       await daemon.stop();
     }
   });

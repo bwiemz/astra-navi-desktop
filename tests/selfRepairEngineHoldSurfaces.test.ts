@@ -187,10 +187,22 @@ describe("the Repair log card", () => {
       textContent: string;
       disabled: boolean;
       click(): void;
+      addEventListener(t: "click", l: (e: object) => void, o: { capture: true }): void;
+      removeEventListener(t: "click", l: (e: object) => void, o: { capture: true }): void;
     };
     expect(retry.textContent).toBe("Retry her server");
+    // A click no hand made is ignored (close round 2, R65).
+    retry.click();
+    expect(retried).not.toHaveBeenCalled();
+    expect(retry.disabled).toBe(false);
+    // His own press: happy-dom has no isTrusted, so it is marked as Chromium marks a real one.
+    const mark = (event: object): void => {
+      Object.defineProperty(event, "isTrusted", { value: true });
+    };
+    retry.addEventListener("click", mark, { capture: true });
     retry.click();
     retry.click();
+    retry.removeEventListener("click", mark, { capture: true });
     expect(retried).toHaveBeenCalledTimes(1);
     expect(retry.disabled).toBe(true);
   });

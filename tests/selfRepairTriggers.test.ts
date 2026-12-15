@@ -796,6 +796,53 @@ describe("own code", () => {
     message: "boom",
   } as const;
 
+  const frames = {
+    top: { path: "/o/out/main/index.js", line: 5, column: 7 },
+    callers: [{ path: "/o/out/main/index.js", line: 9, column: 1 }],
+  };
+  const suspectWithFrames = {
+    ...suspect,
+    errorName: "TypeError",
+    frames,
+  } as const;
+
+  it("an own-code fault records the translated top frame, errorName and callers in job-end", async () => {
+    const { sup, clock, journal } = setup({
+      translateFault: () => ({ topFrame: "src/core/a.ts:12", callers: ["src/core/b.ts:3"] }),
+    });
+    sup.hint({ kind: "own-code", tool: "web_search", codeSuspect: suspectWithFrames });
+    await settled(clock);
+    const end = journal.of("job-end")[0];
+    expect(end).toMatchObject({
+      codeSuspect: {
+        errorClass: "programming",
+        topFrame: "src/core/a.ts:12",
+        errorName: "TypeError",
+        callers: ["src/core/b.ts:3"],
+      },
+    });
+    expect(JSON.stringify(end)).not.toContain("/o/out");
+  });
+
+  it("a fault that does not translate still records part 2's raw frame", async () => {
+    for (const translateFault of [
+      () => null,
+      () => {
+        throw new Error("no map");
+      },
+    ]) {
+      const { sup, clock, journal } = setup({ translateFault });
+      sup.hint({ kind: "own-code", tool: "web_search", codeSuspect: suspectWithFrames });
+      await settled(clock);
+      const end = journal.of("job-end")[0] as { codeSuspect?: Record<string, unknown> } | undefined;
+      expect(end?.codeSuspect).toEqual({
+        errorClass: "programming",
+        topFrame: "at x (a.ts:1)",
+        errorName: "TypeError",
+      });
+    }
+  });
+
   it("writes one needs_code_fix job, with no attempts, once per tool per 24 h", async () => {
     const { sup, clock, journal, events, outcomes } = setup();
     sup.hint({ kind: "own-code", tool: "web_search", codeSuspect: suspect });
@@ -867,7 +914,9 @@ describe("hint type", () => {
       "kind" | "tool" | "target" | "codeSuspect" | "errorClass"
     >();
     type Suspect = NonNullable<RepairHint["codeSuspect"]>;
-    expectTypeOf<keyof Suspect>().toEqualTypeOf<"errorClass" | "topFrame" | "message">();
+    expectTypeOf<keyof Suspect>().toEqualTypeOf<
+      "errorClass" | "topFrame" | "message" | "errorName" | "callers" | "frames"
+    >();
   });
 });
 

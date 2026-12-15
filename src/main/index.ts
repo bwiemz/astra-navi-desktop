@@ -223,6 +223,7 @@ import {
   type WindowShowBehavior,
 } from "./win32MpoGuard.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
+import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
 import {
   attachNavigationGuards,
@@ -2740,6 +2741,17 @@ const workbench = createWorkbenchController({
       ? attachedClient.call("repair.retry", { target: "brain" })
       : (daemon?.invokeRpc("repair.retry", { target: "brain" }) ??
         Promise.reject(new Error("AstraDaemon is not running."))),
+  codeFixCall: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  // Attached, `daemon` is null: restarting the app would not restart the daemon that runs her.
+  daemonEmbedded: () => daemon !== null,
+  relaunchApp: () =>
+    relaunchCleanly(() => {
+      quitting = true;
+    }),
 });
 
 const { rebuildTrayMenu, createTray } = createTrayMenu({
@@ -3349,7 +3361,8 @@ async function main(): Promise<void> {
       ]).finally(() => app.exit(0));
       return;
     }
-    void shutDown().finally(() => app.quit());
+    // Bounded, so a shutdown that hangs still lets the quit (and Restart now's relaunch) go on.
+    void boundedShutdown(shutDown).finally(() => app.quit());
   });
 
   app.on("web-contents-created", (_event, contents) => {
