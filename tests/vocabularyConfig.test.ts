@@ -45,6 +45,20 @@ describe("voice.vocabulary in the config", () => {
     expect(voice.speed).toBe(1.3);
   });
 
+  it("drops an entry with an over-limit field and loads the rest", async () => {
+    const make = (term: string) => ({
+      id: term,
+      term,
+      heardAs: ["x"],
+      addedBy: "settings",
+      addedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const store = await storeWith({
+      voice: { vocabulary: [make("ok"), make("t".repeat(41)), make("fine")] },
+    });
+    expect(store.value.voice.vocabulary.map((e) => e.term)).toEqual(["ok", "fine"]);
+  });
+
   it("treats a non-list as empty", async () => {
     expect((await storeWith({ voice: { vocabulary: "no" } })).value.voice.vocabulary).toEqual([]);
   });

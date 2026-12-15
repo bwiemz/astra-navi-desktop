@@ -1,10 +1,6 @@
 import { classifyControlCommand } from "./controlSeparation.ts";
 import { parseFastVoiceCommand } from "./fastVoiceCommands.ts";
-import {
-  MAX_VOCABULARY_ENTRIES,
-  VocabularyEntrySchema,
-  type VocabularyEntry,
-} from "./vocabulary.ts";
+import { MAX_VOCABULARY_ENTRIES, type VocabularyEntry } from "./vocabulary.ts";
 import { isSpeechPhrase } from "../shared/interruptionPhrases.ts";
 
 /** What he typed on the page, before it is saved. */
@@ -60,27 +56,31 @@ export function vocabularyRefusal(
   const trimmed = {
     term: candidate.term.trim(),
     heardAs: candidate.heardAs.map((f) => f.trim()),
-    ...(candidate.sayAs !== undefined ? { sayAs: candidate.sayAs.trim() } : {}),
+    // A say-as that is only blanks is no say-as.
+    ...(candidate.sayAs !== undefined && candidate.sayAs.trim() !== ""
+      ? { sayAs: candidate.sayAs.trim() }
+      : {}),
   };
   if (trimmed.term === "") return "Write the word as it should be spelled.";
   if (trimmed.heardAs.length === 0 || trimmed.heardAs.some((f) => f === "")) {
     return "Write at least one way it sounds, and no empty ones.";
   }
-  const shape = VocabularyEntrySchema.safeParse({
-    id: "check",
-    ...trimmed,
-    addedBy: "settings",
-    addedAt: "check",
-  });
-  if (!shape.success) {
-    return "Keep the word to 40 letters, up to 5 ways it sounds of 40 letters each, and what she says to 60, with no line breaks.";
+  const everyField = [trimmed.term, ...trimmed.heardAs, trimmed.sayAs ?? ""];
+  if (everyField.some((f) => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(f))) {
+    return "Line breaks and hidden characters can't be used.";
   }
+  if ([...trimmed.term].length > 40) return "Keep the word under 40 letters.";
+  if (trimmed.heardAs.length > 5 || trimmed.heardAs.some((f) => [...f].length > 40)) {
+    return "Give up to 5 ways it's heard, each under 40 letters.";
+  }
+  if ((trimmed.sayAs ?? "").length > 60) return "Keep how it's said under 60 letters.";
 
   if (ADDRESS.test(trimmed.term) || ADDRESS.test(trimmed.sayAs ?? "")) {
     return "Web addresses can't be taught; use a plain word.";
   }
 
-  const lower = (s: string): string => s.toLowerCase();
+  // The matcher treats a run of blanks as one, so "en  es el" and "en es el" are one form.
+  const lower = (s: string): string => s.toLowerCase().replace(/\s+/g, " ");
   const term = lower(trimmed.term);
   const forms = trimmed.heardAs.map(lower);
   if (new Set(forms).size !== forms.length) return "Each way it sounds should be different.";
@@ -90,7 +90,7 @@ export function vocabularyRefusal(
     const otherForms = other.heardAs.map(lower);
     const taken = forms.find((f) => otherForms.includes(f));
     if (taken !== undefined) {
-      return `"${taken}" already stands for "${other.term}". Each way it sounds can have one word.`;
+      return "That sound already belongs to another word.";
     }
     if (otherForms.includes(term)) {
       return `"${trimmed.term}" is already a way "${other.term}" sounds. Words can't lead to each other.`;
