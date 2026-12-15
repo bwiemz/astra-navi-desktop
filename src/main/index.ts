@@ -674,6 +674,7 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
   dy: number;
   confidence: number;
   holdSec?: number;
+  bindingId?: string | null;
 } | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
@@ -703,12 +704,20 @@ function sanitizeMainSharedAttentionGaze(raw: unknown): {
     typeof rec["holdSec"] === "number" && Number.isFinite(rec["holdSec"])
       ? Math.max(0.35, Math.min(3.0, rec["holdSec"]))
       : undefined;
+  const rawBindingId = rec["bindingId"];
+  const bindingId =
+    typeof rawBindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(rawBindingId)
+      ? rawBindingId
+      : rawBindingId === null
+        ? null
+        : undefined;
   return {
     targetKind: kind,
     dx,
     dy,
     confidence,
     ...(holdSec !== undefined ? { holdSec } : {}),
+    ...(bindingId !== undefined ? { bindingId } : {}),
   };
 }
 
@@ -2647,15 +2656,25 @@ function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
   if (!stageBounds) return;
   const registry = daemon?.getSharedAttention()?.getUnifiedBindingRegistry() ?? null;
   const binding = payload.bindingId ? registry?.get(payload.bindingId) ?? null : registry?.getActive() ?? null;
+  const safePayloadBindingId =
+    typeof payload.bindingId === "string" && /^[a-zA-Z0-9._:-]{1,120}$/.test(payload.bindingId)
+      ? payload.bindingId
+      : null;
   const gazeSignal = computeUnifiedTargetGazeSignal({
     binding,
     targetRect: payload.targetRect,
     stageRect: stageBounds,
     handsOff: config.value.handsOff,
+    ...(binding === null && /\b(?:error|fail)/i.test(payload.label) ? { buildFailing: true } : {}),
   });
   sendToWindow(
     "stage:shared-attention-gaze",
-    gazeSignal.targetKind === "none" ? null : gazeSignal,
+    gazeSignal.targetKind === "none"
+      ? null
+      : {
+          ...gazeSignal,
+          bindingId: gazeSignal.bindingId ?? safePayloadBindingId,
+        },
   );
 }
 

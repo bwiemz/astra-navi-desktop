@@ -4096,6 +4096,7 @@ export class AstraDaemon {
       });
       this.guidedCoach = new GuidedCoach({
         spatialBinder: this.spatialBinder,
+        bindingRegistry: this.sharedAttention?.getUnifiedBindingRegistry(),
         antiCheatGuard: this.antiCheatGuard,
         exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
         platformAdapter: this.platformAdapter ?? undefined,
