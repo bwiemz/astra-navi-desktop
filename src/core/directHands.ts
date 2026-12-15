@@ -19,7 +19,7 @@ import type {
   LectureSummarizerOptions,
   LectureTaintMetadata,
 } from "./lectureSummarizer.ts";
-import { forbidden, isBankingOrFinancialOrigin } from "./operateRules.ts";
+import { forbidden, forgetListed, isBankingOrFinancialOrigin } from "./operateRules.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
@@ -754,6 +754,9 @@ export async function readBrowserTab(
       const snapshot = await a11y
         .controls({ pid: chosen.pid, title: chosen.title })
         .catch(() => null);
+      // RB56: read for its text, never shown to her as a numbered list, and it renumbered the
+      // helper's list.
+      forgetListed();
       if (snapshot) {
         const textLines: string[] = [];
         if (Array.isArray(snapshot.text)) {

@@ -114,6 +114,11 @@ import { WindowBoxTracker } from "./windowBox.ts";
 interface RendererStageEmbodimentConfig {
   oculesicsGaze: boolean;
   neuralFaceGesture: boolean;
+  gpuVramGb?: number;
+  gpuFreeVramGb?: number | null;
+  gpuName?: string | null;
+  audio2FaceEndpointUrl?: string;
+  gestureEndpointUrl?: string;
 }
 
 /**
@@ -2420,6 +2425,9 @@ function onVoiceEvent(event: VoiceEvent): void {
         ...(event.text ? { text: event.text } : {}),
         ...(event.streaming ? { streaming: true } : {}),
       });
+      if (event.samples.length > 0 && typeof stage?.feedNeuralAudioChunk === "function") {
+        void stage.feedNeuralAudioChunk(event.samples, event.sampleRate);
+      }
       if (scheduled && ((event.visemes && event.visemes.length > 0) || (event.cues && event.cues.length > 0))) {
         if (typeof stage?.enqueueVisemeChunk === "function") {
           stage.enqueueVisemeChunk({
@@ -2804,6 +2812,15 @@ async function applyState(state: AppState): Promise<void> {
         userOptIn: emb.neuralFaceGesture,
         faceEnabled: emb.neuralFaceGesture,
         gestureEnabled: emb.neuralFaceGesture,
+        ...(typeof emb.gpuVramGb === "number" ? { totalVramGb: emb.gpuVramGb } : {}),
+        ...(emb.gpuFreeVramGb !== undefined ? { freeVramGb: emb.gpuFreeVramGb } : {}),
+        ...(emb.gpuName !== undefined ? { gpuName: emb.gpuName } : {}),
+        ...(emb.audio2FaceEndpointUrl !== undefined
+          ? { audio2FaceEndpointUrl: emb.audio2FaceEndpointUrl }
+          : {}),
+        ...(emb.gestureEndpointUrl !== undefined
+          ? { gestureEndpointUrl: emb.gestureEndpointUrl }
+          : {}),
       });
     }
   }
@@ -3176,6 +3193,15 @@ async function start(): Promise<void> {
       userOptIn: cfg.neuralFaceGesture,
       faceEnabled: cfg.neuralFaceGesture,
       gestureEnabled: cfg.neuralFaceGesture,
+      ...(typeof cfg.gpuVramGb === "number" ? { totalVramGb: cfg.gpuVramGb } : {}),
+      ...(cfg.gpuFreeVramGb !== undefined ? { freeVramGb: cfg.gpuFreeVramGb } : {}),
+      ...(cfg.gpuName !== undefined ? { gpuName: cfg.gpuName } : {}),
+      ...(cfg.audio2FaceEndpointUrl !== undefined
+        ? { audio2FaceEndpointUrl: cfg.audio2FaceEndpointUrl }
+        : {}),
+      ...(cfg.gestureEndpointUrl !== undefined
+        ? { gestureEndpointUrl: cfg.gestureEndpointUrl }
+        : {}),
     });
   });
   const missionRoot = document.getElementById("mission-hud-pill");
@@ -3389,6 +3415,21 @@ async function start(): Promise<void> {
         userOptIn: pendingPhase1.stageEmbodiment.neuralFaceGesture,
         faceEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
         gestureEnabled: pendingPhase1.stageEmbodiment.neuralFaceGesture,
+        ...(typeof pendingPhase1.stageEmbodiment.gpuVramGb === "number"
+          ? { totalVramGb: pendingPhase1.stageEmbodiment.gpuVramGb }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gpuFreeVramGb !== undefined
+          ? { freeVramGb: pendingPhase1.stageEmbodiment.gpuFreeVramGb }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gpuName !== undefined
+          ? { gpuName: pendingPhase1.stageEmbodiment.gpuName }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl !== undefined
+          ? { audio2FaceEndpointUrl: pendingPhase1.stageEmbodiment.audio2FaceEndpointUrl }
+          : {}),
+        ...(pendingPhase1.stageEmbodiment.gestureEndpointUrl !== undefined
+          ? { gestureEndpointUrl: pendingPhase1.stageEmbodiment.gestureEndpointUrl }
+          : {}),
       });
     }
     if (pendingPhase1.sharedAttentionGaze !== undefined) {

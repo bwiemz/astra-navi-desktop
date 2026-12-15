@@ -1,4 +1,4 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
@@ -828,15 +828,21 @@ export class ConformalCalibrationStore {
   private readonly filePath: string | null;
   private readonly profiles = new Map<ConformalModelTier, ConformalCalibrationProfile>();
   private readonly now: () => Date;
+  private lastLoadedMtimeMs: number | null = null;
 
   constructor(options: { filePath?: string | null; now?: () => Date } = {}) {
     this.filePath = options.filePath ?? null;
     this.now = options.now ?? (() => new Date());
   }
 
+  getFilePath(): string | null {
+    return this.filePath;
+  }
+
   async load(): Promise<void> {
     if (!this.filePath) return;
     try {
+      const info = await stat(this.filePath);
       const raw = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedConformalCatalog>;
       if (parsed && parsed.schemaVersion === 1 && parsed.profiles && typeof parsed.profiles === "object") {
@@ -851,9 +857,25 @@ export class ConformalCalibrationStore {
             this.profiles.set(tier as ConformalModelTier, prof);
           }
         }
+        this.lastLoadedMtimeMs = info.mtimeMs;
       }
     } catch {
       // Missing or unreadable file starts with conservative defaults
+    }
+  }
+
+  /** Reloads profiles from disk when the calibration file was created or updated out-of-band. */
+  async reloadIfChanged(): Promise<boolean> {
+    if (!this.filePath) return false;
+    try {
+      const info = await stat(this.filePath);
+      if (this.lastLoadedMtimeMs !== null && info.mtimeMs === this.lastLoadedMtimeMs) {
+        return false;
+      }
+      await this.load();
+      return true;
+    } catch {
+      return false;
     }
   }
 
