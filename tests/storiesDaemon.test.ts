@@ -458,6 +458,21 @@ describe("stories calls in the daemon (C1 Task 5)", () => {
     ).toBeNull();
   });
 
+  it("a card opened after the project was excluded shows none of it, and the offer ends (R32)", async () => {
+    const rig = await handlerRig();
+    const offerId = rig.offers.create(draftFor(rig.root));
+    expect(await rig.rpc("stories.draft", { offerId })).toHaveProperty("draft");
+    rig.policy.addRule({ paths: [rig.root] });
+
+    expect(await rig.rpc("stories.draft", { offerId })).toEqual({ ended: true });
+    expect(rig.offers.get(offerId)).toBeNull();
+    expect(await rig.rpc("stories.save", { offerId, fix: "declared Bar in Foo.h" })).toEqual({
+      ok: false,
+      reason: STORY_OFFER_ENDED,
+    });
+    expect(existsSync(join(rig.dir, STORIES_SEALED_FILE))).toBe(false);
+  });
+
   it("a save that could not be written answers so, keeps the offer, and saves once on a retry (R33)", async () => {
     expect(STORY_SAVE_FAILED).toBe("It didn't save. Try again.");
     const rig = await handlerRig();

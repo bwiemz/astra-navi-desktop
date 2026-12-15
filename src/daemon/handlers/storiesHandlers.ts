@@ -83,8 +83,14 @@ export function createStoriesCalls(get: () => Stories | null): StoriesCalls {
 
   return {
     draft({ offerId }) {
-      const draft = get()?.offers.get(offerId) ?? null;
-      if (!draft) return { ended: true };
+      const stories = get();
+      const draft = stories?.offers.get(offerId) ?? null;
+      if (!stories || !draft) return { ended: true };
+      // Excluded since the offer: a card opened now shows none of that project's errors (R32).
+      if (stories.store.excludesProject(draft.match.root)) {
+        stories.offers.take(offerId);
+        return { ended: true };
+      }
       // Field by field, so nothing of the match key leaves, nor a field added to drafts later.
       const { goal, items, redForMs, failedRuns, steps, evidence } = draft;
       const when = whenWords(evidence.project, evidence.target);
