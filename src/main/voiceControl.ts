@@ -2075,6 +2075,31 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sendVoice({ type: "heard", text: said, noReply: true });
   }
 
+  /**
+   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
+   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
+   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
+   * and arguments. Words opening with her name count at once; any others reach the gates whole,
+   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
+   * raw echo checks run, as before D1.
+   */
+  async function commandAsHeard(text: string): Promise<boolean> {
+    const { character, voice } = deps.config.value;
+    if (afterWakeName(text, voice.otherNames, character.displayName) !== null) return true;
+    const wakeNames = [character.displayName, ...voice.otherNames].filter(
+      (name) => name.trim().length > 0,
+    );
+    return (
+      isSpeechPhrase(text, herFullName(character)) ||
+      parseFastVoiceCommand(text) !== null ||
+      resolveFastFollowUps()?.read(text, resolveFastVoiceTimers())?.parsed !== undefined ||
+      classifyControlCommand(text, { wakeNames }) !== null ||
+      readBackAsk(text) !== null ||
+      // Nothing is run: no handlers, and a dry run.
+      (await dispatchVoiceCommand(text, {}, { dryRun: true })).matched
+    );
+  }
+
   async function handleUtterance(
     text: string,
     sttMs?: number,
@@ -2093,17 +2118,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return notForHer();
     }
     // Her own voice heard back through the mic is not his: dropped before anything routes it.
-    // Her display text may be what the recognizer wrote as the words he taught, so an echo on
-    // either form is an echo. The corrected copy is for these two checks only.
-    const echoCopy = correctedEchoCopy(text);
-    if (
-      isListenEcho(text, speechStartAt) ||
-      selfEcho.isEcho(text, speechStartAt, speechEndAt) ||
-      (echoCopy !== null && selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt))
-    ) {
+    const droppedAsWordEcho = (): UtteranceRoute => {
       console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
       return notForHer();
+    };
+    if (isListenEcho(text, speechStartAt) || selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+      return droppedAsWordEcho();
     }
     // Lexical self-echo suppression: if loudspeaker bleed causes STT to transcribe Astra's own
     // just-spoken TTS sentence (not a stop/control imperative and not explicit push-to-talk),
@@ -2111,11 +2132,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // her sentence played (or just after) can be that: words he starts after she finished are his.
     if (
       !explicitPushToTalk &&
-      (selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho ||
-        (echoCopy !== null &&
-          selfEchoDetector.isSpokenEchoTranscript(echoCopy, nowMs(), speechStartAt).isSelfEcho))
+      selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
     ) {
       return notForHer();
+    }
+    // Her display text may be what the recognizer wrote as the words he taught, so her line may
+    // be his words only as corrected. That copy is for the two checks above only, asked after
+    // them, so words with nothing taught in them are judged at once as before. Words that are a
+    // command as heard are never dropped on the copy: no entry may mask a command (anti-goal 1).
+    const echoCopy = correctedEchoCopy(text);
+    if (echoCopy !== null) {
+      const copyWordEcho = selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt);
+      const copyEcho =
+        copyWordEcho ||
+        (!explicitPushToTalk &&
+          selfEchoDetector.isSpokenEchoTranscript(echoCopy, nowMs(), speechStartAt).isSelfEcho);
+      if (copyEcho && !(await commandAsHeard(text))) {
+        return copyWordEcho ? droppedAsWordEcho() : notForHer();
+      }
     }
     // Speech that starts while she reads outside text aloud may be that text heard back, at any
     // length: it may only stop, quiet or read, and the brain gets it as words that may not be his.

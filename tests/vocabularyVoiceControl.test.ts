@@ -4,8 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import { FastFollowUps } from "../src/core/fastFollowUps.ts";
+import { FastVoiceTimerManager } from "../src/core/fastVoiceCommands.ts";
 import type { VocabularyEntry } from "../src/core/vocabulary.ts";
 import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import { ReadBackMemory } from "../src/core/voice/readBack.ts";
 import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
@@ -71,6 +74,12 @@ interface Rig {
   attached?: boolean;
   /** Pointer context for words that point at something ("this"). */
   pointer?: string;
+  /** "Needs her name" is on: words that do not open with her name are not for her. */
+  needsName?: boolean;
+  /** Her daemon's timers and fast memory, as index.ts wires them in-process. */
+  timers?: boolean;
+  /** What her latest reply left for "read me the exact command". */
+  readBack?: ReadBackMemory;
 }
 
 async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
@@ -80,8 +89,25 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
   await config.load();
   cleanups.push(() => config.whenSaved());
   await config.update({
-    voice: { ...config.value.voice, needsName: false, alwaysListening: false, speak: "always" },
+    voice: {
+      ...config.value.voice,
+      needsName: rig.needsName === true,
+      alwaysListening: false,
+      speak: "always",
+    },
   });
+  const timers =
+    rig.timers === true
+      ? new FastVoiceTimerManager({ file: join(dir, "voice-timers.json") })
+      : null;
+  // Runs before the folder goes (cleanups run last-in first-out).
+  if (timers !== null) {
+    cleanups.push(async () => {
+      timers.stop();
+      await timers.flush();
+    });
+  }
+  const followUps = timers === null ? null : new FastFollowUps();
   await config.setVocabulary(vocabulary);
   const clock = { now: T0 };
   const selfEcho = new SelfEcho({ now: () => clock.now });
@@ -109,7 +135,13 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
             sends.push({ text, options });
           },
         }
-      : { brain: () => brain }),
+      : {
+          brain: () => brain,
+          ...(timers === null
+            ? {}
+            : { fastVoiceTimers: () => timers, fastFollowUps: () => followUps }),
+        }),
+    ...(rig.readBack === undefined ? {} : { readBack: rig.readBack }),
     spatialBinder:
       rig.pointer === undefined
         ? pointerOnNothing()
@@ -155,6 +187,7 @@ async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
     events,
     opened,
     clock,
+    timers,
     /** The listener hears his speech begin, as it does before each utterance. */
     speechStarts: () => listener.options.onSpeechStart?.(),
     /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
@@ -172,13 +205,17 @@ type Voice = Awaited<ReturnType<typeof voiceWith>>;
 
 type AudioEvent = Extract<VoiceEvent, { type: "audio" }>;
 
-/** She really speaks `line`; the window plays it from T0 for 3 s, as the renderer reports. */
+/**
+ * She really speaks `line` (one sentence); the window plays it from T0 for 3 s, as the renderer
+ * reports. Found by its text, so a reply she spoke before it is not taken for it.
+ */
 async function sheSays(v: Voice, line: string): Promise<AudioEvent & { chunkId: number }> {
   v.clock.now = T0;
   v.controller.speaker()?.say(line);
   const chunk = await vi.waitFor(() => {
     const audio = v.events.find(
-      (e): e is AudioEvent & { chunkId: number } => e.type === "audio" && e.chunkId !== undefined,
+      (e): e is AudioEvent & { chunkId: number } =>
+        e.type === "audio" && e.chunkId !== undefined && e.text === line,
     );
     expect(audio).toBeDefined();
     return audio as AudioEvent & { chunkId: number };
@@ -196,6 +233,8 @@ async function sheSays(v: Voice, line: string): Promise<AudioEvent & { chunkId: 
 const heardEvents = (v: Voice): Extract<VoiceEvent, { type: "heard" }>[] =>
   v.events.filter((e): e is Extract<VoiceEvent, { type: "heard" }> => e.type === "heard");
 const stops = (v: Voice): number => v.events.filter((e) => e.type === "stop").length;
+/** Lets every utterance still being routed finish, so a late send would be seen. */
+const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 100));
 
 /** Her chunk plays from T0 for 3 s; `outsideText` marks it as read-out of outside text. */
 function herChunkPlays(v: Voice, text: string, outsideText: boolean, alsoSaid?: string): void {
@@ -359,6 +398,27 @@ describe("her own voice is never corrected, and echo checks ask about both forms
     expect(v.sends[0]?.text).toBe("green is N S L");
   });
 
+  it("the lexical check drops her line heard back in the heard-as form, as corrected", async () => {
+    const v = await voiceWith([nsl]);
+    await sheSays(v, "NSL is green.");
+    // Out of order, so the word-timed check passes it by; raw, the bag holds 2 of its 5 words.
+    // Only its corrected copy ("green is NSL") is her line to the lexical check.
+    v.say("green is en es el", 500, 2_500);
+    v.say("tell me more about the second option", 20_000);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("tell me more about the second option");
+    await settled();
+    expect(v.sends).toHaveLength(1);
+  });
+
+  it("sends the heard-as words out of order when no entry corrects them (control)", async () => {
+    const v = await voiceWith([]);
+    await sheSays(v, "NSL is green.");
+    v.say("green is en es el", 500, 2_500);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("green is en es el");
+  });
+
   it("drops her spoken line heard back as spelled, too", async () => {
     const v = await voiceWith([nsl]);
     await sheSays(v, "NSL is green.");
@@ -391,6 +451,113 @@ describe("her own voice is never corrected, and echo checks ask about both forms
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
     expect(v.sends[0]).toMatchObject({ text: FIXED, options: { heardRaw: RAW } });
   });
+});
+
+/**
+ * A command he says over her line, 1 s in, where an entry makes his words, as corrected, her
+ * line's words. Anti-goal 1: no entry may mask a command, so each acts as it does with no entry.
+ * Each case runs with the entry and with none (the control).
+ */
+interface MaskCase {
+  name: string;
+  taught: VocabularyEntry;
+  herLine: string;
+  words: string;
+  rig?: () => Rig;
+  /** What must happen first for the words to be a command (a timer for "make that fifteen"). */
+  before?: (v: Voice) => Promise<void>;
+  /** The command acted, as it does with no entry. */
+  acted: (v: Voice) => void;
+}
+
+const MINUTE = 60_000;
+
+/** "read me the exact command" reads this reply's code block. */
+function readBackHoldingACommand(): ReadBackMemory {
+  const readBack = new ReadBackMemory({ now: () => T0 });
+  readBack.beginReply("reply-1");
+  readBack.noteText("Run this:\n```\nnpm test\n```\n");
+  readBack.endReply();
+  return readBack;
+}
+
+const answeredHere = (v: Voice, words: string): void => {
+  expect(heardEvents(v)).toContainEqual({ type: "heard", text: words, noReply: true });
+  expect(v.sends).toEqual([]);
+};
+
+const MASK_CASES: MaskCase[] = [
+  {
+    // The final review's probe: raw overlap 2/3 is his, corrected 3/3 was taken for hers.
+    name: '"stop talking now" silences her',
+    taught: entry({ term: "Nao", heardAs: ["now"] }),
+    herLine: "Nao asked me to stop talking about it.",
+    words: "stop talking now",
+    acted: (v) => {
+      answeredHere(v, "stop talking now");
+      expect(stops(v)).toBeGreaterThanOrEqual(1);
+    },
+  },
+  {
+    name: '"go to sleep" stops her listening',
+    taught: entry({ term: "Slepe", heardAs: ["sleep"] }),
+    herLine: "Let's go to Slepe tomorrow.",
+    words: "go to sleep",
+    acted: (v) => {
+      answeredHere(v, "go to sleep");
+      expect(v.controller.listening()).toBe(false);
+    },
+  },
+  {
+    name: '"read me the exact command" reads the command',
+    taught: entry({ term: "Komand", heardAs: ["command"] }),
+    herLine: "Read the exact Komand.",
+    words: "read me the exact command",
+    rig: () => ({ readBack: readBackHoldingACommand() }),
+    acted: (v) => answeredHere(v, "read me the exact command"),
+  },
+  {
+    name: '"make that fifteen" changes the timer it follows',
+    taught: entry({ term: "Fiftene", heardAs: ["fifteen"] }),
+    herLine: "Make that Fiftene.",
+    words: "make that fifteen",
+    rig: () => ({ timers: true }),
+    before: async (v) => {
+      v.say("set a 10 minute timer for pasta", -10_000);
+      await vi.waitFor(() => expect(v.timers?.listActive()).toHaveLength(1));
+    },
+    acted: (v) => {
+      answeredHere(v, "make that fifteen");
+      expect(v.timers?.listActive().map((timer) => timer.durationMs)).toEqual([15 * MINUTE]);
+    },
+  },
+  {
+    name: "words opening with her name reach the brain",
+    taught: entry({ term: "Nao", heardAs: ["now"] }),
+    herLine: "Ask Nao what's next.",
+    words: "Astra, ask now what's next",
+    rig: () => ({ needsName: true }),
+    acted: (v) => {
+      expect(v.sends).toHaveLength(1);
+      expect(v.sends[0]?.text).toMatch(/^ask (?:now|Nao) what's next$/);
+    },
+  },
+];
+
+describe("no word he taught makes his command her echo (anti-goal 1)", () => {
+  for (const c of MASK_CASES) {
+    for (const taught of [true, false]) {
+      it(`${c.name}${taught ? "" : " (control: no entry)"}`, async () => {
+        const v = await voiceWith(taught ? [c.taught] : [], c.rig?.());
+        await c.before?.(v);
+        await sheSays(v, c.herLine);
+        v.say(c.words, 1_000);
+        await vi.waitFor(() => c.acted(v));
+        await settled();
+        c.acted(v);
+      });
+    }
+  }
 });
 
 /** What the brain or daemon is sent for `words` with the given entries, as a fresh voice. */
