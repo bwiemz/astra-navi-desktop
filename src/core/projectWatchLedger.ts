@@ -1070,23 +1070,11 @@ function resolveTargetKey(
   return cleaned;
 }
 
-function defaultPersisted(nowMs: number): PersistedProjectWatchLedger {
-  return {
-    version: 1,
-    selectedProjectId: null,
-    projects: [],
-    retiredAlertIds: [],
-    retiredAlertsTotal: 0,
-    duplicateRetirementsSuppressed: 0,
-    updatedAtMs: nowMs,
-  };
-}
-
-function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedger {
-  const fallback = defaultPersisted(nowMs);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+/** The saved ledger, or null when the whole document is not one she can read. */
+function parsePersisted(raw: unknown, nowMs: number): PersistedProjectWatchLedger | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (obj["version"] !== 1) return fallback;
+  if (obj["version"] !== 1) return null;
 
   const projects: WatchedProjectRecord[] = [];
   const seenIds = new Set<string>();
@@ -1332,8 +1320,13 @@ export class ProjectWatchLedger {
     this.projects.clear();
     this.retiredAlertIds.clear();
     if (raw !== null) {
+      let parsed: PersistedProjectWatchLedger | null;
       try {
-        const parsed = parsePersisted(JSON.parse(raw), this.nowFn());
+        parsed = parsePersisted(JSON.parse(raw), this.nowFn());
+      } catch {
+        parsed = null;
+      }
+      if (parsed) {
         for (const proj of parsed.projects) {
           this.projects.set(proj.projectId, proj);
         }
@@ -1343,7 +1336,10 @@ export class ProjectWatchLedger {
         this.selectedProjectId = parsed.selectedProjectId;
         this.retiredAlertsTotal = parsed.retiredAlertsTotal;
         this.duplicateRetirementsSuppressed = parsed.duplicateRetirementsSuppressed;
-      } catch {
+      } else {
+        // It opened but is not a ledger she can read (damaged, or written by a newer
+        // version): she starts with nothing watched, and the next save keeps his copy aside.
+        this.doc.keepAsideOnNextWrite();
         this.selectedProjectId = null;
         this.retiredAlertsTotal = 0;
         this.duplicateRetirementsSuppressed = 0;

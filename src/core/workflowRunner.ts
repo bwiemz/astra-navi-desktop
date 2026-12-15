@@ -368,6 +368,23 @@ export interface ExternalStepRecord {
 /** The key her workflow exports are signed with, sealed; top-level so key rotation re-seals it. */
 export const WORKFLOW_SIGNING_KEY_FILE = "workflows-signing-key.enc";
 
+/**
+ * The key her workflow exports are signed with is there but does not hold a key. No new key is
+ * made over it: a new one would lose it, and every workflow it signed would stop verifying.
+ */
+export class WorkflowSigningKeyUnreadableError extends Error {
+  constructor(fileName: string, cause?: unknown) {
+    super(
+      `The key her workflow exports are signed with ("${fileName}") cannot be read, so no new ` +
+        "key was made over it, and no workflow can be exported. To start over, move that file " +
+        "out of her data folder: a new key is made at the next export, and the workflows the " +
+        "old key signed will no longer verify.",
+      { cause },
+    );
+    this.name = "WorkflowSigningKeyUnreadableError";
+  }
+}
+
 /** The signing key's document: sealed, with the file an older version kept readable. */
 function signingKeyDocument(dataDir: string, enc: EncryptedStore): SealedDocument {
   return new SealedDocument(
@@ -1859,19 +1876,26 @@ function stoppedReason(signal: AbortSignal): string {
   return `Stopped: ${why || "the run was aborted."}`;
 }
 
-/** A stored signing key pair, or null when the text is not one. */
+/**
+ * A stored signing key pair, or null when there is no key file or it is empty (there is nothing
+ * to lose). Text that is there but does not hold a key throws `WorkflowSigningKeyUnreadableError`
+ * naming `fileName`: a new key is never made over it.
+ */
 function parseSigningKeyPair(
   text: string | null,
+  fileName: string,
 ): { publicKeyPem: string; privateKeyPem: string } | null {
-  if (text === null) return null;
+  if (text === null || text === "") return null;
+  let raw: { publicKeyPem?: unknown; privateKeyPem?: unknown } | null;
   try {
-    const raw = JSON.parse(text) as { publicKeyPem?: unknown; privateKeyPem?: unknown };
-    return typeof raw.publicKeyPem === "string" && typeof raw.privateKeyPem === "string"
-      ? { publicKeyPem: raw.publicKeyPem, privateKeyPem: raw.privateKeyPem }
-      : null;
-  } catch {
-    return null;
+    raw = JSON.parse(text) as { publicKeyPem?: unknown; privateKeyPem?: unknown } | null;
+  } catch (error) {
+    throw new WorkflowSigningKeyUnreadableError(fileName, error);
   }
+  if (typeof raw?.publicKeyPem === "string" && typeof raw.privateKeyPem === "string") {
+    return { publicKeyPem: raw.publicKeyPem, privateKeyPem: raw.privateKeyPem };
+  }
+  throw new WorkflowSigningKeyUnreadableError(fileName);
 }
 
 const REPAIR_SYSTEM_PROMPT =
@@ -2391,11 +2415,12 @@ export class WorkflowRunner {
       const keyPath = join(this.dataDir, "workflows", ".signing-key.json");
       if (this.encryptedStore) {
         // Sealed, and handed to Node from memory. The key an older version kept readable is
-        // moved in once and deleted. A sealed key that does not open throws here: a new one
-        // is never made over it.
+        // moved in once and deleted. A sealed key that does not open, or opens but holds no
+        // key, throws here: a new one is never made over it.
         const document = signingKeyDocument(this.dataDir, this.encryptedStore);
-        const kept = parseSigningKeyPair(await document.read());
+        const text = await document.read();
         await rmdir(dirname(keyPath)).catch(() => undefined);
+        const kept = parseSigningKeyPair(text, document.sealedName);
         if (kept) {
           this.signingKeyPair = kept;
           return kept;
@@ -2409,17 +2434,18 @@ export class WorkflowRunner {
         this.signingKeyPair = made;
         return made;
       }
+      // Only a key file that is not there is made anew. One that cannot be read, or is read but
+      // holds no key, throws here, as the sealed one does: it is never written over.
+      let text: string | null = null;
       try {
-        const raw = JSON.parse(await readFile(keyPath, "utf8")) as {
-          publicKeyPem?: unknown;
-          privateKeyPem?: unknown;
-        };
-        if (typeof raw.publicKeyPem === "string" && typeof raw.privateKeyPem === "string") {
-          this.signingKeyPair = { publicKeyPem: raw.publicKeyPem, privateKeyPem: raw.privateKeyPem };
-          return this.signingKeyPair;
-        }
-      } catch {
-        // generate below
+        text = await readFile(keyPath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      const kept = parseSigningKeyPair(text, keyPath);
+      if (kept) {
+        this.signingKeyPair = kept;
+        return kept;
       }
       const pair = generateKeyPairSync("ed25519", {
         publicKeyEncoding: { type: "spki", format: "pem" },

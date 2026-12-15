@@ -430,8 +430,16 @@ export class MissionExecutorLeaseManager {
       }
       const parsed = PersistedLeaseStateSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
-        this.loaded = true;
-        return;
+        // Refused, as bad JSON is, and never read as empty: the fencing epochs would start
+        // over, so an epoch could go backwards, and a step already run could run again.
+        // `loaded` stays false, so each later caller is refused the same way.
+        const fileName = this.sealed?.sealedName ?? this.filePath ?? MISSION_LEASE_FILENAME;
+        throw new Error(
+          `Her mission leases ("${fileName}") cannot be read, so they were not started over: ` +
+            "their fencing epochs and the record of steps already run would be lost. To start " +
+            "them over, move that file out of her data folder.",
+          { cause: parsed.error },
+        );
       }
       this.leases.clear();
       this.maxSeenEpochs.clear();
