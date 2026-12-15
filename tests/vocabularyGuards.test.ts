@@ -61,6 +61,14 @@ describe("vocabularyRefusal", () => {
     expect(refusal({ term: "Fox", heardAs: ["open firefox"] })).toBe(COMMAND);
   });
 
+  // The Listen window drops his words when they are a whole form of the word she says, say-as
+  // included: a command as a say-as would drop his real command said just after Listen.
+  it("refuses a say-as that is a stop word or a voice command, and keeps a plain one", () => {
+    expect(refusal({ term: "NSL", heardAs: ["en es el"], sayAs: "stop talking" })).toBe(STOP);
+    expect(refusal({ term: "Fox", heardAs: ["fox ex"], sayAs: "open firefox" })).toBe(COMMAND);
+    expect(refusal({ term: "NSL", heardAs: ["en es el"], sayAs: "N S L" })).toBeNull();
+  });
+
   it("refuses her name and her other names as whole words, any case", () => {
     expect(refusal({ term: "Hi", heardAs: ["hey astra"] })).toBe(NAME);
     expect(refusal({ term: "COMPUTER", heardAs: ["x"] })).toBe(NAME);

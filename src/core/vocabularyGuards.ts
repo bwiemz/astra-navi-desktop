@@ -107,5 +107,11 @@ export function vocabularyRefusal(
       if (holdsWholeWord(form, name)) return "That holds her name. Leave her name out.";
     }
   }
+  // While Listen plays, his words that are a whole form of the word, say-as included, are taken
+  // for hers: a command as the say-as would drop his real command said just after it.
+  if (trimmed.sayAs !== undefined) {
+    const reason = commandReason(trimmed.sayAs, names.herName);
+    if (reason !== null) return reason;
+  }
   return null;
 }
