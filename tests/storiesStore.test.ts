@@ -802,8 +802,10 @@ describe("StoriesStore under load and failure (review round 1)", () => {
     ];
     for (const match of keys) {
       const result = await rig.store.add(draftFor(rig.root, { match }), { fix: FIX });
-      expect(result.ok, JSON.stringify(match)).toBe(false);
-      if (!result.ok) expect(result.reason).toMatch(/^[A-Z][^\n]{5,160}\.$/);
+      expect(result, JSON.stringify(match)).toEqual({
+        ok: false,
+        reason: "This story can't be saved: it has nothing to know the failure by.",
+      });
     }
     await rig.store.flush();
     expect(existsSync(sealedPath(rig))).toBe(false);
@@ -850,6 +852,58 @@ describe("StoriesStore under load and failure (review round 1)", () => {
     expect(onDiskText).not.toContain("Users");
     expect(onDiskText).not.toContain("/home/x");
     expect(onDiskText).not.toContain("buildbox");
+  });
+
+  it("a path with spaces is cut to its base name, quoted or not", async () => {
+    const rig = await makeRig();
+    const id = await addOk(
+      rig.store,
+      draftFor(rig.root, {
+        items: [
+          { text: "C:\\Program Files\\Epic Games\\UE_5.3\\Engine\\x.h" },
+          { text: "C:\\Users\\John Smith\\proj\\a.cpp" },
+          { code: "LNK1104", text: "cannot open file 'C:\\Program Files\\x y\\foo.lib'" },
+          { text: "/home/x/My Project/src/a.cpp: error" },
+          { text: "C:\\foo\\bar.h and more" },
+        ],
+      }),
+    );
+    expect(mustGet(rig.store, id).hard.items.map((item) => item.text)).toEqual([
+      "x.h",
+      "a.cpp",
+      "cannot open file 'foo.lib'",
+      "a.cpp: error",
+      "bar.h and more",
+    ]);
+    await rig.store.flush();
+    const onDiskText = JSON.stringify(await onDisk(rig));
+    for (const tail of ["Program Files", "Epic Games", "John Smith", "My Project", "x y"]) {
+      expect(onDiskText).not.toContain(tail);
+    }
+  });
+
+  it("a quoted path starting with a slash or a UNC share is cut whole; other quotes stay", async () => {
+    const rig = await makeRig();
+    const id = await addOk(
+      rig.store,
+      draftFor(rig.root, {
+        items: [
+          { text: 'missing "/home/x/My Big Project/inc/b.h" here' },
+          { text: "see `\\\\build box\\share\\ubt log.txt` now" },
+          { text: "'FInventorySlot': undeclared identifier" },
+          { text: "can't find 'C:\\x y\\z.h'" },
+          // Two spaces in one name: only the quotes say where this path ends.
+          { text: "in 'C:\\Users\\Mary Ann Smith\\proj\\a.cpp'" },
+        ],
+      }),
+    );
+    expect(mustGet(rig.store, id).hard.items.map((item) => item.text)).toEqual([
+      'missing "b.h" here',
+      "see `ubt log.txt` now",
+      "'FInventorySlot': undeclared identifier",
+      "can't find 'z.h'",
+      "in 'a.cpp'",
+    ]);
   });
 });
 

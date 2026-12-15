@@ -37,7 +37,7 @@ export const STORIES_POISONED_REASON =
   "Those words can't be saved: they hold a hidden instruction, hidden characters or a secret.";
 /** A draft with nothing to match a later error by: no project folder, target or signature. */
 export const STORIES_UNMATCHABLE_REASON =
-  "This story can't be saved: there is no error to know it by.";
+  "This story can't be saved: it has nothing to know the failure by.";
 /** What settings shows for a record that would not parse (D-7). */
 export const UNREADABLE_STORY_TEXT = "This story couldn't be read.";
 
@@ -244,18 +244,43 @@ function cleanFile(file: string): string {
 }
 
 /**
- * An absolute path in an error's text: a drive path (`C:\…`, `C:/…`), a UNC path (`\\server\…`),
- * or a POSIX one of two segments or more (`/home/…`). Not one inside a word, a URL (`https://…`) or
- * a relative path (`./a`, `src/a`).
+ * An absolute path in an error's text, where no quotes bound it: a drive path (`C:\…`, `C:/…`), a UNC path
+ * (`\\server\…`), or a POSIX one (`/home/…`). It runs on across a single space while the next
+ * chunk holds a separator (`C:\Program Files\x.h`), so a folder name with a space in it is not
+ * kept as the tail; a POSIX one only across a chunk holding `/`. Never one that starts inside a
+ * word, a URL (`https://…`) or a relative path (`./a`, `src/a`). It may take a following word
+ * holding a slash (`and/or`) too: in stored text, cutting too much is the safe side (R16).
  */
-const ABSOLUTE_PATH_TOKEN = /(?<![\w/\\:.~-])(?:[A-Za-z]:[\\/]|\\\\|\/)[^\s'"`]*/g;
+const ABSOLUTE_PATH_TOKEN =
+  /(?<![\w/\\:.~-])(?:(?:[A-Za-z]:[\\/]|\\\\)[^\s'"`]*(?: [^\s'"`\\/]*[\\/][^\s'"`]*)*|\/[^\s'"`]*(?: [^\s'"`/]*\/[^\s'"`]*)*)/g;
+/** A span in quotes ('…', "…" or `…`), on one line. */
+const QUOTED_SPAN = /'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`/g;
+/** The start of an absolute path: a drive, a UNC share, or `/`. */
+const STARTS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
 
-/** No absolute path is stored but the match root: each one in the text keeps its base name. */
+/** A path's last name, or null when it has fewer than two parts (`/usr`, `C:\`). */
+function baseNameOf(path: string): string | null {
+  const segments = path.split(/[\\/]/).filter((segment) => segment !== "");
+  return segments.length < 2 ? null : (segments.at(-1) ?? null);
+}
+
+/**
+ * No absolute path is stored but the match root: each one in the text keeps its base name. A
+ * quoted span that starts as one is cut whole, spaces and all, and keeps its quotes; then the
+ * paths outside quotes are cut (R13, R16).
+ */
 function withoutAbsolutePaths(text: string): string {
-  return text.replace(ABSOLUTE_PATH_TOKEN, (token) => {
-    const segments = token.split(/[\\/]/).filter((segment) => segment !== "");
-    return segments.length < 2 ? token : (segments.at(-1) ?? token);
-  });
+  const quoted = text.replace(
+    QUOTED_SPAN,
+    (span, single?: string, double?: string, back?: string) => {
+      const inside = single ?? double ?? back ?? "";
+      if (!STARTS_ABSOLUTE.test(inside)) return span;
+      const base = baseNameOf(inside);
+      const mark = span.charAt(0);
+      return base === null ? span : `${mark}${base}${mark}`;
+    },
+  );
+  return quoted.replace(ABSOLUTE_PATH_TOKEN, (token) => baseNameOf(token) ?? token);
 }
 
 function cleanItem(item: StoryErrorItem): StoryErrorItem | null {
