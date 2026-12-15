@@ -133,7 +133,7 @@ Today the daemon's `config.set` takes any path and `config.patch` any top-level 
 - **Latin and other spaced scripts:** whole-word and case-insensitive. A heard-as form matches only where it's bounded on both sides by the start or end of the text, or by a character that is not a letter or digit (Unicode `\p{L}\p{N}`). Multi-word forms match their words in order, with runs of whitespace between them.
 - **Japanese and Chinese (condition (v)):** a heard-as form containing Han, Hiragana or Katakana matches only where both its start and end fall on word boundaries from `Intl.Segmenter(locale, { granularity: "word" })`.
   - The locale is `ja` if the text contains kana, otherwise her configured language if it is `ja` or `zh`, otherwise `zh`.
-  - There are no partial hits: "東京" does not match inside a segment "東京都".
+  - There are no partial hits: a form must start and end on segment boundaries, so "東" does not match inside the segment "東京". (Node's ICU splits "東京都" as "東京" | "都", so "東京" does match there: the segmenter decides, not the spec.)
 - **Longest match wins:** at each position the longest matching heard-as form is used. Matches never overlap; the scan goes left to right.
 - **The replacement is the term exactly as spelled.** Case is not copied from the heard text: display spelling is the point.
 - **Result:** the corrected text, whether anything changed, and the entries hit (for the record and the tests).

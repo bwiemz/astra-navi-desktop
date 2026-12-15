@@ -63,7 +63,7 @@
   - entry heardAs `["c++"]` term `"C plus"`: `"I like c++ code"` → `"I like C plus code"`; `"c+++"` unchanged; heardAs `["node.js"]`: `"nodexjs"` unchanged (Review Focus 1)
   - longest match: entries heardAs `["en es"]` → `"NS"` and `["en es el"]` → `"NSL"`: `"en es el"` → `"NSL"`
   - multiple spaces: `"en  es   el"` → `"NSL"`
-  - JA: entry heardAs `["東京"]` term `"トウキョウ"`: `"東京に行く"` → `"トウキョウに行く"`; `"東京都に行く"` unchanged
+  - JA: entry heardAs `["東京"]` term `"トウキョウ"`: `"東京に行く"` → `"トウキョウに行く"`; entry heardAs `["東"]`: `"東京に行く"` unchanged (no partial hit inside the segment 東京)
   - ZH: entry heardAs `["北京"]` term `"Beijing"`, language `"zh"`: `"我去北京"` → `"我去Beijing"`; `"北京大学"`: unchanged when the segmenter puts `北京大学` in one segment (assert whatever `Intl.Segmenter("zh")` gives for the boundary, built in the test, so the test pins the rule, not the dictionary)
   - no change: `{ text: same, changed: false, hits: [] }`
   - an entry `{ term: "https://intranet.example/x", heardAs: ["the intranet page"] }` is skipped: `"open the intranet page"` unchanged (G39)
