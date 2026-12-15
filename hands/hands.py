@@ -37,7 +37,7 @@ import struct
 import sys
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 # The bindings mark some calls as old; they are the ones every toolkit still answers.
@@ -935,22 +935,29 @@ SELECTION_LIMIT = 4001
 SELECTION_WALK = 2000
 OBJECT_REPLACEMENT = "\ufffc"
 GRID_CHUNK = 2048
+# The most cells of the grid ever looked at, however many are selected.
+GRID_REACH = SELECTION_LIMIT * 50
 
 
-def konsole_selection(
+def konsole_selection_cut(
     text_at: Callable[[int, int], str], start: int, end: int, width: int = 0
-) -> str:
+) -> tuple[str, bool]:
     """The text of cells start up to end of Konsole's padded grid, rows right-trimmed and
-    joined by newlines. `text_at(i, j)` reads cells i..j: one character past j, as
-    Konsole's get_text does, so the last wanted cell is end - 1. Blank cells read as
-    newlines. With the row width (cells a row) rows are cut exactly; without it a run of
-    blank cells is taken as the end of a row. Stops once more than SELECTION_LIMIT
-    characters are in hand, so a huge selection reads only the rows it can show."""
+    joined by newlines, and whether it was cut short. `text_at(i, j)` reads cells i..j:
+    one character past j, as Konsole's get_text does, so the last wanted cell is end - 1.
+    Blank cells read as newlines. With the row width (cells a row) rows are cut exactly
+    and blank lines kept; without it a run of blank cells is taken as the end of a row
+    (blank lines are dropped). Stops once more than SELECTION_LIMIT characters are in
+    hand, so a huge selection reads only the rows it can show."""
     rows: list[str] = []
     size = 0
+    more = False
     if width > 0:
         row = start // width
-        while row * width < end and size <= SELECTION_LIMIT:
+        while row * width < end:
+            if size > SELECTION_LIMIT or row * width - start > GRID_REACH:
+                more = True
+                break
             first, last = max(start, row * width), min(end, (row + 1) * width)
             line = text_at(first, last - 1).replace("\n", " ")[: last - first]
             line = line.rstrip()
@@ -960,7 +967,10 @@ def konsole_selection(
     else:
         cell = start
         carried = ""
-        while cell < end and size <= SELECTION_LIMIT:
+        while cell < end:
+            if size > SELECTION_LIMIT or cell - start > GRID_REACH:
+                more = True
+                break
             stop = min(end, cell + GRID_CHUNK)
             piece = carried + text_at(cell, stop - 1)[: stop - cell]
             *whole, carried = piece.split("\n")
@@ -974,27 +984,38 @@ def konsole_selection(
             rows.append(carried.rstrip())
     while rows and rows[-1] == "":
         rows.pop()
-    return "\n".join(rows)[:SELECTION_LIMIT]
+    joined = "\n".join(rows)
+    return joined[:SELECTION_LIMIT], more or len(joined) > SELECTION_LIMIT
 
 
-def konsole_row_width(whole: str, count: int) -> int:
-    """Cells in one row of Konsole's grid, from its whole text and cell count; 0 when the
-    text does not divide into equal rows."""
-    lines = len(whole.split("\n"))
-    if lines < 2 or count % lines:
+def konsole_selection(
+    text_at: Callable[[int, int], str], start: int, end: int, width: int = 0
+) -> str:
+    return konsole_selection_cut(text_at, start, end, width)[0]
+
+
+def konsole_row_width(offset_below: Callable[[], int], count: int) -> int:
+    """Cells in one row of Konsole's grid. `offset_below()` answers the text offset at the
+    middle of the first cell of the second row, which is the width. 0 (unknown) when the
+    probe fails, or answers nonsense: not 1..1000, or a width the grid does not divide by."""
+    try:
+        width = int(offset_below())
+    except Exception:  # noqa: BLE001 - any failure of the probe means "unknown"
         return 0
-    width = count // lines
-    return width if 20 <= width <= 1000 else 0
+    if not 1 <= width <= 1000 or width > count or count % width:
+        return 0
+    return width
 
 
-def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
-    """The selected text of a document's objects, in reading order. `pieces` are (role
-    name, text). Cells of one table row are joined by a tab, rows and other blocks by a
-    newline; the object-replacement mark browsers put for a child is dropped. At most
-    SELECTION_LIMIT characters come back."""
+def join_pieces_cut(pieces: list[tuple[str, str]]) -> tuple[str, bool]:
+    """The selected text of a document's objects, in reading order, and whether it was
+    cut. `pieces` are (role name, text). Cells of one table row are joined by a tab, rows
+    and other blocks by a newline; the object-replacement mark browsers put for a child
+    is dropped. At most SELECTION_LIMIT characters come back."""
     lines: list[str] = []
     row: list[str] = []
     size = 0
+    stopped = False
 
     def flush() -> None:
         nonlocal size
@@ -1006,6 +1027,7 @@ def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
 
     for role, raw in pieces:
         if size > SELECTION_LIMIT:
+            stopped = True
             break
         text = raw.replace(OBJECT_REPLACEMENT, "")
         if role == "table row":
@@ -1018,7 +1040,49 @@ def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
             lines.append(text)
             size += len(text) + 1
     flush()
-    return "\n".join(lines)[:SELECTION_LIMIT]
+    joined = "\n".join(lines)
+    return joined[:SELECTION_LIMIT], stopped or len(joined) > SELECTION_LIMIT
+
+
+def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
+    return join_pieces_cut(pieces)[0]
+
+
+def range_pieces(
+    nodes: Iterable[Any],
+    first: Any,
+    first_offset: int,
+    last: Any,
+    last_offset: int,
+    role_of: Callable[[Any], str],
+    text_of: Callable[[Any, int, int], str],
+    length_of: Callable[[Any], int],
+) -> tuple[list[tuple[str, str]], bool]:
+    """A selection that runs across several text objects, read in document order: the
+    first object from its offset, the ones between whole, the last up to its offset.
+    `nodes` are the document's text objects in order. Stops at SELECTION_LIMIT characters
+    and says so."""
+    pieces: list[tuple[str, str]] = []
+    inside = False
+    size = 0
+    for node in nodes:
+        if node is first or node == first:
+            inside = True
+            low = first_offset
+        else:
+            low = 0
+        if not inside:
+            continue
+        is_last = node is last or node == last
+        high = last_offset if is_last else length_of(node)
+        capped = min(high, low + SELECTION_LIMIT)
+        pieces.append((role_of(node), text_of(node, low, capped)))
+        size += capped - low
+        if capped < high or size > SELECTION_LIMIT:
+            return pieces, True
+        if is_last:
+            return pieces, False
+    return pieces, False
 
 
 def toolkit_of(app_name: str, toolkit: str) -> str:
@@ -1055,43 +1119,69 @@ def _active_app() -> tuple[Any, Any] | None:
     return None
 
 
-def _selected_texts(root: Any, budget: int) -> list[tuple[str, str, int, int]]:
-    """(role name, selected text, start, end) of every text object under root that has a
-    selection, looking at no more than `budget` objects."""
-    found: list[tuple[str, str, int, int]] = []
+def _children(node: Any) -> list[Any]:
+    """A node's children in order, without the ones that went away."""
+    found = [node.get_child_at_index(i) for i in range(node.get_child_count())]
+    return [child for child in found if child is not None]
+
+
+def _text_objects(root: Any, state: dict[str, bool]) -> Iterator[Any]:
+    """The text objects under root in document order, looking at no more than
+    SELECTION_WALK objects; state["exhausted"] says the budget ran out."""
     pending = [root]
     seen = 0
-    while pending and seen < budget:
+    while pending:
+        if seen >= SELECTION_WALK:
+            state["exhausted"] = True
+            return
         node = pending.pop()
         seen += 1
         try:
-            if "Text" in node.get_interfaces() and Atspi.Text.get_n_selections(node):
-                for index in range(Atspi.Text.get_n_selections(node)):
-                    chosen = Atspi.Text.get_selection(node, index)
-                    text = Atspi.Text.get_text(
-                        node, chosen.start_offset, chosen.end_offset
-                    )
-                    found.append(
-                        (
-                            node.get_role_name() or "",
-                            text,
-                            chosen.start_offset,
-                            chosen.end_offset,
-                        )
-                    )
-            # Reading order: first child comes off the list first.
-            children = [
-                node.get_child_at_index(i) for i in range(node.get_child_count())
-            ]
-            pending.extend(reversed([c for c in children if c is not None]))
+            has_text = "Text" in node.get_interfaces()
+            children = _children(node)
         except GLib.Error:
             continue
-    return found
+        if has_text:
+            yield node
+        pending.extend(reversed(children))
 
 
-def _chrome_selection(root: Any) -> list[tuple[str, str, int, int]]:
-    """Chrome's selection, from the focused document's own record of it."""
-    found: list[tuple[str, str, int, int]] = []
+Found = tuple[str, str, int, int, Any]
+
+
+def _selected_texts(
+    root: Any, read_text: bool, first_only: bool
+) -> tuple[list[Found], bool]:
+    """(role name, selected text, start, end, object) of the text objects under root that
+    have a selection, and whether the walk or a read was cut short. Each read stops at
+    SELECTION_LIMIT characters. With `read_text` off only the offsets are read."""
+    found: list[Found] = []
+    state = {"exhausted": False}
+    cut = False
+    total = 0
+    for node in _text_objects(root, state):
+        try:
+            for index in range(Atspi.Text.get_n_selections(node)):
+                chosen = Atspi.Text.get_selection(node, index)
+                low, high = chosen.start_offset, chosen.end_offset
+                stop = min(high, low + SELECTION_LIMIT)
+                cut = cut or stop < high
+                text = Atspi.Text.get_text(node, low, stop) if read_text else ""
+                found.append((node.get_role_name() or "", text, low, high, node))
+                total += len(text)
+        except GLib.Error:
+            continue
+        if found and (first_only or total > SELECTION_LIMIT):
+            cut = cut or total > SELECTION_LIMIT
+            break
+    return found, cut or state["exhausted"]
+
+
+def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]:
+    """Chrome's selection from the focused document's own record of it: (pieces, start,
+    end, cut). One object is read in one bounded read; a selection across objects is read
+    in document order from the first object's offset to the last object's."""
+    state = {"exhausted": False}
     pending = [root]
     seen = 0
     while pending and seen < SELECTION_WALK:
@@ -1099,41 +1189,90 @@ def _chrome_selection(root: Any) -> list[tuple[str, str, int, int]]:
         seen += 1
         try:
             if "Document" in node.get_interfaces():
-                for chosen in Atspi.Document.get_text_selections(node) or []:
-                    text = Atspi.Text.get_text(
-                        chosen.start_object, chosen.start_offset, chosen.end_offset
-                    )
-                    found.append(
-                        (
-                            chosen.start_object.get_role_name() or "",
-                            text,
-                            chosen.start_offset,
-                            chosen.end_offset,
+                chosen = Atspi.Document.get_text_selections(node) or []
+                if chosen:
+                    pieces: list[tuple[str, str]] = []
+                    cut = False
+                    for pick in chosen:
+                        if pick.start_object == pick.end_object:
+                            stop = min(
+                                pick.end_offset, pick.start_offset + SELECTION_LIMIT
+                            )
+                            cut = cut or stop < pick.end_offset
+                            pieces.append(
+                                (
+                                    pick.start_object.get_role_name() or "",
+                                    Atspi.Text.get_text(
+                                        pick.start_object, pick.start_offset, stop
+                                    ),
+                                )
+                            )
+                            continue
+                        more, short = range_pieces(
+                            _text_objects(node, state),
+                            pick.start_object,
+                            pick.start_offset,
+                            pick.end_object,
+                            pick.end_offset,
+                            lambda item: item.get_role_name() or "",
+                            Atspi.Text.get_text,
+                            Atspi.Text.get_character_count,
                         )
+                        pieces.extend(more)
+                        cut = cut or short
+                    return (
+                        pieces,
+                        chosen[0].start_offset,
+                        chosen[-1].end_offset,
+                        cut or state["exhausted"],
                     )
-                if found:
-                    return found
-            pending.extend(
-                reversed(
-                    [
-                        c
-                        for c in (
-                            node.get_child_at_index(i)
-                            for i in range(node.get_child_count())
-                        )
-                        if c is not None
-                    ]
-                )
-            )
+            pending.extend(reversed(_children(node)))
         except (GLib.Error, AttributeError, TypeError):
             continue
-    return found
+    return [], 0, 0, bool(pending)
+
+
+def _konsole_row_width(node: Any) -> int:
+    """Konsole's cells a row, from where the first cell of the second row sits."""
+
+    def below() -> int:
+        edge = Atspi.CoordType.WINDOW
+        box = Atspi.Text.get_character_extents(node, 0, edge)
+        return Atspi.Text.get_offset_at_point(
+            node, box.x + box.width // 2, box.y + box.height + box.height // 2, edge
+        )
+
+    return konsole_row_width(below, Atspi.Text.get_character_count(node))
+
+
+def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | None:
+    """(text, start, end, cut) of what is selected under the frame, or None."""
+    if toolkit == "chrome":
+        pieces, start, end, cut = _chrome_selection(frame)
+        text, short = join_pieces_cut(pieces)
+        return (text, start, end, cut or short) if pieces else None
+    chosen, cut = _selected_texts(frame, toolkit != "konsole", toolkit == "konsole")
+    if not chosen:
+        return None
+    start, end = chosen[0][2], chosen[-1][3]
+    if toolkit == "konsole":
+        terminal = chosen[0][4]
+        text, short = konsole_selection_cut(
+            lambda i, j: Atspi.Text.get_text(terminal, i, j),
+            start,
+            end,
+            _konsole_row_width(terminal),
+        )
+        return text, start, end, cut or short
+    text, short = join_pieces_cut([(role, part) for role, part, _, _, _ in chosen])
+    return text, start, end, cut or short
 
 
 def read_selection() -> dict[str, Any]:
     """What is selected in the program in front, read through the accessibility bus.
     Only reads: it never turns the switch on (the capture holds it), moves a pointer,
-    presses a key or takes focus. Nothing it reads is written to any log."""
+    presses a key or takes focus. Nothing it reads is written to any log. It always
+    answers with text or a reason, never an error."""
     if not HAVE_GI:
         return {"none": "not-on-bus"}
     try:
@@ -1149,67 +1288,29 @@ def read_selection() -> dict[str, Any]:
     if active is None:
         return {"none": "no-focus"}
     app, frame = active
-    app_name = app.get_name() or ""
     try:
-        toolkit = toolkit_of(app_name, app.get_toolkit_name() or "")
-    except (GLib.Error, AttributeError):
-        toolkit = toolkit_of(app_name, "")
-    try:
-        chosen = (
-            _chrome_selection(frame)
-            if toolkit == "chrome"
-            else _selected_texts(frame, SELECTION_WALK)
-        )
-        if toolkit == "konsole" and chosen:
-            text = _konsole_text(frame)
-        else:
-            text = join_selected_pieces([(role, part) for role, part, _, _ in chosen])
-    except GLib.Error:
-        return {"none": "not-on-bus"}
-    if not chosen or not text.strip(OBJECT_REPLACEMENT + " \t\n"):
+        app_name = app.get_name() or ""
+        pid = app.get_process_id()
+        try:
+            kit = app.get_toolkit_name() or ""
+        except (GLib.Error, AttributeError):
+            kit = ""
+        toolkit = toolkit_of(app_name, kit)
+        read = _read_selected(toolkit, frame)
+    except Exception:  # noqa: BLE001 - the program may vanish mid-read; that is "no focus"
+        return {"none": "no-focus"}
+    if read is None or not read[0].strip(OBJECT_REPLACEMENT + " \t\n"):
         return {"none": "no-selection"}
+    text, start, end, cut = read
     return {
         "text": text[: SELECTION_LIMIT - 1],
         "toolkit": toolkit,
         "app": app_name,
-        "pid": app.get_process_id(),
-        "start": chosen[0][2],
-        "end": chosen[-1][3],
-        "cut": len(text) >= SELECTION_LIMIT or len(chosen) >= SELECTION_WALK,
+        "pid": pid,
+        "start": start,
+        "end": end,
+        "cut": cut or len(text) >= SELECTION_LIMIT,
     }
-
-
-def _konsole_text(frame: Any) -> str:
-    """Konsole's terminal text object, read only over the range get_selection gives."""
-    chosen = _selected_texts(frame, SELECTION_WALK)
-    if not chosen:
-        return ""
-    terminal = None
-    pending = [frame]
-    seen = 0
-    while pending and seen < SELECTION_WALK and terminal is None:
-        node = pending.pop()
-        seen += 1
-        try:
-            if "Text" in node.get_interfaces() and Atspi.Text.get_n_selections(node):
-                terminal = node
-                break
-            pending.extend(
-                node.get_child_at_index(i) for i in range(node.get_child_count())
-            )
-        except GLib.Error:
-            continue
-    if terminal is None:
-        return ""
-    span = Atspi.Text.get_selection(terminal, 0)
-    count = Atspi.Text.get_character_count(terminal)
-    width = konsole_row_width(Atspi.Text.get_text(terminal, 0, count), count)
-    return konsole_selection(
-        lambda i, j: Atspi.Text.get_text(terminal, i, j),
-        span.start_offset,
-        span.end_offset,
-        width,
-    )
 
 
 # ---------------------------------------------------------------- the conversation with the app

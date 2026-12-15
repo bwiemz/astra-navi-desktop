@@ -109,6 +109,58 @@ function python(body: string[]): { lines: string[]; stderr: string; status: numb
   return { lines: ran.stdout.trim().split("\n"), stderr: ran.stderr, status: ran.status };
 }
 
+const FAKE_BUS = [
+  "class Bus: apps = []; picks = []",
+  "bus = Bus()",
+  "class Rect: pass",
+  "class Node:",
+  "    def __init__(self, role, children=None, ifaces=None):",
+  "        self.role, self.children, self.ifaces = role, children or [], ifaces or []",
+  "        self.active, self.selection, self.texts = False, None, ''",
+  "    def get_role_name(self): return self.role",
+  "    def get_interfaces(self): return self.ifaces",
+  "    def get_child_count(self): return len(self.children)",
+  "    def get_child_at_index(self, i): return self.children[i]",
+  "    def get_state_set(self): return self",
+  "    def contains(self, state): return self.active",
+  "class App:",
+  "    def __init__(self, name, frame): self.name, self.frame = name, frame",
+  "    def get_name(self): return self.name",
+  "    def get_process_id(self): return 99",
+  "    def get_toolkit_name(self): return 'Qt'",
+  "    def get_child_count(self): return 1",
+  "    def get_child_at_index(self, i): return self.frame",
+  "class Desk:",
+  "    def get_child_count(self): return len(bus.apps)",
+  "    def get_child_at_index(self, i): return bus.apps[i]",
+  "class TextApi:",
+  "    @staticmethod",
+  "    def get_n_selections(n): return 1 if n.selection else 0",
+  "    @staticmethod",
+  "    def get_selection(n, i):",
+  "        r = Rect(); r.start_offset, r.end_offset = n.selection; return r",
+  "    @staticmethod",
+  "    def get_text(n, i, j): return n.texts[i:j]",
+  "    @staticmethod",
+  "    def get_character_count(n): return len(n.texts)",
+  "class DocApi:",
+  "    @staticmethod",
+  "    def get_text_selections(n): return bus.picks",
+  "class StateType: ACTIVE = 1",
+  "class FakeAtspi:",
+  "    StateType = StateType; Text = TextApi; Document = DocApi",
+  "    @staticmethod",
+  "    def init(): pass",
+  "    @staticmethod",
+  "    def set_timeout(a, b): pass",
+  "    @staticmethod",
+  "    def get_desktop(n): return Desk()",
+  "class FakeGLib: Error = OSError",
+  "hands.HAVE_GI, hands.Atspi, hands.GLib = True, FakeAtspi, FakeGLib",
+  "def boom(*a): raise AssertionError('switched')",
+  "hands.controls._switch_on = boom",
+].join("\n");
+
 describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequired()))(
   "hands.py read_selection helpers",
   () => {
@@ -128,12 +180,12 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           // Without the width a run of blank cells ends a row (blank lines are dropped).
           "loose = hands.konsole_selection(text_at, start, end)",
           'print(loose.split("\\n")[0] == "NG: zebra", "last" in loose)',
-          "print(hands.konsole_row_width(grid[:-1] + 'x', len(grid)))",
+          "print(hands.konsole_row_width(lambda: 110, len(grid)))",
           // A huge range reads only enough rows, and the answer is cut.
           "big = hands.konsole_selection(lambda i, j: 'abc\\n' * ((j - i) // 4 + 1), 0, 10**9, 0)",
           "print(len(big) <= hands.SELECTION_LIMIT, len(big) > 4000)",
         ]);
-        expect(ran.lines, ran.stderr).toEqual(["True", "True True", "0", "True True"]);
+        expect(ran.lines, ran.stderr).toEqual(["True", "True True", "110", "True True"]);
         expect(ran.status).toBe(0);
       },
       testLimit(20_000),
@@ -154,6 +206,152 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
         expect(ran.lines, ran.stderr).toEqual([
           String.raw`'    int zebra = 41;\n11\t+    int ZEBRA_42 = 42'`,
           "True True True",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "reads a huge Konsole selection in bounded calls and says it was cut",
+      () => {
+        const ran = python([
+          "calls = []",
+          "def text_at(i, j):",
+          "    calls.append(j - i + 1)",
+          "    return 'abc\\n' * ((j - i) // 4 + 1)",
+          "text, cut = hands.konsole_selection_cut(text_at, 0, 1_000_000)",
+          "print(len(calls) < 100, max(calls) <= hands.GRID_CHUNK, cut, len(text) <= 4001)",
+          "calls.clear()",
+          "text, cut = hands.konsole_selection_cut(lambda i, j: '\\n' * (j - i + 1), 0, 1_000_000, 0)",
+          "print(cut, repr(text))",
+          "calls.clear()",
+          "hands.konsole_selection_cut(text_at, 0, 1_000_000, 110)",
+          "print(len(calls) < 200, max(calls) <= 110)",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["True True True True", "True ''", "True True"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "gets the row width from geometry, or takes the loose path",
+      () => {
+        const ran = python([
+          "print(hands.konsole_row_width(lambda: 110, 4400))",
+          "def boom(): raise RuntimeError('no extents')",
+          "print(hands.konsole_row_width(boom, 4400))",
+          "print([hands.konsole_row_width(lambda v=v: v, 4400) for v in (0, -3, 1001, 4401, 97)])",
+          // With the width, an intentional blank line stays; the loose path drops it.
+          "W = 110",
+          "rows = ['one', '', 'two']",
+          "grid = ''.join(r + '\\n' * (W - len(r)) for r in rows)",
+          "t = lambda i, j: grid[i:j + 1]",
+          "print(repr(hands.konsole_selection(t, 0, 3 * W, hands.konsole_row_width(lambda: W, 3 * W))))",
+          "print(repr(hands.konsole_selection(t, 0, 3 * W, hands.konsole_row_width(boom, 3 * W))))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "110",
+          "0",
+          "[0, 0, 0, 0, 0]",
+          String.raw`'one\n\ntwo'`,
+          String.raw`'one\ntwo'`,
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "sets cut whenever a read stopped early",
+      () => {
+        const ran = python([
+          "print(hands.join_pieces_cut([('paragraph', 'x' * 1000)] * 10)[1])",
+          "print(hands.join_pieces_cut([('paragraph', 'short')]))",
+          FAKE_BUS,
+          "frame = Node('frame', children=[Node('filler') for _ in range(3000)])",
+          "frame.children[0].children = []",
+          "frame.active = True",
+          "bus.apps = [App('Kate', frame)]",
+          "r = hands.read_selection()",
+          // The walk ran out of budget before finding a selection: nothing selected, but with
+          // a selection in the first object the answer carries cut.
+          "print(r)",
+          "frame.children[0].selection = (0, 5); frame.children[0].texts = 'hello'",
+          "frame.children[0].ifaces = ['Text']",
+          "r = hands.read_selection()",
+          "print(r['text'], r['cut'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "True",
+          "('short', False)",
+          "{'none': 'no-selection'}",
+          "hello True",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "always answers: a program that vanishes mid-read is no-focus",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          "frame = Node('frame', children=[None, Node('t')])",
+          "frame.active = True",
+          "class Gone(App):",
+          "    def get_name(self): raise RuntimeError('gone')",
+          "bus.apps = [Gone('x', frame)]",
+          "print(hands.handle({'op': 'read_selection'}))",
+          "bus.apps = [App('Kate', frame)]",
+          "print(hands.handle({'op': 'read_selection'}))",
+          "bus.apps = [App('konsole', frame)]",
+          "print(hands.handle({'op': 'read_selection'}))",
+          "bus.apps = []",
+          "print(hands.handle({'op': 'read_selection'}))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "{'none': 'no-focus'}",
+          "{'none': 'no-selection'}",
+          "{'none': 'no-selection'}",
+          "{'none': 'not-on-bus'}",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "reads a Chrome selection across objects in document order",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          "def mk(name, text): n = Node(name, ifaces=['Text']); n.texts = text; return n",
+          "a, b, c = mk('paragraph', 'AAAA first'), mk('paragraph', 'BBBB middle'), mk('paragraph', 'CCCC last')",
+          "o = mk('paragraph', 'other')",
+          "doc = Node('document web', children=[o, a, b, c], ifaces=['Document'])",
+          "length = lambda n: len(n.texts)",
+          "text = lambda n, i, j: n.texts[i:j]",
+          "role = lambda n: n.role",
+          "state = {'exhausted': False}",
+          "pieces, cut = hands.range_pieces(iter(doc.children), a, 5, c, 4, role, text, length)",
+          "print(pieces, cut)",
+          "pieces, cut = hands.range_pieces(iter(doc.children), b, 2, b, 6, role, text, length)",
+          "print(pieces, cut)",
+          "big = mk('paragraph', 'z' * 10000)",
+          "pieces, cut = hands.range_pieces(iter([big, c]), big, 0, c, 4, role, text, length)",
+          "print(len(pieces[0][1]) <= 4001, cut)",
+          // The whole op, through Document.get_text_selections.
+          "class Pick:",
+          "    def __init__(s, so, sf, eo, ef): s.start_object, s.start_offset, s.end_object, s.end_offset = so, sf, eo, ef",
+          "frame = Node('frame', children=[doc]); frame.active = True",
+          "bus.apps = [App('Google Chrome', frame)]",
+          "bus.picks = [Pick(a, 5, c, 4)]",
+          "r = hands.read_selection()",
+          "print(r['toolkit'], repr(r['text']), r['cut'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "[('paragraph', 'first'), ('paragraph', 'BBBB middle'), ('paragraph', 'CCCC')] False",
+          "[('paragraph', 'BB m')] False",
+          "True True",
+          String.raw`chrome 'first\nBBBB middle\nCCCC' False`,
         ]);
       },
       testLimit(20_000),
