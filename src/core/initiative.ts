@@ -207,6 +207,47 @@ export interface InitiativeDeps {
   now?(): number;
 }
 
+/** Why Initiative held an event back: do-not-disturb, a game, or a confidence below the threshold. */
+export type HeldFor = "dnd" | "game" | "threshold";
+
+/** What one item in the attention digest carries, so it is told with exactly its own marks. */
+export interface DigestMarks {
+  outsideText: boolean;
+  seenOnScreen: VisualCaptureTarget[];
+  /** Its told-ledger keys, written down once its telling is delivered. */
+  keys: string[];
+  category: string;
+}
+
+/** One thing held for later and not yet told, as saved across a restart. */
+export interface HeldRecord {
+  id: string;
+  kind: string;
+  category: string;
+  urgency: UrgencyTier;
+  text: string;
+  plain: string;
+  /** ISO, the original time: a restart never makes it younger. */
+  heldAt: string;
+  buildLineage?: BuildLineage;
+  outsideText: boolean;
+  seenOnScreen: VisualCaptureTarget[];
+  keys: string[];
+  /** Which hold it was in: the attention digest, or Initiative's own held queue. */
+  from: "digest" | "held";
+  heldFor?: HeldFor;
+}
+
+/** What Initiative holds for later (see `heldState()`). */
+export interface InitiativeHeldState {
+  /** Items now in the arbiter's digest, by digest id. */
+  digestMarks: [string, DigestMarks][];
+  /** Held-queue events, and items in a telling not yet delivered. */
+  records: HeldRecord[];
+  /** `fromState` of the auto-flush whose items are still being told. */
+  tellingFrom: AttentionState | null;
+}
+
 /** Shortest pause between two things she brings up by herself. */
 const MIN_GAP_MS = 20_000;
 /** The same problem is not raised again within this long. */
@@ -236,7 +277,50 @@ type Queued = ShipEvent & {
   tacticalDedupeKey?: string;
   tacticalEnqueuedAt?: number;
   tacticalBudgetTimestamp?: number;
+  /**
+   * The held-for-later records this event tells: its own once it is held, or its items' for a
+   * summary. They leave when it is delivered, or when it is let go untold.
+   */
+  heldIds?: string[];
 };
+
+/** The kinds a restored held event may have; a digest item's other kinds are told as alerts. */
+const HELD_EVENT_KINDS = [
+  "reminder",
+  "mission",
+  "alert",
+  "briefing",
+  "routine",
+  "order",
+  "agenda",
+] as const satisfies readonly ShipEvent["kind"][];
+
+function heldEventKind(kind: string): (typeof HELD_EVENT_KINDS)[number] {
+  return HELD_EVENT_KINDS.find((known) => known === kind) ?? "alert";
+}
+
+/** The told-ledger keys an event carries. */
+function keysOf(event: Queued): string[] {
+  return event.keys ?? (event.key ? [event.key] : []);
+}
+
+function copyMarks(marks: DigestMarks): DigestMarks {
+  return {
+    outsideText: marks.outsideText,
+    seenOnScreen: marks.seenOnScreen.map((seen) => ({ ...seen })),
+    keys: [...marks.keys],
+    category: marks.category,
+  };
+}
+
+function copyRecord(record: HeldRecord): HeldRecord {
+  return {
+    ...record,
+    seenOnScreen: record.seenOnScreen.map((seen) => ({ ...seen })),
+    keys: [...record.keys],
+    ...(record.buildLineage ? { buildLineage: { ...record.buildLineage } } : {}),
+  };
+}
 
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return (
@@ -335,19 +419,25 @@ export class Initiative {
   private readonly recentDeliveries: ProactiveDeliveryRecord[] = [];
   private attentionSeq = 0;
   /**
-   * What the events put in the attention digest carried, so the digest is told with the same
-   * marks. Kept here and not in the digest items, which are also handed out over RPC.
+   * What each event put in the attention digest carried, by its id there, so the digest is told
+   * with exactly its items' marks, and its telling writes their keys down once it is delivered.
+   * Kept here and not in the digest items, which are also handed out over RPC. Bounded by the
+   * digest: an item it let go is forgotten, and a flush takes the flushed ones.
    */
-  private digestCarries: { outsideText: boolean; seenOnScreen: VisualCaptureTarget[] } = {
-    outsideText: false,
-    seenOnScreen: [],
-  };
+  private readonly digestMarks = new Map<string, DigestMarks>();
   /**
-   * The keys of each event put in the attention digest, by its id there, so the digest's telling
-   * writes them down as told once it is delivered. Bounded by the digest: an item it let go is
-   * forgotten, and all of it is cleared at a flush.
+   * Everything held for later and not yet told, by id: each event in the held queue, and each item
+   * of a flushed digest until its telling reaches `deliver`. Oldest first.
    */
-  private readonly digestKeys = new Map<string, string[]>();
+  private readonly heldRecords = new Map<string, HeldRecord>();
+  /** Where he came back from, while the items of that return's telling are not yet delivered. */
+  private tellingFrom: AttentionState | null = null;
+  private heldSeq = 0;
+  private readonly heldListeners = new Set<() => void>();
+  /** Goes up at every change to what `heldState()` reports, so that the change can be told. */
+  private heldEdits = 0;
+  /** How many `withHeld` calls are under way: only the outermost tells the listeners. */
+  private heldDepth = 0;
 
   constructor(deps: InitiativeDeps) {
     this.deps = deps;
@@ -782,64 +872,83 @@ export class Initiative {
     summary: string;
     count: number;
     items: readonly DigestItem[];
+    fromState?: AttentionState;
   }): void {
-    const { summary, count } = flushed;
-    const carries = this.digestCarries;
-    this.digestCarries = { outsideText: false, seenOnScreen: [] };
-    // Its items' keys go with the telling, so `told` writes them down only once it is delivered.
-    const keys = this.takeDigestKeys(flushed.items);
-    if (count <= 0 || !summary) return;
-    if (this.quiet()) {
-      this.hold({
+    this.withHeld(() => {
+      const { summary, count, items } = flushed;
+      // Each flushed item's own marks. One no record describes was put in the digest by another
+      // producer, whose words may be a program's (a build's compiler output): it is outside text.
+      const marked = items.map((item) => ({ item, marks: this.digestMarks.get(item.id) }));
+      const flushedIds = new Set(items.map((item) => item.id));
+      const queued = new Set(this.arbiter?.queuedDigest().map((item) => item.id) ?? []);
+      for (const [id, marks] of this.digestMarks) {
+        if (queued.has(id)) continue;
+        this.digestMarks.delete(id);
+        this.heldEdits += 1;
+        // Let go by the arbiter's full digest: never told, so, as in `hold`, it may be raised again.
+        if (!flushedIds.has(id)) for (const key of marks.keys) this.lastRaised.delete(key);
+      }
+      if (count <= 0 || !summary) return;
+      // Stale items are never told, so only the others wait as records until the telling is
+      // delivered. The summary's marks and keys still cover them all, as before.
+      const heldIds: string[] = [];
+      for (const { item, marks } of marked) {
+        if (item.stale) continue;
+        this.heldRecords.delete(item.id);
+        this.heldRecords.set(item.id, {
+          id: item.id,
+          kind: item.kind,
+          category: marks?.category ?? item.kind,
+          urgency: item.urgency,
+          text: item.text,
+          plain: item.plain,
+          heldAt: item.queuedAt,
+          ...(item.buildLineage ? { buildLineage: { ...item.buildLineage } } : {}),
+          outsideText: marks?.outsideText ?? true,
+          seenOnScreen: [...(marks?.seenOnScreen ?? [])],
+          keys: [...(marks?.keys ?? [])],
+          from: "digest",
+        });
+        this.heldEdits += 1;
+        heldIds.push(item.id);
+      }
+      if (flushed.fromState !== undefined && heldIds.length > 0) {
+        this.tellingFrom = flushed.fromState;
+        this.heldEdits += 1;
+      }
+      const outsideText = marked.some(({ marks }) => marks?.outsideText ?? true);
+      const seen = mergeSeen(...marked.map(({ marks }) => marks?.seenOnScreen));
+      // Its items' keys go with the telling, so `told` writes them down only once it is delivered.
+      const keys = [...new Set(marked.flatMap(({ marks }) => marks?.keys ?? []))];
+      const event: Queued = {
         kind: "briefing",
         requested: false,
         text: summary,
         plain: summary,
         digestSummary: true,
-        ...(carries.outsideText ? { outsideText: true } : {}),
-        ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
+        ...(outsideText ? { outsideText: true } : {}),
+        ...(seen.length > 0 ? { seenOnScreen: seen } : {}),
         ...(keys.length > 0 ? { keys } : {}),
-      });
-      return;
-    }
-    this.waiting.push({
-      kind: "briefing",
-      requested: false,
-      text: summary,
-      plain: summary,
-      digestSummary: true,
-      ...(carries.outsideText ? { outsideText: true } : {}),
-      ...(carries.seenOnScreen.length > 0 ? { seenOnScreen: carries.seenOnScreen } : {}),
-      ...(keys.length > 0 ? { keys } : {}),
-    });
-    void this.drain();
-  }
-
-  /**
-   * The keys of the flushed items. Every other item remembered was let go by the arbiter's full
-   * digest: it was never told, so, as in `hold`, it may be raised again.
-   */
-  private takeDigestKeys(items: readonly DigestItem[]): string[] {
-    const flushed = new Set(items.map((item) => item.id));
-    const keys = new Set<string>();
-    for (const [id, itemKeys] of this.digestKeys) {
-      for (const key of itemKeys) {
-        if (flushed.has(id)) keys.add(key);
-        else this.lastRaised.delete(key);
+        heldIds,
+      };
+      if (this.quiet()) {
+        this.hold(event);
+        return;
       }
-    }
-    this.digestKeys.clear();
-    return [...keys];
+      this.waiting.push(event);
+      void this.drain();
+    });
   }
 
   /** Forgets the items the arbiter's full digest let go since: never told, they may be raised again. */
-  private forgetLetGoDigestKeys(): void {
-    if (this.arbiter === null || this.digestKeys.size === 0) return;
+  private forgetLetGoDigestMarks(): void {
+    if (this.arbiter === null || this.digestMarks.size === 0) return;
     const queued = new Set(this.arbiter.queuedDigest().map((item) => item.id));
-    for (const [id, keys] of this.digestKeys) {
+    for (const [id, marks] of this.digestMarks) {
       if (queued.has(id)) continue;
-      this.digestKeys.delete(id);
-      for (const key of keys) this.lastRaised.delete(key);
+      this.digestMarks.delete(id);
+      this.heldEdits += 1;
+      for (const key of marks.keys) this.lastRaised.delete(key);
     }
   }
 
@@ -852,10 +961,16 @@ export class Initiative {
       onOverlayNotice?: (item: AttentionItem) => void;
     },
   ): void {
-    // Another arbiter's digest is not this one's: what the old one held is never told.
-    if (arbiter !== this.arbiter) {
-      this.digestCarries = { outsideText: false, seenOnScreen: [] };
-      this.takeDigestKeys([]);
+    // Another arbiter's digest is not this one's: what the old one held is never told, so it may
+    // be raised again. The first arbiter replaces none: marks restored before it came are its own.
+    if (this.arbiter !== null && arbiter !== this.arbiter) {
+      this.withHeld(() => {
+        for (const marks of this.digestMarks.values()) {
+          for (const key of marks.keys) this.lastRaised.delete(key);
+        }
+        if (this.digestMarks.size > 0) this.heldEdits += 1;
+        this.digestMarks.clear();
+      });
     }
     this.arbiter = arbiter;
     this.bindArbiterAutoFlush(arbiter);
@@ -1125,14 +1240,18 @@ export class Initiative {
 
   /** Remembers what an event put in the attention digest (as `item`) carries, for when it is told. */
   private digested(event: Queued, item: AttentionItem): void {
-    if (event.outsideText) this.digestCarries.outsideText = true;
-    this.digestCarries.seenOnScreen = mergeSeen(
-      this.digestCarries.seenOnScreen,
-      event.seenOnScreen,
-    );
-    const keys = event.keys ?? (event.key ? [event.key] : []);
-    if (keys.length > 0) this.digestKeys.set(item.id, keys);
-    this.forgetLetGoDigestKeys();
+    this.withHeld(() => {
+      this.digestMarks.set(item.id, {
+        outsideText: event.outsideText === true,
+        seenOnScreen: mergeSeen(event.seenOnScreen),
+        keys: [...keysOf(event)],
+        category: item.category ?? item.kind,
+      });
+      this.heldEdits += 1;
+      // A summary of held things put in the digest is held as this one item now, with its marks.
+      this.dropRecords(event.heldIds);
+      this.forgetLetGoDigestMarks();
+    });
   }
 
   private defaultSignals(): AttentionSignals {
@@ -1313,6 +1432,8 @@ export class Initiative {
       kind: "alert",
       requested: false,
       keys: held.flatMap((event) => event.keys ?? (event.key ? [event.key] : [])),
+      // Their records stay until this telling is delivered: they are in it now, not in the queue.
+      heldIds: held.flatMap((event) => event.heldIds ?? []),
       // A lead names a game, and a game's name comes from a running program.
       outsideText: lead !== null || held.some((event) => event.outsideText),
       ...seenOnScreenOf(held),
@@ -1323,6 +1444,10 @@ export class Initiative {
           : held.length === 1
             ? (held[0]?.text ?? "")
             : `While do-not-disturb was on, ${held.length} things came up:\n${list}`,
+    });
+    // The same records, now listed as in a telling rather than in the held queue.
+    this.withHeld(() => {
+      this.heldEdits += 1;
     });
     void this.drain();
   }
@@ -1336,25 +1461,216 @@ export class Initiative {
     return this.held.length;
   }
 
+  /**
+   * Holds an event back. One held for the first time gets a record of its own; a summary (and a
+   * restored event) already carries its records in `heldIds`.
+   */
   private hold(event: Queued): void {
-    this.held.push(event);
-    if (this.held.length > MAX_HELD) {
-      // The oldest is let go. It was never told, so it may be raised again.
-      const dropped = this.held.shift();
-      for (const key of dropped?.keys ?? (dropped?.key ? [dropped.key] : [])) {
-        this.lastRaised.delete(key);
+    this.withHeld(() => {
+      this.held.push(event.heldIds === undefined ? this.recordHeld(event) : event);
+      this.heldEdits += 1;
+      if (this.held.length > MAX_HELD) {
+        // The oldest is let go. It was never told, so it may be raised again.
+        const dropped = this.held.shift();
+        if (dropped) {
+          for (const key of keysOf(dropped)) this.lastRaised.delete(key);
+          this.dropRecords(dropped.heldIds);
+        }
+      }
+    });
+  }
+
+  /** Records an event held for the first time, with why it was held, and returns it carrying its id. */
+  private recordHeld(event: Queued): Queued {
+    let id: string;
+    do {
+      this.heldSeq += 1;
+      id = `held-${this.heldSeq}`;
+    } while (this.heldRecords.has(id));
+    const heldFor: HeldFor = this.deps.doNotDisturb()
+      ? "dnd"
+      : (this.deps.inGame?.() ?? null) !== null
+        ? "game"
+        : "threshold";
+    this.heldRecords.set(id, {
+      id,
+      kind: event.kind,
+      category: event.proactiveCategory ?? event.kind,
+      urgency: defaultUrgencyForEvent(event),
+      text: event.text,
+      plain: event.plain ?? event.text,
+      heldAt: new Date(this.now()).toISOString(),
+      ...(event.buildLineage ? { buildLineage: { ...event.buildLineage } } : {}),
+      outsideText: event.outsideText === true,
+      seenOnScreen: mergeSeen(event.seenOnScreen),
+      keys: [...keysOf(event)],
+      from: "held",
+      heldFor,
+    });
+    return { ...event, heldIds: [id] };
+  }
+
+  /** Writes down, for the next start, that these have now been told, and lets their records go. */
+  private told(events: readonly Queued[]): void {
+    for (const event of events) {
+      if (event.kind === "tactical") continue;
+      for (const key of keysOf(event)) {
+        this.deps.onRaised?.(key, this.now());
+      }
+    }
+    this.letGo(events);
+  }
+
+  /** Lets go of the records these events tell: they were told, or will never be. */
+  private letGo(events: readonly Queued[]): void {
+    this.withHeld(() => {
+      for (const event of events) this.dropRecords(event.heldIds);
+    });
+  }
+
+  /** Deletes these records. With none of a return's telling left, that telling is over. */
+  private dropRecords(ids: readonly string[] | undefined): void {
+    for (const id of ids ?? []) {
+      if (this.heldRecords.delete(id)) this.heldEdits += 1;
+    }
+    if (
+      this.tellingFrom !== null &&
+      ![...this.heldRecords.values()].some((record) => record.from === "digest")
+    ) {
+      this.tellingFrom = null;
+      this.heldEdits += 1;
+    }
+  }
+
+  /** Runs `change`, then tells the held listeners once if what `heldState()` reports moved. */
+  private withHeld<T>(change: () => T): T {
+    const edits = this.heldEdits;
+    this.heldDepth += 1;
+    try {
+      return change();
+    } finally {
+      this.heldDepth -= 1;
+      if (this.heldDepth === 0 && this.heldEdits !== edits) {
+        for (const listener of [...this.heldListeners]) {
+          try {
+            listener();
+          } catch {
+            // Isolate listener errors.
+          }
+        }
       }
     }
   }
 
-  /** Writes down, for the next start, that these have now been told. */
-  private told(events: readonly Queued[]): void {
-    for (const event of events) {
-      if (event.kind === "tactical") continue;
-      for (const key of event.keys ?? (event.key ? [event.key] : [])) {
-        this.deps.onRaised?.(key, this.now());
+  /**
+   * What is held for later, to be saved across a restart: the marks of the items in the arbiter's
+   * digest, and a record of each held-queue event (in queue order) and each item in a telling not
+   * yet delivered (in the order they were flushed).
+   */
+  heldState(): InitiativeHeldState {
+    const inQueue = [...new Set(this.held.flatMap((event) => event.heldIds ?? []))];
+    const queued = new Set(inQueue);
+    const records = [
+      ...inQueue.flatMap((id) => {
+        const record = this.heldRecords.get(id);
+        return record ? [record] : [];
+      }),
+      ...[...this.heldRecords.values()].filter((record) => !queued.has(record.id)),
+    ];
+    return {
+      digestMarks: [...this.digestMarks].map(([id, marks]): [string, DigestMarks] => [
+        id,
+        copyMarks(marks),
+      ]),
+      records: records.map(copyRecord),
+      tellingFrom: this.tellingFrom,
+    };
+  }
+
+  /**
+   * Puts back what `heldState()` gave before a restart: the digest items' marks, the held queue's
+   * events (each keeping its id, time and reason), and when each key was last raised, so a producer
+   * raising the same thing again is a repeat. That is kept in memory only: it is not told again.
+   */
+  restoreHeld(input: {
+    digestMarks: [string, DigestMarks][];
+    held: HeldRecord[];
+    raised: [string, number][];
+  }): void {
+    this.withHeld(() => {
+      for (const [id, marks] of input.digestMarks) {
+        this.passRestoredId(id);
+        this.digestMarks.set(id, copyMarks(marks));
+        this.heldEdits += 1;
       }
-    }
+      for (const [key, at] of input.raised) {
+        if (!Number.isFinite(at)) continue;
+        this.lastRaised.set(key, Math.max(this.lastRaised.get(key) ?? at, at));
+      }
+      for (const record of input.held) {
+        if (this.heldRecords.has(record.id)) continue;
+        this.passRestoredId(record.id);
+        this.heldRecords.set(record.id, copyRecord(record));
+        this.hold({
+          kind: heldEventKind(record.kind),
+          requested: false,
+          text: record.text,
+          plain: record.plain,
+          proactiveCategory: record.category,
+          urgency: record.urgency,
+          ...(record.outsideText ? { outsideText: true } : {}),
+          ...(record.seenOnScreen.length > 0
+            ? { seenOnScreen: record.seenOnScreen.map((seen) => ({ ...seen })) }
+            : {}),
+          ...(record.keys.length > 0 ? { keys: [...record.keys] } : {}),
+          ...(record.buildLineage ? { buildLineage: { ...record.buildLineage } } : {}),
+          heldIds: [record.id],
+        });
+      }
+    });
+  }
+
+  /**
+   * Moves the id counters past a restored id, so a new record never reuses it, and a new digest
+   * item is never taken for a restored one the arbiter already holds (it would be dropped as a
+   * copy, and its marks would replace the restored item's).
+   */
+  private passRestoredId(id: string): void {
+    const held = /^held-(\d+)$/.exec(id);
+    const seq = held ? undefined : /-(\d+)$/.exec(id);
+    const n = Number((held ?? seq)?.[1]);
+    if (!Number.isSafeInteger(n)) return;
+    if (held) this.heldSeq = Math.max(this.heldSeq, n);
+    else this.attentionSeq = Math.max(this.attentionSeq, n);
+  }
+
+  /** Registers a listener told after each change to `heldState()`; returns its unsubscribe. */
+  onHeldChanged(listener: () => void): () => void {
+    this.heldListeners.add(listener);
+    return () => {
+      this.heldListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Empties the held queue (not tactical), digest marks and in-flight records, and calls
+   * arbiter.clearHeld(). A summary already on its way may still be told, but nothing of it is kept.
+   * What is forgotten was never told, so, as in `hold`, it may be raised again.
+   */
+  forgetHeld(): void {
+    this.withHeld(() => {
+      for (const event of this.held.splice(0)) {
+        for (const key of keysOf(event)) this.lastRaised.delete(key);
+      }
+      for (const marks of this.digestMarks.values()) {
+        for (const key of marks.keys) this.lastRaised.delete(key);
+      }
+      this.digestMarks.clear();
+      this.heldRecords.clear();
+      this.tellingFrom = null;
+      this.heldEdits += 1;
+      this.arbiter?.clearHeld();
+    });
   }
 
   private refundTacticalSlot(event: Queued): void {
@@ -1482,6 +1798,8 @@ export class Initiative {
               const item = this.toAttentionItem(event);
               const decision = this.arbiter.route(item, signals);
               if (decision.action === "suppress_quieted") {
+                // Never to be told: what it held for later is let go with it.
+                this.letGo([event]);
                 continue;
               }
               if (decision.action === "queue_digest") {
@@ -1586,10 +1904,11 @@ export class Initiative {
               if (event.tacticalDedupeKey) this.tacticalLastRaised.delete(event.tacticalDedupeKey);
               continue;
             }
-            for (const key of event.keys ?? (event.key ? [event.key] : [])) {
+            for (const key of keysOf(event)) {
               this.lastRaised.delete(key);
             }
           }
+          this.letGo(batch);
           console.warn("[initiative] an event could not be told:", error);
         }
       }
