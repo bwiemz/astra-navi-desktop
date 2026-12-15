@@ -31,6 +31,8 @@ export interface ChatSendInput {
   vocalToneConfidence?: number;
   /** Heard while her read-out audio still played, so it may be her own echo: it may only stop, quiet or read. */
   overReadOut?: boolean;
+  /** Sent from a desktop that draws the detail card (`SendOptions.showsCards`). */
+  showsCards?: boolean;
   away?: boolean;
   dryRun?: boolean;
   cloudConsent?: boolean;
@@ -128,6 +130,7 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
     ...(vocalTone ? { vocalTone } : {}),
     ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
     ...(params["overReadOut"] === true ? { overReadOut: true } : {}),
+    showsCards: params["showsCards"] === true,
     away: params["away"] === true,
     dryRun: params["dryRun"] === true,
     cloudConsent: params["cloudConsent"] === true,
@@ -251,6 +254,7 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
         ? { vocalToneConfidence: input.vocalToneConfidence }
         : {}),
       ...(input.overReadOut === true ? { overReadOut: true } : {}),
+      ...(input.showsCards === true ? { showsCards: true } : {}),
       away: input.away === true,
       ...(dryRun ? { dryRun: true } : {}),
       ...(input.cloudConsent === true ? { cloudConsent: true } : {}),

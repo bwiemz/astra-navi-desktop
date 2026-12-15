@@ -529,7 +529,7 @@ describe("attached, the desktop holds no fast memory: her daemon reads its own",
 
       expect(await v.say(FIFTEEN)).toEqual({ type: "heard", text: FIFTEEN });
 
-      expect(forwarded).toEqual([{ text: FIFTEEN, options: { spoken: true } }]);
+      expect(forwarded).toEqual([{ text: FIFTEEN, options: { spoken: true, showsCards: true } }]);
       // No fast try here: the daemon makes the one try for these words (R9).
       expect(v.fastResults).toEqual([]);
     },

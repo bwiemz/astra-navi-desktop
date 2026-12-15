@@ -149,12 +149,13 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
     if (localBrain) {
       // A preview is not his turn, so it leaves the memory. Attached, the daemon clears its own.
       if (deps.clearFastFollowUps && !localBrain.isDryRunMode()) deps.clearFastFollowUps();
-      localBrain.send(bounded);
+      // The window draws the detail card under her reply (8B-3b).
+      localBrain.send(bounded, { showsCards: true });
       return;
     }
     const remote = deps.attachedClient?.();
     if (remote) {
-      void remote.sendChat({ text: bounded }).catch((error: unknown) => {
+      void remote.sendChat({ text: bounded, showsCards: true }).catch((error: unknown) => {
         console.warn("[attached-daemon] chat.send failed:", error);
       });
     }

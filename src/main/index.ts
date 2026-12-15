@@ -1931,6 +1931,8 @@ const voice = createVoiceController({
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
           ...(opts.overReadOut ? { overReadOut: true } : {}),
+          // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
+          showsCards: true,
         },
         // Her cues for these words, but no sound for her lock-screen refusal while locked.
         forwardedCuePlayer(

@@ -118,6 +118,7 @@ import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
+import type { DetailItem } from "../shared/ipc.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -313,6 +314,12 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /**
+   * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
+   * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands
+   * in for it: a tool that read outside text calls that as well.
+   */
+  noteDetail?(items: readonly DetailItem[]): void;
   /**
    * Records that what she saw on screen, in a window off the safe-window allowlist, is now
    * part of the conversation (the VPI-Bench visual taint latch). Called through

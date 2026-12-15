@@ -312,6 +312,11 @@ export type BrainEvent =
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
   | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  /**
+   * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
+   * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.
+   */
+  | { type: "detail"; reply: string; items: DetailItem[]; more: number }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
   /** Her work paused while his words are made out (8B-1), and how that pause ended. */

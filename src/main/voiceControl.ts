@@ -791,6 +791,8 @@ export interface VoiceControllerDeps {
       vocalToneConfidence?: number;
       /** His speech started while she read text aloud: the words may be that text heard back. */
       overReadOut?: true;
+      /** Spoken at the PC, whose window draws the detail card (8B-3b). */
+      showsCards?: true;
     },
   ): void;
   /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
@@ -2385,6 +2387,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
       ...(overReadOut ? { overReadOut: true as const } : {}),
+      // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
+      showsCards: true as const,
     };
     // His words are the brain's now: what the fast memory held is not what he is talking
     // about. A preview is not his turn, so it leaves the memory, and so do words that may be

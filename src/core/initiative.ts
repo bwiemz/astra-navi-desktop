@@ -22,6 +22,7 @@ import {
 import { playTime } from "./gameWatch.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
+import type { DetailItem } from "../shared/ipc.ts";
 
 export interface ProactiveDeliveryRecord {
   episodeId: number | null;
@@ -134,6 +135,11 @@ export interface ShipEvent {
    * `deliver`, so a report about her brain or voice is never told through that part.
    */
   target?: string;
+  /**
+   * What a build tell read word for word (its errors), for the card under the reply that tells
+   * it (8B-3b). Rides beside `text`, never in it.
+   */
+  detail?: DetailItem[];
 }
 
 export interface InitiativeDeps {
@@ -150,6 +156,8 @@ export interface InitiativeDeps {
       seenOnScreen?: readonly VisualCaptureTarget[];
       /** The parts the events are about, when any names one (`ShipEvent.target`). */
       targets?: readonly string[];
+      /** Every told event's `detail`, in order, when any has some. */
+      detail?: DetailItem[];
     },
   ): void;
   /** Resolves when no reply is being written. */
@@ -267,6 +275,12 @@ function seenOnScreenOf(events: readonly ShipEvent[]): {
 } {
   const seen = mergeSeen(...events.map((event) => event.seenOnScreen));
   return seen.length > 0 ? { seenOnScreen: seen } : {};
+}
+
+/** Every event's card items, in order, so events told together keep them all (8B-3b). */
+function detailOf(events: readonly ShipEvent[]): { detail?: DetailItem[] } {
+  const detail = events.flatMap((event) => event.detail ?? []);
+  return detail.length > 0 ? { detail } : {};
 }
 
 function defaultUrgencyForEvent(event: ShipEvent): UrgencyTier {
@@ -1253,6 +1267,7 @@ export class Initiative {
       // A lead names a game, and a game's name comes from a running program.
       outsideText: lead !== null || held.some((event) => event.outsideText),
       ...seenOnScreenOf(held),
+      ...detailOf(held),
       text:
         lead !== null
           ? `${lead}, ${held.length === 1 ? "one thing" : `${held.length} things`} came up:\n${list}`
@@ -1500,6 +1515,7 @@ export class Initiative {
             plain: batch.map((event) => event.plain ?? event.text).join("\n"),
             ...seenOnScreenOf(batch),
             ...(targets.length > 0 ? { targets } : {}),
+            ...detailOf(batch),
           });
           this.told(batch);
           this.logProactiveDeliveries(batch, "desktop");

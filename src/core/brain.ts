@@ -8,6 +8,7 @@ import type {
 } from "node-llama-cpp";
 import type {
   BrainEvent,
+  DetailItem,
   HoldEnd,
   HoldForWordsResult,
   HoldListenerState,
@@ -25,6 +26,7 @@ import {
 import { buildSnapshotCapturedEvent } from "../shared/snapshotUndoEvents.ts";
 import { getDefaultWorkspaceWorkflowRuntime } from "./agentQueueCore.ts";
 import { defineChatSessionFunction } from "./toolFunction.ts";
+import { capDetail } from "./detailItems.ts";
 import {
   createBridgeOfficerTools,
   createTools,
@@ -314,6 +316,12 @@ const READ_OUT_HEARD_BACK =
   "Captain spoke while you were reading text aloud, so these words may be your own voice heard back. Answer in words only. If Captain wants something done, ask them to say it again.";
 /** What a call answers that was to start after the reply was stopped: nothing of it ran. */
 const NOT_STARTED_AFTER_STOP = "Not done: the reply was stopped before this call started.";
+/**
+ * Follows the words of a call that noted items for the card (8B-3b), in what the model reads and
+ * nowhere else, on a turn from a surface that draws cards (`SendOptions.showsCards`).
+ */
+export const DETAIL_SHOWN_NOTE =
+  "(Shown on his screen word for word, with the file and line. Don't repeat it; say what it means.)";
 
 export interface BrainDeps {
   config: ConfigStore;
@@ -557,6 +565,11 @@ export interface SendOptions {
    * his words and has no tools. This only ever takes trust away.
    */
   overReadOut?: boolean;
+  /**
+   * Sent from a surface that draws the detail card (the desktop window, typed or spoken at the
+   * PC): a tool result that made one tells the model it is on his screen (`DETAIL_SHOWN_NOTE`).
+   */
+  showsCards?: boolean;
 }
 
 interface QueuedMessage {
@@ -607,6 +620,10 @@ interface QueuedMessage {
   audioTaint?: boolean;
   /** He may have been heard over her read-out: see `SendOptions.overReadOut`. */
   overReadOut?: boolean;
+  /** From a surface that draws the detail card: see `SendOptions.showsCards`. */
+  showsCards?: boolean;
+  /** An event's items for the card under the reply that tells it (a build tell's errors). */
+  detail?: readonly DetailItem[];
   /**
    * His words that a background job "carry on" started is finishing. Set only by the brain,
    * at that job's turn, from what it kept when it queued the job: nothing from outside sets it.
@@ -1060,6 +1077,7 @@ function keptForFollowUp(
   | "allowHistoryTransfer"
   | "dryRun"
   | "overReadOut"
+  | "showsCards"
 > {
   return {
     ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
@@ -1075,6 +1093,8 @@ function keptForFollowUp(
       : {}),
     ...(message.dryRun !== undefined ? { dryRun: message.dryRun } : {}),
     ...(message.overReadOut === true ? { overReadOut: true } : {}),
+    // The surface he used decides, for her second go at his message as for her first.
+    ...(message.showsCards === true ? { showsCards: true } : {}),
   };
 }
 
@@ -1427,6 +1447,12 @@ export class Brain {
    * so a change between the two readings is that call's.
    */
   private outsideNotes = 0;
+  /**
+   * What her tools read word for word in the segment being written (an event's own items first),
+   * for its one card (8B-3b). Counted per segment, not per `openReply`; the wrapper compares its
+   * length before and after a call, as with `outsideNotes`, to tell whether that call noted any.
+   */
+  private turnDetail: DetailItem[] = [];
   /** A `save_task` call worked in this reply (read by the follow-through check). */
   private turnSavedTask = false;
   /**
@@ -2235,6 +2261,7 @@ export class Brain {
       ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
       ...(options.audioTaint === true ? { audioTaint: true } : {}),
       ...(options.overReadOut === true ? { overReadOut: true } : {}),
+      ...(options.showsCards === true ? { showsCards: true } : {}),
       ...(options.ticket ? { ticket: options.ticket } : {}),
       seq: (this.sent += 1),
     };
@@ -2290,7 +2317,12 @@ export class Brain {
    */
   announce(
     text: string,
-    options: { outsideText?: boolean; seenOnScreen?: readonly VisualCaptureTarget[] } = {},
+    options: {
+      outsideText?: boolean;
+      seenOnScreen?: readonly VisualCaptureTarget[];
+      /** Its items for the card under the reply that tells it: beside the text, never in it. */
+      detail?: readonly DetailItem[];
+    } = {},
   ): void {
     const trimmed = text.trim();
     if (trimmed.length === 0 || this.disposed) return;
@@ -2306,6 +2338,7 @@ export class Brain {
       event: true,
       ...(options.outsideText ? { outsideText: true } : {}),
       ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+      ...(options.detail && options.detail.length > 0 ? { detail: options.detail } : {}),
     });
   }
 
@@ -3462,6 +3495,7 @@ export class Brain {
     this.tracedCalls = [];
     this.segmentHolds = [];
     this.untracedRuns = [];
+    this.turnDetail = message.detail ? message.detail.map((item) => ({ ...item })) : [];
     // Only a real new message from him starts a new request; events, corrections and
     // empty-retries continue the one before.
     // The offer at the end of her last reply puts `save_task` on offer for this one message
@@ -3516,6 +3550,9 @@ export class Brain {
     const { signal } = this.abort;
     // A hold carried over from the segment before now ends with this one's stop.
     if (this.wordsHold) this.linkHoldToSegment(this.wordsHold, signal);
+    // Each segment its own: a discarded one is reported as not read aloud by this id, and its
+    // card (8B-3b) goes out under it.
+    const replyId = randomUUID();
     deps.emit({
       type: "status",
       state: "thinking",
@@ -3523,8 +3560,7 @@ export class Brain {
       initiated: message.event,
       away: this.turnAway,
       ...(message.correction ? { correction: true } : {}),
-      // Each segment its own: a discarded one is reported as not read aloud by this id.
-      reply: randomUUID(),
+      reply: replyId,
     });
 
     let endModelOverride: (() => void) | null = null;
@@ -4330,6 +4366,8 @@ export class Brain {
                 const latchesBefore = this.currentLatchState();
                 // Whether this call itself brings outside text in, even once the latches are on.
                 const notesBefore = this.outsideNotes;
+                // Whether this call noted items for the card (8B-3b), read the same way.
+                const detailBefore = this.turnDetail.length;
                 // Running from here, past its wait: cut in on now, it may partly happen.
                 const untracedBefore = this.untracedRuns.length;
                 const running = { tool: toolName, startedAt: Date.now() };
@@ -4544,15 +4582,25 @@ export class Brain {
                     }
                   }
                 }
+                // Items this call noted are on his screen word for word (8B-3b): on a turn from a
+                // surface that draws the card, the model is told so after the tool's words, never
+                // before them ("That failed:" is read from the start). Only here, in what the model
+                // reads: every record above keeps the tool's own words.
+                const shownNote =
+                  message.showsCards === true &&
+                  this.isBeingWritten(signal) &&
+                  this.turnDetail.length > detailBefore
+                    ? `\n${DETAIL_SHOWN_NOTE}`
+                    : "";
                 if (activeLocality?.leavesMachine && typeof result === "string") {
-                  return scrubTextForCloud(
+                  return `${scrubTextForCloud(
                     result,
                     new Map(),
                     deps.environment.home,
                     deps.environment.userName,
-                  );
+                  )}${shownNote}`;
                 }
-                return result;
+                return typeof result === "string" ? `${result}${shownNote}` : result;
               },
             },
           ];
@@ -6047,8 +6095,24 @@ export class Brain {
       // After that: what was let out counts as said.
       this.keepUnsaidRepairAside(signal.aborted);
       this.noteSegmentForEdit();
+      // Her words are all out by now, the held ones checked first: the card goes under them.
+      this.sendDetail(replyId, !signal.aborted && turnFailure === null);
       this.finishReply(turnDryRun);
     }
+  }
+
+  /**
+   * The segment's one card (8B-3b): what its tools noted, at most five, errors first, under reply
+   * `reply` and before its `reply-end`. A segment that wrote nothing opens its reply for it. A
+   * stopped or failed segment's items go with it, as its held words do.
+   */
+  private sendDetail(reply: string, finished: boolean): void {
+    const noted = this.turnDetail;
+    this.turnDetail = [];
+    if (!finished || noted.length === 0) return;
+    const { items, more } = capDetail(noted);
+    this.openReply();
+    this.deps.emit({ type: "detail", reply, items, more });
   }
 
   /** Routes `taskId`'s conversation to `override` for one turn; returns what ends that. */
@@ -7103,6 +7167,13 @@ export class Brain {
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
         this.nonPulseLanHandoffBlocked = true;
+      },
+      // For the card under her reply (8B-3b): copies, so what the tool keeps can't change them.
+      // It latches nothing: a tool that read outside text calls `noteOutsideText` as well. Items
+      // from a call outliving its answer belong to none (8B-1), as in `traced`.
+      noteDetail: (items) => {
+        if (!this.isBeingWritten(turnStop)) return;
+        for (const item of items) this.turnDetail.push({ ...item });
       },
       // Every tool that pictures the screen (looking, finding words to click, grounding a
       // click, a workflow step that does either) latches here, through `noteScreenSeen`.
