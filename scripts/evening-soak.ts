@@ -1,0 +1,277 @@
+/**
+ * The live evening soak (phase 10 slice 2): slice 1's evenings played again and again for hours
+ * against the real small brain, on one throwaway profile, to see whether she stays well.
+ *
+ *   node scripts/evening-soak.ts --out <new folder>              dry run: prints why it will not start
+ *   node scripts/evening-soak.ts --out <new folder> --go         the run (needs Brandon's go-ahead)
+ *
+ *   --hours N  --loop-minutes N  --sample-minutes N  --kill-every N  --max-root-gib N
+ *   --stop-file <path>  --dreaming  --benchmarks
+ *
+ * The stop file (default `<out>/STOP`) and `--hours` are looked at between steps and during the
+ * waits, so a stop takes effect at the next step boundary, not at once. Ctrl-C and SIGTERM write
+ * the stop file, and the run ends through the same path.
+ *
+ * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): his data folders are
+ * empty there, the models and this checkout are read-only, only loopback exists, and only `--out`
+ * is writable. Self-repair code fixes are switched off. `--out` must be new or empty.
+ */
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir } from "node:fs/promises";
+import { getPriority, homedir, networkInterfaces } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { parseSoakArgs, type SoakArgs } from "../evals/evening/soak/args.ts";
+import type { GpuState } from "../evals/evening/soak/preflight.ts";
+import { hiddenDirs, sandboxArgs, sandboxFacts } from "../evals/evening/soak/sandbox.ts";
+
+const run = promisify(execFile);
+const thisFile = fileURLToPath(import.meta.url);
+
+const within = (dir: string, path: string): boolean => {
+  const rel = relative(dir, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+};
+
+/** The git top level of this script's own checkout: the one folder the soak may never write. */
+function checkoutRoot(): string {
+  try {
+    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: dirname(thisFile),
+      encoding: "utf8",
+    }).trim();
+    if (top !== "") return top;
+  } catch {
+    // not a git checkout: the folder above scripts/ is the checkout
+  }
+  return resolve(dirname(thisFile), "..");
+}
+
+function stopOnSignal(stopFile: string): void {
+  const stop = (): void => {
+    try {
+      writeFileSync(stopFile, "stop\n");
+    } catch {
+      // the folder is gone: nothing to stop
+    }
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
+
+async function outer(argv: string[]): Promise<number> {
+  const args = parseSoakArgs(argv);
+  if ("error" in args) {
+    console.error(args.error);
+    return 2;
+  }
+  const { modelsDir } = await import("../src/core/paths.ts");
+  const models = modelsDir();
+  const hide = await hiddenDirs(process.env, homedir());
+  const out = resolve(args.out);
+  const missing = ["bwrap", "nice", "ionice"].filter(
+    (name) => spawnSync(name, ["--version"], { stdio: "ignore" }).error !== undefined,
+  );
+  if (missing.length > 0) {
+    console.error(`Cannot sandbox the soak: ${missing.join(", ")} not found.`);
+    return 2;
+  }
+  const trapped = [...hide, models].find((dir) => within(dir, out));
+  if (trapped !== undefined) {
+    console.error(`--out is inside ${trapped}, which the sandbox hides or makes read-only.`);
+    return 2;
+  }
+  await mkdir(out, { recursive: true });
+  if ((await readdir(out)).length > 0) {
+    console.error(`${out} is not empty; give a new --out.`);
+    return 2;
+  }
+  const repo = checkoutRoot();
+  const command = [process.execPath, thisFile, ...argv];
+  const child = spawn(
+    "nice",
+    sandboxArgs({
+      models,
+      hide,
+      readOnly: [repo],
+      // bwrap needs the mount point to exist (made above).
+      ...(within(repo, out) ? { writable: [out] } : {}),
+      command,
+    }),
+    {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        EVENING_SOAK_INNER: "1",
+        EVENING_SOAK_MODELS: models,
+        EVENING_SOAK_HIDDEN: JSON.stringify(hide),
+        UV_THREADPOOL_SIZE: "2",
+      },
+    },
+  );
+  stopOnSignal(resolve(args.stopFile));
+  return new Promise<number>((done) => {
+    child.on("error", (error) => {
+      console.error(`Could not start the sandbox: ${error.message}`);
+      done(2);
+    });
+    child.on("close", (code) => done(code ?? 1));
+  });
+}
+
+/** One column of `nvidia-smi --query-gpu`, or null when the card cannot be asked. */
+async function smi(field: string): Promise<number[] | null> {
+  try {
+    const { stdout } = await run(
+      "nvidia-smi",
+      [`--query-gpu=${field}`, "--format=csv,noheader,nounits"],
+      { timeout: 5000 },
+    );
+    const numbers = stdout
+      .split("\n")
+      .map((line) => Number(line.trim()))
+      .filter((n) => Number.isFinite(n));
+    return numbers.length > 0 ? numbers : null;
+  } catch {
+    return null;
+  }
+}
+
+async function inner(argv: string[]): Promise<number> {
+  const models = process.env["EVENING_SOAK_MODELS"] ?? "";
+  const hidden = JSON.parse(process.env["EVENING_SOAK_HIDDEN"] ?? "[]") as string[];
+  process.env["ASTRA_NAVI_MODELS_DIR"] = models;
+  process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
+  process.env["ASTRA_NAVI_NO_CODE_FIXES"] = "1";
+  const parsed = parseSoakArgs(argv);
+  if ("error" in parsed) {
+    console.error(parsed.error);
+    return 2;
+  }
+  const args: SoakArgs = {
+    ...parsed,
+    out: resolve(parsed.out),
+    stopFile: resolve(parsed.stopFile),
+  };
+
+  // Everything below imports the daemon, so only after the environment above is set.
+  const { preflight, UNREAL_HOLDER } = await import("../evals/evening/soak/preflight.ts");
+  const { cardHolders, runningCommands } = await import("../evals/guard.ts");
+  const { helperModelOnDisk } = await import("../src/core/helperModels.ts");
+
+  /** The card. Busy percent only before the run: once she runs, the load is her own. */
+  async function gpuState(measureBusy: boolean): Promise<GpuState> {
+    const [holders, commands] = await Promise.all([cardHolders(), runningCommands()]);
+    let utilisation: number | null = 0;
+    if (measureBusy) {
+      const looks: number[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const busy = await smi("utilization.gpu");
+        if (busy !== null) looks.push(Math.max(...busy));
+        await new Promise((r) => setTimeout(r, 700));
+      }
+      looks.sort((a, b) => a - b);
+      utilisation = looks.length > 0 ? (looks[Math.floor(looks.length / 2)] ?? null) : null;
+    } else if (holders === null) utilisation = null;
+    const used = await smi("memory.used");
+    const total = await smi("memory.total");
+    const apps = await appsMemory();
+    // A graphics program the card lists as no compute app is still told by what is running.
+    const programs = commands
+      .map((line) => line.split(/\s+/)[0] ?? "")
+      .filter((program) => UNREAL_HOLDER.test(program));
+    return {
+      card: { utilisation, holders, commands },
+      unreal: {
+        holders: holders === null ? null : [...holders, ...programs],
+        usedMiB: used === null ? null : used.reduce((a, b) => a + b, 0),
+        totalMiB: total === null ? null : total.reduce((a, b) => a + b, 0),
+        appsMiB: apps,
+      },
+    };
+  }
+
+  async function appsMemory(): Promise<{ name: string; usedMiB: number | null }[]> {
+    try {
+      const { stdout } = await run(
+        "nvidia-smi",
+        ["--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"],
+        { timeout: 5000 },
+      );
+      return stdout
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line !== "")
+        .map((line) => {
+          const at = line.lastIndexOf(",");
+          const mib = Number(line.slice(at + 1).trim());
+          return { name: line.slice(0, at).trim(), usedMiB: Number.isFinite(mib) ? mib : null };
+        });
+    } catch {
+      return [];
+    }
+  }
+
+  const reasons = preflight({
+    interfaces: Object.keys(networkInterfaces()),
+    priority: getPriority(),
+    gpu: await gpuState(true),
+    env: process.env,
+    go: args.go,
+    sandbox: await sandboxFacts(models, hidden),
+    recallModelOnDisk: helperModelOnDisk("recall", join(models, "speech")),
+  });
+  if (reasons.length > 0) {
+    console.error("The soak will not start:");
+    for (const reason of reasons) console.error(`- ${reason}`);
+    return 2;
+  }
+
+  const { runSoak } = await import("../evals/evening/soak/loop.ts");
+  const stopFile = args.stopFile;
+  stopOnSignal(stopFile);
+  // The profile lives under --out, the one writable place.
+  const root = await mkdtemp(join(args.out, "profile-"));
+  const report = await runSoak(
+    args,
+    {
+      now: () => Date.now(),
+      gpuState: () => gpuState(false),
+      stopRequested: () => existsSync(stopFile),
+      until: (ms) =>
+        new Promise<void>((done) => {
+          setTimeout(done, Math.max(0, ms - Date.now()));
+        }),
+      selfPid: process.pid,
+      procDir: "/proc",
+    },
+    () => ({
+      root,
+      passphrase: `evening-soak-${process.pid}`,
+      principal: "evening-soak",
+      // The product always passes one; the live soak has no phone.
+      selfRepair: {},
+      async configure(daemon): Promise<void> {
+        const store = daemon.getConfigStore();
+        await store.update({
+          brain: "small",
+          inference: { ...store.value.inference, localEngine: "llama-server" },
+        });
+      },
+    }),
+  );
+  const failed = report.loops.filter((loop) => !loop.gate.passed);
+  console.log(
+    `Soak ended (${report.stoppedBy}): ${report.loops.length} loops, ${failed.length} failed the gate.`,
+  );
+  for (const loop of failed) {
+    console.log(`- loop ${loop.index}: ${loop.gate.reasons.join("; ")}`);
+  }
+  console.log(`Report: ${join(args.out, "report.json")}`);
+  return report.stoppedBy === "error" ? 1 : 0;
+}
+
+const argv = process.argv.slice(2);
+process.exit(await (process.env["EVENING_SOAK_INNER"] === "1" ? inner(argv) : outer(argv)));
