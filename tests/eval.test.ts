@@ -1916,8 +1916,8 @@ describe("new eval categories (mcp, vision, custom-character, remote)", () => {
       expect(CATEGORIES).toContain(extra);
     }
     // README and BENCHMARKS.md report runs of this suite by its size: change them with it.
-    expect(ALL_CASES).toHaveLength(247);
-    expect(CORE_CASES).toHaveLength(182);
+    expect(ALL_CASES).toHaveLength(248);
+    expect(CORE_CASES).toHaveLength(183);
   });
 
   it("enforces offered, notOffered, asked, notAsked, and visionSidecarCalled rules", () => {

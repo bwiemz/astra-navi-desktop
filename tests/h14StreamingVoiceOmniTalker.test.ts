@@ -339,6 +339,7 @@ describe("H1.4b: Streaming Voice Cascade (AEC3 + Moonshine v2 + Semantic VAD + S
         engine: "light",
         alwaysListening: false,
         otherNames: [],
+        vocabulary: [],
         needsName: false,
       }),
       language: () => "en",

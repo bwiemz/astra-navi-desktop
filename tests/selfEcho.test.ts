@@ -382,3 +382,33 @@ describe("startsInOutsideText", () => {
     expect(echo.startsInOutsideText(T0 + 3000)).toBe(false);
   });
 });
+
+describe("SelfEcho with a respelled line (D1 say-as)", () => {
+  const SHOWN = "NSL is green and the build is done";
+  const SAID = "N S L is green and the build is done";
+
+  it("counts her voice text as an echo as well as her display text", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, SHOWN, 3600, { alsoSaid: SAID });
+    echo.ack({ chunkId: 1, startedAtMs: 0, durationMs: 3600 });
+    clock.t = 3700;
+    expect(echo.isEcho(SAID, 500, 3600)).toBe(true);
+    expect(echo.isEcho(SHOWN, 500, 3600)).toBe(true);
+  });
+
+  it("does not take the voice text as an echo when no alsoSaid was given (control)", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, SHOWN, 3600);
+    echo.ack({ chunkId: 1, startedAtMs: 0, durationMs: 3600 });
+    clock.t = 3700;
+    expect(echo.isEcho(SAID, 500, 3600)).toBe(false);
+  });
+
+  it("matches an ack that names only text against either text", () => {
+    const { clock, echo } = setup();
+    echo.noteSent(1, SHOWN, 3600, { alsoSaid: SAID });
+    echo.ack({ startedAtMs: 0, durationMs: 3600, text: SAID });
+    clock.t = 3700;
+    expect(echo.isEcho(SAID, 500, 3600)).toBe(true);
+  });
+});

@@ -1,4 +1,5 @@
 import type { TurnTrace } from "../src/core/trace.ts";
+import type { VocabularyEntry } from "../src/core/vocabulary.ts";
 /**
  * The shapes her test suite is written in: a case (what she is told and what should
  * come of it), what was seen when the case was run, and the report made from many.
@@ -184,6 +185,8 @@ export interface EvalCase {
   category: Category;
   /** The language she is set to. English when left out. */
   language?: Language;
+  /** Words he taught her; a "voice:" turn is put right with them before she sees it. */
+  vocabulary?: VocabularyEntry[];
   /** Notes she already has when the conversation starts. */
   notes?: NoteSeed[];
   /** Files in her own folder when the conversation starts: name and content. */

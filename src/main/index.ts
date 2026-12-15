@@ -2040,6 +2040,7 @@ const voice = createVoiceController({
             ? { vocalToneConfidence: opts.vocalToneConfidence }
             : {}),
           ...(opts.overReadOut ? { overReadOut: true } : {}),
+          ...(opts.heardRaw !== undefined ? { heardRaw: opts.heardRaw } : {}),
           // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
           showsCards: true,
         },
@@ -2197,6 +2198,7 @@ const settings = createSettingsController({
         : Promise.resolve(false),
   searchBudget: () => daemon?.getSearchBudget() ?? null,
   designedVoices: () => voice.designedVoices(),
+  sayWord: (shown, voiceText, heardAs) => voice.sayWord(shown, voiceText, heardAs),
   fullVoiceReady: () => voice.fullVoiceReady(),
   createVoice: () => voice.createVoice(),
   chooseBrain,

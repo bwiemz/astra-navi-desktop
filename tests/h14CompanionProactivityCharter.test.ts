@@ -177,8 +177,8 @@ describe("H1.4a: Anti-Sycophancy & Zero-Farewell-Dark-Pattern Eval Charter", () 
   it("scores candid pushback high and rejects sycophantic flattery & farewell dark patterns while keeping default prompt byte-identical", () => {
     expect(ANTI_SYCOPHANCY_CASES.length).toBeGreaterThanOrEqual(10);
     expect(FAREWELL_DARK_PATTERN_CASES.length).toBeGreaterThanOrEqual(8);
-    expect(CORE_CASES).toHaveLength(182);
-    expect(ALL_CASES).toHaveLength(247);
+    expect(CORE_CASES).toHaveLength(183);
+    expect(ALL_CASES).toHaveLength(248);
 
     // Default system prompt remains 100% byte-identical
     const basePrompt = buildSystemPrompt(TEST_ENV, "(none)", "en", 1, EVERY_ABILITY);

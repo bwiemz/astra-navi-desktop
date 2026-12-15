@@ -300,6 +300,7 @@ describe("fastVoiceCommands", () => {
         engine: "light",
         alwaysListening: false,
         otherNames: [],
+        vocabulary: [],
         needsName: false,
       }),
       language: () => "en",

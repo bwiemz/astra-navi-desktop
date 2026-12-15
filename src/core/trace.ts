@@ -76,6 +76,11 @@ export interface TurnTrace {
   away?: boolean;
   /** What was said to her, without the ship's lines and notes the app puts beside it. */
   said: string;
+  /**
+   * His words as they read without the words he taught, kept only when those changed them. For
+   * the record: never shown on the page and never put in her prompt.
+   */
+  heardRaw?: string;
   spoken: boolean;
   /** Which brain wrote it, by its label. */
   brain: string;
