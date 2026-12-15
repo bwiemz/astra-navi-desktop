@@ -121,9 +121,16 @@ export function fixedAside(job: RepairJob, phrase: string): string {
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
-/** The aside for a bug in her own code, at her next reply. Empty for any other outcome. */
-export function codeFixAside(job: RepairJob, phrase: string): string {
+/**
+ * The aside for a bug in her own code, at her next reply. Empty for any other outcome. With
+ * `willFix` (her code fixes run and will take this fault, R49) she says she'll try to fix it;
+ * otherwise she still can't, and says so.
+ */
+export function codeFixAside(job: RepairJob, phrase: string, willFix = false): string {
   if (job.outcome !== "needs_code_fix") return "";
+  if (willFix) {
+    return `[repairs] ${upperFirst(phrase)} hit a bug in my own code. I'll try to fix it while you're away, and I'll ask you before I change anything. The details are in the repair log.`;
+  }
   return `[repairs] ${spokenReport(job, phrase)}`;
 }
 

@@ -479,7 +479,8 @@ export function registerSelfRepairSubsystem(
         return;
       case "needs_code_fix":
         notify(job, label, plainReport(job, label, maxAttempts()));
-        pendingAside = codeFixAside(job, phrase);
+        // Her code fixes taking this fault make "I can't fix code yet" untrue (R49).
+        pendingAside = codeFixAside(job, phrase, codeFix.willTake(job));
         return;
       case "gave_up": {
         const detail = plainReport(job, label, maxAttempts());
@@ -711,6 +712,8 @@ export function registerSelfRepairSubsystem(
       lastEngineSettings = now;
       safeReconcile();
       codeFix.followSwitch();
+      // Initiative writes an alert down in alertsRaised once he has heard it (R48).
+      codeFix.noteHeard();
     }
   };
 

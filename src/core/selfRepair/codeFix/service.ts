@@ -245,8 +245,8 @@ export class CodeFixService {
   }
 
   /**
-   * He has been told this job's fix is ready, or that she gave up on it (R38): written so a
-   * restart does not tell him again. The service owns its log, so its cache stays current.
+   * He has heard that this job's fix is ready, or that she gave up on it (R38, R48): written so
+   * a restart does not tell him again. The service owns its log, so its cache stays current.
    */
   markTold(id: string): Promise<void> {
     return this.track(

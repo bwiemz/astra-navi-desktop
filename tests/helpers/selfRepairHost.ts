@@ -146,6 +146,8 @@ export type Rig = {
   phone: PhoneAlert[];
   /** Raise calls made on the Initiative. */
   raised: ShipEvent[];
+  /** The same calls, each with whether Initiative took it (false: quieted, or a repeat). */
+  raises: { event: ShipEvent; accepted: boolean }[];
   /** What the host handed her brain, in order: the sink at start, null at stop. */
   brainSinks: (RepairHintSink | null)[];
   state: {
@@ -214,6 +216,11 @@ export type RigOptions = {
   /** A rig stopped before: this one starts on its data (its folder and key), as a restart does. */
   restartOf?: Rig;
   /**
+   * The alerts he was told before this start (`alertsRaised`), as the daemon hands Initiative
+   * (`raisedBefore`). Left out, a restart keeps the stopped rig's, and a new rig has none.
+   */
+  alertsRaised?: Record<string, number>;
+  /**
    * Part 3: the daemon has her scratch folder (under `dir`), her missions' safety state and
    * dreaming's status, as AstraDaemon does, so her code fixes may be built, with these seams.
    */
@@ -266,6 +273,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
   const broadcasts: Rig["broadcasts"] = [];
   const phone: PhoneAlert[] = [];
   const raised: ShipEvent[] = [];
+  const raises: Rig["raises"] = [];
   const brainSinks: (RepairHintSink | null)[] = [];
   const state: Rig["state"] = {
     game: null,
@@ -331,6 +339,8 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
           managedServerBinary: () => state.serverBinary,
         }
       : {};
+  const alertsRaised = options.alertsRaised ?? options.restartOf?.config.value.alertsRaised;
+  if (alertsRaised !== undefined) await config.update({ alertsRaised });
   const initiative = new Initiative({
     deliver: (text, opts) => {
       const delivery: Delivery = {
@@ -346,11 +356,20 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     doNotDisturb: () => state.dnd,
     inGame: () => state.game,
     episodic,
+    // As the daemon does: what he was told before, and each alert written down once told.
+    raisedBefore: config.value.alertsRaised,
+    onRaised: (key, at) => {
+      void config
+        .update({ alertsRaised: { ...config.value.alertsRaised, [key]: at } })
+        .catch(() => undefined);
+    },
   });
   const realRaise = initiative.raise.bind(initiative);
   initiative.raise = (event: ShipEvent): boolean => {
     raised.push(event);
-    return realRaise(event);
+    const accepted = realRaise(event);
+    raises.push({ event, accepted });
+    return accepted;
   };
   const station = {
     get running(): boolean {
@@ -437,6 +456,7 @@ export async function makeRig(options: RigOptions = {}): Promise<Rig> {
     broadcasts,
     phone,
     raised,
+    raises,
     brainSinks,
     state,
     hooks: registered,

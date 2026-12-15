@@ -126,11 +126,28 @@ function ownCode(
   };
 }
 
-function alert(jobId: string, text: string): ShipEvent {
+const passedTry = (jobId: string, n: number): CodeFixRecord[] => [
+  { t: "cf-try-start", jobId, at: START_MS - 50_000 + n, n, brain: "big" },
+  {
+    t: "cf-try-end",
+    jobId,
+    at: START_MS - 40_000 + n,
+    n,
+    result: "passed",
+    stage: null,
+    summary: null,
+  },
+];
+
+/** Initiative's key for one outcome of a job (R48): its tries so far, and which outcome. */
+const outcomeKey = (jobId: string, tries: number, state: "ready" | "gave_up" = "ready"): string =>
+  `code-fix:${jobId}:${tries}:${state}`;
+
+function alert(key: string, text: string): ShipEvent {
   return {
     kind: "alert",
     urgency: "digestible",
-    key: `code-fix:${jobId}`,
+    key,
     target: "code-fix",
     text,
     plain: text,
@@ -435,30 +452,29 @@ describe("a bug in her own code", () => {
     });
   });
 
-  it("a ready fix raises one digestible alert with the fixed wording and is not raised again after a restart once told", async () => {
+  it("a ready fix raises one digestible alert with the fixed wording, is told once he hears it, and is not raised again after a restart", async () => {
     const f = await fixture();
     const rig = await makeRig({ codeFix: f.seams });
-    // A fix made before a restart, never told.
-    await seed(rig, [queued("seed1"), ready("seed1")]);
     await rig.start();
     await rig.handle.whenReported();
-    expect(rig.raised).toEqual([alert("seed1", READY_WORDS)]);
-
-    // A new fix, made while he is away.
+    // A fix made while he is away.
     f.window = AWAY;
     f.outcomes = [{ kind: "passed", ready: readyFix("src/core/apps.ts") }];
     await ownCodeFaults(
       rig,
       ownCode("open_app", { errorName: "TypeError", topFrame: "src/core/apps.ts:40" }),
     );
-    const made = (await onDisk(rig)).find((j) => j.id !== "seed1");
-    if (made === undefined) throw new Error("the new fault was not queued");
+    const [made] = await onDisk(rig);
+    if (made === undefined) throw new Error("the fault was not queued");
     await rig.clock.advance(CHECK_MS);
-    await until(() => rig.raised.length === 2, "the new fix's alert");
+    await until(() => rig.delivered.length === 1, "the fix's alert to be told");
     await rig.handle.whenReported();
-    expect(rig.raised[1]).toEqual(alert(made.id, READY_WORDS));
+    const key = outcomeKey(made.id, 1);
+    expect(rig.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: true }]);
+    expect(rig.delivered.map((d) => d.text)).toEqual([READY_WORDS]);
+    // Told is what Initiative wrote down once he heard it, not the raise.
+    expect(Object.keys(rig.config.value.alertsRaised)).toEqual([key]);
     expect((await onDisk(rig)).map((j) => [j.id, j.state, j.told])).toEqual([
-      ["seed1", "ready", true],
       [made.id, "ready", true],
     ]);
 
@@ -468,6 +484,60 @@ describe("a bug in her own code", () => {
     await again.handle.whenReported();
     expect(f.checks).toBe(2);
     expect(again.raised).toEqual([]);
+  });
+
+  it("an alert raised but not yet heard when a restart comes is raised again, and told once he hears it", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    // Do not disturb: Initiative holds the alert, so he has not heard it.
+    rig.state.dnd = true;
+    await seed(rig, [queued("seed1"), ...passedTry("seed1", 1), ready("seed1")]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const key = outcomeKey("seed1", 1);
+    expect(rig.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: true }]);
+    expect(rig.delivered).toEqual([]);
+    expect((await onDisk(rig)).map((j) => j.told)).toEqual([false]);
+
+    await rig.stop();
+    const again = await makeRig({ restartOf: rig, codeFix: f.seams });
+    await again.start();
+    await until(() => again.delivered.length === 1, "the alert to be told after the restart");
+    await again.handle.whenReported();
+    expect(again.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: true }]);
+    expect((await onDisk(again)).map((j) => j.told)).toEqual([true]);
+  });
+
+  it("an alert he heard just before a restart cut off its note is marked told at start, not raised again", async () => {
+    const f = await fixture();
+    const key = outcomeKey("seed1", 1);
+    const rig = await makeRig({ codeFix: f.seams, alertsRaised: { [key]: Date.now() - 60_000 } });
+    await seed(rig, [queued("seed1"), ...passedTry("seed1", 1), ready("seed1")]);
+    await rig.start();
+    await rig.handle.whenReported();
+    expect(rig.raised).toEqual([]);
+    expect((await onDisk(rig)).map((j) => j.told)).toEqual([true]);
+  });
+
+  it("an alert Initiative does not take leaves the job untold, and a later start raises it again", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    // He quieted alerts: raise() answers false.
+    rig.initiative.quietCategory("alert");
+    await seed(rig, [queued("seed1"), ...passedTry("seed1", 1), ready("seed1")]);
+    await rig.start();
+    await rig.handle.whenReported();
+    const key = outcomeKey("seed1", 1);
+    expect(rig.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: false }]);
+    expect((await onDisk(rig)).map((j) => j.told)).toEqual([false]);
+
+    await rig.stop();
+    const again = await makeRig({ restartOf: rig, codeFix: f.seams });
+    await again.start();
+    await until(() => again.delivered.length === 1, "the alert to be told after the restart");
+    await again.handle.whenReported();
+    expect(again.raises).toEqual([{ event: alert(key, READY_WORDS), accepted: true }]);
+    expect((await onDisk(again)).map((j) => j.told)).toEqual([true]);
   });
 
   it("a fix she gave up on is told once, with how many times she tried", async () => {
@@ -486,12 +556,14 @@ describe("a bug in her own code", () => {
     await rig.handle.whenReported();
     await ownCodeFaults(rig, ownCode("web_search", { errorName: "TypeError" }));
     await rig.clock.advance(CHECK_MS);
-    await until(() => rig.raised.length === 1, "the give-up's alert");
+    await until(() => rig.delivered.length === 1, "the give-up's alert to be told");
     await rig.handle.whenReported();
     const [job] = await onDisk(rig);
     const words =
       "I tried to fix a bug in my own code 3 times and couldn't. The Repair log has what I tried.";
-    expect(rig.raised).toEqual([alert(job?.id ?? "", words)]);
+    expect(rig.raises).toEqual([
+      { event: alert(outcomeKey(job?.id ?? "", 3, "gave_up"), words), accepted: true },
+    ]);
     expect(job).toMatchObject({ state: "gave_up", told: true });
 
     await rig.stop();
@@ -501,21 +573,27 @@ describe("a bug in her own code", () => {
     expect(again.raised).toEqual([]);
   });
 
-  it("a fix made again after Try again, whose alert a restart cut off, is raised once at start", async () => {
+  it("a fix made again after Try again, within 6 hours of the first and cut off by a restart, is raised and told once", async () => {
     const f = await fixture();
-    const rig = await makeRig({ codeFix: f.seams });
-    // He was told of her first fix and discarded it; her second came just before a restart.
+    // He heard of her first fix a minute ago (Initiative keeps that key for 6 hours) and
+    // discarded it; her second came just before a restart.
+    const first = outcomeKey("seed3", 1);
+    const rig = await makeRig({ codeFix: f.seams, alertsRaised: { [first]: Date.now() - 60_000 } });
     await seed(rig, [
       queued("seed3"),
+      ...passedTry("seed3", 1),
       ready("seed3"),
       { t: "cf-told", jobId: "seed3", at: START_MS - 29_000 },
       { t: "cf-declined", jobId: "seed3", at: START_MS - 28_000 },
       { t: "cf-try-again", jobId: "seed3", at: START_MS - 27_000 },
+      ...passedTry("seed3", 2),
       ready("seed3"),
     ]);
     await rig.start();
+    await until(() => rig.delivered.length === 1, "the second fix's alert to be told");
     await rig.handle.whenReported();
-    expect(rig.raised).toEqual([alert("seed3", READY_WORDS)]);
+    const second = outcomeKey("seed3", 2);
+    expect(rig.raises).toEqual([{ event: alert(second, READY_WORDS), accepted: true }]);
     expect((await onDisk(rig)).map((j) => [j.id, j.state, j.told])).toEqual([
       ["seed3", "ready", true],
     ]);
@@ -525,6 +603,56 @@ describe("a bug in her own code", () => {
     await again.start();
     await again.handle.whenReported();
     expect(again.raised).toEqual([]);
+  });
+});
+
+describe("what she says at her next reply about a bug in her own code (R49)", () => {
+  const WILL_FIX =
+    "[repairs] Web search hit a bug in my own code. I'll try to fix it while you're away, and I'll ask you before I change anything. The details are in the repair log.";
+  const CANNOT_FIX =
+    "[repairs] Web search hit a bug in my own code, and I can't fix code yet. The details are in the repair log.";
+
+  it("while her code fixes run, a bug she will take is one she'll try to fix, asking before she changes anything", async () => {
+    const f = await fixture();
+    const rig = await makeRig({ codeFix: f.seams });
+    await rig.start();
+    await rig.handle.whenReported();
+    await ownCodeFaults(rig, ownCode("web_search", { errorName: "TypeError" }));
+    expect(rig.handle.takeFixedAside()).toBe(WILL_FIX);
+    expect((await onDisk(rig)).map((j) => j.fault.tool)).toEqual(["web_search"]);
+  });
+
+  it("when her code fixes cannot run, or she will not take the bug, she still says she can't fix code yet", async () => {
+    // Her checkout cannot take fixes.
+    const ineligible = await fixture();
+    ineligible.eligibility = () => Promise.resolve({ ok: false, reason: REFUSE_NO_GIT });
+    const rig = await makeRig({ codeFix: ineligible.seams });
+    await rig.start();
+    await rig.handle.whenReported();
+    await ownCodeFaults(rig, ownCode("web_search", { errorName: "TypeError" }));
+    expect(rig.handle.takeFixedAside()).toBe(CANNOT_FIX);
+
+    // Running, but a fault with no error name is not one she takes.
+    const f = await fixture();
+    const unnamed = await makeRig({ codeFix: f.seams });
+    await unnamed.start();
+    await unnamed.handle.whenReported();
+    await ownCodeFaults(unnamed, ownCode("web_search", {}));
+    expect(unnamed.handle.takeFixedAside()).toBe(CANNOT_FIX);
+
+    // Running, but he discarded her fix for this fault within 30 days.
+    const g = await fixture();
+    const quiet = await makeRig({ codeFix: g.seams });
+    await seed(quiet, [
+      queued("d1"),
+      ready("d1"),
+      { t: "cf-declined", jobId: "d1", at: START_MS - 1_000 },
+    ]);
+    await quiet.start();
+    await quiet.handle.whenReported();
+    await ownCodeFaults(quiet, ownCode("web_search", { errorName: "TypeError" }));
+    expect(quiet.handle.takeFixedAside()).toBe(CANNOT_FIX);
+    expect((await onDisk(quiet)).map((j) => [j.id, j.state])).toEqual([["d1", "declined"]]);
   });
 });
 

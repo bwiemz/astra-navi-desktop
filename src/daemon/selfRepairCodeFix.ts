@@ -5,9 +5,11 @@
  *   checkout can take fixes (`checkEligibility`). Turned off, it is stopped; turned on again, a new
  *   one is built, as `stop()` is terminal. Switching is serialised, so quick flips never leave two.
  * - **Faults:** a bug part 2 records in one of her own tools, at a `src/` frame and with an error
- *   name, is queued for a fix.
- * - **Reports:** a ready fix or a give-up is raised once as a digestible alert, which Initiative
- *   keeps until he is back, then marked told; a start raises those never told.
+ *   name, is queued for a fix; part 2's aside then says she will try to fix it (R49).
+ * - **Reports (R48):** each ready fix or give-up is raised as a digestible alert, which Initiative
+ *   keeps until he is back, under a key of its own. It is marked told only once he has heard it:
+ *   when Initiative has written that key in `alertsRaised`. A start raises again those he never
+ *   heard (one lost to a restart, or one Initiative did not take), and marks told those he did.
  * - **The card:** the bodies of the `repair.codeFix.*` RPCs, which the self-repair subsystem names,
  *   and `repair:changed` events with no free text.
  *
@@ -33,7 +35,7 @@ import { listFixBrainCandidates } from "../core/selfRepair/codeFix/brainPick.ts"
 import { safeMessage } from "../core/selfRepair/codeFix/brief.ts";
 import { checkEligibility, type Eligibility } from "../core/selfRepair/codeFix/eligibility.ts";
 import { CodeFixJournal } from "../core/selfRepair/codeFix/journal.ts";
-import { countedTries } from "../core/selfRepair/codeFix/queue.ts";
+import { admit, countedTries } from "../core/selfRepair/codeFix/queue.ts";
 import { codeFixCheckLine, codeFixRow, codeFixSpoken } from "../core/selfRepair/codeFix/report.ts";
 import { CodeFixService, type CodeFixDeps } from "../core/selfRepair/codeFix/service.ts";
 import { translateFault } from "../core/selfRepair/codeFix/translate.ts";
@@ -86,6 +88,7 @@ export type CodeFixHostOptions = {
   daemon: Pick<
     SelfRepairDaemon,
     | "getDataDir"
+    | "getConfigStore"
     | "getScratchDir"
     | "getMissions"
     | "getDreamingStatus"
@@ -115,6 +118,10 @@ export interface CodeFixHost {
   followSwitch(): void;
   /** Queues a fix for a bug part 2 found in one of her own tools, when it is one she can fix. */
   noteOutcome(job: RepairJob): void;
+  /** True when `noteOutcome` would take this job's fault now: she will try to fix it (R49). */
+  willTake(job: RepairJob): boolean;
+  /** Marks told each ready fix or give-up he has now heard (its key is in `alertsRaised`). */
+  noteHeard(): void;
   /** The `self_check` line for her newest code-fix job, or null when there is none. */
   checkLine(): { ok: boolean; detail: string } | null;
   /** Resolves once switching and every report and record started so far have settled. */
@@ -172,6 +179,19 @@ function faultOf(job: RepairJob, base: BaseStamp, now: number): CodeFault | null
     recordedAt: job.endedAt ?? now,
   };
 }
+
+/**
+ * Initiative's key for one outcome of a job (R48), so each is raised and heard on its own: a fix
+ * made again after Try again or a re-make, and a give-up, each come after at least one more try.
+ * The outcome is in it too: a re-made fix that gives up at the try limit, before any new try, has
+ * the same number of tries as the ready fix before it.
+ */
+function outcomeKey(job: CodeFixJob): string {
+  return `code-fix:${job.id}:${job.tries.length}:${job.state}`;
+}
+
+const untoldOutcome = (job: CodeFixJob): boolean =>
+  !job.told && (job.state === "ready" || job.state === "gave_up");
 
 /** One job for the card, from her log's fields only. */
 function viewOf(job: CodeFixJob, now: number, maxAttempts: number): CodeFixView {
@@ -261,6 +281,8 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
   let switching: Promise<void> = Promise.resolve();
   const pending = new Set<Promise<void>>();
   let building = false;
+  /** Outcomes he has heard whose `cf-told` is being written, so it is written once. */
+  const marking = new Set<string>();
 
   /** A background call into the service: its failure is said in one line, never thrown. */
   const background = (what: string, work: Promise<unknown>): void => {
@@ -296,26 +318,56 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     }
   };
 
-  /** Tells him once (R38): a digestible alert waits until he is back, then the job is told. */
+  /** The keys of the alerts he has heard, as Initiative writes them down (R48). */
+  const heardKeys = (): Readonly<Record<string, number>> => {
+    try {
+      return daemon.getConfigStore().value.alertsRaised;
+    } catch {
+      return {};
+    }
+  };
+
+  /** Each untold outcome he has heard is marked told; the rest are left for their alert. */
+  const markHeard = (from: CodeFixService): void => {
+    const heard = heardKeys();
+    for (const job of from.jobs()) {
+      if (!untoldOutcome(job)) continue;
+      const key = outcomeKey(job);
+      if (!Object.hasOwn(heard, key) || marking.has(key)) continue;
+      marking.add(key);
+      const write = from.markTold(job.id).finally(() => marking.delete(key));
+      background("a code-fix report he heard could not be marked as told", write);
+    }
+  };
+
+  /**
+   * Tells him of an outcome (R48): a digestible alert Initiative keeps until he is back. It is
+   * marked told only once he has heard it (`markHeard`); one Initiative did not take, or lost to
+   * a restart before he heard it, stays untold, and the next start raises it again.
+   */
   const tell = (from: CodeFixService, job: CodeFixJob): void => {
     const text = codeFixSpoken(job);
     const initiative = daemon.getInitiative();
     if (text === null || initiative === null) return;
-    try {
-      initiative.raise({
-        kind: "alert",
-        urgency: "digestible",
-        key: `code-fix:${job.id}`,
-        target: "code-fix",
-        text,
-        plain: text,
-        requested: false,
-      });
-    } catch (error) {
-      console.warn("[self-repair] a code-fix report could not be raised:", messageOf(error));
-      return;
+    const key = outcomeKey(job);
+    if (!Object.hasOwn(heardKeys(), key)) {
+      try {
+        initiative.raise({
+          kind: "alert",
+          urgency: "digestible",
+          key,
+          target: "code-fix",
+          text,
+          plain: text,
+          requested: false,
+        });
+      } catch (error) {
+        console.warn("[self-repair] a code-fix report could not be raised:", messageOf(error));
+        return;
+      }
     }
-    background("a code-fix report could not be marked as told", from.markTold(job.id));
+    // Heard already (before a restart cut off its note, or told as it was raised).
+    markHeard(from);
   };
 
   const scratchFolder = (): string | null => {
@@ -429,9 +481,10 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
     } catch (error) {
       console.warn("[self-repair] her code fixes did not start cleanly:", messageOf(error));
     }
-    // A fix made, or a give-up, that he was never told of (a restart came first).
+    // A fix made, or a give-up, that he has not heard of: a restart came first, or Initiative did
+    // not take it. One he did hear, whose note a restart cut off, is only marked told.
     for (const job of made.jobs()) {
-      if (!job.told && (job.state === "ready" || job.state === "gave_up")) tell(made, job);
+      if (untoldOutcome(job)) tell(made, job);
     }
   };
 
@@ -515,6 +568,18 @@ export function createCodeFixHost(opts: CodeFixHostOptions): CodeFixHost {
       const fault = faultOf(job, env.base, clock.now());
       if (fault === null) return;
       background("a bug in her own code could not be queued for a fix", live.enqueue(fault));
+    },
+    willTake: (job) => {
+      const live = service;
+      if (live === null || env === null || !opts.enabled()) return false;
+      const now = clock.now();
+      const fault = faultOf(job, env.base, now);
+      // A fault whose fix he discarded lately is not tried again (the queue's quiet).
+      return fault !== null && admit(live.jobs(), fault, now).kind !== "quiet";
+    },
+    noteHeard: () => {
+      const live = service;
+      if (live !== null && !stopped) markHeard(live);
     },
     checkLine: () => {
       const newest = known.at(-1);
