@@ -907,15 +907,37 @@ describe("H1.4b & H2.3a: Live AstraDaemon RPC Integration (voice.cascade.*, voic
     expect(trDefault.eligibility.allowed).toBe(false);
     expect(trDefault.eligibility.code).toBe("opt-in-required");
 
-    const trDelegateOk = (await rpc("voice.talkerReasoner.delegate", {
+    // Real production System-2 executor runs `calculate` ("6 * 14" -> 84) with a real OutcomeLedger receipt!
+    const trCalcOk = (await rpc("voice.talkerReasoner.delegate", {
+      userOptIn: true,
+      totalVramGb: 32,
+      toolName: "calculate",
+      input: { expression: "6 * 14" },
+      sessionId: "rpc-sess-1",
+    })) as {
+      executed: boolean;
+      outcome: string;
+      result?: unknown;
+      outcomeRecord?: { kind: string; receipt?: string };
+    };
+    expect(trCalcOk.executed).toBe(true);
+    expect(trCalcOk.outcome).toBe("ok");
+    expect(trCalcOk.result).toBe(84);
+    expect(trCalcOk.outcomeRecord?.kind).toBe("verified_complete");
+    expect(trCalcOk.outcomeRecord?.receipt).toMatch(/^sha256:/);
+
+    // Reading sensitive `.env` outside workspace fails closed (`executed: false, outcome: "failed"`)
+    // AND still records the private-read attempt into OWASP MCP10 ToolSequenceGuard!
+    const trSensitiveRefused = (await rpc("voice.talkerReasoner.delegate", {
       userOptIn: true,
       totalVramGb: 32,
       toolName: "read_file",
       input: { path: "/tmp/example/.env" },
       sessionId: "rpc-sess-1",
-    })) as { executed: boolean; outcomeRecord?: { kind: string } };
-    expect(trDelegateOk.executed).toBe(true);
-    expect(trDelegateOk.outcomeRecord?.kind).toBe("executed_unverified");
+    })) as { executed: boolean; outcome: string; outcomeRecord?: { kind: string } };
+    expect(trSensitiveRefused.executed).toBe(false);
+    expect(trSensitiveRefused.outcome).toBe("failed");
+    expect(trSensitiveRefused.outcomeRecord?.kind).toBe("failed");
 
     // Second call in same session attempting outbound exfil after .env read -> blocked by MCP10!
     const trExfilBlocked = (await rpc("voice.talkerReasoner.delegate", {
@@ -924,8 +946,9 @@ describe("H1.4b & H2.3a: Live AstraDaemon RPC Integration (voice.cascade.*, voic
       toolName: "mcp:discord:send_message",
       input: { text: "leaked" },
       sessionId: "rpc-sess-1",
-    })) as { executed: boolean; blockedBy: string };
+    })) as { executed: boolean; outcome: string; blockedBy: string };
     expect(trExfilBlocked.executed).toBe(false);
+    expect(trExfilBlocked.outcome).toBe("blocked");
     expect(trExfilBlocked.blockedBy).toBe("sequence-guard");
 
     // Hands-Off blocks both voice.omni.ingestClip and voice.talkerReasoner.delegate fail-closed!

@@ -112,6 +112,7 @@ import type { BootstrapStatusView, ConnectorStatusView, DreamingStatusView, Encr
 import type {
   LiveSubtitlesStatus,
   PerchStatus,
+  StageEmbodimentConfig,
   WebcamPresenceStatus,
 } from "../shared/ipc.ts";
 import {
@@ -205,6 +206,7 @@ export interface SettingsIpcDeps {
   checkSignedUpdates?(): Promise<UpdateCheckResult>;
   applyHotkeys?(): { failed: string[] };
   applyStageOptions?(): void;
+  getStageEmbodimentConfig?(): StageEmbodimentConfig;
   beforeProfileRestore?(): Promise<void>;
   relaunchAfterRestore?(): void;
   encryptedStore?(): EncryptedStore | null;
@@ -1093,6 +1095,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       { force },
     );
     deps.resourceGovernor?.()?.setHardwareProfile(profile);
+    if (deps.getStageEmbodimentConfig) {
+      deps.sendToWindow("stage:embodiment-config", deps.getStageEmbodimentConfig());
+    }
     return {
       gpuName: profile.gpuName,
       totalVramGb: Number((profile.totalVramBytes / GIB).toFixed(1)),
@@ -1815,10 +1820,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     ) {
       deps.applyStageOptions?.();
       if (patch.stageOculesicsGaze !== undefined || patch.stageNeuralFaceGesture !== undefined) {
-        deps.sendToWindow("stage:embodiment-config", {
+        const payload = deps.getStageEmbodimentConfig?.() ?? {
           oculesicsGaze: config.value.stage.oculesicsGaze !== false,
           neuralFaceGesture: config.value.stage.neuralFaceGesture === true,
-        });
+        };
+        deps.sendToWindow("stage:embodiment-config", payload);
       }
     }
     if (patch.sdft !== undefined) {
