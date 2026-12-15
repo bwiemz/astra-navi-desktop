@@ -452,6 +452,69 @@ describe("his words end the pause", () => {
     await vi.waitFor(() => expect(v.sentToBrain).toEqual(["stop talking"]), WAIT);
   });
 
+  describe("stop talking opens his words, after her name or any other name she answers to", () => {
+    /** Her voice is out; he says `words`. Returns whether it was answered here, never sent on. */
+    async function silencedBy(
+      words: string,
+      voice: Partial<Config["voice"]> = {},
+      character: Partial<Config["character"]> = {},
+      options: { initiated?: boolean; talkOver?: boolean } = {},
+    ): Promise<{ v: Voice; silenced: boolean }> {
+      const v = await standaloneVoice(voice, character);
+      await speaking(v, "r1", options);
+      if (options.talkOver !== false) bargeIn(v);
+      v.listener.options.onUtterance(words);
+      await flush();
+      await flush();
+      return { v, silenced: v.sentToBrain.length === 0 };
+    }
+
+    it('"Astra Navi, stop talking" silences her and never reaches the brain', async () => {
+      const { v, silenced } = await silencedBy("Astra Navi, stop talking");
+      expect(silenced).toBe(true);
+      expect(unspoken(v)).toEqual(["r1"]);
+    });
+
+    it('"Navi, stop talking" silences her when Navi is one of her other names', async () => {
+      const { v, silenced } = await silencedBy("Navi, stop talking", { otherNames: ["Navi"] });
+      expect(v.sentToBrain).toEqual([]);
+      expect(silenced).toBe(true);
+      expect(unspoken(v)).toEqual(["r1"]);
+    });
+
+    it("a nameless stop talking over a line she started herself is not for her", async () => {
+      const { v } = await silencedBy("stop talking", { needsName: true }, {}, { initiated: true });
+      // Nothing opened a conversation, so the words are not for her: not taken as silence (her
+      // line is not discarded, it picks up again) and not sent to the brain.
+      expect(v.sentToBrain).toEqual([]);
+      expect(unspoken(v)).toEqual([]);
+      expect(paused(v)).toBe(false);
+    });
+
+    it('"Navi, stop everything" still cancels with Navi as another name, without the brain', async () => {
+      const { v, silenced } = await silencedBy("Navi, stop everything", { otherNames: ["Navi"] });
+      expect(v.sentToBrain).toEqual([]);
+      expect(silenced).toBe(true);
+    });
+
+    it("an untrusted import's own name does not command silence", async () => {
+      const { v } = await silencedBy(
+        "Kira, stop talking",
+        {},
+        { displayName: "Kira Moon", untrusted: true },
+      );
+      await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+      expect(v.sentToBrain[0]).toContain("Kira, stop talking");
+    });
+
+    it('"Navi, stop talking" with Navi not among her other names', async () => {
+      const { v } = await silencedBy("Navi, stop talking");
+      // Recorded as today's behaviour: Navi alone is not a name form she answers to.
+      await vi.waitFor(() => expect(v.sentToBrain).toHaveLength(1), WAIT);
+      expect(v.sentToBrain[0]).toContain("Navi, stop talking");
+    });
+  });
+
   it("words discard the rest", async () => {
     const v = await standaloneVoice();
     await speaking(v, "r1");
