@@ -963,14 +963,14 @@ export class AstraDaemon {
       onBuildCompanionUpdate: (update) => {
         const status = update.inboxTask.status;
         this.calmFabric?.innerThoughts.observeBuildOutcome(
-          status === "failed" ? "failing" : status === "completed" ? "passing" : "running",
+          status === "failed" || update.allClearSuppressed ? "failing" : status === "completed" ? "passing" : "running",
         );
       },
       onGameTransitionHook: (active) => this.buildWatch.onGameTransition(active),
     });
     this.buildWatch = createBuildWatchHandlers({
       dataPath: this.dataPath, getEncryptedStore: () => this.encryptedStore,
-      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true,
+      isLocked: () => this.isLocked() || this.screenLocked, isHandsOff: () => this.config.value.handsOff === true, isDoNotDisturb: () => this.config.value.doNotDisturb === true,
       getMissionInbox: () => this.missionInbox, getInitiative: () => this.initiative, getIpcServer: () => this.ipcServer,
       getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),

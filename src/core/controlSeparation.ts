@@ -213,7 +213,7 @@ const CANCEL_TASK_RE =
 // A takeover holds her hands back, so a sentence that only mentions his mouse ("move my mouse to
 // …") or a plain "I've got it" is not one.
 const POINTER_TAKEOVER_RE =
-  /\b(?:leave\s+my\s+mouse\s+alone|hands\s+off\s+(?:my\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)?\s+take\s+over|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+)?(?:mouse|keyboard|cursor)|stop\s+(?:clicking|typing|moving\s+my\s+mouse)|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|keyboard)|pointer\s+takeover)\b/i;
+  /\b(?:leave\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer|keyboard)\s+alone|hands\s+off\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|let\s+me\s+take\s+over|i(?:'ll|\s+will)\s+take\s+over(?:\s+(?:the\s+)?(?:mouse|keyboard|pointer|cursor|controls?|now|from\s+here))?|don['’]?t\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|do\s+not\s+(?:touch|move|use)\s+(?:my\s+|the\s+)?(?:mouse|keyboard|pointer|cursor)|stop\s+(?:clicking|typing|moving\s+(?:my\s+|the\s+)?(?:mouse|cursor|pointer)|using\s+(?:my\s+|the\s+)?(?:mouse|keyboard))|give\s+me\s+(?:back\s+)?(?:my\s+|the\s+)?(?:mouse|cursor|pointer|controls?)|i(?:'ve|\s+have)\s+got\s+(?:the\s+)?(?:mouse|cursor|pointer|controls?)|pointer\s+takeover)\b/i;
 
 const SILENCE_VOICE_RE =
   /\b(?:be\s+quiet|shh+|hush|quiet\s+please|stop\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|quit\s+(?:talking|speaking|reading|narrating)(?:\s+(?:out\s+loud|aloud))?|mute\s+voice|silence\s+voice|quiet\s+down|shut\s+up|stay\s+quiet|work\s+quietly|keep\s+(?:working|going|watching)\s+quietly)\b|^(?:quiet|silence|shh+|hush)[.!?]*$/i;
@@ -227,9 +227,74 @@ const KEEP_WATCHING_RE =
 const NEGATION_BEFORE_VERB_RE =
   /(?:^|[\s,;:.!?])(?:please\s+)?(?:don['’]?t|do\s+not|never|not\s+to|no\s+need\s+to|shouldn['’]?t|should\s+not|won['’]?t|will\s+not)\s+(?:please\s+)?$/i;
 
+const INTERROGATIVE_LEADIN_RE =
+  /^(?:(?:hey|ok|okay|um|uh|so|well|wait|actually|by\s+the\s+way|quick\s+question|just\s+wondering|i(?:'m|\s+am)\s+wondering|tell\s+me)[,\s]+)*(?:would|what(?:['’]?s|s)?|why(?:['’]?s|s)?|how(?:['’]?s|s)?|when(?:['’]?s|s)?|where(?:['’]?s|s)?|who(?:['’]?s|s)?|whose|which|should|could|can|is|isn['’]?t|are|aren['’]?t|do(?!\s+not\b)|does|doesn['’]?t|did|didn['’]?t|will|won['’]?t|was|were|has|have|had)\b/i;
+
+const HYPOTHETICAL_OR_META_RE =
+  /^\s*(?:what\s+if\b|if\b|when\s+i\s+(?:say|tell|ask|speak|type|use|press|click)\b|suppose\b|assuming\b|imagine\b|pretend\b|say\s+i\b|let['’]?s\s+say\b|in\s+case\b)|\b(?:if\s+(?:i|we|you|someone|somebody|a\s+user)\s+(?:say|said|tell|told|ask|asked|type|typed|speak|spoke|utter|use|call|hit|press|trigger|run|switch|change|stop|cancel)|when\s+(?:i|we|you|someone|somebody)\s+(?:say|said|tell|told|type|speak|use|trigger)|what\s+happens\s+(?:if|when)|suppose\s+(?:i|we|you)|imagine\s+(?:i|we|you)|let['’]?s\s+say\s+(?:i|we)|for\s+example|e\.g\.|such\s+as|testing\s+the\s+(?:phrase|command)|the\s+(?:phrase|command|words?)\s+|(?:i|you|he|she|they)\s+said|told\s+(?:me|you|her|him|us|them)\s+to|asked\s+(?:me|you|her|him|us|them)\s+to|explain(?:ing)?\s+(?:what|how)|describe\s+(?:what|how)|wonder(?:ing)?\s+(?:if|whether|what)|asking\s+(?:if|whether|what)|curious\s+(?:if|whether|what))\b/i;
+
+const DIAGNOSTIC_OR_DESCRIPTIVE_RE =
+  /\b(?:(?:mouse|cursor|pointer|trackpad|keyboard)\s+(?:is|was|feels?|seems?|keeps?|started|got|became|has\s+been)\s+(?:lagging|laggy|slow|sluggish|broken|stuck|frozen|jumping|drifting|glitching|stuttering|skipping|unresponsive|dead|disconnected|acting\s+up|not\s+working|weird)|switching\s+branches|(?:would|could|might|may|will|can|should|does|did|going\s+to|gonna)\s+(?:accidentally\s+|also\s+|still\s+|probably\s+|possibly\s+)?(?:cancel|abort|stop|kill))\b/i;
+
+const META_OR_MODAL_BEFORE_CMD_RE =
+  /(?:^|[\s,;:.!?])(?:say|saying|said|mean|means|meant|quote|quoting|quoted|mention|mentioning|mentioned|type|typing|typed|write|writing|wrote|hear|hearing|heard|about|regarding|like|called|named|phrase|command|trigger|triggers|triggering|might|may|could|would|will|can|should|going\s+to|gonna|supposed\s+to|trying\s+to|try\s+to|wants?\s+to|wanted\s+to|need(?:s|ed)?\s+to|have\s+to|had\s+to|used\s+to|able\s+to|about\s+to|likely\s+to|whether\s+to|how\s+to|when\s+to|accidentally|almost|nearly|probably|possibly|maybe|apparently|seems?\s+to)\s+(?:the\s+(?:phrase|command|words?)\s+)?(?:to\s+)?$/i;
+
+const IMPERATIVE_CANCEL_PREFIX_RE =
+  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|actually|wait|hold\s+on|no|nope|alright|all\s+right|just|now|right\s+now|immediately|seriously|listen|sorry|uh|um|and|then|go\s+ahead\s+and)[\s,;:\-—–]+)*$/i;
+
+const CONDITIONAL_AFTER_CANCEL_RE = /^\s*(?:,?\s*)?(?:if|unless|whenever)\b/i;
+
 function isNegatedAt(text: string, matchIndex: number): boolean {
   const prefix = text.slice(0, Math.max(0, matchIndex));
   return NEGATION_BEFORE_VERB_RE.test(prefix);
+}
+
+function isInterrogativeUtterance(text: string): boolean {
+  if (text.includes("?")) return true;
+  return INTERROGATIVE_LEADIN_RE.test(text);
+}
+
+function isInsideQuotedSpan(text: string, start: number, end: number): boolean {
+  const quotePatterns: readonly RegExp[] = [
+    /"[^"]*"/g,
+    /“[^”]*”/g,
+    /`[^`]*`/g,
+    /‘[^’]*’/g,
+    /(?:^|[\s([{:,\-—–])'(?:[^']|(?<=\w)'(?=\w))+'(?=$|[\s)\]}:;,.!?—–])/g,
+  ];
+  for (const re of quotePatterns) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const spanStart = m.index;
+      const spanEnd = m.index + m[0].length;
+      if (start >= spanStart && end <= spanEnd) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasMetaOrModalBefore(text: string, matchIndex: number): boolean {
+  const prefix = text.slice(0, Math.max(0, matchIndex));
+  return META_OR_MODAL_BEFORE_CMD_RE.test(prefix);
+}
+
+function isDirectImperativeCancel(text: string, match: RegExpExecArray): boolean {
+  const start = match.index;
+  const end = start + match[0].length;
+  const before = text.slice(0, start);
+  const clauseStart = Math.max(
+    before.lastIndexOf("."),
+    before.lastIndexOf("!"),
+    before.lastIndexOf(";"),
+  );
+  const clausePrefix = (clauseStart >= 0 ? before.slice(clauseStart + 1) : before).trimStart();
+  if (!IMPERATIVE_CANCEL_PREFIX_RE.test(clausePrefix)) return false;
+  const after = text.slice(end);
+  if (CONDITIONAL_AFTER_CANCEL_RE.test(after)) return false;
+  return true;
 }
 
 function sanitizeText(value: string | undefined, maxChars = 180): string {
@@ -241,21 +306,42 @@ function sanitizeText(value: string | undefined, maxChars = 180): string {
  * Classifies a spoken/text control directive strictly into one of the 3 separated control planes:
  * `silence_voice`, `pointer_takeover`, or `cancel_task` (or `null` for ordinary conversation).
  *
- * Precedence prevents destructive over-cancellation:
+ * Precedence and safety invariants prevent destructive over-cancellation and accidental triggers:
+ * - Questions / interrogatives (`"Would switching branches cancel the job?"`, `"What happens if I
+ *   say stop everything?"`, `"Why is my mouse lagging?"`), hypothetical/meta framing (`"if I say"`,
+ *   `"when I say"`, `"suppose I say"`, quoted phrases `"..."`/`'...'`), and diagnostic/descriptive
+ *   statements (`"my mouse is lagging"`, `"switching branches"`) ALWAYS return `null`.
  * - Negated directives (`"Don't stop everything"`, `"do not stop"`, `"never cancel"`,
  *   `"please don't stop everything"`) -> `null` (NEVER `cancel_task`!).
  * - `"Actually, leave my mouse alone and keep watching quietly while I play."` -> `pointer_takeover`
  *   (with `preservePassiveWatch: true`, `alsoSilenceVoice: true`), NEVER `cancel_task`!
  * - `"be quiet"` / `"shh"` / `"Stop reading, keep working"` / `"Stop talking and keep going"` ->
  *   `silence_voice`, NEVER `cancel_task`!
- * - `"stop everything"` / `"cancel all tasks"` -> `cancel_task`.
+ * - `"stop everything"` / `"cancel the job"` / `"cancel all tasks"` (direct non-interrogative,
+ *   non-hypothetical, non-quoted imperatives) -> `cancel_task`.
  */
 export function classifyControlCommand(utterance: string): ClassifiedControlCommand | null {
   const clean = sanitizeText(utterance, 320);
   if (!clean) return null;
 
+  // Reject questions/interrogatives, hypothetical/meta mentions, and diagnostic statements
+  // before evaluating any destructive or pointer-takeover control plane.
+  if (
+    isInterrogativeUtterance(clean) ||
+    HYPOTHETICAL_OR_META_RE.test(clean) ||
+    DIAGNOSTIC_OR_DESCRIPTIVE_RE.test(clean)
+  ) {
+    return null;
+  }
+
   const cancelMatch = CANCEL_TASK_RE.exec(clean);
-  if (cancelMatch && !isNegatedAt(clean, cancelMatch.index)) {
+  if (
+    cancelMatch &&
+    !isNegatedAt(clean, cancelMatch.index) &&
+    !hasMetaOrModalBefore(clean, cancelMatch.index) &&
+    !isInsideQuotedSpan(clean, cancelMatch.index, cancelMatch.index + cancelMatch[0].length) &&
+    isDirectImperativeCancel(clean, cancelMatch)
+  ) {
     return {
       kind: "cancel_task",
       preservePassiveWatch: false,
@@ -265,7 +351,12 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   }
 
   const takeoverMatch = POINTER_TAKEOVER_RE.exec(clean);
-  if (takeoverMatch) {
+  if (
+    takeoverMatch &&
+    !isNegatedAt(clean, takeoverMatch.index) &&
+    !hasMetaOrModalBefore(clean, takeoverMatch.index) &&
+    !isInsideQuotedSpan(clean, takeoverMatch.index, takeoverMatch.index + takeoverMatch[0].length)
+  ) {
     const keepWatching = KEEP_WATCHING_RE.test(clean);
     const silenceHit = SILENCE_VOICE_RE.exec(clean);
     const quietHint =
@@ -281,7 +372,12 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   }
 
   const silenceMatch = SILENCE_VOICE_RE.exec(clean);
-  if (silenceMatch && !isNegatedAt(clean, silenceMatch.index)) {
+  if (
+    silenceMatch &&
+    !isNegatedAt(clean, silenceMatch.index) &&
+    !hasMetaOrModalBefore(clean, silenceMatch.index) &&
+    !isInsideQuotedSpan(clean, silenceMatch.index, silenceMatch.index + silenceMatch[0].length)
+  ) {
     return {
       kind: "silence_voice",
       preservePassiveWatch: true,
@@ -291,7 +387,11 @@ export function classifyControlCommand(utterance: string): ClassifiedControlComm
   }
 
   const dontSpeakMatch = DONT_SPEAK_SILENCE_RE.exec(clean);
-  if (dontSpeakMatch) {
+  if (
+    dontSpeakMatch &&
+    !hasMetaOrModalBefore(clean, dontSpeakMatch.index) &&
+    !isInsideQuotedSpan(clean, dontSpeakMatch.index, dontSpeakMatch.index + dontSpeakMatch[0].length)
+  ) {
     return {
       kind: "silence_voice",
       preservePassiveWatch: true,
