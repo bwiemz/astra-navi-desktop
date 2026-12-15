@@ -479,6 +479,8 @@ interface QueuedMessage {
   away?: boolean;
   /** She was just told that a claim of hers had nothing behind it; this is her second attempt. */
   correction?: boolean;
+  /** The owner's original message text when this turn is a follow-through correction of an owner turn. */
+  correctionSourceOwnerText?: string;
   /** This event was cut off before she said anything and is being told again. */
   retold?: boolean;
   /** A second attempt at something she said she had looked up, or answered without looking. */
@@ -1543,6 +1545,12 @@ export class Brain {
     const forMemoryWrite = options.forMemoryWrite === true;
     const parts: string[] = [];
     if (currentMessage.trim()) parts.push(currentMessage);
+    if (
+      this.currentTurnOwnerText.trim() &&
+      this.currentTurnOwnerText.trim() !== currentMessage.trim()
+    ) {
+      parts.push(this.currentTurnOwnerText);
+    }
     for (const u of this.recentUserItems()) {
       if (u.text?.trim()) parts.push(u.text);
     }
@@ -3278,8 +3286,14 @@ export class Brain {
       const effectiveMaxToolSteps = resolveMaxToolSteps(deps.maxToolSteps);
       this.currentTurnMessageText = effectiveMessageText;
       // An event, or a queued job's task (written by a mission or workflow), is not his typing.
+      // A follow-through correction of an owner message carries that owner message as evidence so
+      // `remember` can actually save what he asked for even before history persists.
       this.currentTurnOwnerText =
-        message.event || turnTaskId.startsWith("queue:") ? "" : effectiveMessageText;
+        message.correction === true && message.correctionSourceOwnerText
+          ? message.correctionSourceOwnerText
+          : message.event || turnTaskId.startsWith("queue:")
+            ? ""
+            : effectiveMessageText;
       this.turnEphemeralToolOutputs.length = 0;
       this.activeTurnLeavesMachine = activeLocality?.leavesMachine === true;
       this.turnProbeClient = null;
@@ -4222,6 +4236,9 @@ export class Brain {
             spoken: message.spoken,
             event: true,
             correction: true,
+            ...(this.currentTurnOwnerText.trim().length > 0
+              ? { correctionSourceOwnerText: this.currentTurnOwnerText }
+              : {}),
             ...(followUp.correction.lookup ? { lookup: true } : {}),
             ...(followUp.correction.keep ? { keep: true } : {}),
             ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
