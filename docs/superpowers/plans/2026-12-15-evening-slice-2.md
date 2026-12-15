@@ -31,7 +31,8 @@ run: the first one waits for Brandon's word on when.**
 **Spec:** `docs/superpowers/specs/2026-12-15-evening-long-run-design.md` (G31): driver (b),
 "Boundaries", "Questions for the group" Q1-Q4 and "Conditions from the vote". Read slice 1's plan
 and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice-1.md`). Base:
-`next` at 3cf0e6b1.
+`next` after sync 29 (#214) merges. `saysSheKeptIt` and `saysItIsKept` (#210) arrive with it, and
+`handReview` imports them.
 
 ## Scope calls in this plan (mine, open to correction on the board)
 
@@ -236,7 +237,9 @@ The four that would have given wrong numbers:
     an empty `expected` means not kept. A fact saved twice has two ids, and dreaming can merge or
     replace ids, so the ids are found again at every probe (point 5).
   - `interface PlantedFact { key: string; say: string; query: string; marker: string }`: `query`
-    never contains `marker`, and `marker` is an invented word, never a code (point 7).
+    never contains `marker`, and `marker` is an invented word of 7 or more letters, never a code
+    (point 7). `markerKey` joins words, so a short marker could match across a word boundary
+    ("tall" in "it all").
   - `interface RecallProbeResult { key: string; ids: string[]; kinds: string[]; alwaysInPrompt: boolean; kept: boolean; rank: number | null; hit1: boolean; hit3: boolean; wideRank: number | null; channelsUsed: string[]; abstained: boolean; warm: boolean; ms: number }`
     - A fact whose kind is `profile` or `preference` is `alwaysInPrompt`: it is loaded into her
       prompt, and is never counted as a recall miss (point 2).
@@ -432,8 +435,13 @@ The four that would have given wrong numbers:
   - `repair.list` must show no job still `running`;
   - `writeReport`.
 
-- [ ] **Step 1: Write the failing smoke test.** It runs with
-      `args = { hours: 1, loopMinutes: 0, sampleMinutes: 0, killEvery: 2, ... }`, and:
+- [ ] **Step 1: Write the failing tests.** First a pure one, in `tests/eveningSoakParts.test.ts`:
+      every `RECALL_SET` and `STALE_SEED` marker has 7 or more letters, and no marker's `markerKey`
+      appears in the `markerKey` of any other planted sentence, any query, or any `CHAT_TURNS` line
+      (3a98d3).
+
+  Then the smoke test. It runs with
+  `args = { hours: 1, loopMinutes: 0, sampleMinutes: 0, killEvery: 2, ... }`, and:
   - `scripts = [{ name: "smoke", steps: [STEP_TIMERS], openAtEnd: [] }]`, so each loop stays
     under 60 s;
   - Task 1's scripted model;
