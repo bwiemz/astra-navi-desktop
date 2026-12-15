@@ -41,6 +41,7 @@ import { LANGUAGES, type LanguageCode } from "../core/languages.ts";
 import { createOmniAudioEnvelope, isOmniAudioCapableModel } from "../core/llamaServerBackend.ts";
 import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
 import {
+  buildAudioTaintContext,
   scrubAudioBuffer,
   withLiveUtteranceOmniEar,
   type AudioTaintContext,
@@ -67,7 +68,9 @@ import {
 } from "../core/spatialBinding.ts";
 import {
   createProductionTalkerReasonerExecutor,
+  detectDelegatableSpokenIntent,
   evaluateTalkerReasonerEligibility,
+  formatVerifiedDelegatedReply,
   TalkerReasonerOrchestrator,
   type DelegatedToolCallOutcome,
   type ProductionTalkerCustomHandler,
@@ -649,6 +652,16 @@ export interface TalkerBackchannelSnapshot {
   atMs: number;
 }
 
+export interface TalkerAutoDelegationSnapshot {
+  turnId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  outcome: DelegatedToolCallOutcome;
+  replyText: string;
+  verifiedAgainstLedger: boolean;
+  atMs: number;
+}
+
 async function readElectronCursorPosition(): Promise<SpatialCoordinates | null> {
   try {
     const mod = (await import("electron")) as {
@@ -945,6 +958,13 @@ export interface VoiceControllerDeps {
   talkerReasonerExecutor?: System2ToolExecutor;
   /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
   onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
+  /**
+   * Tells her daemon his mouse and keyboard are his (true, "leave my mouse alone") or hers to use
+   * again (false, "resume hands"); resolves true when her daemon now holds it so.
+   */
+  holdHands?: (held: boolean) => Promise<boolean> | boolean;
+  /** Optional observer invoked when ordinary desktop voice automatically delegates through System-2. */
+  onTalkerAutoDelegation?: (snapshot: TalkerAutoDelegationSnapshot) => void;
   /** Optional unified 3-way `ControlSeparationController` (`silence_voice` | `pointer_takeover` | `cancel_task`). */
   controlSeparation?: ControlSeparationController | (() => ControlSeparationController | null);
   /** Optional observer invoked whenever a spoken control command dispatches via `ControlSeparationController`. */
@@ -1046,11 +1066,14 @@ export interface VoiceController {
     stepUpApproved?: boolean;
     isPrivileged?: boolean;
   }): Promise<DelegatedToolCallOutcome>;
+  /** Latest automatic desktop Talker–Reasoner delegation outcome & verified reply, if any. */
+  lastTalkerDelegation(): TalkerAutoDelegationSnapshot | null;
   /** Latest opt-in Talker–Reasoner eligibility & status snapshot. */
   talkerReasonerStatus(): {
     optedIn: boolean;
     eligibility: TalkerReasonerEligibility;
     lastBackchannel: TalkerBackchannelSnapshot | null;
+    lastDelegation: TalkerAutoDelegationSnapshot | null;
   };
   /** Latest opt-in Omni Audio Ear live routing snapshot (secret-scrubbed, zero raw PCM). */
   lastOmniEarStatus(): OmniEarRoutingSnapshot | null;
@@ -1107,6 +1130,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let activeTalkerTurnId: string | null = null;
   let talkerTurnSeq = 0;
   let lastTalkerBackchannel: TalkerBackchannelSnapshot | null = null;
+  let lastTalkerAutoDelegation: TalkerAutoDelegationSnapshot | null = null;
   let lastOmniEarSnapshot: OmniEarRoutingSnapshot | null = null;
   let fallbackControlSeparation: ControlSeparationController | null = null;
   let lastControlReceiptState: ControlDispatchReceipt | null = null;
@@ -2237,12 +2261,24 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
             alsoSilenceVoice: controlCmd.alsoSilenceVoice,
+            // Her hands stop for real: her daemon holds back whatever works his mouse, keyboard
+            // or windows. "Resume hands" gives them back (not while the PC is locked).
+            stopHands: async () => (await deps.holdHands?.(true)) === true,
           });
           if (controlCmd.alsoSilenceVoice) {
             stopSpeaking({ preserveActiveTurn: true });
           }
           lastControlReceiptState = receipt;
           deps.onControlCommandReceipt?.(receipt);
+          // Her daemon did not take the hold (it refused, or did not answer): he must not believe
+          // her hands stopped.
+          if (deps.holdHands && !receipt.handsStopped) {
+            sendVoice({
+              type: "error",
+              message:
+                'She could not hold her hands back, so she may still use your mouse and keyboard. To stop her, say "hands off" or switch on "Hands off the controls" in the tray menu.',
+            });
+          }
         }
         deps.hearing?.setRoute("fast");
         answeredWithoutBrain(said, endHeldWork ? null : "answered-here");
@@ -2513,8 +2549,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // her read-out heard back.
     if (localBrain && !isDryRun && !overReadOut) followUps?.clear();
 
-    // Opt-in `H2.3a` Talker–Reasoner full-duplex turn start (System-1 backchannel only;
-    // System-2 Brain ALWAYS owns tool execution, ToolSequenceGuard, and OutcomeLedger).
+    // Opt-in `H2.3a` / `P1-4a` Talker–Reasoner full-duplex turn start & automatic read-only delegation:
+    // System-1 emits a ledger-verified backchannel with ZERO direct tool authority, while System-2
+    // automatically executes safe deterministic intents (`calculate`, `get_time`, `ship_status`)
+    // through single-use HMAC DelegationTokens, ToolSequenceGuard, WhisperInject audioTaint, and
+    // OutcomeLedger, speaking the verified result directly without any manual RPC call.
     const talkerState = ensureTalkerReasoner();
     if (talkerState.orchestrator && talkerState.eligibility.allowed) {
       if (activeTalkerTurnId) {
@@ -2523,8 +2562,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       const turnId = `voice-turn-${++talkerTurnSeq}`;
       activeTalkerTurnId = turnId;
+      // Words begun over a read-out may be her own read-out heard back: they only stop, quiet or
+      // read here, and anything else goes to the brain flagged (next's read-out echo rule).
+      const autoIntent =
+        !isDryRun && !isHandsOff && !isLocked && !pendingApproval && !overReadOut
+          ? detectDelegatableSpokenIntent(said)
+          : null;
       const started = talkerState.orchestrator.beginTurn({
         turnId,
+        ...(autoIntent ? { backchannelText: autoIntent.backchannelText } : {}),
       });
       if (started.backchannel && started.backchannel.text) {
         const verified = talkerState.orchestrator.verifySpokenReply(
@@ -2539,6 +2585,69 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           atMs: nowMs(),
         };
         deps.onTalkerBackchannel?.(lastTalkerBackchannel);
+      }
+
+      if (autoIntent) {
+        const audioTaint = buildAudioTaintContext("voice-transcription");
+        const token = talkerState.orchestrator.issueDelegationToken({
+          turnId,
+          sessionId: "desktop-voice",
+          toolName: autoIntent.toolName,
+          input: autoIntent.input,
+          audioTaint,
+        });
+        const outcome = await talkerState.orchestrator.executeDelegatedTool({
+          turnId,
+          sessionId: "desktop-voice",
+          token,
+          toolName: autoIntent.toolName,
+          input: autoIntent.input,
+          audioTaint,
+        });
+        if (outcome.blockedBy === "hands-off" || outcome.blockedBy === "aborted") {
+          if (activeTalkerTurnId === turnId) {
+            talkerState.orchestrator.completeTurn(turnId);
+            activeTalkerTurnId = null;
+          }
+          scrubAudioBuffer(capturedPcm);
+          // Next's route contract (8B-1): dealt with here, so the hold is released as answered.
+          if (hereRelease !== null) release(hereRelease);
+          return "answered-here";
+        }
+        const formattedReply = formatVerifiedDelegatedReply(autoIntent, outcome);
+        if (formattedReply && outcome.executed && outcome.outcome === "ok") {
+          const verifiedReply = talkerState.orchestrator.verifySpokenReply(turnId, formattedReply);
+          const replyText = verifiedReply.replyText;
+          lastTalkerAutoDelegation = {
+            turnId,
+            toolName: autoIntent.toolName,
+            input: { ...autoIntent.input },
+            outcome,
+            replyText,
+            verifiedAgainstLedger: !verifiedReply.guarded,
+            atMs: nowMs(),
+          };
+          deps.onTalkerAutoDelegation?.(lastTalkerAutoDelegation);
+
+          const policy = deps.config.value.voice.speak;
+          const canSpeakDelegated =
+            !voiceMuted &&
+            policy !== "never" &&
+            !(callHushingSignalState.active && !explicitPushToTalk) &&
+            (voiceBackend?.modelsMissing?.().length ?? 0) === 0;
+          if (canSpeakDelegated && speaker) {
+            speakThisReply = true;
+            trackTts = true;
+            speaker.say(replyText);
+          }
+          if (activeTalkerTurnId === turnId) {
+            talkerState.orchestrator.completeTurn(turnId);
+            activeTalkerTurnId = null;
+          }
+          scrubAudioBuffer(capturedPcm);
+          if (hereRelease !== null) release(hereRelease);
+          return "answered-here";
+        }
       }
     }
 
@@ -3809,12 +3918,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     selfEchoDetector: () => selfEchoDetector,
     activeReplySignal: () => activeReplyAbort?.signal ?? null,
     delegateTalkerReasonerTool,
+    lastTalkerDelegation: () => (lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null),
     talkerReasonerStatus: () => {
       const { optedIn, options } = resolveTalkerEligibilityOptions();
       return {
         optedIn,
         eligibility: evaluateTalkerReasonerEligibility(options),
         lastBackchannel: lastTalkerBackchannel ? { ...lastTalkerBackchannel } : null,
+        lastDelegation: lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null,
       };
     },
     lastOmniEarStatus: () => (lastOmniEarSnapshot ? { ...lastOmniEarSnapshot } : null),

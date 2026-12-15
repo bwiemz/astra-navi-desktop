@@ -171,10 +171,11 @@ describe("approvals he spoke over", () => {
     });
     expect(result).toContain("The user said no to this.");
     expect(result).not.toContain("spoke over");
+    // His own no is marked as his since #220 ("You said no" wherever he gave it); never spoke-over.
     expect(resolved(events)).toEqual([
-      { type: "permission-resolved", id: expect.any(String), allowed: false },
+      { type: "permission-resolved", id: expect.any(String), allowed: false, reason: "said-no" },
     ]);
-    expect(resolved(events)[0]).not.toHaveProperty("reason");
+    expect(resolved(events)[0]).not.toMatchObject({ reason: "spoke-over" });
     await brain.dispose();
   });
 

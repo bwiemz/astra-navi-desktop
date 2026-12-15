@@ -214,8 +214,10 @@ export function createAmbientContinuityController(
         // Deduplicate: MissionInboxStore.emit() already notifies subscribed Station SSE clients
         // directly; do NOT call reach.updateMissionInbox() redundantly (would double-broadcast!).
         const isNewVerifiedCompletion =
-          update.status === "succeeded" && !verifiedCompletedBuildIds.has(update.buildId);
-        if (update.status === "succeeded") {
+          update.status === "succeeded" &&
+          update.allClearSuppressed !== true &&
+          !verifiedCompletedBuildIds.has(update.buildId);
+        if (update.status === "succeeded" && update.allClearSuppressed !== true) {
           recordVerifiedBuildId(update.buildId);
         }
         if (isNewVerifiedCompletion) {

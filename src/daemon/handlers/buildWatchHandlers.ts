@@ -6,7 +6,11 @@ import type { Initiative } from "../../core/initiative.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import {
+  normalizeBuildNotificationOutcome,
   ProjectWatchLedger,
+  type BuildNotificationDeliveryRecord,
+  type BuildNotificationDeliveryStatus,
+  type BuildNotificationDispatcher,
   type ProjectBuildError,
   type ProjectTargetBuildStatus,
   type ProjectWatchGameSummary,
@@ -40,6 +44,8 @@ export interface BuildWatchHandlersDeps {
   getEncryptedStore: () => EncryptedStore | null;
   isLocked: () => boolean;
   isHandsOff: () => boolean;
+  isDoNotDisturb?: () => boolean;
+  notifyBuildEvent?: BuildNotificationDispatcher;
   getMissionInbox: () => MissionInboxStore | null;
   getInitiative: () => Initiative | null;
   getIpcServer: () => DaemonIpcServer | null;
@@ -291,6 +297,13 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           status: lr.target?.status ?? null,
           heldDuringGame: lr.heldDuringGame,
           retiredNow: lr.retiredNow,
+          ...(event.allClearSuppressed ? { allClearSuppressed: true } : {}),
+          ...(event.notificationDeliveryStatus
+            ? {
+                notificationDeliveryStatus: event.notificationDeliveryStatus,
+                delivered: event.delivered === true,
+              }
+            : {}),
         });
         if (lr.retiredNow && lr.retiredAlertId && lr.project) {
           deps.getIpcServer()?.broadcastEvent("projectWatch:alertRetired", {
@@ -307,6 +320,7 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
 
     const effectiveWatchNext =
       deps.isHandsOff() ? false : options.watchNext;
+    const effectiveNotify = options.notify ?? deps.notifyBuildEvent;
 
     const diagnosis = await runner({
       ...options,
@@ -314,8 +328,38 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
       ...(effectiveAllowedWorkspaces ? { allowedWorkspaces: effectiveAllowedWorkspaces } : {}),
       ...(ledgerToAttach ? { projectWatchLedger: ledgerToAttach } : {}),
       ...(effectiveWatchNext !== undefined ? { watchNext: effectiveWatchNext } : {}),
+      ...(effectiveNotify ? { notify: effectiveNotify } : {}),
+      handsOff: options.handsOff ?? (() => deps.isHandsOff()),
+      doNotDisturb: options.doNotDisturb ?? (() => deps.isDoNotDisturb?.() === true),
+      isGameMode: options.isGameMode ?? (() => activeLedger.isGameModeActive()),
       onNextBuild: wrappedOnNextBuild,
     });
+
+    // If Editor (or another target) succeeded while a sibling target (e.g. Server) is still broken,
+    // override any premature all-clear MissionInbox completion with explicit partial status!
+    if (
+      diagnosis.allClearSuppressed &&
+      diagnosis.project &&
+      diagnosis.unresolvedSiblingFailures &&
+      diagnosis.unresolvedSiblingFailures.length > 0
+    ) {
+      const inbox = deps.getMissionInbox();
+      if (inbox) {
+        const firstUnresolved = diagnosis.unresolvedSiblingFailures[0];
+        const failingNames = diagnosis.unresolvedSiblingFailures
+          .map((f) => f.targetName)
+          .join(", ");
+        const loc = firstUnresolved?.fileLine ? ` at ${firstUnresolved.fileLine}` : "";
+        await inbox.upsertTask({
+          taskId: `unreal-build:${diagnosis.project.projectName}`,
+          title: `${diagnosis.project.projectName} Unreal build (partial — ${failingNames} still failing)`,
+          summary: diagnosis.summary,
+          status: "failed",
+          progress: `${diagnosis.targetName ?? "Target"} succeeded; ${failingNames} still failing${loc}`,
+          source: "desktop",
+        });
+      }
+    }
 
     if (diagnosis.ledgerResult?.accepted) {
       const lr = diagnosis.ledgerResult;
@@ -326,6 +370,13 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         status: lr.target?.status ?? null,
         heldDuringGame: lr.heldDuringGame,
         retiredNow: lr.retiredNow,
+        ...(diagnosis.allClearSuppressed ? { allClearSuppressed: true } : {}),
+        ...(diagnosis.notificationDeliveryStatus
+          ? {
+              notificationDeliveryStatus: diagnosis.notificationDeliveryStatus,
+              delivered: diagnosis.delivered === true,
+            }
+          : {}),
       });
     }
     return diagnosis;
@@ -338,22 +389,86 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
       return null;
     }
     const summary = await activeLedger.buildPostGameSummary({ markSurfaced: true });
-    if (summary.unresolvedCount > 0 && !deps.isHandsOff() && !deps.isLocked()) {
+    if (summary.unresolvedCount > 0) {
       const alertKey = summary.unresolvedFailures
         .map((f) => f.alertId ?? `${f.projectId}:${f.targetName}:r${f.buildRevision}`)
         .sort()
         .join(",");
-      deps.getIpcServer()?.broadcastEvent("projectWatch:gameSummary", summary);
-      deps.getInitiative()?.raise({
-        kind: "mission",
-        proactiveCategory: "build_result",
-        urgency: "timely",
-        requested: false,
-        outsideText: true,
-        key: `project-watch:post-game:${alertKey}`,
-        plain: summary.summaryText,
-        text: `Game ended. Summarize ONLY these unresolved failing build targets with their exact file and line (never claim green because another target passed):\n${summary.summaryText}`,
-      });
+      let deliveryRecord: BuildNotificationDeliveryRecord;
+      if (deps.isLocked()) {
+        deliveryRecord = normalizeBuildNotificationOutcome(null, {
+          suppressedReason: "Encrypted storage or screen is locked.",
+        });
+      } else if (deps.isHandsOff()) {
+        deliveryRecord = normalizeBuildNotificationOutcome(null, {
+          suppressedReason: "Hands-Off is active.",
+        });
+      } else if (deps.isDoNotDisturb?.() === true) {
+        deliveryRecord = normalizeBuildNotificationOutcome(null, {
+          suppressedReason: "Do Not Disturb is active.",
+        });
+      } else {
+        deps.getIpcServer()?.broadcastEvent("projectWatch:gameSummary", summary);
+        if (deps.notifyBuildEvent) {
+          const first = summary.unresolvedFailures[0];
+          try {
+            const raw = await deps.notifyBuildEvent({
+              projectId: first?.projectId,
+              projectName: first?.displayName ?? "Project",
+              targetName: first?.targetName ?? "Build",
+              status: "failed",
+              title: "Post-game unresolved build failures",
+              summary: summary.summaryText,
+              alertId: first?.alertId ?? null,
+              branch: first?.branch ?? null,
+            });
+            deliveryRecord = normalizeBuildNotificationOutcome(raw);
+          } catch (err) {
+            deliveryRecord = normalizeBuildNotificationOutcome(
+              err instanceof Error ? err : new Error(String(err)),
+            );
+          }
+        } else {
+          const raised =
+            deps.getInitiative()?.raise({
+              kind: "mission",
+              proactiveCategory: "build_result",
+              urgency: "timely",
+              requested: false,
+              outsideText: true,
+              key: `project-watch:post-game:${alertKey}`,
+              plain: summary.summaryText,
+              text: `Game ended. Summarize ONLY these unresolved failing build targets with their exact file and line (never claim green because another target passed):\n${summary.summaryText}`,
+            }) ?? false;
+          deliveryRecord = raised
+            ? {
+                notificationDeliveryStatus: "delivered",
+                delivered: true,
+                recordedAtMs: Date.now(),
+              }
+            : normalizeBuildNotificationOutcome(null, {
+                suppressedReason: "Initiative declined/suppressed post-game build summary.",
+              });
+        }
+      }
+      summary.notificationDeliveryStatus = deliveryRecord.notificationDeliveryStatus;
+      summary.delivered = deliveryRecord.delivered;
+      if (deliveryRecord.reason) {
+        summary.notificationDeliveryReason = deliveryRecord.reason;
+      }
+      if (!deps.isLocked()) {
+        for (const f of summary.unresolvedFailures) {
+          await activeLedger
+            .recordNotificationDelivery({
+              projectId: f.projectId,
+              targetName: f.targetName,
+              status: deliveryRecord.notificationDeliveryStatus,
+              delivered: deliveryRecord.delivered,
+              ...(deliveryRecord.reason ? { reason: deliveryRecord.reason } : {}),
+            })
+            .catch(() => undefined);
+        }
+      }
     }
     return summary;
   };
@@ -421,6 +536,18 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
       status: diag.status,
       project: diag.project,
       targetName: diag.targetName ?? null,
+      branch: diag.branch ?? null,
+      currentHeadBranch: diag.currentHeadBranch ?? null,
+      branchAttribution: diag.branchAttribution ?? "unknown",
+      branchMismatched: diag.branchMismatched === true,
+      staleRejected: diag.staleRejected === true,
+      allClearSuppressed: diag.allClearSuppressed === true,
+      unresolvedSiblingFailures: diag.unresolvedSiblingFailures ?? [],
+      notificationDeliveryStatus: diag.notificationDeliveryStatus ?? "not_attempted",
+      delivered: diag.delivered === true,
+      ...(diag.notificationDeliveryReason
+        ? { notificationDeliveryReason: diag.notificationDeliveryReason }
+        : {}),
       logFile: diag.logFile ?? null,
       firstError: diag.firstError,
       ledgerResult: diag.ledgerResult ?? null,
@@ -503,6 +630,14 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         logFile: string;
         targetName: string | null;
         status: string;
+        branch: string | null;
+        branchAttribution: string;
+        allClearSuppressed: boolean;
+        unresolvedSiblingFailures: NonNullable<UnrealRedBuildDiagnosis["unresolvedSiblingFailures"]>;
+        summary: string | null;
+        notificationDeliveryStatus: BuildNotificationDeliveryStatus;
+        delivered: boolean;
+        notificationDeliveryReason?: string;
         firstError: UnrealRedBuildDiagnosis["firstError"];
         ledgerResult: ProjectWatchRecordBuildResult | null;
       }> = [];
@@ -519,6 +654,16 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
             logFile: ev.logFile,
             targetName: ev.targetName ?? null,
             status: ev.parseResult.status,
+            branch: ev.branch ?? null,
+            branchAttribution: ev.branchAttribution ?? "unknown",
+            allClearSuppressed: ev.allClearSuppressed === true,
+            unresolvedSiblingFailures: ev.unresolvedSiblingFailures ?? [],
+            summary: ev.summary ?? null,
+            notificationDeliveryStatus: ev.notificationDeliveryStatus ?? "not_attempted",
+            delivered: ev.delivered === true,
+            ...(ev.notificationDeliveryReason
+              ? { notificationDeliveryReason: ev.notificationDeliveryReason }
+              : {}),
             firstError: ev.parseResult.firstError,
             ledgerResult: ev.ledgerResult ?? null,
           });
@@ -617,6 +762,67 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
         } else {
           await syncFailureToInbox(res);
         }
+        if (res.project && res.targetName) {
+          let deliveryRecord: BuildNotificationDeliveryRecord | null = null;
+          if (deps.isHandsOff()) {
+            deliveryRecord = normalizeBuildNotificationOutcome(null, {
+              suppressedReason: "Hands-Off is active.",
+            });
+          } else if (res.heldDuringGame || res.announcementAction === "held_quiet_in_game") {
+            deliveryRecord = normalizeBuildNotificationOutcome(null, {
+              suppressedReason: "Held quietly during protected Game Mode.",
+            });
+          } else if (deps.isDoNotDisturb?.() === true) {
+            deliveryRecord = normalizeBuildNotificationOutcome(null, {
+              suppressedReason: "Do Not Disturb is active.",
+            });
+          } else if (
+            deps.notifyBuildEvent &&
+            (res.announcementAction === "announce_failure" ||
+              res.announcementAction === "announce_recovery")
+          ) {
+            try {
+              const raw = await deps.notifyBuildEvent({
+                projectId: res.project.projectId,
+                projectName: res.project.displayName,
+                targetName: res.targetName,
+                status: res.target?.status ?? status,
+                title: `${res.project.displayName} ${res.targetName} build`,
+                summary: res.target?.outcome ?? `${res.targetName} ${status}`,
+                alertId: res.alertId,
+                branch: res.project.branch || null,
+              });
+              deliveryRecord = normalizeBuildNotificationOutcome(raw);
+            } catch (err) {
+              deliveryRecord = normalizeBuildNotificationOutcome(
+                err instanceof Error ? err : new Error(String(err)),
+              );
+            }
+          }
+          if (deliveryRecord) {
+            await activeLedger
+              .recordNotificationDelivery({
+                projectId: res.project.projectId,
+                targetName: res.targetName,
+                status: deliveryRecord.notificationDeliveryStatus,
+                delivered: deliveryRecord.delivered,
+                ...(deliveryRecord.reason ? { reason: deliveryRecord.reason } : {}),
+              })
+              .catch(() => undefined);
+            res.notificationDeliveryStatus = deliveryRecord.notificationDeliveryStatus;
+            res.delivered = deliveryRecord.delivered;
+            if (deliveryRecord.reason) {
+              res.notificationDeliveryReason = deliveryRecord.reason;
+            }
+            if (res.target) {
+              res.target.notificationDeliveryStatus = deliveryRecord.notificationDeliveryStatus;
+              res.target.notificationDelivered = deliveryRecord.delivered;
+              if (deliveryRecord.reason) {
+                res.target.notificationDeliveryReason = deliveryRecord.reason;
+              }
+            }
+          }
+        }
         deps.getIpcServer()?.broadcastEvent("projectWatch:changed", {
           action: "recordBuild",
           projectId: res.project?.projectId ?? null,
@@ -624,9 +830,48 @@ export function createBuildWatchHandlers(deps: BuildWatchHandlersDeps): BuildWat
           status: res.target?.status ?? null,
           heldDuringGame: res.heldDuringGame,
           retiredNow: res.retiredNow,
+          ...(res.allClearSuppressed ? { allClearSuppressed: true } : {}),
+          ...(res.notificationDeliveryStatus
+            ? {
+                notificationDeliveryStatus: res.notificationDeliveryStatus,
+                delivered: res.delivered === true,
+              }
+            : {}),
         });
       }
       return res;
+    },
+
+    "projectWatch.recordNotificationDelivery": async (params) => {
+      const activeLedger = ensureLedger();
+      const targetName = parseOptionalString(params["targetName"])?.trim() ?? "";
+      const rawStatus = parseOptionalString(params["status"]) as
+        | BuildNotificationDeliveryStatus
+        | undefined;
+      const delivered = params["delivered"] === true;
+      const status: BuildNotificationDeliveryStatus =
+        rawStatus === "delivered" ||
+        rawStatus === "rejected" ||
+        rawStatus === "suppressed" ||
+        rawStatus === "not_attempted"
+          ? rawStatus
+          : delivered
+            ? "delivered"
+            : "rejected";
+      return await activeLedger.recordNotificationDelivery({
+        ...(parseOptionalString(params["projectId"])
+          ? { projectId: parseOptionalString(params["projectId"]) }
+          : {}),
+        ...(parseOptionalString(params["canonicalPath"])
+          ? { canonicalPath: parseOptionalString(params["canonicalPath"]) }
+          : {}),
+        targetName,
+        status,
+        delivered,
+        ...(parseOptionalString(params["reason"])
+          ? { reason: parseOptionalString(params["reason"]) }
+          : {}),
+      });
     },
 
     "projectWatch.updateMemory": async (params) => {

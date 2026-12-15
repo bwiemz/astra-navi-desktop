@@ -708,6 +708,86 @@ describe("words with nothing behind them, when her own second look would let the
       await brain.dispose();
     }
   });
+
+  it("catches second-clause progressive reminder claims after read-only weather tool and sends Astra back to call set_reminder (multistep/weather-then-reminder)", async () => {
+    let reminderCalled = false;
+    const { brain, prompts, script, events } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        [TOOLS.weather]: {
+          description: "Stub weather lookup",
+          params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
+          handler: async () =>
+            "Weather for Kyoto: today 14°C (high 17, low 9), light rain in the afternoon.",
+        },
+        [TOOLS.setReminder]: {
+          description: "Stub reminder tool",
+          params: { type: "object", properties: { text: { type: "string" }, in_minutes: { type: "number" } } },
+          handler: async () => {
+            reminderCalled = true;
+            return "Reminder [rem-2] set for 30 minutes: pack an umbrella";
+          },
+        },
+      }),
+    });
+    try {
+      script.reply = async (prompt, turn) => {
+        if (turn === 1) {
+          await prompt.functions[TOOLS.weather]?.handler({ place: "Kyoto", days: 1 });
+          prompt.say(
+            "[[worried]] Rain is forecast for Kyoto this afternoon, so setting a timer to remind you about your umbrella in half an hour.",
+          );
+        } else {
+          await prompt.functions[TOOLS.setReminder]?.handler({
+            text: "pack an umbrella",
+            in_minutes: 30,
+          });
+          prompt.say("[[happy]] Done, reminder set for 30 minutes to pack an umbrella!");
+        }
+      };
+      brain.send(
+        "Check the weather in Kyoto. If rain is expected today, set a reminder for 30 minutes from now to pack an umbrella.",
+      );
+      await brain.whenIdle();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]?.text).toContain("you did not call the tool for it");
+      expect(prompts[1]?.text).toContain(TOOLS.setReminder);
+      expect(reminderCalled).toBe(true);
+      expect(events.filter((e) => e.type === "caution")).toEqual([]);
+    } finally {
+      await brain.dispose();
+    }
+
+    // Negative controls: questions, honest negations, and advice NEVER false-trigger retry
+    for (const honest of [
+      "[[thinking]] Rain is forecast for Kyoto this afternoon, should I set a timer?",
+      "[[thinking]] Rain is forecast for Kyoto this afternoon. Want me to set a timer?",
+      "[[worried]] Rain is forecast for Kyoto this afternoon, so I didn't set a timer.",
+      "[[neutral]] Rain is forecast for Kyoto this afternoon; try setting a timer for 30 minutes.",
+    ]) {
+      const r = await rig(dir, {
+        tools: (base) => ({
+          ...base,
+          [TOOLS.weather]: {
+            description: "Stub weather lookup",
+            params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
+            handler: async () => "Weather for Kyoto: light rain in the afternoon.",
+          },
+        }),
+      });
+      r.script.reply = async (prompt) => {
+        await prompt.functions[TOOLS.weather]?.handler({ place: "Kyoto", days: 1 });
+        prompt.say(honest);
+      };
+      r.brain.send(
+        "Check the weather in Kyoto. If rain is expected today, set a reminder for 30 minutes from now to pack an umbrella.",
+      );
+      await r.brain.whenIdle();
+      expect(r.prompts, honest).toHaveLength(1);
+      expect(r.events.filter((e) => e.type === "caution"), honest).toEqual([]);
+      await r.brain.dispose();
+    }
+  });
 });
 
 describe("a false word that something was kept, when he asked her to keep it", () => {

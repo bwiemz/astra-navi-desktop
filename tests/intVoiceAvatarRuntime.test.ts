@@ -20,7 +20,11 @@ import {
   resolveStreamingTtsProfile,
 } from "../src/core/voice/expressiveGpuTts.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
-import { createVoiceController, type TalkerBackchannelSnapshot } from "../src/main/voiceControl.ts";
+import {
+  createVoiceController,
+  type TalkerAutoDelegationSnapshot,
+  type TalkerBackchannelSnapshot,
+} from "../src/main/voiceControl.ts";
 import type {
   BrainEvent,
   StageEmbodimentConfig,
@@ -1174,13 +1178,27 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       expect(passiveAborted).toBe(false);
       expect(inbox.snapshot().items.find((i) => i.taskId === "mission-build-1")?.status).toBe("running");
 
-      // 3. "Don't stop everything" -> classified as none, NEVER cancels jobs/mission, goes to Brain normally!
-      listener.options.onUtterance("Don't stop everything");
-      await vi.waitFor(() => expect(brainSent).toHaveLength(1));
-      expect(brainSent[0]).toBe("Don't stop everything");
-      expect(backgroundAborted).toBe(false);
-      expect(passiveAborted).toBe(false);
-      expect(sep.getTelemetry().taskCancellations).toBe(0);
+      // 3. Negated & accidental PR #203 regression phrases -> strictly null, ZERO destructive action, forwarded to Brain!
+      const benignQuestionsAndNegations = [
+        "Don't stop everything",
+        "Would switching branches cancel the job?",
+        "What happens if I say stop everything?",
+        "Why is my mouse lagging?",
+      ];
+      for (const [i, phrase] of benignQuestionsAndNegations.entries()) {
+        listener.options.onUtterance(phrase);
+        await vi.waitFor(() => expect(brainSent).toHaveLength(i + 1));
+        expect(brainSent[i]).toBe(phrase);
+        expect(backgroundAborted).toBe(false);
+        expect(passiveAborted).toBe(false);
+        expect(brainInterrupts).toBe(0);
+        expect(sep.isPointerTakeoverActive()).toBe(false);
+        expect(sep.getTelemetry().pointerTakeovers).toBe(0);
+        expect(sep.getTelemetry().taskCancellations).toBe(0);
+        expect(inbox.snapshot().items.find((item) => item.taskId === "mission-build-1")?.status).toBe(
+          "running",
+        );
+      }
 
       // 4. "Leave my mouse alone and keep watching quietly" -> pointer_takeover, preserves passive & background job!
       listener.options.onUtterance("Leave my mouse alone and keep watching quietly");
@@ -1221,44 +1239,17 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
     const voiceEvents: VoiceEvent[] = [];
     const spokenTexts: string[] = [];
     const backchannels: TalkerBackchannelSnapshot[] = [];
-    const delegatedRef: {
-      current: Awaited<
-        ReturnType<ReturnType<typeof createVoiceController>["delegateTalkerReasonerTool"]>
-      > | null;
-    } = { current: null };
-    const verifiedCheckRef: {
-      current: { guarded: boolean; replyText: string } | null;
-    } = { current: null };
+    const autoDelegations: TalkerAutoDelegationSnapshot[] = [];
+    const brainSent: string[] = [];
     let decodePass = 0;
 
-    let controllerRef: ReturnType<typeof createVoiceController> | null = null;
     const controller = createVoiceController({
       config,
       mainWindow: () => null,
       brain: () =>
         ({
           send: (text: string) => {
-            void (async () => {
-              const ctrl = controllerRef;
-              if (!ctrl) return;
-              ctrl.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
-              const exprMatch = /(\d+\s*[*x×]\s*\d+)/i.exec(text);
-              const expr = (exprMatch?.[1] ?? "37 * 23").replace(/[x×]/gi, "*");
-              const outcome = await ctrl.delegateTalkerReasonerTool({
-                toolName: "calculate",
-                input: { expression: expr },
-              });
-              delegatedRef.current = outcome;
-              const orchestrator = ctrl.talkerReasoner();
-              const turnId = orchestrator?.talker.activeTurn ?? backchannels[0]?.turnId ?? "";
-              const candidateReply = `37 times 23 is ${String(outcome.result)}.`;
-              verifiedCheckRef.current = orchestrator
-                ? orchestrator.verifySpokenReply(turnId, candidateReply)
-                : null;
-              const replyToSpeak = verifiedCheckRef.current?.replyText ?? candidateReply;
-              ctrl.onBrainEvent({ type: "text", delta: replyToSpeak });
-              ctrl.onBrainEvent({ type: "status", state: "idle" });
-            })();
+            brainSent.push(text);
             return true;
           },
         }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
@@ -1274,8 +1265,8 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
         return decodePass === 1 ? "Calculate 37" : "Calculate 37 * 23.";
       },
       onTalkerBackchannel: (snap) => backchannels.push(snap),
+      onTalkerAutoDelegation: (snap) => autoDelegations.push(snap),
     });
-    controllerRef = controller;
 
     try {
       await controller.createVoice();
@@ -1302,29 +1293,133 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       expect(committed?.endpointDecision?.decision).toBe("commit");
       expect(committed?.finalEvent?.text).toBe("Calculate 37 * 23.");
 
-      // 2. Wait for System-2 TalkerReasoner calculate("37 * 23") -> 851 -> OutcomeLedger receipt -> spoken audio!
+      // 2. Wait for AUTOMATIC System-2 TalkerReasoner calculate("37 * 23") -> 851 -> OutcomeLedger receipt -> spoken audio!
+      //    ZERO manual delegateTalkerReasonerTool / RPC calls and ZERO brain.send fallback!
       await vi.waitFor(() =>
         expect(voiceEvents.some((ev) => ev.type === "audio" && !ev.isFiller)).toBe(true),
       );
 
+      expect(brainSent).toHaveLength(0);
       expect(backchannels.length).toBeGreaterThanOrEqual(1);
-      const delegatedOutcome = delegatedRef.current;
-      expect(delegatedOutcome?.executed).toBe(true);
-      expect(delegatedOutcome?.outcome).toBe("ok");
-      expect(delegatedOutcome?.result).toBe(851);
-      expect(delegatedOutcome?.outcomeRecord?.tool).toBe("calculate");
-      expect(delegatedOutcome?.outcomeRecord?.kind).toBe("verified_complete");
-      expect(delegatedOutcome?.outcomeRecord?.receipt).toMatch(/^[a-f0-9]{16,}|^sha256:/i);
+      expect(autoDelegations).toHaveLength(1);
+      const delegated = controller.lastTalkerDelegation();
+      expect(delegated).not.toBeNull();
+      expect(delegated?.toolName).toBe("calculate");
+      expect(delegated?.outcome.executed).toBe(true);
+      expect(delegated?.outcome.outcome).toBe("ok");
+      expect(delegated?.outcome.result).toBe(851);
+      expect(delegated?.outcome.outcomeRecord?.tool).toBe("calculate");
+      expect(delegated?.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(delegated?.outcome.outcomeRecord?.receipt).toMatch(/^[a-f0-9]{16,}|^sha256:/i);
+      expect(delegated?.verifiedAgainstLedger).toBe(true);
 
-      const ledgerTurnId = backchannels[0]?.turnId ?? "";
+      const ledgerTurnId = delegated?.turnId ?? backchannels[0]?.turnId ?? "";
       const ledgerSummary = controller.talkerReasoner()?.getLedger(ledgerTurnId)?.summarize();
       expect(
         ledgerSummary?.verifiedComplete.some(
           (r) => r.tool === "calculate" && r.kind === "verified_complete",
         ),
       ).toBe(true);
-      expect(verifiedCheckRef.current?.guarded).toBe(false);
       expect(spokenTexts.join(" ")).toContain("851");
+    } finally {
+      await controller.dispose();
+    }
+  });
+
+  it("P1-4a: automatically delegates ordinary spoken 'What is 37 times 23?' through TalkerReasoner System-2 calculate() = 851, records verified_complete OutcomeLedger, and speaks verified result with zero manual RPC", async () => {
+    const config = makeConfigStore(
+      {
+        voice: {
+          ...ConfigSchema.parse({}).voice,
+          needsName: false,
+          alwaysListening: false,
+          speak: "always",
+        },
+      },
+      { talkerReasoner: true },
+    );
+
+    const voiceEvents: VoiceEvent[] = [];
+    const spokenTexts: string[] = [];
+    const backchannels: TalkerBackchannelSnapshot[] = [];
+    const delegations: TalkerAutoDelegationSnapshot[] = [];
+    const brainSent: string[] = [];
+
+    const controller = createVoiceController({
+      config,
+      mainWindow: () => null,
+      brain: () =>
+        ({
+          send: (text: string) => {
+            brainSent.push(text);
+            return true;
+          },
+        }) as unknown as ReturnType<Parameters<typeof createVoiceController>[0]["brain"]>,
+      sendToWindow: (_ch, ev) => voiceEvents.push(ev as VoiceEvent),
+      interruptBrain: () => undefined,
+      rebuildTrayMenu: () => undefined,
+      createBackendOverride: () => makeMockVoiceBackend(spokenTexts),
+      resourceGovernor: () => makeGovernor(32, 24),
+      now: () => new Date("2026-12-15T14:30:00.000Z"),
+      talkerReasonerConfig: () => ({ enabled: true, totalVramGb: 32 }),
+      onTalkerBackchannel: (snap) => backchannels.push(snap),
+      onTalkerAutoDelegation: (snap) => delegations.push(snap),
+    });
+
+    try {
+      await controller.createVoice();
+      const listener = controller.listener() as unknown as {
+        warm: () => Promise<void>;
+        options: { onUtterance: (text: string) => void };
+      };
+      listener.warm = async () => undefined;
+      controller.setListening(true);
+      await vi.waitFor(() => expect(controller.listening()).toBe(true));
+
+      // 1. Ordinary spoken natural-language math question -> automatic System-1 backchannel + System-2 calculate("37 * 23") = 851!
+      listener.options.onUtterance("What is 37 times 23?");
+      await vi.waitFor(() => expect(delegations).toHaveLength(1));
+      await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("851"));
+
+      expect(brainSent).toHaveLength(0);
+      expect(backchannels).toHaveLength(1);
+      expect(backchannels[0]?.verifiedAgainstLedger).toBe(true);
+
+      const mathDel = delegations[0];
+      expect(mathDel).toBeDefined();
+      if (!mathDel) throw new Error("expected math delegation");
+      expect(mathDel.toolName).toBe("calculate");
+      expect(mathDel.input).toEqual({ expression: "37 * 23" });
+      expect(mathDel.outcome.executed).toBe(true);
+      expect(mathDel.outcome.outcome).toBe("ok");
+      expect(mathDel.outcome.result).toBe(851);
+      expect(mathDel.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(mathDel.outcome.outcomeRecord?.receipt).toMatch(/^sha256:/);
+      expect(mathDel.verifiedAgainstLedger).toBe(true);
+      expect(mathDel.replyText).toBe("37 times 23 is 851.");
+      expect(
+        controller
+          .talkerReasoner()
+          ?.getLedger(mathDel.turnId)
+          ?.summarize()
+          .verifiedComplete.some((r) => r.tool === "calculate" && r.kind === "verified_complete"),
+      ).toBe(true);
+      expect(controller.talkerReasonerStatus().lastDelegation?.outcome.result).toBe(851);
+      expect(voiceEvents.some((ev) => ev.type === "audio" && !ev.isFiller)).toBe(true);
+
+      // 2. Ordinary spoken read-only clock query -> automatic System-2 get_time!
+      listener.options.onUtterance("What time is it?");
+      await vi.waitFor(() => expect(delegations).toHaveLength(2));
+      expect(delegations[1]?.toolName).toBe("get_time");
+      expect(delegations[1]?.outcome.executed).toBe(true);
+      expect(delegations[1]?.outcome.outcomeRecord?.kind).toBe("verified_complete");
+      expect(brainSent).toHaveLength(0);
+
+      // 3. Non-delegatable open-ended question still flows cleanly to Brain (no false positives!)
+      listener.options.onUtterance("Explain how Unreal Engine shaders compile");
+      await vi.waitFor(() => expect(brainSent).toHaveLength(1));
+      expect(brainSent[0]).toBe("Explain how Unreal Engine shaders compile");
+      expect(delegations).toHaveLength(2);
     } finally {
       await controller.dispose();
     }

@@ -2534,11 +2534,31 @@ async function main(): Promise<void> {
             traces.add(t);
           }
 
-          // 7a. P0-4 Fail-closed proof: passing a `.gguf` file as `--base` MUST fail closed!
-          const badBaseRes = (await sdftRig.rpc("sdft.runOvernight", {
+          // 7a. `sdft.runOvernight` takes no paths: a caller naming one is refused before any work.
+          const pathParamRes = (await sdftRig.rpc("sdft.runOvernight", {
             forceCheck: true,
             baseModelDir: eval4bGguf,
           })) as SdftOvernightRunResult;
+          assert(
+            pathParamRes.attempted === false &&
+              pathParamRes.ranTrainer === false &&
+              /takes no paths \(baseModelDir\)/.test(pathParamRes.detail),
+            `sdft.runOvernight MUST refuse a caller-supplied path: ${JSON.stringify(pathParamRes)}`,
+          );
+
+          // 7a'. P0-4 Fail-closed proof: a `.gguf` file as `--base` MUST fail closed. Paths come from
+          // her settings or the environment only, so the bad base goes in through the environment.
+          const priorTrainBaseDir = process.env["AI_CHAN_TRAIN_BASE_DIR"];
+          process.env["AI_CHAN_TRAIN_BASE_DIR"] = eval4bGguf;
+          let badBaseRes: SdftOvernightRunResult;
+          try {
+            badBaseRes = (await sdftRig.rpc("sdft.runOvernight", {
+              forceCheck: true,
+            })) as SdftOvernightRunResult;
+          } finally {
+            if (priorTrainBaseDir === undefined) delete process.env["AI_CHAN_TRAIN_BASE_DIR"];
+            else process.env["AI_CHAN_TRAIN_BASE_DIR"] = priorTrainBaseDir;
+          }
           assert(
             badBaseRes.ranTrainer === false &&
               badBaseRes.promoted !== true &&
