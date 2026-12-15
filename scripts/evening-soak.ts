@@ -23,8 +23,9 @@
  *
  * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): the whole machine is
  * read-only there, his data, config, cache and runtime folders are empty, only loopback exists,
- * and only the run root and --out are writable (and /dev, which the card needs, so /dev/shm,
- * /dev/mqueue and /dev/hugepages stay writable too). Her profile lives in
+ * and only the run root and --out are writable (and /dev, which the card needs; /dev/shm in it is
+ * the run's own, empty at the start and gone at the end, while /dev/mqueue and /dev/hugepages are
+ * left as they are, the machine's and writable). Her profile lives in
  * the run root, `/tmp/astra-evening-soak-*`, which is kept after the run for review: /tmp is in
  * RAM, so the end prints its size and the `rm -r` that removes it. The reports go to `--out`. A
  * write the sandbox refuses ends the run (`read-only`); it is never tried again with less.

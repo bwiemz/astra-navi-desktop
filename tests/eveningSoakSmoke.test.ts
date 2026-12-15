@@ -4,7 +4,7 @@
  * dreaming, a code fix found applied (R20), and a chat turn lost to the kill (R22). Only the
  * in-process daemon and its scripted model are real. The proc tree (pid 10 is this run's
  * llama-server), the card, the waits and the stop file are stand-ins, and the kill only records
- * and takes pid 10 out of the fake tree: nothing is ever killed.
+ * and takes the pid out of the fake tree: nothing is ever killed.
  *
  * The run's clock is the test's own (`testClock`): the run sitting out a look at the card passes
  * at once, but a step's limit passes only when a test moves the clock.
@@ -13,7 +13,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readLedgerFile, type EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
 import type { ScriptedModel } from "../evals/evening/rig.ts";
 import {
@@ -28,10 +28,12 @@ import type { SoakArgs } from "../evals/evening/soak/args.ts";
 import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/soak/loop.ts";
 import type { OutsideFault } from "../evals/evening/soak/faults.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
+import { ownLlamaPids } from "../evals/evening/soak/ownPids.ts";
 import { CHAT_TURNS, RECALL_SET } from "../evals/evening/soak/probes.ts";
 import { exitCodeOf, type SoakReport } from "../evals/evening/soak/report.ts";
+import { markInnerStarted, rootAfterRun } from "../evals/evening/soak/sandbox.ts";
 import { POLL_MS, STEP_LIMIT_MS, TURN_LIMIT_MS, WATCH_MS } from "../evals/evening/soak/waits.ts";
-import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -774,6 +776,89 @@ describe("the evening soak's loop (CI smoke)", () => {
         /^cut: step "never-said" was cut short by the run's end \(stop-file\)/,
       );
       expect(process.env["ASTRA_NAVI_DATA_DIR"]).not.toBe(join(args.out, "root", "data"));
+    },
+    // About 1 s alone: one daemon, three plants and one step cut by the stop.
+    testLimit(30_000),
+  );
+
+  it(
+    "skips the end checks on a stop mid-step but never the teardown: her daemon stopped, leftovers killed, the root kept (R36)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      const ledger = deferred<EveningLedger>();
+      const root = join(args.out, "root");
+      const killed: number[] = [];
+      const killedWhileUp: boolean[] = [];
+      const record = recordingKill(killed);
+      // Every daemon the run starts and stops, so each can be asked after the run.
+      const starts = vi.spyOn(AstraDaemon.prototype, "start");
+      const stops = vi.spyOn(AstraDaemon.prototype, "stop");
+      const late = join(proc, "11");
+      let stop = false;
+      try {
+        const run = runSoak(
+          args,
+          deps({
+            now: clock.now,
+            until: clock.until,
+            stopRequested: () => stop,
+            kill: (pid) => {
+              killedWhileUp.push(process.env["ASTRA_NAVI_DATA_DIR"] === join(root, "data"));
+              record(pid);
+            },
+          }),
+          rigOptionsHanding(ledger),
+          [{ ...EVENING, steps: [NEVER], openAtEnd: [] }],
+          FACTS,
+        );
+        await stuckIn(await ledger.promise, NEVER);
+        stop = true;
+        // A second llama-server of the run's own, come up beside pid 10 as the stop came.
+        await mkdir(late, { recursive: true });
+        await writeFile(join(late, "comm"), "llama-server\n");
+        await writeFile(join(late, "stat"), `11 (llama-server) S ${SELF} 11 11 0 -1\n`);
+        clock.advance(WATCH_MS);
+        const report = await run;
+        expect(report.stoppedBy).toBe("stop-file");
+        expect(report.error).toBeNull();
+        expect(report.recipe.sequence.at(-1)).toMatch(/^cut: step "never-said" was cut short/);
+        // The end checks were skipped: she was not asked again after the cut.
+        expect(report.stale).toBeNull();
+        expect(report.repairJobsRunningAtEnd).toBeNull();
+        // Her teardown was not: every daemon the run started had finished stopping by its return,
+        const daemons = starts.mock.contexts as AstraDaemon[];
+        expect(daemons).toHaveLength(1);
+        for (const daemon of daemons) {
+          const stopped = stops.mock.contexts.indexOf(daemon);
+          expect(stopped).toBeGreaterThanOrEqual(0);
+          expect(stops.mock.settledResults[stopped]?.type).toBe("fulfilled");
+          expect((await daemon.health()).ok).toBe(false);
+        }
+        expect(process.env["ASTRA_NAVI_DATA_DIR"]).not.toBe(join(root, "data"));
+        // then each llama-server of the run's own killed, after her stop, and reported,
+        expect(killed).toEqual([10, 11]);
+        expect(killedWhileUp).toEqual([false, false]);
+        expect(report.leftovers).toEqual([10, 11]);
+        expect(report.notPassed).toContainEqual(
+          expect.stringMatching(/outlived her stop \(pids 10, 11\)/),
+        );
+        expect(soakLogTypes(args.out)).toEqual(expect.arrayContaining(["cut", "leftovers"]));
+        // so nothing of the run's own is still listed.
+        expect(await ownLlamaPids(proc, SELF)).toEqual([]);
+        // The script keeps the root of a started run whatever ended it, and prints its path,
+        // size and `rm -r` (scripts/evening-soak.ts): only an exit 2 removes it instead.
+        markInnerStarted(root);
+        expect(rootAfterRun(root, exitCodeOf(report))).toEqual({
+          remove: false,
+          code: exitCodeOf(report),
+        });
+      } finally {
+        starts.mockRestore();
+        stops.mockRestore();
+        // Only if the run failed before its own leftover kill took pid 11 out.
+        rmSync(late, { recursive: true, force: true });
+      }
     },
     // About 1 s alone: one daemon, three plants and one step cut by the stop.
     testLimit(30_000),

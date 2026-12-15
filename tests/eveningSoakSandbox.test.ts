@@ -1,9 +1,10 @@
 /**
  * The soak's sandbox (phase 10 slice 2, 5f0faf's condition (a), R32): inside bwrap the machine
  * is read-only, the real data folders are empty, only the run's root and --out are writable,
- * and only loopback exists.
+ * /dev/shm is the run's own (R38), and only loopback exists.
  */
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -49,6 +50,14 @@ console.log(JSON.stringify({
 }));
 `;
 
+/** Lists /dev/shm, writes the named file there and leaves it, then lists /dev/shm again. */
+const SHM_PROBE = `
+const fs = require("node:fs");
+const before = fs.readdirSync("/dev/shm");
+fs.writeFileSync("/dev/shm/" + process.argv[1], "x", { flag: "wx" });
+console.log(JSON.stringify({ before, after: fs.readdirSync("/dev/shm") }));
+`;
+
 function inSandbox(opts: {
   models: string;
   hide: string[];
@@ -69,7 +78,7 @@ function inSandbox(opts: {
 
 describe("sandboxArgs", () => {
   it(
-    "orders the mounts so later ones win: all read-only, /dev, /proc, tmpfs, read-only, models, writable, tmpfs read-only again, then the network (R32)",
+    "orders the mounts so later ones win: all read-only, /dev, a private /dev/shm over it, /proc, tmpfs, read-only, models, writable, tmpfs read-only again, then the network (R32, R38)",
     () => {
       const argv = sandboxArgs({
         models: "/m",
@@ -95,6 +104,8 @@ describe("sandboxArgs", () => {
       const order = [
         at("--ro-bind", "/", "/"),
         at("--dev-bind", "/dev", "/dev"),
+        // After the /dev bind, which would otherwise bring the machine's /dev/shm back (R38).
+        at("--tmpfs", "/dev/shm"),
         at("--proc", "/proc"),
         at("--tmpfs", "/h"),
         at("--ro-bind", "/r", "/r"),
@@ -212,6 +223,40 @@ describe.skipIf(!bwrapAvailable)("the soak's sandbox (bwrap)", () => {
     },
     testLimit(30_000), // starts bwrap and node
   );
+
+  it(
+    "gives the run a /dev/shm of its own: empty at the start, and nothing written there reaches the machine's (R38)",
+    async () => {
+      // One file in the machine's /dev/shm the run must not see, and one the run writes in its own.
+      const name = `astra-soak-shm-${process.pid}-${randomUUID()}`;
+      const host = join("/dev/shm", `${name}-host`);
+      const inner = join("/dev/shm", `${name}-run`);
+      await writeFile(host, "machine", { flag: "wx" });
+      try {
+        const argv = sandboxArgs({
+          models,
+          hide: [data],
+          readOnly: [],
+          writable: [],
+          command: [process.execPath, "-e", SHM_PROBE, `${name}-run`],
+        });
+        const seen = JSON.parse(execFileSync("nice", argv, { encoding: "utf8" })) as {
+          before: string[];
+          after: string[];
+        };
+        expect(seen.before).toEqual([]);
+        // The write went through in there, so its absence out here is the sandbox's doing.
+        expect(seen.after).toEqual([`${name}-run`]);
+        expect(existsSync(inner)).toBe(false);
+        expect(existsSync(host)).toBe(true);
+      } finally {
+        await rm(host, { force: true });
+        // Only if the sandbox failed and the run's file landed in the machine's /dev/shm.
+        await rm(inner, { force: true });
+      }
+    },
+    testLimit(30_000),
+  ); // starts bwrap and node
 
   it(
     "makes the checkout read-only but keeps --out inside it writable (R21)",

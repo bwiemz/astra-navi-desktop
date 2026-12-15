@@ -3,8 +3,10 @@
  * machine's files visible and read-only (`--ro-bind / /`), the owner's own data, config, cache
  * and runtime folders emptied and read-only, and no network but loopback. Only the run's root
  * (`/tmp/astra-evening-soak-*`, R31) and its `--out` are writable, besides `/dev`, which stays
- * the machine's own for the graphics card (`/dev/nvidia*`), so `/dev/shm`, `/dev/mqueue` and
- * `/dev/hugepages` stay writable too (R38; a write there is RAM the size cap does not count).
+ * the machine's own and writable for the graphics card (`/dev/nvidia*`). `/dev/shm` in it is the
+ * run's own empty tmpfs, so nothing written there outlives the run or shows in his session
+ * (R38; still RAM the root's size cap does not count, until the run ends). `/dev/mqueue` and
+ * `/dev/hugepages` are left as they are: the machine's, writable.
  * Inside, HOME, the XDG folders, the CUDA cache and TMPDIR point into the root, so a write that
  * would have gone to his home fails (EROFS) and ends the run instead.
  */
@@ -168,11 +170,13 @@ export interface SandboxOptions {
 
 /**
  * The arguments for `nice`. Later mounts win, so the order matters: the whole machine
- * read-only, `/dev` (the card) and a fresh `/proc`; the hidden folders as empty tmpfs; the
- * read-only binds and the models (so a models folder inside a hidden one stays visible); the
- * writable root and `--out` (so an `--out` inside the checkout is writable); then the hidden
- * folders remounted read-only (after the binds inside them, whose mount points bwrap makes
- * there); last the network and the command. No step falls back to a weaker mount (R32).
+ * read-only, `/dev` (the card), then a private `/dev/shm` over the machine's (after the `/dev`
+ * bind, or that bind would bring the machine's back), and a fresh `/proc`; the hidden folders
+ * as empty tmpfs; the read-only binds and the models (so a models folder inside a hidden one
+ * stays visible); the writable root and `--out` (so an `--out` inside the checkout is
+ * writable); then the hidden folders remounted read-only (after the binds inside them, whose
+ * mount points bwrap makes there); last the network and the command. No step falls back to a
+ * weaker mount (R32).
  */
 export function sandboxArgs(opts: SandboxOptions): string[] {
   return [
@@ -188,6 +192,8 @@ export function sandboxArgs(opts: SandboxOptions): string[] {
     "--dev-bind",
     "/dev",
     "/dev",
+    "--tmpfs",
+    "/dev/shm",
     "--proc",
     "/proc",
     ...opts.hide.flatMap((dir) => ["--tmpfs", dir]),
