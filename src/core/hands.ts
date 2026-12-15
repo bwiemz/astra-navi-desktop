@@ -466,14 +466,18 @@ export class Hands {
   private async holdSwitch(): Promise<void> {
     const owner = this.options.accessibilitySwitch;
     if (!owner) return;
-    this.ensure();
-    this.switchHold ??= owner.hold(this.holderName);
-    const pending = this.switchHold;
-    try {
-      await pending;
-    } catch (error) {
-      if (this.switchHold === pending) this.switchHold = null;
-      throw error;
+    for (;;) {
+      this.ensure();
+      this.switchHold ??= owner.hold(this.holderName);
+      const pending = this.switchHold;
+      try {
+        await pending;
+      } catch (error) {
+        if (this.switchHold === pending) this.switchHold = null;
+        throw error;
+      }
+      // The helper died while the hold was pending: fail() released it, so take it for the new one.
+      if (this.switchHold === pending || this.disposed) return;
     }
   }
 
