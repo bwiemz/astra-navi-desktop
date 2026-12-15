@@ -253,6 +253,24 @@ export interface PermissionRequest {
   rawCommand?: string | null;
 }
 
+/** One error word for word, shown in a card under her reply. Desktop main strips `openPath` and `root`. */
+export interface DetailItem {
+  source: "build" | "diagnostics" | "tests";
+  /** As the project names it, shown. */
+  file?: string;
+  line?: number;
+  column?: number;
+  /** The tool's words, cleaned, at most 500 characters. */
+  text: string;
+  severity?: "error" | "warning";
+  /** Absolute; stripped by desktop main. */
+  openPath?: string;
+  /** The approved build-watch root it lies under; stripped likewise. */
+  root?: string;
+  /** Added by desktop main for the renderer. */
+  jumpId?: string;
+}
+
 export type BrainEvent =
   | { type: "status"; state: "idle" }
   /** `spoken` is true when the message being answered was said aloud. */

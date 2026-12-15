@@ -1,0 +1,142 @@
+import { describe, expect, it } from "vitest";
+import {
+  capDetail,
+  detailFromDiagnostic,
+  detailFromTestFailure,
+  detailFromUnrealError,
+} from "../src/core/detailItems.ts";
+import type { IdeDiagnostic } from "../src/core/ideBridge.ts";
+import { parseUnrealBuildLog, type UnrealBuildError } from "../src/core/unrealBuildWatch.ts";
+import type { DetailItem } from "../src/shared/ipc.ts";
+
+function unrealError(over: Partial<UnrealBuildError> = {}): UnrealBuildError {
+  return {
+    file: "C:\\Proj\\Source\\Inv.cpp",
+    relativeFile: "Source/Inv.cpp",
+    line: 142,
+    column: 7,
+    message: "use of undeclared identifier 'Foo'",
+    phase: "Compile",
+    inProject: true,
+    rawLine: "",
+    ...over,
+  };
+}
+
+function diag(over: Partial<IdeDiagnostic> = {}): IdeDiagnostic {
+  return {
+    file: "/p/a.ts",
+    line: 3,
+    column: 1,
+    endLine: 3,
+    endColumn: 5,
+    severity: "error",
+    message: "boom",
+    ...over,
+  };
+}
+
+describe("detail items", () => {
+  it("an Unreal error keeps its words, its project file and its absolute path", () => {
+    const item = detailFromUnrealError(unrealError(), "C:\\Proj");
+    expect(item).toMatchObject({
+      source: "build",
+      file: "Source/Inv.cpp",
+      line: 142,
+      column: 7,
+      text: "use of undeclared identifier 'Foo'",
+      severity: "error",
+      openPath: "C:\\Proj\\Source\\Inv.cpp",
+      root: "C:\\Proj",
+    });
+  });
+
+  it("an Unreal error with no file has no file and no path", () => {
+    const item = detailFromUnrealError(unrealError({ file: "", relativeFile: undefined }));
+    expect(item.file).toBeUndefined();
+    expect(item.openPath).toBeUndefined();
+    expect(item.root).toBeUndefined();
+  });
+
+  it("text is cleaned and capped", () => {
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const item = detailFromUnrealError(
+      unrealError({ message: `key ${secret} bad \u202Eevil ${"x".repeat(700)}` }),
+    );
+    expect(item.text).not.toContain(secret);
+    expect(item.text).not.toContain("\u202E");
+    expect(item.text.length).toBeLessThanOrEqual(500);
+  });
+
+  it("only IDE errors make items", () => {
+    expect(detailFromDiagnostic(diag({ severity: "warning" }))).toBeNull();
+    expect(detailFromDiagnostic(diag({ severity: "info" }))).toBeNull();
+    expect(detailFromDiagnostic(diag())).toMatchObject({
+      source: "diagnostics",
+      file: "/p/a.ts",
+      line: 3,
+      column: 1,
+      text: "boom",
+      severity: "error",
+      openPath: "/p/a.ts",
+    });
+  });
+
+  it("a test failure with no file", () => {
+    const item = detailFromTestFailure({ name: "adds", message: "expected 3, got 4" });
+    expect(item.source).toBe("tests");
+    expect(item.file).toBeUndefined();
+    expect(item.openPath).toBeUndefined();
+    expect(item.text).toContain("expected 3, got 4");
+  });
+
+  it("a test failure with a file and line keeps them", () => {
+    const item = detailFromTestFailure({
+      name: "adds",
+      file: "/p/a.test.ts",
+      line: 9,
+      message: "nope",
+    });
+    expect(item).toMatchObject({ file: "/p/a.test.ts", line: 9, openPath: "/p/a.test.ts" });
+  });
+
+  it("an MSVC location keeps its file and line", () => {
+    const parsed = parseUnrealBuildLog("C:\\Proj\\Source\\Inv.cpp(142): error C2065: 'Foo'", {
+      projectDir: "C:\\Proj",
+    });
+    const first = parsed.firstError;
+    expect(first).not.toBeNull();
+    const item = detailFromUnrealError(first as UnrealBuildError);
+    expect(item.file).toMatch(/Inv\.cpp$/);
+    expect(item.line).toBe(142);
+  });
+
+  it("capped at 5, errors first, duplicates once", () => {
+    const mk = (n: number, severity: "error" | "warning"): DetailItem => ({
+      source: "build",
+      file: "a.cpp",
+      line: n,
+      text: `t${n}`,
+      severity,
+    });
+    const items = [
+      mk(1, "warning"),
+      mk(2, "warning"),
+      mk(3, "error"),
+      mk(3, "error"),
+      mk(4, "error"),
+      mk(5, "error"),
+      mk(6, "error"),
+      mk(7, "error"),
+    ];
+    const { items: out, more } = capDetail(items);
+    expect(out).toHaveLength(5);
+    expect(out.every((i) => i.severity === "error")).toBe(true);
+    expect(out.map((i) => i.line)).toEqual([3, 4, 5, 6, 7]);
+    expect(more).toBe(2);
+  });
+
+  it("small lists pass through with nothing more", () => {
+    expect(capDetail([])).toEqual({ items: [], more: 0 });
+  });
+});
