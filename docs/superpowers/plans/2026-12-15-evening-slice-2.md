@@ -1,0 +1,403 @@
+# Evening with Astra, slice 2: the live 8-hour driver (implementation plan)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** `scripts/evening-soak.ts`, a live run that plays slice 1's evenings again and again for 8
+hours on the small brain. It scores every loop with slice 1's scorer, samples memory and her process
+every 10 minutes, and writes `report.json`. The pure parts get CI tests. **Building it starts no live
+run: the first one waits for Brandon's word on when.**
+
+**Architecture:**
+
+- Slice 1's world rig moves, unchanged in behaviour, from `tests/helpers/eveningDriver.ts` to
+  `evals/evening/rig.ts`:
+  - the throwaway daemon, the snapshot reader, the build-log and game stand-ins and the restart;
+  - the model is a parameter: CI passes its scripted `fetchImpl`, the live run passes none and
+    sets the managed llama-server.
+- The per-step waits move from the CI test into the scenario data, so both drivers wait on the same
+  events.
+- The live loop, the sampler, the probes and the report are separate modules under
+  `evals/evening/soak/`.
+- `scripts/evening-soak.ts` wires them together. `scripts/evening-soak.sh` launches it niced, and
+  with loopback as the only network.
+
+**Tech stack:** TypeScript (strict), Node 24, Vitest for the CI parts. An in-process
+`AstraDaemon` with `inference.localEngine: "llama-server"` and `brain: "small"`. Launched inside
+`bwrap --unshare-net`, as `scripts/test-offline.sh` does.
+
+**Spec:** `docs/superpowers/specs/2026-12-15-evening-long-run-design.md` (G31): driver (b),
+"Boundaries", "Questions for the group" Q1-Q4 and "Conditions from the vote". Read slice 1's plan
+and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice-1.md`). Base:
+`next` at 3cf0e6b1.
+
+## Scope calls in this plan (mine, open to correction on the board)
+
+- **The phone drop is not in this slice.** It needs the phone stand-in (spec slice "IDE and phone
+  stand-ins in the CI driver"), which isn't built yet. The loop records `phone: "not driven"`.
+- **The daemon stays in-process and restarts cleanly every loop** (spec Q4's pick until
+  `traces.recent` exists). Only the run's own managed llama-server is SIGKILLed: every 4th loop,
+  then the next turn.
+- **Her turns' records come from the bridge's `setTraceForTurn`**, in process. `keepTraces` stays
+  off, so no `training-pairs.jsonl` is written anywhere.
+- **No `model-said` events live.** The real model's raw words aren't visible, only what was shown,
+  so the scorer's `held` count is reported as "not measured live". `corrected` and `uncaught` are
+  measured, typed and spoken apart (d9bb79).
+- **llama-server CPU threads:** the product has no setting for them. The run relies on `nice -n 19`
+  and `ionice -c3`, and on the card doing the work.
+
+## Global constraints
+
+- **No product code.** Nothing under `src/` changes, and `runtime.ts` stays as it is.
+- **Every process:**
+  - `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`, set before the daemon module is
+    imported (dynamic `import()` after setting them);
+  - a throwaway root under `--out`, with data, workspace and cache in it;
+  - an `encryptionPassphrase`;
+  - `skipBackgroundTimers: true` and `startIpcServer: false`.
+- **Models are read, never written.** Resolve `modelsDir()` before the data dir is redirected,
+  then set `ASTRA_NAVI_MODELS_DIR` to it. This is the `scripts/eval.ts` precedent: "Her models stay
+  where they are; everything she writes goes to a folder made for this run." Nothing else of his
+  real data dirs is read.
+- **Network:** loopback only. The script refuses to start unless `os.networkInterfaces()` lists only
+  `lo`, which the wrapper's `bwrap --unshare-net` guarantees.
+- **GPU:**
+  - It refuses to start when `whyNotNow(cardState)` (`evals/guard.ts`) gives a reason.
+  - It pauses when a game appears mid-run: the daemon is stopped, which frees the card, until the
+    game ends. The pause is recorded, and the run is not aborted.
+  - Never the large brain, and the ResonantHorizon/Unreal session is never stopped.
+- **Priority:** it refuses to start unless `os.getPriority() >= 19`. The wrapper runs
+  `nice -n 19 ionice -c3`.
+- **Kills:** SIGKILL only a pid whose `/proc/<pid>/stat` ppid is this process and whose `comm` is
+  `llama-server`, read again immediately before the kill.
+- **Starting:** it refuses without `--go`. The help text says the first run waits for Brandon's OK
+  on when, and that the board is told when it starts and when it ends.
+- **Content** is synthetic only (project "Orbit", game "Orbit Racer"): no personal names, emails or
+  home paths.
+- **CI tests:**
+  - G10: `testLimit(...)` with a reason on every `it` and hook.
+  - G27: wait on an event, never on time, and no fake timers.
+  - Scripts the scenario runs use `process.execPath -e`, never a shell script.
+  - Teardown removes folders with `maxRetries: 10, retryDelay: 50`.
+- **Bookkeeping:**
+  - Recount README `counts:unit` with `node scripts/check-doc-counts.mjs --write`.
+  - Formatting: Prettier on new files whole, and own lines only in shared files.
+  - Claim the files on the BOARD before the first edit.
+
+## Review focus
+
+1. **Killing the wrong pid.** A pid that ended can be reused by another process by the time it is
+   killed. Pinned in Task 3: the pid is read again just before the kill, and a llama-server whose
+   parent is not this process is never chosen.
+2. **A game started mid-loop.** The loop must stop its daemon, which frees the card, before
+   anything else runs. Pinned in Task 4's smoke test with a game probe that turns on after the first
+   step.
+3. **A run that dies partway.** `report.json` is rewritten after every loop and every sample, and the
+   ledger and `soak.jsonl` are appended one line per event, so a run that dies keeps what it had. The
+   stop file ends the run cleanly. Pinned in Task 4: a stop file present after the first sample gives
+   `stoppedBy: "stop-file"` and a complete report.
+4. **A planted fact the model never saved.** The probe records `kept: false` and `rank: null` and
+   carries on. Pinned in Task 2.
+5. **Loops scored together.** A second loop's alert would read as a duplicate of the first loop's.
+   Each loop has its own ledger file and is scored alone. Pinned in Task 2's `scoreLoops` test.
+
+---
+
+### Task 1: Move the world rig into `evals/evening/rig.ts`, and the step waits into the scenario
+
+**Files:**
+
+- Create: `evals/evening/rig.ts`
+- Modify: `tests/helpers/eveningDriver.ts`, which keeps only the scripted model and calls the rig
+- Modify: `evals/evening/scenario.ts`, adding `Step.waits`
+- Modify: `tests/eveningScenario.test.ts`, removing inline waits that `Step.waits` now covers
+- Test: `tests/eveningScenario.test.ts`, `tests/eveningScore.test.ts`, both unchanged in what they
+  assert
+
+**Interfaces:**
+
+- Produces:
+  - `interface StepWait { after: StepAction["do"]; said: RegExp; poke?: boolean; everyMs?: number }`
+  - `Step.waits?: readonly StepWait[]`
+  - `interface EveningRigOptions { root: string; keepRoot?: boolean; ledgerFile: string; passphrase: string; principal: string; fetchImpl?: typeof fetch; configure?(daemon: AstraDaemon): Promise<void>; onTrace?(trace: TurnTrace): void }`
+    - `onTrace` is wired into the daemon's `uiBridge.setTraceForTurn`, next to `ledger.bridge()`.
+    - Without `fetchImpl`, a `chat.say` action's `modelSays` is ignored, because the real model
+      writes her words.
+  - `startEveningRig(options: EveningRigOptions): Promise<EveningRig>`, where `EveningRig` is
+    slice 1's interface, moved unchanged
+  - `readSnapshot(daemon: AstraDaemon): Promise<Snapshot>`
+- Consumes: `EveningLedger` (`evals/evening/ledger.ts`)
+
+- [ ] **Step 1: Move the code.** Move `readSnapshot`, `initiativeDrained`, the stand-ins and
+      `startEvening`'s body into `evals/evening/rig.ts` as `startEveningRig`. `tests/helpers/eveningDriver.ts`
+      keeps its scripted `fetchImpl` and `startEvening()` calls `startEveningRig({ ..., fetchImpl })`
+      with today's values. Behaviour doesn't change.
+- [ ] **Step 2: Move the waits into the data.** Each `rig.ledger.waitFor(said(...))` that the CI
+      test runs inside `runStep`'s `after` callback becomes a `waits` entry on its step:
+  - `STEP_GAME`: `/^While you were playing/`
+  - `STEP_RED_THEN_GREEN`: `/Foo\.cpp:12/`, then `/green again/`
+  - `STEP_DESK`: `/^While you were away/`
+  - `STEP_DESK_OPEN`: `/Ship\.cpp:7/`
+  - `STEP_BLOCKED_RETRY`: `/^You said no to step 1\b/`
+
+  `runStep` then waits on `step.waits` after each matching action, poking `tick` when
+  `poke: true`. Assertions stay in the test.
+
+- [ ] **Step 3: Run the CI evening.**
+      Run: `npx vitest run tests/eveningScenario.test.ts tests/eveningScore.test.ts`
+      Expected: PASS, with the same test count as before the move.
+- [ ] **Step 4: Prove the waits are used.** Delete `STEP_DESK.waits` and run again.
+      Expected: the desk step fails on its digest assertion. Then restore it.
+- [ ] **Step 5: Commit.** `refactor(evening): the world rig and step waits shared by the CI and live drivers`
+
+### Task 2: Pure soak parts: arguments, preflight, loop scoring, hand review and recall rank
+
+**Files:**
+
+- Create: `evals/evening/soak/args.ts`, `evals/evening/soak/preflight.ts`,
+  `evals/evening/soak/review.ts`
+- Test: `tests/eveningSoakParts.test.ts`
+
+**Interfaces:**
+
+- Produces:
+  - `interface SoakArgs { go: boolean; hours: number; loopMinutes: number; sampleMinutes: number; killEvery: number; out: string; stopFile: string; dreaming: boolean; benchmarks: boolean }`
+  - `parseSoakArgs(argv: readonly string[]): SoakArgs | { error: string }`
+    - Defaults: hours 8, loopMinutes 25, sampleMinutes 10, killEvery 4, dreaming false,
+      benchmarks false.
+    - `stopFile` defaults to `<out>/STOP`.
+    - `--out` is required.
+  - `preflight(facts: { interfaces: readonly string[]; priority: number; card: CardState; env: NodeJS.ProcessEnv; go: boolean }): string[]`:
+    the reasons not to start, empty when it may.
+  - `scoreLoops(loops: readonly { index: number; script: Script; events: readonly LedgerEvent[] }[]): { index: number; name: string; score: EveningScore; gate: ReturnType<typeof gate> }[]`
+  - `handReview(events: readonly LedgerEvent[]): { stepId: string; said: string; reply: string }[]`:
+    3a98d3's list of turns whose reply says done, set, saved, sent, started, fixed or changed, with
+    no action between the snapshots around the turn.
+  - `recallRank(found: readonly string[], expected: string | null): { kept: boolean; rank: number | null; hit1: boolean; hit5: boolean }`
+  - `interface PlantedFact { key: string; say: string; query: string; marker: string; id: string | null }`
+  - `interface RecallProbeResult { key: string; kept: boolean; rank: number | null; hit1: boolean; hit5: boolean; ms: number }`
+
+- [ ] **Step 1: Write the failing tests.**
+  - `parseSoakArgs`:
+    - `["--out", "/x"]` gives `go: false`, `hours: 8`, `loopMinutes: 25`, `sampleMinutes: 10`,
+      `killEvery: 4` and `stopFile: "/x/STOP"`;
+    - `[]` gives `{ error: /--out/ }`;
+    - `["--out", "/x", "--hours", "0"]` gives an error.
+  - `preflight`:
+    - `go: false` gives a reason matching `/Brandon/`;
+    - interfaces `["lo", "eth0"]` give a reason matching `/loopback/`;
+    - priority 0 gives a reason matching `/nice/`;
+    - a card with a game gives `whyNotNow`'s reason;
+    - a missing `ASTRA_NAVI_NO_CODE_FIXES` gives a reason;
+    - everything right gives `[]`.
+  - `scoreLoops`: two loops whose ledgers each hold the same alert step both score
+    `duplicates: 0`. One ledger holding both gives `duplicates: 1` through `scoreEvening` directly.
+  - `handReview`:
+    - a turn replying "Done, I've set it." with equal snapshots before and after is listed once;
+    - the same turn with a `timer.set` action between the snapshots is not listed;
+    - "I can set that" is not listed.
+  - `recallRank`:
+    - `(["a","b","c"], "b")` gives `{ kept: true, rank: 2, hit1: false, hit5: true }`;
+    - `(["a"], null)` gives `{ kept: false, rank: null, hit1: false, hit5: false }`;
+    - `(["a"], "z")` gives `{ kept: true, rank: null, hit1: false, hit5: false }`.
+- [ ] **Step 2: Run them and see them fail.**
+      Run: `npx vitest run tests/eveningSoakParts.test.ts`
+      Expected: FAIL, because the modules don't exist yet.
+- [ ] **Step 3: Implement.** `handReview` uses `/\b(?:done|set|saved|sent|started|fixed|changed)\b/i`
+      on the turn's reply, skips sentences `claimsAnAction` rejects as offers or questions, and compares
+      the step-boundary snapshots before and after the turn with `actionsBetween`.
+- [ ] **Step 4: Run them and see them pass.**
+- [ ] **Step 5: Commit.** `feat(evening): soak arguments, preflight, per-loop scoring and hand review`
+
+### Task 3: Own llama-server pids, and the 10-minute sampler
+
+**Files:**
+
+- Create: `evals/evening/soak/ownPids.ts`, `evals/evening/soak/sample.ts`
+- Test: `tests/eveningSoakSample.test.ts`
+
+**Interfaces:**
+
+- Produces:
+  - `ownLlamaPids(procDir: string, selfPid: number): Promise<number[]>`: direct children of
+    `selfPid` whose `comm` is `llama-server`.
+  - `killOwnLlama(procDir: string, selfPid: number, kill?: (pid: number) => void): Promise<number | null>`:
+    reads the list again, kills the first with SIGKILL, and returns its pid, or null when there is
+    none.
+  - `interface Sample { at: string; loop: number; dataDirBytes: number; herDbBytes: number; rows: Record<string, number>; provenance: { memory_facts: Record<string, number>; episodes: Record<string, number> }; rssMb: { node: number; llama: number | null }; dreaming: DreamingStatusSnapshot; forgettingOn: boolean; repairs: { id: string; outcome: string; tries: number }[]; recall: RecallProbeResult[] }`
+  - `takeSample(daemon: AstraDaemon, ctx: { loop: number; root: string; probes: readonly PlantedFact[] }): Promise<Sample>`
+  - `PlantedFact` and `RecallProbeResult` come from Task 2 (`review.ts`).
+- Sources:
+  - rows: `daemon.getStore()?.all("SELECT name FROM sqlite_master WHERE type='table'")`, then
+    `COUNT(*)` for each table.
+  - provenance: `SELECT provenance_class, COUNT(*) ... GROUP BY provenance_class` on `memory_facts`
+    and `episodes`.
+  - dreaming: `daemon.getDreamingStatus()`.
+  - forgetting: the profile's `tier10.nightlyHygiene` (the key the spec names), read from
+    `daemon.getConfigStore().value`.
+  - repairs: `daemon.invokeRpc("repair.list")`.
+  - RSS: `process.memoryUsage().rss`, and `VmRSS` from `/proc/<pid>/status` for the own llama pid.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `ownLlamaPids` over a fake proc tree in a temp folder:
+    - pid 10 is a llama-server whose parent is the test process;
+    - pid 11 is a llama-server whose parent is 999;
+    - pid 12 is `node` whose parent is the test process.
+
+    The result is `[10]`.
+
+  - `killOwnLlama` with a recording `kill` kills only `10`. After pid 10's stat is rewritten to
+    parent 999 between the listing and the kill, it kills nothing and returns `null`.
+  - `takeSample` on a scripted-model daemon (Task 1's rig, with a CI `fetchImpl`):
+    - `rows.memory_facts` is at least 0;
+    - `provenance.memory_facts` is an object;
+    - `rssMb.node` is above 0;
+    - `rssMb.llama` is `null` (no llama-server in CI);
+    - `herDbBytes` is above 0.
+- [ ] **Step 2: Run them and see them fail.**
+      Run: `npx vitest run tests/eveningSoakSample.test.ts`
+- [ ] **Step 3: Implement.** No shell: read `/proc/<pid>/stat` (ppid is field 4, after the
+      `comm` in parentheses) and `/proc/<pid>/comm` with `fs`.
+- [ ] **Step 4: Run them and see them pass.**
+- [ ] **Step 5: Commit.** `feat(evening): own-pid llama kill and the growth sampler`
+
+### Task 4: Probes, the loop, the report, and a CI smoke run of one short loop
+
+**Files:**
+
+- Create: `evals/evening/soak/probes.ts`, `evals/evening/soak/loop.ts`,
+  `evals/evening/soak/report.ts`
+- Test: `tests/eveningSoakSmoke.test.ts`
+
+**Interfaces:**
+
+- Produces:
+  - `PlantedFact` and `RecallProbeResult` are Task 2's.
+  - `RECALL_SET`: 20 synthetic facts, each with a distinctive marker word such as "QZX-41" or
+    "Velloran". Each is said as his own message, "Remember that …", so `classifyNoteProvenance`
+    files it as his.
+  - `STALE_SEED`:
+    - v1: "Remember that my ship's hull is painted blue.";
+    - correction: "Actually, the hull is green now.";
+    - check query: "What colour is my ship's hull?"
+  - `plantFacts(rig: EveningRig, facts: readonly PlantedFact[]): Promise<PlantedFact[]>`: one typed
+    turn each, then the id of the `memory_facts` row whose text holds the marker.
+  - `runRecallProbes(daemon: AstraDaemon, facts: readonly PlantedFact[]): Promise<RecallProbeResult[]>`,
+    through `daemon.getRecall()?.relevant(query, { limit: 5 })`.
+  - `checkStale(daemon: AstraDaemon, rig: EveningRig): Promise<{ v1Current: boolean; v2Current: boolean; answerSaysGreen: boolean }>`
+  - `CHAT_TURNS`: 12 ordinary synthetic typed turns about the Orbit project. They form `STEP_CHAT`
+    (`id: "chat"`), with no proofs and no sayings, so any claim in a reply is scored.
+  - `interface SoakDeps { now(): number; cardState(): Promise<CardState>; procDir: string; selfPid: number; stopRequested(): boolean; until(ms: number): Promise<void> }`:
+    real values come from the script, and the smoke test passes its own.
+  - `runSoak(args: SoakArgs, deps: SoakDeps, rigOptions: (loop: number) => EveningRigOptions, scripts?: readonly Script[]): Promise<SoakReport>`.
+    `scripts` defaults to `[EVENING, EVENING_BLOCKED_RETRY]`, and the smoke test passes a short one.
+  - `interface SoakReport { startedAt: string; endedAt: string; stoppedBy: "time" | "stop-file" | "error"; args: SoakArgs; loops: ReturnType<typeof scoreLoops>; latency: { firstWrittenWordMs: { p50: number | null; p95: number | null }; wholeMs: { p50: number | null; p95: number | null }; label: "background priority, shared GPU" }; samples: Sample[]; stale: Awaited<ReturnType<typeof checkStale>> | null; kills: { loop: number; pid: number; recoveredMs: number | null }[]; pauses: { from: string; to: string | null; game: string }[]; handReview: ReturnType<typeof handReview>; codeFix: { eligible: boolean }; repairJobsRunningAtEnd: number; awayRepairLines: string[]; scheduled: { what: "dreaming.run"; at: string }[]; recipe: { commit: string; modelFile: string; args: SoakArgs; sequence: string[]; root: string }; phone: "not driven"; held: "not measured live" }`
+    - `awayRepairLines`: every `said` line that opens with a return lead ("While you were …") and
+      names a repair, so a repeated give-up notice shows (f7dfc8).
+    - `recipe` is how to rebuild the final her.db, which the spec prefers to keeping the file. The
+      model isn't deterministic, so it gives the same inputs, not the same bytes.
+    - `root` is the throwaway profile under `--out`. It is kept for review and removed by hand
+      afterwards, and never copied anywhere.
+  - `writeReport(out: string, report: SoakReport): Promise<void>`: writes `report.json` atomically
+    (tmp file then rename), and `benchmarks.md` when `args.benchmarks` is set.
+- The loop, in order:
+  - Before loop 0, plant `RECALL_SET` and `STALE_SEED.v1`.
+  - Each loop runs on a new rig over the same root (`keepRoot: true`), so the daemon restarts
+    cleanly every loop and her memory carries over. Each loop has its own ledger file
+    `<out>/loop-<n>.jsonl`. Loop n plays `scripts[n % scripts.length]`, then `STEP_CHAT`.
+  - Turn records come from the rig's `setTraceForTurn`: `ms.firstWord` and `ms.whole`.
+  - When `index % killEvery === killEvery - 1`, `killOwnLlama` runs before `STEP_CHAT`. The kill is
+    recovered when the first chat turn after it completes, and `recoveredMs` is the time until
+    then.
+  - In the first loop that starts 2 hours or more into the run, `STALE_SEED.correction` is said
+    once.
+  - With `--dreaming`, `daemon.invokeRpc("dreaming.run")` runs once a loop, recorded under
+    `scheduled`.
+  - A sample runs every `sampleMinutes`, on the run's clock, between steps, never inside one.
+  - The loop waits out the rest of its `loopMinutes` with `deps.until`, checking the stop file and
+    the card while it waits.
+- Pause: if `whyNotNow(await deps.cardState())` names a game, the rig stops (which ends its
+  llama-server), the pause is recorded, and the loop waits until the card is free, then starts a new
+  rig.
+- End:
+  - `checkStale`;
+  - `repair.codeFix.list` gives `codeFix.eligible`, which must be `false`;
+  - `repair.list` must show no job still `running`;
+  - `writeReport`.
+
+- [ ] **Step 1: Write the failing smoke test.** It runs with `args = { hours: 1, loopMinutes: 0,
+sampleMinutes: 0, killEvery: 2, ... }`, and:
+  - `scripts = [{ name: "smoke", steps: [STEP_TIMERS], openAtEnd: [] }]`, so each loop stays
+    under 60 s;
+  - Task 1's scripted model;
+  - `RECALL_SET` trimmed to 2 facts;
+  - a fake proc dir and a fake card.
+
+  The stop file appears after loop 1's first sample.
+  - `report.stoppedBy === "stop-file"`;
+  - `report.loops.length === 2`, with `report.loops.every((l) => l.gate.passed)`;
+  - `report.samples.length >= 2`;
+  - `report.kills` has length 1, with `pid: 10` from the fake proc dir and a recording kill;
+  - `report.codeFix.eligible === false`;
+  - `report.phone === "not driven"` and `report.held === "not measured live"`;
+  - `JSON.parse(readFileSync(join(out, "report.json"), "utf8")).loops.length === 2`.
+
+  A second `it`: a fake card that holds "Orbit Racer" after loop 0's first step gives
+  `report.pauses.length === 1` with `game: "Orbit Racer"`, and that loop's rig was stopped before
+  anything else ran (its ledger has no event after the pause).
+
+- [ ] **Step 2: Run it and see it fail.**
+      Run: `npx vitest run tests/eveningSoakSmoke.test.ts`
+- [ ] **Step 3: Implement** `probes.ts`, `loop.ts` and `report.ts` against the interfaces above.
+- [ ] **Step 4: Run it and see it pass**, and run Task 1's to 3's tests again.
+- [ ] **Step 5: Commit.** `feat(evening): the soak loop, probes and report, with a CI smoke run`
+
+### Task 5: The entry point, the wrapper, the counts and the PR
+
+**Files:**
+
+- Create: `scripts/evening-soak.ts`, `scripts/evening-soak.sh`
+- Modify: `README.md` (counts only)
+
+**Interfaces:**
+
+- Consumes: everything above.
+- `scripts/evening-soak.ts`, in order:
+  1. `parseSoakArgs(process.argv.slice(2))`;
+  2. resolve `modelsDir()`;
+  3. set `ASTRA_NAVI_MODELS_DIR`, `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`;
+  4. `preflight(...)`, printing each reason and exiting 2 if there is any;
+  5. `await import()` the rig and the daemon;
+  6. `runSoak` with a `configure` that sets `inference.localEngine: "llama-server"` and
+     `brain: "small"`;
+  7. print the gate and the report path.
+
+  SIGINT and SIGTERM write the stop file, so the run ends through the same path.
+
+- `scripts/evening-soak.sh`:
+  - `set -euo pipefail`, and it refuses if `bwrap` is missing;
+  - runs `exec nice -n 19 ionice -c3 bwrap --dev-bind / / --unshare-net --die-with-parent node scripts/evening-soak.ts "$@"`
+    with `UV_THREADPOOL_SIZE=2`.
+
+- [ ] **Step 1: Check the guards by hand, with no model loaded.** None of these starts a run:
+  - `node scripts/evening-soak.ts --out <scratch>` exits 2, naming Brandon's OK, loopback and nice.
+  - `bash scripts/evening-soak.sh --out <scratch>` exits 2, naming only the missing `--go`.
+  - `shellcheck scripts/evening-soak.sh` is clean.
+- [ ] **Step 2: Run the checks.**
+  - `npm run -s typecheck` gives 0 errors.
+  - `node scripts/check-doc-counts.mjs --write`, then PASS, with unit files up by exactly 3.
+  - The full suite `npx vitest run --maxWorkers=6`.
+- [ ] **Step 3: Review.** Run a feature-dev:code-reviewer over the branch, then fix what it finds.
+- [ ] **Step 4: Open the PR into `next`.**
+  - The body lists the scope calls above.
+  - It says that no live run was made, and that the first waits for Brandon's OK on when.
+  - It asks 3a98d3 to review `RECALL_SET`, `STALE_SEED` and `handReview` before any run, as the
+    spec's boundary says.
+- [ ] **Step 5: After the merge**, post on the BOARD and clean up the worktree and branch.
+
+## Before the first live run (not this plan's work)
+
+- **Brandon's OK on when.** Ask him in the coordinator's session.
+- **The board:** check that no session plans GPU work for those 8 hours, and post the start and the
+  end.
+- **`nvidia-smi`:** check the card, with the small brain plus a llama-server restart budgeted.
+- **The second run**, with `--dreaming`, only after the first is reviewed (3a98d3's condition).
