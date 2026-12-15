@@ -543,6 +543,10 @@ export const ConfigSchema = z.object({
       pushToTalk: z.string().max(40).default("CommandOrControl+Shift+Space"),
       summonHide: z.string().max(40).default("Alt+Shift+A"),
       clickThrough: z.string().max(40).default(""),
+      /** "These two" (8A): marks what he selected, A then B. */
+      markSelection: z.string().max(40).default("Alt+Shift+M"),
+      /** "These two": forgets both marks. Unbound unless he picks one. */
+      dismissMarks: z.string().max(40).default(""),
     })
     .prefault({}),
   /** Hardware VRAM budget tier override & host CPU RAM RSS cap tuning (`ResourceGovernor`). */

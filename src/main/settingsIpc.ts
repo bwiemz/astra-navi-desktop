@@ -934,6 +934,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pauseReason: null,
             }),
       hotkeys: { ...config.value.hotkeys },
+      theseTwo: {
+        keepAccessibilityOn: config.value.theseTwo.keepAccessibilityOn,
+        readsSelections: process.platform === "linux",
+      },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
         consecutiveCrashes: 0,
@@ -1498,6 +1502,15 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
+      // The whole object: a patch's top-level key replaces it, and the Chrome note's flag stays.
+      ...(patch.theseTwo?.keepAccessibilityOn !== undefined
+        ? {
+            theseTwo: {
+              ...config.value.theseTwo,
+              keepAccessibilityOn: patch.theseTwo.keepAccessibilityOn,
+            },
+          }
+        : {}),
       ...(patch.goWhereSheWorks !== undefined ? { goWhereSheWorks: patch.goWhereSheWorks } : {}),
       ...(patch.liveSubtitles !== undefined
         ? {
@@ -1603,6 +1616,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pushToTalk: (patch.hotkeys.pushToTalk ?? config.value.hotkeys.pushToTalk).trim().slice(0, 40),
               summonHide: (patch.hotkeys.summonHide ?? config.value.hotkeys.summonHide).trim().slice(0, 40),
               clickThrough: (patch.hotkeys.clickThrough ?? config.value.hotkeys.clickThrough).trim().slice(0, 40),
+              markSelection: (patch.hotkeys.markSelection ?? config.value.hotkeys.markSelection)
+                .trim()
+                .slice(0, 40),
+              dismissMarks: (patch.hotkeys.dismissMarks ?? config.value.hotkeys.dismissMarks)
+                .trim()
+                .slice(0, 40),
             },
           }
         : {}),

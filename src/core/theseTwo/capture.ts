@@ -74,6 +74,11 @@ export type CaptureOutcome =
 export interface GivenClipboard {
   clipboardHash?: string;
   clipboardText?: string;
+  /**
+   * Marking by voice on win32/darwin: only the IDE is offered. There is no clipboard to hand over
+   * by voice, and a copy the key is waiting for is left for the key.
+   */
+  ideOnly?: boolean;
 }
 
 export const CAPTURE_HOLDER = "these-two:capture";
@@ -81,6 +86,8 @@ export const EXCLUDED_SAID = "That window is one you've kept me out of.";
 export const BOTH_TAKEN_SAID = "You have A and B. Clear one first.";
 export const LOCKED_SAID = "Your screen is locked, so I won't mark anything.";
 export const NO_WINDOW_SAID = "I can't tell which window is in front, so I didn't read anything.";
+/** Marking by voice on Windows and macOS, outside the IDE. */
+export const IDE_ONLY_SAID = "Press the mark key to take copied text.";
 export const WINDOW_CHANGED_SAID =
   "The window in front changed while I was reading, so I didn't take it. Press the key again.";
 /** Said once (G40 d): his launcher is his call, and she never edits it. */
@@ -354,6 +361,7 @@ export async function capture(
     taken = await fromIde(ide, deps.anchor);
     if (deps.locked()) return LOCKED;
   }
+  if (taken === null && given.ideOnly === true) return { refused: "nothing", said: IDE_ONLY_SAID };
 
   // 3. The accessibility bus.
   let read: SelectionRead = { none: "not-on-bus" };

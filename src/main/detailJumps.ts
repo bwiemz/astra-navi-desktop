@@ -239,12 +239,19 @@ function plainReason(reason: string, jump: Jump): string {
  * them when issuing fails. Every other event goes to the window as it is, now. A `detail` whose
  * items are no list of items (from the daemon link, only as well formed as it came) is dropped
  * for both, logged by its tag alone, and null is handed back: nothing to pass to the voice.
+ * His marks ("these two", 8A) may hold a path too: a `marks` event goes to `marks` alone, which
+ * strips it the same way, and never to the window as it came.
  */
 export function relayBrainEvent(
   event: BrainEvent,
   jumps: DetailJumps,
   toWindow: (event: BrainEvent) => void,
+  marks?: { onMarks(view: unknown): void },
 ): BrainEvent | null {
+  if (event.type === "marks") {
+    marks?.onMarks(event.view);
+    return null;
+  }
   if (event.type !== "detail") {
     toWindow(event);
     return event;

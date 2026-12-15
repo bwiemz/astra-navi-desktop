@@ -354,6 +354,10 @@ function show(view: SettingsView): void {
   showWebcamStatus(view.webcamPresenceStatus);
   showPerchStatus(view.windowPerchingStatus);
   element<HTMLInputElement>("workInPrograms").checked = view.workInPrograms;
+  // Selections are read over the accessibility bus on Linux only: elsewhere the switch means nothing.
+  element<HTMLInputElement>("keepAccessibilityOn").checked =
+    view.theseTwo?.keepAccessibilityOn === true;
+  element("keepAccessibilityOn-row").hidden = view.theseTwo?.readsSelections !== true;
   element("hands-note").textContent =
     view.hands === null
       ? "Not available here: the helper could not start."
@@ -537,6 +541,10 @@ onChange<HTMLInputElement>("liveSubtitles-includeMicInCalls", (control) => ({
 }));
 onChange<HTMLInputElement>("liveSubtitles-callsTranslate", (control) => ({
   liveSubtitles: { callsTranslateToEnglish: control.checked },
+}));
+
+onChange<HTMLInputElement>("keepAccessibilityOn", (control) => ({
+  theseTwo: { keepAccessibilityOn: control.checked },
 }));
 
 onChange<HTMLInputElement>("selfRepair", (control) => ({

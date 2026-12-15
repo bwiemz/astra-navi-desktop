@@ -35,7 +35,32 @@ import { floatToPcm16le } from "./voice/pcm16.ts";
  */
 
 export type FastVoiceCommandKind =
-  "timer" | "mute" | "stop" | "undo" | "app_launch" | "task_status" | "hands_off" | "watch";
+  | "timer"
+  | "mute"
+  | "stop"
+  | "undo"
+  | "app_launch"
+  | "task_status"
+  | "hands_off"
+  | "watch"
+  | "mark_selection"
+  | "forget_marks"
+  | "reanchor_marks";
+
+/** One of his two marks ("these two", 8A). */
+export type MarkLabel = "A" | "B";
+
+/**
+ * His marks as the desktop holds them for her voice ("these two", 8A). Each call goes to her
+ * daemon; `forget` and `reanchor` answer with the line she says.
+ */
+export interface FastVoiceMarks {
+  /** Takes a mark (the next free label when null). Her line about it comes with the marks, as a read-out. */
+  capture(label: MarkLabel | null): Promise<void>;
+  forget(which: MarkLabel | "both"): Promise<string>;
+  /** Moves a stale mark to where it is now; "yes" alone never reaches this. */
+  reanchor(which: MarkLabel | "both"): Promise<string>;
+}
 
 /**
  * Canonical ownership boundary between desktop-local hardware/UI controls and daemon-owned
@@ -161,6 +186,26 @@ export function classifyVoiceCommandOwnership(
           requiresDesktopLocalHook: false,
           allowedWhenScreenLocked: false,
           canonicalCommand: `watch.${cmd.subcommand}`,
+        };
+      case "mark_selection":
+      case "reanchor_marks":
+        // Both read his screen or his files: never on a locked screen, and never on words that
+        // may be her own read-out. The desktop runs them, since it holds his clipboard.
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: false,
+          canonicalCommand: cmd.kind === "mark_selection" ? "marks.capture" : "marks.reanchor",
+        };
+      case "forget_marks":
+        // Makes her hold less, so it works on a locked screen and over her read-out.
+        return {
+          owner: "daemon_service",
+          mutating: true,
+          requiresDesktopLocalHook: true,
+          allowedWhenScreenLocked: true,
+          canonicalCommand: "marks.forget",
         };
     }
   }
@@ -352,7 +397,11 @@ export type ParsedFastVoiceCommand =
   | { kind: "hands_off"; enabled: boolean }
   | { kind: "watch"; subcommand: "list" }
   /** `target`: the project or order named, or null for "whichever she is watching". */
-  | { kind: "watch"; subcommand: "cancel"; target: string | null };
+  | { kind: "watch"; subcommand: "cancel"; target: string | null }
+  /** "mark this" (`label` null: the next free one), "mark this as A". */
+  | { kind: "mark_selection"; label: MarkLabel | null }
+  | { kind: "forget_marks"; which: MarkLabel | "both" }
+  | { kind: "reanchor_marks"; which: MarkLabel | "both" };
 
 export interface FastVoiceCommandContext {
   /** High-resolution timestamp (ms, e.g. `performance.now()`) when end-of-sentence fired. */
@@ -420,6 +469,8 @@ export interface FastVoiceCommandContext {
   buildWatch?: Pick<BuildWatchSupervisor, "list" | "describe" | "cancel"> | null;
   /** Her standing orders, which "stop watching" can also end. */
   standingOrders?: Pick<StandingOrders, "list" | "cancel"> | null;
+  /** His marks ("these two", 8A): only the desktop at his PC has them. */
+  marks?: FastVoiceMarks | null;
   /** Synchronous sink receiving the immediate pre-rendered PCM16 earcon audio frame. */
   onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
   /** Non-blocking short-phrase TTS dispatch triggered right after the instant earcon. */
@@ -2486,6 +2537,10 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
   const watchCommand = parseWatchCommand(text);
   if (watchCommand) return watchCommand;
 
+  // 5c. His marks ("these two"). "yes" alone is never a re-anchor: it may be her read-out (G26).
+  const marksCommand = parseMarksCommand(text);
+  if (marksCommand) return marksCommand;
+
   // 6. Safe App Launch ("open VS Code", "launch Unreal", "open Firefox")
   const appMatch = /^(?:please\s+)?(?:open|launch|start)\s+(.+)$/i.exec(text);
   if (appMatch) {
@@ -2507,6 +2562,24 @@ export function parseFastVoiceCommand(utterance: string): ParsedFastVoiceCommand
     }
   }
 
+  return null;
+}
+
+/** "mark this", "mark this as A", "forget A", "clear both", "clear these two", "re-anchor A". */
+function parseMarksCommand(text: string): ParsedFastVoiceCommand | null {
+  const label = (raw: string): MarkLabel => (raw.toUpperCase() === "A" ? "A" : "B");
+  const mark = /^(?:please\s+)?mark\s+(?:this|that)(?:\s+as\s+([ab]))?$/i.exec(text);
+  if (mark) return { kind: "mark_selection", label: mark[1] ? label(mark[1]) : null };
+  const forget = /^(?:please\s+)?forget\s+([ab])$/i.exec(text);
+  if (forget?.[1]) return { kind: "forget_marks", which: label(forget[1]) };
+  if (/^(?:please\s+)?clear\s+(?:both|these\s+two)$/i.test(text)) {
+    return { kind: "forget_marks", which: "both" };
+  }
+  const reanchor = /^(?:please\s+)?re[-\s]?anchor\s+([ab]|both)$/i.exec(text);
+  if (reanchor?.[1]) {
+    const which = reanchor[1].toLowerCase() === "both" ? "both" : label(reanchor[1]);
+    return { kind: "reanchor_marks", which };
+  }
   return null;
 }
 
@@ -2758,6 +2831,12 @@ function lockedRefusalWording(parsed: ParsedFastVoiceCommand): { action: string;
       return parsed.subcommand === "list"
         ? { action: "read out what I'm watching", gerund: "reading out what I'm watching" }
         : { action: "stop a watch", gerund: "stopping a watch" };
+    case "mark_selection":
+      return { action: "mark things", gerund: "marking things" };
+    case "forget_marks":
+      return { action: "forget marks", gerund: "forgetting marks" };
+    case "reanchor_marks":
+      return { action: "re-anchor marks", gerund: "re-anchoring marks" };
   }
 }
 
@@ -2808,6 +2887,49 @@ export async function tryHandleFastVoiceCommand(
  * Carries out one command: as parsed, or as the memory read a follow-up (`reading`), in which
  * case it is gated as the command it stands for and its plan names the timer by id.
  */
+/** Said where his marks are not kept: the phone, or her daemon's own voice. */
+export const MARKS_ONLY_AT_PC = "I can only work with your marks at your PC.";
+const MARKS_UNREACHABLE = "I couldn't reach your marks just now.";
+
+type MarksCommand = Extract<
+  ParsedFastVoiceCommand,
+  { kind: "mark_selection" | "forget_marks" | "reanchor_marks" }
+>;
+
+function marksPreview(parsed: MarksCommand): string {
+  const which = (w: MarkLabel | "both"): string => (w === "both" ? "both marks" : w);
+  switch (parsed.kind) {
+    case "mark_selection":
+      return parsed.label === null
+        ? "mark what you selected"
+        : `mark what you selected as ${parsed.label}`;
+    case "forget_marks":
+      return `forget ${which(parsed.which)}`;
+    case "reanchor_marks":
+      return `re-anchor ${which(parsed.which)}`;
+  }
+}
+
+/** A capture says nothing here: her line about it comes with the marks, as a read-out. */
+async function runMarksCommand(
+  parsed: MarksCommand,
+  marks: FastVoiceMarks,
+): Promise<{ ok: boolean; reply: string }> {
+  try {
+    switch (parsed.kind) {
+      case "mark_selection":
+        await marks.capture(parsed.label);
+        return { ok: true, reply: "" };
+      case "forget_marks":
+        return { ok: true, reply: await marks.forget(parsed.which) };
+      case "reanchor_marks":
+        return { ok: true, reply: await marks.reanchor(parsed.which) };
+    }
+  } catch {
+    return { ok: false, reply: MARKS_UNREACHABLE };
+  }
+}
+
 async function runFastVoiceCommand(
   parsed: ParsedFastVoiceCommand,
   reading: FollowUpReading | null,
@@ -3345,6 +3467,34 @@ async function runFastVoiceCommand(
       telemetry: buildTelemetry(executedAtMs),
       ...(dryRun ? { dryRun: true } : {}),
       ...(outcome.candidates ? { watchCandidates: outcome.candidates } : {}),
+    };
+  }
+
+  // --- 5c. HIS MARKS ("these two") --- The cue first: a capture may take a moment.
+  if (
+    parsed.kind === "mark_selection" ||
+    parsed.kind === "forget_marks" ||
+    parsed.kind === "reanchor_marks"
+  ) {
+    const marks = dryRun ? null : (ctx.marks ?? null);
+    const earcon: EarconKind = dryRun ? "status" : marks === null ? "stopped" : "confirm";
+    const audioFrame = emitCue(earcon);
+    const outcome = dryRun
+      ? { ok: true, reply: `[Dry-run preview] Would ${marksPreview(parsed)}.` }
+      : marks === null
+        ? { ok: false, reply: MARKS_ONLY_AT_PC }
+        : await runMarksCommand(parsed, marks);
+    const executedAtMs = clock();
+    dispatchShortPhrase(outcome.reply, earcon);
+    return {
+      matched: true,
+      ok: outcome.ok,
+      commandKind: parsed.kind,
+      reply: outcome.reply,
+      earcon,
+      audioFrame,
+      telemetry: buildTelemetry(executedAtMs),
+      ...(dryRun ? { dryRun: true } : {}),
     };
   }
 

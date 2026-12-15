@@ -1090,6 +1090,10 @@ export interface AichanBridge {
   ideCanOpen(ids: string[]): Promise<IdeCanOpenAnswer>;
   /** Opens a card item in his editor, by the `jumpId` desktop main gave it; never by a path. */
   ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
+  /** Forgets one of his marks, or both ("these two", 8A). A mark opens by its `jumpId`, as an item does. */
+  marksForget(which: "A" | "B" | "both"): Promise<void>;
+  /** His answer to a stale mark: true moves it to where it is now, false keeps it as taken. */
+  marksReanchor(label: "A" | "B", accept: boolean): Promise<void>;
   /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
   onIdeClientsChanged(listener: () => void): () => void;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */

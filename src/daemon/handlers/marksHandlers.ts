@@ -19,22 +19,30 @@ function labelOf(value: unknown, method: string): Label {
 
 export function buildMarksRpcHandlers(marks: MarksCalls): Record<string, DaemonRpcHandler> {
   return {
-    /** `{ label?, clipboardHash?, clipboardText? }`: the last two come from desktop main on win32/darwin. */
+    /**
+     * `{ label?, clipboardHash?, clipboardText?, ideOnly? }`: the last three come from desktop main
+     * on win32/darwin (`ideOnly` when he marks by voice there).
+     */
     "marks.capture": (params): Promise<MarksView> => {
       const label =
         params["label"] === undefined ? undefined : labelOf(params["label"], "marks.capture");
       const hash = params["clipboardHash"];
       const text = params["clipboardText"];
+      const ideOnly = params["ideOnly"];
       if (hash !== undefined && (typeof hash !== "string" || !SHA256_HEX.test(hash))) {
         throw new Error('marks.capture: "clipboardHash" must be a sha256 in hex.');
       }
       if (text !== undefined && typeof text !== "string") {
         throw new Error('marks.capture: "clipboardText" must be text.');
       }
+      if (ideOnly !== undefined && typeof ideOnly !== "boolean") {
+        throw new Error('marks.capture: "ideOnly" must be true or false.');
+      }
       return marks.capture({
         ...(label === undefined ? {} : { label }),
         ...(hash === undefined ? {} : { clipboardHash: hash }),
         ...(text === undefined ? {} : { clipboardText: text }),
+        ...(ideOnly === true ? { ideOnly } : {}),
       });
     },
     /** `{ which: "A" | "B" | "both" }`. */

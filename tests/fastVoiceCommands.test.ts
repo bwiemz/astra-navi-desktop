@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApp } from "../src/core/apps.ts";
 import { FastFollowUps } from "../src/core/fastFollowUps.ts";
 import {
+  actsOverReadOut,
   classifyVoiceCommandOwnership,
   clearFastVoiceTelemetry,
   FastVoiceTimerManager,
@@ -19,6 +20,8 @@ import {
   type FastVoiceCommandContext,
   type FastVoiceCommandResult,
   type FastVoiceLatencyTelemetry,
+  type FastVoiceMarks,
+  MARKS_ONLY_AT_PC,
 } from "../src/core/fastVoiceCommands.ts";
 import { GameWatch } from "../src/core/gameWatch.ts";
 import { MissionInboxStore, type MissionInboxDeps } from "../src/core/missionInbox.ts";
@@ -2919,5 +2922,147 @@ describe("fast voice commands on a locked screen", () => {
     expect(daemon.getFastVoiceTimers()?.listActive()).toHaveLength(2);
     expect(expectMatched(await daemon.handleFastVoiceUtterance("unmute mic")).ok).toBe(true);
     expect(daemon.getVoiceMuteState().mic).toBe(false);
+  });
+});
+
+describe("fast voice: his marks (these two)", () => {
+  function stubMarks(fail = false): { marks: FastVoiceMarks; asked: string[] } {
+    const asked: string[] = [];
+    const answer = async (line: string): Promise<string> => {
+      asked.push(line);
+      if (fail) throw new Error("the daemon is gone");
+      return line;
+    };
+    return {
+      asked,
+      marks: {
+        capture: async (label) => {
+          await answer(`capture ${label ?? "next"}`);
+        },
+        forget: (which) => answer(`forget ${which}`),
+        reanchor: (which) => answer(`reanchor ${which}`),
+      },
+    };
+  }
+
+  it("parses every phrase, and leaves nearby phrases alone", () => {
+    const parsed: [string, unknown][] = [
+      ["mark this", { kind: "mark_selection", label: null }],
+      ["Mark that.", { kind: "mark_selection", label: null }],
+      ["please mark this", { kind: "mark_selection", label: null }],
+      ["Mark this as A.", { kind: "mark_selection", label: "A" }],
+      ["mark that as b", { kind: "mark_selection", label: "B" }],
+      ["forget A", { kind: "forget_marks", which: "A" }],
+      ["Forget b.", { kind: "forget_marks", which: "B" }],
+      ["clear both", { kind: "forget_marks", which: "both" }],
+      ["Clear these two.", { kind: "forget_marks", which: "both" }],
+      ["re-anchor A", { kind: "reanchor_marks", which: "A" }],
+      ["reanchor B", { kind: "reanchor_marks", which: "B" }],
+      ["Re-anchor both.", { kind: "reanchor_marks", which: "both" }],
+    ];
+    for (const [phrase, want] of parsed)
+      expect(parseFastVoiceCommand(phrase), phrase).toEqual(want);
+    for (const phrase of [
+      "yes",
+      "mark",
+      "mark my words",
+      "mark this as C",
+      "mark this file as done",
+      "forget it",
+      "forget about it",
+      "forget both",
+      "clear",
+      "anchor A",
+      "re-anchor",
+      "remember this",
+    ]) {
+      expect(parseFastVoiceCommand(phrase), phrase).toBeNull();
+    }
+    expect(parseFastVoiceCommand("clear the timer")?.kind).toBe("timer");
+  });
+
+  it("forgetting acts on a locked screen and over her read-out; marking and re-anchoring do not", () => {
+    for (const cmd of [
+      { kind: "mark_selection", label: null },
+      { kind: "reanchor_marks", which: "A" },
+    ] as const) {
+      expect(classifyVoiceCommandOwnership(cmd)).toMatchObject({
+        owner: "daemon_service",
+        mutating: true,
+        requiresDesktopLocalHook: true,
+        allowedWhenScreenLocked: false,
+      });
+      expect(actsOverReadOut(cmd)).toBe(false);
+    }
+    const forget = { kind: "forget_marks", which: "both" } as const;
+    expect(classifyVoiceCommandOwnership(forget)).toEqual({
+      owner: "daemon_service",
+      mutating: true,
+      requiresDesktopLocalHook: true,
+      allowedWhenScreenLocked: true,
+      canonicalCommand: "marks.forget",
+    });
+    expect(actsOverReadOut(forget)).toBe(true);
+  });
+
+  it("runs each through the desktop's marks; a capture's line is not said here", async () => {
+    const { marks, asked } = stubMarks();
+    const spoken: string[] = [];
+    const ctx = { marks, speakShortPhrase: (text: string) => void spoken.push(text) };
+    const captured = expectMatched(await tryHandleFastVoiceCommand("mark this as B", ctx));
+    expect(captured).toMatchObject({ ok: true, reply: "", commandKind: "mark_selection" });
+    expect(captured.earcon).toBe("confirm");
+    expect(expectMatched(await tryHandleFastVoiceCommand("forget A", ctx)).reply).toBe("forget A");
+    expect(expectMatched(await tryHandleFastVoiceCommand("re-anchor both", ctx)).reply).toBe(
+      "reanchor both",
+    );
+    expect(asked).toEqual(["capture B", "forget A", "reanchor both"]);
+    expect(spoken).toEqual(["forget A", "reanchor both"]);
+  });
+
+  it("refuses where his marks are not, and says so when they cannot be reached", async () => {
+    for (const phrase of ["mark this", "forget A", "re-anchor A"]) {
+      expect(expectMatched(await tryHandleFastVoiceCommand(phrase, {}))).toMatchObject({
+        ok: false,
+        reply: MARKS_ONLY_AT_PC,
+        earcon: "stopped",
+      });
+    }
+    const { marks } = stubMarks(true);
+    expect(expectMatched(await tryHandleFastVoiceCommand("clear both", { marks }))).toMatchObject({
+      ok: false,
+      reply: "I couldn't reach your marks just now.",
+    });
+  });
+
+  it("on a locked screen refuses marking and re-anchoring aloud, and still forgets", async () => {
+    const { marks, asked } = stubMarks();
+    const ctx = { marks, isScreenLocked: () => true };
+    expect(expectMatched(await tryHandleFastVoiceCommand("mark this", ctx)).reply).toBe(
+      "Cannot mark things while the screen is locked.",
+    );
+    expect(expectMatched(await tryHandleFastVoiceCommand("re-anchor A", ctx)).reply).toBe(
+      "Cannot re-anchor marks while the screen is locked.",
+    );
+    expect(expectMatched(await tryHandleFastVoiceCommand("forget A", ctx))).toMatchObject({
+      ok: true,
+      reply: "forget A",
+    });
+    expect(asked).toEqual(["forget A"]);
+  });
+
+  it("a dry run previews and touches no mark", async () => {
+    const { marks, asked } = stubMarks();
+    const ctx = { marks, dryRun: true };
+    expect(expectMatched(await tryHandleFastVoiceCommand("mark this as A", ctx)).reply).toBe(
+      "[Dry-run preview] Would mark what you selected as A.",
+    );
+    expect(expectMatched(await tryHandleFastVoiceCommand("clear these two", ctx)).reply).toBe(
+      "[Dry-run preview] Would forget both marks.",
+    );
+    expect(expectMatched(await tryHandleFastVoiceCommand("re-anchor B", ctx)).reply).toBe(
+      "[Dry-run preview] Would re-anchor B.",
+    );
+    expect(asked).toEqual([]);
   });
 });

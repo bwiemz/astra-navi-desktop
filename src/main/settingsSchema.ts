@@ -193,9 +193,12 @@ export const SettingsPatchSchema = z
         pushToTalk: z.string().max(40),
         summonHide: z.string().max(40),
         clickThrough: z.string().max(40),
+        markSelection: z.string().max(40),
+        dismissMarks: z.string().max(40),
       })
       .partial()
       .strict(),
+    theseTwo: z.object({ keepAccessibilityOn: z.boolean() }).partial().strict(),
     character: z
       .object({
         userAddress: z.string().max(40),

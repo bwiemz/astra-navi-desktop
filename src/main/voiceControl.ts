@@ -868,6 +868,8 @@ export interface VoiceControllerDeps {
   buildWatch?: () => FastVoiceCommandContext["buildWatch"];
   /** Optional standing orders, which "stop watching" can also end. */
   standingOrders?: () => FastVoiceCommandContext["standingOrders"];
+  /** His marks ("these two", 8A), for "mark this", "forget A" and "re-anchor A". */
+  marks?: () => FastVoiceCommandContext["marks"];
   /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
   isScreenLocked?: () => boolean;
   /** Optional pending-approval predicate preserving approval invariants on voice commands. */
@@ -1027,6 +1029,8 @@ export interface VoiceController {
   ackPlaybackStart(ack: VoicePlaybackAck): void;
   /** Her audio went silent at `at` (epoch ms); pairs with a barge-in in the hearing record. */
   playbackStopped(at: number): void;
+  /** Says her line about his marks ("these two", 8A) as a read-out (G26): heard over, it is not his. */
+  sayReadOut(line: string): void;
   /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
   playMicroFiller(kind: MicroFillerKind): boolean;
   /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
@@ -2379,6 +2383,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         gameWatch,
         buildWatch,
         standingOrders,
+        marks: deps.marks?.() ?? null,
         setMuted: (muted, target) => {
           setMuted({
             ...(target === "mic" || target === "all" ? { mic: muted } : {}),
@@ -3936,6 +3941,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setSpeakerPlaying,
     ackPlaybackStart,
     playbackStopped: (at: number) => deps.hearing?.silent(at),
+    // It names his files and what he selected. Not said while she may not speak here.
+    sayReadOut: (line: string) => {
+      if (line.trim() === "" || !canSpeakHere(deps.isScreenLocked?.() === true)) return;
+      speakReadOut(line);
+    },
     playMicroFiller,
     playVoicedFiller,
     onBrainEvent,
