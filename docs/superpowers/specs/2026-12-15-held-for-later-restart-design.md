@@ -483,6 +483,16 @@ IPC server runs (ping, health, shutdown). Initiative and the arbiter do not exis
   no sure reading: on Linux the lock screen may still be up. While restored items wait, it now
   flushes nothing and leaves them, and any live items with them, to the arbiter's gated return
   flush. A digest with only live items is flushed by the wake as before.
+  - This protects fully only where the bus reads the lock itself (KDE and GNOME on Wayland). On
+    Linux X11 the desktop app pushes "unlocked" on resume just before the wake, and the attached
+    desktop sends its last lock state again on every reconnect. Under §5a any push counts as a
+    known lock, so there the gated flush can tell restored items about 15 s after a resume while
+    a lock-on-suspend screen is still up. That follows from §5a's definition; changing it is a
+    call for the group.
+- **A forget during a telling already on its way** (fix wave). Forget all drops held summaries
+  still queued, but one already taken for telling, while she waits for the desktop's reading,
+  can be held again and saved. The window is that one wait. A follow-up guard: after the wait,
+  drop a summary whose held records are gone.
 - **His own asks are not gated** (§5a).
 - **A restored build failure loses its error card** (Q4).
 - **The told ledger cannot see items without keys** (§4). Their double-telling window is one
