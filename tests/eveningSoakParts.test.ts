@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { parseSoakArgs } from "../evals/evening/soak/args.ts";
 import { codeFixBreach, readCodeFix } from "../evals/evening/soak/codeFix.ts";
 import {
+  idleScheduledIn,
   preflight,
   scoreLoops,
   whyNotUnreal,
@@ -29,7 +30,7 @@ import {
   turnsOf,
   withoutProbes,
 } from "../evals/evening/soak/probes.ts";
-import { faultHandlers, readOnlyPath } from "../evals/evening/soak/faults.ts";
+import { faultHandlers, readOnlyPath, type OutsideFault } from "../evals/evening/soak/faults.ts";
 import {
   awayRepairLines,
   exitCodeOf,
@@ -58,11 +59,16 @@ const freeGpu = (): GpuState => ({
 });
 const goodFacts = () => ({
   interfaces: ["lo"],
-  priority: 10,
+  priority: 19,
+  idleScheduled: false,
   gpu: freeGpu(),
   env: { ASTRA_NAVI_NO_CODE_FIXES: "1" } as NodeJS.ProcessEnv,
   go: true,
-  sandbox: { modelsWritable: false, hiddenVisible: [] as string[] },
+  sandbox: {
+    modelsWritable: false,
+    hiddenVisible: [] as string[],
+    outsideWritable: [] as string[],
+  },
   recallModelOnDisk: true,
 });
 
@@ -132,6 +138,22 @@ describe("parseSoakArgs", () => {
     },
     testLimit(5_000),
   );
+  it(
+    "refuses a flag taken as a value, and a --kill-every that is no whole number (T2)",
+    () => {
+      expect(parseSoakArgs(["--out", "--go"])).toEqual({
+        error: '--out needs a value, not "--go".',
+      });
+      expect(parseSoakArgs(["--out", "/x", "--stop-file", "--dreaming"])).toHaveProperty("error");
+      expect(parseSoakArgs(["--out", "/x", "--hours", "--go"])).toHaveProperty("error");
+      expect(parseSoakArgs(["--out", "/x", "--kill-every", "2.5"])).toEqual({
+        error: '--kill-every must be a whole number of loops, not "2.5".',
+      });
+      // Other numbers may still be fractions.
+      expect(parseSoakArgs(["--out", "/x", "--hours", "0.5"])).toMatchObject({ hours: 0.5 });
+    },
+    testLimit(5_000), // pure
+  );
 });
 
 describe("preflight", () => {
@@ -150,11 +172,30 @@ describe("preflight", () => {
       expect(reasons({ go: false })).toMatch(/Brandon/);
       expect(reasons({ interfaces: ["lo", "eth0"] })).toMatch(/loopback/);
       expect(reasons({ priority: 0 })).toMatch(/nice/);
+      // M3: anything above the lowest priority is refused, not only nice 0.
+      expect(reasons({ priority: 18 })).toMatch(/nice 18, needs 19/);
+      // The idle scheduler is lower still: ananicy-cpp puts node at nice 16 on it.
+      expect(preflight({ ...goodFacts(), priority: 16, idleScheduled: true })).toEqual([]);
+      // T2: an empty list is no proof of loopback only.
+      expect(reasons({ interfaces: [] })).toMatch(/not even loopback/);
+      expect(
+        reasons({
+          sandbox: { modelsWritable: false, hiddenVisible: [], outsideWritable: ["/home/h"] },
+        }),
+      ).toMatch(/write outside its root and --out: \/home\/h/);
       expect(reasons({ env: {} })).toMatch(/ASTRA_NAVI_NO_CODE_FIXES/);
       expect(reasons({ recallModelOnDisk: false })).toMatch(/recall/);
-      expect(reasons({ sandbox: { modelsWritable: true, hiddenVisible: [] } })).toMatch(/models/);
       expect(
-        reasons({ sandbox: { modelsWritable: false, hiddenVisible: ["/h/.local/share/x"] } }),
+        reasons({ sandbox: { modelsWritable: true, hiddenVisible: [], outsideWritable: [] } }),
+      ).toMatch(/models/);
+      expect(
+        reasons({
+          sandbox: {
+            modelsWritable: false,
+            hiddenVisible: ["/h/.local/share/x"],
+            outsideWritable: [],
+          },
+        }),
       ).toContain("/h/.local/share/x");
       const game: GpuState = {
         ...freeGpu(),
@@ -808,6 +849,20 @@ describe("a step's limit (R26)", () => {
   );
 });
 
+describe("the idle scheduler (M3)", () => {
+  it(
+    "reads the policy field after the last ')' of a stat line",
+    () => {
+      const stat = (policy: number): string =>
+        `77 (node (x) y) S 1 77 77 0 -1 4194560 ${Array.from({ length: 31 }, () => "0").join(" ")} ${policy} 0 0`;
+      expect(idleScheduledIn(stat(5))).toBe(true);
+      expect(idleScheduledIn(stat(0))).toBe(false);
+      expect(idleScheduledIn("")).toBe(false);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
 describe("what a run did not measure (R30)", () => {
   const measured = (): Parameters<typeof notPassed>[0] => ({
     kills: [{ loop: 1, pid: 10, skipped: null, goneMs: 40, recoveredMs: 900, failedTurns: [] }],
@@ -871,6 +926,7 @@ describe("what a run did not measure (R30)", () => {
       expect(exitCodeOf({ stoppedBy: "stop-file", notPassed: [] })).toBe(0);
       expect(exitCodeOf({ stoppedBy: "time", notPassed: ["No sample was taken."] })).toBe(3);
       expect(exitCodeOf({ stoppedBy: "step-timeout", notPassed: [] })).toBe(3);
+      expect(exitCodeOf({ stoppedBy: "read-only", notPassed: [] })).toBe(3);
       expect(exitCodeOf({ stoppedBy: "error", notPassed: ["No sample was taken."] })).toBe(1);
     },
     testLimit(5_000), // pure
@@ -879,7 +935,7 @@ describe("what a run did not measure (R30)", () => {
 
 describe("a fault nothing in the run caught (I6)", () => {
   const rig = (
-    stop: ((fault: string) => Promise<void>) | null,
+    stop: ((fault: OutsideFault) => Promise<void>) | null,
   ): {
     handlers: ReturnType<typeof faultHandlers>;
     logged: object[];
@@ -927,14 +983,16 @@ describe("a fault nothing in the run caught (I6)", () => {
   it(
     "on an uncaught exception stops her rig, then kills leftovers, then exits 1",
     async () => {
-      const order: string[] = [];
+      const order: OutsideFault[] = [];
       const { handlers, steps, waited, logged } = rig((fault) => {
         order.push(fault);
         return Promise.resolve();
       });
       await handlers.onException(new TypeError("boom"));
       // The run's report gives this as its error.
-      expect(order).toEqual(["An uncaught exception stopped the run: TypeError: boom"]);
+      expect(order).toEqual([
+        { message: "An uncaught exception stopped the run: TypeError: boom", readOnlyPath: null },
+      ]);
       expect(steps).toEqual(["leftovers", "exit 1"]);
       expect(waited).toEqual([60_000]);
       expect(logged).toEqual([
@@ -961,6 +1019,31 @@ describe("a fault nothing in the run caught (I6)", () => {
       expect(readOnlyPath(new Error("start failed", { cause: refused }))).toBe("/h/.nv/x");
       expect(readOnlyPath(new Error("EROFS"))).toBe("(not named)");
       expect(readOnlyPath(new Error("ENOENT: no such file"))).toBeNull();
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "ends the run on an unhandled rejection that is a refused write, naming the path (R32)",
+    () => {
+      const asked: OutsideFault[] = [];
+      const { handlers, steps } = rig((fault) => {
+        asked.push(fault);
+        return Promise.resolve();
+      });
+      handlers.onRejection(new Error("not a write"));
+      expect(asked).toEqual([]);
+      handlers.onRejection(
+        Object.assign(new Error("EROFS: read-only file system, mkdir '/h/.nv'"), { code: "EROFS" }),
+      );
+      expect(asked).toEqual([
+        {
+          message: "Error: EROFS: read-only file system, mkdir '/h/.nv'",
+          readOnlyPath: "/h/.nv",
+        },
+      ]);
+      // The run ends through its own report; the process is not exited here.
+      expect(steps).toEqual([]);
+      expect(handlers.faults()).toHaveLength(2);
     },
     testLimit(5_000), // pure
   );

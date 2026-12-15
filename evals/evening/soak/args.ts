@@ -30,7 +30,10 @@ const BOOLEAN_FLAGS: Readonly<Record<string, BooleanFlag>> = {
   "--benchmarks": "benchmarks",
 };
 
-/** The arguments, or the one error to print. Numbers must be finite and above zero. */
+/**
+ * The arguments, or the one error to print. Numbers must be finite and above zero, and
+ * `--kill-every` a whole number of loops; a value that starts with `--` is a missed value (T2).
+ */
 export function parseSoakArgs(argv: readonly string[]): SoakArgs | { error: string } {
   const numbers: Record<NumberFlag, number> = {
     hours: 8,
@@ -55,10 +58,14 @@ export function parseSoakArgs(argv: readonly string[]): SoakArgs | { error: stri
     i += 1;
     const value = argv[i];
     if (value === undefined || value === "") return { error: `${flag} needs a value.` };
+    if (value.startsWith("--")) return { error: `${flag} needs a value, not "${value}".` };
     if (numKey !== undefined) {
       const n = Number(value);
       if (!Number.isFinite(n) || n <= 0) {
         return { error: `${flag} must be a number above zero, not "${value}".` };
+      }
+      if (numKey === "killEvery" && !Number.isInteger(n)) {
+        return { error: `${flag} must be a whole number of loops, not "${value}".` };
       }
       numbers[numKey] = n;
     } else if (flag === "--out") out = value;

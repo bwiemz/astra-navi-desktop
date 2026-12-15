@@ -18,36 +18,43 @@
  * report. Killing this script outright (SIGKILL) takes the sandbox with it, but can leave her
  * llama-server running: look for it before starting Unreal.
  *
- * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): his data folders are
- * empty there, the models and this checkout are read-only, only loopback exists, and only `--out`
- * is writable. Self-repair code fixes are switched off. `--out` must be new or empty.
+ * It starts itself again inside `bwrap` (see evals/evening/soak/sandbox.ts): the whole machine is
+ * read-only there, his data, config, cache and runtime folders are empty, only loopback exists,
+ * and only the run root and --out are writable (and /dev, for the card). Her profile lives in
+ * the run root, `/tmp/astra-evening-soak-*`, which is kept after the run for review: /tmp is in
+ * RAM, so the end prints its size and the `rm -r` that removes it. The reports go to `--out`. A
+ * write the sandbox refuses ends the run (`read-only`); it is never tried again with less.
+ * Self-repair code fixes are switched off. `--out` must be new or empty.
+ *
+ * Exit codes: 0 the run measured everything; 1 an error; 2 it did not start (this dry run, a
+ * preflight reason, a bad argument); 3 read the report before its numbers (a step given up, a
+ * refused write, or anything on its not-passed list).
  */
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir } from "node:fs/promises";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { getPriority, homedir, networkInterfaces } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseSoakArgs, type SoakArgs } from "../evals/evening/soak/args.ts";
+import type { OutsideFault } from "../evals/evening/soak/faults.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
 import {
   hiddenDirs,
   innerSetup,
+  ROOT_PREFIX,
+  rootHome,
   sandboxArgs,
   sandboxFacts,
   sandboxSpawnOptions,
   soakChildEnv,
+  trappedIn,
 } from "../evals/evening/soak/sandbox.ts";
 import { innerPid, stopRelay } from "../evals/evening/soak/signals.ts";
 
 const run = promisify(execFile);
 const thisFile = fileURLToPath(import.meta.url);
-
-const within = (dir: string, path: string): boolean => {
-  const rel = relative(dir, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
 
 /** The git top level of this script's own checkout: the one folder the soak may never write. */
 function checkoutRoot(): string {
@@ -90,9 +97,14 @@ async function outer(argv: string[]): Promise<number> {
     console.error(`Cannot sandbox the soak: ${missing.join(", ")} not found.`);
     return 2;
   }
-  const trapped = [...hide, models].find((dir) => within(dir, out));
-  if (trapped !== undefined) {
-    console.error(`--out is inside ${trapped}, which the sandbox hides or makes read-only.`);
+  const stopFile = resolve(args.stopFile);
+  // By real paths (T5 (2)). A stop file in a hidden folder would never be seen from inside.
+  const trapped =
+    (await trappedIn(out, [...hide, models])) ?? (await trappedIn(stopFile, hide)) ?? null;
+  if (trapped !== null) {
+    console.error(
+      `--out or --stop-file is inside ${trapped}, which the sandbox hides or makes read-only.`,
+    );
     return 2;
   }
   await mkdir(out, { recursive: true });
@@ -100,21 +112,21 @@ async function outer(argv: string[]): Promise<number> {
     console.error(`${out} is not empty; give a new --out.`);
     return 2;
   }
+  // R31: her profile on /tmp (RAM), literally, never under --out on his disk.
+  const root = await mkdtemp(ROOT_PREFIX);
+  const rootTrapped = await trappedIn(root, [...hide, models]);
+  if (rootTrapped !== null) {
+    await rm(root, { recursive: true, force: true });
+    console.error(`The run root ${root} is inside ${rootTrapped}; it cannot be written there.`);
+    return 2;
+  }
   const repo = checkoutRoot();
   const command = [process.execPath, thisFile, ...argv];
   const child = spawn(
     "nice",
-    sandboxArgs({
-      models,
-      hide,
-      readOnly: [repo],
-      // bwrap needs the mount point to exist (made above).
-      ...(within(repo, out) ? { writable: [out] } : {}),
-      command,
-    }),
-    sandboxSpawnOptions(soakChildEnv(process.env, models, hide)),
+    sandboxArgs({ models, hide, readOnly: [repo], writable: [root, out], command }),
+    sandboxSpawnOptions(soakChildEnv(process.env, models, hide, root)),
   );
-  const stopFile = resolve(args.stopFile);
   const relay = stopRelay({
     writeStop: () => {
       if (!writeStopFile(stopFile)) console.error(`Could not write the stop file ${stopFile}.`);
@@ -134,13 +146,23 @@ async function outer(argv: string[]): Promise<number> {
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
-  return new Promise<number>((done) => {
+  const code = await new Promise<number>((done) => {
     child.on("error", (error) => {
       console.error(`Could not start the sandbox: ${error.message}`);
       done(2);
     });
-    child.on("close", (code) => done(code ?? 1));
+    child.on("close", (exit) => done(exit ?? 1));
   });
+  if (code === 2) {
+    // It never started: there is no profile to keep.
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    return code;
+  }
+  const { treeBytes } = await import("../evals/evening/soak/sample.ts");
+  const gib = (await treeBytes(root)) / 2 ** 30;
+  console.error(`Her profile is kept at ${root} (${gib.toFixed(2)} GiB, in RAM). When done:`);
+  console.error(`rm -r ${root}`);
+  return code;
 }
 
 /** One column of `nvidia-smi --query-gpu`, or null when the card cannot be asked. */
@@ -166,7 +188,7 @@ async function inner(argv: string[]): Promise<number> {
   // file, and once she runs it stops her at once (the outer sends one on a second Ctrl-C, R27).
   const early = parseSoakArgs(argv);
   const signalledStop = "error" in early ? null : resolve(early.stopFile);
-  let stopNow: ((fault?: string) => Promise<void>) | null = null;
+  let stopNow: ((fault?: OutsideFault) => Promise<void>) | null = null;
   const onSignal = (): void => {
     if (signalledStop !== null) writeStopFile(signalledStop);
     void stopNow?.().catch((error: unknown) => {
@@ -180,11 +202,21 @@ async function inner(argv: string[]): Promise<number> {
 
   // The outer's own answer, before the environment below changes it; the env's copy is checked.
   const { modelsDir } = await import("../src/core/paths.ts");
+  const realHome = homedir();
   const {
     models,
     hidden,
+    root,
     reasons: envReasons,
-  } = await innerSetup(process.env, homedir(), modelsDir());
+  } = await innerSetup(process.env, realHome, modelsDir());
+  if (envReasons.length > 0) {
+    // Not started by its outer step, so not in the sandbox: no probe is written anywhere.
+    console.error("The soak will not start:");
+    for (const reason of envReasons) console.error(`- ${reason}`);
+    return 2;
+  }
+  // R32: her home, caches and temp files in the root; anything still aimed at his fails EROFS.
+  Object.assign(process.env, await rootHome(root));
   process.env["ASTRA_NAVI_MODELS_DIR"] = models;
   process.env["ASTRA_NAVI_NO_OS_KEYRING"] = "1";
   process.env["ASTRA_NAVI_NO_CODE_FIXES"] = "1";
@@ -200,7 +232,8 @@ async function inner(argv: string[]): Promise<number> {
   };
 
   // Everything below imports the daemon, so only after the environment above is set.
-  const { preflight, UNREAL_HOLDER } = await import("../evals/evening/soak/preflight.ts");
+  const { idleScheduledIn, preflight, UNREAL_HOLDER } =
+    await import("../evals/evening/soak/preflight.ts");
   const { cardHolders, runningCommands } = await import("../evals/guard.ts");
   const { helperModelOnDisk } = await import("../src/core/helperModels.ts");
 
@@ -257,18 +290,17 @@ async function inner(argv: string[]): Promise<number> {
     }
   }
 
-  const reasons = [
-    ...envReasons,
-    ...preflight({
-      interfaces: Object.keys(networkInterfaces()),
-      priority: getPriority(),
-      gpu: await gpuState(true),
-      env: process.env,
-      go: args.go,
-      sandbox: await sandboxFacts(models, hidden),
-      recallModelOnDisk: helperModelOnDisk("recall", join(models, "speech")),
-    }),
-  ];
+  const reasons = preflight({
+    interfaces: Object.keys(networkInterfaces()),
+    priority: getPriority(),
+    idleScheduled: idleScheduledIn(readFileSync("/proc/self/stat", "utf8")),
+    gpu: await gpuState(true),
+    env: process.env,
+    go: args.go,
+    // His home and /tmp outside the root must refuse a write in here (R32).
+    sandbox: await sandboxFacts(models, hidden, [realHome, dirname(root)]),
+    recallModelOnDisk: helperModelOnDisk("recall", join(models, "speech")),
+  });
   if (reasons.length > 0) {
     console.error("The soak will not start:");
     for (const reason of reasons) console.error(`- ${reason}`);
@@ -317,8 +349,6 @@ async function inner(argv: string[]): Promise<number> {
     void faults.onException(error);
   });
 
-  // The profile lives under --out, the one writable place.
-  const root = await mkdtemp(join(args.out, "profile-"));
   let report: Awaited<ReturnType<typeof runSoak>>;
   try {
     const run = runSoak(
@@ -366,6 +396,9 @@ async function inner(argv: string[]): Promise<number> {
     `Soak ended (${report.stoppedBy}): ${report.loops.length} loops, ${failed.length} failed the gate.`,
   );
   if (report.error !== null) console.log(report.error);
+  if (report.stoppedBy === "read-only") {
+    console.log("The sandbox refused a write: the run was not tried again with a weaker one.");
+  }
   for (const loop of failed) {
     console.log(`- loop ${loop.index}: ${loop.gate.reasons.join("; ")}`);
   }

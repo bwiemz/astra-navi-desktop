@@ -63,13 +63,34 @@ export function whyPause(gpu: GpuState): string | null {
   return whyNotNow(gpu.card) ?? whyNotUnreal(gpu.unreal);
 }
 
+/** SCHED_IDLE's number in a /proc stat line's policy field. */
+const SCHED_IDLE = 5;
+
+/** True when a /proc `stat` line says the idle scheduler; false when it cannot be read. */
+export function idleScheduledIn(stat: string): boolean {
+  // Field 2 is "(comm)" and may hold spaces or ")": the rest starts after the LAST ")". Field 41,
+  // the policy, is then the 39th after it.
+  const rest = stat
+    .slice(stat.lastIndexOf(")") + 1)
+    .trim()
+    .split(/\s+/);
+  return Number(rest[38]) === SCHED_IDLE;
+}
+
 export interface PreflightFacts {
   interfaces: readonly string[];
   priority: number;
+  /** The process runs under the idle scheduler (SCHED_IDLE), lower than any nice (M3). */
+  idleScheduled: boolean;
   gpu: GpuState;
   env: NodeJS.ProcessEnv;
   go: boolean;
-  sandbox: { modelsWritable: boolean; hiddenVisible: readonly string[] };
+  sandbox: {
+    modelsWritable: boolean;
+    hiddenVisible: readonly string[];
+    /** Folders that must be read-only in the sandbox but took a probe file (R32). */
+    outsideWritable: readonly string[];
+  };
   recallModelOnDisk: boolean;
 }
 
@@ -81,15 +102,23 @@ export function preflight(facts: PreflightFacts): string[] {
       "This is a dry run: the live soak runs for hours and needs Brandon's go-ahead. Add --go once he has given it.",
     );
   }
-  const outside = facts.interfaces.filter((name) => name !== "lo" && !/^lo\d*$/.test(name));
+  const loopback = (name: string): boolean => /^lo\d*$/.test(name);
+  const outside = facts.interfaces.filter((name) => !loopback(name));
   if (outside.length > 0) {
     reasons.push(
       `The machine has more than the loopback interface (${outside.join(", ")}). The soak must run with only loopback, so nothing can leave the machine.`,
     );
-  }
-  if (facts.priority < 1) {
+  } else if (!facts.interfaces.some(loopback)) {
+    // An empty list is no proof of a sandbox: the network namespace always has loopback (T2).
     reasons.push(
-      "The soak is not running at a lower priority (nice 0). Start it with nice so the desktop stays responsive.",
+      "No network interface is listed, not even loopback, so the sandbox's network cannot be checked.",
+    );
+  }
+  // M3: nice 19, or the idle scheduler, which runs only when nothing else wants the CPU. A
+  // process tuner (ananicy-cpp's node rule) may move her to nice 16 on the idle scheduler.
+  if (facts.priority < 19 && !facts.idleScheduled) {
+    reasons.push(
+      `The soak is not running at the lowest priority (nice ${facts.priority}, needs 19 or the idle scheduler). Start it with nice -n 19 so the desktop stays responsive.`,
     );
   }
   const card = whyPause(facts.gpu);
@@ -97,6 +126,11 @@ export function preflight(facts: PreflightFacts): string[] {
   if (facts.sandbox.modelsWritable) {
     reasons.push(
       "The models folder is writable from the sandbox. It must be read-only so the soak cannot change a model.",
+    );
+  }
+  if (facts.sandbox.outsideWritable.length > 0) {
+    reasons.push(
+      `The sandbox lets the run write outside its root and --out: ${facts.sandbox.outsideWritable.join(", ")}. Only those two may be writable.`,
     );
   }
   if (facts.sandbox.hiddenVisible.length > 0) {

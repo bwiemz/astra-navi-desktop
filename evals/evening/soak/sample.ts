@@ -45,7 +45,7 @@ export interface SampleContext {
 const MB = 1024 * 1024;
 
 /** The sum of every regular file's size under `dir`; symlinks are counted as nothing. */
-async function treeBytes(dir: string): Promise<number> {
+export async function treeBytes(dir: string): Promise<number> {
   let total = 0;
   let entries: string[];
   try {

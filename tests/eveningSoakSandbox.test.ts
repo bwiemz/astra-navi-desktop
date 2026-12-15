@@ -1,38 +1,48 @@
 /**
- * The soak's sandbox (phase 10 slice 2, 5f0faf's condition (a)): inside bwrap the real data
- * folders are empty, the models and the checkout are read-only, and only loopback exists.
+ * The soak's sandbox (phase 10 slice 2, 5f0faf's condition (a), R32): inside bwrap the machine
+ * is read-only, the real data folders are empty, only the run's root and --out are writable,
+ * and only loopback exists.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   hiddenDirs,
   innerSetup,
+  ROOT_PREFIX,
+  rootHome,
   sandboxArgs,
   sandboxFacts,
   sandboxSpawnOptions,
   soakChildEnv,
+  trappedIn,
 } from "../evals/evening/soak/sandbox.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const bwrapAvailable =
   process.platform === "linux" && spawnSync("bwrap", ["--version"]).status === 0;
 
-/** What the sandboxed program reports: write codes, listings and network interfaces. */
+/**
+ * What the sandboxed program reports: write codes, listings and network interfaces. `writes`
+ * are more paths to try writing (a write that succeeds is removed again at once).
+ */
 const PROBE = `
 const fs = require("node:fs");
 const os = require("node:os");
-const [models, data, repo, out] = process.argv.slice(1);
-const code = (path) => { try { fs.writeFileSync(path, "x"); return "ok"; } catch (e) { return e.code; } };
+const [models, data, repo, out, ...writes] = process.argv.slice(1);
+const code = (path) => { try { fs.writeFileSync(path, "x", { flag: "wx" }); return "ok"; } catch (e) { return e.code; } };
+const tried = (path) => { const c = code(path); if (c === "ok") fs.rmSync(path); return c; };
 console.log(JSON.stringify({
   models: code(models + "/x"),
   data: fs.readdirSync(data),
+  dataWrite: tried(data + "/w"),
   modelsList: fs.readdirSync(models).sort(),
   repo: repo ? code(repo + "/x") : null,
   out: out ? code(out + "/y") : null,
+  writes: writes.map(tried),
   nets: Object.keys(os.networkInterfaces()),
 }));
 `;
@@ -48,7 +58,7 @@ function inSandbox(opts: {
     models: opts.models,
     hide: opts.hide,
     readOnly: opts.readOnly ?? [],
-    ...(opts.writable ? { writable: opts.writable } : {}),
+    writable: opts.writable ?? [],
     command: [process.execPath, "-e", PROBE, ...opts.args],
   });
   const out = execFileSync("nice", argv, { encoding: "utf8" });
@@ -57,23 +67,39 @@ function inSandbox(opts: {
 
 describe("sandboxArgs", () => {
   it(
-    "orders the mounts: tmpfs, read-only, models, writable, then the network",
+    "orders the mounts so later ones win: all read-only, /dev, /proc, tmpfs, read-only, models, writable, tmpfs read-only again, then the network (R32)",
     () => {
       const argv = sandboxArgs({
         models: "/m",
         hide: ["/h"],
         readOnly: ["/r"],
-        writable: ["/r/out"],
+        writable: ["/tmp/astra-evening-soak-x", "/r/out"],
         command: ["cmd", "a"],
       });
-      expect(argv.slice(0, 7)).toEqual(["-n", "19", "ionice", "-c3", "bwrap", "--dev-bind", "/"]);
+      expect(argv.slice(0, 8)).toEqual([
+        "-n",
+        "39",
+        "ionice",
+        "-c3",
+        "bwrap",
+        "--ro-bind",
+        "/",
+        "/",
+      ]);
+      // Nothing is writable the whole machine over: no `--bind /` or `--dev-bind /` anywhere.
+      expect(argv.filter((arg, i) => arg === "/" && argv[i - 1] !== "--ro-bind")).toEqual(["/"]);
       const at = (...needle: string[]): number =>
         argv.findIndex((_, i) => needle.every((n, j) => argv[i + j] === n));
       const order = [
+        at("--ro-bind", "/", "/"),
+        at("--dev-bind", "/dev", "/dev"),
+        at("--proc", "/proc"),
         at("--tmpfs", "/h"),
         at("--ro-bind", "/r", "/r"),
         at("--ro-bind", "/m", "/m"),
+        at("--bind", "/tmp/astra-evening-soak-x", "/tmp/astra-evening-soak-x"),
         at("--bind", "/r/out", "/r/out"),
+        at("--remount-ro", "/h"),
         at("--unshare-net"),
         at("--die-with-parent"),
         at("cmd", "a"),
@@ -122,8 +148,38 @@ describe.skipIf(!bwrapAvailable)("the soak's sandbox (bwrap)", () => {
       const seen = inSandbox({ models, hide: [data], args: [models, data, "", ""] });
       expect(seen["models"]).toBe("EROFS");
       expect(seen["data"]).toEqual([]);
+      // The emptied folder is read-only too: nothing written there is lost unseen (R32).
+      expect(seen["dataWrite"]).toBe("EROFS");
       expect(seen["modelsList"]).toEqual(["brain.gguf"]);
       expect(seen["nets"]).toEqual(["lo"]);
+    },
+    testLimit(30_000),
+  ); // starts bwrap and node
+
+  it(
+    "refuses a write in the home outside the hidden folders and in /tmp outside the root, and lets the root and --out be written (R32)",
+    async () => {
+      // The test's own home (a temporary one), outside every hidden folder: nothing is made there.
+      const probe = join(homedir(), `.astra-soak-probe-${process.pid}`);
+      const root = join(base, "astra-evening-soak-root");
+      const out = join(base, "out");
+      await mkdir(root);
+      await mkdir(out);
+      const seen = inSandbox({
+        models,
+        hide: [data],
+        writable: [root, out],
+        args: [models, data, "", out, probe, join(tmpdir(), `outside-${process.pid}`), root + "/w"],
+      });
+      try {
+        expect(seen["writes"]).toEqual(["EROFS", "EROFS", "ok"]);
+        expect(seen["out"]).toBe("ok");
+      } finally {
+        // Only if the sandbox failed and the write went through.
+        await rm(probe, { force: true });
+      }
+      expect(await readdir(out)).toEqual(["y"]);
+      expect(existsSync(probe)).toBe(false);
     },
     testLimit(30_000),
   ); // starts bwrap and node
@@ -235,7 +291,7 @@ describe("sandboxFacts and hiddenDirs", () => {
       await mkdir(join(cfg, "astra-navi-dev"), { recursive: true });
       await mkdir(join(cfg, "ai-chan"), { recursive: true });
       await mkdir(join(cfg, "other"), { recursive: true });
-      const found = await hiddenDirs({}, home);
+      const found = await hiddenDirs({}, home, null);
       expect(found.sort()).toEqual(
         [
           join(home, ".local", "share", "astra-navi"),
@@ -243,21 +299,92 @@ describe("sandboxFacts and hiddenDirs", () => {
           join(cfg, "astra-navi-dev"),
         ].sort(),
       );
-      const moved = await hiddenDirs({ XDG_DATA_HOME: join(base, "nowhere") }, join(base, "empty"));
+      const moved = await hiddenDirs(
+        { XDG_DATA_HOME: join(base, "nowhere") },
+        join(base, "empty"),
+        null,
+      );
       expect(moved).toEqual([]);
     },
     testLimit(10_000),
   ); // a few mkdirs and listings
+
+  it(
+    "also hides an owner-set data folder, her Documents folders, the packaged app's profile and her caches (M5)",
+    async () => {
+      const home = join(base, "home5");
+      const owned = join(base, "owned-data");
+      const documents = join(home, "Documents", "Astra-Navi");
+      const packaged = join(home, ".config", "Astra Navi Desktop");
+      const cache = join(home, ".cache", "astra-navi-models");
+      for (const dir of [owned, documents, packaged, cache, join(home, ".cache", "other")]) {
+        await mkdir(dir, { recursive: true });
+      }
+      const found = await hiddenDirs(
+        { ASTRA_NAVI_DATA_DIR: owned, AI_CHAN_DATA_DIR: join(base, "absent") },
+        home,
+        null,
+      );
+      expect(found.sort()).toEqual([cache, documents, owned, packaged].sort());
+    },
+    testLimit(10_000),
+  ); // a few mkdirs and listings
+
+  it(
+    "hides /run/user/<uid> when XDG_RUNTIME_DIR is unset and that folder exists (T5)",
+    async () => {
+      const uid = process.getuid?.() ?? 0;
+      const runtime = `/run/user/${uid}`;
+      const found = await hiddenDirs({}, join(base, "nohome"), uid);
+      expect(found).toEqual(existsSync(runtime) ? [runtime] : []);
+      // Set, it is the one hidden; the /run/user fallback is not added beside it.
+      const set = join(base, "runtime-set");
+      await mkdir(set);
+      expect(await hiddenDirs({ XDG_RUNTIME_DIR: set }, join(base, "nohome"), uid)).toEqual([set]);
+    },
+    testLimit(10_000),
+  ); // two listings
+
+  it(
+    "finds --out inside a hidden folder by its real path, through a symlink (T5 (2))",
+    async () => {
+      const hidden = join(base, "hidden-real");
+      const link = join(base, "link-to-hidden");
+      await mkdir(hidden);
+      await symlink(hidden, link);
+      // The --out does not exist yet: its nearest existing parent is resolved.
+      expect(await trappedIn(join(link, "new", "out"), [hidden])).toBe(hidden);
+      expect(await trappedIn(join(hidden, "x"), [link])).toBe(link);
+      expect(await trappedIn(join(base, "elsewhere"), [hidden])).toBeNull();
+    },
+    testLimit(10_000),
+  ); // a mkdir, a symlink and a few realpaths
+
+  it(
+    "reports a folder that took a probe file, and cleans the probe (R32)",
+    async () => {
+      const open = join(base, "open");
+      await mkdir(open);
+      const facts = await sandboxFacts(join(base, "missing"), [], [open, join(base, "absent")]);
+      expect(facts.outsideWritable).toEqual([open]);
+      expect(await readdir(open)).toEqual([]);
+    },
+    testLimit(10_000),
+  ); // a write and a remove
 });
 
 describe("the soak's environment checks", () => {
   let base = "";
+  /** A run root as the outer makes it: literally under /tmp (R31). */
+  let root = "";
   beforeAll(async () => {
     base = await mkdtemp(join(tmpdir(), "astra-inner-"));
-  }, testLimit(10_000)); // makes one temp folder
+    root = await mkdtemp(ROOT_PREFIX);
+  }, testLimit(10_000)); // makes two temp folders
   afterAll(async () => {
     await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  }, testLimit(10_000)); // removes one temp folder
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }, testLimit(10_000)); // removes two temp folders
 
   it(
     "finds a real data folder even when EVENING_SOAK_HIDDEN says there is none",
@@ -271,12 +398,17 @@ describe("the soak's environment checks", () => {
       const env: NodeJS.ProcessEnv = {
         XDG_DATA_HOME: share,
         XDG_CONFIG_HOME: join(base, "none"),
+        XDG_CACHE_HOME: join(base, "none"),
+        // Set, so this machine's own /run/user/<uid> is not added.
+        XDG_RUNTIME_DIR: join(base, "no-runtime"),
         EVENING_SOAK_MODELS: models,
         EVENING_SOAK_HIDDEN: "[]",
+        EVENING_SOAK_ROOT: root,
       };
       const setup = await innerSetup(env, join(base, "home"), models);
       expect(setup.reasons).toEqual([]);
       expect(setup.hidden).toEqual([data]);
+      expect(setup.root).toBe(root);
       expect((await sandboxFacts(setup.models, setup.hidden)).hiddenVisible).toEqual([data]);
     },
     testLimit(10_000), // a few small writes and listings
@@ -286,7 +418,12 @@ describe("the soak's environment checks", () => {
     "refuses an empty, relative, other or malformed models/hidden setting",
     async () => {
       const home = join(base, "home");
-      const good = { EVENING_SOAK_MODELS: "/m", EVENING_SOAK_HIDDEN: "[]" };
+      const good = {
+        EVENING_SOAK_MODELS: "/m",
+        EVENING_SOAK_HIDDEN: "[]",
+        EVENING_SOAK_ROOT: root,
+        XDG_RUNTIME_DIR: join(base, "no-runtime"),
+      };
       expect((await innerSetup(good, home, "/m")).reasons).toEqual([]);
       for (const bad of ["", "models", "/elsewhere"]) {
         const setup = await innerSetup({ ...good, EVENING_SOAK_MODELS: bad }, home, "/m");
@@ -297,8 +434,45 @@ describe("the soak's environment checks", () => {
         const setup = await innerSetup({ ...good, EVENING_SOAK_HIDDEN: bad }, home, "/m");
         expect(setup.reasons).toHaveLength(1);
       }
+      // R31: a root the outer made under /tmp, and nothing else.
+      for (const bad of [
+        "",
+        "astra-evening-soak-x",
+        base,
+        `/var/tmp/${root.slice("/tmp/".length)}`,
+        `${root}-missing`,
+        join(root, "inside"),
+      ]) {
+        const setup = await innerSetup({ ...good, EVENING_SOAK_ROOT: bad }, home, "/m");
+        expect(setup.reasons).toEqual([expect.stringMatching(/^EVENING_SOAK_ROOT/)]);
+      }
     },
-    testLimit(10_000), // pure checks
+    testLimit(10_000), // pure checks and a few lstats
+  );
+
+  it(
+    "makes the run's own home, caches, temp and runtime folders inside the root (R32)",
+    async () => {
+      const env = await rootHome(root);
+      expect(Object.keys(env).sort()).toEqual(
+        [
+          "CUDA_CACHE_PATH",
+          "HOME",
+          "TMPDIR",
+          "XDG_CACHE_HOME",
+          "XDG_CONFIG_HOME",
+          "XDG_DATA_HOME",
+          "XDG_RUNTIME_DIR",
+          "XDG_STATE_HOME",
+        ].sort(),
+      );
+      for (const dir of Object.values(env)) {
+        expect(dir.startsWith(`${root}/`)).toBe(true);
+        expect(statSync(dir).isDirectory()).toBe(true);
+      }
+      expect(statSync(env["XDG_RUNTIME_DIR"] ?? "").mode & 0o777).toBe(0o700);
+    },
+    testLimit(10_000), // a few mkdirs
   );
 
   it(
@@ -306,7 +480,7 @@ describe("the soak's environment checks", () => {
     async () => {
       const runtime = join(base, "runtime");
       await mkdir(runtime);
-      const found = await hiddenDirs({ XDG_RUNTIME_DIR: runtime }, join(base, "nohome"));
+      const found = await hiddenDirs({ XDG_RUNTIME_DIR: runtime }, join(base, "nohome"), null);
       expect(found).toEqual([runtime]);
     },
     testLimit(10_000), // one mkdir and listing
@@ -326,6 +500,7 @@ describe("the soak's environment checks", () => {
         },
         "/m",
         ["/h"],
+        "/tmp/astra-evening-soak-x",
       );
       for (const name of [
         "DBUS_SESSION_BUS_ADDRESS",
@@ -340,6 +515,7 @@ describe("the soak's environment checks", () => {
       expect(env["EVENING_SOAK_INNER"]).toBe("1");
       expect(env["EVENING_SOAK_MODELS"]).toBe("/m");
       expect(env["EVENING_SOAK_HIDDEN"]).toBe('["/h"]');
+      expect(env["EVENING_SOAK_ROOT"]).toBe("/tmp/astra-evening-soak-x");
       expect(env["UV_THREADPOOL_SIZE"]).toBe("2");
     },
     testLimit(5_000), // pure

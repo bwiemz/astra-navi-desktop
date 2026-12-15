@@ -31,7 +31,7 @@ import { startEveningRig, type EveningRig, type EveningRigOptions } from "../rig
 import { EVENING, EVENING_BLOCKED_RETRY, type Script } from "../scenario.ts";
 import type { SoakArgs } from "./args.ts";
 import { codeFixBreach, readCodeFix } from "./codeFix.ts";
-import type { Fault } from "./faults.ts";
+import { readOnlyPath, type Fault, type OutsideFault } from "./faults.ts";
 import { chatAfterKill, killAndWait } from "./kill.ts";
 import { ownLlamaPids } from "./ownPids.ts";
 import { whyPause } from "./preflight.ts";
@@ -78,10 +78,10 @@ export interface SoakDeps extends WaitDeps {
   codeFixList?: (daemon: AstraDaemon) => Promise<unknown>;
   /**
    * Given the run's "stop now" once, at its start: the script's signal handler calls it on a
-   * second Ctrl-C (R27), and its exception handler before it exits (I6), naming the fault, which
-   * the report then gives as the run's error.
+   * second Ctrl-C (R27), and its fault handlers (I6) naming the fault, which the report then
+   * gives as the run's error, or as `read-only` for a write the sandbox refused (R32).
    */
-  exposeStop?(stopNow: (fault?: string) => Promise<void>): void;
+  exposeStop?(stopNow: (fault?: OutsideFault) => Promise<void>): void;
   /** What the process's unhandled-rejection handler has caught so far (the script's, I6). */
   unhandledRejections?(): readonly Fault[];
 }
@@ -122,6 +122,12 @@ export async function headCommit(cwd: string = OWN_DIR): Promise<string> {
   } catch {
     return "unknown";
   }
+}
+
+/** R32's end: a write the sandbox refused, named by its path, for the report and the terminal. */
+function refusedWrite(path: string, error: unknown): string {
+  const said = error instanceof Error ? error.message : String(error);
+  return `A write to ${path} was refused: the sandbox keeps everything but the run's root and --out read-only, so something wrote outside them. The run ends here and is not tried again with a weaker sandbox. (${said})`;
 }
 
 /** The brain's model file: the managed server's own, or the `brain` choice's; null when unknown. */
@@ -217,7 +223,7 @@ export async function runSoak(
   /** Set by `stopNow`: whatever fails after it is that stop, not a fault of hers. */
   let stoppedNow = false;
   /** A fault outside the run that stopped it (the script's uncaught exception, I6). */
-  let outsideFault = null as string | null;
+  let outsideFault = null as OutsideFault | null;
   let nextSampleAt = startedAtMs;
   let logClock = startedAtMs;
 
@@ -511,7 +517,10 @@ export async function runSoak(
 
   let stoppedBy: SoakReport["stoppedBy"];
   let failure: unknown = null;
-  /** The step-timeout's message: the report's error, but the run returns its report (R26). */
+  /**
+   * Why a run that returns its report ended early: a step-timeout's message (R26), or a write
+   * the sandbox refused (R32). The report's error; the run still returns the report.
+   */
   let cutShort = null as string | null;
   try {
     for (let index = 0; ; index += 1) {
@@ -558,6 +567,11 @@ export async function runSoak(
       sequence.push(`cut: ${error.message}`);
       await log("cut", { by: error.by, message: error.message }).catch(() => undefined);
       if (error.by === "step-timeout") cutShort = error.message;
+    } else if (readOnlyPath(error) !== null) {
+      // R32: never retried, and never run again under a weaker sandbox.
+      stoppedBy = "read-only";
+      cutShort = refusedWrite(readOnlyPath(error) ?? "", error);
+      await log("read-only", { message: cutShort }).catch(() => undefined);
     } else {
       stoppedBy = "error";
       failure = error;
@@ -571,9 +585,14 @@ export async function runSoak(
     }
     leftovers = await killLeftovers();
   }
-  if (outsideFault !== null) {
-    stoppedBy = "error";
-    failure ??= new Error(outsideFault);
+  if (outsideFault !== null && failure === null) {
+    if (outsideFault.readOnlyPath === null) {
+      stoppedBy = "error";
+      failure = new Error(outsideFault.message);
+    } else {
+      stoppedBy = "read-only";
+      cutShort = refusedWrite(outsideFault.readOnlyPath, outsideFault.message);
+    }
   }
 
   const report = reportNow(

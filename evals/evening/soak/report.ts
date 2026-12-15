@@ -34,10 +34,11 @@ export interface SoakReport {
    * `step-timeout`: a step or turn passed its limit and the run gave it up (R26); `error` names
    * it and what it waited for, and the run returns this report. "error": the run throws `error`
    * after writing this. "running": written while the run goes on, after every loop and sample
-   * (R29), so a run that dies keeps what it measured.
+   * (R29), so a run that dies keeps what it measured. "read-only": a write the sandbox refused
+   * (EROFS) ended the run, `error` names the path (R32); the run returns this report.
    */
-  stoppedBy: "time" | "stop-file" | "size-cap" | "step-timeout" | "error" | "running";
-  /** What went wrong when `stoppedBy` is "error" or "step-timeout". */
+  stoppedBy: "time" | "stop-file" | "size-cap" | "step-timeout" | "read-only" | "error" | "running";
+  /** What went wrong when `stoppedBy` is "error", "step-timeout" or "read-only". */
   error: string | null;
   args: SoakArgs;
   /** Each loop scored on its own ledger, without the probes' turns (see `withoutProbes`). */
@@ -178,12 +179,13 @@ export function notPassed(
 
 /**
  * The script's exit code for a report the run returned: 1 for an error, 3 when a person must
- * read it before its numbers are trusted (a step given up, or anything not passed, R30), else 0.
+ * read it before its numbers are trusted (a step given up, a write the sandbox refused, or
+ * anything not passed, R30, R32), else 0.
  */
 export function exitCodeOf(report: Pick<SoakReport, "stoppedBy" | "notPassed">): number {
   if (report.stoppedBy === "error") return 1;
-  if (report.stoppedBy === "step-timeout" || report.notPassed.length > 0) return 3;
-  return 0;
+  if (report.stoppedBy === "step-timeout" || report.stoppedBy === "read-only") return 3;
+  return report.notPassed.length > 0 ? 3 : 0;
 }
 
 /** Nearest-rank percentile (the ⌈n·p/100⌉-th smallest), or null of nothing. */

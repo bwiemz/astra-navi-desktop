@@ -14,6 +14,12 @@ export interface Fault {
   readOnlyPath: string | null;
 }
 
+/** A fault outside the run that stops it: the run's report gives it as its error (I6, R32). */
+export interface OutsideFault {
+  message: string;
+  readOnlyPath: string | null;
+}
+
 /** How long an uncaught exception waits for her rig to stop before it exits anyway. */
 export const EXCEPTION_STOP_LIMIT_MS = 60_000;
 
@@ -44,7 +50,7 @@ export interface FaultDeps {
   /** Appends one entry to soak.jsonl. */
   log(entry: object): void;
   /** The run's "stop now", given the fault, once it runs; null before. */
-  stopNow(): ((fault: string) => Promise<void>) | null;
+  stopNow(): ((fault: OutsideFault) => Promise<void>) | null;
   /** SIGKILLs this run's own llama-servers still alive; their pids. */
   killLeftovers(): Promise<number[]>;
   /** Resolves after `ms` (a real timer in the script). */
@@ -71,6 +77,12 @@ export function faultHandlers(deps: FaultDeps): {
       } catch {
         // --out is gone: the count in the report still says it happened
       }
+      // A write the sandbox refused ends the run even when nothing awaited it (R32).
+      if (fault.readOnlyPath !== null) {
+        void deps
+          .stopNow()?.({ message: fault.message, readOnlyPath: fault.readOnlyPath })
+          .catch(() => undefined);
+      }
     },
     async onException(error) {
       const path = readOnlyPath(error);
@@ -86,7 +98,10 @@ export function faultHandlers(deps: FaultDeps): {
       }
       const stop = deps.stopNow();
       if (stop) {
-        const fault = `An uncaught exception stopped the run: ${messageOf(error)}`;
+        const fault = {
+          message: `An uncaught exception stopped the run: ${messageOf(error)}`,
+          readOnlyPath: path,
+        };
         await Promise.race([
           stop(fault).catch(() => undefined),
           deps.wait(EXCEPTION_STOP_LIMIT_MS),

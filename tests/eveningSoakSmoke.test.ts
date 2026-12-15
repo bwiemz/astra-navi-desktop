@@ -26,9 +26,10 @@ import {
 } from "../evals/evening/scenario.ts";
 import type { SoakArgs } from "../evals/evening/soak/args.ts";
 import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/soak/loop.ts";
+import type { OutsideFault } from "../evals/evening/soak/faults.ts";
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
 import { CHAT_TURNS, RECALL_SET } from "../evals/evening/soak/probes.ts";
-import type { SoakReport } from "../evals/evening/soak/report.ts";
+import { exitCodeOf, type SoakReport } from "../evals/evening/soak/report.ts";
 import { POLL_MS, STEP_LIMIT_MS, TURN_LIMIT_MS, WATCH_MS } from "../evals/evening/soak/waits.ts";
 import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
@@ -1019,13 +1020,13 @@ describe("the evening soak's loop (CI smoke)", () => {
   );
 
   it(
-    "ends on a stop from outside: a second Ctrl-C as a stop, an uncaught exception as its error (R27, I6)",
+    "ends on a stop from outside: a second Ctrl-C as a stop, an uncaught exception as its error, a refused write as read-only (R27, I6, R32)",
     async () => {
       const runStoppedFromOutside = async (
-        fault: string | undefined,
+        fault: OutsideFault | undefined,
       ): Promise<{ out: string; run: Promise<SoakReport> }> => {
         const args = await setUp();
-        let stopNow = null as ((fault?: string) => Promise<void>) | null;
+        let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
         let asked = false;
         const run = runSoak(
           args,
@@ -1055,15 +1056,59 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(ledgerHasStep(signalled.out, 0, STEP_WATCH.id)).toBe(false);
 
       const fault = "An uncaught exception stopped the run: TypeError: boom";
-      const crashed = await runStoppedFromOutside(fault);
+      const crashed = await runStoppedFromOutside({ message: fault, readOnlyPath: null });
       await expect(crashed.run).rejects.toThrow(fault);
       const onDisk = JSON.parse(
         readFileSync(join(crashed.out, "report.json"), "utf8"),
       ) as SoakReport;
       expect(onDisk.stoppedBy).toBe("error");
       expect(onDisk.error).toBe(fault);
+
+      // An unhandled rejection that was a refused write: the run returns its report, exit 3.
+      const refused = await runStoppedFromOutside({
+        message: "Error: EROFS: read-only file system, mkdir '/h/.nv'",
+        readOnlyPath: "/h/.nv",
+      });
+      const readOnly = await refused.run;
+      expect(readOnly.stoppedBy).toBe("read-only");
+      expect(readOnly.error).toMatch(/^A write to \/h\/\.nv was refused/);
     },
-    // About 1 s alone: two daemon starts, each stopped in its first loop.
+    // About 1.5 s alone: three daemon starts, each stopped in its first loop.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends as read-only, naming the path, when a write the sandbox refused fails a step (R32)",
+    async () => {
+      const args = await setUp();
+      const refused = Object.assign(
+        new Error("EROFS: read-only file system, open '/h/.cache/nv/index'"),
+        { code: "EROFS", path: "/h/.cache/nv/index" },
+      );
+      let asked = 0;
+      const report = await runSoak(
+        args,
+        deps({
+          // Her code-fix list is read at every sample: the first reading meets the refused write.
+          codeFixList: () => {
+            asked += 1;
+            return Promise.reject(new Error("repair.codeFix.list failed", { cause: refused }));
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(asked).toBe(1);
+      expect(report.stoppedBy).toBe("read-only");
+      expect(report.error).toMatch(/^A write to \/h\/\.cache\/nv\/index was refused/);
+      expect(report.error).toMatch(/not tried again with a weaker sandbox/);
+      expect(exitCodeOf(report)).toBe(3);
+      expect(soakLogTypes(args.out)).toContain("read-only");
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("read-only");
+    },
+    // Under 1 s alone: one daemon start, ended at its first sample.
     testLimit(30_000),
   );
 });
