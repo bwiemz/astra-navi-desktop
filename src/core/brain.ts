@@ -567,7 +567,10 @@ export interface SendOptions {
    * his words and has no tools. This only ever takes trust away.
    */
   overReadOut?: boolean;
-  /** His words as the recognizer wrote them, when the words he taught changed them. */
+  /**
+   * The message as it would read without the words he taught, when they changed it. Checks that
+   * act without the model read this; she never does.
+   */
   heardRaw?: string;
   /**
    * Sent from a surface that draws the detail card (the desktop window, typed or spoken at the

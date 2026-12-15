@@ -811,7 +811,10 @@ export interface VoiceControllerDeps {
       vocalToneConfidence?: number;
       /** His speech started while she read text aloud: the words may be that text heard back. */
       overReadOut?: true;
-      /** His words as the recognizer wrote them, when the words he taught changed them. */
+      /**
+       * The message as it would read without the words he taught, when they changed it. Checks that
+       * act without the model read this; she never does.
+       */
       heardRaw?: string;
       /** Spoken at the PC, whose window draws the detail card (8B-3b). */
       showsCards?: true;
@@ -952,7 +955,10 @@ export interface VoiceControllerDeps {
     vocalToneConfidence?: number;
     /** His speech started while she read text aloud: the words may be that text heard back. */
     overReadOut?: true;
-    /** His words as the recognizer wrote them, when the words he taught changed them. */
+    /**
+     * The message as it would read without the words he taught, when they changed it. Checks that
+     * act without the model read this; she never does.
+     */
     heardRaw?: string;
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
@@ -2521,31 +2527,34 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     lastBargeInSnapshot = null;
 
     // The words he taught, in place of what the recognizer wrote: for the brain and the log only.
-    // `said` stays raw, so no gate above or below reads the corrected text. Over a read-out the
-    // words may be hers, so they are never corrected.
-    const fixed = overReadOut ? null : correctTranscript(said, vocabularyNow(), languageNow());
+    // `said` stays raw, so no gate above or below reads the corrected text. Words that may be her
+    // own read-out, and a command routed to the daemon, are never corrected.
+    const fixed =
+      overReadOut || routeFastToAttachedDaemon
+        ? null
+        : correctTranscript(said, vocabularyNow(), languageNow());
     const heardFixed = fixed?.changed === true ? fixed : null;
-    let promptText = heardFixed?.text ?? said;
-    if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
-      // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
-      const heard = barge.heardText.replace(/\s+/g, " ");
-      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${promptText}`;
-    }
-    // What the pointer was on goes with the words only when the words point at something
-    // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
-    // provider off this computer it would leave with the words: "what is the weather" must
-    // not carry the title of whatever happened to be under the pointer.
-    if (
-      deictic &&
-      spatial &&
-      !spatial.stale &&
-      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
-    ) {
-      const formatted = resolveSpatialBinder().formatForPrompt(spatial);
-      if (formatted) {
-        promptText = `${promptText}\n${formatted}`;
+    const pointerContext =
+      deictic && spatial && !spatial.stale && now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
+        ? resolveSpatialBinder().formatForPrompt(spatial)
+        : "";
+    // The whole message around his words: one place, so the corrected message and the one
+    // without the words he taught (`heardRaw`) cannot drift apart.
+    const messageFor = (words: string): string => {
+      let message = words;
+      if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
+        // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
+        const heard = barge.heardText.replace(/\s+/g, " ");
+        message = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${message}`;
       }
-    }
+      // What the pointer was on goes with the words only when the words point at something
+      // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
+      // provider off this computer it would leave with the words: "what is the weather" must
+      // not carry the title of whatever happened to be under the pointer.
+      return pointerContext ? `${message}\n${pointerContext}` : message;
+    };
+    const promptText = messageFor(heardFixed?.text ?? said);
+    const heardRawMessage = heardFixed === null ? null : messageFor(said);
 
     // Whether she may answer his words here herself (opt-in `voice.talkerReasoner`). Then the
     // window is told of them only once she knows: as answered here when she answers them, so it
@@ -2589,7 +2598,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
       ...(overReadOut ? { overReadOut: true as const } : {}),
-      ...(heardFixed === null ? {} : { heardRaw: said }),
+      ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
       // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
       showsCards: true as const,
     };
@@ -2768,7 +2777,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 vocalTone: spokenOpts.vocalTone,
                 vocalToneConfidence: spokenOpts.vocalToneConfidence,
                 ...(overReadOut ? { overReadOut: true as const } : {}),
-                ...(heardFixed === null ? {} : { heardRaw: said }),
+                ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
               });
             }
             if (!localBrain) {

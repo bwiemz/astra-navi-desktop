@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import type { VocabularyEntry } from "../src/core/vocabulary.ts";
+import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
@@ -37,6 +38,7 @@ interface Sent {
 interface ListenerInternal {
   warm: () => Promise<void>;
   options: {
+    onSpeechStart?: () => void;
     onUtterance: (
       text: string,
       sttMs?: number,
@@ -55,7 +57,14 @@ function entry(
 
 const nsl = entry({ term: "NSL", heardAs: ["en es el"], sayAs: "N S L" });
 
-async function voiceWith(vocabulary: VocabularyEntry[]) {
+interface Rig {
+  /** Her desktop is attached to a daemon: words go out through `onSpokenSend`, not a brain. */
+  attached?: boolean;
+  /** Pointer context for words that point at something ("this"). */
+  pointer?: string;
+}
+
+async function voiceWith(vocabulary: VocabularyEntry[], rig: Rig = {}) {
   const dir = await mkdtemp(join(tmpdir(), "astra-vocabulary-voice-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
   const config = new ConfigStore(join(dir, "config.json"));
@@ -81,7 +90,25 @@ async function voiceWith(vocabulary: VocabularyEntry[]) {
   const controller = createVoiceController({
     config,
     mainWindow: () => null,
-    brain: () => brain,
+    ...(rig.attached === true
+      ? {
+          brain: () => null,
+          isAttachedToDaemon: () => true,
+          fastVoiceTimers: () => null,
+          fastFollowUps: () => null,
+          onSpokenSend: (text: string, options: Sent["options"]) => {
+            sends.push({ text, options });
+          },
+        }
+      : { brain: () => brain }),
+    ...(rig.pointer === undefined
+      ? {}
+      : {
+          spatialBinder: {
+            capture: async () => ({ capturedAtMs: T0, stale: false }),
+            formatForPrompt: () => rig.pointer,
+          } as unknown as SpatialContextBinder,
+        }),
     sendToWindow: (_channel, event) => events.push(event as VoiceEvent),
     interruptBrain: () => undefined,
     rebuildTrayMenu: () => undefined,
@@ -120,6 +147,8 @@ async function voiceWith(vocabulary: VocabularyEntry[]) {
     opened,
     clock,
     /** His words, begun at `startAt` and ended `lastsMs` later (offsets from T0). */
+    /** The listener hears his speech begin, as it does before each utterance. */
+    speechStarts: () => listener.options.onSpeechStart?.(),
     say: (text: string, startAt = 0, lastsMs = 600) => {
       clock.now = T0 + startAt + lastsMs;
       listener.options.onUtterance(text, 120, null, undefined, {
@@ -262,5 +291,61 @@ describe("her own voice is never corrected, and echo checks ask about both forms
     v.say(RAW, 1_000);
     await vi.waitFor(() => expect(v.sends).toHaveLength(1));
     expect(v.sends[0]).toMatchObject({ text: FIXED, options: { heardRaw: RAW } });
+  });
+});
+
+/** What the brain or daemon is sent for `words` with the given entries, as a fresh voice. */
+async function sentFor(
+  words: string,
+  vocabulary: VocabularyEntry[],
+  rig: Rig = {},
+): Promise<{ voice: Voice; sent: Sent }> {
+  const voice = await voiceWith(vocabulary, rig);
+  voice.speechStarts();
+  voice.say(words);
+  await vi.waitFor(() => expect(voice.sends).toHaveLength(1));
+  return { voice, sent: voice.sends[0] as Sent };
+}
+
+describe("heardRaw is the whole message as it would read without the words he taught", () => {
+  for (const attached of [false, true]) {
+    const where = attached ? "attached" : "embedded";
+
+    it(`${where}: equals what is sent for the same words with no entries`, async () => {
+      const { sent: plain } = await sentFor(RAW, [], { attached });
+      const { sent } = await sentFor(RAW, [nsl], { attached });
+      expect(sent.text).toBe(FIXED);
+      expect(sent.options.heardRaw).toBe(plain.text);
+      expect(plain.text).toBe(RAW);
+    });
+
+    it(`${where}: carries the pointer context the corrected message gets`, async () => {
+      const words = "fix this en es el";
+      const rig = { attached, pointer: "[pointer: terminal window]" };
+      const { sent: plain } = await sentFor(words, [], rig);
+      const { sent } = await sentFor(words, [nsl], rig);
+      expect(plain.text).toBe("fix this en es el\n[pointer: terminal window]");
+      expect(sent.text).toBe("fix this NSL\n[pointer: terminal window]");
+      expect(sent.options.heardRaw).toBe(plain.text);
+    });
+  }
+});
+
+describe("a command routed to the daemon is never corrected", () => {
+  it("sends the routed command raw, with no heardRaw and a raw heard line", async () => {
+    const v = await voiceWith([nsl], { attached: true });
+    v.say("open en es el");
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe("open en es el");
+    expect(v.sends[0]?.options).not.toHaveProperty("heardRaw");
+    const line = heardEvents(v).find((e) => e.text.includes("en es el"));
+    expect(line).toEqual({ type: "heard", text: "open en es el" });
+  });
+
+  it("still corrects words that are not a command, attached", async () => {
+    const v = await voiceWith([nsl], { attached: true });
+    v.say(RAW);
+    await vi.waitFor(() => expect(v.sends).toHaveLength(1));
+    expect(v.sends[0]?.text).toBe(FIXED);
   });
 });
