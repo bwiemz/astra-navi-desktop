@@ -409,6 +409,7 @@ export function scaleHiDpiWindowCrop(
 
 export const DEFAULT_COWORK_INTERVAL_MS = 1500;
 export const MIN_COWORK_INTERVAL_MS = 250;
+export const MAX_COWORK_RING_FRAMES = 60;
 const MAX_TELEMETRY_LATENCY_SAMPLES = 1000;
 const DEFAULT_OWN_APPS: readonly string[] = [
   "astra navi",
@@ -694,7 +695,7 @@ export class CoWorkingSessionController {
 
   private timer: NodeJS.Timeout | null = null;
   private inFlight = false;
-  private activeAbort: AbortController | null = null;
+  private readonly activeAborts = new Set<AbortController>();
 
   // Live telemetry counters
   private surfaceCaptureSuspendedForGame = false;
@@ -828,6 +829,23 @@ export class CoWorkingSessionController {
     this.videoBuffer?.clear();
   }
 
+  private abortAllInFlight(): void {
+    for (const ctrl of this.activeAborts) {
+      ctrl.abort();
+    }
+    this.activeAborts.clear();
+  }
+
+  private isGenerationLive(gen: number, signal: AbortSignal): boolean {
+    return (
+      this.active &&
+      this.videoBuffer !== null &&
+      this.sessionId !== null &&
+      gen === this.sessionGeneration &&
+      !signal.aborted
+    );
+  }
+
   /**
    * Starts an explicit foreground co-working session with tiled visual change detection,
    * permitted scope, Astra overlay exclusion rects, and non-overlapping sampling cadence.
@@ -862,8 +880,14 @@ export class CoWorkingSessionController {
     this.readCroppedOcrFn = options.readCroppedOcr ?? null;
     this.sessionOnObservationCb = options.onObservation ?? null;
 
+    const requestedMaxFrames =
+      options.maxFrames !== undefined && Number.isFinite(options.maxFrames)
+        ? Math.trunc(options.maxFrames)
+        : 6;
+    const boundedMaxFrames = Math.min(MAX_COWORK_RING_FRAMES, Math.max(2, requestedMaxFrames));
+
     this.videoBuffer = new VideoBufferWatch({
-      maxFrames: Math.max(2, Math.trunc(options.maxFrames ?? 6)),
+      maxFrames: boundedMaxFrames,
       mode: "tiled",
       clearOnPrivate: true,
       tiled: {
@@ -909,10 +933,7 @@ export class CoWorkingSessionController {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.activeAbort) {
-      this.activeAbort.abort();
-      this.activeAbort = null;
-    }
+    this.abortAllInFlight();
     this.inFlight = false;
     this.clearRamBuffers();
     this.sampleFrameFn = null;
@@ -952,10 +973,7 @@ export class CoWorkingSessionController {
   notifySafetyStateChanged(): void {
     if (this.isHandsOff() || this.isLocked() || this.isProtectedGame()) {
       this.clearRamBuffers();
-      if (this.activeAbort) {
-        this.activeAbort.abort();
-        this.activeAbort = null;
-      }
+      this.abortAllInFlight();
       if (this.isProtectedGame()) {
         this.surfaceCaptureSuspendedForGame = true;
       }
@@ -1038,10 +1056,22 @@ export class CoWorkingSessionController {
     this.inFlight = true;
     const gen = this.sessionGeneration;
     const abort = new AbortController();
-    this.activeAbort = abort;
+    this.activeAborts.add(abort);
     try {
       // GATE 1a (Pre-Capture): enforce Hands-Off, lock, Game Mode, and active window privacy BEFORE sampling.
       const preGate = await this.checkGate(null);
+      if (!this.isGenerationLive(gen, abort.signal)) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+        return {
+          captured: false,
+          changed: false,
+          suppressed: true,
+          suppressionReason: "session_superseded",
+          discardedMidFlight: true,
+          emitted: false,
+        };
+      }
       if (!preGate.allowed) {
         return {
           captured: false,
@@ -1059,7 +1089,7 @@ export class CoWorkingSessionController {
       if (!frame) {
         return { captured: false, changed: false, suppressed: false, emitted: false };
       }
-      if (!this.active || gen !== this.sessionGeneration || abort.signal.aborted) {
+      if (!this.isGenerationLive(gen, abort.signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
         return {
@@ -1075,9 +1105,7 @@ export class CoWorkingSessionController {
     } catch {
       return { captured: false, changed: false, suppressed: false, emitted: false };
     } finally {
-      if (this.activeAbort === abort) {
-        this.activeAbort = null;
-      }
+      this.activeAborts.delete(abort);
       this.inFlight = false;
     }
   }
@@ -1098,13 +1126,11 @@ export class CoWorkingSessionController {
     }
     const gen = this.sessionGeneration;
     const abort = new AbortController();
-    this.activeAbort = abort;
+    this.activeAborts.add(abort);
     try {
       return await this.evaluateFrameInternal(frame, gen, abort.signal);
     } finally {
-      if (this.activeAbort === abort) {
-        this.activeAbort = null;
-      }
+      this.activeAborts.delete(abort);
     }
   }
 
@@ -1131,8 +1157,11 @@ export class CoWorkingSessionController {
       return { accepted: false, suppressionReason: "vault_locked" };
     }
     const policy = this.resolveExclusionPolicy();
+    const skipList = this.skipAppsCb?.() ?? [];
     const isExcluded =
-      (event.app && isPrivateAppName(event.app)) ||
+      (event.app &&
+        (isPrivateAppName(event.app) ||
+          skipList.some((skip) => appMatchesName(event.app ?? "", skip)))) ||
       (event.title && (isPrivateWindowTitle(event.title) || isBankingWindowTitle(event.title))) ||
       policy.isExcluded({
         ...(event.app ? { app: event.app } : {}),
@@ -1256,6 +1285,18 @@ export class CoWorkingSessionController {
 
     // GATE 1b (At-Capture Frame Metadata): reject private windows, Hands-Off, lock, and protected games.
     const atCaptureGate = await this.checkGate(frameMeta, false);
+    if (!this.isGenerationLive(gen, signal)) {
+      this.clearRamBuffers();
+      this.lateResultsDiscarded += 1;
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "session_superseded",
+        discardedMidFlight: true,
+        emitted: false,
+      };
+    }
     if (!atCaptureGate.allowed) {
       return {
         captured: true,
@@ -1289,8 +1330,19 @@ export class CoWorkingSessionController {
       };
     }
 
+    const buffer = this.videoBuffer;
+    if (!buffer) {
+      return {
+        captured: true,
+        changed: false,
+        suppressed: true,
+        suppressionReason: "session_superseded",
+        discardedMidFlight: true,
+        emitted: false,
+      };
+    }
     this.framesEvaluated += 1;
-    const pushed = this.videoBuffer.pushFrame(frame);
+    const pushed = buffer.pushFrame(frame);
     if (pushed.droppedPrivate) {
       this.capturesSuppressedByPrivacy += 1;
       return {
@@ -1348,7 +1400,7 @@ export class CoWorkingSessionController {
         });
 
         // GATE 2 (On Async Result Return): re-verify session, privacy, Hands-Off, lock, and Game Mode!
-        if (!this.active || gen !== this.sessionGeneration || signal.aborted) {
+        if (!this.isGenerationLive(gen, signal)) {
           this.clearRamBuffers();
           this.lateResultsDiscarded += 1;
           return {
@@ -1362,6 +1414,19 @@ export class CoWorkingSessionController {
           };
         }
         const postA11yGate = await this.checkGate(frameMeta, true);
+        if (!this.isGenerationLive(gen, signal)) {
+          this.clearRamBuffers();
+          this.lateResultsDiscarded += 1;
+          return {
+            captured: true,
+            changed: true,
+            suppressed: true,
+            suppressionReason: "session_superseded",
+            discardedMidFlight: true,
+            emitted: false,
+            ...(tiled ? { tiled } : {}),
+          };
+        }
         if (!postA11yGate.allowed) {
           return {
             captured: true,
@@ -1420,7 +1485,7 @@ export class CoWorkingSessionController {
       });
 
       // GATE 2 (On Async OCR Return): re-verify session, privacy, Hands-Off, lock, and Game Mode!
-      if (!this.active || gen !== this.sessionGeneration || signal.aborted) {
+      if (!this.isGenerationLive(gen, signal)) {
         this.clearRamBuffers();
         this.lateResultsDiscarded += 1;
         return {
@@ -1434,6 +1499,19 @@ export class CoWorkingSessionController {
         };
       }
       const postOcrGate = await this.checkGate(frameMeta, true);
+      if (!this.isGenerationLive(gen, signal)) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: "session_superseded",
+          discardedMidFlight: true,
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
       if (!postOcrGate.allowed) {
         return {
           captured: true,
@@ -1452,6 +1530,19 @@ export class CoWorkingSessionController {
     } else if (followUpKind === "tiled_signal") {
       // Final pre-emission check even when no async follow-up was invoked.
       const finalGate = await this.checkGate(frameMeta, true);
+      if (!this.isGenerationLive(gen, signal)) {
+        this.clearRamBuffers();
+        this.lateResultsDiscarded += 1;
+        return {
+          captured: true,
+          changed: true,
+          suppressed: true,
+          suppressionReason: "session_superseded",
+          discardedMidFlight: true,
+          emitted: false,
+          ...(tiled ? { tiled } : {}),
+        };
+      }
       if (!finalGate.allowed) {
         return {
           captured: true,
@@ -1465,6 +1556,21 @@ export class CoWorkingSessionController {
       }
     }
 
+    const activeSessionId = this.sessionId;
+    if (!this.isGenerationLive(gen, signal) || !activeSessionId) {
+      this.clearRamBuffers();
+      this.lateResultsDiscarded += 1;
+      return {
+        captured: true,
+        changed: true,
+        suppressed: true,
+        suppressionReason: "session_superseded",
+        discardedMidFlight: true,
+        emitted: false,
+        ...(tiled ? { tiled } : {}),
+      };
+    }
+
     const latch = this.onVisualCaptureCb
       ? this.onVisualCaptureCb({ source: "video_frame", app: frame.app, title: frame.title })
       : { tainted: true };
@@ -1472,7 +1578,7 @@ export class CoWorkingSessionController {
     this.recordReactionLatency(latencyMs);
 
     const observation: CoWorkingObservation = {
-      sessionId: this.sessionId,
+      sessionId: activeSessionId,
       atMs: frame.atMs,
       followUpKind,
       app: frame.app,
@@ -1696,35 +1802,41 @@ export class Sight {
     let workBuf = imageBuf;
     let outW = width;
     let outH = height;
-    if (options?.crop) {
-      const rect = resolveVisualRectToPixels(options.crop, width, height);
-      if (!rect || rect.width < 4 || rect.height < 4) {
-        return { text: "", boxes: [], engine: "tesseract", ms: 0 };
+    try {
+      if (options?.crop) {
+        const rect = resolveVisualRectToPixels(options.crop, width, height);
+        if (!rect || rect.width < 4 || rect.height < 4) {
+          return { text: "", boxes: [], engine: "tesseract", ms: 0 };
+        }
+        workBuf = await sharp(imageBuf, { limitInputPixels: 25_000_000 })
+          .extract({ left: rect.x, top: rect.y, width: rect.width, height: rect.height })
+          .png()
+          .toBuffer();
+        outW = rect.width;
+        outH = rect.height;
       }
-      workBuf = await sharp(imageBuf, { limitInputPixels: 25_000_000 })
-        .extract({ left: rect.x, top: rect.y, width: rect.width, height: rect.height })
-        .png()
-        .toBuffer();
-      outW = rect.width;
-      outH = rect.height;
+      this.noteVisualCapture({
+        source: "video_frame",
+        ...(options?.app ? { app: options.app } : {}),
+        ...(options?.title ? { title: options.title } : {}),
+      });
+      const ocr = await this.ocr.recognize(workBuf, {
+        signal: options?.signal,
+        imageSize: { width: outW, height: outH },
+        background: true,
+        cropTopStrip: false,
+      });
+      return {
+        text: sanitizeVisualText(tidyRecognisedText(ocr.text), MAX_TEXT_CHARS),
+        boxes: ocr.boxes,
+        engine: ocr.engine,
+        ms: ocr.ms,
+      };
+    } finally {
+      if (workBuf !== imageBuf) {
+        workBuf.fill(0);
+      }
     }
-    this.noteVisualCapture({
-      source: "video_frame",
-      ...(options?.app ? { app: options.app } : {}),
-      ...(options?.title ? { title: options.title } : {}),
-    });
-    const ocr = await this.ocr.recognize(workBuf, {
-      signal: options?.signal,
-      imageSize: { width: outW, height: outH },
-      background: true,
-      cropTopStrip: false,
-    });
-    return {
-      text: sanitizeVisualText(tidyRecognisedText(ocr.text), MAX_TEXT_CHARS),
-      boxes: ocr.boxes,
-      engine: ocr.engine,
-      ms: ocr.ms,
-    };
   }
 
   /**

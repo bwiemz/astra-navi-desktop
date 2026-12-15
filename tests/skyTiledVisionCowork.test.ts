@@ -16,6 +16,7 @@ import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import {
   CoWorkingSessionController,
   DEFAULT_COWORK_INTERVAL_MS,
+  MAX_COWORK_RING_FRAMES,
   MIN_COWORK_INTERVAL_MS,
   Sight,
   type CoWorkingObservation,
@@ -925,5 +926,296 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     expect(stopped.ok).toBe(true);
     expect(stopped.status.active).toBe(false);
     expect(stopped.status.bufferedFrames).toBe(0);
+  });
+
+  it("hardens mid-flight stopSession races, locked status & externalEvent/control secret redaction, RPC caps, empty/resized fail-closed frames, and watchSkip parity", async () => {
+    // 1. Mid-flight stopSession() while getActiveWindowMeta is awaiting (at-capture AND post-async)
+    //    must never throw null-buffer TypeError or emit sessionId: null, and concurrent in-flight
+    //    aborts must ALL be aborted without clobbering each other.
+    let releaseMetaGate!: () => void;
+    let holdMeta = false;
+    const emitted: CoWorkingObservation[] = [];
+    const seenSignals: AbortSignal[] = [];
+
+    const controller = new CoWorkingSessionController({
+      getActiveWindowMeta: async () => {
+        if (holdMeta) {
+          await new Promise<void>((resolve) => {
+            releaseMetaGate = resolve;
+          });
+        }
+        return { app: "UnrealEditor", title: "HorizonGame" };
+      },
+      onObservation: (obs) => emitted.push(obs),
+    });
+
+    // Case 1a: stopSession() while atCaptureGate awaits getActiveWindowMeta
+    controller.startSession({
+      maxFrames: 999, // must clamp to MAX_COWORK_RING_FRAMES (60)
+      scope: { apps: ["UnrealEditor"] },
+    });
+    holdMeta = true;
+    const pendingAtCapture = controller.evaluateFrame(makeSolidFrame(10, { atMs: 1000 }));
+    await new Promise((r) => setTimeout(r, 10));
+    controller.stopSession("stop-during-at-capture-meta");
+    releaseMetaGate();
+    const resAtCapture = await pendingAtCapture;
+    expect(resAtCapture.emitted).toBe(false);
+    expect(resAtCapture.discardedMidFlight).toBe(true);
+    expect(resAtCapture.suppressionReason).toBe("session_superseded");
+    expect(emitted).toHaveLength(0);
+
+    // Case 1b: stopSession() while postA11yGate awaits getActiveWindowMeta
+    holdMeta = false;
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      readAccessibility: async ({ signal }) => {
+        seenSignals.push(signal);
+        holdMeta = true;
+        return { text: "Server build failed" };
+      },
+    });
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+    const changed = makeSolidFrame(0, { atMs: 2500 });
+    drawRectOnLuma(changed.luma, W, H, 16, 15, 80, 16, 255);
+    const pendingPostA11y = controller.evaluateFrame(changed);
+    await new Promise((r) => setTimeout(r, 10));
+    controller.stopSession("stop-during-post-a11y-meta");
+    releaseMetaGate();
+    const resPostA11y = await pendingPostA11y;
+    expect(resPostA11y.emitted).toBe(false);
+    expect(resPostA11y.discardedMidFlight).toBe(true);
+    expect(resPostA11y.suppressionReason).toBe("session_superseded");
+    expect(emitted).toHaveLength(0);
+
+    // Case 1c: concurrent sampleOnce() + evaluateFrame() both get aborted on stopSession()
+    holdMeta = false;
+    seenSignals.length = 0;
+    let releaseSample!: () => void;
+    let releaseEval!: () => void;
+    controller.startSession({
+      scope: { apps: ["UnrealEditor"] },
+      sampleFrame: async (signal) => {
+        seenSignals.push(signal);
+        await new Promise<void>((resolve) => {
+          releaseSample = resolve;
+        });
+        return makeSolidFrame(0, { atMs: 3000 });
+      },
+      readAccessibility: async ({ signal }) => {
+        seenSignals.push(signal);
+        await new Promise<void>((resolve) => {
+          releaseEval = resolve;
+        });
+        return { text: "late" };
+      },
+    });
+    await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
+    const samplePending = controller.sampleOnce();
+    const evalPending = controller.evaluateFrame(changed);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(seenSignals.length).toBe(2);
+    controller.stopSession("abort-both");
+    expect(seenSignals[0]?.aborted).toBe(true);
+    expect(seenSignals[1]?.aborted).toBe(true);
+    releaseSample();
+    releaseEval();
+    await Promise.all([samplePending, evalPending]);
+
+    // Verify maxFrames cap (<= 60)
+    const capWatch = new VideoBufferWatch({ maxFrames: MAX_COWORK_RING_FRAMES, mode: "tiled" });
+    expect(MAX_COWORK_RING_FRAMES).toBe(60);
+    capWatch.clear();
+
+    // 2. Empty 0x0, mismatched-length, and resized frames fail closed (never bypass excludeRects)
+    const emptyAnalysis = analyzeTiledFrameChange(new Uint8Array(0), new Uint8Array(0), 0, 0);
+    expect(emptyAnalysis.changed).toBe(false);
+    expect(emptyAnalysis.maxTileChange).toBe(0);
+    expect(emptyAnalysis.globalChange).toBe(0);
+
+    const mismatchAnalysis = analyzeTiledFrameChange(
+      new Uint8Array(10).fill(0),
+      new Uint8Array(10).fill(255),
+      320,
+      180,
+    );
+    expect(mismatchAnalysis.changed).toBe(false);
+    expect(mismatchAnalysis.maxTileChange).toBe(0);
+
+    const tiledWatch = new VideoBufferWatch({
+      maxFrames: 4,
+      mode: "tiled",
+      tiled: { excludeRects: [{ x: 0, y: 0, width: 1, height: 1, units: "normalized" }] },
+    });
+    expect(
+      tiledWatch.pushFrame({
+        atMs: 1000,
+        width: 0,
+        height: 0,
+        luma: new Uint8Array(0),
+        app: "UnrealEditor",
+        title: "Empty",
+      }),
+    ).toEqual({ buffered: false, droppedPrivate: false, changed: false, changeScore: 0 });
+    tiledWatch.pushFrame(makeSolidFrame(0, { atMs: 1000, width: 320, height: 180 }));
+    // Dimension resize must reset baseline fail-closed instead of returning changed: true!
+    const resized = tiledWatch.pushFrame(makeSolidFrame(255, { atMs: 2000, width: 160, height: 90 }));
+    expect(resized.buffered).toBe(true);
+    expect(resized.changed).toBe(false);
+    expect(resized.changeScore).toBe(0);
+    expect(tiledWatch.size).toBe(1);
+    tiledWatch.clear();
+
+    // 3. pushExternalEvent honors watchSkip (`skipApps`) parity
+    const skipController = new CoWorkingSessionController({
+      skipApps: () => ["MyPrivateLedgerApp"],
+    });
+    skipController.startSession();
+    const skippedEv = skipController.pushExternalEvent({
+      kind: "app_event",
+      source: "desktop",
+      app: "MyPrivateLedgerApp",
+      summary: "Balance updated",
+    });
+    expect(skippedEv.accepted).toBe(false);
+    expect(skippedEv.suppressionReason).toBe("private_window");
+    skipController.stopSession("done");
+
+    // 4. RPC handler secret redaction on externalEvent + controls, locked status purge, & DoS caps
+    const dir = makeTempDir("astra-cowork-hardening-");
+    const config = new ConfigStore(join(dir, "config.json"));
+    const sight = new Sight(join(dir, "cache"), join(dir, "work"));
+    let locked = false;
+    const fakeSecret = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+    const rpcCtx = { emitEvent: () => undefined };
+
+    const handlers = createSightCoworkHandlers({
+      config,
+      getReach: () =>
+        ({
+          handsServices: {
+            sight,
+            hands: {
+              controls: async () => ({
+                window: "UnrealEditor",
+                controls: [
+                  {
+                    n: 1,
+                    kind: "textbox",
+                    name: `API Key ${fakeSecret}`,
+                    value: `Bearer ${fakeSecret}`,
+                  },
+                ],
+                more: 0,
+                text: [`Output token ${fakeSecret}`],
+              }),
+            },
+          },
+        }) as never,
+      getEngine: () => null,
+      getSharedAttention: () => null,
+      isLocked: () => locked,
+    });
+
+    await handlers["sight.cowork.start"]?.({ pid: 4242, scope: { apps: ["UnrealEditor"] } }, rpcCtx);
+
+    // Oversized lumaBase64 rejected BEFORE Buffer allocation
+    await expect(
+      handlers["sight.cowork.pushFrame"]?.(
+        {
+          width: 16,
+          height: 15,
+          app: "UnrealEditor",
+          title: "Log",
+          lumaBase64: "A".repeat(20_000),
+        },
+        rpcCtx,
+      ),
+    ).rejects.toThrow(/Oversized lumaBase64/i);
+
+    // >64 excludeRects rejected fail-closed
+    await expect(
+      handlers["sight.cowork.setExcludeRects"]?.(
+        {
+          excludeRects: Array.from({ length: 65 }, (_, i) => ({
+            x: i,
+            y: 0,
+            width: 1,
+            height: 1,
+            units: "pixels",
+          })),
+        },
+        rpcCtx,
+      ),
+    ).rejects.toThrow(/Too many exclusion rectangles/i);
+
+    // Secret in externalEvent summary/title/url/path must be scrubbed from observation & externalEvent
+    const extRes = (await handlers["sight.cowork.pushExternalEvent"]?.(
+      {
+        kind: "build_log",
+        source: "ubt",
+        app: "UnrealBuildTool",
+        title: `Build ${fakeSecret}`,
+        url: `https://ci.local/logs?token=${fakeSecret}`,
+        path: `/ws/build-${fakeSecret}.log`,
+        summary: `Upload failed with key ${fakeSecret}`,
+      },
+      rpcCtx,
+    )) as {
+      ok: boolean;
+      observation?: CoWorkingObservation;
+    };
+    expect(extRes.ok).toBe(true);
+    expect(JSON.stringify(extRes.observation)).not.toContain(fakeSecret);
+
+    // Secret in accessibility controls (name & value) must also be scrubbed
+    await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(new Uint8Array(W * H)).toString("base64"),
+      },
+      rpcCtx,
+    );
+    const notif = new Uint8Array(W * H);
+    drawRectOnLuma(notif, W, H, 16, 15, 80, 16, 255);
+    const ctrlRes = (await handlers["sight.cowork.pushFrame"]?.(
+      {
+        width: W,
+        height: H,
+        app: "UnrealEditor",
+        title: "HorizonGame",
+        lumaBase64: Buffer.from(notif).toString("base64"),
+      },
+      rpcCtx,
+    )) as { outcome: { observation?: CoWorkingObservation } };
+    expect(ctrlRes.outcome.observation?.controls?.length).toBe(1);
+    expect(JSON.stringify(ctrlRes.outcome.observation)).not.toContain(fakeSecret);
+
+    // While unlocked, recentObservations is populated; once locked or Hands-Off, status returns [] and purges cache!
+    const unlockedStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+    };
+    expect(unlockedStatus.recentObservations.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(unlockedStatus.recentObservations)).not.toContain(fakeSecret);
+
+    locked = true;
+    const lockedStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+      status: { bufferedFrames: number };
+    };
+    expect(lockedStatus.recentObservations).toEqual([]);
+    expect(lockedStatus.status.bufferedFrames).toBe(0);
+
+    // Unlocking afterward does not resurrect purged observations
+    locked = false;
+    const postUnlockStatus = (await handlers["sight.cowork.status"]?.({}, rpcCtx)) as {
+      recentObservations: CoWorkingObservation[];
+    };
+    expect(postUnlockStatus.recentObservations).toEqual([]);
+
+    await handlers["sight.cowork.stop"]?.({}, rpcCtx);
   });
 });

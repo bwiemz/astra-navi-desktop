@@ -403,15 +403,11 @@ export function analyzeTiledFrameChange(
   const h = Math.max(0, Math.trunc(height));
   const totalPixels = w * h;
   if (w <= 0 || h <= 0 || prevLuma.length !== totalPixels || nextLuma.length !== totalPixels) {
-    const fallback = frameDifference(prevLuma, nextLuma);
-    const threshold = Math.max(
-      0,
-      Math.min(1, options.tileChangeThreshold ?? DEFAULT_TILED_CHANGE_THRESHOLD),
-    );
+    // Fail closed on empty, invalid, or mismatched-dimension frames rather than firing false changes.
     return {
-      changed: fallback >= threshold,
-      maxTileChange: fallback,
-      globalChange: fallback,
+      changed: false,
+      maxTileChange: 0,
+      globalChange: 0,
       tileCols: 0,
       tileRows: 0,
       changedTiles: [],
@@ -732,12 +728,20 @@ export class VideoBufferWatch {
     let tiledAnalysis: TiledChangeAnalysis | undefined;
 
     if (this.mode === "tiled") {
+      const validFrame =
+        Number.isFinite(frame.width) &&
+        Number.isFinite(frame.height) &&
+        frame.width > 0 &&
+        frame.height > 0 &&
+        frame.luma.length === Math.trunc(frame.width) * Math.trunc(frame.height);
+      if (!validFrame) {
+        return { buffered: false, droppedPrivate: false, changed: false, changeScore: 0 };
+      }
       if (
         prev &&
         prev.width === frame.width &&
         prev.height === frame.height &&
-        prev.luma.length === frame.width * frame.height &&
-        frame.luma.length === frame.width * frame.height
+        prev.luma.length === frame.width * frame.height
       ) {
         tiledAnalysis = analyzeTiledFrameChange(
           prev.luma,
@@ -749,10 +753,11 @@ export class VideoBufferWatch {
         changed = tiledAnalysis.changed;
         changeScore = tiledAnalysis.maxTileChange;
       } else if (prev) {
-        changeScore = frameDifference(prev.luma, frame.luma);
-        const fallbackThreshold =
-          this.tiledOptions.tileChangeThreshold ?? DEFAULT_TILED_CHANGE_THRESHOLD;
-        changed = changeScore >= fallbackThreshold;
+        // Dimension change: zero prior incompatible frames and reset baseline fail-closed
+        // (never bypass excludeRects/permittedRegion via whole-frame fallback).
+        this.clear();
+        changed = false;
+        changeScore = 0;
       } else {
         changed = false;
         changeScore = 0;

@@ -20,6 +20,7 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 const MAX_RPC_FRAME_PIXELS = 1920 * 1080;
 const MAX_RECENT_OBSERVATIONS = 20;
+const MAX_RPC_EXCLUDE_RECTS = 64;
 
 export interface SightCoworkHandlerDeps {
   config: ConfigStore;
@@ -50,6 +51,11 @@ function parseVisualRect(raw: unknown): VisualRect | null {
 
 function parseVisualRectList(raw: unknown): VisualRect[] {
   if (!Array.isArray(raw)) return [];
+  if (raw.length > MAX_RPC_EXCLUDE_RECTS) {
+    throw new Error(
+      `Too many exclusion rectangles (${raw.length}); maximum allowed is ${MAX_RPC_EXCLUDE_RECTS}.`,
+    );
+  }
   const out: VisualRect[] = [];
   for (const item of raw) {
     const parsed = parseVisualRect(item);
@@ -119,8 +125,16 @@ function parseTiledOptions(
 
 function decodeLuma(params: Record<string, unknown>, expectedLen: number): Uint8Array {
   if (typeof params["lumaBase64"] === "string" && params["lumaBase64"].length > 0) {
-    const buf = Buffer.from(params["lumaBase64"], "base64");
+    const raw = params["lumaBase64"];
+    const maxEncodedLen = Math.ceil(expectedLen / 3) * 4 + 16;
+    if (raw.length > maxEncodedLen) {
+      throw new Error(
+        `Oversized lumaBase64 payload (${raw.length} chars > max ${maxEncodedLen} for ${expectedLen} bytes).`,
+      );
+    }
+    const buf = Buffer.from(raw, "base64");
     if (buf.length !== expectedLen) {
+      buf.fill(0);
       throw new Error(
         `Invalid lumaBase64 length: expected ${expectedLen} bytes, received ${buf.length}.`,
       );
@@ -142,11 +156,52 @@ function decodeLuma(params: Record<string, unknown>, expectedLen: number): Uint8
   throw new Error('Frame input requires "lumaBase64" or numeric "luma" array.');
 }
 
+function sanitizeMetadata(
+  meta: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!meta) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (typeof v === "string") {
+      out[k] = withoutSecrets(v);
+    } else if (typeof v === "number" || typeof v === "boolean" || v === null) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function sanitizeExternalEvent(
+  event: CoWorkingExternalEvent | undefined,
+): CoWorkingExternalEvent | undefined {
+  if (!event) return undefined;
+  const cleanMeta = sanitizeMetadata(event.metadata);
+  return {
+    ...event,
+    source: withoutSecrets(event.source),
+    summary: withoutSecrets(event.summary),
+    ...(event.app !== undefined ? { app: withoutSecrets(event.app) } : {}),
+    ...(event.title !== undefined ? { title: withoutSecrets(event.title) } : {}),
+    ...(event.path !== undefined ? { path: withoutSecrets(event.path) } : {}),
+    ...(event.url !== undefined ? { url: withoutSecrets(event.url) } : {}),
+    ...(cleanMeta ? { metadata: cleanMeta } : {}),
+  };
+}
+
 function sanitizeObservation(obs: CoWorkingObservation): CoWorkingObservation {
+  const cleanControls = obs.controls?.map((ctrl) => ({
+    ...ctrl,
+    name: withoutSecrets(ctrl.name),
+    ...(ctrl.value !== undefined ? { value: withoutSecrets(ctrl.value) } : {}),
+  }));
+  const cleanExternal = sanitizeExternalEvent(obs.externalEvent);
   return {
     ...obs,
+    app: withoutSecrets(obs.app),
     text: withoutSecrets(obs.text),
     title: withoutSecrets(obs.title),
+    ...(cleanControls ? { controls: cleanControls } : {}),
+    ...(cleanExternal ? { externalEvent: cleanExternal } : {}),
   };
 }
 
@@ -192,6 +247,7 @@ export function createSightCoworkHandlers(
       skipApps: () => deps.config.value.sight.watchSkip,
       getActiveWindowMeta: () => getCurrentWindowMeta(),
       onObservation: (obs) => {
+        if (deps.isLocked() || deps.config.value.handsOff === true) return;
         recentObservations.push(sanitizeObservation(obs));
         if (recentObservations.length > MAX_RECENT_OBSERVATIONS) {
           recentObservations.shift();
@@ -290,6 +346,13 @@ export function createSightCoworkHandlers(
 
     "sight.cowork.status": async () => {
       const sight = getSight();
+      const lockedOrHandsOff = deps.isLocked() || deps.config.value.handsOff === true;
+      if (lockedOrHandsOff) {
+        recentObservations.length = 0;
+        if (sight && sight.getCoWorkingStatus().active) {
+          sight.getCoWorkingController().notifySafetyStateChanged();
+        }
+      }
       if (!sight) {
         return { available: false, status: null, telemetry: null, recentObservations: [] };
       }
@@ -297,7 +360,7 @@ export function createSightCoworkHandlers(
         available: true,
         status: sight.getCoWorkingStatus(),
         telemetry: sight.getCoWorkingTelemetry(),
-        recentObservations: [...recentObservations],
+        recentObservations: lockedOrHandsOff ? [] : [...recentObservations],
       };
     },
 
@@ -344,32 +407,35 @@ export function createSightCoworkHandlers(
         );
       }
       const luma = decodeLuma(params, width * height);
-      const frame: VideoFrameInput = {
-        atMs:
-          typeof params["atMs"] === "number" && Number.isFinite(params["atMs"])
-            ? params["atMs"]
-            : Date.now(),
-        width,
-        height,
-        luma,
-        app: typeof params["app"] === "string" ? params["app"] : "",
-        title: typeof params["title"] === "string" ? params["title"] : "",
-        ...(params["isPrivate"] === true ? { isPrivate: true } : {}),
-      };
-      const controller = ensureConfiguredController(sight);
-      const outcome = await controller.evaluateFrame(frame);
-      // Zero transient RPC decode buffer immediately after evaluation.
-      luma.fill(0);
-      return {
-        ok: true,
-        outcome: {
-          ...outcome,
-          ...(outcome.observation
-            ? { observation: sanitizeObservation(outcome.observation) }
-            : {}),
-        },
-        telemetry: sight.getCoWorkingTelemetry(),
-      };
+      try {
+        const frame: VideoFrameInput = {
+          atMs:
+            typeof params["atMs"] === "number" && Number.isFinite(params["atMs"])
+              ? params["atMs"]
+              : Date.now(),
+          width,
+          height,
+          luma,
+          app: typeof params["app"] === "string" ? params["app"] : "",
+          title: typeof params["title"] === "string" ? params["title"] : "",
+          ...(params["isPrivate"] === true ? { isPrivate: true } : {}),
+        };
+        const controller = ensureConfiguredController(sight);
+        const outcome = await controller.evaluateFrame(frame);
+        return {
+          ok: true,
+          outcome: {
+            ...outcome,
+            ...(outcome.observation
+              ? { observation: sanitizeObservation(outcome.observation) }
+              : {}),
+          },
+          telemetry: sight.getCoWorkingTelemetry(),
+        };
+      } finally {
+        // Always zero transient RPC decode buffer even if evaluation throws.
+        luma.fill(0);
+      }
     },
 
     "sight.cowork.pushExternalEvent": async (params) => {
