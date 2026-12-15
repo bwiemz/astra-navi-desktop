@@ -257,14 +257,25 @@ export type BrainEvent =
   | { type: "mood"; mood: Mood }
   | { type: "activity"; label: string }
   /**
+   * The tool behind the last `activity` has ended: `ok` false when it did nothing ("No control
+   * matches", "Nothing was clicked", "That failed"), as the tool gate judges it. Sent once per
+   * call whose step was shown, and only while its reply is still running; the steps of skills
+   * and workflows, and progress notes, never get one.
+   */
+  | { type: "activity-ended"; ok: boolean }
+  /**
    * Her brain is still reading a long request, as one on the processor alone does for a minute or
    * more before it writes anything: `progress` is the share read, 0 to 1. `label` null: the wait
    * is over and her reply has begun. Never a step of the trail.
    */
   | { type: "waiting"; label: string | null; progress: number | null }
   | { type: "permission"; request: PermissionRequest }
-  /** `allowed` is how the question really ended, whatever was pressed in the window. */
-  | { type: "permission-resolved"; id: string; allowed: boolean }
+  /**
+   * `allowed` is how the question really ended, whatever was pressed in the window. `reason`
+   * "said-no": the no was his own answer, given wherever he gave it (this window, another one,
+   * the daemon), not one made for him by her reply being stopped.
+   */
+  | { type: "permission-resolved"; id: string; allowed: boolean; reason?: "said-no" }
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */

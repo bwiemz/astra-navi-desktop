@@ -550,7 +550,8 @@ body:not([data-mood="neutral"]) {
   color: var(--ink);
 }
 
-.step[data-kind="refused"]::before {
+.step[data-kind="refused"]::before,
+.step[data-ended="didnt-work"]::before {
   content: "✕";
   color: #a3123f;
 }
@@ -576,7 +577,8 @@ body:not([data-mood="neutral"]) {
   user-select: none;
 }
 
-.step[data-kind="refused"] .step-answer {
+.step[data-kind="refused"] .step-answer,
+.step[data-ended="didnt-work"] .step-answer {
   background: #ffc2cf;
 }
 
