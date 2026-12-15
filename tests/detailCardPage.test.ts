@@ -414,6 +414,39 @@ describe("her tools' exact words in a card under her reply", () => {
   );
 
   it(
+    "an entry that is her card alone has no Copy of its own; the card's items keep theirs",
+    async () => {
+      const companion = await open();
+      canOpen(companion, () => null);
+      const entryCopy = (id: string): Element | null =>
+        herElement(companion, id)?.querySelector(":scope > .log-meta > .copy") ?? null;
+      // A card that came before the entry was drawn, and one that came after it.
+      reply(companion, "r1", null);
+      brain(companion, detail("r1", [ERROR]));
+      brain(companion, IDLE);
+      await companion.settle();
+      // Asked aloud, so its entry is drawn wordless and the late card gives it her balloon.
+      companion.push("voice:event", { type: "heard", text: "Did it build?" });
+      reply(companion, "r2", null);
+      brain(companion, IDLE);
+      await companion.settle();
+      brain(companion, detail("r2", [ERROR]));
+      await companion.settle();
+      for (const id of ["r1", "r2"]) {
+        expect(order(herElement(companion, id))).toEqual(["reply", "detail-card", "log-meta"]);
+        expect(entryCopy(id)).toBeNull();
+        expect(herElement(companion, id)?.querySelector(".detail-copy")).not.toBeNull();
+      }
+      // Her words still have their Copy.
+      reply(companion, "r3", "The build failed.");
+      brain(companion, IDLE);
+      await companion.settle();
+      expect(entryCopy("r3")).not.toBeNull();
+    },
+    testLimit(30_000),
+  );
+
+  it(
     "a detail after the mark still sits straight under her words",
     async () => {
       const companion = await open();

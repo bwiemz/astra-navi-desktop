@@ -1331,16 +1331,20 @@ function herElement(entry: LogEntry): HTMLLIElement {
   const time = document.createElement("time");
   time.dateTime = new Date(entry.at).toISOString();
   time.textContent = clockTime(entry.at);
-  const copy = document.createElement("button");
-  copy.type = "button";
-  copy.className = "copy";
-  copy.textContent = "Copy";
-  copy.addEventListener("click", () => {
-    bridge.copyText(entry.reply);
-    copy.textContent = "Copied";
-    window.setTimeout(() => (copy.textContent = "Copy"), 1400);
-  });
-  meta.append(time, copy);
+  meta.append(time);
+  // Her words' Copy: an entry that is her card alone has none to copy, and its items have theirs.
+  if (entry.reply.trim() !== "") {
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "copy";
+    copy.textContent = "Copy";
+    copy.addEventListener("click", () => {
+      bridge.copyText(entry.reply);
+      copy.textContent = "Copied";
+      window.setTimeout(() => (copy.textContent = "Copy"), 1400);
+    });
+    meta.append(copy);
+  }
   // Her words, the card, the caution, then the Not read aloud mark, then the time and Copy line.
   const her = herItem(words, entry.caution, meta);
   if (entry.detail !== undefined) words.after(cardFor(entry.detail));
