@@ -55,10 +55,14 @@ import {
 } from "../evals/evening/soak/signals.ts";
 import {
   GONE_POLL_MS,
+  POLL_MS,
+  RunStop,
   StepCut,
   WATCH_MS,
+  untilCardIsFree,
   untilGone,
   withinLimit,
+  type WaitDeps,
 } from "../evals/evening/soak/waits.ts";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
@@ -1350,6 +1354,46 @@ describe("a step's limit (R26)", () => {
       clock.advance(WATCH_MS);
       await expect(measuring).rejects.toMatchObject({ by: "step-timeout" });
       expect(cuts).toBe(3);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
+describe("a pause for the card (R48, I1)", () => {
+  it(
+    "looks at the run's end after each sleep, before it reads the card",
+    async () => {
+      let at = 0;
+      let cardReads = 0;
+      const deps: WaitDeps = {
+        now: () => at,
+        gpuState: () => {
+          cardReads += 1;
+          return Promise.resolve(freeGpu());
+        },
+        stopRequested: () => false,
+        until: (ms) => {
+          at = ms;
+          return Promise.resolve();
+        },
+      };
+      // Its time ran out during the sleep, the card freed meanwhile: the pause ends the run.
+      expect(await untilCardIsFree(deps, () => (at >= POLL_MS ? "time" : null))).toBe("time");
+      expect(cardReads).toBe(0);
+      // A stop from outside during the sleep: the look throws, and the card is never read.
+      at = 0;
+      const stopped = new RunStop("Stopped from outside.");
+      const lookThatThrows = (): null => {
+        if (at >= POLL_MS) throw stopped;
+        return null;
+      };
+      await expect(untilCardIsFree(deps, lookThatThrows)).rejects.toBe(stopped);
+      expect(cardReads).toBe(0);
+      // Nothing ended: the card is read after the sleep, and found free.
+      at = 0;
+      expect(await untilCardIsFree(deps, () => null)).toBeNull();
+      expect(cardReads).toBe(1);
+      expect(at).toBe(POLL_MS);
     },
     testLimit(5_000), // pure
   );

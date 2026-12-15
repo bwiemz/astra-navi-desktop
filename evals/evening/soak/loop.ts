@@ -280,7 +280,17 @@ export async function runSoak(
     await stopRig();
   });
 
-  /** `work` within its limit, cut at the limit or (with `watchEnd`) at the run's end (R26). */
+  /**
+   * The run's end as a step's watch reads it: `whyEnd()`, then a stop from outside as the stop
+   * file, as the outer catch names it (I1). Never throws: the watch runs on its own.
+   */
+  const endOrStopped = (): EndReason | null => whyEnd() ?? (stoppedNow ? "stop-file" : null);
+
+  /**
+   * `work` within its limit, cut at the limit or (with `watchEnd`) at the run's end or a stop from
+   * outside (R26, I1). The watch still looks only every `WATCH_MS`: a start under way when a stop
+   * comes runs on, so the look after it stops what it made, and the watch gives up one that hangs.
+   */
   const limited = <T>(
     name: string,
     limitMs: number,
@@ -289,7 +299,7 @@ export async function runSoak(
   ): Promise<T> =>
     withinLimit(
       deps,
-      whyEnd,
+      endOrStopped,
       { name, limitMs, watchEnd, waitingOn: () => waitingOn(rig) },
       stopRig,
       work,
@@ -510,9 +520,16 @@ export async function runSoak(
   async function playLoop(index: number): Promise<LoopEnd> {
     const script = scripts[index % scripts.length];
     if (!script) throw new Error("runSoak needs at least one script.");
+    // Nothing is started once the run has ended, though the card came free meanwhile (I1).
+    const before = lookAtEnd();
+    if (before) return before;
     const loopStart = deps.now();
     const marked: MarkedTrace[] = [];
     const { running, scripted } = await startLoopRig(index, script, marked);
+    // A stop that came while she started: her rig is the run's by now, so its stop takes her down,
+    // and nothing is played on her (I1).
+    const started = lookAtEnd();
+    if (started) return started;
     try {
       return await playStarted(index, script, loopStart, running, scripted, marked);
     } catch (error) {
