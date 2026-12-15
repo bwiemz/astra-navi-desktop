@@ -11,6 +11,7 @@ import type { ToolHost } from "../src/core/agentTools.ts";
 import type { ConversationArchive } from "../src/core/archive.ts";
 import { EscalationRefusedError } from "../src/core/cascade.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
+import { OffMachineRefusedError } from "../src/core/modelCallGate.ts";
 import type { Brain } from "../src/core/brain.ts";
 import type { Learner } from "../src/core/learner.ts";
 import { ownerWordsOf } from "../src/core/memoryProvenance.ts";
@@ -1002,6 +1003,111 @@ describe("his marks stay on this PC (R64)", () => {
       expect(went).toEqual(["here: none", "remote-internet: sent", "private-lan: sent"]);
       expect(marksLines(warn)).toEqual([]);
       await plain.brain.dispose();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  /**
+   * A call one of her tools makes to the cloud, then to the LAN, both allowed for the session,
+   * asked of the consent decision as the daemon's gate asks it: with her tool host's stop.
+   */
+  async function toolCalls(r: ScriptedBrain, stop: AbortSignal | undefined): Promise<string[]> {
+    const outcomes: string[] = [];
+    for (const place of [OFF_THIS_PC, ON_THE_LAN]) {
+      r.brain.grantOffMachineConsent(offMachineConsentKey(place));
+      await r.brain
+        .authorizeOffMachine(place, { ...(stop ? { signal: stop } : {}), purpose: "summary" })
+        .then(
+          (basis) => outcomes.push(`${place.scope}: ${basis}`),
+          (error: unknown) =>
+            outcomes.push(
+              `${place.scope}: ${error instanceof OffMachineRefusedError ? "refused" : String(error)}`,
+            ),
+        );
+    }
+    return outcomes;
+  }
+
+  /** His turn on this PC, in which one of her tools calls off it; the turn's stop is kept. */
+  function toolsCallOut(r: ScriptedBrain, outcomes: string[][]): { stop?: AbortSignal } {
+    const turn: { stop?: AbortSignal } = {};
+    r.script.reply = async (prompt) => {
+      const here = await prompt.step(stepTo(prompt, 0, ON_THIS_PC));
+      turn.stop = r.hosts.at(-1)?.signal();
+      outcomes.push([
+        `here: ${sentAs(here, prompt.text).includes("<marked_pair") ? "marks" : "none"}`,
+        ...(await toolCalls(r, turn.stop)),
+      ]);
+      prompt.say("[[thinking]] They may be linked, Captain.");
+    };
+    return turn;
+  }
+
+  it("a call her tools make off this PC after a call here carried the marks is refused, and her answer stands", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { held, marksForTurn } = holding([A, B]);
+      const r = await atThisPc(dir, { budgets: false, deps: { marksForTurn } });
+      const outcomes: string[][] = [];
+      const turn = toolsCallOut(r, outcomes);
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+
+      expect(outcomes).toEqual([
+        ["here: marks", "remote-internet: refused", "private-lan: refused"],
+      ]);
+      expect(turn.stop).toBeInstanceOf(AbortSignal);
+      // One that comes back after the turn, with its stop, is that turn's too.
+      expect(await toolCalls(r, turn.stop)).toEqual([
+        "remote-internet: refused",
+        "private-lan: refused",
+      ]);
+      expect(replies(r.events).at(-1)).toBe("They may be linked, Captain.");
+      expect(r.events.filter((event) => event.type === "error")).toEqual([]);
+      expect(marksLines(warn)).toEqual([["[brain] marks: kept this turn on this PC"]]);
+      await r.brain.dispose();
+
+      // The control: the same call on a turn with no marks held goes, given consent.
+      held.marks = [];
+      warn.mockClear();
+      const plain = await atThisPc(await mkdtemp(join(dir, "plain-")), {
+        budgets: false,
+        deps: { marksForTurn },
+      });
+      const went: string[][] = [];
+      toolsCallOut(plain, went);
+      plain.brain.send(ASK);
+      await plain.brain.whenIdle();
+      expect(went).toEqual([
+        ["here: none", "remote-internet: this session", "private-lan: this session"],
+      ]);
+      expect(marksLines(warn)).toEqual([]);
+      await plain.brain.dispose();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("the next turn, without marks, lets her tools' calls off this PC go again", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { held, marksForTurn } = holding([A, B]);
+      const r = await atThisPc(dir, { budgets: false, deps: { marksForTurn } });
+      const outcomes: string[][] = [];
+      toolsCallOut(r, outcomes);
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+      held.marks = [];
+      r.brain.send("And what about now?");
+      await r.brain.whenIdle();
+
+      expect(outcomes).toEqual([
+        ["here: marks", "remote-internet: refused", "private-lan: refused"],
+        ["here: none", "remote-internet: this session", "private-lan: this session"],
+      ]);
+      expect(marksLines(warn)).toEqual([["[brain] marks: kept this turn on this PC"]]);
+      await r.brain.dispose();
     } finally {
       warn.mockRestore();
     }

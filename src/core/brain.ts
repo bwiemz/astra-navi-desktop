@@ -1292,6 +1292,12 @@ export class Brain {
   private turnMarks: MarkedTurn | null = null;
   /** Whether the turn's model call has them: only a model on this PC gets them (R64). */
   private turnMarksSent = false;
+  /**
+   * His turns whose call on this PC carried his marks, by their stop signal, and whether the
+   * line saying so was logged: no call made with that signal leaves this PC, her tools'
+   * included (R67, R68). Other work (her events, background jobs) has a signal of its own.
+   */
+  private readonly marksKeptHere = new WeakMap<AbortSignal, { said: boolean }>();
   /** The call of hers that is running now, past its wait for his words (8B-1). */
   private inFlight: { tool: string; startedAt: number } | null = null;
   /** A call that came back after its answer was stopped, and did not go through (8B-1). */
@@ -2235,6 +2241,21 @@ export class Brain {
   }
 
   /**
+   * Refuses a call off this PC made with the stop signal of a turn whose call here carried his
+   * marks: her draft, and what her tools read, may quote them (R67, R68). Logs one line a turn.
+   */
+  private keepTurnOnThisPc(signal: AbortSignal): never {
+    const held = this.marksKeptHere.get(signal);
+    if (held && !held.said) {
+      held.said = true;
+      console.warn("[brain] marks: kept this turn on this PC");
+    }
+    throw new OffMachineRefusedError(
+      "Nothing was sent: this turn read his marks on this PC, so the rest of it stays here.",
+    );
+  }
+
+  /**
    * The one consent decision for sending to a model off this machine: a chat turn's route, a
    * model it escalates to, a summary, a research worker, a side question. Resolves with how
    * consent was given; throws `OffMachineRefusedError` when there is none.
@@ -2250,6 +2271,10 @@ export class Brain {
     call: { signal?: AbortSignal; purpose?: ModelCallPurpose } = {},
   ): Promise<string> {
     if (view.scope === "local-gguf" || view.scope === "local-loopback") return "on this computer";
+    // Refused before any consent counts, as when there is none: the caller degrades as then.
+    if (call.signal !== undefined && this.marksKeptHere.has(call.signal)) {
+      this.keepTurnOnThisPc(call.signal);
+    }
     const consentKey = offMachineConsentKey(view);
     const current = this.turnConsent;
     // The turn this call is made in, if it is made in the one being written.
@@ -4123,26 +4148,18 @@ export class Brain {
       // His marks (8A) go to a model on this PC only (R64). A route off it, or one whose place
       // is not known, gets one line in their place, and they make nothing of the turn outside
       // text. Sent, they are outside text from here on, as a pulse is (below).
-      const marksKept = { off: false, here: false };
+      const marksKept = { off: false };
       const keepMarksOff = (): void => {
         if (marksKept.off) return;
         marksKept.off = true;
         console.warn("[brain] marks: kept off an off-machine call");
       };
-      // Once a call on this PC carried them, her draft and what her tools read may quote them:
-      // no step of the turn leaves this PC after that (R67), refused as any escalation is.
-      const keepTurnHere = (): never => {
-        if (!marksKept.here) {
-          marksKept.here = true;
-          console.warn("[brain] marks: kept this turn on this PC");
-        }
-        throw new OffMachineRefusedError(
-          "Nothing was sent: this turn read his marks on this PC, so the rest of it stays here.",
-        );
-      };
       if (this.turnMarks !== null) {
         if (staysOnThisPc(activeLocality)) {
           this.turnMarksSent = true;
+          // From here her draft, and what her tools read, may quote them: no call made with the
+          // turn's stop leaves this PC, a step it escalates or one of her tools' (R67, R68).
+          this.marksKeptHere.set(signal, { said: false });
           this.noteMarkedOutsideText();
           turnProvenance.add("outside_tainted");
           deps.engine.setActiveTask?.(turnTaskId, {
@@ -4994,7 +5011,7 @@ export class Brain {
           }
         }
         try {
-          if (stepOffPc && this.turnMarksSent) keepTurnHere();
+          if (stepOffPc && this.marksKeptHere.has(signal)) this.keepTurnOnThisPc(signal);
           await assertOffMachineStepAllowed(
             { provider: targetProvider, locality: targetLocality },
             [

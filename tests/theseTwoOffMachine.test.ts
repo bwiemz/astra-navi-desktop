@@ -1,6 +1,8 @@
 /**
  * "These two" (8A, R64): his marks A and B never reach a model off this PC. A model call that
- * leaves it gets one line saying they stay here, in the block's place.
+ * leaves it gets one line saying they stay here, in the block's place. Once a call on this PC
+ * carried them, nothing else of that turn leaves it: a cascade's step (R67) or a call one of her
+ * tools makes (R68).
  *
  * Each test drives a real `AstraDaemon` whose OpenAI provider has its real address. The injected
  * fetch hands every request to a recording server on 127.0.0.1 (`helpers/recordingCloud.ts`), so
@@ -13,6 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
+import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
+import {
+  OffMachineRefusedError,
+  adapterCallTarget,
+  type ModelCallGate,
+} from "../src/core/modelCallGate.ts";
 import {
   offMachineConsentKey,
   type ChatSessionLike,
@@ -38,6 +46,8 @@ const OPENAI_TARGET = offMachineConsentKey({
 
 /** Text only his marks hold. */
 const CANARY = "CanaryAmmoPool7f3a";
+/** Text only a page one of her tools read holds. */
+const PAGE = "PageCanaryQuince42";
 
 function mark(label: "A" | "B", text: string): Mark {
   return {
@@ -74,13 +84,18 @@ afterEach(async () => {
   }
 });
 
-/** The local model's stand-in: it keeps what it was given and gives one reply. */
+/**
+ * The local model's stand-in: it keeps what it was given, lets her tools run (`during`), and
+ * gives one reply.
+ */
 class LocalStandIn implements ChatSessionLike {
   private history: ChatHistoryItem[];
   private readonly prompts: string[];
-  constructor(prompts: string[], systemPrompt: string) {
+  private readonly during: () => Promise<void>;
+  constructor(prompts: string[], systemPrompt: string, during: () => Promise<void>) {
     this.prompts = prompts;
     this.history = [{ type: "system", text: systemPrompt }];
+    this.during = during;
   }
   getChatHistory(): ChatHistoryItem[] {
     return [...this.history];
@@ -88,12 +103,13 @@ class LocalStandIn implements ChatSessionLike {
   setChatHistory(items: ChatHistoryItem[]): void {
     this.history = [...items];
   }
-  prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
     this.prompts.push(text);
+    await this.during();
     const reply = "[[neutral]] Here is a start, Captain.";
     options?.onTextChunk?.(reply);
     this.history.push({ type: "user", text }, { type: "model", response: [reply] });
-    return Promise.resolve(reply);
+    return reply;
   }
   decide(): Promise<{ claimed: { value: number } }> {
     return Promise.resolve({ claimed: { value: 0 } });
@@ -108,6 +124,10 @@ interface Rig {
   cloud: RecordingCloud;
   /** What the local stand-in was given. */
   localPrompts: string[];
+  /** Whether his marks are held for the next turn. */
+  held: { marks: boolean };
+  /** What her tools do while the local model has the turn: nothing by default. */
+  tools: { during: () => Promise<void> };
 }
 
 /** A daemon with OpenAI set up, bound to it or not, holding his two marks (or none). */
@@ -146,28 +166,41 @@ async function holdingMarks(options: { bindToOpenAi: boolean; marks?: boolean })
   daemon.syncRoutingAndOfflineFromConfig();
 
   const localPrompts: string[] = [];
+  const tools = { during: (): Promise<void> => Promise.resolve() };
   const engine = daemon.getEngine() as unknown as {
     nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
     isDownloaded: () => Promise<boolean>;
     hasLocalModelSync: () => boolean;
   };
   engine.nativeLocalSession = (systemPrompt: string) =>
-    Promise.resolve(new LocalStandIn(localPrompts, systemPrompt));
+    Promise.resolve(new LocalStandIn(localPrompts, systemPrompt, () => tools.during()));
   // The stand-in is the local model, so it is "here": the router may keep a turn on it.
   engine.isDownloaded = () => Promise.resolve(true);
   engine.hasLocalModelSync = () => true;
 
   // His two marks, as the wiring hands them to his turn.
+  const held = { marks: options.marks !== false };
   const wiring = daemon as unknown as {
     theseTwo: { marksForTurn: () => Promise<MarkedTurn | null> };
   };
-  wiring.theseTwo.marksForTurn = () => Promise.resolve(options.marks === false ? null : HELD);
-  return { daemon, cloud, localPrompts };
+  wiring.theseTwo.marksForTurn = () => Promise.resolve(held.marks ? HELD : null);
+  return { daemon, cloud, localPrompts, held, tools };
 }
 
 /** The conversation as the engine keeps it after the turn. */
 function keptOf(daemon: AstraDaemon): string {
   return JSON.stringify(daemon.getEngine()?.getHistory() ?? []);
+}
+
+/** The cost log's entries of one kind, in order. */
+function audit(daemon: AstraDaemon, kind: CostAuditKind): CostAuditEntry[] {
+  return (
+    daemon
+      .getBrain()
+      ?.getSafetyServices()
+      .costAudit?.query({ kind })
+      .sort((a, b) => a.seq - b.seq) ?? []
+  );
 }
 
 /** Each request to the cloud whose body holds `part`. */
@@ -226,5 +259,91 @@ describe("his marks never reach a model off this PC", () => {
 
     expect(localPrompts[0]).not.toContain("marked_pair");
     expect(bodiesWith(cloud, "Plan the fix").length).toBeGreaterThan(0);
+  });
+
+  /**
+   * A call one of her tools makes to OpenAI while the model on this PC has the turn, built as
+   * the quarantined reader's call through an adapter is: the daemon's one gate, asked with her
+   * tool host's stop, then the adapter. Records whether it went.
+   */
+  function toolAsksTheCloud(rig: Rig, outcomes: string[]): void {
+    rig.tools.during = async () => {
+      const { daemon } = rig;
+      const stop = (daemon.getBrain() as unknown as { abort: AbortController | null }).abort
+        ?.signal;
+      const adapter = daemon.getModelRouter()?.getProvider("openai");
+      if (!adapter || !stop) throw new Error("no OpenAI adapter or no turn");
+      const gate = (daemon as unknown as { modelCallGate: ModelCallGate }).modelCallGate;
+      try {
+        const permit = await gate.open({
+          taskId: "default",
+          purpose: "summary",
+          target: adapterCallTarget(adapter, "gpt-4.1"),
+          dataKinds: ["web"],
+          signal: stop,
+        });
+        await adapter.complete({
+          taskId: "default",
+          modelId: "gpt-4.1",
+          systemPrompt: "Summarise the page.",
+          messages: [{ role: "user", content: `A page she read: ${PAGE}` }],
+          dataClassification: "public",
+        });
+        permit.settle({ ok: true });
+        outcomes.push("sent");
+      } catch (error) {
+        outcomes.push(error instanceof OffMachineRefusedError ? "refused" : String(error));
+      }
+    };
+  }
+
+  /** The daemon on the model on this PC, OpenAI allowed for the session, with marks or none. */
+  async function toolsReachOut(marks: boolean): Promise<Rig & { outcomes: string[] }> {
+    const rig = await holdingMarks({ bindToOpenAi: false, marks });
+    rig.daemon.grantOffMachineSessionConsent(OPENAI_TARGET);
+    const outcomes: string[] = [];
+    toolAsksTheCloud(rig, outcomes);
+    return { ...rig, outcomes };
+  }
+
+  it("a call her tools make to the cloud after the call here carried the marks is refused, and nothing is sent", async () => {
+    const { daemon, cloud, localPrompts, outcomes } = await toolsReachOut(true);
+
+    const answer = await daemon.sendChat({ taskId: "default", text: "Are these two linked?" });
+
+    expect(localPrompts[0]).toContain(HELD.block);
+    expect(outcomes).toEqual(["refused"]);
+    expect(cloud.escapes()).toEqual([]);
+    expect(cloud.requests()).toEqual([]);
+    // Kept in the cost log as held back, as a refused consent is; nothing of the marks in it.
+    expect(audit(daemon, "model_call_attempt")).toEqual([]);
+    const blocked = audit(daemon, "model_call_blocked");
+    expect(blocked.map((e) => `${e.provider}:${e.modelId}`)).toEqual(["openai:gpt-4.1"]);
+    expect(blocked[0]?.seenSummary).toContain("summary: blocked, nothing sent");
+    expect(blocked[0]?.seenSummary).toContain("this turn read his marks on this PC");
+    expect(JSON.stringify(audit(daemon, "model_call_blocked"))).not.toContain(CANARY);
+    expect(answer.reply).toContain("Here is a start, Captain.");
+  });
+
+  it("the same call from her tools on a turn without marks goes to the cloud (control)", async () => {
+    const { daemon, cloud, outcomes } = await toolsReachOut(false);
+
+    await daemon.sendChat({ taskId: "default", text: "Are these two linked?" });
+
+    expect(outcomes).toEqual(["sent"]);
+    expect(bodiesWith(cloud, PAGE)).toHaveLength(1);
+    expect(audit(daemon, "model_call_blocked")).toEqual([]);
+  });
+
+  it("the next turn, without marks, lets her tools' call to the cloud go", async () => {
+    const { daemon, cloud, held, outcomes } = await toolsReachOut(true);
+
+    await daemon.sendChat({ taskId: "default", text: "Are these two linked?" });
+    held.marks = false;
+    await daemon.sendChat({ taskId: "default", text: "And what about now?" });
+
+    expect(outcomes).toEqual(["refused", "sent"]);
+    expect(bodiesWith(cloud, PAGE)).toHaveLength(1);
+    expect(bodiesWith(cloud, CANARY)).toEqual([]);
   });
 });
