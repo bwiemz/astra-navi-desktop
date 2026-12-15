@@ -302,6 +302,24 @@ describe("sdft epoch registry sealed file that won't parse", () => {
     },
   );
 
+  it.each([
+    ["version 2", JSON.stringify({ version: 2, activeEpochId: "later", epochs: [] })],
+    ["json null", "null"],
+  ])(
+    "sdft registry: a read-only look first does not stop it being kept aside (%s)",
+    async (_label, text) => {
+      await make().getPublicKeyPem();
+      const original = await put(NAME, text);
+      const mgr = make();
+      expect(await mgr.listEpochs()).toEqual([]);
+      expect((await mgr.rollback(null)).ok).toBe(true);
+      expectKeptAsideOnce(rig.dir, NAME, original);
+      expect(registry()).toMatchObject({ version: 1, activeEpochId: null });
+      expect((await mgr.rollback(null)).ok).toBe(true);
+      expectKeptAsideOnce(rig.dir, NAME, original);
+    },
+  );
+
   it("sdft registry: a registry that is not JSON still stops her, and nothing is written over it", async () => {
     const original = await put(NAME, "{not json");
     const mgr = make();
