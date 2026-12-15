@@ -1187,6 +1187,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     }
   }
 
+  /**
+   * His "keep accessibility on" switch (8A). Attached, it alone goes to the daemon, which merges it
+   * into its own: this copy's Chrome-note flag may be older than the daemon's. Embedded, the
+   * daemon's store is this one, and a top-level key replaces the whole object.
+   */
+  async function saveKeepAccessibilityOn(on: boolean): Promise<void> {
+    const client = deps.attachedClient?.() ?? null;
+    if (client === null) {
+      await config.update({ theseTwo: { ...config.value.theseTwo, keepAccessibilityOn: on } });
+      return;
+    }
+    const patch = { theseTwo: { keepAccessibilityOn: on } };
+    config.applyRemoteSnapshot(await client.call("config.patch", { patch }));
+  }
+
   /** Applies a change from the settings panel the same way the tray menu would. */
   async function applySettings(patch: SettingsPatch): Promise<void> {
     if (patch.searxngUrl !== undefined && patch.searxngUrl !== "") {
@@ -1502,15 +1517,6 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ...(patch.webcamPresence !== undefined ? { webcamPresence: patch.webcamPresence } : {}),
       ...(patch.hologramMode !== undefined ? { hologramMode: patch.hologramMode } : {}),
       ...(patch.windowPerching !== undefined ? { windowPerching: patch.windowPerching } : {}),
-      // The whole object: a patch's top-level key replaces it, and the Chrome note's flag stays.
-      ...(patch.theseTwo?.keepAccessibilityOn !== undefined
-        ? {
-            theseTwo: {
-              ...config.value.theseTwo,
-              keepAccessibilityOn: patch.theseTwo.keepAccessibilityOn,
-            },
-          }
-        : {}),
       ...(patch.goWhereSheWorks !== undefined ? { goWhereSheWorks: patch.goWhereSheWorks } : {}),
       ...(patch.liveSubtitles !== undefined
         ? {
@@ -1785,6 +1791,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
     });
+    const keepOn = patch.theseTwo?.keepAccessibilityOn;
+    if (keepOn !== undefined) await saveKeepAccessibilityOn(keepOn);
 
     const engine = deps.engine();
     const initiative = deps.initiative();

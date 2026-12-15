@@ -31,14 +31,16 @@ import {
   capture,
   windowIsPrivate,
   type CaptureDeps,
+  type CaptureOptions,
   type ForegroundWindow,
-  type GivenClipboard,
   type IdeSelection,
 } from "../core/theseTwo/capture.ts";
 import {
   ClipboardMark,
+  HANDED_CLIPBOARD_MAX,
   klipperCurrentItem,
   type ClipboardSource,
+  type ClipboardWant,
 } from "../core/theseTwo/clipboardMark.ts";
 import { markedPairBlock, marksStub, type MarkedTurn } from "../core/theseTwo/markedPrompt.ts";
 import { MarkStore, staleQuestion, type Label, type MarkOrigin } from "../core/theseTwo/marks.ts";
@@ -61,6 +63,15 @@ export interface TheseTwoSettings {
   chromeNoteShown: boolean;
 }
 
+/**
+ * Asks a desktop for his clipboard at copy-then-mark (win32/darwin): its text, or null when it was
+ * not read. Desktop main answers only while its own press of the mark key is in flight.
+ */
+export type AskClipboard = (want: ClipboardWant) => Promise<unknown>;
+
+/** Where the desktop holds the clipboard and the daemon asks for it; Linux reads Klipper here. */
+const DESKTOP_CLIPBOARD: ReadonlySet<NodeJS.Platform> = new Set(["win32", "darwin"]);
+
 type IdeBridgeView = Pick<
   IdeBridgeServer,
   "isRunning" | "listClients" | "getCursorContext" | "getAllowedWorkspaces" | "listWorkspaces"
@@ -72,6 +83,10 @@ export interface TheseTwoWiringDeps {
     update(patch: { theseTwo: TheseTwoSettings }): Promise<void>;
   };
   emit(event: BrainEvent): void;
+  /** A setting she changed herself (the Chrome note's flag): attached desktops reload theirs. */
+  onConfigChanged?(path: string): void;
+  /** The desktop in this process (embedded): asked before the client that pressed. */
+  desktopClipboard?: AskClipboard;
   /** The screen is locked or her data is. */
   locked(): boolean;
   adapter(): Pick<PlatformAdapter, "platform" | "windowManager" | "accessibilityTree"> | null;
@@ -81,6 +96,7 @@ export interface TheseTwoWiringDeps {
   /** Build watch's approved roots. */
   approvedRoots(): readonly string[];
   // Seams for tests; the daemon leaves them out.
+  /** Linux's clipboard (Klipper by default). */
   clipboardSource?: ClipboardSource;
   anchor?: Partial<AnchorDeps>;
   recheck?: typeof recheck;
@@ -157,6 +173,9 @@ export class TheseTwoWiring {
   readonly store: MarkStore;
   private readonly deps: TheseTwoWiringDeps;
   private readonly clipboard: ClipboardMark;
+  private readonly klipper: ClipboardSource;
+  /** The client whose press is being captured, asked for the clipboard; null between captures. */
+  private askClient: AskClipboard | null = null;
   private readonly now: () => number;
   private readonly anchorDeps: AnchorDeps;
   private evidence: EvidenceLine[] = [];
@@ -175,8 +194,9 @@ export class TheseTwoWiring {
   constructor(deps: TheseTwoWiringDeps) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
+    this.klipper = deps.clipboardSource ?? klipperCurrentItem();
     this.clipboard = new ClipboardMark({
-      source: deps.clipboardSource ?? klipperCurrentItem(),
+      source: { readCurrent: (want) => this.readClipboard(want) },
       now: this.now,
     });
     this.store = new MarkStore({
@@ -207,12 +227,23 @@ export class TheseTwoWiring {
     };
   }
 
-  /** One press of the mark key, or "mark this" / "mark this as B". */
-  capture(params: { label?: Label } & GivenClipboard = {}): Promise<MarksView> {
+  /**
+   * One press of the mark key, or "mark this" / "mark this as B". `askClient` is the client that
+   * pressed (attached): on win32/darwin it is asked for the clipboard at copy-then-mark only.
+   */
+  capture(
+    params: { label?: Label } & CaptureOptions = {},
+    askClient?: AskClipboard,
+  ): Promise<MarksView> {
     return this.serial(async () => {
-      const { label, ...given } = params;
-      const outcome = await capture(this.store, this.captureDeps(), label, given);
-      return this.refresh(outcome.said);
+      const { label, ...options } = params;
+      this.askClient = askClient ?? null;
+      try {
+        const outcome = await capture(this.store, this.captureDeps(), label, options);
+        return await this.refresh(outcome.said);
+      } finally {
+        this.askClient = null;
+      }
     });
   }
 
@@ -463,13 +494,30 @@ export class TheseTwoWiring {
       hiddenNow: (mark, origin) => this.hidden(mark, origin),
       chromeNoteShown: () => settings().chromeNoteShown === true,
       noteChromeShown: () => {
-        void this.deps.config
-          .update({ theseTwo: { ...settings(), chromeNoteShown: true } })
-          .catch(() => undefined);
+        void this.deps.config.update({ theseTwo: { ...settings(), chromeNoteShown: true } }).then(
+          () => this.deps.onConfigChanged?.("theseTwo"),
+          () => undefined,
+        );
       },
       now: this.now,
       ...(this.deps.log ? { log: this.deps.log } : {}),
     };
+  }
+
+  /**
+   * His clipboard, read at copy-then-mark only (capture's step 4: after the exclusions, the IDE and
+   * the bus). On win32/darwin the desktop is asked, the one in this process before the client that
+   * pressed; its text is cut before it is hashed or taken, so both presses agree. No answer, or
+   * anything but text, is unproven (null), never "". On Linux, Klipper.
+   */
+  private async readClipboard(want: ClipboardWant): Promise<string | null> {
+    if (!DESKTOP_CLIPBOARD.has(this.deps.adapter()?.platform ?? process.platform)) {
+      return this.klipper.readCurrent(want);
+    }
+    const ask = this.deps.desktopClipboard ?? this.askClient;
+    if (ask === null) return null;
+    const text = await ask(want).catch(() => null);
+    return typeof text === "string" ? text.slice(0, HANDED_CLIPBOARD_MAX) : null;
   }
 
   /** The active window, read once (the rule Sight's authoritative foreground uses). */

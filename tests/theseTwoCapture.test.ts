@@ -599,8 +599,8 @@ describe("a lock seen after any wait stops the press there", () => {
     expect(r.deps.clipboard.pending()).toBe(true);
     r.clip.current = "copied, then the lock";
     const take = r.deps.clipboard.take.bind(r.deps.clipboard);
-    r.deps.clipboard.take = async (given) => {
-      const out = await take(given);
+    r.deps.clipboard.take = async () => {
+      const out = await take();
       state.locked = true;
       return out;
     };

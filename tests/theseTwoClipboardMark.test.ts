@@ -5,14 +5,19 @@ import {
   klipperCurrentItem,
   looksLikePassword,
   type ClipboardSource,
+  type ClipboardWant,
 } from "../src/core/theseTwo/clipboardMark.ts";
 
-function fakeSource(items: (string | null)[]): ClipboardSource & { reads: number } {
+function fakeSource(
+  items: (string | null)[],
+): ClipboardSource & { reads: number; wants: ClipboardWant[] } {
   const source = {
     reads: 0,
-    async readCurrent(): Promise<string | null> {
+    wants: [] as ClipboardWant[],
+    async readCurrent(want: ClipboardWant): Promise<string | null> {
       const item = items[Math.min(source.reads, items.length - 1)] ?? null;
       source.reads += 1;
+      source.wants.push(want);
       return item;
     },
   };
@@ -67,7 +72,7 @@ describe("ClipboardMark", () => {
       calls.push({ program, args });
       return JSON.stringify({ data: ["the item"] });
     };
-    expect(await klipperCurrentItem(runner).readCurrent()).toBe("the item");
+    expect(await klipperCurrentItem(runner).readCurrent("text")).toBe("the item");
     expect(calls).toHaveLength(1);
     expect(calls[0]?.program).toBe("busctl");
     expect(calls[0]?.args.filter((a) => /^(get|set|clear)/i.test(a))).toEqual([
@@ -82,10 +87,10 @@ describe("ClipboardMark", () => {
       calls.push(program);
       throw new Error("no klipper");
     };
-    expect(await klipperCurrentItem(failing).readCurrent()).toBeNull();
+    expect(await klipperCurrentItem(failing).readCurrent("hash")).toBeNull();
     expect(calls).toEqual(["busctl"]);
     for (const raw of ["not json", JSON.stringify({ data: [] }), JSON.stringify({ data: [5] })]) {
-      expect(await klipperCurrentItem(async () => raw).readCurrent()).toBeNull();
+      expect(await klipperCurrentItem(async () => raw).readCurrent("text")).toBeNull();
     }
   });
 
@@ -110,22 +115,18 @@ describe("ClipboardMark", () => {
     expect(await mark.take()).toEqual({ refused: "no-snapshot" });
   });
 
-  it("on Windows and macOS the desktop's clipboard is used with the same rules", async () => {
-    const { mark, source, advance } = makeMark([]);
-    await mark.snapshot(hashClipboardText("old"));
+  it("the source is asked for a hash's text at the first press and for the text at the second", async () => {
+    const { mark, source, advance } = makeMark(["old", "new text"]);
+    await mark.snapshot();
     expect(mark.pending()).toBe(true);
     advance(5_000);
-    expect(await mark.take("new text from the desktop")).toEqual({
-      text: "new text from the desktop",
-    });
-    expect(source.reads).toBe(0);
-
-    await mark.snapshot(hashClipboardText("old"));
-    expect(await mark.take("old")).toEqual({ refused: "unchanged" });
-    await mark.snapshot(hashClipboardText("old"));
+    expect(await mark.take()).toEqual({ text: "new text" });
+    expect(source.wants).toEqual(["hash", "text"]);
+    // A late second press is refused before the source is asked at all.
+    await mark.snapshot();
     advance(30_001);
-    expect(await mark.take("new")).toEqual({ refused: "too-late" });
-    expect(source.reads).toBe(0);
+    expect(await mark.take()).toEqual({ refused: "too-late" });
+    expect(source.wants).toEqual(["hash", "text", "hash"]);
   });
 
   it("clipboard text is redacted before it is kept", async () => {
@@ -153,7 +154,6 @@ describe("ClipboardMark", () => {
   it("take without a snapshot is refused", async () => {
     const { mark, source } = makeMark(["x"]);
     expect(await mark.take()).toEqual({ refused: "no-snapshot" });
-    expect(await mark.take("given")).toEqual({ refused: "no-snapshot" });
     expect(source.reads).toBe(0);
   });
 
@@ -205,7 +205,7 @@ describe("ClipboardMark", () => {
     answer("copied before the lock");
     await reading;
     expect(mark.pending()).toBe(false);
-    expect(await mark.take("copied after")).toEqual({ refused: "no-snapshot" });
+    expect(await mark.take()).toEqual({ refused: "no-snapshot" });
   });
 
   it("a snapshot started after a clear is kept", async () => {

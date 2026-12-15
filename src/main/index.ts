@@ -3625,6 +3625,7 @@ async function main(): Promise<void> {
           if (!browserDeck) throw new Error("Browser deck unavailable.");
           return browserDeck.read(url, signal);
         },
+        onMarksClipboard: (want) => theseTwo.answerClipboard(want),
         onNeedsHuman: (message) => {
           if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
           sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
@@ -3740,6 +3741,8 @@ async function main(): Promise<void> {
           return browserDeck.search(words, ctx.signal);
         },
         "ui.workTarget": (params) => handleWorkTarget(params),
+        // His clipboard, only while his own press of the mark key is in flight (win32/darwin).
+        "ui.marksClipboard": (params) => theseTwo.answerClipboard(params["want"]),
       },
       onVersionMismatch: (err) => {
         console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);

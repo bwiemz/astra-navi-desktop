@@ -20,15 +20,18 @@ import {
 } from "../src/core/fastVoiceCommands.ts";
 import { IdeBridgeServer } from "../src/core/ideBridge.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
-import { IDE_ONLY_SAID } from "../src/core/theseTwo/capture.ts";
-import { hashClipboardText } from "../src/core/theseTwo/clipboardMark.ts";
+import { EXCLUDED_SAID, IDE_ONLY_SAID } from "../src/core/theseTwo/capture.ts";
+import { HANDED_CLIPBOARD_MAX } from "../src/core/theseTwo/clipboardMark.ts";
 import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { AttachedDaemonClient } from "../src/daemon/attachedClient.ts";
 import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers.ts";
 import { DaemonIpcClient, DaemonIpcServer } from "../src/daemon/ipcServer.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { DetailJumps, relayBrainEvent, shownItem } from "../src/main/detailJumps.ts";
 import {
+  MARKS_NOT_CHANGED,
   markKeyBindings,
+  registerMarksIpc,
   registerShortcuts,
   TheseTwoDesktop,
   type TheseTwoDesktopDeps,
@@ -41,7 +44,13 @@ import {
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
 import { testLimit } from "./helpers/testLimit.ts";
-import { selectedText, T0, wiringRig, type WiringRig } from "./helpers/theseTwoWiringRig.ts";
+import {
+  selectedText,
+  T0,
+  windowOf,
+  wiringRig,
+  type WiringRig,
+} from "./helpers/theseTwoWiringRig.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -215,6 +224,61 @@ describe("the setting and the keys", () => {
       expect(settings.stamp()).toMatchObject({ failed: false });
     },
     testLimit(30_000),
+  );
+
+  it(
+    "a save of the switch, attached, sends it alone, and the daemon's Chrome-note flag is kept (R63)",
+    async () => {
+      // The row is offered on Linux alone (the test above checks it is hidden elsewhere).
+      if (process.platform !== "linux") return;
+      const dir = await tempDir("astra-these-two-save-");
+      const daemon = new AstraDaemon({
+        dataDirOverride: join(dir, "data"),
+        workspaceDirOverride: join(dir, "workspace"),
+        startIpcServer: false,
+        skipBackgroundTimers: true,
+      });
+      cleanups.push(() => daemon.stop().catch(() => undefined));
+      await daemon.start();
+      // She has said the Chrome note: the daemon's settings hold it.
+      await daemon
+        .getConfigStore()
+        .update({ theseTwo: { keepAccessibilityOn: false, chromeNoteShown: true } });
+      const patches: unknown[] = [];
+      const client = {
+        call: async <T = unknown>(method: string, params: Record<string, unknown> = {}) => {
+          if (method === "config.patch") patches.push(params["patch"]);
+          return (await daemon.invokeRpc(method, params)) as T;
+        },
+      };
+      const settings = await open({
+        // This app's copy is older: it has not heard that the note was said.
+        seed: ({ config }) =>
+          config.update({ theseTwo: { keepAccessibilityOn: false, chromeNoteShown: false } }),
+        deps: ({ config }) => {
+          // As index.ts attaches: every save goes to the daemon.
+          config.setRemoteBacking({
+            update: async (patch) => void (await client.call("config.patch", { patch })),
+          });
+          return { attachedClient: () => client };
+        },
+      });
+      settings.setChecked("keepAccessibilityOn", true);
+      await settings.settle();
+      expect(settings.stamp()).toMatchObject({ failed: false });
+      expect(daemon.getConfigStore().value.theseTwo).toEqual({
+        keepAccessibilityOn: true,
+        chromeNoteShown: true,
+      });
+      // This copy now holds what the daemon holds, and no save carried the note's flag.
+      expect(settings.config.value.theseTwo).toEqual({
+        keepAccessibilityOn: true,
+        chromeNoteShown: true,
+      });
+      expect(patches).toContainEqual({ theseTwo: { keepAccessibilityOn: true } });
+      expect(JSON.stringify(patches)).not.toContain("chromeNoteShown");
+    },
+    testLimit(60_000),
   );
 
   it(
@@ -842,55 +906,128 @@ describe("her marks in her window", () => {
   );
 
   it(
-    "on Windows the key sends the clipboard's hash first and its text only when a copy is awaited",
+    "on Windows and macOS the daemon asks for the clipboard after its exclusions, during his press only (R60)",
     async () => {
-      for (const platform of ["win32", "darwin"] as const) {
-        const rig = wiringRig();
-        rig.platform = "win32";
-        const daemon = inProcess(rig.wiring);
-        const clipboard = { text: "on his clipboard before", reads: 0 };
-        const desktop = new TheseTwoDesktop(
-          desktopDeps({
-            platform,
-            call: daemon.call,
-            readClipboard: async () => {
-              clipboard.reads += 1;
-              return clipboard.text;
-            },
-          }),
-        );
-        await desktop.pressMark();
-        expect(daemon.captures(), platform).toEqual([
-          { clipboardHash: hashClipboardText("on his clipboard before") },
-        ]);
-        expect(rig.views().at(-1)?.awaitingCopy, platform).toBe(true);
+      // Attached (win32): over a real link, the daemon asks the client that pressed.
+      const rig = wiringRig();
+      rig.platform = "win32";
+      rig.selection.next = { none: "not-on-bus" };
+      const dir = await tempDir("astra-these-two-clip-");
+      const socketPath = join(dir, "daemon.sock");
+      const tokenFile = join(dir, "daemon.token");
+      const captured: Record<string, unknown>[] = [];
+      const marks = buildMarksRpcHandlers(rig.wiring);
+      const server = new DaemonIpcServer({
+        socketPath,
+        tokenFile,
+        handlers: {
+          health: () => HEALTHY,
+          ping: () => ({ ok: true }),
+          ...marks,
+          "marks.capture": (params, ctx) => {
+            captured.push(params);
+            return marks["marks.capture"]?.(params, ctx);
+          },
+        },
+      });
+      await server.start();
+      cleanups.push(() => server.stop());
+      const asked: unknown[] = [];
+      const clipboard = { text: "on his clipboard before", reads: 0 };
+      let desktop: TheseTwoDesktop | null = null;
+      const client = new AttachedDaemonClient({
+        socketPath,
+        tokenFile,
+        // As index.ts registers it.
+        reverseHandlers: {
+          "ui.marksClipboard": (params) => {
+            asked.push(params["want"]);
+            return desktop?.answerClipboard(params["want"]) ?? null;
+          },
+        },
+      });
+      cleanups.push(() => client.detach());
+      await client.connectAndVerify();
+      desktop = new TheseTwoDesktop(
+        desktopDeps({
+          platform: "win32",
+          call: (method, params) => client.call(method, params),
+          readClipboard: async () => {
+            clipboard.reads += 1;
+            return clipboard.text;
+          },
+        }),
+      );
 
-        clipboard.text = "the words he copied";
-        await desktop.pressMark();
-        expect(daemon.captures()[1], platform).toEqual({ clipboardText: "the words he copied" });
-        const [a] = rig.views().at(-1)?.marks ?? [];
-        expect(a, platform).toMatchObject({ label: "A", route: "clipboard" });
-        expect(a?.preview, platform).toContain("the words he copied");
-        // Klipper is never read there.
-        expect(rig.clip.reads, platform).toBe(0);
-        expect(clipboard.reads, platform).toBe(2);
+      // An excluded window in front: the daemon refuses before any read, and asks nothing.
+      rig.front.window = windowOf("notepad", "CanaryPrivate — Notepad", 6100);
+      rig.exclude.test = (target) => target.app === "notepad";
+      await desktop.pressMark();
+      expect(rig.views().at(-1)?.notice).toBe(EXCLUDED_SAID);
+      expect(asked).toEqual([]);
+      expect(clipboard.reads).toBe(0);
 
-        // By voice there is no clipboard to hand over: the IDE alone is offered, and nothing is read.
-        const busReads = rig.selection.reads;
-        await desktop.voice.capture(null);
-        expect(daemon.captures()[2], platform).toEqual({ ideOnly: true });
-        expect(rig.views().at(-1)?.notice, platform).toBe(IDE_ONLY_SAID);
-        expect(rig.views().at(-1)?.awaitingCopy, platform).toBe(false);
-        expect(rig.selection.reads, platform).toBe(busReads);
-        expect(rig.clip.reads, platform).toBe(0);
-        expect(clipboard.reads, platform).toBe(2);
-      }
+      // Elsewhere, the first press: the hash is worked out from the text the daemon asked for.
+      rig.exclude.test = () => false;
+      rig.front.window = windowOf("org.kde.konsole", "bash — Konsole", 4100);
+      await desktop.pressMark();
+      expect(asked).toEqual(["hash"]);
+      expect(rig.views().at(-1)?.awaitingCopy).toBe(true);
+      // The second: its text, now that a copy is awaited.
+      clipboard.text = "the words he copied";
+      await desktop.pressMark();
+      expect(asked).toEqual(["hash", "text"]);
+      const [a] = rig.views().at(-1)?.marks ?? [];
+      expect(a).toMatchObject({ label: "A", route: "clipboard", preview: "the words he copied" });
+      // Nothing of the clipboard went with the presses; Klipper is never read there.
+      expect(captured).toEqual([{}, {}, {}]);
+      expect(rig.clip.reads).toBe(0);
+      expect(clipboard.reads).toBe(2);
+
+      // By voice the IDE alone is offered: nothing is asked or read.
+      const busReads = rig.selection.reads;
+      await desktop.voice.capture(null);
+      expect(captured.at(-1)).toEqual({ ideOnly: true });
+      expect(rig.views().at(-1)?.notice).toBe(IDE_ONLY_SAID);
+      expect(rig.selection.reads).toBe(busReads);
+      expect(asked).toEqual(["hash", "text"]);
+      expect(clipboard.reads).toBe(2);
+
+      // Embedded (darwin): the daemon in this process asks the desktop directly, by the same rule.
+      let local: TheseTwoDesktop | null = null;
+      const own = wiringRig({
+        desktopClipboard: (want) => local?.answerClipboard(want) ?? Promise.resolve(null),
+      });
+      own.platform = "win32";
+      own.selection.next = { none: "not-on-bus" };
+      const inside = inProcess(own.wiring);
+      const copied = { text: "before", reads: 0 };
+      local = new TheseTwoDesktop(
+        desktopDeps({
+          platform: "darwin",
+          call: inside.call,
+          readClipboard: async () => {
+            copied.reads += 1;
+            return copied.text;
+          },
+        }),
+      );
+      own.exclude.test = () => true;
+      await local.pressMark();
+      expect(copied.reads).toBe(0);
+      own.exclude.test = () => false;
+      await local.pressMark();
+      copied.text = "copied on the Mac";
+      await local.pressMark();
+      expect(copied.reads).toBe(2);
+      expect(own.views().at(-1)?.marks[0]?.preview).toBe("copied on the Mac");
+      expect(inside.captures()).toEqual([{}, {}, {}]);
 
       // On Linux the daemon reads Klipper: the desktop's clipboard is never read.
-      const rig = wiringRig();
-      const daemon = inProcess(rig.wiring);
+      const linux = wiringRig();
+      const daemon = inProcess(linux.wiring);
       let reads = 0;
-      const desktop = new TheseTwoDesktop(
+      const onLinux = new TheseTwoDesktop(
         desktopDeps({
           call: daemon.call,
           readClipboard: async () => {
@@ -899,11 +1036,192 @@ describe("her marks in her window", () => {
           },
         }),
       );
-      await desktop.pressMark();
-      await desktop.pressMark();
-      await desktop.voice.capture(null);
+      await onLinux.pressMark();
+      await onLinux.pressMark();
+      await onLinux.voice.capture(null);
       expect(daemon.captures()).toEqual([{}, {}, {}]);
       expect(reads).toBe(0);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "the desktop answers for the clipboard only while its own press is in flight, never while locked (R60)",
+    async () => {
+      const clipboard = {
+        text: "what he copied" as string,
+        reads: 0,
+        onRead: undefined as (() => void) | undefined,
+        fail: false,
+      };
+      const locked = { value: false };
+      const answers: (string | null)[] = [];
+      let during: () => Promise<void> = async () => undefined;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const make = (platform: NodeJS.Platform): TheseTwoDesktop =>
+        new TheseTwoDesktop(
+          desktopDeps({
+            platform,
+            locked: () => locked.value,
+            call: async (method) => {
+              if (method === "marks.capture") await during();
+              return viewOf([]);
+            },
+            readClipboard: async () => {
+              clipboard.reads += 1;
+              clipboard.onRead?.();
+              if (clipboard.fail) throw new Error("CanaryClipboardFailure at /home/him/secret");
+              return clipboard.text;
+            },
+          }),
+        );
+      const desktop = make("win32");
+      const ask = (want: unknown) => async (): Promise<void> => {
+        answers.push(await desktop.answerClipboard(want));
+      };
+
+      // No press in flight: nothing is read.
+      expect(await desktop.answerClipboard("hash")).toBeNull();
+      expect(clipboard.reads).toBe(0);
+
+      // During his press: the text, whether the hash or the text is wanted; nothing else is asked for.
+      during = async () => {
+        await ask("hash")();
+        await ask("text")();
+        await ask("everything")();
+      };
+      await desktop.pressMark();
+      expect(answers.splice(0)).toEqual(["what he copied", "what he copied", null]);
+      expect(clipboard.reads).toBe(2);
+
+      // Cut as the daemon cuts it.
+      clipboard.text = "z".repeat(150_000);
+      during = ask("hash");
+      await desktop.pressMark();
+      expect(answers.splice(0).map((a) => a?.length)).toEqual([HANDED_CLIPBOARD_MAX]);
+
+      // Locked: not read at all.
+      locked.value = true;
+      await desktop.pressMark();
+      expect(answers.splice(0)).toEqual([null]);
+      expect(clipboard.reads).toBe(3);
+      locked.value = false;
+
+      // A lock that comes while it is read: what was read is dropped.
+      clipboard.onRead = () => {
+        locked.value = true;
+      };
+      await desktop.pressMark();
+      expect(answers.splice(0)).toEqual([null]);
+      clipboard.onRead = undefined;
+      locked.value = false;
+
+      // A read that fails is unproven: null, and the log names the error's kind only.
+      clipboard.fail = true;
+      await desktop.pressMark();
+      expect(answers.splice(0)).toEqual([null]);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Canary|secret/);
+      clipboard.fail = false;
+
+      // Once the press is over, and for a capture by voice, nothing is answered.
+      let after: Promise<string | null> = Promise.resolve("unset");
+      during = async () => {
+        after = new Promise((resolve) =>
+          setTimeout(() => resolve(desktop.answerClipboard("text")), 0),
+        );
+      };
+      await desktop.pressMark();
+      expect(await after).toBeNull();
+      during = ask("text");
+      await desktop.voice.capture(null);
+      expect(answers.splice(0)).toEqual([null]);
+
+      // On Linux the daemon reads Klipper: the desktop never answers.
+      const onLinux = make("linux");
+      during = async () => {
+        answers.push(await onLinux.answerClipboard("text"));
+      };
+      const reads = clipboard.reads;
+      await onLinux.pressMark();
+      expect(answers.splice(0)).toEqual([null]);
+      expect(clipboard.reads).toBe(reads);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "her window is shown only once the capture is done (R62)",
+    async () => {
+      const order: string[] = [];
+      const win = hiddenWindow();
+      const shown = win.showInactive;
+      win.showInactive = () => {
+        order.push("shown");
+        shown();
+      };
+      let fail = false;
+      const desktop = new TheseTwoDesktop(
+        desktopDeps({
+          window: () => win,
+          call: async (method) => {
+            order.push(`${method} sent`);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            order.push(`${method} answered`);
+            if (fail) throw new Error("no daemon");
+            return viewOf([]);
+          },
+        }),
+      );
+      await desktop.pressMark();
+      expect(order).toEqual(["marks.capture sent", "marks.capture answered", "shown"]);
+
+      // A call that failed still shows it afterwards, never before.
+      win.visible = false;
+      order.length = 0;
+      fail = true;
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      await desktop.pressMark();
+      expect(order).toEqual(["marks.capture sent", "marks.capture answered", "shown"]);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "the panel's failed change reaches the page as a fixed line, never the daemon's words (R63)",
+    async () => {
+      const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+      const ipcMain = {
+        handle: (
+          channel: string,
+          handler: (event: unknown, ...args: unknown[]) => Promise<unknown>,
+        ) => void handlers.set(channel, handler),
+      } as unknown as Pick<Electron.IpcMain, "handle">;
+      const secret = "/home/him/CanarySecretProject/Source/MyActor.cpp";
+      const desktop = new TheseTwoDesktop(
+        desktopDeps({
+          call: async () => {
+            throw new Error(`ENOENT: no such file, open '${secret}'`);
+          },
+        }),
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const fromMain = { value: true };
+      registerMarksIpc(ipcMain, { fromMainWindow: () => fromMain.value, marks: desktop });
+      const forget = handlers.get("marks:forget");
+      const reanchor = handlers.get("marks:reanchor");
+      await expect(forget?.({}, "A")).rejects.toThrow(new Error(MARKS_NOT_CHANGED));
+      await expect(reanchor?.({}, "B", true)).rejects.toThrow(new Error(MARKS_NOT_CHANGED));
+      expect(MARKS_NOT_CHANGED).toBe("Her marks could not be changed.");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("CanarySecretProject");
+      // Refusals of its own still say why, and the daemon is not called.
+      fromMain.value = false;
+      await expect(forget?.({}, "A")).rejects.toThrow("Not allowed from here.");
+      fromMain.value = true;
+      await expect(forget?.({}, "C")).rejects.toThrow("Forget A, B or both.");
+      // A change that worked resolves as before.
+      const fine = new TheseTwoDesktop(desktopDeps({ call: async () => viewOf([]) }));
+      registerMarksIpc(ipcMain, { fromMainWindow: () => true, marks: fine });
+      await expect(handlers.get("marks:forget")?.({}, "both")).resolves.toBeUndefined();
     },
     testLimit(20_000),
   );

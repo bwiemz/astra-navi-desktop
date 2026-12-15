@@ -1,5 +1,5 @@
 import type { FastVoiceMarks, MarkLabel } from "../core/fastVoiceCommands.ts";
-import { hashClipboardText } from "../core/theseTwo/clipboardMark.ts";
+import { HANDED_CLIPBOARD_MAX } from "../core/theseTwo/clipboardMark.ts";
 import type { BrainEvent, DetailItem, EvidenceLine, MarkView, MarksView } from "../shared/ipc.ts";
 import type { DetailJumps } from "./detailJumps.ts";
 
@@ -11,14 +11,11 @@ import type { DetailJumps } from "./detailJumps.ts";
  * moves the pointer, types, or takes focus: her window is only ever shown inactive.
  */
 
-/** Where desktop main hands its own clipboard to the daemon; on Linux the daemon reads Klipper. */
+/** Where the daemon asks desktop main for his clipboard; on Linux it reads Klipper itself. */
 const HANDS_OVER_CLIPBOARD: ReadonlySet<NodeJS.Platform> = new Set(["win32", "darwin"]);
 
-/**
- * At most this much of the clipboard is hashed or handed over: far more than a mark keeps, well
- * under the daemon link's 1 MiB frame. Both presses cut it the same way, so "unchanged" holds.
- */
-export const CLIPBOARD_HANDOVER_MAX = 100_000;
+/** What the page is told when the panel's change failed: never the daemon's words (a path, say). */
+export const MARKS_NOT_CHANGED = "Her marks could not be changed.";
 
 const NO_MARKS: MarksView = { marks: [], evidence: [], notice: null, awaitingCopy: false };
 
@@ -34,7 +31,7 @@ export interface TheseTwoDesktopDeps {
   toWindow(event: BrainEvent): void;
   /** Says her line about the marks as a read-out: words heard over it are not his (G26). */
   sayReadOut(line: string): void;
-  /** Electron's clipboard text; read on win32/darwin only, at a press of the mark key. */
+  /** Electron's clipboard text; read on win32/darwin only, when the daemon asks during a press. */
   readClipboard(): Promise<string>;
   /** Her window, or null when there is none. */
   window(): { isVisible(): boolean; showInactive(): void } | null;
@@ -112,8 +109,8 @@ function jumpItem(mark: MarkView & { openPath: string }): DetailItem {
 
 export class TheseTwoDesktop {
   private readonly deps: TheseTwoDesktopDeps;
-  /** Whether the daemon's last view said a first press is waiting for a copy. */
-  private awaitingCopy = false;
+  /** The mark key's press whose `marks.capture` is in flight; the clipboard is answered only then. */
+  private pressing: object | null = null;
   /** Presses and spoken captures, one at a time: each reads what the last one left. */
   private presses: Promise<unknown> = Promise.resolve();
   /** Views reach the window in the order they came, each once its jump ids are issued. */
@@ -137,30 +134,57 @@ export class TheseTwoDesktop {
       console.warn("[these-two] a malformed marks view was dropped");
       return;
     }
-    this.awaitingCopy = view.awaitingCopy;
     if (view.notice !== null && view.notice.trim() !== "") this.deps.sayReadOut(view.notice);
     this.send(view);
   }
 
-  /** The mark key. A hidden window is shown without focus, as push-to-talk shows it. */
+  /**
+   * The mark key. A hidden window is shown without focus, as push-to-talk shows it, and only once
+   * the capture is done: shown before, her own window could be the one in front when it is read.
+   */
   pressMark(): Promise<void> {
     return this.oneAtATime(async () => {
-      const window = this.deps.window();
-      if (!this.deps.locked() && window !== null && !window.isVisible()) window.showInactive();
+      const press = {};
+      this.pressing = press;
       try {
-        const result = await this.deps.call("marks.capture", await this.clipboardParams());
-        this.note(result);
+        await this.deps.call("marks.capture", {});
       } catch (error) {
         console.warn("[these-two] the mark key's call failed:", errorName(error));
+      } finally {
+        if (this.pressing === press) this.pressing = null;
       }
+      const window = this.deps.window();
+      if (!this.deps.locked() && window !== null && !window.isVisible()) window.showInactive();
     });
+  }
+
+  /**
+   * The daemon's ask for his clipboard (`ui.marksClipboard`, or the embedded daemon's bridge): on
+   * win32/darwin, at copy-then-mark, after its exclusions. Answered only while this desktop's own
+   * press of the mark key is in flight and the screen is not locked: the text, cut as the daemon
+   * cuts it, which hashes it itself. Null otherwise, when it cannot be read, and when a lock or the
+   * press's end came while it was read.
+   */
+  async answerClipboard(want: unknown): Promise<string | null> {
+    const press = this.pressing;
+    if (press === null || (want !== "hash" && want !== "text")) return null;
+    if (!HANDS_OVER_CLIPBOARD.has(this.deps.platform) || this.deps.locked()) return null;
+    let text: string;
+    try {
+      text = await this.deps.readClipboard();
+    } catch (error) {
+      console.warn("[these-two] the clipboard could not be read:", errorName(error));
+      return null;
+    }
+    if (this.deps.locked() || this.pressing !== press) return null;
+    return text.slice(0, HANDED_CLIPBOARD_MAX);
   }
 
   /** The dismiss key: both marks go, and any copy the mark key was waiting for. */
   pressDismiss(): Promise<void> {
     return this.oneAtATime(async () => {
       try {
-        this.note(await this.deps.call("marks.forget", { which: "both" }));
+        await this.deps.call("marks.forget", { which: "both" });
       } catch (error) {
         console.warn("[these-two] the dismiss key's call failed:", errorName(error));
       }
@@ -169,12 +193,12 @@ export class TheseTwoDesktop {
 
   /** From her window's panel: forget one mark or both. */
   async forget(which: MarkLabel | "both"): Promise<void> {
-    this.note(await this.deps.call("marks.forget", { which }));
+    await this.deps.call("marks.forget", { which });
   }
 
   /** From her window's panel: his answer to a stale mark. */
   async reanchor(label: MarkLabel, accept: boolean): Promise<void> {
-    this.note(await this.deps.call("marks.reanchor", { label, accept }));
+    await this.deps.call("marks.reanchor", { label, accept });
   }
 
   /**
@@ -185,7 +209,6 @@ export class TheseTwoDesktop {
     try {
       const view = readMarksView(await this.deps.call("marks.list"));
       if (view === null) return;
-      this.awaitingCopy = view.awaitingCopy;
       this.send({ ...view, notice: null });
     } catch (error) {
       console.warn("[these-two] her marks could not be listed:", errorName(error));
@@ -202,20 +225,18 @@ export class TheseTwoDesktop {
         void this.resync();
         return;
       }
-      this.awaitingCopy = false;
       this.send(NO_MARKS);
     });
   }
 
   private captureByVoice(label: MarkLabel | null): Promise<void> {
     return this.oneAtATime(async () => {
-      // On win32/darwin there is no clipboard to hand over by voice: the IDE alone is offered.
+      // On win32/darwin the clipboard is answered for the key alone: the IDE alone is offered.
       const ideOnly = HANDS_OVER_CLIPBOARD.has(this.deps.platform);
-      const result = await this.deps.call("marks.capture", {
+      await this.deps.call("marks.capture", {
         ...(label === null ? {} : { label }),
         ...(ideOnly ? { ideOnly } : {}),
       });
-      this.note(result);
     });
   }
 
@@ -225,7 +246,7 @@ export class TheseTwoDesktop {
     if (which !== "both" && held !== null && !held.some((mark) => mark.label === which)) {
       return held.length === 0 ? "Nothing is marked." : `${which} isn't marked.`;
     }
-    this.note(await this.deps.call("marks.forget", { which }));
+    await this.deps.call("marks.forget", { which });
     if (which !== "both") return `Forgot ${which}.`;
     if (held === null || held.length === 2) return "Cleared both.";
     return held[0] ? `Cleared ${held[0].label}.` : "Nothing is marked.";
@@ -246,7 +267,6 @@ export class TheseTwoDesktop {
     const lines: string[] = [];
     for (const { label } of stale) {
       const after = readMarksView(await this.deps.call("marks.reanchor", { label, accept: true }));
-      if (after !== null) this.awaitingCopy = after.awaitingCopy;
       const now = after?.marks.find((mark) => mark.label === label);
       lines.push(
         now !== undefined && now.stale === null && now.place !== null
@@ -261,34 +281,7 @@ export class TheseTwoDesktop {
   private async heldNow(): Promise<MarkView[]> {
     const view = readMarksView(await this.deps.call("marks.list"));
     if (view === null) throw new Error("No marks view");
-    this.awaitingCopy = view.awaitingCopy;
     return view.marks;
-  }
-
-  /**
-   * On win32/darwin: the clipboard's hash at a first press, and its text only at the press a copy
-   * is awaited for. On Linux, and while locked, nothing: the daemon reads Klipper, or refuses.
-   */
-  private async clipboardParams(): Promise<Record<string, string>> {
-    if (!HANDS_OVER_CLIPBOARD.has(this.deps.platform) || this.deps.locked()) return {};
-    // Asked now: a lock or a restart may have dropped the copy the last view was waiting for.
-    await this.heldNow().catch(() => undefined);
-    if (this.deps.locked()) return {};
-    let text = "";
-    try {
-      text = (await this.deps.readClipboard()).slice(0, CLIPBOARD_HANDOVER_MAX);
-    } catch (error) {
-      console.warn("[these-two] the clipboard could not be read:", errorName(error));
-    }
-    // A lock that came while reading: nothing of the clipboard goes.
-    if (this.deps.locked()) return {};
-    return this.awaitingCopy ? { clipboardText: text } : { clipboardHash: hashClipboardText(text) };
-  }
-
-  /** What a call answered: only whether a copy is awaited. Her line comes with the `marks` event. */
-  private note(result: unknown): void {
-    const view = readMarksView(result);
-    if (view !== null) this.awaitingCopy = view.awaitingCopy;
   }
 
   private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
@@ -359,6 +352,18 @@ export function registerShortcuts(
   return { failed };
 }
 
+/** The daemon's error stays here, by its name only: its words could carry a path. */
+async function changingMarks(change: () => Promise<void>): Promise<void> {
+  const changed = await change().then(
+    () => true,
+    (error: unknown) => {
+      console.warn("[these-two] the panel's change failed:", errorName(error));
+      return false;
+    },
+  );
+  if (!changed) throw new Error(MARKS_NOT_CHANGED);
+}
+
 /** Her window's panel: forget and re-anchor, answered for her own window only. */
 export function registerMarksIpc(
   ipcMain: Pick<Electron.IpcMain, "handle">,
@@ -370,7 +375,7 @@ export function registerMarksIpc(
   ipcMain.handle("marks:forget", async (event, which: unknown): Promise<void> => {
     if (!deps.fromMainWindow(event)) throw new Error("Not allowed from here.");
     if (which !== "both" && !isLabel(which)) throw new Error("Forget A, B or both.");
-    await deps.marks.forget(which);
+    await changingMarks(() => deps.marks.forget(which));
   });
   ipcMain.handle(
     "marks:reanchor",
@@ -379,7 +384,7 @@ export function registerMarksIpc(
       if (!isLabel(label) || typeof accept !== "boolean") {
         throw new Error("Re-anchor A or B, yes or no.");
       }
-      await deps.marks.reanchor(label, accept);
+      await changingMarks(() => deps.marks.reanchor(label, accept));
     },
   );
 }

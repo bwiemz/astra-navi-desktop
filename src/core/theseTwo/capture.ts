@@ -70,13 +70,10 @@ export type CaptureOutcome =
   | { copyThenMark: "chrome" | "firefox-switch-off" | "not-readable"; said: string }
   | { clipboard: ClipboardRefusal; said: string };
 
-/** Desktop main may hand over its own clipboard (win32/darwin): a hash at the first press, the text at the second. */
-export interface GivenClipboard {
-  clipboardHash?: string;
-  clipboardText?: string;
+export interface CaptureOptions {
   /**
-   * Marking by voice on win32/darwin: only the IDE is offered. There is no clipboard to hand over
-   * by voice, and a copy the key is waiting for is left for the key.
+   * Marking by voice on win32/darwin: only the IDE is offered. The clipboard there is the desktop's,
+   * asked only during a press of the mark key, and a copy the key is waiting for is left for it.
    */
   ideOnly?: boolean;
 }
@@ -326,7 +323,7 @@ export async function capture(
   store: MarkStore,
   deps: CaptureDeps,
   wanted?: Label,
-  given: GivenClipboard = {},
+  options: CaptureOptions = {},
 ): Promise<CaptureOutcome> {
   if (deps.locked()) return LOCKED;
   const label = wanted ?? store.next();
@@ -361,7 +358,9 @@ export async function capture(
     taken = await fromIde(ide, deps.anchor);
     if (deps.locked()) return LOCKED;
   }
-  if (taken === null && given.ideOnly === true) return { refused: "nothing", said: IDE_ONLY_SAID };
+  if (taken === null && options.ideOnly === true) {
+    return { refused: "nothing", said: IDE_ONLY_SAID };
+  }
 
   // 3. The accessibility bus.
   let read: SelectionRead = { none: "not-on-bus" };
@@ -385,10 +384,11 @@ export async function capture(
     }
   }
 
-  // 4. Copy, then mark: the first press keeps a hash, the second takes what was copied.
+  // 4. Copy, then mark: the first press keeps a hash, the second takes what was copied. The
+  // clipboard is read here and nowhere earlier, so an excluded window's press never reads it.
   if (taken === null) {
     if (!deps.clipboard.pending()) {
-      await deps.clipboard.snapshot(given.clipboardHash);
+      await deps.clipboard.snapshot();
       if (deps.locked()) {
         deps.clipboard.clear();
         return LOCKED;
@@ -402,7 +402,7 @@ export async function capture(
       if (withNote) deps.noteChromeShown();
       return { copyThenMark: kind, said: copyThenMarkSaid(kind, source, read, withNote) };
     }
-    const took = await deps.clipboard.take(given.clipboardText);
+    const took = await deps.clipboard.take();
     if (deps.locked()) return LOCKED;
     if ("refused" in took) return { clipboard: took.refused, said: clipboardSaid(took.refused) };
     const { text, cut } = kept(took.text, false);

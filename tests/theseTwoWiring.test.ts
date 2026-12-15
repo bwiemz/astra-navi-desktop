@@ -14,8 +14,21 @@ import {
 import type { FileAnchor, LogAnchor, Mark } from "../src/core/theseTwo/types";
 import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
 import { MARKS_STUB, markedPairBlock } from "../src/core/theseTwo/markedPrompt";
-import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers";
-import { KEEP_HOLDER, latestBuildAtFor, selectionLines } from "../src/daemon/theseTwoWiring";
+import {
+  HANDED_CLIPBOARD_MAX,
+  hashClipboardText,
+  type ClipboardWant,
+} from "../src/core/theseTwo/clipboardMark";
+import {
+  buildMarksRpcHandlers,
+  MARKS_CLIPBOARD_METHOD,
+} from "../src/daemon/handlers/marksHandlers";
+import {
+  KEEP_HOLDER,
+  latestBuildAtFor,
+  selectionLines,
+  type AskClipboard,
+} from "../src/daemon/theseTwoWiring";
 import type { MarksView } from "../src/shared/ipc";
 import { NO_ANCHOR, T0, selectedText, windowOf, wiringRig } from "./helpers/theseTwoWiringRig";
 
@@ -477,6 +490,22 @@ describe("what leaves the wiring", () => {
     expect(r.logged.join("\n")).not.toMatch(/Canary/);
   });
 
+  it("the Chrome note's flag, once saved, is announced so an attached desktop reloads it (R63)", async () => {
+    const changed: string[] = [];
+    const r = wiringRig({ onConfigChanged: (path) => void changed.push(path) });
+    r.front.window = windowOf("google-chrome", "Docs — Google Chrome", 5100);
+    r.selection.next = { none: "not-on-bus" };
+    await r.wiring.capture();
+    await settle();
+    expect(r.settings.chromeNoteShown).toBe(true);
+    expect(changed).toEqual(["theseTwo"]);
+    // Not said again, so not saved or announced again.
+    await r.wiring.forget("both");
+    await r.wiring.capture();
+    await settle();
+    expect(changed).toEqual(["theseTwo"]);
+  });
+
   it("an identical view is not sent twice, and an empty panel is not sent at all", async () => {
     const r = wiringRig();
     await r.wiring.forget("both");
@@ -590,6 +619,175 @@ describe("a lock in the middle of a press", () => {
     r.clip.current = "copied around the lock";
     const next = await r.wiring.capture();
     expect(next.marks).toEqual([]);
+  });
+});
+
+/** The desktop's clipboard as the daemon asks for it on win32/darwin: each `want`, in order. */
+function desktopClipboard(answers: (string | null | Error | number)[]): {
+  ask: AskClipboard;
+  wants: ClipboardWant[];
+  onAsk?: () => void;
+} {
+  const desk = {
+    wants: [] as ClipboardWant[],
+    onAsk: undefined as (() => void) | undefined,
+    ask: async (want: ClipboardWant): Promise<unknown> => {
+      const answer = answers[Math.min(desk.wants.length, answers.length - 1)] ?? null;
+      desk.wants.push(want);
+      await Promise.resolve();
+      desk.onAsk?.();
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+  return desk;
+}
+
+/** The snapshot's hash, as the daemon keeps it between a first press and a second. */
+function heldHash(r: { wiring: unknown }): string | null | undefined {
+  const { clipboard } = r.wiring as { clipboard: { snap: { hash: string | null } | null } };
+  return clipboard.snap?.hash;
+}
+
+describe("on Windows and macOS the daemon asks the desktop for the clipboard (R60)", () => {
+  function onWindows(): ReturnType<typeof wiringRig> {
+    const r = wiringRig();
+    r.platform = "win32";
+    r.selection.next = { none: "not-on-bus" };
+    return r;
+  }
+
+  it("an excluded window in front: the desktop is never asked, by either route", async () => {
+    const embedded = desktopClipboard(["never"]);
+    for (const r of [onWindows(), wiringRig({ desktopClipboard: embedded.ask })]) {
+      r.platform = "win32";
+      r.selection.next = { none: "not-on-bus" };
+      const pressing = desktopClipboard(["never"]);
+      r.front.window = windowOf("notepad", "CanaryPrivateNotes — Notepad", 6100);
+      r.exclude.test = (t) => t.app === "notepad";
+      for (let press = 0; press < 2; press += 1) {
+        const view = await r.wiring.capture({}, pressing.ask);
+        expect(view.notice).toBe(EXCLUDED_SAID);
+        expect(view.awaitingCopy).toBe(false);
+      }
+      expect(pressing.wants).toEqual([]);
+      expect(r.clip.reads).toBe(0);
+    }
+    expect(embedded.wants).toEqual([]);
+  });
+
+  it("is asked for the hash at the first press and for the text only when a copy is awaited", async () => {
+    const r = onWindows();
+    const desk = desktopClipboard(["on his clipboard before", "the words he copied"]);
+    const first = await r.wiring.capture({}, desk.ask);
+    expect(desk.wants).toEqual(["hash"]);
+    expect(first.awaitingCopy).toBe(true);
+    expect(heldHash(r)).toBe(hashClipboardText("on his clipboard before"));
+
+    const second = await r.wiring.capture({}, desk.ask);
+    expect(desk.wants).toEqual(["hash", "text"]);
+    expect(second.marks.map((m) => [m.label, m.route, m.preview])).toEqual([
+      ["A", "clipboard", "the words he copied"],
+    ]);
+    // A selection read over the bus, or by the IDE, is never followed by a clipboard ask.
+    r.platform = "linux";
+    r.selection.next = selectedText("read over the bus");
+    await r.wiring.capture({}, desk.ask);
+    expect(desk.wants).toEqual(["hash", "text"]);
+    expect(r.clip.reads).toBe(0); // Klipper is not read on Windows
+  });
+
+  it("is asked before the client that pressed when the desktop is in this process", async () => {
+    const embedded = desktopClipboard(["before", "copied"]);
+    const r = wiringRig({ desktopClipboard: embedded.ask });
+    r.platform = "win32";
+    r.selection.next = { none: "not-on-bus" };
+    const pressing = desktopClipboard(["not asked"]);
+    await r.wiring.capture({}, pressing.ask);
+    const view = await r.wiring.capture({}, pressing.ask);
+    expect(embedded.wants).toEqual(["hash", "text"]);
+    expect(pressing.wants).toEqual([]);
+    expect(view.marks[0]?.preview).toBe("copied");
+  });
+
+  it("cuts the text at 100,000 characters before hashing it, so a copy changed past that is unchanged", async () => {
+    const r = onWindows();
+    const long = "x".repeat(150_000);
+    const desk = desktopClipboard([long, `${"x".repeat(HANDED_CLIPBOARD_MAX)}${"y".repeat(9)}`]);
+    await r.wiring.capture({}, desk.ask);
+    expect(heldHash(r)).toBe(hashClipboardText(long.slice(0, HANDED_CLIPBOARD_MAX)));
+    const second = await r.wiring.capture({}, desk.ask);
+    expect(second.marks).toEqual([]);
+    expect(second.notice).toMatch(/^Nothing new was copied/);
+  });
+
+  it("no answer is unproven: unavailable, never the hash of nothing", async () => {
+    const unread = "I can't read the clipboard here, so I didn't take anything.";
+    const answers: (string | null | Error | number)[] = [null, new Error("no window"), 42];
+    for (const first of answers) {
+      const r = onWindows();
+      const desk = desktopClipboard([first, "copied after"]);
+      const offered = await r.wiring.capture({}, desk.ask);
+      expect(offered.awaitingCopy).toBe(true);
+      expect(heldHash(r)).toBeNull();
+      expect(heldHash(r)).not.toBe(hashClipboardText(""));
+      const view = await r.wiring.capture({}, desk.ask);
+      expect(view.marks).toEqual([]);
+      expect(view.notice).toBe(unread);
+    }
+    // A text the desktop could not read at the second press is unavailable too.
+    const r = onWindows();
+    const desk = desktopClipboard(["before", null]);
+    await r.wiring.capture({}, desk.ask);
+    expect((await r.wiring.capture({}, desk.ask)).notice).toBe(unread);
+    // No client to ask (a call from the command line, say): nothing is read, nothing taken.
+    const bare = onWindows();
+    await bare.wiring.capture();
+    expect((await bare.wiring.capture()).notice).toBe(unread);
+    expect(bare.clip.reads).toBe(0);
+  });
+
+  it("a lock that comes after the desktop answered drops what it answered", async () => {
+    const r = onWindows();
+    const desk = desktopClipboard(["before", "copied, then the lock"]);
+    await r.wiring.capture({}, desk.ask);
+    desk.onAsk = () => {
+      r.lock.locked = true;
+    };
+    const view = await r.wiring.capture({}, desk.ask);
+    expect(desk.wants).toEqual(["hash", "text"]);
+    expect(view.notice).toBe(LOCKED_SAID);
+    expect(r.wiring.store.all()).toEqual([]);
+    expect(view.awaitingCopy).toBe(false);
+
+    // At the first press: no copy is left awaited.
+    const first = onWindows();
+    const early = desktopClipboard(["before"]);
+    early.onAsk = () => first.wiring.onLock();
+    const offered = await first.wiring.capture({}, early.ask);
+    expect(offered.notice).toBe(LOCKED_SAID);
+    expect(offered.awaitingCopy).toBe(false);
+  });
+
+  it("the client is asked during its own capture only", async () => {
+    const r = onWindows();
+    const desk = desktopClipboard(["before", "copied"]);
+    await r.wiring.capture({}, desk.ask);
+    // Another caller's capture (no client of its own) does not reach the first one's client.
+    expect((await r.wiring.capture()).marks).toEqual([]);
+    expect(desk.wants).toEqual(["hash"]);
+  });
+
+  it("on Linux Klipper is read and no desktop is asked", async () => {
+    const r = wiringRig({ desktopClipboard: desktopClipboard(["never"]).ask });
+    r.selection.next = { none: "not-on-bus" };
+    const desk = desktopClipboard(["never"]);
+    await r.wiring.capture({}, desk.ask);
+    r.clip.current = "copied on Linux";
+    const view = await r.wiring.capture({}, desk.ask);
+    expect(view.marks[0]?.preview).toBe("copied on Linux");
+    expect(r.clip.reads).toBe(2);
+    expect(desk.wants).toEqual([]);
   });
 });
 
@@ -826,43 +1024,74 @@ describe("the daemon's calls", () => {
   const EMPTY: MarksView = { marks: [], evidence: [], notice: null, awaitingCopy: false };
   function calls() {
     const seen: unknown[] = [];
+    const asks: (AskClipboard | undefined)[] = [];
     const handlers = buildMarksRpcHandlers({
-      capture: async (p) => (seen.push(["capture", p]), EMPTY),
+      capture: async (p, ask) => (seen.push(["capture", p]), asks.push(ask), EMPTY),
       forget: async (w) => (seen.push(["forget", w]), EMPTY),
       list: () => (seen.push(["list"]), EMPTY),
       reanchor: async (l, a) => (seen.push(["reanchor", l, a]), EMPTY),
     });
-    const call = (name: string, params: Record<string, unknown>): unknown => {
+    const call = (
+      name: string,
+      params: Record<string, unknown>,
+      ctx: Record<string, unknown> = {},
+    ): unknown => {
       const handler = handlers[name];
       if (!handler) throw new Error(`no ${name}`);
-      return handler(params, { emitEvent: () => undefined } as never);
+      return handler(params, { emitEvent: () => undefined, ...ctx } as never);
     };
-    return { seen, call };
+    return { seen, asks, call };
   }
 
   it("pass what is valid through", async () => {
     const { seen, call } = calls();
-    const hash = "a".repeat(64);
     await call("marks.capture", {});
-    await call("marks.capture", { label: "B", clipboardHash: hash, clipboardText: "t" });
+    await call("marks.capture", { label: "B", ideOnly: true });
+    // A clipboard handed in is not taken: the daemon asks for it itself, after the exclusions.
+    await call("marks.capture", { clipboardHash: "a".repeat(64), clipboardText: "t" });
     await call("marks.forget", { which: "both" });
     await call("marks.list", {});
     await call("marks.reanchor", { label: "A", accept: false });
     expect(seen).toEqual([
       ["capture", {}],
-      ["capture", { label: "B", clipboardHash: hash, clipboardText: "t" }],
+      ["capture", { label: "B", ideOnly: true }],
+      ["capture", {}],
       ["forget", "both"],
       ["list"],
       ["reanchor", "A", false],
     ]);
   });
 
+  it("a capture asks the client that pressed for its clipboard, and nothing else", async () => {
+    const { asks, call } = calls();
+    const reverse: [string, unknown, unknown][] = [];
+    const stop = new AbortController();
+    await call(
+      "marks.capture",
+      {},
+      {
+        signal: stop.signal,
+        callClient: async (method: string, params: unknown, options: unknown) => {
+          reverse.push([method, params, options]);
+          return "his copy";
+        },
+      },
+    );
+    expect(reverse).toEqual([]); // nothing is asked until the capture itself asks
+    expect(await asks[0]?.("text")).toBe("his copy");
+    expect(reverse).toEqual([
+      [MARKS_CLIPBOARD_METHOD, { want: "text" }, { timeoutMs: 5_000, signal: stop.signal }],
+    ]);
+    expect(MARKS_CLIPBOARD_METHOD).toBe("ui.marksClipboard");
+    // In process (the embedded daemon's own calls), there is no client to ask.
+    await call("marks.capture", {});
+    expect(asks[1]).toBeUndefined();
+  });
+
   it("refuse what is not", () => {
     const { seen, call } = calls();
     expect(() => call("marks.capture", { label: "C" })).toThrow(/"A" or "B"/);
-    expect(() => call("marks.capture", { clipboardHash: "not-a-hash" })).toThrow(/sha256/);
-    expect(() => call("marks.capture", { clipboardHash: "A".repeat(64) })).toThrow(/sha256/);
-    expect(() => call("marks.capture", { clipboardText: 3 })).toThrow(/text/);
+    expect(() => call("marks.capture", { ideOnly: "yes" })).toThrow(/true or false/);
     expect(() => call("marks.forget", { which: "all" })).toThrow(/"both"/);
     expect(() => call("marks.reanchor", { label: "A", accept: "yes" })).toThrow(/true or false/);
     expect(() => call("marks.reanchor", { accept: true })).toThrow(/"A" or "B"/);

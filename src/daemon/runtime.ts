@@ -805,6 +805,8 @@ export class AstraDaemon {
     this.theseTwo = new TheseTwoWiring({
       config: this.config,
       emit: (event) => this.emitBrainEvent(event),
+      onConfigChanged: (path) => this.ipcServer?.broadcastEvent("config:changed", { path }),
+      desktopClipboard: this.uiBridge.onMarksClipboard, // embedded; attached asks who pressed
       locked: () => this.screenLocked || this.isLocked(),
       adapter: () => this.platformAdapter,
       accessibilitySwitch: () => this.accessibilitySwitch,
@@ -4917,8 +4919,9 @@ export class AstraDaemon {
       // Followed to the end of this message's own turn, not of whatever else she is doing.
       const ticket = new TurnTicket();
       const listener = (ev: BrainEvent): void => {
-        // Another turn's words, questions or errors (the user's own chat) are not this reply.
-        if (!brain.isCurrentTurn(ticket)) return;
+        // Another turn's words, questions or errors (the user's own chat) are not this reply. His
+        // marks (8A) stay on this PC: never to this caller, which may be his phone or the LAN.
+        if (!brain.isCurrentTurn(ticket) || ev.type === "marks") return;
         onEvent?.("brain:event", ev);
         if (ev.type === "text") {
           chunks.push(ev.delta);

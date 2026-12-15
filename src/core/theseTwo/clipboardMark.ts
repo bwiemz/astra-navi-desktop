@@ -8,8 +8,12 @@ import { createHash } from "node:crypto";
 import { run, type DesktopRunner } from "../desktop.ts";
 import { withoutSecrets } from "../secrets.ts";
 
+/** What a press wants of the clipboard: its hash at the first press, its text at the second. */
+export type ClipboardWant = "hash" | "text";
+
 export interface ClipboardSource {
-  readCurrent(): Promise<string | null>;
+  /** The current item's text, or null when it cannot be read (unproven, never ""). */
+  readCurrent(want: ClipboardWant): Promise<string | null>;
 }
 
 export type ClipboardRefusal =
@@ -18,7 +22,14 @@ export type ClipboardRefusal =
 const DEFAULT_WINDOW_MS = 30_000;
 const MIN_PASSWORD_LENGTH = 16;
 
-/** sha256 hex; the Electron side uses this too so both hash alike. */
+/**
+ * At most this much of a desktop's clipboard (win32/darwin) is hashed or taken: far more than a
+ * mark keeps, and well under the daemon link's 1 MiB frame. Both presses cut it alike, so a copy
+ * that differs only past the cut is "unchanged".
+ */
+export const HANDED_CLIPBOARD_MAX = 100_000;
+
+/** sha256 hex. */
 export function hashClipboardText(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -79,17 +90,13 @@ export class ClipboardMark {
     this.windowMs = deps.windowMs ?? DEFAULT_WINDOW_MS;
   }
 
-  /** Keeps a hash and the time. `givenHash` comes from the desktop side on win32/darwin. */
-  async snapshot(givenHash?: string): Promise<void> {
+  /** Keeps a hash and the time. */
+  async snapshot(): Promise<void> {
     this.snap = null;
     const generation = this.generation;
-    let hash: string | null = givenHash ?? null;
-    if (givenHash === undefined) {
-      const text = await this.source.readCurrent();
-      hash = text === null ? null : hashClipboardText(text);
-    }
+    const text = await this.source.readCurrent("hash");
     if (generation !== this.generation) return; // cleared while reading
-    this.snap = { hash, at: this.now() };
+    this.snap = { hash: text === null ? null : hashClipboardText(text), at: this.now() };
   }
 
   pending(): boolean {
@@ -97,13 +104,13 @@ export class ClipboardMark {
   }
 
   /** The snapshot is cleared on every path. */
-  async take(givenText?: string): Promise<{ text: string } | { refused: ClipboardRefusal }> {
+  async take(): Promise<{ text: string } | { refused: ClipboardRefusal }> {
     const snap = this.snap;
     this.snap = null;
     if (snap === null) return { refused: "no-snapshot" };
     if (this.now() - snap.at > this.windowMs) return { refused: "too-late" };
     if (snap.hash === null) return { refused: "unavailable" };
-    const text = givenText ?? (await this.source.readCurrent());
+    const text = await this.source.readCurrent("text");
     if (text === null) return { refused: "unavailable" };
     if (text.trim() === "") return { refused: "empty" };
     if (hashClipboardText(text) === snap.hash) return { refused: "unchanged" };

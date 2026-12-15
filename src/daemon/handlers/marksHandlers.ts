@@ -10,7 +10,10 @@ import type { TheseTwoWiring } from "../theseTwoWiring.ts";
 
 type MarksCalls = Pick<TheseTwoWiring, "capture" | "forget" | "list" | "reanchor">;
 
-const SHA256_HEX = /^[0-9a-f]{64}$/;
+/** The reverse call that asks the client that pressed for its clipboard (win32/darwin). */
+export const MARKS_CLIPBOARD_METHOD = "ui.marksClipboard";
+/** A clipboard read is quick: a client that has not answered by then has not proven a copy. */
+const CLIPBOARD_ASK_MS = 5_000;
 
 function labelOf(value: unknown, method: string): Label {
   if (value === "A" || value === "B") return value;
@@ -20,30 +23,31 @@ function labelOf(value: unknown, method: string): Label {
 export function buildMarksRpcHandlers(marks: MarksCalls): Record<string, DaemonRpcHandler> {
   return {
     /**
-     * `{ label?, clipboardHash?, clipboardText?, ideOnly? }`: the last three come from desktop main
-     * on win32/darwin (`ideOnly` when he marks by voice there).
+     * `{ label?, ideOnly? }` (`ideOnly` when he marks by voice on win32/darwin). There the client
+     * that pressed is asked for its clipboard at copy-then-mark only, after the exclusions.
      */
-    "marks.capture": (params): Promise<MarksView> => {
+    "marks.capture": (params, ctx): Promise<MarksView> => {
       const label =
         params["label"] === undefined ? undefined : labelOf(params["label"], "marks.capture");
-      const hash = params["clipboardHash"];
-      const text = params["clipboardText"];
       const ideOnly = params["ideOnly"];
-      if (hash !== undefined && (typeof hash !== "string" || !SHA256_HEX.test(hash))) {
-        throw new Error('marks.capture: "clipboardHash" must be a sha256 in hex.');
-      }
-      if (text !== undefined && typeof text !== "string") {
-        throw new Error('marks.capture: "clipboardText" must be text.');
-      }
       if (ideOnly !== undefined && typeof ideOnly !== "boolean") {
         throw new Error('marks.capture: "ideOnly" must be true or false.');
       }
-      return marks.capture({
-        ...(label === undefined ? {} : { label }),
-        ...(hash === undefined ? {} : { clipboardHash: hash }),
-        ...(text === undefined ? {} : { clipboardText: text }),
-        ...(ideOnly === true ? { ideOnly } : {}),
-      });
+      const { callClient, signal } = ctx;
+      return marks.capture(
+        {
+          ...(label === undefined ? {} : { label }),
+          ...(ideOnly === true ? { ideOnly } : {}),
+        },
+        callClient === undefined
+          ? undefined
+          : (want) =>
+              callClient(
+                MARKS_CLIPBOARD_METHOD,
+                { want },
+                { timeoutMs: CLIPBOARD_ASK_MS, ...(signal === undefined ? {} : { signal }) },
+              ),
+      );
     },
     /** `{ which: "A" | "B" | "both" }`. */
     "marks.forget": (params): Promise<MarksView> => {

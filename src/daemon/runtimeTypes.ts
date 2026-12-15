@@ -99,6 +99,8 @@ export interface DaemonUiBridge extends WorkPresenceUiBridge {
   onGameEnded?: (game: string, minutes: number) => void;
   onBrowserSearch?: (words: string, stop?: AbortSignal) => Promise<SearchResult[]>;
   onBrowserRead?: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
+  /** 8A (win32/darwin): his clipboard's text at copy-then-mark, while his mark key's press runs. */
+  onMarksClipboard?: (want: "hash" | "text") => Promise<string | null>;
   onNeedsHuman?: (message: string) => void;
   onRunSelfCheck?: () => Promise<SelfCheckResult>;
   getTtsMsThisTurn?: () => number;
