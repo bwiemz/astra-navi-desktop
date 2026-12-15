@@ -12,7 +12,11 @@ import { LANGUAGE_CODES } from "./languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
 import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
-import { MAX_VOCABULARY_ENTRIES, VocabularyEntrySchema } from "./vocabulary.ts";
+import {
+  MAX_VOCABULARY_ENTRIES,
+  VocabularyEntrySchema,
+  type VocabularyEntry,
+} from "./vocabulary.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -1372,6 +1376,9 @@ function checkMcpServers(
   return { ok: true, servers };
 }
 
+/** Said when a config path or call tries to change the words she knows. */
+export const VOCABULARY_SETTINGS_ONLY = "The words she knows are changed only from Settings.";
+
 export interface RemoteConfigBacking {
   update(patch: Partial<Config>): Promise<void>;
 }
@@ -1727,7 +1734,11 @@ export class ConfigStore {
    * schema first; a value it would refuse, or silently drop, is refused with the reason.
    */
   async setAtPath(path: string, value: unknown): Promise<void> {
-    const top = splitConfigPath(path)[0];
+    const parts = splitConfigPath(path);
+    if (parts[0] === "voice" && parts[1] === "vocabulary") {
+      throw new Error(VOCABULARY_SETTINGS_ONLY);
+    }
+    const top = parts[0];
     const candidate = setAtConfigPath(this.current as Record<string, unknown>, path, value);
     const parsed = ConfigSchema.safeParse(candidate);
     if (!parsed.success) {
@@ -1748,7 +1759,26 @@ export class ConfigStore {
     await this.update({ [key]: parsed.data[key] } as Partial<Config>);
   }
 
+  /**
+   * The only way to change the words she knows: `addVocabularyEntry` and
+   * `forgetVocabularyEntry` call it. `update` and `setAtPath` never change the list.
+   */
+  setVocabulary(entries: readonly VocabularyEntry[]): Promise<void> {
+    if (this.remoteBacking !== null) {
+      return Promise.reject(new Error("Change the words she knows through the daemon."));
+    }
+    return this.writePatch({ voice: { ...this.current.voice, vocabulary: [...entries] } });
+  }
+
   update(patch: Partial<Config>): Promise<void> {
+    // Any patch that carries `voice` keeps the stored list, whatever list it holds.
+    if (patch.voice !== undefined) {
+      patch = { ...patch, voice: { ...patch.voice, vocabulary: this.current.voice.vocabulary } };
+    }
+    return this.writePatch(patch);
+  }
+
+  private writePatch(patch: Partial<Config>): Promise<void> {
     if (patch.mcp !== undefined) {
       // The hub drops an entry it cannot use (on load too): one that would be dropped is
       // refused here instead, so Settings or the CLI can say so rather than lose it silently.

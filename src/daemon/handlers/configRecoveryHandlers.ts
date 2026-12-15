@@ -6,6 +6,7 @@ import {
   restoreMaskedSecretArgs,
 } from "../../core/configSecrets.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import { addVocabularyEntry, forgetVocabularyEntry } from "../../core/vocabularyBook.ts";
 import { moveLegacyExports } from "../../core/exportFiles.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../../core/ideBridge.ts";
 import { shouldPromptRecoveryKey } from "../../core/keyRecovery.ts";
@@ -367,6 +368,31 @@ export function createConfigRecoveryHandlers(
         ipcServer?.broadcastEvent("config:changed", { keys: Object.keys(restored) });
         ipcServer?.broadcastEvent("presence:changed", {});
         return deps.configView({ showSecrets: false });
+      },
+      "vocabulary.add": async (params) => {
+        const { term, heardAs, sayAs } = params;
+        if (typeof term !== "string") throw new Error('vocabulary.add requires a "term" string.');
+        if (!Array.isArray(heardAs) || !heardAs.every((form) => typeof form === "string")) {
+          throw new Error('vocabulary.add requires "heardAs" as a list of strings.');
+        }
+        if (sayAs !== undefined && typeof sayAs !== "string") {
+          throw new Error('vocabulary.add: "sayAs" must be a string.');
+        }
+        const { character, voice } = deps.config.value;
+        const entry = await addVocabularyEntry(
+          deps.config,
+          { term, heardAs: heardAs as string[], ...(sayAs !== undefined ? { sayAs } : {}) },
+          { herName: character.displayName, otherNames: voice.otherNames },
+        );
+        deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
+        return entry;
+      },
+      "vocabulary.forget": async (params) => {
+        const { id } = params;
+        if (typeof id !== "string") throw new Error('vocabulary.forget requires an "id" string.');
+        const forgotten = await forgetVocabularyEntry(deps.config, id);
+        if (forgotten) deps.getIpcServer()?.broadcastEvent("config:changed", { keys: ["voice"] });
+        return { forgotten };
       },
       "config.rejected": (params) =>
         deps.rejectedConfig({ showText: params["showSecrets"] === true }),
