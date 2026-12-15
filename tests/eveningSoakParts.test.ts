@@ -59,6 +59,7 @@ import {
   withinLimit,
 } from "../evals/evening/soak/waits.ts";
 import { EventEmitter } from "node:events";
+import { join } from "node:path";
 import { EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
 import { STEP_DESK, type Script, type Snapshot } from "../evals/evening/scenario.ts";
 import { scoreEvening } from "../evals/evening/score.ts";
@@ -103,7 +104,8 @@ describe("parseSoakArgs", () => {
         killEvery: 4,
         maxRootGib: 4,
         out: "/x",
-        stopFile: "/x/STOP",
+        // Joined with the platform's separator, as args.ts does (\x\STOP on Windows).
+        stopFile: join("/x", "STOP"),
         dreaming: false,
         benchmarks: false,
       });

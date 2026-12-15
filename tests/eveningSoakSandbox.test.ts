@@ -420,7 +420,9 @@ describe("sandboxFacts and hiddenDirs", () => {
   ); // a write and a remove
 });
 
-describe("the soak's environment checks", () => {
+// The soak runs only on Linux, under bwrap, and its root is literally under /tmp (R31); these
+// checks make such a root and expect POSIX paths, so they do not apply anywhere else.
+describe.skipIf(process.platform !== "linux")("the soak's environment checks", () => {
   let base = "";
   /** A run root as the outer makes it: literally under /tmp (R31). */
   let root = "";
