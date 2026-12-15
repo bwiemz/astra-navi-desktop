@@ -411,6 +411,16 @@ export interface StageEmbodimentConfig {
   oculesicsGaze: boolean;
   /** Opt-in GPU neural facial lip-sync / streaming co-speech gesture adapters (0-VRAM heuristic default). */
   neuralFaceGesture: boolean;
+  /** Real detected primary GPU total VRAM in GiB from main-process hardware probe (never fabricated). */
+  gpuVramGb?: number;
+  /** Real detected primary GPU free VRAM in GiB when available, or null. */
+  gpuFreeVramGb?: number | null;
+  /** Real detected primary GPU device name when available, or null. */
+  gpuName?: string | null;
+  /** Optional loopback Audio2Face-3D ONNX/HTTP inference endpoint (`http://127.0.0.1:<port>/...`). */
+  audio2FaceEndpointUrl?: string;
+  /** Optional loopback DiffSHEG/GestureLSM inference endpoint (`http://127.0.0.1:<port>/...`). */
+  gestureEndpointUrl?: string;
 }
 
 /** Public view of one paired E2E sync peer (never includes private keys or shared secrets). */

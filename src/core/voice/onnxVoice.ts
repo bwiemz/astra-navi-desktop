@@ -102,6 +102,7 @@ export interface KokoroLikeEngine {
 }
 
 const SHARED_KOKORO_ENGINES = new Map<string, Promise<KokoroLikeEngine>>();
+const WARMED_KOKORO_INFERENCE_KEYS = new Set<string>();
 
 async function disposeEngineInstance(engine: KokoroLikeEngine): Promise<void> {
   if (typeof engine.dispose === "function") {
@@ -197,6 +198,7 @@ export class OnnxVoice implements VoiceBackend {
   static async disposeSharedEngines(): Promise<void> {
     const pendingList = [...SHARED_KOKORO_ENGINES.values()];
     SHARED_KOKORO_ENGINES.clear();
+    WARMED_KOKORO_INFERENCE_KEYS.clear();
     for (const pending of pendingList) {
       try {
         const instance = await pending;
@@ -272,8 +274,32 @@ export class OnnxVoice implements VoiceBackend {
     );
   }
 
-  warm(): Promise<void> {
-    return this.getEngine().then(() => undefined);
+  /** True when the ONNX session is already loaded or shared in memory (hot worker reuse). */
+  isWarm(): boolean {
+    return this.engine !== null || (this.usesSharedEngine && SHARED_KOKORO_ENGINES.has(this.cacheKey));
+  }
+
+  async warm(options: { primeInference?: boolean } = {}): Promise<void> {
+    const tts = await this.getEngine();
+    if (options.primeInference === true && !WARMED_KOKORO_INFERENCE_KEYS.has(this.cacheKey)) {
+      WARMED_KOKORO_INFERENCE_KEYS.add(this.cacheKey);
+      const resolved = resolveOnnxVoicePreset(this.voice, "en");
+      const pool = this.resolveOnnxPool();
+      const runPrimer = () =>
+        tts.generate("Hi.", {
+          voice: resolved.kokoroVoice,
+          speed: Math.max(0.5, Math.min(2.0, this.speed * resolved.speedMultiplier)),
+        });
+      try {
+        if (pool) {
+          await pool.withLease(this.onnxPoolSessionId, runPrimer);
+        } else {
+          await runPrimer();
+        }
+      } catch {
+        WARMED_KOKORO_INFERENCE_KEYS.delete(this.cacheKey);
+      }
+    }
   }
 
   /** Kokoro, while it is neither on this computer nor allowed to be downloaded. */
@@ -407,6 +433,7 @@ export class OnnxVoice implements VoiceBackend {
     this.engine = null;
     if (this.usesSharedEngine) {
       const shared = SHARED_KOKORO_ENGINES.get(this.cacheKey);
+      WARMED_KOKORO_INFERENCE_KEYS.delete(this.cacheKey);
       if (shared) {
         SHARED_KOKORO_ENGINES.delete(this.cacheKey);
         try {

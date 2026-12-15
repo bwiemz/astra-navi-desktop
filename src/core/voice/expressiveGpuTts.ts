@@ -1,5 +1,7 @@
+import { existsSync, readdirSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import {
   DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG,
@@ -115,9 +117,61 @@ export interface EndpointValidationResult {
  * Refuses embedded credentials, non-loopback hosts in `"local-gpu"` mode, plaintext HTTP or
  * public/metadata/link-local hosts in `"lan-pinned"` mode, and missing/malformed SHA-256 pins.
  */
+export interface CachedLocalQwen3TtsDetection {
+  found: boolean;
+  modelDir: string | null;
+  layout: "direct" | "hf-cache" | "none";
+}
+
+/**
+ * Detects a cached local `Qwen3-TTS-12Hz-0.6B-Base` checkout under `modelsRoot` without
+ * making any network call, checking both `<modelsRoot>/Qwen3-TTS-12Hz-0.6B-Base` and
+ * `<modelsRoot>/voice-hf/hub/models--Qwen--Qwen3-TTS-12Hz-0.6B-Base/snapshots/*`.
+ */
+export function detectCachedLocalQwen3Tts(modelsRoot: string): CachedLocalQwen3TtsDetection {
+  const trimmed = modelsRoot.trim();
+  if (!trimmed || !existsSync(trimmed)) {
+    return { found: false, modelDir: null, layout: "none" };
+  }
+  const directDir = join(trimmed, "Qwen3-TTS-12Hz-0.6B-Base");
+  if (
+    existsSync(directDir) &&
+    (existsSync(join(directDir, "config.json")) || existsSync(join(directDir, "model.safetensors")))
+  ) {
+    return { found: true, modelDir: directDir, layout: "direct" };
+  }
+  const snapshotsDir = join(
+    trimmed,
+    "voice-hf",
+    "hub",
+    "models--Qwen--Qwen3-TTS-12Hz-0.6B-Base",
+    "snapshots",
+  );
+  if (existsSync(snapshotsDir)) {
+    try {
+      const entries = readdirSync(snapshotsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const candidate = join(snapshotsDir, entry.name);
+        if (
+          existsSync(join(candidate, "config.json")) ||
+          existsSync(join(candidate, "model.safetensors"))
+        ) {
+          return { found: true, modelDir: candidate, layout: "hf-cache" };
+        }
+      }
+    } catch {
+      // Ignore unreadable cache dirs and report none.
+    }
+  }
+  return { found: false, modelDir: null, layout: "none" };
+}
+
 export function validateExpressiveGpuTtsEndpoint(
   config: Pick<ExpressiveGpuTtsConfig, "mode" | "endpointUrl" | "pinnedCertSha256"> & {
+    engine?: ExpressiveGpuTtsConfig["engine"];
     endpointPath?: string;
+    hasLocalGpuBackend?: boolean;
   },
 ): EndpointValidationResult {
   const rawUrl = config.endpointUrl.trim();
@@ -130,6 +184,20 @@ export function validateExpressiveGpuTtsEndpoint(
       scope: "none",
       pinnedSha256: normalizedPin,
       reason: "disabled",
+    };
+  }
+  if (
+    config.mode === "local-gpu" &&
+    config.hasLocalGpuBackend === true &&
+    (config.engine === undefined || config.engine === "qwen3-tts") &&
+    (rawUrl === "" || rawUrl === "local-cached")
+  ) {
+    return {
+      ok: true,
+      host: "local-cached",
+      scope: "loopback",
+      pinnedSha256: normalizedPin,
+      reason: "none",
     };
   }
   if (!rawUrl) {
@@ -291,9 +359,13 @@ export function evaluateExpressiveGpuEligibility(params: {
   offline?: boolean;
   handsOff?: boolean;
   coResidentBrainParamsB?: number;
+  hasLocalGpuBackend?: boolean;
 }): ExpressiveGpuEligibility {
   const { config, resourceGovernor } = params;
-  const endpoint = validateExpressiveGpuTtsEndpoint(config);
+  const endpoint = validateExpressiveGpuTtsEndpoint({
+    ...config,
+    hasLocalGpuBackend: params.hasLocalGpuBackend,
+  });
   const rec = resourceGovernor ? resourceGovernor.recommendProfile() : null;
   const vramTier = rec?.tier ?? null;
 
@@ -327,7 +399,13 @@ export function evaluateExpressiveGpuEligibility(params: {
     };
   }
 
-  if (!endpoint.ok || !endpoint.url) {
+  const localCachedMode =
+    config.mode === "local-gpu" &&
+    params.hasLocalGpuBackend === true &&
+    endpoint.ok &&
+    endpoint.host === "local-cached";
+
+  if (!endpoint.ok || (!endpoint.url && !localCachedMode)) {
     return {
       eligible: false,
       reason: endpoint.reason,
@@ -904,6 +982,12 @@ export interface ExpressiveGpuTtsBackendOptions {
   config?: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
   /** Zero-VRAM-cliff CPU fallback backend (typically `OnnxVoice` Kokoro-82M). */
   fallbackBackend: VoiceBackend;
+  /**
+   * Optional cached local GPU backend (e.g., `FullVoice` backed by cached
+   * `Qwen3-TTS-12Hz-0.6B-Base` weights) used when `mode === "local-gpu"` without an external
+   * HTTP endpoint URL. Automatically yields GPU VRAM back to `fallbackBackend` on Game Mode.
+   */
+  localGpuBackend?: VoiceBackend | null;
   /** Optional `ResourceGovernor` (or lazy getter) consulted for `>= 16 GB` VRAM tiering and free VRAM headroom. */
   resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
   /** Optional live free VRAM probe in bytes (overrides `recommendProfile().freeVramBytes`). */
@@ -1005,6 +1089,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   readonly isGpuBacked = true;
   private configSource: Partial<ExpressiveGpuTtsConfig> | (() => Partial<ExpressiveGpuTtsConfig> | undefined);
   private readonly fallbackBackend: VoiceBackend;
+  private readonly localGpuBackend: VoiceBackend | null;
   private readonly resourceGovernorSource?: ResourceGovernor | (() => ResourceGovernor | null);
   private readonly getFreeVramBytes?: ExpressiveGpuTtsBackendOptions["getFreeVramBytes"];
   private readonly isGameModeActive?: () => boolean;
@@ -1025,6 +1110,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   constructor(options: ExpressiveGpuTtsBackendOptions) {
     this.configSource = options.config ?? DEFAULT_EXPRESSIVE_GPU_TTS_CONFIG;
     this.fallbackBackend = options.fallbackBackend;
+    this.localGpuBackend = options.localGpuBackend ?? null;
     this.resourceGovernorSource = options.resourceGovernor;
     this.getFreeVramBytes = options.getFreeVramBytes;
     this.isGameModeActive = options.isGameModeActive;
@@ -1127,6 +1213,13 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
 
   async yieldForGame(): Promise<void> {
     this.gameModeYielded = true;
+    if (this.localGpuBackend) {
+      if (typeof this.localGpuBackend.yieldForGame === "function") {
+        await this.localGpuBackend.yieldForGame().catch(() => undefined);
+      } else {
+        await this.localGpuBackend.rest().catch(() => undefined);
+      }
+    }
     this.recordStatus({
       activeBackend: "onnx-fallback",
       fallbackReason: "game-mode",
@@ -1138,11 +1231,44 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   resumeAfterGame(): void {
     this.gameModeYielded = false;
     this.runtimeFallback = null;
+    this.localGpuBackend?.resumeAfterGame?.();
     this.status();
   }
 
   async warm(): Promise<void> {
     const eligibility = await this.evaluateAsync();
+    const useLocalCached =
+      eligibility.eligible &&
+      !eligibility.endpoint.url &&
+      eligibility.endpoint.host === "local-cached" &&
+      this.localGpuBackend !== null;
+    if (useLocalCached && this.localGpuBackend) {
+      const started = this.now();
+      try {
+        await this.localGpuBackend.warm();
+        this.runtimeFallback = null;
+        this.recordStatus({
+          activeBackend: "expressive-gpu",
+          fallbackReason: "none",
+          lastError: null,
+          lastLatencyMs: Math.max(0, this.now() - started),
+          eligibility,
+        });
+        return;
+      } catch (error) {
+        const message = withoutSecrets(error instanceof Error ? error.message : String(error));
+        this.runtimeFallback = { reason: "offline-or-unreachable", error: message };
+        this.recordStatus({
+          activeBackend: "onnx-fallback",
+          fallbackReason: "offline-or-unreachable",
+          lastError: message,
+          lastLatencyMs: null,
+          eligibility,
+        });
+        await this.fallbackBackend.warm();
+        return;
+      }
+    }
     if (!eligibility.eligible || !eligibility.endpoint.url) {
       this.recordStatus({
         activeBackend: "onnx-fallback",
@@ -1229,6 +1355,76 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
     if (!clean) return;
 
     const eligibility = await this.evaluateAsync();
+    const useLocalCached =
+      eligibility.eligible &&
+      !eligibility.endpoint.url &&
+      eligibility.endpoint.host === "local-cached" &&
+      this.localGpuBackend !== null;
+    if (useLocalCached && this.localGpuBackend) {
+      const started = this.now();
+      let yieldedLocal = 0;
+      try {
+        const cleanLocal = stripUnsupportedParalinguisticTags(clean, "qwen3-tts-0.6b") || clean;
+        if (typeof this.localGpuBackend.synthesizeStream === "function") {
+          for await (const chunk of this.localGpuBackend.synthesizeStream(cleanLocal, language, prosody)) {
+            if (yieldedLocal === 0) {
+              this.runtimeFallback = null;
+              this.recordStatus({
+                activeBackend: "expressive-gpu",
+                fallbackReason: "none",
+                lastError: null,
+                lastLatencyMs: Math.max(0, this.now() - started),
+                eligibility,
+              });
+            }
+            yield {
+              chunkIndex: chunk.chunkIndex ?? yieldedLocal,
+              text: chunk.text ?? cleanLocal,
+              partialPcm: chunk.partialPcm,
+              samples: chunk.samples,
+              sampleRate: chunk.sampleRate,
+              cues: chunk.cues ?? extractExpressiveCues(chunk.samples, chunk.sampleRate),
+            };
+            yieldedLocal += 1;
+          }
+        } else {
+          const spoken = await this.localGpuBackend.synthesize(cleanLocal, language);
+          this.runtimeFallback = null;
+          this.recordStatus({
+            activeBackend: "expressive-gpu",
+            fallbackReason: "none",
+            lastError: null,
+            lastLatencyMs: Math.max(0, this.now() - started),
+            eligibility,
+          });
+          yield {
+            chunkIndex: 0,
+            text: cleanLocal,
+            samples: spoken.samples,
+            sampleRate: spoken.sampleRate,
+            cues: extractExpressiveCues(spoken.samples, spoken.sampleRate),
+          };
+          yieldedLocal = 1;
+        }
+        if (yieldedLocal > 0) return;
+        throw new Error("Local cached Qwen3-TTS GPU backend returned empty audio.");
+      } catch (error) {
+        const message = withoutSecrets(error instanceof Error ? error.message : String(error));
+        this.runtimeFallback = { reason: "offline-or-unreachable", error: message };
+        this.recordStatus({
+          activeBackend: "onnx-fallback",
+          fallbackReason: "offline-or-unreachable",
+          lastError: message,
+          lastLatencyMs: null,
+          eligibility,
+        });
+        if (yieldedLocal === 0 && this.fallbackBackend.supports(language)) {
+          yield* this.streamFromFallback(clean, language, prosody);
+          return;
+        }
+        throw new ExpressiveGpuTtsError("offline-or-unreachable", message);
+      }
+    }
     if (!eligibility.eligible || !eligibility.endpoint.url) {
       this.recordStatus({
         activeBackend: "onnx-fallback",
@@ -1346,14 +1542,17 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
   }
 
   async rest(): Promise<void> {
+    await this.localGpuBackend?.rest().catch(() => undefined);
     await this.fallbackBackend.rest();
   }
 
   async restIfIdle(): Promise<void> {
+    await this.localGpuBackend?.restIfIdle?.().catch(() => undefined);
     await this.fallbackBackend.restIfIdle?.();
   }
 
   async dispose(): Promise<void> {
+    await this.localGpuBackend?.dispose().catch(() => undefined);
     await this.fallbackBackend.dispose();
   }
 
@@ -1425,6 +1624,7 @@ export class ExpressiveGpuTtsBackend implements VoiceBackend {
       offline: this.isOffline?.() === true,
       handsOff: this.isHandsOff?.() === true,
       coResidentBrainParamsB: this.getCoResidentBrainParamsB?.(),
+      hasLocalGpuBackend: this.localGpuBackend !== null,
     });
   }
 

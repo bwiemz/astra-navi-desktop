@@ -41,6 +41,7 @@ import {
   type LocalSecretBackendProbe,
 } from "../core/secrets.ts";
 import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
+import { probeLocalHardware } from "../core/hardwareTuner.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { type LanguageCode } from "../core/languages.ts";
 import { BRAIN_MODELS, findCatalogEntry, type BrainModel } from "../core/models.ts";
@@ -538,15 +539,90 @@ function sendCompanionStateEnums(): void {
 interface MainStageEmbodimentConfig {
   oculesicsGaze: boolean;
   neuralFaceGesture: boolean;
+  gpuVramGb: number;
+  gpuFreeVramGb: number | null;
+  gpuName: string | null;
 }
 
-function readStageEmbodimentConfig(): MainStageEmbodimentConfig {
+interface CachedStageGpuTelemetry {
+  gpuVramGb: number;
+  gpuFreeVramGb: number | null;
+  gpuName: string | null;
+}
+
+let cachedStageGpuTelemetry: CachedStageGpuTelemetry | null = null;
+let stageGpuProbePromise: Promise<void> | null = null;
+
+function resolveStageGpuTelemetry(): CachedStageGpuTelemetry {
+  const GIB = 1024 ** 3;
+  const rec = daemon?.getResourceGovernor()?.recommendProfile();
+  if (rec && rec.totalVramBytes > 0) {
+    const totalGb = Number((rec.totalVramBytes / GIB).toFixed(1));
+    const freeGb =
+      rec.freeVramBytes > 0 ? Number((rec.freeVramBytes / GIB).toFixed(1)) : null;
+    return {
+      gpuVramGb: totalGb,
+      gpuFreeVramGb: freeGb,
+      gpuName: cachedStageGpuTelemetry?.gpuName ?? null,
+    };
+  }
+  if (cachedStageGpuTelemetry) {
+    return { ...cachedStageGpuTelemetry };
+  }
+  return { gpuVramGb: 0, gpuFreeVramGb: null, gpuName: null };
+}
+
+function ensureStageGpuTelemetryProbed(): void {
+  if (cachedStageGpuTelemetry || stageGpuProbePromise) return;
+  stageGpuProbePromise = probeLocalHardware({ measureBandwidth: false })
+    .then((profile) => {
+      const GIB = 1024 ** 3;
+      const totalGb =
+        profile.totalVramBytes > 0 ? Number((profile.totalVramBytes / GIB).toFixed(1)) : 0;
+      const freeGb =
+        profile.freeVramBytes > 0 ? Number((profile.freeVramBytes / GIB).toFixed(1)) : null;
+      cachedStageGpuTelemetry = {
+        gpuVramGb: totalGb,
+        gpuFreeVramGb: freeGb,
+        gpuName: profile.gpuName ?? null,
+      };
+      const gov = daemon?.getResourceGovernor();
+      if (gov && gov.recommendProfile().totalVramBytes <= 0 && profile.totalVramBytes > 0) {
+        gov.setHardwareProfile(profile);
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        sendToWindow("stage:embodiment-config", readStageEmbodimentConfig());
+      }
+    })
+    .catch(() => {
+      // Leave cachedStageGpuTelemetry null on transient probe error; never fabricate VRAM.
+    })
+    .finally(() => {
+      stageGpuProbePromise = null;
+    });
+}
+
+function readStageEmbodimentConfig(overrides?: {
+  oculesicsGaze?: boolean;
+  neuralFaceGesture?: boolean;
+}): MainStageEmbodimentConfig {
+  ensureStageGpuTelemetryProbed();
   const rawStage = (config.value as unknown as Record<string, unknown>)["stage"];
   const rec =
     typeof rawStage === "object" && rawStage !== null ? (rawStage as Record<string, unknown>) : null;
+  const gpu = resolveStageGpuTelemetry();
   return {
-    oculesicsGaze: rec?.["oculesicsGaze"] !== false,
-    neuralFaceGesture: rec?.["neuralFaceGesture"] === true,
+    oculesicsGaze:
+      overrides?.oculesicsGaze !== undefined
+        ? overrides.oculesicsGaze
+        : rec?.["oculesicsGaze"] !== false,
+    neuralFaceGesture:
+      overrides?.neuralFaceGesture !== undefined
+        ? overrides.neuralFaceGesture
+        : rec?.["neuralFaceGesture"] === true,
+    gpuVramGb: gpu.gpuVramGb,
+    gpuFreeVramGb: gpu.gpuFreeVramGb,
+    gpuName: gpu.gpuName,
   };
 }
 
@@ -1851,6 +1927,7 @@ const settings = createSettingsController({
   },
   applyHotkeys,
   applyStageOptions,
+  getStageEmbodimentConfig: () => readStageEmbodimentConfig(),
   // She is stopped for good and her data folder frozen before a restore replaces anything
   // in it; this throws, and nothing is replaced, when she cannot be stopped.
   beforeProfileRestore: async () => {
@@ -3139,10 +3216,13 @@ async function main(): Promise<void> {
           onStageEmbodimentChanged: (cfg: unknown) => {
             if (!cfg || typeof cfg !== "object") return;
             const rec = cfg as Record<string, unknown>;
-            sendToWindow("stage:embodiment-config", {
-              oculesicsGaze: rec["oculesicsGaze"] !== false,
-              neuralFaceGesture: rec["neuralFaceGesture"] === true,
-            });
+            sendToWindow(
+              "stage:embodiment-config",
+              readStageEmbodimentConfig({
+                oculesicsGaze: rec["oculesicsGaze"] !== false,
+                neuralFaceGesture: rec["neuralFaceGesture"] === true,
+              }),
+            );
           },
         } as Record<string, unknown>),
       },
@@ -3272,10 +3352,13 @@ async function main(): Promise<void> {
         }
       } else if (ev.event === "stage:embodiment-config" && ev.params && typeof ev.params === "object") {
         const rec = ev.params as Record<string, unknown>;
-        sendToWindow("stage:embodiment-config", {
-          oculesicsGaze: rec["oculesicsGaze"] !== false,
-          neuralFaceGesture: rec["neuralFaceGesture"] === true,
-        });
+        sendToWindow(
+          "stage:embodiment-config",
+          readStageEmbodimentConfig({
+            oculesicsGaze: rec["oculesicsGaze"] !== false,
+            neuralFaceGesture: rec["neuralFaceGesture"] === true,
+          }),
+        );
       } else if (ev.event === "coach:step") {
         const payload = ev.params as CoachOverlayPayload | null;
         if (payload && payload.active) {

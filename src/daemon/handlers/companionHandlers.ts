@@ -47,6 +47,7 @@ import type { SharedAttention } from "../../core/sharedAttention.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../../core/status.ts";
 import {
+  createProductionTalkerReasonerExecutor,
   evaluateTalkerReasonerEligibility,
   TalkerReasonerOrchestrator,
   type TalkerReasonerEligibilityOptions,
@@ -250,12 +251,15 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       rawTier === "enterprise"
         ? rawTier
         : undefined;
+    const rawVram =
+      typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
+        ? params["totalVramGb"]
+        : typeof params["vramGb"] === "number" && Number.isFinite(params["vramGb"])
+          ? params["vramGb"]
+          : 0;
     return {
       userOptIn: params["userOptIn"] === true,
-      totalVramGb:
-        typeof params["totalVramGb"] === "number" && Number.isFinite(params["totalVramGb"])
-          ? params["totalVramGb"]
-          : 0,
+      totalVramGb: rawVram,
       ...(vramTier ? { vramTier } : {}),
       transport,
       pinnedMtlsVerified: params["pinnedMtlsVerified"] === true,
@@ -1177,7 +1181,8 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!eligibility.allowed) {
           return {
             executed: false,
-            blockedBy: "ineligible",
+            outcome: "blocked" as const,
+            blockedBy: "ineligible" as const,
             reason: withoutSecrets(eligibility.reason),
             eligibility,
           };
@@ -1186,7 +1191,8 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!toolName) {
           return {
             executed: false,
-            blockedBy: "token",
+            outcome: "blocked" as const,
+            blockedBy: "token" as const,
             reason: 'voice.talkerReasoner.delegate requires non-empty "toolName".',
           };
         }
@@ -1203,14 +1209,77 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         if (!talkerReasoner) {
           talkerReasoner = new TalkerReasonerOrchestrator({
             eligibility: eligibilityOpts,
-            executor: async ({ toolName: name }) => ({
-              ok: true,
-              result: `Policy-checked delegation dry-run for "${name}" (no side effect executed).`,
-              explicitKind: "executed_unverified",
+            executor: createProductionTalkerReasonerExecutor({
+              getWorkspaceDir: () => deps.getWorkspaceDir(),
+              handlers: {
+                calendar_read: async () => {
+                  const agenda = deps.getAgenda();
+                  if (!agenda) return { count: 0, lines: "", summary: "No calendar connected." };
+                  const now = new Date();
+                  const end = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+                  const found = await agenda.between(now, end);
+                  return {
+                    count: found.items.length,
+                    lines: briefingLines(found, now),
+                    summary: `Read ${found.items.length} calendar event(s) for the next 24h.`,
+                  };
+                },
+                memory_search: (inputRec) => {
+                  const graph = deps.getEpisodicGraph();
+                  const query = typeof inputRec["query"] === "string" ? inputRec["query"] : "";
+                  if (!graph) return { episodes: [], summary: "Episodic memory store unavailable." };
+                  const episodes = graph.queryEpisodes({ query, limit: 8 }).map((ep) => ({
+                    id: ep.id,
+                    summary: withoutSecrets(ep.summary),
+                  }));
+                  return {
+                    count: episodes.length,
+                    episodes,
+                    summary: `Found ${episodes.length} episodic memory match(es).`,
+                  };
+                },
+                episodic_search: (inputRec) => {
+                  const graph = deps.getEpisodicGraph();
+                  const query = typeof inputRec["query"] === "string" ? inputRec["query"] : "";
+                  if (!graph) return { episodes: [], summary: "Episodic memory store unavailable." };
+                  const episodes = graph.queryEpisodes({ query, limit: 8 }).map((ep) => ({
+                    id: ep.id,
+                    summary: withoutSecrets(ep.summary),
+                  }));
+                  return {
+                    count: episodes.length,
+                    episodes,
+                    summary: `Found ${episodes.length} episodic memory match(es).`,
+                  };
+                },
+                build_status_read: () => {
+                  const watchers = [...deps.unrealBuildWatchers.entries()].map(([root, watcher]) => ({
+                    root,
+                    active: watcher.active,
+                    project: watcher.projectInfo.projectName,
+                  }));
+                  return {
+                    watchers,
+                    summary: `Checked ${watchers.length} active build watcher(s).`,
+                  };
+                },
+                active_window_context: () => {
+                  const current = deps.getSharedAttention()?.getState().current ?? null;
+                  return {
+                    active: current
+                      ? { app: current.app, kind: current.kind }
+                      : null,
+                    summary: current ? `Active window app: ${current.app}.` : "No active window context.",
+                  };
+                },
+              },
             }),
           });
+        } else {
+          talkerReasoner.updateEligibility(eligibilityOpts);
         }
-        talkerReasoner.setHandsOff(deps.config.value.handsOff);
+        talkerReasoner.setHandsOff(handsOff);
+        talkerReasoner.setLocked(locked);
         const audioTaint =
           params["audioTaint"] === true ? buildAudioTaintContext("omni-audio-input") : null;
         talkerReasoner.beginTurn({ turnId });

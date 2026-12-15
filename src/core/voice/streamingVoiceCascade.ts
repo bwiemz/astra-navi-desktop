@@ -32,6 +32,7 @@ import {
   type SmartTurnV3EndpointDetectorOptions,
 } from "./listener.ts";
 import { Speaker, type SpeakerAudioMeta } from "./speaker.ts";
+import { SelfEchoDetector, type SelfEchoDetectorOptions } from "./selfEcho.ts";
 
 /**
  * `H1.4b` Streaming Voice Cascade:
@@ -472,6 +473,7 @@ export interface StreamingVoiceMicStepResult {
   cleaned16k: Float32Array;
   aecMs: number;
   bargeInTriggered: boolean;
+  selfEchoSuppressed?: boolean;
   voiced: boolean;
   partialEvent: MoonshineStreamingEvent | null;
   endpointDecision: SmartTurnEndpointDecision | null;
@@ -497,14 +499,18 @@ export interface StreamingVoiceCascadeOptions {
   inputSampleRate?: number;
   /** Optional AEC3 options (`blockSize`, `numPartitions`, `enableRes`). */
   aec3Options?: Aec3EchoCancellerOptions;
+  /** Optional `SelfEchoDetector` instance or tuning options preventing Astra's own TTS from self-interrupting. */
+  selfEcho?: SelfEchoDetector | SelfEchoDetectorOptions;
   /** Moonshine v2 streaming gate options (`decodeStep` or `decodeWindow` required). */
   moonshine: Omit<MoonshineV2StreamingGateOptions, "autoFlushOnSilence">;
   /** Optional Pipecat `smart-turn-v3` semantic VAD endpointing options. */
   smartTurn?: SmartTurnV3EndpointDetectorOptions;
   /** Optional read-only speculative prefetcher options. */
   prefetcher?: SpeculativeReadOnlyPrefetcherOptions;
-  /** Streaming TTS backend used by `Speaker` for sentence-incremental synthesis. */
+  /** Streaming TTS backend used by `Speaker` for sentence-incremental synthesis (CPU 0-VRAM Kokoro-82M default). */
   ttsBackend?: VoiceBackend;
+  /** Optional opt-in GPU TTS backend (e.g., cached local `Qwen3-TTS-12Hz-0.6B-Base`) auto-selected when VRAM headroom allows and auto-yielded on Game Mode. */
+  gpuTtsBackend?: VoiceBackend;
   /** Primary spoken language (default `"en"`). */
   language?: LanguageCode;
   /** Streaming TTS tier selection policy inputs (defaults to CPU `Kokoro-82M`). */
@@ -534,10 +540,12 @@ export class StreamingVoiceCascade {
   readonly inputSampleRate: number;
   private readonly decimator: PolyphaseFirDecimator | null;
   private readonly aec3: Aec3EchoCanceller;
+  readonly selfEcho: SelfEchoDetector;
   private readonly moonshine: MoonshineV2StreamingGate;
   private readonly smartTurn: SmartTurnV3EndpointDetector;
   private readonly prefetcher: SpeculativeReadOnlyPrefetcher;
   private readonly ttsBackend?: VoiceBackend;
+  private readonly gpuTtsBackend?: VoiceBackend;
   private readonly language: LanguageCode;
   private ttsTierOptions: StreamingTtsTierSelectionOptions;
   private readonly bargeInRmsThreshold: number;
@@ -559,6 +567,7 @@ export class StreamingVoiceCascade {
   private playbackRefQueue: Float32Array[] = [];
   private playbackActive = false;
   private activeSpeaker: Speaker | null = null;
+  private activeReplyAbort: AbortController | null = null;
   private activeReplyAborted = false;
 
   // Live turn tracking & latency telemetry
@@ -589,6 +598,10 @@ export class StreamingVoiceCascade {
       sampleRate: CASCADE_SAMPLE_RATE,
       ...options.aec3Options,
     });
+    this.selfEcho =
+      options.selfEcho instanceof SelfEchoDetector
+        ? options.selfEcho
+        : new SelfEchoDetector(options.selfEcho);
     this.moonshine = new MoonshineV2StreamingGate({
       ...options.moonshine,
       sampleRate: CASCADE_SAMPLE_RATE,
@@ -597,6 +610,7 @@ export class StreamingVoiceCascade {
     this.smartTurn = new SmartTurnV3EndpointDetector(options.smartTurn);
     this.prefetcher = new SpeculativeReadOnlyPrefetcher(options.prefetcher);
     this.ttsBackend = options.ttsBackend;
+    this.gpuTtsBackend = options.gpuTtsBackend;
     this.language = options.language ?? "en";
     this.ttsTierOptions = { ...(options.ttsTierOptions ?? {}) };
     this.bargeInRmsThreshold = Math.max(0.005, options.bargeInRmsThreshold ?? 0.02);
@@ -643,26 +657,40 @@ export class StreamingVoiceCascade {
     });
   }
 
-  /** Feeds synthesized far-end playback samples (16 kHz) into the AEC3 reference queue. */
+  /** Feeds synthesized far-end playback samples (16 kHz) into the AEC3 & self-echo reference queues. */
   pushPlaybackReference(samples16k: Float32Array): void {
     if (samples16k.length === 0) return;
     this.playbackRefQueue.push(new Float32Array(samples16k));
+    this.selfEcho.pushPlaybackReference(samples16k, CASCADE_SAMPLE_RATE);
     this.playbackActive = true;
   }
 
-  /** Marks far-end playback complete and clears pending AEC3 reference frames. */
+  /** Marks far-end playback complete and clears pending AEC3 / self-echo reference frames. */
   markPlaybackEnded(): void {
     this.playbackActive = false;
     for (const chunk of this.playbackRefQueue) {
       scrubAudioBuffer(chunk);
     }
     this.playbackRefQueue = [];
+    this.selfEcho.clearAudioRef();
   }
 
-  /** Synchronously interrupts active TTS output and speculative prefetches (barge-in). */
+  /** Active `AbortSignal` for the in-flight `streamReplyToSpeech` turn (null when idle). */
+  get activeReplySignal(): AbortSignal | null {
+    return this.activeReplyAbort?.signal ?? null;
+  }
+
+  /** Synchronously interrupts active TTS output, aborts in-flight reply generation, and cancels prefetches. */
   cancelActiveReply(): boolean {
-    const hadWork = this.playbackActive || this.activeSpeaker !== null;
+    const hadAbort = this.activeReplyAbort !== null && !this.activeReplyAbort.signal.aborted;
+    const hadWork = this.playbackActive || this.activeSpeaker !== null || hadAbort;
     this.activeReplyAborted = true;
+    if (this.activeReplyAbort) {
+      if (!this.activeReplyAbort.signal.aborted) {
+        this.activeReplyAbort.abort();
+      }
+      this.activeReplyAbort = null;
+    }
     this.activeSpeaker?.stop();
     this.activeSpeaker = null;
     this.markPlaybackEnded();
@@ -672,8 +700,8 @@ export class StreamingVoiceCascade {
 
   /**
    * Processes one live microphone frame through:
-   * Decimation -> AEC3 echo cancellation -> Barge-in check -> Moonshine v2 streaming gate ->
-   * Mid-utterance speculative read-only prefetch -> Smart-Turn v3 semantic endpointing.
+   * Decimation -> AEC3 echo cancellation -> SelfEchoDetector guard -> Barge-in check ->
+   * Moonshine v2 streaming gate -> Mid-utterance speculative read-only prefetch -> Smart-Turn v3.
    */
   async processMicFrame(
     rawMicFrame: Float32Array,
@@ -688,6 +716,7 @@ export class StreamingVoiceCascade {
         cleaned16k: new Float32Array(0),
         aecMs: 0,
         bargeInTriggered: false,
+        selfEchoSuppressed: false,
         voiced: false,
         partialEvent: null,
         endpointDecision: null,
@@ -700,12 +729,34 @@ export class StreamingVoiceCascade {
     const aecStart = this.nowMs();
     const mic16k = this.decimator ? this.decimator.process(rawMicFrame) : rawMicFrame;
     const ref16k = options.refFrame16k ?? this.consumePlaybackRef(mic16k.length);
+    const echoCheck = this.playbackActive
+      ? this.selfEcho.evaluateAcousticEcho(mic16k, ref16k)
+      : null;
     const cleaned16k = this.aec3.process(mic16k, ref16k);
     const aecMs = Math.max(0, this.nowMs() - aecStart);
     this.lastAecMs = aecMs;
 
     const aecTelemetry = this.aec3.getTelemetry();
     const rms = computeRms(cleaned16k);
+    const selfEchoSuppressed = Boolean(this.playbackActive && echoCheck?.isSelfEcho);
+
+    // If Astra's own loudspeaker playback is all the mic hears, NEVER self-interrupt or feed
+    // her own speech into ASR as user input!
+    if (selfEchoSuppressed) {
+      return {
+        cleaned16k: new Float32Array(cleaned16k.length),
+        aecMs,
+        bargeInTriggered: false,
+        selfEchoSuppressed: true,
+        voiced: false,
+        partialEvent: null,
+        endpointDecision: null,
+        finalEvent: null,
+        prefetchDecision: null,
+        committedPrefetch: null,
+      };
+    }
+
     const voiced =
       options.vadProbability !== undefined
         ? options.vadProbability >= 0.45
@@ -719,6 +770,8 @@ export class StreamingVoiceCascade {
       bargeInTriggered = true;
       this.bargeInCount += 1;
       this.cancelActiveReply();
+      // Reset stale pre-barge-in capture/ASR state cleanly for the new interrupting utterance.
+      this.resetUtteranceState();
       this.onBargeIn?.({
         atMs: this.nowMs(),
         rms,
@@ -801,6 +854,7 @@ export class StreamingVoiceCascade {
       cleaned16k,
       aecMs,
       bargeInTriggered,
+      selfEchoSuppressed: false,
       voiced,
       partialEvent,
       endpointDecision,
@@ -813,24 +867,48 @@ export class StreamingVoiceCascade {
   /**
    * Streams LLM reply text deltas incrementally into `Speaker` (`firstClauseFlush: true`),
    * stripping unsupported paralinguistic tags on non-Chatterbox tiers, feeding synthesized
-   * audio into the AEC3 reference queue, and measuring exact `llmFirstTokenMs` / `ttsFirstChunkMs`.
+   * audio into the AEC3 & SelfEchoDetector reference queues, and aborting synchronously
+   * via `AbortController` on barge-in.
    */
   async streamReplyToSpeech(
     replyDeltas: AsyncIterable<string> | Iterable<string>,
     options: {
       ttsBackend?: VoiceBackend;
       tierOverride?: Partial<StreamingTtsTierSelectionOptions>;
+      signal?: AbortSignal;
+      onAbortController?: (controller: AbortController) => void;
       onChunk?: (samples: Float32Array, sampleRate: number, meta?: SpeakerAudioMeta) => void;
     } = {},
   ): Promise<StreamingVoiceReplyResult> {
     const startedAt = this.nowMs();
     const ttsTier = this.resolveTtsTier(options.tierOverride);
-    const backend = options.ttsBackend ?? this.ttsBackend;
+    const backend =
+      options.ttsBackend ??
+      (ttsTier.selected.device === "gpu" && this.gpuTtsBackend
+        ? this.gpuTtsBackend
+        : this.ttsBackend);
     if (!backend) {
       throw new Error("StreamingVoiceCascade.streamReplyToSpeech requires a VoiceBackend.");
     }
 
-    this.activeReplyAborted = false;
+    // Cancel any stale active reply controller cleanly before starting this turn
+    this.activeReplyAbort?.abort();
+    const replyAbort = new AbortController();
+    this.activeReplyAbort = replyAbort;
+    options.onAbortController?.(replyAbort);
+
+    const onExternalAbort = (): void => {
+      this.cancelActiveReply();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        this.cancelActiveReply();
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    this.activeReplyAborted = replyAbort.signal.aborted;
     let rawText = "";
     let sanitizedAll = "";
     let firstTokenAt: number | null = null;
@@ -844,13 +922,16 @@ export class StreamingVoiceCascade {
       language: this.language,
       firstClauseFlush: true,
       onAudio: (samples, sampleRate, meta) => {
-        if (this.activeReplyAborted || this.handsOff) return;
+        if (this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) return;
         if (firstChunkAt === null) {
           firstChunkAt = this.nowMs();
         }
         chunkCount += 1;
         totalSamples += samples.length;
-        // Resample/push reference into AEC3 when 16 kHz (or direct reference for echo tracking)
+        if (meta?.text) {
+          this.selfEcho.recordSpokenText(meta.text);
+        }
+        // Push reference into AEC3 + SelfEchoDetector for echo cancellation & self-echo suppression
         this.pushPlaybackReference(samples);
         options.onChunk?.(samples, sampleRate, meta);
         this.onTtsChunk?.(samples, sampleRate, meta);
@@ -862,7 +943,7 @@ export class StreamingVoiceCascade {
     this.activeSpeaker = speaker;
 
     const pushCleanDelta = (delta: string): void => {
-      if (!delta || this.activeReplyAborted || this.handsOff) return;
+      if (!delta || this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) return;
       if (firstTokenAt === null) {
         firstTokenAt = this.nowMs();
       }
@@ -882,29 +963,63 @@ export class StreamingVoiceCascade {
       }
     };
 
-    if (Symbol.asyncIterator in replyDeltas) {
-      for await (const delta of replyDeltas) {
-        if (this.activeReplyAborted || this.handsOff) break;
-        pushCleanDelta(delta);
+    const abortRace = new Promise<"aborted">((resolveAbort) => {
+      if (replyAbort.signal.aborted) {
+        resolveAbort("aborted");
+        return;
       }
-    } else {
-      for (const delta of replyDeltas) {
-        if (this.activeReplyAborted || this.handsOff) break;
-        pushCleanDelta(delta);
-      }
-    }
+      replyAbort.signal.addEventListener("abort", () => resolveAbort("aborted"), { once: true });
+    });
 
-    if (!this.activeReplyAborted && !this.handsOff) {
-      speaker.end();
-      // Wait for Speaker's async synthesis queue to drain cleanly
-      const waitDeadline = this.nowMs() + 15_000;
-      while (!speaker.quiet && !this.activeReplyAborted && !this.handsOff && this.nowMs() < waitDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 2));
+    try {
+      if (Symbol.asyncIterator in replyDeltas) {
+        const iterator = replyDeltas[Symbol.asyncIterator]();
+        try {
+          while (!this.activeReplyAborted && !replyAbort.signal.aborted && !this.handsOff) {
+            const nextStep = await Promise.race([iterator.next(), abortRace]);
+            if (nextStep === "aborted" || this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) {
+              break;
+            }
+            if (nextStep.done) break;
+            pushCleanDelta(nextStep.value);
+          }
+        } finally {
+          if ((this.activeReplyAborted || replyAbort.signal.aborted) && typeof iterator.return === "function") {
+            void Promise.resolve(iterator.return()).catch(() => undefined);
+          }
+        }
+      } else {
+        for (const delta of replyDeltas) {
+          if (this.activeReplyAborted || replyAbort.signal.aborted || this.handsOff) break;
+          pushCleanDelta(delta);
+        }
       }
-    }
 
-    if (this.activeSpeaker === speaker) {
-      this.activeSpeaker = null;
+      if (!this.activeReplyAborted && !replyAbort.signal.aborted && !this.handsOff) {
+        speaker.end();
+        // Wait for Speaker's async synthesis queue to drain cleanly (exiting immediately on abort)
+        const waitDeadline = this.nowMs() + 15_000;
+        while (
+          !speaker.quiet &&
+          !this.activeReplyAborted &&
+          !replyAbort.signal.aborted &&
+          !this.handsOff &&
+          this.nowMs() < waitDeadline
+        ) {
+          await Promise.race([
+            new Promise<void>((resolveWait) => setTimeout(resolveWait, 2)),
+            abortRace,
+          ]);
+        }
+      }
+    } finally {
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      if (this.activeSpeaker === speaker) {
+        this.activeSpeaker = null;
+      }
+      if (this.activeReplyAbort === replyAbort) {
+        this.activeReplyAbort = null;
+      }
     }
     if (synthError && !this.activeReplyAborted) {
       throw synthError instanceof Error ? synthError : new Error(String(synthError));
