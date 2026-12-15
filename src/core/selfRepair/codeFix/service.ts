@@ -607,6 +607,8 @@ export class CodeFixService {
           base: job.base,
           n,
           limit,
+          // Since the last Try again, which sets the brain's temperature back to 0 (R58).
+          counted: countedTries(job),
           feedback: this.feedback.get(job.id) ?? null,
           ...(replay === null ? {} : { replay }),
           env: deps.env,

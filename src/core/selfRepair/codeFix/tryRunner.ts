@@ -67,10 +67,22 @@ const DIFF_FLAGS = [
  */
 const SCRATCH_DIRS: readonly string[] = [...SANDBOX_SCRATCH_DIRS, "node_modules"];
 const BRAIN_TIMEOUT = `The brain did not answer within ${BRAIN_MS / 60_000} minutes.`;
+const TEMPERATURE_STEP = 0.2;
+const TEMPERATURE_MAX = 0.6;
 
 /** Where her test for a job lives, relative to the repo. */
 export function codeFixTestPath(jobId: string): string {
   return `tests/selfRepairCodeFix/${jobId}.test.ts`;
+}
+
+/**
+ * The brain's temperature for a job's try `n`, counted from 1 among its counted tries: 0 for the
+ * first, then 0.2 warmer each try, up to 0.6. At 0 the same prompt gives the same answer, so later
+ * tries ask warmer to get a different one (R58).
+ */
+export function tryTemperature(n: number): number {
+  const steps = Math.max(0, Math.floor(n) - 1);
+  return Math.min(TEMPERATURE_MAX, Math.round(steps * TEMPERATURE_STEP * 10) / 10);
 }
 
 type TryInput = {
@@ -80,6 +92,11 @@ type TryInput = {
   base: BaseStamp;
   n: number;
   limit: number;
+  /**
+   * The job's tries counted against its limit so far, since the last Try again. This try is
+   * number `counted + 1` for the brain's temperature (R58).
+   */
+  counted: number;
   feedback: string | null;
   /** A ready fix to re-make on a moved base; the brain is skipped. */
   replay?: ReadyFix;
@@ -107,6 +124,9 @@ type Try = {
   made: boolean;
   /** Milliseconds the brain has spent inside `ask` so far. */
   brainSpent: number;
+  /** Her test and edits from this try, once the brain gave them; the next try's feedback shows them. */
+  test: string | null;
+  edits: readonly Edit[] | null;
 };
 type Change = { before: string; after: string };
 
@@ -119,6 +139,22 @@ class Stop extends Error {
   }
 }
 
+/**
+ * Ends the try as failed; only runTry catches it, and adds her own test and edits to the
+ * feedback. `output` must be sandbox output or my own sentence.
+ */
+class Failed extends Error {
+  readonly stage: TryStage;
+  readonly summary: string;
+  readonly output: string;
+  constructor(stage: TryStage, summary: string, output: string) {
+    super(summary);
+    this.stage = stage;
+    this.summary = summary;
+    this.output = output;
+  }
+}
+
 function oneLine(text: string): string {
   return text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
 }
@@ -128,13 +164,18 @@ function messageOf(error: unknown): string {
 }
 
 /** `summary` goes to the log; `output` goes to the next try and must be sandbox output or my own sentence. */
-function fail(stage: TryStage, summary: string, output: string): Stop {
-  return new Stop({
+function fail(stage: TryStage, summary: string, output: string): Failed {
+  return new Failed(stage, oneLine(summary).slice(0, SUMMARY_MAX), output);
+}
+
+/** The failed outcome, its feedback carrying her own test and edits from this try (R58). */
+function failedOutcome(t: Try, failure: Failed): TryOutcome {
+  return {
     kind: "failed",
-    stage,
-    summary: oneLine(summary).slice(0, SUMMARY_MAX),
-    feedback: feedbackForNextTry(stage, output),
-  });
+    stage: failure.stage,
+    summary: failure.summary,
+    feedback: feedbackForNextTry(failure.stage, failure.output, { test: t.test, edits: t.edits }),
+  };
 }
 
 function readText(file: string): string | null {
@@ -187,19 +228,25 @@ export async function runTry(input: TryInput, deps: TryDeps): Promise<TryOutcome
     stage: "isolate",
     made: false,
     brainSpent: 0,
+    test: null,
+    edits: null,
   };
   let outcome: TryOutcome;
   try {
     outcome = await attempt(t);
   } catch (error) {
-    outcome =
-      error instanceof Stop
-        ? error.outcome
-        : fail(
-            t.stage,
-            `Something went wrong at the ${t.stage} stage: ${messageOf(error)}`,
-            "The try stopped on an error on my side, not because of the last answer.",
-          ).outcome;
+    if (error instanceof Stop) outcome = error.outcome;
+    else {
+      const failure =
+        error instanceof Failed
+          ? error
+          : fail(
+              t.stage,
+              `Something went wrong at the ${t.stage} stage: ${messageOf(error)}`,
+              "The try stopped on an error on my side, not because of the last answer.",
+            );
+      outcome = failedOutcome(t, failure);
+    }
   } finally {
     if (t.made) await removeWorktree(t.repo, t.worktree);
   }
@@ -249,6 +296,7 @@ async function freshTry(t: Try, brain: FixBrain): Promise<TryOutcome> {
     { system: TEST_SYSTEM, user: `${brief}${lastTry}`, schema: TEST_ANSWER_SCHEMA },
     TestAnswer,
   );
+  t.test = test;
   t.stage = "isolate";
   const failure = await isolate(t, test, false);
 
@@ -263,6 +311,7 @@ async function freshTry(t: Try, brain: FixBrain): Promise<TryOutcome> {
     { system: EDITS_SYSTEM, user, schema: EDITS_ANSWER_SCHEMA },
     EditsAnswer,
   );
+  t.edits = answer.edits;
   t.stage = "patch";
   const changes = fencedChanges(t, answer.edits, (p) => readText(join(t.worktree, p)));
   // Written only now, once every edit was checked and applied in memory.
@@ -340,9 +389,13 @@ async function askBrain<T>(
   if (remaining <= 0) throw fail("brain", BRAIN_TIMEOUT, "The brain did not answer in time.");
   const signal = AbortSignal.any([AbortSignal.timeout(remaining), t.deps.signal]);
   const started = t.deps.now();
+  const temperature = tryTemperature(t.input.counted + 1);
   let text: string;
   try {
-    text = await untilAborted(brain.ask({ ...req, maxTokens: MAX_TOKENS, signal }), signal);
+    text = await untilAborted(
+      brain.ask({ ...req, maxTokens: MAX_TOKENS, signal, temperature }),
+      signal,
+    );
   } catch (error) {
     // An abort of the try itself is sorted out in runTry; what is left here is the time limit.
     if (signal.aborted) throw fail("brain", BRAIN_TIMEOUT, "The brain did not answer in time.");
@@ -353,6 +406,11 @@ async function askBrain<T>(
     );
   } finally {
     t.brainSpent += t.deps.now() - started;
+  }
+  if (text.trim() === "") {
+    // Told apart from bad JSON: an empty answer means the brain said nothing at all (R57).
+    const sentence = `Her brain gave an empty ${what} answer.`;
+    throw fail("brain", sentence, sentence);
   }
   let json: unknown;
   try {

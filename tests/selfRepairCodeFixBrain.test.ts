@@ -13,7 +13,13 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { spawnSync, type spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleRequest, type ChildModel } from "../src/core/selfRepair/codeFix/brainChild.ts";
+import { GemmaChatWrapper, Llama3_1ChatWrapper, QwenChatWrapper } from "node-llama-cpp";
+import {
+  answerFirstWrapper,
+  handleRequest,
+  promptOptions,
+  type ChildModel,
+} from "../src/core/selfRepair/codeFix/brainChild.ts";
 import {
   BRAIN_CHILD_ENTRY,
   managedServerBrain,
@@ -164,6 +170,26 @@ describe("handleRequest", () => {
     expect(junk.error).toMatch(/bad request/);
   });
 
+  it("passes a request's temperature to the model, 0 when it names none, and refuses a bad one", async () => {
+    const seen: number[] = [];
+    const model = fakeModel(async (req) => {
+      seen.push(req.temperature);
+      return "{}";
+    });
+    const line = (extra: Record<string, unknown>): string =>
+      JSON.stringify({ id: "t", system: "s", user: "u", schema: {}, maxTokens: 5, ...extra });
+    expect(await handleRequest(model, line({ temperature: 0.4 }))).toBe('{"id":"t","text":"{}"}');
+    expect(await handleRequest(model, line({}))).toBe('{"id":"t","text":"{}"}');
+    expect(seen).toEqual([0.4, 0]);
+    for (const temperature of ["0.4", -0.1, 2.5, null]) {
+      const reply = JSON.parse(await handleRequest(model, line({ temperature }))) as {
+        error?: string;
+      };
+      expect(reply.error).toBe("bad request: wrong fields");
+    }
+    expect(seen).toHaveLength(2);
+  });
+
   it("stops generating on cancel and answers nothing for that id", async () => {
     const controllers = new Map<string, AbortController>();
     let sawAbort = false;
@@ -249,6 +275,36 @@ const req = (signal = new AbortController().signal) => ({
   signal,
 });
 
+describe("the child's chat wrapper and prompt options (R57)", () => {
+  it("a Qwen model gets a Qwen wrapper of its variation that discourages thinking", () => {
+    for (const variation of ["3", "3.5"] as const) {
+      const resolved = new QwenChatWrapper({ variation });
+      const chosen = answerFirstWrapper<object>(resolved, QwenChatWrapper);
+      expect(chosen).toBeInstanceOf(QwenChatWrapper);
+      expect(chosen).not.toBe(resolved);
+      expect(chosen).toMatchObject({ variation, thoughts: "discourage" });
+    }
+  });
+
+  it("any other model keeps the wrapper it resolved to", () => {
+    for (const resolved of [new Llama3_1ChatWrapper(), new GemmaChatWrapper()]) {
+      expect(answerFirstWrapper<object>(resolved, QwenChatWrapper)).toBe(resolved);
+    }
+  });
+
+  it("asks with no thought budget, at the request's temperature", () => {
+    const signal = new AbortController().signal;
+    const grammar = { g: 1 };
+    expect(promptOptions({ maxTokens: 9, temperature: 0.4, signal }, grammar)).toEqual({
+      grammar,
+      maxTokens: 9,
+      temperature: 0.4,
+      signal,
+      budgets: { thoughtTokens: 0 },
+    });
+  });
+});
+
 describe("startChildBrain", () => {
   it("round-trips a request with a fake child process and kills it on stop", async () => {
     const child = new FakeChild();
@@ -266,6 +322,8 @@ describe("startChildBrain", () => {
       maxTokens: 9,
       schema: { type: "object" },
     });
+    // No temperature asked, none sent: the child then uses 0.
+    expect(lines[0]).not.toHaveProperty("temperature");
     child.stdout.write("garbage line\n");
     child.stdout.write(`${JSON.stringify({ id: "nope", text: "x" })}\n`);
     child.stdout.write(`${JSON.stringify({ id: lines[0]?.id, text: '{"a":1}' })}\n`);
@@ -273,6 +331,16 @@ describe("startChildBrain", () => {
     await brain.stop();
     expect(child.killed).toEqual(["SIGTERM"]);
     await expect(brain.ask(req())).rejects.toThrow(/stopped|exited/);
+  });
+
+  it("sends the asked temperature to the child", async () => {
+    const child = new FakeChild();
+    const { brain: p, lines } = startWith(child);
+    const brain = await p;
+    void brain.ask({ ...req(), temperature: 0.4 }).catch(() => undefined);
+    await tick();
+    expect(lines[0]).toMatchObject({ temperature: 0.4 });
+    await brain.stop();
   });
 
   it("keeps a multibyte character split across two stdout chunks intact", async () => {
@@ -370,6 +438,9 @@ describe("managedServerBrain", () => {
     const schema = { type: "object" };
     expect(await brain.ask({ ...req(), schema })).toBe('{"k":1}');
     expect(seen[0]).toMatchObject({ responseSchema: schema, maxTokens: 9, systemPrompt: "s" });
+    expect(seen[0]?.temperature).toBe(0);
+    expect(await brain.ask({ ...req(), temperature: 0.4 })).toBe('{"k":1}');
+    expect(seen[1]?.temperature).toBe(0.4);
     expect(brain.label).toBe("managed");
     await expect(brain.stop()).resolves.toBeUndefined();
   });

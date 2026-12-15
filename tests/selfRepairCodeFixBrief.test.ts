@@ -13,6 +13,7 @@ import {
 import {
   BRIEF_BUDGET_CHARS,
   EDITS_SYSTEM,
+  OWN_WORK_MAX_CHARS,
   TEST_SYSTEM,
   buildBrief,
   feedbackForNextTry,
@@ -212,6 +213,60 @@ describe("feedbackForNextTry and system texts", () => {
   it("cuts feedback to 4000 chars", () => {
     expect(feedbackForNextTry("verify", "x".repeat(9000)).length).toBeLessThanOrEqual(4000);
     expect(feedbackForNextTry("patch", "short")).toContain("short");
+  });
+  it("adds her last test and edits after the check output, the two held to 2000 chars together (R58)", () => {
+    const TEST_HEAD = "### The test you wrote last time\n";
+    const EDITS_HEAD = "### The edits you made last time\n";
+    const ownPart = (feedback: string): string => feedback.slice(feedback.indexOf("\n\n###") + 2);
+    const sectionOf = (feedback: string, head: string): string => {
+      const at = feedback.indexOf(head);
+      if (at < 0) return "";
+      const end = feedback.indexOf("\n\n###", at);
+      return feedback.slice(at + head.length, end < 0 ? undefined : end);
+    };
+
+    // Short: both whole, after the check output, which is unchanged.
+    const edit = { path: "src/core/calc.ts", search: "a as string;", replace: 'a ?? "";' };
+    const short = feedbackForNextTry("verify", "typecheck failed", {
+      test: "it('x')",
+      edits: [edit],
+    });
+    expect(short).toBe(
+      "The last try failed at the verify stage.\ntypecheck failed\n\n" +
+        `${TEST_HEAD}it('x')\n\n${EDITS_HEAD}--- src/core/calc.ts\n-a as string;\n+a ?? "";`,
+    );
+
+    // Both long: each cut with "…", together within the bound; the check output keeps its own cut.
+    const longTest = `T${"t".repeat(5000)}`;
+    const longEdit = {
+      path: "src/core/calc.ts",
+      search: "s".repeat(3000),
+      replace: "r".repeat(3000),
+    };
+    const long = feedbackForNextTry("patch", "o".repeat(9000), {
+      test: longTest,
+      edits: [longEdit],
+    });
+    const test = sectionOf(long, TEST_HEAD);
+    const edits = sectionOf(long, EDITS_HEAD);
+    expect(test.startsWith("Ttt")).toBe(true);
+    expect(test.endsWith("…")).toBe(true);
+    expect(edits.startsWith("--- src/core/calc.ts\n-sss")).toBe(true);
+    expect(edits.endsWith("…")).toBe(true);
+    expect(test.length + edits.length).toBeLessThanOrEqual(OWN_WORK_MAX_CHARS);
+    expect(long.indexOf("\n\n###")).toBeLessThanOrEqual(4000);
+    expect(ownPart(long).length).toBeLessThanOrEqual(
+      OWN_WORK_MAX_CHARS + TEST_HEAD.length + EDITS_HEAD.length + 2,
+    );
+
+    // A short test leaves its room to the edits.
+    const roomy = feedbackForNextTry("patch", "x", { test: "it('x')", edits: [longEdit] });
+    expect(sectionOf(roomy, EDITS_HEAD).length).toBe(OWN_WORK_MAX_CHARS - "it('x')".length);
+
+    // Nothing of hers yet: the feedback is the check output alone.
+    expect(feedbackForNextTry("brain", "no answer", { test: null, edits: null })).toBe(
+      "The last try failed at the brain stage.\nno answer",
+    );
   });
   it("both system texts say to let the error propagate and fix the cause", () => {
     expect(TEST_SYSTEM).toMatch(/toThrow/);

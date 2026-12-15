@@ -154,9 +154,65 @@ export function buildBrief(fault: CodeFault, worktree: string, ts: TsApi): strin
   return parts.join("").slice(0, BRIEF_BUDGET_CHARS);
 }
 
-/** What the next try is told about why the last one failed, cut to a fixed size. */
-export function feedbackForNextTry(stage: TryStage, output: string): string {
-  return `The last try failed at the ${stage} stage.\n${output}`.slice(0, FEEDBACK_MAX_CHARS);
+/** At most this much of her own last test and edits goes into the next try's feedback (R58). */
+export const OWN_WORK_MAX_CHARS = 2_000;
+const ELLIPSIS = "…";
+
+/** Her own answers from the last try: what it reached of them, or null. */
+export type OwnWork = {
+  test: string | null;
+  edits: readonly { path: string; search: string; replace: string }[] | null;
+};
+
+function cutTo(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return max <= 0 ? "" : `${text.slice(0, max - ELLIPSIS.length)}${ELLIPSIS}`;
+}
+
+/** Her edits as short diff lines: the path, each search line with "-", each replace line with "+". */
+function editsText(edits: OwnWork["edits"]): string {
+  if (edits === null || edits.length === 0) return "";
+  return edits
+    .map((e) => {
+      const minus = e.search.split("\n").map((line) => `-${line}`);
+      const plus = e.replace.split("\n").map((line) => `+${line}`);
+      return [`--- ${e.path}`, ...minus, ...plus].join("\n");
+    })
+    .join("\n");
+}
+
+/**
+ * Her own last test and edits, with the two together held to `OWN_WORK_MAX_CHARS` and each cut
+ * with "…". Each gets at least half the room, and the room one leaves goes to the other.
+ */
+function ownWorkText(own: OwnWork): string {
+  const test = own.test ?? "";
+  const edits = editsText(own.edits);
+  if (test === "" && edits === "") return "";
+  const testRoom = Math.min(
+    test.length,
+    Math.max(OWN_WORK_MAX_CHARS / 2, OWN_WORK_MAX_CHARS - edits.length),
+  );
+  const editsRoom = OWN_WORK_MAX_CHARS - testRoom;
+  const parts: string[] = [];
+  if (test !== "") parts.push(`### The test you wrote last time\n${cutTo(test, testRoom)}`);
+  if (edits !== "") parts.push(`### The edits you made last time\n${cutTo(edits, editsRoom)}`);
+  return `\n\n${parts.join("\n\n")}`;
+}
+
+/**
+ * What the next try is told about why the last one failed. `output` is sandbox output or my own
+ * sentence, cut to a fixed size; it never holds outside text. `own` is her own last test and
+ * edits, so the next try can see what it did and do something else (R58); they are her brain's
+ * answers, made from the brief, not outside text.
+ */
+export function feedbackForNextTry(
+  stage: TryStage,
+  output: string,
+  own: OwnWork = { test: null, edits: null },
+): string {
+  const why = `The last try failed at the ${stage} stage.\n${output}`.slice(0, FEEDBACK_MAX_CHARS);
+  return `${why}${ownWorkText(own)}`;
 }
 
 export const TEST_SYSTEM = `You write one failing vitest test for a crash in a TypeScript module.

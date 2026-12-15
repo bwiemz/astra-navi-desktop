@@ -1,8 +1,8 @@
 /**
  * The fix brain's own process. Run from source under Node's type stripping: `node brainChild.ts
  * <model.gguf>`. It loads one model and answers JSON lines on stdin and stdout:
- *   request `{ id, system, user, schema, maxTokens }`, reply `{ id, text }` or `{ id, error }`,
- *   and `{ id, cancel: true }` stops that request, which then gets no reply.
+ *   request `{ id, system, user, schema, maxTokens, temperature? }`, reply `{ id, text }` or
+ *   `{ id, error }`, and `{ id, cancel: true }` stops that request, which then gets no reply.
  * Erasable TypeScript only, and no imports that reach Electron or the daemon. node-llama-cpp is
  * loaded lazily, and only when this file is the program being run, never when a test imports it.
  */
@@ -15,8 +15,51 @@ export interface ChildModel {
     user: string;
     schema: Record<string, unknown>;
     maxTokens: number;
+    /** 0 when the request named none. */
+    temperature: number;
     signal: AbortSignal;
   }): Promise<string>;
+}
+
+/** The highest temperature a request may ask for; node-llama-cpp's own range has no hard cap. */
+const MAX_TEMPERATURE = 2;
+
+/** node-llama-cpp's QwenChatWrapper class, as far as choosing a wrapper needs it. */
+type QwenWrapperClass<W> = new (options: {
+  variation: "3" | "3.5";
+  thoughts: "discourage";
+}) => W & { readonly variation: "3" | "3.5" };
+
+/**
+ * The chat wrapper for the child's sessions, chosen the way engine.ts chooses it for its side
+ * work. `resolved` is the wrapper node-llama-cpp picks for the model, as a session's "auto" would.
+ * A Qwen model gets a Qwen wrapper of the same variation that discourages thinking: a Qwen3.5
+ * model otherwise writes its whole grammar-bound answer inside a thought, and `prompt` returns
+ * "" (R57). Any other model keeps the wrapper it resolved to.
+ */
+export function answerFirstWrapper<W extends object>(resolved: W, qwen: QwenWrapperClass<W>): W {
+  if (!(resolved instanceof qwen)) return resolved;
+  return new qwen({ variation: resolved.variation, thoughts: "discourage" });
+}
+
+/** The options for one `session.prompt`: no thought budget, so the answer is the reply (R57). */
+export function promptOptions<G>(
+  req: { maxTokens: number; temperature: number; signal: AbortSignal },
+  grammar: G,
+): {
+  grammar: G;
+  maxTokens: number;
+  temperature: number;
+  signal: AbortSignal;
+  budgets: { thoughtTokens: number };
+} {
+  return {
+    grammar,
+    maxTokens: req.maxTokens,
+    temperature: req.temperature,
+    signal: req.signal,
+    budgets: { thoughtTokens: 0 },
+  };
 }
 
 function describeError(err: unknown): string {
@@ -47,13 +90,18 @@ export async function handleRequest(
     controllers.get(id)?.abort();
     return "";
   }
-  const { system, user, schema, maxTokens } = parsed;
+  const { system, user, schema, maxTokens, temperature } = parsed;
   if (
     typeof system !== "string" ||
     typeof user !== "string" ||
     typeof schema !== "object" ||
     schema === null ||
-    typeof maxTokens !== "number"
+    typeof maxTokens !== "number" ||
+    (temperature !== undefined &&
+      (typeof temperature !== "number" ||
+        !Number.isFinite(temperature) ||
+        temperature < 0 ||
+        temperature > MAX_TEMPERATURE))
   ) {
     return JSON.stringify({ id, error: "bad request: wrong fields" });
   }
@@ -65,6 +113,7 @@ export async function handleRequest(
       user,
       schema: schema as Record<string, unknown>,
       maxTokens,
+      temperature: temperature ?? 0,
       signal: controller.signal,
     });
     return controller.signal.aborted ? "" : JSON.stringify({ id, text });
@@ -78,10 +127,12 @@ export async function handleRequest(
 const CONTEXT_TOKENS = 16_384;
 
 async function loadModel(modelPath: string): Promise<ChildModel> {
-  const { getLlama, LlamaChatSession } = await import("node-llama-cpp");
+  const { getLlama, LlamaChatSession, QwenChatWrapper, resolveChatWrapper } =
+    await import("node-llama-cpp");
   const llama = await getLlama();
   const model = await llama.loadModel({ modelPath });
   const context = await model.createContext({ contextSize: CONTEXT_TOKENS });
+  const chatWrapper = answerFirstWrapper(resolveChatWrapper(model), QwenChatWrapper);
   // One request at a time through the one context.
   let turn: Promise<unknown> = Promise.resolve();
   return {
@@ -93,13 +144,10 @@ async function loadModel(modelPath: string): Promise<ChildModel> {
         const session = new LlamaChatSession({
           contextSequence: sequence,
           systemPrompt: req.system,
+          chatWrapper,
         });
         try {
-          return await session.prompt(req.user, {
-            grammar,
-            maxTokens: req.maxTokens,
-            signal: req.signal,
-          });
+          return await session.prompt(req.user, promptOptions(req, grammar));
         } finally {
           session.dispose();
           sequence.dispose();

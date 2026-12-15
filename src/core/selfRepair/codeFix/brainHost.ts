@@ -141,8 +141,11 @@ export async function startChildBrain(opts: {
           },
         });
         req.signal.addEventListener("abort", onAbort, { once: true });
-        const { system, user, schema, maxTokens } = req;
-        child.stdin?.write(`${JSON.stringify({ id, system, user, schema, maxTokens })}\n`);
+        // A temperature left out stays out of the line; the child then uses 0.
+        const { system, user, schema, maxTokens, temperature } = req;
+        child.stdin?.write(
+          `${JSON.stringify({ id, system, user, schema, maxTokens, temperature })}\n`,
+        );
       });
     },
     async stop(): Promise<void> {
@@ -178,7 +181,7 @@ export function managedServerBrain(
         // Her own source never leaves this machine.
         dataClassification: "local-only",
         maxTokens: req.maxTokens,
-        temperature: 0,
+        temperature: req.temperature ?? 0,
         signal: req.signal,
       });
       let onAbort: (() => void) | undefined;

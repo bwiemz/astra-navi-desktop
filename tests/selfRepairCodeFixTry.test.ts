@@ -37,6 +37,7 @@ import type { SandboxResult, SandboxRunner } from "../src/core/selfRepair/codeFi
 import {
   codeFixTestPath,
   runTry,
+  tryTemperature,
   type FixBrain,
   type TryOutcome,
 } from "../src/core/selfRepair/codeFix/tryRunner.ts";
@@ -246,6 +247,7 @@ function input(over: Partial<Input> = {}): Input {
     base,
     n: 1,
     limit: 3,
+    counted: 0,
     feedback: null,
     env: { checkoutRoot: repo, base, nodeBinary: process.execPath },
     scratchDir: scratch,
@@ -826,7 +828,7 @@ describe("runTry", () => {
       expect(out.summary.length).toBeLessThanOrEqual(200);
       expect(out.summary).not.toContain("\n");
       expect(out.feedback.startsWith("The last try failed at the brain stage.\n")).toBe(true);
-      // The brain's own text never comes back to it as feedback.
+      // The brain's raw answer never comes back to it as feedback; only a parsed test and edits do (R58).
       expect(out.feedback).not.toContain("not json");
       expect(out.feedback).not.toContain("host stopped");
       expect(run.calls).toEqual(c.calls);
@@ -835,6 +837,89 @@ describe("runTry", () => {
 
     const none = failed(await runTry(input(), deps({ brain: null })));
     expect(none.stage).toBe("brain");
+  });
+
+  it("an empty brain answer fails at brain with its own summary, not as bad JSON (R57)", async () => {
+    const cases: { answers: string[]; summary: string; calls: Kind[] }[] = [
+      { answers: [""], summary: "Her brain gave an empty test answer.", calls: [] },
+      { answers: [" \n\t "], summary: "Her brain gave an empty test answer.", calls: [] },
+      {
+        answers: [testAnswer(), ""],
+        summary: "Her brain gave an empty edits answer.",
+        calls: ["test"],
+      },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const run = fakeSandbox();
+      const out = failed(
+        await runTry(input({ n: i + 1 }), deps({ brain: fakeBrain(c.answers), run })),
+      );
+      expect(out.stage).toBe("brain");
+      expect(out.summary).toBe(c.summary);
+      expect(out.feedback).toContain(c.summary);
+      expect(out.feedback).not.toMatch(/not valid JSON/);
+      expect(run.calls).toEqual(c.calls);
+    }
+  });
+
+  it("the brain's temperature is 0 for try 1, then 0.2 warmer each try up to 0.6 (R58)", () => {
+    expect(tryTemperature(1)).toBe(0);
+    expect(tryTemperature(2)).toBe(0.2);
+    expect(tryTemperature(3)).toBe(0.4);
+    expect(tryTemperature(4)).toBe(0.6);
+    expect(tryTemperature(6)).toBe(0.6);
+  });
+
+  it("both asks of a try go at the temperature of its place among the counted tries (R58)", async () => {
+    for (const [counted, temperature] of [
+      [0, 0],
+      [1, 0.2],
+      [5, 0.6],
+    ] as const) {
+      const brain = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+      passed(await runTry(input({ n: counted + 1, counted }), deps({ brain })));
+      expect(brain.asks.map((a) => a.temperature)).toEqual([temperature, temperature]);
+    }
+  });
+
+  it("the next try is shown her last test and edits, so two tries in a row ask differently (R58)", async () => {
+    // Try 1: a good test, then edits a fence refuses.
+    const fenced = { path: "src/core/permissions.ts", search: "false", replace: "true" };
+    const answers = (): string[] => [testAnswer(), editsAnswer([FIX, fenced])];
+    const first = fakeBrain(answers());
+    const out = failed(await runTry(input(), deps({ brain: first })));
+    expect(out.stage).toBe("patch");
+    expect(out.feedback.startsWith("The last try failed at the patch stage.\n")).toBe(true);
+    expect(out.feedback).toContain(`### The test you wrote last time\n${TEST_TEXT}`);
+    expect(out.feedback).toContain(
+      `### The edits you made last time\n--- src/core/calc.ts\n-${FIX.search}\n+${FIX.replace}\n` +
+        "--- src/core/permissions.ts\n-false\n+true",
+    );
+
+    // Try 2, the same brain answers again: its asks still differ from try 1's.
+    const second = fakeBrain(answers());
+    failed(
+      await runTry(input({ n: 2, counted: 1, feedback: out.feedback }), deps({ brain: second })),
+    );
+    const [ask1, ask2] = [first.asks[0], second.asks[0]];
+    if (ask1 === undefined || ask2 === undefined) throw new Error("both tries should ask");
+    expect(ask2.user).not.toBe(ask1.user);
+    expect(ask2.user).toContain(`## Why the last try failed\n${out.feedback}`);
+    expect([ask1.temperature, ask2.temperature]).toEqual([0, 0.2]);
+  });
+
+  it("a try that fails before the brain answers shows no test or edits in its feedback", async () => {
+    const out = failed(await runTry(input(), deps({ brain: fakeBrain(["not json {"]) })));
+    expect(out.feedback).not.toContain("### The test you wrote last time");
+    expect(out.feedback).not.toContain("### The edits you made last time");
+    // A test without edits: only the test is shown.
+    const run = fakeSandbox({ test: () => "pass" });
+    const isolated = failed(
+      await runTry(input({ n: 2 }), deps({ brain: fakeBrain([testAnswer()]), run })),
+    );
+    expect(isolated.stage).toBe("isolate");
+    expect(isolated.feedback).toContain("### The test you wrote last time");
+    expect(isolated.feedback).not.toContain("### The edits you made last time");
   });
 
   it("a job id that is not a plain name is a programming error, thrown before any work", async () => {

@@ -544,8 +544,9 @@ describe("the code-fix service", () => {
       [1, 2],
       [2, 2],
     ]);
-    // Each try gets the last try's feedback.
+    // Each try gets the last try's feedback, and the count of tries before it (R58).
     expect(t.runs.map((r) => r.input.feedback)).toEqual([null, "first feedback"]);
+    expect(t.runs.map((r) => r.input.counted)).toEqual([0, 1]);
     expect(t.events.indexOf("cf-ended")).toBeLessThan(t.events.indexOf("onGaveUp"));
     expect(t.gaveUp[0]?.state).toBe("gave_up");
     expect((await t.onDisk())[0]?.state).toBe("gave_up");
@@ -555,6 +556,27 @@ describe("the code-fix service", () => {
     expect(t.runs).toHaveLength(2);
     expect(t.gaveUp).toHaveLength(1);
     expect(t.events.filter((e) => e === "cf-ended")).toHaveLength(1);
+  });
+
+  it("Try again starts afresh the count the brain's temperature follows (R58)", async () => {
+    const t = await harness();
+    t.h.maxAttempts = 2;
+    t.h.script = [failed("patch", "first feedback"), failed("patch", "second feedback")];
+    await t.service.start();
+    await t.service.enqueue(fault());
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.gaveUp.length === 1, "the give-up");
+    await until(() => !isCodeFixWorking(t.dataDir), "the pass to end");
+    const job = t.service.jobs()[0];
+    if (job === undefined) throw new Error("a job expected");
+    // No outcome is scripted, so the try after Try again waits, and the count stays at three.
+    await t.service.tryAgain(job.id);
+    await until(() => t.clock.pendingSleeps() === 1, "the check to be scheduled");
+    await t.clock.advance(CHECK_MS);
+    await until(() => t.runs.length === 3, "the try after Try again");
+    expect(t.runs.map((r) => r.input.counted)).toEqual([0, 1, 0]);
+    // Try again also drops the feedback of the tries before it.
+    expect(t.runs[2]?.input.feedback).toBeNull();
   });
 
   it("a pass writes cf-ready before onReady", async () => {

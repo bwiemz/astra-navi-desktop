@@ -34,6 +34,8 @@ export interface FixBrain {
     schema: Record<string, unknown>;
     maxTokens: number;
     signal: AbortSignal;
+    /** Sampling temperature; 0 when left out. Later tries of a job ask warmer (R58). */
+    temperature?: number;
   }): Promise<string>;
   stop(): Promise<void>;
 }
