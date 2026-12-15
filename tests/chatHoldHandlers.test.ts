@@ -368,6 +368,22 @@ describe("chat.send while the daemon holds her work", () => {
     await r.brain.dispose();
   });
 
+  it("a held chat.send from a desktop that draws cards gives the brain showsCards", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    expect(await r.send({ text: EDIT, spoken: false, showsCards: true })).toMatchObject({
+      held: "edit",
+    });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toMatchObject({ showsCards: true });
+    await r.turn(2).started;
+    await r.finish();
+    await r.brain.dispose();
+  });
+
   it("a spoken edit, then the listener's idle in the same tick, settles as an edit and never by the limit", async () => {
     const r = await rig(dir);
     await heldAnswer(r);

@@ -301,7 +301,7 @@ interface Options {
   /** Offline check of a saved report against the Companion Psychology Charter gate. */
   checkCharterGate: string | null;
   characterBaseline: string | null;
-  /** Run only the original 7 core categories (180 cases), for apples-to-apples comparisons. */
+  /** Run only the original 7 core categories (182 cases), for apples-to-apples comparisons. */
   coreOnly: boolean;
   /** Inference backend for the run (`local` node-llama-cpp by default; `openai` or native `managed-llama`). */
   backend: "local" | "openai" | "managed-llama";

@@ -4329,6 +4329,7 @@ export class AstraDaemon {
             this.brain?.announce(text, {
               outsideText: options.outsideText,
               ...(options.seenOnScreen ? { seenOnScreen: options.seenOnScreen } : {}),
+              ...(options.detail ? { detail: options.detail } : {}),
             });
           } else if (this.uiBridge.onDeliverAlertFallback) {
             this.uiBridge.onDeliverAlertFallback(options);
@@ -5125,6 +5126,7 @@ export class AstraDaemon {
             ? { vocalToneConfidence: params.vocalToneConfidence }
             : {}),
           ...(params.overReadOut === true ? { overReadOut: true } : {}),
+          ...(params.showsCards === true ? { showsCards: true } : {}),
           away: params.away === true,
           taskId,
           ticket,

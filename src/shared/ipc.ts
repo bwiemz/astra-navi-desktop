@@ -253,6 +253,30 @@ export interface PermissionRequest {
   rawCommand?: string | null;
 }
 
+/** One error word for word, shown in a card under her reply. Desktop main strips `openPath` and `root`. */
+export interface DetailItem {
+  source: "build" | "diagnostics" | "tests";
+  /** As the project names it, shown. */
+  file?: string;
+  line?: number;
+  column?: number;
+  /** The tool's words, cleaned, at most 500 characters. */
+  text: string;
+  severity?: "error" | "warning";
+  /** Absolute; stripped by desktop main. */
+  openPath?: string;
+  /** The approved build-watch root it lies under; stripped likewise. */
+  root?: string;
+  /** Added by desktop main for the renderer. */
+  jumpId?: string;
+}
+
+/** For each jump id asked about: the editor that would open it now, or null. */
+export type IdeCanOpenAnswer = Record<string, { ide: string } | null>;
+
+/** How opening a jump id ended; a refusal is in plain words, never a path or a stack. */
+export type IdeOpenAnswer = { ok: true } | { ok: false; reason: string };
+
 export type BrainEvent =
   | { type: "status"; state: "idle" }
   /** `spoken` is true when the message being answered was said aloud. */
@@ -294,6 +318,11 @@ export type BrainEvent =
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
   | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  /**
+   * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
+   * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.
+   */
+  | { type: "detail"; reply: string; items: DetailItem[]; more: number }
   /** Pre-change snapshot captured for 1-click Quick-Undo chips in `#live-footer`. */
   | SnapshotCapturedEvent
   /** Her work paused while his words are made out (8B-1), and how that pause ended. */
@@ -980,6 +1009,12 @@ export interface AichanBridge {
   onSharedAttentionGaze?(listener: (signal: SharedAttentionGazeSignal) => void): void;
   /** Receives live updates to embodied 3D stage toggles (`oculesicsGaze`, `neuralFaceGesture`). */
   onStageEmbodimentConfig?(listener: (cfg: StageEmbodimentConfig) => void): void;
+  /** For each card item's `jumpId`: the editor that would open it now, or null (8B-3b). */
+  ideCanOpen(ids: string[]): Promise<IdeCanOpenAnswer>;
+  /** Opens a card item in his editor, by the `jumpId` desktop main gave it; never by a path. */
+  ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
+  /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
+  onIdeClientsChanged(listener: () => void): () => void;
   /** Reports live neural animation provider & processed frame count telemetry to main/Settings (`H2.3b`). */
   reportNeuralTelemetry?(telemetry: StageNeuralAnimationTelemetry): void;
 }

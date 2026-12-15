@@ -10,6 +10,7 @@ import type {
   AppState,
   BrainEvent,
   CustomBrainDebugTelemetry,
+  DetailItem,
   DroppedAttachment,
   LiveSubtitlesTelemetry,
   Mood,
@@ -58,6 +59,7 @@ import {
   waitingLabel,
   worthLogging,
 } from "./conversation.ts";
+import { detailCard, refreshDetailCards } from "./detailCard.ts";
 import { herItem } from "./logEntry.ts";
 import { renderMarkdown } from "./markdown.ts";
 import {
@@ -374,6 +376,9 @@ let loadedModelHash: string | null = null;
 let framingSaveTimer: number | null = null;
 /** What the live area shows is a finished reply that is already in the conversation list. */
 let liveIsLogged = false;
+/** The reply the live area shows, by its id, and the card of her tools' words under it (8B-3b). */
+let liveReplyId: string | null = null;
+let liveCard: HTMLElement | null = null;
 let lastProactiveReplyAt: number | null = null;
 let magneticChat: MagneticChatController | null = null;
 let magneticDragActive = false;
@@ -772,6 +777,7 @@ function setQuietOneHour(active: boolean): void {
 function liveHasContent(): boolean {
   return (
     replyText !== "" ||
+    liveCard !== null ||
     !heard.hidden ||
     !caution.hidden ||
     !trail.hidden ||
@@ -1128,6 +1134,14 @@ interface LogEntry {
   isError: boolean;
   /** Names her reply, as her brain and voice do, so a reply not read aloud can be marked. */
   replyId?: string;
+  /** Her tools' words under her reply, when they came before the entry was drawn. */
+  detail?: Detail;
+}
+
+/** Her tools' words under one reply (8B-3b): at most five items, and how many more there were. */
+interface Detail {
+  items: DetailItem[];
+  more: number;
 }
 
 /** Things said to her that she has not started answering yet. */
@@ -1143,6 +1157,12 @@ let editCutIn = false;
 /** Replies whose speech was dropped before its end, newest last, kept for entries not drawn yet. */
 const unspokenReplies = new Set<string>();
 const MAX_UNSPOKEN_REPLIES = 50;
+/** Cards by reply id, newest last, kept for entries not drawn yet. */
+const detailsByReply = new Map<string, Detail>();
+/** Entries drawn with none of her words, by reply id, newest last: a late card adds them. */
+const wordlessEntries = new Map<string, { entry: LogEntry; nodes: HTMLLIElement[] }>();
+/** How many of each are kept: a card comes moments after its reply. */
+const MAX_KEPT_CARDS = 50;
 let entriesShown = 0;
 /** The day of the newest exchange in the list, as a calendar day and never as a label. */
 let lastDayKey = "";
@@ -1276,7 +1296,8 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
   said.dataset["day"] = day;
   said.title = new Date(entry.at).toLocaleString();
   items.push(said);
-  if (entry.reply === "" && entry.caution === null && entry.steps.length === 0) {
+  const wordless = entry.reply === "" && entry.caution === null && entry.detail === undefined;
+  if (wordless && entry.steps.length === 0) {
     // Stopped before she said or did anything: what was asked is still part of the record.
     const stopped = logItem("log-note");
     stopped.textContent = "Stopped before she answered.";
@@ -1290,16 +1311,29 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     holder.append(list);
     items.push(holder);
   }
-  if (entry.reply !== "" || entry.caution !== null) {
-    const words = document.createElement("div");
-    words.className = entry.isError ? "reply is-error" : "reply";
-    words.innerHTML = renderMarkdown(entry.reply);
-    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
-    const meta = document.createElement("div");
-    meta.className = "log-meta";
-    const time = document.createElement("time");
-    time.dateTime = new Date(entry.at).toISOString();
-    time.textContent = clockTime(entry.at);
+  if (!wordless) {
+    items.push(herElement(entry));
+  } else if (entry.replyId !== undefined) {
+    // Her card can still come for it, after the entry was drawn.
+    keepNewest(wordlessEntries, entry.replyId, { entry, nodes: items });
+  }
+  return items;
+}
+
+/** Her balloon in an exchange: her words, the card under them, the caution, the mark, the meta. */
+function herElement(entry: LogEntry): HTMLLIElement {
+  const words = document.createElement("div");
+  words.className = entry.isError ? "reply is-error" : "reply";
+  words.innerHTML = renderMarkdown(entry.reply);
+  enhanceCodeBlocks(words, (code) => bridge.copyText(code));
+  const meta = document.createElement("div");
+  meta.className = "log-meta";
+  const time = document.createElement("time");
+  time.dateTime = new Date(entry.at).toISOString();
+  time.textContent = clockTime(entry.at);
+  meta.append(time);
+  // Her words' Copy: an entry that is her card alone has none to copy, and its items have theirs.
+  if (entry.reply.trim() !== "") {
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "copy";
@@ -1309,16 +1343,16 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
       copy.textContent = "Copied";
       window.setTimeout(() => (copy.textContent = "Copy"), 1400);
     });
-    meta.append(time, copy);
-    // Her words, the caution, then the Not read aloud mark, then the time and Copy line.
-    const her = herItem(words, entry.caution, meta);
-    if (entry.replyId !== undefined) {
-      her.dataset["replyId"] = entry.replyId;
-      if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
-    }
-    items.push(her);
+    meta.append(copy);
   }
-  return items;
+  // Her words, the card, the caution, then the Not read aloud mark, then the time and Copy line.
+  const her = herItem(words, entry.caution, meta);
+  if (entry.detail !== undefined) words.after(cardFor(entry.detail));
+  if (entry.replyId !== undefined) {
+    her.dataset["replyId"] = entry.replyId;
+    if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
+  }
+  return her;
 }
 
 function notReadAloudMark(): HTMLParagraphElement {
@@ -1335,11 +1369,70 @@ function markNotReadAloud(replyId: string): void {
     if (unspokenReplies.size <= MAX_UNSPOKEN_REPLIES) break;
     unspokenReplies.delete(oldest);
   }
-  const her = [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
-    (element) => element.dataset["replyId"] === replyId,
-  );
+  const her = logHerFor(replyId);
   if (!her || her.querySelector(":scope > .not-read-aloud")) return;
   her.insertBefore(notReadAloudMark(), her.querySelector(":scope > .log-meta"));
+}
+
+/** Her balloon in the log for the reply with this id, if it has been drawn. */
+function logHerFor(replyId: string): HTMLElement | undefined {
+  return [...logList.querySelectorAll<HTMLElement>(".log-her")].find(
+    (element) => element.dataset["replyId"] === replyId,
+  );
+}
+
+/** Keeps `value` under `key`, and only the newest MAX_KEPT_CARDS of them. */
+function keepNewest<T>(kept: Map<string, T>, key: string, value: T): void {
+  kept.set(key, value);
+  for (const oldest of kept.keys()) {
+    if (kept.size <= MAX_KEPT_CARDS) break;
+    kept.delete(oldest);
+  }
+}
+
+function cardFor(detail: Detail): HTMLElement {
+  return detailCard(detail.items, detail.more, bridge);
+}
+
+/**
+ * Her tools' words for reply `replyId` (8B-3b). Desktop main sends them after an async step, so
+ * they can come after `reply-end` and after the entry was drawn: they find the reply by its id,
+ * under her live words while it is shown, and in its log entry, now or when it is drawn. Words for
+ * a reply that is neither are dropped.
+ */
+function showDetail(replyId: string, detail: Detail): void {
+  if (detail.items.length === 0) return;
+  if (entryInProgress?.replyId === replyId) keepNewest(detailsByReply, replyId, detail);
+  else cardInLog(replyId, detail);
+  if (replyId !== liveReplyId || liveCard !== null) return;
+  liveCard = cardFor(detail);
+  reply.after(liveCard);
+  showBalloon();
+}
+
+/** A card for an entry already drawn: straight under her words, or as her balloon if she had none. */
+function cardInLog(replyId: string, detail: Detail): void {
+  const her = logHerFor(replyId);
+  if (her) {
+    if (her.querySelector(":scope > .detail-card")) return;
+    her.querySelector(":scope > .reply")?.after(cardFor(detail));
+  } else {
+    const drawn = wordlessEntries.get(replyId);
+    const last = drawn?.nodes.at(-1);
+    if (!drawn || !last?.isConnected) return;
+    wordlessEntries.delete(replyId);
+    const added = herElement({ ...drawn.entry, detail });
+    last.after(added);
+    drawn.nodes.push(added);
+    // The newest exchange's actions go on her balloon, as for any entry.
+    if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
+  }
+  if (logPinned) logList.scrollTop = logList.scrollHeight;
+}
+
+function dropLiveCard(): void {
+  liveCard?.remove();
+  liveCard = null;
 }
 
 function attachLatestTurnActions(nodes: HTMLLIElement[]): void {
@@ -1510,6 +1603,8 @@ function forgetLog(): void {
   latestTurnNodes = [];
   latestTurnActionsBar = null;
   logList.replaceChildren();
+  detailsByReply.clear();
+  wordlessEntries.clear();
   entriesShown = 0;
   lastDayKey = "";
   historyLoaded = false;
@@ -1530,7 +1625,8 @@ function finishEntry(): void {
     steps: settled.length,
     caution: cautionText,
   });
-  if (!worth) return;
+  const detail = started.replyId === undefined ? undefined : detailsByReply.get(started.replyId);
+  if (!worth && detail === undefined) return;
   appendEntry({
     at: started.at,
     said: started.said,
@@ -1540,6 +1636,7 @@ function finishEntry(): void {
     caution: cautionText,
     isError: reply.classList.contains("is-error"),
     replyId: started.replyId,
+    detail,
   });
   liveIsLogged = true;
 }
@@ -1555,6 +1652,8 @@ function clearLive(): void {
   setHeard(null);
   clearSteps();
   toolReceiptsHud.clear();
+  dropLiveCard();
+  liveReplyId = null;
   logLive.hidden = !liveHasContent();
 }
 
@@ -2170,6 +2269,8 @@ function onBrainEvent(event: BrainEvent): void {
         };
         replyAloud.textContent = "";
         setReply("");
+        dropLiveCard();
+        liveReplyId = event.reply ?? null;
         clearSteps();
         if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
         labelBeforeWaiting = undefined;
@@ -2314,6 +2415,9 @@ function onBrainEvent(event: BrainEvent): void {
       caution.hidden = false;
       showBalloon();
       stage?.play("shake");
+      break;
+    case "detail":
+      showDetail(event.reply, { items: event.items, more: event.more });
       break;
     case "error":
       toolStepsThisTurn = false;
@@ -3127,6 +3231,8 @@ async function start(): Promise<void> {
   bridge.onPresence(onPresence);
   bridge.onContextTaintChange?.((tainted) => setContextTainted(tainted));
   bridge.onForgotten(forgetLog);
+  // An editor came or went: each card asks again which of its items can be opened.
+  bridge.onIdeClientsChanged(() => refreshDetailCards(document));
   // Her reply was stopped: what was waiting behind it gets no answer, so nothing waits for one.
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
   bridge.onAvatarReaction(({ event }) => {

@@ -2,7 +2,8 @@
  * Two output forms on the desktop voice (8B-3a). Exact text in her reply is shown in a block and
  * not spoken: a spoken reply that was only a block says "Astra has written it out for you." (in her
  * language and voice) on its own speech instead. "Read me the exact command" is answered here,
- * without the brain, by reading the latest reply's block word for word.
+ * without the brain, by reading the latest reply's block word for word. A tool's exact words come
+ * in a card under her reply (8B-3b): "read me the exact error" reads its first item the same way.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,9 +17,16 @@ import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import type { ListenerOptions } from "../src/core/voice/listener.ts";
 import { readBackAsk } from "../src/core/voice/readBack.ts";
 import type { Speaker } from "../src/core/voice/speaker.ts";
+import { DetailJumps, relayBrainEvent } from "../src/main/detailJumps.ts";
 import { createHearingTimeline, type HearingTimeline } from "../src/main/hearingTimeline.ts";
 import { createVoiceController, type VoiceController } from "../src/main/voiceControl.ts";
-import type { BrainEvent, HoldEnd, HoldForWordsResult, VoiceEvent } from "../src/shared/ipc.ts";
+import type {
+  BrainEvent,
+  DetailItem,
+  HoldEnd,
+  HoldForWordsResult,
+  VoiceEvent,
+} from "../src/shared/ipc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", () => ({
@@ -38,6 +46,19 @@ const ASK_COMMAND = "read me the exact command";
 const ASK_ERROR = "read me the exact error";
 /** Words that go to the brain: no fast command reads them, and they ask for no exact text. */
 const READ_ME_THE_TIMER = "read me the timer";
+/** A build error as desktop main hands it to her voice: the shown fields only. */
+const CARD_ITEM: DetailItem = {
+  source: "build",
+  file: "Source/Inv.cpp",
+  line: 142,
+  text: "error C2065: 'Foo': undeclared identifier",
+  severity: "error",
+};
+/** What the reader says for it: the file's name and line, then the tool's words. */
+const CARD_LINE = "Inv.cpp, line 142. error C2065: 'Foo': undeclared identifier";
+/** Her words above the card. */
+const CARD_WORDS = "One error stopped the build.";
+const IDLE: BrainEvent = { type: "status", state: "idle" };
 
 type Heard = Extract<VoiceEvent, { type: "heard" }>;
 type Mode = "embedded" | "attached";
@@ -253,6 +274,29 @@ function replies(v: TwoFormsVoice, id: string, text: string): void {
   begins(v, id);
   brain(v, { type: "text", delta: text });
   brain(v, { type: "reply-end" });
+}
+
+/** The card under reply `id`. */
+function card(id: string, items: DetailItem[] = [CARD_ITEM], more = 0): BrainEvent {
+  return { type: "detail", reply: id, items, more };
+}
+
+/**
+ * Reply `id` says `text`, then its card comes, then it ends: a carded segment in the order the
+ * brain sends it (the card after every word she wrote, before `reply-end`).
+ */
+function cardReply(v: TwoFormsVoice, id: string, text = CARD_WORDS): void {
+  begins(v, id);
+  brain(v, { type: "reply-start" });
+  brain(v, { type: "text", delta: text });
+  brain(v, card(id));
+  brain(v, { type: "reply-end" });
+}
+
+/** A carded reply, and then her turn is over. */
+function cardTurn(v: TwoFormsVoice, id: string): void {
+  cardReply(v, id);
+  brain(v, IDLE);
 }
 
 /** Reply `id` is only a block; it ends, and its written-out line has been spoken. */
@@ -708,6 +752,237 @@ describe('"read me the exact …" is answered here, from her latest reply', () =
       // Nothing plays, so there is no hearing of it to time.
       expect(arm).not.toHaveBeenCalled();
     },
+    testLimit(20_000),
+  );
+});
+
+describe('"read me the exact error" reads the card under her reply', () => {
+  it(
+    "read me the exact error reads the card",
+    async () => {
+      const v = await twoFormsVoice();
+      cardTurn(v, "r1");
+      await vi.waitFor(() => expect(v.speaker.quiet).toBe(true), WAIT);
+      const say = vi.spyOn(v.speaker, "say");
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_ERROR), ASK_ERROR);
+
+      expect(say).toHaveBeenCalledTimes(1);
+      expect(say.mock.calls[0]?.[0]).toBe(CARD_LINE);
+      await vi.waitFor(() => expect(spokenSince(v, mark).join(" ")).toBe(CARD_LINE), WAIT);
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "attached, a daemon detail reaches the reader",
+    async () => {
+      const v = await twoFormsVoice({ mode: "attached" });
+      const jumps = new DetailJumps({ bridge: () => null, approvedRoots: () => [] });
+      const toWindow: BrainEvent[] = [];
+      // As desktop main's attached fan-out passes each daemon event on: through the relay, which
+      // keeps the paths in desktop main, and then to her voice.
+      const fromDaemon = (event: BrainEvent): void => {
+        const passed = relayBrainEvent(event, jumps, (shown) => toWindow.push(shown));
+        if (passed) v.controller.onBrainEvent(passed);
+      };
+      const daemonItem: DetailItem = {
+        ...CARD_ITEM,
+        openPath: "/home/sam/Orbit/Source/Inv.cpp",
+        root: "/home/sam/Orbit",
+      };
+      fromDaemon({
+        type: "status",
+        state: "thinking",
+        spoken: true,
+        initiated: false,
+        reply: "r1",
+      });
+      fromDaemon({ type: "reply-start" });
+      fromDaemon({ type: "text", delta: CARD_WORDS });
+      fromDaemon(card("r1", [daemonItem]));
+      fromDaemon({ type: "reply-end" });
+      fromDaemon(IDLE);
+      await vi.waitFor(
+        () => expect(toWindow.some((event) => event.type === "detail")).toBe(true),
+        WAIT,
+      );
+      await vi.waitFor(() => expect(v.speaker.quiet).toBe(true), WAIT);
+      const say = vi.spyOn(v.speaker, "say");
+      const mark = v.events.length;
+
+      expectAnsweredHere(v, await v.say(ASK_ERROR), ASK_ERROR);
+
+      expect(say).toHaveBeenCalledTimes(1);
+      expect(say.mock.calls[0]?.[0]).toBe(CARD_LINE);
+      await vi.waitFor(() => expect(spokenSince(v, mark).join(" ")).toBe(CARD_LINE), WAIT);
+      // Her daemon was never asked: the card is read here.
+      expect(v.clearAttachedFollowUps).not.toHaveBeenCalled();
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "a card read-out is marked as outside text",
+    async () => {
+      const v = await twoFormsVoice();
+      cardTurn(v, "r1");
+      await vi.waitFor(() => expect(v.speaker.quiet).toBe(true), WAIT);
+      const discard = vi.spyOn(v.speaker, "discardRest");
+      const say = vi.spyOn(v.speaker, "say");
+
+      expectAnsweredHere(v, await v.say(ASK_ERROR), ASK_ERROR);
+
+      // A tool's words: through `stopSpeaking()`, then `say()` marked as outside text (#185).
+      expect(say).toHaveBeenCalledTimes(1);
+      expect(say).toHaveBeenCalledWith(CARD_LINE, { outsideText: true });
+      expect(discard).toHaveBeenCalledTimes(1);
+      expect(discard.mock.invocationCallOrder[0]).toBeLessThan(
+        say.mock.invocationCallOrder[0] ?? 0,
+      );
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "a spoken reply with a card is marked once",
+    async () => {
+      // Spoken: the card is shown and never read, so the reply is marked "Not read aloud", once.
+      const spoken = await twoFormsVoice();
+      cardTurn(spoken, "r1");
+      await vi.waitFor(() => expect(unspoken(spoken)).toEqual(["r1"]), WAIT);
+      await vi.waitFor(() => expect(spoken.speaker.quiet).toBe(true), WAIT);
+      expect(spokenSince(spoken, 0)).toEqual([CARD_WORDS]);
+      expect(unspoken(spoken)).toEqual(["r1"]);
+
+      // Typed, and not spoken: never marked.
+      const typed = await twoFormsVoice({ speak: "when-spoken-to" });
+      brain(typed, {
+        type: "status",
+        state: "thinking",
+        spoken: false,
+        initiated: false,
+        reply: "r1",
+      });
+      brain(typed, { type: "text", delta: CARD_WORDS });
+      brain(typed, card("r1"));
+      brain(typed, { type: "reply-end" });
+      brain(typed, IDLE);
+      await flush();
+      expect(unspoken(typed)).toEqual([]);
+
+      // A block and a card: still one mark.
+      const both = await twoFormsVoice();
+      begins(both, "r1");
+      brain(both, { type: "text", delta: "Run this:\n```\nnpm test\n```" });
+      brain(both, card("r1"));
+      brain(both, { type: "reply-end" });
+      brain(both, IDLE);
+      await vi.waitFor(() => expect(both.speaker.quiet).toBe(true), WAIT);
+      expect(unspoken(both)).toEqual(["r1"]);
+
+      // A card for another reply: this one is not marked.
+      const other = await twoFormsVoice();
+      begins(other, "r2");
+      brain(other, { type: "text", delta: CARD_WORDS });
+      brain(other, card("r1"));
+      brain(other, { type: "reply-end" });
+      brain(other, IDLE);
+      await vi.waitFor(() => expect(other.speaker.quiet).toBe(true), WAIT);
+      expect(unspoken(other)).toEqual([]);
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "after a cut turn, the card before it is not read",
+    async () => {
+      // By G20 Q5 nothing is bound once a newer reply has begun, so his words go to the model,
+      // which answers from the tool's result left in her history, or by asking the tool again.
+      const turnsB: [form: string, turnB: (v: TwoFormsVoice) => void][] = [
+        [
+          "B begins and is cut before a word: no reply-end",
+          (v) => {
+            brain(v, IDLE);
+            begins(v, "B");
+            brain(v, IDLE);
+          },
+        ],
+        [
+          "B writes words and ends with no card",
+          (v) => {
+            brain(v, IDLE);
+            begins(v, "B");
+            brain(v, { type: "reply-start" });
+            brain(v, { type: "text", delta: S1 });
+            brain(v, { type: "reply-end" });
+            brain(v, IDLE);
+          },
+        ],
+        [
+          "B is her correction, held (#188) and cut: its words are dropped, no reply-end",
+          (v) => {
+            // Queued behind A, so no idle comes between them.
+            brain(v, {
+              type: "status",
+              state: "thinking",
+              spoken: true,
+              initiated: true,
+              correction: true,
+              reply: "B",
+            });
+            brain(v, { type: "activity", label: "Saving it" });
+            brain(v, IDLE);
+          },
+        ],
+      ];
+      for (const [form, turnB] of turnsB) {
+        const v = await twoFormsVoice();
+        cardReply(v, "A");
+        turnB(v);
+        await flush();
+        const say = vi.spyOn(v.speaker, "say");
+        const mark = v.events.length;
+
+        expectSentOn(v, await v.say(ASK_ERROR), ASK_ERROR);
+        await flush();
+
+        expect(
+          say.mock.calls.map(([line]) => line),
+          form,
+        ).not.toContain(CARD_LINE);
+        expect(spokenSince(v, mark), form).not.toContain(CARD_LINE);
+      }
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
+    testLimit(20_000),
+  );
+
+  it(
+    "a Japanese ask is read, with the count in her language",
+    async () => {
+      const v = await twoFormsVoice({ language: "ja" });
+      begins(v, "r1");
+      brain(v, { type: "text", delta: "ビルドが一つのエラーで止まったよ。" });
+      brain(v, card("r1", [CARD_ITEM], 2));
+      brain(v, { type: "reply-end" });
+      brain(v, IDLE);
+      await vi.waitFor(() => expect(v.speaker.quiet).toBe(true), WAIT);
+      const say = vi.spyOn(v.speaker, "say");
+      const ask = "エラーをそのまま読んで";
+
+      expectAnsweredHere(v, await v.say(ask), ask);
+
+      expect(say).toHaveBeenCalledWith(`${CARD_LINE} あと2件、書いてあるよ。`, {
+        outsideText: true,
+      });
+    },
+    // Waits on her synthesis, which a loaded runner can take past the default 5 s.
     testLimit(20_000),
   );
 });

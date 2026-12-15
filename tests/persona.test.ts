@@ -295,6 +295,32 @@ describe("buildSystemPrompt", () => {
     );
   });
 
+  it("her instructions carry no always-on shown-on-his-screen line (G33)", () => {
+    // Measured, such a line cost 4-6 old spoken cases a brain (G33): the note in the result is all.
+    const characters = [
+      undefined,
+      { userAddress: "Sam" },
+      { displayName: "Nova", speakInThirdPerson: false },
+    ];
+    for (const tier of ["compact", "large", "frontier"] as const) {
+      for (const character of characters) {
+        for (const code of LANGUAGE_CODES) {
+          const prompt = buildSystemPrompt(
+            env,
+            "(none)",
+            code,
+            1,
+            NONE,
+            character,
+            undefined,
+            tier,
+          );
+          expect(prompt.toLowerCase(), `${tier} ${code}`).not.toContain("shown on his screen");
+        }
+      }
+    }
+  });
+
   it("keeps the rules that hold whatever she can do", () => {
     const bare = buildSystemPrompt(env, "(none)", "en", 1, NONE);
     for (const rule of [

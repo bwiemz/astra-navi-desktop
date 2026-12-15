@@ -757,6 +757,95 @@ body[data-mood="sad"] {
   color: var(--flare);
 }
 
+/*
+  Her tools' exact words, in a card under her reply (8B-3b): each item's place in code font, the
+  tool's words in a code block, Copy, and "Open in …" while an editor can open it. Errors are
+  edged in red and warnings in amber. A long card scrolls inside itself, never past her window.
+*/
+.detail-card {
+  margin: 10px 0 0;
+  max-height: calc(var(--window-height, 100vh) * 0.4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--void);
+  font-size: 0.86em;
+}
+
+.log-her .detail-card {
+  margin: 8px 0 2px;
+}
+
+.detail-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.detail-item {
+  padding: 7px 10px 8px;
+  border-left: 3px solid var(--edge);
+}
+
+.detail-item + .detail-item {
+  border-top: 1px solid var(--hull-line);
+}
+
+.detail-item[data-severity="error"] {
+  border-left-color: var(--flare);
+}
+
+.detail-item[data-severity="warning"] {
+  border-left-color: var(--beacon);
+}
+
+.detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.detail-location {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--holo-hi);
+  font-family: var(--font-code);
+}
+
+/* The code blocks' Copy look, in the item's own row rather than over its corner. */
+.detail-card .code-copy-btn {
+  position: static;
+  flex: none;
+}
+
+.detail-card .detail-open {
+  border-color: var(--edge-strong);
+  color: var(--holo);
+}
+
+.detail-text {
+  margin: 5px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--starlight);
+  font-family: var(--font-code);
+}
+
+.detail-refusal {
+  margin: 5px 0 0;
+  color: var(--beacon);
+}
+
+.detail-more {
+  margin: 0;
+  padding: 5px 10px 7px 13px;
+  border-top: 1px solid var(--hull-line);
+  color: var(--nebula);
+}
+
 /* ---------- what she is doing right now ---------- */
 
 .activity {

@@ -43,7 +43,7 @@ node src/cli/index.ts chat "hello" --dry-run
 If you have a local GGUF model configured or downloaded:
 
 ```sh
-npm run eval                                           # Full 245-case suite using auto-selected model
+npm run eval                                           # Full 247-case suite using auto-selected model
 ASTRA_NAVI_BRAIN=small npm run eval -- --label dev     # Explicit brain tier (small | standard | large)
 npm run eval -- --cpu 4 --cases tools/timer            # Run subset on CPU
 ```

@@ -118,6 +118,8 @@ import { BUDGET_DECLINE_RESULT, type TurnBudget } from "./turnBudget.ts";
 import { readWebPage, webSearch, type PageLink, type SearchResult } from "./web.ts";
 import { resolvePluginTool, type PluginRegistry } from "./pluginSdk.ts";
 import { verifyMemoryWriteEntailment, verifyShellCommandPreExec } from "./runtimeTruth.ts";
+import type { DetailItem } from "../shared/ipc.ts";
+import { detailFromDiagnostic, detailFromTestFailure } from "./detailItems.ts";
 
 const callSnapshotStore = new AsyncLocalStorage<{ snapshotId?: string }>();
 
@@ -313,6 +315,12 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /**
+   * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
+   * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands
+   * in for it: a tool that read outside text calls that as well.
+   */
+  noteDetail?(items: readonly DetailItem[]): void;
   /**
    * Records that what she saw on screen, in a window off the safe-window allowlist, is now
    * part of the conversation (the VPI-Bench visual taint latch). Called through
@@ -2137,6 +2145,83 @@ export function ambiguousPluginToolNames(
   return out;
 }
 
+const CODING_COMPANION_ID = "coding-companion";
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function finiteInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : undefined;
+}
+
+/**
+ * The coding companion's errors and failed tests, for the card. Its result is a JSON string from
+ * a plugin, so every field is checked and anything odd is left out; this never throws, and the
+ * string the model gets is not touched.
+ */
+function noteCompanionDetail(host: ToolHost, toolName: string, result: string): void {
+  try {
+    if (typeof result !== "string" || host.noteDetail === undefined) return;
+    // The manifest declares these as "plugin:code.diagnostics" and "plugin:code.run_tests".
+    const bare = toolName.replace(/^plugin:/, "");
+    if (bare !== "code.diagnostics" && bare !== "code.run_tests") return;
+    const parsed: unknown = JSON.parse(result);
+    if (!isRecord(parsed)) return;
+    const roots = [host.policy().workspace];
+    const items: DetailItem[] = [];
+    if (bare === "code.diagnostics") {
+      if (!Array.isArray(parsed["items"])) return;
+      for (const raw of parsed["items"] as unknown[]) {
+        if (!isRecord(raw) || raw["severity"] !== "error") continue;
+        if (typeof raw["file"] !== "string" || typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        const column = finiteInt(raw["column"]);
+        const item = detailFromDiagnostic(
+          {
+            file: raw["file"],
+            line: line ?? 0,
+            column: column ?? 0,
+            endLine: 0,
+            endColumn: 0,
+            severity: "error",
+            message: raw["message"],
+          },
+          roots,
+        );
+        if (!item) continue;
+        // A place the plugin did not give is left out: never shown as "file:0", read as "line 0".
+        if (line === undefined) delete item.line;
+        if (column === undefined) delete item.column;
+        items.push(item);
+      }
+    } else {
+      if (!Array.isArray(parsed["failures"])) return;
+      for (const raw of parsed["failures"] as unknown[]) {
+        if (!isRecord(raw) || typeof raw["name"] !== "string") continue;
+        if (typeof raw["message"] !== "string") continue;
+        const line = finiteInt(raw["line"]);
+        items.push(
+          detailFromTestFailure(
+            {
+              name: raw["name"],
+              message: raw["message"],
+              ...(typeof raw["file"] === "string" && raw["file"] !== ""
+                ? { file: raw["file"] }
+                : {}),
+              ...(line !== undefined ? { line } : {}),
+            },
+            roots,
+          ),
+        );
+      }
+    }
+    if (items.length > 0) host.noteDetail(items);
+  } catch {
+    // A card is a courtesy; a plugin's odd answer must never fail the tool.
+  }
+}
+
 /**
  * Exposes tools declared by verified Ed25519-signed community capability packs under `plugin:`
  * names, enforcing both declared plugin scopes and `core/permissions.ts` via `guarded`. Each
@@ -2182,6 +2267,7 @@ export function createPluginTools(
           const signal = host.signal();
           const result = await execute(spec.name, input, signal ? { signal } : undefined);
           host.noteOutsideText();
+          if (pluginId === CODING_COMPANION_ID) noteCompanionDetail(host, spec.name, result);
           return result;
         },
       ),

@@ -797,6 +797,8 @@ export interface VoiceControllerDeps {
       vocalToneConfidence?: number;
       /** His speech started while she read text aloud: the words may be that text heard back. */
       overReadOut?: true;
+      /** Spoken at the PC, whose window draws the detail card (8B-3b). */
+      showsCards?: true;
     },
   ): void;
   /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
@@ -2403,15 +2405,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
     }
 
-    // "Read me the exact command": the latest reply's block, read word for word here without the
-    // brain. Locked, it is answered here and nothing is read. With nothing bound, the brain answers.
+    // "Read me the exact command": the latest reply's block or card, read word for word here
+    // without the brain. Locked, it is answered here and nothing is read. With nothing bound, the
+    // brain answers.
     const readBackWant = parsedFast === null ? readBackAsk(said) : null;
     if (readBackWant !== null && isLocked) {
       deps.hearing?.setRoute("fast");
       answeredWithoutBrain(said, "answered-here");
       return "answered-here";
     }
-    const readOut = readBackWant === null ? null : readBack.lineFor(readBackWant);
+    const readOut =
+      readBackWant === null ? null : readBack.lineFor(readBackWant, deps.config.value.language);
     if (readOut !== null) {
       // What she was saying goes first; a reply left with words unsaid is marked so.
       stopSpeaking();
@@ -2501,6 +2505,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
       ...(overReadOut ? { overReadOut: true as const } : {}),
+      // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
+      showsCards: true as const,
     };
     // His words are the brain's now: what the fast memory held is not what he is talking
     // about. A preview is not his turn, so it leaves the memory, and so do words that may be
@@ -3476,6 +3482,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         }
         speaker?.endReply();
         readBack.endReply();
+        break;
+      case "detail":
+        // The card under her reply (8B-3b), before its `reply-end`: "read me the exact error"
+        // reads it, and a reply being spoken is marked "Not read aloud", since the card never is.
+        readBack.noteDetail(event.reply, event.items, event.more);
+        speaker?.noteCard(event.reply);
         break;
       case "waiting":
         // Her brain is still reading a long request (one on the processor alone takes a minute or

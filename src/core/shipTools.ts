@@ -1,4 +1,7 @@
+import { isAbsolute, relative, resolve } from "node:path";
+import type { DetailItem } from "../shared/ipc.ts";
 import { defineChatSessionFunction, type ChatSessionModelFunctions } from "./toolFunction.ts";
+import { detailFromUnrealError } from "./detailItems.ts";
 import type { Agenda } from "./agenda.ts";
 import { createAgendaTools } from "./agendaTools.ts";
 import { guarded, type ToolHost } from "./agentTools.ts";
@@ -154,6 +157,40 @@ function lastBuildSentence(last: WatchResultRecord): string {
       .replace(/(?<![\s.!?])[\s.!?]+$/, "") ?? "";
   const detail = [where, message].filter((part) => part !== "").join(": ");
   return ` The last build failed${detail ? `: ${detail}` : ""}.`;
+}
+
+/**
+ * The last failed build as a card item. The record holds no absolute path, so the item can be
+ * opened only when its file names a directory inside the watch's project (a bare name might be
+ * any file of that name). A file that climbs out of the project is not offered either.
+ */
+function lastBuildDetail(last: WatchResultRecord, projectDir: string): DetailItem | null {
+  const e = last.firstError;
+  if (last.outcome !== "failed" || !e) return null;
+  const file = e.file ?? "";
+  const item = detailFromUnrealError(
+    {
+      file,
+      ...(file !== "" ? { relativeFile: file } : {}),
+      line: e.line ?? 0,
+      column: 0,
+      message: e.message,
+      phase: "Compile",
+      inProject: true,
+      rawLine: "",
+    },
+    projectDir,
+  );
+  delete item.openPath;
+  delete item.column;
+  if (e.line === undefined) delete item.line;
+  const hasDirectory = /[\\/]/.test(file);
+  const opened = hasDirectory ? resolve(projectDir, file) : "";
+  const inside = relative(projectDir, opened);
+  if (hasDirectory && inside !== "" && !inside.startsWith("..") && !isAbsolute(inside)) {
+    item.openPath = opened;
+  }
+  return item;
 }
 
 /**
@@ -462,6 +499,8 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
                 // A compiler's words quote the project's source: text from outside.
                 if (lastBuild?.outcome === "failed") host.noteOutsideText();
                 const last = lastBuild ? lastBuildSentence(lastBuild) : "";
+                const item = lastBuild ? lastBuildDetail(lastBuild, target.projectDir) : null;
+                if (item) host.noteDetail?.([item]);
                 return `${outcome.promise}${last}`;
               },
             ),

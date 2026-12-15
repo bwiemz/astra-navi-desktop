@@ -720,6 +720,9 @@ export function toStationEvent(event: BrainEvent): StationEvent | null {
     // The question itself stays on the PC: only that one is waiting is passed on.
     case "permission":
       return { type: "needs-captain", title: event.request.title };
+    // What her tools read word for word, with paths on this computer, is for the PC's card only.
+    case "detail":
+      return null;
     default:
       return null;
   }
