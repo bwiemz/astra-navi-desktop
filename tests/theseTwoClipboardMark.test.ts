@@ -216,4 +216,13 @@ describe("looksLikePassword", () => {
   it("a real mixed token is still password-like", () => {
     expect(looksLikePassword("Zq8#vT2!mW9$kL4@")).toBe(true);
   });
+  it("prose in a script written without spaces is never a password", () => {
+    expect(looksLikePassword("2024年のAIモデルについて、説明してください")).toBe(false);
+    expect(looksLikePassword("今天是2024年，我们讨论AI模型的发展")).toBe(false);
+    expect(looksLikePassword("2024년AI모델에대해설명해주세요。")).toBe(false);
+    expect(looksLikePassword("วันนี้เราคุยเรื่อง2024และAIกัน")).toBe(false);
+  });
+  it("a Cyrillic and Latin mixed token is still password-like", () => {
+    expect(looksLikePassword("Zq8#вТ2!mW9$kЛ4@")).toBe(true);
+  });
 });

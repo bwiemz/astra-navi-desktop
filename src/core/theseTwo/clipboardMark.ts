@@ -46,8 +46,13 @@ export function klipperCurrentItem(runner: DesktopRunner = run): ClipboardSource
   };
 }
 
+/** Scripts written without spaces: a token holding any of them is prose, never a password (R47). */
+const SPACELESS_SCRIPT =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
 /** One token with no whitespace, long, and mixing at least three of lower, upper, digit, symbol. */
 export function looksLikePassword(text: string): boolean {
+  if (SPACELESS_SCRIPT.test(text)) return false;
   if (text.length < MIN_PASSWORD_LENGTH || /\s/.test(text)) return false;
   const classes = [/\p{Ll}/u, /\p{Lu}/u, /\p{Nd}/u, /[^\p{L}\p{N}\s]/u].filter((re) =>
     re.test(text),
