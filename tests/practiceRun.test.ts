@@ -1,0 +1,523 @@
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import {
+  GuidedCoach,
+  GuidedCoachBlockedError,
+  type CoachOverlayPayload,
+  type CoachWindowTarget,
+  type GuidedCoachOptions,
+} from "../src/core/guidedCoachCore.ts";
+import type { OutcomeDeps } from "../src/core/lessonOutcome.ts";
+import type { Lesson, LessonAttempt } from "../src/core/lessonTypes.ts";
+import { LessonsStore, type LessonDraft } from "../src/core/lessons.ts";
+import { PRACTICE_LINES, PracticeRuns } from "../src/core/practiceRun.ts";
+import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+
+const FOLDER = "/home/alice/Exports";
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+/** What the fake folder holds; each test sets the verdict by changing it. */
+interface FakeFolder {
+  gone: boolean;
+  files: Map<string, { size: number; mtimeMs: number }>;
+  growing: boolean;
+}
+
+function fakeDeps(folder: FakeFolder): OutcomeDeps {
+  let reads = 0;
+  return {
+    fs: {
+      realpath: async (p: string) => {
+        if (folder.gone) throw new Error("ENOENT");
+        return p;
+      },
+      readdir: async () => [...folder.files.keys()],
+      lstat: async (p: string) => {
+        const name = p.slice(p.lastIndexOf("/") + 1);
+        const f = folder.files.get(name);
+        if (!f) throw new Error("ENOENT");
+        reads += 1;
+        return {
+          isFile: () => true,
+          isSymbolicLink: () => false,
+          isDirectory: () => false,
+          size: folder.growing ? f.size + reads : f.size,
+          mtimeMs: f.mtimeMs,
+        };
+      },
+    },
+    dataDir: "/nowhere/data",
+    exclusionPolicy: () => null,
+    wait: async () => undefined,
+    platform: "linux",
+    insideDataDir: async () => false,
+  };
+}
+
+const WIN = (over: Partial<CoachWindowTarget> = {}): CoachWindowTarget => ({
+  id: "w1",
+  app: "blender",
+  title: "Blender",
+  x: 0,
+  y: 0,
+  width: 800,
+  height: 600,
+  ...over,
+});
+
+function draft(over: Partial<LessonDraft> = {}): LessonDraft {
+  return {
+    name: "Export the hero",
+    steps: [
+      { title: "Open File", instruction: "Click the File menu.", control: "File" },
+      { title: "Choose Export", instruction: "Choose Export, then FBX." },
+      { title: "Name it", instruction: "Type hero.fbx." },
+      { title: "Save", instruction: "Press Save." },
+    ],
+    outcome: { folder: FOLDER, pattern: "*.fbx" },
+    ...over,
+  };
+}
+
+async function makeRig(
+  opts: {
+    lesson?: Partial<LessonDraft>;
+    windows?: CoachWindowTarget[];
+    ownWindow?: (w: CoachWindowTarget) => boolean;
+    coachExtra?: GuidedCoachOptions;
+  } = {},
+) {
+  const dir = await mkdtemp(join(tmpdir(), "astra-practice-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+  const clock = { t: 10_000 };
+  const folder: FakeFolder = {
+    gone: false,
+    files: new Map([["hero.fbx", { size: 100, mtimeMs: 20_000 }]]),
+    growing: false,
+  };
+  const saveDeps: OutcomeDeps = {
+    fs: {
+      realpath: async (p: string) => p,
+      lstat: async () => ({ isDirectory: () => true }),
+    } as unknown as OutcomeDeps["fs"],
+    dataDir: "/nowhere/data",
+    exclusionPolicy: () => null,
+    wait: async () => undefined,
+    platform: "linux",
+    insideDataDir: async () => false,
+  };
+  const store = new LessonsStore(join(dir, "lessons.json"), {
+    encryptedStore: enc,
+    now: () => clock.t,
+    outcomeDeps: saveDeps,
+  });
+  await store.load();
+  const lesson = await store.addLesson(draft(opts.lesson));
+
+  const payloads: CoachOverlayPayload[] = [];
+  const layoutCalls = { n: 0 };
+  const coach = new GuidedCoach({
+    spatialBinder: {
+      capture: async () => ({ window: null, excluded: false }),
+    } as unknown as SpatialContextBinder,
+    platformAdapter: {
+      platform: "linux",
+      windowManager: { layout: async () => ({ windows: [] }) },
+      accessibilityTree: {
+        controls: async () => ({ window: "w", more: 0, text: [], controls: [] }),
+      },
+    } as unknown as NonNullable<GuidedCoachOptions["platformAdapter"]>,
+    onHighlight: (p) => {
+      if (p) payloads.push(p);
+    },
+    ...opts.coachExtra,
+  });
+  const deps = fakeDeps(folder);
+  const makeRuns = (s: LessonsStore = store) =>
+    new PracticeRuns({
+      store: s,
+      coach,
+      outcomeDeps: deps,
+      layout: async () => {
+        layoutCalls.n += 1;
+        return opts.windows ?? [];
+      },
+      isOwnWindow: opts.ownWindow ?? (() => false),
+      now: () => clock.t,
+    });
+  const runs = makeRuns();
+  const last = (): CoachOverlayPayload => {
+    const p = payloads[payloads.length - 1];
+    if (!p) throw new Error("no payload yet");
+    return p;
+  };
+  const attempts = (): LessonAttempt[] => store.get(lesson.id)?.attempts ?? [];
+  /** Seeds finished attempts the fading rule reads. */
+  const seed = async (n: number, over: Partial<LessonAttempt> = {}): Promise<void> => {
+    for (let i = 0; i < n; i += 1) {
+      await store.recordAttempt(lesson.id, {
+        startedAt: 1 + i,
+        endedAt: 2 + i,
+        ended: "done",
+        check: "passed",
+        helpAsked: [],
+        shownAgain: [],
+        ...over,
+      });
+    }
+  };
+  return {
+    dir,
+    enc,
+    store,
+    lesson,
+    coach,
+    runs,
+    makeRuns,
+    clock,
+    folder,
+    payloads,
+    last,
+    attempts,
+    seed,
+    layoutCalls,
+  };
+}
+
+const ids = (l: Lesson): string[] => l.steps.map((s) => s.id);
+
+describe("PracticeRuns", () => {
+  it("shows every step in full on the first attempt and ends with the passed line", async () => {
+    const r = await makeRig();
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 1 });
+    expect(r.last().label).toBe("Open File");
+    expect(r.last().instruction).toBe("Click the File menu.");
+    expect(r.last().practice?.asking).toBeUndefined();
+    for (let i = 0; i < 3; i += 1) expect(await r.runs.command("next")).toBe(true);
+    expect(r.last().label).toBe("Save");
+    expect(r.attempts()).toHaveLength(0);
+    expect(await r.runs.command("done")).toBe(true);
+    expect(r.last().practice?.say).toBe("That worked: I can see hero.fbx in Exports.");
+    expect(r.attempts()).toEqual([
+      expect.objectContaining({ ended: "done", check: "passed", helpAsked: [], shownAgain: [] }),
+    ]);
+    expect(r.runs.active()).toBeNull();
+  });
+
+  it("gives hint copy on the second attempt, and hint and again are recorded without stopping", async () => {
+    const r = await makeRig();
+    await r.seed(1);
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 2 });
+    expect(r.last().label).toBe("Step 1 of 4");
+    expect(r.last().instruction).toBe(PRACTICE_LINES.hintInstruction);
+    expect(await r.runs.command("hint")).toBe(true);
+    expect(r.last().label).toBe("Open File");
+    expect(r.last().instruction).toBe(PRACTICE_LINES.titleOnlyInstruction);
+    expect(r.last().active).toBe(true);
+    expect(await r.runs.command("again")).toBe(true);
+    expect(r.last().instruction).toBe("Click the File menu.");
+    await r.runs.command("done");
+    const a = r.attempts().at(-1);
+    const first = ids(r.store.get(r.lesson.id) as Lesson)[0];
+    expect(a?.helpAsked).toEqual([first]);
+    expect(a?.shownAgain).toEqual([first]);
+  });
+
+  it("keeps a full step full and refuses hint on it, and records no duplicates", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    expect(await r.runs.command("hint")).toBe(false);
+    expect(await r.runs.command("again")).toBe(false);
+    await r.runs.command("done");
+    expect(r.attempts().at(-1)?.helpAsked).toEqual([]);
+  });
+
+  it("runs the quiet card after two clean attempts and asks which part", async () => {
+    const r = await makeRig();
+    await r.seed(2);
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 3 });
+    expect(r.last().totalSteps).toBe(1);
+    expect(r.last().label).toBe("Practising Export the hero");
+    expect(r.last().instruction).toBe(PRACTICE_LINES.quietRunInstruction);
+    expect(await r.runs.command("again")).toBe(true);
+    expect(r.runs.active()?.asking).toBe("which-part");
+    expect(r.last().practice?.asking).toBe("which-part");
+    expect(r.last().instruction).toBe("1. Open File 2. Choose Export 3. Name it 4. Save");
+    expect(await r.runs.command("pick", "zebra")).toBe(true);
+    expect(r.last().label).toBe(PRACTICE_LINES.whichPartRetry);
+    expect(r.runs.active()?.asking).toBe("which-part");
+    expect(await r.runs.command("pick", "2")).toBe(true);
+    expect(r.last().label).toBe("Choose Export");
+    expect(r.last().instruction).toBe("Choose Export, then FBX.");
+    expect(r.runs.active()?.asking).toBeNull();
+    // "next" goes back to the quiet card and is not an end.
+    expect(await r.runs.command("next")).toBe(true);
+    expect(r.last().label).toBe("Practising Export the hero");
+    expect(r.attempts()).toHaveLength(2);
+    // Now "next" on the quiet card ends it.
+    await r.runs.command("next");
+    expect(r.attempts()).toHaveLength(3);
+    const a = r.attempts().at(-1);
+    expect(a?.helpAsked).toEqual([ids(r.lesson)[1]]);
+    expect(a?.shownAgain).toEqual([ids(r.lesson)[1]]);
+  });
+
+  it("shows only the title for hint in the quiet run, and matches a title's words", async () => {
+    const r = await makeRig();
+    await r.seed(2);
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("hint");
+    await r.runs.command("pick", "name");
+    expect(r.last().label).toBe("Name it");
+    expect(r.last().instruction).toBe(PRACTICE_LINES.titleOnlyInstruction);
+    await r.runs.command("done");
+    const a = r.attempts().at(-1);
+    expect(a?.helpAsked).toEqual([ids(r.lesson)[2]]);
+    expect(a?.shownAgain).toEqual([]);
+  });
+
+  it("builds every verdict's line only from PRACTICE_LINES, and only passed says it worked", async () => {
+    const lines = [
+      PRACTICE_LINES.failed("*.fbx", "Exports"),
+      PRACTICE_LINES.cannotCheck,
+      PRACTICE_LINES.couldNotRun("Exports", PRACTICE_LINES.reasons["folder-gone"]),
+      PRACTICE_LINES.couldNotRun("Exports", PRACTICE_LINES.reasons["folder-excluded"]),
+      PRACTICE_LINES.couldNotRun("Exports", PRACTICE_LINES.reasons["folder-too-big"]),
+      PRACTICE_LINES.stillWriting("hero.fbx", "Exports"),
+      PRACTICE_LINES.saidYes,
+      PRACTICE_LINES.saidNo,
+    ];
+    for (const line of lines) {
+      expect(line).not.toMatch(/that worked|you did it|well done|done right|nailed/i);
+    }
+    expect(PRACTICE_LINES.passed("a.fbx", "Exports")).toMatch(/^That worked: /);
+  });
+
+  it("says the failed line and holds the step back for a failed check", async () => {
+    const r = await makeRig();
+    r.folder.files.clear();
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.last().practice?.say).toBe(PRACTICE_LINES.failed("*.fbx", "Exports"));
+    expect(r.attempts().at(-1)?.check).toBe("failed");
+  });
+
+  it("asks when the folder is gone, and a yes stores said-yes", async () => {
+    const r = await makeRig();
+    r.folder.gone = true;
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.last().practice?.say).toBe(
+      "I couldn't look in Exports (it isn't there any more). Did it work?",
+    );
+    expect(r.runs.active()?.asking).toBe("did-it-work");
+    expect(r.attempts()).toHaveLength(0);
+    expect(await r.runs.command("yes")).toBe(true);
+    expect(r.last().practice?.say).toBe("Okay.");
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.attempts().at(-1)?.check).toBe("said-yes");
+    expect(r.runs.active()).toBeNull();
+  });
+
+  it("asks when a file is still being written, and said-yes fades like no check", async () => {
+    const r = await makeRig();
+    r.folder.growing = true;
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.last().practice?.say).toBe(
+      "hero.fbx in Exports was still being written. Did it work?",
+    );
+    expect(r.runs.active()?.asking).toBe("did-it-work");
+    await r.runs.command("yes");
+    r.folder.growing = false;
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 2 });
+    expect(r.last().label).toBe("Step 1 of 4");
+  });
+
+  it("asks for a lesson with no outcome; no stores said-no with its line", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.last().practice?.say).toBe(PRACTICE_LINES.cannotCheck);
+    expect(await r.runs.command("no")).toBe(true);
+    expect(r.last().practice?.say).toBe(PRACTICE_LINES.saidNo);
+    expect(r.attempts().at(-1)?.check).toBe("said-no");
+  });
+
+  it("stores a held question as none when a new start comes", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    await r.runs.start(r.lesson.id);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.last().practice?.say).toBeUndefined();
+  });
+
+  it("refuses an answer after 60 s and stores none", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    r.clock.t += 60_001;
+    expect(await r.runs.command("yes")).toBe(false);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.runs.active()).toBeNull();
+  });
+
+  it("accepts an answer exactly at 60 s", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    r.clock.t += 60_000;
+    expect(await r.runs.command("yes")).toBe(true);
+  });
+
+  it("stores the card closing on an open question as none, saying nothing", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    const s = await r.runs.start(r.lesson.id);
+    expect(s.started).toBe(true);
+    await r.runs.command("done");
+    await r.coach.stop();
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(await r.runs.command("yes")).toBe(false);
+  });
+
+  it("stores stopped with no line for endAsStopped and for the coach stopping", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    r.runs.endAsStopped();
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "stopped", check: "none" })]);
+    expect(r.last().practice?.say).toBeUndefined();
+
+    await r.runs.start(r.lesson.id);
+    await r.coach.stop();
+    await r.runs.settled();
+    expect(r.attempts()).toHaveLength(2);
+    expect(r.attempts()[1]).toEqual(expect.objectContaining({ ended: "stopped", check: "none" }));
+    expect(r.last().practice?.say).toBeUndefined();
+    expect(await r.runs.command("done")).toBe(false);
+  });
+
+  it("stops by command and writes once", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    expect(await r.runs.command("stop")).toBe(true);
+    expect(r.attempts()).toHaveLength(1);
+    expect(r.attempts()[0]?.ended).toBe("stopped");
+  });
+
+  it("ends as done and checks when the overlay's Next is pressed on the last step", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    await r.coach.nextStep();
+    await r.coach.nextStep();
+    await r.coach.nextStep();
+    expect(r.attempts()).toHaveLength(0);
+    await r.coach.nextStep();
+    await r.runs.settled();
+    expect(r.last().practice?.say).toBe("That worked: I can see hero.fbx in Exports.");
+    // Another press after the end changes nothing.
+    await r.coach.nextStep();
+    await r.runs.settled();
+    expect(r.attempts()).toHaveLength(1);
+  });
+
+  it("writes once when next is pressed on the last step through the command", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    for (let i = 0; i < 4; i += 1) await r.runs.command("next");
+    expect(r.attempts()).toHaveLength(1);
+    expect(r.attempts()[0]?.check).toBe("passed");
+  });
+
+  it("stores nothing for a dropped run, and the next start reports the same attempt number", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    const again = r.makeRuns();
+    const res = await again.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 1 });
+    expect(r.attempts()).toHaveLength(0);
+  });
+
+  it("stores the first run as stopped when another lesson starts, with a clean first payload", async () => {
+    const r = await makeRig();
+    const b = await r.store.addLesson(draft({ name: "Another one", outcome: null }));
+    await r.runs.start(r.lesson.id);
+    await r.runs.start(b.id);
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "stopped", check: "none" })]);
+    expect(r.last().practice?.asking).toBeUndefined();
+    expect(r.runs.active()?.lessonId).toBe(b.id);
+  });
+
+  it("still says the line and ends when the store rejects", async () => {
+    const r = await makeRig();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(r.store, "recordAttempt").mockRejectedValue(new Error("locked"));
+    await r.runs.start(r.lesson.id);
+    await expect(r.runs.command("done")).resolves.toBe(true);
+    expect(r.last().practice?.say).toBe("That worked: I can see hero.fbx in Exports.");
+    expect(r.runs.active()).toBeNull();
+    expect(warn).toHaveBeenCalled();
+    for (const call of warn.mock.calls) expect(call.join(" ")).not.toContain("Export the hero");
+    vi.restoreAllMocks();
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: true, attemptNumber: 1 });
+  });
+
+  it("returns started false for an unknown lesson and when the coach refuses", async () => {
+    const r = await makeRig();
+    expect(await r.runs.start("nope")).toEqual({
+      started: false,
+      reason: PRACTICE_LINES.noSuchLesson,
+    });
+    vi.spyOn(r.coach, "start").mockRejectedValue(
+      new GuidedCoachBlockedError("excluded-window", "That window is private."),
+    );
+    const res = await r.runs.start(r.lesson.id);
+    expect(res).toEqual({ started: false, reason: "That window is private." });
+    expect(r.attempts()).toHaveLength(0);
+    expect(r.runs.active()).toBeNull();
+  });
+
+  it("anchors to the first whole-word app window and never her own", async () => {
+    const r = await makeRig({
+      lesson: { app: "blender" },
+      windows: [
+        WIN({ id: "own", app: "astra-navi", title: "Blender notes" }),
+        WIN({ id: "bl", app: "blenderfoo", title: "x" }),
+        WIN({ id: "good", app: "org.Blender.app", title: "Scene - Blender" }),
+        WIN({ id: "later", app: "blender", title: "Second" }),
+      ],
+      ownWindow: (w) => w.app === "astra-navi",
+    });
+    const res = await r.runs.start(r.lesson.id);
+    expect(res.started).toBe(true);
+    expect(r.layoutCalls.n).toBeGreaterThan(0);
+    expect(r.coach.getSession()?.currentStep?.windowTitle).toBe("Scene - Blender");
+  });
+
+  it("never looks up a window for a lesson without an app", async () => {
+    const r = await makeRig({ windows: [WIN()] });
+    await r.runs.start(r.lesson.id);
+    expect(r.layoutCalls.n).toBe(0);
+  });
+});
