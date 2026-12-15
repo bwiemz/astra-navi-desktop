@@ -57,6 +57,10 @@ export interface OsContextSnapshot {
   focusMinutes: number;
   gamingActive: boolean;
   gameName: string | null;
+  /** True once something really answered whether a game is on (a push, or a detector that did not fail). */
+  gameKnown: boolean;
+  /** True once something really answered whether the screen is locked (a push, or a probe that did not fail). */
+  lockKnown: boolean;
   headsetActive: boolean;
   audioActive: boolean;
   phoneOnLan: boolean;
@@ -77,6 +81,8 @@ export type OsContextField =
   | "focusMinutes"
   | "gamingActive"
   | "gameName"
+  | "gameKnown"
+  | "lockKnown"
   | "headsetActive"
   | "audioActive"
   | "phoneOnLan"
@@ -102,6 +108,8 @@ export interface OsContextEventBusOptions {
   isPhoneOnLan?: () => boolean;
   /** Live active game query (e.g. `GameWatch.current()?.game ?? null`). */
   inGame?: () => string | null;
+  /** Whether `inGame` has really looked yet; without it, `inGame` alone counts as known. */
+  inGameKnown?: () => boolean;
   /** Live headset connection indicator (for headset-only game-lull banter). */
   isHeadsetActive?: () => boolean;
   /** Live audio output/active indicator. */
@@ -240,6 +248,8 @@ function diffSnapshotFields(
       "focusMinutes",
       "gamingActive",
       "gameName",
+      "gameKnown",
+      "lockKnown",
       "headsetActive",
       "audioActive",
       "phoneOnLan",
@@ -265,6 +275,8 @@ function diffSnapshotFields(
   check("focusMinutes", prev.focusMinutes, next.focusMinutes);
   check("gamingActive", prev.gamingActive, next.gamingActive);
   check("gameName", prev.gameName, next.gameName);
+  check("gameKnown", prev.gameKnown, next.gameKnown);
+  check("lockKnown", prev.lockKnown, next.lockKnown);
   check("headsetActive", prev.headsetActive, next.headsetActive);
   check("audioActive", prev.audioActive, next.audioActive);
   check("phoneOnLan", prev.phoneOnLan, next.phoneOnLan);
@@ -343,6 +355,8 @@ export class OsContextEventBus {
       focusMinutes: 0,
       gamingActive: false,
       gameName: null,
+      gameKnown: false,
+      lockKnown: false,
       headsetActive: false,
       audioActive: false,
       phoneOnLan: false,
@@ -558,6 +572,7 @@ export class OsContextEventBus {
       at: new Date(nowMs).toISOString(),
       atMs: nowMs,
       screenLocked,
+      lockKnown: true,
       focusMinutes,
     });
   }
@@ -606,6 +621,7 @@ export class OsContextEventBus {
       atMs: nowMs,
       gamingActive,
       gameName: gamingActive ? (cleanGame ?? "Game") : null,
+      gameKnown: true,
       focusMinutes,
     });
   }
@@ -677,6 +693,11 @@ export class OsContextEventBus {
       }
     }
 
+    const lockProbeAnswered = lockRes.status === "fulfilled" && typeof lockRes.value === "boolean";
+    const idleAnsweredLock =
+      idleRes.status === "fulfilled" && idleRes.value?.signal === "screen-lock";
+    const lockKnown =
+      this.pushedScreenLocked !== null || lockProbeAnswered || idleAnsweredLock;
     this.polledScreenLocked =
       lockRes.status === "fulfilled" && typeof lockRes.value === "boolean"
         ? lockRes.value
@@ -712,6 +733,9 @@ export class OsContextEventBus {
         : this.pushedGameName !== undefined
           ? this.pushedGameName
           : detectedGame;
+    const gameKnown = this.options.inGame
+      ? (this.options.inGameKnown?.() ?? true)
+      : this.pushedGameName !== undefined || gameRes.status === "fulfilled";
     const gamingActive = rawGame !== null && rawGame.trim().length > 0;
     const safeGameName = gamingActive
       ? sanitizeOptionalAppName(rawGame ?? undefined, this.exclusionPolicy) ?? "Game"
@@ -793,6 +817,8 @@ export class OsContextEventBus {
       focusMinutes,
       gamingActive,
       gameName: safeGameName,
+      gameKnown,
+      lockKnown,
       headsetActive,
       audioActive,
       phoneOnLan,
@@ -811,6 +837,8 @@ export class OsContextEventBus {
       gameActive: snap.gamingActive,
       voiceActive: snap.voiceActive,
       screenLocked: snap.screenLocked,
+      gameKnown: snap.gameKnown,
+      lockKnown: snap.lockKnown,
       idleSeconds: snap.idleSeconds,
       phoneOnLan: snap.phoneOnLan,
       ...(snap.activeApp ? { activeApp: snap.activeApp } : {}),

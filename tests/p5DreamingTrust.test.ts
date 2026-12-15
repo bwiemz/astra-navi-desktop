@@ -275,6 +275,8 @@ describe("SA-4: Dreaming 2.0 — Granular Taint, MINJA Ban, Triples, ACT-R Decay
       focusMinutes: 5,
       gamingActive: false,
       gameName: null,
+      gameKnown: true,
+      lockKnown: true,
       headsetActive: false,
       audioActive: false,
       phoneOnLan: false,

@@ -30,6 +30,10 @@ export interface AttentionSignals {
   gameActive: boolean;
   voiceActive: boolean;
   screenLocked: boolean;
+  /** Whether the game reading was really answered (not a fail-open default). */
+  gameKnown?: boolean;
+  /** Whether the lock reading was really answered (not a fail-open default). */
+  lockKnown?: boolean;
   idleSeconds: number;
   phoneOnLan: boolean;
   activeApp?: string;
@@ -245,6 +249,8 @@ export function signalsFromOsContext(
     gameActive: snapshot.gamingActive,
     voiceActive: snapshot.voiceActive,
     screenLocked: snapshot.screenLocked,
+    gameKnown: snapshot.gameKnown,
+    lockKnown: snapshot.lockKnown,
     idleSeconds: snapshot.idleSeconds,
     phoneOnLan: snapshot.phoneOnLan,
     ...(snapshot.activeApp ? { activeApp: snapshot.activeApp } : {}),

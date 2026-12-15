@@ -2490,6 +2490,7 @@ export class AstraDaemon {
       exclusionPolicy,
       isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
       inGame: () => this.gameWatch?.current()?.game ?? null,
+      inGameKnown: () => this.gameWatch?.answered() ?? false,
       ...(this.options.skipBackgroundTimers
         ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
         : {}),
