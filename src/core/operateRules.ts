@@ -232,6 +232,16 @@ export function rememberListed(
   if (listedNames.size > 20) listedNames.delete(listedNames.keys().next().value ?? "");
 }
 
+/**
+ * RB56, RB59: a window was listed without her being shown the result. The helper numbers each
+ * listing afresh and keeps only the last one, whatever window it was of, so the numbers she holds
+ * no longer stand for what she was shown: they are forgotten, and a step by number asks her to list
+ * again. Every window's list goes, since the helper's one list now belongs to none of them.
+ */
+export function forgetListed(): void {
+  listedNames.clear();
+}
+
 /** What a number in the last list for this window stands for, if anything. */
 export function listedControl(
   windowId: string,

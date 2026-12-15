@@ -26,6 +26,7 @@ import {
 } from "./hands.ts";
 import {
   forbidden,
+  forgetListed,
   isRiskyName,
   listedControl,
   OPERATE_ACTIONS,
@@ -98,6 +99,38 @@ function describeControl(control: Control): string {
   if (control.greyed) parts.push("(greyed out)");
   if (control.hidden) parts.push("(inside a menu)");
   return parts.join(" ");
+}
+
+/** A control's name as the helper compares it: whole, ignoring case and the space around it. */
+function sameName(a: string | undefined, b: string | undefined): boolean {
+  return (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
+}
+
+/**
+ * RB56, RB60: what a press or a fill that gives a number acts on. The helper reads a number against
+ * its own last listing, and when the name given with it is the same, its number decides. So the
+ * number must still stand, in the last list she was shown for that window, for the name she gives.
+ * Gives the control to send, or the rest of a refusal: the caller puts "No control matches:" or
+ * "Nothing was filled in:" before it.
+ */
+function byListedNumber(
+  windowId: string,
+  name: string | undefined,
+  which: number,
+): { name: string; which: number } | { refusal: string } {
+  const shown = listedControl(windowId, which);
+  if (!shown) {
+    return {
+      refusal: `there is no number ${which} in the last list for that window. List its controls again.`,
+    };
+  }
+  if (name !== undefined && !sameName(shown.name, name)) {
+    // The listed name is left out: she is told to list again, not what the number was.
+    return {
+      refusal: `number ${which} in the last list for that window is not "${name}". List its controls again.`,
+    };
+  }
+  return { name: shown.name, which };
 }
 
 /** Roughly where on the desktop a spot is, in words. */
@@ -275,6 +308,8 @@ export function createHandsTools(
           .controls({ pid: target.pid, title: target.title }, "")
           .then((res) => res.controls)
           .catch(() => []);
+        // RB56: the grounder's listing is not shown to her, and it renumbered the helper's.
+        forgetListed();
         let grounded: Awaited<ReturnType<typeof sight.groundTargetInWindow>> | undefined;
         try {
           grounded = await sight.groundTargetInWindow({
@@ -570,18 +605,23 @@ export function createHandsTools(
                 lastSpots?.window === target.id &&
                 lastSpots.phrase === (step.name ?? "").trim().toLowerCase();
               if (spotChosen) return clickOnWords(step, target, layout);
-              // A bare number is turned back into the name it stood for in the list she was
-              // shown for this window. The helper then presses that name and nothing else.
+              // A number, with or without a name, is turned back into the name it stood for in the
+              // list she was shown for this window (RB60). The helper then presses that name and
+              // nothing else.
               let pressing = control;
-              if (!step.name && step.which !== undefined) {
-                const chosen = listedControl(target.id, step.which);
-                if (!chosen) {
-                  return `No control matches: there is no number ${step.which} in the last list for that window. List its controls again.`;
-                }
-                pressing = { name: chosen.name, which: step.which };
+              if (step.which !== undefined) {
+                const chosen = byListedNumber(target.id, step.name, step.which);
+                if ("refusal" in chosen) return `No control matches: ${chosen.refusal}`;
+                pressing = chosen;
               }
-              if (adapter && pressing.name) {
+              // RB8, C1: by number, nothing is listed before the press. The helper numbers each
+              // listing afresh and reads a number against its last one, so a new listing would
+              // make the number stand for another control.
+              if (adapter && pressing.name && pressing.which === undefined) {
                 const fullList = await a11y.controls(where, "").catch(() => null);
+                // RB56: this listing is shown to her only as the numbered choices it may give,
+                // which are remembered then; otherwise the numbers she holds no longer count.
+                forgetListed();
                 if (fullList && fullList.controls.length > 0) {
                   const matched = matchControlExact(fullList.controls, pressing);
                   if (matched.kind === "ambiguous") {
@@ -649,6 +689,8 @@ export function createHandsTools(
                   },
                   accessibility: async () => {
                     const list = await a11y.controls(where, step.name ?? "").catch(() => null);
+                    // RB56: not shown to her, and it renumbered the helper's listing.
+                    forgetListed();
                     if (!list) return null;
                     if (list.controls.length > 0 || list.text.length > 0) {
                       host.noteOutsideText();
@@ -725,8 +767,15 @@ export function createHandsTools(
               if (!step.name && step.which === undefined) {
                 return "Nothing was filled in: say which field (name). To add text where the cursor is, use type.";
               }
+              // A number goes by the list she was shown, as a press's does (RB60).
+              let filling = control;
+              if (step.which !== undefined) {
+                const chosen = byListedNumber(target.id, step.name, step.which);
+                if ("refusal" in chosen) return `Nothing was filled in: ${chosen.refusal}`;
+                filling = chosen;
+              }
               try {
-                const filled = await a11y.fill(where, control, step.text);
+                const filled = await a11y.fill(where, filling, step.text);
                 return `Filled in the field${filled.field ? ` "${filled.field}"` : ""} in ${target.app}${rehearsing() ? " (rehearsal: nothing was really changed)" : `. It now reads: "${filled.now.slice(0, 200)}"`}.${NEXT}`;
               } catch (error) {
                 if (error instanceof NoControls || error instanceof NoSuchControl) {

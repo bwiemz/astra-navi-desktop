@@ -84,7 +84,7 @@ import {
 } from "./modelCallGate.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { classifyInferenceEndpoint } from "./openaiBackend.ts";
-import { OPERATE_ACTIONS } from "./operateRules.ts";
+import { forgetListed, OPERATE_ACTIONS } from "./operateRules.ts";
 import { deckLogFile, herPrivateDirs } from "./paths.ts";
 import {
   changesSomething,
@@ -1637,7 +1637,9 @@ async function evaluateCheck(
                     targetWin = { title: winFilter };
                   }
 
-                  const list = await controlsFn(targetWin, queryName);
+                  // RB56: the check's listing is never shown to her, and it renumbered the
+                  // helper's list, whether it answered or failed part way.
+                  const list = await controlsFn(targetWin, queryName).finally(forgetListed);
                   const cleanControlName = (raw: string | undefined): string =>
                     (raw ?? "").replace(/[_&]/g, "").trim().toLowerCase();
                   const cleanControlRole = (c: { kind?: string; role?: string }): string =>
@@ -4838,11 +4840,14 @@ export function createDaemonGuiStateObserver(
       };
       if (typeof target.pid === "number" && target.pid > 0) {
         try {
-          const list = await adapter.accessibilityTree.controls({
-            pid: target.pid,
-            title: target.title,
-            app: target.app,
-          });
+          const list = await adapter.accessibilityTree
+            .controls({
+              pid: target.pid,
+              title: target.title,
+              app: target.app,
+            })
+            // RB56: a watch's reading, never shown to her, and it renumbered the helper's list.
+            .finally(forgetListed);
           if (list && Array.isArray(list.controls)) {
             observed.availableElements = list.controls
               .filter((c) => !c.hidden)
