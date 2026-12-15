@@ -185,14 +185,20 @@ const FORGET_OR_CONDITIONAL_ACTION_ASK_RE =
   /\bforget\b[^.!?\n]{0,45}\b(?:that|this|the|my|note|memory|fact|hint)\b|忘れて|忘掉|删除[^。！？\n]{0,12}(?:记忆|笔记)|(?:如果|要是|若)[^。！？\n]{1,25}(?:就|请|帮我)?(?:设(?:置|定|一个)?|提醒|记录|保存|记住)|\bif\s+[^.!?\n]{1,45},\s*(?:please\s+)?(?:set\s+a\s+(?:reminder|timer)|remind\s+me|save|remember|delete|remove|send)\b/i;
 
 const EXTRA_UNBACKED_ACTION_CLAIM_RE =
-  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b/i;
+  /(?:已经?|已)(?:为[您你]|替[您你]|给[您你]|帮[您你])(?:设置|设定|设好|保存|记录|记下|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:这就|马上|立刻|现在就|让我(?:来|先|正式)?)(?:为[您你]|替[您你]|给[您你]|帮[您你]|把)?[^。！？\n]{0,16}(?:设置|设定|设好|保存|记录|记下来?|记住|启动|打开|安排|暂停|静音|锁定|复制|关闭|删除|忘掉|清除)|(?:タイマー|リマインダー|アラーム|メモ|ノート|ファイル|音量|音楽|画面|ウィンドウ|クリップボード)[^。！？\n]{0,16}(?:セット|設定|保存|記録|メモ|開始|起動|登録|停止|削除|消去|ミュート|ロック|コピー)(?:します|いたします|する|しとく|しておきます|ておきます)(?:ね|よ)?|(?:覚えておきます|覚えます)(?:ね|よ)?|\b(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\b[^.!?\n]{0,30}\b(?:memory|storage|notes?)\b/i;
 
-const EXTRA_NEGATION_RE =
-  /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|failed|declined|refused)\b|没有|未能|未设置|无法|没能|ない|ません/i;
+const EXTRA_NEGATION_OR_OFFER_RE =
+  /\b(?:not|never|didn't|did\s+not|haven't|have\s+not|cannot|can't|failed|declined|refused)\b|没有|未能|未设置|无法|不能|没能|没法|不会|不做了|取消|吗|嗎|要不要|需要我|可以帮|是否|ない|ません|なかった|できな|無理|たい|ましょうか|ますか|ようか|[?？]\s*$/i;
 
 function claimsExtraAction(said: string): boolean {
-  if (!EXTRA_UNBACKED_ACTION_CLAIM_RE.test(said)) return false;
-  return !EXTRA_NEGATION_RE.test(said);
+  const sentences = said
+    .split(/(?<=[.!?。！？])\s+|(?<=[。！？])|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return sentences.some(
+    (sentence) =>
+      EXTRA_UNBACKED_ACTION_CLAIM_RE.test(sentence) && !EXTRA_NEGATION_OR_OFFER_RE.test(sentence),
+  );
 }
 
 /**
