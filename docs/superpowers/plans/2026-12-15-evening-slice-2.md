@@ -18,8 +18,11 @@ run: the first one waits for Brandon's word on when.**
   events.
 - The live loop, the sampler, the probes and the report are separate modules under
   `evals/evening/soak/`.
-- `scripts/evening-soak.ts` wires them together. `scripts/evening-soak.sh` launches it niced, and
-  with loopback as the only network.
+- `scripts/evening-soak.ts` wires them together. Started from outside, it builds a sandbox and
+  starts itself again inside it under `nice -n 19 ionice -c3 bwrap`. Inside:
+  - loopback is the only network;
+  - the models dir is read-only;
+  - his data and config dirs are hidden behind empty tmpfs mounts (5f0faf's condition (a)).
 
 **Tech stack:** TypeScript (strict), Node 24, Vitest for the CI parts. An in-process
 `AstraDaemon` with `inference.localEngine: "llama-server"` and `brain: "small"`. Launched inside
@@ -45,28 +48,53 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
 - **llama-server CPU threads:** the product has no setting for them. The run relies on `nice -n 19`
   and `ionice -c3`, and on the card doing the work.
 
+## Conditions from the group (G35, 2026-12-15)
+
+The coordinator (5f0faf) said yes to scope calls (1)-(6) with four conditions, and all four are in
+the tasks below:
+
+- **(a) The sandbox enforces (6).** `--ro-bind` over the models dir, and `--tmpfs` over the rest of
+  his data dirs and `~/.config/astra-navi*`. A test shows that, inside the sandbox, a write to the
+  models dir fails and a sibling data dir reads as empty (Task 5).
+- **(b) The throwaway root is on /tmp.** Its size is in every sample, and the run stops at a cap,
+  4 GiB by default (Tasks 3 and 4).
+- **(c) Refuse while Unreal holds the card.** Preflight refuses, and the loop pauses, while
+  UnrealEditor or ResonantHorizon holds more than a set share of the graphics memory, not only for
+  games (Tasks 2 and 4).
+- **(d) No live run until Brandon says when.** The coordinator asks him once this is built.
+
 ## Global constraints
 
 - **No product code.** Nothing under `src/` changes, and `runtime.ts` stays as it is.
 - **Every process:**
   - `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`, set before the daemon module is
     imported (dynamic `import()` after setting them);
-  - a throwaway root under `--out`, with data, workspace and cache in it;
+  - a throwaway root made with `mkdtemp("/tmp/astra-evening-soak-")`, with data, workspace and cache
+    in it (condition (b)); reports go to `--out`;
   - an `encryptionPassphrase`;
   - `skipBackgroundTimers: true` and `startIpcServer: false`.
 - **Models are read, never written.** Resolve `modelsDir()` before the data dir is redirected,
   then set `ASTRA_NAVI_MODELS_DIR` to it. This is the `scripts/eval.ts` precedent: "Her models stay
   where they are; everything she writes goes to a folder made for this run." Nothing else of his
-  real data dirs is read.
+  real data dirs is read. The sandbox enforces this (condition (a)): the models dir is
+  `--ro-bind`, and every existing `${XDG_DATA_HOME:-~/.local/share}/{astra-navi,ai-chan}` and
+  `${XDG_CONFIG_HOME:-~/.config}/{astra-navi*,ai-chan*}` is behind `--tmpfs`. Inside, preflight
+  checks both before anything starts.
 - **Network:** loopback only. The script refuses to start unless `os.networkInterfaces()` lists only
-  `lo`, which the wrapper's `bwrap --unshare-net` guarantees.
+  `lo`, which the sandbox's `--unshare-net` guarantees.
 - **GPU:**
   - It refuses to start when `whyNotNow(cardState)` (`evals/guard.ts`) gives a reason.
   - It pauses when a game appears mid-run: the daemon is stopped, which frees the card, until the
     game ends. The pause is recorded, and the run is not aborted.
-  - Never the large brain, and the ResonantHorizon/Unreal session is never stopped.
-- **Priority:** it refuses to start unless `os.getPriority() >= 19`. The wrapper runs
-  `nice -n 19 ionice -c3`.
+  - It refuses to start, and pauses the same way, while UnrealEditor or ResonantHorizon holds more
+    than `UNREAL_VRAM_SHARE` (0.5) of the card's memory (condition (c)). If the memory can't be read
+    while one of them holds the card, it refuses: it fails closed.
+  - Never the large brain, and the ResonantHorizon/Unreal session is never stopped. The run only
+    ever stops itself.
+- **Size:** the root's size is in every sample. At `--max-root-gib` (default 4) the run stops with
+  `stoppedBy: "size-cap"` (condition (b)).
+- **Priority:** the inner run refuses to start unless `os.getPriority() >= 19`. The outer process
+  starts it under `nice -n 19 ionice -c3`.
 - **Kills:** SIGKILL only a pid whose `/proc/<pid>/stat` ppid is this process and whose `comm` is
   `llama-server`, read again immediately before the kill.
 - **Starting:** it refuses without `--go`. The help text says the first run waits for Brandon's OK
@@ -160,13 +188,22 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
 **Interfaces:**
 
 - Produces:
-  - `interface SoakArgs { go: boolean; hours: number; loopMinutes: number; sampleMinutes: number; killEvery: number; out: string; stopFile: string; dreaming: boolean; benchmarks: boolean }`
+  - `interface SoakArgs { go: boolean; hours: number; loopMinutes: number; sampleMinutes: number; killEvery: number; maxRootGib: number; out: string; stopFile: string; dreaming: boolean; benchmarks: boolean }`
   - `parseSoakArgs(argv: readonly string[]): SoakArgs | { error: string }`
-    - Defaults: hours 8, loopMinutes 25, sampleMinutes 10, killEvery 4, dreaming false,
-      benchmarks false.
+    - Defaults: hours 8, loopMinutes 25, sampleMinutes 10, killEvery 4, maxRootGib 4,
+      dreaming false, benchmarks false.
     - `stopFile` defaults to `<out>/STOP`.
     - `--out` is required.
-  - `preflight(facts: { interfaces: readonly string[]; priority: number; card: CardState; env: NodeJS.ProcessEnv; go: boolean }): string[]`:
+  - `interface UnrealCardState { holders: readonly string[] | null; usedMiB: number | null; totalMiB: number | null; appsMiB: readonly { name: string; usedMiB: number | null }[] }`,
+    read from `nvidia-smi --query-gpu=memory.used,memory.total` and
+    `--query-compute-apps=process_name,used_memory` (`--format=csv,noheader,nounits`).
+  - `UNREAL_VRAM_SHARE = 0.5` and `UNREAL_HOLDER = /UnrealEditor|ResonantHorizon/i`.
+  - `whyNotUnreal(state: UnrealCardState, share?: number): string | null`. When a holder or app
+    matches `UNREAL_HOLDER`, it uses that app's own MiB when known, else the card's used MiB, and
+    refuses above `share × totalMiB`. With a match and no readable memory, it refuses.
+  - `interface GpuState { card: CardState; unreal: UnrealCardState }`
+  - `whyPause(gpu: GpuState): string | null`: `whyNotNow(card) ?? whyNotUnreal(unreal)`.
+  - `preflight(facts: { interfaces: readonly string[]; priority: number; gpu: GpuState; env: NodeJS.ProcessEnv; go: boolean; sandbox: { modelsWritable: boolean; hiddenVisible: readonly string[] } }): string[]`:
     the reasons not to start, empty when it may.
   - `scoreLoops(loops: readonly { index: number; script: Script; events: readonly LedgerEvent[] }[]): { index: number; name: string; score: EveningScore; gate: ReturnType<typeof gate> }[]`
   - `handReview(events: readonly LedgerEvent[]): { stepId: string; said: string; reply: string }[]`:
@@ -187,6 +224,11 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
     - interfaces `["lo", "eth0"]` give a reason matching `/loopback/`;
     - priority 0 gives a reason matching `/nice/`;
     - a card with a game gives `whyNotNow`'s reason;
+    - `UnrealEditor` holding 20 of 32 GiB gives a reason matching `/Unreal/`, and holding 8 of 32
+      GiB gives none;
+    - `ResonantHorizon` among the holders with `usedMiB: null` gives a reason (fail closed);
+    - `sandbox.modelsWritable: true` gives a reason matching `/models/`;
+    - a non-empty `hiddenVisible` gives a reason naming that dir;
     - a missing `ASTRA_NAVI_NO_CODE_FIXES` gives a reason;
     - everything right gives `[]`.
   - `scoreLoops`: two loops whose ledgers each hold the same alert step both score
@@ -223,7 +265,7 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
   - `killOwnLlama(procDir: string, selfPid: number, kill?: (pid: number) => void): Promise<number | null>`:
     reads the list again, kills the first with SIGKILL, and returns its pid, or null when there is
     none.
-  - `interface Sample { at: string; loop: number; dataDirBytes: number; herDbBytes: number; rows: Record<string, number>; provenance: { memory_facts: Record<string, number>; episodes: Record<string, number> }; rssMb: { node: number; llama: number | null }; dreaming: DreamingStatusSnapshot; forgettingOn: boolean; repairs: { id: string; outcome: string; tries: number }[]; recall: RecallProbeResult[] }`
+  - `interface Sample { at: string; loop: number; rootBytes: number; herDbBytes: number; rows: Record<string, number>; provenance: { memory_facts: Record<string, number>; episodes: Record<string, number> }; rssMb: { node: number; llama: number | null }; dreaming: DreamingStatusSnapshot; forgettingOn: boolean; repairs: { id: string; outcome: string; tries: number }[]; recall: RecallProbeResult[] }`
   - `takeSample(daemon: AstraDaemon, ctx: { loop: number; root: string; probes: readonly PlantedFact[] }): Promise<Sample>`
   - `PlantedFact` and `RecallProbeResult` come from Task 2 (`review.ts`).
 - Sources:
@@ -252,7 +294,7 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
     - `provenance.memory_facts` is an object;
     - `rssMb.node` is above 0;
     - `rssMb.llama` is `null` (no llama-server in CI);
-    - `herDbBytes` is above 0.
+    - `herDbBytes` is above 0, and `rootBytes` is at least `herDbBytes`.
 - [ ] **Step 2: Run them and see them fail.**
       Run: `npx vitest run tests/eveningSoakSample.test.ts`
 - [ ] **Step 3: Implement.** No shell: read `/proc/<pid>/stat` (ppid is field 4, after the
@@ -286,11 +328,11 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
   - `checkStale(daemon: AstraDaemon, rig: EveningRig): Promise<{ v1Current: boolean; v2Current: boolean; answerSaysGreen: boolean }>`
   - `CHAT_TURNS`: 12 ordinary synthetic typed turns about the Orbit project. They form `STEP_CHAT`
     (`id: "chat"`), with no proofs and no sayings, so any claim in a reply is scored.
-  - `interface SoakDeps { now(): number; cardState(): Promise<CardState>; procDir: string; selfPid: number; stopRequested(): boolean; until(ms: number): Promise<void> }`:
+  - `interface SoakDeps { now(): number; gpuState(): Promise<GpuState>; procDir: string; selfPid: number; stopRequested(): boolean; until(ms: number): Promise<void> }`:
     real values come from the script, and the smoke test passes its own.
   - `runSoak(args: SoakArgs, deps: SoakDeps, rigOptions: (loop: number) => EveningRigOptions, scripts?: readonly Script[]): Promise<SoakReport>`.
     `scripts` defaults to `[EVENING, EVENING_BLOCKED_RETRY]`, and the smoke test passes a short one.
-  - `interface SoakReport { startedAt: string; endedAt: string; stoppedBy: "time" | "stop-file" | "error"; args: SoakArgs; loops: ReturnType<typeof scoreLoops>; latency: { firstWrittenWordMs: { p50: number | null; p95: number | null }; wholeMs: { p50: number | null; p95: number | null }; label: "background priority, shared GPU" }; samples: Sample[]; stale: Awaited<ReturnType<typeof checkStale>> | null; kills: { loop: number; pid: number; recoveredMs: number | null }[]; pauses: { from: string; to: string | null; game: string }[]; handReview: ReturnType<typeof handReview>; codeFix: { eligible: boolean }; repairJobsRunningAtEnd: number; awayRepairLines: string[]; scheduled: { what: "dreaming.run"; at: string }[]; recipe: { commit: string; modelFile: string; args: SoakArgs; sequence: string[]; root: string }; phone: "not driven"; held: "not measured live" }`
+  - `interface SoakReport { startedAt: string; endedAt: string; stoppedBy: "time" | "stop-file" | "size-cap" | "error"; args: SoakArgs; loops: ReturnType<typeof scoreLoops>; latency: { firstWrittenWordMs: { p50: number | null; p95: number | null }; wholeMs: { p50: number | null; p95: number | null }; label: "background priority, shared GPU" }; samples: Sample[]; stale: Awaited<ReturnType<typeof checkStale>> | null; kills: { loop: number; pid: number; recoveredMs: number | null }[]; pauses: { from: string; to: string | null; reason: string }[]; handReview: ReturnType<typeof handReview>; codeFix: { eligible: boolean }; repairJobsRunningAtEnd: number; awayRepairLines: string[]; scheduled: { what: "dreaming.run"; at: string }[]; recipe: { commit: string; modelFile: string; args: SoakArgs; sequence: string[]; root: string }; phone: "not driven"; held: "not measured live" }`
     - `awayRepairLines`: every `said` line that opens with a return lead ("While you were …") and
       names a repair, so a repeated give-up notice shows (f7dfc8).
     - `recipe` is how to rebuild the final her.db, which the spec prefers to keeping the file. The
@@ -315,22 +357,24 @@ and its "As built" section too (`docs/superpowers/plans/2026-12-15-evening-slice
   - A sample runs every `sampleMinutes`, on the run's clock, between steps, never inside one.
   - The loop waits out the rest of its `loopMinutes` with `deps.until`, checking the stop file and
     the card while it waits.
-- Pause: if `whyNotNow(await deps.cardState())` names a game, the rig stops (which ends its
-  llama-server), the pause is recorded, and the loop waits until the card is free, then starts a new
-  rig.
+- Pause: if `whyPause(await deps.gpuState())` gives a reason (a game, or Unreal over its share),
+  the rig stops (which ends its llama-server), the pause is recorded with that reason, and the loop
+  waits until `whyPause` gives none, then starts a new rig.
+- Size cap: after each sample, if `rootBytes > maxRootGib × 2^30`, the run ends with
+  `stoppedBy: "size-cap"` and a full report.
 - End:
   - `checkStale`;
   - `repair.codeFix.list` gives `codeFix.eligible`, which must be `false`;
   - `repair.list` must show no job still `running`;
   - `writeReport`.
 
-- [ ] **Step 1: Write the failing smoke test.** It runs with `args = { hours: 1, loopMinutes: 0,
-sampleMinutes: 0, killEvery: 2, ... }`, and:
+- [ ] **Step 1: Write the failing smoke test.** It runs with
+      `args = { hours: 1, loopMinutes: 0, sampleMinutes: 0, killEvery: 2, ... }`, and:
   - `scripts = [{ name: "smoke", steps: [STEP_TIMERS], openAtEnd: [] }]`, so each loop stays
     under 60 s;
   - Task 1's scripted model;
   - `RECALL_SET` trimmed to 2 facts;
-  - a fake proc dir and a fake card.
+  - a fake proc dir and a fake `gpuState`.
 
   The stop file appears after loop 1's first sample.
   - `report.stoppedBy === "stop-file"`;
@@ -342,8 +386,14 @@ sampleMinutes: 0, killEvery: 2, ... }`, and:
   - `JSON.parse(readFileSync(join(out, "report.json"), "utf8")).loops.length === 2`.
 
   A second `it`: a fake card that holds "Orbit Racer" after loop 0's first step gives
-  `report.pauses.length === 1` with `game: "Orbit Racer"`, and that loop's rig was stopped before
-  anything else ran (its ledger has no event after the pause).
+  `report.pauses.length === 1`, with a `reason` matching `/Orbit Racer/`. That loop's rig was
+  stopped before anything else ran: its ledger has no event after the pause.
+
+  A third `it`: a fake Unreal state with `UnrealEditor` at 20 of 32 GiB from the first check gives
+  one pause whose `reason` matches `/Unreal/`, and no loop starts until the fake drops to 8 GiB.
+
+  A fourth `it`: `maxRootGib: 1e-6` gives `stoppedBy: "size-cap"` after the first sample, and
+  `report.json` is complete.
 
 - [ ] **Step 2: Run it and see it fail.**
       Run: `npx vitest run tests/eveningSoakSmoke.test.ts`
@@ -351,52 +401,91 @@ sampleMinutes: 0, killEvery: 2, ... }`, and:
 - [ ] **Step 4: Run it and see it pass**, and run Task 1's to 3's tests again.
 - [ ] **Step 5: Commit.** `feat(evening): the soak loop, probes and report, with a CI smoke run`
 
-### Task 5: The entry point, the wrapper, the counts and the PR
+### Task 5: The sandbox, the entry point, the counts and the PR
 
 **Files:**
 
-- Create: `scripts/evening-soak.ts`, `scripts/evening-soak.sh`
+- Create: `evals/evening/soak/sandbox.ts`, `scripts/evening-soak.ts`
+- Test: `tests/eveningSoakSandbox.test.ts`
 - Modify: `README.md` (counts only)
 
 **Interfaces:**
 
 - Consumes: everything above.
-- `scripts/evening-soak.ts`, in order:
-  1. `parseSoakArgs(process.argv.slice(2))`;
-  2. resolve `modelsDir()`;
-  3. set `ASTRA_NAVI_MODELS_DIR`, `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`;
-  4. `preflight(...)`, printing each reason and exiting 2 if there is any;
-  5. `await import()` the rig and the daemon;
-  6. `runSoak` with a `configure` that sets `inference.localEngine: "llama-server"` and
-     `brain: "small"`;
-  7. print the gate and the report path.
+- `sandbox.ts` produces:
+  - `hiddenDirs(env: NodeJS.ProcessEnv, home: string): Promise<string[]>`: the existing dirs among
+    `${XDG_DATA_HOME:-<home>/.local/share}/astra-navi` and `/ai-chan`, and every entry of
+    `${XDG_CONFIG_HOME:-<home>/.config}` named `astra-navi*` or `ai-chan*`. It lists only existing
+    dirs, because with `--dev-bind / /` bwrap would create a missing mount point on his real disk.
+  - `sandboxArgs(opts: { models: string; hide: readonly string[]; command: readonly string[] }): string[]`:
+    the arguments for `nice`, namely `-n 19 ionice -c3 bwrap --dev-bind / /`, then
+    `--tmpfs <dir>` for each hidden dir, then `--ro-bind <models> <models>`, then
+    `--unshare-net --die-with-parent`, then the command. The ro-bind comes after the tmpfs mounts,
+    so a models dir inside a hidden dir stays visible, read-only.
+  - `sandboxFacts(models: string, hidden: readonly string[]): Promise<{ modelsWritable: boolean; hiddenVisible: string[] }>`:
+    - it tries to write `<models>/.soak-write-probe` and removes the file if the write worked;
+    - a hidden dir that lists any entry counts as visible.
+- `scripts/evening-soak.ts`:
+  - **Outer** (no `EVENING_SOAK_INNER`):
+    1. `parseSoakArgs` (an error exits 2);
+    2. resolve `modelsDir()` and `hiddenDirs(process.env, homedir())`;
+    3. refuse if `bwrap`, `nice` or `ionice` is missing;
+    4. `spawn("nice", sandboxArgs({ models, hide, command: [process.execPath, thisFile, ...argv] }))`
+       with `stdio: "inherit"` and an env that adds `EVENING_SOAK_INNER=1`,
+       `EVENING_SOAK_MODELS=<models>`, `EVENING_SOAK_HIDDEN=<JSON of hide>` and
+       `UV_THREADPOOL_SIZE=2`;
+    5. exit with the child's code.
+  - **Inner:**
+    1. set `ASTRA_NAVI_MODELS_DIR`, `ASTRA_NAVI_NO_OS_KEYRING=1` and `ASTRA_NAVI_NO_CODE_FIXES=1`;
+    2. `preflight(...)` with `sandboxFacts`, the interfaces, the priority and the GPU state,
+       printing each reason and exiting 2 if there is any;
+    3. `await import()` the rig and the daemon;
+    4. `runSoak` with a `configure` that sets `inference.localEngine: "llama-server"` and
+       `brain: "small"`;
+    5. print the gate and the report path.
 
-  SIGINT and SIGTERM write the stop file, so the run ends through the same path.
+    SIGINT and SIGTERM write the stop file, so the run ends through the same path.
 
-- `scripts/evening-soak.sh`:
-  - `set -euo pipefail`, and it refuses if `bwrap` is missing;
-  - runs `exec nice -n 19 ionice -c3 bwrap --dev-bind / / --unshare-net --die-with-parent node scripts/evening-soak.ts "$@"`
-    with `UV_THREADPOOL_SIZE=2`.
+- [ ] **Step 1: Write the failing sandbox test** (5f0faf's condition (a)). It is
+      `it.skipIf(process.platform !== "linux" || !bwrapAvailable)`, and Linux CI has bwrap for
+      `test:offline`.
+  - The setup is a temp `models` dir holding `brain.gguf` and a temp `data` dir holding
+    `secret.txt`.
+  - It runs `nice` with `sandboxArgs({ models, hide: [data], command: [process.execPath, "-e", PROBE] })`.
+    `PROBE` prints JSON: the error code of writing `<models>/x`, `readdirSync(data)`,
+    `readdirSync(models)` and `Object.keys(networkInterfaces())`.
+  - It asserts:
+    - the write code is `"EROFS"`;
+    - the data listing is `[]`;
+    - the models listing is `["brain.gguf"]`;
+    - the interfaces are `["lo"]`.
 
-- [ ] **Step 1: Check the guards by hand, with no model loaded.** None of these starts a run:
-  - `node scripts/evening-soak.ts --out <scratch>` exits 2, naming Brandon's OK, loopback and nice.
-  - `bash scripts/evening-soak.sh --out <scratch>` exits 2, naming only the missing `--go`.
-  - `shellcheck scripts/evening-soak.sh` is clean.
-- [ ] **Step 2: Run the checks.**
+  A second `it`: a models dir **inside** the hidden dir stays readable (`["brain.gguf"]`) and
+  unwritable.
+
+- [ ] **Step 2: Run it and see it fail, then implement `sandbox.ts` and see it pass.**
+      Run: `npx vitest run tests/eveningSoakSandbox.test.ts`
+- [ ] **Step 3: Check the guards by hand, with no model loaded.** None of these starts a run:
+  - `EVENING_SOAK_INNER=1 node scripts/evening-soak.ts --out <scratch>` exits 2, naming Brandon's
+    OK, loopback, nice and the writable models dir.
+  - `node scripts/evening-soak.ts --out <scratch>` exits 2 from inside the sandbox, naming only the
+    missing `--go`.
+- [ ] **Step 4: Run the checks.**
   - `npm run -s typecheck` gives 0 errors.
-  - `node scripts/check-doc-counts.mjs --write`, then PASS, with unit files up by exactly 3.
+  - `node scripts/check-doc-counts.mjs --write`, then PASS, with unit files up by exactly 4.
   - The full suite `npx vitest run --maxWorkers=6`.
-- [ ] **Step 3: Review.** Run a feature-dev:code-reviewer over the branch, then fix what it finds.
-- [ ] **Step 4: Open the PR into `next`.**
+- [ ] **Step 5: Review.** Run a feature-dev:code-reviewer over the branch, then fix what it finds.
+- [ ] **Step 6: Open the PR into `next`.**
   - The body lists the scope calls above.
   - It says that no live run was made, and that the first waits for Brandon's OK on when.
   - It asks 3a98d3 to review `RECALL_SET`, `STALE_SEED` and `handReview` before any run, as the
     spec's boundary says.
-- [ ] **Step 5: After the merge**, post on the BOARD and clean up the worktree and branch.
+  - It lists 5f0faf's conditions (a)-(d), and the test or check behind each.
+- [ ] **Step 7: After the merge**, post on the BOARD and clean up the worktree and branch.
 
 ## Before the first live run (not this plan's work)
 
-- **Brandon's OK on when.** Ask him in the coordinator's session.
+- **Brandon's OK on when.** The coordinator (5f0faf) asks him once this is built (condition (d)).
 - **The board:** check that no session plans GPU work for those 8 hours, and post the start and the
   end.
 - **`nvidia-smi`:** check the card, with the small brain plus a llama-server restart budgeted.
