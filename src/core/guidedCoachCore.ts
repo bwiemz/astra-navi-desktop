@@ -529,6 +529,8 @@ interface InternalSession {
   unifiedTarget?: GuidedCoachUnifiedTargetContext;
   bindingId?: string;
   practice?: CoachPractice;
+  /** Per step index: the newest resolution (or template swap) started, so an older one cannot write. */
+  resolveGen: Map<number, number>;
 }
 
 /**
@@ -1014,6 +1016,7 @@ export class GuidedCoach {
       );
     }
 
+    const gen = this.bumpResolveGen(session, clampedIdx);
     const practice = session.practice !== undefined;
     // Practice: `highlight: false` is a card with no window lookup, no controls read and no ring.
     const cardOnly = practice && template.highlight === false;
@@ -1134,6 +1137,11 @@ export class GuidedCoach {
         );
       }
     }
+
+    // A newer resolution or template swap for this index began while this one awaited: its
+    // card is the one to keep, so this stale one writes nothing and hands back the current step.
+    const current = session.steps[clampedIdx];
+    if (session.resolveGen.get(clampedIdx) !== gen && current) return current;
 
     if (a11yGrounded.label && !labelFn && !template.label) {
       rawLabel = a11yGrounded.label;
@@ -1297,6 +1305,12 @@ export class GuidedCoach {
     return step;
   }
 
+  private bumpResolveGen(session: InternalSession, index: number): number {
+    const gen = (session.resolveGen.get(index) ?? 0) + 1;
+    session.resolveGen.set(index, gen);
+    return gen;
+  }
+
   private toPublicSession(session: InternalSession): GuidedCoachSession {
     const currentStep = session.steps[session.stepIndex] ?? null;
     return {
@@ -1420,6 +1434,7 @@ export class GuidedCoach {
       stepIndex: 0,
       templates,
       steps: [],
+      resolveGen: new Map(),
       lastAnchorWindow: initialWindow ? { ...initialWindow } : null,
       resolveWindow: options.resolveWindow,
       getTargetLabel: options.getTargetLabel,
@@ -1467,6 +1482,7 @@ export class GuidedCoach {
     if (!session || !session.active) return null;
     if (!Number.isInteger(index) || index < 0 || index >= session.templates.length) return null;
     session.templates[index] = sanitizeStepInput(input);
+    this.bumpResolveGen(session, index);
     if (index !== session.stepIndex) return null;
     const step = await this.resolveStep(session, index, false);
     const view = this.emitUpdate(session);

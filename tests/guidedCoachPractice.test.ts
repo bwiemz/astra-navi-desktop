@@ -406,3 +406,36 @@ describe("GuidedCoach session listeners", () => {
     expect(rig.payloads.at(-1)).not.toHaveProperty("practice");
   });
 });
+
+describe("GuidedCoach stale resolutions", () => {
+  it("a held repeatStep finishing after replaceStep does not bring back the old card", async () => {
+    let hold: Promise<void> | null = null;
+    let release: () => void = () => {};
+    const payloads: (CoachOverlayPayload | null)[] = [];
+    const coach = new GuidedCoach({ onHighlight: (p) => payloads.push(p) });
+    const resolveWindow = async (): Promise<CoachWindowTarget | null> => {
+      if (hold) {
+        const wait = hold;
+        hold = null;
+        await wait;
+      }
+      return WIN;
+    };
+    const s = await coach.start("Export", {
+      steps: [step({ label: "Old card" })],
+      practice: PRACTICE,
+      resolveWindow,
+    });
+    hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stale = coach.repeatStep(s.sessionId);
+    const replaced = await coach.replaceStep(s.sessionId, 0, step({ label: "New card" }));
+    expect(replaced?.label).toBe("New card");
+    release();
+    const late = await stale;
+    expect(late?.label).toBe("New card");
+    expect(coach.getSession(s.sessionId)?.currentStep?.label).toBe("New card");
+    expect(payloads.at(-1)?.label).toBe("New card");
+  });
+});
