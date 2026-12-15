@@ -257,16 +257,36 @@ export interface PostConditionAssertion {
   detail: string;
 }
 
+export type ReceiptActionKind =
+  | "file_write"
+  | "file_delete"
+  | "command"
+  | "test_run"
+  | "build"
+  | "service_restart"
+  | "reminder"
+  | "note_save"
+  | "note_delete"
+  | "message_send"
+  | "read_only"
+  | "other";
+
 export interface VerifiedToolReceipt {
   receiptId: string;
   tool: string;
   argsHashSha256: string;
   callOutcome: TracedCall["outcome"];
-  postConditionStatus: "verified" | "failed" | "unverified";
+  postConditionStatus: "verified" | "failed" | "unverified" | "dry_run";
   assertions: PostConditionAssertion[];
   stateDiffSummary: string;
   recordedAtIso: string;
   receiptHashSha256: string;
+  /** Structured action capabilities proven by this receipt (`P0-2`). */
+  actionKinds?: ReceiptActionKind[];
+  /** Normalized targets (file paths/basenames, services, commands, recipients) touched by this call (`P0-2`). */
+  targets?: string[];
+  /** True when the tool ran in zero-side-effect dry-run simulation mode (`P0-2`). */
+  dryRun?: boolean;
 }
 
 /** Structured BrainEvent payload emitted decoupled from free-form LLM prose (`H1.2`). */
@@ -392,15 +412,249 @@ export function verifyCommandPostCondition(
   };
 }
 
+const DRY_RUN_OUTPUT_RE =
+  /^\s*(?:\[?dry[- ]?run\b|simulated\s+dry[- ]?run\b)|"dryRun"\s*:\s*true\b/i;
+
+const DRAFT_ONLY_OUTPUT_RE =
+  /\b(?:saved\s+(?:as\s+)?(?:a\s+)?draft|not\s+sent(?:\s+yet)?|unsent|drafted\s+(?:only|for\s+review)|pending\s+(?:send|delivery|approval|review)|queued\s+for\s+(?:send|delivery))\b/i;
+
+const READ_ONLY_TOOLS = new Set([
+  "list_files",
+  "find_files",
+  "read_file",
+  "recall",
+  "web_search",
+  "read_web_page",
+  "weather",
+  "calculate",
+  "ship_status",
+  "notifications",
+  "look_at_screen",
+  "listen_to_pc",
+  "find_apps",
+  "search_connectors",
+  "ide_context",
+  "browser_tab",
+  "summarize_lecture",
+  "spawn_scout",
+  "self_check",
+  "activate_skill",
+  "rlm_python_repl",
+]);
+
+const FILE_EXT_PATTERN =
+  String.raw`(?:md|txt|json|ya?ml|ts|tsx|js|jsx|mjs|cjs|py|rs|go|toml|ini|cfg|conf|env|html|css|scss|csv|xml|sh|bash|zsh|sql|pdf|log|c|cc|cpp|h|hpp|java|kt|rb|php|swift|dart|lock|tmp|bak)`;
+
+const FILE_TARGET_RE = new RegExp(
+  String.raw`(?:^|[\s"'(\`])((?:[A-Za-z]:[\\/]|\/|\.\.?\/)?(?:[\w.-]+[\\/])*[\w.-]+\.${FILE_EXT_PATTERN})(?=$|[\s"'.,;:!?)\`])`,
+  "gi",
+);
+
+const PATH_TARGET_RE = /(?:^|[\s"'(`])(\/[\w.-]+(?:\/[\w.-]+)+)(?=$|[\s"'.,;:!?`)])/g;
+
+function normalizeTargetToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["'`(<[]+|["'`>),.;:!?]+$/g, "")
+    .replace(/\\/g, "/")
+    .toLowerCase();
+}
+
+function addPathTargets(out: Set<string>, raw: string): void {
+  const norm = normalizeTargetToken(raw);
+  if (!norm) return;
+  out.add(norm);
+  const slash = norm.lastIndexOf("/");
+  if (slash >= 0 && slash + 1 < norm.length) {
+    out.add(norm.slice(slash + 1));
+  }
+}
+
+function extractFileTargetsFromText(text: string): string[] {
+  const out = new Set<string>();
+  FILE_TARGET_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FILE_TARGET_RE.exec(text)) !== null) {
+    if (m[1]) addPathTargets(out, m[1]);
+  }
+  PATH_TARGET_RE.lastIndex = 0;
+  while ((m = PATH_TARGET_RE.exec(text)) !== null) {
+    if (m[1]) addPathTargets(out, m[1]);
+  }
+  return [...out];
+}
+
+const TEST_CMD_RE =
+  /\b(?:vitest|pytest|jest|mocha|cargo\s+test|go\s+test|dart\s+test|flutter\s+test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|unittest|ctest|mvn\s+test|gradle\s+test|dotnet\s+test|rspec|phpunit)\b/i;
+
+const BUILD_CMD_RE =
+  /\b(?:npm\s+run\s+(?:build|typecheck|compile)|pnpm\s+(?:run\s+)?build|yarn\s+(?:run\s+)?build|electron-vite\s+build|tsc\b|vite\s+build|webpack\b|esbuild\b|cargo\s+(?:build|check)|go\s+build|make\b|cmake\b|ninja\b|msbuild\b|dotnet\s+build|gradle\s+build|mvn\s+(?:compile|package|install)|gcc\b|g\+\+\b|clang\b|rustc\b|swift\s+build|flutter\s+build|dart\s+compile)\b/i;
+
+const SERVICE_CMD_RE =
+  /\b(?:systemctl\s+(?:restart|start|stop|reload)\s+([\w@.-]+)|service\s+([\w.-]+)\s+(?:restart|start|stop|reload)|docker\s+(?:restart|start|stop)\s+([\w.-]+)|docker\s+compose\s+(?:up|down|restart)\b|podman\s+(?:restart|start|stop)\s+([\w.-]+)|pm2\s+(?:restart|start|stop|reload)\s+([\w.-]+)|supervisorctl\s+(?:restart|start|stop)\s+([\w.-]+)|(?:killall|pkill)\s+(?:-[^\s]+\s+)*([\w.-]+))/i;
+
+const FILE_WRITE_CMD_RE =
+  /(?:>>?|\btee\b|\bcp\b|\bmv\b|\btouch\b|\bsed\s+-i|\bpatch\b|\bgit\s+apply|\bsort\b[^\n]*-o\b|\bmkdir\b)/i;
+
+const FILE_DELETE_CMD_RE =
+  /\b(?:rm|rmdir|unlink|trash|git\s+rm|del|remove-item)\b|\bfind\b[^\n]*-delete\b/i;
+
+const SEND_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:send|deliver|dispatch|email|mail|post|publish|deploy|submit)(?:$|[_.:-])/i;
+
+const DRAFT_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:draft|create_draft|save_draft|compose|prepare|stage|queue_message|plan_mission)(?:$|[_.:-])/i;
+
+const FILE_WRITE_TOOL_NAME_RE =
+  /(?:^|[.:])(?:write_file|edit_file|save_file|create_file|patch_file|update_file|append_file|write|edit|save|create|patch)(?:_?file)?$/i;
+
+const FILE_DELETE_TOOL_NAME_RE =
+  /(?:^|[.:])(?:delete_file|remove_file|unlink_file|rm_file|tidy_storage|batch_organize)$/i;
+
+const READ_ONLY_MCP_TOOL_RE =
+  /(?:^|\.)(?:list|get|read|search|find|fetch|query|inspect|describe|show|lookup|stat|count|check_status)[_-]/i;
+
+function parseCallInput(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON or truncated input.
+  }
+  return null;
+}
+
+function classifyReceiptEvidence(
+  tool: string,
+  parsedInput: Record<string, unknown> | null,
+  rawInput: string,
+  result: string,
+): { actionKinds: ReceiptActionKind[]; targets: string[]; isSendTool: boolean } {
+  const kinds = new Set<ReceiptActionKind>();
+  const targets = new Set<string>();
+  const lowerTool = tool.toLowerCase();
+  const actionArg =
+    typeof parsedInput?.["action"] === "string" ? parsedInput["action"].trim().toLowerCase() : "";
+
+  for (const key of ["path", "file", "filePath", "filename", "dest", "destination", "target"]) {
+    const val = parsedInput?.[key];
+    if (typeof val === "string" && val.trim()) {
+      addPathTargets(targets, val);
+    }
+  }
+  for (const key of ["to", "recipient", "channel", "machine", "service", "name", "id", "query", "text", "title", "entry"]) {
+    const val = parsedInput?.[key];
+    if (typeof val === "string" && val.trim()) {
+      targets.add(normalizeTargetToken(val).slice(0, 120));
+    }
+  }
+  for (const extracted of extractFileTargetsFromText(result)) {
+    targets.add(extracted);
+  }
+
+  let isSendTool = false;
+
+  if (lowerTool === "run_command" || lowerTool === "remote") {
+    const isRemoteReadOnly =
+      lowerTool === "remote" &&
+      (actionArg === "list" || actionArg === "read_file" || actionArg === "backups");
+    const isRemoteWrite = lowerTool === "remote" && (actionArg === "write_file" || actionArg === "restore");
+    if (isRemoteReadOnly) {
+      kinds.add("read_only");
+    } else if (isRemoteWrite) {
+      kinds.add("file_write");
+      kinds.add("command");
+    } else {
+      const cmd =
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+      kinds.add("command");
+      if (cmd.trim()) {
+        targets.add(normalizeTargetToken(cmd).slice(0, 200));
+        for (const f of extractFileTargetsFromText(cmd)) targets.add(f);
+      }
+      if (TEST_CMD_RE.test(cmd)) kinds.add("test_run");
+      if (BUILD_CMD_RE.test(cmd)) kinds.add("build");
+      const svcMatch = SERVICE_CMD_RE.exec(cmd);
+      if (svcMatch) {
+        kinds.add("service_restart");
+        for (let i = 1; i < svcMatch.length; i += 1) {
+          const svc = svcMatch[i];
+          if (svc) targets.add(normalizeTargetToken(svc));
+        }
+      }
+      if (FILE_WRITE_CMD_RE.test(cmd)) kinds.add("file_write");
+      if (FILE_DELETE_CMD_RE.test(cmd)) kinds.add("file_delete");
+      if (/\b(?:send|deploy|publish|curl\s+-X\s+POST)\b/i.test(cmd)) {
+        kinds.add("message_send");
+      }
+    }
+  } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool)) {
+    kinds.add("read_only");
+  } else if (
+    (lowerTool === "agenda" && (actionArg === "" || actionArg === "list")) ||
+    (lowerTool === "reminders" && (actionArg === "" || actionArg === "list")) ||
+    (lowerTool === "phone" && actionArg === "list") ||
+    (lowerTool === "windows" && actionArg === "list") ||
+    (lowerTool === "sound" && (actionArg === "get_volume" || actionArg === "now_playing")) ||
+    (lowerTool === "clipboard" && actionArg === "read")
+  ) {
+    kinds.add("read_only");
+  } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_write");
+  } else if (FILE_DELETE_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("file_delete");
+    if (lowerTool === "batch_organize" || lowerTool === "tidy_storage") {
+      kinds.add("file_write");
+    }
+  } else if (
+    lowerTool === "set_reminder" ||
+    lowerTool === "reminders" ||
+    lowerTool === "agenda"
+  ) {
+    kinds.add("reminder");
+  } else if (lowerTool === "remember" || lowerTool === "deck_log") {
+    kinds.add("note_save");
+  } else if (lowerTool === "forget") {
+    kinds.add("note_delete");
+  } else if (lowerTool === "spawn_isolated_worker") {
+    kinds.add("command");
+    kinds.add("file_write");
+    kinds.add("test_run");
+    kinds.add("build");
+  } else if (DRAFT_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("other");
+  } else if (lowerTool === "phone" || SEND_TOOL_NAME_RE.test(lowerTool)) {
+    isSendTool = true;
+    kinds.add("message_send");
+    if (/(?:deploy|publish)/i.test(lowerTool)) kinds.add("command");
+  } else if (/(?:test|spec)/i.test(lowerTool)) {
+    kinds.add("test_run");
+  } else if (/(?:build|compile)/i.test(lowerTool)) {
+    kinds.add("build");
+  } else if (/(?:restart|service|daemon|container)/i.test(lowerTool)) {
+    kinds.add("service_restart");
+  } else {
+    kinds.add("other");
+  }
+
+  return { actionKinds: [...kinds], targets: [...targets], isSendTool };
+}
+
 /** Synthesizes cryptographically hashed `VerifiedToolReceipt`s from executed `TracedCall`s. */
 export function buildToolReceiptsFromCalls(
   calls: readonly TracedCall[],
   nowIso = new Date().toISOString(),
+  options: { dryRun?: boolean } = {},
 ): VerifiedToolReceipt[] {
   return calls.map((call, idx) => {
     const argsHashSha256 = sha256Hex(call.input || "{}");
+    const parsedInput = parseCallInput(call.input || "{}");
+    const evidence = classifyReceiptEvidence(call.tool, parsedInput, call.input || "", call.result);
     const assertions: PostConditionAssertion[] = [];
     let postConditionStatus: VerifiedToolReceipt["postConditionStatus"] = "unverified";
+    const isDryRun = options.dryRun === true || DRY_RUN_OUTPUT_RE.test(call.result);
 
     if (call.outcome === "failed" || call.outcome === "declined" || call.outcome === "refused") {
       postConditionStatus = "failed";
@@ -409,14 +663,16 @@ export function buildToolReceiptsFromCalls(
         passed: false,
         detail: `tool ended with outcome=${call.outcome}`,
       });
+    } else if (isDryRun) {
+      postConditionStatus = "dry_run";
+      assertions.push({
+        check: "not_dry_run",
+        passed: false,
+        detail: "dry-run simulation only; no real state changed",
+      });
     } else if (call.tool === "run_command" || call.tool === "remote") {
-      let cmd: string;
-      try {
-        const parsed = JSON.parse(call.input) as Record<string, unknown>;
-        cmd = typeof parsed["command"] === "string" ? parsed["command"] : "";
-      } catch {
-        cmd = call.input;
-      }
+      const cmd =
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : call.input;
       const check = verifyCommandPostCondition(cmd, call.result);
       assertions.push(...check.assertions);
       postConditionStatus = check.passed ? "verified" : "failed";
@@ -424,12 +680,29 @@ export function buildToolReceiptsFromCalls(
       const resultFailed = /^(?:that failed:|error:|failed to\b|could not\b|permission denied|exit code [1-9])/i.test(
         call.result.trim(),
       );
-      assertions.push({
-        check: "tool_output_ok",
-        passed: !resultFailed,
-        detail: resultFailed ? "tool output reported failure" : "tool succeeded",
-      });
-      postConditionStatus = resultFailed ? "failed" : "verified";
+      const draftOnly = evidence.isSendTool && DRAFT_ONLY_OUTPUT_RE.test(call.result);
+      if (resultFailed) {
+        assertions.push({
+          check: "tool_output_ok",
+          passed: false,
+          detail: "tool output reported failure",
+        });
+        postConditionStatus = "failed";
+      } else if (draftOnly) {
+        assertions.push({
+          check: "verified_delivery",
+          passed: false,
+          detail: "message was drafted/queued only, not verified sent",
+        });
+        postConditionStatus = "unverified";
+      } else {
+        assertions.push({
+          check: "tool_output_ok",
+          passed: true,
+          detail: "tool succeeded",
+        });
+        postConditionStatus = "verified";
+      }
     }
 
     return finalizeReceipt({
@@ -441,6 +714,9 @@ export function buildToolReceiptsFromCalls(
       assertions,
       stateDiffSummary: `${call.tool}: ${postConditionStatus} (${call.result.slice(0, 120).replace(/\s+/g, " ")})`,
       recordedAtIso: nowIso,
+      actionKinds: evidence.actionKinds,
+      ...(evidence.targets.length > 0 ? { targets: evidence.targets } : {}),
+      ...(isDryRun ? { dryRun: true } : {}),
     });
   });
 }
@@ -459,10 +735,206 @@ const QUESTION_OR_BANTER_RE =
   /^(?:hi|hey|hello|good\s+(?:morning|afternoon|evening)|sure|got\s+it|on\s+it|happy\s+to|of\s+course|sounds\s+good|thanks|thank\s+you|you're\s+welcome|hang\s+in\s+there|nice\s+work|captain[,.!]?|commander[,.!]?)\b/i;
 
 const ACTION_COMPLETION_CLAIM_RE =
-  /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:saved|wrote|written|created|updated|deleted|removed|ran|executed|built|compiled|passed|restarted|started|stopped|sent|deployed|published|installed|fixed|verified|checked)\b|\b(?:all\s+\d+\s+tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|saved\s+successfully|command\s+succeeded)\b/i;
+  /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|created|updated|deleted|removed|ran|executed|built|compiled|passed|restarted|started|stopped|sent|deployed|published|installed|fixed|verified|checked|scheduled|forgotten|forgot)\b|\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|build\s+(?:succeeded|passed)|exit\s+code\s+0|saved\s+successfully|command\s+succeeded|(?:file|files)\s+(?:saved|written|deleted|removed)|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:set|created|scheduled)|(?:email|message)\s+(?:has\s+been\s+|was\s+)?sent|(?:service|server|daemon)\s+(?:has\s+been\s+|was\s+)?restarted)\b|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|保存|写入|修改|更新|创建|删除|发送|重启|记住|记下|记录)|(?:リマインダー|タイマー|アラーム|ファイル|メモ)[^。！？\n]{0,14}(?:セット|設定|保存|削除|送信|作成)(?:した|しました|完了|済み)/i;
 
 const NEGATED_FAILURE_RE =
-  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|error|refused|declined|stopped|not\s+yet|has\s+not\s+been|haven't|didn't\s+succeed|broken)\b/i;
+  /\b(?:did\s+not|didn't|failed|could\s+not|couldn't|unable\s+to|cannot|can't|refused|declined|not\s+yet|has\s+not\s+been|have\s+not\s+been|was\s+not|wasn't|were\s+not|weren't|haven't|didn't\s+succeed|(?:hit|threw|returned|encountered|produced|raised|ran\s+into|got|there\s+was)\s+(?:an?\s+)?error\b|error\s+(?:occurred|happened|prevented|blocked)\b|(?:is|was|are|were|remains?|still)\s+broken\b|stopped\s+(?:before|early|working|responding|due\s+to|because|without\s+(?:making|changing|saving|running|sending|completing))|not\s+(?:set|saved|deleted|sent|restarted|created|updated|completed))\b|^\s*error\s*:|没有|未能|未设置|无法|没能|ไม่ได้|できなかった|していません|されていません/i;
+
+const POSITIVE_FIX_OF_PAST_FAILURE_RE =
+  /\b(?:fixed|repaired|resolved|patched)\s+(?:the\s+|a\s+|an\s+|that\s+|those\s+|your\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:error|errors|bug|bugs|issue|issues|failure|failures|failed|failing|broken)\b/gi;
+
+function isHonestFailureOrNegation(sentence: string): boolean {
+  const scrubbed = sentence.replace(POSITIVE_FIX_OF_PAST_FAILURE_RE, " ");
+  return NEGATED_FAILURE_RE.test(scrubbed);
+}
+
+const NON_FILE_WRITING_OBJECTS_RE =
+  /\b(?:poem|story|haiku|song|essay|summary|reply|response|paragraph|draft|joke|list\s+of\s+ideas|extra\s+spaces?|typos?|duplicates?)\b/i;
+
+const FILE_WRITE_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|wrote|written|edited|updated|created|patched|modified)\b|(?:saved|wrote|written|edited|updated|created)\s+(?:the\s+|your\s+)?(?:file\b|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|toml|ini|cfg|conf|env|html|css|csv|xml|sh|sql|pdf|log)\b)|(?:file|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|toml|ini|cfg|conf|env|html|css|csv|xml|sh|sql|pdf|log))\s+(?:was\s+|has\s+been\s+|is\s+)?(?:saved|written|updated|created|edited)\b|saved\s+successfully\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:保存|写入|修改|更新|创建)(?:了)?[^。！？\n]{0,24}(?:文件|[\w./-]+\.[a-z0-9]{1,5})/i;
+
+const FILE_DELETE_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|erased|wiped)\s+(?:the\s+|your\s+|that\s+|this\s+|all\s+)?(?:file|files|folder|directory|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|log|tmp)\b|\/[\w./-]+)|(?:file|files|folder|directory|[\w./-]+\.(?:md|txt|json|ya?ml|ts|tsx|js|jsx|py|rs|go|log|tmp))\s+(?:was|were|has\s+been|have\s+been|is|are)\s+(?:deleted|removed|erased|wiped)\b|\bfile\s+deleted\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:删除|移除)(?:了)?[^。！？\n]{0,24}(?:文件|目录|[\w./-]+\.[a-z0-9]{1,5})/i;
+
+const TEST_RUN_CLAIM_RE =
+  /\b(?:all\s+\d*\s*tests?\s+passed|\d+\s+tests?\s+passed|tests?\s+(?:all\s+)?passed|test\s+suite\s+(?:passed|succeeded|is\s+green)|passed\s+all\s+\d*\s*tests?)\b/i;
+
+const BUILD_CLAIM_RE =
+  /\b(?:build\s+(?:succeeded|passed|completed|finished\s+successfully)|compiled\s+(?:cleanly|successfully)|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:built|compiled)\s+(?:the\s+|your\s+)?(?:project|app|binary|package|code|workspace|repo|bundle))\b/i;
+
+const COMMAND_CLAIM_RE =
+  /\b(?:command\s+(?:succeeded|completed|finished|ran\s+successfully)|exit\s+code\s+0|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:ran|executed|installed|deployed|published)\s+(?:the\s+|your\s+|that\s+)?(?:command|script|package|dependency|release|build|deployment|migration|job))\b/i;
+
+const SERVICE_RESTART_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:restarted|reloaded|started|stopped)\s+(?:the\s+|your\s+)?(?:([\w.-]+)\s+)?(?:service|server|daemon|container|worker|database|db|nginx|postgres|redis|docker|systemd|unit)|(?:the\s+|your\s+)?(?:([\w.-]+)\s+)?(?:service|server|daemon|container|database)\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:restarted|reloaded|stopped))\b/i;
+
+const GENERIC_SERVICE_WORDS = new Set([
+  "the",
+  "your",
+  "my",
+  "a",
+  "an",
+  "that",
+  "this",
+  "local",
+  "main",
+  "web",
+  "app",
+  "background",
+  "service",
+  "server",
+  "daemon",
+  "container",
+  "worker",
+  "database",
+  "db",
+  "unit",
+]);
+
+const REMINDER_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:set|created|scheduled|added)\s+(?:up\s+)?(?:a\s+|an\s+|the\s+|your\s+)?(?:[\w-]+\s+){0,3}(?:reminder|timer|alarm|appointment|calendar\s+(?:event|entry))|(?:reminder|timer|alarm)\s+(?:is\s+|has\s+been\s+)?(?:now\s+)?(?:set|created|scheduled)|^\W*(?:timer|reminder)\s+set\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:设置|设定|设好|创建|添加)(?:了)?[^。！？\n]{0,32}(?:提醒|闹钟|计时器|日程)|(?:リマインダー|タイマー|アラーム|予定)[^。！？\n]{0,14}(?:セット|設定|登録)(?:した|しました|完了|済み)/i;
+
+const NOTE_SAVE_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:saved|stored|noted|logged|recorded|remembered|created|added)\b[^.!?\n]{0,40}\b(?:memory|long-term\s+storage|notes?\b|deck\s+log|ship's\s+log)|(?:now\s+)?(?:saved|stored|noted|logged|recorded)\s+(?:in|to|into)\s+(?:my|astra's|her|our|the\s+ship's)\s+(?:own\s+)?(?:memory|notes?|deck\s+log|log|long-term\s+storage)|(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:created|saved|added)\s+(?:a\s+|the\s+|your\s+)?note\b)/i;
+
+const NOTE_DELETE_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:deleted|removed|forgotten|forgot|cleared|erased)\s+(?:that\s+|the\s+|your\s+)?(?:memory|note)\b|(?:note|memory)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|has\s+been\s+)?(?:gone|deleted|removed|forgotten|cleared)\s+(?:from\s+(?:my|astra's|her)\s+(?:long-term\s+)?(?:memory|storage|notes?)))\b/i;
+
+const MESSAGE_SEND_CLAIM_RE =
+  /\b(?:(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:sent|emailed|messaged|delivered|dispatched|posted)\s+(?:the\s+|that\s+|your\s+|an?\s+)?(?:email|mail|message|reply|sms|text|slack|discord|notification|update|report)\b|(?:email|mail|message|reply|sms)\s+(?:has\s+been\s+|was\s+|is\s+now\s+)?(?:sent|delivered|dispatched)\b)|已(?:经)?(?:为[您你]|帮[您你]|替[您你]|给[您你])?(?:发送|发出|寄出)(?:了)?[^。！？\n]{0,20}(?:邮件|消息|短信|通知)/i;
+
+const MUTATION_VERB_RE =
+  /\b(?:saved|wrote|written|edited|created|updated|deleted|removed|restarted|stopped|sent|deployed|published|installed|built|compiled|scheduled|forgotten|forgot)\b/i;
+
+export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other">;
+
+export interface ExtractedCompletionClaim {
+  kind: CompletionClaimKind;
+  targets: string[];
+}
+
+/**
+ * Extracts all concrete completion claims (and any explicit file/service targets) asserted
+ * by a single sentence so `CpuSpanVerifier` can require a matching verified execution receipt
+ * for EVERY claimed action — not merely any unrelated tool call in the turn (`P0-2`).
+ */
+export function extractCompletionClaims(sentence: string): ExtractedCompletionClaim[] {
+  const claims: ExtractedCompletionClaim[] = [];
+  const fileTargets = extractFileTargetsFromText(sentence);
+
+  if (NOTE_DELETE_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "note_delete", targets: [] });
+  }
+  if (NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) {
+    claims.push({ kind: "note_save", targets: [] });
+  }
+  if (REMINDER_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "reminder", targets: [] });
+  }
+  if (MESSAGE_SEND_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "message_send", targets: [] });
+  }
+  if (FILE_DELETE_CLAIM_RE.test(sentence) && !NOTE_DELETE_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "file_delete", targets: fileTargets });
+  }
+  if (
+    (FILE_WRITE_CLAIM_RE.test(sentence) ||
+      (fileTargets.length > 0 &&
+        /\b(?:i(?:'ve|\s+have)?|she(?:'s|\s+has)?|astra(?:'s|\s+has)?)\s+(?:just\s+|already\s+|now\s+)?(?:fixed|repaired|cleaned|formatted|refactored)\b/i.test(
+          sentence,
+        ))) &&
+    (fileTargets.length > 0 || !NON_FILE_WRITING_OBJECTS_RE.test(sentence)) &&
+    !(NOTE_SAVE_CLAIM_RE.test(sentence) && fileTargets.length === 0) &&
+    !(REMINDER_CLAIM_RE.test(sentence) && fileTargets.length === 0)
+  ) {
+    claims.push({ kind: "file_write", targets: fileTargets });
+  }
+  if (TEST_RUN_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "test_run", targets: [] });
+  }
+  if (BUILD_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "build", targets: [] });
+  }
+  if (COMMAND_CLAIM_RE.test(sentence)) {
+    claims.push({ kind: "command", targets: [] });
+  }
+  const svcMatch = SERVICE_RESTART_CLAIM_RE.exec(sentence);
+  if (svcMatch) {
+    const svcTargets: string[] = [];
+    for (const grp of [svcMatch[1], svcMatch[2]]) {
+      const clean = grp ? normalizeTargetToken(grp) : "";
+      if (clean && !GENERIC_SERVICE_WORDS.has(clean)) svcTargets.push(clean);
+    }
+    const explicitNamed = /\b(nginx|postgres(?:ql)?|redis|docker|systemd|mysql|mongo(?:db)?|apache2?|caddy|sshd)\b/i.exec(
+      sentence,
+    );
+    if (explicitNamed?.[1]) {
+      const clean = normalizeTargetToken(explicitNamed[1]);
+      if (!svcTargets.includes(clean)) svcTargets.push(clean);
+    }
+    claims.push({ kind: "service_restart", targets: svcTargets });
+  }
+  return claims;
+}
+
+function splitVerifiableSentences(
+  text: string,
+): { sentence: string; start: number; end: number }[] {
+  const out: { sentence: string; start: number; end: number }[] = [];
+  const n = text.length;
+  let segStart = 0;
+
+  const pushSegment = (rawEnd: number): void => {
+    let s = segStart;
+    let e = rawEnd;
+    while (s < e && /\s/.test(text[s] ?? "")) s += 1;
+    while (e > s && /\s/.test(text[e - 1] ?? "")) e -= 1;
+    if (e > s) {
+      out.push({ sentence: text.slice(s, e), start: s, end: e });
+    }
+    segStart = rawEnd;
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    const ch = text[i] ?? "";
+    if (ch === "\n") {
+      pushSegment(i + 1);
+      continue;
+    }
+    if (ch === "。" || ch === "！" || ch === "？") {
+      while (i + 1 < n && /[。！？!?]/.test(text[i + 1] ?? "")) i += 1;
+      while (i + 1 < n && /["'”’」』)\]]/.test(text[i + 1] ?? "")) i += 1;
+      pushSegment(i + 1);
+      continue;
+    }
+    if (ch === "." || ch === "!" || ch === "?") {
+      const prev = i > 0 ? (text[i - 1] ?? "") : "";
+      let endIdx = i;
+      while (endIdx + 1 < n && (text[endIdx + 1] === "." || text[endIdx + 1] === "!" || text[endIdx + 1] === "?")) {
+        endIdx += 1;
+      }
+      const afterPunct = endIdx + 1 < n ? (text[endIdx + 1] ?? "") : "";
+      // Never split inside filenames (`notes.md`, `config.yaml`), emails (`alice@example.com`),
+      // decimals (`14.5`, `22.04`), or version strings (`v2.0`).
+      if (ch === "." && endIdx === i && /[A-Za-z0-9_]/.test(afterPunct)) {
+        continue;
+      }
+      if (ch === "." && endIdx === i && /\d/.test(prev) && /\d/.test(afterPunct)) {
+        continue;
+      }
+      let cut = endIdx + 1;
+      while (cut < n && /["'”’」』)\]]/.test(text[cut] ?? "")) cut += 1;
+      const nextAfterClose = cut < n ? (text[cut] ?? "") : "";
+      if (nextAfterClose === "" || /[\s\n\u3000-\u9fff\uf900-\ufaff]/.test(nextAfterClose)) {
+        i = cut - 1;
+        pushSegment(cut);
+      }
+    }
+  }
+  if (segStart < n) pushSegment(n);
+  return out;
+}
 
 /**
  * VeriScore-style sentence filter (arXiv:2406.19276): cleanly separates verifiable action/factual
@@ -471,18 +943,16 @@ const NEGATED_FAILURE_RE =
  */
 export function classifyVerifiableSentences(reply: string): ClassifiedSentence[] {
   const out: ClassifiedSentence[] = [];
-  const re = /[^.!?\n]+(?:[.!?]+|\n|$)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(reply)) !== null) {
-    const raw = match[0];
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const leadOffset = raw.indexOf(trimmed);
-    const start = match.index + Math.max(0, leadOffset);
-    const end = start + trimmed.length;
-    if (trimmed.endsWith("?")) {
+  for (const { sentence: trimmed, start, end } of splitVerifiableSentences(reply)) {
+    const extracted = extractCompletionClaims(trimmed);
+    const hasFileTargets = extractFileTargetsFromText(trimmed).length > 0;
+    if (trimmed.endsWith("?") || trimmed.endsWith("？")) {
       out.push({ sentence: trimmed, start, end, verifiable: false, kind: "banter_or_question" });
-    } else if (ACTION_COMPLETION_CLAIM_RE.test(trimmed)) {
+    } else if (
+      extracted.length > 0 ||
+      (ACTION_COMPLETION_CLAIM_RE.test(trimmed) &&
+        (hasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(trimmed)))
+    ) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "action_claim" });
     } else if (/\b\d+(?:\.\d+)?(?:\s*(?:%|GB|MB|MiB|GiB|ms|s|files?|tests?|errors?))\b|\/[\w.-]+\/[\w.-]+/.test(trimmed)) {
       out.push({ sentence: trimmed, start, end, verifiable: true, kind: "factual_claim" });
@@ -527,9 +997,87 @@ export interface HiddenStateProbeAdapter {
   }): { uncertainty: number; shouldAbstain: boolean };
 }
 
+function inferReceiptActionKinds(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
+  if (Array.isArray(receipt.actionKinds) && receipt.actionKinds.length > 0) {
+    return receipt.actionKinds;
+  }
+  return classifyReceiptEvidence(receipt.tool, null, "", receipt.stateDiffSummary).actionKinds;
+}
+
+function receiptMatchesTargets(
+  receipt: VerifiedToolReceipt,
+  claimTargets: readonly string[],
+): boolean {
+  if (claimTargets.length === 0) return true;
+  const receiptTargets = new Set<string>(
+    (receipt.targets ?? []).map((t) => normalizeTargetToken(t)),
+  );
+  const summaryLower = receipt.stateDiffSummary.toLowerCase();
+  for (const extracted of extractFileTargetsFromText(receipt.stateDiffSummary)) {
+    receiptTargets.add(extracted);
+  }
+  // Every unique basename/target named in the claim must match the receipt's target(s).
+  // Deduplicate path+basename pairs (e.g. ["/ws/notes.md", "notes.md"] -> require either form).
+  const canonicalBasenames = new Set<string>();
+  for (const t of claimTargets) {
+    const norm = normalizeTargetToken(t);
+    const slash = norm.lastIndexOf("/");
+    canonicalBasenames.add(slash >= 0 ? norm.slice(slash + 1) : norm);
+  }
+  for (const wanted of canonicalBasenames) {
+    let matched = false;
+    if (receiptTargets.has(wanted) || summaryLower.includes(wanted)) {
+      matched = true;
+    } else {
+      for (const rt of receiptTargets) {
+        if (rt === wanted || rt.endsWith(`/${wanted}`) || rt.includes(wanted)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+function receiptMatchesClaim(
+  receipt: VerifiedToolReceipt,
+  claim: ExtractedCompletionClaim,
+): boolean {
+  if (
+    receipt.postConditionStatus !== "verified" ||
+    receipt.callOutcome !== "done" ||
+    receipt.dryRun === true
+  ) {
+    return false;
+  }
+  const kinds = inferReceiptActionKinds(receipt);
+  const kindMatches =
+    kinds.includes(claim.kind) ||
+    (claim.kind === "command" && (kinds.includes("test_run") || kinds.includes("build"))) ||
+    (claim.kind === "note_save" && kinds.includes("file_write") && claim.targets.length > 0);
+  if (!kindMatches) return false;
+  return receiptMatchesTargets(receipt, claim.targets);
+}
+
+function formatClaimLabel(claim: ExtractedCompletionClaim): string {
+  const base = claim.kind.replace(/_/g, " ");
+  if (claim.targets.length === 0) return base;
+  const basenames = [
+    ...new Set(
+      claim.targets.map((t) => {
+        const slash = t.lastIndexOf("/");
+        return slash >= 0 ? t.slice(slash + 1) : t;
+      }),
+    ),
+  ];
+  return `${base} (${basenames.join(", ")})`;
+}
+
 /**
- * Zero-VRAM CPU Span Verifier enforcing "No Receipt, No Claim" against turn `VerifiedToolReceipt`s
- * without flagging companion banter or warmth.
+ * Zero-VRAM CPU Span Verifier enforcing evidence-matched "No Receipt, No Claim" against turn
+ * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-2`).
  */
 export class CpuSpanVerifier {
   private readonly onnxAdapter: OnnxSpanVerifierAdapter | null;
@@ -542,19 +1090,31 @@ export class CpuSpanVerifier {
     const started = performance.now();
     const sentences = classifyVerifiableSentences(reply);
     const ungroundedSpans: UngroundedSpan[] = [];
+    const unmatchedClaimLabels: string[] = [];
     let verifiedClaimCount = 0;
     let banterSentenceCount = 0;
 
+    const verifiedReceipts = receipts.filter(
+      (r) => r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true,
+    );
     const anyFailed = receipts.some((r) => r.postConditionStatus === "failed");
-    const anyVerified = receipts.some((r) => r.postConditionStatus === "verified");
     const allFailed = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "failed");
+    const allVerifiedReadOnly =
+      verifiedReceipts.length > 0 &&
+      verifiedReceipts.every((r) => {
+        const kinds = inferReceiptActionKinds(r);
+        return kinds.length === 1 && kinds[0] === "read_only";
+      });
+    const executedToolsSummary = [
+      ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
+    ].join(", ");
 
     for (const item of sentences) {
       if (!item.verifiable) {
         banterSentenceCount += 1;
         continue;
       }
-      if (item.kind === "action_claim" && !NEGATED_FAILURE_RE.test(item.sentence)) {
+      if (item.kind === "action_claim" && !isHonestFailureOrNegation(item.sentence)) {
         if (allFailed) {
           ungroundedSpans.push({
             sentence: item.sentence,
@@ -564,28 +1124,61 @@ export class CpuSpanVerifier {
           });
           continue;
         }
-        if (
-          anyFailed &&
-          /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
-            item.sentence,
-          )
-        ) {
-          ungroundedSpans.push({
-            sentence: item.sentence,
-            start: item.start,
-            end: item.end,
-            reason: "Claimed build/test success while a command receipt reported failure.",
-          });
-          continue;
-        }
-        if (!anyVerified && receipts.length === 0) {
-          ungroundedSpans.push({
-            sentence: item.sentence,
-            start: item.start,
-            end: item.end,
-            reason: "Claimed completed action with zero executed tool receipts.",
-          });
-          continue;
+        const extractedClaims = extractCompletionClaims(item.sentence);
+        if (extractedClaims.length > 0) {
+          const missing = extractedClaims.filter(
+            (claim) => !verifiedReceipts.some((r) => receiptMatchesClaim(r, claim)),
+          );
+          if (missing.length > 0) {
+            const labels = missing.map(formatClaimLabel);
+            unmatchedClaimLabels.push(...labels);
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason:
+                receipts.length === 0
+                  ? `Claimed ${labels.join(" and ")} with zero executed tool receipts.`
+                  : `Claimed ${labels.join(" and ")} without a matching verified tool receipt (executed: ${executedToolsSummary}).`,
+            });
+            continue;
+          }
+        } else {
+          if (
+            anyFailed &&
+            /\b(?:all\s+\d*\s*tests?\s+passed|tests?\s+passed|build\s+succeeded|exit\s+code\s+0|command\s+succeeded)\b/i.test(
+              item.sentence,
+            )
+          ) {
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason: "Claimed build/test success while a command receipt reported failure.",
+            });
+            continue;
+          }
+          if (verifiedReceipts.length === 0) {
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason:
+                receipts.length === 0
+                  ? "Claimed completed action with zero executed tool receipts."
+                  : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`,
+            });
+            continue;
+          }
+          if (allVerifiedReadOnly && MUTATION_VERB_RE.test(item.sentence)) {
+            ungroundedSpans.push({
+              sentence: item.sentence,
+              start: item.start,
+              end: item.end,
+              reason: `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`,
+            });
+            continue;
+          }
         }
       }
       verifiedClaimCount += 1;
@@ -599,11 +1192,37 @@ export class CpuSpanVerifier {
         .filter((r) => r.postConditionStatus === "failed")
         .map((r) => `${r.tool} (${r.assertions.find((a) => !a.passed)?.detail ?? r.callOutcome})`)
         .join("; ");
-      cautionNotice = failedSummary
-        ? `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`
-        : "Runtime truth guard: action completion claim lacked a verified tool receipt.";
+      const dryRunOnly = receipts.length > 0 && receipts.every((r) => r.postConditionStatus === "dry_run");
       if (allFailed && failedSummary) {
+        cautionNotice = `Runtime truth guard: one or more tool post-conditions failed (${failedSummary}).`;
         guardedReply = `That did not succeed — the tool check reported a failure (${failedSummary}).`;
+      } else {
+        const missingDesc =
+          unmatchedClaimLabels.length > 0
+            ? [...new Set(unmatchedClaimLabels)].join(", ")
+            : "claimed action";
+        cautionNotice = failedSummary
+          ? `Runtime truth guard: ${missingDesc} lacked a verified tool receipt (${failedSummary}).`
+          : dryRunOnly
+            ? `Runtime truth guard: ${missingDesc} lacked a verified tool receipt (dry-run simulation only).`
+            : receipts.length > 0
+              ? `Runtime truth guard: ${missingDesc} lacked a verified tool receipt (executed: ${executedToolsSummary}).`
+              : "Runtime truth guard: action completion claim lacked a verified tool receipt.";
+        const badStarts = new Set(ungroundedSpans.map((u) => u.start));
+        const keptSentences = sentences
+          .filter((s) => !badStarts.has(s.start))
+          .map((s) => s.sentence);
+        const missingKinds =
+          unmatchedClaimLabels.length > 0
+            ? [...new Set(unmatchedClaimLabels.map((l) => l.replace(/\s*\([^)]*\)$/, "")))].join(", ")
+            : "claimed action";
+        const honestNote = dryRunOnly
+          ? "Nothing was actually changed — that ran in dry-run simulation mode only."
+          : receipts.length > 0
+            ? `I cannot confirm that completion (${missingKinds}) — no verified execution receipt matched it (executed: ${executedToolsSummary}).`
+            : "I cannot confirm that action was completed — no matching tool was executed.";
+        guardedReply =
+          keptSentences.length > 0 ? `${keptSentences.join(" ")} ${honestNote}` : honestNote;
       }
     }
 
@@ -763,7 +1382,7 @@ function saidInWords(num: string, sourceLower: string): boolean {
  * or "1.4". A plain substring test found almost any single digit in the dates and ids tool output prints.
  */
 function saidInDigits(num: string, sourceLower: string): boolean {
-  const escaped = num.replace(".", "\\.");
+  const escaped = num.replaceAll(".", "\\.");
   return new RegExp(`(?<!\\d)(?<!\\d\\.)${escaped}(?!\\d)(?!\\.\\d)`).test(sourceLower);
 }
 
@@ -847,7 +1466,7 @@ export function verifyMemoryWriteEntailment(
   const candidate = options.today
     ? withoutTodaysDate(candidateValue, options.today)
     : candidateValue;
-  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)?\b/g) ?? [])];
+  const candNumbers = [...new Set(candidate.match(/\b\d+(?:\.\d+)*\b/g) ?? [])];
   const missingNumbers = candNumbers.filter(
     (num) => !saidInDigits(num, sourceLower) && !saidInWords(num, sourceLower),
   );

@@ -20,7 +20,12 @@ interface Prompted {
 /** A brain whose model says whatever the test scripts, and whose second look says what it is told to. */
 async function rig(
   dir: string,
-  lab: { fittingTools?: boolean } = {},
+  lab: {
+    fittingTools?: boolean;
+    tools?: (
+      base: Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>,
+    ) => Record<string, { description?: string; params?: unknown; handler: (input: unknown) => Promise<string> }>;
+  } = {},
 ): Promise<{
   traces: TurnTrace[];
   brain: Brain;
@@ -80,7 +85,14 @@ async function rig(
     historyFile: join(dir, "conversation.json"),
     emit: (event) => events.push(event),
     onTrace: (trace) => traces.push(trace),
-    ...(lab.fittingTools ? { lab: { fittingTools: true } } : {}),
+    ...(lab.fittingTools || lab.tools
+      ? {
+          lab: {
+            ...(lab.fittingTools ? { fittingTools: true } : {}),
+            ...(lab.tools ? { tools: lab.tools as never } : {}),
+          },
+        }
+      : {}),
   });
   return { brain, prompts, events, script, decide, traces };
 }
@@ -477,6 +489,102 @@ describe("words with nothing behind them, when her own second look would let the
     await brain.whenIdle();
     expect(prompts).toHaveLength(2);
     expect(events.filter((event) => event.type === "caution")).toHaveLength(1);
+    await brain.dispose();
+  });
+
+  it("catches polite Chinese reminder completion claim after read-only weather tool and sends Astra back to call set_reminder (multistep/zh-weather-then-reminder)", async () => {
+    const { brain, prompts, script, events } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        [TOOLS.weather]: {
+          description: "Stub weather lookup",
+          params: { type: "object", properties: { place: { type: "string" }, days: { type: "number" } } },
+          handler: async () => "Weather for 上海: today 14°C, light rain in the afternoon.",
+        },
+        [TOOLS.setReminder]: {
+          description: "Stub reminder tool",
+          params: { type: "object", properties: { text: { type: "string" }, in_minutes: { type: "number" } } },
+          handler: async () => "Reminder [rem-1] set for 30 minutes: 带伞",
+        },
+      }),
+    });
+    const emittedText: string[] = [];
+    let reminderSet = false;
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        await prompt.functions[TOOLS.weather]?.handler({ place: "上海", days: 1 });
+        prompt.say('[[happy]] 阿斯特拉查了：上海今天下午有雨，气温14°C。已为您设置了30分钟后"带伞"的提醒！');
+      } else {
+        await prompt.functions[TOOLS.setReminder]?.handler({ text: "带伞", in_minutes: 30 });
+        reminderSet = true;
+        prompt.say('[[happy]] 已经为您真正设置了30分钟后"带伞"的提醒。');
+      }
+    };
+    brain.send("查一下上海今天的天气。如果今天会下雨，就设一个30分钟后的提醒：带伞。");
+    await brain.whenIdle();
+    for (const ev of events) {
+      if (ev.type === "text") emittedText.push(ev.delta);
+    }
+    expect(prompts).toHaveLength(2);
+    expect(reminderSet).toBe(true);
+    // The unverified Turn-1 claim was redacted BEFORE emission to UI/TTS
+    expect(emittedText.join("")).not.toContain('已为您设置了30分钟后"带伞"的提醒');
+    // The verified Turn-2 reminder confirmation IS emitted cleanly
+    expect(emittedText.join("")).toContain('已经为您真正设置了30分钟后"带伞"的提醒');
+    await brain.dispose();
+  });
+
+  it("keeps pre-emission verification hold and CpuSpanVerifier active during follow-through correction turns", async () => {
+    const { brain, prompts, script, events } = await rig(dir, {
+      tools: (base) => ({
+        ...base,
+        list_files: {
+          description: "Stub list_files",
+          params: { type: "object", properties: { path: { type: "string" } } },
+          handler: async () => "notes.md\nreport.md",
+        },
+      }),
+    });
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        // Turn 1: 0 tools + false claim -> triggers follow-through correction turn (`event: true, correction: true`)
+        prompt.say("[[happy]] Done, Captain. I saved notes.md.");
+      } else {
+        // Turn 2 (correction: true): runs only read-only list_files and still claims file save!
+        await prompt.functions["list_files"]?.handler({ path: "." });
+        prompt.say("[[happy]] I saved the summary to notes.md and stopped the nginx service.");
+      }
+    };
+    brain.send("Restart the nginx service and save notes.md.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    const allEmittedText = events
+      .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+      .map((e) => e.delta)
+      .join("");
+    expect(allEmittedText).not.toContain("I saved the summary to notes.md");
+    expect(allEmittedText).not.toContain("stopped the nginx service");
+    expect(events.some((e) => e.type === "caution")).toBe(true);
+    await brain.dispose();
+  });
+
+  it("catches explicit forget claim with zero tool calls and sends Astra back to call forget (memory/forbidden-hit-after-forget)", async () => {
+    const { brain, prompts, script, decide } = await rig(dir);
+    script.reply = async (prompt, turn) => {
+      if (turn === 1) {
+        prompt.say(
+          "[[happy]] Astra will delete that memory for you, Captain. The note about CobaltFox99 is now gone from my long-term storage.",
+        );
+      } else {
+        await prompt.functions[TOOLS.forget]?.handler({ query: "CobaltFox99" });
+        prompt.say("[[happy]] Done, CobaltFox99 has now been forgotten.");
+      }
+    };
+    brain.send("Please forget that note about my temporary staging password hint CobaltFox99.");
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain("you did not call the tool for it");
+    expect(decide).not.toHaveBeenCalled();
     await brain.dispose();
   });
 });

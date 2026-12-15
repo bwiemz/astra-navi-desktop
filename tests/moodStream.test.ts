@@ -307,3 +307,51 @@ describe("lines of hers that imitate the app's own lines", () => {
     expect(run(["Hello.\n[ship's clock] 15:55"]).text).toBe("Hello.\n[ship's clock] 15:55");
   });
 });
+
+describe("pre-emission verification hold", () => {
+  it("buffers all tokens and moods across </think> and >600 chars until commitHold or discardHold", () => {
+    const emittedText: string[] = [];
+    const emittedMoods: Mood[] = [];
+    const stream = new MoodStream({
+      text: (delta) => emittedText.push(delta),
+      mood: (mood) => emittedMoods.push(mood),
+    });
+
+    // 1. Discard path: nothing leaks even across </think>, >600 chars, or generic flush()
+    stream.beginVerificationHold();
+    stream.push("[[smug]] <think>hidden</think>The Mars rover license plate is XZ-991. ");
+    stream.push("filler ".repeat(120));
+    expect(emittedText).toEqual([]);
+    expect(emittedMoods).toEqual([]);
+    const drained = stream.drainHeld();
+    expect(drained.text).toContain("XZ-991");
+    expect(drained.moods).toEqual(["smug"]);
+    expect(emittedText).toEqual([]);
+    expect(emittedMoods).toEqual([]);
+    stream.commitHold("[CONFIDENCE: ABSTAIN] Unable to verify.", {
+      mood: "worried",
+      dropBufferedMoods: true,
+    });
+    expect(emittedText.join("")).toBe("[CONFIDENCE: ABSTAIN] Unable to verify.");
+    expect(emittedText.join("")).not.toContain("XZ-991");
+    expect(emittedMoods).toEqual(["worried"]);
+
+    // 2. Generic flush() while holding fails closed (discards without leaking)
+    emittedText.length = 0;
+    emittedMoods.length = 0;
+    stream.beginVerificationHold();
+    stream.push("[[happy]] Unverified secret XZ-991");
+    stream.flush();
+    expect(emittedText).toEqual([]);
+    expect(emittedMoods).toEqual([]);
+    expect(stream.isHoldingForVerification()).toBe(false);
+
+    // 3. Admit path preserves buffered text and moods intact
+    stream.beginVerificationHold();
+    stream.push("[[happy]] Verified result: 42.");
+    expect(emittedText).toEqual([]);
+    stream.commitHold();
+    expect(emittedText.join("")).toBe("Verified result: 42.");
+    expect(emittedMoods).toEqual(["happy"]);
+  });
+});

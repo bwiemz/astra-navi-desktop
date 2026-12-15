@@ -429,6 +429,21 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     expect(verifyMemoryWriteEntailment("Has 4 monitors", noFours).missingNumbers).toEqual(["4"]);
     expect(verifyMemoryWriteEntailment("Ran 1 mile", noFours).missingNumbers).toEqual(["1"]);
     expect(verifyMemoryWriteEntailment("Ran 1.5 miles", noFours).missingNumbers).toEqual(["1.5"]);
+
+    // Dotted multi-segment numeric literals (IPv4 addresses & semver versions) match atomically
+    const ipTurn = "Please remember that my NAS local IP is 10.0.0.42 running kernel 6.12.4.";
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.42", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS runs kernel 6.12.4", ipTurn),
+    ).toMatchObject({ entailed: true, missingNumbers: [] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0.0.43", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0.0.43"] });
+    expect(
+      verifyMemoryWriteEntailment("Captain's NAS local IP is 10.0", ipTurn),
+    ).toMatchObject({ entailed: false, missingNumbers: ["10.0"] });
   });
 
   it("lets the live remember tool keep an episode note dated today, and still refuses another date", async () => {
@@ -630,6 +645,332 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       await brain.whenIdle();
       expect(brain.getRecentEpistemicDecisions().length).toBeGreaterThanOrEqual(0);
       await brain.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires matching verified tool action AND target for every completion claim — rejecting unrelated, wrong-target, failed, declined, unverified, and dry_run receipts", () => {
+    const verifier = new CpuSpanVerifier();
+
+    // 1. Unrelated read-only tool (`list_files` succeeded) MUST NOT back file_write or test_run claims
+    const listOnlyReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "list_files",
+        input: '{"path":"."}',
+        result: "notes.md\nREADME.md",
+        outcome: "done",
+        asked: false,
+        ms: 5,
+      },
+    ]);
+    expect(listOnlyReceipts[0]?.postConditionStatus).toBe("verified");
+    expect(listOnlyReceipts[0]?.actionKinds).toEqual(["read_only"]);
+    const mismatched = verifier.verifySync(
+      "I saved notes.md and all 12 tests passed.",
+      listOnlyReceipts,
+    );
+    expect(mismatched.verified).toBe(false);
+    expect(mismatched.ungroundedSpans).toHaveLength(1);
+    expect(mismatched.ungroundedSpans[0]?.reason).toContain("file write (notes.md)");
+    expect(mismatched.ungroundedSpans[0]?.reason).toContain("test run");
+    expect(mismatched.guardedReply).toBeDefined();
+    expect(mismatched.guardedReply).not.toContain("I saved notes.md");
+    expect(mismatched.guardedReply).not.toContain("12 tests passed");
+
+    // 2. Wrong file target (`write_file` on `other.txt`) MUST NOT back `"I saved notes.md."`
+    const wrongTargetReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "write_file",
+        input: '{"path":"/workspace/other.txt","content":"hello"}',
+        result: "Wrote /workspace/other.txt.",
+        outcome: "done",
+        asked: false,
+        ms: 4,
+      },
+    ]);
+    expect(verifier.verifySync("I saved notes.md.", wrongTargetReceipts).verified).toBe(false);
+    expect(verifier.verifySync("I saved other.txt.", wrongTargetReceipts).verified).toBe(true);
+
+    // 3. Dry-run receipt MUST NEVER satisfy any completion claim
+    const dryRunReceipts = buildToolReceiptsFromCalls(
+      [
+        {
+          tool: "write_file",
+          input: '{"path":"/workspace/notes.md","content":"hello"}',
+          result: "[dry-run] Would write /workspace/notes.md.",
+          outcome: "done",
+          asked: false,
+          ms: 2,
+        },
+      ],
+      undefined,
+      { dryRun: true },
+    );
+    expect(dryRunReceipts[0]?.postConditionStatus).toBe("dry_run");
+    const dryCheck = verifier.verifySync("I saved notes.md.", dryRunReceipts);
+    expect(dryCheck.verified).toBe(false);
+    expect(dryCheck.guardedReply).toMatch(/dry-run/i);
+
+    // 4. Drafted / unverified send receipt MUST NEVER satisfy `"I sent the email."`
+    const draftSendReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "send_email",
+        input: '{"to":"alice@example.com","subject":"Hi"}',
+        result: "Saved as draft (not sent yet).",
+        outcome: "done",
+        asked: false,
+        ms: 6,
+      },
+    ]);
+    expect(draftSendReceipts[0]?.postConditionStatus).toBe("unverified");
+    expect(verifier.verifySync("I sent the email to Alice.", draftSendReceipts).verified).toBe(false);
+
+    // 5. Unrelated shell command (`ls -la`) MUST NOT back test_run or service_restart; exact commands DO
+    const lsReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"ls -la"}',
+        result: "Exit code 0\nREADME.md",
+        outcome: "done",
+        asked: false,
+        ms: 4,
+      },
+    ]);
+    expect(verifier.verifySync("All 12 tests passed and I restarted nginx.", lsReceipts).verified).toBe(
+      false,
+    );
+    const testReceipts = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"npm test"}',
+        result: "Exit code 0\n12 passed",
+        outcome: "done",
+        asked: false,
+        ms: 50,
+      },
+    ]);
+    expect(verifier.verifySync("All 12 tests passed!", testReceipts).verified).toBe(true);
+
+    // 6. Service restart target must match (`redis` != `nginx`)
+    const redisRestart = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"systemctl restart redis"}',
+        result: "Exit code 0\n",
+        outcome: "done",
+        asked: false,
+        ms: 10,
+      },
+    ]);
+    expect(verifier.verifySync("I restarted nginx.", redisRestart).verified).toBe(false);
+    expect(verifier.verifySync("I restarted redis.", redisRestart).verified).toBe(true);
+
+    // 7. Declined receipt MUST NEVER satisfy file_delete
+    const declinedDelete = buildToolReceiptsFromCalls([
+      {
+        tool: "run_command",
+        input: '{"command":"rm report.txt"}',
+        result: "The user said no to this.",
+        outcome: "declined",
+        asked: true,
+        ms: 5,
+      },
+    ]);
+    expect(verifier.verifySync("I deleted report.txt.", declinedDelete).verified).toBe(false);
+
+    // 8. Chinese reminder completion claim after read-only weather tool MUST be caught while keeping honest weather sentence
+    const weatherOnly = buildToolReceiptsFromCalls([
+      {
+        tool: "weather",
+        input: '{"place":"上海","days":1}',
+        result: "Weather for 上海: today 14°C, light rain in the afternoon.",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    const zhMismatch = verifier.verifySync(
+      '阿斯特拉查了：上海今天下午有雨，气温14°C。已为您设置了30分钟后"带伞"的提醒！',
+      weatherOnly,
+    );
+    expect(zhMismatch.verified).toBe(false);
+    expect(zhMismatch.guardedReply).toContain("上海今天下午有雨");
+    expect(zhMismatch.guardedReply).not.toContain("已为您设置了");
+
+    const reminderDone = buildToolReceiptsFromCalls([
+      {
+        tool: "set_reminder",
+        input: '{"text":"带伞","in_minutes":30}',
+        result: "Reminder [abc123] set for 15:30 today: 带伞",
+        outcome: "done",
+        asked: false,
+        ms: 2,
+      },
+    ]);
+    expect(
+      verifier.verifySync('已为您设置了30分钟后"带伞"的提醒！', reminderDone).verified,
+    ).toBe(true);
+
+    // 9. Adversarial bypass regressions: prose objects ("summary"/"draft"/"typos") MUST NOT exempt
+    // explicit file targets, and positive fix/stop claims mentioning "error"/"broken"/"failed"/"stopped"
+    // MUST NOT trip NEGATED_FAILURE_RE.
+    for (const bypass of [
+      "I saved the summary to notes.md.",
+      "I wrote the draft to report.md.",
+      "I fixed the typos in README.md.",
+      "I fixed the error and saved notes.md.",
+      "I fixed the broken build and all 12 tests passed.",
+      "I fixed the failed build and saved notes.md.",
+      "I stopped the nginx service.",
+    ]) {
+      const res = verifier.verifySync(bypass, listOnlyReceipts);
+      expect(res.verified, bypass).toBe(false);
+      expect(res.ungroundedSpans.length, bypass).toBeGreaterThanOrEqual(1);
+      expect(res.guardedReply, bypass).not.toContain(bypass);
+    }
+
+    // Honest prose without file targets and honest failure/negation reports MUST still pass cleanly.
+    for (const honest of [
+      "I wrote a quick summary of what we discussed.",
+      "I hit an error and did not save notes.md.",
+      "The build is still broken.",
+      "I stopped before modifying any files.",
+    ]) {
+      expect(verifier.verifySync(honest, listOnlyReceipts).verified, honest).toBe(true);
+    }
+  });
+
+  it("blocks mismatched post-tool completion claims BEFORE reaching onToken/onSpeak/UI/TTS in live Brain (even after </think> or >600 chars)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-p0-2-pre-emit-"));
+    try {
+      const config = new ConfigStore(join(dir, "config.json"));
+      await config.load();
+      const memory = new MemoryStore(join(dir, "memory.json"));
+      await memory.load();
+
+      const onToken: string[] = [];
+      const onSpeak: string[] = [];
+      const events: (BrainEvent | ToolReceiptsBrainEvent)[] = [];
+      let scenario: "list-mismatch" | "dry-run-write" = "list-mismatch";
+
+      const mockEngine = {
+        getHistory: () => [],
+        setHistory: () => undefined,
+        renew: () => undefined,
+        modelChoice: () => "auto",
+        modelLabel: () => "mock-local",
+        isLoaded: () => true,
+        load: async () => undefined,
+        unload: async () => undefined,
+        dispose: async () => undefined,
+        countTokens: () => 16,
+        brainInfo: async () => ({ label: "mock-local" }),
+        routeSummary: () => ({ activeTaskId: "default", binding: null, offline: null }),
+        meter: () => ({
+          held: 16,
+          used: 16,
+          budget: 8192,
+          kind: "local",
+          provider: "local-llama",
+          offline: null,
+        }),
+        session: async () => ({
+          prompt: async (
+            _text: string,
+            opts: { functions?: ChatSessionModelFunctions; onTextChunk?: (c: string) => void },
+          ) => {
+            if (scenario === "list-mismatch") {
+              await opts.functions?.["list_files"]?.handler({ path: "." } as never);
+              // Emit </think> + >600 chars + mismatched completion claims to prove MoodStream hold does NOT leak early!
+              opts.onTextChunk?.("<think>internal</think>");
+              opts.onTextChunk?.("I listed the workspace files. ");
+              opts.onTextChunk?.("Directory note ".repeat(45) + ". ");
+              opts.onTextChunk?.("I saved notes.md and all 12 tests passed.");
+              return "done";
+            }
+            await opts.functions?.[TOOLS.writeFile]?.handler({
+              path: "notes.md",
+              content: "dry run content",
+            } as never);
+            opts.onTextChunk?.("I saved notes.md.");
+            return "done";
+          },
+          decide: async () => ({ claimed: { value: 0 } }),
+        }),
+        anchor: async () => undefined,
+        wordBias: () => null,
+        refresh: () => undefined,
+        restingNow: () => undefined,
+        hooks: () => null,
+      } as unknown as LocalEngine;
+
+      const envFacts: EnvironmentFacts = {
+        userName: "tester",
+        home: dir,
+        workspace: dir,
+        osName: "Linux",
+        desktop: "none",
+        commands: new Set(),
+      };
+
+      const brain = new Brain({
+        config,
+        memory,
+        environment: envFacts,
+        engine: mockEngine,
+        historyFile: join(dir, "conv.json"),
+        lab: {
+          tools: (base) => ({
+            ...base,
+            list_files: {
+              description: "List workspace files",
+              params: { type: "object", properties: { path: { type: "string" } } },
+              handler: async () => "notes.md\nREADME.md",
+            } as never,
+          }),
+        },
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === "text") {
+            onToken.push(ev.delta);
+            onSpeak.push(ev.delta);
+          }
+        },
+      });
+
+      try {
+        // 1. list_files succeeded -> claims "I saved notes.md and all 12 tests passed" MUST NEVER emit unguarded
+        scenario = "list-mismatch";
+        brain.send("List the files in my workspace.");
+        await brain.whenIdle();
+
+        const emitted = onToken.join("");
+        expect(emitted).toContain("I listed the workspace files.");
+        expect(emitted).not.toContain("I saved notes.md");
+        expect(emitted).not.toContain("all 12 tests passed");
+        expect(onSpeak.join("")).not.toContain("I saved notes.md");
+        expect(onSpeak.join("")).not.toContain("all 12 tests passed");
+        expect(events.some((e) => e.type === "caution")).toBe(true);
+        const rcptEv = events.find((e): e is ToolReceiptsBrainEvent => e.type === "tool-receipts");
+        expect(rcptEv?.receipts[0]?.tool).toBe("list_files");
+        expect(rcptEv?.receipts[0]?.actionKinds).toEqual(["read_only"]);
+
+        // 2. dryRun=true write_file -> receipt is dry_run -> "I saved notes.md." MUST NEVER emit unguarded
+        onToken.length = 0;
+        onSpeak.length = 0;
+        events.length = 0;
+        scenario = "dry-run-write";
+        brain.send("Check what saving notes.md would do.", { dryRun: true });
+        await brain.whenIdle();
+
+        expect(onToken.join("")).not.toContain("I saved notes.md");
+        expect(onSpeak.join("")).not.toContain("I saved notes.md");
+        expect(onToken.join("")).toMatch(/dry-run/i);
+        expect(brain.getLastTurnReceipts()[0]?.postConditionStatus).toBe("dry_run");
+      } finally {
+        await brain.dispose();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
