@@ -125,7 +125,7 @@ interface LessonAttempt {
 ```
 
 - **Limits:** at most 50 lessons. No control characters or line breaks in any field. The same text sanitising as the coach (`sanitizeCoachText`) is applied at save, so what he reads on Save is what the card later shows.
-- **The file:** `lessons.enc` through `SealedDocument`, local only, `{ version: 1, lessons: [...] }`. A file that decrypts but fails `JSON.parse`, has the wrong shape, or has a version other than 1 is set aside before the next write (`SealedDocument.keepAsideOnNextWrite()`, G47), never replaced by a fresh default. If G47's PR 1 is not in `next` when E1 starts, E1 cherry-picks 30c849d8 byte for byte, as C1 did.
+- **The file:** `lessons.enc` through `SealedDocument`, local only, `{ version: 1, lessons: [...] }`. A file that decrypts but fails `JSON.parse`, has the wrong shape, or has a version other than 1 is set aside before the next write (`SealedDocument.keepAsideOnNextWrite()`, G47), never replaced by a fresh default. `next` has only the private `unopened` flag for a copy that does not decrypt; `keepAsideOnNextWrite` is 3a98d3's commit 30c849d8, not yet in `next`. If it is still missing when E1 starts, E1 cherry-picks 30c849d8 byte for byte, as C1 did.
 - **Progress is observed state** (G38, G48 (3)): it holds times, how an attempt ended, the check's verdict and step ids. It never holds his words, a file name or anything read off the screen, and it is never written to memory, recall, dreaming or a prompt.
 
 ### Who can write a lesson (G48 (1), (3))
@@ -214,7 +214,7 @@ Injected `fs` (only `realpath`, `readdir`, `lstat`), clock and wait, so tests ne
 
 ### What she says (fixed lines made by code, never the brain)
 
-At the end of an attempt that ended `done`, the card shows one line and her voice says it. Each spoken line is noted as her read-out for the echo checks, as D1's Listen clip is.
+At the end of an attempt that ended `done`, the card shows one line and her voice says it. The daemon has no way to speak a code-made line without the brain (builder check: timers and reminders go through `brain.announce`), so the line travels in the coach payload (`practice.say`) to the desktop, which speaks it with its Speaker, `speaker.say(line, { outsideText: true })`, in embedded and attached mode alike. Anything sent through the Speaker is noted for both echo checks automatically (`recordSpokenText` and `noteSent`), and `outsideText` marks the line as carrying his file's name.
 
 | Verdict                | Line                                                                                                                                                                               |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -239,7 +239,7 @@ At the end of an attempt that ended `done`, the card shows one line and her voic
 
 - **The words (English, like the coach's commands today), each a whole utterance:** "next" (also "next step"), "hint", "show me that part again" (also "show me again", "show me that again", "show me that part"), "done" (also "I'm done", "finished"). They are practice commands only while a practice runs; outside one they mean what they mean today. (The coach's own `dispatchVoiceCommand` set, in guidedCoachCore.ts:1437, accepts only "next step" / "coach next" and the like; bare "next" goes to the brain today. Under a practice it becomes a command, so the card's "Say "next"" is true, builder check.)
 - **Where they run (builder check):** the coach dispatch in `handleUtterance` runs before the stop, cancel and takeover gates (voiceControl.ts ~2306 vs ~2366-2460). So none of the practice words may be, contain or be contained in a safety phrase: no "stop", "cancel", "quiet", "hands off", "leave my mouse alone", wake word, or fast command; a test checks the list against `classifyControlCommand` and `parseFastVoiceCommand` both ways.
-- **The safety "stop" ends a practice (builder check):** a plain "stop" (or cancel, or hands-off) that her gates act on also ends a running practice as `stopped`. A practice is something she is doing; stopped counts for nothing, so this costs him nothing. Today a plain "stop" does not stop the coach; E1 wires it for practices only.
+- **The safety "stop" ends a practice (builder check):** a plain "stop" (the fast `stop` kind), cancel (`cancel_task`), the pointer takeover and hands-off also end a running practice as `stopped`. A practice is something she is doing; stopped counts for nothing, so this costs him nothing. "Stop talking" and the other voice-only silences do not: they quiet her voice and leave the practice running. Today a plain "stop" does not stop the coach; E1 wires it for practices only, at those four places in `handleUtterance` (not in the shared `stopSpeaking()`, which "stop talking" also reaches).
 - **Attached mode (builder check):** voice coach commands today reach only an embedded daemon's coach (`resolveGuidedCoach` is null when attached). The daemon's coach payload gains `practice: { lessonId, name } | null`, which the desktop already receives as `coach:step`; while it is set, the desktop sends the practice words to a new daemon call `lessons.command { action: "next" | "hint" | "again" | "done" | "stop" | "pick", pick? }` in `lessonsHandlers.ts`. `coach.action` is not extended: `agencyMissionHandlers.ts` has 18 lines left under its 1,750 ceiling.
 - The quiet run's "Which part?" answer (a number or title words) and the "Did it work?" answer are taken only while that question is on the card.
 
@@ -317,4 +317,3 @@ A lesson holds no `storyId` in E1, so no wipe path has anything to cascade (d9bb
 
 - Exact UI styling within the hologram theme, and where the Lessons section sits in settings.
 - How the attached desktop's coach card learns about practice levels (it shows the payload the daemon sends; the label/instruction substitution happens in the daemon's practice run, so likely nothing).
-- Which speaking path the end line uses (the one fixed announcements such as timers use).
