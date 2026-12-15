@@ -32,6 +32,28 @@ describe("the words she knows: who can change them", () => {
   }
 
   describe("addVocabularyEntry and forgetVocabularyEntry", () => {
+    // The voice command dispatcher's phrases: the Listen window would drop his real one.
+    it("refuses a form or say-as the voice command dispatcher answers, and keeps a plain one", async () => {
+      const store = await makeStore();
+      await expect(
+        addVocabularyEntry(store, { term: "Slepe", heardAs: ["go to sleep"] }, NAMES),
+      ).rejects.toThrow("That's one of her stop words; it always keeps its meaning.");
+      await expect(
+        addVocabularyEntry(
+          store,
+          { term: "Fgt", heardAs: ["eff gee tee"], sayAs: "forget that" },
+          NAMES,
+        ),
+      ).rejects.toThrow("That's one of her voice commands; it always keeps its meaning.");
+      await expect(
+        addVocabularyEntry(store, { term: "Stepp", heardAs: ["next step"] }, NAMES),
+      ).rejects.toThrow("That's one of her voice commands; it always keeps its meaning.");
+      expect(store.value.voice.vocabulary).toEqual([]);
+      // A word the dispatcher does not answer on its own.
+      const kept = await addVocabularyEntry(store, { term: "Nxt", heardAs: ["next"] }, NAMES);
+      expect(store.value.voice.vocabulary).toEqual([kept]);
+    });
+
     it("stamps id, addedBy and the given time, and ignores those fields on the candidate", async () => {
       const store = await makeStore();
       const candidate = {

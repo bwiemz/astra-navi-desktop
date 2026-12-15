@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FastFollowUps } from "../src/core/fastFollowUps.ts";
+import { FastFollowUps, isTimerEditShape } from "../src/core/fastFollowUps.ts";
 import { FastVoiceTimerManager, readTimeValue } from "../src/core/fastVoiceCommands.ts";
 
 const BINDING = {
@@ -121,6 +121,22 @@ describe("FastFollowUps", () => {
     memory.isLive();
     memory.clear();
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("isTimerEditShape", () => {
+  it("is a timer edit, with no timer bound: a marker and a time, or a time instead", () => {
+    expect(isTimerEditShape("make that fifteen")).toBe(true);
+    expect(isTimerEditShape("um, make it 20 minutes")).toBe(true);
+    expect(isTimerEditShape("25 minutes instead")).toBe(true);
+  });
+
+  it("is no edit: a bare number, a pause, an answer to someone else, or a full command", () => {
+    expect(isTimerEditShape("fifteen")).toBe(false);
+    expect(isTimerEditShape("actually, one sec")).toBe(false);
+    expect(isTimerEditShape("no one")).toBe(false);
+    expect(isTimerEditShape("make that pasta")).toBe(false);
+    expect(isTimerEditShape("set a timer for 5 minutes")).toBe(false);
   });
 });
 

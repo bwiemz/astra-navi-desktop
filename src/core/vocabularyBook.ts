@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ConfigStore } from "./config.ts";
+import { dispatchVoiceCommand } from "./guidedCoachCore.ts";
 import { VocabularyEntrySchema, type VocabularyEntry } from "./vocabulary.ts";
-import { vocabularyRefusal, type VocabularyCandidate } from "./vocabularyGuards.ts";
+import {
+  vocabularyRefusal,
+  VOCABULARY_COMMAND_REASON,
+  VOCABULARY_STOP_WORDS_REASON,
+  type VocabularyCandidate,
+} from "./vocabularyGuards.ts";
 
 /**
  * The two ways the words she knows change. Nothing else may call
@@ -12,7 +18,7 @@ import { vocabularyRefusal, type VocabularyCandidate } from "./vocabularyGuards.
 export async function addVocabularyEntry(
   store: ConfigStore,
   candidate: VocabularyCandidate,
-  names: { herName: string; otherNames: readonly string[] },
+  names: Parameters<typeof vocabularyRefusal>[2],
   now: () => Date = () => new Date(),
 ): Promise<VocabularyEntry> {
   const term = candidate.term.trim();
@@ -25,6 +31,17 @@ export async function addVocabularyEntry(
     names,
   );
   if (reason !== null) throw new Error(reason);
+  // The voice command dispatcher's phrases ("go to sleep", "forget that") are commands too: while
+  // Listen plays, a whole form of the word is taken for hers and would drop his real one. A dry
+  // run with no handlers runs nothing.
+  for (const form of [term, ...heardAs, ...(sayAs !== "" ? [sayAs] : [])]) {
+    const heard = await dispatchVoiceCommand(form, {}, { dryRun: true });
+    if (heard.matched) {
+      throw new Error(
+        heard.command === "voice.mute" ? VOCABULARY_STOP_WORDS_REASON : VOCABULARY_COMMAND_REASON,
+      );
+    }
+  }
   // Built from the trimmed fields only: an id, addedBy or addedAt on the candidate is ignored.
   const entry = VocabularyEntrySchema.parse({
     id: randomUUID(),

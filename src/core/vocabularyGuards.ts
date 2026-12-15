@@ -1,6 +1,9 @@
 import { classifyControlCommand } from "./controlSeparation.ts";
+import { isTimerEditShape } from "./fastFollowUps.ts";
 import { parseFastVoiceCommand } from "./fastVoiceCommands.ts";
 import { MAX_VOCABULARY_ENTRIES, type VocabularyEntry } from "./vocabulary.ts";
+import { readBackAsk } from "./voice/readBack.ts";
+import { afterWakeName } from "./wakeName.ts";
 import { isSpeechPhrase, nameForms } from "../shared/interruptionPhrases.ts";
 
 /** What he typed on the page, before it is saved. */
@@ -10,8 +13,12 @@ export interface VocabularyCandidate {
   sayAs?: string;
 }
 
-const STOP_WORDS_REASON = "That's one of her stop words; it always keeps its meaning.";
-const COMMAND_REASON = "That's one of her voice commands; it always keeps its meaning.";
+export const VOCABULARY_STOP_WORDS_REASON =
+  "That's one of her stop words; it always keeps its meaning.";
+export const VOCABULARY_COMMAND_REASON =
+  "That's one of her voice commands; it always keeps its meaning.";
+const STOP_WORDS_REASON = VOCABULARY_STOP_WORDS_REASON;
+const COMMAND_REASON = VOCABULARY_COMMAND_REASON;
 const STOP_KINDS: ReadonlySet<string> = new Set(["stop", "mute", "hands_off"]);
 const ADDRESS = /:\/\/|https?:\/\//i;
 
@@ -37,7 +44,9 @@ function commandReason(form: string, herName: string): string | null {
   ) {
     return STOP_WORDS_REASON;
   }
-  return fast !== null ? COMMAND_REASON : null;
+  return fast !== null || readBackAsk(form) !== null || isTimerEditShape(form)
+    ? COMMAND_REASON
+    : null;
 }
 
 /**
@@ -48,7 +57,12 @@ function commandReason(form: string, herName: string): string | null {
 export function vocabularyRefusal(
   candidate: VocabularyCandidate,
   existing: readonly VocabularyEntry[],
-  names: { herName: string; otherNames: readonly string[] },
+  names: {
+    herName: string;
+    otherNames: readonly string[];
+    /** The name her wake gate is given (the character's display name); `herName` when absent. */
+    wakeName?: string;
+  },
 ): string | null {
   if (existing.length >= MAX_VOCABULARY_ENTRIES) {
     return `She can know ${MAX_VOCABULARY_ENTRIES} words. Forget one first.`;
@@ -109,7 +123,12 @@ export function vocabularyRefusal(
   for (const form of taught) {
     const reason = commandReason(form, names.herName);
     if (reason !== null) return reason;
-    if (namesHeard.some((name) => holdsWholeWord(form, name))) {
+    if (
+      namesHeard.some((name) => holdsWholeWord(form, name)) ||
+      // Her wake gate answers to her built-in names whatever she is called ("astro navi",
+      // アストラ, 星航), and to her name whole.
+      afterWakeName(form, names.otherNames, names.wakeName ?? names.herName) !== null
+    ) {
       return "That holds her name. Leave her name out.";
     }
   }
