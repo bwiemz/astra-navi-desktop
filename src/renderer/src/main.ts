@@ -842,9 +842,20 @@ function heardLine(said: string | null, origin: Origin): string | null {
   return origin.kind === "away" && origin.from !== null ? `${origin.from}: ${said}` : said;
 }
 
-function setHeard(text: string | null): void {
+/** What the recognizer wrote, quietly. Text only, never markup. */
+function heardAsNote(raw: string): HTMLSpanElement {
+  const note = document.createElement("span");
+  note.className = "heard-raw";
+  note.textContent = ` heard as "${raw}"`;
+  return note;
+}
+
+function setHeard(text: string | null, raw?: string): void {
   heard.hidden = text === null;
   heard.textContent = text ?? ""; // the page's style puts "You said:" before it in the balloon
+  if (text !== null && raw !== undefined) {
+    heard.append(heardAsNote(raw));
+  }
   if (text !== null) showBalloon();
 }
 
@@ -1134,6 +1145,8 @@ interface LogEntry {
   at: number;
   /** What was said to her; null when she spoke first, or when it was not caught. */
   said: string | null;
+  /** What the recognizer wrote, when the words he taught changed `said`. */
+  raw?: string;
   /** Whether this answers the PC or another device, or is her own doing. */
   origin: Origin;
   reply: string;
@@ -1157,6 +1170,7 @@ const saidWaiting: SaidWaiting = { here: [], away: [] };
 let entryInProgress: {
   at: number;
   said: string | null;
+  raw?: string;
   origin: Origin;
   replyId?: string;
 } | null = null;
@@ -1300,6 +1314,7 @@ function entryElements(entry: LogEntry): HTMLLIElement[] {
     said.append(from);
   }
   said.append(caption.text);
+  if (entry.raw !== undefined) said.append(heardAsNote(entry.raw));
   // Kept on the caption, so a day line can be put above it if the one it stood under goes.
   said.dataset["day"] = day;
   said.title = new Date(entry.at).toLocaleString();
@@ -1638,6 +1653,7 @@ function finishEntry(): void {
   appendEntry({
     at: started.at,
     said: started.said,
+    ...(started.raw === undefined ? {} : { raw: started.raw }),
     origin: started.origin,
     reply: replyText,
     steps: settled,
@@ -1680,7 +1696,7 @@ function openLog(): void {
   // up (her reply in progress, a question, the notice) comes along to the foot of the panel.
   if (liveIsLogged && !busy && permissionQueue.length === 0) clearLive();
   else if (entryInProgress?.said) {
-    setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+    setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
   }
   logLive.hidden = !liveHasContent();
   updateLayout();
@@ -2280,7 +2296,9 @@ function onBrainEvent(event: BrainEvent): void {
         dropLiveCard();
         liveReplyId = event.reply ?? null;
         clearSteps();
-        if (logOpen) setHeard(heardLine(entryInProgress.said, entryInProgress.origin));
+        if (logOpen) {
+          setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
+        }
         labelBeforeWaiting = undefined;
         setActivity("Thinking");
       } else {
@@ -2520,7 +2538,7 @@ function onVoiceEvent(event: VoiceEvent): void {
       userAttention.addressed();
       break;
     case "heard": {
-      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`);
+      setHeard(event.from === undefined ? event.text : `${event.from}: ${event.text}`, event.raw);
       // Her name alone gets no reply, so it waits for none.
       if (event.noReply === true) {
         stage?.triggerEventReaction("wake-word");
@@ -2530,6 +2548,7 @@ function onVoiceEvent(event: VoiceEvent): void {
           text: event.text,
           at: Date.now(),
           ...(event.from === undefined ? {} : { from: event.from }),
+          ...(event.raw === undefined ? {} : { raw: event.raw }),
         });
         if (queue.length > 24) queue.shift();
       }
@@ -3177,7 +3196,12 @@ function wireAiReportDialog(): void {
       // Snapshot the visible reply & prompt when the dialog OPENS so incoming events or
       // new replies arriving while the user types a note never overwrite what they reported.
       snapshotReply = document.getElementById("reply")?.textContent ?? "";
-      snapshotHeard = document.getElementById("heard")?.textContent ?? "";
+      // His words only: the muted "heard as" note is the window's, not his.
+      const heardCopy = document.getElementById("heard")?.cloneNode(true) as
+        | HTMLElement
+        | undefined;
+      heardCopy?.querySelector(".heard-raw")?.remove();
+      snapshotHeard = heardCopy?.textContent ?? "";
       lastSavedKey = "";
       if (!inFlight) saveBtn.disabled = false;
       if (statusEl) statusEl.textContent = "";

@@ -579,6 +579,31 @@
           <span class="why">Separate with commas. Useful when "Astra" keeps being misheard.</span>
           <span id="otherNames-warning" class="why" role="status" aria-live="polite" hidden></span>
         </label>
+        <h3 id="vocabulary-title">Words she knows</h3>
+        <p id="vocabulary-intro" class="why">
+          Teach her how a word is spelled and said. Only what you add here is used.
+        </p>
+        <ul id="vocabulary-list" class="devices"></ul>
+        <form id="vocabulary-form" class="machine-form" autocomplete="off">
+          <label class="row">
+            <span class="what">Term</span>
+            <input id="vocabulary-term" type="text" maxlength="40" placeholder="NSL" />
+          </label>
+          <label class="row">
+            <span class="what">Heard as</span>
+            <input id="vocabulary-heard" type="text" placeholder="en es el" />
+            <span class="why">(comma-separated, up to 5)</span>
+          </label>
+          <label class="row">
+            <span class="what">Say as</span>
+            <input id="vocabulary-say" type="text" maxlength="60" placeholder="N S L" />
+          </label>
+          <div class="row">
+            <span class="what"></span>
+            <button id="vocabulary-add" type="submit">Add</button>
+            <span id="vocabulary-note" class="why" role="status" aria-live="polite"></span>
+          </div>
+        </form>
       </section>
 
       <section id="sec-senses" class="panel">

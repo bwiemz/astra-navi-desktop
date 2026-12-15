@@ -57,6 +57,7 @@ function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): Setting
     alwaysListening: false,
     needsName: false,
     otherNames: [],
+    vocabulary: [],
     lookWithoutAsking: false,
     handsOff: false,
     keepConversations: true,

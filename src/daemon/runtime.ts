@@ -4718,7 +4718,7 @@ export class AstraDaemon {
       const fast = await answerFastVoiceFirst(
         (utterance, options) => this.handleFastVoiceUtterance(utterance, options),
         {
-          text,
+          text: params.heardRaw ?? text,
           away: params.away === true,
           dryRun,
           ...(params.overReadOut === true ? { overReadOut: true } : {}),
@@ -4923,7 +4923,7 @@ export class AstraDaemon {
             ? { vocalToneConfidence: params.vocalToneConfidence }
             : {}),
           ...(params.overReadOut === true ? { overReadOut: true } : {}),
-          ...(params.showsCards === true ? { showsCards: true } : {}),
+          ...this.chatHold.turnOptions(params),
           away: params.away === true,
           taskId,
           ticket,

@@ -147,6 +147,8 @@ export interface Said {
   from?: string;
   /** For something typed in her window: which of the things typed it was, counted from 1. */
   typed?: number;
+  /** What the recognizer wrote, when the words he taught changed `text`. */
+  raw?: string;
 }
 
 /** Things said to her that she has not started answering yet, oldest first. */
@@ -183,16 +185,25 @@ export function takeSaid(
   waiting: SaidWaiting,
   turn: { initiated: boolean; away?: boolean; correction?: boolean },
   now: number,
-): { said: string | null; origin: Origin } {
+): { said: string | null; origin: Origin; raw?: string } {
   dropStale(waiting.here, now - SAID_HERE_WAITS_MS);
   dropStale(waiting.away, now - SAID_AWAY_WAITS_MS);
   if (turn.correction === true) return { said: null, origin: { kind: "correction" } };
   if (turn.initiated) return { said: null, origin: { kind: "herself" } };
   if (turn.away === true) {
     const next = waiting.away.shift();
-    return { said: next?.text ?? null, origin: { kind: "away", from: next?.from ?? null } };
+    return {
+      said: next?.text ?? null,
+      origin: { kind: "away", from: next?.from ?? null },
+      ...(next?.raw === undefined ? {} : { raw: next.raw }),
+    };
   }
-  return { said: waiting.here.shift()?.text ?? null, origin: { kind: "here" } };
+  const next = waiting.here.shift();
+  return {
+    said: next?.text ?? null,
+    origin: { kind: "here" },
+    ...(next?.raw === undefined ? {} : { raw: next.raw }),
+  };
 }
 
 /**

@@ -622,3 +622,122 @@ describe("overReadOut", () => {
     await r.brain.dispose();
   });
 });
+
+describe("heardRaw: his words as they read without the words he taught", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "astra-chat-hold-raw-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  it("is carried as text, left out when absent, and refused when it is anything else", () => {
+    expect(parseChatSendParams({ text: "x", heardRaw: "y" })).toMatchObject({ heardRaw: "y" });
+    expect(parseChatSendParams({ text: "x" })).not.toHaveProperty("heardRaw");
+    for (const value of [1, null, {}, ["y"], true]) {
+      expect(() => parseChatSendParams({ text: "x", heardRaw: value })).toThrow(
+        "chat.send heardRaw must be text.",
+      );
+    }
+    const long = "y".repeat(50_000);
+    expect(parseChatSendParams({ text: "x", heardRaw: long })).toMatchObject({ heardRaw: long });
+  });
+
+  it("is carried to the queued path when nothing is held", async () => {
+    const r = await rig(dir);
+    await r.send({ text: "open on NSL", spoken: true, heardRaw: "open on en es el" });
+    expect(r.queued[0]).toMatchObject({ text: "open on NSL", heardRaw: "open on en es el" });
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("a non-text heardRaw refuses the call", async () => {
+    const r = await rig(dir);
+    await expect(r.send({ text: "x", spoken: true, heardRaw: 5 })).rejects.toThrow(
+      "chat.send heardRaw must be text.",
+    );
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("while held, the brain gets it, and 'keep going' from 'keep goin' is an edit", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    const result = await r.send({ text: "keep going", spoken: true, heardRaw: "keep goin" });
+
+    expect(result).toMatchObject({ held: "edit" });
+    expect(send.mock.calls[0]?.[1]).toMatchObject({ heardRaw: "keep goin" });
+    expect(r.holdEvents()).toEqual([HELD, settled("edit")]);
+    await r.turn(2).started;
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("control: the same words with no heardRaw release the hold", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    const result = await r.send({ text: "keep going", spoken: true });
+
+    expect(result).toMatchObject({ held: "released" });
+    expect(send.mock.calls[0]?.[1]).not.toHaveProperty("heardRaw");
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("while held, 'stop' taught from 'stoop' is not the stop command", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    const result = await r.send({ text: "stop", spoken: true, heardRaw: "stoop" });
+
+    expect(result).toMatchObject({ held: "edit" });
+    expect(result.reply).toBe("");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(r.holdEvents()).toEqual([HELD, settled("edit")]);
+    await r.turn(2).started;
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("while held, a fast command taught from other words is not run", async () => {
+    const r = await rig(dir);
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    const result = await r.send({ text: "where were we", spoken: true, heardRaw: "wear were we" });
+
+    expect(result.reply).not.toBe(NOTHING_ACTIVE);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(r.holdEvents()).toEqual([HELD, settled("edit")]);
+    await r.turn(2).started;
+    await r.finish();
+    await r.brain.dispose();
+  });
+
+  it("while held, the pointer text goes on heardRaw as it goes on the words", async () => {
+    const pointer = pointedAt(
+      { id: "w1", app: "Files", title: "Projects" },
+      { role: "list item", name: "Invoices" },
+    );
+    const r = await rig(dir, { spatialBinder: new SpatialContextBinder() });
+    await heldAnswer(r);
+    const send = vi.spyOn(r.brain, "send");
+
+    await r.send({ text: "no, that NSL", heardRaw: "no, that en es el", pointerContext: pointer });
+
+    const sentText = send.mock.calls[0]?.[0] ?? "";
+    const appended = sentText.slice("no, that NSL".length);
+    expect(appended).toContain('name="Invoices"');
+    expect(send.mock.calls[0]?.[1]?.heardRaw).toBe(`no, that en es el${appended}`);
+    await r.turn(2).started;
+    expect(r.prompts[1]?.text).not.toContain("en es el");
+    await r.finish();
+    await r.brain.dispose();
+  });
+});

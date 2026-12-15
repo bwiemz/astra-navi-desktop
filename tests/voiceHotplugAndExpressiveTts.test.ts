@@ -1445,6 +1445,7 @@ describe("V-4b: Optional >= 16 GB Local & Pre-Transmit TLS-Pinned LAN Expressive
         speed: 1.0,
         alwaysListening: false,
         otherNames: [],
+        vocabulary: [],
         needsName: false,
         speak: "when-spoken-to",
       }),

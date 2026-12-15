@@ -6,6 +6,7 @@ import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
 import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
+import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type {
   PluginConnectionRef,
@@ -283,6 +284,12 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:hardware-profile", Boolean(force)) as Promise<HardwareRecommendationView>,
   previewVoice: (name: string) =>
     ipcRenderer.invoke("settings:preview-voice", name) as Promise<string | null>,
+  addVocabulary: (candidate: VocabularyCandidate) =>
+    ipcRenderer.invoke("settings:vocabulary-add", candidate) as Promise<SettingsView>,
+  forgetVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:vocabulary-forget", id) as Promise<SettingsView>,
+  sayVocabulary: (id: string) =>
+    ipcRenderer.invoke("settings:say-word", id) as Promise<string | null>,
   downloadBrain: (tier: string) =>
     ipcRenderer.invoke("settings:download-brain", tier) as Promise<SettingsView>,
   allowRecallModel: () =>
