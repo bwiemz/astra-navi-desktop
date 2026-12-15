@@ -3,7 +3,7 @@
  * that must fail the way the crash did, then exact edits; the fences check the edits before
  * anything is written, every check runs in the sandbox, and a pass gives the patch.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -124,6 +124,11 @@ type Try = {
   made: boolean;
   /** Milliseconds the brain has spent inside `ask` so far. */
   brainSpent: number;
+  /**
+   * This try's sampling seed, new for every try so each one asks a little differently (R61). Kept
+   * in memory only: never journaled, logged or shown.
+   */
+  seed: number;
   /** Her test and edits from this try, once the brain gave them; the next try's feedback shows them. */
   test: string | null;
   edits: readonly Edit[] | null;
@@ -228,6 +233,7 @@ export async function runTry(input: TryInput, deps: TryDeps): Promise<TryOutcome
     stage: "isolate",
     made: false,
     brainSpent: 0,
+    seed: randomInt(0, 2 ** 32),
     test: null,
     edits: null,
   };
@@ -393,7 +399,7 @@ async function askBrain<T>(
   let text: string;
   try {
     text = await untilAborted(
-      brain.ask({ ...req, maxTokens: MAX_TOKENS, signal, temperature }),
+      brain.ask({ ...req, maxTokens: MAX_TOKENS, signal, temperature, seed: t.seed }),
       signal,
     );
   } catch (error) {

@@ -12,6 +12,7 @@ import {
 } from "../src/core/selfRepair/codeFix/answers.ts";
 import {
   BRIEF_BUDGET_CHARS,
+  CRASH_MARK_NOTE,
   EDITS_SYSTEM,
   OWN_WORK_MAX_CHARS,
   TEST_SYSTEM,
@@ -197,6 +198,50 @@ describe("buildBrief", () => {
     );
     expect(brief).toContain("function near()");
     expect(buildBrief(fault({ topFrame: "src/core/none.ts:1" }), dir, ts)).toContain("TypeError");
+  });
+
+  it("marks exactly the crashing line in the function with the error name and frame, and nothing else (R61)", () => {
+    const src = [
+      'import { a } from "./a.ts";',
+      "export function area(o: { w: number; h?: number }): number {",
+      "  const w = o.w;",
+      "  const h = o.h!.valueOf();",
+      "  return w * h;",
+      "}",
+      "",
+    ].join("\n");
+    put("src/core/calc.ts", src);
+    const brief = buildBrief(
+      fault({
+        topFrame: "src/core/calc.ts:4",
+        message: "Cannot read properties of undefined (reading 'valueOf')",
+      }),
+      dir,
+      ts,
+    );
+    const isMark = (l: string): boolean => /\/\/ ← \w+ thrown here \(/.test(l);
+    const marked = brief.split("\n").filter(isMark);
+    expect(marked).toEqual([
+      "  const h = o.h!.valueOf();  // ← TypeError thrown here (src/core/calc.ts:4)",
+    ]);
+    expect(brief).toContain(CRASH_MARK_NOTE);
+    // The file itself is untouched, and the other lines stay as they are.
+    expect(brief).toContain("\n  const w = o.w;\n");
+    expect(brief).toContain("\n  return w * h;\n");
+    // A function that starts later in the file: the mark follows the real line.
+    put("src/core/calc.ts", `${"// pad\n".repeat(40)}${src}`);
+    const later = buildBrief(fault({ topFrame: "src/core/calc.ts:45" }), dir, ts);
+    expect(later.split("\n").filter(isMark)).toEqual([
+      "  return w * h;  // ← TypeError thrown here (src/core/calc.ts:45)",
+    ]);
+    // An error name that is not plain is never written into the mark.
+    const odd = buildBrief(
+      fault({ errorName: "Bad\nINJECT" as never, topFrame: "src/core/calc.ts:45" }),
+      dir,
+      ts,
+    );
+    expect(odd).toContain("  return w * h;  // ← Error thrown here (src/core/calc.ts:45)");
+    expect(odd).not.toContain("INJECT");
   });
 
   it("includes the existing module test when there is one", () => {

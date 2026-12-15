@@ -52,12 +52,14 @@ function functionAt(
   ts: TsApi,
   worktree: string,
   frame: Frame,
-): { source: string; text: string } | null {
+): { source: string; text: string; startLine: number } | null {
   const source = readSource(worktree, frame.file);
   if (source === null) return null;
   try {
     const fn = enclosingFunctionText(ts, source, frame.line);
-    return fn === null ? null : { source, text: fn.text };
+    if (fn === null) return null;
+    const startLine = source.slice(0, fn.start).split("\n").length;
+    return { source, text: fn.text, startLine };
   } catch {
     return null;
   }
@@ -81,6 +83,27 @@ function nameKeysOnlyFrom(message: string | undefined, source: string): string |
       /^([^\s]+) (is not (?:a function|defined|iterable))$/,
       (whole, name: string, rest: string) => (known(name) ? whole : `<name> ${rest}`),
     );
+}
+
+/** Said under the crashing function, so she does not copy the mark into a search (R61). */
+export const CRASH_MARK_NOTE =
+  "The line ending in `// ← … thrown here` is where it crashed. That comment is not in the file: never put it in a search.";
+
+/**
+ * The crashing function's text with its crashing line marked by the error name and frame (R61),
+ * so a small brain sees where to look. Fixed text only: no call arguments, no message.
+ */
+function markCrashLine(
+  fn: { text: string; startLine: number },
+  top: Frame,
+  errorName: string,
+): { text: string; marked: boolean } {
+  const lines = fn.text.split("\n");
+  const at = top.line - fn.startLine;
+  const line = lines[at];
+  if (line === undefined) return { text: fn.text, marked: false };
+  lines[at] = `${line.replace(/\r$/, "")}  // ← ${errorName} thrown here (${top.file}:${top.line})`;
+  return { text: lines.join("\n"), marked: true };
 }
 
 function safeImports(ts: TsApi, source: string): string {
@@ -115,13 +138,14 @@ export function buildBrief(fault: CodeFault, worktree: string, ts: TsApi): strin
 
   if (top !== null && topFn !== null) {
     const imports = safeImports(ts, topFn.source);
-    const head = `## Function that crashed (${top.file})\n`;
+    const mark = markCrashLine(topFn, top, errorName);
+    const head = `## Function that crashed (${top.file})\n${mark.marked ? `${CRASH_MARK_NOTE}\n` : ""}`;
     const importBlock = imports === "" ? "" : `### Imports\n${imports}\n\n### Function\n`;
     const room = BRIEF_BUDGET_CHARS - used() - head.length - importBlock.length - 2;
     const body =
-      topFn.text.length > room
-        ? `${topFn.text.slice(0, Math.max(0, room - CUT_MARK.length - 1))}\n${CUT_MARK}`
-        : topFn.text;
+      mark.text.length > room
+        ? `${mark.text.slice(0, Math.max(0, room - CUT_MARK.length - 1))}\n${CUT_MARK}`
+        : mark.text;
     parts.push(`${head}${importBlock}${body}\n\n`);
   }
 

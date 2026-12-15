@@ -908,6 +908,23 @@ describe("runTry", () => {
     expect([ask1.temperature, ask2.temperature]).toEqual([0, 0.2]);
   });
 
+  it("each try asks with its own 32-bit seed, the same for both asks of one try (R61)", async () => {
+    const first = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    passed(await runTry(input(), deps({ brain: first })));
+    const second = fakeBrain([testAnswer(), editsAnswer([FIX])]);
+    passed(await runTry(input({ n: 2, counted: 1 }), deps({ brain: second })));
+    const seeds = [...first.asks, ...second.asks].map((a) => a.seed);
+    for (const seed of seeds) {
+      expect(Number.isInteger(seed)).toBe(true);
+      expect(seed).toBeGreaterThanOrEqual(0);
+      expect(seed).toBeLessThanOrEqual(2 ** 32 - 1);
+    }
+    expect(first.asks[0]?.seed).toBe(first.asks[1]?.seed);
+    expect(second.asks[0]?.seed).toBe(second.asks[1]?.seed);
+    // Two tries ask differently (a clash is a 1 in 2^32 chance).
+    expect(second.asks[0]?.seed).not.toBe(first.asks[0]?.seed);
+  });
+
   it("a try that fails before the brain answers shows no test or edits in its feedback", async () => {
     const out = failed(await runTry(input(), deps({ brain: fakeBrain(["not json {"]) })));
     expect(out.feedback).not.toContain("### The test you wrote last time");

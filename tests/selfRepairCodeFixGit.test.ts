@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   addDetachedWorktree,
   CODE_FIX_GIT_FLAGS,
@@ -36,6 +36,7 @@ import {
   REFUSE_NOT_LINUX,
   REFUSE_NO_TYPESCRIPT,
   REFUSE_PACKAGED,
+  REFUSE_TURNED_OFF,
 } from "../src/core/selfRepair/codeFix/eligibility.ts";
 
 const TEST_ID = [
@@ -424,5 +425,36 @@ describe("codeFix eligibility", () => {
       REFUSE_PACKAGED,
     ]);
     expect(reasons.size).toBe(8);
+  });
+
+  it("ASTRA_NAVI_NO_CODE_FIXES=1 turns code fixes off, checked before anything else (R59)", async () => {
+    const { own } = makeCheckout();
+    const pathEnv = fakeNode("v24.19.0");
+    const base = { ownCodeRoot: own, platform: "linux" as const, probeBwrap: yes, pathEnv };
+    const off = { ok: false, reason: "Code fixes are turned off for this run." };
+    expect(REFUSE_TURNED_OFF).toBe("Code fixes are turned off for this run.");
+    expect(await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "1" } })).toEqual(
+      off,
+    );
+    // Checked first: even where another refusal would also apply.
+    expect(
+      await checkEligibility({
+        ...base,
+        platform: "win32",
+        env: { ASTRA_NAVI_NO_CODE_FIXES: "1" },
+      }),
+    ).toEqual(off);
+    // Only "1" turns it off.
+    expect((await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "0" } })).ok).toBe(
+      true,
+    );
+    expect((await checkEligibility({ ...base, env: {} })).ok).toBe(true);
+    // Left out, the daemon's own environment is read.
+    vi.stubEnv("ASTRA_NAVI_NO_CODE_FIXES", "1");
+    try {
+      expect(await checkEligibility(base)).toEqual(off);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

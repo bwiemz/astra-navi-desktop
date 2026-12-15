@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ShipEvent } from "../src/core/initiative.ts";
 import type { DreamingWindowState } from "../src/core/memoryDreamer.ts";
 import { PC_REFUSALS } from "../src/core/selfRepair/codeFix/apply.ts";
@@ -18,6 +18,7 @@ import type { FixBrainCandidate } from "../src/core/selfRepair/codeFix/brainPick
 import {
   checkEligibility,
   REFUSE_NO_GIT,
+  REFUSE_TURNED_OFF,
   type Eligibility,
 } from "../src/core/selfRepair/codeFix/eligibility.ts";
 import { CodeFixJournal, type CodeFixRecord } from "../src/core/selfRepair/codeFix/journal.ts";
@@ -372,6 +373,31 @@ describe("her code fixes follow part 2's switch", () => {
       eligible: false,
       reason: "Code fixes need her scratch folder.",
     });
+  });
+
+  it("ASTRA_NAVI_NO_CODE_FIXES=1 lists code fixes as off for the run, and part 2 keeps working (R59)", async () => {
+    const f = await fixture();
+    // Her real eligibility check on the fixture checkout, reading the daemon's own environment.
+    f.eligibility = () =>
+      checkEligibility({ ownCodeRoot: join(f.checkout, "src"), platform: "linux" });
+    vi.stubEnv("ASTRA_NAVI_NO_CODE_FIXES", "1");
+    try {
+      const rig = await makeRig({ codeFix: f.seams });
+      await rig.start();
+      await rig.handle.whenReported();
+      expect(f.services).toEqual([]);
+      expect(await list(rig)).toEqual({
+        enabled: true,
+        eligible: false,
+        reason: "Code fixes are turned off for this run.",
+        jobs: [],
+      });
+      expect(REFUSE_TURNED_OFF).toBe("Code fixes are turned off for this run.");
+      // Part 2's repairs answer as before.
+      await expect(rig.rpc("repair.list")).resolves.toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

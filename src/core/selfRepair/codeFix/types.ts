@@ -36,6 +36,11 @@ export interface FixBrain {
     signal: AbortSignal;
     /** Sampling temperature; 0 when left out. Later tries of a job ask warmer (R58). */
     temperature?: number;
+    /**
+     * Sampling seed, a whole number from 0 to 2^32 - 1, new for every try (R61). Left out, the
+     * brain's own. Never journaled.
+     */
+    seed?: number;
   }): Promise<string>;
   stop(): Promise<void>;
 }

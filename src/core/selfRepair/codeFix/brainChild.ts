@@ -1,7 +1,7 @@
 /**
  * The fix brain's own process. Run from source under Node's type stripping: `node brainChild.ts
  * <model.gguf>`. It loads one model and answers JSON lines on stdin and stdout:
- *   request `{ id, system, user, schema, maxTokens, temperature? }`, reply `{ id, text }` or
+ *   request `{ id, system, user, schema, maxTokens, temperature?, seed? }`, reply `{ id, text }` or
  *   `{ id, error }`, and `{ id, cancel: true }` stops that request, which then gets no reply.
  * Erasable TypeScript only, and no imports that reach Electron or the daemon. node-llama-cpp is
  * loaded lazily, and only when this file is the program being run, never when a test imports it.
@@ -17,9 +17,14 @@ export interface ChildModel {
     maxTokens: number;
     /** 0 when the request named none. */
     temperature: number;
+    /** The try's sampling seed (R61); left out when the request named none. */
+    seed?: number;
     signal: AbortSignal;
   }): Promise<string>;
 }
+
+/** A seed is a whole number that fits 32 unsigned bits, as llama.cpp takes it. */
+const MAX_SEED = 2 ** 32 - 1;
 
 /** The highest temperature a request may ask for; node-llama-cpp's own range has no hard cap. */
 const MAX_TEMPERATURE = 2;
@@ -44,12 +49,13 @@ export function answerFirstWrapper<W extends object>(resolved: W, qwen: QwenWrap
 
 /** The options for one `session.prompt`: no thought budget, so the answer is the reply (R57). */
 export function promptOptions<G>(
-  req: { maxTokens: number; temperature: number; signal: AbortSignal },
+  req: { maxTokens: number; temperature: number; seed?: number; signal: AbortSignal },
   grammar: G,
 ): {
   grammar: G;
   maxTokens: number;
   temperature: number;
+  seed?: number;
   signal: AbortSignal;
   budgets: { thoughtTokens: number };
 } {
@@ -57,6 +63,8 @@ export function promptOptions<G>(
     grammar,
     maxTokens: req.maxTokens,
     temperature: req.temperature,
+    // session.prompt's own seed option: each try samples differently (R61).
+    ...(req.seed === undefined ? {} : { seed: req.seed }),
     signal: req.signal,
     budgets: { thoughtTokens: 0 },
   };
@@ -90,7 +98,7 @@ export async function handleRequest(
     controllers.get(id)?.abort();
     return "";
   }
-  const { system, user, schema, maxTokens, temperature } = parsed;
+  const { system, user, schema, maxTokens, temperature, seed } = parsed;
   if (
     typeof system !== "string" ||
     typeof user !== "string" ||
@@ -101,7 +109,9 @@ export async function handleRequest(
       (typeof temperature !== "number" ||
         !Number.isFinite(temperature) ||
         temperature < 0 ||
-        temperature > MAX_TEMPERATURE))
+        temperature > MAX_TEMPERATURE)) ||
+    (seed !== undefined &&
+      (typeof seed !== "number" || !Number.isInteger(seed) || seed < 0 || seed > MAX_SEED))
   ) {
     return JSON.stringify({ id, error: "bad request: wrong fields" });
   }
@@ -114,6 +124,7 @@ export async function handleRequest(
       schema: schema as Record<string, unknown>,
       maxTokens,
       temperature: temperature ?? 0,
+      ...(seed === undefined ? {} : { seed }),
       signal: controller.signal,
     });
     return controller.signal.aborted ? "" : JSON.stringify({ id, text });

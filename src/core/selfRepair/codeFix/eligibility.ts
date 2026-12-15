@@ -8,6 +8,9 @@ import { isPackagedRoot } from "../signature.ts";
 import { dirtyTracked, headBranch, headCommit } from "./git.ts";
 import type { CodeFixEnv } from "./types.ts";
 
+/** Set to "1", code fixes are off for the whole run (R59); another session's long-run driver uses it. */
+export const NO_CODE_FIXES_ENV = "ASTRA_NAVI_NO_CODE_FIXES";
+export const REFUSE_TURNED_OFF = "Code fixes are turned off for this run.";
 export const REFUSE_NOT_LINUX = "Code fixes only run on Linux for now.";
 export const REFUSE_PACKAGED = "This is an installed build, so there is no source checkout to fix.";
 export const REFUSE_NO_GIT = "My code is not in a git checkout here.";
@@ -74,8 +77,11 @@ export async function checkEligibility(opts: {
   platform?: NodeJS.Platform;
   pathEnv?: string;
   probeBwrap?: () => Promise<boolean>;
+  /** Left out, the daemon's own environment. */
+  env?: NodeJS.ProcessEnv;
 }): Promise<Eligibility> {
   const no = (reason: string): Eligibility => ({ ok: false, reason });
+  if ((opts.env ?? process.env)[NO_CODE_FIXES_ENV] === "1") return no(REFUSE_TURNED_OFF);
   if ((opts.platform ?? process.platform) !== "linux") return no(REFUSE_NOT_LINUX);
   if (isPackagedRoot(opts.ownCodeRoot)) return no(REFUSE_PACKAGED);
   const checkoutRoot = dirname(opts.ownCodeRoot);

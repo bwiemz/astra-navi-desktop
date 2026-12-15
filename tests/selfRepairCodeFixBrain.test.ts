@@ -190,6 +190,26 @@ describe("handleRequest", () => {
     expect(seen).toHaveLength(2);
   });
 
+  it("passes a request's seed to the model, none when it names none, and refuses a bad one (R61)", async () => {
+    const seen: (number | undefined)[] = [];
+    const model = fakeModel(async (req) => {
+      seen.push(req.seed);
+      return "{}";
+    });
+    const line = (extra: Record<string, unknown>): string =>
+      JSON.stringify({ id: "t", system: "s", user: "u", schema: {}, maxTokens: 5, ...extra });
+    expect(await handleRequest(model, line({ seed: 123_456 }))).toBe('{"id":"t","text":"{}"}');
+    expect(await handleRequest(model, line({ seed: 0 }))).toBe('{"id":"t","text":"{}"}');
+    expect(await handleRequest(model, line({ seed: 2 ** 32 - 1 }))).toBe('{"id":"t","text":"{}"}');
+    expect(await handleRequest(model, line({}))).toBe('{"id":"t","text":"{}"}');
+    expect(seen).toEqual([123_456, 0, 2 ** 32 - 1, undefined]);
+    for (const seed of ["1", -1, 1.5, 2 ** 32, null]) {
+      const reply = JSON.parse(await handleRequest(model, line({ seed }))) as { error?: string };
+      expect(reply.error).toBe("bad request: wrong fields");
+    }
+    expect(seen).toHaveLength(4);
+  });
+
   it("stops generating on cancel and answers nothing for that id", async () => {
     const controllers = new Map<string, AbortController>();
     let sawAbort = false;
@@ -302,6 +322,15 @@ describe("the child's chat wrapper and prompt options (R57)", () => {
       signal,
       budgets: { thoughtTokens: 0 },
     });
+    // A seed rides in session.prompt's own seed option (R61).
+    expect(promptOptions({ maxTokens: 9, temperature: 0, seed: 77, signal }, grammar)).toEqual({
+      grammar,
+      maxTokens: 9,
+      temperature: 0,
+      seed: 77,
+      signal,
+      budgets: { thoughtTokens: 0 },
+    });
   });
 });
 
@@ -340,6 +369,18 @@ describe("startChildBrain", () => {
     void brain.ask({ ...req(), temperature: 0.4 }).catch(() => undefined);
     await tick();
     expect(lines[0]).toMatchObject({ temperature: 0.4 });
+    await brain.stop();
+  });
+
+  it("sends the asked seed to the child, and none when none is asked (R61)", async () => {
+    const child = new FakeChild();
+    const { brain: p, lines } = startWith(child);
+    const brain = await p;
+    void brain.ask({ ...req(), seed: 4_000_000_000 }).catch(() => undefined);
+    void brain.ask(req()).catch(() => undefined);
+    await tick();
+    expect(lines[0]).toMatchObject({ seed: 4_000_000_000 });
+    expect(lines[1]).not.toHaveProperty("seed");
     await brain.stop();
   });
 
@@ -441,6 +482,10 @@ describe("managedServerBrain", () => {
     expect(seen[0]?.temperature).toBe(0);
     expect(await brain.ask({ ...req(), temperature: 0.4 })).toBe('{"k":1}');
     expect(seen[1]?.temperature).toBe(0.4);
+    // The try's seed goes in the request (R61); none asked, none sent.
+    expect(seen[1]).not.toHaveProperty("seed");
+    expect(await brain.ask({ ...req(), seed: 99 })).toBe('{"k":1}');
+    expect(seen[2]?.seed).toBe(99);
     expect(brain.label).toBe("managed");
     await expect(brain.stop()).resolves.toBeUndefined();
   });
