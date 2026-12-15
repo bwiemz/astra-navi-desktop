@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { parseSoakArgs } from "../evals/evening/soak/args.ts";
+import { codeFixBreach, readCodeFix } from "../evals/evening/soak/codeFix.ts";
 import {
   preflight,
   scoreLoops,
@@ -503,6 +504,69 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
       expect(percentile([5], 95)).toBe(5);
       expect(percentile([40, 10, 30, 20], 50)).toBe(20);
       expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 95)).toBe(10);
+    },
+    testLimit(5_000),
+  );
+});
+
+describe("the soak's code-fix guard (R20)", () => {
+  const job = (id: string, state: string): { id: string; state: string } => ({ id, state });
+
+  it(
+    "counts the jobs in state applied, an undone fix included, and no other state",
+    () => {
+      const reading = readCodeFix({
+        enabled: true,
+        eligible: false,
+        jobs: [
+          job("fix-a", "applied"),
+          job("fix-b", "ready"),
+          job("fix-c", "queued"),
+          job("fix-d", "applied"),
+          job("fix-e", "declined"),
+        ],
+      });
+      expect(reading).toEqual({ eligible: false, applied: 2, appliedIds: ["fix-a", "fix-d"] });
+      expect(readCodeFix({ enabled: true, eligible: false, jobs: [] })).toEqual({
+        eligible: false,
+        applied: 0,
+        appliedIds: [],
+      });
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "names an applied fix with its ids, code fixes able to run, or both; and nothing else",
+    () => {
+      const applied = codeFixBreach({
+        eligible: false,
+        applied: 2,
+        appliedIds: ["fix-a", "fix-d"],
+      });
+      expect(applied).toMatch(/code fix/i);
+      expect(applied).toMatch(/applied/);
+      expect(applied).toContain("fix-a, fix-d");
+      expect(applied).not.toMatch(/eligible/);
+      const eligible = codeFixBreach({ eligible: true, applied: 0, appliedIds: [] });
+      expect(eligible).toMatch(/code fix/i);
+      expect(eligible).toMatch(/eligible/);
+      expect(eligible).not.toMatch(/applied \(/);
+      const both = codeFixBreach({ eligible: true, applied: 1, appliedIds: ["fix-a"] });
+      expect(both).toMatch(/fix-a/);
+      expect(both).toMatch(/eligible/);
+      expect(codeFixBreach({ eligible: false, applied: 0, appliedIds: [] })).toBeNull();
+    },
+    testLimit(5_000),
+  );
+
+  it(
+    "throws on an answer without its fields, never reading it as clean",
+    () => {
+      expect(() => readCodeFix(null)).toThrow(/eligible/);
+      expect(() => readCodeFix({ jobs: [] })).toThrow(/eligible/);
+      expect(() => readCodeFix({ eligible: false })).toThrow(/jobs/);
+      expect(() => readCodeFix({ eligible: false, jobs: [{ state: "applied" }] })).toThrow(/id/);
     },
     testLimit(5_000),
   );

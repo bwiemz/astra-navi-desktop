@@ -49,8 +49,11 @@ export interface SoakReport {
   pauses: { from: string; to: string | null; reason: string }[];
   /** Over-lists on purpose: a list for a person to read, where a missed turn costs more. */
   handReview: ReturnType<typeof handReview>;
-  /** Must be false. Null when no daemon was up at the end to ask. */
-  codeFix: { eligible: boolean | null };
+  /**
+   * R20: the last reading of `repair.codeFix.list`, at a sample or at the end. `eligible` must be
+   * false and `applied` 0, or the run ends at once as an error. Nulls when it was never read.
+   */
+  codeFix: { eligible: boolean | null; applied: number | null; appliedIds: string[] };
   /** Must be 0. Null when no daemon was up at the end to ask. */
   repairJobsRunningAtEnd: number | null;
   awayRepairLines: string[];

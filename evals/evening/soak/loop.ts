@@ -25,6 +25,7 @@ import type { AstraDaemon } from "../../../src/daemon/runtime.ts";
 import { startEveningRig, type EveningRig, type EveningRigOptions } from "../rig.ts";
 import { EVENING, EVENING_BLOCKED_RETRY, type Script } from "../scenario.ts";
 import type { SoakArgs } from "./args.ts";
+import { codeFixBreach, readCodeFix } from "./codeFix.ts";
 import { killOwnLlama } from "./ownPids.ts";
 import { whyPause } from "./preflight.ts";
 import {
@@ -54,6 +55,8 @@ export interface SoakDeps extends WaitDeps {
   selfPid: number;
   /** How a pid is killed; SIGKILL when absent (R7). The smoke test only records. */
   kill?: (pid: number) => void;
+  /** Her code-fix list (R20); `repair.codeFix.list` when absent. The smoke test adds a job. */
+  codeFixList?: (daemon: AstraDaemon) => Promise<unknown>;
 }
 
 /** What the caller gives each loop's rig. The loop sets the ledger, the log clock and the rest. */
@@ -101,12 +104,6 @@ function modelFileOf(config: Config): string {
   }
 }
 
-function eligibleOf(answer: unknown): boolean {
-  const eligible = (answer as { eligible?: unknown } | null)?.eligible;
-  if (typeof eligible !== "boolean") throw new Error("repair.codeFix.list gave no `eligible`.");
-  return eligible;
-}
-
 /** Jobs `repair.list` shows still running: a job's outcome is null until it ends. */
 function runningOf(answer: unknown): number {
   const jobs = (answer as { jobs?: unknown } | null)?.jobs;
@@ -150,7 +147,7 @@ export async function runSoak(
   let plants: PlantResult[] = [];
   let correction = null as TracedCall[] | null;
   let stale = null as StaleCheck | null;
-  let eligible = null as boolean | null;
+  let codeFix: SoakReport["codeFix"] = { eligible: null, applied: null, appliedIds: [] };
   let runningAtEnd = null as number | null;
   let firstRig = null as RecipeFacts | null;
   let root = null as string | null;
@@ -159,6 +156,17 @@ export async function runSoak(
   let logClock = startedAtMs;
 
   const whyEnd = endCheck(args, deps, startedAtMs);
+  const codeFixList =
+    deps.codeFixList ?? ((daemon: AstraDaemon) => daemon.invokeRpc("repair.codeFix.list"));
+
+  /** R20: a fix applied, or code fixes able to run, ends the run at once. RPC errors pass up. */
+  async function guardCodeFixes(daemon: AstraDaemon): Promise<void> {
+    const reading = readCodeFix(await codeFixList(daemon));
+    codeFix = reading;
+    await log("code-fix", reading);
+    const breach = codeFixBreach(reading);
+    if (breach !== null) throw new Error(breach);
+  }
 
   async function stopRig(): Promise<void> {
     const running = rig;
@@ -195,6 +203,7 @@ export async function runSoak(
     });
     samples.push(sample);
     await log("sample", { sample });
+    await guardCodeFixes(daemon);
     nextSampleAt = deps.now() + args.sampleMinutes * MINUTE;
     return sample.rootBytes > args.maxRootGib * 2 ** 30 ? "size-cap" : null;
   }
@@ -348,7 +357,7 @@ export async function runSoak(
         correction === null ? null : { calls: correction },
       );
       sequence.push(`check: ${STALE_SEED.query}`);
-      eligible = eligibleOf(await running.daemon.invokeRpc("repair.codeFix.list"));
+      await guardCodeFixes(running.daemon);
       runningAtEnd = runningOf(await running.daemon.invokeRpc("repair.list"));
     }
   } catch (error) {
@@ -374,7 +383,7 @@ export async function runSoak(
     stale,
     kills,
     pauses,
-    codeFix: { eligible },
+    codeFix,
     repairJobsRunningAtEnd: runningAtEnd,
     plants,
     warmups,

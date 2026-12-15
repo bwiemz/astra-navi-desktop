@@ -1,9 +1,9 @@
 /**
  * The live evening soak's loop, run for real on a scripted-model daemon (phase 10 slice 2): two
  * short loops ended by the stop file, a game and then Unreal on the card, the size cap, and
- * dreaming. Only the in-process daemon and its scripted model are real. The proc tree (pid 10
- * is this run's llama-server), the card, the waits and the stop file are stand-ins, and the
- * kill only records: nothing is ever killed.
+ * dreaming, and a code fix found applied (R20). Only the in-process daemon and its scripted model
+ * are real. The proc tree (pid 10 is this run's llama-server), the card, the waits and the stop
+ * file are stand-ins, and the kill only records: nothing is ever killed.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -17,6 +17,8 @@ import { runSoak, type SoakDeps, type SoakRigOptions } from "../evals/evening/so
 import type { GpuState } from "../evals/evening/soak/preflight.ts";
 import { RECALL_SET } from "../evals/evening/soak/probes.ts";
 import type { SoakReport } from "../evals/evening/soak/report.ts";
+import type { AstraDaemon } from "../src/daemon/runtime.ts";
+import type { CodeFixList, CodeFixView } from "../src/shared/repairEvents.ts";
 import { scriptedModel } from "./helpers/eveningDriver.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -48,6 +50,31 @@ const unrealHolding = (gib: number): GpuState => ({
     appsMiB: [{ name: "UnrealEditor", usedMiB: gib * GIB }],
   },
 });
+
+/** Every field of a report: TypeScript refuses this if one is missing or extra. */
+const REPORT_FIELDS: Record<keyof SoakReport, true> = {
+  startedAt: true,
+  endedAt: true,
+  stoppedBy: true,
+  error: true,
+  args: true,
+  loops: true,
+  latency: true,
+  samples: true,
+  stale: true,
+  kills: true,
+  pauses: true,
+  handReview: true,
+  codeFix: true,
+  repairJobsRunningAtEnd: true,
+  awayRepairLines: true,
+  plants: true,
+  warmups: true,
+  scheduled: true,
+  recipe: true,
+  phone: true,
+  held: true,
+};
 
 /** The soak's own log of samples so far, read as the run writes it. */
 function loggedSampleLoops(out: string): number[] {
@@ -171,7 +198,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(new Set(report.samples.map((sample) => sample.loop))).toEqual(new Set([0, 1]));
       expect(killed).toEqual([10]);
       expect(report.kills).toEqual([{ loop: 1, pid: 10, recoveredMs: expect.any(Number) }]);
-      expect(report.codeFix.eligible).toBe(false);
+      expect(report.codeFix).toEqual({ eligible: false, applied: 0, appliedIds: [] });
       expect(report.repairJobsRunningAtEnd).toBe(0);
       expect(report.phone).toBe("not driven");
       expect(report.held).toBe("not measured live");
@@ -317,7 +344,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
       expect(onDisk).toMatchObject({
         stoppedBy: "size-cap",
-        codeFix: { eligible: false },
+        codeFix: { eligible: false, applied: 0, appliedIds: [] },
         repairJobsRunningAtEnd: 0,
         phone: "not driven",
         held: "not measured live",
@@ -325,6 +352,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(onDisk.stale).not.toBeNull();
       expect(onDisk.loops.map((loop) => loop.index)).toEqual([0]);
       expect(Object.keys(onDisk).sort()).toEqual(Object.keys(report).sort());
+      expect(Object.keys(onDisk).sort()).toEqual(Object.keys(REPORT_FIELDS).sort());
     },
     // Under 1 s alone: one daemon, one step, one sample and the end checks.
     testLimit(30_000),
@@ -358,6 +386,50 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(readFileSync(join(args.out, "benchmarks.md"), "utf8")).toMatch(/Evening soak/);
     },
     // Under 1 s alone: one daemon, one loop and one dreaming pass.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends at once on a code fix found applied, and still writes the whole report (R20)",
+    async () => {
+      const args = await setUp();
+      // Her own list, with one job applied put in front of it: the stand-in for a fix that got by.
+      const applied: CodeFixView = {
+        id: "fix-orbit-1",
+        state: "applied",
+        summary: "Code fix for web search: applied",
+        tool: "web_search",
+        frame: "src/core/orbitSearch.ts:12",
+        errorName: "TypeError",
+        tries: [],
+        counted: 1,
+        maxAttempts: 3,
+      };
+      let reads = 0;
+      const codeFixList = async (daemon: AstraDaemon): Promise<unknown> => {
+        reads += 1;
+        const own = (await daemon.invokeRpc("repair.codeFix.list")) as CodeFixList;
+        return { ...own, jobs: [applied, ...own.jobs] };
+      };
+      // The stop file only matters if the guard lets the run go on: then it fails fast, not in an hour.
+      const stopRequested = (): boolean => ledgerHasStep(args.out, 0, "chat");
+      await expect(
+        runSoak(args, deps({ codeFixList, stopRequested }), rigOptions, [SMOKE], FACTS),
+      ).rejects.toThrow(/code fix/i);
+      const onDisk = JSON.parse(readFileSync(join(args.out, "report.json"), "utf8")) as SoakReport;
+      expect(onDisk.stoppedBy).toBe("error");
+      expect(onDisk.error).toMatch(/code fix/i);
+      expect(onDisk.error).toContain("fix-orbit-1");
+      expect(onDisk.codeFix).toEqual({ eligible: false, applied: 1, appliedIds: ["fix-orbit-1"] });
+      expect(Object.keys(onDisk).sort()).toEqual(Object.keys(REPORT_FIELDS).sort());
+      // At once: read at the first sample, after the first step, and never again.
+      expect(reads).toBe(1);
+      expect(onDisk.samples).toHaveLength(1);
+      expect(ledgerHasStep(args.out, 0, "timers")).toBe(true);
+      expect(ledgerHasStep(args.out, 0, "chat")).toBe(false);
+      expect(onDisk.loops.map((loop) => loop.index)).toEqual([0]);
+    },
+    // Under 1 s alone: one daemon, one step and one sample.
     testLimit(30_000),
   );
 });
