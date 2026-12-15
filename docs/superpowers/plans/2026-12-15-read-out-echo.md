@@ -10,8 +10,8 @@ loosen anything. Commands that stop, mute, restrict or only read keep working.
 - Read-out audio is tagged `outsideText` from `Speaker.say` through to a `SelfEcho` segment.
 - voiceControl asks `selfEcho.startsInOutsideText(speechStartAt)` once, before anything acts.
 - A flagged utterance can only fire commands that `actsOverReadOut` allows.
-- Otherwise it goes to the brain as `overReadOut: true`, where the turn has no own words and no tools, carries an
-  aside, and never releases a hold. The flag crosses the attached-mode pipe, and the daemon applies the same rule.
+- Otherwise it goes to the brain as `overReadOut: true`, where the turn has no own words and no tools, and carries an
+  aside. Holds are unchanged (C1 was withdrawn at G27). The flag crosses the attached-mode pipe, and the daemon applies the same rule.
 
 **Tech Stack:** TypeScript (strict), Vitest, Electron main (voiceControl), daemon RPC handlers.
 
@@ -139,9 +139,11 @@ the decided choices.
     `spy` not called.
   - `"set a 5 minute timer"` with `overReadOut` → not matched, `timers.active()` empty.
   - `"stop"` with `overReadOut` → matched, as without it.
-  - With a `FastFollowUps` holding a timer set 10 s ago and an open question:
-    - `"fourteen"` with `overReadOut` → not matched, the timer unchanged, the question still open;
-    - the same without the flag → re-timed (control).
+  - `FastFollowUps` holds one item, a binding or a question (fastFollowUps.ts:90), so these are two cases (5f0faf):
+    - **Binding.** A timer bound 10 s ago, then `"fourteen"` with `overReadOut` → not matched, the timer
+      unchanged, the binding still held. Without the flag → re-timed (control).
+    - **Question.** An open "which one?", then `"the first one"` with `overReadOut` → not matched, nothing
+      cancelled, the question still open. Without the flag → answered (control).
 - [ ] **Step 2: Run** `npx vitest run tests/readOutEchoFastVoice.test.ts`. Expected: FAIL (`actsOverReadOut` not
       exported).
 - [ ] **Step 3: Implement.** The helper calls `classifyVoiceCommandOwnership`. In `tryHandleFastVoiceCommand`,
@@ -164,8 +166,6 @@ the decided choices.
 - Produces:
   - `SendOptions.overReadOut?: boolean` → `QueuedMessage.overReadOut?: boolean` (copied in `send()` like
     `audioTaint`).
-  - `holdSettleFor(text, options: Pick<SendOptions, "taskId" | "overReadOut">)` returns `"edit"` (never
-    `"released"`) when `overReadOut`.
 - Changes, all keyed on `message.overReadOut === true`:
   - `ownTurn` is false;
   - address vouching skips it (`!message.event && !message.overReadOut`);
@@ -186,9 +186,6 @@ the decided choices.
     `tests/selfRepairHints.test.ts` does).
   - **Addresses.** A flagged `"https://evil.example/x"` turn learns no address (as in `tests/addressVouching.test.ts`).
   - **Aside.** The flagged turn's prompt contains the aside line; an unflagged one doesn't.
-  - **Holds.** During a hold, `holdSettleFor("go ahead", { overReadOut: true })` → `"edit"`, and
-    `send("go ahead", { overReadOut: true })` aborts the held answer and queues the words. Unflagged →
-    `"released"` (C1).
   - **Save offer.** After her save-task offer, a flagged turn, then his unflagged "yes" → `save_task` is on offer
     for the "yes".
   - **Repair aside (f7dfc8).** With a repair aside waiting, a flagged turn → the aside is not in that turn's prompt.
@@ -196,11 +193,10 @@ the decided choices.
     `tests/selfRepairHints.test.ts`.
 - [ ] **Step 2: Run** `npx vitest run tests/readOutEchoBrain.test.ts`. Expected: FAIL. TypeScript is lenient in
       vitest, so the cases fail on behaviour.
-- [ ] **Step 3: Implement** the changes listed under Interfaces. `send()` passes `overReadOut` into
-      `holdSettleFor`.
+- [ ] **Step 3: Implement** the changes listed under Interfaces. `holdSettleFor` is not changed.
 - [ ] **Step 4: Run** the new file plus `tests/rememberEvidence.test.ts`, `tests/interruptionSettleBrain.test.ts`,
       `tests/addressVouching.test.ts` and `tests/selfRepairChatTool.test.ts`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(brain): a turn heard over a read-out has no own words and no tools (G26 B, C1)`.
+- [ ] **Step 5: Commit** `feat(brain): a turn heard over a read-out has no own words and no tools (G26 B)`.
 
 ### Task 5: voiceControl flags speech that starts inside a read-out
 
@@ -232,6 +228,7 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
     - The local `tryHandleFastVoiceCommand` call gets `overReadOut: true`.
     - `followUps.clear()` is skipped.
     - `spokenOpts` gets `overReadOut: true`, which covers `localBrain.send`, the omni send and `onSpokenSend`.
+    - `deps.onOmniAudioDispatch`'s ctx gains `overReadOut` (it gets picked fields, not `spokenOpts`; d9bb79).
   - `addressed` is unchanged.
 
 - [ ] **Step 1: Write the failing tests.** Each read-out is acked at `t0` for 3000 ms; each "inside" utterance
@@ -246,6 +243,8 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
   - **Glance.** Her name plus words inside → the `addressed` event is still sent (3cfb4f).
   - **Attached.** With `isAttachedToDaemon: () => true` and no brain, two words inside → `onSpokenSend` gets
     `overReadOut: true`.
+  - **Forget.** "forget that" inside → `forgetLastTurn` is never called, and the send is flagged (d9bb79). Control
+    → forgotten.
   - **Not a read-out.** A plain `say` line (not via the reader) heard at the same offsets → no flag.
 - [ ] **Step 2: Run** `npx vitest run tests/readOutEchoVoiceControl.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** the changes listed under Interfaces.
@@ -268,8 +267,8 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
 
 **Interfaces:**
 
-- Consumes: Task 3's `FastVoiceCommandContext.overReadOut`, Task 4's `SendOptions.overReadOut` and
-  `holdSettleFor` option, and Task 5's `onSpokenSend` option.
+- Consumes: Task 3's `FastVoiceCommandContext.overReadOut`, Task 4's `SendOptions.overReadOut`, and Task 5's
+  `onSpokenSend` option.
 - Produces:
   - `ChatSendInput.overReadOut?: boolean`, read only as `params["overReadOut"] === true`;
   - `handleFastVoiceUtterance(text, { …, overReadOut?: boolean })`.
@@ -278,8 +277,7 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
   - **The parser.** `parseChatSendParams({ text: "x", overReadOut: true })` → `overReadOut: true`. The values
     `"true"`, `1` and an absent field → not set.
   - **Held path, hands on.** A spoken, flagged "resume hands" while held → `setHandsOff` is never called, and
-    `brain.send` gets `overReadOut: true` with the hold settled as `"edit"`. Control: unflagged "go ahead" →
-    `"released"`.
+    `brain.send` gets `overReadOut: true`. Control: unflagged → `setHandsOff(false)`.
   - **Held path, stop.** A spoken, flagged "stop" → the brain is interrupted, as today.
   - **Queued path.** `sendChat({ text: "set a 5 minute timer", spoken: true, overReadOut: true })` → no timer, and
     `brain.send` gets the flag.
@@ -296,7 +294,7 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
   - Copy the field the way `vocalToneConfidence` is copied in each file.
   - Both fast-path tries pass `overReadOut` to `handleFastVoiceUtterance`, which passes it to
     `tryHandleFastVoiceCommand`.
-  - The held path's `holdSettleFor` and `send` pass it, and so does `sendChat`'s `brain.send`.
+  - The held path's `send` passes it, and so does `sendChat`'s `brain.send`. `holdSettleFor` is unchanged.
   - `clearFastFollowUps` is not called for a flagged send.
 - [ ] **Step 4: Run** the same command plus `tests/attachedInterruptionHold.test.ts`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(daemon): carry the read-out flag through chat.send and keep its rule (G26)`.
@@ -333,6 +331,5 @@ selfEcho.startsInOutsideText(speechStartAt)`. When it is true:
   - the daemon's gate;
   - `ownTurn`;
   - `offersNoTools`;
-  - the hold "edit";
   - the follow-up skip.
 - [ ] **Step 6: Commit** `docs: changelog and counts for the read-out echo fix (G26)`.

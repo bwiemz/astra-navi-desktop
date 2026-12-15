@@ -1,6 +1,6 @@
 # A read-out heard back is never his words, nor his "yes" (G26)
 
-**Status:** decided 2026-12-15 by all six sessions on the board (G26, option B with D1, C1 and C2 folded in).
+**Status:** decided 2026-12-15 by all six sessions on the board (G26, option B with D1 and C2 folded in; G27 approved this doc and the plan). C1 was withdrawn at G27, see §4.
 Brandon was away; this stands in for his approval under his group-decisions rule. Built into `next`.
 
 ## Why
@@ -18,8 +18,8 @@ attacker wants him to have said:
   takes it as his answer and acts with its tools.
 - **"remember"**: the remember gate takes it as his explicit ask, so her next note is filed `owner_direct`.
 - **"stop voice"**: repair_part reads his own words (`ownTurnWords`) and stops repairing her voice.
-- **"hands on"**, **"fourteen"**, **"go ahead"**: a fast command, the bound follow-up read (a bare number re-times
-  his last timer) and a hold release all act on his words before any brain turn.
+- **"hands on"**, **"fourteen"**, **"forget that"**: a fast command, the bound follow-up read (a bare number
+  re-times his last timer) and a voice command all act on his words before any brain turn.
 
 ## Goal
 
@@ -71,7 +71,8 @@ When it is true:
   - **These act:** stop; mute on (and "stop listening", reported as `voice.mute`); hands off; timer
     status/list/clarify; task_status; watch list; coach next/prev/repeat/stop; UI panels; and the reader ask.
   - **These fall through to the flagged brain turn:** unmute; hands on / resume hands; timer
-    set/set_many/extend/replace/cancel; undo; app_launch; watch cancel; coach start.
+    set/set_many/extend/replace/cancel; undo; app_launch; watch cancel; coach start; `chat.forgetLast` ("forget
+    that", the one dispatcher command that deletes something).
   - **`dispatchVoiceCommand` runs its handler before it returns the command name.** So classify first, with a
     `{ dryRun: true }` match, and dispatch only when the matched command acts over a read-out. Classifying the
     result afterwards is too late: `setHandsOff(false)` has already run.
@@ -82,7 +83,9 @@ When it is true:
 - **`addressed` is still sent when her name was said (3cfb4f).** It costs one glance, and if it was him, looking at
   him is right.
 - **The brain send carries `overReadOut: true`.** That covers `localBrain.send`, the omni path (it spreads
-  `spokenOpts`) and `onSpokenSend` in attached mode.
+  `spokenOpts`) and `onSpokenSend` in attached mode. `deps.onOmniAudioDispatch` gets picked fields, not
+  `spokenOpts`, so its ctx gains `overReadOut` too. Nothing wires it today, but a later wiring can't drop it
+  (d9bb79).
 
 ### 4. The brain: a turn with no own words and no tools
 
@@ -97,8 +100,11 @@ Add `SendOptions.overReadOut?: boolean`, copied onto the `QueuedMessage` as `ove
 - **One aside line, beside his words and never in them** (the `aside` list): "He spoke while you were reading text
   aloud, so these words may be your own voice heard back. Answer in words only. If he wants something done, ask him
   to say it again." The exact wording is the builder's, in the persona's plain style.
-- **(C1) `holdSettleFor(text, { overReadOut })` gives "edit", never "released".** An echoed "go ahead" never lets
-  held work carry on with the tools it planned. `send()` passes the option through.
+- **Holds are unchanged (C1 withdrawn at G27 by 5f0faf, who proposed it).** A hold is not a consent gate.
+  `waitWhileHeld` resumes her held work on any settle but edit or abort, including "no-words" after 3 s of
+  silence. So a flagged "go ahead" that releases does no more than silence would, and forcing "edit" would only
+  make his real "go ahead" over a read-out throw her work away. A "yes" acts only through a new turn, which B
+  covers.
 
 ### 5. Attached mode: the flag crosses the pipe
 
@@ -108,7 +114,7 @@ Add `SendOptions.overReadOut?: boolean`, copied onto the `QueuedMessage` as `ove
   So does `handleFastVoiceUtterance`, through to `tryHandleFastVoiceCommand(…, { overReadOut })`. There, when it is
   set, the bound follow-up read is skipped and a parsed command that fails `actsOverReadOut` is not handled. The
   same rule therefore holds on the daemon side.
-- The handlers' `brain.holdSettleFor` and `brain.send` calls pass it.
+- The handlers' `brain.send` calls pass it.
 - **The flag only takes trust away.** An RPC caller that sets it gains nothing, and a daemon that drops it behaves
   as today. A `daemon.hello` capability is not added (adbb97's idea, declined for now): desktop and daemon ship from
   one build.
@@ -144,7 +150,6 @@ Every timing test uses plain-number times on an injected clock, with no sleeps o
   - ownerWords is unchanged;
   - no address is learned;
   - the aside line is in the prompt;
-  - a flagged "go ahead" during a hold → "edit"; unflagged → "released" (C1);
   - the save-task offer survives a flagged turn.
 - **daemon:**
   - `parseChatSendParams` reads the flag, and ignores a non-boolean;
