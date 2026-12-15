@@ -52,6 +52,7 @@ import {
   stepAnswered,
   stepAsked,
   stepDone,
+  stepEnded,
   takeSaid,
   trimOldest,
   waitingLabel,
@@ -619,11 +620,15 @@ function setActivity(label: string | null): void {
 // ---------- the steps she takes in a reply ----------
 
 let steps: Step[] = [];
+/** The step of the tool running now, until her brain says how it ended. */
+let runningStep: Step | null = null;
 
 function stepElement(step: Step): HTMLLIElement {
   const item = document.createElement("li");
   item.className = "step";
   item.dataset["kind"] = step.kind;
+  // A tool that did nothing: the page draws a cross in place of the tick.
+  if (step.didNotWork === true) item.dataset["ended"] = "didnt-work";
   const label = document.createElement("span");
   label.className = "step-label";
   label.textContent = step.label;
@@ -656,6 +661,7 @@ function stepsChanged(): void {
 
 function clearSteps(): void {
   steps = [];
+  runningStep = null;
   renderSteps();
 }
 
@@ -1964,10 +1970,15 @@ function onBrainEvent(event: BrainEvent): void {
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
       toolStepsThisTurn = true;
-      stepDone(steps, event.label);
+      runningStep = stepDone(steps, event.label);
       stepsChanged();
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
+      break;
+    case "activity-ended":
+      // How the tool behind that step ended: one that did nothing is not shown as done.
+      if (stepEnded(runningStep, event.ok)) stepsChanged();
+      runningStep = null;
       break;
     case "waiting":
       // A long read of her brain's: the status line says so, and how far she has read. It never
@@ -1993,7 +2004,13 @@ function onBrainEvent(event: BrainEvent): void {
       const [resolved] = index === -1 ? [] : permissionQueue.splice(index, 1);
       if (resolved) {
         // How it ended is her brain's word; what was pressed here only tells a no from silence.
-        stepAnswered(steps, resolved.id, event.allowed, answeredPermissions.get(resolved.id));
+        stepAnswered(
+          steps,
+          resolved.id,
+          event.allowed,
+          answeredPermissions.get(resolved.id),
+          event.reason,
+        );
         answeredPermissions.delete(resolved.id);
         stepsChanged();
       }

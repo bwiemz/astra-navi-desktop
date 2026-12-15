@@ -19,6 +19,8 @@ export interface Step {
   refusal?: "said-no" | "not-answered";
   /** True once an allowed question's step carries the name of what she then did. */
   named?: boolean;
+  /** True once the tool behind this step ended having done nothing. */
+  didNotWork?: boolean;
 }
 
 /**
@@ -26,6 +28,9 @@ export interface Step {
  * own, drawn by the page; nothing in a step's label can make one.
  */
 export function stepAnswer(step: Step): string | null {
+  if (step.didNotWork === true) {
+    return step.kind === "allowed" ? "Allowed, but didn't work" : "Didn't work";
+  }
   if (step.kind === "allowed") return "You allowed it";
   if (step.kind !== "refused") return null;
   return step.refusal === "not-answered" ? "Not answered" : "You said no";
@@ -35,12 +40,13 @@ const TICKS_AND_CROSSES = /^[\s✓✔✕✖✗✘☑☒❌❎✅]+/u;
 const BRACKETED_ENDING = /\s*[([{（【][^()[\]{}（）【】]*[)\]}）】]\s*$/u;
 // "yes", "no" and "ok" are whole words here: "note", "now" and "okra" claim nothing.
 const CLAIMS_AN_ANSWER =
-  /\b(you|user|captain|owner)\b.*\b(allow\w*|approv\w*|permit\w*|agree\w*|said|say\w*|told|confirm\w*|accept\w*|grant\w*|ok|okay|yes|no)\b|\b(allowed|approved|permitted|authori[sz]ed|confirmed|granted|not answered|unanswered)\b/i;
+  /\b(you|user|captain|owner)\b.*\b(allow\w*|approv\w*|permit\w*|agree\w*|said|say\w*|told|confirm\w*|accept\w*|grant\w*|ok|okay|yes|no)\b|\b(allowed|approved|permitted|authori[sz]ed|confirmed|granted|not answered|unanswered|didn['’]t work)\b/i;
 
 /**
  * A step's label as it may be shown. Her tools name their own steps, and some of that
  * text comes from the model, so anything shaped like the marks the page itself draws is
- * taken off: a tick or cross in front, and an ending such as "(you allowed it)".
+ * taken off: a tick or cross in front, and an ending such as "(you allowed it)" or
+ * "(didn't work)".
  */
 export function cleanStepLabel(label: string): string {
   let text = label.replace(/\s+/g, " ").trim().replace(TICKS_AND_CROSSES, "");
@@ -75,13 +81,15 @@ export function stepAsked(steps: Step[], id: string, title: string): void {
  * Records how a question ended, on the step that was made for it. `allowed` is how it
  * really ended, as her brain reports it; what was pressed in the window only tells a
  * no the user gave from one nobody gave. A yes pressed just as the reply was stopped
- * never reached her, so it is not shown as one.
+ * never reached her, so it is not shown as one. `reason` "said-no" is her brain's word that
+ * the no was his own, given wherever he gave it (another window, the daemon), not here.
  */
 export function stepAnswered(
   steps: Step[],
   id: string,
   allowed: boolean,
   pressed: "allow" | "allow-session" | "deny" | undefined,
+  reason?: "said-no",
 ): void {
   const step = steps.find((candidate) => candidate.question === id);
   if (!step || step.kind !== "asking") return;
@@ -89,23 +97,38 @@ export function stepAnswered(
     step.kind = "allowed";
   } else {
     step.kind = "refused";
-    step.refusal = pressed === "deny" ? "said-no" : "not-answered";
+    step.refusal = reason === "said-no" || pressed === "deny" ? "said-no" : "not-answered";
   }
 }
 
 /**
  * A tool is about to run. Straight after a question was allowed, this is that same
  * step under its proper name, so the name replaces the question's and the mark of
- * having been allowed stays. Otherwise it is a step that needed no asking.
+ * having been allowed stays. Otherwise it is a step that needed no asking. Gives the
+ * step, for `stepEnded` once the tool is done.
  */
-export function stepDone(steps: Step[], label: string): void {
+export function stepDone(steps: Step[], label: string): Step {
   const allowed = steps.find((step) => step.kind === "allowed" && step.named !== true);
   if (allowed) {
     allowed.label = cleanStepLabel(label);
     allowed.named = true;
-    return;
+    return allowed;
   }
-  steps.push({ label: cleanStepLabel(label), kind: "did" });
+  const step: Step = { label: cleanStepLabel(label), kind: "did" };
+  steps.push(step);
+  return step;
+}
+
+/**
+ * The tool behind `step` has ended, as her brain judged it. One that did nothing is marked so,
+ * and its tick becomes a cross: a click that clicked nothing is no step done. True when the
+ * step changed and the trail needs drawing again.
+ */
+export function stepEnded(step: Step | null, ok: boolean): boolean {
+  if (ok || step === null || step.didNotWork === true) return false;
+  if (step.kind !== "did" && step.kind !== "allowed") return false;
+  step.didNotWork = true;
+  return true;
 }
 
 // ---------- which thing said belongs to which reply ----------

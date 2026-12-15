@@ -861,7 +861,10 @@ export { CLAIM_THRESHOLD } from "./followThrough.ts";
 export class Brain {
   private readonly deps: BrainDeps;
   private readonly moodStream: MoodStream;
-  private readonly pendingPermissions = new Map<string, (decision: PermissionDecision) => void>();
+  private readonly pendingPermissions = new Map<
+    string,
+    (decision: PermissionDecision, why?: "said-no") => void
+  >();
   /** Actions the user allowed "for this chat"; identical requests are not asked again. */
   private readonly allowedForChat = new Set<string>();
   private replyOpen = false;
@@ -1923,7 +1926,9 @@ export class Brain {
   }
 
   answerPermission(id: string, decision: PermissionDecision): void {
-    this.pendingPermissions.get(id)?.(decision);
+    // Whoever calls this is answering for him (her window, another one, the daemon): a no
+    // here is his own, unlike the no a stopped reply makes for him.
+    this.pendingPermissions.get(id)?.(decision, decision === "deny" ? "said-no" : undefined);
   }
 
   /** Resolves once no reply is being written. */
@@ -5475,6 +5480,8 @@ export class Brain {
   private toolHost(maxToolSteps?: number): ToolHost {
     const { deps } = this;
     const mcp = deps.mcp;
+    // True from a tool's `activity` until its end is sent: an end goes only to a step shown.
+    let stepShown = false;
     return {
       policy: () => ({
         workspace: deps.environment.workspace,
@@ -5699,6 +5706,12 @@ export class Brain {
             : {}),
         }),
       finished: (record) => {
+        // The trail's step for this call says how it ended: a tool that did nothing is not
+        // shown as done. A call that never began showed no step, so it sends nothing.
+        if (record.started && stepShown) {
+          stepShown = false;
+          deps.emit({ type: "activity-ended", ok: record.ok });
+        }
         if (record.tool.startsWith("mcp:")) this.mcpTaint = true;
         if (NEVER_SAVED.has(record.tool)) this.turnReadUnsaved = true;
         // An action that did not work is no action: a reminder whose time could not be
@@ -5729,6 +5742,7 @@ export class Brain {
         if (!this.currentTurnIsEvent) {
           this.moodStream.beginVerificationHold();
         }
+        stepShown = true;
         deps.emit({ type: "activity", label });
       },
       // A question raised by a message from another device is not shown on the PC, where
@@ -5802,13 +5816,20 @@ export class Brain {
 
     return new Promise<PermissionDecision>((resolve) => {
       const id = randomUUID();
-      const answer = (decision: PermissionDecision): void => {
+      const answer = (decision: PermissionDecision, why?: "said-no"): void => {
         if (!this.pendingPermissions.delete(id)) return;
         signal.removeEventListener("abort", onAbort);
         // Anything that is not a clear yes is a no.
         const allowed = decision === "allow" || decision === "allow-session";
-        // How it really ended goes with it: a yes clicked just as the reply was stopped is a no.
-        this.deps.emit({ type: "permission-resolved", id, allowed });
+        // How it really ended goes with it: a yes clicked just as the reply was stopped is a no,
+        // and a no he gave is told from one her stopped reply made for him.
+        const saidNo = why === "said-no" && !allowed;
+        this.deps.emit({
+          type: "permission-resolved",
+          id,
+          allowed,
+          ...(saidNo ? { reason: "said-no" as const } : {}),
+        });
         if (decision === "allow-session" && keepForChat) this.allowedForChat.add(key);
         resolve(allowed ? decision : "deny");
       };
