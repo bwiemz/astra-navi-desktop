@@ -5101,7 +5101,13 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     let localOutsideText = false;
     let localVisualTaint: VisualCaptureTarget | null = null;
     const policy = (): PolicyContext => {
-      const base = policyContext ?? buildDaemonPolicyContext(daemon);
+      const planned = policyContext ?? buildDaemonPolicyContext(daemon);
+      // Read live: he may have taken his mouse back after the step was planned (while it waited
+      // for his yes, say).
+      const base =
+        daemon.isPointerTakenOver?.() === true && planned.pointerTakenOver !== true
+          ? { ...planned, pointerTakenOver: true }
+          : planned;
       const withText =
         localOutsideText && !base.readOutsideText ? { ...base, readOutsideText: true } : base;
       return localVisualTaint && !withText.visualTaint

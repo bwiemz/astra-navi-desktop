@@ -632,7 +632,8 @@ body[data-mood="sad"] {
   color: var(--signal);
 }
 
-.step[data-kind="refused"]::before {
+.step[data-kind="refused"]::before,
+.step[data-ended="didnt-work"]::before {
   content: "✕";
   color: var(--flare);
 }
@@ -659,7 +660,8 @@ body[data-mood="sad"] {
   user-select: none;
 }
 
-.step[data-kind="refused"] .step-answer {
+.step[data-kind="refused"] .step-answer,
+.step[data-ended="didnt-work"] .step-answer {
   border-color: rgb(255 107 139 / 50%);
   background: var(--flare-soft);
 }
