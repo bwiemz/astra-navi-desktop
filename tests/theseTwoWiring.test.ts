@@ -383,6 +383,64 @@ describe("the marks his turn carries", () => {
     r.wiring.stop();
     expect(await r.wiring.marksForTurn()).toBeNull();
   });
+
+  it("as held: no re-check, and the facts only while they are for the same two marks", async () => {
+    const r = wiringRig();
+    r.wiring.store.put(
+      markOf("A", LOG_ANCHOR, "[2026.12.15-16.04.11:208][412]LogShooter: Warning: Ammo below zero"),
+    );
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) { UE_LOG(LogShooter, Warning); }"));
+    const turn = await r.wiring.marksForTurn();
+    expect(turn?.evidence.length).toBeGreaterThan(0);
+    r.rechecked.length = 0;
+    expect(r.wiring.marksAsHeld()).toEqual(turn);
+    expect(r.rechecked).toEqual([]);
+
+    // B changed since (a re-check moved it): those facts were worked out for the old B.
+    r.wiring.store.update("B", { stale: { moved: { from: 118, to: 130 } } });
+    const after = r.wiring.marksAsHeld();
+    expect(after?.evidence).toEqual([]);
+    expect(after?.block).not.toContain("<evidence");
+    expect(after?.block).toContain('stale="moved from line 118 to 130 since it was marked"');
+    expect(after?.stub).toBe(MARKS_STUB);
+  });
+
+  it("as held does not wait on a re-check that never ends", async () => {
+    const r = wiringRig({ recheck: () => new Promise<never>(() => undefined) });
+    r.wiring.store.put(markOf("A", FILE_ANCHOR, "if (Ammo <= 0) {"));
+    let answered = false;
+    void r.wiring.marksForTurn().then(() => {
+      answered = true;
+    });
+    await Promise.resolve();
+    const held = r.wiring.marksAsHeld();
+    const a = r.wiring.store.get("A");
+    expect(held).toEqual({
+      block: markedPairBlock(a ? [a] : [], []),
+      stub: "[asked with mark A]",
+      evidence: [],
+    });
+    expect(answered).toBe(false);
+  });
+
+  it("as held leaves a hidden mark out, and gives nothing while locked or after her stop", () => {
+    const r = wiringRig();
+    r.wiring.store.put(markOf("A", LOG_ANCHOR, "CanaryHiddenLogLine"), {
+      origin: { app: "org.kde.konsole", title: "t" },
+    });
+    r.wiring.store.put(markOf("B", FILE_ANCHOR, "if (Ammo <= 0) {"), {
+      origin: { app: "code", title: "t" },
+    });
+    r.exclude.test = (t) => t.app === "org.kde.konsole";
+    const held = r.wiring.marksAsHeld();
+    expect(held?.stub).toBe("[asked with mark B]");
+    expect(held?.block).not.toContain("CanaryHiddenLogLine");
+    r.lock.locked = true;
+    expect(r.wiring.marksAsHeld()).toBeNull();
+    r.lock.locked = false;
+    r.wiring.stop();
+    expect(r.wiring.marksAsHeld()).toBeNull();
+  });
 });
 
 describe("what leaves the wiring", () => {

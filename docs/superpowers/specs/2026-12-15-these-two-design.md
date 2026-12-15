@@ -302,11 +302,11 @@ void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does
 
 ### 7. Asking, and the evidence
 
-- **The ask.** While at least one mark is held, every turn of his carries them, not in his text but in a field of
-  their own on the turn (`marks`, beside `seenOnScreen` and `detail`). The brain writes them into **that turn's model
-  call only**, fenced like a pointed element:
-  `<marked_pair untrusted="true"><mark label="A" source="…" anchor="…" taken="…">…</mark>…</marked_pair>`, every
-  value escaped with the binder's `escapeXmlAttr` (spatialBinding.ts, private today: exported for this), at most
+- **The ask.** While at least one mark is held, every turn of his at this PC carries them (one from his phone or
+  another device never does, R58), not in his text but in a field of their own on the turn (`marks`, beside
+  `seenOnScreen` and `detail`). The brain writes them into **that turn's model call only**, fenced like a pointed
+  element: `<marked_pair untrusted="true"><mark label="A" source="…" anchor="…" taken="…">…</mark>…</marked_pair>`,
+  every value escaped with the binder's `escapeXmlAttr` (spatialBinding.ts, private today: exported for this), at most
   2,000 characters per mark (centred on the anchored lines), with the stale notes. Her events and proactive turns
   never carry them. The card says "A and B go with what you say until you clear them".
 - **What is kept of the ask.** The engine's history, the saved conversation (`saveHistory`), the
@@ -322,8 +322,10 @@ void>`. The first hold reads `org.a11y.Status IsEnabled`; only if it is off does
     with marks keeps its ask `keptOut`, as `pointsAtScreen` does.
   - **Read outside text.** A turn that carries marks latches outside text the way a dropped file does
     (`noteDroppedOutsideText`: `readOutsideText`, `nonPulseOutsideText`, `nonPulseLanHandoffBlocked`, and a
-    saved-task event), so anything saved on that turn is filed `outside_tainted` by the existing
-    `turnProvenance` path.
+    saved-task event). A note saved on that turn is asked first; agent_inferred unless the words are his own; the
+    exchange filed as outside text (the learner journal's `outside_tainted`, the archive's and trace's taint flags,
+    the saved conversation's `turnTaints`). Not `outside_tainted` for the note itself: that would keep it out of
+    default recall, and his yes is the gate (3a98d3's ruling, Task 11 review).
 - **Which is which.** Roles follow what each mark is, not the order he marked them: a mark anchored to a log line
   (or whose text parses as an Unreal log line) is the **warning**; a mark anchored to a file or holding a diff is
   the **change**. Two of the same kind: the time rules are shown neutrally ("A is older than B") and the name rules
@@ -381,7 +383,7 @@ Against  B's lines were committed at 16:10, after A was logged at 16:04
 
 |     | Requirement                                                                                                                                                                                                                                                            | Named test                                                                                                                                                                                                                                                                                     |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| a   | Mark text is outside text: it never vouches for an address, never grants a command, and anything saved from its turn is filed `outside_tainted`. Only his spoken or typed question is his.                                                                             | `an address inside a marked selection vouches for nothing`; `a turn carrying marks keeps its ask kept out`; `a note saved on a turn with marks is filed outside_tainted`                                                                                                                       |
+| a   | Mark text is outside text: it never vouches for an address, never grants a command, and a note saved from its turn is asked first, agent_inferred unless the words are his own, with the exchange filed as outside text. Only his spoken or typed question is his.     | `an address inside a marked selection vouches for nothing`; `a turn carrying marks keeps its ask kept out`; `a note saved on a turn with marks is asked first, kept as her reading, and the exchange filed as outside text`                                                                    |
 | b   | One owner of the accessibility switch, with holders (each `Hands` instance and "these two"). Off only when the last holder lets go, and only if we turned it on. The setting is a visible opt-in that names its measured cost, off by default, never turned on by her. | `the switch stays on while another holder holds it`; `the switch is never turned off when it was on before us`; `a dead helper's hold is released`; `keepAccessibilityOn is off by default`                                                                                                    |
 | c   | Hash of the clipboard at the first press; used only if changed and within 30 s; current Klipper item only, never history; redacted; kept no longer than the turn unless he asks.                                                                                       | `an unchanged clipboard is not taken`; `a clipboard copied more than 30 s after the first press is not taken`; `only the current clipboard item is read`; `clipboard text is redacted before it is kept`; `a password-like clipboard item is refused`; `clipboard text is gone after its turn` |
 | d   | His Chrome launcher is never edited; one card tells him once.                                                                                                                                                                                                          | `the Chrome card is shown once`                                                                                                                                                                                                                                                                |

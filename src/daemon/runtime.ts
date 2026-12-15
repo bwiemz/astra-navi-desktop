@@ -3805,6 +3805,7 @@ export class AstraDaemon {
       workflowRunner: () => this.workflowRunner ?? undefined,
       contextPulse: () => this.contextPulse ?? undefined,
       marksForTurn: () => this.theseTwo.marksForTurn(), // 8A: that call only, history keeps a stub
+      marksAsHeld: () => this.theseTwo.marksAsHeld(), // when the re-check is slow (3 s)
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {

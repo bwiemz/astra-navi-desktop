@@ -401,7 +401,7 @@ export function pointsAtScreen(text: string): boolean {
 /**
  * The part of a message that is his own: outside text that rides along with it (an element he
  * pointed at on screen, what she was saying aloud when he cut in, the text read from a file he
- * dropped) is taken out.
+ * dropped, a marked pair of his marks A and B) is taken out.
  */
 export function ownerWordsOf(text: string): string {
   const own = withoutPointedOrHeard(text);

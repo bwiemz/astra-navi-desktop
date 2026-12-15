@@ -313,6 +313,8 @@ import { createMcpTools, MAX_EXPOSED_MCP_TOOLS } from "./mcpTools.ts";
 
 /** How many past messages are kept on disk for the next launch. */
 const SAVED_HISTORY_ITEMS = 60;
+/** How long his turn waits for his marks to be re-checked before it takes them as held (8A). */
+const MARKS_WAIT_MS = 3_000;
 const MAX_REPLY_TOKENS = 8192;
 /** Beside his words on a turn heard over her read-out, never in them. */
 const READ_OUT_HEARD_BACK =
@@ -477,10 +479,18 @@ export interface BrainDeps {
   /** Lets tools tell the desktop app where they are about to act. Left out: they do not. */
   presence?: WorkPresencePort;
   /**
-   * "These two" (8A): the marks A and B one turn of his own carries, or null with none held. The
-   * block reaches that turn's model call only, as outside text; every saved form keeps `stub`.
+   * "These two" (8A): the marks A and B one turn of his own carries, re-checked first, or null
+   * with none held. The block reaches that turn's model call only, as outside text; every saved
+   * form keeps `stub`.
    */
   marksForTurn?: () => Promise<MarkedTurn | null>;
+  /**
+   * The same marks as held now, with no re-check: what his turn takes when `marksForTurn` has
+   * not answered within `marksWaitMs`.
+   */
+  marksAsHeld?: () => MarkedTurn | null;
+  /** How long his turn waits for `marksForTurn` (3 s when left out). */
+  marksWaitMs?: number;
   /**
    * Called once a reply is finished with the record of it: what was asked, the tools on
    * offer, each call and its ending, what she said, which checks stepped in. See `trace.ts`.
@@ -2414,11 +2424,7 @@ export class Brain {
 
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
-    this.readOutsideText = true;
-    this.nonPulseOutsideText = true;
-    this.nonPulseLanHandoffBlocked = true;
-    // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
-    this.savedTasks.noteEvent("file");
+    this.latchOutsideText("file");
   }
 
   /**
@@ -2426,10 +2432,16 @@ export class Brain {
    * file's is, so anything kept from the turn is filed as outside text.
    */
   private noteMarkedOutsideText(): void {
+    this.latchOutsideText("text");
+  }
+
+  /** Outside text came in with no tool behind it: a dropped file's, or his marks (`kind`). */
+  private latchOutsideText(kind: "file" | "text"): void {
     this.readOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
-    this.savedTasks.noteEvent("text");
+    // Recorded each time, not only when the latch first turns on (see `SavedTaskJournal.noteEvent`).
+    this.savedTasks.noteEvent(kind);
   }
 
   /** Latches untrusted outside-text taint from an external browser DOM or background browser read (`O-1b`/`O-6`). */
@@ -3715,20 +3727,19 @@ export class Brain {
           : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
       }
       if (signal.aborted) return;
-      // His marks A and B (8A) go with his own words only: never with an event, a queued job, a
-      // second go of hers or words heard over her read-out. They are text from his screen, not
-      // his words: outside text from here on, and kept out of a job "carry on" would start.
+      // His marks A and B (8A) go with his own words at this PC only: never with an event, a
+      // queued job, a second go of hers, words heard over her read-out or only heard, nor with
+      // a message from his phone or another device (they never leave this PC). They are text
+      // from his screen, not his words: outside text from here on, and kept out of a job "carry
+      // on" would start.
       const marksFor = deps.marksForTurn;
-      if (ownTurn && !isQueuedTurn(message) && marksFor) {
-        // A failing source, even one that throws at once, means no marks: never a failed turn.
-        this.turnMarks = await Promise.resolve()
-          .then(marksFor)
-          .catch(() => null);
+      if (ownTurn && !isQueuedTurn(message) && message.away !== true && marksFor) {
+        this.turnMarks = await this.marksForThisTurn(marksFor, signal);
+        if (signal.aborted) return;
         if (this.turnMarks !== null) {
           this.noteMarkedOutsideText();
           if (this.turnAsk) this.turnAsk.keptOut = true;
         }
-        if (signal.aborted) return;
       }
 
       const activeExclusion =
@@ -6239,6 +6250,52 @@ export class Brain {
       this.sendDetail(replyId, !signal.aborted && turnFailure === null);
       this.finishReply(turnDryRun);
     }
+  }
+
+  /**
+   * His marks for this turn (8A), re-checked; as held when the re-check takes longer than
+   * `marksWaitMs`; null with none, from a source that fails (even at once), or once the turn is
+   * stopped, which ends the wait at once. What the re-check answers after that changes nothing:
+   * the turn keeps what it took. The lines logged say nothing of the marks.
+   */
+  private async marksForThisTurn(
+    marksFor: () => Promise<MarkedTurn | null>,
+    signal: AbortSignal,
+  ): Promise<MarkedTurn | null> {
+    type Outcome = { marks: MarkedTurn | null } | "failed" | "slow" | "stopped";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const outcome = await new Promise<Outcome>((resolve) => {
+      if (signal.aborted) {
+        resolve("stopped");
+        return;
+      }
+      onAbort = () => resolve("stopped");
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => resolve("slow"), this.deps.marksWaitMs ?? MARKS_WAIT_MS);
+      // Only the first to come counts: a late answer or failure resolves nothing.
+      Promise.resolve()
+        .then(marksFor)
+        .then(
+          (marks): Outcome => ({ marks }),
+          (): Outcome => "failed",
+        )
+        .then(resolve, () => undefined);
+    });
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    if (outcome === "stopped") return null;
+    if (typeof outcome === "object") return outcome.marks;
+    if (outcome === "slow") {
+      console.warn("[brain] marks: refresh slow, sent as held");
+      try {
+        return this.deps.marksAsHeld?.() ?? null;
+      } catch {
+        // Told below, as any failing source is.
+      }
+    }
+    console.warn("[brain] marks: source failed");
+    return null;
   }
 
   /**

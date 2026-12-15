@@ -140,6 +140,15 @@ export function selectionLines(
   return { startLine: range.startLine, endLine };
 }
 
+/** One turn's block, the stub its saved forms keep, and the facts given with it. */
+function turnOf(marks: readonly Mark[], evidence: readonly EvidenceLine[]): MarkedTurn {
+  return {
+    block: markedPairBlock(marks, evidence),
+    stub: marksStub(marks.map((mark) => mark.label)),
+    evidence,
+  };
+}
+
 function isGone(mark: Mark): boolean {
   return mark.stale !== null && "gone" in mark.stale;
 }
@@ -151,6 +160,8 @@ export class TheseTwoWiring {
   private readonly now: () => number;
   private readonly anchorDeps: AnchorDeps;
   private evidence: EvidenceLine[] = [];
+  /** The two marks `evidence` was worked out for: a changed or replaced mark makes it stale. */
+  private evidenceFor: readonly [Mark, Mark] | null = null;
   /** The last view sent; it starts as the empty panel, so an empty view is never sent first. */
   private lastSent = JSON.stringify({ marks: [], evidence: [], notice: null, awaitingCopy: false });
   private chain: Promise<unknown> = Promise.resolve();
@@ -175,6 +186,7 @@ export class TheseTwoWiring {
       awaitingCopy: () => this.clipboard.pending(),
       onChange: (view) => {
         this.evidence = [];
+        this.evidenceFor = null;
         this.publish(view);
       },
     });
@@ -231,13 +243,23 @@ export class TheseTwoWiring {
       // Counts as using them; a mark hidden now is left out (and then so is the evidence).
       const marks = this.store.forTurn();
       if (marks.length === 0) return null;
-      const facts = marks.length === 2 ? evidence : [];
-      return {
-        block: markedPairBlock(marks, facts),
-        stub: marksStub(marks.map((mark) => mark.label)),
-        evidence: facts,
-      };
+      return turnOf(marks, marks.length === 2 ? evidence : []);
     });
+  }
+
+  /**
+   * The marks as held now, for a turn that could not wait for `marksForTurn` (a re-check slow on
+   * git or a log): no re-check and no queue, a hidden mark still left out, and the facts last
+   * worked out only while they are for these same two marks. Null as `marksForTurn` would be.
+   */
+  marksAsHeld(): MarkedTurn | null {
+    if (this.stopped || this.deps.locked()) return null;
+    const marks = this.store.forTurn();
+    if (marks.length === 0) return null;
+    const [a, b] = marks;
+    const pair = this.evidenceFor;
+    const same = pair !== null && a === pair[0] && b === pair[1];
+    return turnOf(marks, same ? this.evidence : []);
   }
 
   /** The marks as they are now, without re-checking (for a desktop that attaches). */
@@ -365,6 +387,7 @@ export class TheseTwoWiring {
       if (this.store.get("A") !== a || this.store.get("B") !== b) evidence = [];
     }
     this.evidence = evidence;
+    this.evidenceFor = evidence.length > 0 && a !== null && b !== null ? [a, b] : null;
     const notice = [said, ...questions].filter((s): s is string => s !== null).join(" ");
     const view = this.store.view((m, o) => this.hidden(m, o), evidence, notice || null);
     this.publish(view);

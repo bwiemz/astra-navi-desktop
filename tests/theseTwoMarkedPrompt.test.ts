@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { ownerWordsOf } from "../src/core/memoryProvenance";
+import { describe, expect, it, vi } from "vitest";
+import { markedPairSpans, ownerWordsOf } from "../src/core/memoryProvenance";
 import {
   MARKS_INSTRUCTION,
   MARKS_STUB,
@@ -292,10 +292,22 @@ describe("what is said with the block, and what is kept instead", () => {
   });
 
   it("an open with no close is left alone, and the search stays linear", () => {
-    const text = `${"<marked_pair ".repeat(20_000)}tail`;
-    const started = performance.now();
+    const text = `${"<marked_pair>".repeat(20_000)}tail`;
     expect(withMarksStubbed(text)).toBe(text);
     expect(ownerWordsOf(text)).toBe(text.trim());
-    expect(performance.now() - started).toBeLessThan(2_000);
+    // Counted, not timed: an open with no close after it ends the search, where a search from
+    // each open would scan the rest of the text 20,000 times. Three blocks take two each.
+    const exec = vi.spyOn(RegExp.prototype, "exec");
+    try {
+      const closed = `${'<marked_pair untrusted="true">x</marked_pair> '.repeat(3)}${text}`;
+      expect(markedPairSpans(text)).toEqual([]);
+      expect(markedPairSpans(closed)).toHaveLength(3);
+      const searches = exec.mock.contexts.filter((re) =>
+        String((re as RegExp).source).includes("marked_pair"),
+      );
+      expect(searches).toHaveLength(2 + 3 * 2 + 2);
+    } finally {
+      exec.mockRestore();
+    }
   });
 });
