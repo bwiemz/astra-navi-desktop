@@ -118,7 +118,8 @@ export interface PlatformAdapter {
   readonly nativeSubstrate?: NativeSubstrateProbe;
   abilities?(): Promise<HandsAbilities>;
   rest?(): Promise<void>;
-  dispose?(): void;
+  /** Lets go of what it started; a promise, where there is one, settles once all of it has ended. */
+  dispose?(): void | Promise<void>;
 }
 
 export interface PlatformAdapterOptions {
