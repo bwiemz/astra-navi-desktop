@@ -84,6 +84,8 @@ export interface SoakDeps extends WaitDeps {
   exposeStop?(stopNow: (fault?: OutsideFault) => Promise<void>): void;
   /** What the process's unhandled-rejection handler has caught so far (the script's, I6). */
   unhandledRejections?(): readonly Fault[];
+  /** How a loop's rig starts; `startEveningRig` when absent. The smoke test holds a stop open. */
+  startRig?(options: EveningRigOptions): Promise<EveningRig>;
 }
 
 /** What the caller gives each loop's rig. The loop sets the ledger, the log clock and the rest. */
@@ -248,6 +250,15 @@ export async function runSoak(
     await stopping;
   }
 
+  /**
+   * R47: a stop from outside ends the run at the next look at its end, though her rig may still
+   * be stopping: nothing more is started on it. Looked at right after `whyEnd()`, which reads the
+   * stop file. The outer catch reads it as the run's end, as for any failure after that stop.
+   */
+  function haltIfStoppedFromOutside(): void {
+    if (stoppedNow) throw new RunStop("Stopped from outside.");
+  }
+
   deps.exposeStop?.(async (fault) => {
     stoppedNow = true;
     if (fault !== undefined) outsideFault ??= fault;
@@ -320,6 +331,7 @@ export async function runSoak(
   /** Between two of his turns: the run's end, then the card, as between two steps (I1, M12). */
   async function betweenTurns(): Promise<void> {
     const end = whyEnd();
+    haltIfStoppedFromOutside();
     if (end) throw new Interrupt(end);
     const reason = whyPause(await deps.gpuState());
     if (reason !== null) throw new Interrupt((await pause(reason)) ?? "paused");
@@ -347,6 +359,7 @@ export async function runSoak(
   /** Between two steps: the run's end, the card, then a sample when one is due, then the size cap. */
   async function boundary(index: number, running: EveningRig): Promise<LoopEnd> {
     const end = whyEnd();
+    haltIfStoppedFromOutside();
     if (end) return end;
     const reason = whyPause(await deps.gpuState());
     if (reason !== null) return (await pause(reason)) ?? "paused";
@@ -390,7 +403,7 @@ export async function runSoak(
     // Each build's header must be newer than the last loop's, or the watch misreads it (R2).
     logClock = Math.max(deps.now(), logClock);
     const started = await limited("starting her daemon", STEP_LIMIT_MS, true, async (signal) => {
-      const made = await startEveningRig({
+      const made = await (deps.startRig ?? startEveningRig)({
         ...base,
         keepRoot: true,
         ledgerFile: join(args.out, `loop-${index}.jsonl`),
@@ -577,6 +590,7 @@ export async function runSoak(
   try {
     for (let index = 0; ; index += 1) {
       const end = whyEnd();
+      haltIfStoppedFromOutside();
       if (end) {
         stoppedBy = end;
         break;

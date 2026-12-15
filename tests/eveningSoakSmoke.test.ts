@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { readLedgerFile, type EveningLedger, type LedgerEvent } from "../evals/evening/ledger.ts";
-import type { ScriptedModel } from "../evals/evening/rig.ts";
+import {
+  startEveningRig,
+  type EveningRig,
+  type EveningRigOptions,
+  type ScriptedModel,
+} from "../evals/evening/rig.ts";
 import {
   EVENING,
   STEP_RESTART,
@@ -146,6 +151,24 @@ function testClock(): {
 }
 
 /** A promise and the function that keeps it. */
+/**
+ * A rig whose stop waits for `released` before it begins: a stop as slow as Windows CI's, made
+ * certain (R47). Everything else is the real rig's.
+ */
+function rigStoppedOnlyAfter(
+  released: Promise<unknown>,
+): (options: EveningRigOptions) => Promise<EveningRig> {
+  return async (options) => {
+    const made = await startEveningRig(options);
+    const stop = made.stop.bind(made);
+    made.stop = async () => {
+      await released;
+      await stop();
+    };
+    return made;
+  };
+}
+
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((keep) => {
@@ -1302,6 +1325,9 @@ describe("the evening soak's loop (CI smoke)", () => {
         const args = await setUp();
         let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
         let asked = false;
+        // Her rig's stop is held until the next look at the run's end (R47): the step after
+        // the stop starts unless the run looks at the stop itself, however slow the stop is.
+        const held = deferred<true>();
         const run = runSoak(
           args,
           deps({
@@ -1310,12 +1336,17 @@ describe("the evening soak's loop (CI smoke)", () => {
             },
             // Asked once, at the first look after the timers step began: the run is mid-loop.
             stopRequested: () => {
-              if (!asked && stopNow !== null && ledgerHasStep(args.out, 0, STEP_TIMERS.id)) {
+              if (asked) {
+                held.resolve(true);
+                return true;
+              }
+              if (stopNow !== null && ledgerHasStep(args.out, 0, STEP_TIMERS.id)) {
                 asked = true;
                 void stopNow(fault);
               }
               return false;
             },
+            startRig: rigStoppedOnlyAfter(held.promise),
           }),
           rigOptions,
           [{ ...EVENING, steps: [STEP_TIMERS, STEP_WATCH], openAtEnd: [] }],
@@ -1348,6 +1379,50 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(readOnly.error).toMatch(/^A write to \/h\/\.nv was refused/);
     },
     // About 1.5 s alone: three daemon starts, each stopped in its first loop.
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no next loop after a stop from outside at a loop's end (R47)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let asked = false;
+      const loopsStarted: number[] = [];
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // Once loop 0's chat and its last sample are done: the next look is at the loop's end.
+          // Before the fix the run went on into loop 1; its start ends that run here.
+          stopRequested: () => {
+            if (asked) return loopsStarted.length > 1;
+            const samples = soakLogTypes(args.out).filter((t) => t === "sample").length;
+            const chatted = turnsEndedIn(args.out, 0, "chat") === CHAT_TURNS.length;
+            if (stopNow !== null && chatted && samples >= 2) {
+              asked = true;
+              void stopNow();
+            }
+            return false;
+          },
+        }),
+        (index) => {
+          loopsStarted.push(index);
+          return rigOptions();
+        },
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(asked).toBe(true);
+      expect(loopsStarted).toEqual([0]);
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+      expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
+    },
+    // About 1 s alone: one daemon, two plants, one step and twelve turns.
     testLimit(30_000),
   );
 
