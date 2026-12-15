@@ -52,9 +52,34 @@ describe("errorSignature", () => {
 
   it("signature without code keeps quoted identifiers", () => {
     const sig = errorSignature({ file: "a.cpp", text: "no member named 'Bar' in `Baz`" });
-    expect(sig).toContain("'bar'".replaceAll("'", "")); // lower-cased identifier kept
+    const other = errorSignature({ file: "a.cpp", text: "no member named 'Qux' in `Baz`" });
+    expect(sig).toContain("bar");
     expect(sig).toContain("baz");
     expect(sig?.startsWith("|a.cpp|")).toBe(true);
+    expect(sig).not.toBe(other);
+  });
+
+  it("an empty code falls back to the code in the text", () => {
+    const sig = errorSignature({ code: "", text: "TS2304: Cannot find name 'Foo'", file: "a.ts" });
+    expect(sig?.startsWith("TS2304|a.ts|")).toBe(true);
+  });
+
+  it("a quoted path is kept as its base name", () => {
+    const a = errorSignature({
+      file: "a.cpp",
+      text: "fatal error C1083: Cannot open include file: 'C:\\a\\b\\Foo.h'",
+    });
+    const b = errorSignature({
+      file: "a.cpp",
+      text: "fatal error C1083: Cannot open include file: 'D:\\other\\Foo.h'",
+    });
+    const c = errorSignature({
+      file: "a.cpp",
+      text: "fatal error C1083: Cannot open include file: '/home/u/p/Foo.h'",
+    });
+    expect(a).toContain("foo.h");
+    expect(a).toBe(b);
+    expect(a).toBe(c);
   });
 
   it("all-empty item gives null", () => {

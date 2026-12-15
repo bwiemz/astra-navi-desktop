@@ -19,11 +19,13 @@ function baseName(file: string): string {
  * removed, and the names appended. Null when all three are empty.
  */
 export function errorSignature(item: Pick<DetailItem, "code" | "file" | "text">): string | null {
-  const code = item.code ?? CODE_IN_TEXT.exec(item.text)?.[0] ?? "";
+  const code = item.code || (CODE_IN_TEXT.exec(item.text)?.[0] ?? "");
   const file = baseName(item.file ?? "");
   const identifiers: string[] = [];
   const unquoted = item.text.replace(QUOTED, (_all, a?: string, b?: string, c?: string) => {
-    const name = (a ?? b ?? c ?? "").trim().toLowerCase();
+    const quoted = (a ?? b ?? c ?? "").trim();
+    // R5: a quoted path is kept as its base name, so the same header under another root matches.
+    const name = (/[\\/]/.test(quoted) ? baseName(quoted) : quoted).toLowerCase();
     if (name !== "") identifiers.push(name);
     return " ";
   });
