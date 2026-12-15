@@ -28,6 +28,9 @@ import type {
 } from "../src/core/selfRepair/codeFix/types.ts";
 import { shouldStop, windowOpen } from "../src/core/selfRepair/codeFix/window.ts";
 
+// Code fixes run on Linux only (D11): these drive real git worktrees, the sandbox or a FIFO.
+const onLinux = process.platform === "linux";
+
 const GIB = 1024 ** 3;
 const COMMIT = "a".repeat(40);
 const base = { commit: COMMIT, branch: "main" };
@@ -1020,32 +1023,38 @@ describe("the code-fix service", () => {
     expect(t.service.jobs().map((j) => j.id)).toEqual(["j1"]);
   });
 
-  it("start removes what a crash left: the try folders and git's record of their worktrees", async () => {
-    const t = await harness();
-    git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");
-    const left = join(t.scratchDir, "code-fix", "job1-1");
-    await mkdir(join(t.scratchDir, "code-fix"), { recursive: true });
-    git(t.checkout, "worktree", "add", "-q", "--detach", left);
-    await writeFile(join(t.scratchDir, "code-fix", "stray.txt"), "x");
-    expect(git(t.checkout, "worktree", "list", "--porcelain")).toContain(left);
-    await t.service.start();
-    expect(existsSync(join(t.scratchDir, "code-fix"))).toBe(false);
-    expect(git(t.checkout, "worktree", "list", "--porcelain")).not.toContain(left);
-  });
+  it.skipIf(!onLinux)(
+    "start removes what a crash left: the try folders and git's record of their worktrees",
+    async () => {
+      const t = await harness();
+      git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");
+      const left = join(t.scratchDir, "code-fix", "job1-1");
+      await mkdir(join(t.scratchDir, "code-fix"), { recursive: true });
+      git(t.checkout, "worktree", "add", "-q", "--detach", left);
+      await writeFile(join(t.scratchDir, "code-fix", "stray.txt"), "x");
+      expect(git(t.checkout, "worktree", "list", "--porcelain")).toContain(left);
+      await t.service.start();
+      expect(existsSync(join(t.scratchDir, "code-fix"))).toBe(false);
+      expect(git(t.checkout, "worktree", "list", "--porcelain")).not.toContain(left);
+    },
+  );
 
-  it("start leaves his own worktree entries alone, even one whose folder is missing (T10-235)", async () => {
-    const t = await harness();
-    git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");
-    const his = join(t.otherDataDir, "his-worktree");
-    await mkdir(t.otherDataDir, { recursive: true });
-    git(t.checkout, "worktree", "add", "-q", "--detach", his);
-    await rm(his, { recursive: true, force: true });
-    const left = join(t.scratchDir, "code-fix", "job1-1");
-    await mkdir(join(t.scratchDir, "code-fix"), { recursive: true });
-    git(t.checkout, "worktree", "add", "-q", "--detach", left);
-    await t.service.start();
-    const listed = git(t.checkout, "worktree", "list", "--porcelain");
-    expect(listed).toContain(his);
-    expect(listed).not.toContain(left);
-  });
+  it.skipIf(!onLinux)(
+    "start leaves his own worktree entries alone, even one whose folder is missing (T10-235)",
+    async () => {
+      const t = await harness();
+      git(t.checkout, "commit", "-q", "--allow-empty", "-m", "init");
+      const his = join(t.otherDataDir, "his-worktree");
+      await mkdir(t.otherDataDir, { recursive: true });
+      git(t.checkout, "worktree", "add", "-q", "--detach", his);
+      await rm(his, { recursive: true, force: true });
+      const left = join(t.scratchDir, "code-fix", "job1-1");
+      await mkdir(join(t.scratchDir, "code-fix"), { recursive: true });
+      git(t.checkout, "worktree", "add", "-q", "--detach", left);
+      await t.service.start();
+      const listed = git(t.checkout, "worktree", "list", "--porcelain");
+      expect(listed).toContain(his);
+      expect(listed).not.toContain(left);
+    },
+  );
 });

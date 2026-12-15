@@ -40,6 +40,9 @@ import {
   REFUSE_TURNED_OFF,
 } from "../src/core/selfRepair/codeFix/eligibility.ts";
 
+// Code fixes run on Linux only (D11): these drive real git worktrees, the sandbox or a FIFO.
+const onLinux = process.platform === "linux";
+
 const TEST_ID = [
   "-c",
   "commit.gpgsign=false",
@@ -110,7 +113,7 @@ describe("codeFix git layer", () => {
     expect((await dirtyTracked(repo)).join("\n")).toContain("a.txt");
   });
 
-  it("addDetachedWorktree creates no branch", async () => {
+  it.skipIf(!onLinux)("addDetachedWorktree creates no branch", async () => {
     const repo = makeRepo();
     const before = git(repo, "branch", "--list");
     const dir = join(tmp(), "wt");
@@ -398,7 +401,7 @@ describe("codeFix eligibility", () => {
   }
   const yes = () => Promise.resolve(true);
 
-  it("accepts a clean checkout on the CI node major", async () => {
+  it.skipIf(!onLinux)("accepts a clean checkout on the CI node major", async () => {
     const { root, own } = makeCheckout();
     const r = await checkEligibility({
       ownCodeRoot: own,
@@ -415,68 +418,73 @@ describe("codeFix eligibility", () => {
     }
   });
 
-  it("refuses dirty tracked files, a non-linux platform, a packaged root and a mismatched node major", async () => {
-    const { root, own } = makeCheckout();
-    const base = { ownCodeRoot: own, platform: "linux" as const, probeBwrap: yes };
-    const pathEnv = fakeNode("v24.19.0");
+  it.skipIf(!onLinux)(
+    "refuses dirty tracked files, a non-linux platform, a packaged root and a mismatched node major",
+    async () => {
+      const { root, own } = makeCheckout();
+      const base = { ownCodeRoot: own, platform: "linux" as const, probeBwrap: yes };
+      const pathEnv = fakeNode("v24.19.0");
 
-    const wrongNode = await checkEligibility({ ...base, pathEnv: fakeNode("v26.1.0") });
-    expect(wrongNode).toEqual({ ok: false, reason: REFUSE_NODE_MAJOR });
+      const wrongNode = await checkEligibility({ ...base, pathEnv: fakeNode("v26.1.0") });
+      expect(wrongNode).toEqual({ ok: false, reason: REFUSE_NODE_MAJOR });
 
-    expect(await checkEligibility({ ...base, platform: "win32", pathEnv })).toEqual({
-      ok: false,
-      reason: REFUSE_NOT_LINUX,
-    });
-    expect(await checkEligibility({ ...base, pathEnv: "/nonexistent-dir" })).toEqual({
-      ok: false,
-      reason: REFUSE_NO_NODE,
-    });
-    expect(
-      await checkEligibility({ ...base, pathEnv, probeBwrap: () => Promise.resolve(false) }),
-    ).toEqual({
-      ok: false,
-      reason: REFUSE_BWRAP,
-    });
+      expect(await checkEligibility({ ...base, platform: "win32", pathEnv })).toEqual({
+        ok: false,
+        reason: REFUSE_NOT_LINUX,
+      });
+      expect(await checkEligibility({ ...base, pathEnv: "/nonexistent-dir" })).toEqual({
+        ok: false,
+        reason: REFUSE_NO_NODE,
+      });
+      expect(
+        await checkEligibility({ ...base, pathEnv, probeBwrap: () => Promise.resolve(false) }),
+      ).toEqual({
+        ok: false,
+        reason: REFUSE_BWRAP,
+      });
 
-    writeFileSync(join(root, "a.txt"), "dirty\n");
-    expect(await checkEligibility({ ...base, pathEnv })).toEqual({
-      ok: false,
-      reason: REFUSE_DIRTY,
-    });
-    git(root, "checkout", "a.txt");
+      writeFileSync(join(root, "a.txt"), "dirty\n");
+      expect(await checkEligibility({ ...base, pathEnv })).toEqual({
+        ok: false,
+        reason: REFUSE_DIRTY,
+      });
+      git(root, "checkout", "a.txt");
 
-    rmSync(join(root, "node_modules", "typescript"), { recursive: true });
-    expect(await checkEligibility({ ...base, pathEnv })).toEqual({
-      ok: false,
-      reason: REFUSE_NO_TYPESCRIPT,
-    });
+      rmSync(join(root, "node_modules", "typescript"), { recursive: true });
+      expect(await checkEligibility({ ...base, pathEnv })).toEqual({
+        ok: false,
+        reason: REFUSE_NO_TYPESCRIPT,
+      });
 
-    const plain = tmp();
-    mkdirSync(join(plain, "src"));
-    expect(await checkEligibility({ ...base, ownCodeRoot: join(plain, "src"), pathEnv })).toEqual({
-      ok: false,
-      reason: REFUSE_NO_GIT,
-    });
+      const plain = tmp();
+      mkdirSync(join(plain, "src"));
+      expect(await checkEligibility({ ...base, ownCodeRoot: join(plain, "src"), pathEnv })).toEqual(
+        {
+          ok: false,
+          reason: REFUSE_NO_GIT,
+        },
+      );
 
-    const packaged = await checkEligibility({
-      ...base,
-      ownCodeRoot: "/opt/app/resources/app.asar/out",
-      pathEnv,
-    });
-    expect(packaged).toEqual({ ok: false, reason: REFUSE_PACKAGED });
+      const packaged = await checkEligibility({
+        ...base,
+        ownCodeRoot: "/opt/app/resources/app.asar/out",
+        pathEnv,
+      });
+      expect(packaged).toEqual({ ok: false, reason: REFUSE_PACKAGED });
 
-    const reasons = new Set([
-      REFUSE_NODE_MAJOR,
-      REFUSE_NOT_LINUX,
-      REFUSE_NO_NODE,
-      REFUSE_BWRAP,
-      REFUSE_DIRTY,
-      REFUSE_NO_TYPESCRIPT,
-      REFUSE_NO_GIT,
-      REFUSE_PACKAGED,
-    ]);
-    expect(reasons.size).toBe(8);
-  });
+      const reasons = new Set([
+        REFUSE_NODE_MAJOR,
+        REFUSE_NOT_LINUX,
+        REFUSE_NO_NODE,
+        REFUSE_BWRAP,
+        REFUSE_DIRTY,
+        REFUSE_NO_TYPESCRIPT,
+        REFUSE_NO_GIT,
+        REFUSE_PACKAGED,
+      ]);
+      expect(reasons.size).toBe(8);
+    },
+  );
 
   it("readStartHead reads HEAD's commit and branch, and nothing where code fixes cannot run (T11-256)", async () => {
     const { root, own } = makeCheckout();
@@ -500,34 +508,37 @@ describe("codeFix eligibility", () => {
     expect(await readStartHead({ ...base, ownCodeRoot: join(plain, "src") })).toBeNull();
   });
 
-  it("ASTRA_NAVI_NO_CODE_FIXES=1 turns code fixes off, checked before anything else (R59)", async () => {
-    const { own } = makeCheckout();
-    const pathEnv = fakeNode("v24.19.0");
-    const base = { ownCodeRoot: own, platform: "linux" as const, probeBwrap: yes, pathEnv };
-    const off = { ok: false, reason: "Code fixes are turned off for this run." };
-    expect(REFUSE_TURNED_OFF).toBe("Code fixes are turned off for this run.");
-    expect(await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "1" } })).toEqual(
-      off,
-    );
-    // Checked first: even where another refusal would also apply.
-    expect(
-      await checkEligibility({
-        ...base,
-        platform: "win32",
-        env: { ASTRA_NAVI_NO_CODE_FIXES: "1" },
-      }),
-    ).toEqual(off);
-    // Only "1" turns it off.
-    expect((await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "0" } })).ok).toBe(
-      true,
-    );
-    expect((await checkEligibility({ ...base, env: {} })).ok).toBe(true);
-    // Left out, the daemon's own environment is read.
-    vi.stubEnv("ASTRA_NAVI_NO_CODE_FIXES", "1");
-    try {
-      expect(await checkEligibility(base)).toEqual(off);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
+  it.skipIf(!onLinux)(
+    "ASTRA_NAVI_NO_CODE_FIXES=1 turns code fixes off, checked before anything else (R59)",
+    async () => {
+      const { own } = makeCheckout();
+      const pathEnv = fakeNode("v24.19.0");
+      const base = { ownCodeRoot: own, platform: "linux" as const, probeBwrap: yes, pathEnv };
+      const off = { ok: false, reason: "Code fixes are turned off for this run." };
+      expect(REFUSE_TURNED_OFF).toBe("Code fixes are turned off for this run.");
+      expect(await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "1" } })).toEqual(
+        off,
+      );
+      // Checked first: even where another refusal would also apply.
+      expect(
+        await checkEligibility({
+          ...base,
+          platform: "win32",
+          env: { ASTRA_NAVI_NO_CODE_FIXES: "1" },
+        }),
+      ).toEqual(off);
+      // Only "1" turns it off.
+      expect((await checkEligibility({ ...base, env: { ASTRA_NAVI_NO_CODE_FIXES: "0" } })).ok).toBe(
+        true,
+      );
+      expect((await checkEligibility({ ...base, env: {} })).ok).toBe(true);
+      // Left out, the daemon's own environment is read.
+      vi.stubEnv("ASTRA_NAVI_NO_CODE_FIXES", "1");
+      try {
+        expect(await checkEligibility(base)).toEqual(off);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 });

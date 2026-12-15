@@ -28,6 +28,9 @@ import {
 } from "../src/core/selfRepair/codeFix/sandbox.ts";
 import { probeBwrapAvailable } from "../src/core/microSandbox.ts";
 
+// Code fixes run on Linux only (D11): these drive real git worktrees, the sandbox or a FIFO.
+const onLinux = process.platform === "linux";
+
 const cleanups: string[] = [];
 afterEach(() => {
   for (const dir of cleanups.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -370,25 +373,28 @@ describe("host reads of what a sandbox run wrote (I4)", () => {
     expect(readSandboxFile(path.join(wt, "missing.json"))).toBeNull();
   });
 
-  it("a report the run replaced reads as no report, so the check fails", async () => {
-    for (const kind of ["fifo", "zero", "big"] as const) {
-      const wt = scratch();
-      const run: SandboxRunner = () => {
-        plant(path.join(wt, ".codefix", "new-test.json"), kind);
-        return Promise.resolve(OK);
-      };
-      const { json } = await runVitestJson(run, "new-test", ["tests/new.test.ts"], {
-        worktree: wt,
-        wallMs: 1000,
-      });
-      expect(json, kind).toBeUndefined();
-      const results = await runChecks(ctxWith(run, wt));
-      expect(
-        results.map((r) => [r.name, r.ok]),
-        kind,
-      ).toEqual([["new test", false]]);
-    }
-  });
+  it.skipIf(!onLinux)(
+    "a report the run replaced reads as no report, so the check fails",
+    async () => {
+      for (const kind of ["fifo", "zero", "big"] as const) {
+        const wt = scratch();
+        const run: SandboxRunner = () => {
+          plant(path.join(wt, ".codefix", "new-test.json"), kind);
+          return Promise.resolve(OK);
+        };
+        const { json } = await runVitestJson(run, "new-test", ["tests/new.test.ts"], {
+          worktree: wt,
+          wallMs: 1000,
+        });
+        expect(json, kind).toBeUndefined();
+        const results = await runChecks(ctxWith(run, wt));
+        expect(
+          results.map((r) => [r.name, r.ok]),
+          kind,
+        ).toEqual([["new test", false]]);
+      }
+    },
+  );
 
   it("formatted text the run replaced fails the prettier check plainly", async () => {
     for (const kind of ["fifo", "zero", "big"] as const) {

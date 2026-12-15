@@ -39,6 +39,9 @@ import type { TsApi } from "../src/core/selfRepair/codeFix/tsParser.ts";
 import type { BaseStamp, CodeFault, ReadyFix } from "../src/core/selfRepair/codeFix/types.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
+// Code fixes run on Linux only (D11): these drive real git worktrees, the sandbox or a FIFO.
+const onLinux = process.platform === "linux";
+
 /** The fixture's own git: its identity, never signing, never a hook. */
 const FIXTURE_GIT = [
   "-c",
@@ -282,7 +285,7 @@ describe("applyRefusal", () => {
 });
 
 describe("applyFix", () => {
-  it(
+  it.skipIf(!onLinux)(
     "apply on a branch fast-forwards it by one commit authored by the self-repair identity, and keeps astra/fix-<id>",
     async () => {
       const r = makeRepo();
@@ -421,7 +424,7 @@ describe("applyFix", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "undo reverts with the same identity",
     async () => {
       const r = makeRepo();
@@ -611,7 +614,7 @@ function harness(r: Repo) {
 }
 
 describe("the service's apply and undo", () => {
-  it(
+  it.skipIf(!onLinux)(
     "Discard of a fix already in his folder records it applied, never declined, and Undo then works (close round)",
     async () => {
       const r = makeRepo();
@@ -682,7 +685,7 @@ describe("the service's apply and undo", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "a cf-applied write that fails after the fast-forward is caught up by the next Apply, and Undo then works",
     async () => {
       const r = makeRepo();
@@ -714,7 +717,7 @@ describe("the service's apply and undo", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "apply after a reload works from the journaled patch",
     async () => {
       const r = makeRepo();
@@ -735,7 +738,7 @@ describe("the service's apply and undo", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "a remake queues the job with a replay of the stored fix on the new base",
     async () => {
       const r = makeRepo();
@@ -1137,7 +1140,7 @@ describe("the binding rules", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "rule 5: HEAD moving during the temp commit gives remake, and a failed fast-forward is refused in one plain line with no outside path",
     async () => {
       const r = makeRepo();
@@ -1185,7 +1188,7 @@ describe("the binding rules", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "rule 6: undo refuses a dirty fixed file, a commit not in HEAD's history, another HEAD shape and git busy, and a revert conflict is aborted leaving his folder as it was",
     async () => {
       const r = makeRepo();
@@ -1393,7 +1396,7 @@ describe("the binding rules", () => {
     testLimit(30_000),
   );
 
-  it(
+  it.skipIf(!onLinux)(
     "his click leaves his own worktree entries alone, even one whose folder is missing (T10-235)",
     async () => {
       const r = makeRepo();
