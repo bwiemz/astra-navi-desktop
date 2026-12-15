@@ -82,6 +82,7 @@ describe("takeSample", () => {
       passphrase: "evening-sample-passphrase",
       principal: "evening-ci",
       scriptedModel,
+      selfRepair: {},
     });
   }, testLimit(60_000)); // starting a daemon is several times slower on Windows
   afterAll(async () => {
@@ -105,7 +106,7 @@ describe("takeSample", () => {
       expect(sample.rootBytes).toBeGreaterThanOrEqual(sample.herDbBytes);
       expect(sample.recall).toEqual([]);
       expect(sample.dreaming.localOnly).toBe(true);
-      expect(Array.isArray(sample.repairs)).toBe(true);
+      expect(sample.repairs).toEqual([]);
     },
     testLimit(30_000), // a count over every table and a walk of the root
   );

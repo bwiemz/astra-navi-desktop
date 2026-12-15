@@ -89,31 +89,22 @@ function tally<T>(items: readonly T[], key: (item: T) => string): Record<string,
   return counts;
 }
 
-/** `repair.list`'s jobs as { id, outcome, tries }; none when the answer is not a list of jobs. */
+/** The part of a `repair.list` job the sample reads. */
+interface ListedJob {
+  id?: unknown;
+  outcome?: unknown;
+  attempts?: unknown;
+}
+
+/** `repair.list`'s `{ jobs }` as { id, outcome, tries }; an open job's outcome is "open". */
 function repairsOf(answer: unknown): Sample["repairs"] {
   const jobs = (answer as { jobs?: unknown } | null)?.jobs;
   if (!Array.isArray(jobs)) return [];
-  return jobs.map((raw: unknown) => {
-    const job = (raw ?? {}) as { id?: unknown; outcome?: unknown; attempts?: unknown };
-    return {
-      id: typeof job.id === "string" ? job.id : "",
-      outcome: typeof job.outcome === "string" ? job.outcome : "open",
-      tries: Array.isArray(job.attempts) ? job.attempts.length : 0,
-    };
-  });
-}
-
-/**
- * The repair log. A daemon without the self-repair subsystem wired (the CI rig's) does not know
- * the method: that is an empty log, not a failed sample.
- */
-async function listRepairs(daemon: AstraDaemon): Promise<Sample["repairs"]> {
-  try {
-    return repairsOf(await daemon.invokeRpc("repair.list"));
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Unknown daemon RPC method")) return [];
-    throw error;
-  }
+  return (jobs as ListedJob[]).map((job) => ({
+    id: typeof job.id === "string" ? job.id : "",
+    outcome: typeof job.outcome === "string" ? job.outcome : "open",
+    tries: Array.isArray(job.attempts) ? job.attempts.length : 0,
+  }));
 }
 
 export async function takeSample(daemon: AstraDaemon, ctx: SampleContext): Promise<Sample> {
@@ -146,7 +137,7 @@ export async function takeSample(daemon: AstraDaemon, ctx: SampleContext): Promi
     episodes: rows["episodes"] ?? 0,
     rssMb: { node: process.memoryUsage().rss / MB, llama: await llamaRssMb() },
     dreaming: daemon.getDreamingStatus(),
-    repairs: await listRepairs(daemon),
+    repairs: repairsOf(await daemon.invokeRpc("repair.list")),
     recall: await ctx.recall(),
   };
 }
