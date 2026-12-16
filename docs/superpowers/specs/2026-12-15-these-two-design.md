@@ -228,6 +228,9 @@ interface LogAnchor {
   took the one at 16:04:33". A log open
   in his IDE is anchored by the bridge directly. The existing build-log parser (`unrealBuildWatch.ts`) is not
   changed.
+- **Exclusions inside those folders (M3):** an excluded subfolder, `Saved/`, `Saved/Logs` or single file is never
+  read or taken as a place, even inside an allowed repository or project: grep hits there are dropped before any
+  file is read (and never make another hit ambiguous), and excluded logs are never opened or counted.
 - **No match:** `anchor: null`, and the card says she reasons from the text alone.
 - Paths never reach the page. The page gets `shownPath` / `shownName`; for "Open", the mark's path goes to desktop
   main, which swaps it for a jump id before the page sees it, as it does for 8B-3b's `openPath` and `root`.

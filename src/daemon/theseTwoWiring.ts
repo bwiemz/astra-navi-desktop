@@ -234,6 +234,8 @@ export class TheseTwoWiring {
         uncommitted: gitFileUncommitted,
         showHead: gitShowHead,
       },
+      // Inside an allowed folder, an excluded subfolder, Saved/Logs or file is still not read (M3).
+      excluded: (file) => this.excluded({ path: file }),
       ...deps.anchor,
     };
   }

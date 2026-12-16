@@ -39,6 +39,15 @@ export interface AnchorDeps {
     uncommitted: typeof gitFileUncommitted;
     showHead: typeof gitShowHead;
   };
+  /**
+   * A file or folder he excluded: never listed, read or taken as a mark's place (M3). The wiring
+   * passes its exclusion check; left out, nothing is excluded.
+   */
+  excluded?(file: string): boolean;
+}
+
+function off(deps: AnchorDeps, file: string): boolean {
+  return deps.excluded?.(file) === true;
 }
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -226,6 +235,7 @@ async function resolveInside(
 }
 
 async function tryRead(deps: AnchorDeps, file: string): Promise<string[] | null> {
+  if (off(deps, file)) return null;
   try {
     return splitLines(await deps.readFile(file));
   } catch {
@@ -240,7 +250,9 @@ async function readInside(
   relFile: string,
   lexical = true,
 ): Promise<{ abs: string; rel: string; lines: string[] } | null> {
-  const hit = await resolveInside(root, path.join(root, relFile), lexical);
+  const asNamed = path.join(root, relFile);
+  if (off(deps, asNamed)) return null;
+  const hit = await resolveInside(root, asNamed, lexical);
   if (hit === null) return null;
   const lines = await tryRead(deps, hit.abs);
   return lines === null ? null : { ...hit, lines };
@@ -393,7 +405,7 @@ async function anchorFromHint(
   deps: AnchorDeps,
   hint: CodeHint,
 ): Promise<FileAnchor | null> {
-  if (hint.startLine < 1 || hint.endLine < hint.startLine) return null;
+  if (hint.startLine < 1 || hint.endLine < hint.startLine || off(deps, hint.file)) return null;
   const dir = path.dirname(hint.file);
   const repoRoot = await deps.git.root(dir);
   let abs = hint.file;
@@ -460,7 +472,12 @@ async function anchorByGrep(
     const hits = await deps.git.grep(r, needle, { maxHits: GREP_CAP });
     // A list cut at the cap is incomplete, so the answer would be a guess.
     if (hits.length >= GREP_CAP) return null;
-    for (const hit of hits) candidates.push({ root: r, file: hit.file, start: hit.line - idx });
+    for (const hit of hits) {
+      // A hit in a place he excluded is no candidate: it is never read, and never makes another ambiguous.
+      if (!off(deps, path.join(r, hit.file))) {
+        candidates.push({ root: r, file: hit.file, start: hit.line - idx });
+      }
+    }
   }
   const confirmed: {
     c: (typeof candidates)[number];
@@ -530,7 +547,7 @@ async function anchorOldSideInHead(
     if (hits.length >= GREP_CAP) return null;
     for (const h of hits) {
       const start = h.line - idx;
-      if (start < 1) continue;
+      if (start < 1 || off(deps, path.join(r, h.file))) continue;
       const text = await deps.git.showHead(r, h.file);
       const win = text === null ? null : windowAt(splitLines(text), start, oldSide.length);
       if (win !== null && sameLines(win, oldSide)) {
@@ -558,6 +575,7 @@ async function anchorRemoved(
     const found = await deps.git.grep(r, needle, { rev: "HEAD", maxHits: GREP_CAP });
     if (found.length >= GREP_CAP) return null;
     for (const h of found) {
+      if (off(deps, path.join(r, h.file))) continue;
       if (file === null || h.file === file) hits.push({ root: r, file: h.file, line: h.line });
     }
   }
@@ -674,6 +692,7 @@ export async function anchorLog(
 ): Promise<LogAnchor | null> {
   try {
     if (hint) {
+      if (off(deps, hint.file)) return null;
       const own = await deriveLogProject(hint.file);
       if (own === null) return null;
       const direct = own.exists
@@ -694,13 +713,15 @@ export async function anchorLog(
  * R52), is it, found as R33's follow finds a rotated line (R74). Matching it by category,
  * verbosity and message would take the newest run's repeat of the same warning. Only a copy from
  * the Output Log panel, which has no time, is matched that way, newest first (current, then
- * backups), with how often it appears.
+ * backups), with how often it appears. A Logs folder or log file he excluded is not searched (M3).
  */
 async function searchLog(
   deps: AnchorDeps,
   project: LogProject,
   text: string,
 ): Promise<LogAnchor | null> {
+  if (off(deps, project.logsDir)) return null;
+  const skip = (file: string): boolean => off(deps, file);
   const first = splitLines(text).find((l) => l.trim() !== "") ?? "";
   const parsed = parseUnrealLogLine(first.trim());
   const asWritten = spaced(first);
@@ -711,8 +732,9 @@ async function searchLog(
           project.projectName,
           { category: parsed.category, verbosity: parsed.verbosity },
           (raw) => spaced(raw) === asWritten,
+          { skip },
         )
-      : await findLogLine(project.logsDir, project.projectName, first);
+      : await findLogLine(project.logsDir, project.projectName, first, { skip });
   return hit
     ? anchorFromHit(deps, project, hit.path, hit.line, hit.occurrences, hit.parsed.loggedAtMs)
     : null;
@@ -727,6 +749,7 @@ async function anchorFromHit(
   occurrences: number,
   loggedAtMs: number | null,
 ): Promise<LogAnchor | null> {
+  if (off(deps, project.logsDir) || off(deps, file)) return null;
   if (!(await logFileOk(project, file))) return null;
   const own = await deps.readLogLine(file, line);
   if (own === null) return null;
@@ -791,8 +814,13 @@ async function recheckLog(anchor: LogAnchor, deps: AnchorDeps): Promise<Rechecke
   const derived = await deriveLogProject(anchor.path);
   if (derived === null) return { stale: null };
   const { project } = derived;
+  // An excluded Logs folder is not read: that is "cannot tell", not "gone".
+  if (off(deps, project.logsDir)) return { stale: null };
   // A deleted log has no line of its own: the follow below finds where it went, or reports gone.
-  const own = derived.exists ? await deps.readLogLine(anchor.path, anchor.line) : null;
+  const own =
+    derived.exists && !off(deps, anchor.path)
+      ? await deps.readLogLine(anchor.path, anchor.line)
+      : null;
   if (own !== null && linesHash([own]) === anchor.lineHash) return { stale: null };
   // Follow by the anchored line's own hash, never by the mark's text: a panel copy or a redacted
   // text differs from the file line, and a recurring warning at another time hashes differently.
@@ -801,6 +829,7 @@ async function recheckLog(anchor: LogAnchor, deps: AnchorDeps): Promise<Rechecke
     project.projectName,
     { category: anchor.category, verbosity: anchor.verbosity },
     (raw) => linesHash([raw]) === anchor.lineHash,
+    { skip: (file) => off(deps, file) },
   );
   const followed = hit
     ? await anchorFromHit(deps, project, hit.path, hit.line, hit.occurrences, hit.parsed.loggedAtMs)

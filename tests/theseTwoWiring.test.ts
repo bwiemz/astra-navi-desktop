@@ -934,9 +934,16 @@ describe("a mark hidden as it is taken", () => {
 
   it("her words name only the label: no file, line or time", async () => {
     const project = closedProject();
+    // His project is open to her. He excludes its Saved folder while the line is being read, so
+    // the place is found and then hidden as it is taken (excluded before, it is not looked for: M3).
+    let savedExcluded = false;
     const anchor: AnchorDeps = {
       ...NO_ANCHOR,
-      readLogLine,
+      readLogLine: async (file, n) => {
+        const line = await readLogLine(file, n);
+        savedExcluded = true;
+        return line;
+      },
       unrealProject: () => ({
         projectName: "ClosedGame",
         projectDir: project,
@@ -944,8 +951,7 @@ describe("a mark hidden as it is taken", () => {
       }),
     };
     const r = wiringRig({ anchor });
-    // His project is open to her; its Saved folder is not.
-    r.exclude.test = (t) => t.path?.startsWith(join(project, "Saved")) === true;
+    r.exclude.test = (t) => savedExcluded && t.path?.startsWith(join(project, "Saved")) === true;
     r.selection.next = selectedText(
       "[2026.12.15-16.04.33:123][ 42]LogClosed: Warning: Ammo pool exhausted",
     );
@@ -1033,6 +1039,74 @@ describe("a mark hidden since it was taken", () => {
     await r.wiring.capture();
     expect(asked).toContain("/home/him/Shooter");
     expect(asked).not.toContain("/home/him/Secret");
+  });
+});
+
+describe("a place he excluded is never read for a mark (M3)", () => {
+  const LINE = "  config.apply(tuningTableForBosses);";
+  const WARN = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Ammo pool exhausted";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+
+  it("a grep hit in an excluded folder is not read, and the open one is the place", async () => {
+    const repo = tempDir();
+    for (const dir of ["Secret", "Source"]) {
+      mkdirSync(join(repo, dir));
+      writeFileSync(join(repo, dir, "Tuning.cpp"), `// one\n${LINE}\n`);
+    }
+    const read: string[] = [];
+    const r = wiringRig({
+      approvedRoots: () => [repo],
+      anchor: {
+        ...NO_ANCHOR,
+        repos: async () => [repo],
+        readFile: async (file: string) => {
+          read.push(file);
+          return `// one\n${LINE}\n`;
+        },
+        git: {
+          ...NO_ANCHOR.git,
+          root: async () => repo,
+          grep: async () => [
+            { file: "Secret/Tuning.cpp", line: 2 },
+            { file: "Source/Tuning.cpp", line: 2 },
+          ],
+        },
+      },
+    });
+    r.exclude.test = (t) => t.path?.startsWith(join(repo, "Secret")) === true;
+    r.selection.next = selectedText(LINE);
+    await r.wiring.capture();
+    expect(read.some((f) => f.includes("Secret"))).toBe(false);
+    expect(r.wiring.store.get("A")?.anchor).toMatchObject({ shownPath: "Source/Tuning.cpp" });
+  });
+
+  it("an excluded Saved/Logs is not searched, though its project folder is not excluded", async () => {
+    const project = tempDir();
+    const logsDir = join(project, "Saved", "Logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, "Shooter.log"), `${FILL}\n${WARN}\n`);
+    const lines: string[] = [];
+    const r = wiringRig({
+      anchor: {
+        ...NO_ANCHOR,
+        unrealProject: () => ({ projectName: "Shooter", projectDir: project, logsDir }),
+        readLogLine: async (file: string, n: number) => {
+          lines.push(file);
+          return readLogLine(file, n);
+        },
+      },
+    });
+    r.selection.next = selectedText(WARN);
+    await r.wiring.capture();
+    // Not excluded: the line is found where it is.
+    expect(r.wiring.store.get("A")?.anchor).toMatchObject({ kind: "log", line: 2 });
+    expect(lines.length).toBeGreaterThan(0);
+    lines.length = 0;
+    r.exclude.test = (t) => t.path?.startsWith(logsDir) === true;
+    r.selection.next = selectedText(WARN);
+    await r.wiring.capture({ label: "B" });
+    expect(lines).toEqual([]);
+    expect(r.wiring.store.get("B")?.anchor ?? null).toBeNull();
   });
 });
 

@@ -1521,3 +1521,160 @@ describe("round 5: one block at two indent depths", () => {
     testLimit(60_000),
   );
 });
+
+describe("a place he excluded is never read for a mark (M3)", () => {
+  const commit = (msg: string): void =>
+    git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg);
+  const TUNING = [
+    "void secretTuning(Config& config) {",
+    "  config.apply(tuningTableForBosses);",
+    "}",
+  ];
+  const ONLY_PRIVATE = "  config.apply(onlyInThePrivateFolder);";
+  const OLDER = "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: Ammo pool exhausted";
+  const NEWER = "[2026.12.15-17.30.00:001][  7]LogShooter: Warning: Ammo pool exhausted";
+  const FILL = "[2026.12.15-16.04.30:001][  1]LogInit: Display: Booting";
+  const backup = (): string => join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
+  const current = (): string => join(logsDir, "Shooter.log");
+  const under = (dir: string) => (p: string) =>
+    [join(repo, dir), join(realRepo, dir)].some((d) => p === d || p.startsWith(`${d}/`));
+
+  beforeAll(() => {
+    mkdirSync(join(repo, "private"), { recursive: true });
+    mkdirSync(join(repo, "open"), { recursive: true });
+    writeFileSync(join(repo, "private", "tuning.cpp"), `${TUNING.join("\n")}\n`);
+    writeFileSync(join(repo, "open", "tuning.cpp"), `${TUNING.join("\n")}\n`);
+    writeFileSync(join(repo, "private", "only.cpp"), `// one\n${ONLY_PRIVATE}\n`);
+    git(repo, "add", "private", "open");
+    commit("tuning twice");
+  });
+  afterAll(() => {
+    git(repo, "rm", "-q", "-r", "-f", "private", "open");
+    commit("drop tuning");
+    rmSync(backup(), { force: true });
+  });
+
+  /** The deps with `excluded` set, recording every file read through them. */
+  function watched(excluded?: (p: string) => boolean): { d: AnchorDeps; read: string[] } {
+    const read: string[] = [];
+    const d = deps({
+      ...(excluded ? { excluded } : {}),
+      readFile: async (f) => {
+        read.push(f);
+        return readFileCapped(f);
+      },
+      readLogLine: async (f, n) => {
+        read.push(f);
+        return readLogLine(f, n);
+      },
+      git: {
+        ...deps().git,
+        showHead: async (r, f) => {
+          read.push(join(r, f));
+          return gitShowHead(r, f);
+        },
+      },
+    });
+    return { d, read };
+  }
+
+  it(
+    "code in an excluded folder and in an open one anchors to the open one; the excluded copy is never read",
+    async () => {
+      // Both copies count without the exclusion, so the place cannot be told.
+      expect(await anchorCode(TUNING.join("\n"), watched().d)).toBeNull();
+      const { d, read } = watched(under("private"));
+      const a = await anchorCode(TUNING.join("\n"), d);
+      expect(a).toMatchObject({ shownPath: "open/tuning.cpp", startLine: 1, endLine: 3 });
+      expect(read.filter(under("private"))).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a removed line whose only copy in HEAD is in an excluded folder is not anchored, and HEAD's copy is not read",
+    async () => {
+      const headed = [
+        "--- a/private/only.cpp",
+        "+++ b/private/only.cpp",
+        "@@ -2,1 +2,0 @@",
+        `-${ONLY_PRIVATE}`,
+      ].join("\n");
+      const open = watched();
+      expect(await anchorCode(`-${ONLY_PRIVATE}`, open.d)).toMatchObject({
+        side: "removed",
+        shownPath: "private/only.cpp",
+      });
+      expect(await anchorCode(headed, open.d)).toMatchObject({ side: "removed" });
+      const { d, read } = watched(under("private"));
+      expect(await anchorCode(`-${ONLY_PRIVATE}`, d)).toBeNull();
+      expect(await anchorCode(headed, d)).toBeNull();
+      expect(read).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an excluded Saved/Logs is not searched: no anchor from it, with or without a hint, and no line read",
+    async () => {
+      writeFileSync(current(), `${FILL}\n${OLDER}\n`);
+      expect(await anchorLog(OLDER, watched().d)).toMatchObject({ path: current(), line: 2 });
+      const { d, read } = watched((p) => p === logsDir || p.startsWith(`${logsDir}/`));
+      expect(await anchorLog(OLDER, d)).toBeNull();
+      expect(await anchorLog(OLDER, d, { file: current(), line: 2 })).toBeNull();
+      expect(await anchorLog("LogShooter: Warning: Ammo pool exhausted", d)).toBeNull();
+      expect(read).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an excluded backup is not searched: a line only there is not anchored, and the count leaves it out",
+    async () => {
+      writeFileSync(backup(), `${FILL}\n${FILL}\n${OLDER}\n`);
+      writeFileSync(current(), `${FILL}\n${NEWER}\n`);
+      const open = watched();
+      expect(await anchorLog(OLDER, open.d)).toMatchObject({ path: backup(), line: 3 });
+      const panelCopy = "LogShooter: Warning: Ammo pool exhausted";
+      expect(await anchorLog(panelCopy, open.d)).toMatchObject({ occurrences: 2 });
+      const { d, read } = watched((p) => p === backup());
+      expect(await anchorLog(OLDER, d)).toBeNull();
+      expect(await anchorLog(OLDER, d, { file: backup(), line: 3 })).toBeNull();
+      expect(await anchorLog(panelCopy, d)).toMatchObject({
+        path: current(),
+        line: 2,
+        occurrences: 1,
+      });
+      expect(read.filter((f) => f === backup())).toEqual([]);
+      rmSync(backup());
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a rotated line is not followed into an excluded backup",
+    async () => {
+      writeFileSync(current(), `${FILL}\n${OLDER}\n`);
+      const anchor = (await anchorLog(OLDER, watched().d)) as LogAnchor;
+      const mark: Mark = {
+        label: "A",
+        route: "clipboard",
+        source: "Unreal log",
+        text: OLDER,
+        takenAt: 0,
+        windowRect: null,
+        textRect: null,
+        anchor,
+        stale: null,
+      };
+      writeFileSync(backup(), readFileSync(current()));
+      writeFileSync(current(), `${FILL}\n`);
+      expect((await recheck(mark, watched().d)).followed).toMatchObject({ path: backup() });
+      const { d, read } = watched((p) => p === backup());
+      expect(await recheck(mark, d)).toEqual({ stale: { gone: true } });
+      expect(read.filter((f) => f === backup())).toEqual([]);
+      rmSync(backup());
+    },
+    testLimit(30_000),
+  );
+});

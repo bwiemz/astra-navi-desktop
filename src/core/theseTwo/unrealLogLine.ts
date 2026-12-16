@@ -210,7 +210,12 @@ async function isRegularFile(file: string): Promise<boolean> {
   }
 }
 
-async function orderedLogs(logsDir: string, projectName: string): Promise<string[]> {
+/** Files `skip` names (he excluded them) are left out before anything else touches them. */
+async function orderedLogs(
+  logsDir: string,
+  projectName: string,
+  skip: (file: string) => boolean = () => false,
+): Promise<string[]> {
   let names: string[];
   try {
     names = await readdir(logsDir);
@@ -220,13 +225,15 @@ async function orderedLogs(logsDir: string, projectName: string): Promise<string
   const files: string[] = [];
   const current = path.join(logsDir, `${projectName}.log`);
   // A FIFO or device named like a log would block the stream reader: only regular files count.
-  if (names.includes(`${projectName}.log`) && (await isRegularFile(current))) files.push(current);
+  if (names.includes(`${projectName}.log`) && !skip(current) && (await isRegularFile(current))) {
+    files.push(current);
+  }
   const prefix = `${projectName}-backup-`;
   const backups: { file: string; when: number }[] = [];
   for (const name of names) {
     if (!name.startsWith(prefix) || !name.endsWith(".log")) continue;
     const file = path.join(logsDir, name);
-    if (!(await isRegularFile(file))) continue;
+    if (skip(file) || !(await isRegularFile(file))) continue;
     const m = BACKUP_NAME.exec(name);
     let when: number;
     if (m) {
@@ -248,19 +255,20 @@ async function orderedLogs(logsDir: string, projectName: string): Promise<string
 /**
  * Finds the captured line in `<Project>.log` and then the backups, newest first (backups ordered by
  * the date in their names, by mtime when a name does not parse). `occurrences` counts matches in
- * every file searched; the returned line is the last match in the newest file that has one.
+ * every file searched; the returned line is the last match in the newest file that has one. A file
+ * `skip` names is never opened, and does not count.
  */
 export async function findLogLine(
   logsDir: string,
   projectName: string,
   captured: string,
-  opts: { maxFiles?: number } = {},
+  opts: { maxFiles?: number; skip?: (file: string) => boolean } = {},
 ): Promise<{ path: string; line: number; occurrences: number; parsed: UnrealLogLine } | null> {
   const first = captured.split(/\r?\n/).find((l) => l.trim() !== "") ?? "";
   const target = parseWith(first.trim(), "utc");
   if (!target?.category) return null;
   const key = matchKey(target);
-  const files = (await orderedLogs(logsDir, projectName)).slice(
+  const files = (await orderedLogs(logsDir, projectName, opts.skip)).slice(
     0,
     Math.max(1, opts.maxFiles ?? DEFAULT_MAX_FILES),
   );
@@ -287,15 +295,16 @@ export async function findLogLine(
  * first and then the current log, within the same file limit as findLogLine. Only lines of the
  * anchored category and verbosity are hashed. In the first file that has a match the last one is
  * taken; `occurrences` counts matches in every file read. `parsed` is read in the file's own time base.
+ * A file `skip` names is never opened, as in findLogLine.
  */
 export async function findHashedLogLine(
   logsDir: string,
   projectName: string,
   want: { category: string | null; verbosity: string | null },
   matchesHash: (rawLine: string) => boolean,
-  opts: { maxFiles?: number } = {},
+  opts: { maxFiles?: number; skip?: (file: string) => boolean } = {},
 ): Promise<{ path: string; line: number; occurrences: number; parsed: UnrealLogLine } | null> {
-  const all = (await orderedLogs(logsDir, projectName)).slice(
+  const all = (await orderedLogs(logsDir, projectName, opts.skip)).slice(
     0,
     Math.max(1, opts.maxFiles ?? DEFAULT_MAX_FILES),
   );
