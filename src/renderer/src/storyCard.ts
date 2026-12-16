@@ -62,7 +62,7 @@ export function itemWords(item: { code?: string; text: string }): string {
 }
 
 /** Where an item is, as shown: `file:line`, or `file:line:column`; null when it names no file. */
-function placeOf(item: StoryErrorItemView): string | null {
+export function placeOf(item: StoryErrorItemView): string | null {
   if (item.file === undefined) return null;
   if (item.line === undefined) return item.file;
   const column = item.column === undefined ? "" : `:${item.column}`;

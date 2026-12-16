@@ -7,6 +7,7 @@ import type {
   StoryView,
 } from "../../../shared/settings.ts";
 import { isPlaceholderBranch } from "../../../shared/branchPlaceholder.ts";
+import { itemWords, placeOf } from "../storyCard.ts";
 
 /**
  * Phase 3 Memory Control Center panel (`#scrapbook-timeline-root`):
@@ -307,7 +308,6 @@ export function mountScrapbookTimelinePanel(
   };
 
   const loadStories = async (): Promise<void> => {
-    if (typeof bridge.listStories !== "function") return;
     try {
       const res = await bridge.listStories();
       stories = [...res.stories];
@@ -409,6 +409,16 @@ export function mountScrapbookTimelinePanel(
     }
     const body = el("div", "p3-item-body");
     body.append(el("div", "p3-item-title", row.goal));
+    // Which errors the story is about, so two stories of one build can be told apart (R69).
+    const items = el("ul", "p3-list story-items");
+    for (const item of row.hard.items) {
+      const li = el("li", "story-item");
+      li.append(el("span", "story-item-text", itemWords(item)));
+      const place = placeOf(item);
+      if (place !== null) li.append(" ", el("code", "story-item-location", place));
+      items.append(li);
+    }
+    body.append(items);
     body.append(el("div", undefined, row.fix ?? "What fixed it wasn't recorded"));
     const steps = el("ul", "p3-list");
     // A branch the watch did not know ("-", "unknown") is no name to show (R68).
@@ -684,6 +694,9 @@ export function mountScrapbookTimelinePanel(
     encryptionLocked = view.encryption?.locked === true;
     daysTogether = view.daysTogether;
     render();
+    // On focus and after a save: Clear Scrapbook (another panel) and "Don't bring this up again"
+    // (her window) change the stories behind this section (R76). His edit survives the redraw.
+    void loadStories();
   };
 
   render();

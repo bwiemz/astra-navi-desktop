@@ -444,4 +444,101 @@ describe("settings page: Stories, final fix wave", () => {
       `Saved ${localTime(SAVED_AT)} · feat/beta`,
     ]);
   });
+
+  // R69, pins storyRow's list of `row.hard.items` in scrapbookTimelinePanel.ts, drawn with
+  // storyCard.ts's `itemWords` and `placeOf`.
+  it("a row lists its errors under the goal, code first, then the place", async () => {
+    const items = [
+      {
+        code: "C2065",
+        file: "Source/Inv.cpp",
+        line: 142,
+        column: 7,
+        text: "'FInventorySlot': undeclared identifier",
+      },
+      { file: "Source/Bag.cpp", line: 9, text: "'Count': is not a member of 'FBag'" },
+      { file: "Build.cs", text: "<b>no line</b> here" },
+      { text: "Expected 3 slots, got 2" },
+    ];
+    const t = await mount(() => ({
+      stories: [
+        story({ id: "a", goal: "Same goal", fix: null, hard: { ...story().hard, items } }),
+        story({
+          id: "b",
+          goal: "Same goal",
+          fix: null,
+          hard: { ...story().hard, items: [{ code: "LNK2019", text: "unresolved external" }] },
+        }),
+        { kind: "unreadable", id: "u1", line: "x" },
+      ],
+      readable: true,
+    }));
+    await t.handle.refresh();
+    const rows = Array.from(t.section().querySelectorAll("li.story-row"));
+    const listed = (row: El | undefined): string[][] =>
+      Array.from(row?.querySelectorAll(".story-items > li") ?? []).map((li) => [
+        li.querySelector(".story-item-text")?.textContent ?? "",
+        li.querySelector(".story-item-location")?.textContent ?? "",
+      ]);
+
+    expect(listed(rows[0])).toEqual([
+      ["C2065 'FInventorySlot': undeclared identifier", "Source/Inv.cpp:142:7"],
+      ["'Count': is not a member of 'FBag'", "Source/Bag.cpp:9"],
+      ["<b>no line</b> here", "Build.cs"],
+      ["Expected 3 slots, got 2", ""],
+    ]);
+    expect(listed(rows[1])).toEqual([["LNK2019 unresolved external", ""]]);
+    // Under the goal, and set as text.
+    const list = rows[0]?.querySelector(".story-items") as unknown as {
+      previousElementSibling: { textContent: string | null } | null;
+    } | null;
+    expect(list?.previousElementSibling?.textContent).toBe("Same goal");
+    expect(t.section().querySelector("b")).toBeNull();
+    // Two stories with one goal and no fix are told apart by their errors.
+    expect(rows[0]?.textContent).not.toBe(rows[1]?.textContent);
+    // An unreadable row is as it was.
+    expect(rows[2]?.querySelector(".story-items")).toBeNull();
+    expect(rows[2]?.textContent).toBe("This story couldn't be read.Delete");
+  });
+
+  // R72, pins the removal of loadStories' `typeof bridge.listStories` guard: the bridge's type
+  // makes it required, and loadStories' own catch is what answers when it can't be called.
+  it("a bridge whose list can't be called says the stories couldn't be opened", async () => {
+    const t = await mount(() => ({ stories: [story()], readable: true }), {
+      listStories: undefined,
+    } as unknown as Partial<SettingsBridge>);
+    await flush();
+    expect(t.section().textContent).toContain("Your stories couldn't be opened.");
+    expect(t.section().textContent).not.toContain("No stories yet.");
+  });
+
+  // R76, pins syncView's re-list in scrapbookTimelinePanel.ts: Clear Scrapbook (another panel)
+  // and "Don't bring this up again" (her window) change the list behind this section.
+  it("syncView lists the stories again, keeping his edit and its focus", async () => {
+    let rows = [story(), story({ id: "s2", goal: "Second goal" })];
+    const t = await mount(() => ({ stories: rows, readable: true }));
+    await t.handle.refresh();
+    expect(t.section().querySelectorAll("li.story-row").length).toBe(2);
+
+    t.click(first(t.buttons("Edit")));
+    const [goal, fix] = Array.from(t.section().querySelectorAll("input[type='text']"));
+    if (!goal || !fix) throw new Error("expected goal and fix inputs");
+    goal.value = "Typed goal";
+    t.fire(goal, "input");
+    (fix as unknown as { focus: () => void }).focus();
+
+    rows = [story()];
+    vi.mocked(t.bridge.listStories).mockClear();
+    t.handle.syncView({
+      daysTogether: 1,
+      encryption: { locked: false },
+    } as unknown as SettingsView);
+    await flush();
+    expect(t.bridge.listStories).toHaveBeenCalledTimes(1);
+    expect(t.section().querySelectorAll("li.story-row").length).toBe(1);
+    expect(t.section().textContent).not.toContain("Second goal");
+    const [goal2, fix2] = Array.from(t.section().querySelectorAll("input[type='text']"));
+    expect(goal2?.value).toBe("Typed goal");
+    expect(t.win.document.activeElement).toBe(fix2);
+  });
 });
