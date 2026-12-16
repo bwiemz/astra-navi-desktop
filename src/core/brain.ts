@@ -2027,6 +2027,16 @@ export class Brain {
     return this.agentSpecMonitor.getStats();
   }
 
+  /** Returns the live `ShadowIfcTracker` enforcing Value-Level IFC for this conversation. */
+  getShadowIfcTracker(): ShadowIfcTracker {
+    return this.shadowIfc;
+  }
+
+  /** Returns the live deterministic `AgentSpecMonitor` for this conversation. */
+  getAgentSpecMonitor(): AgentSpecMonitor {
+    return this.agentSpecMonitor;
+  }
+
   /** Returns Astra's Phase v5.2 Evidence-Anchored Stance Policy controller (evaluated by MUSE). */
   getEvidenceStancePolicy(): EvidenceAnchoredStanceController {
     return this.evidenceStancePolicy;

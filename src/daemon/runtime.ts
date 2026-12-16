@@ -295,6 +295,10 @@ import {
   createWorldProactivityHandlers,
   type WorldProactivityController,
 } from "./handlers/worldProactivityHandlers.ts";
+import {
+  createReachyMiniHandlers,
+  type ReachyMiniController,
+} from "./handlers/reachyMiniHandlers.ts";
 
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
@@ -530,6 +534,7 @@ export class AstraDaemon {
   private readonly roomProtocols: RoomProtocolsController;
   private readonly worldProactivity: WorldProactivityController;
   private readonly dreaming3Pcc: Dreaming3PccController;
+  private readonly reachyMini: ReachyMiniController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
@@ -754,6 +759,14 @@ export class AstraDaemon {
       dataPath: this.dataPath,
       getEncryptedStore: () => this.encryptedStore,
       isLocked: () => this.isLocked() || this.screenLocked,
+    });
+    this.reachyMini = createReachyMiniHandlers({
+      config: this.config,
+      getBrain: () => this.brain,
+      getResourceGovernor: () => this.resourceGovernor,
+      getGameWatch: () => this.gameWatch,
+      getWyomingRouter: () => this.roomProtocols.getWyomingRouter(),
+      isScreenLocked: () => this.isLocked() || this.screenLocked,
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -1004,6 +1017,7 @@ export class AstraDaemon {
     const next = Boolean(locked);
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
+    void this.reachyMini.onPrivacyStateChange({ screenLocked: next }).catch(() => undefined);
     if (next) {
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
@@ -1014,6 +1028,7 @@ export class AstraDaemon {
   }
   killSyncHandsOff(off: boolean): void {
     this.ambientContinuity.setHandsOff(off);
+    void this.reachyMini.onPrivacyStateChange({ handsOff: off }).catch(() => undefined);
     if (off) {
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
@@ -1384,6 +1399,9 @@ export class AstraDaemon {
   }
   getWorldProactivity(): WorldProactivityController {
     return this.worldProactivity;
+  }
+  getReachyMini(): ReachyMiniController {
+    return this.reachyMini;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -2679,6 +2697,7 @@ export class AstraDaemon {
       freeVramBytes: () => this.engine?.freeVramBytes() ?? Promise.resolve(null),
       autoStartIdleScheduler: !this.options.skipBackgroundTimers,
     });
+    this.reachyMini.syncRuntimeHooks();
     if (cachedHardwareProfile === null && !this.options.skipBackgroundTimers) {
       // Auto-hydrate real GPU VRAM & system RAM profile in the background so Control Center
       // shows the detected VRAM tier immediately rather than 0.0 GiB before first brain turn.
@@ -3896,6 +3915,7 @@ export class AstraDaemon {
         read: webRead,
       },
     });
+    this.reachyMini.syncRuntimeHooks();
 
     const initialVaultRag = this.syncVaultRagFromConfig();
     // A peer only listed in the Workbench, never paired, is no reason to make an identity: with
@@ -4236,6 +4256,7 @@ export class AstraDaemon {
       onStarted: (game) => {
         this.osEventBus?.setGameState(game);
         this.resourceGovernor?.tier1Sentinel.setGameModeActive(true, game);
+        void this.reachyMini.onPrivacyStateChange({ gameModeActive: true }).catch(() => undefined);
         this.companionSenses?.onGameStarted(game);
         this.proactiveTuning?.beginGameMatch(game);
         void this.ambientContinuity.onGameTransition(true).catch(() => undefined);
@@ -4249,6 +4270,7 @@ export class AstraDaemon {
       onEnded: (game, minutes) => {
         this.osEventBus?.setGameState(null);
         this.resourceGovernor?.tier1Sentinel.setGameModeActive(false, null);
+        void this.reachyMini.onPrivacyStateChange({ gameModeActive: false }).catch(() => undefined);
         this.companionSenses?.onGameEnded(game, minutes);
         this.proactiveTuning?.endGameMatch();
         void this.ambientContinuity.onGameTransition(false).catch(() => undefined);
@@ -5128,6 +5150,7 @@ export class AstraDaemon {
       ...this.roomProtocols.buildRpcHandlers(),
       ...this.worldProactivity.buildRpcHandlers(),
       ...this.dreaming3Pcc.buildRpcHandlers(),
+      ...this.reachyMini.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
@@ -5227,6 +5250,7 @@ export class AstraDaemon {
     this.orders?.dispose();
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
+    await this.reachyMini.dispose().catch(() => undefined);
     void this.sight?.rest();
 
     const closing = (async () => {
