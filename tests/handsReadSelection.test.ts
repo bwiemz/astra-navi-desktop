@@ -599,6 +599,53 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
+      "reads each Chrome parent's links once, so a long list costs calls in step with its length",
+      () => {
+        // R73: telling whether a row embeds its cell searched the parent's links from the start
+        // for every child, so a list of n rows cost about n * n / 2 round trips.
+        const ran = python([
+          FAKE_BUS,
+          "from collections import Counter",
+          "asked = Counter()",
+          "class PNode(Node):",
+          "    parent = None",
+          "    def get_parent(self): return self.parent",
+          "def mk(role, text, children=(), links=None):",
+          "    n = PNode(role, children=list(children), ifaces=['Text', 'Hypertext'])",
+          "    n.texts, n.links = text, list(children) if links is None else links",
+          "    for c in children: c.parent = n",
+          "    return n",
+          "def cell(text): return mk('section', text, [mk('static', text, links=[])], links=[])",
+          "class HyperApi:",
+          "    @staticmethod",
+          "    def get_n_links(n): asked[('n', id(n))] += 1; return len(n.links)",
+          "    @staticmethod",
+          "    def get_link(n, i): asked['link'] += 1; return n.links[i]",
+          "class LinkApi:",
+          "    @staticmethod",
+          "    def get_object(link, i): return link",
+          "FakeAtspi.Hypertext, FakeAtspi.Hyperlink = HyperApi, LinkApi",
+          "class Pick:",
+          "    def __init__(s, so, sf, eo, ef): s.start_object, s.start_offset, s.end_object, s.end_offset = so, sf, eo, ef",
+          "for rows in (40, 80):",
+          "    asked.clear()",
+          "    body = [mk('section', '\\ufffc\\ufffc', [cell(str(i)), cell('code_%d;' % i)]) for i in range(rows)]",
+          "    head = mk('heading', 'File header', links=[])",
+          "    doc = mk('document web', '\\ufffc\\ufffc', [head, mk('section', '\\ufffc' * rows, body)])",
+          "    doc.ifaces.append('Document')",
+          "    frame = Node('frame', children=[doc]); frame.active = True",
+          "    bus.apps = [App('Google Chrome', frame)]",
+          "    bus.picks = [Pick(head, 0, body[-1].children[1], 5)]",
+          "    text = hands.read_selection()['text'].split('\\n')",
+          "    once = max(v for k, v in asked.items() if k != 'link') == 1",
+          "    print(rows, len(text), text[-1], asked['link'] <= 3 * rows, once)",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["40 81 code_ True True", "80 161 code_ True True"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
       "never turns the switch on, and answers not-on-bus when the bus is not there",
       () => {
         const ran = python([

@@ -1278,20 +1278,36 @@ def _parent(node: Any) -> Any:
         return None
 
 
-def _embeds(parent: Any, node: Any) -> bool:
-    """Whether the parent's text shows the node as an embedded object (a U+FFFC), so its
-    text is not in the parent's own. Without the parent's links that cannot be told, and
-    the node is read, as before."""
+def _embedded(parent: Any) -> set[Any] | None:
+    """The objects the parent's text shows as embedded (a U+FFFC each), or None when that
+    cannot be told: no links to read, or a read failed."""
     try:
         if "Hypertext" not in parent.get_interfaces():
-            return True
+            return None
+        found: set[Any] = set()
         for index in range(Atspi.Hypertext.get_n_links(parent)):
             link = Atspi.Hypertext.get_link(parent, index)
-            if link is not None and Atspi.Hyperlink.get_object(link, 0) == node:
-                return True
+            if link is not None:
+                found.add(Atspi.Hyperlink.get_object(link, 0))
+        return found
     except GLib.Error:
-        return True  # unknown: read it, as before, rather than lose it
-    return False
+        return None
+
+
+def _embeds_reader() -> Callable[[Any, Any], bool]:
+    """Whether the parent's text shows the node as an embedded object, so the node's text
+    is not in the parent's own. Each parent's links are read once for the whole read: a
+    search per child made a long list cost calls in the square of its length. When it
+    cannot be told the node is read, as before, rather than lost."""
+    known: dict[Any, set[Any] | None] = {}
+
+    def embeds(parent: Any, node: Any) -> bool:
+        if parent not in known:
+            known[parent] = _embedded(parent)
+        children = known[parent]
+        return children is None or node in children
+
+    return embeds
 
 
 def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]:
@@ -1299,6 +1315,7 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
     end, cut). One object is read in one bounded read; a selection across objects is read
     in document order from the first object's offset to the last object's."""
     state = {"exhausted": False}
+    embeds = _embeds_reader()
     pending = [root]
     seen = 0
     while pending and seen < SELECTION_WALK:
@@ -1335,7 +1352,7 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                             Atspi.Text.get_text,
                             Atspi.Text.get_character_count,
                             _parent,
-                            _embeds,
+                            embeds,
                         )
                         pieces.extend(more)
                         cut = cut or short
