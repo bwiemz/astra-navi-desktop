@@ -85,17 +85,23 @@ export function storyLine(story: StoryLineInput, now: Date): string {
 }
 
 /**
- * The project and its target as said in words (R75): a target that starts with the project's name
- * (case-insensitive) drops it, so `Orbit` + `OrbitEditor` is "Orbit Editor" and `Orbit` + `Orbit`
- * is "Orbit". Display only: the stored target and every match key keep the target as it is.
+ * The project and its target as said in words (R75, R75b). A target that starts with the
+ * project's name (case-insensitive) drops it only at a word boundary: `Orbit` + `Orbit` is "Orbit",
+ * `OrbitEditor` is "Orbit Editor" and `Orbit2Server` "Orbit 2Server" (the rest starts with an
+ * uppercase letter or a digit), and `Orbit-Server`, `Orbit_Server` or `Orbit Server` is "Orbit
+ * Server" (one separator goes too). Any other target is kept whole: `Orbital`, `orbiteditor`.
+ * Display only: the stored target and every match key keep the target as it is.
  */
 export function buildName(project: string, target: string): string {
+  const whole = `${project} ${target}`;
   const head = target.slice(0, project.length);
-  if (project === "" || head.toLowerCase() !== project.toLowerCase()) {
-    return `${project} ${target}`;
-  }
+  if (project === "" || head.toLowerCase() !== project.toLowerCase()) return whole;
   const rest = target.slice(project.length);
-  return rest === "" ? project : `${project} ${rest}`;
+  if (rest === "") return project;
+  if (/^[\p{Lu}\p{Nd}]/u.test(rest)) return `${project} ${rest}`;
+  const afterSeparator = rest.slice(1);
+  if (/^[-_ ]/.test(rest) && afterSeparator !== "") return `${project} ${afterSeparator}`;
+  return whole;
 }
 
 /** The words under a story that say when it applies. */

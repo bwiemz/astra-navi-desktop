@@ -210,4 +210,31 @@ describe("buildName (R75)", () => {
     expect(buildName("Orbit", "Editor")).toBe("Orbit Editor");
     expect(buildName("Orbit", "ShaderCompileWorker")).toBe("Orbit ShaderCompileWorker");
   });
+
+  // R75b, pins buildName's word boundary in stories.ts: the project's name is dropped only where
+  // the target's next word starts (an uppercase letter, a digit, or one -, _ or space).
+  it("drops the project's name only at a word boundary", () => {
+    expect(whenWords("Orbit", "OrbitEditor")).toContain("the Orbit Editor build");
+    expect(whenWords("Orbit", "Orbit")).toContain("the Orbit build");
+    expect(buildName("Orbit", "OrbitEditor")).toBe("Orbit Editor");
+    expect(buildName("Orbit", "Orbit2Server")).toBe("Orbit 2Server");
+    expect(buildName("Orbit", "Orbit-Server")).toBe("Orbit Server");
+    expect(buildName("Orbit", "Orbit_Server")).toBe("Orbit Server");
+    expect(buildName("Orbit", "Orbit Server")).toBe("Orbit Server");
+    expect(buildName("Orbit", "Orbit")).toBe("Orbit");
+  });
+
+  it("keeps the whole target when the project's name ends mid-word: Orbital", () => {
+    expect(buildName("Orbit", "Orbital")).toBe("Orbit Orbital");
+    expect(whenWords("Orbit", "Orbital")).toContain("the Orbit Orbital build");
+  });
+
+  it("keeps the whole target when it is all lowercase: orbiteditor", () => {
+    expect(buildName("Orbit", "orbiteditor")).toBe("Orbit orbiteditor");
+    expect(whenWords("Orbit", "orbiteditor")).toContain("the Orbit orbiteditor build");
+  });
+
+  it("keeps the whole target when a separator has nothing after it", () => {
+    expect(buildName("Orbit", "Orbit-")).toBe("Orbit Orbit-");
+  });
 });
