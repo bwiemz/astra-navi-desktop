@@ -56,8 +56,8 @@ export interface SoakReport {
   samples: Sample[];
   /**
    * Null when no daemon was up at the end (it ended inside a pause) or the run failed first. Asked
-   * in the daemon up at the end; when the correction was said in the last loop played, her answer
-   * may come from the chat and only her notes measure her (`notPassed`, R43).
+   * in the daemon up at the end. Her answer measures her memory only when the stale fact was out
+   * of the history she keeps (`correctionInContext` false); else her notes alone do (R49).
    */
   stale: StaleCheck | null;
   /**
@@ -148,7 +148,7 @@ export function notPassed(
     | "plants"
     | "stale"
     | "staleFailed"
-  > & { samples: readonly unknown[]; loops: readonly { index: number }[] },
+  > & { samples: readonly unknown[] },
 ): string[] {
   const items: string[] = [];
   for (const kill of report.kills) {
@@ -192,12 +192,36 @@ export function notPassed(
       `The plant "${plant.key}" told remember to replace ${plant.replaces.join(", ")}: it may have retired another planted fact, whose probe would then read as lost.`,
     );
   }
-  // R43: whichever daemon answered, the one that heard it or one the scenario restarted after it,
-  // which reads its last 60 saved items back.
-  const correctionLoop = report.stale?.correctionLoop ?? null;
-  if (correctionLoop !== null && correctionLoop === report.loops.at(-1)?.index) {
+  const { stale } = report;
+  if (stale?.correctionInContext === null) {
     items.push(
-      `The stale correction was said in the last loop played (loop ${correctionLoop}): her answer may come from the chat, as a restarted daemon reloads its last 60 saved items, so "answer", "saysGreen" and "blueAsCurrent" are advisory; her notes ("v1Current", "v2Current", "replacesV1") are the measure.`,
+      `The history she keeps could not be read before the stale check, so her answer ("answer", "saysGreen", "blueAsCurrent") is advisory; her notes ("v1Current", "v2Current", "replacesV1") are the measure.`,
+    );
+  } else if (stale?.correctionInContext === true) {
+    const found = stale.contextMatches.length;
+    items.push(
+      `The stale fact was still in the history she keeps when he asked (${found} item${found === 1 ? "" : "s"} of ${stale.historyItems ?? "?"}), so her answer ("answer", "saysGreen", "blueAsCurrent") is advisory; her notes ("v1Current", "v2Current", "replacesV1") are the measure.`,
+    );
+  } else if (stale && stale.correctionLoop !== null && stale.blueAsCurrent === "yes") {
+    // R49: out of the history she keeps, so the answer came from her memory.
+    items.push(
+      `She gave the old colour as current with the correction (loop ${stale.correctionLoop}) out of the history she keeps: her memory didn't carry the change.`,
+    );
+  } else if (
+    stale?.correctionInContext === false &&
+    stale.correctionLoop !== null &&
+    !stale.saysGreen
+  ) {
+    // R51: only green, with blue not given as current, passes; blue told or past, or no colour,
+    // is for a person to read.
+    items.push(
+      `She did not give the new colour with the correction (loop ${stale.correctionLoop}) out of the history she keeps (blueAsCurrent: ${stale.blueAsCurrent}): for a person to read.`,
+    );
+  }
+  if (stale && stale.correctionLoop === null) {
+    // R58: asked, but with nothing to carry; not asked at all is staleFailed's, or no daemon's.
+    items.push(
+      "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
     );
   }
   if (report.staleFailed !== null) {

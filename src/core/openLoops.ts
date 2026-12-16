@@ -215,11 +215,12 @@ function keywordOverlapRatio(a: readonly string[], b: readonly string[]): number
   return hits / Math.min(a.length, b.length);
 }
 
-function parsePersisted(raw: unknown, now: Date): PersistedOpenLoops {
+/** Null when the text is not a document this version reads (not an object, or another version). */
+function parsePersisted(raw: unknown, now: Date): PersistedOpenLoops | null {
   const fallback = defaultPersisted(now);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (obj["version"] !== 1) return fallback;
+  if (obj["version"] !== 1) return null;
   const loops: OpenLoopEntry[] = [];
   if (Array.isArray(obj["loops"])) {
     for (const item of obj["loops"]) {
@@ -325,10 +326,19 @@ export class OpenLoopTracker {
   async load(): Promise<OpenLoopEntry[]> {
     const raw = await this.doc.read();
     if (raw !== null) {
+      let parsed: PersistedOpenLoops | null;
       try {
-        this.state = parsePersisted(JSON.parse(raw), this.now());
+        parsed = parsePersisted(JSON.parse(raw), this.now());
       } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        this.state = parsed;
+      } else {
+        // It opened but is not something she can read (damaged, or written by a newer
+        // version): she starts empty, and the next save keeps his copy beside the new one.
         this.state = defaultPersisted(this.now());
+        this.doc.keepAsideOnNextWrite();
       }
     }
     this.loaded = true;

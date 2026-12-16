@@ -548,11 +548,12 @@ function validateAndSanitizeSlot(
   return clean;
 }
 
-function parsePersistedState(raw: unknown, now: Date): CompanionStateData {
+/** Null when the text is not a document this version reads (not an object, or another version). */
+function parsePersistedState(raw: unknown, now: Date): CompanionStateData | null {
   const fallback = defaultState(now);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (obj["version"] !== 1) return fallback;
+  if (obj["version"] !== 1) return null;
 
   const mood: CompanionMood =
     typeof obj["mood"] === "string" && MOOD_SET.has(obj["mood"])
@@ -707,10 +708,19 @@ export class CompanionStateStore {
   async load(): Promise<CompanionStateData> {
     const raw = await this.doc.read();
     if (raw !== null) {
+      let parsed: CompanionStateData | null;
       try {
-        this.state = parsePersistedState(JSON.parse(raw), this.now());
+        parsed = parsePersistedState(JSON.parse(raw), this.now());
       } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        this.state = parsed;
+      } else {
+        // It opened but is not something she can read (damaged, or written by a newer
+        // version): she starts empty, and the next save keeps his copy beside the new one.
         this.state = defaultState(this.now());
+        this.doc.keepAsideOnNextWrite();
       }
     }
     this.loaded = true;

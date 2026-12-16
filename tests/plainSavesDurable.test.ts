@@ -24,6 +24,10 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
     count: 7,
     why: "a stale creating-lock set aside and back; damaged files set aside and put back; files kept aside and quarantined at start",
   },
+  "src/core/heldForLater.ts": {
+    count: 1,
+    why: "a copy of what she held that could not be read is set aside before the next save",
+  },
   "src/core/keyRecovery.ts": { count: 2, why: "key files set aside for a recovery, and put back" },
   "src/core/mcpLockfile.ts": { count: 1, why: "a lockfile that does not open is set aside" },
   "src/core/profileBackup.ts": {

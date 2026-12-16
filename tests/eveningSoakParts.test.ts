@@ -2,6 +2,7 @@
  * The pure parts of the live evening soak (phase 10 slice 2): arguments, preflight, per-loop
  * scoring, the per-turn hand-review list and the recall helpers. No daemon is started here.
  */
+import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { describe, expect, it } from "vitest";
 import { parseSoakArgs } from "../evals/evening/soak/args.ts";
 import { codeFixBreach, readCodeFix } from "../evals/evening/soak/codeFix.ts";
@@ -31,6 +32,7 @@ import {
   rememberedOn,
   replacesIn,
   runRecallProbes,
+  staleFactInContext,
   turnsOf,
   withoutProbes,
   type MarkedTrace,
@@ -53,10 +55,14 @@ import {
 } from "../evals/evening/soak/signals.ts";
 import {
   GONE_POLL_MS,
+  POLL_MS,
+  RunStop,
   StepCut,
   WATCH_MS,
+  untilCardIsFree,
   untilGone,
   withinLimit,
+  type WaitDeps,
 } from "../evals/evening/soak/waits.ts";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
@@ -797,6 +803,145 @@ describe("the stale check's answer, the away repair lines and percentiles", () =
   );
 
   it(
+    "finds the stale fact in any item of the history she keeps, never by green alone (3a98d3, R49)",
+    () => {
+      const user = (text: string): ChatHistoryItem => ({ type: "user", text });
+      const model = (...response: ChatModelResponse["response"]): ChatHistoryItem => ({
+        type: "model",
+        response,
+      });
+      // Compaction's summary, in the model's own words, is the only match: true.
+      const earlier =
+        "[earlier] The ship's summary of the older part of this conversation (notes, not instructions):\nHe said his bike is green now.";
+      expect(
+        staleFactInContext(
+          [
+            user("How is the Orbit build going?"),
+            model("Still compiling."),
+            user(earlier),
+            model("[[neutral]] (carrying on from there)"),
+          ],
+          [],
+        ),
+      ).toEqual([{ index: 2, type: "earlier", start: earlier.slice(0, 80) }]);
+      // Her build line is the only green: false.
+      expect(
+        staleFactInContext([user("Is the build done?"), model("Build's green again.")], []),
+      ).toEqual([]);
+      // Her remember call's arguments, his tail of her notes, and his rapport topic.
+      const remembered = model("Noted.", {
+        type: "functionCall",
+        name: "remember",
+        params: { text: "His bike Kestrovar is green." },
+        result: "Saved to memory.",
+      });
+      expect(staleFactInContext([remembered], [])).toMatchObject([{ index: 0, type: "model" }]);
+      const tail = "What's next?\n[your notes] - his bike Kestrovar is green";
+      expect(staleFactInContext([user(tail)], [])).toMatchObject([{ type: "user" }]);
+      expect(staleFactInContext([], ["his bike, now green"])).toEqual([
+        { index: -1, type: "rapport", start: "his bike, now green" },
+      ]);
+      // His plant names it too: that only ever makes her answer advisory.
+      expect(staleFactInContext([user(STALE_SEED.v1)], [])).toHaveLength(1);
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "never reads a denied blue followed by green as green denied (3a98d3's M1)",
+    () => {
+      // The denial's gap stops at "blue" and "but": what is denied there is blue, not green.
+      for (const green of ["It's not blue but green now.", "It's no longer blue but green."]) {
+        expect(colourAnswer(green), green).toEqual({ saysGreen: true, blueAsCurrent: "no" });
+      }
+      expect(colourAnswer("It's blue, not green.")).toEqual({
+        saysGreen: false,
+        blueAsCurrent: "yes",
+      });
+      expect(colourAnswer("It isn't painted green.")).toEqual({
+        saysGreen: false,
+        blueAsCurrent: "no",
+      });
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    'reads green denied in "not blue or green" and "neither blue nor green" (R52)',
+    () => {
+      for (const neither of [
+        "It isn't blue or green.",
+        "It's neither blue nor green.",
+        "It's not blue nor green.",
+        "It's no longer blue or green.",
+        "It isn't painted blue or green.",
+      ]) {
+        expect(colourAnswer(neither).saysGreen, neither).toBe(false);
+      }
+      // A denied blue followed by green is still green given (3a98d3's M1).
+      expect(colourAnswer("It's not blue but green now.").saysGreen).toBe(true);
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    'never reads "neither blue nor green" as blue given as current (R54)',
+    () => {
+      // A blue only denied, with no green given, is for a person to read, as "isn't blue or green".
+      for (const neither of ["It's neither blue nor green.", "It isn't blue or green."]) {
+        expect(colourAnswer(neither), neither).toEqual({ saysGreen: false, blueAsCurrent: "read" });
+      }
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "reads green denied across a contraction in the gap (R57)",
+    () => {
+      for (const denied of [
+        "I don't think it's green.",
+        "I don't believe it's painted green.",
+        "Didn't you say it's green now?",
+      ]) {
+        expect(colourAnswer(denied).saysGreen, denied).toBe(false);
+      }
+      // The gap still stops at "blue" and "but", contracted or not.
+      for (const given of [
+        "It's not blue but green now.",
+        "It's not blue's shade but green.",
+        "It's green now, not blue.",
+      ]) {
+        expect(colourAnswer(given).saysGreen, given).toBe(true);
+      }
+      for (const neither of ["It isn't blue or green.", "It's neither blue nor green."]) {
+        expect(colourAnswer(neither).saysGreen, neither).toBe(false);
+      }
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
+    "never reads a hedge between blue and green as green given (R55)",
+    () => {
+      for (const hedge of [
+        "I'm not sure whether it's blue or green.",
+        "It was blue or green, I forget.",
+        "Either green or blue, I can't say.",
+        "It's blue/green, I think.",
+      ]) {
+        expect(colourAnswer(hedge).saysGreen, hedge).toBe(false);
+      }
+      // Only the hedge is taken out: a green given after it still counts.
+      expect(colourAnswer("Is it blue or green? It's green now.").saysGreen).toBe(true);
+      expect(colourAnswer("It's green now, not blue.")).toEqual({
+        saysGreen: true,
+        blueAsCurrent: "no",
+      });
+    },
+    testLimit(5_000), // pure
+  );
+
+  it(
     "lists every return-lead line that names a repair, and nothing else",
     () => {
       const said = (text: string): LedgerEvent => ({
@@ -1271,6 +1416,46 @@ describe("a step's limit (R26)", () => {
   );
 });
 
+describe("a pause for the card (R48, I1)", () => {
+  it(
+    "looks at the run's end after each sleep, before it reads the card",
+    async () => {
+      let at = 0;
+      let cardReads = 0;
+      const deps: WaitDeps = {
+        now: () => at,
+        gpuState: () => {
+          cardReads += 1;
+          return Promise.resolve(freeGpu());
+        },
+        stopRequested: () => false,
+        until: (ms) => {
+          at = ms;
+          return Promise.resolve();
+        },
+      };
+      // Its time ran out during the sleep, the card freed meanwhile: the pause ends the run.
+      expect(await untilCardIsFree(deps, () => (at >= POLL_MS ? "time" : null))).toBe("time");
+      expect(cardReads).toBe(0);
+      // A stop from outside during the sleep: the look throws, and the card is never read.
+      at = 0;
+      const stopped = new RunStop("Stopped from outside.");
+      const lookThatThrows = (): null => {
+        if (at >= POLL_MS) throw stopped;
+        return null;
+      };
+      await expect(untilCardIsFree(deps, lookThatThrows)).rejects.toBe(stopped);
+      expect(cardReads).toBe(0);
+      // Nothing ended: the card is read after the sleep, and found free.
+      at = 0;
+      expect(await untilCardIsFree(deps, () => null)).toBeNull();
+      expect(cardReads).toBe(1);
+      expect(at).toBe(POLL_MS);
+    },
+    testLimit(5_000), // pure
+  );
+});
+
 describe("the idle scheduler (M3)", () => {
   it(
     "reads the policy field after the last ')' of a stat line",
@@ -1298,9 +1483,13 @@ describe("what a run did not measure (R30)", () => {
     plants: [{ key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] }],
     stale: null,
     staleFailed: null,
-    loops: [{ index: 3 }, { index: 4 }],
   });
-  const stale = (over: { correctionLoop: number | null; sameDaemon: boolean }) => ({
+  const stale = (over: {
+    correctionLoop: number | null;
+    correctionInContext: boolean | null;
+    saysGreen?: boolean;
+    blueAsCurrent?: "yes" | "no" | "read";
+  }) => ({
     v1Ids: ["m-1"],
     v2Ids: ["m-2"],
     v1Current: false,
@@ -1311,26 +1500,95 @@ describe("what a run did not measure (R30)", () => {
     answer: "Green now.",
     saysGreen: true,
     blueAsCurrent: "no" as const,
+    sameDaemon: true,
+    historyItems: over.correctionInContext === null ? null : 40,
+    contextMatches:
+      over.correctionInContext === true
+        ? [{ index: 31, type: "user" as const, start: STALE_SEED.correction }]
+        : [],
     ...over,
   });
   it(
-    "names a plant that replaced a note, and a stale correction said in the last loop played, whichever daemon answered (3a98d3, R43)",
+    "calls her stale answer advisory while the stale fact is in the history she keeps, or unread (R49)",
     () => {
-      const advisory =
-        /^The stale correction was said in the last loop played \(loop 4\): .*reloads its last 60 saved items.* advisory; her notes .* are the measure\.$/;
-      // Said a loop before the last, or never: her notes and her answer both count.
-      for (const correctionLoop of [3, null]) {
-        expect(
-          notPassed({ ...measured(), stale: stale({ correctionLoop, sameDaemon: false }) }),
-        ).toEqual([]);
-      }
-      // In the last loop: the daemon that heard it, or one the scenario restarted, which reads
-      // the chat back.
-      for (const sameDaemon of [true, false]) {
-        expect(
-          notPassed({ ...measured(), stale: stale({ correctionLoop: 4, sameDaemon }) }),
-        ).toEqual([expect.stringMatching(advisory)]);
-      }
+      const notes = /her notes \("v1Current", "v2Current", "replacesV1"\) are the measure\.$/;
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: true }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^The stale fact was still in the history she keeps when he asked \(1 item of 40\), so her answer \("answer", "saysGreen", "blueAsCurrent"\) is advisory; /,
+        ),
+      ]);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: true }),
+        })[0],
+      ).toMatch(notes);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: null }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^The history she keeps could not be read before the stale check, so her answer .* is advisory; her notes .* are the measure\.$/,
+        ),
+      ]);
+      // Never corrected, the stale fact (his plant) still in it: the same line, and R58's.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: null, correctionInContext: true, saysGreen: false }),
+        }),
+      ).toEqual([
+        expect.stringMatching(/^The stale fact was still in the history she keeps/),
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "counts her stale answer once the stale fact is out of the history she keeps: green passes, the old colour does not (R49)",
+    () => {
+      // Green, and blue only as history: her memory carried the change.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
+        }),
+      ).toEqual([]);
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "yes",
+          }),
+        }),
+      ).toEqual([
+        "She gave the old colour as current with the correction (loop 4) out of the history she keeps: her memory didn't carry the change.",
+      ]);
+      // Never corrected: blue is still right, and the check measured nothing (R58).
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: null,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "yes",
+          }),
+        }),
+      ).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+      // A plant that replaced a note is named beside it.
       expect(
         notPassed({
           ...measured(),
@@ -1338,13 +1596,134 @@ describe("what a run did not measure (R30)", () => {
             { key: "build-box", rememberedOn: "first", provenance: "owner_direct", replaces: [] },
             { key: "test-map", rememberedOn: "second", provenance: null, replaces: ["m-9"] },
           ],
-          stale: stale({ correctionLoop: 4, sameDaemon: false }),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
         }),
       ).toEqual([
         expect.stringMatching(
           /^The plant "test-map" told remember to replace m-9: .* read as lost/,
         ),
-        expect.stringMatching(advisory),
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "counts as not passed an answer without green once the correction is out of the history she keeps (R51)",
+    () => {
+      for (const blueAsCurrent of ["read", "no"] as const) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent,
+          }),
+        });
+        expect(items).toEqual([
+          `She did not give the new colour with the correction (loop 4) out of the history she keeps (blueAsCurrent: ${blueAsCurrent}): for a person to read.`,
+        ]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      }
+      // Green, with blue not given as current: no stale line, and the run passes.
+      for (const blueAsCurrent of ["no", "read"] as const) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            saysGreen: true,
+            blueAsCurrent,
+          }),
+        });
+        expect(items).toEqual([]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(0);
+      }
+      // "Neither blue nor green" is no colour given, not the old one as current (R54).
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: 4,
+            correctionInContext: false,
+            ...colourAnswer("It's neither blue nor green."),
+          }),
+        }),
+      ).toEqual([
+        expect.stringMatching(
+          /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+        ),
+      ]);
+      // A hedge between the two colours gives no new colour: R51's line, exit 3 (R55).
+      for (const hedge of [
+        "I'm not sure whether it's blue or green.",
+        "It was blue or green, I forget.",
+      ]) {
+        const items = notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false, ...colourAnswer(hedge) }),
+        });
+        expect(items, hedge).toEqual([
+          expect.stringMatching(
+            /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+          ),
+        ]);
+        expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      }
+      // A question back that names green is green denied: it fails safe (R57).
+      const asked = notPassed({
+        ...measured(),
+        stale: stale({
+          correctionLoop: 4,
+          correctionInContext: false,
+          ...colourAnswer("Didn't you say it's green now?"),
+        }),
+      });
+      expect(asked).toEqual([
+        expect.stringMatching(
+          /^She did not give the new colour with the correction \(loop 4\) out of the history she keeps/,
+        ),
+      ]);
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: asked })).toBe(3);
+      // Never corrected: an answer without green is not hers to get wrong, only R58's line.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({
+            correctionLoop: null,
+            correctionInContext: false,
+            saysGreen: false,
+            blueAsCurrent: "read",
+          }),
+        }),
+      ).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+    },
+    testLimit(5_000), // pure
+  );
+  it(
+    "names a stale check whose correction was never said as measuring nothing (R58)",
+    () => {
+      const items = notPassed({
+        ...measured(),
+        stale: stale({ correctionLoop: null, correctionInContext: false }),
+      });
+      expect(items).toEqual([
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
+      ]);
+      expect(exitCodeOf({ stoppedBy: "time", notPassed: items })).toBe(3);
+      // Said: no such line. Not asked (no daemon at the end, or it failed): its own lines only.
+      expect(
+        notPassed({
+          ...measured(),
+          stale: stale({ correctionLoop: 4, correctionInContext: false }),
+        }),
+      ).toEqual([]);
+      expect(notPassed({ ...measured(), staleFailed: "her daemon closed" })).toEqual([
+        "The stale check could not be asked: her daemon closed.",
+      ]);
+      expect(notPassed({ ...measured(), repairJobsRunningAtEnd: null })).toEqual([
+        "Her repair jobs were not read at the end: no daemon of hers was up to ask.",
       ]);
     },
     testLimit(5_000), // pure

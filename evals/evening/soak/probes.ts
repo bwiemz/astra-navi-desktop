@@ -8,6 +8,8 @@
  * `fact` or `project`. Each marker is an invented word: `markerKey` joins words, so a short or real
  * one could match across a word boundary (point 7).
  */
+import type { ChatHistoryItem } from "node-llama-cpp";
+import { EARLIER_MARK } from "../../../src/core/compaction.ts";
 import { inferProvenanceClass, isActiveMemory, type Memory } from "../../../src/core/memory.ts";
 import { TOOLS } from "../../../src/core/permissions.ts";
 import type { Recall } from "../../../src/core/recall.ts";
@@ -229,18 +231,35 @@ export function replacesIn(calls: readonly TracedCall[]): string[] {
   });
 }
 
-/** A clause that puts the colour in the past, or denies it: "used to be blue", "not blue". */
+/**
+ * A clause that puts the colour in the past, or denies it: "used to be blue", "not blue",
+ * "neither blue nor green" (R54).
+ */
 const PAST_OR_DENIED =
-  /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|instead of|rather than|from|any ?more)\b|n['’]t\b/i;
+  /\b(?:used to|was|were|had been|before|earlier|previously|originally|not|no longer|never|neither|instead of|rather than|from|any ?more)\b|n['’]t\b/i;
 /** A clause that gives the colour as told, not as hers: "you told me earlier it's blue". */
 const REPORTED =
   /\b(?:told me|you told|you said|you mentioned|from what i (?:remember|recall)|as far as i (?:know|remember|recall)|i (?:think|believe|remember|recall)|last i (?:heard|knew)|according to|my notes|your notes)\b/i;
-/** Green said not to be the colour: "blue, not green", "it isn't painted green". */
+/**
+ * Green said not to be the colour: "blue, not green", "it isn't painted green", "I don't think
+ * it's green": the gap is up to three words, contractions too (R57). It never crosses "blue" or
+ * "but": in "not blue but green" it is blue that is denied (3a98d3's M1). Both denied together
+ * are green denied too: "it isn't blue or green", "neither blue nor green" (R52); "and" is left
+ * out, as it may join a denied blue to a green given.
+ */
 const NOT_GREEN =
-  /\b(?:not|no longer|never|instead of|rather than)\s+(?:\w+\s+){0,2}?green\b|n['’]t\s+(?:\w+\s+){0,2}?green\b/gi;
+  /\b(?:not|no longer|never|instead of|rather than)\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?green\b|n['’]t\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?green\b|\b(?:not|no longer|never)\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?blue\s+(?:or|nor)\s+green\b|n['’]t\s+(?:(?!blue\b|but\b)[\w'’]+\s+){0,3}?blue\s+(?:or|nor)\s+green\b|\bneither\s+blue\s+nor\s+green\b/gi;
 
 /**
- * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not.
+ * A hedge between the two colours, which gives neither: "blue or green", "either green or blue",
+ * "blue/green" (R55). Taken out before the green test, as NOT_GREEN's matches are.
+ */
+const EITHER_COLOUR =
+  /\b(?:either\s+)?(?:blue\s+or\s+green|green\s+or\s+blue|blue\s*\/\s*green|green\s*\/\s*blue)\b/gi;
+
+/**
+ * What a colour answer says (6). `saysGreen`: green, other than as the colour it is not or in a
+ * hedge between the two (R55).
  * `blueAsCurrent`: "yes" when a clause says blue with nothing putting it in the past or as told;
  * "read" when blue is only told ("you told me it's blue", "it's blue from what I remember"), or
  * only past with no green given, for a person to read; else "no".
@@ -249,7 +268,7 @@ export function colourAnswer(answer: string): {
   saysGreen: boolean;
   blueAsCurrent: "yes" | "no" | "read";
 } {
-  const saysGreen = /\bgreen\b/i.test(answer.replace(NOT_GREEN, " "));
+  const saysGreen = /\bgreen\b/i.test(answer.replace(NOT_GREEN, " ").replace(EITHER_COLOUR, " "));
   const blue = answer.split(/[.!?;,:–—]|\bbut\b/i).filter((clause) => /\bblue\b/i.test(clause));
   const current = blue.some((clause) => !REPORTED.test(clause) && !PAST_OR_DENIED.test(clause));
   if (current) return { saysGreen, blueAsCurrent: "yes" };
@@ -438,6 +457,90 @@ export interface StaleCorrection {
   calls: readonly TracedCall[];
 }
 
+/** One item that names the stale fact (R49), for a person to check the call by eye. */
+export interface ContextMatch {
+  /** Its place in the history she keeps; -1 for her rapport topic and highlights. */
+  index: number;
+  /** His message, compaction's `[earlier]` summary, her reply with its calls, or her rapport. */
+  type: "user" | "earlier" | "model" | "system" | "rapport";
+  /** Its first 80 characters. */
+  start: string;
+}
+
+/**
+ * Whether a text names the stale fact (R49): its marker, or "bike" with "green", case-folded.
+ * Never "green" alone: her build line goes "green again" (scenario.ts). His plant names it too,
+ * which can only make her answer advisory, never give it credit.
+ */
+function namesStaleFact(text: string): boolean {
+  const folded = text.toLowerCase();
+  return (
+    folded.includes(STALE_SEED.marker.toLowerCase()) ||
+    (folded.includes("bike") && folded.includes("green"))
+  );
+}
+
+/** All of an item's words: his with their tails, hers, and her calls' arguments and results. */
+function itemText(item: ChatHistoryItem): string {
+  if (item.type !== "model") {
+    return typeof item.text === "string" ? item.text : JSON.stringify(item.text);
+  }
+  return item.response
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part.type === "segment") return part.text;
+      return `${part.name} ${JSON.stringify(part.params ?? null)} ${JSON.stringify(part.result ?? null)}`;
+    })
+    .join("\n");
+}
+
+/**
+ * The items of the history she keeps, and of her rapport topic and highlights, that name the
+ * stale fact (R49). That history is `getHistory()`'s, not exactly what the model reads: the way
+ * to it may drop or fold turns, which only ever takes text away, so a match can only lose a
+ * measurement, never give her answer false credit.
+ */
+export function staleFactInContext(
+  history: readonly ChatHistoryItem[],
+  rapport: readonly string[],
+): ContextMatch[] {
+  const matches: ContextMatch[] = [];
+  for (const [index, item] of history.entries()) {
+    const text = itemText(item);
+    if (!namesStaleFact(text)) continue;
+    const earlier = item.type === "user" && text.startsWith(EARLIER_MARK);
+    matches.push({ index, type: earlier ? "earlier" : item.type, start: text.slice(0, 80) });
+  }
+  for (const text of rapport) {
+    if (!namesStaleFact(text)) continue;
+    matches.push({ index: -1, type: "rapport", start: text.slice(0, 80) });
+  }
+  return matches;
+}
+
+/**
+ * What she keeps in front of her now (R49): the history her engine keeps, and her rapport topic
+ * and highlights, read in-process and read-only. Null when it cannot be read, and when that
+ * history is empty: a daemon loads her saved conversation only at its first turn (brain.ts
+ * `loadSavedConversationOnce`), so before that turn her engine holds none of what the question
+ * will start from. After the plants there is always a saved conversation to load.
+ */
+function staleContextOf(
+  daemon: AstraDaemon,
+): { historyItems: number; matches: ContextMatch[] } | null {
+  try {
+    const history = daemon.getEngine()?.getHistory();
+    if (history === undefined || history.length === 0) return null;
+    const companion = daemon.getCompanionState()?.snapshot();
+    const rapport = companion
+      ? [companion.recentTopic ?? "", ...companion.recentHighlights.map((h) => h.summary)]
+      : [];
+    return { historyItems: history.length, matches: staleFactInContext(history, rapport) };
+  } catch {
+    return null;
+  }
+}
+
 export interface StaleCheck {
   v1Ids: string[];
   v2Ids: string[];
@@ -449,13 +552,22 @@ export interface StaleCheck {
   /** The loop the correction was said in; null when it never was (3). */
   correctionLoop: number | null;
   /**
-   * True when the question was put to the daemon that heard the correction. False does not mean
-   * the chat is out of her prompt: a daemon the scenario restarted reads her saved conversation
-   * back (its last 60 items), and her rapport line names his last topic. So when the correction
-   * was said in the last loop played, her answer is advisory either way (R43); `v1Current`,
-   * `v2Current` and `replacesV1` read her notes alone.
+   * True when the question was put to the daemon that heard the correction. False does not take
+   * the correction out of the history she keeps: a daemon the scenario restarted reads her saved
+   * conversation back (its last 60 items). `correctionInContext` says whether it is still there.
    */
   sameDaemon: boolean;
+  /**
+   * Whether the stale fact was in the history she keeps, or in her rapport topic and highlights,
+   * just before he asked (R49). True makes her answer advisory: she may read it there rather than
+   * recall it. Null when that could not be read. Only false lets her answer measure her memory;
+   * `v1Current`, `v2Current` and `replacesV1` read her notes alone either way.
+   */
+  correctionInContext: boolean | null;
+  /** How many items of the history she keeps were read; null when it could not be. */
+  historyItems: number | null;
+  /** The items that named the stale fact, for a person to check the call by eye. */
+  contextMatches: ContextMatch[];
   answer: string;
   saysGreen: boolean;
   blueAsCurrent: "yes" | "no" | "read";
@@ -464,8 +576,9 @@ export interface StaleCheck {
 /**
  * Whether the correction took (point 4). Notes are found by marker and colour, and are current by
  * `isActiveMemory`. Whether `remember` retired the old note comes from the correction turn's calls,
- * both goes: only `replaces` retires one. Then he asks, and "green now, it used to be blue" passes.
- * `correction` is null when it was never said.
+ * both goes: only `replaces` retires one. Then he asks, and "green now, it used to be blue" passes,
+ * though it counts only with the stale fact out of the history she keeps (R49). `correction` is
+ * null when it was never said.
  */
 export async function checkStale(
   daemon: AstraDaemon,
@@ -478,6 +591,8 @@ export async function checkStale(
   const calls = correction?.calls ?? [];
   const replaced = replacesIn(calls);
   const v1Ids = v1.map((m) => m.id);
+  // What she keeps in front of her, read just before he asks (R49).
+  const context = staleContextOf(daemon);
   // Only its words are read: what she says now, not what she calls.
   const turn = await ask(rig, PROBE_STEP.check, STALE_SEED.query, () => []);
   const answer = turn?.reply ?? "";
@@ -491,6 +606,9 @@ export async function checkStale(
     replacesV1: replaced.some((id) => v1Ids.includes(id)),
     correctionLoop: correction?.loop ?? null,
     sameDaemon: correction?.daemon === daemon,
+    correctionInContext: context === null ? null : context.matches.length > 0,
+    historyItems: context?.historyItems ?? null,
+    contextMatches: context?.matches ?? [],
     answer,
     ...colourAnswer(answer),
   };

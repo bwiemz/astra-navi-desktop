@@ -208,6 +208,44 @@ describe("release asset, legal, community & workflow completeness", () => {
     };
     expect(pkg.scripts["verify:plugins"]).toBe("node scripts/sign-plugins.ts --verify");
   });
+
+  it("runs npm run build before npm run check in package-linux so out/main exists for Linux CI tests (workflow source)", () => {
+    const release = workflow("release.yml");
+    const stepLineMatches = (step: string, pattern: RegExp): boolean =>
+      step.split("\n").some((line) => pattern.test(line.trim()));
+
+    const linuxSteps = stepsOf(jobOf(release, "package-linux"));
+    const linuxCi = linuxSteps.findIndex((s) => stepLineMatches(s, /^(?:run:\s*)?npm ci$/));
+    const linuxBuild = linuxSteps.findIndex((s) =>
+      stepLineMatches(s, /^(?:run:\s*)?npm run build$/),
+    );
+    const linuxCheck = linuxSteps.findIndex((s) =>
+      stepLineMatches(s, /^(?:run:\s*)?npm run check$/),
+    );
+    expect(linuxCi, "package-linux must run npm ci").toBeGreaterThanOrEqual(0);
+    expect(linuxBuild, "package-linux must run npm run build after npm ci").toBeGreaterThan(
+      linuxCi,
+    );
+    expect(
+      linuxCheck,
+      "package-linux must run npm run build before npm run check",
+    ).toBeGreaterThan(linuxBuild);
+
+    for (const name of ["package-windows", "package-macos"] as const) {
+      const steps = stepsOf(jobOf(release, name));
+      const buildIdx = steps.findIndex((s) => stepLineMatches(s, /^(?:run:\s*)?npm run build$/));
+      const checkIdx = steps.findIndex((s) =>
+        stepLineMatches(
+          s,
+          /^(?:run:\s*)?(?:npm run check(?:\s|$)|npm (?:run )?test(?:\s|$)|npx vitest(?:\s|$))/,
+        ),
+      );
+      expect(buildIdx, `${name} must run npm run build`).toBeGreaterThanOrEqual(0);
+      if (checkIdx !== -1) {
+        expect(buildIdx, `${name} must run npm run build before unit tests`).toBeLessThan(checkIdx);
+      }
+    }
+  });
 });
 
 function workflow(name: string): string {

@@ -106,8 +106,13 @@ describe("desktopIdle reads the screen lock where idle time is not reported", ()
     expect(await desktopIdle(kdeWayland(true, 2400))).toEqual({
       idleMs: 2_400_000,
       signal: "screen-lock",
+      locked: true,
     });
-    expect(await desktopIdle(kdeWayland(false, 0))).toEqual({ idleMs: 0, signal: "screen-lock" });
+    expect(await desktopIdle(kdeWayland(false, 0))).toEqual({
+      idleMs: 0,
+      signal: "screen-lock",
+      locked: false,
+    });
   });
 
   it("reported idle time wins, and nothing readable is unknown", async () => {

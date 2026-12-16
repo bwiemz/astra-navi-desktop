@@ -202,6 +202,8 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
 
   // The game on the card, as GameWatch's `look` would find it.
   let game: string | null = null;
+  // The lock state the desktop last pushed; null until the first `desk.leave`.
+  let lastLock: boolean | null = null;
   const daemonOptions: AstraDaemonOptions = {
     dataDirOverride: join(root, "data"),
     workspaceDirOverride: join(root, "workspace"),
@@ -248,6 +250,17 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
 
   async function prepare(made: AstraDaemon): Promise<void> {
     await made.start();
+    // A test daemon's poll must not read his real desktop: VS Code in front reads as deep focus,
+    // and a meeting app's sound as a call, so the return digest would never come. Stubbed at every
+    // boot, before anything polls, so a restarted daemon is kept off it too (as
+    // tests/continuityUxDaemon.test.ts stubs it).
+    const adapter = made.getPlatformAdapter();
+    if (adapter) {
+      adapter.windowManager.layout = () =>
+        Promise.resolve({ windows: [], width: 1920, height: 1080 });
+      adapter.audioLoopback.listStreams = () => Promise.resolve([]);
+      adapter.gameDetector.activeFullscreenGame = () => Promise.resolve(null);
+    }
     if (model) {
       await made.getConfigStore().update({
         inference: {
@@ -358,6 +371,15 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
     // Marked before the new daemon starts, so whatever it records comes after the marker.
     ledger.restart();
     daemon = await boot();
+    // Read at once, as before: the scorer pairs a card the restart took with the one the board
+    // asks again only when this snapshot comes first.
+    await snapshot();
+    // What the app does once she is back, which the rig's timers-off daemon does not: the attached
+    // desktop sends its lock state again on reconnecting, GameWatch looks at the card 7 s in, and
+    // the OS bus polls. Without a known game and lock reading, what she held waits (G44).
+    if (lastLock !== null) await daemon.invokeRpc("screenLock.set", { locked: lastLock });
+    await look(1);
+    await daemon.getOsEventBus()?.pollOnce();
     await snapshot();
   }
 
@@ -473,6 +495,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
           locked: boolean;
         };
         if (!res.locked) throw new Error("The screen did not lock");
+        lastLock = true;
         ledger.record({ type: "quiet", state: "away", on: true });
         return;
       }
@@ -480,6 +503,7 @@ export async function startEveningRig(options: EveningRigOptions): Promise<Eveni
         // What was told while he was away is filed before the unlock, not after the marker.
         await snapshot();
         await daemon.invokeRpc("screenLock.set", { locked: false });
+        lastLock = false;
         ledger.record({ type: "quiet", state: "away", on: false });
         // The lock reaches the arbiter through the OS event bus, so the return digest is the
         // arbiter's own: told 15 s after he is back, when anything waited. Not the driver's to

@@ -24,8 +24,10 @@ import {
   STUB_BUILD,
   type Script,
   type Snapshot,
+  type Step,
 } from "../evals/evening/scenario.ts";
 import { gate, scoreEvening, type Finding } from "../evals/evening/score.ts";
+import { DEFAULT_FOCUS_FLUSH_DELAY_MS } from "../src/core/attention.ts";
 import { checkReply } from "../src/core/followThrough.ts";
 import type * as FollowThrough from "../src/core/followThrough.ts";
 import { planMission } from "../src/core/missionPlan.ts";
@@ -455,5 +457,78 @@ describe("an evening with Astra, known gaps (CI)", () => {
 
   it.todo(
     "branch switch: nothing notices a branch change (gap, G31); skipped until that is a feature",
+  );
+});
+
+describe("an evening with Astra, held across a restart (G44, CI)", () => {
+  const rig = useRig();
+  const away = said(/^While you were away/);
+
+  it(
+    "restart while away: what waited is told once, after he is back, and nothing before",
+    async () => {
+      await rig().runStep(STEP_WATCH);
+      const from = rig().ledger.mark();
+      const whileAway = STEP_DESK.actions.slice(0, -1);
+      const deskReturn = STEP_DESK.actions.slice(-1);
+      const step: Step = {
+        ...STEP_DESK,
+        id: "desk-restart",
+        title: "Away behind the lock, a failure fixed, a restart, then back at the desk",
+        actions: [...whileAway, { do: "daemon.restart" }, ...deskReturn],
+      };
+      await rig().runStep(step);
+      const events = rig().ledger.events.slice(from);
+      const oneStep: Script = { name: EVENING.name, steps: [step], openAtEnd: [] };
+      expect(scoreEvening(events, oneStep).findings).toEqual([]);
+      expect(events.filter(away)).toMatchObject([
+        { channel: "digest", text: expect.stringMatching(/fixed by a later run/) },
+      ]);
+      const marker = indexOf(events, (e) => e.type === "restart");
+      const unlocked = indexOf(events, (e) => e.type === "quiet" && e.state === "away" && !e.on);
+      expect(marker).toBeGreaterThan(-1);
+      expect(unlocked).toBeGreaterThan(marker);
+      expect(events.slice(marker, unlocked).filter(away)).toEqual([]);
+      expect(indexOf(events, away)).toBeGreaterThan(unlocked);
+    },
+    // A second daemon, two editor builds and the arbiter's 15 s return flush.
+    testLimit(90_000),
+  );
+
+  it(
+    "restart inside the 15 s window: told once, after the restart",
+    async () => {
+      // The watch the test above set up on this rig; made here when this test runs alone.
+      if ((await rig().snapshot()).watches.length === 0) await rig().runStep(STEP_WATCH);
+      const from = rig().ledger.mark();
+      const step: Step = {
+        ...STEP_DESK,
+        id: "desk-restart-in-wait",
+        title: "Back at the desk after a screen lock, then a restart inside the return wait",
+        actions: [...STEP_DESK.actions, { do: "daemon.restart" }],
+        // No wait between his return and the restart: the return flush is waited for after it.
+        waits: [
+          { after: "daemon.restart", said: /^While you were away/, poke: true, everyMs: 250 },
+        ],
+      };
+      await rig().runStep(step);
+      const events = rig().ledger.events.slice(from);
+      const marker = indexOf(events, (e) => e.type === "restart");
+      const unlocked = indexOf(events, (e) => e.type === "quiet" && e.state === "away" && !e.on);
+      expect(unlocked).toBeGreaterThan(-1);
+      expect(marker).toBeGreaterThan(unlocked);
+      // The positive anchor: the old daemon stopped before its return wait was up.
+      expect((events[marker]?.at ?? 0) - (events[unlocked]?.at ?? 0)).toBeLessThan(
+        DEFAULT_FOCUS_FLUSH_DELAY_MS,
+      );
+      expect(events.slice(0, marker).filter(away)).toEqual([]);
+      expect(events.slice(marker).filter(away)).toMatchObject([
+        { channel: "digest", text: expect.stringMatching(/fixed by a later run/) },
+      ]);
+      const oneStep: Script = { name: EVENING.name, steps: [step], openAtEnd: [] };
+      expect(scoreEvening(events, oneStep).findings).toEqual([]);
+    },
+    // A second daemon, two editor builds and the arbiter's 15 s return flush.
+    testLimit(90_000),
   );
 });

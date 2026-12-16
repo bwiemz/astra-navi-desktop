@@ -1149,9 +1149,13 @@ export class ProactiveTuningEngine {
       try {
         const sealedBytes = await this.encryptedStore.readEncrypted(PROACTIVE_RULES_SEALED_FILE);
         sealedFound = true;
-        this.applySerializedRules(sealedBytes.toString("utf8"));
+        // Rules she cannot read as hers are about to be written over: the next save keeps the file aside.
+        if (!this.applySerializedRules(sealedBytes.toString("utf8"))) {
+          this.doc.keepAsideOnNextWrite();
+        }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.doc.keepAsideOnNextWrite();
           throw error;
         }
       }
@@ -1195,9 +1199,10 @@ export class ProactiveTuningEngine {
     try {
       const raw = await this.doc.read();
       if (raw === null) return;
-      this.applySerializedRules(raw);
+      if (!this.applySerializedRules(raw)) this.doc.keepAsideOnNextWrite();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.doc.keepAsideOnNextWrite();
         console.warn("[proactive-tuning] could not load rules:", error);
       }
     }

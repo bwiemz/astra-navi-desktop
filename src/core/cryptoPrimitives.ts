@@ -1055,6 +1055,11 @@ export function checkSqliteSymlinkError(dbPath: string): Error | null {
 export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
   "mcp-tools.lock.enc",
   "config-rejected.enc",
+  // What she holds for later (`HeldForLater`). A damaged copy never stops a key change: it is set
+  // aside. At start it is passed over when her key is checked, like the MCP pins, unless no other
+  // sealed file is there to check it by; one that does not open is kept aside by its owner, who
+  // starts with nothing held.
+  "held-for-later.enc",
 ]);
 
 /**

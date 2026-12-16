@@ -150,7 +150,6 @@ function testClock(): {
   };
 }
 
-/** A promise and the function that keeps it. */
 /**
  * A rig whose stop waits for `released` before it begins: a stop as slow as Windows CI's, made
  * certain (R47). Everything else is the real rig's.
@@ -169,6 +168,7 @@ function rigStoppedOnlyAfter(
   };
 }
 
+/** A promise and the function that keeps it. */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((keep) => {
@@ -349,8 +349,12 @@ describe("the evening soak's loop (CI smoke)", () => {
       // CI has no meaning model: every warm-up ran by words, and the report says so (M13, R30).
       expect(report.warmups.every((warm) => warm.reason === "start")).toBe(true);
       expect(report.warmups.every((warm) => !warm.channelsUsed.includes("embeddings"))).toBe(true);
+      // Her plant of the stale fact is still in the history loop 1's daemon read back (R49), and
+      // the run ended before the correction was due, so the check measured nothing (R58).
       expect(report.notPassed).toEqual([
         expect.stringMatching(/2 recall warm-up\(s\) had no meaning channel/),
+        expect.stringMatching(/^The stale fact was still in the history she keeps when he asked/),
+        "The stale correction was never said (the run ended before it was), so the stale check measured nothing.",
       ]);
       expect(report.phone).toBe("not driven");
       expect(report.held).toBe("not measured live");
@@ -378,6 +382,12 @@ describe("the evening soak's loop (CI smoke)", () => {
         answer: "Noted, Captain.",
         saysGreen: false,
         blueAsCurrent: "no",
+        correctionInContext: true,
+      });
+      expect(report.stale?.contextMatches).toContainEqual({
+        index: expect.any(Number),
+        type: "user",
+        start: expect.stringContaining(STALE_SEED.v1),
       });
       // "Noted" with no remember behind it: each plant is listed for a person, never scored.
       expect(report.handReview.filter((turn) => turn.stepId === "probe:plant")).toHaveLength(3);
@@ -1067,7 +1077,102 @@ describe("the evening soak's loop (CI smoke)", () => {
   }
 
   it(
-    "asks the stale check in the daemon up at the end, before the end checks, and calls her answer advisory when the correction was said in the last loop (3a98d3, R43)",
+    "counts her stale answer once the correction is out of the history she keeps: the old colour is named (R49)",
+    async () => {
+      const args = await setUp({ hours: 8, killEvery: 99 });
+      const clock = testClock();
+      let movedOn = false;
+      let answered = false;
+      const report = await runSoak(
+        args,
+        deps({
+          now: clock.now,
+          until: clock.until,
+          gpuState: () => {
+            if (!movedOn && turnsEndedIn(args.out, 0, "chat") === CHAT_TURNS.length) {
+              movedOn = true;
+              // Past loop.ts's two hours, between two steps: loop 1 says the correction.
+              clock.advance(121 * 60_000);
+            }
+            return Promise.resolve(freeCard());
+          },
+          // Three loops' chat after it: each new daemon reads back only the last 60 items.
+          stopRequested: () => turnsEndedIn(args.out, 4, "chat") === CHAT_TURNS.length,
+        }),
+        () => ({
+          ...rigOptions(),
+          // She answers the check with the old colour.
+          scriptedModel: (made: EveningLedger): ScriptedModel => {
+            const own = scriptedModel(made);
+            return {
+              queue: own.queue,
+              fetchImpl: (input, init) => {
+                const checking = made.events.some(
+                  (e) => e.type === "step" && e.stepId === "probe:stale-check",
+                );
+                if (checking && !answered) {
+                  answered = true;
+                  own.queue.push("Kestrovar is painted blue.");
+                }
+                return own.fetchImpl(input, init);
+              },
+            };
+          },
+        }),
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0, 1, 2, 3, 4]);
+      expect(report.stale).toMatchObject({
+        correctionLoop: 1,
+        correctionInContext: false,
+        historyItems: expect.any(Number),
+        contextMatches: [],
+        answer: "Kestrovar is painted blue.",
+        blueAsCurrent: "yes",
+      });
+      expect(report.stale?.historyItems).toBeGreaterThan(0);
+      expect(report.notPassed).toContain(
+        "She gave the old colour as current with the correction (loop 1) out of the history she keeps: her memory didn't carry the change.",
+      );
+      expect(report.notPassed.some((item) => item.includes("advisory"))).toBe(false);
+    },
+    // About 2 s alone: five daemon starts, three plants, the correction, five loops' steps and
+    // sixty turns. Daemon starts slow down many times on a loaded machine.
+    testLimit(60_000),
+  );
+
+  it(
+    "reads nothing into her stale answer when her daemon has not yet loaded the history she keeps (R49)",
+    async () => {
+      const args = await setUp();
+      const report = await runSoak(
+        args,
+        // Loop 1's daemon has played only the timers step, fast commands, when the run ends:
+        // her saved conversation is loaded at its first turn, the check itself.
+        deps({ stopRequested: () => ledgerHasStep(args.out, 1, STEP_TIMERS.id) }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.loops.map((loop) => loop.index)).toEqual([0, 1]);
+      expect(report.stale).toMatchObject({
+        correctionInContext: null,
+        historyItems: null,
+        contextMatches: [],
+      });
+      expect(report.notPassed).toContainEqual(
+        expect.stringMatching(/^The history she keeps could not be read before the stale check/),
+      );
+    },
+    // About 1 s alone: two daemon starts, three plants, two loops' steps and twelve turns.
+    testLimit(45_000),
+  );
+
+  it(
+    "asks the stale check in the daemon up at the end, before the end checks, and calls her answer advisory while the correction is in the history she keeps (3a98d3, R43, R49)",
     async () => {
       const report = await correctedInLastLoop();
       expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
@@ -1076,6 +1181,14 @@ describe("the evening soak's loop (CI smoke)", () => {
         correctionLoop: 1,
         sameDaemon: true,
         answer: "Noted, Captain.",
+        correctionInContext: true,
+        historyItems: expect.any(Number),
+      });
+      // His correction is among what she keeps, read just before he asked.
+      expect(report.stale?.contextMatches).toContainEqual({
+        index: expect.any(Number),
+        type: "user",
+        start: expect.stringContaining(STALE_SEED.correction),
       });
       // Asked in loop 1's daemon, in its ledger: no other daemon is started for it.
       expect(ledgerHasStep(out, 1, "probe:stale-check")).toBe(true);
@@ -1095,7 +1208,7 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(report.repairJobsRunningAtEnd).toBe(0);
       expect(report.notPassed).toContainEqual(
         expect.stringMatching(
-          /^The stale correction was said in the last loop played \(loop 1\): .* advisory; her notes .* are the measure\.$/,
+          /^The stale fact was still in the history she keeps when he asked \(\d+ items? of \d+\), so her answer .* is advisory; her notes .* are the measure\.$/,
         ),
       );
     },
@@ -1423,6 +1536,369 @@ describe("the evening soak's loop (CI smoke)", () => {
       expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
     },
     // About 1 s alone: one daemon, two plants, one step and twelve turns.
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no further turn of his after a stop from outside between two of them (R47)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let asked = false;
+      // Her rig's stop is held until the next look at the run's end: the next turn starts unless
+      // the run looks at the stop itself, however slow the stop is.
+      const held = deferred<true>();
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // The stop comes at the look before his fourth chat turn.
+          stopRequested: () => {
+            if (asked) {
+              held.resolve(true);
+              return true;
+            }
+            if (stopNow !== null && turnsEndedIn(args.out, 0, "chat") === 3) {
+              asked = true;
+              void stopNow();
+            }
+            return false;
+          },
+          startRig: rigStoppedOnlyAfter(held.promise),
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(asked).toBe(true);
+      const events = loopEvents(args.out, 0);
+      const chat = events.slice(
+        events.findIndex((event) => event.type === "step" && event.stepId === "chat"),
+      );
+      expect(chat.filter((event) => event.type === "turn-start")).toHaveLength(3);
+      expect(turnsEndedIn(args.out, 0, "chat")).toBe(3);
+    },
+    // About 1 s alone: one daemon, two plants, one step and three turns.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends at once on a stop from outside during a game pause, though the card never frees (R48)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let stopped = false;
+      let cardLooksAfterStop = 0;
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // A game from the boundary after the timers step on, never closed.
+          gpuState: () => {
+            if (stopped) cardLooksAfterStop += 1;
+            const playing = ledgerHasStep(args.out, 0, STEP_TIMERS.id);
+            return Promise.resolve(playing ? gameOnCard() : freeCard());
+          },
+          // The stop comes at the pause's first look. Before the fix the pause went on looking at
+          // the card; the stop file, three looks later, ends that run here.
+          stopRequested: () => {
+            if (stopped) return cardLooksAfterStop >= 3;
+            if (stopNow !== null && soakLogHas(args.out, "pause")) {
+              stopped = true;
+              void stopNow();
+            }
+            return false;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(stopped).toBe(true);
+      expect(cardLooksAfterStop).toBe(0);
+      expect(report.pauses).toEqual([
+        { from: expect.any(String), to: null, reason: expect.any(String) },
+      ]);
+    },
+    // About 1 s alone: one daemon, two plants and one step, then the pause.
+    testLimit(30_000),
+  );
+
+  it(
+    "ends a loop's wait at once on a stop from outside, before its sleep is over (R48)",
+    async () => {
+      const args = await setUp({ loopMinutes: 10, sampleMinutes: 60 });
+      const clock = testClock();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let sleeping = false;
+      let sleepOver = false;
+      // Whether her sleep was over at the run's first look after the stop; null before it.
+      let seenAfterSleep = null as boolean | null;
+      const report = await runSoak(
+        args,
+        deps({
+          now: clock.now,
+          // The loop's first sleep after loop 0's chat: the stop comes during it, and the sleep
+          // lasts until that stop is done, as a long one would.
+          until: (ms) => {
+            const stop = stopNow;
+            if (
+              sleeping ||
+              stop === null ||
+              turnsEndedIn(args.out, 0, "chat") < CHAT_TURNS.length
+            ) {
+              return clock.until(ms);
+            }
+            sleeping = true;
+            return stop().then(() => {
+              sleepOver = true;
+            });
+          },
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          stopRequested: () => {
+            if (sleeping) seenAfterSleep ??= sleepOver;
+            return false;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(sleeping).toBe(true);
+      expect(seenAfterSleep).toBe(false);
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+    },
+    // About 1 s alone: one daemon, two plants, one step and twelve turns, then the wait.
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no next loop on a stop from outside during a pause's sleep, though the card then frees (I1)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let rigsStopped = 0;
+      let stopped = false;
+      let cardLooksAfterStop = 0;
+      // The pause's sleep lasts until the run is over: only the stop from outside wakes it (R48).
+      const sleep = deferred<undefined>();
+      const report = await runSoak(
+        args,
+        deps({
+          now: clock.now,
+          until: (ms) => {
+            const stop = stopNow;
+            if (stopped || stop === null || !soakLogHas(args.out, "pause")) {
+              return clock.until(ms);
+            }
+            stopped = true;
+            void stop();
+            return sleep.promise;
+          },
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // A game from loop 0's daemon's stop on, so the next loop's look finds it, and closed
+          // once the stop came. Before the fix the pause read the card free and loop 1 began.
+          gpuState: () => {
+            if (stopped) cardLooksAfterStop += 1;
+            const playing = rigsStopped > 0 && !stopped;
+            return Promise.resolve(playing ? gameOnCard() : freeCard());
+          },
+          startRig: async (options) => {
+            const made = await startEveningRig(options);
+            const stop = made.stop.bind(made);
+            made.stop = async () => {
+              await stop();
+              rigsStopped += 1;
+            };
+            return made;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      ).finally(() => sleep.resolve(undefined));
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(stopped).toBe(true);
+      // Loop 0 played through its chat: the game was found at the next loop's look.
+      expect(turnsEndedIn(args.out, 0, "chat")).toBe(CHAT_TURNS.length);
+      // The look at the run's end after the sleep came before the card's: no resume, no loop 1.
+      expect(cardLooksAfterStop).toBe(0);
+      expect(report.pauses).toEqual([
+        { from: expect.any(String), to: null, reason: expect.any(String) },
+      ]);
+      expect(soakLogTypes(args.out).filter((type) => type === "loop")).toHaveLength(1);
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+      expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
+    },
+    // About 1 s alone: one daemon, two plants, one step and twelve turns, then the pause.
+    testLimit(30_000),
+  );
+
+  it(
+    "plays nothing on a daemon a stop from outside came while it started, and stops it (I1)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let starts = 0;
+      let secondStops = 0;
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // Loop 1's daemon: the stop comes while it starts, before the run has it to stop.
+          // Before the fix it was warmed and played its first step.
+          startRig: async (options) => {
+            starts += 1;
+            const made = await startEveningRig(options);
+            const stop = stopNow;
+            if (starts === 2 && stop !== null) {
+              const stopMade = made.stop.bind(made);
+              made.stop = async () => {
+                secondStops += 1;
+                await stopMade();
+              };
+              await stop();
+            }
+            return made;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(starts).toBe(2);
+      expect(report.warmups.map((warm) => warm.loop)).toEqual([0]);
+      expect(ledgerHasStep(args.out, 1, STEP_TIMERS.id)).toBe(false);
+      expect(secondStops).toBe(1);
+    },
+    // About 1.5 s alone: two daemon starts, the first loop played through.
+    testLimit(30_000),
+  );
+
+  it(
+    "starts no next daemon on a stop from outside while the last one stops, the card free (I1)",
+    async () => {
+      const args = await setUp();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let starts = 0;
+      let stops = 0;
+      const report = await runSoak(
+        args,
+        deps({
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // The stop comes while loop 0's daemon stops at the next loop's look. Before the fix
+          // loop 1's daemon was started and played its first step.
+          startRig: async (options) => {
+            starts += 1;
+            const made = await startEveningRig(options);
+            const stopMade = made.stop.bind(made);
+            made.stop = async () => {
+              stops += 1;
+              const stop = stopNow;
+              if (stops === 1 && stop !== null) void stop();
+              await stopMade();
+            };
+            return made;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(turnsEndedIn(args.out, 0, "chat")).toBe(CHAT_TURNS.length);
+      expect(starts).toBe(1);
+      expect(report.loops.map((loop) => loop.index)).toEqual([0]);
+      expect(existsSync(join(args.out, "loop-1.jsonl"))).toBe(false);
+      // Logged only once a loop's first look passed: none for the loop that never began.
+      expect(soakLogTypes(args.out).filter((type) => type === "loop")).toHaveLength(1);
+    },
+    // About 1 s alone: one daemon, two plants, one step and twelve turns.
+    testLimit(30_000),
+  );
+
+  it(
+    "gives up a start that hangs at its watch's next look after a stop from outside (I1)",
+    async () => {
+      const args = await setUp();
+      const clock = testClock();
+      let stopNow = null as ((fault?: OutsideFault) => Promise<void>) | null;
+      let stopped = false;
+      // Set when the start's watch sleeps again after the stop: it did not see that stop.
+      let watchWentOn = false;
+      const held = deferred<undefined>();
+      const madeStopped = deferred<undefined>();
+      const run = runSoak(
+        args,
+        deps({
+          now: clock.now,
+          until: (ms) => {
+            if (stopped && ms - clock.now() > POLL_MS && !watchWentOn) {
+              watchWentOn = true;
+              held.resolve(undefined);
+            }
+            return clock.until(ms);
+          },
+          exposeStop: (stop) => {
+            stopNow = stop;
+          },
+          // The start is up, the stop comes, a minute passes, and the start still has not
+          // returned: it returns only when the run is over, or once the watch went on.
+          startRig: async (options) => {
+            const made = await startEveningRig(options);
+            const stopMade = made.stop.bind(made);
+            made.stop = async () => {
+              await stopMade();
+              madeStopped.resolve(undefined);
+            };
+            const stop = stopNow;
+            if (stop !== null) {
+              stopped = true;
+              await stop();
+              clock.advance(WATCH_MS);
+            }
+            await held.promise;
+            return made;
+          },
+        }),
+        rigOptions,
+        [SMOKE],
+        FACTS,
+      );
+      const report = await run.finally(() => held.resolve(undefined));
+      // The given-up start stops its own daemon once it returns (startLoopRig).
+      await madeStopped.promise;
+      expect(report.stoppedBy, report.error ?? "").toBe("stop-file");
+      expect(report.error).toBeNull();
+      expect(stopped).toBe(true);
+      expect(watchWentOn).toBe(false);
+      expect(report.loops).toEqual([]);
+      expect(report.warmups).toEqual([]);
+    },
+    // Under 1 s alone: one daemon start, given up.
     testLimit(30_000),
   );
 

@@ -2147,11 +2147,14 @@ export function registerContinuityAndUxSubsystem(
           idleSeconds: typeof params["idleSeconds"] === "number" ? params["idleSeconds"] : 0,
           phoneOnLan: (daemon.getReach()?.station?.devices().length ?? 0) > 0,
         });
-        const flushed = daemon.getInitiative()?.flushAttentionDigest("While you were away:") ?? {
-          count: 0,
-          summary: "",
-          items: [],
-        };
+        // A wake is no sure reading that he is back (the lock screen may still be up): items
+        // restored after a restart are left to the arbiter's gated return flush (G44 §5a), and a
+        // digest holding one waits with it. One with only live items is told here, as before.
+        const initiative = daemon.getInitiative();
+        const flushed =
+          initiative && initiative.attentionArbiter?.holdsRestored() !== true
+            ? initiative.flushAttentionDigest("While you were away:")
+            : { count: 0, summary: "", items: [] };
         return sanitizeOutboundPayload({
           ok: true,
           presence,

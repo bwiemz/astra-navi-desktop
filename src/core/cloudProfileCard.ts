@@ -277,12 +277,12 @@ function rejectForbiddenAutoMetadata(raw: unknown): void {
   }
 }
 
-function parsePersistedCard(raw: unknown): CloudProfileCardState {
-  const fallback = defaultCloudProfileCardState();
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+/** Null when the text is not a card this version reads (wrong shape, another version or origin, or a field it refuses). */
+function parsePersistedCard(raw: unknown): CloudProfileCardState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (obj["version"] !== 1) return fallback;
-  if (obj["origin"] !== "manual_owner_input") return fallback;
+  if (obj["version"] !== 1) return null;
+  if (obj["origin"] !== "manual_owner_input") return null;
   const rawFields =
     obj["fields"] && typeof obj["fields"] === "object" && !Array.isArray(obj["fields"])
       ? (obj["fields"] as Record<string, unknown>)
@@ -326,7 +326,7 @@ function parsePersistedCard(raw: unknown): CloudProfileCardState {
       updatedAt,
     };
   } catch {
-    return fallback;
+    return null;
   }
 }
 
@@ -417,10 +417,19 @@ export class CloudProfileCardStore {
       this.state = defaultCloudProfileCardState();
       return this.getState();
     }
+    let parsed: CloudProfileCardState | null;
     try {
-      this.state = parsePersistedCard(JSON.parse(raw));
+      parsed = parsePersistedCard(JSON.parse(raw));
     } catch {
+      parsed = null;
+    }
+    if (parsed) {
+      this.state = parsed;
+    } else {
+      // It opened but is not a card she can read (damaged, or written by a newer version):
+      // she starts with the card off and empty, and the next save keeps his copy beside the new one.
       this.state = defaultCloudProfileCardState();
+      this.doc.keepAsideOnNextWrite();
     }
     return this.getState();
   }

@@ -1066,7 +1066,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     });
 
     expect(seenToolsField).toBeUndefined();
-    expect(seenPromptBody).toMatch(/<UNTRUSTED_DATA_[0-9a-f]+>/);
+    expect(seenPromptBody).toMatch(/<UNTRUSTED_DATA_[a-p]{24}>/);
     expect(extractRes.ok).toBe(true);
     expect(extractRes.provenance.quarantined).toBe(true);
     expect(extractRes.provenance.schemaValidated).toBe(true);

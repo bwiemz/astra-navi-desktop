@@ -780,6 +780,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
+  ["held-for-later", "what she holds back to tell him later, kept across a restart"],
   ["agenda", "the user's agenda"],
   ["reminders", "the user's reminders"],
   ["routines", "the routines she noticed"],

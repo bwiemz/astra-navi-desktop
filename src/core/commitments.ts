@@ -352,7 +352,10 @@ export class CommitmentLedger {
     });
   }
 
-  /** Reads the saved record. A damaged or foreign file loads as empty; this never throws. */
+  /**
+   * Reads the saved record. A damaged or foreign file loads as empty; this never throws. A sealed
+   * one she can't read is kept aside at the next save, not written over.
+   */
   async load(): Promise<void> {
     try {
       const raw = this.sealed
@@ -364,6 +367,7 @@ export class CommitmentLedger {
       if (raw === null) return;
       const parsed = LedgerFileSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
+        this.sealed?.keepAsideOnNextWrite();
         console.warn("[commitments] saved watches are in an unknown format; starting empty");
         return;
       }
@@ -372,6 +376,7 @@ export class CommitmentLedger {
       this.ubtApproved = parsed.data.ubtLogApproved;
       this.pruneEnded();
     } catch (error) {
+      this.sealed?.keepAsideOnNextWrite();
       console.warn("[commitments] could not read saved watches; starting empty:", error);
     }
   }

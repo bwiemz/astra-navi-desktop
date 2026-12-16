@@ -57,6 +57,10 @@ export interface OsContextSnapshot {
   focusMinutes: number;
   gamingActive: boolean;
   gameName: string | null;
+  /** True once something really answered whether a game is on (a push, or a detector that did not fail). */
+  gameKnown: boolean;
+  /** True once something really answered whether the screen is locked (a push, or a probe that did not fail). */
+  lockKnown: boolean;
   headsetActive: boolean;
   audioActive: boolean;
   phoneOnLan: boolean;
@@ -77,6 +81,8 @@ export type OsContextField =
   | "focusMinutes"
   | "gamingActive"
   | "gameName"
+  | "gameKnown"
+  | "lockKnown"
   | "headsetActive"
   | "audioActive"
   | "phoneOnLan"
@@ -102,6 +108,8 @@ export interface OsContextEventBusOptions {
   isPhoneOnLan?: () => boolean;
   /** Live active game query (e.g. `GameWatch.current()?.game ?? null`). */
   inGame?: () => string | null;
+  /** Whether `inGame` has really looked yet; without it, `inGame` alone counts as known. */
+  inGameKnown?: () => boolean;
   /** Live headset connection indicator (for headset-only game-lull banter). */
   isHeadsetActive?: () => boolean;
   /** Live audio output/active indicator. */
@@ -121,6 +129,12 @@ const DEFAULT_POLL_INTERVAL_MS = 3_000;
 const MIN_POLL_INTERVAL_MS = 500;
 const DEFAULT_FOCUS_BREAK_IDLE_SECONDS = 120;
 const DEFAULT_CALL_HUSHING_TTL_MS = 30_000;
+/**
+ * How long a lock the bus read itself holds through polls whose lock question went unanswered
+ * (a slow or restarting screen saver), so one slow answer is not read as an unlock. Not longer:
+ * a service gone for good would otherwise leave her locked.
+ */
+const UNANSWERED_LOCK_HOLD_MS = 15_000;
 const MAX_APP_CHARS = 80;
 const MAX_TITLE_CHARS = 180;
 
@@ -240,6 +254,8 @@ function diffSnapshotFields(
       "focusMinutes",
       "gamingActive",
       "gameName",
+      "gameKnown",
+      "lockKnown",
       "headsetActive",
       "audioActive",
       "phoneOnLan",
@@ -265,6 +281,8 @@ function diffSnapshotFields(
   check("focusMinutes", prev.focusMinutes, next.focusMinutes);
   check("gamingActive", prev.gamingActive, next.gamingActive);
   check("gameName", prev.gameName, next.gameName);
+  check("gameKnown", prev.gameKnown, next.gameKnown);
+  check("lockKnown", prev.lockKnown, next.lockKnown);
   check("headsetActive", prev.headsetActive, next.headsetActive);
   check("audioActive", prev.audioActive, next.audioActive);
   check("phoneOnLan", prev.phoneOnLan, next.phoneOnLan);
@@ -303,6 +321,8 @@ export class OsContextEventBus {
    * screen saver service. False where it reads none (Windows, macOS: there only pushes tell).
    */
   private polledScreenLocked = false;
+  /** When the bus last read the lock itself (a lock probe or the screen saver answered). */
+  private lockAnsweredAtMs = Number.NEGATIVE_INFINITY;
   private pushedHeadsetActive: boolean | null = null;
   private pushedAudioActive: boolean | null = null;
   private pushedGameName: string | null | undefined = undefined;
@@ -343,6 +363,8 @@ export class OsContextEventBus {
       focusMinutes: 0,
       gamingActive: false,
       gameName: null,
+      gameKnown: false,
+      lockKnown: false,
       headsetActive: false,
       audioActive: false,
       phoneOnLan: false,
@@ -558,6 +580,7 @@ export class OsContextEventBus {
       at: new Date(nowMs).toISOString(),
       atMs: nowMs,
       screenLocked,
+      lockKnown: true,
       focusMinutes,
     });
   }
@@ -606,6 +629,7 @@ export class OsContextEventBus {
       atMs: nowMs,
       gamingActive,
       gameName: gamingActive ? (cleanGame ?? "Game") : null,
+      gameKnown: true,
       focusMinutes,
     });
   }
@@ -675,12 +699,26 @@ export class OsContextEventBus {
           screenLockedFromIdle = true;
         }
       }
+      // The screen saver said the lock screen is up (on X11 too, beside the idle time).
+      if (idleRes.value.locked === true) screenLockedFromIdle = true;
     }
 
-    this.polledScreenLocked =
-      lockRes.status === "fulfilled" && typeof lockRes.value === "boolean"
-        ? lockRes.value
-        : screenLockedFromIdle;
+    const lockProbeAnswered = lockRes.status === "fulfilled" && typeof lockRes.value === "boolean";
+    const idleAnsweredLock =
+      idleRes.status === "fulfilled" &&
+      (idleRes.value?.locked !== undefined || idleRes.value?.signal === "screen-lock");
+    const lockKnown =
+      this.pushedScreenLocked !== null || lockProbeAnswered || idleAnsweredLock;
+    if (lockProbeAnswered || idleAnsweredLock) {
+      this.polledScreenLocked = lockProbeAnswered ? lockRes.value === true : screenLockedFromIdle;
+      this.lockAnsweredAtMs = nowMs;
+    } else if (
+      !this.polledScreenLocked ||
+      nowMs - this.lockAnsweredAtMs >= UNANSWERED_LOCK_HOLD_MS
+    ) {
+      // Unanswered: a lock read moments ago still holds; otherwise nothing says it is locked.
+      this.polledScreenLocked = screenLockedFromIdle;
+    }
     const screenLocked = this.lockedWith(this.pushedScreenLocked);
 
     let pipeWireCaptureStreams: PlatformAudioStream[] = [];
@@ -712,6 +750,9 @@ export class OsContextEventBus {
         : this.pushedGameName !== undefined
           ? this.pushedGameName
           : detectedGame;
+    const gameKnown = this.options.inGame
+      ? (this.options.inGameKnown?.() ?? true)
+      : this.pushedGameName !== undefined || gameRes.status === "fulfilled";
     const gamingActive = rawGame !== null && rawGame.trim().length > 0;
     const safeGameName = gamingActive
       ? sanitizeOptionalAppName(rawGame ?? undefined, this.exclusionPolicy) ?? "Game"
@@ -793,6 +834,8 @@ export class OsContextEventBus {
       focusMinutes,
       gamingActive,
       gameName: safeGameName,
+      gameKnown,
+      lockKnown,
       headsetActive,
       audioActive,
       phoneOnLan,
@@ -811,6 +854,8 @@ export class OsContextEventBus {
       gameActive: snap.gamingActive,
       voiceActive: snap.voiceActive,
       screenLocked: snap.screenLocked,
+      gameKnown: snap.gameKnown,
+      lockKnown: snap.lockKnown,
       idleSeconds: snap.idleSeconds,
       phoneOnLan: snap.phoneOnLan,
       ...(snap.activeApp ? { activeApp: snap.activeApp } : {}),
