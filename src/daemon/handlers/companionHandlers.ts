@@ -49,6 +49,7 @@ import { withoutSecrets } from "../../core/secrets.ts";
 import type { SharedAttention } from "../../core/sharedAttention.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
 import { describeShipStatus, findAlerts, readShipStatus } from "../../core/status.ts";
+import type { Stories } from "../../core/storyOffers.ts";
 import {
   createProductionTalkerReasonerExecutor,
   evaluateTalkerReasonerEligibility,
@@ -73,6 +74,7 @@ import {
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
+import { createStoriesCalls, storiesHandlers } from "./storiesHandlers.ts";
 
 const execFileAsync = promisify(execFile);
 const BUSY_GPU_PERCENT = 60;
@@ -145,6 +147,8 @@ export interface CompanionHandlerDeps {
   getLessons: () => LessonsStore | null;
   /** ...and keep a practice still open from writing its attempt when it ends. */
   getPracticeRuns: () => PracticeRuns | null;
+  /** The saved stories and their offers (C1): read at each call, never kept. */
+  getStories?: () => Stories | null;
   getIpcServer: () => DaemonIpcServer | null;
   forgetPastExchanges: () => Promise<void>;
   briefingDayEnd?: (now: Date) => number;
@@ -169,6 +173,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
   // Strictly lazy H1.4b / H2.3a holders (zero boot timers / model loads on default boot).
   let voiceCascade: StreamingVoiceCascade | null = null;
   let talkerReasoner: TalkerReasonerOrchestrator | null = null;
+  const storyCalls = createStoriesCalls(() => deps.getStories?.() ?? null);
 
   const isDaemonLocked = (): boolean =>
     deps.getMissions()?.getEffectiveSafetyState().locked === true;
@@ -788,6 +793,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           if (Number.isFinite(sinceMs)) {
             await deps.getOpenLoops()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.getDailyRituals()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await storyCalls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return res;
@@ -806,6 +812,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
           if (Number.isFinite(sinceMs)) {
             await deps.getOpenLoops()?.forgetSince(sinceMs).catch(() => undefined);
             await deps.getDailyRituals()?.forgetScrapbookSince(sinceMs).catch(() => undefined);
+            await storyCalls.forgetSince(sinceMs).catch(() => undefined);
           }
         }
         return res;
@@ -913,6 +920,8 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         return { deleted };
       },
       "dailyRituals.clearScrapbook": async () => {
+        // First, so a scrapbook that fails to clear never keeps the stories.
+        await storyCalls.clear().catch(() => undefined);
         await deps.getDailyRituals()?.clearScrapbook();
         return { cleared: true };
       },
@@ -1374,6 +1383,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         getSharedAttention: deps.getSharedAttention,
         isLocked: isDaemonLocked,
       }),
+      ...storiesHandlers(storyCalls),
     };
   }
 

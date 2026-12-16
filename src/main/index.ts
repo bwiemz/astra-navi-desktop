@@ -60,6 +60,7 @@ import {
 } from "../core/paths.ts";
 import { summarizeXdgPortalCapabilities } from "../core/platform/xdgPortal.ts";
 import { excerpt } from "../core/standingOrders.ts";
+import type { Stories } from "../core/storyOffers.ts";
 import {
   collectConfigRedactionLists,
   type ConfigRedactionSource,
@@ -79,6 +80,7 @@ import {
   type DesktopDaemonHandle,
 } from "../daemon/attachedClient.ts";
 import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
+import { createStoriesCalls } from "../daemon/handlers/storiesHandlers.ts";
 import { APP_HER_STORE_OPEN, AstraDaemon } from "../daemon/runtime.ts";
 import {
   UNOFFICIAL_NOTICE,
@@ -207,6 +209,7 @@ import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtSt
 import { createSettingsController, forwardSelfRepair } from "./settingsIpc.ts";
 import { programShown } from "./shown.ts";
 import { createStageWindow, type StageWindow } from "./stageWindow.ts";
+import { registerStoriesIpc, type StoriesAccess } from "./storiesIpc.ts";
 import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import { createTrayMenu } from "./tray.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
@@ -2183,6 +2186,11 @@ const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports(
   },
 });
 
+// C1: his saved stories, from the daemon when it runs in this process. Built once, for her
+// window's calls and the settings page's; attached, their calls go to the daemon (R34).
+const getStories = (): Stories | null => daemon?.getStories() ?? null;
+const storiesInApp: StoriesAccess = { get: getStories, calls: createStoriesCalls(getStories) };
+
 const settings = createSettingsController({
   appOrigin: APP_ORIGIN,
   config,
@@ -2667,6 +2675,7 @@ const settings = createSettingsController({
   redactionConfigExtras: () => collectDesktopRedactionExtras(),
   episodicGraph: () => daemon?.getEpisodicGraph() ?? null,
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
+  stories: storiesInApp,
   openLoops: () => daemon?.getOpenLoops() ?? null,
   lessons: () => daemon?.getLessons() ?? null,
   practice: () => daemon?.getPracticeRuns() ?? null,
@@ -4436,6 +4445,19 @@ async function main(): Promise<void> {
       settings.fromSettingsWindow(event) || event.sender === stageContents(),
     fromMainWindow: (event) => event.sender === stageContents(),
     jumps: detailJumps,
+  });
+  registerStoriesIpc({
+    fromMainWindow: (event) => event.sender === stageContents(),
+    assertDataUnlocked: (actionLabel) => {
+      if (lockedEncryptionError) {
+        throw new Error(
+          lockedEncryptionError.message ||
+            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+    },
+    stories: storiesInApp,
+    attachedClient: () => attachedClient,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {

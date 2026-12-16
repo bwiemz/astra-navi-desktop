@@ -43,6 +43,8 @@ export interface WatchNotificationDeliveryRecord {
   reason?: string;
   tellKey?: string;
   tellReason?: "failure" | "green_again" | "end" | "source_lost";
+  /** The saved story a told failure card called back (C1 shared stories): its id, never its words. */
+  storyId?: string;
   recordedAt: string;
 }
 
@@ -137,6 +139,7 @@ const NotificationDeliveryRecordSchema = z.object({
   reason: z.string().optional(),
   tellKey: z.string().optional(),
   tellReason: z.enum(["failure", "green_again", "end", "source_lost"]).optional(),
+  storyId: z.string().optional(),
   recordedAt: z.string(),
 });
 
@@ -267,6 +270,7 @@ export function sanitizeNotificationDelivery(
     ...(record.reason !== undefined ? { reason: record.reason } : {}),
     ...(record.tellKey !== undefined ? { tellKey: record.tellKey } : {}),
     ...(record.tellReason !== undefined ? { tellReason: record.tellReason } : {}),
+    ...(record.storyId !== undefined ? { storyId: record.storyId } : {}),
     recordedAt: record.recordedAt,
   };
 }
@@ -348,7 +352,10 @@ export class CommitmentLedger {
     });
   }
 
-  /** Reads the saved record. A damaged or foreign file loads as empty; this never throws. */
+  /**
+   * Reads the saved record. A damaged or foreign file loads as empty; this never throws. A sealed
+   * one she can't read is kept aside at the next save, not written over.
+   */
   async load(): Promise<void> {
     try {
       const raw = this.sealed
@@ -360,6 +367,7 @@ export class CommitmentLedger {
       if (raw === null) return;
       const parsed = LedgerFileSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
+        this.sealed?.keepAsideOnNextWrite();
         console.warn("[commitments] saved watches are in an unknown format; starting empty");
         return;
       }
@@ -368,6 +376,7 @@ export class CommitmentLedger {
       this.ubtApproved = parsed.data.ubtLogApproved;
       this.pruneEnded();
     } catch (error) {
+      this.sealed?.keepAsideOnNextWrite();
       console.warn("[commitments] could not read saved watches; starting empty:", error);
     }
   }

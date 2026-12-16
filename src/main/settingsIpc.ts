@@ -139,6 +139,7 @@ import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettin
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
 import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
+import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
 import { registerVocabularyIpc } from "./settingsHandlers/vocabularyIpc.ts";
 import {
   applyExpressiveGpuTtsPatch,
@@ -346,6 +347,7 @@ export interface SettingsIpcDeps {
   >;
   episodicGraph?(): EpisodicGraph | null;
   dailyRituals?(): DailyRitualsManager | null;
+  stories?: StoriesAccess;
   openLoops?(): OpenLoopTracker | null;
   lessons?(): LessonsStore | null;
   practice?(): PracticeRuns | null;
@@ -2485,6 +2487,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       onMemoryChanged: deps.onMemoryChanged,
       episodicGraph: deps.episodicGraph,
       dailyRituals: deps.dailyRituals,
+      stories: deps.stories,
       openLoops: deps.openLoops,
       lessons: deps.lessons,
       practice: deps.practice,
@@ -2501,6 +2504,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       dataDir: deps.dataDir,
       workspaceDir: deps.workspaceDir,
     });
+
+    const storyDeps = { stories: deps.stories, attachedClient: deps.attachedClient };
+    registerStoriesSettingsIpc({ ...storyDeps, assertSettingsWindow, assertDataUnlocked });
 
     registerCloudCascadeIpc({
       config,

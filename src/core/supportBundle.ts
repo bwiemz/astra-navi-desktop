@@ -151,6 +151,9 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   "open_loops",
   "scrapbook",
   "sharedScrapbook",
+  // C1 shared stories: his words and the errors they were about, sealed in stories.enc.
+  "stories",
+  "stories.enc",
   // Passive episodes & episodic graph / context pulse (strictly local-only).
   "passiveEpisodes",
   "passive_episodes",

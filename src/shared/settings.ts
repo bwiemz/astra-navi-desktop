@@ -97,6 +97,9 @@ import type {
   ProjectWatchTargetView,
   ProjectWatchUpdateMemoryRequest,
   StageNeuralAnimationTelemetry,
+  StoryErrorItemView,
+  StoryEvidenceView,
+  StoryStepView,
   SyncActiveCodeView,
   SyncPairedPeerView,
   SyncPendingIncomingView,
@@ -987,6 +990,41 @@ export interface DailyRitualsStatusView {
   openLoopsCount: number;
 }
 
+/** Who wrote each part of a saved story (C1); the names are `ProvenanceClass` names. */
+export interface StoryProvenanceView {
+  /** `owner_direct` once he typed or edited it. */
+  goal: "agent_inferred" | "owner_direct";
+  /** Present only with fix words, which are only ever his. */
+  fix?: "owner_direct";
+  hard: "outside_tainted";
+  steps: "passive_os_event";
+  evidence: "passive_os_event";
+  ownerApprovedAt: string;
+  ownerCorrectedAt?: string;
+}
+
+/** A settings row for one saved story, with no match key; or one that could not be read (D-7). */
+export type StoryView =
+  | {
+      kind: "story";
+      id: string;
+      savedAt: string;
+      goal: string;
+      hard: { items: StoryErrorItemView[]; redForMs: number; failedRuns: number };
+      /** His words only; null when what fixed it was not recorded. */
+      fix: string | null;
+      steps: StoryStepView[];
+      evidence: StoryEvidenceView;
+      callbacksOff: boolean;
+      callbacks: { at: string; watchId: string; run: string }[];
+      provenance: StoryProvenanceView;
+      /** The words for when it comes back. */
+      when: string;
+      /** The line her card would show for it now. */
+      line: string;
+    }
+  | { kind: "unreadable"; id: string; line: string };
+
 export interface DailyRitualsSettingsPatch {
   morningHelloEnabled?: boolean;
   eodWrapUpEnabled?: boolean;
@@ -1488,6 +1526,14 @@ export interface SettingsBridge {
   deleteScrapbookEntry?(id: string): Promise<{ deleted: boolean; view: DailyRitualsStatusView }>;
   /** Clears the Shared Scrapbook timeline (`S-4`). */
   clearScrapbook?(): Promise<DailyRitualsStatusView>;
+  /** His saved stories (C1); `readable` is false while their file can't be opened. */
+  listStories(): Promise<{ stories: StoryView[]; readable: boolean }>;
+  /** Corrects a story's goal or fix in his words; an empty fix means it wasn't recorded. */
+  editStory(id: string, his: { goal?: string; fix?: string }): Promise<{ ok: boolean }>;
+  /** Turns a story's callbacks on or off. */
+  setStoryCallbacks(id: string, on: boolean): Promise<{ ok: boolean }>;
+  /** Deletes one saved story. */
+  deleteStory(id: string): Promise<{ deleted: boolean }>;
   /** 1-click atomic "Forget today" across episodic SQLite + FTS5 (`S-2b`). */
   forgetEpisodicToday?(includeRituals?: boolean): Promise<{ deleted: number; sinceIso: string }>;
   /** 1-click atomic "Forget last hour" across episodic SQLite + FTS5 (`S-2b`). */

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { isPlaceholderBranch } from "../shared/branchPlaceholder.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 import type { BuildLineage } from "./attention.ts";
 import {
@@ -65,6 +66,34 @@ export interface BuildResult {
   detail?: DetailItem;
 }
 
+/** What one failure chain has gone through so far, kept until it passes. Plain JSON only. */
+export interface ChainLog {
+  /** The chain's first failure. */
+  startedAt: number;
+  failedRuns: number;
+  /** Distinct by `code|file|line|text`; the first 5 kept, and every told one is among them. */
+  items: DetailItem[];
+  /** The keys of the items told for this chain. Missing until one is told. */
+  toldKeys?: string[];
+  /** The first 3 and the last 7 failed runs. */
+  steps: Array<{ at: number; outcome: "failed"; branch: string }>;
+}
+
+/** What a chain that passed had gone through: copied from its log and the passing result. */
+export interface ChainFixed {
+  items: DetailItem[];
+  startedAt: number;
+  failedRuns: number;
+  steps: ChainLog["steps"];
+  passedAt: number;
+  branch: string;
+  target: string;
+}
+
+const CHAIN_LOG_ITEMS = 5;
+const CHAIN_LOG_STEPS_HEAD = 3;
+const CHAIN_LOG_STEPS_MAX = 10;
+
 export interface PendingTell {
   reason: "failure" | "green_again" | "end" | "source_lost";
   text: string;
@@ -74,6 +103,8 @@ export interface PendingTell {
   chain?: string;
   /** A failure's card item, told with it; the text above is what every other path uses. */
   detail?: DetailItem;
+  /** Set only on "green again": what the chain she told him about went through before it passed. */
+  fixed?: ChainFixed;
 }
 
 /** Plain JSON values only: the ledger stores it as an opaque record. */
@@ -104,6 +135,8 @@ export interface WatchPolicyState {
    * began, newest last: a restart tells a build it missed from one it saw by these.
    */
   knownRuns?: string[];
+  /** Each open chain's errors and failed runs, until it passes. Missing from states saved earlier. */
+  chainLogs?: Record<string, ChainLog>;
   /** Chains a failure opened while she was off, put in the digest: their pass is a quiet line. */
   digestedChains?: string[];
   ended?: true;
@@ -168,6 +201,19 @@ const DetailItemSchema: z.ZodType<DetailItem> = z.object({
   openPath: z.string().optional(),
   root: z.string().optional(),
   jumpId: z.string().optional(),
+  code: z.string().optional(),
+});
+
+const ChainStepsSchema = z.array(
+  z.object({ at: z.number(), outcome: z.literal("failed"), branch: z.string() }),
+);
+
+const ChainLogSchema = z.object({
+  startedAt: z.number(),
+  failedRuns: z.number(),
+  items: z.array(DetailItemSchema),
+  toldKeys: z.array(z.string()).optional(),
+  steps: ChainStepsSchema,
 });
 
 const OutcomeSchema = z.enum(["failed", "passed"]);
@@ -239,12 +285,24 @@ const PolicyStateSchema: z.ZodType<WatchPolicyState> = z.object({
       errorKey: z.string().optional(),
       chain: z.string().optional(),
       detail: DetailItemSchema.optional(),
+      fixed: z
+        .object({
+          items: z.array(DetailItemSchema),
+          startedAt: z.number(),
+          failedRuns: z.number(),
+          steps: ChainStepsSchema,
+          passedAt: z.number(),
+          branch: z.string(),
+          target: z.string(),
+        })
+        .optional(),
     })
     .optional(),
   told: z.object({ chain: z.string(), errorKey: z.string(), at: z.number() }).optional(),
   lastFailureTellAt: z.number().optional(),
   last: z.object({ outcome: OutcomeSchema, at: z.number() }).optional(),
   knownRuns: z.array(z.string()).optional(),
+  chainLogs: z.record(z.string(), ChainLogSchema).optional(),
   digestedChains: z.array(z.string()).optional(),
   ended: z.literal(true).optional(),
 });
@@ -271,12 +329,10 @@ export function errorKey(e: BuildResult["firstError"]): string {
 
 /**
  * " on <branch>", or nothing when the project is not in a git repository ("-") or the branch is
- * unknown / historically mismatched.
+ * unknown / historically mismatched (`isPlaceholderBranch`).
  */
 export function onBranch(branch: string): string {
-  return branch === "-" || branch === "unknown" || branch === "historical_mismatch"
-    ? ""
-    : ` on ${branch}`;
+  return isPlaceholderBranch(branch) ? "" : ` on ${branch}`;
 }
 
 function splitChainKey(key: string): { branch: string; target: string } | null {
@@ -418,6 +474,8 @@ export function onResult(
     return { state: s, effects };
   }
 
+  const log =
+    s.chainLogs && Object.hasOwn(s.chainLogs, chainKey) ? s.chainLogs[chainKey] : undefined;
   closeFailureChain(s, chainKey);
   const wasHeld = s.hold?.chainKey === chainKey;
   if (wasHeld) delete s.hold;
@@ -461,6 +519,19 @@ export function onResult(
       key: `watch:${watch.id}:${chain}:green:${result.at}`,
       lineage,
       chain,
+      ...(log
+        ? {
+            fixed: {
+              items: log.items,
+              startedAt: log.startedAt,
+              failedRuns: log.failedRuns,
+              steps: log.steps,
+              passedAt: result.at,
+              branch: result.branch,
+              target: result.target,
+            },
+          }
+        : {}),
     };
     s.status = "watching";
     effects.push({ kind: "status", status: "watching" });
@@ -563,9 +634,11 @@ function openFailure(
   chain: string,
   result: BuildResult,
 ): void {
+  const wasOpen = Object.hasOwn(s.openChains, chainKey);
   s.openChains = { ...s.openChains, [chainKey]: chain };
   s.failedAt = { ...s.failedAt, [chainKey]: result.at };
   s.openFailureResults = { ...(s.openFailureResults ?? {}), [chainKey]: plainResult(result) };
+  extendChainLog(s, chainKey, result, wasOpen);
   if (result.firstError) {
     s.openErrors = { ...(s.openErrors ?? {}), [chainKey]: plainError(result.firstError) };
   } else if (s.openErrors && Object.hasOwn(s.openErrors, chainKey)) {
@@ -577,7 +650,69 @@ function openFailure(
   }
 }
 
+/** How an item is told apart from another in a chain log. */
+function itemKey(item: DetailItem): string {
+  return `${item.code ?? ""}|${item.file ?? ""}|${item.line ?? ""}|${item.text}`;
+}
+
+function extendChainLog(
+  s: WatchPolicyState,
+  chainKey: string,
+  result: BuildResult,
+  wasOpen: boolean,
+): void {
+  const old =
+    s.chainLogs && Object.hasOwn(s.chainLogs, chainKey) ? s.chainLogs[chainKey] : undefined;
+  // A chain open before logs existed keeps none: a log begun midway would tell a false story.
+  if (!old && wasOpen) return;
+  const log: ChainLog = old ?? { startedAt: result.at, failedRuns: 0, items: [], steps: [] };
+  log.failedRuns += 1;
+  log.steps.push({ at: result.at, outcome: "failed", branch: result.branch });
+  if (log.steps.length > CHAIN_LOG_STEPS_MAX) log.steps.splice(CHAIN_LOG_STEPS_HEAD, 1);
+  const item = result.detail;
+  if (
+    item &&
+    log.items.length < CHAIN_LOG_ITEMS &&
+    !log.items.some((kept) => itemKey(kept) === itemKey(item))
+  ) {
+    log.items.push(plainItem(item));
+  }
+  s.chainLogs = { ...(s.chainLogs ?? {}), [chainKey]: log };
+}
+
+/** The item she told is kept in its chain's log, even when the log was already full. */
+function keepToldItem(s: WatchPolicyState, tell: PendingTell): void {
+  const item = tell.detail;
+  if (!item || tell.chain === undefined || !s.chainLogs) return;
+  const chainKey = Object.keys(s.openChains).find((key) => s.openChains[key] === tell.chain);
+  if (chainKey === undefined || !Object.hasOwn(s.chainLogs, chainKey)) return;
+  const log = s.chainLogs[chainKey];
+  if (!log) return;
+  const key = itemKey(item);
+  const told = log.toldKeys ?? [];
+  if (!told.includes(key)) log.toldKeys = [...told, key];
+  if (log.items.some((kept) => itemKey(kept) === key)) return;
+  log.items.push(plainItem(item));
+  if (log.items.length <= CHAIN_LOG_ITEMS) return;
+  // Drop the newest item that was not told; the item just told is never the one to go.
+  for (let i = log.items.length - 2; i >= 0; i--) {
+    const at = log.items[i];
+    if (at && !log.toldKeys?.includes(itemKey(at))) {
+      log.items.splice(i, 1);
+      return;
+    }
+  }
+  log.items.splice(0, 1);
+}
+
 function closeFailureChain(s: WatchPolicyState, chainKey: string): void {
+  if (s.chainLogs) {
+    const rest = Object.fromEntries(
+      Object.entries(s.chainLogs).filter(([key]) => key !== chainKey),
+    );
+    if (Object.keys(rest).length > 0) s.chainLogs = rest;
+    else delete s.chainLogs;
+  }
   s.openChains = Object.fromEntries(
     Object.entries(s.openChains).filter(([key]) => key !== chainKey),
   );
@@ -655,6 +790,7 @@ export function onTick(
           );
         if (isFailure) {
           s.told = { chain: tell.chain ?? "", errorKey: tell.errorKey ?? "", at: ctx.now };
+          keepToldItem(s, tell);
           s.lastFailureTellAt = ctx.now;
         }
       }
@@ -795,6 +931,23 @@ function plainResult(result: BuildResult): BuildResult {
     ...(branchAttribution !== undefined ? { branchAttribution } : {}),
     ...(firstError ? { firstError: plainError(firstError) } : {}),
     ...(detail ? { detail } : {}),
+  };
+}
+
+/** A copy holding the fields the policy stores, none of them undefined, so it saves as JSON. */
+function plainItem(item: DetailItem): DetailItem {
+  const { source, file, line, column, text, severity, openPath, root, jumpId, code } = item;
+  return {
+    source,
+    ...(file !== undefined ? { file } : {}),
+    ...(line !== undefined ? { line } : {}),
+    ...(column !== undefined ? { column } : {}),
+    text,
+    ...(severity !== undefined ? { severity } : {}),
+    ...(openPath !== undefined ? { openPath } : {}),
+    ...(root !== undefined ? { root } : {}),
+    ...(jumpId !== undefined ? { jumpId } : {}),
+    ...(code !== undefined ? { code } : {}),
   };
 }
 

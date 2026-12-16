@@ -30,7 +30,9 @@ import {
  * `#doctor-status-root` fail-closed fix enhancement).
  *
  * Defaults to `{ autoLoad: false }` so Settings boot makes ZERO unrequested or
- * unanswered IPC calls while hydrating immediately when `syncView(view)` runs.
+ * unanswered IPC calls while hydrating immediately when `syncView(view)` runs. One
+ * exception (R72): the scrapbook panel's Stories section lists the stories once on
+ * mount, and again at each `syncView`.
  */
 
 export interface MountPhase3ControlCenterOptions {

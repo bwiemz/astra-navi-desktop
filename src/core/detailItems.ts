@@ -53,6 +53,7 @@ export function detailFromUnrealError(e: UnrealBuildError, root?: string): Detai
   return {
     source: "build",
     ...(file ? { file } : {}),
+    ...(e.code ? { code: e.code } : {}),
     line: e.line,
     column: e.column,
     text: clean(e.message),
@@ -91,7 +92,10 @@ export function detailFromTestFailure(f: IdeTestFailure, roots?: readonly string
   };
 }
 
-/** Errors first, each `file|line|text` once, at most five; `more` counts what was left out. */
+/**
+ * Held errors first, then warnings, then fixed (resolved) items, each `file|line|text` once, at
+ * most five; `more` counts what was left out. A fixed item never pushes a current one off (R78).
+ */
 export function capDetail(items: readonly DetailItem[]): { items: DetailItem[]; more: number } {
   const seen = new Set<string>();
   const unique: DetailItem[] = [];
@@ -101,7 +105,10 @@ export function capDetail(items: readonly DetailItem[]): { items: DetailItem[]; 
     seen.add(key);
     unique.push(item);
   }
-  const rank = (i: DetailItem): number => (i.severity === "warning" ? 1 : 0);
+  const rank = (i: DetailItem): number => {
+    if (i.resolved === true) return 2;
+    return i.severity === "warning" ? 1 : 0;
+  };
   const sorted = unique
     .map((item, index) => ({ item, index }))
     .sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index)

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   appendFile,
   mkdir,
@@ -10,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { AttentionItem, BuildLineage } from "../src/core/attention.ts";
 import {
@@ -17,11 +19,21 @@ import {
   type BuildWatchSupervisorDeps,
 } from "../src/core/buildWatchSupervisor.ts";
 import type { TellMoment } from "../src/core/buildWatchPolicy.ts";
-import { CommitmentLedger, type CommitmentSubject } from "../src/core/commitments.ts";
+import {
+  CommitmentLedger,
+  type CommitmentSubject,
+  type WatchNotificationDeliveryRecord,
+} from "../src/core/commitments.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { ShipEvent } from "../src/core/initiative.ts";
 import type { SetNextDecisionInput, UpsertInboxTaskInput } from "../src/core/missionInbox.ts";
+import { errorSignature } from "../src/core/stories.ts";
+import { StoriesStore } from "../src/core/storiesStore.ts";
+import { StoryOffers, type Stories } from "../src/core/storyOffers.ts";
 import type * as UbtLogModule from "../src/core/ubtLog.ts";
 import { parseUnrealBuildLog, type UnrealWatchedBuildEvent } from "../src/core/unrealBuildWatch.ts";
+import type { DetailItem } from "../src/shared/ipc.ts";
 
 // Runs just before UnrealBuildTool's log is read, after it was found changed: a test can delete
 // the log there, or make the read fail.
@@ -2483,5 +2495,602 @@ describe("BuildWatchSupervisor", () => {
       expect(after.ledger.get(id)?.told).toBeUndefined();
       warn.mockRestore();
     });
+  });
+});
+
+// ---------- C1 shared stories: the offer on "green again", the callback on a failure ----------
+
+interface StoriesRig {
+  store: StoriesStore;
+  offers: StoryOffers;
+  policy: ExclusionPolicy;
+  dataDir: string;
+  /** The supervisor's `stories` dep: it answers whatever `store` and `offers` are now. */
+  get: () => Stories | null;
+}
+
+async function storiesRig(root: string): Promise<StoriesRig> {
+  const dataDir = join(root, "stories-data");
+  await mkdir(dataDir, { recursive: true });
+  // A raw key: a passphrase would run scrypt for every seal.
+  const encryptedStore = new EncryptedStore({ dataDir, key: randomBytes(32) });
+  const policy = new ExclusionPolicy({ home: root });
+  const store = new StoriesStore(join(dataDir, "stories.json"), {
+    encryptedStore,
+    exclusionPolicy: policy,
+  });
+  await store.load();
+  const rig: StoriesRig = {
+    store,
+    offers: new StoryOffers(),
+    policy,
+    dataDir,
+    get: () => ({ store: rig.store, offers: rig.offers }),
+  };
+  return rig;
+}
+
+interface BuildOptions {
+  compiler?: "clang" | "msvc";
+  /** The undeclared name in the error, instead of `Bar`. */
+  identifier?: string;
+  /** A failed build whose log names no error. */
+  noErrorLine?: boolean;
+  /** The header's time, when it must differ from the log's own (two runs within one second). */
+  stamp?: string;
+}
+
+/** An editor build of `subject` logged at `atMs`, its header stamped with that time, delivered. */
+async function deliverBuild(
+  h: Harness,
+  subject: CommitmentSubject,
+  outcome: "failed" | "passed",
+  atMs: number,
+  options: BuildOptions = {},
+): Promise<void> {
+  const stamp = options.stamp ?? new Date(atMs).toISOString().slice(11, 19).replaceAll(":", ".");
+  let text = editorLog(stamp, outcome, subject.projectDir, options.compiler);
+  if (options.identifier !== undefined) text = text.replace("'Bar'", `'${options.identifier}'`);
+  if (options.noErrorLine) {
+    text = text
+      .split("\n")
+      .filter((line) => !line.includes(": error"))
+      .join("\n");
+  }
+  h.deliver(subject, await editorEvent(subject, `${subject.projectName}-${atMs}.log`, text, atMs));
+}
+
+/** Delivers a build and gives the watch two ticks a second later; the raise it made, if any. */
+async function buildAndTell(
+  h: Harness,
+  subject: CommitmentSubject,
+  outcome: "failed" | "passed",
+  atMs: number,
+  options: BuildOptions = {},
+): Promise<ShipEvent | undefined> {
+  const before = h.raise.mock.calls.length;
+  await deliverBuild(h, subject, outcome, atMs, options);
+  h.time.now = atMs + 1_000;
+  await h.sup.tick();
+  await h.sup.tick();
+  return h.raise.mock.calls[before]?.[0];
+}
+
+function itemsOf(event: ShipEvent | undefined): DetailItem[] {
+  return event?.detail ?? [];
+}
+
+/** A failure told, then its pass: the story offered on the green-again card, saved as he would. */
+async function saveOfferedStory(
+  h: Harness,
+  rig: StoriesRig,
+  subject: CommitmentSubject,
+  atMs: number,
+  options: BuildOptions = {},
+): Promise<{ storyId: string; failure: ShipEvent; green: ShipEvent }> {
+  const failure = await buildAndTell(h, subject, "failed", atMs, options);
+  const green = await buildAndTell(h, subject, "passed", atMs + 10_000);
+  const offerId = itemsOf(green)[0]?.offerId;
+  const draft = offerId === undefined ? null : rig.offers.get(offerId);
+  if (!failure || !green || !draft) throw new Error("no story was offered");
+  const saved = await rig.store.add(draft, {});
+  if (!saved.ok) throw new Error(`the story was not saved: ${saved.reason}`);
+  return { storyId: saved.id, failure, green };
+}
+
+const FAILURE_TEXT =
+  "The Orbit build failed on main: Source/Orbit/Foo.cpp:12: use of undeclared identifier 'Bar'.";
+const GREEN_TEXT = "The Orbit build is green again.";
+
+describe("BuildWatchSupervisor and shared stories (C1)", () => {
+  async function storiesHarness(
+    options: {
+      now?: number;
+      until?: string;
+      ubtApproved?: boolean;
+      deps?: Partial<BuildWatchSupervisorDeps>;
+    } = {},
+  ): Promise<{ h: Harness; rig: StoriesRig; orbit: CommitmentSubject; id: string }> {
+    const root = await tempRoot();
+    const rig = await storiesRig(root);
+    const h = await harness({
+      root,
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.ubtApproved ? { ubtApproved: true } : {}),
+      deps: { stories: rig.get, ...options.deps },
+    });
+    const orbit = await makeProject(root, "Orbit");
+    await h.sup.start();
+    const id = await startWatching(h, orbit, options.until ? { until: options.until } : {});
+    return { h, rig, orbit, id };
+  }
+
+  /** What a green-again tell is with no offer: the same words, key and lineage as before C1. */
+  function greenAsToday(id: string, told: ShipEvent | undefined, atMs: number): unknown {
+    const run = told?.buildLineage?.run ?? "";
+    expect(run).not.toBe("");
+    return {
+      kind: "mission",
+      urgency: "timely",
+      requested: true,
+      key: `watch:${id}:${run}:green:${atMs}`,
+      text: GREEN_TEXT,
+      plain: GREEN_TEXT,
+      buildLineage: { ...told?.buildLineage, outcome: "passed", sequence: atMs },
+    };
+  }
+
+  it("green_again for a told chain raises resolved items with one offerId", async () => {
+    const { h, rig, orbit, id } = await storiesHarness();
+    const create = vi.spyOn(rig.offers, "create");
+    const told = await buildAndTell(h, orbit, "failed", T0 + 10_000);
+    expect(told?.text).toBe(FAILURE_TEXT);
+    // Another error in the same chain after the tell: kept in its log, not told before the pass.
+    await buildAndTell(h, orbit, "failed", T0 + 20_000, { identifier: "Baz" });
+    expect(h.raise).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+
+    const green = await buildAndTell(h, orbit, "passed", T0 + 30_000);
+    expect(h.raise).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenCalledTimes(1);
+    const offerId = itemsOf(green)[0]?.offerId ?? "";
+    expect(offerId).toMatch(/\S/);
+    const toldItem = itemsOf(told)[0];
+    expect(itemsOf(green)).toStrictEqual([
+      { ...toldItem, resolved: true, offerId },
+      { ...toldItem, text: "use of undeclared identifier 'Baz'", resolved: true, offerId },
+    ]);
+    // The tell is what it is without an offer: its words hold no compiler text (R21).
+    const { detail, ...heard } = green ?? { detail: undefined };
+    expect(detail).toHaveLength(2);
+    expect(heard).toStrictEqual(greenAsToday(id, told, T0 + 30_000));
+
+    // The draft is built by code from what the watch saw; nothing is saved until he saves it.
+    const run = green?.buildLineage?.run ?? "";
+    expect(run).toMatch(/^[0-9a-f]+$/);
+    const iso = (ms: number): string => new Date(ms).toISOString();
+    const item = { file: "Source/Orbit/Foo.cpp", line: 12, column: 5 };
+    expect(rig.offers.get(offerId)).toStrictEqual({
+      // R75: the project's name is not said twice (display only; the target below is kept).
+      goal: "the Orbit Editor build",
+      items: [
+        { ...item, text: "use of undeclared identifier 'Bar'" },
+        { ...item, text: "use of undeclared identifier 'Baz'" },
+      ],
+      redForMs: 20_000,
+      failedRuns: 2,
+      steps: [
+        { at: iso(T0 + 10_000), outcome: "failed", branch: "main" },
+        { at: iso(T0 + 20_000), outcome: "failed", branch: "main" },
+        { at: iso(T0 + 30_000), outcome: "passed", branch: "main" },
+      ],
+      evidence: {
+        project: "Orbit",
+        target: "OrbitEditor",
+        branch: "main",
+        run,
+        passedAt: iso(T0 + 30_000),
+      },
+      match: {
+        root: orbit.projectDir,
+        target: "OrbitEditor",
+        signatures: [
+          "|foo.cpp|use of undeclared identifier bar",
+          "|foo.cpp|use of undeclared identifier baz",
+        ],
+      },
+    });
+    expect(rig.store.listForSettings()).toEqual([]);
+    expect(h.ledger.get(id)?.lastNotification).toMatchObject({
+      tellReason: "green_again",
+      delivered: true,
+    });
+    expect(h.ledger.get(id)?.lastNotification).not.toHaveProperty("storyId");
+  });
+
+  it("no offer when excluded, store unreadable, no items, or an overlapping story exists; the tell is unchanged", async () => {
+    const { h, rig, orbit, id } = await storiesHarness();
+    const create = vi.spyOn(rig.offers, "create");
+
+    // Excluded now: a rule names the project's folder.
+    const rule = rig.policy.addRule({ paths: [orbit.projectDir] });
+    let told = await buildAndTell(h, orbit, "failed", T0 + 10_000);
+    let green = await buildAndTell(h, orbit, "passed", T0 + 20_000);
+    expect(green).toStrictEqual(greenAsToday(id, told, T0 + 20_000));
+    rig.policy.removeRule(rule.id);
+
+    // No items: the failure she told named no error.
+    told = await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE, { noErrorLine: true });
+    expect(told?.text).toBe("The Orbit build failed on main.");
+    expect(told).not.toHaveProperty("detail");
+    green = await buildAndTell(h, orbit, "passed", T0 + 41 * MINUTE);
+    expect(green).toStrictEqual(greenAsToday(id, told, T0 + 41 * MINUTE));
+    expect(create).not.toHaveBeenCalled();
+
+    // A story already covers this error (D-11): the first pass offers it, the next does not.
+    await saveOfferedStory(h, rig, orbit, T0 + 80 * MINUTE);
+    expect(create).toHaveBeenCalledTimes(1);
+    told = await buildAndTell(h, orbit, "failed", T0 + 120 * MINUTE);
+    green = await buildAndTell(h, orbit, "passed", T0 + 121 * MINUTE);
+    expect(green).toStrictEqual(greenAsToday(id, told, T0 + 121 * MINUTE));
+
+    // The store can't be read: its sealed file is there and does not open with this key.
+    await rig.store.flush();
+    const locked = new StoriesStore(join(rig.dataDir, "stories.json"), {
+      encryptedStore: new EncryptedStore({ dataDir: rig.dataDir, key: randomBytes(32) }),
+      exclusionPolicy: rig.policy,
+    });
+    await locked.load();
+    expect(locked.canRead()).toBe(false);
+    rig.store = locked;
+    // An error no story covers, so only the lock stands between it and an offer.
+    told = await buildAndTell(h, orbit, "failed", T0 + 160 * MINUTE, { identifier: "Baz" });
+    green = await buildAndTell(h, orbit, "passed", T0 + 161 * MINUTE);
+    expect(green).toStrictEqual(greenAsToday(id, told, T0 + 161 * MINUTE));
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(h.ledger.get(id)?.lastNotification).not.toHaveProperty("storyId");
+  });
+
+  it("a failure matching a story carries storyId on its item and the delivery record", async () => {
+    const deliveries: WatchNotificationDeliveryRecord[] = [];
+    const { h, rig, orbit, id } = await storiesHarness({
+      deps: {
+        onNotificationDelivery: (_watch, record) => {
+          deliveries.push(record);
+        },
+      },
+    });
+    const { storyId, failure } = await saveOfferedStory(h, rig, orbit, T0 + 10_000);
+    expect(deliveries.length).toBeGreaterThan(0);
+    expect(deliveries.some((record) => "storyId" in record)).toBe(false);
+
+    const again = await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE);
+    expect(itemsOf(again)).toStrictEqual([{ ...itemsOf(failure)[0], storyId }]);
+    const record = {
+      status: "delivered",
+      delivered: true,
+      channel: "desktop",
+      tellReason: "failure",
+      storyId,
+    };
+    expect(h.ledger.get(id)?.lastNotification).toMatchObject(record);
+    expect(deliveries.at(-1)).toMatchObject(record);
+    await vi.waitFor(() => expect(rig.store.get(storyId)?.callbacks).toHaveLength(1));
+
+    // The record keeps it when read back from its file.
+    await h.ledger.flush();
+    const reread = new CommitmentLedger({ file: h.ledgerFile });
+    await reread.load();
+    expect(reread.get(id)?.lastNotification).toMatchObject(record);
+  });
+
+  /**
+   * A failure told, its pass, the same failure again and its pass. With a rig, the story offered
+   * at the first pass is saved, so the second failure matches it.
+   */
+  async function fourTells(
+    root: string,
+    orbit: CommitmentSubject,
+    rig: StoriesRig | null,
+    deps: Partial<BuildWatchSupervisorDeps> = {},
+  ): Promise<{ h: Harness; id: string; events: ShipEvent[]; storyId: string | null }> {
+    // A fresh logs folder: a watch takes the builds already in it as seen.
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    await mkdir(orbit.logsDir, { recursive: true });
+    const h = await harness({
+      root,
+      ledgerFile: join(root, "data", `${rig ? "with" : "without"}-stories.json`),
+      deps: { ...(rig ? { stories: rig.get } : {}), ...deps },
+    });
+    await h.sup.start();
+    const id = await startWatching(h, orbit);
+    let storyId: string | null = null;
+    if (rig) {
+      storyId = (await saveOfferedStory(h, rig, orbit, T0 + 10_000)).storyId;
+    } else {
+      await buildAndTell(h, orbit, "failed", T0 + 10_000);
+      await buildAndTell(h, orbit, "passed", T0 + 20_000);
+    }
+    await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE);
+    await buildAndTell(h, orbit, "passed", T0 + 41 * MINUTE);
+    await h.sup.stop();
+    return { h, id, events: h.raise.mock.calls.map(([event]) => event), storyId };
+  }
+
+  /** A tell as he hears it: everything but the card's items, the watch's own id taken out. */
+  function words(event: ShipEvent | undefined, id: string): Partial<ShipEvent> {
+    const copy: Partial<ShipEvent> = { ...event, key: event?.key?.replaceAll(id, "<watch>") };
+    delete copy.detail;
+    return copy;
+  }
+
+  it("the tell's text is identical with and without a matching story (A4)", async () => {
+    const root = await tempRoot();
+    const orbit = await makeProject(root, "Orbit");
+    const without = await fourTells(root, orbit, null);
+    const rig = await storiesRig(root);
+    const withStory = await fourTells(root, orbit, rig);
+
+    expect(without.events).toHaveLength(4);
+    expect(withStory.events).toHaveLength(4);
+    expect(withStory.events.map((event) => event.text)).toEqual([
+      FAILURE_TEXT,
+      GREEN_TEXT,
+      FAILURE_TEXT,
+      GREEN_TEXT,
+    ]);
+    // Failure, green with an offer, failure with a story, green under an existing story: each
+    // is byte for byte the tell it is without stories, key included.
+    for (const [n, event] of withStory.events.entries()) {
+      expect(words(event, withStory.id)).toStrictEqual(words(without.events[n], without.id));
+    }
+    const matched = itemsOf(withStory.events[2]);
+    expect(matched[0]?.storyId).toBe(withStory.storyId);
+    expect(matched.map((item) => ({ ...item, storyId: undefined }))).toStrictEqual(
+      itemsOf(without.events[2]).map((item) => ({ ...item, storyId: undefined })),
+    );
+    expect(JSON.stringify(words(withStory.events[2], withStory.id))).not.toContain(
+      withStory.storyId ?? "",
+    );
+  });
+
+  it("a notice-only tell in a game records no callback; a raised card records one with its watch id (63c502)", async () => {
+    const at17 = new Date(2026, 11, 11, 17, 0).getTime();
+    const at1750 = new Date(2026, 11, 11, 17, 50).getTime();
+    for (const moment of ["game", "free"] as const) {
+      const showNotice = vi.fn<(text: string) => void>();
+      const { h, rig, orbit, id } = await storiesHarness({
+        now: at17,
+        until: "18:00",
+        deps: { showNotice },
+      });
+      const { storyId } = await saveOfferedStory(h, rig, orbit, at17 + MINUTE);
+      expect(h.raise).toHaveBeenCalledTimes(2);
+
+      // A failure in the deadline's last 15 minutes breaks through: on screen in a game.
+      h.attention.moment = moment;
+      h.time.now = at1750;
+      await deliverBuild(h, orbit, "failed", at1750);
+      if (moment === "game") {
+        await vi.waitFor(() => expect(showNotice).toHaveBeenCalledTimes(1));
+        await h.sup.tick();
+        await rig.store.flush();
+        expect(h.raise).toHaveBeenCalledTimes(2);
+        const notice = h.ledger.get(id)?.lastNotification;
+        expect(notice).toMatchObject({ channel: "notice", delivered: true, tellReason: "failure" });
+        expect(notice).not.toHaveProperty("storyId");
+        expect(rig.store.get(storyId)?.callbacks).toEqual([]);
+      } else {
+        await vi.waitFor(() => expect(h.raise).toHaveBeenCalledTimes(3));
+        const card = h.raise.mock.calls[2]?.[0];
+        expect(itemsOf(card)[0]?.storyId).toBe(storyId);
+        expect(showNotice).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(rig.store.get(storyId)?.callbacks).toHaveLength(1));
+        expect(rig.store.get(storyId)?.callbacks).toEqual([
+          { at: expect.any(String), watchId: id, run: card?.buildLineage?.run },
+        ]);
+      }
+    }
+  });
+
+  it("another project, another target, or another identifier gives no storyId (A2)", async () => {
+    const { h, rig, orbit } = await storiesHarness({ ubtApproved: true });
+    const drift = await makeProject(h.root, "Drift");
+    await startWatching(h, drift);
+    const msvc = { compiler: "msvc" } as const;
+    const { storyId, failure } = await saveOfferedStory(h, rig, orbit, T0 + 10_000, msvc);
+    const signature = errorSignature(itemsOf(failure)[0] ?? { text: "" });
+    expect(signature).toBe("C2065|foo.cpp|: undeclared identifier bar");
+    // The control: the story is there for this project, its editor target and this error.
+    const key = { root: orbit.projectDir, target: "OrbitEditor", signature: signature ?? "" };
+    expect(rig.store.match(key)).toBe(storyId);
+
+    // Another project, the same target name's pattern and the same error.
+    const other = await buildAndTell(h, drift, "failed", T0 + 30_000, msvc);
+    expect(other?.buildLineage?.workspace).toBe(drift.projectDir);
+    expect(errorSignature(itemsOf(other)[0] ?? { text: "" })).toBe(signature);
+    expect(itemsOf(other)).toHaveLength(1);
+    expect(itemsOf(other)[0]).not.toHaveProperty("storyId");
+
+    // The same project and target, another identifier.
+    const baz = await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE, {
+      ...msvc,
+      identifier: "Baz",
+    });
+    expect(baz?.buildLineage?.target).toBe("OrbitEditor");
+    expect(itemsOf(baz)).toHaveLength(1);
+    expect(itemsOf(baz)[0]).not.toHaveProperty("storyId");
+    await buildAndTell(h, orbit, "passed", T0 + 41 * MINUTE);
+
+    // The same project and error, another target: a Rider build of OrbitGame.
+    const before = h.raise.mock.calls.length;
+    await writeUbtLog(
+      h.ubtLog,
+      ubtLines(orbit.projectPath, {
+        started: "2026-12-11T10:20:00Z",
+        outcome: "failed",
+        target: "OrbitGame",
+      }),
+      T0 + 80 * MINUTE,
+    );
+    h.time.now = T0 + 81 * MINUTE;
+    await h.sup.tick();
+    await h.sup.tick();
+    const game = h.raise.mock.calls[before]?.[0];
+    expect(game?.buildLineage?.target).toBe("OrbitGame");
+    expect(errorSignature(itemsOf(game)[0] ?? { text: "" })).toBe(signature);
+    expect(itemsOf(game)).toHaveLength(1);
+    expect(itemsOf(game)[0]).not.toHaveProperty("storyId");
+
+    await rig.store.flush();
+    expect(rig.store.get(storyId)?.callbacks).toEqual([]);
+  });
+
+  it("after delete, callbacksOff, or a new exclusion, the next tell has no storyId (A3)", async () => {
+    const { h, rig, orbit, id } = await storiesHarness();
+    const { storyId } = await saveOfferedStory(h, rig, orbit, T0 + 10_000);
+    // The control: the next failure carries it.
+    let told = await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE);
+    expect(itemsOf(told)[0]?.storyId).toBe(storyId);
+    await buildAndTell(h, orbit, "passed", T0 + 41 * MINUTE);
+    await vi.waitFor(() => expect(rig.store.get(storyId)?.callbacks).toHaveLength(1));
+
+    expect(await rig.store.setCallbacksOff(storyId, true)).toBe(true);
+    told = await buildAndTell(h, orbit, "failed", T0 + 80 * MINUTE);
+    expect(itemsOf(told)).toHaveLength(1);
+    expect(itemsOf(told)[0]).not.toHaveProperty("storyId");
+    await buildAndTell(h, orbit, "passed", T0 + 81 * MINUTE);
+    expect(await rig.store.setCallbacksOff(storyId, false)).toBe(true);
+
+    // Excluded after the story was saved.
+    const rule = rig.policy.addRule({ paths: [orbit.projectDir] });
+    told = await buildAndTell(h, orbit, "failed", T0 + 120 * MINUTE);
+    expect(itemsOf(told)).toHaveLength(1);
+    expect(itemsOf(told)[0]).not.toHaveProperty("storyId");
+    await buildAndTell(h, orbit, "passed", T0 + 121 * MINUTE);
+    rig.policy.removeRule(rule.id);
+
+    await rig.store.flush();
+    expect(rig.store.get(storyId)?.callbacks).toHaveLength(1);
+    expect(await rig.store.delete(storyId)).toBe(true);
+    told = await buildAndTell(h, orbit, "failed", T0 + 160 * MINUTE);
+    expect(itemsOf(told)).toHaveLength(1);
+    expect(itemsOf(told)[0]).not.toHaveProperty("storyId");
+    expect(h.ledger.get(id)?.lastNotification).not.toHaveProperty("storyId");
+  });
+
+  it("the stories code raises no tell of its own (A5)", async () => {
+    const root = await tempRoot();
+    const orbit = await makeProject(root, "Orbit");
+    const quiet = (): Partial<BuildWatchSupervisorDeps> => ({
+      showNotice: vi.fn<(text: string) => void>(),
+      phone: { reachable: () => true, alert: vi.fn(() => true) },
+    });
+    const withoutDeps = quiet();
+    const without = await fourTells(root, orbit, null, withoutDeps);
+    const rig = await storiesRig(root);
+    const create = vi.spyOn(rig.offers, "create");
+    const withDeps = quiet();
+    const withStory = await fourTells(root, orbit, rig, withDeps);
+
+    // The stories code ran: an offer was made and a callback noted.
+    expect(create).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() =>
+      expect(rig.store.get(withStory.storyId ?? "")?.callbacks).toHaveLength(1),
+    );
+    // And it said nothing of its own: the same tells, lines and cards as without it.
+    const said = (run: { h: Harness; id: string }): string =>
+      JSON.stringify({
+        tells: run.h.raise.mock.calls.map(([event]) => words(event, run.id)),
+        digest: run.h.holdInDigest.mock.calls,
+        cards: run.h.setNextDecision.mock.calls,
+      }).replaceAll(run.id, "<watch>");
+    expect(withStory.h.raise).toHaveBeenCalledTimes(4);
+    expect(said(withStory)).toBe(said(without));
+    for (const deps of [withoutDeps, withDeps]) {
+      expect(deps.showNotice).not.toHaveBeenCalled();
+      expect(deps.phone?.alert).not.toHaveBeenCalled();
+    }
+
+    // No offer for a chain that was never told: a retry fixed it inside its grace.
+    await rm(orbit.logsDir, { recursive: true, force: true });
+    await mkdir(orbit.logsDir, { recursive: true });
+    const h = await harness({ root, deps: { stories: rig.get } });
+    await h.sup.start();
+    await startWatching(h, orbit);
+    await deliverBuild(h, orbit, "failed", T0 + 10_000, { stamp: "09.00.10" });
+    await deliverBuild(h, orbit, "passed", T0 + 10_020, { stamp: "09.00.20" });
+    h.time.now = T0 + 11_000;
+    await h.sup.tick();
+    expect(h.raise).not.toHaveBeenCalled();
+    expect(h.holdInDigest.mock.calls.map(([line]) => line.text)).toEqual([
+      "Orbit: a failed build on main was fixed by a later run.",
+    ]);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("a card that was not delivered: its offer is taken back, and its story notes no callback", async () => {
+    const { h, rig, orbit, id } = await storiesHarness();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await buildAndTell(h, orbit, "failed", T0 + 10_000);
+    h.raise.mockReturnValueOnce(false);
+    const green = await buildAndTell(h, orbit, "passed", T0 + 20_000);
+    const offerId = itemsOf(green)[0]?.offerId ?? "";
+    expect(offerId).toMatch(/\S/);
+    expect(rig.offers.get(offerId)).toBeNull();
+
+    // A story, then a failure card for it that is not delivered (R20).
+    const { storyId } = await saveOfferedStory(h, rig, orbit, T0 + 40 * MINUTE);
+    const note = vi.spyOn(rig.store, "noteCallback");
+    h.raise.mockReturnValueOnce(false);
+    const refused = await buildAndTell(h, orbit, "failed", T0 + 80 * MINUTE);
+    expect(itemsOf(refused)[0]?.storyId).toBe(storyId);
+    expect(h.ledger.get(id)?.lastNotification).toMatchObject({ delivered: false });
+    expect(h.ledger.get(id)?.lastNotification).not.toHaveProperty("storyId");
+    await h.sup.tick();
+    await rig.store.flush();
+    expect(note).not.toHaveBeenCalled();
+    expect(rig.store.get(storyId)?.callbacks).toEqual([]);
+  });
+
+  it("a fault in the stories code never stops or changes a tell (R22)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const secret = "words from a story that must never reach a log";
+    const throwing = (): never => {
+      throw new Error(secret);
+    };
+    for (const fault of ["getter", "store", "offers"] as const) {
+      const root = await tempRoot();
+      const rig = await storiesRig(root);
+      if (fault === "store") {
+        vi.spyOn(rig.store, "match").mockImplementation(throwing);
+        vi.spyOn(rig.store, "excludesProject").mockImplementation(throwing);
+      }
+      if (fault === "offers") vi.spyOn(rig.offers, "create").mockImplementation(throwing);
+      const h = await harness({ root, deps: { stories: fault === "getter" ? throwing : rig.get } });
+      const orbit = await makeProject(root, "Orbit");
+      await h.sup.start();
+      await startWatching(h, orbit);
+      const told = await buildAndTell(h, orbit, "failed", T0 + 10_000);
+      const green = await buildAndTell(h, orbit, "passed", T0 + 20_000);
+      expect(told?.text).toBe(FAILURE_TEXT);
+      expect(itemsOf(told)).toHaveLength(1);
+      expect(itemsOf(told)[0]).not.toHaveProperty("storyId");
+      expect(green?.text).toBe(GREEN_TEXT);
+      expect(green).not.toHaveProperty("detail");
+    }
+
+    // A callback that can't be noted: the card still goes out with its story, and is delivered.
+    const { h, rig, orbit, id } = await storiesHarness();
+    const { storyId } = await saveOfferedStory(h, rig, orbit, T0 + 10_000);
+    const note = vi.spyOn(rig.store, "noteCallback").mockRejectedValue(new Error(secret));
+    const told = await buildAndTell(h, orbit, "failed", T0 + 40 * MINUTE);
+    expect(itemsOf(told)[0]?.storyId).toBe(storyId);
+    expect(h.ledger.get(id)?.lastNotification).toMatchObject({ delivered: true, storyId });
+    await vi.waitFor(() => expect(note).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(inspect(warn.mock.calls)).toMatch(/story callback/));
+    // Logged errors are looked into too: their message and stack never carry the story's words.
+    expect(inspect(warn.mock.calls, { depth: 8 })).not.toContain(secret);
   });
 });
