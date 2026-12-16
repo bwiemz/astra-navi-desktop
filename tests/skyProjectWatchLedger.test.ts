@@ -21,7 +21,9 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 import { UniversalBuildWatcher } from "../src/core/buildWatcher.ts";
+import { attachCalmProactivityFabric } from "../src/core/calmProactivityFabric.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { Initiative } from "../src/core/initiative.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
 import {
   canonicalizeProjectPath,
@@ -1762,4 +1764,67 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(acceptedDiag.notificationDeliveryStatus).toBe("delivered");
     expect(acceptedDiag.delivered).toBe(true);
   }, 60_000);
+
+  it("keeps a waiting 'Server failed' thought, and a failing build state, when only Editor passes", async () => {
+    const root = await makeTempDir("astra-sky-fabric-");
+    const projDir = join(root, "OrionGame");
+    await mkdir(projDir, { recursive: true });
+    const ledger = new ProjectWatchLedger(join(root, "data", "project-watch-ledger.json"));
+    await ledger.load();
+    const fabric = attachCalmProactivityFabric({
+      initiative: new Initiative({
+        deliver: () => undefined,
+        whenFree: async () => undefined,
+        doNotDisturb: () => false,
+      }),
+      allowedBuildWorkspaces: [projDir],
+    });
+    cleanups.push(() => fabric.dispose());
+    fabric.buildWatcher.attachProjectWatchLedger(ledger);
+    for (const targetName of ["Server", "Editor"]) {
+      fabric.buildWatcher.pinJob({
+        id: `orion-${targetName}`,
+        label: "OrionGame",
+        kind: "unreal",
+        workspaceDir: projDir,
+        targetName,
+        notifyOnInitialGreen: true,
+      });
+    }
+    const finish = async (targetName: string, passed: boolean, at: number) => {
+      const res = fabric.buildWatcher.recordExitResult(`orion-${targetName}`, {
+        exitCode: passed ? 0 : 1,
+        output: passed ? "Result: Succeeded" : "Net.cpp(10): error C2065: 'X': undeclared",
+        logTimestampMs: at,
+      });
+      await ledger.flush();
+      return res.event;
+    };
+
+    expect((await finish("Server", false, 1_700_000_000_000))?.status).toBe("red");
+    // He is typing, so her thought about it waits for a pause.
+    fabric.observeToM({ activeApp: "code", typingVelocityCpm: 160, idleSeconds: 0 });
+    const { thought } = fabric.recordThought({
+      category: "build_result",
+      observation: "OrionGame Server failed at Net.cpp:10.",
+      urgency: "timely",
+      salience: 0.7,
+    });
+    const waiting = () => fabric.listInnerThoughts(10).find((t) => t.id === thought.id)?.status;
+    expect(waiting()).toBe("queued_breakpoint");
+
+    const editor = await finish("Editor", true, 1_700_000_010_000);
+    expect(editor?.status).toBe("green");
+    expect(editor?.allClearSuppressed).toBe(true);
+    expect(fabric.innerThoughts.getToM().buildState).toBe("failing");
+    expect(waiting()).toBe("queued_breakpoint");
+    // Editor passing is not one more failed try: three of those read as him being stuck.
+    expect(fabric.innerThoughts.getToM().undoErrorLoopCount).toBe(1);
+
+    const server = await finish("Server", true, 1_700_000_020_000);
+    expect(server?.allClearSuppressed).not.toBe(true);
+    expect(fabric.innerThoughts.getToM().buildState).toBe("passing");
+    expect(fabric.innerThoughts.getToM().undoErrorLoopCount).toBe(0);
+    expect(waiting()).toBe("suppressed");
+  });
 });

@@ -441,7 +441,8 @@ export function attachCalmProactivityFabric(
         if (event.status === "red") {
           innerThoughts.observeBuildOutcome("failing");
         } else if (event.status === "green") {
-          innerThoughts.observeBuildOutcome("passing");
+          // One target passing while another is still broken is no passing build.
+          innerThoughts.observeBuildOutcome(event.allClearSuppressed ? "still_failing" : "passing");
         }
         deps.onBuildEvent?.(event);
       },
