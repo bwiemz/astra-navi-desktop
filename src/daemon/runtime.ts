@@ -283,6 +283,10 @@ import {
   type HearingTranscriber,
   type VoiceAudioController,
 } from "./handlers/voiceAudioHandlers.ts";
+import {
+  createRoomProtocolsHandlers,
+  type RoomProtocolsController,
+} from "./handlers/roomProtocolsHandlers.ts";
 
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
@@ -515,6 +519,7 @@ export class AstraDaemon {
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
   private readonly voiceAudio: VoiceAudioController;
+  private readonly roomProtocols: RoomProtocolsController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
@@ -717,6 +722,13 @@ export class AstraDaemon {
       isScreenLocked: () => this.isLocked() || this.screenLocked,
       onVoiceStopSpeaking: () => this.uiBridge.onVoiceStopSpeaking?.(),
       onVoiceMuteChanged: (state) => this.uiBridge.onVoiceMuteChanged?.(state),
+    });
+    this.roomProtocols = createRoomProtocolsHandlers({
+      config: this.config,
+      getResourceGovernor: () => this.resourceGovernor,
+      getMcpHub: () => this.mcpHub,
+      getSequenceGuard: () => this.getSequenceGuard(),
+      getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -1341,6 +1353,9 @@ export class AstraDaemon {
   }
   getResourceGovernor(): ResourceGovernor | null {
     return this.resourceGovernor;
+  }
+  getRoomProtocols(): RoomProtocolsController {
+    return this.roomProtocols;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -5082,6 +5097,7 @@ export class AstraDaemon {
       ...this.agencyMission.buildRpcHandlers(),
       ...this.pluginLifecycle.buildRpcHandlers(),
       ...this.voiceAudio.buildRpcHandlers(),
+      ...this.roomProtocols.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),

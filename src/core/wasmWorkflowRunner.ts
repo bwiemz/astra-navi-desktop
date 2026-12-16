@@ -7,6 +7,14 @@ import {
 } from "./formalPolicySeam.ts";
 import type { PluginManifest } from "./pluginSdk.ts";
 import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
+import {
+  createWasi03ConnectorPipeline,
+  evaluateWasi03RuntimeCapability,
+  type Wasi03PipelineOptions,
+  type Wasi03PipelineRunResult,
+  type Wasi03StreamChunk,
+  type Wasi03StreamChunkInput,
+} from "./wasi03Streams.ts";
 import type {
   WasmActiveProcessRegistry,
   WasmPluginExecuteOptions,
@@ -2056,6 +2064,119 @@ export class WasmWorkflowRunner {
       hmacKey,
       ctlVerification,
     };
+  }
+
+  /**
+   * Executes a bounded WASI 0.3 (`Wasmtime 46+`) chained untrusted connector stream under this
+   * runner's CRL revocation policy, `handsOff` / `gameMode` `< 100 ms` abort kill-switch,
+   * bounded CTL pre-flight verification, and immutable `untrusted_external` IFC taint.
+   */
+  async runWasi03ConnectorStream(
+    options: Wasi03PipelineOptions,
+    source: AsyncIterable<Wasi03StreamChunkInput> | Iterable<Wasi03StreamChunkInput>,
+    runOptions: {
+      signal?: AbortSignal;
+      onChunk?: (chunk: Wasi03StreamChunk) => Promise<void> | void;
+      crl?: WasmRegistryCrl | null;
+    } = {},
+  ): Promise<Wasi03PipelineRunResult> {
+    const runtime = evaluateWasi03RuntimeCapability(options.wasmtimeProbe);
+    const pipelineId = options.pipelineId?.trim() || `wasi03-${randomUUID().slice(0, 12)}`;
+    const baseFail = (
+      status: Wasi03PipelineRunResult["status"],
+      reasonCode: Wasi03PipelineRunResult["reasonCode"],
+      reason: string,
+    ): Wasi03PipelineRunResult => ({
+      ok: false,
+      pipelineId,
+      status,
+      reasonCode,
+      reason,
+      runtime,
+      chunks: [],
+      finalLabel: {
+        integrity: "untrusted_external",
+        confidentiality: options.sourceConfidentiality ?? "private_local",
+        provenanceChain: [`untrusted:wasi03:source:${options.sourceId}`],
+        taintSources: [`wasi03:source:${options.sourceId}`],
+        compartments: ["wasi03", "connector"],
+      },
+      telemetry: {
+        chunksIn: 0,
+        chunksOut: 0,
+        totalBytesIn: 0,
+        totalBytesOut: 0,
+        peakQueueDepth: 0,
+        backpressurePauses: 0,
+        totalBackpressureWaitMs: 0,
+        taintDowngradeAttemptsBlocked: 0,
+        elapsedMs: 0,
+      },
+    });
+
+    if (this.handsOffActive || this.gameModeActive || runOptions.signal?.aborted) {
+      const why = this.handsOffActive
+        ? "handsOff"
+        : this.gameModeActive
+          ? "gameMode"
+          : String(runOptions.signal?.reason ?? "signal");
+      return baseFail("aborted", "WASI03_ABORTED", `WASI 0.3 connector stream aborted before start (${why}).`);
+    }
+
+    const crl = this.getEffectiveCrl(runOptions.crl);
+    for (const stage of options.stages) {
+      const revoked = isPluginRevoked(crl, { pluginId: stage.pluginId });
+      if (revoked.revoked) {
+        return baseFail(
+          "blocked",
+          "WASI03_INVALID_PIPELINE",
+          `Stage "${stage.id}" references CRL-revoked plugin "${stage.pluginId}": ${revoked.reason ?? "revoked"}.`,
+        );
+      }
+    }
+
+    const runController = new AbortController();
+    let resolveSettled: () => void = () => undefined;
+    const settledPromise = new Promise<void>((res) => {
+      resolveSettled = res;
+    });
+
+    const onExternalAbort = (): void => {
+      if (!runController.signal.aborted) {
+        runController.abort(runOptions.signal?.reason ?? "signal");
+      }
+    };
+    runOptions.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const activeHandle: ActiveWorkflowRunHandle = {
+      runId: pipelineId,
+      workflowId: pipelineId,
+      pluginIds: new Set(options.stages.map((s) => s.pluginId.toLowerCase())),
+      publisherFingerprints: new Set(),
+      abort: (reason) => {
+        if (!runController.signal.aborted) runController.abort(reason);
+      },
+      settledPromise,
+    };
+    this.ownActiveRuns.add(activeHandle);
+    globalActiveWorkflowRuns.add(activeHandle);
+
+    try {
+      const pipeline = createWasi03ConnectorPipeline({
+        ...options,
+        pipelineId,
+        signal: options.signal,
+      });
+      return await pipeline.run(source, {
+        signal: runController.signal,
+        ...(runOptions.onChunk ? { onChunk: runOptions.onChunk } : {}),
+      });
+    } finally {
+      runOptions.signal?.removeEventListener("abort", onExternalAbort);
+      this.ownActiveRuns.delete(activeHandle);
+      globalActiveWorkflowRuns.delete(activeHandle);
+      resolveSettled();
+    }
   }
 }
 

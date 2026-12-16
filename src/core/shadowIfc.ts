@@ -644,6 +644,7 @@ export function labelToolResult(
 ): IfcValueLabel {
   const pathArg = getArgString(args, "path") || getArgString(args, "target");
   const isMcp = toolName.startsWith("mcp:");
+  const isWebMcp = toolName.startsWith("webmcp:");
   const isPlugin = toolName.startsWith("plugin:");
   const resultHasSecret =
     SECRET_TEXT_HINT_RE.test(resultPreview) ||
@@ -654,6 +655,13 @@ export function labelToolResult(
       `mcp:${toolName.slice(4)}`,
       resultHasSecret ? "secret_credential" : "private_local",
       ["mcp"],
+    );
+  }
+  if (isWebMcp) {
+    return createUntrustedLabel(
+      `webmcp:${toolName.slice(7)}`,
+      resultHasSecret ? "secret_credential" : "private_local",
+      ["webmcp", "browser"],
     );
   }
   if (isPlugin) {
@@ -784,7 +792,7 @@ export function classifyIfcSink(
     }
     return "personal_persistence";
   }
-  if (toolName.startsWith("mcp:") || toolName.startsWith("plugin:")) {
+  if (toolName.startsWith("mcp:") || toolName.startsWith("webmcp:") || toolName.startsWith("plugin:")) {
     const p = getArgString(args, "path");
     if (p && isSecretBearingPath(p, context)) return "secret_access";
     const seq = classifyToolSequenceRole(toolName, args);
