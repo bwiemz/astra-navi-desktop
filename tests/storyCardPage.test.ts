@@ -530,3 +530,127 @@ describe("the review card (C1)", () => {
     }
   });
 });
+
+/** The fixed card's items, carrying the offer `offerId`. */
+function offered(offerId: string): DetailItem[] {
+  return FIXED.map((item) => ({ ...item, offerId }));
+}
+
+/** He types his own goal and fix into a review card. */
+function typeIn(companion: CompanionPage, review: HTMLElement, goal: string, fix: string): void {
+  companion.fill(goalOf(review), goal);
+  companion.fill(fixOf(review), fix);
+}
+
+/** A review card as it first draws: the draft's goal and an empty fix. */
+function expectFresh(review: HTMLElement): void {
+  expect(goalOf(review).value).toBe(DRAFT.goal);
+  expect(fixOf(review).value).toBe("");
+}
+
+describe("his words in a review card outlive the card (R64)", () => {
+  it(
+    "a redrawn card for the same offer keeps the goal and fix he typed",
+    async () => {
+      const companion = await open();
+      drafts(companion, () => ({ draft: DRAFT, readable: true }));
+      saves(companion, () => ({ ok: true }));
+      await fixedCard(companion, "r1");
+      const first = await openReview(companion);
+      typeIn(companion, first, "get Orbit building on feat/ui", "forward-declared FInventorySlot");
+
+      // Her next reply carries the same offer: the balloon drops the card, review card and all.
+      await fixedCard(companion, "r2");
+      expect(first.isConnected).toBe(false);
+      expect(reviews(companion)).toEqual([]);
+      const again = await openReview(companion);
+      expect(goalOf(again).value).toBe("get Orbit building on feat/ui");
+      expect(fixOf(again).value).toBe("forward-declared FInventorySlot");
+
+      // Save still sends the two fields as they stand, and only them.
+      companion.click(companion.button("Save", again));
+      await companion.settle();
+      expect(companion.calls("stories:save").map((call) => call.args)).toStrictEqual([
+        [OFFER, { goal: "get Orbit building on feat/ui", fix: "forward-declared FInventorySlot" }],
+      ]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "after Not now, a save, or an ended offer, a new card shows the draft's prefill and an empty fix",
+    async () => {
+      const companion = await open();
+      let answer: () => StoryDraftAnswer = () => ({ draft: DRAFT, readable: true });
+      drafts(companion, () => answer());
+      saves(companion, () => ({ ok: true }));
+
+      // Not now.
+      await fixedCard(companion, "r1");
+      const putAway = await openReview(companion);
+      typeIn(companion, putAway, "his goal", "his fix");
+      companion.click(companion.button("Not now", putAway));
+      await companion.settle();
+      const reopened = await openReview(companion);
+      expectFresh(reopened);
+
+      // Saved.
+      typeIn(companion, reopened, "his goal", "his fix");
+      companion.click(companion.button("Save", reopened));
+      await companion.settle();
+      expect(liveCard(companion).querySelector(".detail-saved")?.textContent).toBe("Saved.");
+      await fixedCard(companion, "r2");
+      const afterSave = await openReview(companion);
+      expectFresh(afterSave);
+
+      // The draft answered ended.
+      typeIn(companion, afterSave, "his goal", "his fix");
+      answer = () => ({ ended: true });
+      await fixedCard(companion, "r3");
+      expect(companion.text(await openReview(companion))).toBe(STORY_OFFER_ENDED);
+      answer = () => ({ draft: DRAFT, readable: true });
+      await fixedCard(companion, "r4");
+      expectFresh(await openReview(companion));
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "a card for another offer is not prefilled with this offer's words",
+    async () => {
+      const companion = await open();
+      drafts(companion, () => ({ draft: DRAFT, readable: true }));
+      await fixedCard(companion, "r1", offered("offer-a"));
+      typeIn(companion, await openReview(companion), "his goal for A", "his fix for A");
+
+      await fixedCard(companion, "r2", offered("offer-b"));
+      expectFresh(await openReview(companion));
+
+      // A's words are still A's.
+      await fixedCard(companion, "r3", offered("offer-a"));
+      const backToA = await openReview(companion);
+      expect(goalOf(backToA).value).toBe("his goal for A");
+      expect(fixOf(backToA).value).toBe("his fix for A");
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "after 21 offers, the first offer's words are gone",
+    async () => {
+      const companion = await open();
+      drafts(companion, () => ({ draft: DRAFT, readable: true }));
+      for (let offer = 0; offer <= 20; offer += 1) {
+        await fixedCard(companion, `r${offer}`, offered(`offer-${offer}`));
+        companion.fill(goalOf(await openReview(companion)), `his goal ${offer}`);
+      }
+
+      // Twenty are kept, as many as the offers held: the oldest went first.
+      await fixedCard(companion, "r-first", offered("offer-0"));
+      expectFresh(await openReview(companion));
+      await fixedCard(companion, "r-second", offered("offer-1"));
+      expect(goalOf(await openReview(companion)).value).toBe("his goal 1");
+    },
+    testLimit(30_000),
+  );
+});

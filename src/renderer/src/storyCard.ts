@@ -39,6 +39,22 @@ const TEXT_MAX_CHARS = 200;
 /** Ties each review card's fix to its hint for a screen reader. */
 let hintsMade = 0;
 
+/**
+ * His goal and fix words per offer, so a card redrawn (her next reply, the log opening, a
+ * take-back) keeps what he typed (R64). In this window's memory only; never stored or sent.
+ */
+const typed = new Map<string, { goal: string; fix: string }>();
+/** As many as the offers held; the oldest goes first. */
+const MAX_TYPED = 20;
+
+function keepTyped(offerId: string, goal: string, fix: string): void {
+  typed.set(offerId, { goal, fix });
+  for (const oldest of typed.keys()) {
+    if (typed.size <= MAX_TYPED) break;
+    typed.delete(oldest);
+  }
+}
+
 /** An item's words as a card shows them: the compiler's code first, when it has one (R44). */
 export function itemWords(item: { code?: string; text: string }): string {
   return item.code ? `${item.code} ${item.text}` : item.text;
@@ -133,7 +149,8 @@ function drawDraft(
   const goal = made("input", "story-goal");
   goal.type = "text";
   goal.maxLength = TEXT_MAX_CHARS;
-  goal.value = draft.goal;
+  const kept = typed.get(offerId);
+  goal.value = kept?.goal ?? draft.goal;
   const goalField = made("label", "story-part story-field");
   goalField.append(made("span", "story-label", "Goal"), goal);
 
@@ -143,6 +160,10 @@ function drawDraft(
   const fix = made("textarea", "story-fix");
   fix.maxLength = TEXT_MAX_CHARS;
   fix.rows = 2;
+  fix.value = kept?.fix ?? "";
+  const keep = (): void => keepTyped(offerId, goal.value, fix.value);
+  goal.addEventListener("input", keep);
+  fix.addEventListener("input", keep);
   fix.setAttribute("aria-describedby", hint.id);
   const fixField = made("label", "story-part story-field");
   fixField.append(made("span", "story-label", "What fixed it"), fix);
@@ -165,6 +186,7 @@ function drawDraft(
     deps.storySave(offerId, { goal: goal.value, fix: fix.value }).then(
       (saved) => {
         if (saved.ok) {
+          typed.delete(offerId);
           close("saved");
           return;
         }
@@ -181,7 +203,10 @@ function drawDraft(
       },
     );
   });
-  notNow.addEventListener("click", () => close("closed"));
+  notNow.addEventListener("click", () => {
+    typed.delete(offerId);
+    close("closed");
+  });
 
   review.replaceChildren(
     goalField,
@@ -215,6 +240,7 @@ export function storyCard(
   };
   deps.storyDraft(offerId).then((answer) => {
     if (!("draft" in answer)) {
+      typed.delete(offerId);
       ended();
       return;
     }
