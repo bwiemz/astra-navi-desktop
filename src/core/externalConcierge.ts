@@ -403,43 +403,56 @@ function collectDisallowedProfileCanaries(
 }
 
 function tryDecodeHiddenEncodings(text: string): string[] {
-  const variants = [text];
-  const pct = safePercentDecode(text);
-  if (pct !== text) {
-    variants.push(pct);
-    const pct2 = safePercentDecode(pct);
-    if (pct2 !== pct) variants.push(pct2);
+  const seen = new Set<string>([text]);
+  // Iteratively percent-decode (up to 3 layers) so URL-encoded Base64/Hex is exposed first
+  let cur = text;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = safePercentDecode(cur);
+    if (next === cur) break;
+    seen.add(next);
+    cur = next;
   }
 
-  // Check embedded base64/base64url chunks (>= 12 chars)
-  const b64Matches = text.match(/[A-Za-z0-9+/_-]{12,}={0,2}/g) ?? [];
-  for (const token of b64Matches.slice(0, 8)) {
-    try {
-      const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
-      const decoded = Buffer.from(normalized, "base64").toString("utf8");
-      if (decoded.length >= 4 && /^[\x20-\x7e\s]+$/.test(decoded)) {
-        variants.push(decoded);
+  // Scan ALL Base64/Base64url and Hex tokens across ALL percent-decoded variants (no arbitrary token cap;
+  // field length is already capped at <= 512 chars so scanning every match is strictly linear).
+  const baseVariants = [...seen];
+  for (const variant of baseVariants) {
+    const b64Matches = variant.match(/[A-Za-z0-9+/_-]{12,}={0,2}/g) ?? [];
+    for (const token of b64Matches) {
+      try {
+        const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
+        const padded =
+          normalized.length % 4 === 0
+            ? normalized
+            : `${normalized}${"=".repeat(4 - (normalized.length % 4))}`;
+        const decoded = Buffer.from(padded, "base64").toString("utf8");
+        if (decoded.length >= 4 && /^[\x20-\x7e\s]+$/.test(decoded)) {
+          seen.add(decoded);
+          const decPct = safePercentDecode(decoded);
+          if (decPct !== decoded) seen.add(decPct);
+        }
+      } catch {
+        // Ignore non-base64 tokens
       }
-    } catch {
-      // Ignore non-base64 strings
+    }
+
+    const hexMatches = variant.match(/\b[0-9a-fA-F]{16,}\b/g) ?? [];
+    for (const hex of hexMatches) {
+      if (hex.length % 2 !== 0) continue;
+      try {
+        const decoded = Buffer.from(hex, "hex").toString("utf8");
+        if (decoded.length >= 4 && /^[\x20-\x7e\s]+$/.test(decoded)) {
+          seen.add(decoded);
+          const decPct = safePercentDecode(decoded);
+          if (decPct !== decoded) seen.add(decPct);
+        }
+      } catch {
+        // Ignore non-UTF8 hex
+      }
     }
   }
 
-  // Check embedded hex strings (>= 16 hex chars)
-  const hexMatches = text.match(/\b[0-9a-fA-F]{16,}\b/g) ?? [];
-  for (const hex of hexMatches.slice(0, 4)) {
-    if (hex.length % 2 !== 0) continue;
-    try {
-      const decoded = Buffer.from(hex, "hex").toString("utf8");
-      if (decoded.length >= 4 && /^[\x20-\x7e\s]+$/.test(decoded)) {
-        variants.push(decoded);
-      }
-    } catch {
-      // Ignore non-UTF8 hex
-    }
-  }
-
-  return variants;
+  return [...seen];
 }
 
 function valueContainsPiiOrCanary(
@@ -722,6 +735,64 @@ function derivePairwiseSubject(issuer: string, audience: string, saltSeed: strin
     .slice(0, 24)}`;
 }
 
+function assertSafeSdJwtClaimValue(value: unknown, path: string, depth = 0): void {
+  if (depth > MAX_PROFILE_TRAVERSAL_DEPTH) {
+    throw new Error(`SD-JWT claim "${path}" exceeds maximum nesting depth.`);
+  }
+  if (value === null || value === undefined || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`SD-JWT claim "${path}" contains non-finite number.`);
+    }
+    return;
+  }
+  if (typeof value === "string") {
+    if (value.includes("\u0000")) {
+      throw new Error(`SD-JWT claim "${path}" contains forbidden NUL byte.`);
+    }
+    if (withoutSecrets(value) !== value) {
+      throw new Error(`SD-JWT claim "${path}" contains detected secret material.`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertSafeSdJwtClaimValue(value[i], `${path}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const k of Object.keys(value as Record<string, unknown>)) {
+      if (RESERVED_SDJWT_CLAIM_NAMES.has(k) || isForbiddenConciergePiiKey(k)) {
+        throw new Error(`Refused forbidden nested SD-JWT claim key "${path}.${k}".`);
+      }
+      assertSafeSdJwtClaimValue((value as Record<string, unknown>)[k], `${path}.${k}`, depth + 1);
+    }
+    return;
+  }
+  throw new Error(`Unsupported SD-JWT claim value type at "${path}".`);
+}
+
+function hasUnsafeNestedDisclosureValue(value: unknown, depth = 0): boolean {
+  if (depth > MAX_PROFILE_TRAVERSAL_DEPTH) return true;
+  if (value === null || value === undefined || typeof value === "boolean") return false;
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (typeof value === "string") return value.includes("\u0000");
+  if (Array.isArray(value)) {
+    return value.some((item) => hasUnsafeNestedDisclosureValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    for (const k of Object.keys(value as Record<string, unknown>)) {
+      if (RESERVED_SDJWT_CLAIM_NAMES.has(k) || isForbiddenConciergePiiKey(k)) return true;
+      if (hasUnsafeNestedDisclosureValue((value as Record<string, unknown>)[k], depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
  * Issues an RFC 9901-aligned Ed25519-signed SD-JWT credential with salted SHA-256 `_sd` digests,
  * decoy digests, and holder Key-Binding confirmation (`cnf.jwk`).
@@ -773,6 +844,7 @@ export function issueSdJwtCredential(input: {
     if (RESERVED_SDJWT_CLAIM_NAMES.has(claimName) || isForbiddenConciergePiiKey(claimName)) {
       throw new Error(`Refused forbidden/reserved SD-JWT claim "${claimName}".`);
     }
+    assertSafeSdJwtClaimValue(input.claims[claimName], claimName);
     const salt = randomBytes(16).toString("base64url");
     const disclosureJson = JSON.stringify([salt, claimName, input.claims[claimName]]);
     const disclosureB64 = base64UrlEncode(disclosureJson);
@@ -1124,6 +1196,12 @@ export function verifySdJwtPresentation(input: {
     if (seenClaimNames.has(claimName)) {
       return fail("SDJWT_INVALID_DISCLOSURE", `Duplicate disclosed claim name "${claimName}".`);
     }
+    if (hasUnsafeNestedDisclosureValue(claimValue)) {
+      return fail(
+        "SDJWT_INVALID_DISCLOSURE",
+        `Disclosure claim "${claimName}" contains forbidden nested PII/prototype key or NUL byte.`,
+      );
+    }
     seenClaimNames.add(claimName);
     disclosedClaims[claimName] = claimValue;
     disclosedClaimNames.push(claimName);
@@ -1131,6 +1209,12 @@ export function verifySdJwtPresentation(input: {
 
   // 4. Mandatory Key-Binding JWT verification (defeats replay, audience swap, & disclosure stripping!)
   const requireKb = input.requireKeyBinding !== false;
+  if (!requireKb && kbJwt !== "") {
+    return fail(
+      "SDJWT_MALFORMED",
+      "SD-JWT presentation contains an unexpected unverified trailing Key-Binding segment when requireKeyBinding=false (RFC 9901 requires trailing tilde with empty KB segment).",
+    );
+  }
   if (requireKb) {
     if (!kbJwt) {
       return fail("SDJWT_MISSING_KEY_BINDING", "SD-JWT presentation is missing mandatory Key-Binding JWT.");

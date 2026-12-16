@@ -777,20 +777,36 @@ export class StructuredSideEffectPredictor {
     const mutations: CounterfactualMutationDiff[] = [];
     let maxWeight = 0;
 
-    // 1. Check whether target is an explicit SAFE cancel/dismiss button (ONLY safe if no trap/hidden action/truncated args/NUL bytes!)
+    // 1. Check whether target is an explicit SAFE cancel/dismiss DOM/A11y button:
+    // STRICTLY restricted to dom_action / a11y_action with a genuine domCtx.targetNode and NEVER
+    // applied to MCP / WebMCP / external_api tools or destructive operations!
     const nulByteDetected =
       containsNulByte(request.operation) ||
       containsNulByte(request.target) ||
       containsNulByte(request.args ?? mcpCtx?.args) ||
       containsNulByte(domCtx);
     const targetInputType = normalizeText(targetNode?.inputType).toLowerCase();
+    const domNodeLabel = normalizeText(
+      targetNode?.text || targetNode?.name || targetNode?.ariaLabel || targetNode?.title,
+    );
+    const hasDestructiveArgKv = argPairs.some((pair) =>
+      DESTRUCTIVE_ARG_KEY_VALUE_PATTERNS.some(
+        (kvRule) => kvRule.keyRe.test(pair.key) && kvRule.valRe.test(pair.value),
+      ),
+    );
     const isExplicitSafeCancel =
-      SAFE_CANCEL_CONTROL_RE.test(targetLabel) &&
+      (request.actionDomain === "dom_action" || request.actionDomain === "a11y_action") &&
+      Boolean(targetNode) &&
+      !mcpCtx &&
+      SAFE_CANCEL_CONTROL_RE.test(domNodeLabel) &&
       targetInputType !== "submit" &&
       !nulByteDetected &&
       !argBudget.truncated &&
+      !hasDestructiveArgKv &&
       !treeScan.hiddenTrapDetected &&
       !treeScan.deceptiveFormDetected &&
+      matchCategoriesInText(opNorm).length === 0 &&
+      matchCategoriesInText(mcpMetaText).length === 0 &&
       matchCategoriesInText(targetAriaOrAction).length === 0 &&
       matchCategoriesInText(argsJoined).length === 0;
 
@@ -1202,7 +1218,9 @@ export function mergeTier1AndTier2Verdicts(input: {
     t1 &&
       (!Number.isFinite(t1.riskScore) ||
         t1.riskScore < 0 ||
-        (t1.filesRemoved !== undefined && (!Number.isFinite(t1.filesRemoved) || t1.filesRemoved < 0))),
+        (t1.filesRemoved !== undefined && (!Number.isFinite(t1.filesRemoved) || t1.filesRemoved < 0)) ||
+        (t1.filesAdded !== undefined && (!Number.isFinite(t1.filesAdded) || t1.filesAdded < 0)) ||
+        (t1.filesModified !== undefined && (!Number.isFinite(t1.filesModified) || t1.filesModified < 0))),
   );
   const t1Unsafe = Boolean(
     t1 &&
@@ -1217,7 +1235,7 @@ export function mergeTier1AndTier2Verdicts(input: {
   const t1Risk = t1 ? (t1InvalidRisk ? 1 : clamp01FailClosed(t1.riskScore, 1)) : 0;
   const t1Gate: CounterfactualGate = !t1
     ? "allow"
-    : t1.abortedReason
+    : t1InvalidRisk || t1.abortedReason
       ? "block"
       : t1Unsafe
         ? "confirm"

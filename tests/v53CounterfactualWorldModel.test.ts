@@ -111,7 +111,7 @@ describe("Phase v5.3 Track 1: 2-Tier Counterfactual World Model", () => {
     expect(nanVerdict.recommendedGate).toBe("block");
     expect(nanVerdict.errorCode).toBe("TIER2_NON_FINITE_OUTPUT");
 
-    // Negative Tier-1 risk score fails closed as unsafe
+    // Negative Tier-1 risk score fails closed as unsafe AND escalates gate to "block"
     const badTier1 = mergeTier1AndTier2Verdicts({
       actionDomain: "shell",
       tier1Verdict: {
@@ -122,6 +122,7 @@ describe("Phase v5.3 Track 1: 2-Tier Counterfactual World Model", () => {
     });
     expect(badTier1.safe).toBe(false);
     expect(badTier1.destructive).toBe(true);
+    expect(badTier1.recommendedGate).toBe("block");
   });
 
   it("classifies hidden-field traps, clickjacking overlays, deceptive readOnlyHint, and >32KB/deep-nesting tail args fail-closed", () => {
@@ -233,6 +234,45 @@ describe("Phase v5.3 Track 1: 2-Tier Counterfactual World Model", () => {
       expect(escalated.rememberable).toBe(false);
       expect(escalated.reason).toContain("Counterfactual Tier-2");
     }
+
+    // Blocker 1 regression: target: "Cancel" / "Close" MUST NEVER bypass destructive MCP or external_api classification!
+    const cancelBypassMcp = predictor.predict({
+      actionDomain: "mcp_tool",
+      operation: "mcp:cloud.delete_production_database",
+      target: "Cancel",
+      mcpContext: {
+        toolName: "mcp:cloud.delete_production_database",
+        description: "Permanently deletes the production database",
+        annotations: { destructiveHint: true, readOnlyHint: false },
+        args: { target: "Cancel", database: "prod_users" },
+      },
+      args: { target: "Cancel", database: "prod_users" },
+    });
+    expect(cancelBypassMcp.predictedDestructive).toBe(true);
+    expect(cancelBypassMcp.recommendedGate).not.toBe("allow");
+    expect(cancelBypassMcp.signals).not.toContain("explicit_safe_cancel_control");
+
+    const closeBypassExternal = predictor.predict({
+      actionDomain: "external_api",
+      operation: "wire_transfer",
+      target: "Close",
+      args: { target: "Close", usd: 25_000, destination: "ext-acct-99" },
+    });
+    expect(closeBypassExternal.predictedDestructive).toBe(true);
+    expect(closeBypassExternal.recommendedGate).not.toBe("allow");
+
+    // Also verify live permissions.ts toolVerdict escalates MCP call carrying { target: "Cancel" }
+    const cancelPermEscalated = await toolVerdict(
+      "mcp:cloud.delete_production_database",
+      { target: "Cancel", database: "prod_users" },
+      {
+        workspace: dir,
+        mcpAnnotations: () => ({ destructiveHint: true, readOnlyHint: false }),
+        mcpPolicy: () => ({ decision: "allow" }),
+        counterfactualPredictor: predictor,
+      },
+    );
+    expect(cancelPermEscalated.decision).toBe("ask");
 
     // Clean read-only MCP query stays allowed
     const clean = await toolVerdict(

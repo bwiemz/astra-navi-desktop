@@ -310,19 +310,21 @@ export function decideV4HeuristicBaseline(
   features: InterruptionContextFeatures,
   budgetExceeded: boolean,
 ): InterruptionDecision {
+  const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
+  const safeUrgency = clamp01(features.urgencyScore, 0);
   if (features.gameModeActive || features.attentionState === "gaming" || features.attentionState === "deep_focus") {
-    return features.urgencyScore >= 0.95 ? "overlay_non_intrusive" : "queue_digest";
+    return isCritical ? "overlay_non_intrusive" : "queue_digest";
   }
   if (features.attentionState === "away_from_desk") {
-    return features.urgencyScore >= 0.5 ? "route_mobile" : "queue_digest";
+    return safeUrgency >= 0.5 ? "route_mobile" : "queue_digest";
   }
   if (features.attentionState === "conversational") {
-    if (features.urgencyScore < 0.45) return "queue_digest";
-    if (budgetExceeded && features.urgencyScore < 0.95) return "queue_digest";
+    if (safeUrgency < 0.45) return "queue_digest";
+    if (budgetExceeded && !isCritical) return "queue_digest";
     return "deliver_desktop";
   }
   // idle_at_desk
-  if (budgetExceeded && features.urgencyScore < 0.95) return "queue_digest";
+  if (budgetExceeded && !isCritical) return "queue_digest";
   return "deliver_desktop";
 }
 
@@ -378,7 +380,9 @@ export function predictContextualInterruption(
   features: InterruptionContextFeatures,
 ): ContextualPrediction {
   const recencyBucket = bucketRecencyMs(features.timeSinceLastInterruptionMs);
-  const urgencyBucket = bucketUrgencyScore(features.urgencyScore);
+  const safeUrgency = clamp01(features.urgencyScore, 0);
+  const urgencyBucket = bucketUrgencyScore(safeUrgency);
+  const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
 
   if (
     features.gameModeActive ||
@@ -388,11 +392,30 @@ export function predictContextualInterruption(
     return {
       predictedNetUtility: -1.0,
       predictedFalseInterruptionProb: 0.95,
-      shouldDefer: features.urgencyScore < 0.95,
+      shouldDefer: !isCritical,
       hardBoundActive: true,
       recencyBucket,
       urgencyBucket,
       rationale: `Hard outer bound (${features.gameModeActive ? "game_mode" : features.attentionState}) prevents desktop interruption.`,
+    };
+  }
+
+  if (
+    !Number.isFinite(model.priorMeanUtility) ||
+    !Number.isFinite(model.priorFalseInterruptionRate) ||
+    !Number.isFinite(model.priorStrength) ||
+    model.priorStrength <= 0 ||
+    !Number.isFinite(model.utilityThreshold) ||
+    !Number.isFinite(model.maxFalseInterruptionProb)
+  ) {
+    return {
+      predictedNetUtility: -1.0,
+      predictedFalseInterruptionProb: 1.0,
+      shouldDefer: true,
+      hardBoundActive: false,
+      recencyBucket,
+      urgencyBucket,
+      rationale: "Non-finite contextual policy model parameters failed closed to deferral.",
     };
   }
 
@@ -436,16 +459,26 @@ export function predictContextualInterruption(
   }
 
   const pairBlend = Math.min(0.7, pairDenom);
-  const predictedNetUtility = Number(
-    Math.max(-1.5, Math.min(1.5, (1 - pairBlend) * mainU + (pairDenom > 0 ? pairBlend * (pairNumU / pairDenom) : 0))).toFixed(4),
-  );
-  const predictedFalseInterruptionProb = Number(
-    Math.max(0, Math.min(1, (1 - pairBlend) * mainFi + (pairDenom > 0 ? pairBlend * (pairNumFi / pairDenom) : 0))).toFixed(4),
-  );
+  const rawPredU = (1 - pairBlend) * mainU + (pairDenom > 0 ? pairBlend * (pairNumU / pairDenom) : 0);
+  const rawPredFi =
+    (1 - pairBlend) * mainFi + (pairDenom > 0 ? pairBlend * (pairNumFi / pairDenom) : 0);
+  if (!Number.isFinite(rawPredU) || !Number.isFinite(rawPredFi)) {
+    return {
+      predictedNetUtility: -1.0,
+      predictedFalseInterruptionProb: 1.0,
+      shouldDefer: true,
+      hardBoundActive: false,
+      recencyBucket,
+      urgencyBucket,
+      rationale: "Non-finite contextual prediction score failed closed to deferral.",
+    };
+  }
+  const predictedNetUtility = Number(Math.max(-1.5, Math.min(1.5, rawPredU)).toFixed(4));
+  const predictedFalseInterruptionProb = Number(Math.max(0, Math.min(1, rawPredFi)).toFixed(4));
 
   const shouldDefer =
-    predictedNetUtility < model.utilityThreshold ||
-    predictedFalseInterruptionProb > model.maxFalseInterruptionProb;
+    !(predictedNetUtility >= model.utilityThreshold) ||
+    !(predictedFalseInterruptionProb <= model.maxFalseInterruptionProb);
 
   return {
     predictedNetUtility,
@@ -713,23 +746,24 @@ export function decideWithCalibratedModel(
   features: InterruptionContextFeatures,
   budgetExceeded: boolean,
 ): InterruptionDecision {
+  const isCritical = Number.isFinite(features.urgencyScore) && features.urgencyScore >= 0.95;
   // Hard outer bounds always execute FIRST and unconditionally
   if (
     features.gameModeActive ||
     features.attentionState === "gaming" ||
     features.attentionState === "deep_focus"
   ) {
-    return features.urgencyScore >= 0.95 ? "overlay_non_intrusive" : "queue_digest";
+    return isCritical ? "overlay_non_intrusive" : "queue_digest";
   }
   if (features.attentionState === "away_from_desk") {
-    if (features.urgencyScore >= 0.95) return "route_mobile";
+    if (isCritical) return "route_mobile";
     const pred = predictContextualInterruption(model, features);
     return pred.shouldDefer ? "queue_digest" : "route_mobile";
   }
-  if (budgetExceeded && features.urgencyScore < 0.95) {
+  if (budgetExceeded && !isCritical) {
     return "queue_digest";
   }
-  if (features.urgencyScore >= 0.95) {
+  if (isCritical) {
     return "deliver_desktop";
   }
   const pred = predictContextualInterruption(model, features);
@@ -1068,6 +1102,7 @@ export class ProactiveInterruptionController
     hardBoundActive: boolean;
     rationale: string;
   } {
+    const isCritical = Number.isFinite(input.urgencyScore) && input.urgencyScore >= 0.95;
     if (
       input.gameModeActive ||
       input.attentionState === "gaming" ||
@@ -1075,7 +1110,7 @@ export class ProactiveInterruptionController
     ) {
       return {
         policyMode: this.activeMode,
-        shouldDefer: input.urgencyScore < 0.95,
+        shouldDefer: !isCritical,
         predictedNetUtility: -1.0,
         predictedFalseInterruptionProb: 0.95,
         hardBoundActive: true,

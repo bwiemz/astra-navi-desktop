@@ -167,6 +167,31 @@ describe("Phase v5.3 Track 1: Real-Data Proactive Interruption Controller", () =
       expect(badGate.activePolicy).toBe("v4_heuristic_fallback");
     }
 
+    // Blocker 3 regression: NaN / Infinity urgencyScore MUST fail closed (shouldDefer: true) under Game Mode & Deep Focus!
+    for (const badUrgency of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const gameNaN = controller.evaluateForAttentionArbiter({
+        triggerCategory: "build_result",
+        foregroundAppCategory: "game",
+        attentionState: "gaming",
+        gameModeActive: true,
+        timeSinceLastInterruptionMs: 3_600_000,
+        urgencyScore: badUrgency,
+      });
+      expect(gameNaN.hardBoundActive).toBe(true);
+      expect(gameNaN.shouldDefer).toBe(true);
+
+      const focusNaN = controller.evaluateForAttentionArbiter({
+        triggerCategory: "build_result",
+        foregroundAppCategory: "ide_editor",
+        attentionState: "deep_focus",
+        gameModeActive: false,
+        timeSinceLastInterruptionMs: 3_600_000,
+        urgencyScore: badUrgency,
+      });
+      expect(focusNaN.hardBoundActive).toBe(true);
+      expect(focusNaN.shouldDefer).toBe(true);
+    }
+
     // Manual rollback returns to v4_heuristic_fallback immediately
     controller.rollbackToV4Heuristic("unit_test_rollback");
     expect(controller.activePolicy).toBe("v4_heuristic_fallback");

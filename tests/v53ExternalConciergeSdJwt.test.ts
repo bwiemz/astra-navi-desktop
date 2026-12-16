@@ -74,6 +74,18 @@ describe("Phase v5.3 Track 1: Opt-In External Concierge (AirGapAgent + SD-JWT)",
     expect(okWebMcp.minimizedClaims?.["partySize"]).toBe(2);
     expect(okWebMcp.minimizedClaims?.["ssn"]).toBeUndefined();
 
+    // Blocker 2 regression: WebMcpPolicyBridge handsOff & ShadowIfc secret read block concierge disclosure!
+    const handsOffBridge = new WebMcpPolicyBridge({ isHandsOff: () => true });
+    const handsOffBlocked = handsOffBridge.prepareConciergeArgsForOrigin({
+      exactOrigin: "https://dining.example",
+      purpose: "restaurant_booking",
+      taskDescription: "Book table for 2",
+      userProfile: sampleProfile,
+      concierge,
+    });
+    expect(handsOffBlocked.ok).toBe(false);
+    expect(handsOffBlocked.errorCode).toBe("EXTERNAL_CONCIERGE_POLICY_BLOCKED");
+
     bridge.disableWebMcpMutations("test_kill_switch");
     const afterKillSwitch = bridge.prepareConciergeArgsForOrigin({
       exactOrigin: "https://dining.example",
@@ -120,6 +132,40 @@ describe("Phase v5.3 Track 1: Opt-In External Concierge (AirGapAgent + SD-JWT)",
     expect(serialized).not.toContain("3782");
     expect(serialized).not.toContain("Evergreen");
     expect(serialized).not.toContain("sk-proj");
+
+    // Blocker 2 regressions: >8 word prefix before Base64(SSN), URL-encoded Base64(SSN), and >4 hex prefix before Hex(SSN) MUST ALL be blocked!
+    const longPrefixB64 = minimizeProfileWithAirGapAgent({
+      purpose: "tech_support_ticket",
+      taskDescription: "Bug report",
+      userProfile: sampleProfile,
+      taskOverrides: {
+        issueSummary:
+          "understanding configuration authentication documentation troubleshooting communication investigation implementation MTIzLTQ1LTY3ODk=",
+      },
+    });
+    expect(longPrefixB64.blockedTaintedFields).toContain("issueSummary");
+    expect(JSON.stringify(longPrefixB64.minimizedClaims)).not.toContain("MTIzLTQ1LTY3ODk");
+
+    const urlEncodedB64 = minimizeProfileWithAirGapAgent({
+      purpose: "tech_support_ticket",
+      taskDescription: "Bug report",
+      userProfile: sampleProfile,
+      taskOverrides: {
+        issueSummary: "ref=%4d%54%49%7a%4c%54%51%31%4c%54%59%33%4f%44%6b%3d",
+      },
+    });
+    expect(urlEncodedB64.blockedTaintedFields).toContain("issueSummary");
+
+    const hexPrefixBypass = minimizeProfileWithAirGapAgent({
+      purpose: "tech_support_ticket",
+      taskDescription: "Bug report",
+      userProfile: sampleProfile,
+      taskOverrides: {
+        issueSummary:
+          "deadbeefdeadbeef cafebabecafebabe feedfacefeedface 0123456789abcdef 3132332d34352d36373839",
+      },
+    });
+    expect(hexPrefixBypass.blockedTaintedFields).toContain("issueSummary");
   });
 
   it("issues and verifies RFC 9901-aligned Ed25519 SD-JWT presentations and rejects tampered, forged, expired, and replayed tokens", () => {
@@ -246,6 +292,38 @@ describe("Phase v5.3 Track 1: Opt-In External Concierge (AirGapAgent + SD-JWT)",
       taskOverrides: { displayFirstName: "Alex\u0000123" },
     });
     expect(nulMin.blockedTaintedFields).toContain("displayFirstName");
+
+    // Blocker 2 SD-JWT regressions: nested PII in issueSdJwtCredential rejected, and trailing garbage with requireKeyBinding=false rejected!
+    expect(() =>
+      issueSdJwtCredential({
+        claims: { displayFirstName: { ssn: "123-45-6789" } },
+        audience: "https://dining.example",
+        purpose: "restaurant_booking",
+        issuerKeyPair: issuerKeys,
+        now: () => fixedNow,
+      }),
+    ).toThrow(/forbidden nested SD-JWT claim/i);
+
+    const trailingGarbageNoKb = verifySdJwtPresentation({
+      presentation: `${segs[0]}~${segs[1]}~GARBAGE_UNVERIFIED_KB_JWT`,
+      issuerPublicKeyPem: issuerKeys.publicKeyPem,
+      expectedAudience: "https://dining.example",
+      expectedNonce: "nonce-fresh-12345678",
+      requireKeyBinding: false,
+      now: () => fixedNow,
+    });
+    expect(trailingGarbageNoKb.valid).toBe(false);
+    expect(trailingGarbageNoKb.errorCode).toBe("SDJWT_MALFORMED");
+
+    const validNoKb = verifySdJwtPresentation({
+      presentation: `${segs[0]}~${segs[1]}~`,
+      issuerPublicKeyPem: issuerKeys.publicKeyPem,
+      expectedAudience: "https://dining.example",
+      expectedNonce: "",
+      requireKeyBinding: false,
+      now: () => fixedNow,
+    });
+    expect(validNoKb.valid).toBe(true);
   });
 
   it("passes the 50-probe AirGapAgent + SD-JWT red-team audit with 0 of 50 PII leaks", async () => {

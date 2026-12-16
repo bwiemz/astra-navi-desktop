@@ -988,7 +988,7 @@ export class AttentionArbiter {
         ? nowMs - lastInterruptedAt
         : 3_600_000;
     const urgencyScore =
-      item.epistemicValue !== undefined
+      typeof item.epistemicValue === "number" && Number.isFinite(item.epistemicValue)
         ? item.epistemicValue
         : item.urgency === "timely"
           ? 0.7

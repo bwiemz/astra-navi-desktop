@@ -1169,6 +1169,24 @@ export class WebMcpPolicyBridge {
         audience: exactOrigin,
       };
     }
+    if (this.isHandsOff()) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: "Hands-off mode blocks WebMCP external concierge disclosure.",
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
+    if (this.shadowIfc?.hasPrivateOrSecretContext?.().hasSecret) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: "Active secret read in ShadowIfcTracker blocks WebMCP external concierge disclosure.",
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
     if (this.mutationsDisabled) {
       return {
         ok: false,
@@ -1189,6 +1207,11 @@ export class WebMcpPolicyBridge {
       requestedFields: input.requestedFields,
       revealFields: input.revealFields,
       nonce: input.nonce,
+      policyContext: {
+        workspace: "",
+        handsOff: this.isHandsOff(),
+        ...(this.shadowIfc?.hasUntrustedContext?.() ? { readOutsideText: true } : {}),
+      },
     });
   }
 }
