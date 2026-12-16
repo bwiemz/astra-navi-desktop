@@ -226,6 +226,7 @@ import {
 } from "./ipcServer.ts";
 import { generateServiceUnit, type ServiceUnitOptions } from "./serviceUnits.ts";
 import { sealLegacyKeysAndState } from "./sealLegacyKeys.ts";
+import { openHeldForLater, type HeldForLater } from "./heldForLaterWiring.ts";
 import { registerSelfRepairSubsystem } from "./selfRepairSubsystem.ts";
 import {
   createAgencyMissionHandlers,
@@ -375,6 +376,7 @@ export class AstraDaemon {
   /** He has taken his mouse and keyboard back ("leave my mouse alone"), until "resume hands". */
   private readonly takeover = new PointerTakeover(() => this.isLocked() || this.screenLocked);
   private attentionArbiter: AttentionArbiter | null = null;
+  private heldForLater: HeldForLater | null = null;
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
   private ritualsTimer: NodeJS.Timeout | null = null;
@@ -1845,6 +1847,7 @@ export class AstraDaemon {
       brain.interrupt();
       await brain.whenIdle();
     }
+    await this.heldForLater?.forget();
     await this.archive?.clear();
     this.handoffContinuity?.clearThread();
     this.traces.clear();
@@ -2510,6 +2513,7 @@ export class AstraDaemon {
       exclusionPolicy,
       isPhoneOnLan: () => (this.reach?.station?.devices().length ?? 0) > 0,
       inGame: () => this.gameWatch?.current()?.game ?? null,
+      inGameKnown: () => this.gameWatch?.answered() ?? false,
       ...(this.options.skipBackgroundTimers
         ? { desktopIdleFn: () => Promise.resolve({ idleMs: 0, signal: "none" as const }) }
         : {}),
@@ -2527,6 +2531,7 @@ export class AstraDaemon {
       },
     });
     this.attentionArbiter = new AttentionArbiter();
+    this.heldForLater = await openHeldForLater({ dataPath: this.dataPath, encryptedStore, arbiter: this.attentionArbiter, config: this.config });
     this.attentionArbiter.attachOsEventBus(this.osEventBus);
     this.lastFocusCompanyActive = false;
     this.osEventBusFocusUnsub = this.osEventBus.subscribe((change) => {
@@ -4186,6 +4191,7 @@ export class AstraDaemon {
           .catch(() => undefined);
       },
     });
+    this.heldForLater?.attachInitiative(this.initiative);
     if (this.osEventBus) {
       this.initiative.attachOsEventBus(this.osEventBus);
     }
@@ -5142,6 +5148,8 @@ export class AstraDaemon {
     this.episodicOsBusUnsub?.();
     this.episodicOsBusUnsub = null;
     this.lastFocusCompanyActive = false;
+    await this.heldForLater?.stop();
+    this.heldForLater = null;
     this.calmFabric?.dispose();
     this.calmFabric = null;
     this.attentionArbiter?.dispose();

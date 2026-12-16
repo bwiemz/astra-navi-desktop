@@ -225,8 +225,9 @@ export const STEP_GAME: Step = {
     { do: "build.pass" },
     { do: "game.leave" },
   ],
-  // The arbiter tells what waited 15 s after the game ends (DEFAULT_FOCUS_FLUSH_DELAY_MS). The
-  // digest lives in memory, so the restart next would lose it unless it is waited for.
+  // The arbiter tells what waited 15 s after the game ends (DEFAULT_FOCUS_FLUSH_DELAY_MS). It is
+  // waited for so it is told, and scored, in this step: the restart next no longer loses it (G44),
+  // but would carry it over to his next return.
   waits: [{ after: "game.leave", said: /^While you were playing/, poke: true, everyMs: 250 }],
   expect: {
     sayings: [{ id: "f2-fixed", match: /fixed by a later run/, channel: "digest", max: 1 }],

@@ -428,15 +428,29 @@ export class Learner {
 
   /** Reads back what an earlier session had not written up yet. */
   async load(): Promise<void> {
+    let text: string | null;
     try {
-      const text = await this.journal.read();
-      if (text === null) return;
-      const parsed = JournalSchema.safeParse(JSON.parse(text));
-      if (parsed.success) this.turns = parsed.data.turns.slice(-MAX_TURNS);
-      else console.warn("[learner] the journal is not in a usable form; starting a new one.");
+      text = await this.journal.read();
     } catch (error) {
       console.warn("[learner] could not read the journal:", error);
+      return;
     }
+    if (text === null) return;
+    let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
+    try {
+      parsed = JournalSchema.safeParse(JSON.parse(text));
+    } catch (error) {
+      console.warn("[learner] could not read the journal:", error);
+      parsed = null;
+    }
+    if (parsed?.success) {
+      this.turns = parsed.data.turns.slice(-MAX_TURNS);
+      return;
+    }
+    // It opened but is not a journal she can read (damaged, or written by a newer version):
+    // she starts a new one, and the next save keeps his copy beside it.
+    if (parsed) console.warn("[learner] the journal is not in a usable form; starting a new one.");
+    this.journal.keepAsideOnNextWrite();
   }
 
   /** How many exchanges are waiting to be written up. */

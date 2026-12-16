@@ -30,18 +30,31 @@ export function parseGdbusBool(stdout: string): boolean | null {
   return match ? match[1] === "true" : null;
 }
 
-/** Runs a desktop query and returns its standard output; throws when it cannot answer. */
-export type IdleCommandRunner = (command: string, args: readonly string[]) => Promise<string>;
+/**
+ * Runs a desktop query and returns its standard output; throws when it cannot answer, or when it
+ * takes longer than `timeoutMs` (3 s when not given).
+ */
+export type IdleCommandRunner = (
+  command: string,
+  args: readonly string[],
+  options?: { timeoutMs?: number },
+) => Promise<string>;
 
 /**
  * Linux's desktop tools (gdbus, xprintidle), started by bare name: never on Windows, where a
  * program started by its bare name may be one planted in the current folder, and where these
  * are not found anyway. There the idle time is unknown here.
  */
-const defaultIdleRunner: IdleCommandRunner = async (command, args) => {
+const defaultIdleRunner: IdleCommandRunner = async (command, args, options) => {
   if (process.platform === "win32") throw new Error(`${command} is not asked on Windows.`);
-  return (await run(command, [...args], { timeout: 3000 })).stdout;
+  return (await run(command, [...args], { timeout: options?.timeoutMs ?? 3000 })).stdout;
 };
+
+/**
+ * How long the lock question may take where the idle time already answered. It is asked at every
+ * poll of her OS bus, so a desktop that is slow to answer costs at most this each time.
+ */
+const LOCK_QUERY_TIMEOUT_MS = 1000;
 
 function screenSaverArgs(method: string): string[] {
   return [
@@ -78,7 +91,8 @@ export async function sessionIdleMs(
 /**
  * How long the desktop has been idle, and what says so:
  * - `desktop`: the desktop reports idle time (X11 via xprintidle; desktops that implement
- *   `GetSessionIdleTime`).
+ *   `GetSessionIdleTime`). GNOME and KDE on X11 do, and their screen saver also answers
+ *   whether the lock screen is up, so that is asked too.
  * - `screen-lock`: it does not, but the screen lock can be read. KDE Plasma and GNOME on
  *   Wayland answer only this. Locked for N ms reads as N ms idle; unlocked reads as present
  *   (`idleMs: 0`), since nothing tells how long ago the screen was last used.
@@ -87,25 +101,42 @@ export async function sessionIdleMs(
 export interface DesktopIdle {
   idleMs: number | null;
   signal: "desktop" | "screen-lock" | "none";
+  /**
+   * Whether the lock screen is up, as the screen saver's `GetActive` answered it. Absent when it
+   * did not answer: then the lock is unknown, never taken for unlocked.
+   */
+  locked?: boolean;
+}
+
+/** The screen saver's `GetActive` (read only): true when the lock screen is up, null unanswered. */
+async function screenSaverActive(
+  runner: IdleCommandRunner,
+  options?: { timeoutMs: number },
+): Promise<boolean | null> {
+  try {
+    return parseGdbusBool(await runner("gdbus", screenSaverArgs("GetActive"), options));
+  } catch {
+    // no screen saver service on the session bus, or it did not answer in time
+    return null;
+  }
 }
 
 export async function desktopIdle(
   runner: IdleCommandRunner = defaultIdleRunner,
 ): Promise<DesktopIdle> {
   const idleMs = await sessionIdleMs(runner);
-  if (idleMs !== null) return { idleMs, signal: "desktop" };
-  try {
-    const locked = parseGdbusBool(await runner("gdbus", screenSaverArgs("GetActive")));
-    if (locked === false) return { idleMs: 0, signal: "screen-lock" };
-    if (locked === true) {
-      // Seconds the lock has been on; the same `(uint32 N,)` shape as the idle time.
-      const seconds = await runner("gdbus", screenSaverArgs("GetActiveTime"))
-        .then(parseGdbusIdleMs)
-        .catch(() => null);
-      return { idleMs: (seconds ?? 0) * 1000, signal: "screen-lock" };
-    }
-  } catch {
-    // no screen saver service on the session bus
+  if (idleMs !== null) {
+    const locked = await screenSaverActive(runner, { timeoutMs: LOCK_QUERY_TIMEOUT_MS });
+    return locked === null ? { idleMs, signal: "desktop" } : { idleMs, signal: "desktop", locked };
+  }
+  const locked = await screenSaverActive(runner);
+  if (locked === false) return { idleMs: 0, signal: "screen-lock", locked };
+  if (locked === true) {
+    // Seconds the lock has been on; the same `(uint32 N,)` shape as the idle time.
+    const seconds = await runner("gdbus", screenSaverArgs("GetActiveTime"))
+      .then(parseGdbusIdleMs)
+      .catch(() => null);
+    return { idleMs: (seconds ?? 0) * 1000, signal: "screen-lock", locked };
   }
   return { idleMs: null, signal: "none" };
 }
