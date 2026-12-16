@@ -186,6 +186,23 @@ describe("pairEvidence name rules", () => {
     expect(texts(out, "for").some((t) => t.includes("Weapon"))).toBe(false);
   });
 
+  it("takes no identifier from inside a number: 0xDEADBEEF is not DEADBEEF or xDEADBEEF (M9)", async () => {
+    const out = await pairEvidence(
+      logMark("A", { text: "LogX: Warning: bad pointer 0xDEADBEEF in 9Gizmo1234" }),
+      changeMark("B", { text: "Ptr = 0xDEADBEEF; Code = 7Gizmo1234; xDEADBEEF(); Gizmo1234();" }),
+      deps(committed(at(15, 50))),
+    );
+    const names = texts(out, "for").join(" ");
+    expect(names).not.toMatch(/DEADBEEF|Gizmo1234/);
+    // The same names standing on their own are shared.
+    const own = await pairEvidence(
+      logMark("A", { text: "LogX: Warning: xDEADBEEF failed in Gizmo1234" }),
+      changeMark("B", { text: "xDEADBEEF(); Gizmo1234();" }),
+      deps(committed(at(15, 50))),
+    );
+    expect(texts(own, "for").join(" ")).toMatch(/xDEADBEEF, Gizmo1234/);
+  });
+
   it("counts a log category used in the change (for)", async () => {
     const out = await pairEvidence(
       logMark("A", { text: "[2026.12.15-16.04.33:123][ 42]LogShooter: Warning: odd" }),

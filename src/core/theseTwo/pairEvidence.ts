@@ -17,7 +17,8 @@ export interface PairEvidenceDeps {
 
 type Kind = "log" | "change" | "unknown";
 
-const IDENTIFIER = /[A-Za-z_][A-Za-z0-9_]{3,}/g;
+/** A whole word only: one that starts inside a number (0xDEADBEEF, 9Gizmo) is not a name. */
+const IDENTIFIER = /(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]{3,}/g;
 const MAX_IDENTIFIERS = 5;
 
 const STOPLIST = new Set(

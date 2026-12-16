@@ -2895,10 +2895,6 @@ export async function tryHandleFastVoiceCommand(
   return result;
 }
 
-/**
- * Carries out one command: as parsed, or as the memory read a follow-up (`reading`), in which
- * case it is gated as the command it stands for and its plan names the timer by id.
- */
 /** Said where his marks are not kept: the phone, or her daemon's own voice. */
 export const MARKS_ONLY_AT_PC = "I can only work with your marks at your PC.";
 const MARKS_UNREACHABLE = "I couldn't reach your marks just now.";
@@ -2942,6 +2938,10 @@ async function runMarksCommand(
   }
 }
 
+/**
+ * Carries out one command: as parsed, or as the memory read a follow-up (`reading`), in which
+ * case it is gated as the command it stands for and its plan names the timer by id.
+ */
 async function runFastVoiceCommand(
   parsed: ParsedFastVoiceCommand,
   reading: FollowUpReading | null,

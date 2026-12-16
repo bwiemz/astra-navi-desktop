@@ -42,11 +42,6 @@ export interface PlatformGpuVramStatus {
   source: "nvml" | "dxgi" | "metal" | "sysfs" | "unknown";
 }
 
-/**
- * Strict cross-platform boundary isolating OS-specific plumbing (KWin/AT-SPI/PipeWire on
- * Linux; Win32/UIA/WGC/WASAPI/DXGI on Windows; JXA/AXUIElement/ScreenCaptureKit/Metal on
- * macOS) so `core/` safety invariants remain identical across operating systems.
- */
 /** What the accessibility bus says is selected in the program in front. */
 export type SelectionRead =
   | {
@@ -65,6 +60,11 @@ export type SelectionRead =
     }
   | { none: "no-selection" | "not-on-bus" | "no-focus" | "too-big" };
 
+/**
+ * Strict cross-platform boundary isolating OS-specific plumbing (KWin/AT-SPI/PipeWire on
+ * Linux; Win32/UIA/WGC/WASAPI/DXGI on Windows; JXA/AXUIElement/ScreenCaptureKit/Metal on
+ * macOS) so `core/` safety invariants remain identical across operating systems.
+ */
 export interface PlatformAdapter {
   readonly platform: "linux" | "win32" | "darwin";
   readonly windowManager: {
