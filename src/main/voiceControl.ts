@@ -28,6 +28,8 @@ import { isTimerEditShape, type FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
+  type CoachOverlayPayload,
+  type CoachPractice,
   type GuidedCoach,
   type VoiceCommandHandlers,
 } from "../core/guidedCoach.ts";
@@ -53,6 +55,7 @@ import {
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython, workspaceDir } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
+import { ANSWER_WINDOW_MS, type PracticeAction, type PracticeRuns } from "../core/practiceRun.ts";
 import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
 import { withoutSecrets } from "../core/secrets.ts";
 import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
@@ -780,6 +783,90 @@ export function forwardedCuePlayer(
   };
 }
 
+/** What his words mean to a practice he runs (phase 9 E1): a command, or his answer to its question. */
+export type PracticeWord = "next" | "hint" | "again" | "done" | "yes" | "no";
+
+/**
+ * A practice's words, each a whole utterance. None is, holds or is held in a stop, cancel, quiet,
+ * takeover, hands-off, wake or fast-command phrase (tests/practiceVoice.test.ts checks both ways).
+ */
+const PRACTICE_WORDS: ReadonlyMap<string, PracticeWord> = new Map<string, PracticeWord>([
+  ["next", "next"],
+  ["next step", "next"],
+  ["hint", "hint"],
+  ["show me that part again", "again"],
+  ["show me again", "again"],
+  ["show me that again", "again"],
+  ["show me that part", "again"],
+  ["done", "done"],
+  ["i'm done", "done"],
+  ["finished", "done"],
+  ["yes", "yes"],
+  ["yeah", "yes"],
+  ["yep", "yes"],
+  ["it did", "yes"],
+  ["it worked", "yes"],
+  ["no", "no"],
+  ["nope", "no"],
+  ["it didn't", "no"],
+  ["it didn't work", "no"],
+]);
+
+/** The longest pick her daemon takes (`lessons.command`): longer words are no part's name. */
+const PRACTICE_PICK_MAX = 200;
+
+/**
+ * The practice word his whole utterance is, or null: "next week" and "done with that email" are
+ * none. Case, outer spaces, curly apostrophes and closing punctuation do not count. Only the
+ * caller knows whether a practice runs, and whether "yes" or "no" answers anything.
+ */
+export function parsePracticeWord(said: string): PracticeWord | null {
+  const clean = said
+    .toLowerCase()
+    .replace(/[‘’]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?<![.!?,;:])[.!?,;:]+$/, "")
+    .trim();
+  return PRACTICE_WORDS.get(clean) ?? null;
+}
+
+/**
+ * Speaks a practice's fixed line once (made by code, never the brain). index.ts hands it every coach
+ * payload, embedded and attached: the coach sends one again on every change of the card, so a line
+ * already said for the same practice and session is not said again. A payload with no line, or an
+ * empty one, says nothing. A line marked as naming a file in his folder goes as outside text.
+ */
+export function practiceLineSpeaker(
+  say: (line: string, outsideText: boolean) => void,
+): (payload: Pick<CoachOverlayPayload, "sessionId" | "practice"> | null | undefined) => void {
+  let lastSaid: string | null = null;
+  return (payload) => {
+    const practice = payload?.practice;
+    const line = practice?.say;
+    if (!payload || !practice || typeof line !== "string" || line.trim().length === 0) return;
+    const key = JSON.stringify([practice.lessonId, payload.sessionId, line]);
+    if (key === lastSaid) return;
+    lastSaid = key;
+    say(line, practice.sayNamesFile === true);
+  };
+}
+
+/** A practice running now, as his voice drives it: in her daemon in this process, or attached. */
+interface RunningPractice {
+  /** The question on its card. */
+  asking: "which-part" | "did-it-work" | null;
+  /** While "Did it work?" is asked, when it was (epoch ms); null when not asked or not known. */
+  askedAt: number | null;
+  /**
+   * Sends it a command, and resolves whether his words were taken: embedded at once, without
+   * waiting for the command; attached once her daemon answers whether it acted and still runs.
+   */
+  command(action: PracticeAction, pick?: string): Promise<boolean>;
+  /** Ends it as stopped, or closes its question unanswered, without waiting for it. */
+  end(): void;
+}
+
 function extractAudioPayload(value: unknown): { samples: Float32Array; sampleRate: number } | null {
   const direct = toSamples(value);
   if (direct) return { samples: direct, sampleRate: REF_SAMPLE_RATE };
@@ -846,6 +933,20 @@ export interface VoiceControllerDeps {
   getCursorPosition?: () => Promise<SpatialCoordinates | null>;
   /** Optional guided coach for voice-controlled walkthrough commands. */
   guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
+  /**
+   * The practice runs of her daemon in this process (phase 9 E1), read when he speaks: his practice
+   * words drive them, and a safety stop ends one. Null while attached, where her daemon runs them.
+   */
+  practiceRuns?: () => Pick<PracticeRuns, "active" | "command" | "endAsStopped"> | null;
+  /**
+   * Attached: drives the practice her daemon runs (`lessons.command`), and answers whether it
+   * acted and whether a practice still runs after it. Asked only while the last coach payload
+   * (`notePracticePayload`) shows a practice.
+   */
+  commandAttachedPractice?: (
+    action: PracticeAction,
+    pick?: string,
+  ) => Promise<{ acted: boolean; running: boolean }>;
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
   /** Optional durable timer manager for zero-LLM fast voice timer commands. */
@@ -1028,6 +1129,17 @@ export interface VoiceController {
   /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
   stopSpeaking(options?: { preserveActiveTurn?: boolean }): void;
+  /**
+   * Speaks a practice's fixed line, made by code, never the brain. A line naming a file found in
+   * his folder (`outsideText`) is marked as outside text; muted, locked, or set never to speak,
+   * she says nothing.
+   */
+  sayPracticeLine(text: string, outsideText?: boolean): void;
+  /**
+   * Attached: the practice in the latest coach payload from her daemon, or null when none runs. It
+   * tells the voice whether his practice words go to her daemon, and which question is asked.
+   */
+  notePracticePayload(practice: CoachPractice | null): void;
   /** Active unified `ControlSeparationController` routing `silence_voice` / `pointer_takeover` / `cancel_task`. */
   controlSeparation(): ControlSeparationController | null;
   /** Most recent control-separation dispatch receipt emitted from spoken routing, if any. */
@@ -1474,6 +1586,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     fallbackSpatialBinder;
   const resolveGuidedCoach = (): GuidedCoach | undefined =>
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
+  /** Attached: the practice her daemon's last coach payload showed, or null (`notePracticePayload`). */
+  let attachedPractice: CoachPractice | null = null;
+  /**
+   * Attached: when a payload first showed "Did it work?" with this line, by this clock. The
+   * question's window runs from then; the same question sent again keeps it.
+   */
+  let attachedAsk: { key: string; at: number } | null = null;
   const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
@@ -2065,6 +2184,112 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   /**
+   * Speaks a practice's fixed line (phase 9 E1), only where an answer given here may be (not
+   * muted, not locked, not set never to speak). A line naming a file found in his folder
+   * (`outsideText`) is marked as outside text, as a read-out is; every other line is hers.
+   */
+  function sayPracticeLine(text: string, outsideText = false): void {
+    if (text.trim().length === 0 || !canSpeakHere(deps.isScreenLocked?.() === true)) return;
+    speaker?.say(text, { outsideText });
+  }
+
+  /** Practice work failed where it runs: his words were answered already, so it is only logged. */
+  function warnPractice(error: unknown): void {
+    console.warn("[voice] practice:", error instanceof Error ? error.message : String(error));
+  }
+
+  /**
+   * Starts practice work without waiting for it: "done" runs the outcome check, which waits on
+   * his folder for seconds, and no voice path waits on that. It neither throws nor rejects.
+   */
+  function fireAndForget(work: () => unknown): void {
+    try {
+      void Promise.resolve(work()).catch(warnPractice);
+    } catch (error) {
+      warnPractice(error);
+    }
+  }
+
+  /**
+   * The practice running now: embedded, her daemon's own (`active()`); attached, the one in the
+   * last coach payload, reached through `commandAttachedPractice`. Null when none runs.
+   */
+  function runningPractice(isAttached: boolean): RunningPractice | null {
+    const runs = deps.practiceRuns?.() ?? null;
+    if (runs) {
+      const active = runs.active();
+      if (!active) return null;
+      return {
+        asking: active.asking,
+        askedAt: active.askedAt ?? null,
+        command: (action, pick) => {
+          fireAndForget(() => runs.command(action, pick));
+          return Promise.resolve(true);
+        },
+        end: () => fireAndForget(() => runs.endAsStopped()),
+      };
+    }
+    const shown = isAttached ? attachedPractice : null;
+    const remote = deps.commandAttachedPractice;
+    if (!shown || !remote) return null;
+    // A card showing its end line, with no question on it, is over, as embedded, where `active()`
+    // is null then.
+    if (shown.asking === undefined && typeof shown.say === "string" && shown.say.length > 0) {
+      return null;
+    }
+    return {
+      asking: shown.asking ?? null,
+      askedAt: shown.asking === "did-it-work" ? (attachedAsk?.at ?? null) : null,
+      command: async (action, pick) => {
+        try {
+          const { acted, running } = await remote(action, pick);
+          // A practice still running took his words even when they did nothing (a second "done"
+          // during the check, a hint already shown): answered here, as embedded.
+          if (acted || running) return true;
+        } catch (error) {
+          // Her daemon did not answer: what the card showed is forgotten, and his words are taken
+          // here all the same. Her brain runs in that daemon, so words sent on would reach
+          // nothing, and a "done" sent on while its check may still run there could be praised.
+          warnPractice(error);
+          if (attachedPractice === shown) attachedPractice = null;
+          return true;
+        }
+        // No practice runs there now (it ended, or its question closed): what the card showed is
+        // stale, so it is forgotten, and his words go on.
+        if (attachedPractice === shown) attachedPractice = null;
+        return false;
+      },
+      end: () => fireAndForget(() => remote("stop")),
+    };
+  }
+
+  /** Attached: notes the practice in her daemon's latest coach payload (see `VoiceController`). */
+  function notePracticePayload(practice: CoachPractice | null): void {
+    attachedPractice = practice;
+    if (practice?.asking !== "did-it-work") {
+      attachedAsk = null;
+      return;
+    }
+    const key = JSON.stringify([practice.lessonId, practice.say ?? ""]);
+    if (attachedAsk?.key !== key) attachedAsk = { key, at: nowMs() };
+  }
+
+  /**
+   * A safety stop also ends a practice he runs, as stopped (D-15): a plain "stop", a cancel, his
+   * takeover and hands-off, never "stop talking". Embedded, her daemon's runs end whatever they
+   * hold, a card left up after its line included; attached, her daemon is asked while the last
+   * payload shows a practice. Nothing here waits or throws: the stop goes on as before.
+   */
+  function endPracticeAsStopped(isAttached: boolean): void {
+    fireAndForget(() => {
+      const runs = deps.practiceRuns?.() ?? null;
+      if (runs) return runs.endAsStopped();
+      const remote = deps.commandAttachedPractice;
+      return isAttached && attachedPractice && remote ? remote("stop") : undefined;
+    });
+  }
+
+  /**
    * His words were answered here, without the brain: a fast or voice command, or one refused
    * here. What she was saying when they cut her off is spent with them. Kept, it would go with
    * his next sentence as though that one had interrupted her. `how` releases a hold on her work;
@@ -2113,6 +2338,71 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       // Nothing is run: no handlers, and a dry run.
       (await dispatchVoiceCommand(text, {}, { dryRun: true })).matched
     );
+  }
+
+  /**
+   * Whether a practice he runs (phase 9 E1) takes his words here, before the brain. It takes a
+   * practice word, under "Which part?" too; while "Which part?" is asked, any other words as his
+   * pick; while "Did it work?" is asked, his yes or no within the answer window. Any other words
+   * while "Did it work?" is asked close it unanswered (stored as none) and go on. Words a safety
+   * gate acts on (a stop, cancel, quiet, takeover, hands-off, a fast command or a follow-up to
+   * one) are never taken; her name before his words is read past. The caller never asks about
+   * words over a read-out, which may be hers. In preview nothing is sent. Attached, words her
+   * daemon did not act on go on as well. It never throws: whatever fails here, his words still
+   * reach every gate after it.
+   */
+  async function practiceTakes(
+    said: string,
+    fastAsHeard: boolean,
+    isAttached: boolean,
+    isDryRun: boolean,
+  ): Promise<boolean> {
+    try {
+      const practice = runningPractice(isAttached);
+      if (practice === null) return false;
+      const { character, voice } = deps.config.value;
+      const wakeNames = [character.displayName, ...voice.otherNames].filter(
+        (name) => name.trim().length > 0,
+      );
+      // "Astra, yes" means the same with her name required or not; her name alone is no words.
+      const heard = afterWakeName(said, voice.otherNames, character.displayName) ?? said;
+      if (heard.trim().length === 0) return false;
+      const safety =
+        fastAsHeard ||
+        classifyControlCommand(said, { wakeNames }) !== null ||
+        (heard !== said &&
+          (parseFastVoiceCommand(heard) !== null ||
+            followUpAsHeard(heard) ||
+            classifyControlCommand(heard, { wakeNames }) !== null));
+      const word = safety ? null : parsePracticeWord(heard);
+      const send = async (action: PracticeAction, pick?: string): Promise<boolean> =>
+        isDryRun || (await practice.command(action, pick));
+      if (practice.asking === "did-it-work") {
+        // Only his next words answer it, and only within the window, as the run counts it: a
+        // yes said later is unrelated words.
+        const inTime = practice.askedAt !== null && nowMs() - practice.askedAt <= ANSWER_WINDOW_MS;
+        if ((word === "yes" || word === "no") && inTime) return await send(word);
+        // Any other words close it unanswered, then go on as they would.
+        if (!isDryRun) practice.end();
+        return false;
+      }
+      if (safety) return false;
+      if (word !== null && word !== "yes" && word !== "no") return await send(word);
+      if (practice.asking !== "which-part") return false;
+      // Any other words are his pick (a number, or a step's title words), unless another gate
+      // answers them without the brain ("stop coaching", "read me the exact command"), or they
+      // are longer than any part's name.
+      if (heard.length > PRACTICE_PICK_MAX) return false;
+      const otherGate =
+        readBackAsk(heard) !== null ||
+        isSpeechPhrase(heard, herFullName(character)) ||
+        (await dispatchVoiceCommand(heard, {}, { dryRun: true })).matched;
+      if (otherGate) return false;
+      return await send("pick", heard);
+    } catch (error) {
+      warnPractice(error);
+      return false;
+    }
   }
 
   async function handleUtterance(
@@ -2303,12 +2593,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       (!fastOwnership.requiresDesktopLocalHook ||
         (actingFast.kind === "hands_off" && !deps.voiceCommandHandlers?.setHandsOff));
 
+    // A practice he runs (phase 9 E1): its words and his answers to its questions are answered
+    // here, as the coach's commands are below. Every safety phrase is left to its own gate, and
+    // words over a read-out, which may be hers, are not looked at.
+    if (!overReadOut && (await practiceTakes(said, rawParsedFast !== null, isAttached, isDryRun))) {
+      deps.hearing?.setRoute("fast");
+      answeredWithoutBrain(said, "answered-here");
+      return "answered-here";
+    }
+
     const activeCoach = resolveGuidedCoach();
     const coachActive = activeCoach?.getSession()?.active === true;
     const skipDispatchForFast =
       routeFastToAttachedDaemon || (isDryRun && parsedFast !== null);
     if (!skipDispatchForFast) {
-      const commandHandlers: VoiceCommandHandlers = {
+      const handlersHere: VoiceCommandHandlers = {
         ...(activeCoach && coachActive
           ? {
               coachNext: () => activeCoach.nextStep(),
@@ -2327,6 +2626,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         ...deps.voiceCommandHandlers,
       };
+      // Hands-off turned on by voice also ends a practice he runs, as stopped (D-15).
+      const setHandsOffHere = handlersHere.setHandsOff;
+      const commandHandlers: VoiceCommandHandlers = setHandsOffHere
+        ? {
+            ...handlersHere,
+            setHandsOff: (enabled) => {
+              if (enabled) endPracticeAsStopped(isAttached);
+              return setHandsOffHere(enabled);
+            },
+          }
+        : handlersHere;
       // Over a read-out the dispatcher is first asked, without acting, what the words would do: it
       // runs a command's handler before it names the command, so asking afterwards is too late.
       const overReadOutMatch = overReadOut
@@ -2409,6 +2719,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           stopSpeaking();
         }
         if (!isDryRun) {
+          // His takeover also ends a practice he runs, as stopped (D-15).
+          endPracticeAsStopped(isAttached);
           const receipt = await sep.pointerTakeover("voice_command", {
             reason: controlCmd.matchedPhrase,
             alsoSilenceVoice: controlCmd.alsoSilenceVoice,
@@ -2440,6 +2752,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         // a pending approval or the lock only quiets her, and his words release the hold.
         let cancelled = false;
         if (!isDryRun) {
+          // A cancel also ends a practice he runs, as stopped (D-15), withheld or not: a stopped
+          // practice counts for nothing, so ending one costs him nothing.
+          endPracticeAsStopped(isAttached);
           if (pendingApproval || isLocked) {
             stopSpeaking({ preserveActiveTurn: true });
           } else {
@@ -2461,6 +2776,17 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         answeredWithoutBrain(said, cancelled ? null : "answered-here");
         return "answered-here";
       }
+    }
+
+    // Attached with no hands-off switch here, "hands off" goes to her daemon as words: a practice
+    // he runs there ends all the same (D-15).
+    if (
+      routeFastToAttachedDaemon &&
+      actingFast?.kind === "hands_off" &&
+      actingFast.enabled &&
+      !isDryRun
+    ) {
+      endPracticeAsStopped(isAttached);
     }
 
     // Zero-LLM desktop fast voice command path (< 30 ms): handles desktop-local hardware/UI commands
@@ -2487,6 +2813,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const standingOrders = deps.standingOrders?.() ?? null;
       const canEmitFastAudio = canEmitHereAudio(isLocked);
       const canSpeakFastReply = canSpeakHere(isLocked);
+      // A plain stop also ends a practice he runs, as stopped (D-15); a preview ends nothing.
+      if (actingFast.kind === "stop" && !isDryRun) endPracticeAsStopped(isAttached);
 
       // The cue and any short spoken reply play from inside the fast path, so it is this turn's.
       deps.hearing?.arm();
@@ -2499,6 +2827,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         isScreenLocked: () => isLocked,
         setHandsOff: (enabled) => {
           if (isLocked && !enabled) return;
+          // Hands-off turned on by voice also ends a practice he runs, as stopped (D-15).
+          if (enabled) endPracticeAsStopped(isAttached);
           if (deps.voiceCommandHandlers?.setHandsOff) {
             return deps.voiceCommandHandlers.setHandsOff(enabled);
           }
@@ -4075,6 +4405,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     setExplicitPushToTalk,
     expressiveTtsStatus,
     stopSpeaking,
+    sayPracticeLine,
+    notePracticePayload,
     controlSeparation: () => resolveControlSeparation(),
     lastControlReceipt: () => lastControlReceiptState,
     sendVoice,

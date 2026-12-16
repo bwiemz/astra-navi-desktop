@@ -687,7 +687,7 @@ describe("Phase 4.0 H-4: Native Windows UIA, WASAPI, Mixed-DPI Perching, llama-s
       expect(SEALED_NAME.test(PROACTIVE_RULES_SEALED_FILE)).toBe(true);
       expect(SEALED_FILES.some(([stem]) => stem === "proactive-rules")).toBe(true);
       expect(isPatternStateFile(PROACTIVE_RULES_SEALED_FILE)).toBe(true);
-      expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(36);
+      expect(PROFILE_STATE_FILES.length).toBeLessThanOrEqual(37);
 
       // 1. One-time legacy plaintext migration + secure unlink
       const dir = await makeTempDir("astra-p40-proactive-sealed-");

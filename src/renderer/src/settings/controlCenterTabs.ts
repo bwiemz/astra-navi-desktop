@@ -34,7 +34,14 @@ export const CONTROL_CENTER_TABS: readonly ControlCenterTabSpec[] = [
     label: "Companion",
     subtitle: "Avatar, voice, postures, watch & agenda",
     advancedOnly: false,
-    sections: ["sec-character", "sec-voice", "sec-senses", "sec-watch", "sec-agenda"],
+    sections: [
+      "sec-character",
+      "sec-voice",
+      "sec-lessons",
+      "sec-senses",
+      "sec-watch",
+      "sec-agenda",
+    ],
     mountAnchors: ["daily-rituals-root", "anpack-importer-root", "avatar-studio-root"],
   },
   {

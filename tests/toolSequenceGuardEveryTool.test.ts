@@ -153,6 +153,7 @@ const EVERY_TOOL: Record<ToolName, Row> = {
   [TOOLS.writeFile]: { call: { path: "notes.txt", content: "x" }, role: "neutral" },
   [TOOLS.remember]: { call: { text: "likes tea" }, role: "neutral" },
   [TOOLS.saveTask]: { call: { name: "x" }, role: "neutral" },
+  [TOOLS.lessonPractice]: { call: { name: "x" }, role: "neutral" },
   [TOOLS.recall]: { call: { query: "tea" }, role: "neutral" },
   [TOOLS.forget]: { call: { id: "m1" }, role: "neutral" },
   [TOOLS.findApps]: { call: { query: "editor" }, role: "neutral" },

@@ -209,6 +209,7 @@ import { attachedRepairNotice, readRepairList } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
+import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
@@ -225,7 +226,7 @@ import {
   embeddedLink,
   type DesktopSelfRepair,
 } from "./selfRepairDesktop.ts";
-import { createVoiceController, forwardedCuePlayer } from "./voiceControl.ts";
+import { createVoiceController, forwardedCuePlayer, practiceLineSpeaker } from "./voiceControl.ts";
 import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
@@ -318,6 +319,7 @@ const DESKTOP_SELF_REPAIR_STOP_MS = 3_000;
 let attachedMode = false;
 let attachedPresence: AttachedPresenceSnapshot | null = null;
 let unsubscribeAttachedEvents: (() => void) | null = null;
+let unsubscribeAttachedLink: (() => void) | null = null;
 let brain: Brain | null = null;
 let engine: LocalEngine | null = null;
 let noticeWatch: NoticeWatch | null = null;
@@ -2074,6 +2076,19 @@ const voice = createVoiceController({
       });
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
+  // Phase 9 E1: his practice words drive her daemon's own practice runs. Never a second set here:
+  // each set follows the coach, and two would record every attempt twice.
+  practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+  commandAttachedPractice: async (action, pick) => {
+    const remote = attachedClient;
+    if (!remote) return { acted: false, running: false };
+    const answer = await remote.call<{ acted?: unknown; running?: unknown } | null>(
+      "lessons.command",
+      { action, ...(pick === undefined ? {} : { pick }) },
+    );
+    // A daemon that does not say `running` is read as none running, so his words go on.
+    return { acted: answer?.acted === true, running: answer?.running === true };
+  },
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   onSpatialCaptured: (ctx) => {
     if (!ctx || config.value.handsOff || screenLocked) return;
@@ -2158,6 +2173,11 @@ const voice = createVoiceController({
   },
   onRepairHint: (kind) => desktopSelfRepair?.hint(kind),
 });
+
+/** Her practice's fixed lines, each said once by the desktop's voice, embedded or attached. */
+const speakPracticeLine = practiceLineSpeaker((line, outsideText) =>
+  voice.sayPracticeLine(line, outsideText),
+);
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
   config,
@@ -2674,6 +2694,8 @@ const settings = createSettingsController({
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   stories: storiesInApp,
   openLoops: () => daemon?.getOpenLoops() ?? null,
+  lessons: () => daemon?.getLessons() ?? null,
+  practice: () => daemon?.getPracticeRuns() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   costAudit: () =>
@@ -3358,6 +3380,8 @@ async function shutDown(): Promise<void> {
   await gameWatch?.stop();
   unsubscribeAttachedEvents?.();
   unsubscribeAttachedEvents = null;
+  unsubscribeAttachedLink?.();
+  unsubscribeAttachedLink = null;
   config.setRemoteBacking(null);
   brain = null;
   engine = null;
@@ -3661,18 +3685,9 @@ async function main(): Promise<void> {
             void coachOverlayWindow?.showStep(null).catch(() => undefined);
           }
           emitCoachUnifiedTargetGaze(payload);
-          sendToWindow(
-            "coach:step",
-            payload && payload.active
-              ? {
-                  title: payload.title,
-                  instruction: payload.instruction,
-                  stepIndex: payload.stepIndex,
-                  totalSteps: payload.totalSteps,
-                  ariaAnnouncement: payload.ariaAnnouncement,
-                }
-              : null,
-          );
+          speakPracticeLine(payload);
+          // The step, and a practice's line, question and buttons, whether she speaks or not.
+          sendToWindow("coach:step", mainCoachCardState(payload));
         },
         onTacticalStatusChange: (status) => {
           settings.sendTacticalStatus(status);
@@ -3806,6 +3821,8 @@ async function main(): Promise<void> {
         await attachedClient.configPatch(patch);
       },
     });
+    // A link that dropped or opened again: the practice its last coach payload showed may be gone.
+    unsubscribeAttachedLink = attachedClient.onLinkChange(() => voice.notePracticePayload(null));
     unsubscribeAttachedEvents = attachedClient.onEvent((ev) => {
       if (ev.event === "brain:event" && ev.params && typeof ev.params === "object") {
         const brainEv = ev.params as BrainEvent;
@@ -3877,18 +3894,10 @@ async function main(): Promise<void> {
           void coachOverlayWindow?.showStep(null).catch(() => undefined);
         }
         emitCoachUnifiedTargetGaze(payload);
-        sendToWindow(
-          "coach:step",
-          payload && payload.active
-            ? {
-                title: payload.title,
-                instruction: payload.instruction,
-                stepIndex: payload.stepIndex,
-                totalSteps: payload.totalSteps,
-                ariaAnnouncement: payload.ariaAnnouncement,
-              }
-            : null,
-        );
+        // The practice her daemon runs, if any: his practice words go to it while it shows.
+        voice.notePracticePayload(payload?.active ? (payload.practice ?? null) : null);
+        speakPracticeLine(payload);
+        sendToWindow("coach:step", mainCoachCardState(payload));
       } else if (ev.event === "voice:muteChanged") {
         const p = ev.params as { mic?: unknown; voice?: unknown } | undefined;
         const next: { mic?: boolean; voice?: boolean } = {};
@@ -4372,6 +4381,13 @@ async function main(): Promise<void> {
         credentialSecrets: redaction.credentials,
       };
     },
+  });
+  // Phase 9 E1: the coach card's practice buttons drive her daemon's own practice runs, never a
+  // second set here; attached, they go to `lessons.command`.
+  registerPracticeCardIpc({
+    fromMainWindow,
+    practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+    attachedClient: () => attachedClient,
   });
 
   settings.registerSettingsIpc();

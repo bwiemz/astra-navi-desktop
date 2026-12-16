@@ -163,6 +163,8 @@ const bridge: AichanBridge = {
     );
   },
   coachAction: (action) => ipcRenderer.send("coach:action", action),
+  coachPractice: (action, pick) =>
+    ipcRenderer.send("coach:practice", { action, ...(pick === undefined ? {} : { pick }) }),
   onCoachStep: (listener) => {
     ipcRenderer.on("coach:step", (_event, step: CoachOverlayStepState | null) => listener(step));
   },

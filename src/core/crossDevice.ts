@@ -295,6 +295,12 @@ const DEFAULT_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   "coach_stop",
 ]);
 
+/**
+ * While he practises a lesson only the PC drives the coach (its overlay buttons, his voice and
+ * `coach.action`); the station's, the phone's and the daemon's coach calls are refused (D-14).
+ */
+const PRACTICE_RUNNING = "A practice is running on the PC.";
+
 const DESTRUCTIVE_COMMANDS: ReadonlySet<string> = new Set([
   "mission_stop",
   "workflow_run",
@@ -1849,6 +1855,7 @@ export function createDaemonCommandHandlers(
     coach_start: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const task =
         typeof params["task"] === "string" && params["task"].trim()
           ? params["task"].trim().slice(0, 200)
@@ -1860,6 +1867,7 @@ export function createDaemonCommandHandlers(
     coach_next: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const sessionId =
         typeof params["sessionId"] === "string" && params["sessionId"].trim()
           ? params["sessionId"].trim()
@@ -1871,6 +1879,7 @@ export function createDaemonCommandHandlers(
     coach_stop: async (params) => {
       const coach = deps.coach ?? daemon.getGuidedCoach();
       if (!coach) throw new CrossDevicePolicyError("Guided coach is not initialized.");
+      if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
       const sessionId =
         typeof params["sessionId"] === "string" && params["sessionId"].trim()
           ? params["sessionId"].trim()
@@ -2163,22 +2172,26 @@ export function registerContinuityAndUxSubsystem(
         });
       },
       "coach.start": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const task = typeof params["task"] === "string" ? params["task"] : "Guided walkthrough";
         return coach.start(task);
       },
       "coach.nextStep": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const step = await coach.nextStep(sessionId);
         return { step, currentStep: step };
       },
       "coach.prevStep": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const step = await coach.prevStep(sessionId);
         return { step, currentStep: step };
       },
       "coach.stop": async (params) => {
+        if (coach.isPracticeActive()) throw new CrossDevicePolicyError(PRACTICE_RUNNING);
         const sessionId =
           typeof params["sessionId"] === "string" ? params["sessionId"] : undefined;
         const session = await coach.stop(sessionId);

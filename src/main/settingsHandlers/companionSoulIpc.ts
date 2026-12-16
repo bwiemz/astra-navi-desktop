@@ -12,6 +12,7 @@ import { runDoctor, type DoctorReport } from "../../core/doctorFix.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import { buildMemoryManagerSnapshot, type MemoryManagerSnapshot } from "../../core/learned.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import {
   MEMORY_KINDS,
   parseReviewDecision,
@@ -22,6 +23,7 @@ import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { dataDir, memoryFile, workspaceDir } from "../../core/paths.ts";
 import { importPersonaCardFile } from "../../core/personaCard.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ShownTrace } from "../../core/trace.ts";
@@ -56,6 +58,10 @@ export interface CompanionSoulIpcDeps {
   /** His saved stories in process (C1): "Forget today" and clear-all reach them too. */
   stories?: StoriesAccess;
   openLoops?: () => OpenLoopTracker | null;
+  /** Embedded only: the forgets drop his practice attempts here (attached, the daemon does). */
+  lessons?: () => LessonsStore | null;
+  /** Embedded only: the daemon's own practice runs, so a practice still open writes nothing. */
+  practice?: () => PracticeRuns | null;
   isDataLocked?: () => boolean;
   resourceGovernor?: () => ResourceGovernor | null;
   attentionArbiter?: () => AttentionArbiter | null;
@@ -558,6 +564,12 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting today's episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // Lessons are not rituals: today's practice attempts go first, whatever `includeRituals`
+      // says and before any step that can throw (D-9). Attached, the daemon's call does it.
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      deps.practice?.()?.forgetOpenRunSince(midnight);
+      await deps.lessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetToday();
@@ -593,6 +605,10 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       assertDataUnlocked("forgetting recent episodes");
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
       const includeRituals = rec["includeRituals"] === true;
+      // As in Forget today: the last hour's practice attempts go first, whatever else does.
+      const hourAgo = Date.now() - 60 * 60_000;
+      deps.practice?.()?.forgetOpenRunSince(hourAgo);
+      await deps.lessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
         const res = graph.forgetLastHour();

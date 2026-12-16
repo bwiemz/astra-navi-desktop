@@ -100,6 +100,7 @@ import {
 import type { CortanaHologramOptions } from "./hologramShader.ts";
 import { HologramWebcamDriver, type WebcamWorkerPortLike } from "./hologramWebcam.ts";
 import { getBundledYield2DOptions } from "./bundled2dRig.ts";
+import { renderCoachPracticeCard, wireCoachPracticeButtons } from "./coachPracticeCard.ts";
 import {
   computeComposedIgnoreMouseEvents,
   setCoachGuideState,
@@ -3364,6 +3365,7 @@ async function start(): Promise<void> {
   bridge.onCoachStep((step) => {
     if (stage) stage.showCoachStep(step);
     else setCoachGuideState(step);
+    renderCoachPracticeCard(step, (action, pick) => bridge.coachPractice(action, pick));
   });
   bridge.onActiveWindowDirection?.((dir) => {
     stage?.setActiveWindowDirection(dir);
@@ -3594,6 +3596,7 @@ async function start(): Promise<void> {
   document.getElementById("coach-stop")?.addEventListener("click", () => {
     bridge.coachAction("stop");
   });
+  wireCoachPracticeButtons((action, pick) => bridge.coachPractice(action, pick));
   wireEmotePopover();
   wireAiReportDialog();
   new ResizeObserver(updateLayout).observe(balloon);

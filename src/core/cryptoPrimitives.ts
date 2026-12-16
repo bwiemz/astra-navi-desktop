@@ -1050,7 +1050,9 @@ export function checkSqliteSymlinkError(dbPath: string): Error | null {
  * feature with a way to reset it, so one that does not open does not stop the start:
  * `mcp-tools.lock.enc` (`McpLockfileStore`, reset with `astra mcp reset-pins --yes`), and
  * `config-rejected.enc` (`SealedConfigFile`: settings files that were not valid, kept to be
- * looked at; one that does not open is moved aside at the start, and nothing runs on it).
+ * looked at; one that does not open is moved aside at the start, and nothing runs on it), and
+ * `lessons.enc` (`LessonsStore`: practice lessons; one that does not open loads as none, and
+ * the next save keeps the damaged copy beside the new one).
  */
 export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
   "mcp-tools.lock.enc",
@@ -1060,6 +1062,8 @@ export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
   // sealed file is there to check it by; one that does not open is kept aside by its owner, who
   // starts with nothing held.
   "held-for-later.enc",
+  // Her practice lessons (`LessonsStore`): one that does not open is kept aside at the next save.
+  "lessons.enc",
 ]);
 
 /**
@@ -1091,6 +1095,11 @@ const SELF_CHECKED_RESET_WORDING: Readonly<Record<string, { what: string; reset:
     reset:
       "Start them over with astra mcp reset-pins --yes. Each MCP server's tools are then pinned as " +
       "they are when it next connects, so check your servers are the ones you expect first.",
+  },
+  "lessons.enc": {
+    what: "Your practice lessons",
+    reset:
+      "Saving a lesson starts them over; the copy that did not open is kept beside the new one.",
   },
 };
 

@@ -91,6 +91,7 @@ import { createOffTacticalOfficerStatus, type TacticalOfficerStatus } from "../s
 import { createOffWindowsAgentPlatformStatus, type WindowsAgentPlatformStatus } from "../shared/windowsAgentPlatform.ts";
 import { searchEverywhere } from "../core/knowledge.ts";
 import { Learner, quietTimeFor, withoutSecrets, type Learned } from "../core/learner.ts";
+import { LessonsStore } from "../core/lessons.ts";
 import {
   registerEcosystemSubsystem,
   type EcosystemSubsystemHandle,
@@ -128,6 +129,7 @@ import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import { autoStartIdeBridge, defaultIdeBridgeStatePath, type IdeBridgeRedactionConfig, type IdeBridgeServer } from "../core/ideBridge.ts";
 import { OpenLoopTracker } from "../core/openLoops.ts";
 import { OsContextEventBus } from "../core/osEventBus.ts";
+import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
 import type { PluginRegistry } from "../core/pluginSdk.ts";
 import type { PluginSandboxPlatformSummary } from "../shared/wasmPluginSandbox.ts";
@@ -249,6 +251,7 @@ import {
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import { createBuildWatchHandlers, type BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
+import { createLessonsHandlers, lessonOutcomeDeps, practiceRunsFor } from "./handlers/lessonsHandlers.ts";
 import {
   createCloudCascadeHandlers,
   type CloudCascadeController,
@@ -390,6 +393,8 @@ export class AstraDaemon {
   private contextPulse: SemanticContextPulse | null = null;
   private visualGrounder: HybridVisualGrounder | null = null;
   private cloudProfileCard: CloudProfileCardStore | null = null;
+  private lessons: LessonsStore | null = null;
+  private practiceRuns: PracticeRuns | null = null;
   private communityKeyStore: CommunityPublisherKeyring | null = null;
   private companionState: CompanionStateStore | null = null;
   private resourceGovernor: ResourceGovernor | null = null;
@@ -711,6 +716,8 @@ export class AstraDaemon {
       getEpisodicGraph: () => this.episodicGraph,
       getOpenLoops: () => this.openLoops,
       getDailyRituals: () => this.dailyRituals,
+      getLessons: () => this.lessons,
+      getPracticeRuns: () => this.getPracticeRuns(),
       getStories: () => this.getStories(),
       getIpcServer: () => this.ipcServer,
       forgetPastExchanges: () => this.forgetPastExchanges(),
@@ -1126,6 +1133,19 @@ export class AstraDaemon {
   }
   getCloudProfileCard(): CloudProfileCardStore | null {
     return this.cloudProfileCard;
+  }
+  getLessons(): LessonsStore | null {
+    return this.lessons;
+  }
+  /** Built on first use: her coach comes up long after her lessons. */
+  getPracticeRuns(): PracticeRuns | null {
+    if (!this.practiceRuns && this.lessons && this.guidedCoach) {
+      this.practiceRuns = practiceRunsFor(this.lessons, this.guidedCoach, this.lessonChecks(), this.platformAdapter);
+    }
+    return this.practiceRuns;
+  }
+  private lessonChecks() {
+    return lessonOutcomeDeps(this.dataPath, () => this.memoryStore?.getExclusionPolicy() ?? null);
   }
   getCommunityKeyStore(): CommunityPublisherKeyring | null {
     return this.communityKeyStore;
@@ -2687,6 +2707,8 @@ export class AstraDaemon {
       userName: this.environment.userName,
     });
     await this.cloudProfileCard.load();
+    this.lessons = new LessonsStore(join(this.dataPath, "lessons.json"), { encryptedStore, outcomeDeps: this.lessonChecks() });
+    await this.lessons.load();
 
     this.communityKeyStore = new CommunityPublisherKeyStore({
       encryptedStore,
@@ -3874,6 +3896,10 @@ export class AstraDaemon {
       },
       emit: (ev) => this.emitBrainEvent(ev),
       presence: daemonWorkPresence(this.uiBridge, () => this.ipcServer, this.config),
+      lessons: {
+        practice: () => this.getPracticeRuns(),
+        lessons: () => this.getLessons(),
+      },
       ship:
         this.reminders && this.missions
           ? {
@@ -5085,6 +5111,7 @@ export class AstraDaemon {
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
       ...this.buildWatch.buildRpcHandlers(),
+      ...createLessonsHandlers({ lessons: () => this.lessons, practice: () => this.getPracticeRuns(), isDataLocked: () => this.isLocked() }),
       ...buildMarksRpcHandlers(this.theseTwo),
     };
   }
@@ -5237,6 +5264,7 @@ export class AstraDaemon {
       this.visualGrounder = null;
       await this.cloudCascade.disposeManagedLlamaServer();
       this.cloudProfileCard = null;
+      this.lessons = null;
       this.communityKeyStore = null;
       await this.embedder?.dispose().catch(() => undefined);
       this.embedder = null;
@@ -5288,6 +5316,7 @@ export class AstraDaemon {
       this.ecosystemHandle = null;
       await this.guidedCoach?.dispose().catch(() => undefined);
       this.guidedCoach = null;
+      this.practiceRuns = null;
       this.spatialBinder = null;
       this.semanticResolver = null;
       await closingBrain?.dispose().catch(() => undefined);

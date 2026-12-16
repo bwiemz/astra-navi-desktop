@@ -31,12 +31,14 @@ import type { HandoffContinuityManager } from "../../core/handoffContinuity.ts";
 import { probeLocalHardware } from "../../core/hardwareTuner.ts";
 import type { Initiative } from "../../core/initiative.ts";
 import type { Learned } from "../../core/learner.ts";
+import type { LessonsStore } from "../../core/lessons.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
 import type { MissionBoard } from "../../core/missionPlan.ts";
 import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
@@ -141,6 +143,10 @@ export interface CompanionHandlerDeps {
   getEpisodicGraph: () => EpisodicGraph | null;
   getOpenLoops: () => OpenLoopTracker | null;
   getDailyRituals: () => DailyRitualsManager | null;
+  /** Forget today / the last hour drop his practice attempts from that time (never the lessons). */
+  getLessons?: () => LessonsStore | null;
+  /** ...and keep a practice still open from writing its attempt when it ends. */
+  getPracticeRuns?: () => PracticeRuns | null;
   /** The saved stories and their offers (C1): read at each call, never kept. */
   getStories?: () => Stories | null;
   getIpcServer: () => DaemonIpcServer | null;
@@ -772,6 +778,12 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         }));
       },
       "episodic.forgetToday": async (params) => {
+        // Lessons are not rituals: whatever `includeRituals` says and with or without the
+        // graph, today's practice attempts go first, before any step that can throw (D-9).
+        const now = new Date();
+        const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        deps.getPracticeRuns?.()?.forgetOpenRunSince(midnight);
+        await deps.getLessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph
           ? episodicGraph.forgetToday()
@@ -787,6 +799,10 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         return res;
       },
       "episodic.forgetLastHour": async (params) => {
+        // As in Forget today: the last hour's practice attempts go first, whatever else does.
+        const hourAgo = Date.now() - 60 * 60_000;
+        deps.getPracticeRuns?.()?.forgetOpenRunSince(hourAgo);
+        await deps.getLessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph
           ? episodicGraph.forgetLastHour()

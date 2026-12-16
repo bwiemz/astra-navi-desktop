@@ -26,6 +26,7 @@ import {
   setAdvancedMode,
   stamp,
 } from "./settings/dom.ts";
+import { showLessons } from "./settings/lessonsPanel.ts";
 import { showOnboarding, wireOnboarding } from "./settings/onboarding.ts";
 import { showPosture, wireSearchAndPresets } from "./settings/searchAndPresets.ts";
 import {
@@ -386,6 +387,7 @@ function show(view: SettingsView): void {
   showMachines(view, show);
   showCalendars(view);
   showVocabulary(view);
+  showLessons();
 
   const searxng = element<HTMLInputElement>("searxngUrl");
   if (document.activeElement !== searxng) searxng.value = view.searxngUrl;

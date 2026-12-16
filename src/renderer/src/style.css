@@ -2930,6 +2930,19 @@ body[data-avatar-only="true"] .ask {
   margin-left: auto;
 }
 
+/* A practice lesson on the card (phase 9 E1): her line, and its buttons. */
+.coach-practice-say {
+  margin: 0;
+  color: var(--holo);
+  font-weight: 600;
+}
+
+.coach-practice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
 /* ---------- her balloon below her (RB45) ---------- */
 
 /* At a work spot near the top of the screen her grown window cannot fit above her, so her
