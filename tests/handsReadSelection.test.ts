@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { Hands } from "../src/core/hands.ts";
 import type { PlatformAdapter } from "../src/core/platform/adapter.ts";
 import { announceHostSkip, hostToolRequired } from "./helpers/hostTools.ts";
@@ -39,6 +39,12 @@ function handsAnswering(reply: Record<string, unknown>): { hands: Hands; helper:
   });
   return { hands, helper };
 }
+
+/** Ended together: each fake helper never exits, so ending one waits a moment for it. */
+const opened: Hands[] = [];
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map((hands) => hands.dispose()));
+});
 
 describe("Hands.readSelection", () => {
   it("asks the helper for read_selection and maps a text answer", async () => {
@@ -84,6 +90,80 @@ describe("Hands.readSelection", () => {
       adapter: { accessibilityTree: {} } as unknown as PlatformAdapter,
     });
     expect(await without.readSelection()).toEqual({ none: "not-on-bus" });
+  });
+
+  it("maps where the selection is, and drops a malformed place rather than guess", async () => {
+    const where = {
+      spans: [{ path: [0, 2, 1], start: 3, end: 13 }],
+      digest: "d".repeat(64),
+      box: { x: 4, y: 40, width: 80, height: 15 },
+    };
+    const read = {
+      text: "WARNING: x",
+      toolkit: "konsole",
+      app: "konsole",
+      pid: 7,
+      start: 3,
+      end: 13,
+      cut: false,
+    };
+    const answered = async (given: unknown): Promise<unknown> => {
+      const { hands } = handsAnswering({ ...read, where: given });
+      opened.push(hands);
+      return hands.readSelection();
+    };
+    expect(await answered(where)).toEqual({ ...read, where });
+    // A place with no box (its extents could not be read) is kept: it can still be found again.
+    expect(await answered({ ...where, box: null })).toEqual({
+      ...read,
+      where: { ...where, box: null },
+    });
+    for (const bad of [
+      { ...where, spans: [{ path: [-1], start: 3, end: 13 }] },
+      { ...where, spans: [{ path: [0], start: 13, end: 3 }] },
+      { ...where, spans: [] },
+      { ...where, digest: 42 },
+      { ...where, box: { x: 4, y: 40, width: "wide", height: 15 } },
+    ]) {
+      expect(await answered(bad)).toEqual(read);
+    }
+  });
+});
+
+describe("Hands.selectionExtents", () => {
+  const spans = [{ path: [0, 2, 1], start: 3, end: 13 }];
+  const digest = "d".repeat(64);
+
+  it("asks the helper for selection_extents by pid and spans, and maps its answer", async () => {
+    const box = { x: 4, y: 40, width: 80, height: 15 };
+    const answered = async (reply: Record<string, unknown>): Promise<unknown> => {
+      const { hands, helper } = handsAnswering(reply);
+      opened.push(hands);
+      const answer = await hands.selectionExtents({ pid: 7, spans });
+      expect(helper.requests[0]).toMatchObject({ op: "selection_extents", pid: 7, spans });
+      return answer;
+    };
+    expect(await answered({ digest, box })).toEqual({ digest, box });
+    expect(await answered({ none: "gone" })).toEqual({ none: "gone" });
+    expect(await answered({ none: "not-on-bus" })).toEqual({ none: "not-on-bus" });
+    expect(await answered({ digest, box: { x: 1 } })).toEqual({ digest, box: null });
+    expect(await answered({})).toEqual({ none: "gone" });
+  });
+
+  it("delegates to the adapter, and says not-on-bus when the adapter cannot read", async () => {
+    const answer = { none: "gone" } as const;
+    const withRead = new Hands({
+      script: "/x/hands.py",
+      adapter: {
+        accessibilityTree: { selectionExtents: () => Promise.resolve(answer) },
+      } as unknown as PlatformAdapter,
+    });
+    expect(await withRead.selectionExtents({ pid: 7, spans })).toEqual(answer);
+    const without = new Hands({
+      script: "/x/hands.py",
+      adapter: { accessibilityTree: {} } as unknown as PlatformAdapter,
+    });
+    expect(await without.selectionExtents({ pid: 7, spans })).toEqual({ none: "not-on-bus" });
   });
 });
 
@@ -159,6 +239,42 @@ const FAKE_BUS = [
   "hands.HAVE_GI, hands.Atspi, hands.GLib = True, FakeAtspi, FakeGLib",
   "def boom(*a): raise AssertionError('switched')",
   "hands.controls._switch_on = boom",
+].join("\n");
+
+/**
+ * The fake bus's places, after FAKE_BUS: each object knows its parent and its index there
+ * (`link`), a text object's range box comes from `box(i, j)`, its own box's corner from `corner`,
+ * and every range-extents ask is kept in `asked`.
+ */
+const WHERE_BUS = [
+  "import json",
+  "asked = []",
+  "class Box:",
+  "    def __init__(s, x, y, w, h): s.x, s.y, s.width, s.height = x, y, w, h",
+  "def link(node, parent, index):",
+  "    node.parent, node.index = parent, index",
+  "    for i, child in enumerate(node.children): link(child, node, i)",
+  "Node.get_parent = lambda self: getattr(self, 'parent', None)",
+  "Node.get_index_in_parent = lambda self: getattr(self, 'index', -1)",
+  "Node.box = None",
+  "Node.corner = (0, 0)",
+  "App.get_toolkit_version = lambda self: '6.8.1'",
+  "Node.showing = True",
+  "class States:",
+  "    def __init__(s, n): s.n = n",
+  "    def contains(s, state): return s.n.showing if state == 3 else s.n.contains(state)",
+  "Node.get_state_set = lambda self: States(self)",
+  "FakeAtspi.StateType.SHOWING = 3",
+  "class CoordType: WINDOW = 1",
+  "class WhereText(TextApi):",
+  "    @staticmethod",
+  "    def get_range_extents(n, i, j, edge):",
+  "        asked.append((i, j))",
+  "        return Box(*n.box(i, j)) if n.box else Box(0, 0, 0, 0)",
+  "class CompApi:",
+  "    @staticmethod",
+  "    def get_extents(n, edge): return Box(n.corner[0], n.corner[1], 900, 600)",
+  "FakeAtspi.Text, FakeAtspi.CoordType, FakeAtspi.Component = WhereText, CoordType, CompApi",
 ].join("\n");
 
 describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequired()))(
@@ -641,6 +757,206 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "    print(rows, len(text), text[-1], asked['link'] <= 3 * rows, once)",
         ]);
         expect(ran.lines, ran.stderr).toEqual(["40 81 code_ True True", "80 161 code_ True True"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "says where a GTK or Qt selection is: the read object's path, a digest, and its box",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class TNode(Node):",
+          "    focused = False",
+          "    def contains(self, state): return self.focused if state == 2 else self.active",
+          "def mk(text, sel):",
+          "    n = TNode('text', ifaces=['Text']); n.texts, n.selection = text, sel",
+          "    return n",
+          "left = mk('    int zebra = 41;', (4, 7))",
+          "right = mk('    int ZEBRA_42 = 42;', (8, 16)); right.focused = True",
+          "right.box = lambda i, j: (40 + 8 * i, 300, 8 * (j - i), 18)",
+          "pane = Node('panel', children=[left, right])",
+          "frame = Node('frame', children=[pane]); frame.active = True",
+          "class GtkApp(App):",
+          "    def get_toolkit_name(self): return 'GTK'",
+          "    def get_toolkit_version(self): return '3.24.43'",
+          "app = GtkApp('org.gnome.Meld', frame)",
+          "link(frame, app, 0)",
+          "bus.apps = [app]",
+          "r = hands.read_selection()",
+          "w = r['where']",
+          "print(w['spans'], w['box'])",
+          // The digest is of the range the read used, and the text itself is not in the place.
+          "print(w['digest'] == hands.spans_digest(['ZEBRA_42']), 'ZEBRA' in json.dumps(w))",
+          "print(asked)",
+          // GTK 4's positions are wrong on Wayland: the place is kept, its box is not claimed.
+          "class Gtk4App(GtkApp):",
+          "    def get_toolkit_version(self): return '4.16.2'",
+          "bus.apps = [Gtk4App('org.gnome.Meld', frame)]; link(frame, bus.apps[0], 0)",
+          "w4 = hands.read_selection()['where']",
+          "print(w4['spans'] == w['spans'], w4['box'])",
+          // A box with no area is not a box.
+          "bus.apps = [app]; link(frame, app, 0)",
+          "right.box = lambda i, j: (40, 300, 0, 18)",
+          "print(hands.read_selection()['where']['box'])",
+          // Scrolled out of view: its box lies outside the object's own, or the object is not on show.
+          "right.box = lambda i, j: (40, -60, 64, 18)",
+          "print(hands.read_selection()['where']['box'])",
+          "right.box = lambda i, j: (40, 300, 64, 18)",
+          "right.showing = False",
+          "print(hands.read_selection()['where']['box'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "[{'path': [0, 0, 1], 'start': 8, 'end': 16}] {'x': 104, 'y': 300, 'width': 64, 'height': 18}",
+          "True False",
+          "[(8, 16)]",
+          "True None",
+          "None",
+          "None",
+          "None",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "finds the selection again by pid and path, and reads its digest and box now",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class TNode(Node):",
+          "    focused = True",
+          "    def contains(self, state): return self.focused if state == 2 else self.active",
+          "right = TNode('text', ifaces=['Text'])",
+          "right.texts, right.selection = '    int ZEBRA_42 = 42;', (8, 16)",
+          "right.box = lambda i, j: (40 + 8 * i, 300, 8 * (j - i), 18)",
+          "left = Node('label')",
+          "pane = Node('panel', children=[left, right])",
+          "frame = Node('frame', children=[pane]); frame.active = True",
+          "app = App('kwrite', frame); link(frame, app, 0)",
+          // Another program first, with another pid: the place is looked for in its own program.
+          "class OtherApp(App):",
+          "    def get_process_id(self): return 5",
+          "bus.apps = [OtherApp('other', Node('frame')), app]",
+          "w = hands.read_selection()['where']",
+          // It only reads: the switch is never turned on (FAKE_BUS's _switch_on raises).
+          "e = hands.handle({'op': 'selection_extents', 'pid': 99, 'spans': w['spans']})",
+          "print(e == {'digest': w['digest'], 'box': w['box']}, 'ZEBRA' in json.dumps(e))",
+          // The same offsets now hold other text: another digest.
+          "right.texts = '    int ZEBRA_43 = 43;'",
+          "print(hands.selection_extents(99, w['spans'])['digest'] == w['digest'])",
+          "right.texts = '    int ZEBRA_42 = 42;'",
+          // The object moved in its parent, the path leads nowhere, or no program has that pid.
+          "pane.children = [right]; link(frame, app, 0)",
+          "print(hands.selection_extents(99, w['spans']))",
+          "pane.children = []",
+          "print(hands.selection_extents(99, w['spans']))",
+          "pane.children = [left, right]; link(frame, app, 0)",
+          "print(hands.selection_extents(7, w['spans']))",
+          // A place that is not one is not looked for.
+          "bad = [[{'path': [-1], 'start': 0, 'end': 1}], [{'path': [0], 'start': 5, 'end': 1}],",
+          "       [], 'x', [{'path': [True], 'start': 0, 'end': 1}]]",
+          "print([hands.selection_extents(99, b) for b in bad] == [{'none': 'gone'}] * 5)",
+          "hands.HAVE_GI = False",
+          "print(hands.selection_extents(99, w['spans']))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "True False",
+          "False",
+          "{'none': 'gone'}",
+          "{'none': 'gone'}",
+          "{'none': 'gone'}",
+          "True",
+          "{'none': 'not-on-bus'}",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "places Konsole's range from the terminal's corner, with its inclusive end",
+      () => {
+        // Measured on Konsole 26.08 (Task 14): its cells' boxes start at the terminal's own
+        // corner, and get_selection's end is the last selected cell.
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "W = 20",
+          "row = 'say ZEBRA_42 now'",
+          "term = Node('terminal', ifaces=['Text'])",
+          "term.texts = row + '\\n' * (W - len(row))",
+          "term.corner = (0, 40)",
+          // Qt unions the cells from start up to and including the end it is given.
+          "term.box = lambda i, j: (8 * i, 0, 8 * (j - i + 1), 15)",
+          "class KonsoleText(WhereText):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): return n.texts[i:j + 1]",
+          "FakeAtspi.Text = KonsoleText",
+          "frame = Node('frame', children=[term]); frame.active = True",
+          "app = App('konsole', frame); link(frame, app, 0)",
+          "bus.apps = [app]",
+          "term.selection = (4, 11)",
+          "r = hands.read_selection()",
+          "w = r['where']",
+          "print(repr(r['text']), w['spans'], w['box'])",
+          "print(w['digest'] == hands.spans_digest(['ZEBRA_42']), asked)",
+          "e = hands.selection_extents(99, w['spans'])",
+          "print(e == {'digest': w['digest'], 'box': w['box']})",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "'ZEBRA_42' [{'path': [0, 0], 'start': 4, 'end': 11}] {'x': 32, 'y': 40, 'width': 64, 'height': 15}",
+          "True [(4, 11)]",
+          "True",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "says where a Chrome selection across objects is, object by object, and none for a cut read",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "def mk(name, text, y):",
+          "    n = Node(name, ifaces=['Text']); n.texts = text",
+          "    n.box = lambda i, j: (10 + 8 * i, y, 8 * (j - i), 18)",
+          "    return n",
+          "a, b, c = mk('paragraph', 'AAAA first', 100), mk('paragraph', 'BBBB middle', 120), mk('paragraph', 'CCCC last', 140)",
+          "o = mk('paragraph', 'other', 80)",
+          "doc = Node('document web', children=[o, a, b, c], ifaces=['Document'])",
+          "class Pick:",
+          "    def __init__(s, so, sf, eo, ef): s.start_object, s.start_offset, s.end_object, s.end_offset = so, sf, eo, ef",
+          "frame = Node('frame', children=[doc]); frame.active = True",
+          "app = App('Google Chrome', frame); link(frame, app, 0)",
+          "bus.apps = [app]",
+          "bus.picks = [Pick(a, 5, c, 4)]",
+          "r = hands.read_selection()",
+          "w = r['where']",
+          "print(repr(r['text']), r['cut'])",
+          "print(w['spans'])",
+          "print(w['box'])",
+          "print(w['digest'] == hands.spans_digest(['first', 'BBBB middle', 'CCCC']))",
+          "print(hands.selection_extents(99, w['spans']) == {'digest': w['digest'], 'box': w['box']})",
+          // A read cut short does not cover the selection: no place is claimed for it.
+          "big = mk('paragraph', 'z' * 10000, 160)",
+          "doc.children = [big, c]; link(frame, app, 0)",
+          "bus.picks = [Pick(big, 0, c, 4)]",
+          "r = hands.read_selection()",
+          "print(r['cut'], 'where' in r)",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          String.raw`'first\nBBBB middle\nCCCC' False`,
+          "[{'path': [0, 0, 1], 'start': 5, 'end': 10}, {'path': [0, 0, 2], 'start': 0, 'end': 11}, {'path': [0, 0, 3], 'start': 0, 'end': 4}]",
+          "{'x': 10, 'y': 100, 'width': 88, 'height': 58}",
+          "True",
+          "True",
+          "True False",
+        ]);
       },
       testLimit(20_000),
     );

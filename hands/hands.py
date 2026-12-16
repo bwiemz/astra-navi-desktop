@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import importlib
 import json
 import os
@@ -937,6 +938,13 @@ OBJECT_REPLACEMENT = "\ufffc"
 GRID_CHUNK = 2048
 # The most cells of the grid ever looked at, however many are selected.
 GRID_REACH = SELECTION_LIMIT * 50
+# The most objects a selection's place may name, the deepest one, and the longest its place
+# may take to read (seconds). Past any of them it has no place, and is shown as approximate.
+PLACE_SPANS = 64
+PLACE_DEPTH = 100
+PLACE_SECONDS = 2.0
+# How far a range's box may stick out of its object's own box (rounding).
+BOX_SLACK = 2
 
 
 def konsole_selection_cut(
@@ -1066,6 +1074,11 @@ def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
     return join_pieces_cut(pieces)[0]
 
 
+# One object's part of a selection: the object, and the program's own start and end offsets
+# in its own convention (Konsole's end is inclusive), as the read used them.
+Span = tuple[Any, int, int]
+
+
 def range_pieces(
     nodes: Iterable[Any],
     first: Any,
@@ -1077,13 +1090,15 @@ def range_pieces(
     length_of: Callable[[Any], int],
     parent_of: Callable[[Any], Any] | None = None,
     embeds: Callable[[Any, Any], bool] | None = None,
+    spans: list[Span] | None = None,
 ) -> tuple[list[tuple[str, str]], bool]:
     """A selection that runs across several text objects, read in document order: the
     first object from its offset, the ones between whole, the last up to its offset.
     `nodes` are the document's text objects in order. A node whose parent was read and
     does not embed it (`embeds(parent, node)`, a U+FFFC in the parent's text) is already
     in the parent's text and is not read again: Chrome repeats each cell's text in a
-    "static" child. Stops at SELECTION_LIMIT characters and says so."""
+    "static" child. Stops at SELECTION_LIMIT characters and says so. `spans` is given each
+    object read, with the offsets used."""
     pieces: list[tuple[str, str]] = []
     inside = False
     size = 0
@@ -1108,6 +1123,8 @@ def range_pieces(
         high = last_offset if is_last else length_of(node)
         capped = min(high, low + SELECTION_LIMIT)
         pieces.append((role_of(node), text_of(node, low, capped)))
+        if spans is not None and capped > low:
+            spans.append((node, low, capped))
         size += capped - low
         if capped < high or size > SELECTION_LIMIT:
             return pieces, True
@@ -1208,7 +1225,7 @@ def _selected_texts(
     return found, cut or state["exhausted"]
 
 
-Picked = tuple[str, str, int, int, bool]
+Picked = tuple[str, str, int, int, bool, Any]
 
 
 def _offsets_and_focus(root: Any) -> tuple[list[Found], Any, bool]:
@@ -1239,7 +1256,8 @@ def one_selected(
     read: Callable[[Any, int, int], str],
     saw_all: bool,
 ) -> Picked | None:
-    """The one selection a GTK or Qt program shows, as (role name, text, start, end, cut).
+    """The one selection a GTK or Qt program shows, as (role name, text, start, end, cut,
+    object).
     The focused object's is his, or there is none. With no focused text object, a
     selection is taken only when it is the only one: a view that mirrors its buffer
     (meld's source map) holds the same text at the same offsets and counts as the same
@@ -1250,7 +1268,7 @@ def one_selected(
     def take(item: Found) -> Picked:
         role, _, low, high, node = item
         stop = min(high, low + SELECTION_LIMIT)
-        return role, read(node, low, stop), low, high, stop < high
+        return role, read(node, low, stop), low, high, stop < high, node
 
     if focused is not None:
         mine = next((item for item in found if item[4] is focused), None)
@@ -1310,10 +1328,13 @@ def _embeds_reader() -> Callable[[Any, Any], bool]:
     return embeds
 
 
-def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]:
+def _chrome_selection(
+    root: Any,
+) -> tuple[list[tuple[str, str]], int, int, bool, list[Span]]:
     """Chrome's selection from the focused document's own record of it: (pieces, start,
-    end, cut). One object is read in one bounded read; a selection across objects is read
-    in document order from the first object's offset to the last object's."""
+    end, cut, spans read). One object is read in one bounded read; a selection across
+    objects is read in document order from the first object's offset to the last
+    object's."""
     state = {"exhausted": False}
     embeds = _embeds_reader()
     pending = [root]
@@ -1326,6 +1347,7 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                 chosen = Atspi.Document.get_text_selections(node) or []
                 if chosen:
                     pieces: list[tuple[str, str]] = []
+                    spans: list[Span] = []
                     cut = False
                     for pick in chosen:
                         if pick.start_object == pick.end_object:
@@ -1341,6 +1363,7 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                                     ),
                                 )
                             )
+                            spans.append((pick.start_object, pick.start_offset, stop))
                             continue
                         more, short = range_pieces(
                             _text_objects(node, state),
@@ -1353,6 +1376,7 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                             Atspi.Text.get_character_count,
                             _parent,
                             embeds,
+                            spans,
                         )
                         pieces.extend(more)
                         cut = cut or short
@@ -1361,11 +1385,12 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                         chosen[0].start_offset,
                         chosen[-1].end_offset,
                         cut or state["exhausted"],
+                        spans,
                     )
             pending.extend(reversed(_children(node)))
         except (GLib.Error, AttributeError, TypeError):
             continue
-    return [], 0, 0, bool(pending)
+    return [], 0, 0, bool(pending), []
 
 
 def _konsole_row_width(node: Any) -> int:
@@ -1383,20 +1408,23 @@ def _konsole_row_width(node: Any) -> int:
     return konsole_row_width(below, count)
 
 
-def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | None:
-    """(text, start, end, cut) of what is selected under the frame, or None."""
+def _read_selected(
+    toolkit: str, frame: Any
+) -> tuple[str, int, int, bool, list[Span]] | None:
+    """(text, start, end, cut, spans) of what is selected under the frame, or None. The
+    spans are the very objects and offsets the text was read from."""
     if toolkit == "chrome":
-        pieces, start, end, cut = _chrome_selection(frame)
+        pieces, start, end, cut, spans = _chrome_selection(frame)
         text, short = join_pieces_cut(pieces)
-        return (text, start, end, cut or short) if pieces else None
+        return (text, start, end, cut or short, spans) if pieces else None
     if toolkit not in ("firefox", "konsole"):
         found, focused, saw_all = _offsets_and_focus(frame)
         picked = one_selected(found, focused, Atspi.Text.get_text, saw_all)
         if picked is None:
             return None
-        role, part, start, end, cut = picked
+        role, part, start, end, cut, node = picked
         text, short = join_pieces_cut([(role, part)])
-        return text, start, end, cut or short
+        return text, start, end, cut or short, [(node, start, end)]
     chosen, cut = _selected_texts(frame, toolkit != "konsole", toolkit == "konsole")
     if not chosen:
         return None
@@ -1411,9 +1439,188 @@ def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | Non
             end + 1,
             _konsole_row_width(terminal),
         )
-        return text, start, end, cut or short
+        return text, start, end, cut or short, [(terminal, start, end)]
     text, short = join_pieces_cut([(role, part) for role, part, _, _, _ in chosen])
-    return text, start, end, cut or short
+    spans = [(node, low, high) for _, _, low, high, node in chosen]
+    return text, start, end, cut or short, spans
+
+
+def _index_path(app: Any, node: Any, known: dict[Any, list[int]]) -> list[int] | None:
+    """The child indices from the application down to the node, or None when the walk up
+    does not reach it. `known` keeps the paths already found, so the cells of one table
+    share the walk."""
+    climbed: list[tuple[Any, int]] = []
+    current = node
+    while current != app and current not in known:
+        index = current.get_index_in_parent()
+        if index < 0 or len(climbed) >= PLACE_DEPTH:
+            return None
+        climbed.append((current, index))
+        current = current.get_parent()
+        if current is None:
+            return None
+    path = [] if current == app else known[current]
+    for item, index in reversed(climbed):
+        path = [*path, index]
+        known[item] = path
+    return path
+
+
+def _node_at(app: Any, path: list[int], known: dict[tuple[int, ...], Any]) -> Any:
+    """The object at that index path under the application, or None; `known` keeps the
+    objects already found."""
+    node = app
+    for depth, index in enumerate(path, start=1):
+        step = tuple(path[:depth])
+        if step not in known:
+            known[step] = node.get_child_at_index(index)
+        node = known[step]
+        if node is None:
+            return None
+    return node
+
+
+def spans_digest(texts: Iterable[str]) -> str:
+    """What a selection's range reads, object by object, as a digest: enough to tell
+    whether it still reads the same, and none of the text itself."""
+    digest = hashlib.sha256()
+    for text in texts:
+        data = text.encode("utf-8", "surrogatepass")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _span_text(node: Any, start: int, end: int, konsole: bool) -> str:
+    """The raw text of the range, blanks included, in reads of at most GRID_CHUNK. For
+    Konsole, whose end is inclusive, get_text(i, j) also gives one character past j."""
+    stop = end + 1 if konsole else end
+    parts: list[str] = []
+    for first in range(start, stop, GRID_CHUNK):
+        last = min(stop, first + GRID_CHUNK)
+        read = Atspi.Text.get_text(node, first, last - 1 if konsole else last)
+        parts.append(read[: last - first])
+    return "".join(parts)
+
+
+Box = tuple[int, int, int, int]
+
+
+def _range_box(node: Any, start: int, end: int, konsole: bool) -> Box | None:
+    """Where the range is drawn, as (left, top, right, bottom) in the window's own
+    coordinates, or None when that cannot be told. The program is given its own offsets,
+    in its own end convention. Konsole places its cells from the terminal's own corner
+    (measured, Task 14), so the terminal's place in the window is added. A range scrolled
+    out of view still has a box, over whatever is there instead: so the object must be on
+    show, and the box inside the object's own."""
+    if not node.get_state_set().contains(Atspi.StateType.SHOWING):
+        return None
+    frame = Atspi.CoordType.WINDOW
+    box = Atspi.Text.get_range_extents(node, start, end, frame)
+    own = Atspi.Component.get_extents(node, frame)
+    if box.width <= 0 or box.height <= 0 or own.width <= 0 or own.height <= 0:
+        return None
+    left, top = box.x, box.y
+    if konsole:
+        left, top = left + own.x, top + own.y
+    right, bottom = left + box.width, top + box.height
+    inside = (
+        left >= own.x - BOX_SLACK
+        and top >= own.y - BOX_SLACK
+        and right <= own.x + own.width + BOX_SLACK
+        and bottom <= own.y + own.height + BOX_SLACK
+    )
+    return (left, top, right, bottom) if inside else None
+
+
+def _read_spans(
+    spans: list[Span], konsole: bool, boxes: bool, until: float
+) -> tuple[str, dict[str, int] | None] | None:
+    """What the spans read now, as a digest, and the box around them, or no box when any
+    one of them has none. None when they are too long to read, or it takes too long."""
+    if sum(end - start for _, start, end in spans) > GRID_REACH:
+        return None
+    texts: list[str] = []
+    found: list[Box] = []
+    for node, start, end in spans:
+        if time.monotonic() > until:
+            return None
+        text = _span_text(node, start, end, konsole)
+        texts.append(text)
+        # An object that only embeds others shows no text of its own; theirs are read too.
+        if not boxes or not text.strip(OBJECT_REPLACEMENT + " \t\n"):
+            continue
+        box = _range_box(node, start, end, konsole)
+        if box is None:
+            boxes = False
+        else:
+            found.append(box)
+    if not boxes or not found:
+        return spans_digest(texts), None
+    left, top = min(b[0] for b in found), min(b[1] for b in found)
+    right, bottom = max(b[2] for b in found), max(b[3] for b in found)
+    around = {"x": left, "y": top, "width": right - left, "height": bottom - top}
+    return spans_digest(texts), around
+
+
+def _boxes_trusted(app: Any, toolkit: str) -> bool:
+    """GTK 4's positions are wrong on Wayland in every coordinate type (a11yScreenRects.ts),
+    so no box is taken from it, nor from a GTK whose version cannot be read."""
+    if toolkit != "gtk":
+        return True
+    try:
+        major = (app.get_toolkit_version() or "").split(".")[0]
+    except (GLib.Error, AttributeError):
+        return False
+    return major.isdigit() and int(major) < 4
+
+
+def _place_of(app: Any, toolkit: str, spans: list[Span]) -> dict[str, Any] | None:
+    """Where a selection just read is, from the same objects and offsets: each object's
+    index path from the application, a digest of what the range reads, and its box. None
+    when it could not be found again by that, so that nothing is claimed for it."""
+    if not 1 <= len(spans) <= PLACE_SPANS:
+        return None
+    until = time.monotonic() + PLACE_SECONDS
+    up: dict[Any, list[int]] = {}
+    down: dict[tuple[int, ...], Any] = {}
+    places: list[dict[str, Any]] = []
+    try:
+        for node, start, end in spans:
+            if time.monotonic() > until:
+                return None
+            path = _index_path(app, node, up)
+            # The path must lead back to this very object: meld's source map reads the same.
+            if path is None or _node_at(app, path, down) != node:
+                return None
+            places.append({"path": path, "start": start, "end": end})
+        read = _read_spans(
+            spans, toolkit == "konsole", _boxes_trusted(app, toolkit), until
+        )
+    except Exception:  # noqa: BLE001 - the text is read; only its place is not known
+        return None
+    return (
+        None if read is None else {"spans": places, "digest": read[0], "box": read[1]}
+    )
+
+
+def _on_bus() -> bool:
+    """Whether any program is on the accessibility bus. Never turns the switch on."""
+    if not controls.inited:
+        Atspi.init()
+        Atspi.set_timeout(1500, 4000)
+        controls.inited = True
+    return bool(Atspi.get_desktop(0).get_child_count() >= 1)
+
+
+def _app_facts(app: Any) -> tuple[str, str]:
+    """The program's name on the bus, and which toolkit's rules it is read by."""
+    name = app.get_name() or ""
+    try:
+        kit = app.get_toolkit_name() or ""
+    except (GLib.Error, AttributeError):
+        kit = ""
+    return name, toolkit_of(name, kit)
 
 
 def read_selection() -> dict[str, Any]:
@@ -1426,15 +1633,13 @@ def read_selection() -> dict[str, Any]:
     for Konsole `end` is the last selected cell, inclusive (measured, Task 14: the range
     it reports as 118..125 is the eight cells it copies); everywhere else `end` is one
     past the last selected character, exclusive. A selection across objects (Firefox,
-    Chrome) has `start` in its first object and `end` in its last."""
+    Chrome) has `start` in its first object and `end` in its last.
+
+    `where`, for a selection read whole, is how `selection_extents` finds it again."""
     if not HAVE_GI:
         return {"none": "not-on-bus"}
     try:
-        if not controls.inited:
-            Atspi.init()
-            Atspi.set_timeout(1500, 4000)
-            controls.inited = True
-        if Atspi.get_desktop(0).get_child_count() < 1:
+        if not _on_bus():
             return {"none": "not-on-bus"}
         active = _active_app()
     except GLib.Error:
@@ -1443,19 +1648,17 @@ def read_selection() -> dict[str, Any]:
         return {"none": "no-focus"}
     app, frame = active
     try:
-        app_name = app.get_name() or ""
+        app_name, toolkit = _app_facts(app)
         pid = app.get_process_id()
-        try:
-            kit = app.get_toolkit_name() or ""
-        except (GLib.Error, AttributeError):
-            kit = ""
-        toolkit = toolkit_of(app_name, kit)
         read = _read_selected(toolkit, frame)
     except Exception:  # noqa: BLE001 - the program may vanish mid-read; that is "no focus"
         return {"none": "no-focus"}
     if read is None or not read[0].strip(OBJECT_REPLACEMENT + " \t\n"):
         return {"none": "no-selection"}
-    text, start, end, cut = read
+    text, start, end, cut, spans = read
+    cut = cut or len(text) >= SELECTION_LIMIT
+    # A read cut short does not cover what he selected, so no place is claimed for it.
+    where = None if cut else _place_of(app, toolkit, spans)
     return {
         "text": text[: SELECTION_LIMIT - 1],
         "toolkit": toolkit,
@@ -1463,8 +1666,74 @@ def read_selection() -> dict[str, Any]:
         "pid": pid,
         "start": start,
         "end": end,
-        "cut": cut or len(text) >= SELECTION_LIMIT,
+        "cut": cut,
+        **({} if where is None else {"where": where}),
     }
+
+
+def _spans_asked(raw: Any) -> list[tuple[list[int], int, int]] | None:
+    """The spans of a `selection_extents` request, or None when they are not all spans."""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= PLACE_SPANS:
+        return None
+    asked: list[tuple[list[int], int, int]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), list):
+            return None
+        path = [number_or_none(index) for index in item["path"]]
+        whole = [index for index in path if index is not None and index >= 0]
+        start, end = number_or_none(item.get("start")), number_or_none(item.get("end"))
+        if not 1 <= len(path) <= PLACE_DEPTH or len(whole) != len(path):
+            return None
+        if start is None or end is None or not 0 <= start <= end:
+            return None
+        asked.append((whole, start, end))
+    return asked
+
+
+def _app_with_pid(pid: int) -> Any:
+    desktop = Atspi.get_desktop(0)
+    for index in range(desktop.get_child_count()):
+        try:
+            app = desktop.get_child_at_index(index)
+            if app is not None and app.get_process_id() == pid:
+                return app
+        except GLib.Error:
+            continue
+    return None
+
+
+def selection_extents(pid: int, raw: Any) -> dict[str, Any]:
+    """The range a selection was read from, read again: found by its program's pid and each
+    object's index path (`where` of `read_selection`), whatever has the focus now. Answers
+    the digest of what the range reads and its box in the window's own coordinates (None
+    when that cannot be told), or that it is gone. Only reads, as `read_selection` does, and
+    neither answers nor logs the text. Always answers."""
+    if not HAVE_GI:
+        return {"none": "not-on-bus"}
+    asked = _spans_asked(raw)
+    if asked is None:
+        return {"none": "gone"}
+    until = time.monotonic() + PLACE_SECONDS
+    try:
+        if not _on_bus():
+            return {"none": "not-on-bus"}
+        app = _app_with_pid(pid)
+        if app is None:
+            return {"none": "gone"}
+        _, toolkit = _app_facts(app)
+        down: dict[tuple[int, ...], Any] = {}
+        spans: list[Span] = []
+        for path, start, end in asked:
+            node = _node_at(app, path, down)
+            if node is None or time.monotonic() > until:
+                return {"none": "gone"}
+            spans.append((node, start, end))
+        read = _read_spans(
+            spans, toolkit == "konsole", _boxes_trusted(app, toolkit), until
+        )
+    except Exception:  # noqa: BLE001 - whatever went away, the range is not there to read
+        return {"none": "gone"}
+    return {"none": "gone"} if read is None else {"digest": read[0], "box": read[1]}
 
 
 # ---------------------------------------------------------------- the conversation with the app
@@ -1508,6 +1777,8 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
         )
     if op == "read_selection":
         return read_selection()
+    if op == "selection_extents":
+        return selection_extents(pid, request.get("spans"))
     if op == "pointer":
         x, y = float(request.get("x", -1)), float(request.get("y", -1))
         if not (0 <= x <= 1 and 0 <= y <= 1):

@@ -14,7 +14,14 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import type { AccessibilitySwitch } from "./accessibilitySwitch.ts";
-import type { PlatformAdapter, SelectionRead } from "./platform/adapter.ts";
+import type {
+  PlatformAdapter,
+  SelectionBox,
+  SelectionExtents,
+  SelectionRead,
+  SelectionSpan,
+  SelectionWhere,
+} from "./platform/adapter.ts";
 
 export interface LinuxHandsProbe {
   hasPython: boolean;
@@ -285,11 +292,41 @@ export function readToolkit(value: unknown): { name: string; version: string } |
 const NONE_REASONS = ["no-selection", "not-on-bus", "no-focus", "too-big"] as const;
 const SELECTION_TOOLKITS = ["konsole", "firefox", "chrome", "gtk", "qt", "other"] as const;
 
+/** A helper's box; null when it gave none, or one that is no box. */
+function boxFrom(value: unknown): SelectionBox | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (![x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n))) return null;
+  const box = { x, y, width, height } as SelectionBox;
+  return box.width > 0 && box.height > 0 ? box : null;
+}
+
+function spanFrom(value: unknown): SelectionSpan | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { path, start, end } = value as Record<string, unknown>;
+  const whole = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0;
+  if (!Array.isArray(path) || path.length === 0 || !path.every(whole)) return null;
+  return whole(start) && whole(end) && start <= end ? { path, start, end } : null;
+}
+
+/** A selection's place as the helper gave it, or null: a malformed one is never half used. */
+function whereFrom(value: unknown): SelectionWhere | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { spans: given, digest, box } = value as Record<string, unknown>;
+  if (!Array.isArray(given) || given.length === 0) return null;
+  if (typeof digest !== "string" || digest === "") return null;
+  const spans = given.map(spanFrom).filter((span) => span !== null);
+  if (spans.length !== given.length) return null;
+  const read = boxFrom(box);
+  return box !== null && read === null ? null : { spans, digest, box: read };
+}
+
 function selectionFrom(answer: Record<string, unknown>): SelectionRead {
   const none = NONE_REASONS.find((reason) => reason === answer["none"]);
   if (none) return { none };
   const toolkit = SELECTION_TOOLKITS.find((kit) => kit === answer["toolkit"]);
   if (typeof answer["text"] !== "string" || !toolkit) return { none: "not-on-bus" };
+  const where = whereFrom(answer["where"]);
   return {
     text: answer["text"],
     toolkit,
@@ -298,6 +335,7 @@ function selectionFrom(answer: Record<string, unknown>): SelectionRead {
     start: typeof answer["start"] === "number" ? answer["start"] : 0,
     end: typeof answer["end"] === "number" ? answer["end"] : 0,
     cut: answer["cut"] === true,
+    ...(where === null ? {} : { where }),
   };
 }
 
@@ -729,6 +767,35 @@ export class Hands {
       throw error;
     }
     return selectionFrom(answer);
+  }
+
+  /**
+   * A selection's range read again by the `where` of its read, whatever has the focus now: the
+   * digest of what it reads and its box (null when that cannot be told), never its text. Like
+   * `readSelection` it takes no hold on the switch and only reads.
+   */
+  async selectionExtents(target: {
+    pid: number;
+    spans: readonly SelectionSpan[];
+  }): Promise<SelectionExtents> {
+    if (this.options.adapter) {
+      const tree = this.options.adapter.accessibilityTree;
+      return tree.selectionExtents ? tree.selectionExtents(target) : { none: "not-on-bus" };
+    }
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.ask("selection_extents", { pid: target.pid, spans: target.spans });
+    } catch (error) {
+      // As in readSelection: the native helper does not know the op.
+      if (this.activeBackend === "native" && error instanceof HandsRefusal) {
+        return { none: "not-on-bus" };
+      }
+      throw error;
+    }
+    if (answer["none"] === "not-on-bus") return { none: "not-on-bus" };
+    const { digest, box } = answer;
+    if (typeof digest !== "string" || digest === "") return { none: "gone" };
+    return { digest, box: boxFrom(box) };
   }
 
   /** Moves the pointer to a spot given as fractions of the whole desktop, and clicks if asked. */

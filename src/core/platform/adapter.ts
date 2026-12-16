@@ -57,8 +57,40 @@ export type SelectionRead =
        * selected character, exclusive. For a selection across objects, in its last object. */
       end: number;
       cut: boolean;
+      /** Where it is, so it can be found again; absent when it was cut or that cannot be told. */
+      where?: SelectionWhere;
     }
   | { none: "no-selection" | "not-on-bus" | "no-focus" | "too-big" };
+
+/** A box in pixels, in the window's own coordinates (its client area's, on Wayland). */
+export interface SelectionBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** One object's part of a selection: its index path from its program, and the offsets read. */
+export interface SelectionSpan {
+  path: number[];
+  start: number;
+  end: number;
+}
+
+/**
+ * Where a selection is, read from the same objects, moment and offsets as its text (R77). The
+ * digest says whether the range still reads the same; it is never the text. `box` is null when
+ * the program's box for it could not be read or is not to be trusted.
+ */
+export interface SelectionWhere {
+  spans: SelectionSpan[];
+  digest: string;
+  box: SelectionBox | null;
+}
+
+/** The same range read again: its digest and box now, or why it could not be read. */
+export type SelectionExtents =
+  { digest: string; box: SelectionBox | null } | { none: "gone" | "not-on-bus" };
 
 /**
  * Strict cross-platform boundary isolating OS-specific plumbing (KWin/AT-SPI/PipeWire on
@@ -90,6 +122,11 @@ export interface PlatformAdapter {
     ): Promise<{ field: string; now: string }>;
     /** What is selected in the program in front, read over the accessibility bus. Linux only. */
     readSelection?(): Promise<SelectionRead>;
+    /** Reads a selection's range again by its `where`, whatever has the focus; only reads. */
+    selectionExtents?(target: {
+      pid: number;
+      spans: readonly SelectionSpan[];
+    }): Promise<SelectionExtents>;
   };
   readonly inputInjector: {
     pointer(
