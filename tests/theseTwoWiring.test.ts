@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, ConfigStore } from "../src/core/config";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy";
 import type { AnchorDeps } from "../src/core/theseTwo/anchor";
 import {
   CAPTURE_HOLDER,
@@ -1107,6 +1108,61 @@ describe("a place he excluded is never read for a mark (M3)", () => {
     await r.wiring.capture({ label: "B" });
     expect(lines).toEqual([]);
     expect(r.wiring.store.get("B")?.anchor ?? null).toBeNull();
+  });
+});
+
+describe("an exclusion he adds while a mark is shown (M4)", () => {
+  function realPolicy(): ExclusionPolicy {
+    const home = tempDir();
+    return new ExclusionPolicy({ home, workspace: home });
+  }
+
+  it("the policy tells its listeners when a rule is added or removed, and only then", () => {
+    const policy = realPolicy();
+    const heard: string[] = [];
+    const stop = policy.onChange(() => heard.push("changed"));
+    policy.onChange(() => {
+      throw new Error("a listener's own fault");
+    });
+    const rule = policy.addRule({ apps: ["org.kde.konsole"] });
+    expect(heard).toEqual(["changed"]);
+    expect(() => policy.addRule({})).toThrow();
+    expect(policy.removeRule("no-such-rule")).toBe(false);
+    expect(heard).toEqual(["changed"]);
+    expect(policy.removeRule(rule.id)).toBe(true);
+    expect(heard).toEqual(["changed", "changed"]);
+    stop();
+    policy.addRule({ apps: ["firefox"] });
+    expect(heard).toEqual(["changed", "changed"]);
+  });
+
+  it("hides the shown mark at once, with no text, and shows it again when the rule goes", async () => {
+    const policy = realPolicy();
+    const r = wiringRig({ exclusionPolicy: () => policy });
+    r.selection.next = selectedText("CanaryKonsoleLine");
+    await r.wiring.capture();
+    expect(r.views().at(-1)?.marks[0]).toMatchObject({ label: "A", hidden: false });
+    const sent = r.views().length;
+    const rule = policy.addRule({ apps: ["org.kde.konsole"] });
+    expect(r.views().length).toBe(sent + 1);
+    expect(r.views().at(-1)?.marks[0]).toMatchObject({ label: "A", hidden: true });
+    expect(JSON.stringify(r.views().at(-1))).not.toContain("CanaryKonsoleLine");
+    // A rule that hides nothing more sends nothing.
+    policy.addRule({ apps: ["firefox"] });
+    expect(r.views().length).toBe(sent + 1);
+    policy.removeRule(rule.id);
+    expect(r.views().at(-1)?.marks[0]).toMatchObject({ label: "A", hidden: false });
+  });
+
+  it("after her stop, a rule change sends nothing", async () => {
+    const policy = realPolicy();
+    const r = wiringRig({ exclusionPolicy: () => policy });
+    r.selection.next = selectedText("CanaryKonsoleLine");
+    await r.wiring.capture();
+    r.wiring.stop();
+    const sent = r.events.length;
+    policy.addRule({ apps: ["org.kde.konsole"] });
+    expect(r.events.length).toBe(sent);
   });
 });
 

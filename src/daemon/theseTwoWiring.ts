@@ -99,7 +99,8 @@ export interface TheseTwoWiringDeps {
   adapter(): Pick<PlatformAdapter, "platform" | "windowManager" | "accessibilityTree"> | null;
   accessibilitySwitch(): Pick<AccessibilitySwitch, "hold"> | null;
   ideBridge(): IdeBridgeView | null;
-  exclusionPolicy(): Pick<ExclusionPolicy, "isExcluded"> | null;
+  exclusionPolicy():
+    (Pick<ExclusionPolicy, "isExcluded"> & Partial<Pick<ExclusionPolicy, "onChange">>) | null;
   /** Build watch's approved roots. */
   approvedRoots(): readonly string[];
   // Seams for tests; the daemon leaves them out.
@@ -201,6 +202,11 @@ export class TheseTwoWiring {
   private keepWanted = false;
   private keepTurn = 0;
   private keepRelease: (() => void) | null = null;
+  /** The policy whose rule changes re-send the view (M4), and the call that stops listening. */
+  private watched: { policy: object | null; stop: (() => void) | null } = {
+    policy: null,
+    stop: null,
+  };
 
   constructor(deps: TheseTwoWiringDeps) {
     this.deps = deps;
@@ -361,6 +367,8 @@ export class TheseTwoWiring {
     this.clipboard.clear();
     this.store.forget("both", "quit");
     this.store.dispose();
+    this.watched.stop?.();
+    this.watched = { policy: null, stop: null };
     this.syncKeepSwitch();
   }
 
@@ -403,10 +411,25 @@ export class TheseTwoWiring {
   }
 
   private publish(view: MarksView): void {
+    this.watchExclusions();
     const key = JSON.stringify(view);
     if (view.notice === null && key === this.lastSent) return;
     this.lastSent = key;
     this.deps.emit({ type: "marks", view });
+  }
+
+  /**
+   * Listens to the policy in force, from the first view sent: a rule he adds while a mark is shown
+   * hides it at once (G40 e, again before display), not at the next change. The policy can be
+   * replaced, so it is looked up each time; after her stop nothing listens until a view is sent.
+   */
+  private watchExclusions(): void {
+    if (this.stopped) return;
+    const policy = this.deps.exclusionPolicy();
+    if (policy === this.watched.policy) return;
+    this.watched.stop?.();
+    const stop = policy?.onChange?.(() => this.publish(this.list())) ?? null;
+    this.watched = { policy, stop };
   }
 
   /**

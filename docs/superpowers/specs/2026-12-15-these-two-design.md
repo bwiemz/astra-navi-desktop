@@ -398,7 +398,8 @@ Neutral  B's lines were committed 16:10, after A was logged at 16:04; git can't 
 - Everything on it works with the 3D stage off (avatar hidden, no WebGL, reduced motion); a page test runs it with
   no stage at all.
 - A stale mark shows its two buttons; a mark whose window is now excluded shows "A is hidden: that window is
-  excluded now" and no text (G40 e at display).
+  excluded now" and no text (G40 e at display). The panel changes as soon as he adds the rule, not at the next
+  change to the marks (M4).
 - Labels and evidence are announced through the card's live region, so a screen reader hears what she says.
 
 ### 9. Requirements from G40, each with its test

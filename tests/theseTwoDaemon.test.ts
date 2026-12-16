@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExclusionPolicy } from "../src/core/exclusionPolicy";
 import { LOCKED_SAID, type CaptureDeps } from "../src/core/theseTwo/capture";
 import type { Mark } from "../src/core/theseTwo/types";
 import { AstraDaemon } from "../src/daemon/runtime";
@@ -119,6 +120,27 @@ describe("these two in the daemon", () => {
       expect(wiring.store.all()).toEqual([]);
       const marks = events.flatMap((e) => (e.type === "marks" ? [e.view] : []));
       expect(marks.at(-1)).toEqual({ marks: [], evidence: [], notice: null, awaitingCopy: false });
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an exclusion added to her own policy hides a shown mark at once (M4)",
+    async () => {
+      const { daemon, wiring, events } = await started();
+      const { memoryStore } = daemon as unknown as {
+        memoryStore: { getExclusionPolicy(): ExclusionPolicy };
+      };
+      const policy = memoryStore.getExclusionPolicy();
+      wiring.store.put(markOf("A", "CanaryExcludedLater"), {
+        origin: { app: "org.kde.konsole", title: "t" },
+      });
+      await wiring.reanchor("A", false); // sends the panel with it
+      const views = (): MarksView[] => events.flatMap((e) => (e.type === "marks" ? [e.view] : []));
+      expect(views().at(-1)?.marks[0]).toMatchObject({ label: "A", hidden: false });
+      policy.addRule({ apps: ["org.kde.konsole"] });
+      expect(views().at(-1)?.marks[0]).toMatchObject({ label: "A", hidden: true });
+      expect(JSON.stringify(views().at(-1))).not.toContain("CanaryExcludedLater");
     },
     testLimit(30_000),
   );
