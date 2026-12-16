@@ -332,11 +332,14 @@ describe("PracticeRuns", () => {
     const r = await makeRig();
     r.folder.gone = true;
     await r.runs.start(r.lesson.id);
+    expect(r.runs.active()).not.toHaveProperty("askedAt");
     await r.runs.command("done");
     expect(r.last().practice?.say).toBe(
       "I couldn't look in Exports (it isn't there any more). Did it work?",
     );
     expect(r.runs.active()?.asking).toBe("did-it-work");
+    // When it asked, so his voice can tell an answer from later words (ANSWER_WINDOW_MS).
+    expect(r.runs.active()?.askedAt).toBe(r.clock.t);
     expect(r.attempts()).toHaveLength(0);
     expect(await r.runs.command("yes")).toBe(true);
     expect(r.last().practice?.say).toBe("Okay.");

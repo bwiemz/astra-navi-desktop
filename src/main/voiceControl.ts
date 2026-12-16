@@ -55,7 +55,7 @@ import {
 import type { MissionInboxActResult } from "../shared/missionInbox.ts";
 import { modelsDir, resolveBundledRoot, voiceEnvPython, workspaceDir } from "../core/paths.ts";
 import { TOOLS, toolVerdict } from "../core/permissions.ts";
-import type { PracticeAction, PracticeRuns } from "../core/practiceRun.ts";
+import { ANSWER_WINDOW_MS, type PracticeAction, type PracticeRuns } from "../core/practiceRun.ts";
 import { GIB, type ResourceGovernor } from "../core/resourceGovernor.ts";
 import { withoutSecrets } from "../core/secrets.ts";
 import { classifyError, isOfflineRefusal, type ErrorClass } from "../core/selfRepair/signature.ts";
@@ -812,6 +812,9 @@ const PRACTICE_WORDS: ReadonlyMap<string, PracticeWord> = new Map<string, Practi
   ["it didn't work", "no"],
 ]);
 
+/** The longest pick her daemon takes (`lessons.command`): longer words are no part's name. */
+const PRACTICE_PICK_MAX = 200;
+
 /**
  * The practice word his whole utterance is, or null: "next week" and "done with that email" are
  * none. Case, outer spaces, curly apostrophes and closing punctuation do not count. Only the
@@ -853,8 +856,13 @@ export function practiceLineSpeaker(
 interface RunningPractice {
   /** The question on its card. */
   asking: "which-part" | "did-it-work" | null;
-  /** Sends it a command, without waiting for it. */
-  command(action: PracticeAction, pick?: string): void;
+  /** While "Did it work?" is asked, when it was (epoch ms); null when not asked or not known. */
+  askedAt: number | null;
+  /**
+   * Sends it a command, and resolves whether his words were taken: embedded at once, without
+   * waiting for the command; attached once her daemon answers whether it acted.
+   */
+  command(action: PracticeAction, pick?: string): Promise<boolean>;
   /** Ends it as stopped, or closes its question unanswered, without waiting for it. */
   end(): void;
 }
@@ -1571,6 +1579,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     (typeof deps.guidedCoach === "function" ? deps.guidedCoach() : deps.guidedCoach) ?? undefined;
   /** Attached: the practice her daemon's last coach payload showed, or null (`notePracticePayload`). */
   let attachedPractice: CoachPractice | null = null;
+  /**
+   * Attached: when a payload first showed "Did it work?" with this line, by this clock. The
+   * question's window runs from then; the same question sent again keeps it.
+   */
+  let attachedAsk: { key: string; at: number } | null = null;
   const resolveFastVoiceTimers = (): FastVoiceTimerManager | null =>
     (typeof deps.fastVoiceTimers === "function"
       ? deps.fastVoiceTimers()
@@ -2199,18 +2212,49 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       if (!active) return null;
       return {
         asking: active.asking,
-        command: (action, pick) => fireAndForget(() => runs.command(action, pick)),
+        askedAt: active.askedAt ?? null,
+        command: (action, pick) => {
+          fireAndForget(() => runs.command(action, pick));
+          return Promise.resolve(true);
+        },
         end: () => fireAndForget(() => runs.endAsStopped()),
       };
     }
     const shown = isAttached ? attachedPractice : null;
     const remote = deps.commandAttachedPractice;
     if (!shown || !remote) return null;
+    // A card showing its end line, with no question on it, is over, as embedded, where `active()`
+    // is null then.
+    if (shown.asking === undefined && typeof shown.say === "string" && shown.say.length > 0) {
+      return null;
+    }
     return {
       asking: shown.asking ?? null,
-      command: (action, pick) => fireAndForget(() => remote(action, pick)),
+      askedAt: shown.asking === "did-it-work" ? (attachedAsk?.at ?? null) : null,
+      command: async (action, pick) => {
+        try {
+          if (await remote(action, pick)) return true;
+        } catch (error) {
+          warnPractice(error);
+        }
+        // Her daemon did not act (it runs no such practice now, or did not answer): what the card
+        // showed is stale, so it is forgotten, and his words go on as if no practice ran.
+        if (attachedPractice === shown) attachedPractice = null;
+        return false;
+      },
       end: () => fireAndForget(() => remote("stop")),
     };
+  }
+
+  /** Attached: notes the practice in her daemon's latest coach payload (see `VoiceController`). */
+  function notePracticePayload(practice: CoachPractice | null): void {
+    attachedPractice = practice;
+    if (practice?.asking !== "did-it-work") {
+      attachedAsk = null;
+      return;
+    }
+    const key = JSON.stringify([practice.lessonId, practice.say ?? ""]);
+    if (attachedAsk?.key !== key) attachedAsk = { key, at: nowMs() };
   }
 
   /**
@@ -2281,12 +2325,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   /**
    * Whether a practice he runs (phase 9 E1) takes his words here, before the brain. It takes a
-   * practice word; while "Which part?" is asked, his whole words as his pick; while "Did it work?"
-   * is asked, his yes or no. Any other words while "Did it work?" is asked close it unanswered
-   * (stored as none) and go on. Words a safety gate acts on (a stop, cancel, quiet, takeover,
-   * hands-off, her name, a fast command or a follow-up to one) are never taken; the caller never
-   * asks about words over a read-out, which may be hers. In preview nothing is sent. It never
-   * throws: whatever fails here, his words still reach every gate after it.
+   * practice word, under "Which part?" too; while "Which part?" is asked, any other words as his
+   * pick; while "Did it work?" is asked, his yes or no within the answer window. Any other words
+   * while "Did it work?" is asked close it unanswered (stored as none) and go on. Words a safety
+   * gate acts on (a stop, cancel, quiet, takeover, hands-off, a fast command or a follow-up to
+   * one) are never taken; her name before his words is read past. The caller never asks about
+   * words over a read-out, which may be hers. In preview nothing is sent. Attached, words her
+   * daemon did not act on go on as well. It never throws: whatever fails here, his words still
+   * reach every gate after it.
    */
   async function practiceTakes(
     said: string,
@@ -2301,36 +2347,41 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       const wakeNames = [character.displayName, ...voice.otherNames].filter(
         (name) => name.trim().length > 0,
       );
+      // "Astra, yes" means the same with her name required or not; her name alone is no words.
+      const heard = afterWakeName(said, voice.otherNames, character.displayName) ?? said;
+      if (heard.trim().length === 0) return false;
       const safety =
         fastAsHeard ||
-        afterWakeName(said, voice.otherNames, character.displayName) !== null ||
-        classifyControlCommand(said, { wakeNames }) !== null;
-      const word = safety ? null : parsePracticeWord(said);
+        classifyControlCommand(said, { wakeNames }) !== null ||
+        (heard !== said &&
+          (parseFastVoiceCommand(heard) !== null ||
+            followUpAsHeard(heard) ||
+            classifyControlCommand(heard, { wakeNames }) !== null));
+      const word = safety ? null : parsePracticeWord(heard);
+      const send = async (action: PracticeAction, pick?: string): Promise<boolean> =>
+        isDryRun || (await practice.command(action, pick));
       if (practice.asking === "did-it-work") {
-        if (word === "yes" || word === "no") {
-          if (!isDryRun) practice.command(word);
-          return true;
-        }
-        // Only his next words answer it: any others close it unanswered, then go on as they would.
+        // Only his next words answer it, and only within the window, as the run counts it: a
+        // yes said later is unrelated words.
+        const inTime = practice.askedAt !== null && nowMs() - practice.askedAt <= ANSWER_WINDOW_MS;
+        if ((word === "yes" || word === "no") && inTime) return await send(word);
+        // Any other words close it unanswered, then go on as they would.
         if (!isDryRun) practice.end();
         return false;
       }
       if (safety) return false;
-      if (practice.asking === "which-part") {
-        // Words another gate answers without the brain ("stop coaching", "read me the exact
-        // command") go on to it; any other words are his pick: a number, or a step's title words.
-        const otherGate =
-          word === null &&
-          (readBackAsk(said) !== null ||
-            isSpeechPhrase(said, herFullName(character)) ||
-            (await dispatchVoiceCommand(said, {}, { dryRun: true })).matched);
-        if (otherGate) return false;
-        if (!isDryRun) practice.command("pick", said);
-        return true;
-      }
-      if (word === null || word === "yes" || word === "no") return false;
-      if (!isDryRun) practice.command(word);
-      return true;
+      if (word !== null && word !== "yes" && word !== "no") return await send(word);
+      if (practice.asking !== "which-part") return false;
+      // Any other words are his pick (a number, or a step's title words), unless another gate
+      // answers them without the brain ("stop coaching", "read me the exact command"), or they
+      // are longer than any part's name.
+      if (heard.length > PRACTICE_PICK_MAX) return false;
+      const otherGate =
+        readBackAsk(heard) !== null ||
+        isSpeechPhrase(heard, herFullName(character)) ||
+        (await dispatchVoiceCommand(heard, {}, { dryRun: true })).matched;
+      if (otherGate) return false;
+      return await send("pick", heard);
     } catch (error) {
       warnPractice(error);
       return false;
@@ -4337,9 +4388,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     expressiveTtsStatus,
     stopSpeaking,
     sayPracticeLine,
-    notePracticePayload: (practice) => {
-      attachedPractice = practice;
-    },
+    notePracticePayload,
     controlSeparation: () => resolveControlSeparation(),
     lastControlReceipt: () => lastControlReceiptState,
     sendVoice,

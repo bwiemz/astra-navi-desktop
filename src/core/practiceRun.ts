@@ -17,8 +17,11 @@ import type { LessonsStore } from "./lessons.ts";
  * worked" only after a check that passed. The attempt is written once, at its end.
  */
 
-/** How long his yes or no counts after "Did it work?", by the injected clock. */
-const ANSWER_WINDOW_MS = 60_000;
+/**
+ * How long his yes or no counts after "Did it work?", by the injected clock: an answer more than
+ * this after the question is not one. His voice reads it too, so both sides use one value.
+ */
+export const ANSWER_WINDOW_MS = 60_000;
 
 export const PRACTICE_LINES = {
   /** The card text by help level. */
@@ -161,11 +164,23 @@ export class PracticeRuns {
     return this.work;
   }
 
-  active(): { lessonId: string; name: string; asking: "which-part" | "did-it-work" | null } | null {
+  /** The open run, the question on its card, and, while "Did it work?" is asked, when it was. */
+  active(): {
+    lessonId: string;
+    name: string;
+    asking: "which-part" | "did-it-work" | null;
+    askedAt?: number;
+  } | null {
     const run = this.run;
     if (!run || run.phase === "over") return null;
     const asking = run.phase === "asking" ? "did-it-work" : run.picking ? "which-part" : null;
-    return { lessonId: run.lesson.id, name: run.lesson.name, asking };
+    const askedAt = asking === "did-it-work" ? run.held?.askedAt : undefined;
+    return {
+      lessonId: run.lesson.id,
+      name: run.lesson.name,
+      asking,
+      ...(askedAt === undefined ? {} : { askedAt }),
+    };
   }
 
   async start(

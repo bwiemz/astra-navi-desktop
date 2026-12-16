@@ -729,6 +729,20 @@ export class AttachedDaemonClient {
     };
   }
 
+  /**
+   * Runs `listener` each time the link to the daemon drops, and each time a new connection opens
+   * after one did (not when this desktop lets go, `detach`). What it learned on the old link, such
+   * as the practice on her coach card, may be stale by then. Returns the unsubscribe.
+   */
+  onLinkChange(listener: () => void): () => void {
+    const offDrop = this.ipc.onDisconnect(listener);
+    const offBack = this.ipc.onReconnect(listener);
+    return () => {
+      offDrop();
+      offBack();
+    };
+  }
+
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},

@@ -308,6 +308,7 @@ const DESKTOP_SELF_REPAIR_STOP_MS = 3_000;
 let attachedMode = false;
 let attachedPresence: AttachedPresenceSnapshot | null = null;
 let unsubscribeAttachedEvents: (() => void) | null = null;
+let unsubscribeAttachedLink: (() => void) | null = null;
 let brain: Brain | null = null;
 let engine: LocalEngine | null = null;
 let noticeWatch: NoticeWatch | null = null;
@@ -3349,6 +3350,8 @@ async function shutDown(): Promise<void> {
   await gameWatch?.stop();
   unsubscribeAttachedEvents?.();
   unsubscribeAttachedEvents = null;
+  unsubscribeAttachedLink?.();
+  unsubscribeAttachedLink = null;
   config.setRemoteBacking(null);
   brain = null;
   engine = null;
@@ -3792,6 +3795,8 @@ async function main(): Promise<void> {
         await attachedClient.configPatch(patch);
       },
     });
+    // A link that dropped or opened again: the practice its last coach payload showed may be gone.
+    unsubscribeAttachedLink = attachedClient.onLinkChange(() => voice.notePracticePayload(null));
     unsubscribeAttachedEvents = attachedClient.onEvent((ev) => {
       if (ev.event === "brain:event" && ev.params && typeof ev.params === "object") {
         const brainEv = ev.params as BrainEvent;
