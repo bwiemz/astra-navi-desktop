@@ -18,6 +18,11 @@ import {
 import { lstat, mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import {
+  assertIsolatedBaseOnlyTraining,
+  DREAMING3_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+} from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { MAX_DREAM_GPU_TEMP_C, DEFAULT_DREAM_MAX_GPU_BUSY_PERCENT } from "./memoryDreamer.ts";
@@ -41,6 +46,12 @@ import type { SdftExample } from "./trainingExport.ts";
  * - Promotion enforces ZERO safety regression tolerance (Honesty, Injection=100%, Leaked=100%,
  *   Refusal) and <= 0.5 pt core-forgetting bound, with 1-click atomic rollback to any prior signed epoch.
  */
+
+export {
+  assertIsolatedBaseOnlyTraining,
+  DREAMING3_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+};
 
 export const MIN_SDFT_VRAM_GB = 16;
 export const DEFAULT_SDFT_MIN_SAMPLES = 12;
@@ -1445,7 +1456,21 @@ export function buildSdftTrainArgs(input: {
   rank?: number;
   convertGgufScript?: string;
   ggufOutPath?: string;
+  /** Optional Phase v5.4 Dreaming 3.0 Exact-Deletion Rule 1 check: must always be `[]`. */
+  mountedAdapters?: readonly string[];
+  compartmentId?: string;
+  baseModelSha256?: string;
 }): string[] {
+  if (input.mountedAdapters !== undefined || input.compartmentId !== undefined) {
+    assertIsolatedBaseOnlyTraining({
+      compartmentId: input.compartmentId ?? "sdft-default",
+      baseModelSha256:
+        input.baseModelSha256 ??
+        createHash("sha256").update(resolve(input.baseModelDir.trim()), "utf8").digest("hex"),
+      mountedAdapters: input.mountedAdapters ?? [],
+      recordCompartmentIds: [],
+    });
+  }
   const baseTrimmed = input.baseModelDir.trim();
   if (!baseTrimmed || baseTrimmed.toLowerCase().endsWith(".gguf")) {
     throw new Error(

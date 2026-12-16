@@ -20,6 +20,13 @@ import {
   inspectWasmBinary,
   MAX_WASM_PLUGIN_BYTES,
 } from "./pluginWasmMeta.ts";
+import {
+  PROOF_CARRYING_WASI_TRUST_TIER,
+  ProofCarryingWasiBundleSchema,
+  verifyProofCarryingWasiBundle,
+  type ProofCarryingWasiBundle,
+  type ProofCarryingWasiFailureCode,
+} from "./proofCarryingWasi.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -197,6 +204,10 @@ export const WasmRegistryEntryUnsignedSchema = z
       .default([]),
     tools: z.array(z.string().regex(SAFE_TOOL_NAME_RE, "Invalid tool name")).max(32).default([]),
     wasmMaxMemoryMb: z.number().int().min(4).max(512).optional(),
+    /** Optional Phase v5.4 additive trust tier ("verified-proof-carrying" requires WASI 0.3 + Verus/Dafny + Quint proof bundle). */
+    trustTier: z.enum(["community-publisher", PROOF_CARRYING_WASI_TRUST_TIER]).optional(),
+    /** Optional signed Verus/Dafny + Quint proof-carrying WASI 0.3 bundle. */
+    proofCarryingBundle: ProofCarryingWasiBundleSchema.optional(),
   })
   .strict();
 
@@ -270,7 +281,8 @@ export type WasmRegistryFailureCode =
   | "PUBLISHER_REVOKED"
   | "PLUGIN_NOT_FOUND"
   | "ARTIFACT_HASH_MISMATCH"
-  | "INVALID_WASM_BINARY";
+  | "INVALID_WASM_BINARY"
+  | ProofCarryingWasiFailureCode;
 
 // ---------- Signing Helpers ----------
 
@@ -475,6 +487,22 @@ export function verifyWasmRegistryEntrySignature(
       code: "PUBLISHER_SIGNATURE_FAILED",
       reason: `Plugin "${entry.pluginId}" failed Ed25519 publisher signature verification.`,
     };
+  }
+  if (entry.trustTier === PROOF_CARRYING_WASI_TRUST_TIER) {
+    if (entry.wasiTarget !== "wasm32-wasip3") {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_REQUIRES_WASI03",
+        reason: `Registry plugin "${entry.pluginId}" requests verified-proof-carrying tier without wasm32-wasip3 target.`,
+      };
+    }
+    if (!entry.proofCarryingBundle) {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_MISSING_BUNDLE",
+        reason: `Registry plugin "${entry.pluginId}" requests verified-proof-carrying tier without a ProofCarryingWasiBundle.`,
+      };
+    }
   }
   return { ok: true, publisherFingerprintSha256: validatedPub.fingerprintSha256 };
 }
@@ -861,11 +889,31 @@ export function resolveRegistryPlugin(
   return { ok: true, entry };
 }
 
-/** Verifies downloaded/loaded `.wasm` bytes against a registry entry's SHA-256 and WASM Component header. */
+export interface VerifyWasmComponentProofOptions {
+  readonly requireProofCarrying?: boolean;
+  readonly trustedProofAuthorityPublicKeysPem?: readonly string[];
+  readonly revokedProofCertIds?: readonly string[];
+  readonly revokedProofAuthorityFingerprints?: readonly string[];
+  readonly proofArtifactBytes?: Uint8Array;
+  readonly quintSpecBytes?: Uint8Array;
+  readonly quintTraceBytes?: Uint8Array;
+  readonly nowMs?: () => number;
+}
+
+/** Verifies downloaded/loaded `.wasm` bytes against a registry entry's SHA-256, WASM Component header, and optional `"verified-proof-carrying"` WASI 0.3 proof bundle. */
 export function verifyWasmComponentBytes(
   entry: WasmRegistryEntry,
   bytes: Uint8Array,
-): { ok: true; actualSha256: string; byteLength: number } | { ok: false; code: WasmRegistryFailureCode; reason: string } {
+  options: VerifyWasmComponentProofOptions = {},
+):
+  | {
+      ok: true;
+      actualSha256: string;
+      byteLength: number;
+      trustTier: "community-publisher" | typeof PROOF_CARRYING_WASI_TRUST_TIER;
+      proofCommitmentSha256?: string;
+    }
+  | { ok: false; code: WasmRegistryFailureCode; reason: string } {
   const inspected = inspectWasmBinary(bytes);
   if (!inspected.ok) {
     return { ok: false, code: "INVALID_WASM_BINARY", reason: inspected.reason };
@@ -885,7 +933,71 @@ export function verifyWasmComponentBytes(
       reason: `SHA-256 mismatch for plugin "${entry.pluginId}" (expected ${entry.sha256}, got ${actualSha256}).`,
     };
   }
-  return { ok: true, actualSha256, byteLength: bytes.byteLength };
+
+  const requiresPcc =
+    options.requireProofCarrying === true || entry.trustTier === PROOF_CARRYING_WASI_TRUST_TIER;
+  if (requiresPcc) {
+    // Gate 1: Ed25519 publisher signature remains strictly mandatory.
+    const sigCheck = verifyWasmRegistryEntrySignature(entry);
+    if (!sigCheck.ok) {
+      return sigCheck;
+    }
+    if (entry.wasiTarget !== "wasm32-wasip3") {
+      return {
+        ok: false,
+        code: "PROOF_CARRYING_REQUIRES_WASI03",
+        reason: `Registry plugin "${entry.pluginId}" requested verified-proof-carrying tier without wasm32-wasip3 target.`,
+      };
+    }
+    const { publisherSignature: _sig, proofCarryingBundle: _bundle, ...entryCore } = entry;
+    void _sig;
+    void _bundle;
+    const entryManifestSha = computeSha256Hex(canonicalizeJsonUtf8(entryCore));
+    const pccRes = verifyProofCarryingWasiBundle({
+      bundle: entry.proofCarryingBundle,
+      wasmBytes: bytes,
+      manifestSha256: entryManifestSha,
+      expectedPluginId: entry.pluginId,
+      expectedVersion: entry.version,
+      trustedAuthorityPublicKeysPem: options.trustedProofAuthorityPublicKeysPem ?? [],
+      ...(options.revokedProofCertIds ? { revokedCertIds: options.revokedProofCertIds } : {}),
+      ...(options.revokedProofAuthorityFingerprints
+        ? { revokedAuthorityFingerprints: options.revokedProofAuthorityFingerprints }
+        : {}),
+      ...(options.proofArtifactBytes ? { proofArtifactBytes: options.proofArtifactBytes } : {}),
+      ...(options.quintSpecBytes ? { quintSpecBytes: options.quintSpecBytes } : {}),
+      ...(options.quintTraceBytes ? { quintTraceBytes: options.quintTraceBytes } : {}),
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    });
+    if (!pccRes.ok) {
+      return { ok: false, code: pccRes.code, reason: pccRes.reason };
+    }
+    return {
+      ok: true,
+      actualSha256,
+      byteLength: bytes.byteLength,
+      trustTier: PROOF_CARRYING_WASI_TRUST_TIER,
+      proofCommitmentSha256: pccRes.proofCommitmentSha256,
+    };
+  }
+
+  return {
+    ok: true,
+    actualSha256,
+    byteLength: bytes.byteLength,
+    trustTier: "community-publisher",
+  };
+}
+
+/** Convenience helper computing the canonical manifest SHA-256 of a `WasmRegistryEntry` excluding `publisherSignature` and `proofCarryingBundle`. */
+export function computeWasmRegistryEntryProofManifestSha256(
+  entry: Omit<WasmRegistryEntryUnsigned, "proofCarryingBundle"> & {
+    proofCarryingBundle?: ProofCarryingWasiBundle;
+  },
+): string {
+  const { proofCarryingBundle: _bundle, ...core } = entry;
+  void _bundle;
+  return computeSha256Hex(canonicalizeJsonUtf8(core));
 }
 
 // ---------- Sealed TUF Anti-Rollback Floor (`wasm-registry-floor.enc`) ----------

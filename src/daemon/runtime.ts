@@ -288,6 +288,10 @@ import {
   type RoomProtocolsController,
 } from "./handlers/roomProtocolsHandlers.ts";
 import {
+  createDreaming3PccHandlers,
+  type Dreaming3PccController,
+} from "./handlers/dreaming3PccHandlers.ts";
+import {
   createWorldProactivityHandlers,
   type WorldProactivityController,
 } from "./handlers/worldProactivityHandlers.ts";
@@ -525,6 +529,7 @@ export class AstraDaemon {
   private readonly voiceAudio: VoiceAudioController;
   private readonly roomProtocols: RoomProtocolsController;
   private readonly worldProactivity: WorldProactivityController;
+  private readonly dreaming3Pcc: Dreaming3PccController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
@@ -664,6 +669,7 @@ export class AstraDaemon {
       getMemoryDreamer: () => this.memoryDreamer,
       getOpenLoops: () => this.openLoops,
       getInterruptionTelemetry: () => this.interruptionTelemetry,
+      getDreaming3Compartments: () => this.dreaming3Pcc.getDreaming3Manager(),
       getSkillLoader: () => this.skillLoader,
       getImportedSkillRecord: () => this.importedSkillRecord,
       getListenersStatus: () => this.getListenersStatus(),
@@ -742,6 +748,11 @@ export class AstraDaemon {
       getAttentionArbiter: () => this.attentionArbiter,
       getInterruptionTelemetry: () => this.interruptionTelemetry,
       getWorkspaceDir: () => this.getWorkspaceDir(),
+      isLocked: () => this.isLocked() || this.screenLocked,
+    });
+    this.dreaming3Pcc = createDreaming3PccHandlers({
+      dataPath: this.dataPath,
+      getEncryptedStore: () => this.encryptedStore,
       isLocked: () => this.isLocked() || this.screenLocked,
     });
     this.configRecovery = createConfigRecoveryHandlers({
@@ -5116,6 +5127,7 @@ export class AstraDaemon {
       ...this.voiceAudio.buildRpcHandlers(),
       ...this.roomProtocols.buildRpcHandlers(),
       ...this.worldProactivity.buildRpcHandlers(),
+      ...this.dreaming3Pcc.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),

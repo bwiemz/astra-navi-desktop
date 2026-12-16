@@ -20,7 +20,15 @@ export const WASM_PLUGIN_TRUST_TIERS = [
   "dev-unsigned",
 ] as const;
 
-export type WasmPluginTrustTier = (typeof WASM_PLUGIN_TRUST_TIERS)[number];
+/** Strictly additive Phase v5.4 trust tier layered on top of Ed25519 + Verus/Dafny + Quint proofs. */
+export const VERIFIED_PROOF_CARRYING_TRUST_TIER = "verified-proof-carrying" as const;
+
+export const EXTENDED_WASM_PLUGIN_TRUST_TIERS = [
+  ...WASM_PLUGIN_TRUST_TIERS,
+  VERIFIED_PROOF_CARRYING_TRUST_TIER,
+] as const;
+
+export type WasmPluginTrustTier = (typeof EXTENDED_WASM_PLUGIN_TRUST_TIERS)[number];
 
 export const PC_LOCAL_CALLER_ORIGIN = "pc-local" as const;
 

@@ -804,6 +804,10 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["workflows-signing-key", "the key exported workflows are signed with"],
   ["sdft-epochs", "her local-only signed overnight SDFT QLoRA epoch registry"],
   ["sdft-signing-key", "her local-only Ed25519 key for signing overnight SDFT QLoRA epochs"],
+  [
+    "dreaming3-compartments",
+    "her opt-in Dreaming 3.0 compartmentalized skills/style source records and SMF/LoRA epoch metadata",
+  ],
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
@@ -935,6 +939,19 @@ export const DATA_DIR_LAYOUT: readonly Expected[] = [
     viaTemp: true,
     reason:
       "Promoted local-only SDFT LoRA binary GGUF adapter weights (0600, SHA-256 and Ed25519 manifest bound in sdft-epochs.enc).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}dreaming3-adapters$`),
+    kind: "folder",
+    reason:
+      "Disposable local-only binary SMF/LoRA compartment adapter cache for opt-in Dreaming 3.0 (zero plaintext JSON or keys).",
+  },
+  {
+    match: new RegExp(String.raw`^${ASIDE}dreaming3-adapters\/d3-[0-9a-f]{16}-e\d+\.(?:smf|gguf)$`),
+    kind: "binary-adapter",
+    viaTemp: true,
+    reason:
+      "Disposable opt-in Dreaming 3.0 binary SMF/LoRA compartment weights (0600, SHA-256 bound in dreaming3-compartments.enc, zero-overwritten on erasure).",
   },
   // her.db.
   {
