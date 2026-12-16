@@ -12,8 +12,9 @@
 # are made over AT-SPI and windows raised by the nested KWin. No model is loaded.
 #
 # Refuses to start while another test desktop runs (only one can), or when the disk's btrfs
-# metadata is above 14.5 GiB. The outcomes (outcomes.json), the run's output and the stand-ins'
-# logs go to the results folder (a new temporary one by default), never into the repository.
+# metadata is above 14.5 GiB or cannot be read. The outcomes (outcomes.json), the run's output
+# and the stand-ins' logs go to the results folder (a new temporary one by default), never into
+# the repository.
 set -euo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${S}/../.." && pwd)"
@@ -24,8 +25,12 @@ if [[ "${1:-}" != --inside ]]; then
     exit 3
   fi
   limit=$((145 * 1024 * 1024 * 1024 / 10))
-  used="$(btrfs filesystem usage -b / 2>/dev/null | awk -F'Used:' '/^Metadata/ {split($2, a, " "); print a[1]}')"
-  if [[ -n "${used}" ]] && ((used > limit)); then
+  used="$(btrfs filesystem usage -b / 2>/dev/null | awk -F'Used:' '/^Metadata/ {split($2, a, " "); print a[1]}')" || used=""
+  if [[ ! "${used}" =~ ^[0-9]+$ ]]; then
+    echo "BLOCKED: could not read the btrfs metadata use of / (btrfs filesystem usage -b /)." >&2
+    exit 3
+  fi
+  if ((used > limit)); then
     echo "BLOCKED: btrfs metadata holds ${used} bytes, above 14.5 GiB." >&2
     exit 3
   fi
