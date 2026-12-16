@@ -126,6 +126,20 @@ async function onDisk(rig: Rig): Promise<{ version: number; stories: unknown[] }
   return JSON.parse(text ?? "null") as { version: number; stories: unknown[] };
 }
 
+/**
+ * What is on disk as text, with each story's `match.root` taken out: the one absolute path a story
+ * keeps (spec: "No absolute path is stored except match.root"). The rig's root sits under the
+ * system's temp folder, which on Windows is under `C:\Users\…`, so it must not count as a leak.
+ */
+async function onDiskBesideRoot(rig: Rig): Promise<string> {
+  const doc = await onDisk(rig);
+  for (const story of doc.stories) {
+    const match = (story as { match?: { root?: unknown } }).match;
+    if (match) delete match.root;
+  }
+  return JSON.stringify(doc);
+}
+
 async function writeOnDisk(rig: Rig, text: string): Promise<void> {
   await new SealedDocument(join(rig.dir, "stories.json"), rig.enc, STORIES_SEALED_FILE).write(text);
 }
@@ -863,7 +877,7 @@ describe("StoriesStore under load and failure (review round 1)", () => {
       "relative src/b.cpp, ./c.cpp, 12/15, /usr and https://example.com/a/b stay",
     ]);
     await rig.store.flush();
-    const onDiskText = JSON.stringify(await onDisk(rig));
+    const onDiskText = await onDiskBesideRoot(rig);
     expect(onDiskText).not.toContain("Users");
     expect(onDiskText).not.toContain("/home/x");
     expect(onDiskText).not.toContain("buildbox");
@@ -891,7 +905,7 @@ describe("StoriesStore under load and failure (review round 1)", () => {
       "bar.h and more",
     ]);
     await rig.store.flush();
-    const onDiskText = JSON.stringify(await onDisk(rig));
+    const onDiskText = await onDiskBesideRoot(rig);
     for (const tail of ["Program Files", "Epic Games", "John Smith", "My Project", "x y"]) {
       expect(onDiskText).not.toContain(tail);
     }
@@ -945,7 +959,7 @@ describe("StoriesStore path cutting, review round 3", () => {
       "'FInventorySlot': undeclared identifier",
     ]);
     await rig.store.flush();
-    const onDiskText = JSON.stringify(await onDisk(rig));
+    const onDiskText = await onDiskBesideRoot(rig);
     for (const tail of ["Mary", "Smith", "Big Project"]) expect(onDiskText).not.toContain(tail);
   });
 });
