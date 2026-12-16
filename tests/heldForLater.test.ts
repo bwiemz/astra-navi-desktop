@@ -996,7 +996,7 @@ describe("HeldForLater (G44)", () => {
      * Do-not-disturb goes off: what was held is handed on as one telling, and the drain takes it
      * out of the queue, then waits for the desk's reading. He asks her to forget while it waits.
      */
-    async function takenAndWaiting(): Promise<{
+    async function takenAndWaiting(key?: string): Promise<{
       world: World;
       dir: string;
       document: SealedDocument;
@@ -1021,6 +1021,7 @@ describe("HeldForLater (G44)", () => {
         requested: false,
         outsideText: true,
         text: `${MARKER} a page said so`,
+        ...(key !== undefined ? { key } : {}),
       });
       expect(world.initiative.heldCount).toBe(1);
       await vi.waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
@@ -1059,6 +1060,24 @@ describe("HeldForLater (G44)", () => {
       expect(world.deliver).not.toHaveBeenCalled();
       expect(world.arbiter.queuedCount).toBe(0);
       expect(world.initiative.heldCount).toBe(0);
+    });
+
+    it("what was forgotten may be raised again: its told-ledger key is let go", async () => {
+      const { world, answer } = await takenAndWaiting("page:42");
+      answer(IDLE);
+      await settle();
+      expect(world.deliver).not.toHaveBeenCalled();
+      // Never told, so the same page coming back is not taken for a repeat.
+      world.state.signals = IDLE;
+      expect(
+        world.initiative.raise({
+          kind: "alert",
+          requested: false,
+          outsideText: true,
+          text: "the page came back",
+          key: "page:42",
+        }),
+      ).toBe(true);
     });
   });
 

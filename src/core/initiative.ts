@@ -1729,10 +1729,14 @@ export class Initiative {
         await this.deps.whenFree();
         // Everything that piled up while waiting is told together, not one after another.
         const rawBatch = this.waiting.splice(0);
-        // A forget while this batch waits for the desk's reading takes its tellings of held things.
+        // A forget while this batch waits for the desk's reading takes its tellings of held things,
+        // and, as in `forgetHeld`, lets go of their told-ledger keys: never told, they may come back.
         const forgetsAtTaking = this.heldForgets;
-        const forgotten = (event: Queued): boolean =>
-          this.heldForgets !== forgetsAtTaking && tellsHeldThings(event);
+        const droppedAsForgotten = (event: Queued): boolean => {
+          if (this.heldForgets === forgetsAtTaking || !tellsHeldThings(event)) return false;
+          for (const key of keysOf(event)) this.lastRaised.delete(key);
+          return true;
+        };
         const nowMs = this.now();
         const tacticalEvents: Queued[] = [];
         let normalEvents: Queued[] = [];
@@ -1820,7 +1824,7 @@ export class Initiative {
                 }
                 signals = sharedFallbackSignals;
               }
-              if (forgotten(event)) continue;
+              if (droppedAsForgotten(event)) continue;
               if (!signals) {
                 kept.push(event);
                 continue;
@@ -1868,7 +1872,7 @@ export class Initiative {
               }
               kept.push(event);
             }
-            batch = kept.filter((event) => !forgotten(event));
+            batch = kept.filter((event) => !droppedAsForgotten(event));
           }
         }
         if (batch.length === 0) continue;
