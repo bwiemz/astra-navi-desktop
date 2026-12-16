@@ -1551,8 +1551,16 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(inboxTask?.status).toBe("failed");
     expect(inboxTask?.progress).toMatch(/Editor succeeded; Server still failing/i);
 
+    // Nor may it keep a verified "build succeeded", which nothing takes back later.
+    const buildSucceeded = (): string[] =>
+      (daemon.getMissionInbox()?.snapshot().verifiedOutcomes ?? [])
+        .filter((o) => o.taskId === "unreal-build:OrionGame")
+        .map((o) => o.label);
+    expect(buildSucceeded()).toEqual([]);
+    expect(daemon.getCharacterStateMachine().state).not.toBe("verified_complete");
+
     // The same green Editor log, now dated before the one on record, is turned away as old. That
-    // answer carries no `allClearSuppressed`, so it must not read as a clean build either.
+    // answer does not name Server, so it must not read as a clean build either.
     await utimes(editorGreenLog, nowSec + 15, nowSec + 15);
     const editorOlderDiag = (await rpc(daemon, "unreal.diagnose", {
       logPath: editorGreenLog,
@@ -1590,6 +1598,9 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     expect(serverGreenDiag.ok).toBe(true);
     expect(serverGreenDiag.status).toBe("green");
     expect(serverGreenDiag.allClearSuppressed).toBe(false);
+    // Every target passes now, so this one is a verified success.
+    expect(buildSucceeded()).toEqual(["OrionGame build succeeded"]);
+    expect(daemon.getCharacterStateMachine().state).toBe("verified_complete");
 
     // Late/older failed Server log (older mtime nowSec+10 < nowSec+40) via ordinary daemon diagnosis MUST be rejected!
     const lateOldTsDiag = (await rpc(daemon, "unreal.diagnose", {
