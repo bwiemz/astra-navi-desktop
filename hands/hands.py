@@ -1208,11 +1208,60 @@ def _selected_texts(
     return found, cut or state["exhausted"]
 
 
-def one_selected(found: list[Found], focused: Callable[[Any], bool]) -> Found:
-    """The focused object's selection, else the first one found. A GTK or Qt program
-    shows his selection in one object; a view that mirrors its buffer (meld's source map
-    repeats the selection) or another pane's old selection is not part of it."""
-    return next((item for item in found if focused(item[4])), found[0])
+Picked = tuple[str, str, int, int, bool]
+
+
+def _offsets_and_focus(root: Any) -> tuple[list[Found], Any, bool]:
+    """For a program that shows his selection in one object (GTK, Qt and others): every
+    selection under root with its offsets only, as (role name, "", start, end, object), the
+    focused text object if the walk met one, and whether the walk saw every object. No
+    text is read, so nothing here depends on how long a selection is (R72). The walk stops
+    at the focused object, whose selection is his."""
+    found: list[Found] = []
+    state = {"exhausted": False}
+    for node in _text_objects(root, state):
+        try:
+            mine = _focused(node)
+            for index in range(Atspi.Text.get_n_selections(node)):
+                chosen = Atspi.Text.get_selection(node, index)
+                low, high = chosen.start_offset, chosen.end_offset
+                found.append((node.get_role_name() or "", "", low, high, node))
+        except GLib.Error:
+            continue
+        if mine:
+            return found, node, True
+    return found, None, not state["exhausted"]
+
+
+def one_selected(
+    found: list[Found],
+    focused: Any,
+    read: Callable[[Any, int, int], str],
+    saw_all: bool,
+) -> Picked | None:
+    """The one selection a GTK or Qt program shows, as (role name, text, start, end, cut).
+    The focused object's is his, or there is none. With no focused text object, a
+    selection is taken only when it is the only one: a view that mirrors its buffer
+    (meld's source map) holds the same text at the same offsets and counts as the same
+    selection, while another pane's old selection makes two, and a walk that did not see
+    every object cannot tell. Only the chosen object's text is read, in one read that
+    stops at SELECTION_LIMIT characters, and `cut` says that read stopped."""
+
+    def take(item: Found) -> Picked:
+        role, _, low, high, node = item
+        stop = min(high, low + SELECTION_LIMIT)
+        return role, read(node, low, stop), low, high, stop < high
+
+    if focused is not None:
+        mine = next((item for item in found if item[4] is focused), None)
+        return take(mine) if mine is not None else None
+    if not found or not saw_all or len({item[2:4] for item in found}) > 1:
+        return None
+    first = take(found[0])
+    for item in found[1:]:
+        if take(item)[1] != first[1]:
+            return None
+    return first
 
 
 def _focused(node: Any) -> bool:
@@ -1323,11 +1372,17 @@ def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | Non
         pieces, start, end, cut = _chrome_selection(frame)
         text, short = join_pieces_cut(pieces)
         return (text, start, end, cut or short) if pieces else None
+    if toolkit not in ("firefox", "konsole"):
+        found, focused, saw_all = _offsets_and_focus(frame)
+        picked = one_selected(found, focused, Atspi.Text.get_text, saw_all)
+        if picked is None:
+            return None
+        role, part, start, end, cut = picked
+        text, short = join_pieces_cut([(role, part)])
+        return text, start, end, cut or short
     chosen, cut = _selected_texts(frame, toolkit != "konsole", toolkit == "konsole")
     if not chosen:
         return None
-    if toolkit not in ("firefox", "konsole"):
-        chosen = [one_selected(chosen, _focused)]
     start, end = chosen[0][2], chosen[-1][3]
     if toolkit == "konsole":
         terminal = chosen[0][4]

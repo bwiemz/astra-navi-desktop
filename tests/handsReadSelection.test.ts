@@ -325,11 +325,11 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
-      "reads one object in a GTK or Qt program: the focused one, else the first",
+      "reads one object in a GTK or Qt program: the focused one, else only a lone selection",
       () => {
         // Measured in meld (Task 14): its source map mirrors the buffer, selection included,
         // so joining every selected object gave the text twice. The other pane can still hold
-        // an old selection.
+        // an old selection, so with nothing focused two different selections are refused (R72).
         const ran = python([
           FAKE_BUS,
           "FakeAtspi.StateType.FOCUSED = 2",
@@ -349,9 +349,98 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "r = hands.read_selection()",
           "print(r['toolkit'], repr(r['text']), r['start'], r['end'])",
           "right.focused = False",
-          "print(repr(hands.read_selection()['text']))",
+          "print(hands.read_selection())",
+          // A buffer and its map, alone: one selection, taken.
+          "left.selection = None",
+          "r = hands.read_selection()",
+          "print(repr(r['text']), r['cut'])",
+          // The same offsets over different text are two selections.
+          "left.texts, left.selection = '    int other_1 = 42;', (8, 16)",
+          "print(hands.read_selection())",
+          // The focused object is his: with no selection in it, others' are not taken.
+          "left.selection = None",
+          "right.focused, right.selection = True, None",
+          "print(hands.read_selection())",
         ]);
-        expect(ran.lines, ran.stderr).toEqual(["gtk 'ZEBRA_42' 8 16", "'int'"]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "gtk 'ZEBRA_42' 8 16",
+          "{'none': 'no-selection'}",
+          "'ZEBRA_42' False",
+          "{'none': 'no-selection'}",
+          "{'none': 'no-selection'}",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "takes a meld selection of 2,001 to 4,000 characters whole, though its map repeats it",
+      () => {
+        // R72 (a): the walk summed the buffer and its map, so 2,100 characters looked cut.
+        const ran = python([
+          FAKE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class TNode(Node):",
+          "    focused = False",
+          "    def contains(self, state): return self.focused if state == 2 else self.active",
+          "def mk(text, sel):",
+          "    n = TNode('text', ifaces=['Text']); n.texts, n.selection = text, sel",
+          "    return n",
+          "class GtkApp(App):",
+          "    def get_toolkit_name(self): return 'GTK'",
+          "body = ''.join(chr(97 + i % 26) for i in range(3000))",
+          "buf, mirror = mk(body, (0, 3000)), mk(body, (0, 3000))",
+          "frame = Node('frame', children=[buf, mirror]); frame.active = True",
+          "bus.apps = [GtkApp('org.gnome.Meld', frame)]",
+          "buf.focused = True",
+          "r = hands.read_selection()",
+          "print(r['text'] == body, r['cut'])",
+          "buf.focused = False",
+          "r = hands.read_selection()",
+          "print(r['text'] == body, r['cut'])",
+          // Past the limit, the one read stops and says so.
+          "buf.texts = mirror.texts = body * 2",
+          "buf.selection = mirror.selection = (0, 6000)",
+          "buf.focused = True",
+          "r = hands.read_selection()",
+          "print(len(r['text']) <= 4000, r['text'] == (body * 2)[:len(r['text'])], r['cut'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["True False", "True False", "True True True"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "takes the focused pane's selection though another pane holds a long old one",
+      () => {
+        // R72 (b): A was 2,100 characters in meld's left pane (and its map); he selects in the
+        // right pane and presses again. The walk stopped on the sum before the right pane.
+        const ran = python([
+          FAKE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class TNode(Node):",
+          "    focused = False",
+          "    def contains(self, state): return self.focused if state == 2 else self.active",
+          "reads = []",
+          "class CountingText(TextApi):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): reads.append(n); return n.texts[i:j]",
+          "FakeAtspi.Text = CountingText",
+          "def mk(text, sel):",
+          "    n = TNode('text', ifaces=['Text']); n.texts, n.selection = text, sel",
+          "    return n",
+          "class GtkApp(App):",
+          "    def get_toolkit_name(self): return 'GTK'",
+          "left, leftmap = mk('L' * 2100, (0, 2100)), mk('L' * 2100, (0, 2100))",
+          "right = mk('    int ZEBRA_42 = 42;', (8, 16)); right.focused = True",
+          "frame = Node('frame', children=[left, leftmap, right]); frame.active = True",
+          "bus.apps = [GtkApp('org.gnome.Meld', frame)]",
+          "r = hands.read_selection()",
+          "print(repr(r['text']), r['start'], r['end'], r['cut'])",
+          // Only the chosen object's text was read.
+          "print(reads == [right])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["'ZEBRA_42' 8 16 False", "True"]);
       },
       testLimit(20_000),
     );
@@ -373,6 +462,16 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "print(r)",
           "frame.children[0].selection = (0, 5); frame.children[0].texts = 'hello'",
           "frame.children[0].ifaces = ['Text']",
+          "bus.apps = [App('Firefox', frame)]",
+          "r = hands.read_selection()",
+          "print(r['text'], r['cut'])",
+          // A GTK or Qt program shows his selection in one object (R72). An unfinished walk
+          // cannot show a lone unfocused selection is the only one, so it is refused; a
+          // focused one is his, and its own read is whole.
+          "bus.apps = [App('Kate', frame)]",
+          "print(hands.read_selection())",
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "frame.children[0].active = True",
           "r = hands.read_selection()",
           "print(r['text'], r['cut'])",
         ]);
@@ -381,6 +480,8 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "('short', False)",
           "{'none': 'no-selection'}",
           "hello True",
+          "{'none': 'no-selection'}",
+          "hello False",
         ]);
       },
       testLimit(20_000),
