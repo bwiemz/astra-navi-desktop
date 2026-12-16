@@ -215,7 +215,7 @@ import {
   embeddedLink,
   type DesktopSelfRepair,
 } from "./selfRepairDesktop.ts";
-import { createVoiceController, forwardedCuePlayer } from "./voiceControl.ts";
+import { createVoiceController, forwardedCuePlayer, practiceLineSpeaker } from "./voiceControl.ts";
 import { createVoiceHoldDeps } from "./voiceHoldWiring.ts";
 import {
   applyGpuCompositingEscapeHatch,
@@ -2055,6 +2055,18 @@ const voice = createVoiceController({
       });
   },
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
+  // Phase 9 E1: his practice words drive her daemon's own practice runs. Never a second set here:
+  // each set follows the coach, and two would record every attempt twice.
+  practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+  commandAttachedPractice: async (action, pick) => {
+    const remote = attachedClient;
+    if (!remote) return false;
+    const answer = await remote.call<{ acted?: unknown } | null>("lessons.command", {
+      action,
+      ...(pick === undefined ? {} : { pick }),
+    });
+    return answer?.acted === true;
+  },
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   onSpatialCaptured: (ctx) => {
     if (!ctx || config.value.handsOff || screenLocked) return;
@@ -2138,6 +2150,9 @@ const voice = createVoiceController({
   },
   onRepairHint: (kind) => desktopSelfRepair?.hint(kind),
 });
+
+/** Her practice's fixed lines, each said once by the desktop's voice, embedded or attached. */
+const speakPracticeLine = practiceLineSpeaker((line) => voice.sayPracticeLine(line));
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
   config,
@@ -3633,6 +3648,7 @@ async function main(): Promise<void> {
             void coachOverlayWindow?.showStep(null).catch(() => undefined);
           }
           emitCoachUnifiedTargetGaze(payload);
+          speakPracticeLine(payload);
           sendToWindow(
             "coach:step",
             payload && payload.active
@@ -3844,6 +3860,9 @@ async function main(): Promise<void> {
           void coachOverlayWindow?.showStep(null).catch(() => undefined);
         }
         emitCoachUnifiedTargetGaze(payload);
+        // The practice her daemon runs, if any: his practice words go to it while it shows.
+        voice.notePracticePayload(payload?.active ? (payload.practice ?? null) : null);
+        speakPracticeLine(payload);
         sendToWindow(
           "coach:step",
           payload && payload.active
