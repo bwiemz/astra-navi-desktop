@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import type { ActionLog } from "../src/core/actionLog.ts";
@@ -53,6 +54,8 @@ async function rig(
   dir: string,
   budgets: boolean = true,
   extra: { maxToolSteps?: number } = {},
+  /** The conversation her engine holds; without one it keeps none. */
+  held?: { history: ChatHistoryItem[] },
 ): Promise<{
   brain: Brain;
   prompts: Prompted[];
@@ -125,7 +128,14 @@ async function rig(
   };
   const engine = new Proxy(
     {
-      getHistory: () => [],
+      getHistory: () => held?.history ?? [],
+      ...(held
+        ? {
+            setHistory: (history: ChatHistoryItem[]) => {
+              held.history = history;
+            },
+          }
+        : {}),
       session: () => Promise.resolve(session),
       meter: () => null,
       brainInfo: () =>
@@ -477,6 +487,36 @@ describe("a turn that ignores the decline", () => {
     expect(prompts[1]?.text).toContain(BUDGET_WRAP_UP_PROMPT);
     expect(prompts[1]?.text).not.toContain("came out empty");
     expect(prompts[0]?.signal.aborted).toBe(false);
+    await brain.dispose();
+  });
+
+  it("an out-of-time reply that only echoes the context archive keeps his question for the wrap-up", async () => {
+    const held: { history: ChatHistoryItem[] } = { history: [] };
+    const { brain, prompts, script, clock } = await rig(dir, true, {}, held);
+    const seen: ChatHistoryItem[][] = [];
+    const echo = '<folded_branch id="fold-8" steps="2">read notes.txt</folded_branch>';
+    script.reply = async (prompt, turn) => {
+      seen.push(structuredClone(held.history));
+      if (turn === 1) {
+        const sum = tool(prompt, TOOLS.calculate);
+        // A call that fails is no tool done, so nothing but his question is there to keep.
+        await sum({ expression: "2 +" });
+        clock.t += DEFAULT_TURN_BUDGETS.spoken + 1;
+        expect(await sum(SUM)).toBe(BUDGET_DECLINE_RESULT);
+        prompt.say(echo);
+        held.history = [
+          { type: "user", text: "Add it up." },
+          { type: "model", response: [echo] },
+        ];
+      } else {
+        prompt.say("[[neutral]] I ran out of time on that, Captain.");
+      }
+    };
+    brain.send("Add it up.", { spoken: true });
+    await brain.whenIdle();
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.text).toContain(BUDGET_WRAP_UP_PROMPT);
+    expect(seen[1]).toEqual([{ type: "user", text: "Add it up." }]);
     await brain.dispose();
   });
 
