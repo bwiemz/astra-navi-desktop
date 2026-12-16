@@ -1,5 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import {
+  verifyWorkflowDagBoundedCtl,
+  type BoundedCtlVerificationResult,
+  type PlannedActionGraphNode,
+} from "./formalPolicySeam.ts";
 import type { PluginManifest } from "./pluginSdk.ts";
 import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
 import type {
@@ -98,6 +103,7 @@ export type WasmWorkflowReasonCode =
   | "CAPABILITY_DIFF_UNAPPROVED"
   | "SEQUENCE_GUARD_BLOCKED"
   | "TAINTED_PRIVILEGED_STEP_BLOCKED"
+  | "CTL_PREFLIGHT_BLOCKED"
   | "STEP_EXECUTION_ERROR"
   | "FUEL_EXHAUSTED"
   | "TIMEOUT"
@@ -158,6 +164,10 @@ export interface WasmWorkflowStepSpec {
   candidateCapabilities?: WasmCapabilityLockEntry;
   /** Explicit user confirmation overriding a capability diff on this step. */
   capabilityDiffApproved?: boolean;
+  /** Explicit human confirmation barrier attached to this step for pre-flight CTL verification. */
+  humanConfirmed?: boolean;
+  /** Optional explicit confirmation barrier flag (no side effects; confirms upstream taint). */
+  isConfirmationBarrier?: boolean;
   /** Forbidden untrusted fields detected and hard-rejected if present. */
   preopens?: unknown;
   dirPreopens?: unknown;
@@ -925,6 +935,32 @@ export interface WasmWorkflowRunResult {
   actionLog: WorkflowActionLog;
   /** Ephemeral 256-bit per-run HMAC-SHA256 key for verifying `actionLog`. */
   hmacKey: Buffer;
+  /** Pre-flight bounded CTL model-checking result over the `<= 16`-step workflow DAG. */
+  ctlVerification?: BoundedCtlVerificationResult;
+}
+
+/** Compiles a validated WASI workflow plan into bounded CTL action-graph nodes. */
+export function compileWasmPlanToCtlNodes(
+  plan: ValidatedWorkflowPlan,
+): PlannedActionGraphNode[] {
+  return plan.steps.map((step) => {
+    const caps = new Set<WasmWorkflowStepCapability>(step.capabilities);
+    const deps = [...(plan.effectiveDeps.get(step.id) ?? [])];
+    return {
+      id: step.id,
+      tool: `plugin:${step.pluginId}:${step.action}`,
+      capability: step.capabilities[0] ?? "pure_compute",
+      ...(deps.length > 0 ? { dependsOn: deps } : {}),
+      introducesOutsideTaint: caps.has("read_untrusted"),
+      readsPrivateData: caps.has("sensitive_data"),
+      readsSecretData: caps.has("sensitive_data"),
+      performsEgress: caps.has("network"),
+      mutatesState: caps.has("write_vfs"),
+      isDestructive: caps.has("write_vfs"),
+      humanConfirmed: step.humanConfirmed === true,
+      isConfirmationBarrier: step.isConfirmationBarrier === true,
+    };
+  });
 }
 
 export class WasmWorkflowRunner {
@@ -1244,6 +1280,42 @@ export class WasmWorkflowRunner {
         finalOutputs,
         actionLog,
         hmacKey,
+      };
+    }
+
+    // Phase v5.1 Pre-Flight Bounded CTL Model Check (<= 16-step DAG) BEFORE Step 1 executes.
+    const ctlNodes = compileWasmPlanToCtlNodes(plan);
+    const ctlVerification = verifyWorkflowDagBoundedCtl(ctlNodes, {
+      initialTainted: options.initialTainted === true,
+    });
+    if (!ctlVerification.ok) {
+      const violationSummary = ctlVerification.violations
+        .map((v) => `${v.formula} (${v.nodeId})`)
+        .join("; ");
+      appendLogEntry({
+        stepId: "__workflow__",
+        pluginId: "workflow-runner",
+        action: "ctl_preflight",
+        inputValue: cleanWorkflowInput,
+        outputValue: { violations: ctlVerification.violations.map((v) => v.formula) },
+        status: "blocked",
+        tainted: options.initialTainted === true,
+        reasonCode: "CTL_PREFLIGHT_BLOCKED",
+      });
+      return {
+        ok: false,
+        runId,
+        workflowId: plan.id,
+        status: "blocked",
+        reasonCode: "CTL_PREFLIGHT_BLOCKED",
+        reason: `Pre-flight bounded CTL verification blocked unsafe workflow DAG before Step 1: ${violationSummary}.`,
+        elapsedMs: Date.now() - wallStartMs,
+        totalFuelConsumed: 0,
+        stepOutcomes,
+        finalOutputs,
+        actionLog,
+        hmacKey,
+        ctlVerification,
       };
     }
 
@@ -1982,6 +2054,7 @@ export class WasmWorkflowRunner {
       finalOutputs,
       actionLog,
       hmacKey,
+      ctlVerification,
     };
   }
 }

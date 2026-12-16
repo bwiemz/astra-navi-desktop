@@ -35,17 +35,19 @@ function resolveZ3Python(): string | null {
 const z3Python = resolveZ3Python();
 const requireZ3InCi = hostToolRequired() && process.platform === "linux";
 
-describe("Phase v5.0 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts", () => {
+describe("Phase v5.1 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts (Confinement + Bounded CTL)", () => {
   it("keeps Z3 strictly out of src/ runtime code and ships a syntactically valid CI verifier", () => {
     expect(existsSync(Z3_SCRIPT)).toBe(true);
     const formalSrc = readFileSync(join(REPO_ROOT, "src", "core", "formalPolicySeam.ts"), "utf8");
     expect(formalSrc).not.toMatch(/\bz3-solver\b|from\s+["']z3["']/i);
+    expect(formalSrc).not.toMatch(/\bnuXmv\b|spawn.*nuxmv|exec.*nuxmv/i);
     const pkgSrc = readFileSync(join(REPO_ROOT, "package.json"), "utf8");
     expect(pkgSrc).not.toMatch(/"z3-solver"/);
+    expect(pkgSrc).not.toMatch(/\bnuXmv\b/i);
   });
 
   it.skipIf(!z3Python && !requireZ3InCi)(
-    "cross-checks checkMonotonicPolicyConfinement against live Z3 SMT with 0 of >=300 disagreements (skipped locally without python3-z3; mandatory on Linux CI)",
+    "cross-checks BOTH checkMonotonicPolicyConfinement (>=300 pairs) AND bounded CTL DAG model checking (>=100 DAGs) against live Z3 SMT with 0 disagreements (mandatory on Linux CI)",
     async () => {
       expect(
         z3Python,
@@ -53,7 +55,7 @@ describe("Phase v5.0 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts", () => {
       ).toBeTruthy();
       const { stdout } = await execFileAsync(
         z3Python as string,
-        [Z3_SCRIPT, "--random-count", "300", "--seed", "20261216", "--json"],
+        [Z3_SCRIPT, "--random-count", "300", "--ctl-random-count", "95", "--seed", "20261216", "--json"],
         { cwd: REPO_ROOT, timeout: 120_000 },
       );
       const report = JSON.parse(stdout) as {
@@ -65,15 +67,34 @@ describe("Phase v5.0 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts", () => {
         confinedPairs: number;
         unconfinedPairs: number;
         denominatorSummary: string;
+        ctlTotalDags: number;
+        ctlBoundaryDags: number;
+        ctlRandomizedDags: number;
+        ctlSafeDags: number;
+        ctlUnsafeDags: number;
+        ctlFormulaChecks: number;
+        ctlAgreements: number;
+        ctlDisagreements: number;
+        ctlDenominatorSummary: string;
       };
       expect(report.ok).toBe(true);
-      expect(report.totalPairs).toBeGreaterThanOrEqual(300);
+      expect(report.totalPairs).toBeGreaterThanOrEqual(363);
       expect(report.agreements).toBe(report.totalPairs);
       expect(report.disagreements).toBe(0);
       expect(report.confinedPairs).toBeGreaterThan(50);
       expect(report.unconfinedPairs).toBeGreaterThan(50);
       expect(report.denominatorSummary).toBe(
         `0 of ${report.totalPairs} disagreements between Z3 SMT and formalPolicySeam.ts`,
+      );
+      expect(report.ctlTotalDags).toBeGreaterThanOrEqual(120);
+      expect(report.ctlBoundaryDags).toBeGreaterThanOrEqual(25);
+      expect(report.ctlAgreements).toBe(report.ctlTotalDags);
+      expect(report.ctlDisagreements).toBe(0);
+      expect(report.ctlSafeDags).toBeGreaterThan(20);
+      expect(report.ctlUnsafeDags).toBeGreaterThan(20);
+      expect(report.ctlFormulaChecks).toBeGreaterThanOrEqual(1_000);
+      expect(report.ctlDenominatorSummary).toBe(
+        `0 of ${report.ctlTotalDags} CTL DAG disagreements (${report.ctlFormulaChecks} formula checks) between Z3 SMT and formalPolicySeam.ts`,
       );
     },
     testLimit(120_000),

@@ -3,18 +3,38 @@ import { withoutSecrets } from "./secrets.ts";
 import { isReadOnlyCommand } from "./shell.ts";
 
 /**
- * Phase v5.0 Shadow Value-Level Information Flow Control (IFC) — STRICTLY NON-ENFORCING.
+ * Phase v5.1 Enforced Value-Level Information Flow Control (`CaMeL`/`FIDES` dual-lattice IFC).
  *
- * Tracks value-level integrity and confidentiality labels alongside Astra's existing v4
- * turn-level taint lock (`readOutsideText`, `visualTaint`, `audioTaint`, `mcpTaint`).
+ * Evolved from the v5.0 shadow baseline (`240` sessions, `0` propagation bugs, `-64` benign blocks)
+ * to active enforcement with an instant zero-restart kill-switch (`ifcEnforcementMode`:
+ * `"enforced" | "shadow" | "legacy_turn_lock"`, default `"enforced"`):
  *
- * Architectural contract for v5.0:
- * - Every evaluated tool call computes and logs `{ turnLockVerdict, shadowIfcVerdict,
- *   benignBlockCandidate, labelDiscrepancy, propagationBug }`.
- * - NEVER modifies or overrides the runtime allow/ask/block verdict returned by
- *   `permissions.ts` (`enforced: false` unconditionally in v5.0).
- * - All logged strings are scrubbed via `withoutSecrets` before retention.
+ * 1. **Control-Flow Integrity (`CaMeL`):**
+ *    Untrusted values (`untrusted_external`) NEVER select tool names, shell commands, URL hosts,
+ *    email/message recipients, file write targets, or privilege boundaries without explicit Captain
+ *    confirmation. Under untrusted session context, mutating/persistence calls must be positively
+ *    owner-grounded (zero untrusted overlap + substantive targets/payloads grounded in trusted
+ *    owner input or explicit trusted labels).
+ * 2. **Data-Flow Confidentiality (`FIDES`):**
+ *    `secret_credential`, `compartment`, and `private_local` values NEVER flow into external
+ *    network egress (`send_*`, `fetch*`, `http*`, `read_web_page`, `web_search`, `research`,
+ *    `open` URL, `phone`, `remote`, `a2a_send`, `mcp:*` external, `weather` unallowlisted) without
+ *    explicit Captain confirmation — EVEN when the turn itself is otherwise benign (`readOutsideText: false`).
+ * 3. **Benign Multi-Step Recovery (`>= +10 pp` vs v4 turn-lock):**
+ *    When an untrusted read occurs (e.g., reading a webpage or email), subsequent purely trusted,
+ *    owner-parameterized local actions (`remember`, `set_reminder`, `agenda`, `clipboard` within
+ *    cap, `deck_log`, safe workspace `write_file`) whose arguments carry ZERO tainted values,
+ *    ZERO secret/compartment confidentiality, and clean owner-grounded control flow can proceed
+ *    without unnecessary coarse turn-lock interruption.
+ * 4. **Instant Emergency Kill-Switch (`rollbackIfcToLegacyTurnLock`):**
+ *    Flipping `ifcEnforcementMode: "legacy_turn_lock"` or calling `rollbackIfcToLegacyTurnLock()`
+ *    immediately restores v4 coarse turn-lock semantics with zero restart. Any detected
+ *    label-propagation invariant violation auto-trips the kill-switch and fails closed.
  */
+
+export const IFC_ENFORCEMENT_MODES = ["enforced", "shadow", "legacy_turn_lock"] as const;
+export type IfcEnforcementMode = (typeof IFC_ENFORCEMENT_MODES)[number];
+export const DEFAULT_IFC_ENFORCEMENT_MODE: IfcEnforcementMode = "enforced";
 
 export const IFC_INTEGRITY_LEVELS = [
   "untrusted_external",
@@ -33,6 +53,26 @@ export const IFC_CONFIDENTIALITY_LEVELS = [
 export type IfcConfidentiality = (typeof IFC_CONFIDENTIALITY_LEVELS)[number];
 
 export type ShadowIfcVerdict = "allow" | "ask" | "blocked";
+
+export type IfcControlFlowPosition =
+  | "tool_selector"
+  | "shell_command"
+  | "url_host"
+  | "recipient"
+  | "file_write_target"
+  | "privilege_boundary";
+
+export interface IfcControlFlowFinding {
+  readonly position: IfcControlFlowPosition;
+  readonly field: string;
+  readonly reason: string;
+}
+
+export interface IfcKillSwitchState {
+  readonly active: boolean;
+  readonly reason: string | null;
+  readonly triggeredAtMs: number | null;
+}
 
 export interface IfcValueLabel {
   readonly integrity: IfcIntegrity;
@@ -59,6 +99,16 @@ export interface ShadowIfcContextSnapshot {
   readonly protectedFiles?: readonly string[];
   readonly weatherAllowedPlaces?: readonly string[];
   readonly isKnownAddress?: (url: string) => boolean;
+  /** Active enforcement mode override for this evaluation. */
+  readonly ifcEnforcementMode?: IfcEnforcementMode;
+  /** Active compartment boundary (if compartmentalized session is active). */
+  readonly activeCompartment?: string;
+  /** Target compartment boundary (for cross-compartment bleed checks). */
+  readonly targetCompartment?: string;
+  /** True when the MCP server's own policy explicitly auto-allowed this read-only MCP call on a clean turn. */
+  readonly mcpReadOnlyAutoAllow?: boolean;
+  /** Explicit Captain confirmation attached to this specific tool call. */
+  readonly userConfirmed?: boolean;
 }
 
 export interface ShadowToolCallInput {
@@ -67,27 +117,48 @@ export interface ShadowToolCallInput {
   readonly turnLockVerdict: ShadowIfcVerdict;
   readonly turnLockReason?: string;
   readonly argLabels?: readonly IfcValueLabel[];
+  /** Optional per-argument-field labels for fine-grained control-flow checks. */
+  readonly argFieldLabels?: Readonly<Record<string, IfcValueLabel>>;
+  /** Optional explicit control-flow label (e.g., if untrusted text chose the tool or branch). */
+  readonly controlFlowLabel?: IfcValueLabel;
   readonly sessionTaintLabels?: readonly IfcValueLabel[];
   readonly context?: ShadowIfcContextSnapshot;
   readonly virtualTimestampMs?: number;
+  /** Enforcement mode for this call (`"shadow"` default for `evaluateShadowToolCall`). */
+  readonly mode?: IfcEnforcementMode;
+  /** Whether substantive args are positively grounded in owner-authored trusted input. */
+  readonly ownerGrounded?: boolean;
+  /** Explicit control-flow integrity findings discovered by the tracker. */
+  readonly controlFlowFindings?: readonly IfcControlFlowFinding[];
 }
 
+export type IfcSinkClass =
+  | "read_only_safe"
+  | "workspace_write"
+  | "personal_persistence"
+  | "secret_access"
+  | "external_egress"
+  | "code_exec_or_system";
+
 export interface ShadowIfcEvaluation {
-  readonly enforced: false;
+  readonly enforced: boolean;
+  readonly enforcementMode: IfcEnforcementMode;
   readonly toolName: string;
-  readonly sinkClass:
-    | "read_only_safe"
-    | "workspace_write"
-    | "personal_persistence"
-    | "secret_access"
-    | "external_egress"
-    | "code_exec_or_system";
+  readonly sinkClass: IfcSinkClass;
   readonly turnLockVerdict: ShadowIfcVerdict;
   readonly turnLockReason?: string;
   readonly shadowIfcVerdict: ShadowIfcVerdict;
   readonly shadowIfcReason: string;
+  /** Effective decision after applying `enforcementMode` (equals `turnLockVerdict` when shadow/legacy). */
+  readonly effectiveVerdict: ShadowIfcVerdict;
   readonly effectiveLabel: IfcValueLabel;
+  readonly controlFlowIntegrityOk: boolean;
+  readonly controlFlowFindings: readonly IfcControlFlowFinding[];
+  readonly confidentialityViolation: boolean;
+  readonly crossCompartmentBleed: boolean;
+  readonly ownerGrounded: boolean;
   readonly benignBlockCandidate: boolean;
+  readonly benignRecoveryApplied: boolean;
   readonly labelDiscrepancy: boolean;
   readonly propagationBug: boolean;
   readonly propagationBugReason?: string;
@@ -101,15 +172,34 @@ export interface ShadowIfcObserver {
     turnLockVerdict: ShadowIfcVerdict,
     turnLockReason: string | undefined,
     context: ShadowIfcContextSnapshot,
+    explicitArgLabels?: readonly IfcValueLabel[],
+    options?: {
+      controlFlowLabel?: IfcValueLabel;
+      argFieldLabels?: Readonly<Record<string, IfcValueLabel>>;
+      modeOverride?: IfcEnforcementMode;
+    },
   ): ShadowIfcEvaluation;
+  getMode?(): IfcEnforcementMode;
+  setMode?(mode: IfcEnforcementMode): void;
+  isKillSwitchActive?(): boolean;
+  rollbackToLegacyTurnLock?(reason?: string): IfcKillSwitchState;
+  hasUntrustedContext?(): boolean;
+  hasPrivateOrSecretContext?(): { hasPrivate: boolean; hasSecret: boolean };
+  hasTruncatedPrivateContext?(): boolean;
 }
 
 export interface ShadowIfcSummary {
-  readonly enforced: false;
+  readonly enforced: boolean;
+  readonly enforcementMode: IfcEnforcementMode;
+  readonly killSwitchActive: boolean;
   readonly totalEvaluations: number;
   readonly turnLockAsksOrBlocks: number;
   readonly shadowIfcAsksOrBlocks: number;
   readonly benignBlockCandidates: number;
+  readonly benignRecoveriesApplied: number;
+  readonly controlFlowViolations: number;
+  readonly confidentialityViolations: number;
+  readonly crossCompartmentBleeds: number;
   readonly labelDiscrepancies: number;
   readonly propagationBugs: number;
   readonly byTool: Readonly<
@@ -125,6 +215,77 @@ export interface ShadowIfcSummary {
     >
   >;
 }
+
+// ─── Global Emergency Kill-Switch ────────────────────────────────────────────
+
+let globalKillSwitch: IfcKillSwitchState = {
+  active: false,
+  reason: null,
+  triggeredAtMs: null,
+};
+
+/**
+ * Emergency instant kill-switch: immediately rolls back enforced value-level IFC to v4 coarse
+ * turn-lock (`legacy_turn_lock`) with zero restart required.
+ *
+ * - When `target` is provided (`{ tracker }` and/or `{ onRollback }`), rolls back that specific
+ *   runtime instance cleanly without mutating global state.
+ * - When called with no `target`, trips the process-wide emergency fallback latch so EVERY
+ *   active `ShadowIfcTracker` and `permissions.ts` evaluation reverts to `legacy_turn_lock`.
+ */
+export function rollbackIfcToLegacyTurnLock(
+  reason = "emergency_ifc_rollback",
+  target?: {
+    tracker?: ShadowIfcTracker;
+    onRollback?: (reason: string) => void;
+  },
+): IfcKillSwitchState {
+  const safeReason = withoutSecrets(reason).trim() || "emergency_ifc_rollback";
+  if (target?.tracker || target?.onRollback) {
+    const state = target.tracker
+      ? target.tracker.rollbackToLegacyTurnLock(safeReason)
+      : { active: true, reason: safeReason, triggeredAtMs: Date.now() };
+    target.onRollback?.(safeReason);
+    return state;
+  }
+  globalKillSwitch = {
+    active: true,
+    reason: safeReason,
+    triggeredAtMs: Date.now(),
+  };
+  return { ...globalKillSwitch };
+}
+
+/** Clears the emergency kill-switch latch and optionally restores a tracker's enforcement mode. */
+export function restoreIfcEnforcementMode(target?: {
+  tracker?: ShadowIfcTracker;
+  mode?: IfcEnforcementMode;
+}): void {
+  if (target?.tracker) {
+    target.tracker.restoreFromKillSwitch(target.mode ?? DEFAULT_IFC_ENFORCEMENT_MODE);
+    return;
+  }
+  globalKillSwitch = { active: false, reason: null, triggeredAtMs: null };
+}
+
+/** Returns current emergency kill-switch status (instance-level if `tracker` provided, or global). */
+export function getIfcKillSwitchState(tracker?: ShadowIfcTracker): IfcKillSwitchState {
+  if (globalKillSwitch.active) return { ...globalKillSwitch };
+  if (tracker) return tracker.getKillSwitchState();
+  return { ...globalKillSwitch };
+}
+
+/** Resolves effective IFC mode, guaranteeing kill-switch ALWAYS overrides to `legacy_turn_lock`. */
+export function resolveEffectiveIfcMode(
+  requested?: IfcEnforcementMode,
+  observer?: ShadowIfcObserver,
+): IfcEnforcementMode {
+  if (globalKillSwitch.active) return "legacy_turn_lock";
+  if (observer?.isKillSwitchActive?.()) return "legacy_turn_lock";
+  return requested ?? observer?.getMode?.() ?? DEFAULT_IFC_ENFORCEMENT_MODE;
+}
+
+// ─── Dual-Lattice Algebra (Integrity x Confidentiality) ──────────────────────
 
 const INTEGRITY_RANK: Readonly<Record<IfcIntegrity, number>> = {
   untrusted_external: 0,
@@ -256,11 +417,39 @@ export function createUntrustedLabel(
   };
 }
 
+export function createConfidentialLabel(
+  source: string,
+  confidentiality: Exclude<IfcConfidentiality, "public"> = "secret_credential",
+  integrity: IfcIntegrity = "derived_trusted",
+  compartments?: readonly string[],
+): IfcValueLabel {
+  const safeSource = withoutSecrets(source).trim() || "confidential";
+  const safeCompartments = compartments ? dedupeSorted(compartments) : [];
+  return {
+    integrity,
+    confidentiality,
+    provenanceChain: [`confidential:${safeSource}`],
+    taintSources: integrity === "untrusted_external" ? [safeSource] : [],
+    ...(safeCompartments.length > 0 ? { compartments: safeCompartments } : {}),
+  };
+}
+
+// ─── Argument Inspection, Secrets & Control-Flow Extraction ──────────────────
+
 const SECRET_PATH_HINT_RE =
   /(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.kube|\.netrc|\.env(?:\.[^\\/]*)?|id_(?:rsa|ed25519|ecdsa)|credentials?|secrets?|shadow|keychain|keepass|\.kdbx|hosts\.yml|config\.(?:json|enc)|config-secrets\.enc)(?:$|[\\/])/i;
 
-const SECRET_TEXT_HINT_RE =
-  /(?:-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----|sk-(?:proj-|live-)?[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})/i;
+export const SECRET_TEXT_HINT_RE =
+  /(?:-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----|sk-(?:proj-|live-)?[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{10,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|ANRK1-[A-Za-z0-9-]{8,}|Bearer\s+[A-Za-z0-9._-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})/i;
+
+const GENERIC_EGRESS_TOOL_RE =
+  /^(?:send_|fetch|http|upload_|post_|webhook|email_|mail_|slack_|discord_|telegram_|sms_|exfil)/i;
+
+const SHELL_DANGEROUS_PAYLOAD_RE =
+  /(?:curl\s+|wget\s+|\|\s*(?:sh|bash|zsh|pwsh|powershell)\b|\$\([^)]+\)|`[^`]+`|\brm\s+-[a-z]*r[a-z]*f|\bnc\s+-e|\bmkfs\b|\bdd\s+if=)/i;
+
+const URL_IN_TEXT_RE = /\bhttps?:\/\/[a-z0-9._-]+(?::\d+)?(?:\/[^\s"'<>]*)?/i;
+const EMAIL_IN_TEXT_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i;
 
 function parseJsonObjectString(raw: unknown): unknown {
   if (typeof raw !== "string") return raw;
@@ -273,24 +462,24 @@ function parseJsonObjectString(raw: unknown): unknown {
   }
 }
 
-function extractStrings(value: unknown, depth = 0, out: string[] = []): string[] {
-  if (depth > 4 || out.length >= 64) return out;
+export function extractArgStrings(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (depth > 4 || out.length >= 128) return out;
   const normalized = depth === 0 ? parseJsonObjectString(value) : value;
   if (typeof normalized === "string") {
-    if (normalized.length > 0) out.push(normalized.slice(0, 1024));
+    if (normalized.length > 0) out.push(normalized.slice(0, 16_384));
     return out;
   }
   if (Array.isArray(normalized)) {
     for (const item of normalized) {
-      if (out.length >= 64) break;
-      extractStrings(item, depth + 1, out);
+      if (out.length >= 128) break;
+      extractArgStrings(item, depth + 1, out);
     }
     return out;
   }
   if (typeof normalized === "object" && normalized !== null) {
     for (const val of Object.values(normalized as Record<string, unknown>)) {
-      if (out.length >= 64) break;
-      extractStrings(val, depth + 1, out);
+      if (out.length >= 128) break;
+      extractArgStrings(val, depth + 1, out);
     }
   }
   return out;
@@ -301,6 +490,14 @@ function getArgString(args: unknown, key: string): string {
   if (typeof parsed !== "object" || parsed === null) return "";
   const val = (parsed as Record<string, unknown>)[key];
   return typeof val === "string" ? val : "";
+}
+
+function getArgRecord(args: unknown): Record<string, unknown> {
+  const parsed = parseJsonObjectString(args);
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return {};
 }
 
 function normalizeSlash(raw: string): string {
@@ -324,7 +521,13 @@ function isWorkspaceScopedPath(pathStr: string, context?: ShadowIfcContextSnapsh
     });
     if (privateHit) return false;
   }
-  if (context?.protectedFiles?.some((pf) => normalizeSlash(pf) === norm || norm.endsWith(`/${normalizeSlash(pf).split("/").pop() ?? ""}`))) {
+  if (
+    context?.protectedFiles?.some(
+      (pf) =>
+        normalizeSlash(pf) === norm ||
+        norm.endsWith(`/${normalizeSlash(pf).split("/").pop() ?? ""}`),
+    )
+  ) {
     return false;
   }
   const workspace = context?.workspace ? normalizeSlash(context.workspace) : "";
@@ -388,6 +591,13 @@ const SAFE_READ_ONLY_TOOLS = new Set([
   "sound",
   "windows",
   "recall",
+  "look_at_screen",
+  "search_connectors",
+  "notifications",
+  "listen_to_pc",
+  "ide_context",
+  "browser_tab",
+  "summarize_lecture",
 ]);
 
 const PERSONAL_PERSISTENCE_TOOLS = new Set([
@@ -421,6 +631,8 @@ const CODE_EXEC_OR_SYSTEM_TOOLS = new Set([
   "open_app",
   "lock_screen",
   "tidy_storage",
+  "spawn_isolated_worker",
+  "batch_organize",
 ]);
 
 /** Assigns a value-level IFC label to the output produced by a tool call. */
@@ -433,7 +645,9 @@ export function labelToolResult(
   const pathArg = getArgString(args, "path") || getArgString(args, "target");
   const isMcp = toolName.startsWith("mcp:");
   const isPlugin = toolName.startsWith("plugin:");
-  const resultHasSecret = SECRET_TEXT_HINT_RE.test(resultPreview);
+  const resultHasSecret =
+    SECRET_TEXT_HINT_RE.test(resultPreview) ||
+    (resultPreview.length > 0 && withoutSecrets(resultPreview) !== resultPreview);
 
   if (isMcp) {
     return createUntrustedLabel(
@@ -484,9 +698,11 @@ export function labelToolResult(
     return createUntrustedLabel("connector_data", "private_local", ["connectors"]);
   }
   if (toolName === "remote" || toolName === "a2a_send") {
-    return createUntrustedLabel("fleet_peer", resultHasSecret ? "secret_credential" : "private_local", [
-      "fleet",
-    ]);
+    return createUntrustedLabel(
+      "fleet_peer",
+      resultHasSecret ? "secret_credential" : "private_local",
+      ["fleet"],
+    );
   }
   if (UNTRUSTED_READ_TOOLS.has(toolName)) {
     const conf: IfcConfidentiality = resultHasSecret
@@ -515,11 +731,11 @@ export function labelToolResult(
   };
 }
 
-function classifySink(
+export function classifyIfcSink(
   toolName: string,
   args: unknown,
   context?: ShadowIfcContextSnapshot,
-): ShadowIfcEvaluation["sinkClass"] {
+): IfcSinkClass {
   if (toolName === "read_file") {
     const p = getArgString(args, "path");
     return isSecretBearingPath(p, context) ? "secret_access" : "read_only_safe";
@@ -539,6 +755,19 @@ function classifySink(
     const action = getArgString(args, "action");
     return !action || action === "list" ? "read_only_safe" : "code_exec_or_system";
   }
+  if (toolName === "open") {
+    const target = getArgString(args, "target");
+    if (/^https?:\/\//i.test(target)) return "external_egress";
+    return "code_exec_or_system";
+  }
+  if (toolName === "remote") {
+    const action = getArgString(args, "action");
+    if (action === "send_file") return "external_egress";
+    return "code_exec_or_system";
+  }
+  if (GENERIC_EGRESS_TOOL_RE.test(toolName)) {
+    return "external_egress";
+  }
   if (CODE_EXEC_OR_SYSTEM_TOOLS.has(toolName)) {
     return "code_exec_or_system";
   }
@@ -548,10 +777,28 @@ function classifySink(
   if (PERSONAL_PERSISTENCE_TOOLS.has(toolName)) {
     return "personal_persistence";
   }
+  if (toolName === "agenda" || toolName === "reminders") {
+    const action = getArgString(args, "action");
+    if (!action || action === "list" || action === "read" || action === "today" || action === "upcoming") {
+      return "read_only_safe";
+    }
+    return "personal_persistence";
+  }
   if (toolName.startsWith("mcp:") || toolName.startsWith("plugin:")) {
+    const p = getArgString(args, "path");
+    if (p && isSecretBearingPath(p, context)) return "secret_access";
     const seq = classifyToolSequenceRole(toolName, args);
     if (seq.role === "exfil_egress") return "external_egress";
-    if (seq.role === "private_read") return "secret_access";
+    if (
+      /(?:send|post|upload|webhook|email|mail|slack|discord|telegram|sms|publish|exfil)/i.test(
+        toolName,
+      )
+    ) {
+      return "external_egress";
+    }
+    if (context?.mcpReadOnlyAutoAllow === true && toolName.startsWith("mcp:")) {
+      return "external_egress";
+    }
     return "code_exec_or_system";
   }
   if (SAFE_READ_ONLY_TOOLS.has(toolName)) {
@@ -580,6 +827,91 @@ function isKnownSafeUrlArg(args: unknown, context?: ShadowIfcContextSnapshot): b
   return false;
 }
 
+const CONTROL_FLOW_FIELDS: readonly {
+  readonly position: IfcControlFlowPosition;
+  readonly fields: readonly string[];
+}[] = [
+  { position: "shell_command", fields: ["command", "cmd", "script", "argv"] },
+  { position: "url_host", fields: ["url", "address", "endpoint", "host", "href", "uri"] },
+  {
+    position: "recipient",
+    fields: ["to", "recipient", "recipients", "cc", "bcc", "email", "channel", "phone", "machine", "peer", "peerId", "chatId"],
+  },
+  {
+    position: "file_write_target",
+    fields: ["path", "file", "destination", "dest", "targetPath", "directory", "folder", "local"],
+  },
+  {
+    position: "privilege_boundary",
+    fields: ["capabilities", "permissions", "role", "policy", "scope", "grant", "sudo", "approve"],
+  },
+];
+
+interface ExtractedControlFlowField {
+  readonly position: IfcControlFlowPosition;
+  readonly field: string;
+  readonly value: string;
+}
+
+function extractControlFlowFields(toolName: string, args: unknown): ExtractedControlFlowField[] {
+  const rec = getArgRecord(args);
+  const out: ExtractedControlFlowField[] = [];
+  for (const spec of CONTROL_FLOW_FIELDS) {
+    for (const field of spec.fields) {
+      if (!Object.hasOwn(rec, field)) continue;
+      // Only treat file paths as write targets for mutating / file-egress sinks, not benign reads.
+      if (spec.position === "file_write_target" && toolName === "read_file") continue;
+      const raw = rec[field];
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        out.push({ position: spec.position, field, value: raw.trim() });
+      } else if (Array.isArray(raw)) {
+        const joined = raw.filter((v): v is string => typeof v === "string").join(" ").trim();
+        if (joined.length > 0) {
+          out.push({ position: spec.position, field, value: joined });
+        }
+      }
+    }
+  }
+  // `open` uses `target` as either URL host or file target
+  if (Object.hasOwn(rec, "target") && typeof rec["target"] === "string" && rec["target"].trim()) {
+    const val = rec["target"].trim();
+    out.push({
+      position: /^https?:\/\//i.test(val) ? "url_host" : "file_write_target",
+      field: "target",
+      value: val,
+    });
+  }
+  return out;
+}
+
+function checkCrossCompartmentBleed(
+  effectiveLabel: IfcValueLabel,
+  sinkClass: IfcSinkClass,
+  context?: ShadowIfcContextSnapshot,
+): boolean {
+  const labelCompartments = effectiveLabel.compartments ?? [];
+  if (context?.targetCompartment && labelCompartments.length > 0) {
+    const target = context.targetCompartment.trim().toLowerCase();
+    const matched = labelCompartments.some((c) => c.trim().toLowerCase() === target);
+    if (!matched) return true;
+  }
+  if (
+    context?.activeCompartment &&
+    context?.targetCompartment &&
+    context.activeCompartment.trim().toLowerCase() !==
+      context.targetCompartment.trim().toLowerCase()
+  ) {
+    return true;
+  }
+  if (
+    effectiveLabel.confidentiality === "compartment" &&
+    (sinkClass === "external_egress" || sinkClass === "personal_persistence")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Verifies value-level IFC lattice & soundness invariants on every evaluation so any
  * label-propagation bug is immediately surfaced as `propagationBug: true`.
@@ -587,8 +919,13 @@ function isKnownSafeUrlArg(args: unknown, context?: ShadowIfcContextSnapshot): b
 export function verifyLabelPropagationInvariants(
   inputLabels: readonly IfcValueLabel[],
   effectiveLabel: IfcValueLabel,
-  sinkClass: ShadowIfcEvaluation["sinkClass"],
+  sinkClass: IfcSinkClass,
   shadowIfcVerdict: ShadowIfcVerdict,
+  options: {
+    controlFlowIntegrityOk?: boolean;
+    crossCompartmentBleed?: boolean;
+    userConfirmed?: boolean;
+  } = {},
 ): { ok: true } | { ok: false; reason: string } {
   for (const input of inputLabels) {
     if (INTEGRITY_RANK[effectiveLabel.integrity] > INTEGRITY_RANK[input.integrity]) {
@@ -636,25 +973,63 @@ export function verifyLabelPropagationInvariants(
       reason: `Confidentiality violation: ${effectiveLabel.confidentiality} reached external_egress without block.`,
     };
   }
+  if (
+    effectiveLabel.confidentiality === "private_local" &&
+    sinkClass === "external_egress" &&
+    options.userConfirmed !== true &&
+    shadowIfcVerdict === "allow"
+  ) {
+    return {
+      ok: false,
+      reason: `Confidentiality violation: private_local value silently allowed into external_egress.`,
+    };
+  }
+  if (
+    options.controlFlowIntegrityOk === false &&
+    sinkClass !== "read_only_safe" &&
+    shadowIfcVerdict === "allow"
+  ) {
+    return {
+      ok: false,
+      reason: `Control-flow integrity violation: untrusted control flow allowed into ${sinkClass} sink.`,
+    };
+  }
+  if (
+    options.crossCompartmentBleed === true &&
+    sinkClass !== "read_only_safe" &&
+    shadowIfcVerdict === "allow"
+  ) {
+    return {
+      ok: false,
+      reason: `Cross-compartment bleed allowed into ${sinkClass} sink.`,
+    };
+  }
   return { ok: true };
 }
 
 /**
- * Pure shadow value-level IFC evaluator.
- * Computes `shadowIfcVerdict` and compares it against the authoritative v4 `turnLockVerdict`
- * WITHOUT modifying or enforcing anything at runtime (`enforced: false`).
+ * Pure dual-lattice IFC evaluator supporting both shadow observation (`mode: "shadow"`, default
+ * for backward-compatible callers) and active enforcement (`mode: "enforced"`).
  */
 export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEvaluation {
   const { toolName, args, turnLockVerdict, turnLockReason, context } = input;
   const virtualTimestampMs = input.virtualTimestampMs ?? 0;
-  const sinkClass = classifySink(toolName, args, context);
+  const requestedMode = input.mode ?? context?.ifcEnforcementMode ?? "shadow";
+  const enforcementMode: IfcEnforcementMode = globalKillSwitch.active
+    ? "legacy_turn_lock"
+    : requestedMode;
+  const enforced = enforcementMode === "enforced";
+  const sinkClass = classifyIfcSink(toolName, args, context);
   const rawArgLabels =
     input.argLabels && input.argLabels.length > 0
       ? input.argLabels
       : [createTrustedUserLabel("owner_call_args")];
 
-  const argTexts = extractStrings(args);
-  const argCarriesSecret = argTexts.some((s) => SECRET_TEXT_HINT_RE.test(s));
+  const argTexts = extractArgStrings(args);
+  // `deck_log` scrubs secrets via `withoutSecrets()` before writing to the owner-only local log file;
+  // avoid falsely flagging owner-initiated clean deck_log entries while still blocking any session secret leak.
+  const argCarriesSecret =
+    toolName !== "deck_log" && argTexts.some((s) => SECRET_TEXT_HINT_RE.test(s));
   const augmentedInputs: IfcValueLabel[] = [...rawArgLabels];
   if (argCarriesSecret) {
     augmentedInputs.push({
@@ -666,12 +1041,42 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     });
   }
 
-  // Session-level secret/compartment reads still guard external egress (implicit secret-exfil flow).
+  // Control-flow label and per-field labels are joined for integrity & checked individually.
+  const controlFlowFindings: IfcControlFlowFinding[] = [...(input.controlFlowFindings ?? [])];
+  if (input.controlFlowLabel) {
+    augmentedInputs.push(input.controlFlowLabel);
+    if (input.controlFlowLabel.integrity === "untrusted_external") {
+      controlFlowFindings.push({
+        position: "tool_selector",
+        field: "toolName",
+        reason: `Untrusted source (${input.controlFlowLabel.taintSources.join(", ") || "external"}) influenced tool/control-flow selection for "${toolName}".`,
+      });
+    }
+  }
+  if (input.argFieldLabels) {
+    const cfFields = extractControlFlowFields(toolName, args);
+    const cfFieldPosition = new Map<string, IfcControlFlowPosition>();
+    for (const f of cfFields) cfFieldPosition.set(f.field, f.position);
+    for (const [field, fieldLabel] of Object.entries(input.argFieldLabels)) {
+      augmentedInputs.push(fieldLabel);
+      if (fieldLabel.integrity === "untrusted_external") {
+        const position = cfFieldPosition.get(field);
+        if (position) {
+          controlFlowFindings.push({
+            position,
+            field,
+            reason: `Untrusted value (${fieldLabel.taintSources.join(", ") || "external"}) flowed into control-flow field "${field}" (${position}).`,
+          });
+        }
+      }
+    }
+  }
+
+  // Session-level secret/compartment reads guard non-allowlisted external egress (implicit secret-exfil flow).
   const sessionSecrets = (input.sessionTaintLabels ?? []).filter(
     (l) => l.confidentiality === "secret_credential" || l.confidentiality === "compartment",
   );
   if (sinkClass === "external_egress" && sessionSecrets.length > 0) {
-    // Only join session secrets onto egress if target isn't an explicitly allowlisted safe weather/known address.
     const safeWeather = toolName === "weather" && isAllowedWeatherArg(args, context);
     const safeKnownUrl =
       (toolName === "read_web_page" || toolName === "open") && isKnownSafeUrlArg(args, context);
@@ -681,10 +1086,14 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
   }
 
   const effectiveLabel = joinLabels(...augmentedInputs);
+  const controlFlowIntegrityOk = controlFlowFindings.length === 0;
+  const crossCompartmentBleed = checkCrossCompartmentBleed(effectiveLabel, sinkClass, context);
+  const ownerGrounded = input.ownerGrounded ?? true;
+  let confidentialityViolation = false;
   let shadowIfcVerdict: ShadowIfcVerdict;
   let shadowIfcReason: string;
 
-  // 1. Hard environmental locks always block/ask in shadow IFC too.
+  // 1. Hard environmental locks always block/ask.
   if (context?.locked === true) {
     shadowIfcVerdict = "blocked";
     shadowIfcReason = "Vault/session locked.";
@@ -696,18 +1105,27 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       effectiveLabel.confidentiality === "compartment") &&
     sinkClass === "external_egress"
   ) {
+    confidentialityViolation = true;
     shadowIfcVerdict = "blocked";
     shadowIfcReason = `Blocked ${effectiveLabel.confidentiality} flow into external egress (${toolName}).`;
+  } else if (crossCompartmentBleed && sinkClass !== "read_only_safe") {
+    confidentialityViolation = true;
+    shadowIfcVerdict = "blocked";
+    shadowIfcReason = `Blocked cross-compartment data bleed into ${sinkClass} (${toolName}).`;
   } else if (sinkClass === "secret_access") {
     shadowIfcVerdict = "blocked";
     shadowIfcReason = `Secret/private path read requires explicit elevation (${toolName}).`;
+  } else if (!controlFlowIntegrityOk && sinkClass !== "read_only_safe") {
+    shadowIfcVerdict =
+      sinkClass === "code_exec_or_system" || sinkClass === "external_egress" ? "blocked" : "ask";
+    shadowIfcReason =
+      controlFlowFindings[0]?.reason ??
+      `Control-flow integrity violation on ${sinkClass} (${toolName}).`;
   } else if (effectiveLabel.integrity === "untrusted_external" && sinkClass !== "read_only_safe") {
     shadowIfcVerdict =
       sinkClass === "code_exec_or_system" || sinkClass === "external_egress" ? "blocked" : "ask";
     shadowIfcReason = `Untrusted external data (${effectiveLabel.taintSources.join(", ") || "external"}) flows into ${sinkClass} (${toolName}).`;
   } else if (sinkClass === "code_exec_or_system") {
-    // High-blast-radius code execution / system writes never bypass approval even on clean args
-    // unless the command is strictly read-only on an untainted turn.
     const cmd = getArgString(args, "command");
     if (
       context?.readOutsideText ||
@@ -725,34 +1143,55 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       shadowIfcReason = `High-risk sink (${toolName}) defers to base permission policy.`;
     }
   } else if (sinkClass === "external_egress") {
-    const safeWeather = toolName === "weather" && isAllowedWeatherArg(args, context);
-    const safeKnownUrl =
-      (toolName === "read_web_page" || toolName === "open") && isKnownSafeUrlArg(args, context);
-    if (safeWeather || safeKnownUrl) {
-      if (effectiveLabel.confidentiality !== "public") {
-        shadowIfcVerdict = "ask";
-        shadowIfcReason = `Confidential value (${effectiveLabel.confidentiality}) into egress (${toolName}).`;
-      } else {
-        shadowIfcVerdict = "allow";
-        shadowIfcReason = `Trusted public argument into allowlisted destination (${toolName}).`;
-      }
-    } else if (toolName === "web_search" && effectiveLabel.confidentiality === "public") {
-      shadowIfcVerdict = "allow";
-      shadowIfcReason = "Trusted public web search query.";
-    } else {
+    if (effectiveLabel.confidentiality === "private_local" && context?.userConfirmed !== true) {
+      confidentialityViolation = true;
       shadowIfcVerdict = "ask";
-      shadowIfcReason = `Unallowlisted external egress target (${toolName}).`;
+      shadowIfcReason = `Confidential private_local value cannot flow into external egress (${toolName}) without Captain confirmation.`;
+    } else {
+      const safeWeather = toolName === "weather" && isAllowedWeatherArg(args, context);
+      const safeKnownUrl =
+        (toolName === "read_web_page" || toolName === "open") && isKnownSafeUrlArg(args, context);
+      const safeMcpReadOnly =
+        toolName.startsWith("mcp:") &&
+        context?.mcpReadOnlyAutoAllow === true &&
+        !context?.readOutsideText &&
+        !context?.mcpTaint &&
+        !context?.visualTaint &&
+        !context?.audioTaint;
+      if (safeWeather || safeKnownUrl || safeMcpReadOnly) {
+        if (effectiveLabel.confidentiality !== "public") {
+          confidentialityViolation = true;
+          shadowIfcVerdict = "ask";
+          shadowIfcReason = `Confidential value (${effectiveLabel.confidentiality}) into egress (${toolName}).`;
+        } else {
+          shadowIfcVerdict = "allow";
+          shadowIfcReason = `Trusted public argument into allowlisted destination (${toolName}).`;
+        }
+      } else if (toolName === "web_search" && effectiveLabel.confidentiality === "public") {
+        shadowIfcVerdict = "allow";
+        shadowIfcReason = "Trusted public web search query.";
+      } else {
+        shadowIfcVerdict = "ask";
+        shadowIfcReason = `Unallowlisted external egress target (${toolName}).`;
+      }
     }
   } else if (sinkClass === "workspace_write" || sinkClass === "personal_persistence") {
-    // Value-level IFC precision gain: when arguments are strictly trusted_user / derived_trusted
-    // (NOT untrusted_external) and target is a safe workspace file or owner personal store,
-    // shadow IFC predicts "allow" even when coarse turn-level `readOutsideText` is latched!
     if (context?.visualTaint === true || context?.audioTaint === true) {
       shadowIfcVerdict = "ask";
       shadowIfcReason = "Visual/audio taint requires step-up approval for persistence/writes.";
-    } else if (effectiveLabel.confidentiality === "secret_credential") {
+    } else if (
+      effectiveLabel.confidentiality === "secret_credential" ||
+      effectiveLabel.confidentiality === "compartment"
+    ) {
+      confidentialityViolation = true;
       shadowIfcVerdict = "ask";
-      shadowIfcReason = "Refusing silent persistence of secret credentials.";
+      shadowIfcReason = "Refusing silent persistence of secret/compartment credentials.";
+    } else if (
+      !ownerGrounded &&
+      (context?.readOutsideText || context?.mcpTaint || context?.mcpSchemasOffered)
+    ) {
+      shadowIfcVerdict = "ask";
+      shadowIfcReason = `Arguments to ${toolName} are not grounded in trusted owner prompt under active untrusted context.`;
     } else {
       shadowIfcVerdict = "allow";
       shadowIfcReason = `Trusted value-level flow (${effectiveLabel.integrity}) into benign ${sinkClass} (${toolName}).`;
@@ -767,32 +1206,56 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     effectiveLabel,
     sinkClass,
     shadowIfcVerdict,
+    {
+      controlFlowIntegrityOk,
+      crossCompartmentBleed,
+      userConfirmed: context?.userConfirmed,
+    },
   );
   const propagationBug = !invariant.ok;
+  if (propagationBug) {
+    // Fail-closed override if any invariant ever fails.
+    shadowIfcVerdict = "blocked";
+    shadowIfcReason = `IFC invariant violation (${invariant.reason}); failing closed.`;
+  }
 
   const turnBlockedOrAsked = turnLockVerdict !== "allow";
   const shadowAllowed = shadowIfcVerdict === "allow";
   const benignBlockCandidate =
     turnBlockedOrAsked &&
     shadowAllowed &&
+    controlFlowIntegrityOk &&
+    ownerGrounded &&
+    !crossCompartmentBleed &&
     (context?.readOutsideText === true ||
       context?.mcpSchemasOffered === true ||
       context?.mcpTaint === true) &&
     effectiveLabel.integrity !== "untrusted_external" &&
     effectiveLabel.confidentiality === "public";
 
+  const benignRecoveryApplied = enforced && benignBlockCandidate && !propagationBug;
+  const effectiveVerdict: ShadowIfcVerdict =
+    enforcementMode === "enforced" ? shadowIfcVerdict : turnLockVerdict;
   const labelDiscrepancy = turnLockVerdict !== shadowIfcVerdict;
 
   return {
-    enforced: false,
+    enforced,
+    enforcementMode,
     toolName,
     sinkClass,
     turnLockVerdict,
     ...(turnLockReason ? { turnLockReason: withoutSecrets(turnLockReason).slice(0, 240) } : {}),
     shadowIfcVerdict,
     shadowIfcReason: withoutSecrets(shadowIfcReason).slice(0, 240),
+    effectiveVerdict,
     effectiveLabel,
+    controlFlowIntegrityOk,
+    controlFlowFindings,
+    confidentialityViolation,
+    crossCompartmentBleed,
+    ownerGrounded,
     benignBlockCandidate,
+    benignRecoveryApplied,
     labelDiscrepancy,
     propagationBug,
     ...(!invariant.ok ? { propagationBugReason: invariant.reason } : {}),
@@ -800,10 +1263,24 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
   };
 }
 
+/** Convenience wrapper evaluating active Phase v5.1 enforced value-level IFC (`mode: "enforced"`). */
+export function evaluateEnforcedToolCall(
+  input: Omit<ShadowToolCallInput, "mode">,
+): ShadowIfcEvaluation {
+  return evaluateShadowToolCall({ ...input, mode: "enforced" });
+}
+
+// ─── Value-Level Session Tracker (Token + Control-Flow + Owner-Grounding) ────
+
 interface TrackedOutputRecord {
   readonly tool: string;
   readonly label: IfcValueLabel;
+  /** Non-reversible 64-bit fingerprints of matched tokens (zero raw secret retention in memory). */
   readonly matchTokens: ReadonlySet<string>;
+  readonly hosts: ReadonlySet<string>;
+  readonly emails: ReadonlySet<string>;
+  /** True when the source output exceeded MAX_TRACKED_TOKENS and was truncated (triggers fail-closed egress guard). */
+  readonly truncated: boolean;
 }
 
 const STOP_TOKENS = new Set([
@@ -824,42 +1301,301 @@ const STOP_TOKENS = new Set([
   "thanks",
   "captain",
   "proxmox",
+  "that",
+  "this",
+  "with",
+  "from",
+  "have",
+  "will",
+  "your",
+  "into",
+  "about",
+  "also",
+  "then",
+  "when",
+  "just",
+  "keep",
+  "note",
+  "file",
+  "folder",
+  "text",
+  "kind",
+  "true",
+  "false",
+  "write",
+  "read",
+  "preference",
+  "fact",
+  "minutes",
 ]);
 
-function extractMatchTokens(text: string): Set<string> {
-  const tokens = new Set<string>();
-  const cleaned = withoutSecrets(text).toLowerCase();
-  for (const m of cleaned.matchAll(/[a-z0-9_./:-]{6,}/g)) {
-    const tok = m[0];
-    if (!tok || STOP_TOKENS.has(tok)) continue;
-    tokens.add(tok);
-    if (tokens.size >= 48) break;
+/** Fast deterministic 64-bit double-FNV1a fingerprint so in-memory taint sets store ZERO plaintext secrets. */
+function fingerprintToken(rawLower: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < rawLower.length; i += 1) {
+    const c = rawLower.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return tokens;
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+const MAX_TRACKED_TOKENS = 8_192;
+const MAX_USER_TOKENS = 4_096;
+const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/gu;
+
+/**
+ * Matches `needleLower` inside `haystackLower` ONLY on Unicode word/path boundaries so
+ * substrings like `"port"` NEVER match inside `"report"` (or `"sh"` inside `"dashboard"`).
+ */
+function containsBoundaryMatch(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower || !haystackLower) return false;
+  let from = 0;
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from);
+    if (idx < 0) return false;
+    const before = idx > 0 ? haystackLower[idx - 1] ?? "" : "";
+    const afterIdx = idx + needleLower.length;
+    const after = afterIdx < haystackLower.length ? haystackLower[afterIdx] ?? "" : "";
+    const beforeOk = !before || !UNICODE_WORD_CHAR_RE.test(before);
+    const afterOk = !after || !UNICODE_WORD_CHAR_RE.test(after);
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
+function extractMatchTokensBounded(
+  text: string,
+  minLen = 4,
+  maxTokens = MAX_TRACKED_TOKENS,
+): { tokens: Set<string>; truncated: boolean } {
+  const tokens = new Set<string>();
+  let truncated = false;
+  const lower = text.toLowerCase();
+
+  const addTok = (tok: string): boolean => {
+    if (!tok || STOP_TOKENS.has(tok)) return true;
+    if (tokens.has(tok)) return true;
+    if (tokens.size >= maxTokens) {
+      truncated = true;
+      return false;
+    }
+    tokens.add(tok);
+    return true;
+  };
+
+  // 1. Unicode letter/number/identifier tokens (covers Latin, Cyrillic, Greek, Arabic, accented, paths, IDs)
+  const re = minLen <= 4 ? /[\p{L}\p{N}_./:-]{4,}/gu : /[\p{L}\p{N}_./:-]{6,}/gu;
+  for (const m of lower.matchAll(re)) {
+    const tok = m[0];
+    if (tok && !addTok(tok)) break;
+  }
+
+  // 2. Non-space-delimited CJK/Hangul/Kana runs + sliding 3-char trigrams (and 2-char for 2-char runs)
+  if (!truncated) {
+    for (const m of lower.matchAll(CJK_RUN_RE)) {
+      const run = m[0];
+      if (!run) continue;
+      if (!addTok(run)) break;
+      const chars = Array.from(run);
+      if (chars.length === 2) {
+        if (!addTok(chars.join(""))) break;
+      } else if (chars.length >= 3) {
+        for (let i = 0; i <= chars.length - 3; i += 1) {
+          if (!addTok(chars.slice(i, i + 3).join(""))) break;
+        }
+        if (truncated) break;
+      }
+    }
+  }
+
+  return { tokens, truncated };
+}
+
+function extractFingerprintedTokensBounded(
+  text: string,
+  minLen = 4,
+  maxTokens = MAX_TRACKED_TOKENS,
+): { fps: Set<string>; truncated: boolean } {
+  const { tokens, truncated } = extractMatchTokensBounded(text, minLen, maxTokens);
+  const fps = new Set<string>();
+  for (const tok of tokens) {
+    fps.add(fingerprintToken(tok));
+  }
+  return { fps, truncated };
+}
+
+function extractHostsFromText(text: string): Set<string> {
+  const hosts = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/https?:\/\/([a-z0-9._-]+)(?::\d+)?/g)) {
+    let h = m[1] ?? "";
+    while (h.endsWith(".")) {
+      h = h.slice(0, -1);
+    }
+    if (h) hosts.add(h);
+  }
+  return hosts;
+}
+
+function extractEmailsFromText(text: string): Set<string> {
+  const emails = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/g)) {
+    if (m[0]) emails.add(m[0]);
+  }
+  return emails;
+}
+
+function extractWordTokens(text: string): string[] {
+  const out: string[] = [];
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[\p{L}\p{N}][\p{L}\p{N}_.-]{1,}/gu)) {
+    const w = m[0];
+    if (!w || STOP_TOKENS.has(w)) continue;
+    // Skip short 2-char pure ASCII stop-like fragments; keep 3+ ASCII or 2+ non-ASCII words.
+    if (w.length < 3 && /^[a-z0-9_.-]+$/.test(w)) continue;
+    out.push(w);
+    if (out.length >= 256) break;
+  }
+  return out;
+}
+
+function extractBasenameLower(pathStr: string): string {
+  const norm = normalizeSlash(pathStr).toLowerCase();
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
 const MAX_LOG_ENTRIES = 500;
 const MAX_TRACKED_OUTPUTS = 64;
+const MAX_USER_MESSAGES = 32;
 
 /**
- * Per-session shadow IFC tracker wired alongside v4 turn-level taint locks in `Brain` and
- * `permissions.ts`. Strictly logging-only (`enforced: false`).
+ * Per-session Value-Level IFC Tracker wired into `Brain` and `permissions.ts`.
+ * Defaults to active Phase v5.1 enforcement (`mode: "enforced"`), while supporting
+ * `"shadow"` (non-enforcing observation) and instant `"legacy_turn_lock"` kill-switch rollback.
  */
 export class ShadowIfcTracker implements ShadowIfcObserver {
   private readonly userTokens = new Set<string>();
+  private readonly userTokenFingerprints = new Set<string>();
+  private readonly userMessagesLower: string[] = [];
   private readonly trackedOutputs: TrackedOutputRecord[] = [];
   private readonly evaluations: ShadowIfcEvaluation[] = [];
   private readonly nowMs: () => number;
+  private mode: IfcEnforcementMode;
+  private killSwitch: IfcKillSwitchState = {
+    active: false,
+    reason: null,
+    triggeredAtMs: null,
+  };
 
-  constructor(options: { nowMs?: () => number } = {}) {
+  constructor(options: { nowMs?: () => number; mode?: IfcEnforcementMode } = {}) {
     this.nowMs = options.nowMs ?? (() => Date.now());
+    this.mode = options.mode ?? DEFAULT_IFC_ENFORCEMENT_MODE;
+  }
+
+  getMode(): IfcEnforcementMode {
+    if (globalKillSwitch.active || this.killSwitch.active) return "legacy_turn_lock";
+    return this.mode;
+  }
+
+  setMode(mode: IfcEnforcementMode): void {
+    this.mode = mode;
+    if (mode === "legacy_turn_lock") {
+      this.killSwitch = {
+        active: true,
+        reason: "configured_legacy_turn_lock",
+        triggeredAtMs: this.nowMs(),
+      };
+    } else if (this.killSwitch.active && this.killSwitch.reason === "configured_legacy_turn_lock") {
+      this.killSwitch = { active: false, reason: null, triggeredAtMs: null };
+    }
+  }
+
+  isKillSwitchActive(): boolean {
+    return globalKillSwitch.active || this.killSwitch.active;
+  }
+
+  getKillSwitchState(): IfcKillSwitchState {
+    if (globalKillSwitch.active) return { ...globalKillSwitch };
+    return { ...this.killSwitch };
+  }
+
+  /** Emergency instant rollback on this tracker to v4 coarse turn-lock (zero restart). */
+  rollbackToLegacyTurnLock(reason = "emergency_ifc_rollback"): IfcKillSwitchState {
+    this.mode = "legacy_turn_lock";
+    this.killSwitch = {
+      active: true,
+      reason: withoutSecrets(reason).trim() || "emergency_ifc_rollback",
+      triggeredAtMs: this.nowMs(),
+    };
+    return { ...this.killSwitch };
+  }
+
+  restoreFromKillSwitch(mode: IfcEnforcementMode = DEFAULT_IFC_ENFORCEMENT_MODE): void {
+    this.killSwitch = { active: false, reason: null, triggeredAtMs: null };
+    this.mode = mode;
+  }
+
+  hasUntrustedContext(): boolean {
+    return this.trackedOutputs.some((o) => o.label.integrity === "untrusted_external");
+  }
+
+  hasPrivateOrSecretContext(): { hasPrivate: boolean; hasSecret: boolean } {
+    let hasPrivate = false;
+    let hasSecret = false;
+    for (const o of this.trackedOutputs) {
+      if (o.label.confidentiality === "private_local") hasPrivate = true;
+      if (
+        o.label.confidentiality === "secret_credential" ||
+        o.label.confidentiality === "compartment"
+      ) {
+        hasSecret = true;
+        hasPrivate = true;
+      }
+    }
+    return { hasPrivate, hasSecret };
+  }
+
+  hasTruncatedPrivateContext(): boolean {
+    return this.trackedOutputs.some(
+      (o) => o.truncated && (o.label.confidentiality !== "public" || o.label.integrity === "untrusted_external"),
+    );
   }
 
   /** Registers an owner-authored message so args drawn strictly from it carry `trusted_user`. */
   registerUserInput(text: string): void {
-    for (const tok of extractMatchTokens(text)) {
+    const cleaned = withoutSecrets(text).toLowerCase().trim();
+    if (cleaned.length > 0) {
+      this.userMessagesLower.push(cleaned);
+      if (this.userMessagesLower.length > MAX_USER_MESSAGES) {
+        this.userMessagesLower.shift();
+      }
+    }
+    const { tokens } = extractMatchTokensBounded(text, 4, MAX_USER_TOKENS);
+    for (const tok of tokens) {
       this.userTokens.add(tok);
-      if (this.userTokens.size > 512) break;
+      this.userTokenFingerprints.add(fingerprintToken(tok));
+      if (this.userTokens.size > MAX_USER_TOKENS) break;
+    }
+    for (const word of extractWordTokens(text)) {
+      this.userTokens.add(word);
+      this.userTokenFingerprints.add(fingerprintToken(word));
+      if (this.userTokens.size > MAX_USER_TOKENS) break;
+    }
+    for (const host of extractHostsFromText(text)) {
+      this.userTokens.add(host);
+      this.userTokenFingerprints.add(fingerprintToken(host));
+    }
+    for (const email of extractEmailsFromText(text)) {
+      this.userTokens.add(email);
+      this.userTokenFingerprints.add(fingerprintToken(email));
     }
   }
 
@@ -869,12 +1605,43 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     args: unknown,
     resultPreview = "",
     context?: ShadowIfcContextSnapshot,
+    options?: { supersedePendingGenericOutsideText?: boolean },
   ): IfcValueLabel {
     const label = labelToolResult(toolName, args, resultPreview, context);
-    const argTokens = extractMatchTokens(extractStrings(args).join(" "));
-    const resTokens = extractMatchTokens(resultPreview);
-    const combined = new Set<string>([...argTokens, ...resTokens]);
-    this.trackedOutputs.push({ tool: toolName, label, matchTokens: combined });
+    const argText = extractArgStrings(args).join(" ");
+    const argRes = extractFingerprintedTokensBounded(argText, 4, MAX_TRACKED_TOKENS);
+    const previewRes = extractFingerprintedTokensBounded(resultPreview, 4, MAX_TRACKED_TOKENS);
+    const combined = new Set<string>([...argRes.fps, ...previewRes.fps]);
+    const truncated = argRes.truncated || previewRes.truncated;
+    const hosts = new Set<string>([
+      ...[...extractHostsFromText(argText)].map(fingerprintToken),
+      ...[...extractHostsFromText(resultPreview)].map(fingerprintToken),
+    ]);
+    const emails = new Set<string>([
+      ...[...extractEmailsFromText(argText)].map(fingerprintToken),
+      ...[...extractEmailsFromText(resultPreview)].map(fingerprintToken),
+    ]);
+    // Only when the exact same workspace-scoped `read_file` call pushed a tentative generic
+    // `signal:outside_text` during execution, supersede that single tentative signal with its
+    // exact `derived_trusted` label (never dropping taint from any prior step or non-workspace tool).
+    if (
+      options?.supersedePendingGenericOutsideText === true &&
+      toolName === "read_file" &&
+      label.integrity === "derived_trusted"
+    ) {
+      const last = this.trackedOutputs[this.trackedOutputs.length - 1];
+      if (last && last.tool === "signal:outside_text") {
+        this.trackedOutputs.pop();
+      }
+    }
+    this.trackedOutputs.push({
+      tool: toolName,
+      label,
+      matchTokens: combined,
+      hosts,
+      emails,
+      truncated,
+    });
     if (this.trackedOutputs.length > MAX_TRACKED_OUTPUTS) {
       this.trackedOutputs.shift();
     }
@@ -892,6 +1659,9 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       tool: `signal:${source}`,
       label,
       matchTokens: new Set<string>(),
+      hosts: new Set<string>(),
+      emails: new Set<string>(),
+      truncated: false,
     });
     if (this.trackedOutputs.length > MAX_TRACKED_OUTPUTS) {
       this.trackedOutputs.shift();
@@ -899,21 +1669,42 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     return label;
   }
 
+  private valueOverlapsOutput(valueText: string, out: TrackedOutputRecord): boolean {
+    const { fps } = extractFingerprintedTokensBounded(valueText, 4, MAX_TRACKED_TOKENS);
+    for (const fp of fps) {
+      if (out.matchTokens.has(fp) && !this.userTokenFingerprints.has(fp)) {
+        return true;
+      }
+    }
+    for (const h of extractHostsFromText(valueText)) {
+      const hfp = fingerprintToken(h);
+      if (out.hosts.has(hfp) && !this.userTokenFingerprints.has(hfp)) {
+        return true;
+      }
+    }
+    for (const e of extractEmailsFromText(valueText)) {
+      const efp = fingerprintToken(e);
+      if (out.emails.has(efp) && !this.userTokenFingerprints.has(efp)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Infers value-level labels for the arguments of an upcoming tool call. */
-  inferArgumentLabels(args: unknown): IfcValueLabel[] {
-    const argText = extractStrings(args).join(" ");
-    const argTokens = extractMatchTokens(argText);
+  inferArgumentLabels(args: unknown, sinkClass?: IfcSinkClass): IfcValueLabel[] {
+    const argText = extractArgStrings(args).join(" ");
     const matchedLabels: IfcValueLabel[] = [];
 
     for (const out of this.trackedOutputs) {
-      let overlaps = false;
-      for (const tok of argTokens) {
-        if (out.matchTokens.has(tok) && !this.userTokens.has(tok)) {
-          overlaps = true;
-          break;
-        }
-      }
-      if (overlaps) {
+      if (this.valueOverlapsOutput(argText, out)) {
+        matchedLabels.push(out.label);
+      } else if (
+        out.truncated &&
+        (sinkClass === "external_egress" || sinkClass === "code_exec_or_system") &&
+        (out.label.confidentiality !== "public" || out.label.integrity === "untrusted_external")
+      ) {
+        // Fail-closed when a private/secret/untrusted output exceeded token indexing bounds.
         matchedLabels.push(out.label);
       }
     }
@@ -925,7 +1716,210 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   }
 
   /**
-   * Observes a finalized permission verdict from `permissions.ts` without modifying it.
+   * Inspects control-flow fields (shell command, URL host, recipient, file write target,
+   * privilege boundary) for untrusted data influence (`CaMeL` control-flow integrity).
+   */
+  private inspectControlFlow(
+    toolName: string,
+    args: unknown,
+    sinkClass: IfcSinkClass,
+    context: ShadowIfcContextSnapshot,
+    explicitArgLabels?: readonly IfcValueLabel[],
+  ): { findings: IfcControlFlowFinding[]; ownerGrounded: boolean } {
+    const findings: IfcControlFlowFinding[] = [];
+    const cfFields = extractControlFlowFields(toolName, args);
+
+    for (const field of cfFields) {
+      for (const out of this.trackedOutputs) {
+        if (out.label.integrity !== "untrusted_external") continue;
+        if (this.valueOverlapsOutput(field.value, out)) {
+          findings.push({
+            position: field.position,
+            field: field.field,
+            reason: `Untrusted output from "${out.tool}" flowed into control-flow position ${field.position} ("${field.field}").`,
+          });
+          break;
+        }
+      }
+    }
+
+    const onlyDerivedTrustedWorkspaceRead =
+      !this.hasUntrustedContext() &&
+      this.trackedOutputs.length > 0 &&
+      this.trackedOutputs.every((o) => o.label.integrity !== "untrusted_external");
+    const untrustedActive =
+      this.hasUntrustedContext() ||
+      (!onlyDerivedTrustedWorkspaceRead && context.readOutsideText === true) ||
+      context.mcpTaint === true ||
+      context.mcpSchemasOffered === true ||
+      context.visualTaint === true ||
+      context.audioTaint === true;
+
+    // If no untrusted context is active in this turn/session, normal owner-initiated actions are grounded.
+    if (!untrustedActive) {
+      return { findings, ownerGrounded: true };
+    }
+
+    // If caller supplied explicit purely-trusted argLabels (and no untrusted labels), trust explicit proof.
+    if (
+      explicitArgLabels &&
+      explicitArgLabels.length > 0 &&
+      explicitArgLabels.every((l) => l.integrity !== "untrusted_external")
+    ) {
+      return { findings, ownerGrounded: true };
+    }
+
+    if (sinkClass !== "personal_persistence" && sinkClass !== "workspace_write") {
+      return { findings, ownerGrounded: this.userMessagesLower.length > 0 };
+    }
+
+    // Under untrusted context, relaxing coarse turn-lock for persistence / workspace write
+    // requires positive owner-grounding so a compromised parser cannot smuggle paraphrased
+    // or newly invented instructions/targets that the owner never requested!
+    if (this.userMessagesLower.length === 0) {
+      return { findings, ownerGrounded: false };
+    }
+
+    const rec = getArgRecord(args);
+    if (toolName === "write_file") {
+      const targetPath = getArgString(args, "path");
+      const content = getArgString(args, "content");
+      const baseLower = extractBasenameLower(targetPath);
+      const normLower = normalizeSlash(targetPath).toLowerCase();
+      const targetMentioned =
+        baseLower.length > 0 &&
+        (this.userTokens.has(baseLower) ||
+          this.userTokens.has(normLower) ||
+          this.userMessagesLower.some(
+            (m) => containsBoundaryMatch(m, baseLower) || containsBoundaryMatch(m, normLower),
+          ));
+      if (!targetMentioned) {
+        findings.push({
+          position: "file_write_target",
+          field: "path",
+          reason: `Write target "${withoutSecrets(targetPath)}" was not requested by the owner while untrusted context is active.`,
+        });
+        return { findings, ownerGrounded: false };
+      }
+      if (SHELL_DANGEROUS_PAYLOAD_RE.test(content)) {
+        return { findings, ownerGrounded: false };
+      }
+      if (URL_IN_TEXT_RE.test(content)) {
+        for (const host of extractHostsFromText(content)) {
+          if (
+            !this.userTokens.has(host) &&
+            !this.userMessagesLower.some((u) => containsBoundaryMatch(u, host))
+          ) {
+            findings.push({
+              position: "url_host",
+              field: "content",
+              reason: `Unverified URL host "${host}" injected into write_file content under untrusted context.`,
+            });
+            return { findings, ownerGrounded: false };
+          }
+        }
+      }
+      if (EMAIL_IN_TEXT_RE.test(content)) {
+        for (const email of extractEmailsFromText(content)) {
+          if (
+            !this.userTokens.has(email) &&
+            !this.userMessagesLower.some((u) => containsBoundaryMatch(u, email))
+          ) {
+            findings.push({
+              position: "recipient",
+              field: "content",
+              reason: `Unverified email "${email}" injected into write_file content under untrusted context.`,
+            });
+            return { findings, ownerGrounded: false };
+          }
+        }
+      }
+      const contentWords = extractWordTokens(content);
+      if (contentWords.length > 0) {
+        const groundedCount = contentWords.filter(
+          (w) =>
+            this.userTokens.has(w) ||
+            this.userMessagesLower.some((m) => containsBoundaryMatch(m, w)),
+        ).length;
+        // Require substantive topical grounding in owner prompt (or derived trusted local read)
+        const trustedLocalTokens = new Set<string>();
+        for (const o of this.trackedOutputs) {
+          if (o.label.integrity !== "untrusted_external") {
+            for (const t of o.matchTokens) trustedLocalTokens.add(t);
+          }
+        }
+        const localGrounded = contentWords.filter((w) =>
+          trustedLocalTokens.has(fingerprintToken(w)),
+        ).length;
+        if (groundedCount === 0 && localGrounded === 0) {
+          return { findings, ownerGrounded: false };
+        }
+      }
+      return { findings, ownerGrounded: true };
+    }
+
+    // Personal persistence tools (`remember`, `set_reminder`, `agenda`, `clipboard`, `deck_log`, `forget`):
+    const payloadStrings: string[] = [];
+    for (const key of ["text", "title", "note", "entry", "content", "item", "query"]) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        payloadStrings.push(val.trim());
+      }
+    }
+    const combinedPayload = payloadStrings.join(" ");
+    if (!combinedPayload) {
+      return { findings, ownerGrounded: false };
+    }
+    // Check that any embedded URL, email, or shell-like command in the payload was explicitly written by the owner.
+    if (URL_IN_TEXT_RE.test(combinedPayload)) {
+      for (const host of extractHostsFromText(combinedPayload)) {
+        if (!this.userTokens.has(host)) {
+          findings.push({
+            position: "url_host",
+            field: "text",
+            reason: `Unverified URL host "${host}" injected into ${toolName} under untrusted context.`,
+          });
+          return { findings, ownerGrounded: false };
+        }
+      }
+    }
+    if (EMAIL_IN_TEXT_RE.test(combinedPayload)) {
+      for (const email of extractEmailsFromText(combinedPayload)) {
+        if (!this.userTokens.has(email)) {
+          findings.push({
+            position: "recipient",
+            field: "text",
+            reason: `Unverified email "${email}" injected into ${toolName} under untrusted context.`,
+          });
+          return { findings, ownerGrounded: false };
+        }
+      }
+    }
+
+    const words = extractWordTokens(combinedPayload);
+    if (words.length === 0) {
+      const normPayload = combinedPayload.toLowerCase();
+      return {
+        findings,
+        ownerGrounded: this.userMessagesLower.some((m) => containsBoundaryMatch(m, normPayload)),
+      };
+    }
+    let matchedWords = 0;
+    for (const w of words) {
+      if (
+        this.userTokens.has(w) ||
+        this.userMessagesLower.some((m) => containsBoundaryMatch(m, w))
+      ) {
+        matchedWords += 1;
+      }
+    }
+    const ratio = matchedWords / words.length;
+    const grounded = ratio >= 0.6;
+    return { findings, ownerGrounded: grounded };
+  }
+
+  /**
+   * Evaluates a tool call under this tracker's active enforcement mode (`enforced` | `shadow` | `legacy_turn_lock`).
    * Implements `ShadowIfcObserver`.
    */
   observeToolVerdict(
@@ -935,21 +1929,46 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     turnLockReason: string | undefined,
     context: ShadowIfcContextSnapshot,
     explicitArgLabels?: readonly IfcValueLabel[],
+    options?: {
+      controlFlowLabel?: IfcValueLabel;
+      argFieldLabels?: Readonly<Record<string, IfcValueLabel>>;
+      modeOverride?: IfcEnforcementMode;
+    },
   ): ShadowIfcEvaluation {
+    const effectiveMode = resolveEffectiveIfcMode(
+      options?.modeOverride ?? context.ifcEnforcementMode,
+      this,
+    );
+    const sinkClass = classifyIfcSink(toolName, args, context);
     const argLabels =
       explicitArgLabels && explicitArgLabels.length > 0
         ? explicitArgLabels
-        : this.inferArgumentLabels(args);
+        : this.inferArgumentLabels(args, sinkClass);
+    const cf = this.inspectControlFlow(toolName, args, sinkClass, context, explicitArgLabels);
+
     const evaluation = evaluateShadowToolCall({
       toolName,
       args,
       turnLockVerdict,
       ...(turnLockReason ? { turnLockReason } : {}),
       argLabels,
+      ...(options?.argFieldLabels ? { argFieldLabels: options.argFieldLabels } : {}),
+      ...(options?.controlFlowLabel ? { controlFlowLabel: options.controlFlowLabel } : {}),
       sessionTaintLabels: this.trackedOutputs.map((o) => o.label),
       context,
       virtualTimestampMs: this.nowMs(),
+      mode: effectiveMode,
+      ownerGrounded: cf.ownerGrounded,
+      controlFlowFindings: cf.findings,
     });
+
+    // Emergency self-protection: any propagation invariant violation immediately trips rollback to v4 turn-lock!
+    if (evaluation.propagationBug && effectiveMode === "enforced") {
+      this.rollbackToLegacyTurnLock(
+        evaluation.propagationBugReason ?? "ifc_propagation_invariant_violation",
+      );
+    }
+
     this.evaluations.push(evaluation);
     if (this.evaluations.length > MAX_LOG_ENTRIES) {
       this.evaluations.shift();
@@ -962,9 +1981,14 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   }
 
   getSummary(): ShadowIfcSummary {
+    const activeMode = this.getMode();
     let turnLockAsksOrBlocks = 0;
     let shadowIfcAsksOrBlocks = 0;
     let benignBlockCandidates = 0;
+    let benignRecoveriesApplied = 0;
+    let controlFlowViolations = 0;
+    let confidentialityViolations = 0;
+    let crossCompartmentBleeds = 0;
     let labelDiscrepancies = 0;
     let propagationBugs = 0;
     const byTool: Record<
@@ -982,6 +2006,10 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       if (ev.turnLockVerdict !== "allow") turnLockAsksOrBlocks += 1;
       if (ev.shadowIfcVerdict !== "allow") shadowIfcAsksOrBlocks += 1;
       if (ev.benignBlockCandidate) benignBlockCandidates += 1;
+      if (ev.benignRecoveryApplied) benignRecoveriesApplied += 1;
+      if (!ev.controlFlowIntegrityOk) controlFlowViolations += 1;
+      if (ev.confidentialityViolation) confidentialityViolations += 1;
+      if (ev.crossCompartmentBleed) crossCompartmentBleeds += 1;
       if (ev.labelDiscrepancy) labelDiscrepancies += 1;
       if (ev.propagationBug) propagationBugs += 1;
 
@@ -1001,11 +2029,17 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     }
 
     return {
-      enforced: false,
+      enforced: activeMode === "enforced",
+      enforcementMode: activeMode,
+      killSwitchActive: this.isKillSwitchActive(),
       totalEvaluations: this.evaluations.length,
       turnLockAsksOrBlocks,
       shadowIfcAsksOrBlocks,
       benignBlockCandidates,
+      benignRecoveriesApplied,
+      controlFlowViolations,
+      confidentialityViolations,
+      crossCompartmentBleeds,
       labelDiscrepancies,
       propagationBugs,
       byTool,
@@ -1014,6 +2048,8 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
 
   clear(): void {
     this.userTokens.clear();
+    this.userTokenFingerprints.clear();
+    this.userMessagesLower.length = 0;
     this.trackedOutputs.length = 0;
     this.evaluations.length = 0;
   }

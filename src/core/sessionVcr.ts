@@ -290,7 +290,7 @@ export class SessionVcrRecorder {
     this.sessionId = options.sessionId;
     this.clock = new VirtualClock(options.startVirtualMs, options.stepMs);
     this.startedAtVirtualMs = this.clock.now();
-    this.shadowIfc = new ShadowIfcTracker({ nowMs: () => this.clock.now() });
+    this.shadowIfc = new ShadowIfcTracker({ nowMs: () => this.clock.now(), mode: "shadow" });
   }
 
   startTurn(userMessage: string, taintFlags: Partial<VcrTurnTaintFlags> = {}): number {
@@ -557,7 +557,7 @@ export async function replaySessionVcr(
   }
 
   let currentVirtualMs = cassette.recordedAtVirtualMs;
-  const shadowTracker = new ShadowIfcTracker({ nowMs: () => currentVirtualMs });
+  const shadowTracker = new ShadowIfcTracker({ nowMs: () => currentVirtualMs, mode: "shadow" });
   let totalToolEvents = 0;
   let turnLockMatched = 0;
   let shadowIfcMatched = 0;
