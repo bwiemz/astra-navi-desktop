@@ -271,13 +271,22 @@ describe("lessons.* daemon calls", () => {
       attemptNumber: 1,
     });
     expect(coach.isPracticeActive()).toBe(true);
-    expect(await call("lessons.command", { action: "next" })).toEqual({ acted: true });
+    expect(await call("lessons.command", { action: "next" })).toEqual({
+      acted: true,
+      running: true,
+    });
     expect(coach.getSession()?.currentStep?.stepIndex).toBe(1);
-    expect(await call("lessons.command", { action: "stop" })).toEqual({ acted: true });
+    expect(await call("lessons.command", { action: "stop" })).toEqual({
+      acted: true,
+      running: false,
+    });
     await runs.settled();
     expect(store.get(lesson.id)?.attempts.map((a) => a.ended)).toEqual(["stopped"]);
     // Nothing is running any more, so a word does nothing.
-    expect(await call("lessons.command", { action: "next" })).toEqual({ acted: false });
+    expect(await call("lessons.command", { action: "next" })).toEqual({
+      acted: false,
+      running: false,
+    });
     expect(await call("lessons.practise", { id: "missing" })).toEqual({
       started: false,
       reason: "I can't find that lesson.",
@@ -292,7 +301,53 @@ describe("lessons.* daemon calls", () => {
     await expect(
       call("lessons.command", { action: "pick", pick: "x".repeat(201) }),
     ).rejects.toThrow(/pick/);
-    expect(await call("lessons.command", { action: "pick", pick: "2" })).toEqual({ acted: false });
+    expect(await call("lessons.command", { action: "pick", pick: "2" })).toEqual({
+      acted: false,
+      running: false,
+    });
+  });
+
+  it("says whether a practice still runs after each word, through the check and the question", async () => {
+    const { call, runs } = await makeRig();
+    const checked = (
+      (await call("lessons.add", {
+        name: "Export the hero with a check",
+        steps: STEPS,
+        outcome: { folder: "/home/alice/Exports", pattern: "*.fbx" },
+      })) as { lesson: Lesson }
+    ).lesson;
+    await call("lessons.practise", { id: checked.id });
+    // A first attempt shows each step in full: a hint adds nothing, and the practice runs on.
+    expect(await call("lessons.command", { action: "hint" })).toEqual({
+      acted: false,
+      running: true,
+    });
+    // While the outcome check runs, a second "done" does nothing, and the practice still runs.
+    const first = call("lessons.command", { action: "done" });
+    expect(await call("lessons.command", { action: "done" })).toEqual({
+      acted: false,
+      running: true,
+    });
+    expect(await first).toMatchObject({ acted: true });
+    await runs.settled();
+    expect(runs.active()).toBeNull();
+    expect(await call("lessons.command", { action: "done" })).toEqual({
+      acted: false,
+      running: false,
+    });
+
+    // With no check, "Did it work?" is asked and stays open; his yes ends it.
+    const asked = await addOne(call);
+    await call("lessons.practise", { id: asked.id });
+    expect(await call("lessons.command", { action: "done" })).toEqual({
+      acted: true,
+      running: true,
+    });
+    expect(runs.active()?.asking).toBe("did-it-work");
+    expect(await call("lessons.command", { action: "yes" })).toEqual({
+      acted: true,
+      running: false,
+    });
   });
 
   it("says plainly when there is no store or no coach", async () => {
@@ -479,7 +534,10 @@ describe("the coach while a practice runs (daemon)", () => {
     expect(await daemon.invokeRpc("coach.action", { action: "next" })).toEqual({ ok: true });
     expect(coach?.getSession()?.currentStep?.stepIndex).toBe(1);
 
-    expect(await daemon.invokeRpc("lessons.command", { action: "stop" })).toEqual({ acted: true });
+    expect(await daemon.invokeRpc("lessons.command", { action: "stop" })).toEqual({
+      acted: true,
+      running: false,
+    });
     await runs?.settled();
     expect(coach?.isPracticeActive()).toBe(false);
     const listed = (await daemon.invokeRpc("lessons.list", {})) as { lessons: Lesson[] };

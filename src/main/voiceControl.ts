@@ -860,7 +860,7 @@ interface RunningPractice {
   askedAt: number | null;
   /**
    * Sends it a command, and resolves whether his words were taken: embedded at once, without
-   * waiting for the command; attached once her daemon answers whether it acted.
+   * waiting for the command; attached once her daemon answers whether it acted and still runs.
    */
   command(action: PracticeAction, pick?: string): Promise<boolean>;
   /** Ends it as stopped, or closes its question unanswered, without waiting for it. */
@@ -940,9 +940,13 @@ export interface VoiceControllerDeps {
   practiceRuns?: () => Pick<PracticeRuns, "active" | "command" | "endAsStopped"> | null;
   /**
    * Attached: drives the practice her daemon runs (`lessons.command`), and answers whether it
-   * acted. Asked only while the last coach payload (`notePracticePayload`) shows a practice.
+   * acted and whether a practice still runs after it. Asked only while the last coach payload
+   * (`notePracticePayload`) shows a practice.
    */
-  commandAttachedPractice?: (action: PracticeAction, pick?: string) => Promise<boolean>;
+  commandAttachedPractice?: (
+    action: PracticeAction,
+    pick?: string,
+  ) => Promise<{ acted: boolean; running: boolean }>;
   /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
   voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
   /** Optional durable timer manager for zero-LLM fast voice timer commands. */
@@ -2233,12 +2237,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       askedAt: shown.asking === "did-it-work" ? (attachedAsk?.at ?? null) : null,
       command: async (action, pick) => {
         try {
-          if (await remote(action, pick)) return true;
+          const { acted, running } = await remote(action, pick);
+          // A practice still running took his words even when they did nothing (a second "done"
+          // during the check, a hint already shown): answered here, as embedded.
+          if (acted || running) return true;
         } catch (error) {
           warnPractice(error);
         }
-        // Her daemon did not act (it runs no such practice now, or did not answer): what the card
-        // showed is stale, so it is forgotten, and his words go on as if no practice ran.
+        // No practice runs there now (it ended, or its question closed), or her daemon did not
+        // answer: what the card showed is stale, so it is forgotten, and his words go on.
         if (attachedPractice === shown) attachedPractice = null;
         return false;
       },

@@ -176,6 +176,15 @@ type AudioEvent = Extract<VoiceEvent, { type: "audio" }>;
 /** Where his words went: answered here (without the brain), or to the brain. */
 type Routed = { route: "here" } | { route: "brain"; text: string; overReadOut: boolean };
 
+/** What her daemon answers to one `lessons.command`, or "fails" for no answer at all. */
+type DaemonAnswer = { acted: boolean; running: boolean } | "fails";
+/** It acted, and the practice runs on. */
+const ACTS: DaemonAnswer = { acted: true, running: true };
+/** The practice runs on, but these words did nothing (a second "done" during the check). */
+const DID_NOTHING: DaemonAnswer = { acted: false, running: true };
+/** No practice runs there now: it ended, or its question closed. */
+const NONE_RUNNING: DaemonAnswer = { acted: false, running: false };
+
 /** What the practice was told. */
 interface PracticeLog {
   /** Commands, in order; "stop" counts in `ends` instead. */
@@ -198,8 +207,8 @@ interface Rig {
   practice(asking: Asking | "none"): void;
   /** Attached: hands the voice a coach payload's practice, as index.ts does. */
   payload(practice: CoachPractice | null): void;
-  /** Attached: what her daemon answers to `lessons.command` ("acts": `{ acted }`; "fails": no answer). */
-  daemon: { answer: "acts" | "does-not-act" | "fails" };
+  /** Attached: what her daemon answers to each `lessons.command` (by default, ACTS). */
+  daemon: { answer: (action: PracticeAction) => DaemonAnswer };
   /** Says words that begin at `startMs` (an offset from BASE; by default later than any before). */
   say(words: string, startMs?: number): Promise<Routed>;
   /** Moves the stepped clock to `BASE + ms`. */
@@ -255,17 +264,21 @@ async function rig(options: RigOptions = {}): Promise<Rig> {
     routed({ route: "brain", text, overReadOut: sendOptions.overReadOut === true });
   };
   const chunkWaiters: ((audio: AudioEvent) => void)[] = [];
-  const daemon: Rig["daemon"] = { answer: "acts" };
-  const record = async (action: PracticeAction, pick?: string): Promise<boolean> => {
+  const daemon: Rig["daemon"] = { answer: () => ACTS };
+  const record = async (
+    action: PracticeAction,
+    pick?: string,
+  ): Promise<{ acted: boolean; running: boolean }> => {
     if (action === "stop") log.ends += 1;
     else log.commands.push([action, pick]);
-    if (daemon.answer === "fails") throw new Error("her daemon did not answer");
-    return daemon.answer === "acts";
+    const answer = daemon.answer(action);
+    if (answer === "fails") throw new Error("her daemon did not answer");
+    return answer;
   };
   let shown: { lessonId: string; name: string; asking: Asking; askedAt?: number } | null = null;
   const runs = {
     active: () => shown,
-    command: record,
+    command: async (action: PracticeAction, pick?: string) => (await record(action, pick)).acted,
     endAsStopped: () => {
       log.ends += 1;
       // As PracticeRuns does: an ended practice is no longer active.
@@ -834,20 +847,76 @@ describe("attached: her daemon runs the practice", () => {
   );
 
   it(
-    "words her daemon did not act on, or got no answer for, go on to the brain, and the card is forgotten",
+    "words her daemon did nothing with while its practice runs are answered here, and the practice stays",
+    async () => {
+      const v = await rig({ mode: "attached" });
+      v.practice(null);
+      // A hint on a step already showing its title: nothing to add, the practice runs on.
+      v.daemon.answer = (action) => (action === "hint" ? DID_NOTHING : ACTS);
+      expect(await v.say("hint")).toEqual(HERE);
+      expect(await v.say("hint")).toEqual(HERE);
+      // Still noted: his next practice word still goes to her daemon, and a stop still ends it.
+      expect(await v.say("next")).toEqual(HERE);
+      expect(v.log.commands).toEqual([
+        ["hint", undefined],
+        ["hint", undefined],
+        ["next", undefined],
+      ]);
+      expect(await v.say("stop")).toEqual(HERE);
+      expect(v.fastKinds.at(-1)).toBe("stop");
+      expect(v.log.ends).toBe(1);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "a second 'done' while her daemon checks the outcome is answered here and never reaches the brain",
+    async () => {
+      const v = await rig({ mode: "attached" });
+      v.practice(null);
+      expect(await v.say("done")).toEqual(HERE);
+      // During the check every word but a stop does nothing there, and the practice runs on.
+      v.daemon.answer = (action) => (action === "stop" ? ACTS : DID_NOTHING);
+      expect(await v.say("done")).toEqual(HERE);
+      expect(await v.say("I'm done")).toEqual(HERE);
+      expect(await v.say("next")).toEqual(HERE);
+      expect(v.log.commands).toEqual([
+        ["done", undefined],
+        ["done", undefined],
+        ["done", undefined],
+        ["next", undefined],
+      ]);
+      expect(v.log.ends).toBe(0);
+      // The verdict's end line arrives: that card is over, and his words go to the brain again.
+      v.payload({
+        lessonId: "lesson-1",
+        name: "Export the hero",
+        say: PRACTICE_LINES.passed("hero.fbx", "Exports"),
+      });
+      expect(await v.say("done")).toEqual(toBrain("done"));
+      expect(v.log.commands).toHaveLength(4);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "words that leave no practice running there, or get no answer, go on to the brain, and the card is forgotten",
     async () => {
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
       const v = await rig({ mode: "attached" });
       v.practice(null);
-      v.daemon.answer = "does-not-act";
+      v.daemon.answer = () => NONE_RUNNING;
       expect(await v.say("hint")).toEqual(toBrain("hint"));
       expect(v.log.commands).toEqual([["hint", undefined]]);
-      // The practice it showed is stale: the next words are not even asked about.
+      // The practice it showed is stale: the next words are not even asked about, and a stop
+      // has no practice to end.
       expect(await v.say("next")).toEqual(toBrain("next"));
       expect(v.log.commands).toHaveLength(1);
+      expect(await v.say("stop")).toEqual(HERE);
+      expect(v.log.ends).toBe(0);
 
       v.practice("which-part");
-      v.daemon.answer = "fails";
+      v.daemon.answer = () => "fails";
       expect(await v.say("2")).toEqual(toBrain("2"));
       expect(await v.say("3")).toEqual(toBrain("3"));
       expect(v.log.commands).toEqual([
@@ -856,9 +925,27 @@ describe("attached: her daemon runs the practice", () => {
       ]);
 
       v.practice(null);
-      v.daemon.answer = "acts";
+      v.daemon.answer = () => ACTS;
       expect(await v.say("hint")).toEqual(HERE);
       expect(v.log.commands).toHaveLength(3);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "a yes her daemon finds past its own answer window reaches the brain: the question closed there",
+    async () => {
+      const v = await rig({ mode: "attached" });
+      v.at(100_000);
+      v.practice("did-it-work");
+      // In time by this desktop's clock, late by her daemon's: it closes the question, runs nothing.
+      v.daemon.answer = (action) => (action === "yes" ? NONE_RUNNING : ACTS);
+      expect(await v.say("yes", 100_000 + 2_000)).toEqual(toBrain("yes"));
+      expect(v.log.commands).toEqual([["yes", undefined]]);
+      expect(v.log.ends).toBe(0);
+      // Forgotten: a no after it is plain words too.
+      expect(await v.say("no", 100_000 + 4_000)).toEqual(toBrain("no"));
+      expect(v.log.commands).toHaveLength(1);
     },
     testLimit(20_000),
   );
@@ -1102,7 +1189,12 @@ describe("her fixed end line", () => {
     const voiceDeps = src.slice(src.indexOf("const voice = createVoiceController({"));
     const deps = voiceDeps.slice(0, voiceDeps.indexOf("\n});"));
     expect(deps).toContain("practiceRuns: () => daemon?.getPracticeRuns() ?? null,");
-    expect(deps).toContain('remote.call<{ acted?: unknown } | null>("lessons.command", {');
+    expect(deps).toContain(
+      'remote.call<{ acted?: unknown; running?: unknown } | null>(\n      "lessons.command",',
+    );
+    expect(deps).toContain(
+      "return { acted: answer?.acted === true, running: answer?.running === true };",
+    );
     expect(src).toContain(
       "const speakPracticeLine = practiceLineSpeaker((line) => voice.sayPracticeLine(line));",
     );

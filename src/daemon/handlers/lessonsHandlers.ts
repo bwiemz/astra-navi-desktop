@@ -164,7 +164,9 @@ export function createLessonsHandlers(deps: LessonsHandlerDeps): Record<string, 
         action as PracticeAction,
         action === "pick" ? (pick as string) : undefined,
       );
-      return { acted };
+      // Read after the command: a practice can run on with words that did nothing (a second
+      // "done" during the check), and the desktop answers those itself rather than its brain.
+      return { acted, running: runs.active() !== null };
     },
   };
 }

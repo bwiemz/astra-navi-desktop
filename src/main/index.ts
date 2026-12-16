@@ -2061,12 +2061,13 @@ const voice = createVoiceController({
   practiceRuns: () => daemon?.getPracticeRuns() ?? null,
   commandAttachedPractice: async (action, pick) => {
     const remote = attachedClient;
-    if (!remote) return false;
-    const answer = await remote.call<{ acted?: unknown } | null>("lessons.command", {
-      action,
-      ...(pick === undefined ? {} : { pick }),
-    });
-    return answer?.acted === true;
+    if (!remote) return { acted: false, running: false };
+    const answer = await remote.call<{ acted?: unknown; running?: unknown } | null>(
+      "lessons.command",
+      { action, ...(pick === undefined ? {} : { pick }) },
+    );
+    // A daemon that does not say `running` is read as none running, so his words go on.
+    return { acted: answer?.acted === true, running: answer?.running === true };
   },
   spatialBinder: () => daemon?.getSpatialBinder() ?? null,
   onSpatialCaptured: (ctx) => {
