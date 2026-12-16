@@ -351,6 +351,8 @@ export async function detectFocusContext(options: {
       ) {
         screenLocked = true;
       }
+      // The screen saver said the lock screen is up (on X11 too, beside the idle time).
+      if (screenLocked === undefined && idle.locked === true) screenLocked = true;
     } catch {
       // Fall back to safe defaults if desktop idle probe is unavailable.
     }
