@@ -32,6 +32,7 @@ import {
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
 import { SEALED_MODEL_KEY_FILE } from "./modelKey.ts";
+import { isHeldForLaterSetAside } from "./heldForLaterFiles.ts";
 import {
   resolveLocalSecretBackend,
   zeroBuffer,
@@ -422,7 +423,8 @@ export async function quarantineLockedDataDir(
   const candidates: string[] = [];
 
   for (const entry of entries) {
-    if (!isRecoveryEnvelopeTarget(entry.name)) continue;
+    // Her held-for-later set-asides do not end in ".enc", but they hold the same words.
+    if (!isRecoveryEnvelopeTarget(entry.name) && !isHeldForLaterSetAside(entry.name)) continue;
     const full = join(realDir, entry.name);
     const st = await lstat(full);
     if (st.isSymbolicLink()) {
