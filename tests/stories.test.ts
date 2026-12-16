@@ -84,6 +84,20 @@ describe("errorSignature", () => {
     expect(a).toBe(c);
   });
 
+  // R70, pins errorSignature in stories.ts: `baseName(quoted) || quoted`, so a quoted token that
+  // ends in a separator keeps its name instead of dropping it.
+  it("a quoted token ending in a separator is kept whole, case-folded", () => {
+    const op = errorSignature({ file: "a.cpp", text: "no match for 'operator/'" });
+    const src = errorSignature({ file: "a.cpp", text: "cannot open 'src/'" });
+    expect(op).toBe("|a.cpp|no match for operator/");
+    expect(src).toBe("|a.cpp|cannot open src/");
+    expect(errorSignature({ file: "a.cpp", text: "cannot open 'lib\\'" })).toBe(
+      "|a.cpp|cannot open lib\\",
+    );
+    expect(errorSignature({ file: "a.cpp", text: "cannot open 'lib/'" })).not.toBe(src);
+    expect(errorSignature({ file: "a.cpp", text: "cannot open 'SRC/'" })).toBe(src);
+  });
+
   it("all-empty item gives null", () => {
     expect(errorSignature({ text: "" })).toBeNull();
     expect(errorSignature({ text: "  42  " })).toBeNull();

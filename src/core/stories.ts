@@ -26,7 +26,8 @@ export function errorSignature(item: Pick<DetailItem, "code" | "file" | "text">)
   const unquoted = item.text.replace(QUOTED, (_all, a?: string, b?: string, c?: string) => {
     const quoted = (a ?? b ?? c ?? "").trim();
     // R5: a quoted path is kept as its base name, so the same header under another root matches.
-    const name = (/[\\/]/.test(quoted) ? baseName(quoted) : quoted).toLowerCase();
+    // R70: one that ends in a separator ('operator/', 'src/') has none, and is kept whole.
+    const name = (/[\\/]/.test(quoted) ? baseName(quoted) || quoted : quoted).toLowerCase();
     if (name !== "") identifiers.push(name);
     return " ";
   });
