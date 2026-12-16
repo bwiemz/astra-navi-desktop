@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Her skill evolution is read before anything of it is saved, and a key she can't read is never replaced.** Her skill-evolution key and ledger are no longer written until they have been read, so a save that raced her start can't cover his file. A key that can't be read for any reason except a missing file is refused rather than replaced, and the evolution settings show which file to move out of her data folder. After an unlock, calls from other windows or tools wait for her to finish starting (up to a minute), and if her start failed they are refused, saying so, until she is restarted.
 - **A saved file she can open but can't read is kept, not written over.** When one of her sealed files decrypted but didn't parse (damaged, hand-edited, or written by a newer version of her), the store started empty and its next save replaced his file. Now that file is renamed to `<name>.unopened-<random>` before the save, a warning names it, and she starts from empty as before. Her two signing keys and the mission lease refuse to load instead: the error names the file and says to move it out of her data folder to start over. The skill-evolution ledger starts paused when it can't be read, so a damaged file never lifts a safety pause.
 
 ## [1.0.0-beta.2] - 2026-12-15
