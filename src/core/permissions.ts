@@ -81,7 +81,19 @@ import {
   type OrderRequest,
   type StandingOrder,
 } from "./standingOrders.ts";
-import type { ShadowIfcObserver } from "./shadowIfc.ts";
+import {
+  AgentSpecMonitor,
+  type AgentSpecEvaluationResult,
+} from "./agentSpecMonitor.ts";
+import type { DeclarativePolicyIr } from "./formalPolicySeam.ts";
+import {
+  resolveEffectiveIfcMode,
+  type IfcEnforcementMode,
+  type IfcValueLabel,
+  type ShadowIfcContextSnapshot,
+  type ShadowIfcEvaluation,
+  type ShadowIfcObserver,
+} from "./shadowIfc.ts";
 
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
@@ -287,11 +299,26 @@ export interface PolicyContext {
    */
   weatherAllowedPlaces?: readonly string[];
   /**
-   * Optional v5.0 shadow value-level IFC observer (STRICTLY NON-ENFORCING).
-   * Logs shadow verdicts alongside the authoritative turn-level taint lock without
-   * ever modifying runtime allow/ask/block decisions.
+   * Optional Phase v5.1 Value-Level IFC tracker (`ShadowIfcTracker`).
+   * Active enforcement applies when effective `ifcEnforcementMode === "enforced"` (with instant
+   * kill-switch rollback to `"legacy_turn_lock"`). Omitting `shadowIfc` preserves 100% v4
+   * coarse turn-lock fail-closed behavior.
    */
   shadowIfc?: ShadowIfcObserver;
+  /** Optional explicit override for IFC enforcement mode (`"enforced" | "shadow" | "legacy_turn_lock"`). */
+  ifcEnforcementMode?: IfcEnforcementMode;
+  /** Optional explicit control-flow label when external data influenced tool selection. */
+  ifcControlFlowLabel?: IfcValueLabel;
+  /** Optional per-field argument IFC labels for fine-grained control-flow enforcement. */
+  ifcArgFieldLabels?: Readonly<Record<string, IfcValueLabel>>;
+  /** Optional active compartment identifier for cross-compartment bleed checks. */
+  activeCompartment?: string;
+  /** Optional target compartment identifier for cross-compartment bleed checks. */
+  targetCompartment?: string;
+  /** Optional active `Progent` Declarative Policy IR enforced by `AgentSpecMonitor`. */
+  activePolicyIr?: DeclarativePolicyIr;
+  /** Optional `AgentSpec` deterministic runtime monitor evaluated before tool dispatch (`< 1 ms`). */
+  agentSpecMonitor?: AgentSpecMonitor;
 }
 
 // ---------- the verdict ----------
@@ -1155,41 +1182,140 @@ export function toolVerdict(
   return withLinkMemo(() => judgeToolCall(toolName, input, context));
 }
 
+const DEFAULT_SHARED_AGENT_SPEC_MONITOR = new AgentSpecMonitor();
+
+function buildIfcContextSnapshot(context: PolicyContext): ShadowIfcContextSnapshot {
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  return {
+    workspace: context.workspace,
+    ...(context.home ? { home: context.home } : {}),
+    ...(context.readOutsideText ? { readOutsideText: true } : {}),
+    ...(visualTainted ? { visualTaint: true } : {}),
+    ...(context.audioTaint ? { audioTaint: true } : {}),
+    ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),
+    ...(context.mcpTaint ? { mcpTaint: true } : {}),
+    ...(context.mcpSchemasOffered ? { mcpSchemasOffered: true } : {}),
+    ...(context.handsOff ? { handsOff: true } : {}),
+    ...(context.locked ? { locked: true } : {}),
+    ...(context.away ? { away: true } : {}),
+    ...(context.pointerTakenOver ? { pointerTakenOver: true } : {}),
+    ...(context.privateDirs ? { privateDirs: context.privateDirs } : {}),
+    ...(context.protectedFiles ? { protectedFiles: context.protectedFiles } : {}),
+    ...(context.weatherAllowedPlaces
+      ? { weatherAllowedPlaces: context.weatherAllowedPlaces }
+      : {}),
+    ...(context.isKnownAddress ? { isKnownAddress: context.isKnownAddress } : {}),
+    ...(context.ifcEnforcementMode ? { ifcEnforcementMode: context.ifcEnforcementMode } : {}),
+    ...(context.activeCompartment ? { activeCompartment: context.activeCompartment } : {}),
+    ...(context.targetCompartment ? { targetCompartment: context.targetCompartment } : {}),
+  };
+}
+
 function observeShadowIfc(
   toolName: string,
   input: unknown,
   decision: "allow" | "ask" | "blocked",
   reason: string | undefined,
   context: PolicyContext,
-): void {
+): ShadowIfcEvaluation | null {
   const observer = context.shadowIfc;
-  if (!observer) return;
+  if (!observer) return null;
   try {
-    const visualTainted =
-      context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
-    observer.observeToolVerdict(toolName, input, decision, reason, {
-      workspace: context.workspace,
-      ...(context.home ? { home: context.home } : {}),
-      ...(context.readOutsideText ? { readOutsideText: true } : {}),
-      ...(visualTainted ? { visualTaint: true } : {}),
-      ...(context.audioTaint ? { audioTaint: true } : {}),
-      ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),
-      ...(context.mcpTaint ? { mcpTaint: true } : {}),
-      ...(context.mcpSchemasOffered ? { mcpSchemasOffered: true } : {}),
-      ...(context.handsOff ? { handsOff: true } : {}),
-      ...(context.locked ? { locked: true } : {}),
-      ...(context.away ? { away: true } : {}),
-      ...(context.pointerTakenOver ? { pointerTakenOver: true } : {}),
-      ...(context.privateDirs ? { privateDirs: context.privateDirs } : {}),
-      ...(context.protectedFiles ? { protectedFiles: context.protectedFiles } : {}),
-      ...(context.weatherAllowedPlaces
-        ? { weatherAllowedPlaces: context.weatherAllowedPlaces }
-        : {}),
-      ...(context.isKnownAddress ? { isKnownAddress: context.isKnownAddress } : {}),
-    });
+    return observer.observeToolVerdict(
+      toolName,
+      input,
+      decision,
+      reason,
+      buildIfcContextSnapshot(context),
+      undefined,
+      {
+        ...(context.ifcControlFlowLabel ? { controlFlowLabel: context.ifcControlFlowLabel } : {}),
+        ...(context.ifcArgFieldLabels ? { argFieldLabels: context.ifcArgFieldLabels } : {}),
+        ...(context.ifcEnforcementMode ? { modeOverride: context.ifcEnforcementMode } : {}),
+      },
+    );
   } catch {
-    // Shadow IFC logging is strictly non-enforcing and MUST NEVER alter or throw on tool calls.
+    // Observation errors must never break safe fallback; return null to preserve fail-closed turn-lock.
+    return null;
   }
+}
+
+function isCoarseTurnLockOnlyReason(reason: string): boolean {
+  if (!reason) return false;
+  if (
+    reason.includes("[MCP10]") ||
+    reason.includes(SENSITIVE_REASON) ||
+    reason.includes(GIT_CONTROL_REASON) ||
+    reason.includes(DECK_LOG_PROTECTED_REASON) ||
+    reason.includes(AWAY_DEVICE_REASON) ||
+    reason.includes(BROAD_REASON) ||
+    reason.includes(DANGEROUS_REASON) ||
+    reason.includes(ANOTHER_MACHINE_REASON) ||
+    reason.includes(WEB_REASON) ||
+    reason.includes(UNKNOWN_ADDRESS_REASON)
+  ) {
+    return false;
+  }
+  return /(?:She has read (?:a calendar, )?a web page|External MCP tool descriptions are loaded on this turn)/i.test(
+    reason,
+  );
+}
+
+function isAllowlistedEgressDestination(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+): boolean {
+  if (toolName === TOOLS.weather) {
+    const place = stringField(input, "place") ?? "";
+    return isAllowedWeatherPlace(place, context.weatherAllowedPlaces);
+  }
+  if (toolName === TOOLS.readWebPage || toolName === TOOLS.open) {
+    const url = stringField(input, "url") ?? stringField(input, "target") ?? "";
+    return Boolean(url && context.isKnownAddress?.(url));
+  }
+  return false;
+}
+
+function evaluateAgentSpecPreDispatch(
+  toolName: string,
+  input: unknown,
+  context: PolicyContext,
+  ifcEval: ShadowIfcEvaluation | null,
+): AgentSpecEvaluationResult | null {
+  const monitor =
+    context.agentSpecMonitor ??
+    (context.shadowIfc &&
+    resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc) === "enforced"
+      ? DEFAULT_SHARED_AGENT_SPEC_MONITOR
+      : null);
+  if (!monitor) return null;
+  const visualTainted =
+    context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+  const privCtx = context.shadowIfc?.hasPrivateOrSecretContext?.() ?? {
+    hasPrivate: false,
+    hasSecret: false,
+  };
+  return monitor.evaluate({
+    trigger: "before_tool_dispatch",
+    toolName,
+    args: input,
+    ...(ifcEval ? { ifcLabel: ifcEval.effectiveLabel, sinkClass: ifcEval.sinkClass } : {}),
+    ...(ifcEval ? { controlFlowIntegrityOk: ifcEval.controlFlowIntegrityOk } : {}),
+    ...(context.activeCompartment ? { activeCompartment: context.activeCompartment } : {}),
+    ...(context.targetCompartment ? { targetCompartment: context.targetCompartment } : {}),
+    ...(context.activePolicyIr ? { activePolicyIr: context.activePolicyIr } : {}),
+    readOutsideText: context.readOutsideText === true,
+    readPrivateData: privCtx.hasPrivate,
+    readSecretData: privCtx.hasSecret,
+    visualTaint: visualTainted,
+    audioTaint: context.audioTaint === true,
+    mcpTaint: context.mcpTaint === true,
+    handsOff: context.handsOff === true,
+    locked: context.locked === true,
+    destinationAllowlisted: isAllowlistedEgressDestination(toolName, input, context),
+  });
 }
 
 async function judgeToolCall(
@@ -1205,10 +1331,6 @@ async function judgeToolCall(
     observeShadowIfc(toolName, input, "blocked", reason, context);
     throw err;
   }
-  if (verdict.decision === "allow") {
-    observeShadowIfc(toolName, input, "allow", undefined, context);
-    return verdict;
-  }
 
   const visualTainted =
     context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
@@ -1217,6 +1339,64 @@ async function judgeToolCall(
   const mcpTainted = context.mcpTaint === true;
   const vaultLocked = context.locked === true;
   const readOutsideText = context.readOutsideText === true || visualTainted;
+
+  const effectiveIfcMode: IfcEnforcementMode = context.shadowIfc
+    ? resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc)
+    : "legacy_turn_lock";
+  const ifcEnforced = Boolean(context.shadowIfc) && effectiveIfcMode === "enforced";
+
+  if (verdict.decision === "allow") {
+    const ifcEval = observeShadowIfc(toolName, input, "allow", undefined, context);
+    const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+
+    // Hard blocks from AgentSpec (Policy IR privilege expansion & cross-compartment bleed)
+    // ALWAYS throw before any step-up confirmation path.
+    if (
+      specRes &&
+      specRes.action === "block" &&
+      specRes.matchedRules.some(
+        (r) =>
+          r.id === "spec.policy_ir_privilege_expansion" ||
+          r.id === "spec.cross_compartment_bleed",
+      )
+    ) {
+      throw new Error(specRes.reason ?? `Blocked by AgentSpec monitor on "${toolName}".`);
+    }
+
+    // Enforced Value-Level IFC tightening: even when v4 base rules allow a call on a benign turn
+    // (e.g., `web_search` or workspace `write_file`), NEVER allow secret/private egress, untrusted
+    // control-flow hijack, cross-compartment bleed, or AgentSpec violations without confirmation!
+    if (ifcEnforced && ifcEval) {
+      if (
+        ifcEval.propagationBug ||
+        ifcEval.confidentialityViolation ||
+        ifcEval.crossCompartmentBleed ||
+        !ifcEval.controlFlowIntegrityOk ||
+        ifcEval.shadowIfcVerdict !== "allow"
+      ) {
+        const enforcedReason = `[IFC] ${ifcEval.shadowIfcReason}`;
+        const tightened: Verdict = {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: enforcedReason,
+        };
+        const actionPreview = buildActionPreview(toolName, input, tightened, context);
+        return { ...tightened, actionPreview };
+      }
+    }
+    if (specRes && !specRes.allowed) {
+      const specVerdict: Verdict = {
+        decision: "ask",
+        sensitive: true,
+        rememberable: false,
+        reason: specRes.reason ?? `AgentSpec requires confirmation for "${toolName}".`,
+      };
+      const actionPreview = buildActionPreview(toolName, input, specVerdict, context);
+      return { ...specVerdict, actionPreview };
+    }
+    return verdict;
+  }
 
   // Hard blocks, taint latches, away/handsOff/locked states NEVER consult CapabilityGrants (`SA-5b`):
   // Host test execution (`plugin:code.run_tests`) runs arbitrary repository code outside the
@@ -1263,14 +1443,112 @@ async function judgeToolCall(
         workspace: context.workspace,
       });
       if (matched) {
-        observeShadowIfc(toolName, input, "allow", `matchedGrant:${matched.grantId}`, context);
-        return { decision: "allow", matchedGrantId: matched.grantId };
+        const ifcEval = observeShadowIfc(
+          toolName,
+          input,
+          "allow",
+          `matchedGrant:${matched.grantId}`,
+          context,
+        );
+        const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+        if (
+          (!ifcEnforced || !ifcEval || ifcEval.shadowIfcVerdict === "allow") &&
+          (!specRes || specRes.allowed)
+        ) {
+          return { decision: "allow", matchedGrantId: matched.grantId };
+        }
       }
     }
   }
 
-  const actionPreview = buildActionPreview(toolName, input, verdict, context);
-  let summary = verdict.summary;
+  const ifcEval = observeShadowIfc(toolName, input, "ask", verdict.reason, context);
+  const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+
+  // Hard block from AgentSpec on Policy IR escalation or cross-compartment bleed.
+  if (
+    specRes &&
+    specRes.action === "block" &&
+    specRes.matchedRules.some(
+      (r) =>
+        r.id === "spec.policy_ir_privilege_expansion" ||
+        r.id === "spec.cross_compartment_bleed",
+    )
+  ) {
+    throw new Error(specRes.reason ?? `Blocked by AgentSpec monitor on "${toolName}".`);
+  }
+
+  // Enforced Value-Level IFC Benign Multi-Step Recovery:
+  // When a coarse turn-level `readOutsideText` / `mcpSchemasOffered` lock asked about a safe
+  // local persistence/workspace action whose arguments carry ZERO untrusted taint, ZERO secret
+  // confidentiality, clean owner-grounded control flow, and clean AgentSpec pass -> allow!
+  if (
+    ifcEnforced &&
+    ifcEval &&
+    !ifcEval.propagationBug &&
+    ifcEval.shadowIfcVerdict === "allow" &&
+    ifcEval.controlFlowIntegrityOk &&
+    ifcEval.ownerGrounded &&
+    !ifcEval.confidentialityViolation &&
+    !ifcEval.crossCompartmentBleed &&
+    ifcEval.effectiveLabel.integrity !== "untrusted_external" &&
+    ifcEval.effectiveLabel.confidentiality === "public" &&
+    (ifcEval.sinkClass === "personal_persistence" || ifcEval.sinkClass === "workspace_write") &&
+    !verdict.sensitive &&
+    verdict.rememberable !== false &&
+    !verdict.commandRisk &&
+    !vaultLocked &&
+    !context.handsOff &&
+    !context.away &&
+    !visualTainted &&
+    !audioTainted &&
+    !contextPulseTainted &&
+    isCoarseTurnLockOnlyReason(verdict.reason) &&
+    (!specRes || specRes.allowed)
+  ) {
+    return { decision: "allow" };
+  }
+
+  const ifcHardSignal =
+    ifcEnforced &&
+    Boolean(
+      ifcEval &&
+        (ifcEval.confidentialityViolation ||
+          ifcEval.crossCompartmentBleed ||
+          !ifcEval.controlFlowIntegrityOk ||
+          ifcEval.effectiveLabel.integrity === "untrusted_external" ||
+          ifcEval.shadowIfcVerdict === "blocked"),
+    );
+
+  const tightenedSensitive =
+    verdict.sensitive || ifcHardSignal || Boolean(specRes && !specRes.allowed);
+
+  const tightenedRememberable =
+    codeRunTests ||
+    verdict.rememberable === false ||
+    ifcHardSignal ||
+    Boolean(specRes && !specRes.allowed)
+      ? false
+      : verdict.rememberable;
+
+  const extraNote =
+    specRes && !specRes.allowed && specRes.reason && !verdict.reason.includes(specRes.reason)
+      ? `\n${specRes.reason}`
+      : ifcEnforced &&
+          ifcEval &&
+          ifcEval.shadowIfcVerdict === "blocked" &&
+          !verdict.reason.includes(ifcEval.shadowIfcReason)
+        ? `\n[IFC] ${ifcEval.shadowIfcReason}`
+        : "";
+
+  const finalVerdict: Verdict = {
+    ...verdict,
+    sensitive: tightenedSensitive,
+    ...(tightenedRememberable !== undefined ? { rememberable: tightenedRememberable } : {}),
+    reason: `${verdict.reason}${extraNote}`,
+  };
+
+  const actionPreview = buildActionPreview(toolName, input, finalVerdict, context);
+  let summary = finalVerdict.summary;
   if (!summary && codeRunTests) {
     const described = describeCodeRunTestsRequest(input, context.workspace);
     summary = {
@@ -1280,10 +1558,8 @@ async function judgeToolCall(
       rawCommand: described.rawCommand,
     };
   }
-  observeShadowIfc(toolName, input, "ask", verdict.reason, context);
   return {
-    ...verdict,
-    ...(codeRunTests ? { rememberable: false } : {}),
+    ...finalVerdict,
     actionPreview,
     ...(summary ? { summary: { ...summary, actionPreview } } : {}),
   };

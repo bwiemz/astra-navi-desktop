@@ -129,7 +129,15 @@ import { EscalationRefusedError } from "./cascade.ts";
 import { MoodStream } from "./moodStream.ts";
 import { BRAIN_MODELS } from "./models.ts";
 import {
+  AgentSpecMonitor,
+  type AgentSpecAuditEntry,
+  type AgentSpecStats,
+} from "./agentSpecMonitor.ts";
+import {
+  resolveEffectiveIfcMode,
   ShadowIfcTracker,
+  type IfcEnforcementMode,
+  type IfcKillSwitchState,
   type ShadowIfcEvaluation,
   type ShadowIfcSummary,
 } from "./shadowIfc.ts";
@@ -1039,8 +1047,12 @@ export class Brain {
   private turnDryRun = false;
   /** Watches the order of her calls across every kind of tool; see `BrainDeps.sequenceGuard`. */
   private readonly sequenceGuard: ToolSequenceGuard;
-  /** Phase v5.0 strictly non-enforcing shadow value-level IFC telemetry tracker. */
-  private readonly shadowIfc = new ShadowIfcTracker();
+  /** Phase v5.1 Enforced Value-Level IFC (`CaMeL`/`FIDES`) tracker with instant kill-switch. */
+  private readonly shadowIfc: ShadowIfcTracker;
+  /** Phase v5.1 `AgentSpec` deterministic runtime monitor (< 1 ms before tool dispatch & reply emission). */
+  private readonly agentSpecMonitor = new AgentSpecMonitor();
+  /** Tracks whether `noteOutsideText` fired inside the currently executing tool call. */
+  private noteOutsideTextInActiveCall = false;
   private readonly ownTurnHooks = new TurnHookPipeline();
   private readonly coActRouter = new CoActHybridRouter();
   private conformalCalibrationStore: ConformalCalibrationStore | null = null;
@@ -1066,6 +1078,9 @@ export class Brain {
   constructor(deps: BrainDeps) {
     this.deps = deps;
     this.sequenceGuard = deps.sequenceGuard ?? deps.mcp?.sequenceGuard ?? new ToolSequenceGuard();
+    this.shadowIfc = new ShadowIfcTracker({
+      mode: deps.config.value.ifcEnforcementMode,
+    });
     this.capabilityGrants = deps.capabilityGrants ?? null;
     this.principal =
       deps.principal?.trim() ||
@@ -1090,12 +1105,24 @@ export class Brain {
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
+          const specReply = this.agentSpecMonitor.evaluate({
+            trigger: "before_reply_emission",
+            replyText: delta,
+            readOutsideText: this.readOutsideText,
+            visualTaint: this.visualTaint !== null,
+            audioTaint: this.audioTaint,
+            mcpTaint: this.mcpTaint,
+          });
+          const safeDelta =
+            specReply.action === "sanitize" && typeof specReply.sanitizedText === "string"
+              ? specReply.sanitizedText
+              : delta;
           this.stillThinkingNote?.end();
           this.openReply();
           this.replyHasText = true;
           this.firstWordAt ??= Date.now();
-          this.replyText += delta;
-          this.deps.emit({ type: "text", delta });
+          this.replyText += safeDelta;
+          this.deps.emit({ type: "text", delta: safeDelta });
         },
         mood: (mood) => this.deps.emit({ type: "mood", mood }),
       },
@@ -1851,14 +1878,46 @@ export class Brain {
     }
   }
 
-  /** Returns the current v5.0 shadow value-level IFC summary (strictly non-enforcing). */
+  /** Returns the current Value-Level IFC summary (enforced or shadow per `ifcEnforcementMode`). */
   getShadowIfcSummary(): ShadowIfcSummary {
     return this.shadowIfc.getSummary();
   }
 
-  /** Returns recent v5.0 shadow value-level IFC evaluations (strictly non-enforcing). */
+  /** Returns recent Value-Level IFC evaluations. */
   getShadowIfcEvaluations(): readonly ShadowIfcEvaluation[] {
     return this.shadowIfc.getEvaluations();
+  }
+
+  /** Returns the active Value-Level IFC enforcement mode (respecting kill-switch & live config). */
+  getIfcEnforcementMode(): IfcEnforcementMode {
+    return resolveEffectiveIfcMode(this.deps.config.value.ifcEnforcementMode, this.shadowIfc);
+  }
+
+  /** Updates the live Value-Level IFC mode with zero restart required. */
+  setIfcEnforcementMode(mode: IfcEnforcementMode): void {
+    if (mode === "legacy_turn_lock") {
+      this.shadowIfc.rollbackToLegacyTurnLock("configured_legacy_turn_lock");
+    } else {
+      this.shadowIfc.restoreFromKillSwitch(mode);
+    }
+    void this.deps.config.update({ ifcEnforcementMode: mode }).catch(() => undefined);
+  }
+
+  /** Emergency instant kill-switch: rolls back IFC to v4 coarse turn-lock immediately (zero restart). */
+  rollbackIfcToLegacyTurnLock(reason = "emergency_ifc_rollback"): IfcKillSwitchState {
+    const state = this.shadowIfc.rollbackToLegacyTurnLock(reason);
+    void this.deps.config.rollbackIfcToLegacyTurnLock(reason);
+    return state;
+  }
+
+  /** Returns recent zero-secret `AgentSpec` deterministic monitor audit entries. */
+  getAgentSpecAuditLog(): readonly AgentSpecAuditEntry[] {
+    return this.agentSpecMonitor.getAuditLog();
+  }
+
+  /** Returns cumulative `AgentSpec` monitor statistics. */
+  getAgentSpecStats(): AgentSpecStats {
+    return this.agentSpecMonitor.getStats();
   }
 
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
@@ -4143,6 +4202,20 @@ export class Brain {
           }
 
           if (candidateText.length > 0) {
+            const specPreCommit = this.agentSpecMonitor.evaluate({
+              trigger: "before_reply_emission",
+              replyText: candidateText,
+              readOutsideText: this.readOutsideText,
+              visualTaint: this.visualTaint !== null,
+              audioTaint: this.audioTaint,
+              mcpTaint: this.mcpTaint,
+            });
+            if (
+              specPreCommit.action === "sanitize" &&
+              typeof specPreCommit.sanitizedText === "string"
+            ) {
+              candidateText = specPreCommit.sanitizedText;
+            }
             this.openReply();
             this.moodStream.commitHold(
               candidateText,
@@ -5713,6 +5786,8 @@ export class Brain {
         sequenceGuard: this.sequenceGuard,
         sequenceSession: CONVERSATION_SEQUENCE_SESSION,
         shadowIfc: this.shadowIfc,
+        ifcEnforcementMode: this.getIfcEnforcementMode(),
+        agentSpecMonitor: this.agentSpecMonitor,
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {
@@ -5795,6 +5870,7 @@ export class Brain {
         this.nonPulseOutsideText = true;
         this.lanOwnerHandoffBlocked = true;
         this.nonPulseLanHandoffBlocked = true;
+        this.noteOutsideTextInActiveCall = true;
         this.shadowIfc.recordTaintSignal("outside_text", "public");
       },
       // Every tool that pictures the screen (looking, finding words to click, grounding a
@@ -5874,6 +5950,8 @@ export class Brain {
           by: "her",
         }),
       traced: (call) => {
+        const genericOutsideFromThisCall = this.noteOutsideTextInActiveCall;
+        this.noteOutsideTextInActiveCall = false;
         if (call.outcome === "done") {
           try {
             let parsedInput: unknown = call.input;
@@ -5884,13 +5962,19 @@ export class Brain {
                 parsedInput = call.input;
               }
             }
-            this.shadowIfc.recordToolResult(call.tool, parsedInput, call.result, {
-              workspace: deps.environment.workspace,
-              home: deps.environment.home,
-              ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
-            });
+            this.shadowIfc.recordToolResult(
+              call.tool,
+              parsedInput,
+              call.result,
+              {
+                workspace: deps.environment.workspace,
+                home: deps.environment.home,
+                ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
+              },
+              { supersedePendingGenericOutsideText: genericOutsideFromThisCall },
+            );
           } catch {
-            // Shadow IFC logging is strictly non-enforcing and never disrupts tracing.
+            // IFC recording must never disrupt tool tracing.
           }
         }
         this.tracedCalls.push({

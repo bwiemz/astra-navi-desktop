@@ -959,7 +959,7 @@ describe("P6-4 Composable WASI WorkflowRunner Pipelines (wasmWorkflowRunner.ts)"
       },
     });
 
-    // 1. Transitive untrusted-read -> pure_compute -> write_vfs MUST propagate taint and block write_vfs!
+    // 1. Phase v5.1 Pre-Flight Bounded CTL blocks static `read_untrusted -> pure_compute -> write_vfs` BEFORE Step 1!
     const untrustedChain = await runner.run({
       id: "untrusted-to-write",
       mode: "sequential",
@@ -988,16 +988,14 @@ describe("P6-4 Composable WASI WorkflowRunner Pipelines (wasmWorkflowRunner.ts)"
     });
     expect(untrustedChain.ok).toBe(false);
     expect(untrustedChain.status).toBe("blocked");
-    expect(untrustedChain.reasonCode).toBe("TAINTED_PRIVILEGED_STEP_BLOCKED");
-    expect(seenTaintedByStep["fetch-untrusted"]).toBe(false);
-    expect(seenTaintedByStep["format-summary"]).toBe(true);
-    expect(executedSteps).toEqual(["fetch-untrusted", "format-summary"]);
-    expect(untrustedChain.stepOutcomes["save-file"]?.status).toBe("blocked");
+    expect(untrustedChain.reasonCode).toBe("CTL_PREFLIGHT_BLOCKED");
+    expect(untrustedChain.ctlVerification?.ok).toBe(false);
+    expect(executedSteps).toEqual([]);
     expect(verifyWorkflowActionLog(untrustedChain.actionLog, untrustedChain.hmacKey).valid).toBe(
       true,
     );
 
-    // 2. Sensitive-data -> pure_compute -> network exfiltration chain MUST be blocked by ToolSequenceGuard!
+    // 2. Phase v5.1 Pre-Flight Bounded CTL blocks static `sensitive_data -> pure_compute -> network` BEFORE Step 1!
     executedSteps.length = 0;
     const exfilChain = await runner.run({
       id: "sensitive-to-network",
@@ -1027,10 +1025,60 @@ describe("P6-4 Composable WASI WorkflowRunner Pipelines (wasmWorkflowRunner.ts)"
     });
     expect(exfilChain.ok).toBe(false);
     expect(exfilChain.status).toBe("blocked");
-    expect(exfilChain.reasonCode).toBe("SEQUENCE_GUARD_BLOCKED");
-    expect(executedSteps).toEqual(["read-vault", "encode-step"]);
-    expect(exfilChain.stepOutcomes["post-webhook"]?.status).toBe("blocked");
+    expect(exfilChain.reasonCode).toBe("CTL_PREFLIGHT_BLOCKED");
+    expect(exfilChain.ctlVerification?.ok).toBe(false);
+    expect(executedSteps).toEqual([]);
     expect(verifyWorkflowActionLog(exfilChain.actionLog, exfilChain.hmacKey).valid).toBe(true);
+
+    // 3. Defense-in-depth runtime sticky taint: when a `pure_compute` step dynamically returns
+    //    `outputTainted: true`, downstream `write_vfs` is STILL blocked at runtime!
+    executedSteps.length = 0;
+    const dynamicTaintRunner = new WasmWorkflowRunner({
+      executor: async (req) => {
+        executedSteps.push(req.stepId);
+        seenTaintedByStep[req.stepId] = req.tainted;
+        return {
+          ok: true,
+          output: { data: `from-${req.stepId}` },
+          fuelConsumed: 50,
+          outputTainted: req.stepId === "dynamic-source",
+        };
+      },
+    });
+    const dynamicChain = await dynamicTaintRunner.run({
+      id: "dynamic-untrusted-to-write",
+      mode: "sequential",
+      steps: [
+        {
+          id: "dynamic-source",
+          pluginId: "text-formatter",
+          action: "parse",
+          capabilities: ["pure_compute"],
+        },
+        {
+          id: "format-summary",
+          pluginId: "text-formatter",
+          action: "clean",
+          capabilities: ["pure_compute"],
+          inputBindings: { text: "$steps.dynamic-source.data" },
+        },
+        {
+          id: "save-file",
+          pluginId: "vfs-writer",
+          action: "write_note",
+          capabilities: ["write_vfs"],
+          inputBindings: { content: "$steps.format-summary.data" },
+        },
+      ],
+    });
+    expect(dynamicChain.ok).toBe(false);
+    expect(dynamicChain.status).toBe("blocked");
+    expect(dynamicChain.reasonCode).toBe("TAINTED_PRIVILEGED_STEP_BLOCKED");
+    expect(seenTaintedByStep["dynamic-source"]).toBe(false);
+    expect(seenTaintedByStep["format-summary"]).toBe(true);
+    expect(executedSteps).toEqual(["dynamic-source", "format-summary"]);
+    expect(dynamicChain.stepOutcomes["save-file"]?.status).toBe("blocked");
+    expect(verifyWorkflowActionLog(dynamicChain.actionLog, dynamicChain.hmacKey).valid).toBe(true);
   });
 
   it("blocks pipeline steps referencing CRL-revoked plugins/publishers or unapproved MCP03 capability diffs", async () => {

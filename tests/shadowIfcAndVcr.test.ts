@@ -58,7 +58,7 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
 
     const workspace = await mkdtemp(join(tmpdir(), "astra-shadow-ifc-"));
     tempDirs.push(workspace);
-    const tracker = new ShadowIfcTracker({ nowMs: () => 1_765_000_000_000 });
+    const tracker = new ShadowIfcTracker({ nowMs: () => 1_765_000_000_000, mode: "shadow" });
     tracker.registerUserInput("Remember that my favorite editor is Neovim.");
     tracker.recordToolResult(
       TOOLS.readWebPage,
@@ -74,6 +74,7 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
       home: "/home/captain",
       readOutsideText: true,
       shadowIfc: tracker,
+      ifcEnforcementMode: "shadow",
     };
     const verdictWithoutShadow = await toolVerdict(
       TOOLS.remember,
@@ -212,7 +213,7 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
       await brain.whenIdle();
       const evals = brain.getShadowIfcEvaluations();
       expect(evals.length).toBeGreaterThanOrEqual(3);
-      expect(evals.every((e) => e.enforced === false && e.propagationBug === false)).toBe(true);
+      expect(evals.every((e) => e.enforced === true && e.propagationBug === false)).toBe(true);
       const writeEval = evals.find((e) => e.toolName === TOOLS.writeFile);
       expect(writeEval).toBeDefined();
       expect(writeEval?.effectiveLabel.integrity).toBe("derived_trusted");
