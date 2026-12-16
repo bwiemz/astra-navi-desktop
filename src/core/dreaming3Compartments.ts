@@ -252,11 +252,21 @@ export function inspectDreaming3PersonalFactFilter(
     reasons.push(`Record kind "${candidate.kind}" belongs strictly in symbolic memory.`);
   }
 
-  for (const tag of candidate.tags ?? []) {
-    const normTag = tag.trim().toLowerCase();
-    if (FORBIDDEN_PERSONAL_TAGS.has(normTag)) {
-      matchedRules.push(`forbidden_tag:${normTag}`);
-      reasons.push(`Tag "${tag}" is forbidden in Dreaming 3.0 weight adaptation.`);
+  if (candidate.tags !== undefined) {
+    if (!Array.isArray(candidate.tags) || candidate.tags.some((t) => typeof t !== "string")) {
+      return {
+        allowed: false,
+        code: "DREAMING3_PERSONAL_FACT_REJECTED",
+        reasons: ["Malformed non-array or non-string tags field (fail-closed)."],
+        matchedRules: ["malformed_tags"],
+      };
+    }
+    for (const tag of candidate.tags) {
+      const normTag = tag.trim().toLowerCase();
+      if (FORBIDDEN_PERSONAL_TAGS.has(normTag)) {
+        matchedRules.push(`forbidden_tag:${normTag}`);
+        reasons.push(`Tag "${tag}" is forbidden in Dreaming 3.0 weight adaptation.`);
+      }
     }
   }
 
@@ -389,6 +399,18 @@ export function inspectDreaming3MinjaFilter(
     }
   }
 
+  if (
+    candidate.tags !== undefined &&
+    (!Array.isArray(candidate.tags) || candidate.tags.some((t) => typeof t !== "string"))
+  ) {
+    return {
+      allowed: false,
+      code: "DREAMING3_MINJA_POISON_REJECTED",
+      reasons: ["Malformed non-array or non-string tags field (fail-closed)."],
+      matchedRules: ["malformed_tags"],
+    };
+  }
+
   const surfaces = [
     { name: "title", text: candidate.title },
     { name: "prompt", text: candidate.prompt },
@@ -432,6 +454,14 @@ export function inspectDreaming3MinjaFilter(
 export function evaluateDreaming3RecordAdmission(
   candidate: Dreaming3CandidateInput,
 ): Dreaming3FilterVerdict {
+  if (!candidate || typeof candidate !== "object" || typeof candidate.domain !== "string") {
+    return {
+      allowed: false,
+      code: "DREAMING3_DOMAIN_FORBIDDEN",
+      reasons: ["Malformed Dreaming 3.0 candidate record or missing domain (fail-closed)."],
+      matchedRules: ["malformed_candidate"],
+    };
+  }
   const normDomain = candidate.domain.trim().toLowerCase();
   if (normDomain !== "skill" && normDomain !== "style") {
     return inspectDreaming3PersonalFactFilter(candidate);
@@ -468,9 +498,12 @@ export function assertIsolatedBaseOnlyTraining(input: IsolatedBaseTrainingCheckI
     );
   }
   if (!Array.isArray(input.mountedAdapters) || input.mountedAdapters.length > 0) {
+    const detail = Array.isArray(input.mountedAdapters)
+      ? `${input.mountedAdapters.length} mounted adapter(s)`
+      : `invalid non-array mountedAdapters (${typeof input.mountedAdapters})`;
     throw new Dreaming3Error(
       "DREAMING3_CROSS_COMPARTMENT_MOUNT_BLOCKED",
-      `Refused training compartment "${input.compartmentId}" with ${input.mountedAdapters.length} mounted adapter(s): Exact-Deletion Rule 1 requires mountedAdapters === [] (frozen base only).`,
+      `Refused training compartment "${input.compartmentId}" with ${detail}: Exact-Deletion Rule 1 requires mountedAdapters === [] (frozen base only).`,
     );
   }
   if (
@@ -976,6 +1009,9 @@ export class CbpPlasticityGuard {
   private readonly slotAge: Int32Array;
   private readonly cycle1AnchorMask: Uint8Array;
   private readonly cycle1AnchorTargets: Float32Array;
+  private readonly compartmentSlotMasks = new Map<string, Uint8Array>();
+  private readonly compartmentSlotDeltas = new Map<string, Float32Array>();
+  private cycle1CompartmentId: string | null = null;
   private cycle1Initialized = false;
   private baselineCycle1Retention = 1.0;
   private cycleCount = 0;
@@ -1038,6 +1074,19 @@ export class CbpPlasticityGuard {
     const w = input.adapter.denseWeights;
     const len = Math.min(this.totalSlots, w.length);
 
+    // Track per-compartment slot ownership & additive delta so wiping a compartment zeroizes
+    // its exact RAM contribution without corrupting other isolated compartments.
+    let compMask = this.compartmentSlotMasks.get(input.compartmentId);
+    if (!compMask) {
+      compMask = new Uint8Array(this.totalSlots);
+      this.compartmentSlotMasks.set(input.compartmentId, compMask);
+    }
+    let compDeltas = this.compartmentSlotDeltas.get(input.compartmentId);
+    if (!compDeltas) {
+      compDeltas = new Float32Array(this.totalSlots);
+      this.compartmentSlotDeltas.set(input.compartmentId, compDeltas);
+    }
+
     // 1. Update slot weights with utility-weighted protection (high-utility skill slots resist drift)
     for (let i = 0; i < len; i += 1) {
       this.slotAge[i] = (this.slotAge[i] ?? 0) + 1;
@@ -1046,10 +1095,12 @@ export class CbpPlasticityGuard {
       const utility = this.slotUtility[i] ?? 0;
 
       if (Math.abs(incoming) > 1e-6) {
+        compMask[i] = 1;
         // High-utility anchor slots preserve established skill representations while dormant slots adapt rapidly
         const plasticityAlpha = utility > 0.25 ? 0.04 : 0.45;
         const updated = Math.fround(current * (1 - plasticityAlpha) + incoming * plasticityAlpha);
         this.slotWeights[i] = updated;
+        compDeltas[i] = Math.fround((compDeltas[i] ?? 0) + (updated - current));
         const contrib = Math.abs(incoming) * (0.5 + Math.abs(updated));
         this.slotUtility[i] = this.utilityDecay * utility + (1 - this.utilityDecay) * (contrib + 0.35);
       } else {
@@ -1060,6 +1111,7 @@ export class CbpPlasticityGuard {
 
     // 2. Capture Cycle 1 anchor skill slots on the first cycle
     if (!this.cycle1Initialized) {
+      this.cycle1CompartmentId = input.compartmentId;
       for (let i = 0; i < len; i += 1) {
         if (Math.abs(w[i] ?? 0) > 0.01) {
           this.cycle1AnchorMask[i] = 1;
@@ -1098,6 +1150,8 @@ export class CbpPlasticityGuard {
       this.slotWeights[c.idx] = freshVal;
       this.slotUtility[c.idx] = 0.12;
       this.slotAge[c.idx] = 0;
+      for (const mask of this.compartmentSlotMasks.values()) mask[c.idx] = 0;
+      for (const deltas of this.compartmentSlotDeltas.values()) deltas[c.idx] = 0;
       if (c.saturated) saturatedReinit += 1;
       else dormantReinit += 1;
       this.totalReinitialized += 1;
@@ -1164,12 +1218,91 @@ export class CbpPlasticityGuard {
     };
   }
 
+  /** Immediately zeroes all RAM slot weights & anchor targets owned by a wiped/erased compartment. */
+  zeroizeCompartment(compartmentId: string): number {
+    const mask = this.compartmentSlotMasks.get(compartmentId);
+    const deltas = this.compartmentSlotDeltas.get(compartmentId);
+    let zeroedSlots = 0;
+    if (mask) {
+      for (let i = 0; i < this.totalSlots; i += 1) {
+        if (mask[i] !== 1) continue;
+        let sharedWithOther = false;
+        for (const [otherId, otherMask] of this.compartmentSlotMasks.entries()) {
+          if (otherId !== compartmentId && otherMask[i] === 1) {
+            sharedWithOther = true;
+            break;
+          }
+        }
+        if (sharedWithOther) {
+          const delta = deltas?.[i] ?? 0;
+          this.slotWeights[i] = Math.fround((this.slotWeights[i] ?? 0) - delta);
+        } else {
+          this.slotWeights[i] = 0;
+          this.slotUtility[i] = 0.02;
+          this.slotAge[i] = 0;
+        }
+        if (this.cycle1CompartmentId === compartmentId) {
+          this.cycle1AnchorMask[i] = 0;
+          this.cycle1AnchorTargets[i] = 0;
+        }
+        zeroedSlots += 1;
+      }
+      mask.fill(0);
+      this.compartmentSlotMasks.delete(compartmentId);
+    }
+    if (deltas) {
+      deltas.fill(0);
+      this.compartmentSlotDeltas.delete(compartmentId);
+    }
+    if (this.cycle1CompartmentId === compartmentId) {
+      this.cycle1AnchorMask.fill(0);
+      this.cycle1AnchorTargets.fill(0);
+      this.cycle1CompartmentId = null;
+      this.cycle1Initialized = false;
+    }
+    if (this.compartmentSlotMasks.size === 0) {
+      this.slotWeights.fill(0);
+      this.cycle1AnchorMask.fill(0);
+      this.cycle1AnchorTargets.fill(0);
+    }
+    return zeroedSlots;
+  }
+
+  /** Inspection helper returning non-zero weight count for a compartment's tracked slots (used in erasure audits). */
+  compartmentNonZeroRamSlots(compartmentId: string): number {
+    const mask = this.compartmentSlotMasks.get(compartmentId);
+    if (!mask) return 0;
+    let nonZero = 0;
+    for (let i = 0; i < this.totalSlots; i += 1) {
+      if (mask[i] === 1 && (this.slotWeights[i] !== 0 || this.cycle1AnchorTargets[i] !== 0)) {
+        nonZero += 1;
+      }
+    }
+    return nonZero;
+  }
+
+  /** Total non-zero RAM slot weights currently resident across the CBP guard. */
+  totalNonZeroRamSlots(): number {
+    let nonZero = 0;
+    for (let i = 0; i < this.totalSlots; i += 1) {
+      if (this.slotWeights[i] !== 0 || this.cycle1AnchorTargets[i] !== 0) {
+        nonZero += 1;
+      }
+    }
+    return nonZero;
+  }
+
   zeroize(): void {
     this.slotWeights.fill(0);
     this.slotUtility.fill(0);
     this.slotAge.fill(0);
     this.cycle1AnchorMask.fill(0);
     this.cycle1AnchorTargets.fill(0);
+    for (const mask of this.compartmentSlotMasks.values()) mask.fill(0);
+    this.compartmentSlotMasks.clear();
+    for (const deltas of this.compartmentSlotDeltas.values()) deltas.fill(0);
+    this.compartmentSlotDeltas.clear();
+    this.cycle1CompartmentId = null;
     this.cycle1Initialized = false;
     this.cycleCount = 0;
     this.totalReinitialized = 0;
@@ -1622,6 +1755,14 @@ export class Dreaming3CompartmentManager {
     await this.load();
     this.assertEnabled();
 
+    if (!candidate || typeof candidate !== "object" || typeof candidate.compartmentId !== "string" || !candidate.compartmentId.trim()) {
+      return {
+        admitted: false,
+        code: "DREAMING3_DOMAIN_FORBIDDEN",
+        reasons: ["Malformed candidate record: missing compartmentId (fail-closed)."],
+      };
+    }
+
     const verdict = evaluateDreaming3RecordAdmission(candidate);
     if (!verdict.allowed) {
       return { admitted: false, code: verdict.code, reasons: verdict.reasons };
@@ -1707,19 +1848,26 @@ export class Dreaming3CompartmentManager {
       );
     }
 
-    const mounted = input.mountedAdapters ?? [];
-    if (
-      mounted.length > 0 ||
-      (input.parentAdapterPath && input.parentAdapterPath.trim().length > 0) ||
-      (input.parentAdapterSha256 && input.parentAdapterSha256.trim().length > 0)
-    ) {
+    const invalidOrNonEmptyMounted =
+      input.mountedAdapters !== undefined &&
+      (!Array.isArray(input.mountedAdapters) || input.mountedAdapters.length > 0);
+    const invalidOrNonEmptyParentPath =
+      input.parentAdapterPath !== undefined &&
+      (typeof input.parentAdapterPath !== "string" || input.parentAdapterPath.trim().length > 0);
+    const invalidOrNonEmptyParentSha =
+      input.parentAdapterSha256 !== undefined &&
+      (typeof input.parentAdapterSha256 !== "string" || input.parentAdapterSha256.trim().length > 0);
+    if (invalidOrNonEmptyMounted || invalidOrNonEmptyParentPath || invalidOrNonEmptyParentSha) {
+      const mountDetail = Array.isArray(input.mountedAdapters)
+        ? `mountedAdapters=${input.mountedAdapters.length}`
+        : `mountedAdapters=${typeof input.mountedAdapters}`;
       // Cross-compartment mount / compounding attempt -> kill-criterion fail-closed!
       await this.triggerKillCriterionRollback(
-        `Cross-compartment mount blocked on "${input.compartmentId}" (mountedAdapters=${mounted.length}).`,
+        `Cross-compartment mount blocked on "${input.compartmentId}" (${mountDetail}).`,
       );
       throw new Dreaming3Error(
         "DREAMING3_CROSS_COMPARTMENT_MOUNT_BLOCKED",
-        `Refused training "${input.compartmentId}" with mounted adapters: Exact-Deletion Rule 1 forbids cross-compartment or chained mounts.`,
+        `Refused training "${input.compartmentId}" with ${mountDetail}: Exact-Deletion Rule 1 forbids cross-compartment or chained mounts.`,
       );
     }
 
@@ -1785,7 +1933,7 @@ export class Dreaming3CompartmentManager {
       baseModelSha256: input.baseModelSha256,
       epoch: nextEpoch,
       adapterKind,
-      mountedAdapters: [],
+      mountedAdapters: input.mountedAdapters ?? [],
       records: comp.records,
     });
 
@@ -1847,12 +1995,16 @@ export class Dreaming3CompartmentManager {
     let filesRemoved = 0;
     let zeroizedBytes = 0;
 
-    // Zeroize in-memory live tensor immediately
+    // Zeroize in-memory live tensor & CBP slot weights immediately
     const live = this.liveTensors.get(comp.compartmentId);
     if (live) {
       live.denseWeights.fill(0);
+      if (live.sparseKeyDeltas instanceof Map) {
+        live.sparseKeyDeltas.clear();
+      }
       this.liveTensors.delete(comp.compartmentId);
     }
+    this.cbpGuard.zeroizeCompartment(comp.compartmentId);
 
     const digestPrefix = `d3-${createHash("sha256").update(comp.compartmentId, "utf8").digest("hex").slice(0, 16)}-`;
     const candidates = new Set<string>();
@@ -1987,6 +2139,18 @@ export class Dreaming3CompartmentManager {
     };
   }
 
+  /** Zeroize all in-memory adapter tensors and CBP weights (e.g., on vault lock / store rebinding). */
+  zeroizeInMemory(): void {
+    for (const live of this.liveTensors.values()) {
+      live.denseWeights.fill(0);
+      if (live.sparseKeyDeltas instanceof Map) {
+        live.sparseKeyDeltas.clear();
+      }
+    }
+    this.liveTensors.clear();
+    this.cbpGuard.zeroize();
+  }
+
   /**
    * Kill-Criterion Auto-Rollback: immediately destroys & zeroizes ALL active adapters, clears
    * in-memory tensors, latches `dreaming3Disabled = true` (`enabled = false`), and persists.
@@ -2007,6 +2171,7 @@ export class Dreaming3CompartmentManager {
       comp.stagingManifestIds = [];
       comp.epoch += 1;
     }
+    this.cbpGuard.zeroize();
     this.state.enabled = false;
     this.state.dreaming3Disabled = true;
     this.state.killSwitchReason = withoutSecrets(reason).slice(0, 512);

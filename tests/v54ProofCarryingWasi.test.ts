@@ -298,19 +298,36 @@ describe("Phase v5.4 verified-proof-carrying WASI 0.3 Trust Tier", () => {
     expect(nanClock.ok).toBe(false);
     if (!nanClock.ok) expect(nanClock.code).toBe("PROOF_CARRYING_INVALID_TIMESTAMP");
 
-    // 9. Calendar overflow date ("2026-02-30") and NaN maxClockSkewMs fail closed
-    const calOverflow = verifyProofCarryingWasiBundle({
-      bundle: {
-        ...fx.bundle,
-        certificate: { ...fx.bundle.certificate, issuedAt: "2026-02-30T00:00:00.000Z" },
-      },
-      wasmBytes: fx.wasmBytes,
-      manifestSha256: sha256(fx.rawManifestBytes),
-      trustedAuthorityPublicKeysPem: [fx.authorityKp.publicKeyPem],
-      nowMs: () => FIXED_NOW,
-    });
-    expect(calOverflow.ok).toBe(false);
-    if (!calOverflow.ok) expect(calOverflow.code).toBe("PROOF_CARRYING_INVALID_TIMESTAMP");
+    // 9. Calendar overflow dates ("2026-02-30" / "2026-04-31" on BOTH Z and ±HH:MM offsets) and NaN maxClockSkewMs fail closed
+    for (const badTs of [
+      "2026-02-30T00:00:00.000Z",
+      "2026-02-30T00:00:00+00:00",
+      "2026-04-31T00:00:00+00:00",
+      "2026-02-29T12:00:00-05:00",
+    ]) {
+      const calOverflow = verifyProofCarryingWasiBundle({
+        bundle: {
+          ...fx.bundle,
+          certificate: { ...fx.bundle.certificate, issuedAt: badTs },
+        },
+        wasmBytes: fx.wasmBytes,
+        manifestSha256: sha256(fx.rawManifestBytes),
+        trustedAuthorityPublicKeysPem: [fx.authorityKp.publicKeyPem],
+        nowMs: () => FIXED_NOW,
+      });
+      expect(calOverflow.ok, `expected rejection for ${badTs}`).toBe(false);
+      if (!calOverflow.ok) expect(calOverflow.code).toBe("PROOF_CARRYING_INVALID_TIMESTAMP");
+
+      const { authoritySignatureBase64: _sig, ...unsignedCopy } = fx.bundle;
+      void _sig;
+      expect(() =>
+        signProofCarryingWasiBundle(
+          { ...unsignedCopy, certificate: { ...unsignedCopy.certificate, issuedAt: badTs } },
+          fx.authorityKp.privateKeyPem,
+          fx.authorityKp.publicKeyPem,
+        ),
+      ).toThrow(/ISO-8601/);
+    }
 
     const nanSkew = verifyProofCarryingWasiBundle({
       bundle: fx.bundle,

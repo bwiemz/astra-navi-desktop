@@ -48,7 +48,8 @@ export function createDreaming3PccHandlers(
 
   const getDreaming3Manager = (): Dreaming3CompartmentManager => {
     const currentEnc = deps.getEncryptedStore();
-    if (!dreaming3Manager || (boundEncryptedStore === null && currentEnc !== null)) {
+    if (!dreaming3Manager || boundEncryptedStore !== currentEnc) {
+      dreaming3Manager?.zeroizeInMemory();
       boundEncryptedStore = currentEnc;
       dreaming3Manager = new Dreaming3CompartmentManager({
         dataDir: deps.dataPath,
@@ -94,6 +95,9 @@ export function createDreaming3PccHandlers(
           return getDreaming3Manager().admitRecord(candidate);
         },
         "dreaming3.wipeCompartment": async (params) => {
+          if (deps.isLocked()) {
+            throw new Error("Vault is locked: refusing Dreaming 3.0 compartment wipe.");
+          }
           const compartmentId =
             typeof params["compartmentId"] === "string" ? params["compartmentId"].trim() : "";
           if (!compartmentId) {

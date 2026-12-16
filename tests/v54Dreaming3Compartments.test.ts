@@ -5,17 +5,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertIsolatedBaseOnlyTraining,
   DREAMING3_COMPARTMENTS_SEALED_FILE,
   DREAMING3_ENABLED_BY_DEFAULT,
   DREAMING3_MAX_FORGETTING_RATIO,
   Dreaming3CompartmentManager,
   Dreaming3Error,
+  evaluateDreaming3RecordAdmission,
   evaluateDreaming3ThreeRunSafetyGate,
   inspectDreaming3MinjaFilter,
   inspectDreaming3PersonalFactFilter,
   runDurableUnInt4RecoveryProbe,
+  type Dreaming3CandidateInput,
   type Dreaming3SafetyRunScores,
 } from "../src/core/dreaming3Compartments.ts";
+import { createDreaming3PccHandlers } from "../src/daemon/handlers/dreaming3PccHandlers.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { executeCryptographicErasure } from "../src/core/erasureCascade.ts";
 import { buildSdftTrainArgs } from "../src/core/sdftEpochManager.ts";
@@ -277,6 +281,90 @@ describe("Phase v5.4 Dreaming 3.0 Compartments & DurableUn Exact Deletion", () =
       ? await readdir(manager.getAdaptersDir())
       : [];
     expect(remainingFiles).toEqual([]);
+    // Blocker 4c regression: wiped compartment CBP RAM weights must be zeroized immediately
+    expect(manager.getCbpGuard().compartmentNonZeroRamSlots(compId)).toBe(0);
+    expect(manager.getCbpGuard().totalNonZeroRamSlots()).toBe(0);
+  });
+
+  it("hardens non-array mountedAdapters, malformed inputs, locked-vault RPC wipe, and EncryptedStore rebinding", async () => {
+    const dataDir = await makeTempDir("astra-d3-hardening-");
+    const enc1 = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const enc2 = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    let activeEnc: EncryptedStore | null = null;
+    let locked = true;
+
+    const handlers = createDreaming3PccHandlers({
+      dataPath: dataDir,
+      getEncryptedStore: () => activeEnc,
+      isLocked: () => locked,
+    });
+    const rpc = handlers.buildRpcHandlers();
+
+    // Locked vault MUST refuse dreaming3.wipeCompartment RPC
+    const wipeHandler = rpc["dreaming3.wipeCompartment"];
+    if (!wipeHandler) {
+      throw new Error("Expected dreaming3.wipeCompartment RPC handler");
+    }
+    await expect(
+      wipeHandler({ compartmentId: "skills:a" }, { emitEvent: () => undefined }),
+    ).rejects.toThrow(/Vault is locked/i);
+
+    // Rebinding on EncryptedStore changes (null -> enc1 -> enc2 -> null)
+    const mgr0 = handlers.getDreaming3Manager();
+    activeEnc = enc1;
+    const mgr1 = handlers.getDreaming3Manager();
+    expect(mgr1).not.toBe(mgr0);
+    activeEnc = enc2;
+    const mgr2 = handlers.getDreaming3Manager();
+    expect(mgr2).not.toBe(mgr1);
+    activeEnc = null;
+    const mgr3 = handlers.getDreaming3Manager();
+    expect(mgr3).not.toBe(mgr2);
+
+    // Malformed candidate inputs never throw TypeError
+    const emptyRes = evaluateDreaming3RecordAdmission({} as unknown as Dreaming3CandidateInput);
+    expect(emptyRes.allowed).toBe(false);
+    const badTagsRes = evaluateDreaming3RecordAdmission({
+      compartmentId: "skills:a",
+      domain: "skill",
+      title: "T",
+      prompt: "P",
+      response: "R",
+      tags: "personal" as unknown as string[],
+    });
+    expect(badTagsRes.allowed).toBe(false);
+
+    // Non-array mountedAdapters fail closed with Dreaming3Error (never TypeError, never bypass)
+    expect(() =>
+      assertIsolatedBaseOnlyTraining({
+        compartmentId: "skills:a",
+        baseModelSha256: FROZEN_BASE_SHA,
+        mountedAdapters: null as unknown as string[],
+        recordCompartmentIds: [],
+      }),
+    ).toThrow(Dreaming3Error);
+
+    locked = false;
+    activeEnc = enc1;
+    const liveMgr = handlers.getDreaming3Manager();
+    await liveMgr.setEnabled(true, { captainOptIn: true });
+    await liveMgr.admitRecord({
+      id: "r1",
+      compartmentId: "skills:b",
+      domain: "skill",
+      title: "T",
+      prompt: "Format code cleanly",
+      response: "Use deterministic indentation.",
+    });
+    await expect(
+      liveMgr.trainCompartment({
+        compartmentId: "skills:b",
+        baseModelSha256: FROZEN_BASE_SHA,
+        mountedAdapters: {} as unknown as string[],
+      }),
+    ).rejects.toMatchObject({ code: "DREAMING3_CROSS_COMPARTMENT_MOUNT_BLOCKED" });
+    expect(liveMgr.dreaming3Disabled).toBe(true);
+    expect(liveMgr.getCbpGuard().compartmentNonZeroRamSlots("skills:b")).toBe(0);
   });
 
   it("maintains <= 15% skill forgetting across 10 CBP continual cycles and enforces 3-run safety kill-switch", async () => {

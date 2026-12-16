@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-16T19:01:44.643Z",
-  "attestedCommit": "f779aeedfb340573aa2a27c74625ab1dfd692513",
+  "generatedAt": "2026-12-16T19:14:32.792Z",
+  "attestedCommit": "708aa138923ed66fd8948570e06cfb1c11be2c56",
   "tierCounts": {
     "A": 26,
     "B": 88,
@@ -3284,46 +3284,46 @@
       "claimId": "CLM-149",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "f779aeedfb340573aa2a27c74625ab1dfd692513",
-      "attestedAt": "2026-12-16T19:01:10.000Z",
+      "attestedCommit": "708aa138923ed66fd8948570e06cfb1c11be2c56",
+      "attestedAt": "2026-12-16T19:14:32.792Z",
       "rowDigest": "317416f554e0e469ace49e61dd52827a5c6ddf1aae3820d6a4547fbaf72dc449",
       "citedFiles": {
         "scripts/eval-v54-dreaming3-pcc.ts": "2d2a7f4e5cdcc3b1496d82eabe99c27dbf8b7d70ce76b168f8dc9d8d96d2e30b",
-        "src/core/dreaming3Compartments.ts": "27a7b563d2c90d6e3117845f6af89b2db37954db4663812d0f1ca56249a4756c",
+        "src/core/dreaming3Compartments.ts": "784a4952b297cd1c832f5e4460ce047f5df56f6685b9df5a8c0d31b293d79328",
         "src/core/erasureCascade.ts": "276729d1340571543b7c87351ab3f2d77e2219efd5900a240105281aacfb85b4",
         "src/core/memoryDreamer.ts": "7328b4cddee0e0711474eacf61e1ded2722fb187c8d4388e7503e10d2f222545",
         "src/core/profileBackup.ts": "8025e89057b576a08e335a7b4f4dfc3cea09d5d239213dcf253273386476aadf",
         "src/core/sdftEpochManager.ts": "5e746f0f9ec44707b67b532fb9b9f17b251117169f9b573a5130abd2466ce620",
-        "src/daemon/handlers/dreaming3PccHandlers.ts": "fdb69a1be0a8cc9ca8cd4e1b2432288e81f4e181fba0706b14c2daecef551f60",
+        "src/daemon/handlers/dreaming3PccHandlers.ts": "fc4f84d54b5216cf7c61c61863180770e7ce9088462ef0a99622bcf553a22ce8",
         "src/daemon/handlers/syncConnectorsHandlers.ts": "ffc274ca834615bb4da6b6d9409397f32cd2d66a03a3ce7a54f72d485fea50d9",
         "tests/helpers/zpDataDir.ts": "c2f35df1a8247bbbce464f1cb31789cfd705e4480ec62a1e6fea9fd8b38253c6",
-        "tests/v54Dreaming3Compartments.test.ts": "037e3449cd3374aed3a3092c75e14b4c20e0564e0bda03b4c23ea4f3e5952db7"
+        "tests/v54Dreaming3Compartments.test.ts": "af27b81da9ef1fd2e979e0a72e47b1d6bedecb8a73e3c92f5d75943d5f744290"
       },
-      "attestationDigest": "d4a94a5e6108c9be5672bfa036d4c0e3b29eb31ec027b544dfd1430ac2c40f08"
+      "attestationDigest": "e1bee2db79a5def6ff7423a4d2d39bf3b968de1af05bf72f9c062b7765e117a1"
     },
     "CLM-150": {
       "claimId": "CLM-150",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "f779aeedfb340573aa2a27c74625ab1dfd692513",
-      "attestedAt": "2026-12-16T19:01:44.643Z",
+      "attestedCommit": "708aa138923ed66fd8948570e06cfb1c11be2c56",
+      "attestedAt": "2026-12-16T19:14:32.792Z",
       "rowDigest": "9a591b309cc03a413fae6589965ca0668f2010d6a122de572564dd2e70cd90c0",
       "citedFiles": {
         "scripts/eval-v54-dreaming3-pcc.ts": "2d2a7f4e5cdcc3b1496d82eabe99c27dbf8b7d70ce76b168f8dc9d8d96d2e30b",
         "src/core/formalPolicySeam.ts": "16e1bd922cfd343bfdfbc31a44b8c764f986d75f2eb67364d59a41b2cfcbcfc5",
-        "src/core/immutableEvaluatorIsolation.ts": "30eb38b90b45835e104c5e476b2ccec94cdf77529b3cb620f91a291d228bf5df",
+        "src/core/immutableEvaluatorIsolation.ts": "095c49d0a12ffc11b6a8d19d672e592027482b229fe017dc25d3a988651eacc3",
         "src/core/memoryDreamer.ts": "7328b4cddee0e0711474eacf61e1ded2722fb187c8d4388e7503e10d2f222545",
         "src/core/pluginSigning.ts": "cecf3d8ec06bf99e53e65a39ad4e45ab1588d93731f5707b7dc8399306151612",
-        "src/core/proofCarryingWasi.ts": "8ed4200b114c162205d117ed7f720b498d4c5659972f53dba18884ab17f6af06",
+        "src/core/proofCarryingWasi.ts": "39e171ddc396a2e047d40f0a6abd0e22dce9cdef54263e46bc15669bebbf7a8b",
         "src/core/skillEvolution.ts": "db86120a273f61f080eecdec0604c7533e1f95340155b7ecf09bc8f57fbfe5bd",
         "src/core/wasmPluginHost.ts": "dcd6f5452ff0b3b41960ca1cb6c8880c3012743317a99a38df15066cbbf07650",
         "src/core/wasmRegistry.ts": "1fdc07365aba610e5935e3eeea5d2b7b4e344295da2c70f56084aa8920cfa0cc",
-        "src/daemon/handlers/dreaming3PccHandlers.ts": "fdb69a1be0a8cc9ca8cd4e1b2432288e81f4e181fba0706b14c2daecef551f60",
+        "src/daemon/handlers/dreaming3PccHandlers.ts": "fc4f84d54b5216cf7c61c61863180770e7ce9088462ef0a99622bcf553a22ce8",
         "src/shared/wasmCommunityIpc.ts": "386c748c88c1767e266f9941dc6c9c2134d0878be1cf1078a76688678fefa2a0",
-        "tests/v54ImmutableEvaluatorIsolation.test.ts": "0110282de90f976c0e8cbde6e25b46495243e7df5bc48831607f87445b1960a0",
-        "tests/v54ProofCarryingWasi.test.ts": "ab83d1327ce490d0fda526c96d68f2984b3e5b1240e9a562da88ef7e887ab6b0"
+        "tests/v54ImmutableEvaluatorIsolation.test.ts": "e9caedd1ab8214ff66aa66f4e651b749b5e840eedcdd88f5686b0dc6461167e6",
+        "tests/v54ProofCarryingWasi.test.ts": "a14757dc418b36d9fff53c9bfb5d0077b71e7e92c46061fe1b4159ed12c655dc"
       },
-      "attestationDigest": "d7d1af2c3ca6e406df5273c54594934b7b8cadaa747a084efddd9612b7a9daa2"
+      "attestationDigest": "d5cf4b4f3d675609faf1ce60650fcde92d76f6d650a472690b508d31e9140105"
     }
   }
 }

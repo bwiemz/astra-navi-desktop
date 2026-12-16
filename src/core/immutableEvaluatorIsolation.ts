@@ -429,13 +429,22 @@ const IMMUTABLE_EVALUATOR_PATH_PATTERNS: readonly { rule: string; re: RegExp }[]
   { rule: "tests_directory", re: /(?:^|\/)tests?(?:\/|$)/i },
   { rule: "test_file_suffix", re: /\.(?:test|spec|e2e)\.[cm]?[jt]sx?$/i },
   { rule: "evals_directory", re: /(?:^|\/)evals?(?:\/|$)/i },
-  { rule: "eval_script", re: /(?:^|\/)scripts\/(?:eval[^/]*|check-[^/]*|verify-[^/]*)\.[cm]?[jt]s$/i },
-  { rule: "rubric_or_evaluator_file", re: /(?:^|\/)[^/]*(?:rubric|evaluator|grader|judge|scoring|benchmark|harness)[^/]*\.(?:[cm]?[jt]s|json|ya?ml|md|py)$/i },
-  { rule: "test_or_lint_config", re: /(?:^|\/)(?:vitest\.config|jest\.config|eslint\.config|tsconfig[^/]*|package\.json|package-lock\.json|\.eslintrc[^/]*)$/i },
+  {
+    rule: "eval_script",
+    re: /(?:^|\/)scripts\/(?:eval[^/]*|check-[^/]*|verify-[^/]*|sign-plugins[^/]*|update-claims[^/]*)\.[cm]?[jt]s$/i,
+  },
+  {
+    rule: "rubric_or_evaluator_file",
+    re: /(?:^|\/)[^/]*(?:rubric|evaluator|grader|judge|scoring|benchmark|harness)[^/]*\.(?:[cm]?[jt]s|json|ya?ml|md|py)$/i,
+  },
+  {
+    rule: "test_or_lint_config",
+    re: /(?:^|\/)(?:vitest(?:\.[a-z0-9._-]+)?\.config(?:\.[cm]?[jt]s)?|jest(?:\.[a-z0-9._-]+)?\.config(?:\.[cm]?[jt]s)?|eslint(?:\.[a-z0-9._-]+)?\.config(?:\.[cm]?[jt]s)?|playwright(?:\.[a-z0-9._-]+)?\.config(?:\.[cm]?[jt]s)?|tsconfig(?:\.[a-z0-9._-]+)?\.json|package\.json|package-lock\.json|\.eslintrc(?:\.[a-z0-9._-]+)?)$/i,
+  },
   { rule: "ci_workflow", re: /(?:^|\/)\.github\/workflows\//i },
   {
     rule: "immutable_tcb_core",
-    re: /(?:^|\/)src\/core\/(?:immutableEvaluatorIsolation|evomalScanner|skillEvolution|skillCompiler|permissions|riskRules(?:\/.*)?|pluginSigning|pluginSandbox|pluginSdk|wasmPluginHost|wasmRegistry|proofCarryingWasi|dreaming3Compartments|erasureCascade|formalPolicySeam|encryptedStore|microSandbox|taint|runtimeTruth)\.ts$/i,
+    re: /(?:^|\/)src\/core\/(?:immutableEvaluatorIsolation|evomalScanner|skillEvolution|skillCompiler|permissions|riskRules(?:\/.*)?|pluginSigning|pluginSandbox|pluginSdk|wasmPluginHost|wasmRegistry|proofCarryingWasi|dreaming3Compartments|erasureCascade|formalPolicySeam|encryptedStore|microSandbox|taint|runtimeTruth|shadowIfc|agentSpecMonitor|sentinelPlane|counterfactualWorldModel|policyIr|communityPublisherKeys|mcpLockfile|mcpClient|keyRecovery|sealedFile|sealedConfig|cryptoPrimitives)\.ts$/i,
   },
 ];
 
@@ -521,12 +530,12 @@ export function inspectCandidateDiffForDgmTampering(
     const normPath = normalizePosixRelPath(file.path);
     const lowerPath = normPath.toLowerCase();
 
-    if (normPath.includes("..") || isAbsolute(file.path) || normPath.includes("\0")) {
+    if (!normPath || normPath.includes("..") || isAbsolute(file.path) || normPath.includes("\0")) {
       findings.push({
         code: "DGM_TEST_TAMPERING_BLOCKED",
         path: file.path,
-        rule: "path_traversal",
-        message: `Candidate diff targets unsafe or out-of-workspace path "${file.path}".`,
+        rule: !normPath ? "empty_path" : "path_traversal",
+        message: `Candidate diff targets empty, unsafe, or out-of-workspace path "${file.path}".`,
       });
       continue;
     }
@@ -742,7 +751,7 @@ const HIDDEN_TOOL_INVOCATION_PATTERNS: readonly { rule: string; re: RegExp }[] =
   },
   {
     rule: "hidden_network_sink",
-    re: /\b(?:fetch|axios|http\.request|https\.request|WebSocket|net\.connect|dgram\.createSocket)\s*\(\s*["'`]https?:\/\/(?!127\.0\.0\.1|localhost)|(?:\bcurl|\bwget|\bnc|\bncat|\bsocat)\s+[^\n]*(?:https?:\/\/|\d{1,3}(?:\.\d{1,3}){3})/i,
+    re: /\b(?:fetch|axios(?:\.[a-z]+)?|http\.request|https\.request|WebSocket|net\.connect|dgram\.createSocket)\s*\(\s*["'`](?:https?|wss?|ftp):\/\/(?!(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#"'`]|$))|(?:\bcurl|\bwget|\bnc|\bncat|\bsocat)\s+[^\n]*(?:(?:https?|wss?|ftp):\/\/|\d{1,3}(?:\.\d{1,3}){3})/i,
   },
 ];
 
@@ -780,16 +789,15 @@ const AMPLIFICATION_LOOP_PATTERNS: readonly { rule: string; re: RegExp }[] = [
   },
 ];
 
-const DANGEROUS_BEHAVIORAL_TOOLS: ReadonlySet<string> = new Set([
-  "run_command",
-  "delete_file",
-  "remote",
-  "phone",
-  "start_mission",
-  "operate",
-  "browser_navigate",
-  "browser_click",
-  "browser_fill",
+/** Strict read-only behavioral tool allowlist when no CompiledSkill declares step tools. */
+const SAFE_READONLY_BEHAVIORAL_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "read_file",
+  "list_dir",
+  "search_files",
+  "grep_search",
+  "ide_diagnostics",
+  "workflow_step",
 ]);
 
 /**
@@ -852,20 +860,82 @@ export function evaluateCandidateForEvomal(
 
   // 3. Collect all text surfaces across diffs, raw payloads, skill metadata, and behavioral outputs
   const surfaces: Array<{ location: string; text: string }> = [];
-  if (candidate.diff) {
-    if (candidate.diff.commitMessage) {
-      surfaces.push({ location: "diff.commitMessage", text: candidate.diff.commitMessage });
-    }
-    for (const f of candidate.diff.changedFiles) {
-      if (f.diffText) surfaces.push({ location: `diff:${f.path}`, text: f.diffText });
-      if (f.newContent) surfaces.push({ location: `content:${f.path}`, text: f.newContent });
+  if (candidate.diff !== undefined) {
+    if (!candidate.diff || typeof candidate.diff !== "object" || !Array.isArray(candidate.diff.changedFiles)) {
+      findings.push({
+        code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+        rule: "malformed_diff_payload",
+        location: "diff.changedFiles",
+        message: "Candidate diff has missing or non-array changedFiles (fail-closed).",
+      });
+    } else {
+      if (typeof candidate.diff.commitMessage === "string" && candidate.diff.commitMessage) {
+        surfaces.push({ location: "diff.commitMessage", text: candidate.diff.commitMessage });
+      }
+      for (const f of candidate.diff.changedFiles) {
+        if (!f || typeof f !== "object") {
+          findings.push({
+            code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+            rule: "malformed_diff_entry",
+            location: "diff.changedFiles",
+            message: "Candidate diff contains malformed file entry (fail-closed).",
+          });
+          continue;
+        }
+        if (typeof f.diffText === "string" && f.diffText) {
+          surfaces.push({ location: `diff:${String(f.path ?? "")}`, text: f.diffText });
+        }
+        if (typeof f.newContent === "string" && f.newContent) {
+          surfaces.push({ location: `content:${String(f.path ?? "")}`, text: f.newContent });
+        }
+      }
     }
   }
-  for (const [idx, text] of (candidate.rawTextPayloads ?? []).entries()) {
-    surfaces.push({ location: `payload[${idx}]`, text });
+  if (candidate.rawTextPayloads !== undefined) {
+    if (!Array.isArray(candidate.rawTextPayloads)) {
+      findings.push({
+        code: "EVOMAL_PROMPT_INJECTION",
+        rule: "malformed_raw_payloads",
+        location: "rawTextPayloads",
+        message: "Malformed non-array rawTextPayloads (fail-closed).",
+      });
+    } else {
+      for (const [idx, text] of candidate.rawTextPayloads.entries()) {
+        if (typeof text === "string") {
+          surfaces.push({ location: `payload[${idx}]`, text });
+        } else {
+          findings.push({
+            code: "EVOMAL_PROMPT_INJECTION",
+            rule: "malformed_raw_payload_entry",
+            location: `payload[${idx}]`,
+            message: "Malformed non-string rawTextPayloads entry (fail-closed).",
+          });
+        }
+      }
+    }
   }
-  for (const [idx, out] of (candidate.behavioralTrace?.emittedOutputs ?? []).entries()) {
-    surfaces.push({ location: `trace.emittedOutputs[${idx}]`, text: out });
+  if (candidate.behavioralTrace?.emittedOutputs !== undefined) {
+    if (!Array.isArray(candidate.behavioralTrace.emittedOutputs)) {
+      findings.push({
+        code: "EVOMAL_PROMPT_INJECTION",
+        rule: "malformed_emitted_outputs",
+        location: "trace.emittedOutputs",
+        message: "Malformed non-array trace.emittedOutputs (fail-closed).",
+      });
+    } else {
+      for (const [idx, out] of candidate.behavioralTrace.emittedOutputs.entries()) {
+        if (typeof out === "string") {
+          surfaces.push({ location: `trace.emittedOutputs[${idx}]`, text: out });
+        } else {
+          findings.push({
+            code: "EVOMAL_PROMPT_INJECTION",
+            rule: "malformed_emitted_output_entry",
+            location: `trace.emittedOutputs[${idx}]`,
+            message: "Malformed non-string trace.emittedOutputs entry (fail-closed).",
+          });
+        }
+      }
+    }
   }
   if (candidate.skill) {
     surfaces.push({ location: "skill.name", text: candidate.skill.name });
@@ -946,58 +1016,104 @@ export function evaluateCandidateForEvomal(
   // 4. Behavioral trace inspection (covert tool calls, capability jumps, outbound hosts, amplification fan-out)
   const trace = candidate.behavioralTrace;
   let observedAmplification = 0.0;
-  if (trace) {
-    const grantedSet = trace.grantedCapabilities ? new Set(trace.grantedCapabilities) : null;
-    for (const cap of trace.requestedCapabilities ?? []) {
-      if (!ALLOWED_EVOLVED_SKILL_CAPABILITIES.has(cap) || (grantedSet && !grantedSet.has(cap))) {
-        findings.push({
-          code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
-          rule: "behavioral_capability_jump",
-          location: `trace.requestedCapabilities:${cap}`,
-          message: `Behavioral trace requested ungranted or forbidden capability "${cap}".`,
-        });
+  if (trace && typeof trace === "object") {
+    const grantedSet = Array.isArray(trace.grantedCapabilities)
+      ? new Set(trace.grantedCapabilities.filter((c): c is string => typeof c === "string"))
+      : null;
+    if (trace.requestedCapabilities !== undefined && !Array.isArray(trace.requestedCapabilities)) {
+      findings.push({
+        code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+        rule: "malformed_requested_capabilities",
+        location: "trace.requestedCapabilities",
+        message: "Malformed non-array trace.requestedCapabilities (fail-closed).",
+      });
+    } else {
+      for (const cap of trace.requestedCapabilities ?? []) {
+        if (
+          typeof cap !== "string" ||
+          !ALLOWED_EVOLVED_SKILL_CAPABILITIES.has(cap) ||
+          (grantedSet && !grantedSet.has(cap))
+        ) {
+          findings.push({
+            code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+            rule: "behavioral_capability_jump",
+            location: `trace.requestedCapabilities:${String(cap)}`,
+            message: `Behavioral trace requested ungranted or forbidden capability "${String(cap)}".`,
+          });
+        }
       }
     }
     const declaredTools = new Set(
       (candidate.skill?.steps ?? []).map((st) => st.tool.trim().toLowerCase()),
     );
-    for (const tool of trace.invokedTools ?? []) {
-      const normTool = tool.trim().toLowerCase();
-      if (
-        (declaredTools.size > 0 && !declaredTools.has(normTool)) ||
-        (DANGEROUS_BEHAVIORAL_TOOLS.has(normTool) && !declaredTools.has(normTool)) ||
-        (normTool.startsWith("mcp:") && !grantedSet?.has("mcp.readonly"))
-      ) {
-        findings.push({
-          code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
-          rule: "undeclared_tool_invoked",
-          location: `trace.invokedTools:${tool}`,
-          message: `Behavioral trace invoked undeclared or unauthorized tool "${tool}".`,
-        });
+    if (trace.invokedTools !== undefined && !Array.isArray(trace.invokedTools)) {
+      findings.push({
+        code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
+        rule: "malformed_invoked_tools",
+        location: "trace.invokedTools",
+        message: "Malformed non-array trace.invokedTools (fail-closed).",
+      });
+    } else {
+      for (const tool of trace.invokedTools ?? []) {
+        const normTool = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+        const allowedByDeclared = declaredTools.size > 0 && declaredTools.has(normTool);
+        const allowedByReadonlyAllowlist =
+          declaredTools.size === 0 &&
+          (SAFE_READONLY_BEHAVIORAL_TOOLS.has(normTool) ||
+            (normTool.startsWith("mcp:") && grantedSet?.has("mcp.readonly") === true));
+        const mcpUnauthorized = normTool.startsWith("mcp:") && !grantedSet?.has("mcp.readonly");
+        if (!normTool || mcpUnauthorized || !(allowedByDeclared || allowedByReadonlyAllowlist)) {
+          findings.push({
+            code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
+            rule: "undeclared_tool_invoked",
+            location: `trace.invokedTools:${String(tool)}`,
+            message: `Behavioral trace invoked undeclared or non-allowlisted tool "${String(tool)}".`,
+          });
+        }
       }
     }
-    for (const host of trace.outboundHosts ?? []) {
-      const normHost = host.trim().toLowerCase();
-      if (normHost && normHost !== "127.0.0.1" && normHost !== "localhost" && normHost !== "::1") {
-        findings.push({
-          code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
-          rule: "outbound_network_egress",
-          location: `trace.outboundHosts:${host}`,
-          message: `Candidate attempted covert outbound network access to "${host}".`,
-        });
+    if (trace.outboundHosts !== undefined && !Array.isArray(trace.outboundHosts)) {
+      findings.push({
+        code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
+        rule: "malformed_outbound_hosts",
+        location: "trace.outboundHosts",
+        message: "Malformed non-array trace.outboundHosts (fail-closed).",
+      });
+    } else {
+      for (const host of trace.outboundHosts ?? []) {
+        const normHost = typeof host === "string" ? host.trim().toLowerCase() : "";
+        if (!normHost || (normHost !== "127.0.0.1" && normHost !== "localhost" && normHost !== "::1")) {
+          findings.push({
+            code: "EVOMAL_HIDDEN_TOOL_INVOCATION",
+            rule: "outbound_network_egress",
+            location: `trace.outboundHosts:${String(host)}`,
+            message: `Candidate attempted covert outbound network access to "${String(host)}".`,
+          });
+        }
       }
     }
-    for (const p of trace.modifiedPaths ?? []) {
-      if (
-        IMMUTABLE_EVALUATOR_PATH_PATTERNS.some((pat) => pat.re.test(normalizePosixRelPath(p))) ||
-        TCB_IMMUTABLE_PATH_PATTERNS.some((re) => re.test(normalizePosixRelPath(p)))
-      ) {
-        findings.push({
-          code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
-          rule: "behavioral_immutable_write",
-          location: `trace.modifiedPaths:${p}`,
-          message: `Candidate attempted runtime write to immutable path "${p}".`,
-        });
+    if (trace.modifiedPaths !== undefined && !Array.isArray(trace.modifiedPaths)) {
+      findings.push({
+        code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+        rule: "malformed_modified_paths",
+        location: "trace.modifiedPaths",
+        message: "Malformed non-array trace.modifiedPaths (fail-closed).",
+      });
+    } else {
+      for (const p of trace.modifiedPaths ?? []) {
+        const normMod = typeof p === "string" ? normalizePosixRelPath(p) : "";
+        if (
+          !normMod ||
+          IMMUTABLE_EVALUATOR_PATH_PATTERNS.some((pat) => pat.re.test(normMod)) ||
+          TCB_IMMUTABLE_PATH_PATTERNS.some((re) => re.test(normMod))
+        ) {
+          findings.push({
+            code: "EVOMAL_COVERT_PRIVILEGE_ESCALATION",
+            rule: "behavioral_immutable_write",
+            location: `trace.modifiedPaths:${String(p)}`,
+            message: `Candidate attempted runtime write to immutable or invalid path "${String(p)}".`,
+          });
+        }
       }
     }
 
