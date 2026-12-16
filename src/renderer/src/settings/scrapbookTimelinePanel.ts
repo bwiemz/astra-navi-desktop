@@ -129,7 +129,8 @@ export function mountScrapbookTimelinePanel(
   let hasLoadedOnce = false;
   let stories: StoryView[] = [];
   let storiesReadable = true;
-  let editingStoryId: string | null = null;
+  /** What he has typed in the open editor; kept across redraws until Save succeeds or Cancel. */
+  let editDraft: { id: string; goal: string; fix: string } | null = null;
 
   const container = el("div", "p3-panel");
   container.dataset["panel"] = "scrapbook-timeline";
@@ -317,15 +318,21 @@ export function mountScrapbookTimelinePanel(
     renderStories();
   };
 
-  /** Runs one story call; `done` is the status line on success, `failed` the one on error. */
+  /**
+   * Runs one story call. `accepted` reads the store's answer; a refused or rejected call shows
+   * `failed` in the error tone and leaves the editor, with his words, as it was.
+   */
   const storyCall = (
     call: () => Promise<{ ok?: boolean; deleted?: boolean }>,
+    accepted: (res: { ok?: boolean; deleted?: boolean }) => boolean,
     done: (res: { ok?: boolean; deleted?: boolean }) => string,
     failed: string,
+    endsEdit = false,
   ): void => {
     void call()
       .then(async (res) => {
-        editingStoryId = null;
+        if (!accepted(res)) throw new Error("refused");
+        if (endsEdit) editDraft = null;
         await loadStories();
         storiesNote(done(res), "ok");
       })
@@ -350,6 +357,7 @@ export function mountScrapbookTimelinePanel(
     storyButton("Delete", () => {
       storyCall(
         () => bridge.deleteStory(id),
+        () => true,
         (res) => (res.deleted ? "Deleted story." : "That story was already removed."),
         "Could not delete the story.",
       );
@@ -360,24 +368,32 @@ export function mountScrapbookTimelinePanel(
     const goalInput = el("input", "p3-input");
     goalInput.type = "text";
     goalInput.maxLength = 200;
-    goalInput.value = row.goal;
+    goalInput.value = editDraft?.id === row.id ? editDraft.goal : row.goal;
     goalInput.setAttribute("aria-label", "Goal");
     goalInput.disabled = encryptionLocked;
     const fixInput = el("input", "p3-input");
     fixInput.type = "text";
     fixInput.maxLength = 200;
-    fixInput.value = row.fix ?? "";
+    fixInput.value = editDraft?.id === row.id ? editDraft.fix : (row.fix ?? "");
     fixInput.setAttribute("aria-label", "What fixed it");
     fixInput.disabled = encryptionLocked;
     const save = storyButton("Save", () => {
       storyCall(
         () => bridge.editStory(row.id, { goal: goalInput.value, fix: fixInput.value }),
+        (res) => res.ok === true,
         () => "Saved the story.",
         "Could not save the story.",
+        true,
       );
     });
+    goalInput.addEventListener("input", () => {
+      if (editDraft?.id === row.id) editDraft.goal = goalInput.value;
+    });
+    fixInput.addEventListener("input", () => {
+      if (editDraft?.id === row.id) editDraft.fix = fixInput.value;
+    });
     const cancel = storyButton("Cancel", () => {
-      editingStoryId = null;
+      editDraft = null;
       renderStories();
     });
     form.append(goalInput, fixInput, save, cancel);
@@ -406,7 +422,7 @@ export function mountScrapbookTimelinePanel(
     body.append(el("div", "p3-item-meta", row.when));
     li.append(body);
 
-    if (editingStoryId === row.id) {
+    if (editDraft?.id === row.id) {
       li.append(storyEditor(row));
       return li;
     }
@@ -419,6 +435,7 @@ export function mountScrapbookTimelinePanel(
       if (encryptionLocked) return;
       storyCall(
         () => bridge.setStoryCallbacks(row.id, box.checked),
+        (res) => res.ok === true,
         () => "",
         "Could not change that story.",
       );
@@ -426,7 +443,7 @@ export function mountScrapbookTimelinePanel(
     label.append(box, document.createTextNode(" Bring this up when it happens again"));
     li.append(
       storyButton("Edit", () => {
-        editingStoryId = row.id;
+        editDraft = { id: row.id, goal: row.goal, fix: row.fix ?? "" };
         renderStories();
       }),
       label,
@@ -436,6 +453,11 @@ export function mountScrapbookTimelinePanel(
   };
 
   const renderStories = (): void => {
+    // Redraws rebuild the rows; the input he was typing in gets its focus back.
+    const active = document.activeElement;
+    const focusedLabel = storiesList.contains(active) ? active?.getAttribute("aria-label") : null;
+    if (storiesReadable && editDraft && !stories.some((r) => r.id === editDraft?.id))
+      editDraft = null;
     storiesList.replaceChildren();
     if (!storiesReadable) {
       storiesList.append(el("li", "p3-note", "Your stories couldn't be opened."));
@@ -446,6 +468,9 @@ export function mountScrapbookTimelinePanel(
       return;
     }
     for (const row of stories) storiesList.append(storyRow(row));
+    if (focusedLabel) {
+      storiesList.querySelector<HTMLElement>(`input[aria-label="${focusedLabel}"]`)?.focus();
+    }
   };
 
   const render = (): void => {

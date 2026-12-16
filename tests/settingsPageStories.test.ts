@@ -53,7 +53,7 @@ interface Sandbox {
 
 let sandbox: Sandbox | null = null;
 
-function openSandcheckbox(): Sandbox {
+function openSandbox(): Sandbox {
   const win = new Window({ url: "http://127.0.0.1/settings.html" });
   const target = globalThis as Record<string, unknown>;
   const keys = ["window", "document", "Event"] as const;
@@ -118,7 +118,7 @@ async function mount(
   rows: () => { stories: StoryView[]; readable: boolean },
   over: Partial<SettingsBridge> = {},
 ) {
-  const box = openSandcheckbox();
+  const box = openSandbox();
   sandbox = box;
   const root = box.window.document.createElement("div");
   sandbox.window.document.body.append(root);
@@ -147,6 +147,7 @@ async function mount(
     buttons,
     click,
     fire,
+    win: box.window,
   };
 }
 
@@ -285,5 +286,101 @@ describe("settings page: Stories", () => {
     await t.handle.refresh();
     expect(t.section().textContent).toContain("Your stories couldn't be opened.");
     expect(t.section().querySelectorAll("li.story-row").length).toBe(0);
+  });
+});
+
+describe("settings page: Stories, fix round 1", () => {
+  const editInputs = (t: { section: () => El }): [El, El] => {
+    const [goal, fix] = Array.from(t.section().querySelectorAll("input[type='text']"));
+    if (!goal || !fix) throw new Error("expected goal and fix inputs");
+    return [goal, fix];
+  };
+  const type = (t: { fire: (e: El, n: string) => void }, input: El, text: string): void => {
+    input.value = text;
+    t.fire(input, "input");
+  };
+  const unlockedView = {
+    daysTogether: 1,
+    encryption: { locked: false },
+  } as unknown as SettingsView;
+
+  it("a refused edit says it could not save, keeps the editor open and his words", async () => {
+    const t = await mount(() => ({ stories: [story()], readable: true }), {
+      editStory: vi.fn(async () => ({ ok: false })),
+    } as Partial<SettingsBridge>);
+    await t.handle.refresh();
+    t.click(first(t.buttons("Edit")));
+    const [goal, fix] = editInputs(t);
+    type(t, goal, "My new goal");
+    type(t, fix, "My new fix");
+    t.click(first(t.buttons("Save")));
+    await flush();
+    expect(t.section().textContent).toContain("Could not save the story.");
+    expect(t.section().textContent).not.toContain("Saved the story.");
+    expect(t.section().querySelector(".p3-status-error")?.textContent).toBe(
+      "Could not save the story.",
+    );
+    const [goal2, fix2] = editInputs(t);
+    expect(goal2.value).toBe("My new goal");
+    expect(fix2.value).toBe("My new fix");
+  });
+
+  it("a refused callbacks switch says it could not change that story", async () => {
+    const t = await mount(() => ({ stories: [story()], readable: true }), {
+      setStoryCallbacks: vi.fn(async () => ({ ok: false })),
+    } as Partial<SettingsBridge>);
+    await t.handle.refresh();
+    const box = t.section().querySelector("input[type='checkbox']") as unknown as El;
+    box.checked = false;
+    t.fire(box, "change");
+    await flush();
+    expect(t.section().querySelector(".p3-status-error")?.textContent).toBe(
+      "Could not change that story.",
+    );
+    const after = t.section().querySelector("input[type='checkbox']") as unknown as El;
+    expect(after.checked).toBe(true);
+  });
+
+  it("a redraw like a window focus keeps what he typed and the focused input", async () => {
+    const t = await mount(() => ({ stories: [story()], readable: true }));
+    await t.handle.refresh();
+    t.click(first(t.buttons("Edit")));
+    const [goal, fix] = editInputs(t);
+    type(t, goal, "Typed goal");
+    type(t, fix, "Typed fix");
+    (fix as unknown as { focus: () => void }).focus();
+    t.handle.syncView(unlockedView);
+    const [goal2, fix2] = editInputs(t);
+    expect(goal2.value).toBe("Typed goal");
+    expect(fix2.value).toBe("Typed fix");
+    expect(t.win.document.activeElement).toBe(fix2);
+  });
+
+  it("another row's switch does not end the edit of this row", async () => {
+    const t = await mount(() => ({
+      stories: [story(), story({ id: "s2", goal: "Second goal" })],
+      readable: true,
+    }));
+    await t.handle.refresh();
+    t.click(first(t.buttons("Edit")));
+    const [goal] = editInputs(t);
+    type(t, goal, "Half typed");
+    const boxes = Array.from(t.section().querySelectorAll("input[type='checkbox']"));
+    const other = first(boxes);
+    other.checked = false;
+    t.fire(other, "change");
+    await flush();
+    expect(vi.mocked(t.bridge.setStoryCallbacks)).toHaveBeenCalledWith("s2", false);
+    expect(editInputs(t)[0].value).toBe("Half typed");
+  });
+
+  it("Cancel, then Edit again, shows the stored values and not the old draft", async () => {
+    const t = await mount(() => ({ stories: [story()], readable: true }));
+    await t.handle.refresh();
+    t.click(first(t.buttons("Edit")));
+    type(t, editInputs(t)[0], "Abandoned words");
+    t.click(first(t.buttons("Cancel")));
+    t.click(first(t.buttons("Edit")));
+    expect(editInputs(t)[0].value).toBe("Get the Windows build passing");
   });
 });
