@@ -1,6 +1,9 @@
 import type { ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import {
+  containsFoldedBranchMarkup,
   ContextFoldTracker,
+  isFoldedBranchEcho,
+  stripFoldedBranchMarkup,
   type ContextFoldStats,
   type FoldBranchRecord,
 } from "./contextFolding.ts";
@@ -66,6 +69,59 @@ export const EMPTY_REPLY_RECOVERY_NUDGE =
 /** Minimum output token budget granted to the bounded 1-shot empty-reply recovery step. */
 export const RECOVERY_MIN_MAX_TOKENS = 1_536;
 
+/**
+ * Explicit corrective retry prompt injected when a model echoes internal `<folded_branch>`
+ * archive markup instead of answering the user or invoking a tool.
+ */
+export const FOLDED_BRANCH_ECHO_RECOVERY_NUDGE =
+  "Do not output internal context-archive XML tags or folded-branch markup. Answer the user directly in plain text or call a tool to continue your work.";
+
+/**
+ * Clean human-readable fail-safe reply emitted if even the bounded anti-echo retry still
+ * produces only internal `<folded_branch>` markup (never persisted as an assistant fold echo).
+ */
+export const FOLDED_BRANCH_ECHO_SAFE_FALLBACK =
+  "I hit an internal context-formatting glitch while preparing that reply. Please send a short follow-up or tell me which step to continue next.";
+
+/** Maximum bounded in-turn recoveries from `StreamingJsonParamGuard` oversized/malformed tool-arg aborts. */
+export const DEFAULT_MAX_PARAM_GUARD_RECOVERIES = 2;
+
+export type StreamingParamGuardFailureKind = "size" | "depth" | "repetition";
+
+/**
+ * Recoverable error thrown when a transport's per-step `StreamingJsonParamGuard` aborts a
+ * runaway/oversized streaming tool-call JSON payload mid-stream.
+ */
+export class StreamingToolParamGuardError extends Error {
+  readonly functionName: string;
+  readonly wireName: string;
+  readonly kind: StreamingParamGuardFailureKind;
+  readonly maxBytes: number;
+
+  constructor(
+    reason: string,
+    meta: {
+      functionName: string;
+      wireName?: string;
+      kind: StreamingParamGuardFailureKind;
+      maxBytes: number;
+    },
+  ) {
+    super(reason);
+    this.name = "StreamingToolParamGuardError";
+    this.functionName = meta.functionName;
+    this.wireName = meta.wireName ?? meta.functionName;
+    this.kind = meta.kind;
+    this.maxBytes = meta.maxBytes;
+  }
+}
+
+export function isStreamingToolParamGuardError(
+  error: unknown,
+): error is StreamingToolParamGuardError {
+  return error instanceof StreamingToolParamGuardError;
+}
+
 export interface SharedToolCall {
   /** Wire-level tool call ID (e.g. `call_0`, `toolu_0`, `gem_call_0`). */
   id: string;
@@ -86,6 +142,8 @@ export interface SharedModelStepRequest {
   isWrapUp: boolean;
   /** True on the bounded 1-shot empty-reply recovery retry. */
   disableThinkingForRecovery: boolean;
+  /** True on the bounded 1-shot anti-echo retry after the model echoed `<folded_branch>` markup. */
+  foldedBranchEchoRecovery?: boolean;
   /** Whether tool definitions may be offered in this model call (`false` during closing wrap-up). */
   allowTools: boolean;
   /** Optional maxTokens override (bumped to `>= RECOVERY_MIN_MAX_TOKENS` during empty-reply recovery). */
@@ -105,6 +163,8 @@ export interface SharedModelStepResult {
   thinkingBlocks?: unknown[];
   /** True when the step produced `<think>` blocks or reasoning deltas even if visible text was empty. */
   hadThinking?: boolean;
+  /** True when the transport detected and stripped internal `<folded_branch>` echo markup in this step. */
+  hadFoldedBranchEcho?: boolean;
   /**
    * True when the transport already streamed `text` to `onTextChunk`. When false/omitted and
    * `text` is non-empty, `runSharedToolLoop` forwards `text` to `onTextChunk` uniformly.
@@ -125,6 +185,8 @@ export interface SharedToolLoopOptions {
   functions?: ChatSessionModelFunctions;
   /** Maximum tool steps before the mandatory tool-free closing wrap-up turn (default: 14). */
   maxToolSteps?: number;
+  /** Strict per-turn cap on synthetic recoveries after `StreamingToolParamGuardError` (default: 2). */
+  maxParamGuardRecoveries?: number;
   /** Optional per-step cap on parallel tool executions (extra calls receive a skipped wire reply). */
   maxParallelFunctionCalls?: number;
   /** Base maxTokens for this turn (used to compute recovery retry headroom). */
@@ -175,6 +237,12 @@ export interface SharedToolLoopResult {
   toolStepsExecuted: number;
   usedWrapUp: boolean;
   usedEmptyReplyRecovery: boolean;
+  /** True when the anti-echo guard rejected `<folded_branch>` model output and triggered a bounded retry. */
+  usedFoldedEchoRecovery?: boolean;
+  /** True when even the anti-echo retry failed to produce genuine text/tool calls and a safe fallback was emitted without polluting history. */
+  foldedEchoFallbackUsed?: boolean;
+  /** Number of bounded in-turn recoveries performed after `StreamingToolParamGuardError`. */
+  paramGuardRecoveries?: number;
   /** Populated when `contextFolding` was supplied on `SharedToolLoopOptions`. */
   contextFoldStats?: ContextFoldStats;
 }
@@ -321,7 +389,16 @@ export async function runSharedToolLoop(
   let toolStepsExecuted = 0;
   let usedWrapUp = false;
   let usedEmptyReplyRecovery = false;
+  let usedFoldedEchoRecovery = false;
+  let foldedEchoFallbackUsed = false;
+  let paramGuardRecoveries = 0;
   let exhaustedToolSteps = false;
+  const maxParamGuardRecoveries =
+    typeof options.maxParamGuardRecoveries === "number" &&
+    Number.isFinite(options.maxParamGuardRecoveries) &&
+    options.maxParamGuardRecoveries >= 0
+      ? Math.trunc(options.maxParamGuardRecoveries)
+      : DEFAULT_MAX_PARAM_GUARD_RECOVERIES;
   const foldTracker = options.contextFolding
     ? (options.contextFolding.tracker ??
       new ContextFoldTracker({
@@ -332,36 +409,113 @@ export async function runSharedToolLoop(
     : null;
 
   const recordStepText = (stepResult: SharedModelStepResult): void => {
-    if (!stepResult.text) return;
+    const cleanText = stripFoldedBranchMarkup(stepResult.text);
+    if (!cleanText) return;
     if (!stepResult.textAlreadyStreamed) {
-      options.onTextChunk?.(stepResult.text);
+      options.onTextChunk?.(cleanText);
     }
-    finalAssistantText += stepResult.text;
-    modelResponseParts.push(stepResult.text);
+    finalAssistantText += cleanText;
+    modelResponseParts.push(cleanText);
+  };
+
+  const emitSafeFoldFallback = (): SharedModelStepResult => {
+    foldedEchoFallbackUsed = true;
+    if (!finalAssistantText.trim()) {
+      options.onTextChunk?.(FOLDED_BRANCH_ECHO_SAFE_FALLBACK);
+      finalAssistantText = FOLDED_BRANCH_ECHO_SAFE_FALLBACK;
+    }
+    return { text: "", toolCalls: [], textAlreadyStreamed: true };
+  };
+
+  const inspectStepForFoldEcho = (
+    stepResult: SharedModelStepResult,
+    isWrapUp: boolean,
+  ): {
+    sanitized: SharedModelStepResult;
+    isEchoOnly: boolean;
+    hasToolCalls: boolean;
+  } => {
+    const rawText = stepResult.text ?? "";
+    const hadMarkup =
+      stepResult.hadFoldedBranchEcho === true ||
+      containsFoldedBranchMarkup(rawText) ||
+      isFoldedBranchEcho(rawText);
+    const cleanedText = stripFoldedBranchMarkup(rawText);
+    const hasToolCalls = !isWrapUp && stepResult.toolCalls.length > 0 && hasFunctions;
+    const isEchoOnly =
+      !hasToolCalls &&
+      hadMarkup &&
+      (cleanedText.trim().length === 0 || isFoldedBranchEcho(rawText));
+    const sanitized: SharedModelStepResult = hadMarkup
+      ? {
+          ...stepResult,
+          text: isEchoOnly ? "" : cleanedText,
+          hadFoldedBranchEcho: true,
+        }
+      : stepResult;
+    return { sanitized, isEchoOnly, hasToolCalls };
   };
 
   const invokeStepWithBoundedEmptyRecovery = async (
-    req: Omit<SharedModelStepRequest, "disableThinkingForRecovery">,
+    req: Omit<SharedModelStepRequest, "disableThinkingForRecovery" | "foldedBranchEchoRecovery">,
   ): Promise<SharedModelStepResult> => {
-    const first = await options.executeStep({
+    const firstRaw = await options.executeStep({
       ...req,
       disableThinkingForRecovery: false,
+      foldedBranchEchoRecovery: false,
     });
     stepsExecuted += 1;
 
-    const hasToolCalls = !req.isWrapUp && first.toolCalls.length > 0 && hasFunctions;
-    const isEmptyVisible = first.text.trim().length === 0;
-    const shouldRecover = !options.signal?.aborted && isEmptyVisible && !hasToolCalls;
-
-    if (shouldRecover) {
-      usedEmptyReplyRecovery = true;
-      const recovery = await options.executeStep({
+    const firstCheck = inspectStepForFoldEcho(firstRaw, req.isWrapUp);
+    if (!options.signal?.aborted && firstCheck.isEchoOnly) {
+      usedFoldedEchoRecovery = true;
+      const retryRaw = await options.executeStep({
         ...req,
         disableThinkingForRecovery: true,
+        foldedBranchEchoRecovery: true,
         maxTokens: Math.max(baseMaxTokens, RECOVERY_MIN_MAX_TOKENS),
       });
       stepsExecuted += 1;
-      return recovery;
+      const retryCheck = inspectStepForFoldEcho(retryRaw, req.isWrapUp);
+      if (retryCheck.isEchoOnly || (!retryCheck.hasToolCalls && retryCheck.sanitized.text.trim().length === 0)) {
+        return emitSafeFoldFallback();
+      }
+      return retryCheck.sanitized;
+    }
+
+    const first = firstCheck.sanitized;
+    const isEmptyVisible = first.text.trim().length === 0;
+    const shouldRecover = !options.signal?.aborted && isEmptyVisible && !firstCheck.hasToolCalls;
+
+    if (shouldRecover) {
+      usedEmptyReplyRecovery = true;
+      const recoveryRaw = await options.executeStep({
+        ...req,
+        disableThinkingForRecovery: true,
+        foldedBranchEchoRecovery: false,
+        maxTokens: Math.max(baseMaxTokens, RECOVERY_MIN_MAX_TOKENS),
+      });
+      stepsExecuted += 1;
+      const recoveryCheck = inspectStepForFoldEcho(recoveryRaw, req.isWrapUp);
+      if (!options.signal?.aborted && recoveryCheck.isEchoOnly) {
+        if (!usedFoldedEchoRecovery) {
+          usedFoldedEchoRecovery = true;
+          const retryRaw = await options.executeStep({
+            ...req,
+            disableThinkingForRecovery: true,
+            foldedBranchEchoRecovery: true,
+            maxTokens: Math.max(baseMaxTokens, RECOVERY_MIN_MAX_TOKENS),
+          });
+          stepsExecuted += 1;
+          const retryCheck = inspectStepForFoldEcho(retryRaw, req.isWrapUp);
+          if (retryCheck.isEchoOnly || (!retryCheck.hasToolCalls && retryCheck.sanitized.text.trim().length === 0)) {
+            return emitSafeFoldFallback();
+          }
+          return retryCheck.sanitized;
+        }
+        return emitSafeFoldFallback();
+      }
+      return recoveryCheck.sanitized;
     }
 
     return first;
@@ -370,13 +524,66 @@ export async function runSharedToolLoop(
   for (let step = 0; step < maxToolSteps; step += 1) {
     if (options.signal?.aborted) break;
 
-    const stepResult = await invokeStepWithBoundedEmptyRecovery({
-      step,
-      isWrapUp: false,
-      allowTools: hasFunctions,
-      ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
-      isPostToolStep: toolStepsExecuted > 0,
-    });
+    let stepResult: SharedModelStepResult;
+    try {
+      stepResult = await invokeStepWithBoundedEmptyRecovery({
+        step,
+        isWrapUp: false,
+        allowTools: hasFunctions,
+        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+        isPostToolStep: toolStepsExecuted > 0,
+      });
+    } catch (error) {
+      if (
+        isStreamingToolParamGuardError(error) &&
+        !options.signal?.aborted &&
+        hasFunctions &&
+        paramGuardRecoveries < maxParamGuardRecoveries
+      ) {
+        paramGuardRecoveries += 1;
+        toolStepsExecuted += 1;
+        const realName = resolveToolName(error.wireName || error.functionName);
+        const feedback =
+          error.kind === "size"
+            ? `Tool call aborted: "${realName}" arguments exceeded the ${error.maxBytes}-byte streaming limit. Split large files or edits into smaller sequential chunks (or write a concise file first and then update/append it) instead of sending one oversized payload.`
+            : `Tool call aborted: "${realName}" triggered the streaming JSON parameter guard (${error.message}). Emit a compact, valid tool call with smaller/simpler arguments, or answer directly in plain text.`;
+        const hasKnownTool = Boolean(functions && functions[realName]);
+        if (hasKnownTool) {
+          const syntheticCall: SharedToolCall = {
+            id: `param_guard_${step}_${paramGuardRecoveries}`,
+            wireName: error.wireName || error.functionName,
+            argumentsJson: "{}",
+            params: {},
+          };
+          const syntheticStep: SharedModelStepResult = {
+            text: "",
+            toolCalls: [syntheticCall],
+            textAlreadyStreamed: true,
+          };
+          const syntheticExec: SharedToolExecutionRecord = {
+            call: syntheticCall,
+            realName,
+            params: {},
+            resultText: feedback,
+            status: "error",
+          };
+          modelResponseParts.push({
+            type: "functionCall",
+            name: realName,
+            params: {},
+            result: feedback,
+          });
+          options.appendToolTurn(syntheticStep, [syntheticExec]);
+        } else {
+          options.appendWrapUpPrompt(feedback);
+        }
+        if (step === maxToolSteps - 1) {
+          exhaustedToolSteps = true;
+        }
+        continue;
+      }
+      throw error;
+    }
 
     recordStepText(stepResult);
 
@@ -517,6 +724,9 @@ export async function runSharedToolLoop(
     toolStepsExecuted,
     usedWrapUp,
     usedEmptyReplyRecovery,
+    ...(usedFoldedEchoRecovery ? { usedFoldedEchoRecovery: true } : {}),
+    ...(foldedEchoFallbackUsed ? { foldedEchoFallbackUsed: true } : {}),
+    ...(paramGuardRecoveries > 0 ? { paramGuardRecoveries } : {}),
     ...(foldTracker ? { contextFoldStats: foldTracker.getStats() } : {}),
   };
 }

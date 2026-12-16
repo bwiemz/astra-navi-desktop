@@ -879,13 +879,21 @@ describe("H1.3a 32K Pre-Rot Context Folding (branch / fold & sharedToolLoop / co
     expect(folded.tokensSaved).toBeGreaterThan(15_000);
     expect(folded.rawTokensBefore / Math.max(1, folded.estimatedTokensAfter)).toBeGreaterThanOrEqual(3);
 
-    // System prefix untouched, newest tool verbatim, zero orphan tool messages.
+    // System prefix untouched, newest tool verbatim, zero orphan tool messages,
+    // and folded archive NEVER emitted as `role: "assistant"` or mid-conversation `role: "system"`.
     expect(folded.messages[0]).toEqual({ role: "system", content: systemPrompt });
     expect(folded.messages.at(-1)?.content).toBe("LATEST_ACTIVE_TOOL_CONTENT_KEEP_WHOLE");
     const digestMsg = folded.messages.find(
       (m) => typeof m.content === "string" && m.content.includes("<folded_branch"),
     );
     expect(digestMsg).toBeDefined();
+    expect(digestMsg?.role).toBe("user");
+    expect(
+      folded.messages.some(
+        (m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes("<folded_branch"),
+      ),
+    ).toBe(false);
+    expect(folded.messages.slice(1).some((m) => m.role === "system")).toBe(false);
     expect(String(digestMsg?.content)).toContain('tainted="true"');
     expect(String(digestMsg?.content)).toContain("src/core/service.ts");
     expect(String(digestMsg?.content)).not.toContain("sk-proj-secret1234567890abcdef123456");
