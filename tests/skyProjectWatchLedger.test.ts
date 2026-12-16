@@ -1,8 +1,25 @@
+import type * as NodeFs from "node:fs";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+// The build watchers here look only when a test calls `checkNow`. Left on, the folder watch on
+// Saved/Logs looks by itself as soon as a log is written: before the test has set the log's time,
+// so the ledger keeps the real clock's time, and perhaps before `checkNow`, which then finds
+// nothing new. A watcher that cannot watch a folder goes on with its poll, set to 60 s below.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const watch = (...args: Parameters<typeof NodeFs.watch>): NodeFs.FSWatcher => {
+    if (String(args[0]).endsWith(join("Saved", "Logs"))) {
+      throw new Error("the folder watch is off in this test file");
+    }
+    return actual.watch(...args);
+  };
+  return { ...actual, watch };
+});
+
 import { UniversalBuildWatcher } from "../src/core/buildWatcher.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { exportProfileBackup, importProfileBackup } from "../src/core/profileBackup.ts";
@@ -729,7 +746,7 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
     const watcher = await watchNextBuild({
       projectPath: uproject,
       projectWatchLedger: ledger,
-      pollIntervalMs: 5000,
+      pollIntervalMs: 60_000,
     });
     cleanups.push(() => watcher.dispose());
 
@@ -1533,6 +1550,23 @@ describe("ProjectWatchLedger & Multi-Project/Per-Target Unreal Build Mastery (PR
       .items.find((i) => i.taskId === "unreal-build:OrionGame");
     expect(inboxTask?.status).toBe("failed");
     expect(inboxTask?.progress).toMatch(/Editor succeeded; Server still failing/i);
+
+    // The same green Editor log, now dated before the one on record, is turned away as old. That
+    // answer carries no `allClearSuppressed`, so it must not read as a clean build either.
+    await utimes(editorGreenLog, nowSec + 15, nowSec + 15);
+    const editorOlderDiag = (await rpc(daemon, "unreal.diagnose", {
+      logPath: editorGreenLog,
+      watchNext: false,
+    })) as { ok: boolean; status: string; staleRejected: boolean; summary: string };
+    expect(editorOlderDiag.ok).toBe(false);
+    expect(editorOlderDiag.status).toBe("unknown");
+    expect(editorOlderDiag.staleRejected).toBe(true);
+    expect(editorOlderDiag.summary).toMatch(/^Ignored older /);
+    const inboxAfterOlder = daemon
+      .getMissionInbox()
+      ?.snapshot()
+      .items.find((i) => i.taskId === "unreal-build:OrionGame");
+    expect(inboxAfterOlder?.status).toBe("failed");
 
     // --- 2. Older failure NEVER reopens a newer successful build! ---
     const serverGreenLog = join(logsDir, "UBT-Server-Green.log");
