@@ -26,8 +26,11 @@ export function errorSignature(item: Pick<DetailItem, "code" | "file" | "text">)
   const unquoted = item.text.replace(QUOTED, (_all, a?: string, b?: string, c?: string) => {
     const quoted = (a ?? b ?? c ?? "").trim();
     // R5: a quoted path is kept as its base name, so the same header under another root matches.
-    // R70: one that ends in a separator ('operator/', 'src/') has none, and is kept whole.
-    const name = (/[\\/]/.test(quoted) ? baseName(quoted) || quoted : quoted).toLowerCase();
+    // R70b: trailing separators go first, so a folder ('src/', 'C:\…\Intermediate\') keeps its
+    // last name and no absolute path is stored; a token of separators only ('/') stays as it is.
+    const folder = quoted.replace(/[\\/]+$/, "");
+    const path = /[\\/]/.test(quoted) ? (folder === "" ? quoted : baseName(folder)) : quoted;
+    const name = path.toLowerCase();
     if (name !== "") identifiers.push(name);
     return " ";
   });

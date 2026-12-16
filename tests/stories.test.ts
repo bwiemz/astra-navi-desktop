@@ -90,18 +90,48 @@ describe("errorSignature", () => {
     expect(a).toBe(c);
   });
 
-  // R70, pins errorSignature in stories.ts: `baseName(quoted) || quoted`, so a quoted token that
-  // ends in a separator keeps its name instead of dropping it.
-  it("a quoted token ending in a separator is kept whole, case-folded", () => {
+  // R70b, pins errorSignature in stories.ts: a quoted token holding a separator drops its trailing
+  // separators, then keeps its base name, case-folded; one made only of separators stays as it is.
+  it("a quoted token ending in a separator keeps its last name, case-folded", () => {
     const op = errorSignature({ file: "a.cpp", text: "no match for 'operator/'" });
     const src = errorSignature({ file: "a.cpp", text: "cannot open 'src/'" });
-    expect(op).toBe("|a.cpp|no match for operator/");
-    expect(src).toBe("|a.cpp|cannot open src/");
+    expect(op).toBe("|a.cpp|no match for operator");
+    expect(src).toBe("|a.cpp|cannot open src");
     expect(errorSignature({ file: "a.cpp", text: "cannot open 'lib\\'" })).toBe(
-      "|a.cpp|cannot open lib\\",
+      "|a.cpp|cannot open lib",
     );
     expect(errorSignature({ file: "a.cpp", text: "cannot open 'lib/'" })).not.toBe(src);
     expect(errorSignature({ file: "a.cpp", text: "cannot open 'SRC/'" })).toBe(src);
+    expect(errorSignature({ file: "a.cpp", text: "cannot open 'Source/Orbit/Foo.h'" })).toBe(
+      "|a.cpp|cannot open foo.h",
+    );
+    expect(errorSignature({ file: "a.cpp", text: "cannot open '/'" })).toBe("|a.cpp|cannot open /");
+  });
+
+  // R70b: no absolute path is stored but match.root (spec :209), so a quoted folder keeps only
+  // its last name, and the same error under another prefix has the same signature (spec :174).
+  it("a quoted absolute folder keeps only its last name", () => {
+    const windows = errorSignature({
+      file: "a.cpp",
+      text: "cannot write 'C:\\Users\\Mary\\Proj\\Intermediate\\'",
+    });
+    const posix = errorSignature({ file: "a.cpp", text: "cannot write '/home/x/proj/src/'" });
+    expect(windows).toBe("|a.cpp|cannot write intermediate");
+    expect(posix).toBe("|a.cpp|cannot write src");
+    for (const parent of ["users", "mary", "home"]) {
+      expect(windows).not.toContain(parent);
+      expect(posix).not.toContain(parent);
+    }
+  });
+
+  it("the same error quoting a folder under another prefix has the same signature", () => {
+    const a = errorSignature({
+      file: "a.cpp",
+      text: "cannot write 'C:\\a\\Proj\\Intermediate\\'",
+    });
+    const b = errorSignature({ file: "a.cpp", text: "cannot write '/b/Proj/Intermediate/'" });
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
   });
 
   it("all-empty item gives null", () => {
