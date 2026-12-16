@@ -330,6 +330,8 @@ async function start(
     focusFlushDelayMs?: number;
     alertsRaised?: Record<string, number>;
     attach?: boolean;
+    /** Where Initiative reads the desk from; by default `state.signals`, at once. */
+    signals?: () => Promise<AttentionSignals> | AttentionSignals;
   } = {},
 ): Promise<World> {
   const clock = options.clock ?? { ms: NOW };
@@ -359,7 +361,7 @@ async function start(
     doNotDisturb: () => state.dnd,
     now: () => clock.ms,
   });
-  initiative.attachAttentionArbiter(arbiter, () => state.signals);
+  initiative.attachAttentionArbiter(arbiter, options.signals ?? (() => state.signals));
   if (options.attach !== false) owner.attachInitiative(initiative);
   return {
     arbiter,
@@ -987,6 +989,77 @@ describe("HeldForLater (G44)", () => {
     expect((await readDoc(document))?.items ?? []).toEqual([]);
     expect(everyByte(dir)).not.toContain(MARKER);
     expect(world.deliver).not.toHaveBeenCalled();
+  });
+
+  describe("forget() while a telling already taken waits for the desk's reading", () => {
+    /**
+     * Do-not-disturb goes off: what was held is handed on as one telling, and the drain takes it
+     * out of the queue, then waits for the desk's reading. He asks her to forget while it waits.
+     */
+    async function takenAndWaiting(): Promise<{
+      world: World;
+      dir: string;
+      document: SealedDocument;
+      answer: (signals: AttentionSignals) => void;
+    }> {
+      const dir = await makeDir();
+      const document = plainDocument(dir);
+      let reading: {
+        promise: Promise<AttentionSignals>;
+        answer: (s: AttentionSignals) => void;
+      } | null = null;
+      let asked = 0;
+      const world = await start(document, dir, {
+        dnd: true,
+        signals: () => {
+          asked += 1;
+          return reading?.promise ?? world.state.signals;
+        },
+      });
+      world.initiative.raise({
+        kind: "alert",
+        requested: false,
+        outsideText: true,
+        text: `${MARKER} a page said so`,
+      });
+      expect(world.initiative.heldCount).toBe(1);
+      await vi.waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
+
+      let answer: (signals: AttentionSignals) => void = () => undefined;
+      const promise = new Promise<AttentionSignals>((resolve) => {
+        answer = resolve;
+      });
+      reading = { promise, answer };
+      const before = asked;
+      world.state.dnd = false;
+      world.initiative.release();
+      await vi.waitFor(() => expect(asked).toBeGreaterThan(before));
+      await settle();
+      await world.owner.forget();
+      expect(existsSync(join(dir, HELD_FOR_LATER_PLAIN))).toBe(false);
+      return { world, dir, document, answer };
+    }
+
+    it("he is away when the reading comes: nothing goes back into the digest or onto disk", async () => {
+      const { world, dir, document, answer } = await takenAndWaiting();
+      answer(AWAY);
+      await settle();
+      expect(world.arbiter.queuedCount).toBe(0);
+      expect(world.initiative.heldCount).toBe(0);
+      await world.owner.stop();
+      expect((await readDoc(document))?.items ?? []).toEqual([]);
+      expect(everyByte(dir)).not.toContain(MARKER);
+      expect(world.deliver).not.toHaveBeenCalled();
+    });
+
+    it("he is at the desk when the reading comes: what was forgotten is not told", async () => {
+      const { world, answer } = await takenAndWaiting();
+      answer(IDLE);
+      await settle();
+      expect(world.deliver).not.toHaveBeenCalled();
+      expect(world.arbiter.queuedCount).toBe(0);
+      expect(world.initiative.heldCount).toBe(0);
+    });
   });
 
   it("forget() before attachInitiative drops what was still to be restored", async () => {

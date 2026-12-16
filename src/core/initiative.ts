@@ -299,6 +299,15 @@ function heldEventKind(kind: string): (typeof HELD_EVENT_KINDS)[number] {
   return HELD_EVENT_KINDS.find((known) => known === kind) ?? "alert";
 }
 
+/**
+ * A telling of held things (a summary of the held queue or of the digest) that he did not ask for
+ * and that is not a tactical callout: what `forgetHeld` takes away with what it forgets.
+ */
+function tellsHeldThings(event: Queued): boolean {
+  const tellsHeld = event.heldIds !== undefined || event.digestSummary === true;
+  return tellsHeld && event.kind !== "tactical" && !event.requested;
+}
+
 /** The told-ledger keys an event carries. */
 function keysOf(event: Queued): string[] {
   return event.keys ?? (event.key ? [event.key] : []);
@@ -436,6 +445,8 @@ export class Initiative {
   private readonly heldListeners = new Set<() => void>();
   /** Goes up at every change to what `heldState()` reports, so that the change can be told. */
   private heldEdits = 0;
+  /** Goes up at every `forgetHeld`, so a drain that took its batch before one can tell. */
+  private heldForgets = 0;
   /** How many `withHeld` calls are under way: only the outermost tells the listeners. */
   private heldDepth = 0;
 
@@ -1669,8 +1680,7 @@ export class Initiative {
     this.withHeld(() => {
       const forgotten = this.held.splice(0);
       for (const event of this.waiting.splice(0)) {
-        const tellsHeld = event.heldIds !== undefined || event.digestSummary === true;
-        if (tellsHeld && event.kind !== "tactical" && !event.requested) forgotten.push(event);
+        if (tellsHeldThings(event)) forgotten.push(event);
         else this.waiting.push(event);
       }
       for (const event of forgotten) {
@@ -1683,6 +1693,7 @@ export class Initiative {
       this.heldRecords.clear();
       this.tellingFrom = null;
       this.heldEdits += 1;
+      this.heldForgets += 1;
       this.arbiter?.clearHeld();
     });
   }
@@ -1718,6 +1729,10 @@ export class Initiative {
         await this.deps.whenFree();
         // Everything that piled up while waiting is told together, not one after another.
         const rawBatch = this.waiting.splice(0);
+        // A forget while this batch waits for the desk's reading takes its tellings of held things.
+        const forgetsAtTaking = this.heldForgets;
+        const forgotten = (event: Queued): boolean =>
+          this.heldForgets !== forgetsAtTaking && tellsHeldThings(event);
         const nowMs = this.now();
         const tacticalEvents: Queued[] = [];
         let normalEvents: Queued[] = [];
@@ -1805,6 +1820,7 @@ export class Initiative {
                 }
                 signals = sharedFallbackSignals;
               }
+              if (forgotten(event)) continue;
               if (!signals) {
                 kept.push(event);
                 continue;
@@ -1852,7 +1868,7 @@ export class Initiative {
               }
               kept.push(event);
             }
-            batch = kept;
+            batch = kept.filter((event) => !forgotten(event));
           }
         }
         if (batch.length === 0) continue;
