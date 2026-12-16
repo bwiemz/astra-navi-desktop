@@ -1766,6 +1766,7 @@ export class ExclusionPolicy {
   private readonly customRules: ExclusionRule[] = [];
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
   private readonly compiledUrlRegexes = new Map<string, RegExp[]>();
+  private readonly changeListeners = new Set<() => void>();
 
   constructor(options: ExclusionPolicyOptions = {}) {
     this.home = options.home ?? homedir();
@@ -1992,6 +1993,27 @@ export class ExclusionPolicy {
     return regexes;
   }
 
+  /**
+   * Called after a rule is added or removed, so what is on show can be checked again at once (8A
+   * hides a shown mark, M4). Returns the call that stops it. A listener that throws is skipped.
+   */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private changed(): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch {
+        // A listener's own fault must not undo or hide the rule change.
+      }
+    }
+  }
+
   listRules(): ExclusionRule[] {
     return [
       ...LOCKED_DEFAULT_EXCLUSION_RULES.map(cloneRule),
@@ -2028,6 +2050,8 @@ export class ExclusionPolicy {
     } else {
       this.customRules.push(rule);
     }
+    // In force from here, even if saving it fails below.
+    this.changed();
     this.persist();
     return cloneRule(rule);
   }
@@ -2041,6 +2065,7 @@ export class ExclusionPolicy {
     if (filtered.length === before) return false;
     this.customRules.length = 0;
     this.customRules.push(...filtered);
+    this.changed();
     this.persist();
     return true;
   }

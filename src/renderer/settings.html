@@ -822,6 +822,15 @@
           <span class="what">She may work inside other programs</span>
           <span id="hands-note" class="why"></span>
         </label>
+        <label id="keepAccessibilityOn-row" class="row switch">
+          <input id="keepAccessibilityOn" type="checkbox" />
+          <span class="what">Keep accessibility on for marking</span>
+          <span class="why"
+            >Lets Astra read what you select in Firefox and Konsole when you mark it. Programs use a
+            little more memory and processor while it is on (Firefox: about 35 MB on a long page; no
+            measurable processor time).</span
+          >
+        </label>
         <div class="row">
           <span class="what">Everything she has done</span>
           <button type="button" data-open="actions">Open the record</button>
@@ -2400,6 +2409,26 @@
                 type="text"
                 maxlength="40"
                 placeholder="e.g. Alt+Shift+T"
+                autocomplete="off"
+              />
+            </label>
+            <label class="hotkey-field">
+              <span class="why">Mark what you selected (A, then B)</span>
+              <input
+                id="hotkey-mark"
+                type="text"
+                maxlength="40"
+                placeholder="e.g. Alt+Shift+M"
+                autocomplete="off"
+              />
+            </label>
+            <label class="hotkey-field">
+              <span class="why">Forget both marks</span>
+              <input
+                id="hotkey-dismiss"
+                type="text"
+                maxlength="40"
+                placeholder="e.g. Alt+Shift+N"
                 autocomplete="off"
               />
             </label>

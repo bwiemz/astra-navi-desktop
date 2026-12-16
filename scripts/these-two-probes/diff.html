@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><title>diff probe</title>
+<style>td{font-family:monospace;white-space:pre}.del{background:#fdd}.add{background:#dfd}</style></head><body>
+<table class="diff"><tbody>
+<tr><td class="num">10</td><td class="code">   void tick() {</td></tr>
+<tr><td class="num">11</td><td class="code del" id="d">-    int zebra = 41;</td></tr>
+<tr><td class="num">11</td><td class="code add" id="a">+    int ZEBRA_42 = 42;</td></tr>
+</tbody></table>
+<script>
+// A selection across the two changed lines, as he would drag one on a diff page.
+addEventListener("load", () => {
+  const r = document.createRange();
+  r.setStart(document.getElementById("d").firstChild, 1);
+  r.setEnd(document.getElementById("a").firstChild, 22);
+  const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+});
+</script></body></html>

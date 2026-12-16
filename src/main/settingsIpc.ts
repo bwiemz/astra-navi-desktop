@@ -940,6 +940,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pauseReason: null,
             }),
       hotkeys: { ...config.value.hotkeys },
+      theseTwo: {
+        keepAccessibilityOn: config.value.theseTwo.keepAccessibilityOn,
+        readsSelections: process.platform === "linux",
+      },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
         consecutiveCrashes: 0,
@@ -1187,6 +1191,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     } finally {
       deps.rebuildTrayMenu();
     }
+  }
+
+  /**
+   * His "keep accessibility on" switch (8A). Attached, it alone goes to the daemon, which merges it
+   * into its own: this copy's Chrome-note flag may be older than the daemon's. Embedded, the
+   * daemon's store is this one, and a top-level key replaces the whole object.
+   */
+  async function saveKeepAccessibilityOn(on: boolean): Promise<void> {
+    const client = deps.attachedClient?.() ?? null;
+    if (client === null) {
+      await config.update({ theseTwo: { ...config.value.theseTwo, keepAccessibilityOn: on } });
+      return;
+    }
+    const patch = { theseTwo: { keepAccessibilityOn: on } };
+    config.applyRemoteSnapshot(await client.call("config.patch", { patch }));
   }
 
   /** Applies a change from the settings panel the same way the tray menu would. */
@@ -1609,6 +1628,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pushToTalk: (patch.hotkeys.pushToTalk ?? config.value.hotkeys.pushToTalk).trim().slice(0, 40),
               summonHide: (patch.hotkeys.summonHide ?? config.value.hotkeys.summonHide).trim().slice(0, 40),
               clickThrough: (patch.hotkeys.clickThrough ?? config.value.hotkeys.clickThrough).trim().slice(0, 40),
+              markSelection: (patch.hotkeys.markSelection ?? config.value.hotkeys.markSelection)
+                .trim()
+                .slice(0, 40),
+              dismissMarks: (patch.hotkeys.dismissMarks ?? config.value.hotkeys.dismissMarks)
+                .trim()
+                .slice(0, 40),
             },
           }
         : {}),
@@ -1772,6 +1797,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
     });
+    const keepOn = patch.theseTwo?.keepAccessibilityOn;
+    if (keepOn !== undefined) await saveKeepAccessibilityOn(keepOn);
 
     const engine = deps.engine();
     const initiative = deps.initiative();

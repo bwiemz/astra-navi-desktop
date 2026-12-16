@@ -1,19 +1,25 @@
 import { join } from "node:path";
+import type { ChatHistoryItem } from "node-llama-cpp";
 import { expect, vi } from "vitest";
 import type { ActionLog } from "../../src/core/actionLog.ts";
 import type { ToolHost } from "../../src/core/agentTools.ts";
-import { Brain } from "../../src/core/brain.ts";
+import { Brain, type BrainDeps } from "../../src/core/brain.ts";
 import { ConfigStore } from "../../src/core/config.ts";
 import type { SemanticContextPulse } from "../../src/core/contextPulse.ts";
 import type { LocalEngine } from "../../src/core/engine.ts";
 import type { EnvironmentFacts } from "../../src/core/environment.ts";
 import type { HoldTimers } from "../../src/core/talkOverHold.ts";
 import { MemoryStore } from "../../src/core/memory.ts";
+import type {
+  BeforeModelStepContext,
+  BeforeModelStepHook,
+  BeforeModelStepResult,
+} from "../../src/core/openaiBackend.ts";
 import type { ChatSessionModelFunctions } from "../../src/core/toolFunction.ts";
 import type { TurnTrace } from "../../src/core/trace.ts";
 import type { TurnHookPipeline } from "../../src/core/turnHooks.ts";
 import { DEFAULT_TURN_BUDGETS } from "../../src/core/turnBudget.ts";
-import type { BrainEvent } from "../../src/shared/ipc.ts";
+import type { BrainEvent, InferenceLocalityView } from "../../src/shared/ipc.ts";
 
 /*
  * A copy of `rig()` in `tests/turnBudgetBrain.test.ts`: a brain whose model says whatever the
@@ -28,6 +34,8 @@ export interface Prompted {
   signal: AbortSignal;
   /** Whether that signal was already aborted when the prompt began. */
   abortedAtStart: boolean;
+  /** Asks the brain's step check about one model step, as a backend does before each request. */
+  step(ctx: BeforeModelStepContext): Promise<BeforeModelStepResult | undefined>;
 }
 
 /** What the fake session throws to unwind a script once the session has stopped the prompt. */
@@ -52,6 +60,8 @@ export interface ScriptedBrain {
   memory: MemoryStore;
   /** The task id of each `setActiveTask` call the engine was given, in order. */
   activeTasks: string[];
+  /** The conversation the engine holds, with `history: true`; empty and unused otherwise. */
+  history: ChatHistoryItem[];
 }
 
 /** What each brain made in the running test emitted, and what its scripts threw. */
@@ -78,6 +88,22 @@ export async function scriptedBrain(
     onEmit?: (event: BrainEvent) => void;
     /** The engine's turn hooks: none by default. */
     hooks?: TurnHookPipeline;
+    /**
+     * The engine keeps the conversation as node-llama-cpp's session does: each prompt adds his
+     * item as sent and her reply after it, even when the prompt is stopped or fails.
+     */
+    history?: boolean;
+    /** Where the engine says her model runs; none known by default. */
+    locality?: InferenceLocalityView;
+    /**
+     * The step telemetry each prompt reports before its script runs (its token logprobs, say), as
+     * the managed llama-server does through `onStepTelemetry`; none by default.
+     */
+    stepTelemetry?: () => Record<string, unknown> | null;
+    /** More of the engine (a side question, where it would go...); stand-ins answer nothing. */
+    engine?: Record<string, unknown>;
+    /** More of the brain's deps (a learner, an archive, a span verifier...). */
+    deps?: Partial<Omit<BrainDeps, "config" | "memory" | "environment" | "engine" | "emit">>;
   } = {},
 ): Promise<ScriptedBrain> {
   const budgets = options.budgets ?? true;
@@ -89,6 +115,7 @@ export async function scriptedBrain(
   const traces: TurnTrace[] = [];
   const hosts: ToolHost[] = [];
   const activeTasks: string[] = [];
+  const history: ChatHistoryItem[] = [];
   const clock = { t: 1_000 };
   const thrown: unknown[] = [];
   watched.push({ events, thrown });
@@ -107,6 +134,8 @@ export async function scriptedBrain(
         onTextChunk(chunk: string): void;
         signal: AbortSignal;
         stopOnAbortSignal?: boolean;
+        beforeModelStep?: BeforeModelStepHook;
+        onStepTelemetry?: (telemetry: Record<string, unknown>) => void;
       },
     ): Promise<string> => {
       const functions: Prompted["functions"] = {};
@@ -122,14 +151,23 @@ export async function scriptedBrain(
           },
         };
       }
+      let said = "";
       const prompt = {
         text,
         functions,
-        say: opts.onTextChunk,
+        say: (words: string) => {
+          said += words;
+          opts.onTextChunk(words);
+        },
         signal: opts.signal,
         abortedAtStart: opts.signal.aborted,
+        step: async (ctx: BeforeModelStepContext) =>
+          (await opts.beforeModelStep?.(ctx)) ?? undefined,
       };
       prompts.push(prompt);
+      const telemetry = options.stepTelemetry?.() ?? null;
+      if (telemetry !== null) opts.onStepTelemetry?.(telemetry);
+      if (options.history) history.push({ type: "user", text });
       try {
         await script.reply(prompt, prompts.length);
       } catch (error) {
@@ -137,6 +175,8 @@ export async function scriptedBrain(
           thrown.push(error);
           throw error;
         }
+      } finally {
+        if (options.history) history.push({ type: "model", response: [said] });
       }
       return "";
     },
@@ -144,7 +184,10 @@ export async function scriptedBrain(
   };
   const engine = new Proxy(
     {
-      getHistory: () => [],
+      getHistory: () => (options.history ? [...history] : []),
+      setHistory: (items: ChatHistoryItem[]) => {
+        if (options.history) history.splice(0, history.length, ...items);
+      },
       session: () => Promise.resolve(session),
       meter: () => null,
       brainInfo: () =>
@@ -153,6 +196,10 @@ export async function scriptedBrain(
         activeTasks.push(taskId);
       },
       ...(options.hooks ? { hooks: () => options.hooks } : {}),
+      ...(options.locality
+        ? { inferenceLocality: () => options.locality, effectiveLocality: () => options.locality }
+        : {}),
+      ...options.engine,
     } as Record<string, unknown>,
     {
       get: (target, key: string) =>
@@ -196,6 +243,7 @@ export async function scriptedBrain(
     // run on the real clock, which the test's jumps never reach, and pass unseen.
     budgetClock: { now: () => clock.t, wallNow: () => clock.t },
     ...(budgets ? { turnBudgets: DEFAULT_TURN_BUDGETS } : {}),
+    ...options.deps,
   });
   return {
     brain,
@@ -209,5 +257,6 @@ export async function scriptedBrain(
     script,
     memory,
     activeTasks,
+    history,
   };
 }

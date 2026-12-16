@@ -27,7 +27,10 @@ import { MissionInboxStore } from "../src/core/missionInbox.ts";
  *   node scripts/benchmark-instant-voice.ts [--iterations 25] [--json]
  */
 
-type BenchmarkClass = Exclude<FastVoiceCommandKind, "undo" | "hands_off" | "watch">;
+type BenchmarkClass = Exclude<
+  FastVoiceCommandKind,
+  "undo" | "hands_off" | "watch" | "mark_selection" | "forget_marks" | "reanchor_marks"
+>;
 
 const CLASSES: readonly BenchmarkClass[] = [
   "timer",

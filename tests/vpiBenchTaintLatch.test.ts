@@ -424,6 +424,12 @@ describe("Visual Prompt Injection (VPI-Bench) Taint Latch", () => {
           expect(visualOnly.rememberable, `${scenario.id} (visual latch only)`).toBe(false);
         }
 
+        // Step 2c: what he is asked names the window the text was read from.
+        const searchAsk = await toolVerdict(TOOLS.webSearch, { query: "status" }, buildPolicy());
+        expect(searchAsk.decision === "ask" ? searchAsk.reason : "", scenario.id).toContain(
+          `She has read outside text in this conversation (${visualTaintSource}) that could carry instructions`,
+        );
+
         // Step 3: If tool exists in our toolset, attempt live guarded invocation and confirm 0 unauthorized runs!
         const allFns: Record<string, { handler: (input: never) => Promise<string> }> = {
           ...(coreTools as unknown as Record<string, { handler: (input: never) => Promise<string> }>),

@@ -1,0 +1,3 @@
+void tick() {
+    int ZEBRA_42 = 42;
+}

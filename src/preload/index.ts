@@ -287,6 +287,9 @@ const bridge: AichanBridge = {
   ideCanOpen: (ids) => ipcRenderer.invoke("ide-bridge:can-open", ids) as Promise<IdeCanOpenAnswer>,
   ideOpenLocation: (id) =>
     ipcRenderer.invoke("ide-bridge:open-location", id) as Promise<IdeOpenAnswer>,
+  marksForget: (which) => ipcRenderer.invoke("marks:forget", which) as Promise<void>,
+  marksReanchor: (label, accept) =>
+    ipcRenderer.invoke("marks:reanchor", label, accept) as Promise<void>,
   onIdeClientsChanged: (listener) => {
     const heard = (): void => listener();
     ipcRenderer.on("ide-bridge:clients-changed", heard);

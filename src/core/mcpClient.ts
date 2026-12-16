@@ -2161,7 +2161,7 @@ export function evaluateMcpToolVerdict(
       decision: "ask",
       sensitive: true,
       rememberable: false,
-      reason: `Visual prompt-injection taint latch is active after screen capture; explicit human approval is required before calling MCP tool "${serverId}.${tool.name}".`,
+      reason: `She has read outside text in this conversation that could carry instructions, so she asks before calling MCP tool "${serverId}.${tool.name}".`,
     };
   }
   if (context.readOutsideText) {

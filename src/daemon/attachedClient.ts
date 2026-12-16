@@ -729,6 +729,24 @@ export class AttachedDaemonClient {
     };
   }
 
+  /**
+   * Tells `listener` when the link to her daemon drops, and when a new connection has been set up
+   * again (after this client's own setup, so the subscription is asked for first). A restarted
+   * daemon holds nothing of what the old one held. Nothing is told once this client is detached.
+   */
+  onLinkChange(listener: (link: "dropped" | "restored") => void): () => void {
+    const stopDropped = this.ipc.onDisconnect(() => {
+      if (!this.detached) listener("dropped");
+    });
+    const stopRestored = this.ipc.onReconnect(() => {
+      if (!this.detached) listener("restored");
+    });
+    return () => {
+      stopDropped();
+      stopRestored();
+    };
+  }
+
   async call<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},

@@ -45,7 +45,7 @@ export interface DesktopQueryOptions {
 const X11_ID_RE = /^0x[0-9a-fA-F]+$/;
 const SWAY_CON_ID_RE = /^\d+$/;
 
-function run(
+export function run(
   program: string,
   args: readonly string[],
   timeoutMs = 6000,

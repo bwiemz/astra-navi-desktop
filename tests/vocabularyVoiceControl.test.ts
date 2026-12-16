@@ -602,6 +602,14 @@ const MASK_CASES: MaskCase[] = [
     },
   },
   {
+    // His marks' commands ("these two", 8A) are fast commands; this voice holds no marks.
+    name: '"clear these two" reaches his marks',
+    taught: entry({ term: "Clere", heardAs: ["clear"] }),
+    herLine: "Clere these two.",
+    words: "clear these two",
+    acted: (v) => answeredHere(v, "clear these two"),
+  },
+  {
     name: "words opening with her name reach the brain",
     taught: entry({ term: "Nao", heardAs: ["now"] }),
     herLine: "Ask Nao what's next.",

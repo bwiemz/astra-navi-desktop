@@ -139,6 +139,7 @@ import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import { type ProviderAdapter } from "../core/providers/index.ts";
 import { sealPreRestoreBackups } from "../core/profileBackup.ts";
 import { Reach } from "../core/reach.ts";
+import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import { Recall } from "../core/recall.ts";
 import { ReminderStore } from "../core/reminders.ts";
 import { ResearchDesk, researchReport } from "../core/research.ts";
@@ -254,6 +255,8 @@ import {
   type RecallModelStatus,
 } from "./handlers/cloudCascadeHandlers.ts";
 import { isValidProviderKind, VALID_PROVIDER_KINDS } from "./handlers/providerChoices.ts";
+import { buildMarksRpcHandlers } from "./handlers/marksHandlers.ts";
+import { TheseTwoWiring } from "./theseTwoWiring.ts";
 import {
   createWatchSupervisorHandlers,
   type WatchSupervisorHandlers,
@@ -396,6 +399,7 @@ export class AstraDaemon {
   private configuredWeatherPlaces: string[] = [];
   private compiledSkills: CompiledSkillStore | null = null;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
+  private accessibilitySwitch: AccessibilitySwitch | null = null;
   private platformAdapter: PlatformAdapter | null = null;
   private portal: XdgDesktopPortalAdapter | null = null;
   private dataRoutingPolicy: DataRoutingPolicy | null = null;
@@ -529,6 +533,8 @@ export class AstraDaemon {
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
+  /** "These two" (8A): his marks A and B, kept in memory only. */
+  private readonly theseTwo: TheseTwoWiring;
   private readonly evolutionSdft: EvolutionSdftController;
 
   constructor(options: AstraDaemonOptions = {}) {
@@ -803,6 +809,18 @@ export class AstraDaemon {
       getSharedAttention: () => this.sharedAttention, getWorkspaceDir: () => this.getWorkspaceDir(), runCompanionDiagnose: (opts) => this.companion.diagnoseUnrealRedBuild(opts),
       unrealBuildWatchers: this.unrealBuildWatchers, getCalmBuildWatcher: () => this.calmFabric?.buildWatcher ?? null, getLongBuildTracker: () => this.ambientContinuity.getLongBuildTracker(),
     });
+    this.theseTwo = new TheseTwoWiring({
+      config: this.config,
+      emit: (event) => this.emitBrainEvent(event),
+      onConfigChanged: (path) => this.ipcServer?.broadcastEvent("config:changed", { path }),
+      desktopClipboard: this.uiBridge.onMarksClipboard, // embedded; attached asks who pressed
+      locked: () => this.screenLocked || this.isLocked(),
+      adapter: () => this.platformAdapter,
+      accessibilitySwitch: () => this.accessibilitySwitch,
+      ideBridge: () => this.ideBridgeServer,
+      exclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? null,
+      approvedRoots: () => this.getBuildWatch()?.approvedRoots() ?? [],
+    });
     this.evolutionSdft = createEvolutionSdftController({
       dataPath: this.dataPath,
       appRoot: options.appRoot ?? process.cwd(),
@@ -998,6 +1016,7 @@ export class AstraDaemon {
     this.screenLocked = next;
     this.ambientContinuity.setLocked(next);
     if (next) {
+      this.theseTwo.onLock(); // both marks and a pending copy go (sleep reaches here as a lock)
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -2371,6 +2390,7 @@ export class AstraDaemon {
       this.uiBridge.onStageEmbodimentChanged?.(emb);
       this.ipcServer?.broadcastEvent("stage:embodiment-config", emb);
       this.uiBridge.onPresenceChanged?.();
+      this.theseTwo.syncKeepSwitch();
     };
     if (!this.config.value.firstMetAt) {
       await this.config.update({ firstMetAt: new Date().toISOString() });
@@ -2451,7 +2471,9 @@ export class AstraDaemon {
       portal: this.portal,
       companionOverlay: this.uiBridge ? this.options.companionOverlay : undefined,
       antiCheatGuard: this.antiCheatGuard,
+      accessibilitySwitch: (this.accessibilitySwitch = await createAccessibilitySwitch(this.dataPath)),
     });
+    this.theseTwo.start();
 
     this.dataRoutingPolicy = new DataRoutingPolicy({
       home: this.environment.home,
@@ -3801,6 +3823,8 @@ export class AstraDaemon {
       workflowRecorder: () => this.workflowRecorder ?? undefined,
       workflowRunner: () => this.workflowRunner ?? undefined,
       contextPulse: () => this.contextPulse ?? undefined,
+      marksForTurn: () => this.theseTwo.marksForTurn(), // 8A: that call only, history keeps a stub
+      marksAsHeld: () => this.theseTwo.marksAsHeld(), // when the re-check is slow (3 s)
       semanticResolver: this.semanticResolver ?? undefined,
       canPromptOffMachineConsent: this.uiBridge.supportsPermissionPrompts === true,
       onOffMachineConsentGranted: (targetKey) => {
@@ -4913,8 +4937,9 @@ export class AstraDaemon {
       // Followed to the end of this message's own turn, not of whatever else she is doing.
       const ticket = new TurnTicket();
       const listener = (ev: BrainEvent): void => {
-        // Another turn's words, questions or errors (the user's own chat) are not this reply.
-        if (!brain.isCurrentTurn(ticket)) return;
+        // Another turn's words, questions or errors (the user's own chat) are not this reply. His
+        // marks (8A) stay on this PC: never to this caller, which may be his phone or the LAN.
+        if (!brain.isCurrentTurn(ticket) || ev.type === "marks") return;
         onEvent?.("brain:event", ev);
         if (ev.type === "text") {
           chunks.push(ev.delta);
@@ -5060,6 +5085,7 @@ export class AstraDaemon {
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
       ...this.buildWatch.buildRpcHandlers(),
+      ...buildMarksRpcHandlers(this.theseTwo),
     };
   }
 
@@ -5100,6 +5126,7 @@ export class AstraDaemon {
       handsHeld = true;
       this.uiBridge.onError?.("daemon:stop:hands", error);
     }
+    this.theseTwo.stop(); // his marks go, and the kept switch hold before the switch stops
 
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.length = 0;
@@ -5274,6 +5301,7 @@ export class AstraDaemon {
       await voiceClosed;
       await earsClosed;
       await Promise.all([handsGone, lateHandsGone]);
+      await stopAccessibilitySwitch(this.accessibilitySwitch); // last, after her hands
     })();
 
     let brokeOff = false;

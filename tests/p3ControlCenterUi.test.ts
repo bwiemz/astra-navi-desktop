@@ -153,7 +153,13 @@ function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): Setting
       present: false,
       pauseReason: null,
     },
-    hotkeys: { pushToTalk: "Ctrl+Space", summonHide: "Alt+Space", clickThrough: "Alt+C" },
+    hotkeys: {
+      pushToTalk: "Ctrl+Space",
+      summonHide: "Alt+Space",
+      clickThrough: "Alt+C",
+      markSelection: "Alt+Shift+M",
+      dismissMarks: "",
+    },
     listeners: {
       localApi: {
         enabled: false,
