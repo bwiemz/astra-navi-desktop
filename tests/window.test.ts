@@ -415,11 +415,16 @@ describe("what her window's page may ask of the app", () => {
   const desktopIpc = readFile(join(import.meta.dirname, "../src/main/desktopIpc.ts"), "utf8");
   // The jumps under her cards (8B-3b) are answered beside the IDE bridge's other channels.
   const ideBridgeIpc = readFile(join(import.meta.dirname, "../src/main/ideBridgeIpc.ts"), "utf8");
+  // A practice's buttons on her coach card (phase 9 E1) have their own module.
+  const practiceCardIpc = readFile(
+    join(import.meta.dirname, "../src/main/practiceCardIpc.ts"),
+    "utf8",
+  );
   const tray = readFile(join(import.meta.dirname, "../src/main/tray.ts"), "utf8");
 
   /** The handler the app registers for a channel, as written: up to where the next one starts. */
   async function handler(channel: string): Promise<string> {
-    for (const file of [desktopIpc, ideBridgeIpc]) {
+    for (const file of [desktopIpc, ideBridgeIpc, practiceCardIpc]) {
       const source = await file;
       const start = source.search(new RegExp(`ipcMain\\.(?:on|handle)\\(\\s*"${channel}"`));
       if (start === -1) continue;

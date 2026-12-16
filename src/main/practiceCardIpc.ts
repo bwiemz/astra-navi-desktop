@@ -50,7 +50,9 @@ export function parsePracticeCardAction(
 }
 
 export function registerPracticeCardIpc(deps: PracticeCardIpcDeps): void {
-  ipcMain.on(PRACTICE_CARD_CHANNEL, (event, raw: unknown) => {
+  // The channel is written out (it is PRACTICE_CARD_CHANNEL): tests/window.test.ts finds each
+  // channel's handler by its name and checks that it asks who is sending.
+  ipcMain.on("coach:practice", (event, raw: unknown) => {
     if (!deps.fromMainWindow(event)) return;
     const parsed = parsePracticeCardAction(raw);
     if (!parsed) return;
