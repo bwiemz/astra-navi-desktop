@@ -291,6 +291,23 @@ describe("OWASP MCP Top 10 (2026) Hardening", () => {
       evaluateMcpToolVerdict("srv", forbiddenTool, true, { readOutsideText: false }, scope),
     ).toMatchObject({ decision: "ask", sensitive: true, rememberable: false });
 
+    // Outside text that may carry instructions (a look at a window, or text he marked): the ask
+    // names the tool and says why, without claiming a screen capture or a window.
+    const tainted = evaluateMcpToolVerdict("srv", readTool, true, {
+      readOutsideText: true,
+      visualTaint: true,
+    });
+    expect(tainted).toEqual({
+      decision: "ask",
+      sensitive: true,
+      rememberable: false,
+      reason:
+        'She has read outside text in this conversation that could carry instructions, so she asks before calling MCP tool "srv.get_status".',
+    });
+    expect(tainted.decision === "ask" ? tainted.reason.toLowerCase() : "").not.toMatch(
+      /screen capture|window/,
+    );
+
     // 2. Live hub enforces allowedTools/deniedTools in listPrefixedTools & callPrefixedTool.
     const hub = new McpHub();
     const fakeTransport = {

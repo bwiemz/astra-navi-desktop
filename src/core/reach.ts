@@ -723,6 +723,9 @@ export function toStationEvent(event: BrainEvent): StationEvent | null {
     // What her tools read word for word, with paths on this computer, is for the PC's card only.
     case "detail":
       return null;
+    // His marks ("these two") hold text he selected on this PC: never sent to the phone or station.
+    case "marks":
+      return null;
     default:
       return null;
   }

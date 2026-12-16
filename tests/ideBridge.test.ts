@@ -3438,3 +3438,106 @@ describe('openLocation in two halves, so "can open" matches "open" (8B-3b)', () 
     });
   });
 });
+
+describe("the cursor carries range, version and unsaved (these-two)", () => {
+  async function cursorFrom(wire: Record<string, unknown>) {
+    const dir = await makeTempDir("astra-ide-range-");
+    const wsDir = join(dir, "workspace");
+    await mkdir(wsDir, { recursive: true });
+    const file = join(wsDir, "a.ts");
+    await writeFile(file, "const a = 1;\n", "utf8");
+    const stateFile = join(dir, "ide-bridge.json");
+    const bridge = await startBridge(stateFile, [wsDir]);
+    let welcomed = false;
+    const client = new AstraBridgeWsClient({
+      getStateFileOverride: () => stateFile,
+      getReconnectMs: () => 500,
+      getHelloPayload: () => ({
+        clientId: "vscode-range-check",
+        ide: "vscode",
+        protocolVersion: 1,
+        workspaces: [wsDir],
+        capabilities: ["cursorContext"],
+      }),
+      callbacks: {
+        onStateChange: () => undefined,
+        onWelcome: () => {
+          welcomed = true;
+        },
+        onLog: () => undefined,
+        onRpcRequest: async (method) => {
+          if (method === "ide/getCursorContext") {
+            return {
+              cursor: {
+                file,
+                languageId: "typescript",
+                line: 1,
+                column: 1,
+                lineText: "const a = 1;",
+                selection: "",
+                symbol: null,
+                ...wire,
+              },
+            };
+          }
+          throw new Error(`Unknown ${method}`);
+        },
+      },
+    });
+    cleanups.push(async () => client.dispose());
+    await client.connect();
+    await vi.waitFor(() => expect(welcomed).toBe(true));
+    const res = await bridge.getCursorContext({ workspace: wsDir });
+    expect(res.ok).toBe(true);
+    return res.cursor;
+  }
+
+  const range = { startLine: 2, startColumn: 3, endLine: 4, endColumn: 1 };
+
+  it("a cursor with selectionRange, documentVersion and dirty keeps them", async () => {
+    const cursor = await cursorFrom({ selectionRange: range, documentVersion: 7, dirty: true });
+    expect(cursor?.selectionRange).toEqual(range);
+    expect(cursor?.documentVersion).toBe(7);
+    expect(cursor?.dirty).toBe(true);
+    // An empty selection is still a range; the daemon decides what it means.
+    const empty = await cursorFrom({
+      selectionRange: { startLine: 1, startColumn: 5, endLine: 1, endColumn: 5 },
+      documentVersion: 0,
+      dirty: false,
+    });
+    expect(empty?.selectionRange).toEqual({ startLine: 1, startColumn: 5, endLine: 1, endColumn: 5 });
+    expect(empty?.documentVersion).toBe(0);
+    expect(empty?.dirty).toBe(false);
+  }, testLimit(60_000));
+
+  it("a cursor without them still parses", async () => {
+    const cursor = await cursorFrom({});
+    expect(cursor?.line).toBe(1);
+    expect(cursor).not.toHaveProperty("selectionRange");
+    expect(cursor).not.toHaveProperty("documentVersion");
+    expect(cursor).not.toHaveProperty("dirty");
+  }, testLimit(60_000));
+
+  it("a range with non-integer or negative numbers is dropped, the rest kept", async () => {
+    for (const bad of [
+      { ...range, startLine: 1.5 },
+      { ...range, endColumn: -1 },
+      { ...range, startColumn: 0 },
+      { ...range, endLine: "4" },
+      { startLine: 5, startColumn: 1, endLine: 4, endColumn: 9 },
+      { startLine: 3, startColumn: 8, endLine: 3, endColumn: 2 },
+      null,
+    ]) {
+      const cursor = await cursorFrom({ selectionRange: bad, documentVersion: 3, dirty: true });
+      expect(cursor).not.toHaveProperty("selectionRange");
+      expect(cursor?.documentVersion).toBe(3);
+      expect(cursor?.dirty).toBe(true);
+    }
+    const cursor = await cursorFrom({ selectionRange: range, documentVersion: -1, dirty: "yes" });
+    expect(cursor?.selectionRange).toEqual(range);
+    expect(cursor).not.toHaveProperty("documentVersion");
+    expect(cursor).not.toHaveProperty("dirty");
+    const frac = await cursorFrom({ documentVersion: 1.5 });
+    expect(frac).not.toHaveProperty("documentVersion");
+  }, testLimit(120_000));
+});

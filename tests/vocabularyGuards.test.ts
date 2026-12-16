@@ -62,6 +62,16 @@ describe("vocabularyRefusal", () => {
     expect(refusal({ term: "Fox", heardAs: ["open firefox"] })).toBe(COMMAND);
   });
 
+  // His marks' commands ("these two", 8A) are fast commands: taught, one would drop his real one.
+  it("refuses his marks' commands as a form or a say-as, and keeps a bare label", () => {
+    const marks = ["mark this", "mark that as B", "forget A", "clear both", "clear these two"];
+    for (const words of [...marks, "re-anchor both", "reanchor A"]) {
+      expect(refusal({ term: "Zed", heardAs: [words] })).toBe(COMMAND);
+    }
+    expect(refusal({ term: "Zed", heardAs: ["zed ex"], sayAs: "forget B" })).toBe(COMMAND);
+    expect(refusal({ term: "Ay", heardAs: ["a"] })).toBeNull();
+  });
+
   // The Listen window drops his words when they are a whole form of the word she says, say-as
   // included: a command as a say-as would drop his real command said just after Listen.
   it("refuses a say-as that is a stop word or a voice command, and keeps a plain one", () => {

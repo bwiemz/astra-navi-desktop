@@ -42,7 +42,7 @@ import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import type { LessonsStore } from "../core/lessons.ts";
 import type { PracticeRuns } from "../core/practiceRun.ts";
-import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
+import type { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
 import { describeHelperModel, HELPER_MODEL_KEYS, type HelperModelKey, type HelperModelStatus } from "../core/helperModels.ts";
@@ -137,6 +137,7 @@ import {
 import { registerDreamingIpc } from "./settingsHandlers/dreamingIpc.ts";
 import { registerEvolutionSettingsIpc } from "./settingsHandlers/evolutionSettingsIpc.ts";
 import { registerMissionRecoveryIpc } from "./settingsHandlers/missionRecoveryIpc.ts";
+import { registerProjectWatchIpc } from "./settingsHandlers/projectWatchIpc.ts";
 import { registerSecurityGrantsIpc } from "./settingsHandlers/securityGrantsIpc.ts";
 import { registerLessonsIpc } from "./settingsHandlers/lessonsIpc.ts";
 import { registerStoriesSettingsIpc, type StoriesAccess } from "./settingsHandlers/storiesIpc.ts";
@@ -945,6 +946,10 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pauseReason: null,
             }),
       hotkeys: { ...config.value.hotkeys },
+      theseTwo: {
+        keepAccessibilityOn: config.value.theseTwo.keepAccessibilityOn,
+        readsSelections: process.platform === "linux",
+      },
       safeModeNotice: deps.safeModeStatus?.() ?? {
         active: false,
         consecutiveCrashes: 0,
@@ -1192,6 +1197,21 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
     } finally {
       deps.rebuildTrayMenu();
     }
+  }
+
+  /**
+   * His "keep accessibility on" switch (8A). Attached, it alone goes to the daemon, which merges it
+   * into its own: this copy's Chrome-note flag may be older than the daemon's. Embedded, the
+   * daemon's store is this one, and a top-level key replaces the whole object.
+   */
+  async function saveKeepAccessibilityOn(on: boolean): Promise<void> {
+    const client = deps.attachedClient?.() ?? null;
+    if (client === null) {
+      await config.update({ theseTwo: { ...config.value.theseTwo, keepAccessibilityOn: on } });
+      return;
+    }
+    const patch = { theseTwo: { keepAccessibilityOn: on } };
+    config.applyRemoteSnapshot(await client.call("config.patch", { patch }));
   }
 
   /** Applies a change from the settings panel the same way the tray menu would. */
@@ -1614,6 +1634,12 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
               pushToTalk: (patch.hotkeys.pushToTalk ?? config.value.hotkeys.pushToTalk).trim().slice(0, 40),
               summonHide: (patch.hotkeys.summonHide ?? config.value.hotkeys.summonHide).trim().slice(0, 40),
               clickThrough: (patch.hotkeys.clickThrough ?? config.value.hotkeys.clickThrough).trim().slice(0, 40),
+              markSelection: (patch.hotkeys.markSelection ?? config.value.hotkeys.markSelection)
+                .trim()
+                .slice(0, 40),
+              dismissMarks: (patch.hotkeys.dismissMarks ?? config.value.hotkeys.dismissMarks)
+                .trim()
+                .slice(0, 40),
             },
           }
         : {}),
@@ -1777,6 +1803,8 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
           }
         : {}),
     });
+    const keepOn = patch.theseTwo?.keepAccessibilityOn;
+    if (keepOn !== undefined) await saveKeepAccessibilityOn(keepOn);
 
     const engine = deps.engine();
     const initiative = deps.initiative();
@@ -2649,87 +2677,11 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       attachedClient: deps.attachedClient,
     });
 
-    let fallbackProjectLedger: ProjectWatchLedger | null = null;
-    const resolveProjectLedger = async (): Promise<ProjectWatchLedger> => {
-      const injected = deps.projectWatchLedger?.() ?? null;
-      const target =
-        injected ??
-        (fallbackProjectLedger ??= new ProjectWatchLedger(
-          join(deps.dataDir?.() || dataDir(), "project-watch-ledger.json"),
-          { encryptedStore: deps.encryptedStore?.() ?? null, isLocked: isDataLocked },
-        ));
-      if (!isDataLocked()) await target.ensureLoaded();
-      return target;
-    };
-    const asRecord = (raw: unknown): Record<string, unknown> =>
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)
-        : {};
-
-    ipcMain.handle("settings:project-watch-list", async (event) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("reading tracked projects");
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.list", {});
-      return (await resolveProjectLedger()).list();
-    });
-    ipcMain.handle("settings:project-watch-select", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("selecting a tracked project");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.select", params);
-      return (await resolveProjectLedger()).selectProject(
-        params as Parameters<ProjectWatchLedger["selectProject"]>[0],
-      );
-    });
-    ipcMain.handle("settings:project-watch-update-memory", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("updating tracked project memory");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.updateMemory", params);
-      const projectId = typeof params["projectId"] === "string" ? params["projectId"] : "";
-      return (await resolveProjectLedger()).updateMemory({
-        ...(params as Omit<Parameters<ProjectWatchLedger["updateMemory"]>[0], "projectId">),
-        projectId,
-      });
-    });
-    ipcMain.handle("settings:project-watch-retire-alert", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("retiring a tracked build alert");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.retireAlert", params);
-      return (await resolveProjectLedger()).retireAlert(
-        params as Parameters<ProjectWatchLedger["retireAlert"]>[0],
-      );
-    });
-    ipcMain.handle("settings:project-watch-game-summary", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("reading tracked project game summary");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.gameSummary", params);
-      const ledger = await resolveProjectLedger();
-      if (typeof params["gameActive"] === "boolean") ledger.setGameModeActive(params["gameActive"]);
-      return ledger.buildPostGameSummary({
-        ...(typeof params["projectId"] === "string" ? { projectId: params["projectId"] } : {}),
-        ...(typeof params["markSurfaced"] === "boolean"
-          ? { markSurfaced: params["markSurfaced"] }
-          : {}),
-      });
-    });
-    ipcMain.handle("settings:project-watch-forget", async (event, raw: unknown) => {
-      assertSettingsWindow(event);
-      assertDataUnlocked("forgetting a tracked project");
-      const params = asRecord(raw);
-      const client = deps.attachedClient?.() ?? null;
-      if (client) return client.call("projectWatch.forget", params);
-      return (await resolveProjectLedger()).forget({
-        projectId: typeof params["projectId"] === "string" ? params["projectId"] : "",
-        ...(typeof params["targetName"] === "string" ? { targetName: params["targetName"] } : {}),
-      });
+    registerProjectWatchIpc({
+      ...deps,
+      assertSettingsWindow,
+      assertDataUnlocked,
+      isDataLocked,
     });
   }
 

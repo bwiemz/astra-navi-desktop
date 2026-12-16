@@ -630,9 +630,10 @@ describe("desktop main's two brain-event fan-outs (8B-3b)", () => {
   // A revert to sending the brain's event on as it came would hand the window and the voice
   // each card item's absolute path and build root.
   it("both pass every brain event through relayBrainEvent, to the window and to the voice", () => {
+    // His marks (8A) go to theseTwo, which strips their paths as cards' are stripped here.
     const relayed = (from: string): RegExp =>
       new RegExp(
-        `const passed = relayBrainEvent\\(${from}, detailJumps, \\(shown\\) =>\\s*sendToWindow\\("brain:event", shown\\),?\\s*\\);`,
+        `const passed = relayBrainEvent\\(\\s*${from},\\s*detailJumps,\\s*\\(shown\\) =>\\s*sendToWindow\\("brain:event", shown\\),\\s*theseTwo,?\\s*\\);`,
       );
     const embedded = fanOut("onBrainEvent: (event) => {");
     const attached = fanOut('ev.event === "brain:event"');
@@ -642,7 +643,9 @@ describe("desktop main's two brain-event fan-outs (8B-3b)", () => {
     expect([...main.matchAll(/\brelayBrainEvent\(/g)]).toHaveLength(2);
     // Nothing else goes on as it came: what the app itself tells the window is written in place.
     const sentAsIs = [...main.matchAll(/sendToWindow\(\s*"brain:event",\s*([^{\s][^,)]*)/g)];
-    expect(sentAsIs.map((m) => m[1])).toEqual(["shown", "shown"]);
+    // Three: the two fan-outs, and his marks' views once theseTwo has stripped them.
+    expect(sentAsIs.map((m) => m[1])).toEqual(["shown", "shown", "shown"]);
+    expect(main).toMatch(/toWindow: \(shown\) => sendToWindow\("brain:event", shown\)/);
     const toVoice = [...main.matchAll(/voice\.onBrainEvent\(([^)]*)\)/g)];
     expect(toVoice.map((m) => m[1])).toEqual(["passed", "passed"]);
     // And no other way to the window names the channel.

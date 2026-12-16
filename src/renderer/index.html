@@ -13,6 +13,10 @@
          shown is inside it, down to its closing tag above the script; left unindented so the
          lines inside keep their history. -->
     <div id="window-box" class="window-box">
+    <!-- His marks A and B ("these two", 8A): a panel of its own, pinned above the conversation
+         and her balloon from the first mark until both are cleared, whatever they show. What it
+         says is told to a screen reader by #marks-announce, not by the panel itself. -->
+    <div id="marks-panel" class="marks-panel" hidden></div>
     <!-- The conversation so far, opened on purpose: a panel to the left of her. -->
     <section id="log" class="log" hidden aria-label="Conversation">
       <header class="log-head">
@@ -178,6 +182,8 @@
     <!-- For screen readers only. Her finished reply, said once; and a question she is
          waiting on, said at once without moving the focus. -->
     <div id="reply-aloud" class="visually-hidden" aria-live="polite"></div>
+    <!-- His marks' news, said once: her line about them, the labels held, and new evidence. -->
+    <div id="marks-announce" class="visually-hidden" aria-live="polite"></div>
     <p id="permission-ask" class="visually-hidden" role="alert"></p>
     <div id="coach-announce" class="visually-hidden" aria-live="assertive"></div>
 

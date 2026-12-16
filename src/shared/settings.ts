@@ -336,7 +336,18 @@ export interface SettingsView {
   windowsAgentPlatformStatus?: WindowsAgentPlatformStatus;
   /** Live runtime state/error for webcam presence reported by the stage. */
   webcamPresenceStatus: WebcamPresenceStatus;
-  hotkeys: { pushToTalk: string; summonHide: string; clickThrough: string };
+  hotkeys: {
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  };
+  /**
+   * "These two" (8A): whether the accessibility switch is kept on, and whether that means anything
+   * here (selections are read over the accessibility bus on Linux only).
+   */
+  theseTwo?: { keepAccessibilityOn: boolean; readsSelections: boolean };
   safeModeNotice?: { active: boolean; consecutiveCrashes: number; reason: string | null };
   updatePolicy?: { standaloneChecksEnabled: boolean; channel: string };
   /** Optional desktop session / compositor compatibility note (e.g. non-KDE Wayland or Flatpak). */
@@ -941,7 +952,14 @@ export interface SettingsPatch {
   selfRepair?: { enabled?: boolean; maxAttempts?: number };
   tacticalOfficer?: TacticalOfficerSettingsPatch;
   windowsAgentPlatform?: WindowsAgentPlatformSettingsPatch;
-  hotkeys?: Partial<{ pushToTalk: string; summonHide: string; clickThrough: string }>;
+  hotkeys?: Partial<{
+    pushToTalk: string;
+    summonHide: string;
+    clickThrough: string;
+    markSelection: string;
+    dismissMarks: string;
+  }>;
+  theseTwo?: { keepAccessibilityOn?: boolean };
   character?: Partial<{
     userAddress: string;
     displayName: string;

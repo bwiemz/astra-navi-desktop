@@ -426,6 +426,8 @@ describe("LocalEmbedder dispose & idle eviction + LocalEngine side-context KV + 
       pushToTalk: "CommandOrControl+Shift+Space",
       summonHide: "Alt+Shift+A",
       clickThrough: "",
+      markSelection: "Alt+Shift+M",
+      dismissMarks: "",
     });
 
     const dir = await makeTempDir("astra-cfg-hw-");

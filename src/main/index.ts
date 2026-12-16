@@ -5,6 +5,7 @@ import {
   app,
   BaseWindow,
   BrowserWindow,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -186,6 +187,12 @@ import { computeUnifiedTargetGazeSignal } from "../core/unifiedTargetBinding.ts"
 import { ControlSeparationController } from "../core/controlSeparation.ts";
 import { registerIdeBridgeIpc } from "./ideBridgeIpc.ts";
 import {
+  markKeyBindings,
+  registerMarksIpc,
+  registerShortcuts,
+  TheseTwoDesktop,
+} from "./theseTwoDesktop.ts";
+import {
   NATIVE_VOICE_IPC_CHANNELS,
   type MicHotplugState,
 } from "../shared/nativeVoiceIpc.ts";
@@ -336,6 +343,22 @@ const detailJumps = new DetailJumps({
   bridge: () => ideBridge,
   // Held in memory. Attached, desktop main has no build watch, so none (it fails closed).
   approvedRoots: () => daemon?.getBuildWatch()?.approvedRoots() ?? [],
+});
+/** "These two" (8A): the mark keys, his marks by voice, and her marks passed to the window. */
+const theseTwo = new TheseTwoDesktop({
+  platform: process.platform,
+  call: (method, params) =>
+    attachedClient
+      ? attachedClient.call(method, params)
+      : (daemon?.invokeRpc(method, params) ??
+        Promise.reject(new Error("AstraDaemon is not running."))),
+  jumps: detailJumps,
+  // Each view stripped of its paths first (TheseTwoDesktop.shown), as relayBrainEvent strips a card.
+  toWindow: (shown) => sendToWindow("brain:event", shown),
+  sayReadOut: (line) => voice.sayReadOut(line),
+  readClipboard: () => clipboard.readText(),
+  window: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+  locked: () => screenLocked,
 });
 let latestMicHotplugState: MicHotplugState | null = null;
 let desktopCursorGazeTimer: NodeJS.Timeout | null = null;
@@ -1718,6 +1741,8 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
     });
   }
   created.contents.on("did-finish-load", sendStageCrop);
+  // A page loaded again has no panel yet: it gets her marks as they are.
+  created.contents.on("did-finish-load", () => void theseTwo.resync());
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {
     let reported = false;
     created.contents.once("did-finish-load", () => {
@@ -1918,7 +1943,6 @@ function applyStageOptions(options?: { preserveFocus?: boolean }): void {
 
 function applyHotkeys(): { failed: string[] } {
   globalShortcut.unregisterAll();
-  const failed: string[] = [];
   const bindings: [string, () => void][] = [
     [
       config.value.hotkeys.pushToTalk.trim(),
@@ -1944,17 +1968,9 @@ function applyHotkeys(): { failed: string[] } {
         setClickThrough(!clickThrough);
       },
     ],
+    ...markKeyBindings(config.value.hotkeys, theseTwo),
   ];
-  for (const [accel, handler] of bindings) {
-    if (!accel) continue;
-    try {
-      const ok = globalShortcut.register(accel, handler);
-      if (!ok) failed.push(accel);
-    } catch {
-      failed.push(accel);
-    }
-  }
-  return { failed };
+  return registerShortcuts(bindings, globalShortcut);
 }
 
 function chooseBrain(choice: string): void {
@@ -2117,6 +2133,7 @@ const voice = createVoiceController({
   gameWatch: () => daemon?.getGameWatch() ?? null,
   buildWatch: () => daemon?.getBuildWatch() ?? null,
   standingOrders: () => daemon?.getStandingOrders() ?? null,
+  marks: () => theseTwo.voice,
   expressiveGpuTtsConfig: () => config.value.voice.expressiveGpuTts,
   resourceGovernor: () => daemon?.getResourceGovernor() ?? null,
   getFreeVramBytes: () => daemon?.getEngine()?.freeVramBytes() ?? Promise.resolve(null),
@@ -3522,8 +3539,11 @@ async function main(): Promise<void> {
             ttsThisTurn = 0;
             traceForTurn = null;
           }
-          const passed = relayBrainEvent(event, detailJumps, (shown) =>
-            sendToWindow("brain:event", shown),
+          const passed = relayBrainEvent(
+            event,
+            detailJumps,
+            (shown) => sendToWindow("brain:event", shown),
+            theseTwo,
           );
           if (event.type === "snapshot-captured") {
             sendToWindow("stage:snapshot-captured", event);
@@ -3640,6 +3660,7 @@ async function main(): Promise<void> {
           if (!browserDeck) throw new Error("Browser deck unavailable.");
           return browserDeck.read(url, signal);
         },
+        onMarksClipboard: (want) => theseTwo.answerClipboard(want),
         onNeedsHuman: (message) => {
           if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
           sendToWindow("brain:event", { type: "caution", message } satisfies BrainEvent);
@@ -3746,6 +3767,8 @@ async function main(): Promise<void> {
           return browserDeck.search(words, ctx.signal);
         },
         "ui.workTarget": (params) => handleWorkTarget(params),
+        // His clipboard, only while his own press of the mark key is in flight (win32/darwin).
+        "ui.marksClipboard": (params) => theseTwo.answerClipboard(params["want"]),
       },
       onVersionMismatch: (err) => {
         console.warn("[desktop] Daemon protocol/build mismatch detected:", err.message);
@@ -3807,8 +3830,11 @@ async function main(): Promise<void> {
           ttsThisTurn = 0;
           traceForTurn = null;
         }
-        const passed = relayBrainEvent(brainEv, detailJumps, (shown) =>
-          sendToWindow("brain:event", shown),
+        const passed = relayBrainEvent(
+          brainEv,
+          detailJumps,
+          (shown) => sendToWindow("brain:event", shown),
+          theseTwo,
         );
         if (brainEv.type === "snapshot-captured") {
           sendToWindow("stage:snapshot-captured", brainEv);
@@ -3897,6 +3923,14 @@ async function main(): Promise<void> {
         void refreshAttachedSnapshots();
       }
     });
+    // His marks: sent again on every new connection, and cleared when the link drops.
+    const stopFollowingMarks = theseTwo.followLink(attachedClient);
+    const stopAttachedEvents = unsubscribeAttachedEvents;
+    unsubscribeAttachedEvents = () => {
+      stopAttachedEvents();
+      stopFollowingMarks();
+    };
+    void theseTwo.resync();
     await refreshAttachedSnapshots();
     const rk = await attachedClient
       .recoveryKeyStatus()
@@ -4445,6 +4479,10 @@ async function main(): Promise<void> {
       settings.fromSettingsWindow(event) || event.sender === stageContents(),
     fromMainWindow: (event) => event.sender === stageContents(),
     jumps: detailJumps,
+  });
+  registerMarksIpc(ipcMain, {
+    fromMainWindow: (event) => event.sender === stageContents(),
+    marks: theseTwo,
   });
   registerStoriesIpc({
     fromMainWindow: (event) => event.sender === stageContents(),

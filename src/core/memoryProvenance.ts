@@ -339,9 +339,50 @@ const POINTED_ELEMENT = /<pointed_element\b[^>]*>[\s\S]*?<\/pointed_element>/i;
 /** Every one of them, to take out: `replace` starts a global one from the beginning each time. */
 const POINTED_ELEMENTS = new RegExp(POINTED_ELEMENT.source, "gi");
 
-/** A message without an element he pointed at on screen, or what she was saying when he cut in. */
+/**
+ * His marks A and B (8A), as one turn's model call carries them (`markedPairBlock`). Every value
+ * and body inside is escaped, so a mark holding `</marked_pair>` cannot end one early: the first
+ * close after an open is the block's own. `[^<>]*` keeps each open's scan to the next `<`.
+ */
+const MARKED_PAIR_OPEN = /<marked_pair\b[^<>]*>/gi;
+const MARKED_PAIR_CLOSE = /<\/marked_pair>/gi;
+
+/**
+ * Where each marked pair is in `text`, in order (`end` is past its close). Linear: an open with
+ * no close after it ends the search, as no later block can close either.
+ */
+export function markedPairSpans(text: string): { start: number; end: number }[] {
+  const spans: { start: number; end: number }[] = [];
+  let from = 0;
+  for (;;) {
+    MARKED_PAIR_OPEN.lastIndex = from;
+    const open = MARKED_PAIR_OPEN.exec(text);
+    if (open === null) return spans;
+    MARKED_PAIR_CLOSE.lastIndex = open.index + open[0].length;
+    const close = MARKED_PAIR_CLOSE.exec(text);
+    if (close === null) return spans;
+    from = close.index + close[0].length;
+    spans.push({ start: open.index, end: from });
+  }
+}
+
+/** `text` with every marked pair taken out. */
+function withoutMarkedPairs(text: string): string {
+  let out = "";
+  let from = 0;
+  for (const { start, end } of markedPairSpans(text)) {
+    out += `${text.slice(from, start)} `;
+    from = end;
+  }
+  return out + text.slice(from);
+}
+
+/**
+ * A message without an element he pointed at on screen, what she was saying when he cut in, or
+ * text he marked (8A: never in his message, so this is the second guard).
+ */
 function withoutPointedOrHeard(text: string): string {
-  return text
+  return withoutMarkedPairs(text)
     .replace(POINTED_ELEMENTS, " ")
     .replace(/^\s*\[Interrupted mid-sentence[^\n]*\]\s*\n?/i, "")
     .trim();
@@ -360,7 +401,7 @@ export function pointsAtScreen(text: string): boolean {
 /**
  * The part of a message that is his own: outside text that rides along with it (an element he
  * pointed at on screen, what she was saying aloud when he cut in, the text read from a file he
- * dropped) is taken out.
+ * dropped, a marked pair of his marks A and B) is taken out.
  */
 export function ownerWordsOf(text: string): string {
   const own = withoutPointedOrHeard(text);

@@ -96,6 +96,9 @@ interface SerializedCursorContext {
     endColumn: number;
   }>;
   active: boolean;
+  selectionRange: SerializedRange;
+  documentVersion: number;
+  dirty: boolean;
 }
 
 function symbolKindName(kind: number): string {
@@ -457,6 +460,14 @@ export function activate(context: vscode.ExtensionContext): {
       ...(hover && hover.length > 0 ? { hover } : {}),
       ...(definitions && definitions.length > 0 ? { definitions } : {}),
       active,
+      selectionRange: {
+        startLine: editor.selection.start.line + 1,
+        startColumn: editor.selection.start.character + 1,
+        endLine: editor.selection.end.line + 1,
+        endColumn: editor.selection.end.character + 1,
+      },
+      documentVersion: doc.version,
+      dirty: doc.isDirty,
     };
   };
 

@@ -869,8 +869,8 @@ export async function runsWithoutAsking(command: string, context: PolicyContext)
   return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
 }
 
-const VISUAL_TAINT_REASON_BASE =
-  "Visual prompt-injection taint latch is active after capturing a non-allowlisted window; explicit human step-up approval is required.";
+const VISUAL_TAINT_REASON_HEAD = "She has read outside text in this conversation";
+const VISUAL_TAINT_REASON_TAIL = " that could carry instructions, so she asks first.";
 
 /**
  * What the user is told before she looks at the screen. What she sees never leaves this
@@ -891,7 +891,7 @@ function lookReason(pictureModel: "here" | "not-allowed" | "to-download"): strin
 
 function visualTaintReason(context: PolicyContext, actionDesc: string): string {
   const src = context.visualTaintSource ? ` (${context.visualTaintSource})` : "";
-  return `${VISUAL_TAINT_REASON_BASE}${src} Confirm before ${actionDesc}.`;
+  return `${VISUAL_TAINT_REASON_HEAD}${src}${VISUAL_TAINT_REASON_TAIL} Confirm before ${actionDesc}.`;
 }
 
 const DECK_LOG_PROTECTED_REASON =

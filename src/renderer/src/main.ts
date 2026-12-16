@@ -13,6 +13,7 @@ import type {
   DetailItem,
   DroppedAttachment,
   LiveSubtitlesTelemetry,
+  MarksView,
   Mood,
   PastExchange,
   PerchTelemetry,
@@ -62,6 +63,18 @@ import {
 } from "./conversation.ts";
 import { detailCard, refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
 import { herItem } from "./logEntry.ts";
+import {
+  NOTHING_HEARD,
+  marksAnnouncement,
+  marksAskedWith,
+  marksAskedWithElement,
+  marksPanel,
+  marksPanelDeps,
+  marksPanelShown,
+  noteInMarksPanel,
+  type MarksAskedWith,
+  type MarksHeard,
+} from "./marksPanel.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { ReplyStartTally } from "./replyStartOutcome.ts";
 import {
@@ -223,6 +236,8 @@ const logList = element<HTMLOListElement>("log-list");
 const logLive = element<HTMLElement>("log-live");
 const logAsk = element<HTMLElement>("log-ask");
 const logToggle = element<HTMLButtonElement>("log-toggle");
+const marksRegion = element<HTMLElement>("marks-panel");
+const marksAnnounce = element<HTMLElement>("marks-announce");
 const liveFooter = element<HTMLElement>("live-footer");
 const liveOverflowToggle = document.getElementById("live-overflow-toggle") as HTMLButtonElement | null;
 const liveOverflowMenu = document.getElementById("live-overflow-menu");
@@ -383,6 +398,11 @@ let liveIsLogged = false;
 /** The reply the live area shows, by its id, and the card of her tools' words under it (8B-3b). */
 let liveReplyId: string | null = null;
 let liveCard: HTMLElement | null = null;
+/** His marks' panel as drawn now (8A), null while it shows nothing; and the view it was drawn from. */
+let marksCard: HTMLElement | null = null;
+let marksDrawnFrom = "";
+/** What #marks-announce has said of his marks so far (R71): never their text. */
+let marksHeard: MarksHeard = NOTHING_HEARD;
 let lastProactiveReplyAt: number | null = null;
 let magneticChat: MagneticChatController | null = null;
 let magneticDragActive = false;
@@ -553,13 +573,16 @@ function onWindowResize(): void {
 windowBox.onSizeChange(onWindowResize);
 
 function updateLayout(): void {
+  // His marks' panel shows in every mode, and grows her window as the ask box does (R70).
+  const marksUp = !marksRegion.hidden;
   // RB52: she always lands at her real home, drawn at the bottom of her window.
   const fold = balloonFoldForWindow({
     folding: foldingHome,
     belowApplied: balloonBelowApplied(),
     belowWanted: balloonBelowWanted,
     layout,
-    opensWindow: !avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen),
+    opensWindow:
+      (!avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen)) || marksUp,
     balloonOpen: !balloon.hidden,
     workingAway,
   });
@@ -570,14 +593,16 @@ function updateLayout(): void {
     balloon.hidden = true;
     balloonHeld = true;
   }
-  // The ask box or the log he opens himself is not held back.
-  const away = holdingBalloon() && askForm.hidden && !logOpen;
+  // The ask box, the log and his marks' panel are not held back.
+  const away = holdingBalloon() && askForm.hidden && !logOpen && !marksUp;
   const wanted: WindowLayout =
     avatarOnly || away
-      ? "compact"
+      ? marksUp
+        ? "balloon"
+        : "compact"
       : logOpen && !fixedSize
         ? "log"
-        : logOpen || !balloon.hidden || !askForm.hidden
+        : logOpen || !balloon.hidden || !askForm.hidden || marksUp
           ? "balloon"
           : "compact";
   document.body.dataset["layout"] = avatarOnly ? "compact" : logOpen ? "log" : wanted;
@@ -587,6 +612,11 @@ function updateLayout(): void {
   document.body.style.setProperty(
     "--ask-clear",
     floating ? `${askForm.offsetHeight + 24}px` : "0px",
+  );
+  // Her balloon and the conversation keep clear of his marks' panel, never under it (R70).
+  document.body.style.setProperty(
+    "--marks-room",
+    marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
   );
   reportUiOpen();
   // Before asking for a new size: the request names the corner her body is drawn at.
@@ -1140,6 +1170,32 @@ function openLinkIn(container: HTMLElement): void {
 openLinkIn(reply);
 openLinkIn(logList);
 
+// ---------- his marks ("these two", 8A) ----------
+
+const marksDeps = marksPanelDeps(bridge, (said) => {
+  if (marksCard !== null) noteInMarksPanel(marksCard, said);
+});
+
+/**
+ * The daemon's marks as desktop main sends them: on each change, and again on attach, on load and
+ * after a restart. Drawn afresh only when the view changed. The panel is a region of its own above
+ * the conversation and her balloon (R70): shown from the first mark (or a copy awaited) until both
+ * are cleared, whatever the balloon and the conversation show, and neither opens nor closes them.
+ * What changed is said once by #marks-announce (R71). Nothing here takes focus.
+ */
+function showMarks(view: MarksView): void {
+  const drawnFrom = JSON.stringify(view);
+  if (drawnFrom === marksDrawnFrom) return;
+  marksDrawnFrom = drawnFrom;
+  marksCard = marksPanelShown(view) ? marksPanel(view, marksDeps) : null;
+  marksRegion.replaceChildren(...(marksCard === null ? [] : [marksCard]));
+  marksRegion.hidden = marksCard === null;
+  const { said, heard } = marksAnnouncement(marksHeard, view);
+  marksHeard = heard;
+  if (said !== "") marksAnnounce.textContent = said;
+  updateLayout();
+}
+
 // ---------- the conversation so far ----------
 
 interface LogEntry {
@@ -1158,6 +1214,8 @@ interface LogEntry {
   replyId?: string;
   /** Her tools' words under her reply, when they came before the entry was drawn. */
   detail?: Detail;
+  /** The labels, shown places and evidence a reply asked with his marks was given (8A, R66a). */
+  marked?: MarksAskedWith;
 }
 
 /** Her tools' words under one reply (8B-3b): at most five items, and how many more there were. */
@@ -1174,6 +1232,7 @@ let entryInProgress: {
   raw?: string;
   origin: Origin;
   replyId?: string;
+  marked?: MarksAskedWith;
 } | null = null;
 /** An edit cut her answer off: its entry is made when the edit's turn starts, as no idle comes. */
 let editCutIn = false;
@@ -1372,6 +1431,13 @@ function herElement(entry: LogEntry): HTMLLIElement {
   // Her words, the card, the caution, then the Not read aloud mark, then the time and Copy line.
   const her = herItem(words, entry.caution, meta);
   if (entry.detail !== undefined) words.after(cardFor(entry.detail));
+  // What a reply asked with his marks weighed (8A, R66a), after her card: a card that comes later
+  // goes straight under her words, so the order holds.
+  if (entry.marked !== undefined) {
+    (her.querySelector(":scope > .detail-card") ?? words).after(
+      marksAskedWithElement(entry.marked),
+    );
+  }
   if (entry.replyId !== undefined) {
     her.dataset["replyId"] = entry.replyId;
     if (unspokenReplies.has(entry.replyId)) her.insertBefore(notReadAloudMark(), meta);
@@ -1662,6 +1728,7 @@ function finishEntry(): void {
     isError: reply.classList.contains("is-error"),
     replyId: started.replyId,
     detail,
+    marked: started.marked,
   });
   liveIsLogged = true;
 }
@@ -2358,6 +2425,11 @@ function onBrainEvent(event: BrainEvent): void {
       }
       stage?.resetSpeechChoreography?.();
       setReply("");
+      // Asked with his marks (8A, R66a): the entry keeps their labels, shown places and evidence.
+      if (entryInProgress) {
+        const marked = marksAskedWith(event.marked);
+        if (marked !== null) entryInProgress.marked = marked;
+      }
       break;
     case "text":
       replyText += event.delta;
@@ -2450,6 +2522,9 @@ function onBrainEvent(event: BrainEvent): void {
       caution.hidden = false;
       showBalloon();
       stage?.play("shake");
+      break;
+    case "marks":
+      showMarks(event.view);
       break;
     case "detail":
       showDetail(event.reply, { items: event.items, more: event.more });
@@ -2726,6 +2801,7 @@ function normalizedCanvasCoords(clientX: number, clientY: number): { nx: number;
 }
 
 const INTERACTIVE_UI_IDS = [
+  "marks-panel",
   "balloon",
   "log",
   "ask",
@@ -3525,6 +3601,7 @@ async function start(): Promise<void> {
   wireAiReportDialog();
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
+  new ResizeObserver(updateLayout).observe(marksRegion);
 
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;

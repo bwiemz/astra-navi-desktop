@@ -68,6 +68,7 @@ import {
   type EffectiveInferenceLocality,
   type EffectiveInferenceLocalityInput,
   type InferenceBackendConfig,
+  type InferenceScope,
 } from "./openaiBackend.ts";
 import {
   DataRoutingPolicy,
@@ -2731,18 +2732,17 @@ export class LocalEngine {
     /**
      * `recordedByCaller`: the router asked, through its local-model adapter, and keeps the
      * call in the cost log itself; one to a server on this computer is not kept twice.
+     * `onThisPcOnly`: the text must not leave this PC (his marks, 8A): no call is made to a
+     * server off it, with or without consent, and the answer is null.
      */
-    sideOptions: { recordedByCaller?: boolean } = {},
+    sideOptions: { recordedByCaller?: boolean; onThisPcOnly?: boolean } = {},
   ): Promise<string | null> {
-    // The chosen inference server answers only for a task that runs on it, as in `session()`:
-    // a task bound by name (to her own model, or to a provider) is not its work.
-    const remote = this.modelRouter?.getExplicitBinding(this.activeTaskId)
-      ? null
-      : this.activeRemoteConfig();
+    const remote = this.sideQuestionServer();
     if (remote) {
       if (this.disposed || this.answering) return null;
       const checked = classifyInferenceEndpoint(remote.baseUrl);
       if (!checked.ok) return null;
+      if (sideOptions.onThisPcOnly === true && checked.leavesMachine) return null;
       if (checked.leavesMachine && checked.scope !== "local-loopback") {
         await this.assertOffMachinePayloadAllowed(
           checked.scope,
@@ -2790,6 +2790,28 @@ export class LocalEngine {
       }
     }
     return this.localModelSideQuestion(instructions, text, signal);
+  }
+
+  /**
+   * Where a side question asked now would go (see `sideQuestion`): her own model, on this PC, or
+   * the inference server's place. Null when that server's address does not read as one.
+   */
+  sideQuestionRoute(): { scope: InferenceScope; leavesMachine: boolean } | null {
+    const remote = this.sideQuestionServer();
+    if (remote === null) return { scope: "local-gguf", leavesMachine: false };
+    const checked = classifyInferenceEndpoint(remote.baseUrl);
+    return checked.ok ? { scope: checked.scope, leavesMachine: checked.leavesMachine } : null;
+  }
+
+  /**
+   * The inference server a side question goes to, or null for her own model. It answers only
+   * for a task that runs on it, as in `session()`: a task bound by name (to her own model, or to
+   * a provider) is not its work.
+   */
+  private sideQuestionServer(): InferenceBackendConfig | null {
+    return this.modelRouter?.getExplicitBinding(this.activeTaskId)
+      ? null
+      : this.activeRemoteConfig();
   }
 
   /**

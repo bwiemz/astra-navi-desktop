@@ -216,6 +216,42 @@ describe("what the devices on the station are shown", () => {
     expect(station().deps.recent?.()).toEqual([]);
   });
 
+  it("never shows his marks, even in the middle of a reply to a device", async () => {
+    const { reach } = reachRig();
+    await reach.setStation(true);
+    const marks: BrainEvent = {
+      type: "marks",
+      view: {
+        marks: [
+          {
+            label: "A",
+            source: "Konsole",
+            route: "atspi",
+            takenAt: 0,
+            place: "MyActor.cpp:118-120",
+            revision: null,
+            preview: "CanaryMarkedLine",
+            moreLines: 0,
+            cut: false,
+            stale: null,
+            hidden: false,
+            openPath: "/home/him/CanaryFolder/MyActor.cpp",
+          },
+        ],
+        evidence: [{ tag: "for", text: "CanaryEvidence" }],
+        notice: "A: CanaryNotice",
+        awaitingCopy: false,
+      },
+    };
+    const [first, ...rest] = reply({ away: true }, "On it, Captain.");
+    for (const event of [first, marks, ...rest, marks, IDLE]) {
+      if (event) reach.onBrainEvent(event);
+    }
+    expect(station().broadcasts.map((event) => event.type)).not.toContain("marks");
+    expect(JSON.stringify(station().broadcasts)).not.toContain("Canary");
+    expect(JSON.stringify(station().deps.recent?.())).not.toContain("Canary");
+  });
+
   it("stops showing again once a reply at the PC follows one to a device", async () => {
     const { reach } = reachRig();
     await reach.setStation(true);

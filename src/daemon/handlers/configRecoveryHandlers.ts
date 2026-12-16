@@ -332,6 +332,11 @@ export function createConfigRecoveryHandlers(
           }
           restored[key] = restoreMaskedConfigPatch(value, current[key], [key]);
         }
+        // 8A: a settings save sends his switch alone; the Chrome note's flag is hers, kept here.
+        const theseTwo = restored["theseTwo"];
+        if (typeof theseTwo === "object" && theseTwo !== null && !Array.isArray(theseTwo)) {
+          restored["theseTwo"] = { ...(current["theseTwo"] as object), ...theseTwo };
+        }
         const candidate = { ...current, ...restored };
         const checked = ConfigSchema.safeParse(candidate);
         if (!checked.success) {

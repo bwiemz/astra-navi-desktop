@@ -13,7 +13,8 @@ import {
   findProtectedGameTarget,
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
-import type { PlatformAdapter } from "./platform/adapter.ts";
+import type { AccessibilitySwitch } from "./accessibilitySwitch.ts";
+import type { PlatformAdapter, SelectionRead } from "./platform/adapter.ts";
 
 export interface LinuxHandsProbe {
   hasPython: boolean;
@@ -208,6 +209,12 @@ export interface HandsOptions {
   python?: string;
   /** Put the helper away after this long without a request. */
   restAfterMs?: number;
+  /**
+   * The one owner of the desktop's accessibility switch. With it, these hands hold the switch
+   * while their own helper works controls and the helper leaves the switch alone; without it
+   * the helper turns the switch on and off itself, and the client puts it back if it dies.
+   */
+  accessibilitySwitch?: AccessibilitySwitch;
   /** For tests: how the helper is started. */
   start?(python: string, script: string): ChildProcessWithoutNullStreams;
 }
@@ -218,7 +225,7 @@ interface Waiting {
   timer: NodeJS.Timeout;
 }
 
-const REST_AFTER_MS = 5 * 60_000;
+export const REST_AFTER_MS = 5 * 60_000;
 const STEP_TIMEOUT_MS = 20_000;
 const HANDS_PY_IS_FOR_LINUX =
   "On Windows her hands work through the Windows adapter; hands.py is for Linux.";
@@ -275,6 +282,25 @@ export function readToolkit(value: unknown): { name: string; version: string } |
   return { name, version };
 }
 
+const NONE_REASONS = ["no-selection", "not-on-bus", "no-focus", "too-big"] as const;
+const SELECTION_TOOLKITS = ["konsole", "firefox", "chrome", "gtk", "qt", "other"] as const;
+
+function selectionFrom(answer: Record<string, unknown>): SelectionRead {
+  const none = NONE_REASONS.find((reason) => reason === answer["none"]);
+  if (none) return { none };
+  const toolkit = SELECTION_TOOLKITS.find((kit) => kit === answer["toolkit"]);
+  if (typeof answer["text"] !== "string" || !toolkit) return { none: "not-on-bus" };
+  return {
+    text: answer["text"],
+    toolkit,
+    app: typeof answer["app"] === "string" ? answer["app"] : "",
+    pid: typeof answer["pid"] === "number" ? answer["pid"] : -1,
+    start: typeof answer["start"] === "number" ? answer["start"] : 0,
+    end: typeof answer["end"] === "number" ? answer["end"] : 0,
+    cut: answer["cut"] === true,
+  };
+}
+
 function controlsIn(value: unknown): Control[] {
   if (!Array.isArray(value)) return [];
   const out: Control[] = [];
@@ -319,6 +345,10 @@ export class Hands {
   private disposed = false;
   /** The helper has switched the desktop's accessibility on and not yet off again. */
   private switchOn = false;
+  /** This instance's name among the switch's holders: hands:<n>. */
+  private readonly holderName = `hands:${++handsMade}`;
+  /** Our hold on the switch, taken before controls go to our own helper, kept until it goes. */
+  private switchHold: Promise<() => void> | null = null;
   private antiCheatGuard: AntiCheatBoundaryGuard | null = null;
   private unsubAntiCheat: (() => void) | null = null;
   private activeBackend: "python" | "native" | "custom" = "python";
@@ -387,11 +417,14 @@ export class Hands {
       const selected = selectLinuxHandsBackend(probe);
       if (selected === "native" && probe.nativeBin) {
         this.activeBackend = "native";
-        child = spawn(probe.nativeBin, [], { stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn(probe.nativeBin, [], { stdio: ["pipe", "pipe", "pipe"], ...this.spawnEnv() });
       } else {
         this.activeBackend = "python";
         // -I: the helper must not pick up modules from the current folder or the user's site.
-        child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn(python, ["-I", this.options.script], {
+          stdio: ["pipe", "pipe", "pipe"],
+          ...this.spawnEnv(),
+        });
       }
     } else if (process.platform === "win32") {
       // hands.py is the Linux helper and cannot even load on Windows (it needs fcntl, AT-SPI and
@@ -401,15 +434,19 @@ export class Hands {
       throw new Error(HANDS_PY_IS_FOR_LINUX);
     } else {
       this.activeBackend = "python";
-      child = spawn(python, ["-I", this.options.script], { stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(python, ["-I", this.options.script], {
+        stdio: ["pipe", "pipe", "pipe"],
+        ...this.spawnEnv(),
+      });
     }
     this.child = child;
     const fail = (reason: string): void => {
       if (this.child !== child) return;
       this.child = null;
       // A helper that died could not put the accessibility switch back; do it for it.
-      if (this.switchOn) restoreAccessibilitySwitch();
+      if (this.switchOn && !this.options.accessibilitySwitch) restoreAccessibilitySwitch();
       this.switchOn = false;
+      this.releaseSwitchHold();
       // Whoever was following windows has stopped hearing about them and must be told.
       if (this.windowListener) {
         const lost = this.onFollowLost;
@@ -435,6 +472,45 @@ export class Hands {
     child.stderr.on("data", () => undefined); // toolkit chatter; nothing she needs
     createInterface({ input: child.stdout }).on("line", (line) => this.onLine(line));
     return child;
+  }
+
+  /** Tells the helper the owner holds the switch, so it leaves the switch alone. */
+  private spawnEnv(): { env?: NodeJS.ProcessEnv } {
+    return this.options.accessibilitySwitch
+      ? { env: { ...process.env, ASTRA_NAVI_A11Y_SWITCH_OWNED: "1" } }
+      : {};
+  }
+
+  /** Takes the hold on the switch (once) before something goes to our own helper. */
+  private async holdSwitch(): Promise<void> {
+    const owner = this.options.accessibilitySwitch;
+    if (!owner) return;
+    // One retry: a helper that dies again during its hold is the helper's failure, not ours to chase.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.ensure();
+      this.switchHold ??= owner.hold(this.holderName);
+      const pending = this.switchHold;
+      try {
+        await pending;
+      } catch (error) {
+        if (this.switchHold === pending) this.switchHold = null;
+        throw error;
+      }
+      // The helper died while the hold was pending: fail() released it, so take it for the new one.
+      if (this.switchHold === pending || this.disposed) return;
+    }
+    throw new Error("Her hands stopped unexpectedly.");
+  }
+
+  private releaseSwitchHold(): void {
+    releaseHold(this.takeSwitchHold());
+  }
+
+  /** The hold, no longer this helper's: the next request takes a new one. */
+  private takeSwitchHold(): Promise<() => void> | null {
+    const pending = this.switchHold;
+    this.switchHold = null;
+    return pending;
   }
 
   private onLine(line: string): void {
@@ -574,6 +650,7 @@ export class Hands {
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.controls(target, words);
     }
+    await this.holdSwitch();
     const answer = await this.ask("controls", { ...target, name: words });
     const frame = readFrameOrigin(answer["frame"]);
     const toolkit = readToolkit(answer["toolkit"]);
@@ -601,6 +678,7 @@ export class Hands {
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.press(target, control);
     }
+    await this.holdSwitch();
     const answer = await this.ask("press", { ...target, ...control });
     const pressed = (answer["pressed"] ?? {}) as Record<string, unknown>;
     return {
@@ -623,11 +701,34 @@ export class Hands {
     if (this.options.adapter) {
       return this.options.adapter.accessibilityTree.fill(target, control, text);
     }
+    await this.holdSwitch();
     const answer = await this.ask("fill", { ...target, ...control, text });
     return {
       field: typeof answer["filled"] === "string" ? answer["filled"] : "",
       now: typeof answer["now"] === "string" ? answer["now"] : "",
     };
+  }
+
+  /**
+   * What is selected in the program in front, read through the accessibility bus. It takes no hold
+   * on the switch: the capture holds it around this read. It only reads, and nothing it reads is logged.
+   */
+  async readSelection(): Promise<SelectionRead> {
+    if (this.options.adapter) {
+      const read = this.options.adapter.accessibilityTree.readSelection;
+      return read ? read.call(this.options.adapter.accessibilityTree) : { none: "not-on-bus" };
+    }
+    let answer: Record<string, unknown>;
+    try {
+      answer = await this.ask("read_selection");
+    } catch (error) {
+      // The native helper does not know the op; no bus to read from is the honest answer.
+      if (this.activeBackend === "native" && error instanceof HandsRefusal) {
+        return { none: "not-on-bus" };
+      }
+      throw error;
+    }
+    return selectionFrom(answer);
   }
 
   /** Moves the pointer to a spot given as fractions of the whole desktop, and clicks if asked. */
@@ -715,8 +816,12 @@ export class Hands {
     }
     const child = this.child;
     if (!child) return;
+    // The hold this rest lets go of is taken now: a request while it waits below takes a hold of
+    // its own (for a new helper, or for this one), which this rest must not release (M2).
+    const hold = this.takeSwitchHold();
     if (this.windowListener) {
       await this.ask("rest", {}, 4000).catch(() => undefined);
+      releaseHold(hold);
       if (this.restTimer) clearTimeout(this.restTimer);
       this.restTimer = null;
       return;
@@ -727,7 +832,7 @@ export class Hands {
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
-        if (this.switchOn) restoreAccessibilitySwitch();
+        if (this.switchOn && !this.options.accessibilitySwitch) restoreAccessibilitySwitch();
         // Waited for to go as well, briefly: one stuck in the kernel may not go even then.
         setTimeout(resolve, 500).unref();
       }, 2500);
@@ -737,6 +842,7 @@ export class Hands {
       });
     });
     this.switchOn = false;
+    releaseHold(hold);
   }
 
   async dispose(): Promise<void> {
@@ -749,6 +855,14 @@ export class Hands {
     this.disposed = true;
     await this.rest();
   }
+}
+
+/** Counts the hands made, so each holds the switch under its own name. */
+let handsMade = 0;
+
+/** Lets go of a hold once it has been taken; one that failed was never held. */
+function releaseHold(pending: Promise<() => void> | null): void {
+  void pending?.then((release) => release()).catch(() => undefined);
 }
 
 /** Puts the desktop's accessibility switch back to off, for a helper that could not. */

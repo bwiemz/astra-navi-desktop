@@ -420,13 +420,15 @@ describe("what her window's page may ask of the app", () => {
     join(import.meta.dirname, "../src/main/practiceCardIpc.ts"),
     "utf8",
   );
+  // His marks' panel ("these two", 8A) asks to forget and re-anchor beside them.
+  const theseTwo = readFile(join(import.meta.dirname, "../src/main/theseTwoDesktop.ts"), "utf8");
   // The story offers and story lines on her cards (C1) are answered in a file of their own.
   const storiesIpc = readFile(join(import.meta.dirname, "../src/main/storiesIpc.ts"), "utf8");
   const tray = readFile(join(import.meta.dirname, "../src/main/tray.ts"), "utf8");
 
   /** The handler the app registers for a channel, as written: up to where the next one starts. */
   async function handler(channel: string): Promise<string> {
-    for (const file of [desktopIpc, ideBridgeIpc, practiceCardIpc, storiesIpc]) {
+    for (const file of [desktopIpc, ideBridgeIpc, practiceCardIpc, theseTwo, storiesIpc]) {
       const source = await file;
       const start = source.search(new RegExp(`ipcMain\\.(?:on|handle)\\(\\s*"${channel}"`));
       if (start === -1) continue;
