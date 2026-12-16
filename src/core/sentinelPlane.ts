@@ -932,6 +932,12 @@ export interface Tier1SentinelPlaneOptions {
   readonly basePlane?: SentinelPlane;
   readonly ramBudgetBytes?: number;
   readonly audioRingCapacityBytes?: number;
+  /**
+   * When true, eagerly registers the deterministic CPU router workload on `basePlane` in the
+   * constructor. Defaults to false (lazy registration on first Tier-1 activation) so fresh
+   * `ResourceGovernor` instances start with 0 active workloads (CLM-60 boot silence & H3 seam parity).
+   */
+  readonly eagerRegisterRouterWorkload?: boolean;
 }
 
 /**
@@ -958,6 +964,7 @@ export class Tier1SentinelPlane {
   private readonly abortHooks = new Map<string, ReflexiveAbortHook>();
   private readonly attachedAudioBuffers = new Map<string, AttachableAudioBuffer>();
 
+  private routerWorkloadRegistered = false;
   private totalTriagedCount = 0;
   private totalInjectionsBlocked = 0;
   private totalReflexiveAborts = 0;
@@ -972,14 +979,24 @@ export class Tier1SentinelPlane {
         ramBudgetBytes: options.ramBudgetBytes ?? 1024 * 1024 * 1024,
       });
     this.audioRingBuffer = new AudioRingBuffer(options.audioRingCapacityBytes ?? 64_000);
-    // Register the always-on deterministic CPU triage engine on the 0-VRAM base plane.
-    this.basePlane.registerWorkload({
+    if (options.eagerRegisterRouterWorkload === true) {
+      this.ensureDeterministicRouterRegistered();
+    }
+  }
+
+  /** Lazily registers the deterministic 0-VRAM CPU router on `basePlane` on first Tier-1 activity. */
+  private ensureDeterministicRouterRegistered(): void {
+    if (this.routerWorkloadRegistered) return;
+    const admission = this.basePlane.registerWorkload({
       id: "tier1-sentinel-deterministic-router",
       label: "Tier-1 Sentinel Deterministic CPU Router & Reflex Gate",
       backend: "deterministic-cpu",
       estimatedRamBytes: 4 * 1024 * 1024,
       requestedVramBytes: 0,
     });
+    if (admission.admitted) {
+      this.routerWorkloadRegistered = true;
+    }
   }
 
   /** Registers a strictly 0-VRAM CPU/NPU workload on the underlying `SentinelPlane`. */
@@ -1003,6 +1020,7 @@ export class Tier1SentinelPlane {
     adapter: SentinelCpuNpuAdapter,
     options: { cases?: readonly SentinelValidationCase[]; maxCaseLatencyMs?: number } = {},
   ): Promise<SentinelBitnetValidationReport> {
+    this.ensureDeterministicRouterRegistered();
     const rawVram = (adapter as { vramBytes?: unknown }).vramBytes;
     const providerAllowed = isAllowedSentinelExecutionProvider(adapter.executionProvider);
     const vramValid = typeof rawVram === "number" && Number.isFinite(rawVram) && rawVram === 0;
@@ -1119,6 +1137,7 @@ export class Tier1SentinelPlane {
 
   /** Feeds live PCM bytes into the Tier-1 SentinelPlane's zeroizable audio ring buffer. */
   ingestAudioFrame(pcm: Uint8Array | Int16Array | Float32Array): number {
+    this.ensureDeterministicRouterRegistered();
     return this.audioRingBuffer.write(pcm);
   }
 
@@ -1131,6 +1150,7 @@ export class Tier1SentinelPlane {
     reason = "reflexive_abort",
     options: { scrubAudio?: boolean } = {},
   ): ReflexiveAbortReceipt {
+    this.ensureDeterministicRouterRegistered();
     const t0 = performance.now();
     this.abortGeneration += 1;
     const generation = this.abortGeneration;
@@ -1172,6 +1192,7 @@ export class Tier1SentinelPlane {
    * non-zero audio bytes across all scrubbed buffers.
    */
   scrubAudioRingBuffer(reason = "reflexive_audio_scrub"): AudioScrubReceipt {
+    this.ensureDeterministicRouterRegistered();
     const t0 = performance.now();
     let buffersScrubbed = 0;
     let totalBytesZeroized = 0;
@@ -1213,6 +1234,7 @@ export class Tier1SentinelPlane {
    * when an approved BitNet/NPU adapter is active.
    */
   async triage(request: SentinelTriageRequest): Promise<SentinelRoutingDecision> {
+    this.ensureDeterministicRouterRegistered();
     const t0 = performance.now();
     this.totalTriagedCount += 1;
 

@@ -247,6 +247,10 @@ describe("Phase v5.1 Zero-VRAM Tier-1 SentinelPlane", () => {
 
   it("integrates with ResourceGovernor and AstraDaemon RPC handlers with 0 VRAM & Game Mode awareness", async () => {
     const gov = new ResourceGovernor();
+    // Fresh ResourceGovernor starts with 0 pre-registered sentinel workloads (H3 seam & CLM-60 boot silence)
+    expect(gov.getSnapshot().sentinelPlane?.activeWorkloads).toHaveLength(0);
+    expect(gov.getSnapshot().sentinelPlane?.vramBytesAllocated).toBe(0);
+
     gov.tier1Sentinel.setGameModeActive(true, "Cyberpunk 2077");
     const triaged = await gov.tier1Sentinel.triage({
       text: "Summarize my design notes later",
@@ -255,6 +259,12 @@ describe("Phase v5.1 Zero-VRAM Tier-1 SentinelPlane", () => {
     expect(triaged.route).toBe("escalate_tier2");
     expect(triaged.deferGpuHeavyEscalation).toBe(true);
     expect(triaged.vramBytesAllocated).toBe(0);
+    expect(
+      gov
+        .getSnapshot()
+        .sentinelPlane?.activeWorkloads.some((w) => w.id === "tier1-sentinel-deterministic-router"),
+    ).toBe(true);
+    expect(gov.getSnapshot().sentinelPlane?.vramBytesAllocated).toBe(0);
 
     const root = await mkdtemp(join(tmpdir(), "astra-sentinel-daemon-"));
     tempDirs.push(root);

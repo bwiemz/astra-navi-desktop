@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-16T15:58:27.753Z",
-  "attestedCommit": "1acf88699099e496ad63095e28d02dc01c70e3d3",
+  "generatedAt": "2026-12-16T16:09:40.400Z",
+  "attestedCommit": "9ec6fc29871f4ec2ebcc02978b60c1c94af98a41",
   "tierCounts": {
     "A": 24,
     "B": 81,
@@ -3036,19 +3036,19 @@
       "claimId": "CLM-137",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "1acf88699099e496ad63095e28d02dc01c70e3d3",
-      "attestedAt": "2026-12-16T15:56:34.032Z",
+      "attestedCommit": "9ec6fc29871f4ec2ebcc02978b60c1c94af98a41",
+      "attestedAt": "2026-12-16T16:09:40.400Z",
       "rowDigest": "ba9cd4f309b3b31ce2d70606b83672345756ac39a4e8ecf8e1101073ee8bc42f",
       "citedFiles": {
         "scripts/eval-v51-memory-sentinel.ts": "c2caf34f2226e970c81402a2a2614e3867bbeea225bcdfb0523b8c898c27a849",
         "src/core/resourceGovernor.ts": "c9f9247d3c43c36dce43d7c1606aa0400d433ae9641b683da3e5cc87870d7bbd",
         "src/core/sentinelFabricSeam.ts": "d497be70939748af48140db661d7d2ff23266c29ab5f5fc3b78f92ed950fc862",
-        "src/core/sentinelPlane.ts": "64f4bf408e0d309ee8cb0a18ba6c9ac2d836923f426c091596a8fd4dc57cf393",
+        "src/core/sentinelPlane.ts": "1c44021812acf431360099d64ec7ecc72e79ec1c1aee0f9a7f692a161ec0f419",
         "src/daemon/handlers/voiceAudioHandlers.ts": "acb4b2e347b225cba116c97be563e7a100febb48ecc5a415e825d7763fedccc1",
         "src/daemon/runtime.ts": "563302133e2a6885cdbc4b8d4a96426a86b3dada26fbac02d44990c046cc806b",
-        "tests/sentinelPlaneV51.test.ts": "0fbe99949f720b9beb93f450e3b650651e98c21d7ce9216cd9fb55871022e36a"
+        "tests/sentinelPlaneV51.test.ts": "8874a8336e1885d081ad13787a73f3849a8498c32a61b941689d7d64741c1b60"
       },
-      "attestationDigest": "6f616b586476887dd0090ed6044332d669bd07fbf583aa2b201c72796ec33de1"
+      "attestationDigest": "6eb3c3f244f069fc7237a2d7d684a1ce2deacd97ed03fc2ec48321048e80c785"
     },
     "CLM-138": {
       "claimId": "CLM-138",
