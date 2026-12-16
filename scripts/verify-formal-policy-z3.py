@@ -34,18 +34,21 @@ import z3
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DOTDOT_RE = re.compile(r"(?:^|/)\.\.(?:/|$)")
+LEADING_SLASHES_RE = re.compile(r"^/+")
 TRAILING_SLASH_RE = re.compile(r"(?<!/)/+$")
 
 
 def normalize_path_prefix(raw: str) -> str | None:
-    """Exact POSIX path prefix normalization matching `formalPolicySeam.ts`."""
+    """Exact POSIX path prefix normalization matching Node's `posixPath.normalize` in `formalPolicySeam.ts`."""
     if not raw or "\x00" in raw:
         return None
     slash_norm = raw.strip().replace("\\", "/")
     if not slash_norm or DOTDOT_RE.search(slash_norm):
         return None
     cleaned = posixpath.normpath(slash_norm)
-    # Match Node's posixPath.normalize behavior for empty/root/trailing slashes
+    # Match Node's posixPath.normalize behavior: collapse IEEE POSIX leading `//` to `/`
+    if cleaned.startswith("//"):
+        cleaned = LEADING_SLASHES_RE.sub("/", cleaned)
     if slash_norm == ".":
         cleaned = "."
     cleaned = TRAILING_SLASH_RE.sub("", cleaned)
@@ -248,6 +251,9 @@ def build_boundary_pairs() -> list[dict[str, Any]]:
         ("/workspace/app/sub/file", True),
         ("/etc/passwd", False),
         ("/workspace/app/../app/sub", False),
+        ("//workspace/app/sub", True),
+        ("//workspace/app2/sub", False),
+        ("//", False),
     ]
     for idx, (path_str, _expected) in enumerate(extra_paths, start=39):
         cases.append(
@@ -258,7 +264,7 @@ def build_boundary_pairs() -> list[dict[str, Any]]:
             )
         )
 
-    assert len(cases) == 60
+    assert len(cases) == 63
     return [{"id": cid, "parent": p, "child": c} for cid, p, c in cases]
 
 

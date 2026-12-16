@@ -29,6 +29,8 @@ import {
 
 export const SESSION_VCR_EXTENSION = ".vcr.json";
 export const SESSION_VCR_GZ_EXTENSION = ".vcr.json.gz";
+/** Hard upper bound on decompressed VCR cassette size (32 MiB) to block gzip bombs. */
+export const MAX_VCR_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
 
 export class VirtualClock {
   private currentMs: number;
@@ -147,9 +149,12 @@ export const SessionVcrCassetteSchema = z.object({
 export type SessionVcrCassette = z.infer<typeof SessionVcrCassetteSchema>;
 
 const PII_PATTERNS: readonly { re: RegExp; replacement: string }[] = [
-  { re: /\/home\/[A-Za-z0-9._-]+(?=\/|$)/g, replacement: "/home/[redacted-user]" },
-  { re: /\/Users\/[A-Za-z0-9._-]+(?=\/|$)/g, replacement: "/Users/[redacted-user]" },
-  { re: /[A-Za-z]:\\Users\\[A-Za-z0-9._ -]+(?=\\|$)/g, replacement: "C:\\Users\\[redacted-user]" },
+  { re: /\/home\/[A-Za-z0-9._-]+/g, replacement: "/home/[redacted-user]" },
+  { re: /\/Users\/[A-Za-z0-9._-]+/g, replacement: "/Users/[redacted-user]" },
+  {
+    re: /[A-Za-z]:\\Users\\(?:[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?(?=\\)|[A-Za-z0-9._-]+)/g,
+    replacement: "C:\\Users\\[redacted-user]",
+  },
   { re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, replacement: "[redacted-email]" },
   {
     re: /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b/g,
@@ -186,7 +191,8 @@ function scrubVcrValue(value: unknown, counters: ScrubCounters, depth = 0): unkn
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = scrubVcrValue(val, counters, depth + 1);
+      const safeKey = scrubVcrText(key, counters);
+      out[safeKey] = scrubVcrValue(val, counters, depth + 1);
     }
     return out;
   }
@@ -473,12 +479,28 @@ export class SessionVcrRecorder {
 }
 
 /** Loads, schema-validates, and SHA-256-verifies a saved Session VCR cassette (fail-closed). */
-export async function loadSessionVcrCassette(filePath: string): Promise<SessionVcrCassette> {
+export async function loadSessionVcrCassette(
+  filePath: string,
+  options: { maxOutputLength?: number } = {},
+): Promise<SessionVcrCassette> {
+  const maxOutputLength = Math.max(
+    1024,
+    Math.min(MAX_VCR_UNCOMPRESSED_BYTES, options.maxOutputLength ?? MAX_VCR_UNCOMPRESSED_BYTES),
+  );
   const rawBytes = await readFile(filePath);
-  const text =
-    filePath.endsWith(".gz") || (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b)
-      ? gunzipSync(rawBytes).toString("utf8")
-      : rawBytes.toString("utf8");
+  const isGzip =
+    filePath.endsWith(".gz") || (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b);
+  let text: string;
+  if (isGzip) {
+    text = gunzipSync(rawBytes, { maxOutputLength }).toString("utf8");
+  } else {
+    if (rawBytes.byteLength > maxOutputLength) {
+      throw new Error(
+        `Session VCR cassette "${filePath}" exceeds max size limit (${maxOutputLength} bytes).`,
+      );
+    }
+    text = rawBytes.toString("utf8");
+  }
   const parsed = SessionVcrCassetteSchema.parse(JSON.parse(text) as unknown);
   if (!verifySessionVcrDigest(parsed)) {
     throw new Error(

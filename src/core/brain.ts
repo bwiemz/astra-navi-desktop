@@ -5874,14 +5874,24 @@ export class Brain {
           by: "her",
         }),
       traced: (call) => {
-        try {
-          this.shadowIfc.recordToolResult(call.tool, call.input, call.result, {
-            workspace: deps.environment.workspace,
-            home: deps.environment.home,
-            ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
-          });
-        } catch {
-          // Shadow IFC logging is strictly non-enforcing and never disrupts tracing.
+        if (call.outcome === "done") {
+          try {
+            let parsedInput: unknown = call.input;
+            if (typeof call.input === "string" && call.input.trim().startsWith("{")) {
+              try {
+                parsedInput = JSON.parse(call.input) as unknown;
+              } catch {
+                parsedInput = call.input;
+              }
+            }
+            this.shadowIfc.recordToolResult(call.tool, parsedInput, call.result, {
+              workspace: deps.environment.workspace,
+              home: deps.environment.home,
+              ...(deps.privateDirs ? { privateDirs: deps.privateDirs } : {}),
+            });
+          } catch {
+            // Shadow IFC logging is strictly non-enforcing and never disrupts tracing.
+          }
         }
         this.tracedCalls.push({
           ...call,

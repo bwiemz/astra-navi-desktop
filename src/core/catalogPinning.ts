@@ -100,21 +100,26 @@ const ALLOWED_DEFAULT_SET = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
 const ALLOWED_ALL_SET = new Set<string>(ALLOWED_SPDX_LICENSES);
 
 const BLOCKED_LICENSE_RES: readonly { label: string; re: RegExp }[] = [
-  { label: "CC-BY-NC-SA", re: /\bCC[\s-]?BY[\s-]?NC[\s-]?SA\b/i },
-  { label: "CC-BY-SA", re: /\bCC[\s-]?BY[\s-]?SA\b/i },
-  { label: "Llama-Community", re: /\bLlama[\s-]?Community\b/i },
-  { label: "LFM-Non-OSI", re: /\bLFM[\s-]?Non[\s-]?OSI\b/i },
-  { label: "Proprietary", re: /\bProprietary\b/i },
-  { label: "Non-Commercial", re: /\bNon[\s-]?Commercial\b/i },
+  { label: "CC-BY-NC-SA", re: /(?<![A-Za-z])CC[\s_-]?BY[\s_-]?NC[\s_-]?SA(?![A-Za-z])/i },
+  { label: "CC-BY-SA", re: /(?<![A-Za-z])CC[\s_-]?BY[\s_-]?SA(?![A-Za-z])/i },
+  { label: "Llama-Community", re: /(?<![A-Za-z])Llama[\s_-]?Community(?![A-Za-z])/i },
+  { label: "LFM-Non-OSI", re: /(?<![A-Za-z])LFM[\s_-]?Non[\s_-]?OSI(?![A-Za-z])/i },
+  { label: "Proprietary", re: /(?<![A-Za-z])Proprietary(?![A-Za-z])/i },
+  { label: "Non-Commercial", re: /(?<![A-Za-z])Non[\s_-]?Commercial(?![A-Za-z])/i },
 ];
 
 const FORBIDDEN_IDENTIFIER_RES: readonly { label: string; re: RegExp }[] = [
-  { label: "DiffuCoder", re: /\bDiffuCoder\b/i },
-  { label: "Mercury 2", re: /\bMercury[\s_-]?2\b/i },
-  { label: "nuXmv", re: /\bnuXmv\b/i },
-  { label: "GUAVA", re: /\bGUAVA\b/i },
-  { label: "Meta Llama", re: /\bMeta[\s_-]?Llama\b/i },
-  { label: "LFM", re: /\bLFM(?:[\s_-]?\d|[\s_-]?Non[\s_-]?OSI)?\b/i },
+  { label: "DiffuCoder", re: /(?<![A-Za-z])DiffuCoder(?![A-Za-z])/i },
+  { label: "Mercury 2", re: /(?<![A-Za-z])Mercury[\s_-]?2(?![A-Za-z])/i },
+  { label: "nuXmv", re: /(?<![A-Za-z])nuXmv(?![A-Za-z])/i },
+  { label: "GUAVA", re: /(?<![A-Za-z])GUAVA(?![A-Za-z])/i },
+  { label: "Meta Llama", re: /(?<![A-Za-z])Meta[\s_-]?Llama(?![A-Za-z])/i },
+  { label: "LFM", re: /(?<![A-Za-z])LFM(?![A-Za-z])/i },
+];
+
+/** Blocks standalone Llama model families in identity/artifact fields without flagging `managed-llama` in prose notes. */
+const FORBIDDEN_MODEL_IDENTITY_RES: readonly { label: string; re: RegExp }[] = [
+  { label: "Meta Llama", re: /(?<![A-Za-z])Llama(?![A-Za-z])/i },
 ];
 
 /** Extracts `{ repo, revision, fileName }` from a commit-pinned Hugging Face resolve URL. */
@@ -214,22 +219,36 @@ export function validateCatalogEntryPin(entry: CatalogPinCandidate): CatalogPinV
     }
   }
 
-  // 5. Forbidden identifier & blocked-license text scan across entry metadata
-  const scanFields = [
+  // 5. Forbidden identifier & blocked-license text scan across entry & mmproj metadata
+  const identityFields = [
     entry.presetId,
     entry.family,
     entry.model.label,
     entry.model.fileName,
     entry.model.url,
-    entry.notes ?? "",
+    entry.model.mmproj?.fileName ?? "",
+    entry.model.mmproj?.url ?? "",
   ];
-  const combined = scanFields.join(" ");
+  const combinedIdentity = identityFields.join(" ");
+  const combinedAll = `${combinedIdentity} ${entry.notes ?? ""}`;
+  const seenForbidden = new Set<string>();
   for (const { label, re } of FORBIDDEN_IDENTIFIER_RES) {
-    if (re.test(combined)) {
+    if (re.test(combinedAll) && !seenForbidden.has(label)) {
+      seenForbidden.add(label);
       violations.push({
         presetId: id,
         code: "forbidden_identifier",
         detail: `Entry "${id}" matches hard-blocked identifier "${label}".`,
+      });
+    }
+  }
+  for (const { label, re } of FORBIDDEN_MODEL_IDENTITY_RES) {
+    if (re.test(combinedIdentity) && !seenForbidden.has(label)) {
+      seenForbidden.add(label);
+      violations.push({
+        presetId: id,
+        code: "forbidden_identifier",
+        detail: `Entry "${id}" model identity matches hard-blocked identifier "${label}".`,
       });
     }
   }

@@ -262,21 +262,33 @@ const SECRET_PATH_HINT_RE =
 const SECRET_TEXT_HINT_RE =
   /(?:-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----|sk-(?:proj-|live-)?[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})/i;
 
+function parseJsonObjectString(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return raw;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
 function extractStrings(value: unknown, depth = 0, out: string[] = []): string[] {
   if (depth > 4 || out.length >= 64) return out;
-  if (typeof value === "string") {
-    if (value.length > 0) out.push(value.slice(0, 1024));
+  const normalized = depth === 0 ? parseJsonObjectString(value) : value;
+  if (typeof normalized === "string") {
+    if (normalized.length > 0) out.push(normalized.slice(0, 1024));
     return out;
   }
-  if (Array.isArray(value)) {
-    for (const item of value) {
+  if (Array.isArray(normalized)) {
+    for (const item of normalized) {
       if (out.length >= 64) break;
       extractStrings(item, depth + 1, out);
     }
     return out;
   }
-  if (typeof value === "object" && value !== null) {
-    for (const val of Object.values(value as Record<string, unknown>)) {
+  if (typeof normalized === "object" && normalized !== null) {
+    for (const val of Object.values(normalized as Record<string, unknown>)) {
       if (out.length >= 64) break;
       extractStrings(val, depth + 1, out);
     }
@@ -285,8 +297,9 @@ function extractStrings(value: unknown, depth = 0, out: string[] = []): string[]
 }
 
 function getArgString(args: unknown, key: string): string {
-  if (typeof args !== "object" || args === null) return "";
-  const val = (args as Record<string, unknown>)[key];
+  const parsed = parseJsonObjectString(args);
+  if (typeof parsed !== "object" || parsed === null) return "";
+  const val = (parsed as Record<string, unknown>)[key];
   return typeof val === "string" ? val : "";
 }
 

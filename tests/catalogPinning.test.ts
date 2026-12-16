@@ -134,5 +134,58 @@ describe("Phase v5.0 Catalog Revision-SHA & SPDX License Pinning", () => {
     expect(validateCatalogEntryPin(mismatchedRev).map((v) => v.code)).toContain(
       "revision_url_mismatch",
     );
+
+    // Regression: standalone Llama (without "Meta" prefix), LFM2_5, CC_BY_NC_SA, and GUAVA in mmproj
+    const standaloneLlama = makeCandidate({
+      presetId: "llama-3.3-70b",
+      family: "Llama-3.3",
+      model: {
+        label: "Llama 3.3 70B",
+        fileName: "Llama-3.3-70B-Q4_K_M.gguf",
+        url: `https://huggingface.co/org/Llama-3.3-GGUF/resolve/${VALID_SHA40}/Llama-3.3-70B-Q4_K_M.gguf`,
+        sha256: VALID_SHA64,
+      },
+    });
+    expect(validateCatalogEntryPin(standaloneLlama).map((v) => v.code)).toContain(
+      "forbidden_identifier",
+    );
+
+    const lfmUnderscore = makeCandidate({
+      presetId: "lfm2-5",
+      family: "LFM2_5",
+      model: {
+        label: "LFM2_5-2.6B",
+        fileName: "LFM2_5-2.6B-Q4_K_M.gguf",
+        url: `https://huggingface.co/org/LFM2_5/resolve/${VALID_SHA40}/LFM2_5-2.6B-Q4_K_M.gguf`,
+        sha256: VALID_SHA64,
+      },
+    });
+    expect(validateCatalogEntryPin(lfmUnderscore).map((v) => v.code)).toContain(
+      "forbidden_identifier",
+    );
+
+    const ccUnderscore = makeCandidate({
+      presetId: "cc-underscore",
+      notes: "Licensed under CC_BY_NC_SA 4.0",
+    });
+    expect(validateCatalogEntryPin(ccUnderscore).map((v) => v.code)).toContain("blocked_license");
+
+    const guavaMmproj = makeCandidate({
+      presetId: "clean-base-guava-mmproj",
+      model: {
+        label: "Clean 8B",
+        fileName: "Clean-8B-Q4_K_M.gguf",
+        url: `https://huggingface.co/org/Clean-8B/resolve/${VALID_SHA40}/Clean-8B-Q4_K_M.gguf`,
+        sha256: VALID_SHA64,
+        mmproj: {
+          fileName: "GUAVA-mmproj-F16.gguf",
+          url: `https://huggingface.co/org/Clean-8B/resolve/${VALID_SHA40}/GUAVA-mmproj-F16.gguf`,
+          sha256: VALID_SHA64,
+        },
+      },
+    });
+    expect(validateCatalogEntryPin(guavaMmproj).map((v) => v.code)).toContain(
+      "forbidden_identifier",
+    );
   });
 });

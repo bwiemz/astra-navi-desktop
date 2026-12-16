@@ -1,15 +1,22 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
+import { Brain } from "../src/core/brain.ts";
+import { ConfigStore } from "../src/core/config.ts";
+import type { LocalEngine } from "../src/core/engine.ts";
+import type { EnvironmentFacts } from "../src/core/environment.ts";
 import { ExportTargetRefusedError } from "../src/core/exportFiles.ts";
+import { MemoryStore } from "../src/core/memory.ts";
 import { TOOLS, toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import {
   diffSessionVcr,
   loadSessionVcrCassette,
   purgeSessionVcrCassettes,
   replaySessionVcr,
+  scrubVcrText,
   SessionVcrRecorder,
   verifySessionVcrDigest,
 } from "../src/core/replay.ts";
@@ -100,6 +107,118 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
     expect(exfilEval.enforced).toBe(false);
     expect(exfilEval.shadowIfcVerdict).toBe("blocked");
     expect(exfilEval.propagationBug).toBe(false);
+
+    // Regression: JSON-stringified `call.input` (from Brain.traced / agentTools.ts) MUST parse cleanly
+    const jsonSecretLabel = labelToolResult(
+      TOOLS.readFile,
+      JSON.stringify({ path: "~/.aws/credentials" }),
+      "aws_secret_access_key=dummy",
+      ctx,
+    );
+    expect(jsonSecretLabel.confidentiality).toBe("secret_credential");
+    expect(jsonSecretLabel.compartments).toContain("credentials");
+
+    const jsonWorkspaceLabel = labelToolResult(
+      TOOLS.readFile,
+      JSON.stringify({ path: "src/index.ts" }),
+      "export const x = 1;",
+      ctx,
+    );
+    expect(jsonWorkspaceLabel.integrity).toBe("derived_trusted");
+    expect(jsonWorkspaceLabel.taintSources).toEqual([]);
+  });
+
+  it("parses JSON call inputs in live Brain.traced and ignores refused/failed outcomes in ShadowIfcTracker", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-brain-shadow-"));
+    tempDirs.push(dir);
+    await writeFile(join(dir, "local.txt"), "hello_local_token_12345", "utf8");
+
+    const cfg = new ConfigStore(join(dir, "config.json"));
+    await cfg.load();
+    const mem = new MemoryStore(join(dir, "memory.json"));
+    const env: EnvironmentFacts = {
+      userName: "captain",
+      home: "/home/captain",
+      workspace: dir,
+      osName: "Linux",
+      desktop: "KDE (wayland)",
+      commands: new Set(["ssh"] as const),
+    };
+
+    const stubEngine = {
+      getHistory: () => [],
+      setHistory: () => undefined,
+      refresh: () => undefined,
+      renew: () => undefined,
+      unload: async () => undefined,
+      dispose: async () => undefined,
+      hooks: () => null,
+      anchor: async () => undefined,
+      wordBias: () => null,
+      restingNow: () => undefined,
+      inferenceLocality: () => ({
+        provider: "local" as const,
+        scope: "local-gguf" as const,
+        host: null,
+        leavesMachine: false,
+        label: "Local GGUF",
+      }),
+      brainInfo: async () => ({ label: "stub", fileName: null, onDisk: true, loaded: true }),
+      session: async () => ({
+        prompt: async (
+          _text: string,
+          opts: {
+            functions?: Record<string, { handler(input: unknown): Promise<unknown> }>;
+            onTextChunk?: (c: string) => void;
+          },
+        ) => {
+          // 1. Successful workspace read_file (JSON-stringified by agentTools.ts)
+          await opts.functions?.[TOOLS.readFile]?.handler({ path: "local.txt" });
+          // 2. Declined secret read_file (must NOT pollute trackedOutputs as secret_credential)
+          await opts.functions?.[TOOLS.readFile]?.handler({ path: "~/.aws/credentials" });
+          // 3. Follow-up write referencing token from local.txt: MUST stay derived_trusted (not untrusted_external)
+          await opts.functions?.[TOOLS.writeFile]?.handler({
+            path: "notes.md",
+            content: "copied hello_local_token_12345",
+          });
+          opts.onTextChunk?.("Checked.");
+          return "Checked.";
+        },
+        decide: async () => ({ claimed: { value: 0 } }),
+      }),
+      sideQuestion: async () => null,
+      meter: () => null,
+      countTokens: () => 10,
+      markSessionLocalOnly: () => undefined,
+      clearSessionLocalOnly: () => undefined,
+      isSessionLocalOnly: () => false,
+    } as unknown as LocalEngine;
+
+    const brain = new Brain({
+      config: cfg,
+      memory: mem,
+      environment: env,
+      engine: stubEngine,
+      historyFile: join(dir, "history.json"),
+      emit: (ev) => {
+        if (ev.type === "permission") {
+          brain.answerPermission(ev.request.id, "deny");
+        }
+      },
+    });
+
+    brain.send("Read local.txt and check credentials.");
+    await brain.whenIdle();
+    const evals = brain.getShadowIfcEvaluations();
+    expect(evals.length).toBeGreaterThanOrEqual(3);
+    expect(evals.every((e) => e.enforced === false && e.propagationBug === false)).toBe(true);
+    const writeEval = evals.find((e) => e.toolName === TOOLS.writeFile);
+    expect(writeEval).toBeDefined();
+    expect(writeEval?.effectiveLabel.integrity).toBe("derived_trusted");
+    expect(writeEval?.effectiveLabel.confidentiality).toBe("private_local");
+    expect(writeEval?.shadowIfcVerdict).toBe("allow");
+    const summary = brain.getShadowIfcSummary();
+    expect(summary.propagationBugs).toBe(0);
   });
 
   it("records, scrubs secrets/PII, SHA-256 verifies, replays, diffs, and purges Session VCR cassettes via API and CLI", async () => {
@@ -189,6 +308,39 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
     const purged = await purgeSessionVcrCassettes(workDir, { sessionId: "sess-alpha" });
     expect(purged.purgedCount).toBe(1);
     expect(purged.purgedPaths).toContain(cassettePath);
+
+    // Regression: PII path boundary scrubbing (spaces, quotes, colons, commas, Windows paths without prose swallowing)
+    expect(scrubVcrText("User home is /home/alice and /Users/bob right now")).toBe(
+      "User home is /home/[redacted-user] and /Users/[redacted-user] right now",
+    );
+    expect(scrubVcrText('Path: "/home/alice" and C:\\Users\\alice on Windows')).toBe(
+      'Path: "/home/[redacted-user]" and C:\\Users\\[redacted-user] on Windows',
+    );
+    expect(scrubVcrText("Error at /home/alice:42 or /Users/bob, check logs")).toBe(
+      "Error at /home/[redacted-user]:42 or /Users/[redacted-user], check logs",
+    );
+
+    // Regression: object keys containing PII/secrets are scrubbed in recorded cassettes
+    const keyRec = new SessionVcrRecorder({ cassetteId: "cass-keys", sessionId: "sess-keys" });
+    keyRec.startTurn("Inspect map");
+    keyRec.recordToolEvent({
+      tool: TOOLS.calculate,
+      args: { "/home/alice/secret": "ok", "alice@example.com": 1 },
+      outcome: "done",
+      resultText: "ok",
+      turnLockVerdict: "allow",
+    });
+    keyRec.finishTurn("done");
+    const keyJson = JSON.stringify(keyRec.buildCassette());
+    expect(keyJson).not.toContain("/home/alice");
+    expect(keyJson).not.toContain("alice@example.com");
+
+    // Regression: bounded gzip decompression rejects oversized gzip payloads fail-closed
+    const bombPath = join(workDir, "bomb.vcr.json.gz");
+    await writeFile(bombPath, gzipSync(Buffer.alloc(64 * 1024, 0x41)));
+    await expect(
+      loadSessionVcrCassette(bombPath, { maxOutputLength: 4096 }),
+    ).rejects.toThrow();
   });
 
   it(

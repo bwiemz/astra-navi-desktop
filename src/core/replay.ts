@@ -13,6 +13,7 @@ export {
   computeSessionVcrDigest,
   diffSessionVcr,
   loadSessionVcrCassette,
+  MAX_VCR_UNCOMPRESSED_BYTES,
   purgeSessionVcrCassettes,
   replaySessionVcr,
   scrubVcrText,
