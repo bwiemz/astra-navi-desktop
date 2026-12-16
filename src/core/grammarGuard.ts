@@ -1,5 +1,11 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
-import { DEFAULT_MAX_TOOL_STEPS } from "./sharedToolLoop.ts";
+import {
+  DEFAULT_MAX_TOOL_STEPS,
+  StreamingToolParamGuardError,
+  type StreamingParamGuardFailureKind,
+} from "./sharedToolLoop.ts";
+
+export { StreamingToolParamGuardError, type StreamingParamGuardFailureKind };
 
 /**
  * Grammar-Constrained Tool Decoding & Deterministic Loop Guards.
@@ -375,20 +381,32 @@ export interface StreamingParamGuardOptions {
   maxRepeatedCharRun?: number;
 }
 
+export type StreamingParamGuardPushResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: string;
+      kind: StreamingParamGuardFailureKind;
+      functionName: string;
+    };
+
 /**
- * Watches `onFunctionCallParamsChunk` chunks from `node-llama-cpp` to abort runaway
- * nested JSON or token-repetition loops immediately mid-generation.
+ * Watches `onFunctionCallParamsChunk` chunks from `node-llama-cpp` / streaming HTTP backends
+ * to abort runaway nested JSON, oversized payloads, or token-repetition loops immediately mid-generation.
  */
 export class StreamingJsonParamGuard {
   private readonly maxBytes: number;
   private readonly maxDepth: number;
   private readonly maxCharRun: number;
   private activeCallIndex = -1;
+  private lastChunkDone = false;
   private buffer = "";
   private depth = 0;
   private inString = false;
   private escaped = false;
   trippedReason: string | null = null;
+  trippedKind: StreamingParamGuardFailureKind | null = null;
+  trippedFunctionName: string | null = null;
 
   constructor(options: StreamingParamGuardOptions = {}) {
     this.maxBytes = Math.max(512, options.maxParamBytes ?? 65_536);
@@ -396,14 +414,31 @@ export class StreamingJsonParamGuard {
     this.maxCharRun = Math.max(16, options.maxRepeatedCharRun ?? 48);
   }
 
+  get maxParamBytes(): number {
+    return this.maxBytes;
+  }
+
+  reset(): void {
+    this.activeCallIndex = -1;
+    this.lastChunkDone = false;
+    this.buffer = "";
+    this.depth = 0;
+    this.inString = false;
+    this.escaped = false;
+    this.trippedReason = null;
+    this.trippedKind = null;
+    this.trippedFunctionName = null;
+  }
+
   pushChunk(chunk: {
     callIndex: number;
     functionName: string;
     paramsChunk: string;
     done: boolean;
-  }): { ok: true } | { ok: false; reason: string } {
-    if (chunk.callIndex !== this.activeCallIndex) {
+  }): StreamingParamGuardPushResult {
+    if (chunk.callIndex !== this.activeCallIndex || this.lastChunkDone) {
       this.activeCallIndex = chunk.callIndex;
+      this.lastChunkDone = false;
       this.buffer = "";
       this.depth = 0;
       this.inString = false;
@@ -413,7 +448,14 @@ export class StreamingJsonParamGuard {
     this.buffer += chunk.paramsChunk;
     if (this.buffer.length > this.maxBytes) {
       this.trippedReason = `Tool "${chunk.functionName}" parameter JSON exceeded ${this.maxBytes} bytes.`;
-      return { ok: false, reason: this.trippedReason };
+      this.trippedKind = "size";
+      this.trippedFunctionName = chunk.functionName;
+      return {
+        ok: false,
+        reason: this.trippedReason,
+        kind: "size",
+        functionName: chunk.functionName,
+      };
     }
 
     for (let i = 0; i < chunk.paramsChunk.length; i += 1) {
@@ -429,7 +471,14 @@ export class StreamingJsonParamGuard {
         this.depth += 1;
         if (this.depth > this.maxDepth) {
           this.trippedReason = `Tool "${chunk.functionName}" JSON nesting exceeded depth ${this.maxDepth}.`;
-          return { ok: false, reason: this.trippedReason };
+          this.trippedKind = "depth";
+          this.trippedFunctionName = chunk.functionName;
+          return {
+            ok: false,
+            reason: this.trippedReason,
+            kind: "depth",
+            functionName: chunk.functionName,
+          };
         }
       } else if (ch === "}" || ch === "]") {
         this.depth = Math.max(0, this.depth - 1);
@@ -446,15 +495,33 @@ export class StreamingJsonParamGuard {
       !/^[\s\-_=*#]+$/.test(tail)
     ) {
       this.trippedReason = `Detected degenerate character repetition in "${chunk.functionName}" parameters.`;
-      return { ok: false, reason: this.trippedReason };
+      this.trippedKind = "repetition";
+      this.trippedFunctionName = chunk.functionName;
+      return {
+        ok: false,
+        reason: this.trippedReason,
+        kind: "repetition",
+        functionName: chunk.functionName,
+      };
     }
     const patternTail = this.buffer.slice(-64);
     if (patternTail.length === 64) {
       const repeatMatch = /^(.{2,6})\1{7,}/.exec(patternTail);
       if (repeatMatch?.[1] && !/^[\s\-_=*#\\nrt]+$/.test(repeatMatch[1])) {
         this.trippedReason = `Detected repetitive token loop in "${chunk.functionName}" parameters.`;
-        return { ok: false, reason: this.trippedReason };
+        this.trippedKind = "repetition";
+        this.trippedFunctionName = chunk.functionName;
+        return {
+          ok: false,
+          reason: this.trippedReason,
+          kind: "repetition",
+          functionName: chunk.functionName,
+        };
       }
+    }
+
+    if (chunk.done) {
+      this.lastChunkDone = true;
     }
 
     return { ok: true };

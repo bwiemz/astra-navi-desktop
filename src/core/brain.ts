@@ -172,12 +172,18 @@ import { ToolRouter, type CompiledWorkflowRouteDescriptor } from "./toolRouter.t
 import { WorkflowRecorder } from "./workflowRecorder.ts";
 import { WorkflowRunner } from "./workflowRunner.ts";
 import {
+  FOLDED_BRANCH_ECHO_SAFE_FALLBACK,
   resolveMaxAutoContinuations,
   resolveMaxToolSteps,
   shouldAutoContinueStepLimitedTurn,
   STEP_LIMIT_CONTINUATION_PROMPT,
 } from "./sharedToolLoop.ts";
 import { plainTurnError } from "./contextFit.ts";
+import {
+  containsFoldedBranchMarkup,
+  StreamingFoldBranchStripper,
+  stripFoldedBranchMarkup,
+} from "./contextFolding.ts";
 import {
   hardenFunctionsForGrammar,
   StreamingJsonParamGuard,
@@ -2656,6 +2662,7 @@ export class Brain {
     let endModelOverride: (() => void) | null = null;
     /** Why the turn failed, if it did: how a call that was out ended goes into the cost log. */
     let turnFailure: unknown = null;
+    let paramGuardTrippedReason: string | null = null;
     /** "; attempt #n": the entry of the call's attempt, written before it left. */
     const attemptNote = (call: OffMachineCall | null): string =>
       call?.attemptSeq !== undefined ? `; attempt #${call.attemptSeq}` : "";
@@ -3849,6 +3856,7 @@ export class Brain {
           : null;
       let thinking = false;
       const paramGuard = new StreamingJsonParamGuard();
+      const foldStripper = new StreamingFoldBranchStripper();
       const promptController = new AbortController();
       if (signal.aborted) promptController.abort();
       else signal.addEventListener("abort", () => promptController.abort(), { once: true });
@@ -3948,12 +3956,15 @@ export class Brain {
           waiting.end();
           const check = paramGuard.pushChunk(chunk);
           if (!check.ok && !promptController.signal.aborted) {
+            paramGuardTrippedReason = check.reason;
             console.warn(`[brain] aborted malformed parameter loop: ${check.reason}`);
             promptController.abort();
           }
         },
         onTextChunk: (chunk) => {
           receivedTextChunk = true;
+          const cleanChunk = foldStripper.push(chunk);
+          if (!cleanChunk) return;
           if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
             this.openReply();
           } else if (!this.replyOpen) {
@@ -3961,10 +3972,22 @@ export class Brain {
             // yet open has no text, and the last turn's flag must not stop the empty-reply retry.
             this.replyHasText = false;
           }
-          this.moodStream.push(chunk);
+          this.moodStream.push(cleanChunk);
         },
       });
       const rawPromptReturn: unknown = await promptRun;
+      const foldTail = foldStripper.flush();
+      if (foldTail) {
+        if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
+          this.openReply();
+        } else if (!this.replyOpen) {
+          this.replyHasText = false;
+        }
+        this.moodStream.push(foldTail);
+      }
+      const sawFoldedBranchEcho =
+        foldStripper.hadFoldedBranch ||
+        (typeof rawPromptReturn === "string" && containsFoldedBranchMarkup(rawPromptReturn));
       const promptWallMs = Date.now() - promptBegan;
       this.lastStepTelemetries = [...stepTelemetries];
       // P0-1 & P0-2: Build cryptographically hashed tool receipts (including dryRun status)
@@ -4301,15 +4324,47 @@ export class Brain {
           deps.emit({ type: "caution", message: effectiveMessageText.slice(0, 600) });
         }
       }
-      // P4-1 (3): Bounded 1-shot empty-reply recovery for normal user turns (fixes empty
-      // outputs after thinking budget exhaustion or post-tool empty completions without
-      // infinite retry loops). Non-streaming test stubs returning visible text are ignored.
+      // P4-1 (3): Bounded 1-shot empty-reply & `<folded_branch>` anti-echo recovery for normal
+      // user turns (fixes empty outputs after thinking budget exhaustion, post-tool empty
+      // completions, or echoed `<folded_branch>` markup without infinite retry loops).
+      if (!signal.aborted && sawFoldedBranchEcho && typeof deps.engine.setHistory === "function") {
+        const hist = deps.engine.getHistory();
+        const cleaned = hist
+          .map((item) => {
+            if (item.type !== "model" || !Array.isArray(item.response)) return item;
+            const parts = item.response
+              .map((part) => (typeof part === "string" ? stripFoldedBranchMarkup(part) : part))
+              .filter((part) => (typeof part === "string" ? part.length > 0 : true));
+            return { ...item, response: parts };
+          })
+          .filter((item) => !(item.type === "model" && item.response.length === 0));
+        if (
+          cleaned.length > 0 &&
+          cleaned.at(-1)?.type === "user" &&
+          !this.replyHasText &&
+          this.toolsDone === 0
+        ) {
+          cleaned.pop();
+        }
+        deps.engine.setHistory(cleaned);
+      }
       const hasVisibleNonStreamReturn =
         !receivedTextChunk &&
         typeof rawPromptReturn === "string" &&
-        stripThinkingBlocks(rawPromptReturn)
+        stripFoldedBranchMarkup(stripThinkingBlocks(rawPromptReturn))
           .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
           .trim().length > 0;
+      if (
+        !signal.aborted &&
+        sawFoldedBranchEcho &&
+        message.emptyRetry &&
+        !this.replyHasText &&
+        !hasVisibleNonStreamReturn
+      ) {
+        this.openReply();
+        this.moodStream.push(FOLDED_BRANCH_ECHO_SAFE_FALLBACK);
+        this.moodStream.flush();
+      }
       if (
         !signal.aborted &&
         !message.event &&
@@ -4317,13 +4372,14 @@ export class Brain {
         !message.emptyRetry &&
         !this.replyHasText &&
         !hasVisibleNonStreamReturn &&
-        (receivedTextChunk || receivedResponseChunk || this.toolsDone > 0) &&
+        (receivedTextChunk || receivedResponseChunk || this.toolsDone > 0 || sawFoldedBranchEcho) &&
         !this.turnRefused &&
         !followUps.some((followUp) => followUp.correction !== undefined) &&
         !this.backlog.some((waiting) => !waiting.event)
       ) {
-        const recoveryBase =
-          this.toolsDone > 0
+        const recoveryBase = sawFoldedBranchEcho
+          ? "Your last reply echoed internal context-archive XML markup instead of a real response. Never output context-archive tags. Answer Captain's last message directly in plain text or call a tool now."
+          : this.toolsDone > 0
             ? message.spoken
               ? "Your last reply came out empty after running a tool, so Captain heard nothing. Answer Captain's last message now using the tool result you already have, in one or two plain spoken sentences without code blocks or lists."
               : "Your last reply came out empty after running a tool, so Captain saw nothing. Answer Captain's last message directly now using the tool result you already have."
@@ -4857,7 +4913,13 @@ export class Brain {
       }
       if (!signal.aborted) {
         console.error("[brain]", error);
-        deps.emit({ type: "error", message: plainTurnError(error) });
+        const surfacedError =
+          paramGuardTrippedReason &&
+          error instanceof Error &&
+          (error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message))
+            ? new Error(paramGuardTrippedReason)
+            : error;
+        deps.emit({ type: "error", message: plainTurnError(surfacedError) });
       }
     } finally {
       this.stillThinkingNote?.end();

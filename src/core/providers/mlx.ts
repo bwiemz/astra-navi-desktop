@@ -1,4 +1,10 @@
 import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
+import {
+  containsFoldedBranchMarkup,
+  isFoldedBranchEcho,
+  StreamingFoldBranchStripper,
+  stripFoldedBranchMarkup,
+} from "../contextFolding.ts";
 import { MlxBackend, MLX_MODELS, type MlxChatMessage, type MlxToolDefinition } from "../mlxEngine.ts";
 import {
   buildOpenAiToolNameMap,
@@ -11,6 +17,7 @@ import {
 import {
   DEFAULT_MAX_TOOL_STEPS,
   EMPTY_REPLY_RECOVERY_NUDGE,
+  FOLDED_BRANCH_ECHO_RECOVERY_NUDGE,
   runSharedToolLoop,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
@@ -49,14 +56,20 @@ function historyToMlxMessages(
   for (const item of history) {
     if (item.type === "system") continue;
     if (item.type === "user") {
-      out.push({ role: "user", content: item.text });
+      const prev = out.at(-1);
+      if (prev && prev.role === "user") {
+        prev.content = prev.content ? `${prev.content}\n\n${item.text}` : item.text;
+      } else {
+        out.push({ role: "user", content: item.text });
+      }
       continue;
     }
     if (item.type === "model") {
       const textParts: string[] = [];
       for (const part of item.response) {
         if (typeof part === "string" && part.length > 0) {
-          textParts.push(part);
+          const clean = stripFoldedBranchMarkup(part);
+          if (clean.length > 0) textParts.push(clean);
         } else if (typeof part === "object" && part.type === "functionCall") {
           textParts.push(
             `[Tool ${part.name}]: ${typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? "")}`,
@@ -111,6 +124,7 @@ class MlxChatSession implements ChatSessionLike {
     const wire = historyToMlxMessages(this.systemPrompt, [...this.history, userItem]);
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
+    let skipHistoryOnFoldFallback = false;
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -123,9 +137,23 @@ class MlxChatSession implements ChatSessionLike {
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
-          const stepMessages = req.disableThinkingForRecovery
-            ? buildMlxNoThinkRecoveryMessages(wire)
-            : wire;
+          const stepMessages = req.foldedBranchEchoRecovery
+            ? (() => {
+                const copy = wire.map((msg) => ({ ...msg }));
+                const first = copy[0];
+                if (first && first.role === "system") {
+                  const existing = first.content ?? "";
+                  first.content = existing
+                    ? `${existing}\n\n${FOLDED_BRANCH_ECHO_RECOVERY_NUDGE}`
+                    : FOLDED_BRANCH_ECHO_RECOVERY_NUDGE;
+                } else {
+                  copy.unshift({ role: "system", content: FOLDED_BRANCH_ECHO_RECOVERY_NUDGE });
+                }
+                return copy;
+              })()
+            : req.disableThinkingForRecovery
+              ? buildMlxNoThinkRecoveryMessages(wire)
+              : wire;
           if (options.beforeModelStep) {
             const currentSystem =
               stepMessages[0]?.role === "system"
@@ -168,6 +196,7 @@ class MlxChatSession implements ChatSessionLike {
               }
             }
           }
+          const foldStripper = new StreamingFoldBranchStripper();
           const result = await this.backend.chatStream({
             messages: stepMessages,
             ...(req.allowTools && tools.length > 0 ? { tools } : {}),
@@ -177,12 +206,26 @@ class MlxChatSession implements ChatSessionLike {
               : {}),
             enableThinking: false,
             ...(options.signal ? { signal: options.signal } : {}),
-            ...(options.onTextChunk ? { onDelta: options.onTextChunk } : {}),
+            ...(options.onTextChunk
+              ? {
+                  onDelta: (chunk: string) => {
+                    const clean = foldStripper.push(chunk);
+                    if (clean) options.onTextChunk?.(clean);
+                  },
+                }
+              : {}),
           });
+          const foldTail = foldStripper.flush();
+          if (foldTail) options.onTextChunk?.(foldTail);
+          const hadFoldedBranchEcho =
+            foldStripper.hadFoldedBranch ||
+            containsFoldedBranchMarkup(result.text) ||
+            isFoldedBranchEcho(result.text);
           return {
-            text: result.text,
+            text: hadFoldedBranchEcho ? stripFoldedBranchMarkup(result.text) : result.text,
             reasoning: result.reasoning ?? "",
             hadThinking: result.hadThinkBlocks === true,
+            ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
             toolCalls: result.toolCalls.map((tc) => ({
               id: tc.id,
               wireName: tc.name,
@@ -211,9 +254,11 @@ class MlxChatSession implements ChatSessionLike {
         },
       });
       completedNormally = true;
+      skipHistoryOnFoldFallback =
+        loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
     } finally {
-      if (completedNormally || modelResponseParts.length > 0) {
+      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }

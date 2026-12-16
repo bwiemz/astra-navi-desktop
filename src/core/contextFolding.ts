@@ -33,6 +33,209 @@ export const DEFAULT_FOLD_TARGET_RATIO = 0.55;
 export const MIN_FOLDABLE_TOOL_CHARS = 700;
 /** Hard character cap for a single `<folded_branch>` digest block. */
 export const MAX_FOLDED_DIGEST_CHARS = 1_400;
+/**
+ * Explicit non-assistant banner wrapping folded tool summaries so models treat archived
+ * tool findings as reference context rather than an assistant output template to imitate.
+ */
+export const FOLDED_ARCHIVE_HEADER =
+  "[Prior completed tool steps — internal reference archive, never echo or imitate this format]";
+
+const FOLDED_BRANCH_PAIRED_RE = /<folded_branch\b[^>]*>[\s\S]*?<\/folded_branch>/gi;
+const FOLDED_BRANCH_UNCLOSED_LINE_RE =
+  /(?:^|\n)[ \t]*<folded_branch\b(?:\s+(?:id|label|steps|tokens_saved|tainted)=|>)[\s\S]*$/i;
+const FOLDED_BRANCH_CLOSING_TAG_RE = /<\/folded_branch>/gi;
+const FOLDED_ARCHIVE_HEADER_LINE_RE =
+  /^[ \t]*\[Prior completed tool steps\s*[—–-]\s*internal reference archive[^\]]*\][ \t]*$/gim;
+const FOLDED_BRANCH_TAG_PRESENCE_RE = /<\/?folded_branch(?:\s|>|$)/i;
+const FOLDED_BRANCH_ID_RE = /<folded_branch\b[^>]*\bid="fold-(\d+)"/gi;
+
+/** Wraps a `<folded_branch>` digest inside a non-assistant archive banner. */
+export function wrapFoldedBranchArchive(digest: string): string {
+  return `${FOLDED_ARCHIVE_HEADER}\n${digest}`;
+}
+
+/** Returns true when `text` contains raw internal `<folded_branch>` open/close tags. */
+export function containsFoldedBranchMarkup(text: string): boolean {
+  if (!text) return false;
+  return FOLDED_BRANCH_TAG_PRESENCE_RE.test(text);
+}
+
+/**
+ * Strips internal `<folded_branch>...</folded_branch>` blocks, unclosed `<folded_branch>`
+ * echoes, stray closing tags, and echoed archive headers while leaving ordinary prose
+ * (including backtick-quoted mentions like `` `<folded_branch>` ``) intact.
+ */
+export function stripFoldedBranchMarkup(text: string): string {
+  if (!text) return "";
+  if (
+    !containsFoldedBranchMarkup(text) &&
+    !text.toLowerCase().includes("[prior completed tool steps")
+  ) {
+    return text;
+  }
+  return text
+    .replace(FOLDED_BRANCH_PAIRED_RE, "")
+    .replace(FOLDED_BRANCH_UNCLOSED_LINE_RE, "")
+    .replace(FOLDED_BRANCH_CLOSING_TAG_RE, "")
+    .replace(FOLDED_ARCHIVE_HEADER_LINE_RE, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Returns true when an assistant reply starts with or consists entirely of internal
+ * `<folded_branch>` archive markup (i.e. a context-folding self-echo).
+ */
+export function isFoldedBranchEcho(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/^<folded_branch(?:\s|>|$)/i.test(trimmed)) return true;
+  if (containsFoldedBranchMarkup(trimmed) && stripFoldedBranchMarkup(trimmed).length === 0) {
+    return true;
+  }
+  if (
+    /^\[Prior completed tool steps\s*[—–-]\s*internal reference archive/i.test(trimmed) &&
+    stripFoldedBranchMarkup(trimmed).length === 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Stateful linear-time streaming filter that suppresses raw `<folded_branch>...</folded_branch>`
+ * blocks (including unclosed echoes and tags split across SSE chunk boundaries) before tokens
+ * reach `onTextChunk`, UI, or TTS, while passing normal prose through with zero buffering delay.
+ */
+export class StreamingFoldBranchStripper {
+  private inFolded = false;
+  private pending = "";
+  private sawVisible = false;
+  private trimLeadingAfterFold = false;
+  private _hadFoldedBranch = false;
+
+  get hadFoldedBranch(): boolean {
+    return this._hadFoldedBranch;
+  }
+
+  private emitVisible(text: string): string {
+    if (!text) return "";
+    if (!this.sawVisible && this.trimLeadingAfterFold) {
+      const trimmed = text.replace(/^\s+/, "");
+      if (!trimmed) return "";
+      this.trimLeadingAfterFold = false;
+      this.sawVisible = true;
+      return trimmed;
+    }
+    this.sawVisible = true;
+    return text;
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    let buf = this.pending + chunk;
+    this.pending = "";
+    let out = "";
+
+    const openTag = "<folded_branch";
+    const closeTag = "</folded_branch>";
+
+    while (buf.length > 0) {
+      if (this.inFolded) {
+        const lower = buf.toLowerCase();
+        const closeIdx = lower.indexOf(closeTag);
+        if (closeIdx !== -1) {
+          buf = buf.slice(closeIdx + closeTag.length);
+          this.inFolded = false;
+          if (!this.sawVisible) this.trimLeadingAfterFold = true;
+          continue;
+        }
+        const keep = Math.min(buf.length, closeTag.length - 1);
+        this.pending = buf.slice(buf.length - keep);
+        return out;
+      }
+
+      const lower = buf.toLowerCase();
+      const openIdx = lower.indexOf(openTag);
+      const strayCloseIdx = lower.indexOf(closeTag);
+
+      if (strayCloseIdx !== -1 && (openIdx === -1 || strayCloseIdx < openIdx)) {
+        // Ignore inline backtick-quoted mention like `</folded_branch>`.
+        if (strayCloseIdx > 0 && buf[strayCloseIdx - 1] === "`") {
+          out += this.emitVisible(buf.slice(0, strayCloseIdx + closeTag.length));
+          buf = buf.slice(strayCloseIdx + closeTag.length);
+          continue;
+        }
+        out += this.emitVisible(buf.slice(0, strayCloseIdx));
+        buf = buf.slice(strayCloseIdx + closeTag.length);
+        this._hadFoldedBranch = true;
+        if (!this.sawVisible) this.trimLeadingAfterFold = true;
+        continue;
+      }
+
+      if (openIdx !== -1) {
+        // Preserve inline code mentions like `` `<folded_branch>` ``.
+        if (openIdx > 0 && buf[openIdx - 1] === "`") {
+          out += this.emitVisible(buf.slice(0, openIdx + openTag.length));
+          buf = buf.slice(openIdx + openTag.length);
+          continue;
+        }
+        const afterPos = openIdx + openTag.length;
+        if (afterPos >= buf.length) {
+          // Wait for one more char to confirm delimiter (`>` or whitespace vs identifier suffix).
+          out += this.emitVisible(buf.slice(0, openIdx));
+          this.pending = buf.slice(openIdx);
+          return out;
+        }
+        const nextChar = buf[afterPos] ?? "";
+        if (nextChar === ">" || /\s/.test(nextChar)) {
+          out += this.emitVisible(buf.slice(0, openIdx));
+          buf = buf.slice(afterPos);
+          this.inFolded = true;
+          this._hadFoldedBranch = true;
+          continue;
+        }
+        // Not a `<folded_branch>` tag (e.g. `<folded_branch_helper`).
+        out += this.emitVisible(buf.slice(0, afterPos));
+        buf = buf.slice(afterPos);
+        continue;
+      }
+
+      // Check for a partial `<folded_branch` or `</folded_branch>` prefix at end of buffer.
+      const lastLt = buf.lastIndexOf("<");
+      if (lastLt !== -1 && !(lastLt > 0 && buf[lastLt - 1] === "`")) {
+        const tail = buf.slice(lastLt).toLowerCase();
+        if (
+          tail.length < closeTag.length &&
+          (openTag.startsWith(tail) || closeTag.startsWith(tail))
+        ) {
+          out += this.emitVisible(buf.slice(0, lastLt));
+          this.pending = buf.slice(lastLt);
+          return out;
+        }
+      }
+
+      out += this.emitVisible(buf);
+      return out;
+    }
+    return out;
+  }
+
+  flush(): string {
+    if (this.inFolded) {
+      this.pending = "";
+      return "";
+    }
+    const rest = this.pending;
+    this.pending = "";
+    if (!rest) return "";
+    if (containsFoldedBranchMarkup(rest)) {
+      this._hadFoldedBranch = true;
+      return "";
+    }
+    return this.emitVisible(rest);
+  }
+}
 
 export interface FoldableWireToolCall {
   id: string;
@@ -563,6 +766,128 @@ interface WireToolSpan {
   endIdx: number; // exclusive
   steps: FoldBranchStep[];
   rawTokens: number;
+  /** Genuine non-empty assistant prose carried on assistant messages inside this span. */
+  assistantTexts: string[];
+}
+
+function appendTextToWireContent(
+  content: FoldableWireMessage["content"],
+  addition: string,
+): FoldableWireMessage["content"] {
+  if (!addition) return content;
+  if (typeof content === "string") {
+    return content.length > 0 ? `${content}\n\n${addition}` : addition;
+  }
+  if (Array.isArray(content)) {
+    return [...content, { type: "text", text: `\n\n${addition}` }];
+  }
+  return addition;
+}
+
+function mergeWireContents(
+  first: FoldableWireMessage["content"],
+  second: FoldableWireMessage["content"],
+): FoldableWireMessage["content"] {
+  if (typeof first === "string" && typeof second === "string") {
+    if (!first) return second;
+    if (!second) return first;
+    return `${first}\n\n${second}`;
+  }
+  if (Array.isArray(first) && typeof second === "string") {
+    return second ? [...first, { type: "text", text: `\n\n${second}` }] : [...first];
+  }
+  if (typeof first === "string" && Array.isArray(second)) {
+    return first ? [{ type: "text", text: `${first}\n\n` }, ...second] : [...second];
+  }
+  if (Array.isArray(first) && Array.isArray(second)) {
+    return [...first, ...second];
+  }
+  return first ?? second;
+}
+
+function findMaxExistingFoldBranchIndex(messages: readonly FoldableWireMessage[]): number {
+  let maxId = 0;
+  for (const msg of messages) {
+    const text = contentToText(msg.content);
+    if (!text.includes("fold-")) continue;
+    FOLDED_BRANCH_ID_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = FOLDED_BRANCH_ID_RE.exec(text)) !== null) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxId) maxId = n;
+    }
+  }
+  return maxId;
+}
+
+/**
+ * Normalizes a folded wire array so strict Jinja chat templates (Qwen3.5/Qwen3.8, Gemma 4,
+ * Mistral, Anthropic, Gemini) never encounter:
+ * - mid-conversation `role: "system"` messages,
+ * - echoed `<folded_branch>` markup inside `role: "assistant"` turns,
+ * - consecutive `role: "user"` messages, or
+ * - consecutive `role: "assistant"` messages.
+ *
+ * Leading `messages[0]` (`role: "system"`) is preserved byte-identically.
+ */
+function normalizeFoldedWireMessages<T extends FoldableWireMessage>(messages: readonly T[]): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg) continue;
+
+    // Keep leading system message untouched.
+    if (i === 0 && msg.role === "system") {
+      out.push(msg);
+      continue;
+    }
+
+    // Never emit mid-conversation system messages (rejected with HTTP 400 by Qwen/Gemma/Mistral).
+    if (msg.role === "system") {
+      const sysText = contentToText(msg.content).trim();
+      if (!sysText) continue;
+      const prev = out.at(-1);
+      if (prev && prev.role === "user") {
+        prev.content = appendTextToWireContent(prev.content, sysText);
+      } else {
+        out.push({ role: "user", content: sysText } as T);
+      }
+      continue;
+    }
+
+    // Never leave echoed `<folded_branch>` markup in any assistant turn (including legacy history).
+    if (msg.role === "assistant" && typeof msg.content === "string" && containsFoldedBranchMarkup(msg.content)) {
+      const cleaned = stripFoldedBranchMarkup(msg.content);
+      const hasTools = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+      if (!cleaned && !hasTools) {
+        continue;
+      }
+      msg.content = cleaned || null;
+    }
+
+    const prev = out.at(-1);
+    if (msg.role === "user" && prev && prev.role === "user") {
+      prev.content = mergeWireContents(prev.content, msg.content);
+      continue;
+    }
+
+    if (msg.role === "assistant" && prev && prev.role === "assistant") {
+      const prevHasTools = Array.isArray(prev.tool_calls) && prev.tool_calls.length > 0;
+      const curHasTools = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+      if (!prevHasTools && !curHasTools) {
+        prev.content = mergeWireContents(prev.content, msg.content);
+        continue;
+      }
+      if (!prevHasTools && curHasTools) {
+        msg.content = mergeWireContents(prev.content, msg.content);
+        out[out.length - 1] = msg;
+        continue;
+      }
+    }
+
+    out.push(msg);
+  }
+  return out;
 }
 
 function collectFoldableWireSpans(
@@ -582,12 +907,17 @@ function collectFoldableWireSpans(
 
     const spanStart = i;
     const steps: FoldBranchStep[] = [];
+    const assistantTexts: string[] = [];
     let spanRawTokens = 0;
 
     while (i < protectedTailStartIdx) {
       const cur = messages[i];
       if (!cur || cur.role !== "assistant" || !Array.isArray(cur.tool_calls) || cur.tool_calls.length === 0) {
         break;
+      }
+      const curProse = stripFoldedBranchMarkup(contentToText(cur.content)).trim();
+      if (curProse.length > 0) {
+        assistantTexts.push(curProse);
       }
       const toolCallMap = new Map<string, { name: string; args: string }>();
       for (const tc of cur.tool_calls) {
@@ -632,6 +962,7 @@ function collectFoldableWireSpans(
         endIdx: i,
         steps,
         rawTokens: spanRawTokens,
+        assistantTexts,
       });
     }
   }
@@ -641,13 +972,17 @@ function collectFoldableWireSpans(
 
 /**
  * Compresses completed multi-step tool sub-trajectories in a wire message array into compact
- * `<folded_branch>` digests when active context approaches the 32K pre-rot ceiling (or when
- * `forceFold: true`).
+ * non-assistant `<folded_branch>` archive notes when active context approaches the 32K pre-rot
+ * ceiling (or when `forceFold: true`).
  *
  * Guarantees:
- * - Never mutates `messages[0]` (`system` prefix stays 100% byte-identical for KV reuse).
- * - Never leaves orphan `role: "tool"` messages without their parent `assistant` `tool_calls`.
- * - Preserves the newest active tool exchange intact so the model has full immediate context.
+ * - Never mutates `messages[0]` (`system` prefix stays 100% byte-identical for KV reuse and
+ *   never elevates untrusted tainted tool data into `role: "system"`).
+ * - Never emits `<folded_branch>` digests as `role: "assistant"` turns (eliminates autoregressive
+ *   `<folded_branch>` self-echo lockups across multi-hour sessions) and never inserts
+ *   mid-conversation `role: "system"` turns (strict Jinja template compatibility).
+ * - Preserves genuine assistant prose from folded turns, merges consecutive same-role messages,
+ *   never leaves orphan `role: "tool"` messages, and keeps the newest active tool exchange intact.
  * - Preserves monotonic taint markers and scrubs credentials via `withoutSecrets`.
  */
 export function foldWireSubTrajectories<T extends FoldableWireMessage>(
@@ -734,7 +1069,7 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
   let runningEstimate = rawTokensBefore;
   let totalSaved = 0;
   let anyTainted = false;
-  let branchIdx = 0;
+  let branchIdx = findMaxExistingFoldBranchIndex(messages);
 
   for (const span of spans) {
     if (!options.forceFold && runningEstimate <= targetTokens) {
@@ -758,20 +1093,26 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
     });
 
     if (formatted.tokensSaved > 0 || options.forceFold) {
-      // Avoid emitting two consecutive plain `assistant` messages when the next message is a
-      // plain assistant reply or another folded digest (keeps strict role alternation intact).
+      // NEVER emit `<folded_branch>` digests as `role: "assistant"` messages (which trains
+      // autoregressive models to echo `<folded_branch>` XML as their own reply!) and NEVER
+      // inject mid-conversation `role: "system"` turns (rejected by Qwen/Gemma/Mistral Jinja
+      // templates) or elevate tainted tool outputs into `messages[0]`.
+      // Instead, attach the archive note onto non-assistant `role: "user"` context and preserve
+      // any genuine assistant prose from the span as a clean plain `role: "assistant"` turn.
+      const archiveNote = wrapFoldedBranchArchive(formatted.digest);
       const prevOut = out.at(-1);
-      if (
-        prevOut &&
-        prevOut.role === "assistant" &&
-        !Array.isArray(prevOut.tool_calls) &&
-        typeof prevOut.content === "string"
-      ) {
-        prevOut.content = `${prevOut.content}\n\n${formatted.digest}`;
+      if (prevOut && prevOut.role === "user") {
+        prevOut.content = appendTextToWireContent(prevOut.content, archiveNote);
       } else {
         out.push({
+          role: "user",
+          content: archiveNote,
+        } as T);
+      }
+      if (span.assistantTexts.length > 0) {
+        out.push({
           role: "assistant",
-          content: formatted.digest,
+          content: span.assistantTexts.join("\n\n"),
         } as T);
       }
       totalSaved += formatted.tokensSaved;
@@ -797,33 +1138,16 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
       }
     }
     cursor = span.endIdx;
-    // If the immediately following message is a plain assistant reply (no tool_calls), merge it
-    // cleanly into the folded assistant message so consecutive assistant turns never occur.
-    const nextMsg = messages[cursor];
-    const lastOut = out.at(-1);
-    if (
-      formatted.tokensSaved > 0 &&
-      nextMsg &&
-      nextMsg.role === "assistant" &&
-      !Array.isArray(nextMsg.tool_calls) &&
-      typeof nextMsg.content === "string" &&
-      lastOut &&
-      lastOut.role === "assistant" &&
-      !Array.isArray(lastOut.tool_calls) &&
-      typeof lastOut.content === "string"
-    ) {
-      lastOut.content = `${lastOut.content}\n\n${nextMsg.content}`;
-      cursor += 1;
-    }
   }
 
   for (let k = cursor; k < messages.length; k += 1) {
     out.push(structuredClone(messages[k] as T));
   }
 
-  const estimatedTokensAfter = estimateFoldableTokens(out, tools);
+  const normalizedOut = normalizeFoldedWireMessages(out);
+  const estimatedTokensAfter = estimateFoldableTokens(normalizedOut, tools);
   return {
-    messages: out,
+    messages: normalizedOut,
     folded: foldedBranches.length > 0,
     branchesFolded: foldedBranches.length,
     tokensSaved: Math.max(totalSaved, Math.max(0, rawTokensBefore - estimatedTokensAfter)),
@@ -835,9 +1159,10 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
 }
 
 /**
- * Folds earlier completed `ChatHistoryItem` tool-call sequences into structured `<folded_branch>`
- * summaries for `node-llama-cpp` / `contextFit.ts` callers while keeping the system prompt and
- * the newest tool call intact.
+ * Folds earlier completed `ChatHistoryItem` tool-call sequences into non-assistant
+ * `<folded_branch>` archive notes attached to `type: "user"` context for `node-llama-cpp` /
+ * `contextFit.ts` callers while keeping the system prompt, genuine model prose, and the newest
+ * tool call intact — never emitting `<folded_branch>` inside `type: "model"` turns.
  */
 export function foldChatHistorySubTrajectories(
   chatHistory: readonly ChatHistoryItem[],
@@ -862,57 +1187,102 @@ export function foldChatHistorySubTrajectories(
     };
   }
 
-  const out: ChatHistoryItem[] = chatHistory.map((item) => structuredClone(item));
-  const lastUserIdx = out.findLastIndex((item) => item.type === "user");
-  const startIdx = out[0]?.type === "system" ? 1 : 0;
+  const cloned: ChatHistoryItem[] = chatHistory.map((item) => structuredClone(item));
+  const lastUserIdx = cloned.findLastIndex((item) => item.type === "user");
+  const startIdx = cloned[0]?.type === "system" ? 1 : 0;
+  const out: ChatHistoryItem[] = [];
+  if (startIdx === 1 && cloned[0]) {
+    out.push(cloned[0]);
+  }
   let branchesFolded = 0;
   let tokensSaved = 0;
   let anyTainted = false;
 
-  for (let i = startIdx; i < Math.max(startIdx, lastUserIdx); i += 1) {
-    const item = out[i];
-    if (!item || item.type !== "model") continue;
-    const fnCalls = item.response.filter(
-      (part): part is ChatModelFunctionCall =>
-        typeof part === "object" && part.type === "functionCall",
-    );
-    if (fnCalls.length === 0) continue;
+  const appendToPrecedingUserOrPush = (archiveNote: string): void => {
+    const prev = out.at(-1);
+    if (prev && prev.type === "user") {
+      prev.text = prev.text ? `${prev.text}\n\n${archiveNote}` : archiveNote;
+    } else {
+      out.push({ type: "user", text: archiveNote });
+    }
+  };
 
-    const rawTextLen = fnCalls.reduce(
-      (sum, c) => sum + JSON.stringify(c.params ?? {}).length + String(c.result ?? "").length,
-      0,
-    );
-    if (fnCalls.length < 2 && rawTextLen < MIN_FOLDABLE_TOOL_CHARS) continue;
+  for (let i = startIdx; i < cloned.length; i += 1) {
+    const item = cloned[i];
+    if (!item) continue;
 
-    const steps: FoldBranchStep[] = fnCalls.map((c, idx) => {
-      const resultText = typeof c.result === "string" ? c.result : JSON.stringify(c.result ?? "");
-      const argsRaw = JSON.stringify(c.params ?? {});
-      const errorLine = extractFirstErrorLine(resultText);
-      return {
-        stepIndex: idx,
-        toolName: c.name,
-        argsSummary: summarizeCompactText(argsRaw, 80),
-        outputSummary: summarizeCompactText(resultText, 240),
-        status: errorLine ? "error" : "executed",
-        estimatedTokens: Math.ceil((argsRaw.length + resultText.length) / 3),
-        tainted: isToolTaintProducing(c.name, resultText),
-        filePaths: extractFilePaths(`${argsRaw}\n${resultText}`, 6),
-        ...(errorLine ? { errorLine } : {}),
-      };
-    });
+    if (i < Math.max(startIdx, lastUserIdx) && item.type === "model") {
+      const fnCalls = item.response.filter(
+        (part): part is ChatModelFunctionCall =>
+          typeof part === "object" && part.type === "functionCall",
+      );
+      if (fnCalls.length > 0) {
+        const rawTextLen = fnCalls.reduce(
+          (sum, c) => sum + JSON.stringify(c.params ?? {}).length + String(c.result ?? "").length,
+          0,
+        );
+        if (fnCalls.length >= 2 || rawTextLen >= MIN_FOLDABLE_TOOL_CHARS) {
+          const steps: FoldBranchStep[] = fnCalls.map((c, idx) => {
+            const resultText =
+              typeof c.result === "string" ? c.result : JSON.stringify(c.result ?? "");
+            const argsRaw = JSON.stringify(c.params ?? {});
+            const errorLine = extractFirstErrorLine(resultText);
+            return {
+              stepIndex: idx,
+              toolName: c.name,
+              argsSummary: summarizeCompactText(argsRaw, 80),
+              outputSummary: summarizeCompactText(resultText, 240),
+              status: errorLine ? "error" : "executed",
+              estimatedTokens: Math.ceil((argsRaw.length + resultText.length) / 3),
+              tainted: isToolTaintProducing(c.name, resultText),
+              filePaths: extractFilePaths(`${argsRaw}\n${resultText}`, 6),
+              ...(errorLine ? { errorLine } : {}),
+            };
+          });
 
-    branchesFolded += 1;
-    const rawTokens = Math.ceil(rawTextLen / 3);
-    const formatted = formatFoldedBranchDigest({
-      branchId: `hist-fold-${branchesFolded}`,
-      label: `turn-${i}-tools`,
-      steps,
-      rawTokens,
-    });
-    const textParts = item.response.filter((part): part is string => typeof part === "string");
-    item.response = [formatted.digest, ...textParts];
-    tokensSaved += formatted.tokensSaved;
-    anyTainted = anyTainted || formatted.tainted;
+          branchesFolded += 1;
+          const rawTokens = Math.ceil(rawTextLen / 3);
+          const formatted = formatFoldedBranchDigest({
+            branchId: `hist-fold-${branchesFolded}`,
+            label: `turn-${i}-tools`,
+            steps,
+            rawTokens,
+          });
+          appendToPrecedingUserOrPush(wrapFoldedBranchArchive(formatted.digest));
+          const cleanTextParts = item.response
+            .filter((part): part is string => typeof part === "string")
+            .map((part) => stripFoldedBranchMarkup(part))
+            .filter((part) => part.length > 0);
+          if (cleanTextParts.length > 0) {
+            const prev = out.at(-1);
+            if (prev && prev.type === "model") {
+              prev.response.push(...cleanTextParts);
+            } else {
+              out.push({ type: "model", response: cleanTextParts });
+            }
+          }
+          tokensSaved += formatted.tokensSaved;
+          anyTainted = anyTainted || formatted.tainted;
+          continue;
+        }
+      }
+    }
+
+    // Merge consecutive `user` items cleanly when a tool-only model turn was folded away.
+    const prev = out.at(-1);
+    if (item.type === "user" && prev && prev.type === "user") {
+      prev.text = prev.text ? `${prev.text}\n\n${item.text}` : item.text;
+    } else if (item.type === "model") {
+      // Strip any accidental `<folded_branch>` text parts from legacy persisted model turns.
+      const cleanedResponse = item.response
+        .map((part) => (typeof part === "string" ? stripFoldedBranchMarkup(part) : part))
+        .filter((part) => (typeof part === "string" ? part.length > 0 : true));
+      if (cleanedResponse.length > 0) {
+        out.push({ type: "model", response: cleanedResponse });
+      }
+    } else {
+      out.push(item);
+    }
   }
 
   return {

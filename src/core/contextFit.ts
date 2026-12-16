@@ -472,10 +472,22 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     trimmed = true;
   }
   if (droppedTurns > 0) {
-    wire.splice(first, 0, {
-      role: "user",
-      content: `[Note: ${droppedTurns} earlier turn(s) were compacted to stay within the model context window.]`,
-    } as T);
+    const notice = `[Note: ${droppedTurns} earlier turn(s) were compacted to stay within the model context window.]`;
+    const firstMsg = wire[first];
+    if (firstMsg && firstMsg.role === "user") {
+      if (typeof firstMsg.content === "string") {
+        firstMsg.content = firstMsg.content ? `${notice}\n\n${firstMsg.content}` : notice;
+      } else if (Array.isArray(firstMsg.content)) {
+        firstMsg.content = [{ type: "text", text: `${notice}\n\n` }, ...firstMsg.content];
+      } else {
+        firstMsg.content = notice;
+      }
+    } else {
+      wire.splice(first, 0, {
+        role: "user",
+        content: notice,
+      } as T);
+    }
   }
   if (fits()) {
     return finishFit();

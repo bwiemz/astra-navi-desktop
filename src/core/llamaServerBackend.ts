@@ -14,13 +14,18 @@ import {
   type WireContextMessage,
 } from "./contextFit.ts";
 import {
+  containsFoldedBranchMarkup,
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
+  isFoldedBranchEcho,
   SessionKvPrefixStabilizer,
+  StreamingFoldBranchStripper,
+  stripFoldedBranchMarkup,
   type ContextFoldStats,
   type KvPrefixMetrics,
 } from "./contextFolding.ts";
+import { StreamingJsonParamGuard } from "./grammarGuard.ts";
 import {
   negotiateKvCachePlan,
   probeKvAndSpeculativeCapabilities,
@@ -98,7 +103,9 @@ import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import { tryComputeVerifiedBaseModelSha256 } from "./sdftEpochManager.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
+  FOLDED_BRANCH_ECHO_RECOVERY_NUDGE,
   runSharedToolLoop,
+  StreamingToolParamGuardError,
   type SharedModelStepResult,
 } from "./sharedToolLoop.ts";
 import { isInsideDataDir, userCacheDir } from "./transientDirs.ts";
@@ -3100,7 +3107,12 @@ function historyToWireMessages(
   for (const item of history) {
     if (item.type === "system") continue;
     if (item.type === "user") {
-      wire.push({ role: "user", content: item.text });
+      const prev = wire.at(-1);
+      if (prev && prev.role === "user" && typeof prev.content === "string") {
+        prev.content = prev.content ? `${prev.content}\n\n${item.text}` : item.text;
+      } else {
+        wire.push({ role: "user", content: item.text });
+      }
       continue;
     }
     if (item.type === "model") {
@@ -3109,7 +3121,8 @@ function historyToWireMessages(
       const toolResults: WireMessage[] = [];
       for (const part of item.response) {
         if (typeof part === "string") {
-          if (part.length > 0) textParts.push(part);
+          const cleanPart = stripFoldedBranchMarkup(part);
+          if (cleanPart.length > 0) textParts.push(cleanPart);
         } else if (part.type === "functionCall") {
           callCounter += 1;
           const callId = `hist_call_${callCounter}`;
@@ -3300,6 +3313,42 @@ class ManagedLlamaChatSession implements ChatSessionLike {
     const modelResponseParts: Extract<ChatHistoryItem, { type: "model" }>["response"] = [];
     let finalAssistantText = "";
     let completedNormally = false;
+    let skipHistoryOnFoldFallback = false;
+
+    const appendUserNoteMerging = (
+      source: readonly WireMessage[],
+      note: string,
+    ): WireMessage[] => {
+      const copy = source.map((m) => ({ ...m }));
+      const last = copy.at(-1);
+      if (last && last.role === "user") {
+        if (typeof last.content === "string") {
+          last.content = last.content ? `${last.content}\n\n${note}` : note;
+        } else if (Array.isArray(last.content)) {
+          last.content = [...last.content, { type: "text", text: `\n\n${note}` }];
+        } else {
+          last.content = note;
+        }
+      } else {
+        copy.push({ role: "user", content: note });
+      }
+      return copy;
+    };
+
+    const buildFoldEchoRecoveryWire = (source: readonly WireMessage[]): WireMessage[] => {
+      const copy = source.map((m) => ({ ...m }));
+      const first = copy[0];
+      if (first && first.role === "system" && typeof first.content === "string") {
+        if (!first.content.includes(FOLDED_BRANCH_ECHO_RECOVERY_NUDGE)) {
+          first.content = first.content
+            ? `${first.content}\n\n${FOLDED_BRANCH_ECHO_RECOVERY_NUDGE}`
+            : FOLDED_BRANCH_ECHO_RECOVERY_NUDGE;
+        }
+      } else {
+        copy.unshift({ role: "system", content: FOLDED_BRANCH_ECHO_RECOVERY_NUDGE });
+      }
+      return appendUserNoteMerging(copy, FOLDED_BRANCH_ECHO_RECOVERY_NUDGE);
+    };
 
     const runLoop = async (): Promise<void> => {
       const loopResult = await runSharedToolLoop({
@@ -3409,7 +3458,9 @@ class ManagedLlamaChatSession implements ChatSessionLike {
             };
           };
 
-          let attemptSource: readonly WireMessage[] = wire;
+          let attemptSource: readonly WireMessage[] = req.foldedBranchEchoRecovery
+            ? buildFoldEchoRecoveryWire(wire)
+            : wire;
           let contextRetries = 0;
           let parseRetries = 0;
           let shrinkRatio = 0.95;
@@ -3474,14 +3525,10 @@ class ManagedLlamaChatSession implements ChatSessionLike {
                 /failed to parse tool call|json\.exception\.parse_error/i.test(msg);
               if (isToolParseHttp500 && parseRetries < 2) {
                 parseRetries += 1;
-                attemptSource = [
-                  ...wire,
-                  {
-                    role: "user",
-                    content:
-                      "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
-                  },
-                ];
+                attemptSource = appendUserNoteMerging(
+                  wire,
+                  "Your previous tool call failed JSON parsing (likely truncated or invalid escaping). Split large files into smaller sequential writes or emit a compact valid tool call, or reply in plain text.",
+                );
                 continue;
               }
 
@@ -3516,7 +3563,18 @@ class ManagedLlamaChatSession implements ChatSessionLike {
           }
         },
         appendWrapUpPrompt: (wrapUpPrompt) => {
-          wire.push({ role: "user", content: wrapUpPrompt });
+          const last = wire.at(-1);
+          if (last && last.role === "user") {
+            if (typeof last.content === "string") {
+              last.content = last.content ? `${last.content}\n\n${wrapUpPrompt}` : wrapUpPrompt;
+            } else if (Array.isArray(last.content)) {
+              last.content = [...last.content, { type: "text", text: `\n\n${wrapUpPrompt}` }];
+            } else {
+              last.content = wrapUpPrompt;
+            }
+          } else {
+            wire.push({ role: "user", content: wrapUpPrompt });
+          }
         },
         contextFolding: {
           tracker: this.foldTracker,
@@ -3543,6 +3601,8 @@ class ManagedLlamaChatSession implements ChatSessionLike {
       });
       finalAssistantText = loopResult.text;
       completedNormally = true;
+      skipHistoryOnFoldFallback =
+        loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
     };
 
     this.backend.beginActiveTurn("chat");
@@ -3559,7 +3619,7 @@ class ManagedLlamaChatSession implements ChatSessionLike {
         scrubMultimodalAudioParts(ephemeralMultimodalParts);
         ephemeralMultimodalParts.length = 0;
       }
-      if (completedNormally || modelResponseParts.length > 0) {
+      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
       this.backend.endActiveTurn("chat");
@@ -4756,13 +4816,23 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
 
     const deadline = this.newStreamDeadline();
+    const stepAbortController = new AbortController();
+    const onParentAbort = (): void => stepAbortController.abort(input.options.signal?.reason);
+    if (input.options.signal?.aborted) {
+      stepAbortController.abort(input.options.signal.reason);
+    } else if (input.options.signal) {
+      input.options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const cleanupStepSignal = (): void => {
+      input.options.signal?.removeEventListener("abort", onParentAbort);
+    };
     let actualStream = useStream;
     let res: Response;
     try {
       res = await this.postChatCompletion(
         conn,
         bodyPayload,
-        input.options.signal,
+        stepAbortController.signal,
         useStream ? "text/event-stream" : "application/json",
         {
           enableThinking,
@@ -4782,6 +4852,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         /\blogprobs?\b|top_logprobs/i.test(msg);
       if (!canFallbackWithoutLogprobs) {
         deadline.dispose();
+        cleanupStepSignal();
         throw err;
       }
       // Graceful fallback if a server build still rejects `logprobs` (e.g. with tools):
@@ -4798,7 +4869,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         res = await this.postChatCompletion(
           conn,
           fallbackPayload,
-          input.options.signal,
+          stepAbortController.signal,
           "text/event-stream",
           {
             enableThinking,
@@ -4810,13 +4881,19 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         );
       } catch (retryErr) {
         deadline.dispose();
+        cleanupStepSignal();
         throw retryErr;
       }
     }
     deadline.responded();
     const contentType = res.headers.get("content-type") ?? "";
     if (!actualStream || !res.body || contentType.includes("application/json")) {
-      const data = (await res.json().finally(() => deadline.dispose())) as {
+      const data = (await res
+        .json()
+        .finally(() => {
+          deadline.dispose();
+          cleanupStepSignal();
+        })) as {
         choices?: {
           message?: {
             content?: string | null;
@@ -4862,7 +4939,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           : typeof msg?.reasoning === "string"
             ? msg.reasoning
             : "";
-      const text = stripThinkingBlocks(rawContent);
+      const unthinkText = stripThinkingBlocks(rawContent);
+      const hadFoldedBranchEcho =
+        containsFoldedBranchMarkup(unthinkText) || isFoldedBranchEcho(unthinkText);
+      const text = hadFoldedBranchEcho ? stripFoldedBranchMarkup(unthinkText) : unthinkText;
       const calls = Array.isArray(msg?.tool_calls)
         ? msg.tool_calls
             .filter((c) => typeof c.function?.name === "string" && c.function.name.length > 0)
@@ -4877,6 +4957,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         text,
         reasoning,
         hadThinking: reasoning.trim().length > 0 || rawContent.toLowerCase().includes("<think>"),
+        ...(hadFoldedBranchEcho ? { hadFoldedBranchEcho: true } : {}),
         toolCalls: calls,
         textAlreadyStreamed: true,
       };
@@ -4885,6 +4966,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     const thinkStripper = new StreamingThinkStripper();
+    const foldStripper = new StreamingFoldBranchStripper();
+    const stepParamGuard = new StreamingJsonParamGuard();
+    let trippedGuardError: StreamingToolParamGuardError | null = null;
     let buffer = "";
     let fullText = "";
     let reasoningText = "";
@@ -4894,6 +4978,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let readStartedAt: number | null = null;
 
     const handleLine = (line: string): void => {
+      if (trippedGuardError) return;
       const trimmed = line.trim();
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
@@ -4967,7 +5052,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             segmentEndTime: Date.now(),
           });
         }
-        const cleanDelta = thinkStripper.push(delta["content"]);
+        const unthink = thinkStripper.push(delta["content"]);
+        const cleanDelta = unthink ? foldStripper.push(unthink) : "";
         if (cleanDelta) {
           fullText += cleanDelta;
           input.options.onTextChunk?.(cleanDelta);
@@ -4976,6 +5062,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
       const deltaTools = Array.isArray(delta["tool_calls"]) ? delta["tool_calls"] : [];
       for (const item of deltaTools) {
+        if (trippedGuardError) break;
         const entry = item as {
           index?: number;
           id?: string;
@@ -4991,9 +5078,26 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         if (entry.function?.name) acc.name += entry.function.name;
         if (entry.function?.arguments) {
           acc.args += entry.function.arguments;
+          const realName = input.nameMap.wireToReal.get(acc.name) ?? acc.name;
+          const guardCheck = stepParamGuard.pushChunk({
+            callIndex: idx,
+            functionName: realName || "tool",
+            paramsChunk: entry.function.arguments,
+            done: false,
+          });
+          if (!guardCheck.ok) {
+            trippedGuardError = new StreamingToolParamGuardError(guardCheck.reason, {
+              functionName: realName || "tool",
+              wireName: acc.name || realName || "tool",
+              kind: guardCheck.kind,
+              maxBytes: stepParamGuard.maxParamBytes,
+            });
+            stepAbortController.abort(trippedGuardError);
+            break;
+          }
           input.options.onFunctionCallParamsChunk?.({
             callIndex: idx,
-            functionName: input.nameMap.wireToReal.get(acc.name) ?? acc.name,
+            functionName: realName,
             paramsChunk: entry.function.arguments,
             done: false,
           });
@@ -5004,17 +5108,19 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
     try {
       while (true) {
+        if (trippedGuardError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
+        while (nl !== -1 && !trippedGuardError) {
           handleLine(buffer.slice(0, nl));
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
         }
+        if (trippedGuardError) break;
       }
-      if (buffer.trim()) handleLine(buffer);
+      if (!trippedGuardError && buffer.trim()) handleLine(buffer);
       if (inReasoningSegment) {
         inReasoningSegment = false;
         input.options.onResponseChunk?.({
@@ -5023,14 +5129,42 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           segmentEndTime: Date.now(),
         });
       }
-      const trailing = thinkStripper.flush();
-      if (trailing) {
-        fullText += trailing;
-        input.options.onTextChunk?.(trailing);
+      if (!trippedGuardError) {
+        const thinkTail = thinkStripper.flush();
+        const trailing =
+          (thinkTail ? foldStripper.push(thinkTail) : "") + foldStripper.flush();
+        if (trailing) {
+          fullText += trailing;
+          input.options.onTextChunk?.(trailing);
+        }
       }
+    } catch (readErr) {
+      if (trippedGuardError && !input.options.signal?.aborted) {
+        throw trippedGuardError;
+      }
+      throw readErr;
     } finally {
+      if (trippedGuardError) {
+        await reader.cancel().catch(() => undefined);
+      }
       deadline.dispose();
       reader.releaseLock();
+      cleanupStepSignal();
+    }
+
+    if (trippedGuardError && !input.options.signal?.aborted) {
+      throw trippedGuardError;
+    }
+
+    for (const [idx, entry] of toolAcc.entries()) {
+      if (entry.name.length > 0) {
+        input.options.onFunctionCallParamsChunk?.({
+          callIndex: idx,
+          functionName: input.nameMap.wireToReal.get(entry.name) ?? entry.name,
+          paramsChunk: "",
+          done: true,
+        });
+      }
     }
 
     const toolCalls = [...toolAcc.entries()]
@@ -5046,6 +5180,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       text: fullText.trimStart(),
       reasoning: reasoningText,
       hadThinking: reasoningText.trim().length > 0 || thinkStripper.hadThinkBlocks,
+      ...(foldStripper.hadFoldedBranch ? { hadFoldedBranchEcho: true } : {}),
       toolCalls,
       textAlreadyStreamed: true,
     };
