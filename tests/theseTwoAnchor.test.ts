@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
 import { readGitBranch } from "../src/core/gitBranch";
@@ -1537,7 +1537,7 @@ describe("a place he excluded is never read for a mark (M3)", () => {
   const backup = (): string => join(logsDir, "Shooter-backup-2026.12.15-17.00.00.log");
   const current = (): string => join(logsDir, "Shooter.log");
   const under = (dir: string) => (p: string) =>
-    [join(repo, dir), join(realRepo, dir)].some((d) => p === d || p.startsWith(`${d}/`));
+    [join(repo, dir), join(realRepo, dir)].some((d) => p === d || p.startsWith(`${d}${sep}`));
 
   beforeAll(() => {
     mkdirSync(join(repo, "private"), { recursive: true });
@@ -1619,7 +1619,7 @@ describe("a place he excluded is never read for a mark (M3)", () => {
     async () => {
       writeFileSync(current(), `${FILL}\n${OLDER}\n`);
       expect(await anchorLog(OLDER, watched().d)).toMatchObject({ path: current(), line: 2 });
-      const { d, read } = watched((p) => p === logsDir || p.startsWith(`${logsDir}/`));
+      const { d, read } = watched((p) => p === logsDir || p.startsWith(`${logsDir}${sep}`));
       expect(await anchorLog(OLDER, d)).toBeNull();
       expect(await anchorLog(OLDER, d, { file: current(), line: 2 })).toBeNull();
       expect(await anchorLog("LogShooter: Warning: Ammo pool exhausted", d)).toBeNull();

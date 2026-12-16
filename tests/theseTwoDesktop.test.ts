@@ -195,15 +195,16 @@ describe("the setting and the keys", () => {
           config.update({ theseTwo: { keepAccessibilityOn: false, chromeNoteShown: true } }),
       });
       expect(settings.input("keepAccessibilityOn").checked).toBe(false);
-      expect(settings.text("keepAccessibilityOn-row")).toBe(
-        `Keep accessibility on for marking ${KEEP_ON_TEXT}`,
-      );
-      // Selections are read over the accessibility bus on Linux alone; elsewhere it is not offered.
+      // Selections are read over the accessibility bus on Linux alone; elsewhere it is not offered,
+      // and a hidden row reads as no text.
       if (process.platform !== "linux") {
         expect(settings.isShown("keepAccessibilityOn-row")).toBe(false);
         return;
       }
       expect(settings.isShown("keepAccessibilityOn-row")).toBe(true);
+      expect(settings.text("keepAccessibilityOn-row")).toBe(
+        `Keep accessibility on for marking ${KEEP_ON_TEXT}`,
+      );
 
       settings.setChecked("keepAccessibilityOn", true);
       await settings.settle();
