@@ -221,4 +221,73 @@ describe("Phase v5.3 Track 2: LMCache / DSA / PLE Host-RAM KV Cache Tiering", ()
     await backend.stop();
     expect(backend.hostRamKvTierStats().totalPageCount).toBe(0);
   });
+
+  it("blocks NaN/Infinity caps, invalid vramTierGb crashes, cross-compartment delimiter collisions, and evictAll stale-epoch resurrection", async () => {
+    // 1. NaN / Infinity caps must fall back to finite preset caps, NEVER NaN / unbounded!
+    const nanMgr = new HostRamKvTierManager({
+      vramTierGb: 24 as unknown as 16, // non-standard tier normalizes cleanly without crash
+      maxVramKvMiB: Number.NaN,
+      maxHostRamMiB: Number.POSITIVE_INFINITY,
+    });
+    expect(nanMgr.vramTierGb).toBe(16);
+    expect(Number.isFinite(nanMgr.maxVramKvBytes)).toBe(true);
+    expect(Number.isFinite(nanMgr.maxHostRamBytes)).toBe(true);
+    expect(nanMgr.maxVramKvBytes).toBe(VRAM_TIER_KV_BUDGETS[16].maxVramKvMiB * 1024 * 1024);
+    expect(nanMgr.maxHostRamBytes).toBe(VRAM_TIER_KV_BUDGETS[16].defaultMaxHostRamMiB * 1024 * 1024);
+
+    // 2. Ambiguous delimiter collision across DIFFERENT compartments must NEVER produce same key!
+    const colA = {
+      modelId: "a",
+      quantFormat: "b|comp=secret",
+      compartmentId: "x",
+      policyEpoch: 1,
+      prefixHash: "p1",
+    };
+    const colB = {
+      modelId: "a",
+      quantFormat: "b",
+      compartmentId: "secret|comp=x",
+      policyEpoch: 1,
+      prefixHash: "p1",
+    };
+    expect(buildHostRamKvCanonicalKey(colA)).not.toBe(buildHostRamKvCanonicalKey(colB));
+
+    const colMgr = new HostRamKvTierManager({ maxVramKvBytes: 8192, maxHostRamBytes: 16384 });
+    expect(colMgr.put({ key: colA, data: new Uint8Array(512).fill(0x11), tokenCount: 64 }).stored).toBe(true);
+    expect(colMgr.put({ key: colB, data: new Uint8Array(512).fill(0x22), tokenCount: 64 }).stored).toBe(true);
+    expect(colMgr.stats().totalPageCount).toBe(2);
+    expect(colMgr.get(colA).hit).toBe(true);
+    expect(colMgr.get(colA).data?.[0]).toBe(0x11);
+    expect(colMgr.get(colB).hit).toBe(true);
+    expect(colMgr.get(colB).data?.[0]).toBe(0x22);
+
+    // 3. Full erasure (`evictAll` via `executeCryptographicErasure` without `compartmentId`) bumps epoch so stale epoch-1 pages cannot resurrect!
+    const fullErase = await executeCryptographicErasure({
+      targetIds: ["all-kv"],
+      reason: "full-erasure-no-compartment",
+      surfaces: {
+        hostRamKvTier: colMgr,
+        probeCowFilesystem: () => ({
+          status: "none_detected",
+          filesystemType: "ext4",
+          mountPoint: "/",
+          isCowFilesystem: false,
+          detectedSnapshots: [],
+          invalidationCommands: [],
+          advisory: "ok",
+        }),
+      },
+    });
+    expect(fullErase.receipt.surfaces.hostRamKvTier?.evictedPages).toBe(2);
+    expect(fullErase.receipt.surfaces.hostRamKvTier?.bumpedEpoch).toBeGreaterThanOrEqual(2);
+    expect(colMgr.getCompartmentEpoch("x")).toBeGreaterThanOrEqual(2);
+    expect(colMgr.getCompartmentEpoch("work")).toBeGreaterThanOrEqual(2);
+    const resurrect = colMgr.put({
+      key: { modelId: "m", quantFormat: "q8_0", compartmentId: "work", policyEpoch: 1, prefixHash: "stale" },
+      data: new Uint8Array(256).fill(0x99),
+      tokenCount: 32,
+    });
+    expect(resurrect.stored).toBe(false);
+    expect(resurrect.reason).toContain("stale_policy_epoch");
+  });
 });

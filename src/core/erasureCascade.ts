@@ -879,7 +879,7 @@ export async function executeCryptographicErasure(
         evictedPages: kvRes.evictedPages,
         zeroizedBytes: kvRes.zeroizedBytes,
         residualNonZeroBytes: kvRes.residualNonZeroBytes,
-        bumpedEpoch: 0,
+        bumpedEpoch: kvRes.newGlobalMinEpoch,
       };
     }
   }

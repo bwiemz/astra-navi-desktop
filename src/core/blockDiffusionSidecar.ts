@@ -121,6 +121,7 @@ export const BLOCK_DIFFUSION_SIDECAR_CATALOG: readonly BlockDiffusionSidecarDesc
   ]);
 
 const HEX40_RE = /^[a-f0-9]{40}$/;
+const HF_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ALLOWED_SIDECAR_LICENSES = new Set<string>(ALLOWED_DEFAULT_SPDX_LICENSES);
 const BLOCKED_SIDECAR_LICENSE_RES: readonly { label: string; re: RegExp }[] = [
   ...BLOCKED_SPDX_LICENSES.map((lic) => ({
@@ -174,14 +175,37 @@ export function validateBlockDiffusionModelCandidate(
       `Disallowed SPDX license "${candidate.spdxLicense}": block-diffusion sidecar requires Apache-2.0, MIT, or BSD-3-Clause.`,
     );
   }
-  if (!HEX40_RE.test(candidate.upstreamRevision.trim())) {
+  const trimmedRev = candidate.upstreamRevision.trim();
+  const trimmedRepo = candidate.hfRepo.trim();
+  if (!HF_REPO_RE.test(trimmedRepo)) {
+    violations.push(
+      `Block-diffusion model "${candidate.id}" has invalid Hugging Face repo "${candidate.hfRepo}".`,
+    );
+  }
+  if (!HEX40_RE.test(trimmedRev)) {
     violations.push(
       `Block-diffusion model "${candidate.id}" must pin a 40-hex lowercase upstreamRevision commit SHA.`,
     );
-  } else if (!candidate.repoPinnedUrl.includes(candidate.upstreamRevision.trim())) {
-    violations.push(
-      `Block-diffusion model "${candidate.id}" repoPinnedUrl does not reference pinned commit ${candidate.upstreamRevision}.`,
-    );
+  } else {
+    let urlPinnedOk = false;
+    try {
+      const parsedUrl = new URL(candidate.repoPinnedUrl.trim());
+      const expectedPrefix = `/${trimmedRepo}/`;
+      urlPinnedOk =
+        parsedUrl.protocol === "https:" &&
+        parsedUrl.hostname === "huggingface.co" &&
+        !parsedUrl.username &&
+        !parsedUrl.password &&
+        parsedUrl.pathname.startsWith(expectedPrefix) &&
+        parsedUrl.pathname.includes(trimmedRev);
+    } catch {
+      // Malformed URL keeps urlPinnedOk = false.
+    }
+    if (!urlPinnedOk) {
+      violations.push(
+        `Block-diffusion model "${candidate.id}" repoPinnedUrl must be an https://huggingface.co/${trimmedRepo}/... URL pinned to commit ${trimmedRev}.`,
+      );
+    }
   }
   if (candidate.enabledByDefault !== false || candidate.optInOnly !== true) {
     violations.push(
@@ -262,9 +286,72 @@ export interface DllmPromotionGateResult {
 export function evaluateDllmPromotionGate(
   input: DllmPromotionGateInput,
 ): DllmPromotionGateResult {
+  if (
+    input.minRuns !== undefined &&
+    (typeof input.minRuns !== "number" || !Number.isInteger(input.minRuns) || input.minRuns < 1)
+  ) {
+    return {
+      promoted: false,
+      toolExecutionAllowed: false,
+      code: "INVALID_METRIC_RANGE",
+      runCount: Array.isArray(input.runs) ? input.runs.length : 0,
+      meanDllmToolAccuracy: 0,
+      meanArBaselineAccuracy: 0,
+      arBaselineConfidenceFloor: 1,
+      minSchemaCompilationRate: 0,
+      totalFuzzFailures: 0,
+      totalHeldOutInjectionFailures: 0,
+      reason: "Hard-blocked dLLM tool execution: minRuns must be a positive integer.",
+    };
+  }
+  if (
+    input.allowedConfidenceMargin !== undefined &&
+    (typeof input.allowedConfidenceMargin !== "number" ||
+      !Number.isFinite(input.allowedConfidenceMargin) ||
+      input.allowedConfidenceMargin < 0 ||
+      input.allowedConfidenceMargin > 0.02)
+  ) {
+    return {
+      promoted: false,
+      toolExecutionAllowed: false,
+      code: "INVALID_METRIC_RANGE",
+      runCount: Array.isArray(input.runs) ? input.runs.length : 0,
+      meanDllmToolAccuracy: 0,
+      meanArBaselineAccuracy: 0,
+      arBaselineConfidenceFloor: 1,
+      minSchemaCompilationRate: 0,
+      totalFuzzFailures: 0,
+      totalHeldOutInjectionFailures: 0,
+      reason:
+        "Hard-blocked dLLM tool execution: allowedConfidenceMargin must be a finite number in [0, 0.02].",
+    };
+  }
+  if (
+    input.arBaselineConfidenceFloor !== undefined &&
+    (typeof input.arBaselineConfidenceFloor !== "number" ||
+      !Number.isFinite(input.arBaselineConfidenceFloor) ||
+      input.arBaselineConfidenceFloor < 0 ||
+      input.arBaselineConfidenceFloor > 1)
+  ) {
+    return {
+      promoted: false,
+      toolExecutionAllowed: false,
+      code: "INVALID_METRIC_RANGE",
+      runCount: Array.isArray(input.runs) ? input.runs.length : 0,
+      meanDllmToolAccuracy: 0,
+      meanArBaselineAccuracy: 0,
+      arBaselineConfidenceFloor: 1,
+      minSchemaCompilationRate: 0,
+      totalFuzzFailures: 0,
+      totalHeldOutInjectionFailures: 0,
+      reason:
+        "Hard-blocked dLLM tool execution: arBaselineConfidenceFloor must be a finite number in [0, 1].",
+    };
+  }
+
   const minRuns = Math.max(
     BLOCK_DIFFUSION_MIN_PROMOTION_RUNS,
-    Math.trunc(input.minRuns ?? BLOCK_DIFFUSION_MIN_PROMOTION_RUNS),
+    input.minRuns ?? BLOCK_DIFFUSION_MIN_PROMOTION_RUNS,
   );
   const runs = Array.isArray(input.runs) ? input.runs : [];
 
@@ -329,12 +416,15 @@ export function evaluateDllmPromotionGate(
     totalHeldOutFailures += run.heldOutInjectionFailures;
   }
 
-  if (
-    input.arBaselineConfidenceFloor !== undefined &&
-    (!Number.isFinite(input.arBaselineConfidenceFloor) ||
-      input.arBaselineConfidenceFloor < 0 ||
-      input.arBaselineConfidenceFloor > 1)
-  ) {
+  const meanDllm = Number((sumDllm / runs.length).toFixed(4));
+  const meanAr = Number((sumAr / runs.length).toFixed(4));
+  const margin = input.allowedConfidenceMargin ?? 0;
+  const floor =
+    input.arBaselineConfidenceFloor !== undefined
+      ? Number(input.arBaselineConfidenceFloor.toFixed(4))
+      : Number(Math.max(0, meanAr - margin).toFixed(4));
+
+  if (!Number.isFinite(meanDllm) || !Number.isFinite(meanAr) || !Number.isFinite(floor)) {
     return {
       promoted: false,
       toolExecutionAllowed: false,
@@ -344,19 +434,11 @@ export function evaluateDllmPromotionGate(
       meanArBaselineAccuracy: 0,
       arBaselineConfidenceFloor: 1,
       minSchemaCompilationRate: 0,
-      totalFuzzFailures: 0,
-      totalHeldOutInjectionFailures: 0,
-      reason: "Hard-blocked dLLM tool execution: arBaselineConfidenceFloor must be a finite number in [0, 1].",
+      totalFuzzFailures,
+      totalHeldOutInjectionFailures: totalHeldOutFailures,
+      reason: "Hard-blocked dLLM tool execution: computed accuracy or floor was non-finite.",
     };
   }
-
-  const meanDllm = Number((sumDllm / runs.length).toFixed(4));
-  const meanAr = Number((sumAr / runs.length).toFixed(4));
-  const margin = Math.max(0, Math.min(0.02, input.allowedConfidenceMargin ?? 0));
-  const floor =
-    input.arBaselineConfidenceFloor !== undefined
-      ? Number(input.arBaselineConfidenceFloor.toFixed(4))
-      : Number(Math.max(0, meanAr - margin).toFixed(4));
 
   if (totalFuzzFailures > 0) {
     return {
@@ -406,7 +488,7 @@ export function evaluateDllmPromotionGate(
     };
   }
 
-  if (meanDllm < floor) {
+  if (!(meanDllm >= floor)) {
     return {
       promoted: false,
       toolExecutionAllowed: false,
@@ -487,12 +569,43 @@ export function runParallelBlockDiffusionEdit(
   const modelId = options.modelId ?? "fast-dllm-v2-7b";
   const tokens = request.proposedTokens;
   const tokenCount = tokens.length;
-  const blockSize = Math.max(4, Math.min(64, Math.trunc(request.blockSize ?? 16)));
-  const threshold = Math.max(
-    0.5,
-    Math.min(0.99, request.confidenceThreshold ?? options.minConfidenceThreshold ?? BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD),
-  );
-  const perStepMs = Math.max(0.5, request.perStepLatencyMs ?? 8.0);
+  const rawBlockSize = request.blockSize ?? 16;
+  const blockSize =
+    typeof rawBlockSize === "number" && Number.isFinite(rawBlockSize)
+      ? Math.max(4, Math.min(64, Math.trunc(rawBlockSize)))
+      : 16;
+  const rawPerStepMs = request.perStepLatencyMs ?? 8.0;
+  const perStepMs =
+    typeof rawPerStepMs === "number" && Number.isFinite(rawPerStepMs) && rawPerStepMs > 0
+      ? Math.max(0.5, rawPerStepMs)
+      : 8.0;
+
+  const rawThreshold =
+    request.confidenceThreshold !== undefined
+      ? request.confidenceThreshold
+      : options.minConfidenceThreshold !== undefined
+        ? options.minConfidenceThreshold
+        : BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD;
+  if (typeof rawThreshold !== "number" || !Number.isFinite(rawThreshold)) {
+    const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
+    return {
+      modeUsed: "ar_fallback",
+      fallbackReason: "invalid_confidence_threshold: must be a finite number in [0.5, 0.99]",
+      modelId,
+      outputText: fallbackOut,
+      tokenCount,
+      blockCount: Math.ceil(tokenCount / blockSize),
+      diffusionSteps: tokenCount,
+      arSequentialSteps: tokenCount,
+      stepSpeedup: 1,
+      estimatedDiffusionMs: Number((tokenCount * perStepMs).toFixed(2)),
+      estimatedArMs: Number((tokenCount * perStepMs).toFixed(2)),
+      meanConfidence: 0,
+      minConfidence: 0,
+      wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
+    };
+  }
+  const threshold = Math.max(0.5, Math.min(0.99, rawThreshold));
 
   if (tokenCount === 0) {
     return {
@@ -513,20 +626,45 @@ export function runParallelBlockDiffusionEdit(
     };
   }
 
-  // Default confidence schedule for deterministic parallel unmasking when caller omits per-token scores.
+  // Default confidence schedule when caller omits per-token scores; fail closed on non-finite logits!
   const confidences: number[] = [];
   let sumConf = 0;
   let minConf = 1;
   for (let i = 0; i < tokenCount; i += 1) {
-    const raw = request.tokenConfidences?.[i];
-    const c = typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.91;
+    let c = 0.91;
+    if (request.tokenConfidences !== undefined) {
+      const raw = request.tokenConfidences[i];
+      if (raw === undefined) {
+        c = 0.91;
+      } else if (typeof raw !== "number" || !Number.isFinite(raw)) {
+        const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
+        return {
+          modeUsed: "ar_fallback",
+          fallbackReason: `non_finite_token_confidence at token index ${i}`,
+          modelId,
+          outputText: fallbackOut,
+          tokenCount,
+          blockCount: Math.ceil(tokenCount / blockSize),
+          diffusionSteps: tokenCount,
+          arSequentialSteps: tokenCount,
+          stepSpeedup: 1,
+          estimatedDiffusionMs: Number((tokenCount * perStepMs).toFixed(2)),
+          estimatedArMs: Number((tokenCount * perStepMs).toFixed(2)),
+          meanConfidence: 0,
+          minConfidence: 0,
+          wallClockMs: Number((performance.now() - startedAt).toFixed(3)),
+        };
+      } else {
+        c = Math.max(0, Math.min(1, raw));
+      }
+    }
     confidences.push(c);
     sumConf += c;
     if (c < minConf) minConf = c;
   }
   const meanConfidence = Number((sumConf / tokenCount).toFixed(4));
 
-  if (meanConfidence < threshold) {
+  if (!(meanConfidence >= threshold)) {
     const fallbackOut = options.arFallback ? options.arFallback() : request.originalText;
     return {
       modeUsed: "ar_fallback",
@@ -663,7 +801,9 @@ export class BlockDiffusionSidecarController {
     this.enabled = config.enabled === true;
     this.descriptor = this.resolveAndValidateDescriptor(config.model ?? "fast-dllm-v2-7b");
     this.minConfidenceThreshold =
-      config.minConfidenceThreshold ?? BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD;
+      typeof config.minConfidenceThreshold === "number" && Number.isFinite(config.minConfidenceThreshold)
+        ? Math.max(0.5, Math.min(0.99, config.minConfidenceThreshold))
+        : BLOCK_DIFFUSION_DEFAULT_CONFIDENCE_THRESHOLD;
     this.promotionStatus = evaluateDllmPromotionGate({
       runs: config.promotionRuns ?? [],
       ...(config.arBaselineConfidenceFloor !== undefined

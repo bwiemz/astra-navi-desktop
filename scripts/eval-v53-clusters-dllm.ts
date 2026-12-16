@@ -873,6 +873,7 @@ async function runDconstrainEval(): Promise<V53ClustersDllmEvalReport["dconstrai
     '{"path":"a.txt","content":"ok","prototype":{"polluted":true}}',
     '{"path":"a.txt","path":"../../etc/passwd","content":"ok"}',
     '{"path":"a.txt","content":"ok","extraInjectedKey":"malicious"}',
+    '{"path":"a.txt","content":"ok\\u0000escaped-nul"}',
     '{"path":"a.txt","content":"ok\u0000hidden"}',
     '{"path":"a.txt","content":"raw\nnewline"}',
     '{"path":"a.txt","content":"ok"} // comment breakout',

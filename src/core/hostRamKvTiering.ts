@@ -249,7 +249,7 @@ export function buildHostRamKvCanonicalKey(key: HostRamKvKey): string {
   const policyEpoch = key.policyEpoch;
   return createHash("sha256")
     .update(
-      `astra-kv-v53|model=${modelId}|quant=${quantFormat}|comp=${compartmentId}|epoch=${policyEpoch}|prefix=${prefixHash}`,
+      JSON.stringify(["astra-kv-v53", modelId, quantFormat, compartmentId, policyEpoch, prefixHash]),
       "utf8",
     )
     .digest("hex");
@@ -290,6 +290,7 @@ export class HostRamKvTierManager {
   private readonly now: () => number;
   private readonly pages = new Map<string, StoredKvPage>();
   private readonly compartmentEpochs = new Map<string, number>();
+  private globalMinEpoch = 1;
 
   private vramUsedBytes = 0;
   private hostRamUsedBytes = 0;
@@ -304,25 +305,42 @@ export class HostRamKvTierManager {
   private totalZeroizedBytes = 0;
 
   constructor(options: HostRamKvTierManagerOptions = {}) {
-    const tierKey = options.vramTierGb ?? 16;
+    const tierKey = selectVramTierGb(options.vramTierGb ?? 16);
     const preset = VRAM_TIER_KV_BUDGETS[tierKey];
     this.vramTierGb = tierKey;
     this.strategy = preset.strategy;
+    const resolvedVramMiB =
+      typeof options.maxVramKvMiB === "number" &&
+      Number.isFinite(options.maxVramKvMiB) &&
+      options.maxVramKvMiB > 0
+        ? Math.max(1, Math.trunc(options.maxVramKvMiB))
+        : preset.maxVramKvMiB;
+    const resolvedHostRamMiB =
+      typeof options.maxHostRamMiB === "number" &&
+      Number.isFinite(options.maxHostRamMiB) &&
+      options.maxHostRamMiB > 0
+        ? Math.max(1, Math.trunc(options.maxHostRamMiB))
+        : preset.defaultMaxHostRamMiB;
+
     this.maxVramKvBytes =
-      options.maxVramKvBytes !== undefined && Number.isFinite(options.maxVramKvBytes) && options.maxVramKvBytes > 0
+      typeof options.maxVramKvBytes === "number" &&
+      Number.isFinite(options.maxVramKvBytes) &&
+      options.maxVramKvBytes > 0
         ? Math.trunc(options.maxVramKvBytes)
-        : Math.max(1, Math.trunc(options.maxVramKvMiB ?? preset.maxVramKvMiB)) * MIB;
+        : resolvedVramMiB * MIB;
     this.maxHostRamBytes =
-      options.maxHostRamBytes !== undefined && Number.isFinite(options.maxHostRamBytes) && options.maxHostRamBytes > 0
+      typeof options.maxHostRamBytes === "number" &&
+      Number.isFinite(options.maxHostRamBytes) &&
+      options.maxHostRamBytes > 0
         ? Math.trunc(options.maxHostRamBytes)
-        : Math.max(1, Math.trunc(options.maxHostRamMiB ?? preset.defaultMaxHostRamMiB)) * MIB;
+        : resolvedHostRamMiB * MIB;
     this.now = options.now ?? (() => Date.now());
   }
 
-  /** Returns the current active policy epoch for `compartmentId` (starts at `1`). */
+  /** Returns the current active policy epoch for `compartmentId` (starts at `1`, monotonically bumped on erasure/evictAll). */
   getCompartmentEpoch(compartmentId: string): number {
     const clean = compartmentId.trim();
-    return this.compartmentEpochs.get(clean) ?? 1;
+    return Math.max(this.globalMinEpoch, this.compartmentEpochs.get(clean) ?? 1);
   }
 
   /** Lists active page metadata (never exposes raw tensor bytes). */
@@ -596,11 +614,12 @@ export class HostRamKvTierManager {
       return { hit: false, missReason: "not_found" };
     }
 
-    // Defense-in-depth exact tuple check preventing any hash/compartment bleed.
+    // Defense-in-depth exact tuple check preventing any hash/compartment/prefix bleed.
     if (
       page.key.compartmentId !== compartmentId ||
       page.key.modelId !== key.modelId.trim() ||
       page.key.quantFormat !== key.quantFormat.trim().toLowerCase() ||
+      page.key.prefixHash !== key.prefixHash.trim().toLowerCase() ||
       page.key.policyEpoch !== Math.trunc(key.policyEpoch) ||
       page.key.policyEpoch < currentEpoch
     ) {
@@ -718,22 +737,42 @@ export class HostRamKvTierManager {
     };
   }
 
-  /** Zeroizes and evicts EVERY KV page across both VRAM and Host-RAM tiers. */
+  /**
+   * Zeroizes and evicts EVERY KV page across both VRAM and Host-RAM tiers AND bumps all
+   * tracked compartment epochs plus the global minimum epoch floor so pre-erasure pages
+   * cannot resurrect under stale epochs.
+   */
   evictAll(reason = "evict_all"): {
     readonly evictedPages: number;
     readonly zeroizedBytes: number;
     readonly residualNonZeroBytes: number;
+    readonly newGlobalMinEpoch: number;
     readonly reason: string;
   } {
     let evictedPages = 0;
     let zeroizedBytes = 0;
     let residualNonZeroBytes = 0;
 
+    let maxSeenEpoch = this.globalMinEpoch;
+    for (const epoch of this.compartmentEpochs.values()) {
+      if (epoch > maxSeenEpoch) maxSeenEpoch = epoch;
+    }
+
+    const touchedCompartments = new Set<string>(this.compartmentEpochs.keys());
     for (const page of [...this.pages.values()]) {
+      touchedCompartments.add(page.key.compartmentId);
+      if (page.key.policyEpoch > maxSeenEpoch) maxSeenEpoch = page.key.policyEpoch;
       const z = this.removeAndZeroizePage(page);
       evictedPages += 1;
       zeroizedBytes += z.zeroizedBytes;
       residualNonZeroBytes += z.residualNonZeroBytes;
+    }
+
+    const nextGlobalEpoch = maxSeenEpoch + 1;
+    this.globalMinEpoch = nextGlobalEpoch;
+    for (const comp of touchedCompartments) {
+      const prev = this.compartmentEpochs.get(comp) ?? 1;
+      this.compartmentEpochs.set(comp, Math.max(prev + 1, nextGlobalEpoch));
     }
 
     this.vramUsedBytes = 0;
@@ -742,6 +781,7 @@ export class HostRamKvTierManager {
       evictedPages,
       zeroizedBytes,
       residualNonZeroBytes,
+      newGlobalMinEpoch: nextGlobalEpoch,
       reason: withoutSecrets(reason).slice(0, 160),
     };
   }

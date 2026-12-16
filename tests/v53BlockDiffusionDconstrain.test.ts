@@ -303,4 +303,123 @@ describe("Phase v5.3 Track 2: Opt-In Apache-2.0 Block-Diffusion Sidecar & DConst
     expect(report.dconstrainCompiler.breakoutEscapes).toBe(0);
     expect(report.blockDiffusionSidecar.meanEditSpeedup).toBeGreaterThanOrEqual(2.0);
   });
+
+  it("blocks NaN promotion/confidence bypasses, third-party URL spoofing, escaped NUL smuggling, Policy IR crashes, NaN bounds, and ReDoS patterns", async () => {
+    // 1. NaN kill-criterion bypasses MUST fail closed!
+    const nanMargin = evaluateDllmPromotionGate({
+      runs: [
+        { runId: "1", dllmToolAccuracy: 0.0, arBaselineToolAccuracy: 0.95, dconstrainCompilationRate: 1, fuzzFailures: 0, heldOutInjectionFailures: 0 },
+        { runId: "2", dllmToolAccuracy: 0.0, arBaselineToolAccuracy: 0.95, dconstrainCompilationRate: 1, fuzzFailures: 0, heldOutInjectionFailures: 0 },
+        { runId: "3", dllmToolAccuracy: 0.0, arBaselineToolAccuracy: 0.95, dconstrainCompilationRate: 1, fuzzFailures: 0, heldOutInjectionFailures: 0 },
+      ],
+      allowedConfidenceMargin: Number.NaN,
+    });
+    expect(nanMargin.promoted).toBe(false);
+    expect(nanMargin.toolExecutionAllowed).toBe(false);
+    expect(nanMargin.code).toBe("INVALID_METRIC_RANGE");
+
+    const nanMinRuns = evaluateDllmPromotionGate({ runs: [], minRuns: Number.NaN });
+    expect(nanMinRuns.promoted).toBe(false);
+    expect(nanMinRuns.toolExecutionAllowed).toBe(false);
+    expect(nanMinRuns.code).toBe("INVALID_METRIC_RANGE");
+
+    // 2. confidenceThreshold: NaN & non-finite tokenConfidences MUST fall back to AR!
+    const sidecar = new BlockDiffusionSidecarController({ enabled: true, model: "fast-dllm-v2-7b" });
+    const nanThreshEdit = sidecar.executeEdit(
+      {
+        taskKind: "short_reply",
+        originalText: "orig",
+        proposedTokens: ["a", "b", "c", "d"],
+        tokenConfidences: [0.01, 0.01, 0.01, 0.01],
+        confidenceThreshold: Number.NaN,
+      },
+      { arFallback: () => "safe-ar-fallback" },
+    );
+    expect(nanThreshEdit.modeUsed).toBe("ar_fallback");
+    expect(nanThreshEdit.outputText).toBe("safe-ar-fallback");
+
+    const nanLogitEdit = sidecar.executeEdit(
+      {
+        taskKind: "short_reply",
+        originalText: "orig",
+        proposedTokens: ["a", "b", "c", "d"],
+        tokenConfidences: [0.95, Number.NaN, 0.95, 0.95],
+      },
+      { arFallback: () => "safe-ar-nan-logit" },
+    );
+    expect(nanLogitEdit.modeUsed).toBe("ar_fallback");
+
+    // 3. Third-party spoofed repoPinnedUrl MUST be rejected even when containing the SHA!
+    const baseModel = BLOCK_DIFFUSION_SIDECAR_CATALOG[0];
+    if (!baseModel) throw new Error("Missing catalog model 0.");
+    const spoofedUrl = validateBlockDiffusionModelCandidate({
+      ...baseModel,
+      repoPinnedUrl: "https://evil.attacker.example/0661abf5f9f0ee338970d091052a26c8efa51974",
+    });
+    expect(spoofedUrl.allowed).toBe(false);
+
+    // 4. Escaped `\u0000` NUL-byte smuggling MUST be rejected with breakoutDetected: true!
+    const pathSchema = compileToolSchemaToDconstrainFsa("read_file", {
+      type: "object",
+      required: ["path"],
+      additionalProperties: false,
+      properties: { path: { type: "string", minLength: 1, maxLength: 256 } },
+    });
+    const nulSmuggle = validateAndMaskBlockDiffusionToolJson(
+      pathSchema,
+      '{"path":"safe.txt\\u0000.png"}',
+    );
+    expect(nulSmuggle.valid).toBe(false);
+    expect(nulSmuggle.breakoutDetected).toBe(true);
+
+    // 5. Non-finite schema bounds & ReDoS alternation/brace-quantifier patterns MUST throw at compile time!
+    expect(() =>
+      compileToolSchemaToDconstrainFsa("bad_bounds", {
+        type: "object",
+        properties: { s: { type: "string", minLength: Number.NaN, maxLength: Number.NaN } },
+      }),
+    ).toThrow(/minLength|maxLength/i);
+    expect(() =>
+      compileToolSchemaToDconstrainFsa("bad_redos_alt", {
+        type: "object",
+        properties: { s: { type: "string", pattern: "^(a|aa)+$" } },
+      }),
+    ).toThrow(/ReDoS|unsafe/i);
+    expect(() =>
+      compileToolSchemaToDconstrainFsa("bad_redos_brace", {
+        type: "object",
+        properties: { s: { type: "string", pattern: "^(a{1,5})+$" } },
+      }),
+    ).toThrow(/ReDoS|unsafe/i);
+
+    // 6. Strict `activePolicyIr` block MUST return structured blocked result instead of unhandled throw!
+    const fetchCompiled = compileToolSchemaToDconstrainFsa("fetch", {
+      type: "object",
+      required: ["url"],
+      additionalProperties: false,
+      properties: { url: { type: "string", format: "uri" } },
+    });
+    const policyIrRes = await enforceDconstrainSecurityPipeline({
+      compiledSchema: fetchCompiled,
+      rawToolJson: JSON.stringify({ url: "https://example.com/api" }),
+      policyContext: {
+        workspace: "/tmp/astra-v53-test",
+        activePolicyIr: {
+          schemaVersion: 1,
+          policyId: "readonly-policy",
+          allowedCapabilities: ["read_file"],
+          allowedPathPrefixes: ["/tmp/astra-v53-test"],
+          allowedHosts: [],
+          allowNetworkEgress: false,
+          allowDestructiveOps: false,
+          maxSteps: 4,
+        },
+        agentSpecMonitor: new AgentSpecMonitor(),
+      },
+    });
+    expect(policyIrRes.schemaValid).toBe(true);
+    expect(policyIrRes.allowed).toBe(false);
+    expect(policyIrRes.decision).toBe("blocked");
+    expect(policyIrRes.blockedBy).toBe("agent_spec");
+  });
 });

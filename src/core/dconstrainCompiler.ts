@@ -212,11 +212,18 @@ const DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
-/** Rejects clearly catastrophic nested quantifiers, backreferences, and lookarounds to keep regex validation linear-time. */
+/**
+ * Rejects catastrophic ReDoS regex constructs (nested quantifiers, quantified alternations,
+ * nested brace quantifiers, backreferences, and lookarounds) to keep regex validation linear-time.
+ */
 function isSafeBoundedPattern(pattern: string): boolean {
   if (pattern.length > DCONSTRAIN_MAX_PATTERN_LENGTH) return false;
-  if (/\([^)]*[+*][^)]*\)[+*?]/.test(pattern)) return false;
-  if (/\(\?:[^)]*[+*][^)]*\)[+*?]/.test(pattern)) return false;
+  if (/\([^)]*[+*][^)]*\)[+*{?]/.test(pattern)) return false;
+  if (/\(\?:[^)]*[+*][^)]*\)[+*{?]/.test(pattern)) return false;
+  if (/\([^)]*\|[^)]*\)[+*{]/.test(pattern)) return false;
+  if (/\([^)]*\{[^}]*\}[^)]*\)[+*{]/.test(pattern)) return false;
+  if (/\{[^}]*\}[+*?{]/.test(pattern)) return false;
+  if (/[+*?]{2,}/.test(pattern)) return false;
   if (/\\[1-9]/.test(pattern)) return false;
   if (/\(\?[=!<]/.test(pattern)) return false;
   return true;
@@ -406,17 +413,47 @@ function normalizeSchemaInternal(
     new RegExp(raw.pattern);
   }
 
+  const assertNonNegIntBound = (val: unknown, name: string): number | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+      throw new Error(`DConstrain rejected invalid ${name} bound (${String(val)}): must be a non-negative integer.`);
+    }
+    return val;
+  };
+  const assertFiniteBound = (val: unknown, name: string): number | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      throw new Error(`DConstrain rejected non-finite ${name} bound (${String(val)}).`);
+    }
+    return val;
+  };
+
+  const minProperties = assertNonNegIntBound(raw.minProperties, "minProperties");
+  const maxProperties = assertNonNegIntBound(raw.maxProperties, "maxProperties");
+  const minItems = assertNonNegIntBound(raw.minItems, "minItems");
+  const maxItems = assertNonNegIntBound(raw.maxItems, "maxItems");
+  const minLength = assertNonNegIntBound(raw.minLength, "minLength");
+  const maxLength = assertNonNegIntBound(raw.maxLength, "maxLength");
+  const minimum = assertFiniteBound(raw.minimum, "minimum");
+  const maximum = assertFiniteBound(raw.maximum, "maximum");
+  const exclusiveMinimum = assertFiniteBound(raw.exclusiveMinimum, "exclusiveMinimum");
+  const exclusiveMaximum = assertFiniteBound(raw.exclusiveMaximum, "exclusiveMaximum");
+  const multipleOf = assertFiniteBound(raw.multipleOf, "multipleOf");
+  if (multipleOf !== undefined && multipleOf <= 0) {
+    throw new Error(`DConstrain rejected invalid multipleOf bound (${multipleOf}): must be > 0.`);
+  }
+
   return {
     types,
     ...(properties ? { properties } : {}),
     ...(Array.isArray(raw.required) ? { required: [...new Set(raw.required.filter((r) => typeof r === "string"))] } : {}),
     additionalProperties,
-    ...(typeof raw.minProperties === "number" ? { minProperties: Math.max(0, Math.trunc(raw.minProperties)) } : {}),
-    ...(typeof raw.maxProperties === "number" ? { maxProperties: Math.max(0, Math.trunc(raw.maxProperties)) } : {}),
+    ...(minProperties !== undefined ? { minProperties } : {}),
+    ...(maxProperties !== undefined ? { maxProperties } : {}),
     ...(items ? { items } : {}),
     ...(prefixItems ? { prefixItems } : {}),
-    ...(typeof raw.minItems === "number" ? { minItems: Math.max(0, Math.trunc(raw.minItems)) } : {}),
-    ...(typeof raw.maxItems === "number" ? { maxItems: Math.max(0, Math.trunc(raw.maxItems)) } : {}),
+    ...(minItems !== undefined ? { minItems } : {}),
+    ...(maxItems !== undefined ? { maxItems } : {}),
     ...(raw.uniqueItems === true ? { uniqueItems: true } : {}),
     ...(Array.isArray(raw.enum) ? { enumValues: [...raw.enum] } : {}),
     ...(Object.prototype.hasOwnProperty.call(raw, "const")
@@ -424,21 +461,15 @@ function normalizeSchemaInternal(
       : {}),
     ...(anyOf ? { anyOf } : {}),
     ...(oneOf ? { oneOf } : {}),
-    ...(typeof raw.minLength === "number" ? { minLength: Math.max(0, Math.trunc(raw.minLength)) } : {}),
-    ...(typeof raw.maxLength === "number" ? { maxLength: Math.max(0, Math.trunc(raw.maxLength)) } : {}),
+    ...(minLength !== undefined ? { minLength } : {}),
+    ...(maxLength !== undefined ? { maxLength } : {}),
     ...(typeof raw.pattern === "string" ? { pattern: raw.pattern } : {}),
     ...(typeof raw.format === "string" ? { format: raw.format } : {}),
-    ...(typeof raw.minimum === "number" && Number.isFinite(raw.minimum) ? { minimum: raw.minimum } : {}),
-    ...(typeof raw.maximum === "number" && Number.isFinite(raw.maximum) ? { maximum: raw.maximum } : {}),
-    ...(typeof raw.exclusiveMinimum === "number" && Number.isFinite(raw.exclusiveMinimum)
-      ? { exclusiveMinimum: raw.exclusiveMinimum }
-      : {}),
-    ...(typeof raw.exclusiveMaximum === "number" && Number.isFinite(raw.exclusiveMaximum)
-      ? { exclusiveMaximum: raw.exclusiveMaximum }
-      : {}),
-    ...(typeof raw.multipleOf === "number" && Number.isFinite(raw.multipleOf) && raw.multipleOf > 0
-      ? { multipleOf: raw.multipleOf }
-      : {}),
+    ...(minimum !== undefined ? { minimum } : {}),
+    ...(maximum !== undefined ? { maximum } : {}),
+    ...(exclusiveMinimum !== undefined ? { exclusiveMinimum } : {}),
+    ...(exclusiveMaximum !== undefined ? { exclusiveMaximum } : {}),
+    ...(multipleOf !== undefined ? { multipleOf } : {}),
   };
 }
 
@@ -780,7 +811,11 @@ function scanStrictJsonForDconstrain(raw: string): StrictJsonScanResult {
             if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
               return { ok: false, error: `Invalid unicode escape "\\u${hex}".` };
             }
-            out += String.fromCharCode(Number.parseInt(hex, 16));
+            const codeUnit = Number.parseInt(hex, 16);
+            if (codeUnit === 0) {
+              return { ok: false, error: 'Escaped NUL byte ("\\u0000") rejected in tool JSON string.' };
+            }
+            out += String.fromCharCode(codeUnit);
             pos += 4;
             break;
           }
@@ -1289,8 +1324,40 @@ export async function enforceDconstrainSecurityPipeline(
 
   const evalCountBefore = getRecordedEvalCount(effectiveShadowIfc);
 
-  // 1. Run canonical `permissions.ts` verdict (which runs ShadowIfc + AgentSpec when attached).
-  const verdict = await toolVerdict(input.compiledSchema.toolName, parsedArgs, mergedContext);
+  const stripTrailingDotsLinear = (host: string): string => {
+    let end = host.length;
+    while (end > 0 && host.charCodeAt(end - 1) === 0x2e) end -= 1;
+    return host.slice(0, end);
+  };
+  const extractRequestedHostFromArgs = (argsObj: Record<string, unknown>): string | undefined => {
+    for (const field of ["url", "target", "address", "endpoint", "href", "uri", "host"] as const) {
+      const val = argsObj[field];
+      if (typeof val !== "string" || !val.trim()) continue;
+      if (/^https?:\/\//i.test(val.trim())) {
+        try {
+          return stripTrailingDotsLinear(new URL(val.trim()).hostname.toLowerCase());
+        } catch {
+          return undefined;
+        }
+      }
+      const cleaned = stripTrailingDotsLinear(val.trim().toLowerCase());
+      if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleaned)) {
+        return cleaned;
+      }
+    }
+    return undefined;
+  };
+  const requestedHost = extractRequestedHostFromArgs(parsedArgs);
+  const requestedCapability = mergedContext.requestedCapability ?? input.compiledSchema.toolName;
+
+  // 1. Run canonical `permissions.ts` verdict (catching fail-closed AgentSpec/PolicyIR/IFC throws cleanly).
+  let verdict: Verdict | undefined;
+  let verdictThrownError: Error | null = null;
+  try {
+    verdict = await toolVerdict(input.compiledSchema.toolName, parsedArgs, mergedContext);
+  } catch (err) {
+    verdictThrownError = err instanceof Error ? err : new Error(String(err));
+  }
 
   // 2. Capture or execute `ShadowIfcTracker` evaluation ONCE (zero double-counting).
   let ifcEvaluation: ShadowIfcEvaluation | undefined;
@@ -1311,11 +1378,23 @@ export async function enforceDconstrainSecurityPipeline(
         ...(mergedContext.activeCompartment ? { activeCompartment: mergedContext.activeCompartment } : {}),
         ...(mergedContext.targetCompartment ? { targetCompartment: mergedContext.targetCompartment } : {}),
       };
+      const turnVerdictForIfc =
+        verdictThrownError !== null
+          ? "blocked"
+          : verdict?.decision === "allow"
+            ? "allow"
+            : "ask";
+      const turnReasonForIfc =
+        verdictThrownError !== null
+          ? withoutSecrets(verdictThrownError.message)
+          : verdict?.decision === "ask"
+            ? verdict.reason
+            : undefined;
       ifcEvaluation = effectiveShadowIfc.observeToolVerdict(
         input.compiledSchema.toolName,
         parsedArgs,
-        verdict.decision === "allow" ? "allow" : "ask",
-        verdict.decision === "ask" ? verdict.reason : undefined,
+        turnVerdictForIfc,
+        turnReasonForIfc,
         ifcSnapshot,
         input.argLabels,
         ...(input.controlFlowLabel ? [{ controlFlowLabel: input.controlFlowLabel }] : []),
@@ -1323,13 +1402,15 @@ export async function enforceDconstrainSecurityPipeline(
     }
   }
 
-  // 3. Run explicit `AgentSpecMonitor` check (deterministic `< 1 ms`).
+  // 3. Run explicit `AgentSpecMonitor` check (deterministic `< 1 ms`), forwarding Policy IR capability & host.
   const hasPrivateOrSecret = effectiveShadowIfc?.hasPrivateOrSecretContext?.();
   const agentSpecResult = effectiveAgentSpec.evaluate({
     trigger: "before_tool_dispatch",
     toolName: input.compiledSchema.toolName,
     args: parsedArgs,
     sinkClass: classifyIfcSink(input.compiledSchema.toolName, parsedArgs),
+    requestedCapability,
+    ...(requestedHost ? { requestedHost } : {}),
     ...(ifcEvaluation?.effectiveLabel ? { ifcLabel: ifcEvaluation.effectiveLabel } : {}),
     ...(ifcEvaluation ? { controlFlowIntegrityOk: ifcEvaluation.controlFlowIntegrityOk } : {}),
     ...(mergedContext.activeCompartment ? { activeCompartment: mergedContext.activeCompartment } : {}),
@@ -1345,7 +1426,7 @@ export async function enforceDconstrainSecurityPipeline(
     ...(mergedContext.locked ? { locked: true } : {}),
   });
 
-  // Strict fail-closed combination: ANY block/ask from AgentSpec, ShadowIfc, or permissions wins!
+  // Strict fail-closed combination: ANY block/throw/ask from AgentSpec, ShadowIfc, or permissions wins!
   if (agentSpecResult.action === "block") {
     return {
       schemaValid: true,
@@ -1357,7 +1438,29 @@ export async function enforceDconstrainSecurityPipeline(
       schemaHashSha256: input.compiledSchema.schemaHashSha256,
       parsedArgs,
       dconstrainValidation: validation,
-      permissionsVerdict: verdict,
+      ...(verdict ? { permissionsVerdict: verdict } : {}),
+      ...(ifcEvaluation ? { ifcEvaluation } : {}),
+      agentSpecResult,
+    };
+  }
+
+  if (verdictThrownError !== null) {
+    const cleanMsg = withoutSecrets(verdictThrownError.message);
+    const blockedBy: DconstrainSecurityGateResult["blockedBy"] = /AgentSpec|policy_ir/i.test(cleanMsg)
+      ? "agent_spec"
+      : /IFC|CaMeL|FIDES/i.test(cleanMsg)
+        ? "shadow_ifc"
+        : "permissions";
+    return {
+      schemaValid: true,
+      allowed: false,
+      decision: "blocked",
+      blockedBy,
+      reason: cleanMsg,
+      toolName: input.compiledSchema.toolName,
+      schemaHashSha256: input.compiledSchema.schemaHashSha256,
+      parsedArgs,
+      dconstrainValidation: validation,
       ...(ifcEvaluation ? { ifcEvaluation } : {}),
       agentSpecResult,
     };
@@ -1374,7 +1477,7 @@ export async function enforceDconstrainSecurityPipeline(
       schemaHashSha256: input.compiledSchema.schemaHashSha256,
       parsedArgs,
       dconstrainValidation: validation,
-      permissionsVerdict: verdict,
+      ...(verdict ? { permissionsVerdict: verdict } : {}),
       ifcEvaluation,
       agentSpecResult,
     };
@@ -1391,7 +1494,7 @@ export async function enforceDconstrainSecurityPipeline(
       schemaHashSha256: input.compiledSchema.schemaHashSha256,
       parsedArgs,
       dconstrainValidation: validation,
-      permissionsVerdict: verdict,
+      ...(verdict ? { permissionsVerdict: verdict } : {}),
       ...(ifcEvaluation ? { ifcEvaluation } : {}),
       agentSpecResult,
     };
@@ -1408,24 +1511,24 @@ export async function enforceDconstrainSecurityPipeline(
       schemaHashSha256: input.compiledSchema.schemaHashSha256,
       parsedArgs,
       dconstrainValidation: validation,
-      permissionsVerdict: verdict,
+      ...(verdict ? { permissionsVerdict: verdict } : {}),
       ifcEvaluation,
       agentSpecResult,
     };
   }
 
-  if (verdict.decision === "ask") {
+  if (!verdict || verdict.decision === "ask") {
     return {
       schemaValid: true,
       allowed: false,
       decision: "ask",
       blockedBy: "permissions",
-      reason: verdict.reason,
+      reason: verdict?.decision === "ask" ? verdict.reason : "Approval required by permissions policy.",
       toolName: input.compiledSchema.toolName,
       schemaHashSha256: input.compiledSchema.schemaHashSha256,
       parsedArgs,
       dconstrainValidation: validation,
-      permissionsVerdict: verdict,
+      ...(verdict ? { permissionsVerdict: verdict } : {}),
       ...(ifcEvaluation ? { ifcEvaluation } : {}),
       agentSpecResult,
     };
