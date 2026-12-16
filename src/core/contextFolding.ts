@@ -40,46 +40,140 @@ export const MAX_FOLDED_DIGEST_CHARS = 1_400;
 export const FOLDED_ARCHIVE_HEADER =
   "[Prior completed tool steps — internal reference archive, never echo or imitate this format]";
 
-const FOLDED_BRANCH_PAIRED_RE = /<folded_branch\b[^>]*>[\s\S]*?<\/folded_branch>/gi;
-const FOLDED_BRANCH_UNCLOSED_LINE_RE =
-  /(?:^|\n)[ \t]*<folded_branch\b(?:\s+(?:id|label|steps|tokens_saved|tainted)=|>)[\s\S]*$/i;
-const FOLDED_BRANCH_CLOSING_TAG_RE = /<\/folded_branch>/gi;
 const FOLDED_ARCHIVE_HEADER_LINE_RE =
   /^[ \t]*\[Prior completed tool steps\s*[—–-]\s*internal reference archive[^\]]*\][ \t]*$/gim;
-const FOLDED_BRANCH_TAG_PRESENCE_RE = /<\/?folded_branch(?:\s|>|$)/i;
 const FOLDED_BRANCH_ID_RE = /<folded_branch\b[^>]*\bid="fold-(\d+)"/gi;
+const FOLDED_OPEN_TAG = "<folded_branch";
+const FOLDED_CLOSE_TAG = "</folded_branch>";
+
+function isFoldedOpenDelimiter(ch: string | undefined): boolean {
+  return ch === undefined || ch === ">" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function neutralizeFoldedBranchDelimiters(text: string): string {
+  return text.replace(/<(\/?\s*folded_branch\b)/gi, "&lt;$1");
+}
 
 /** Wraps a `<folded_branch>` digest inside a non-assistant archive banner. */
 export function wrapFoldedBranchArchive(digest: string): string {
   return `${FOLDED_ARCHIVE_HEADER}\n${digest}`;
 }
 
-/** Returns true when `text` contains raw internal `<folded_branch>` open/close tags. */
+/**
+ * Single-pass linear `O(N)` scanner that strips `<folded_branch>...</folded_branch>` blocks,
+ * unclosed `<folded_branch ...>` echoes, and stray `</folded_branch>` tags OUTSIDE Markdown
+ * backtick code spans (`` `...` `` / ```` ```...``` ````), while reporting whether any raw
+ * fold markup was encountered.
+ */
+function scanAndStripFoldedBranchMarkup(text: string): { cleaned: string; foundMarkup: boolean } {
+  const len = text.length;
+  if (len === 0) return { cleaned: "", foundMarkup: false };
+  const lower = text.toLowerCase();
+  // Fast path: no `<folded_branch` or `</folded_branch>` anywhere in the string.
+  if (lower.indexOf(FOLDED_OPEN_TAG) === -1 && lower.indexOf(FOLDED_CLOSE_TAG) === -1) {
+    return { cleaned: text, foundMarkup: false };
+  }
+
+  const out: string[] = [];
+  let i = 0;
+  let backtickFenceLen = 0;
+  let inFolded = false;
+  let foundMarkup = false;
+
+  while (i < len) {
+    if (inFolded) {
+      const closeIdx = lower.indexOf(FOLDED_CLOSE_TAG, i);
+      if (closeIdx !== -1) {
+        i = closeIdx + FOLDED_CLOSE_TAG.length;
+        inFolded = false;
+        continue;
+      }
+      // Unclosed `<folded_branch ...>` runs to EOF.
+      break;
+    }
+
+    if (text[i] === "`") {
+      let runEnd = i + 1;
+      while (runEnd < len && text[runEnd] === "`") runEnd += 1;
+      const runLen = runEnd - i;
+      out.push(text.slice(i, runEnd));
+      if (backtickFenceLen === 0) {
+        backtickFenceLen = runLen;
+      } else if (runLen === backtickFenceLen) {
+        backtickFenceLen = 0;
+      }
+      i = runEnd;
+      continue;
+    }
+
+    if (backtickFenceLen > 0) {
+      const nextTick = text.indexOf("`", i);
+      if (nextTick === -1) {
+        out.push(text.slice(i));
+        break;
+      }
+      out.push(text.slice(i, nextTick));
+      i = nextTick;
+      continue;
+    }
+
+    if (text[i] === "<") {
+      if (
+        lower.startsWith(FOLDED_OPEN_TAG, i) &&
+        isFoldedOpenDelimiter(text[i + FOLDED_OPEN_TAG.length])
+      ) {
+        foundMarkup = true;
+        inFolded = true;
+        const gtIdx = text.indexOf(">", i + FOLDED_OPEN_TAG.length);
+        if (gtIdx === -1) break;
+        i = gtIdx + 1;
+        continue;
+      }
+      if (lower.startsWith(FOLDED_CLOSE_TAG, i)) {
+        foundMarkup = true;
+        i += FOLDED_CLOSE_TAG.length;
+        continue;
+      }
+      out.push("<");
+      i += 1;
+      continue;
+    }
+
+    const nextLt = text.indexOf("<", i);
+    const nextTick = text.indexOf("`", i);
+    let nextStop = len;
+    if (nextLt !== -1 && nextLt < nextStop) nextStop = nextLt;
+    if (nextTick !== -1 && nextTick < nextStop) nextStop = nextTick;
+    out.push(text.slice(i, nextStop));
+    i = nextStop;
+  }
+
+  return { cleaned: out.join(""), foundMarkup };
+}
+
+/** Returns true when `text` contains raw internal `<folded_branch>` open/close tags outside backtick code spans. */
 export function containsFoldedBranchMarkup(text: string): boolean {
   if (!text) return false;
-  return FOLDED_BRANCH_TAG_PRESENCE_RE.test(text);
+  return scanAndStripFoldedBranchMarkup(text).foundMarkup;
 }
 
 /**
- * Strips internal `<folded_branch>...</folded_branch>` blocks, unclosed `<folded_branch>`
- * echoes, stray closing tags, and echoed archive headers while leaving ordinary prose
- * (including backtick-quoted mentions like `` `<folded_branch>` ``) intact.
+ * Linear-time `O(N)` sanitizer stripping internal `<folded_branch>...</folded_branch>` blocks,
+ * unclosed `<folded_branch>` echoes, stray closing tags, and echoed archive headers while
+ * leaving ordinary prose (including inline/fenced backtick mentions like `` `<folded_branch>` ``
+ * and `` `</folded_branch>` ``) intact.
  */
 export function stripFoldedBranchMarkup(text: string): string {
   if (!text) return "";
-  if (
-    !containsFoldedBranchMarkup(text) &&
-    !text.toLowerCase().includes("[prior completed tool steps")
-  ) {
+  const scanned = scanAndStripFoldedBranchMarkup(text);
+  const hasHeader = scanned.cleaned.toLowerCase().includes("[prior completed tool steps");
+  if (!scanned.foundMarkup && !hasHeader) {
     return text;
   }
-  return text
-    .replace(FOLDED_BRANCH_PAIRED_RE, "")
-    .replace(FOLDED_BRANCH_UNCLOSED_LINE_RE, "")
-    .replace(FOLDED_BRANCH_CLOSING_TAG_RE, "")
-    .replace(FOLDED_ARCHIVE_HEADER_LINE_RE, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const withoutHeaders = hasHeader
+    ? scanned.cleaned.replace(FOLDED_ARCHIVE_HEADER_LINE_RE, "")
+    : scanned.cleaned;
+  return withoutHeaders.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**
@@ -89,7 +183,12 @@ export function stripFoldedBranchMarkup(text: string): string {
 export function isFoldedBranchEcho(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  if (/^<folded_branch(?:\s|>|$)/i.test(trimmed)) return true;
+  if (
+    trimmed.toLowerCase().startsWith(FOLDED_OPEN_TAG) &&
+    isFoldedOpenDelimiter(trimmed[FOLDED_OPEN_TAG.length])
+  ) {
+    return true;
+  }
   if (containsFoldedBranchMarkup(trimmed) && stripFoldedBranchMarkup(trimmed).length === 0) {
     return true;
   }
@@ -103,12 +202,14 @@ export function isFoldedBranchEcho(text: string): boolean {
 }
 
 /**
- * Stateful linear-time streaming filter that suppresses raw `<folded_branch>...</folded_branch>`
+ * Stateful linear-time `O(N)` streaming filter that suppresses raw `<folded_branch>...</folded_branch>`
  * blocks (including unclosed echoes and tags split across SSE chunk boundaries) before tokens
- * reach `onTextChunk`, UI, or TTS, while passing normal prose through with zero buffering delay.
+ * reach `onTextChunk`, UI, or TTS, while preserving inline/fenced Markdown backtick spans across
+ * chunk boundaries and passing normal prose through with zero buffering delay.
  */
 export class StreamingFoldBranchStripper {
   private inFolded = false;
+  private backtickFenceLen = 0;
   private pending = "";
   private sawVisible = false;
   private trimLeadingAfterFold = false;
@@ -133,92 +234,105 @@ export class StreamingFoldBranchStripper {
 
   push(chunk: string): string {
     if (!chunk) return "";
-    let buf = this.pending + chunk;
+    const buf = this.pending + chunk;
     this.pending = "";
-    let out = "";
+    const len = buf.length;
+    const lower = buf.toLowerCase();
+    const out: string[] = [];
+    let i = 0;
 
-    const openTag = "<folded_branch";
-    const closeTag = "</folded_branch>";
-
-    while (buf.length > 0) {
+    while (i < len) {
       if (this.inFolded) {
-        const lower = buf.toLowerCase();
-        const closeIdx = lower.indexOf(closeTag);
+        const closeIdx = lower.indexOf(FOLDED_CLOSE_TAG, i);
         if (closeIdx !== -1) {
-          buf = buf.slice(closeIdx + closeTag.length);
+          i = closeIdx + FOLDED_CLOSE_TAG.length;
           this.inFolded = false;
           if (!this.sawVisible) this.trimLeadingAfterFold = true;
           continue;
         }
-        const keep = Math.min(buf.length, closeTag.length - 1);
-        this.pending = buf.slice(buf.length - keep);
-        return out;
+        const keep = Math.min(len - i, FOLDED_CLOSE_TAG.length - 1);
+        this.pending = buf.slice(len - keep);
+        return out.join("");
       }
 
-      const lower = buf.toLowerCase();
-      const openIdx = lower.indexOf(openTag);
-      const strayCloseIdx = lower.indexOf(closeTag);
-
-      if (strayCloseIdx !== -1 && (openIdx === -1 || strayCloseIdx < openIdx)) {
-        // Ignore inline backtick-quoted mention like `</folded_branch>`.
-        if (strayCloseIdx > 0 && buf[strayCloseIdx - 1] === "`") {
-          out += this.emitVisible(buf.slice(0, strayCloseIdx + closeTag.length));
-          buf = buf.slice(strayCloseIdx + closeTag.length);
-          continue;
+      if (buf[i] === "`") {
+        let runEnd = i + 1;
+        while (runEnd < len && buf[runEnd] === "`") runEnd += 1;
+        // If a backtick run touches the end of this chunk, hold it until the next chunk so
+        // multi-backtick fences (``` split across chunks) are measured accurately.
+        if (runEnd === len) {
+          this.pending = buf.slice(i);
+          return out.join("");
         }
-        out += this.emitVisible(buf.slice(0, strayCloseIdx));
-        buf = buf.slice(strayCloseIdx + closeTag.length);
-        this._hadFoldedBranch = true;
-        if (!this.sawVisible) this.trimLeadingAfterFold = true;
+        const runLen = runEnd - i;
+        out.push(this.emitVisible(buf.slice(i, runEnd)));
+        if (this.backtickFenceLen === 0) {
+          this.backtickFenceLen = runLen;
+        } else if (runLen === this.backtickFenceLen) {
+          this.backtickFenceLen = 0;
+        }
+        i = runEnd;
         continue;
       }
 
-      if (openIdx !== -1) {
-        // Preserve inline code mentions like `` `<folded_branch>` ``.
-        if (openIdx > 0 && buf[openIdx - 1] === "`") {
-          out += this.emitVisible(buf.slice(0, openIdx + openTag.length));
-          buf = buf.slice(openIdx + openTag.length);
-          continue;
+      if (this.backtickFenceLen > 0) {
+        const nextTick = buf.indexOf("`", i);
+        if (nextTick === -1) {
+          out.push(this.emitVisible(buf.slice(i)));
+          return out.join("");
         }
-        const afterPos = openIdx + openTag.length;
-        if (afterPos >= buf.length) {
-          // Wait for one more char to confirm delimiter (`>` or whitespace vs identifier suffix).
-          out += this.emitVisible(buf.slice(0, openIdx));
-          this.pending = buf.slice(openIdx);
-          return out;
-        }
-        const nextChar = buf[afterPos] ?? "";
-        if (nextChar === ">" || /\s/.test(nextChar)) {
-          out += this.emitVisible(buf.slice(0, openIdx));
-          buf = buf.slice(afterPos);
-          this.inFolded = true;
+        out.push(this.emitVisible(buf.slice(i, nextTick)));
+        i = nextTick;
+        continue;
+      }
+
+      if (buf[i] === "<") {
+        const rem = len - i;
+        if (lower.startsWith(FOLDED_CLOSE_TAG, i)) {
           this._hadFoldedBranch = true;
+          if (!this.sawVisible) this.trimLeadingAfterFold = true;
+          i += FOLDED_CLOSE_TAG.length;
           continue;
         }
-        // Not a `<folded_branch>` tag (e.g. `<folded_branch_helper`).
-        out += this.emitVisible(buf.slice(0, afterPos));
-        buf = buf.slice(afterPos);
+        if (lower.startsWith(FOLDED_OPEN_TAG, i)) {
+          const afterPos = i + FOLDED_OPEN_TAG.length;
+          if (afterPos >= len) {
+            // Wait for 1 more char to distinguish `<folded_branch>` / `<folded_branch ` from `<folded_branch_helper`.
+            this.pending = buf.slice(i);
+            return out.join("");
+          }
+          if (isFoldedOpenDelimiter(buf[afterPos])) {
+            this.inFolded = true;
+            this._hadFoldedBranch = true;
+            i = afterPos;
+            continue;
+          }
+          out.push(this.emitVisible(buf.slice(i, afterPos)));
+          i = afterPos;
+          continue;
+        }
+        if (rem < FOLDED_CLOSE_TAG.length) {
+          const tail = lower.slice(i);
+          if (FOLDED_OPEN_TAG.startsWith(tail) || FOLDED_CLOSE_TAG.startsWith(tail)) {
+            this.pending = buf.slice(i);
+            return out.join("");
+          }
+        }
+        out.push(this.emitVisible("<"));
+        i += 1;
         continue;
       }
 
-      // Check for a partial `<folded_branch` or `</folded_branch>` prefix at end of buffer.
-      const lastLt = buf.lastIndexOf("<");
-      if (lastLt !== -1 && !(lastLt > 0 && buf[lastLt - 1] === "`")) {
-        const tail = buf.slice(lastLt).toLowerCase();
-        if (
-          tail.length < closeTag.length &&
-          (openTag.startsWith(tail) || closeTag.startsWith(tail))
-        ) {
-          out += this.emitVisible(buf.slice(0, lastLt));
-          this.pending = buf.slice(lastLt);
-          return out;
-        }
-      }
-
-      out += this.emitVisible(buf);
-      return out;
+      const nextLt = buf.indexOf("<", i);
+      const nextTick = buf.indexOf("`", i);
+      let nextStop = len;
+      if (nextLt !== -1 && nextLt < nextStop) nextStop = nextLt;
+      if (nextTick !== -1 && nextTick < nextStop) nextStop = nextTick;
+      out.push(this.emitVisible(buf.slice(i, nextStop)));
+      i = nextStop;
     }
-    return out;
+
+    return out.join("");
   }
 
   flush(): string {
@@ -229,7 +343,7 @@ export class StreamingFoldBranchStripper {
     const rest = this.pending;
     this.pending = "";
     if (!rest) return "";
-    if (containsFoldedBranchMarkup(rest)) {
+    if (this.backtickFenceLen === 0 && containsFoldedBranchMarkup(rest)) {
       this._hadFoldedBranch = true;
       return "";
     }
@@ -513,7 +627,7 @@ export function formatFoldedBranchDigest(input: {
   bodyParts.push("Findings:");
   bodyParts.push(...stepLines);
 
-  let body = withoutSecrets(bodyParts.join("\n"));
+  let body = neutralizeFoldedBranchDelimiters(withoutSecrets(bodyParts.join("\n")));
   if (body.length > MAX_FOLDED_DIGEST_CHARS - 180) {
     body = `${body.slice(0, MAX_FOLDED_DIGEST_CHARS - 185)}…`;
   }

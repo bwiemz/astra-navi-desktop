@@ -4974,6 +4974,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let reasoningText = "";
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    const forwardedParamCalls = new Map<number, string>();
     /** When this step's reading began, for a server whose progress reports carry no time. */
     let readStartedAt: number | null = null;
 
@@ -5078,6 +5079,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         if (entry.function?.name) acc.name += entry.function.name;
         if (entry.function?.arguments) {
           acc.args += entry.function.arguments;
+          toolAcc.set(idx, acc);
           const realName = input.nameMap.wireToReal.get(acc.name) ?? acc.name;
           const guardCheck = stepParamGuard.pushChunk({
             callIndex: idx,
@@ -5095,14 +5097,16 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
             stepAbortController.abort(trippedGuardError);
             break;
           }
+          forwardedParamCalls.set(idx, realName);
           input.options.onFunctionCallParamsChunk?.({
             callIndex: idx,
             functionName: realName,
             paramsChunk: entry.function.arguments,
             done: false,
           });
+        } else {
+          toolAcc.set(idx, acc);
         }
-        toolAcc.set(idx, acc);
       }
     };
 
@@ -5147,6 +5151,17 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       if (trippedGuardError) {
         await reader.cancel().catch(() => undefined);
       }
+      // Always close every forwarded tool-param stream (`done: true`) — including on guard trip
+      // or read error — so outer turn-scoped `StreamingJsonParamGuard`s (e.g. in `Brain`) reset
+      // cleanly before the next recovered tool step on `callIndex: 0`.
+      for (const [idx, fnName] of forwardedParamCalls.entries()) {
+        input.options.onFunctionCallParamsChunk?.({
+          callIndex: idx,
+          functionName: fnName,
+          paramsChunk: "",
+          done: true,
+        });
+      }
       deadline.dispose();
       reader.releaseLock();
       cleanupStepSignal();
@@ -5154,17 +5169,6 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
 
     if (trippedGuardError && !input.options.signal?.aborted) {
       throw trippedGuardError;
-    }
-
-    for (const [idx, entry] of toolAcc.entries()) {
-      if (entry.name.length > 0) {
-        input.options.onFunctionCallParamsChunk?.({
-          callIndex: idx,
-          functionName: input.nameMap.wireToReal.get(entry.name) ?? entry.name,
-          paramsChunk: "",
-          done: true,
-        });
-      }
     }
 
     const toolCalls = [...toolAcc.entries()]

@@ -1782,6 +1782,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     let reasoningText = "";
     let inReasoningSegment = false;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+    const forwardedParamCalls = new Map<number, string>();
 
     const handleLine = (line: string): void => {
       if (trippedGuardError) return;
@@ -1850,6 +1851,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
         if (entry.function?.name) acc.name += entry.function.name;
         if (entry.function?.arguments) {
           acc.args += entry.function.arguments;
+          toolAcc.set(idx, acc);
           const realName = nameMap.wireToReal.get(acc.name) ?? acc.name;
           const guardCheck = stepParamGuard.pushChunk({
             callIndex: idx,
@@ -1867,14 +1869,16 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             stepAbortController.abort(trippedGuardError);
             break;
           }
+          forwardedParamCalls.set(idx, realName);
           options.onFunctionCallParamsChunk?.({
             callIndex: idx,
             functionName: realName,
             paramsChunk: entry.function.arguments,
             done: false,
           });
+        } else {
+          toolAcc.set(idx, acc);
         }
-        toolAcc.set(idx, acc);
       }
     };
 
@@ -1910,6 +1914,17 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       if (trippedGuardError) {
         await reader.cancel().catch(() => undefined);
       }
+      // Always close every forwarded tool-param stream (`done: true`) — including on guard trip
+      // or read error — so outer turn-scoped `StreamingJsonParamGuard`s (e.g. in `Brain`) reset
+      // cleanly before the next recovered tool step on `callIndex: 0`.
+      for (const [idx, fnName] of forwardedParamCalls.entries()) {
+        options.onFunctionCallParamsChunk?.({
+          callIndex: idx,
+          functionName: fnName,
+          paramsChunk: "",
+          done: true,
+        });
+      }
       reader.releaseLock();
       cleanupStepSignal();
     }
@@ -1925,17 +1940,6 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       fullText += foldTail;
       this.outputTokens += approxTokens(foldTail);
       options.onTextChunk?.(foldTail);
-    }
-
-    for (const [idx, entry] of toolAcc.entries()) {
-      if (entry.name.length > 0) {
-        options.onFunctionCallParamsChunk?.({
-          callIndex: idx,
-          functionName: nameMap.wireToReal.get(entry.name) ?? entry.name,
-          paramsChunk: "",
-          done: true,
-        });
-      }
     }
 
     const toolCalls = [...toolAcc.entries()]

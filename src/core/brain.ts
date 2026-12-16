@@ -4327,6 +4327,23 @@ export class Brain {
       // P4-1 (3): Bounded 1-shot empty-reply & `<folded_branch>` anti-echo recovery for normal
       // user turns (fixes empty outputs after thinking budget exhaustion, post-tool empty
       // completions, or echoed `<folded_branch>` markup without infinite retry loops).
+      const hasVisibleNonStreamReturn =
+        !receivedTextChunk &&
+        typeof rawPromptReturn === "string" &&
+        stripFoldedBranchMarkup(stripThinkingBlocks(rawPromptReturn))
+          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
+          .trim().length > 0;
+      const willQueueEmptyOrFoldRetry =
+        !signal.aborted &&
+        !message.event &&
+        !message.correction &&
+        !message.emptyRetry &&
+        !this.replyHasText &&
+        !hasVisibleNonStreamReturn &&
+        (receivedTextChunk || receivedResponseChunk || this.toolsDone > 0 || sawFoldedBranchEcho) &&
+        !this.turnRefused &&
+        !followUps.some((followUp) => followUp.correction !== undefined) &&
+        !this.backlog.some((waiting) => !waiting.event);
       if (!signal.aborted && sawFoldedBranchEcho && typeof deps.engine.setHistory === "function") {
         const hist = deps.engine.getHistory();
         const cleaned = hist
@@ -4338,22 +4355,16 @@ export class Brain {
             return { ...item, response: parts };
           })
           .filter((item) => !(item.type === "model" && item.response.length === 0));
-        if (
-          cleaned.length > 0 &&
-          cleaned.at(-1)?.type === "user" &&
-          !this.replyHasText &&
-          this.toolsDone === 0
-        ) {
-          cleaned.pop();
+        // Keep Captain's original user message intact when queuing the bounded 1-shot retry so the
+        // retry can still see what Captain asked; drop trailing orphaned user/retry turns only when
+        // NOT queuing a retry (e.g. fail-safe fallback on `emptyRetry` to avoid history pollution).
+        if (!willQueueEmptyOrFoldRetry && !this.replyHasText && this.toolsDone === 0) {
+          while (cleaned.length > 0 && cleaned.at(-1)?.type === "user") {
+            cleaned.pop();
+          }
         }
         deps.engine.setHistory(cleaned);
       }
-      const hasVisibleNonStreamReturn =
-        !receivedTextChunk &&
-        typeof rawPromptReturn === "string" &&
-        stripFoldedBranchMarkup(stripThinkingBlocks(rawPromptReturn))
-          .replace(/\[\[\s*[a-z]{3,14}\s*\]\]/gi, " ")
-          .trim().length > 0;
       if (
         !signal.aborted &&
         sawFoldedBranchEcho &&
@@ -4365,18 +4376,7 @@ export class Brain {
         this.moodStream.push(FOLDED_BRANCH_ECHO_SAFE_FALLBACK);
         this.moodStream.flush();
       }
-      if (
-        !signal.aborted &&
-        !message.event &&
-        !message.correction &&
-        !message.emptyRetry &&
-        !this.replyHasText &&
-        !hasVisibleNonStreamReturn &&
-        (receivedTextChunk || receivedResponseChunk || this.toolsDone > 0 || sawFoldedBranchEcho) &&
-        !this.turnRefused &&
-        !followUps.some((followUp) => followUp.correction !== undefined) &&
-        !this.backlog.some((waiting) => !waiting.event)
-      ) {
+      if (willQueueEmptyOrFoldRetry) {
         const recoveryBase = sawFoldedBranchEcho
           ? "Your last reply echoed internal context-archive XML markup instead of a real response. Never output context-archive tags. Answer Captain's last message directly in plain text or call a tool now."
           : this.toolsDone > 0
