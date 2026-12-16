@@ -3964,7 +3964,12 @@ export class Brain {
         onTextChunk: (chunk) => {
           receivedTextChunk = true;
           const cleanChunk = foldStripper.push(chunk);
-          if (!cleanChunk) return;
+          if (!cleanChunk) {
+            // Preserve #183 empty/stripped-chunk reset: a reply not yet open has no text, so
+            // an earlier turn's `replyHasText = true` never blocks this turn's recovery retry.
+            if (!this.replyOpen) this.replyHasText = false;
+            return;
+          }
           if (!this.moodStream.isHoldingForVerification() && !this.moodStream.isSentenceGateArmed()) {
             this.openReply();
           } else if (!this.replyOpen) {
