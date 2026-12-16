@@ -329,6 +329,12 @@ export interface StoryDraftView {
   when: string;
 }
 
+/**
+ * The review card's draft, and whether the store can read now: false is "Unlock to save." with
+ * Save disabled. `ended` once the offer is no longer held.
+ */
+export type StoryDraftAnswer = { draft: StoryDraftView; readable: boolean } | { ended: true };
+
 /** How saving a story ended; a refusal's `reason` is the card's own words. */
 export type StorySaveResult = { ok: true } | { ok: false; reason: string };
 
@@ -1093,8 +1099,8 @@ export interface AichanBridge {
   ideOpenLocation(id: string): Promise<IdeOpenAnswer>;
   /** IDE sessions came or went: ask `ideCanOpen` again. Returns a function that stops it. */
   onIdeClientsChanged(listener: () => void): () => void;
-  /** The draft of a card's story offer (C1), or `ended` once the offer is no longer held. */
-  storyDraft(offerId: string): Promise<StoryDraftView | { ended: true }>;
+  /** The draft of a card's story offer (C1) and whether it can be saved now, or `ended`. */
+  storyDraft(offerId: string): Promise<StoryDraftAnswer>;
   /** Saves the offer's story with his own words only: the draft is the one main holds. */
   storySave(
     offerId: string,

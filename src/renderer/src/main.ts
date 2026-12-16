@@ -60,7 +60,7 @@ import {
   waitingLabel,
   worthLogging,
 } from "./conversation.ts";
-import { detailCard, refreshDetailCards } from "./detailCard.ts";
+import { detailCard, refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
 import { herItem } from "./logEntry.ts";
 import { renderMarkdown } from "./markdown.ts";
 import { ReplyStartTally } from "./replyStartOutcome.ts";
@@ -3277,6 +3277,9 @@ async function start(): Promise<void> {
   bridge.onForgotten(forgetLog);
   // An editor came or went: each card asks again which of its items can be opened.
   bridge.onIdeClientsChanged(() => refreshDetailCards(document));
+  // He is back in her window: each story line asks again, so a delete or an exclusion made in
+  // settings is seen now (C1, D-12).
+  window.addEventListener("focus", () => refreshStoryLines(document));
   // Her reply was stopped: what was waiting behind it gets no answer, so nothing waits for one.
   bridge.onDropped((typedTaken) => dropWaiting(saidWaiting, typedTaken));
   bridge.onAvatarReaction(({ event }) => {

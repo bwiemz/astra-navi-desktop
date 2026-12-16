@@ -333,6 +333,7 @@ describe("stories calls in the daemon (C1 Task 5)", () => {
         evidence: draft.evidence,
         when: whenWords("Orbit", "Editor"),
       },
+      readable: true,
     });
     const text = JSON.stringify(answer);
     expect(text).not.toContain(rig.root);
@@ -341,6 +342,31 @@ describe("stories calls in the daemon (C1 Task 5)", () => {
     // Reading the draft takes nothing and saves nothing (A6).
     expect(rig.offers.get(offerId)).not.toBeNull();
     expect(rig.store.listForSettings()).toEqual([]);
+  });
+
+  it("the draft says whether the store can read now, so the card can say to unlock (R48)", async () => {
+    const rig = await handlerRig();
+    // A story on disk, so a store with another key has a sealed file it can't open.
+    await addOk(rig.store, draftFor(rig.root));
+    const offerId = rig.offers.create(draftFor(rig.root));
+    expect(await rig.rpc("stories.draft", { offerId })).toMatchObject({
+      draft: { goal: PREFILL },
+      readable: true,
+    });
+
+    const locked = await rig.lockedStore();
+    expect(locked.canRead()).toBe(false);
+    rig.held.stories = { store: locked, offers: rig.offers };
+    // Still shown, and the offer is kept: he can unlock and save it.
+    expect(await rig.rpc("stories.draft", { offerId })).toMatchObject({
+      draft: { goal: PREFILL },
+      readable: false,
+    });
+    const { createStoriesCalls } = await import("../src/daemon/handlers/storiesHandlers.ts");
+    expect(createStoriesCalls(() => rig.held.stories).draft({ offerId })).toMatchObject({
+      readable: false,
+    });
+    expect(rig.offers.get(offerId)).not.toBeNull();
   });
 
   it("with no stories every call answers as locked or empty (R26)", async () => {

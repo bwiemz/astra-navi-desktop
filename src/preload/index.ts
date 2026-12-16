@@ -26,7 +26,7 @@ import type {
   StageEmbodimentConfig,
   StageNeuralAnimationTelemetry,
   StagePresenceEnums,
-  StoryDraftView,
+  StoryDraftAnswer,
   StorySaveResult,
   TacticalOfficerStatus,
   VoiceEvent,
@@ -293,7 +293,7 @@ const bridge: AichanBridge = {
     return () => ipcRenderer.off("ide-bridge:clients-changed", heard);
   },
   storyDraft: (offerId) =>
-    ipcRenderer.invoke("stories:draft", offerId) as Promise<StoryDraftView | { ended: true }>,
+    ipcRenderer.invoke("stories:draft", offerId) as Promise<StoryDraftAnswer>,
   storySave: (offerId, his) =>
     ipcRenderer.invoke("stories:save", offerId, his) as Promise<StorySaveResult>,
   storyLine: (id) => ipcRenderer.invoke("stories:line", id) as Promise<{ text: string } | null>,

@@ -854,6 +854,176 @@ body[data-mood="sad"] {
   color: var(--nebula);
 }
 
+/*
+  Shared stories (C1): a fixed item is edged green and marked "Fixed"; the card's one "Save what
+  fixed it" opens the review card under it; a saved story's line sits under its item.
+*/
+.detail-item[data-resolved] {
+  border-left-color: var(--signal);
+}
+
+.detail-fixed {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--signal);
+  border-radius: 999px;
+  background: var(--signal-soft);
+  color: var(--signal);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.detail-card .code-copy-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.detail-card .code-copy-btn:disabled:hover {
+  border-color: var(--edge);
+  color: var(--starlight);
+}
+
+.detail-callback {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  margin: 6px 0 0;
+}
+
+.detail-callback-line {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--nebula);
+}
+
+.detail-offer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 7px 13px;
+  border-top: 1px solid var(--hull-line);
+}
+
+.detail-saved {
+  color: var(--signal);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.story-review {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px 10px 13px;
+  border-top: 1px solid var(--hull-line);
+}
+
+.story-part {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.story-label {
+  margin: 0;
+  color: var(--holo-hi);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.story-review input,
+.story-review textarea {
+  width: 100%;
+  padding: 4px 7px;
+  border: 1px solid var(--hull-line);
+  border-radius: 6px;
+  background: var(--hull);
+  color: var(--starlight);
+  font: inherit;
+}
+
+.story-review textarea {
+  resize: vertical;
+}
+
+.story-review input:focus-visible,
+.story-review textarea:focus-visible {
+  outline: 2px solid var(--holo);
+  outline-offset: 1px;
+}
+
+.story-hint {
+  margin: -5px 0 0;
+  color: var(--nebula);
+  font-size: 0.92em;
+}
+
+.story-items,
+.story-steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.story-item-location {
+  overflow-wrap: anywhere;
+  color: var(--holo-hi);
+  font-family: var(--font-code);
+}
+
+.story-item-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--starlight);
+  font-family: var(--font-code);
+}
+
+.story-step {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--nebula);
+}
+
+.story-step[data-outcome="failed"] .story-step-outcome {
+  color: var(--flare);
+}
+
+.story-step[data-outcome="passed"] .story-step-outcome {
+  color: var(--signal);
+}
+
+.story-step-branch {
+  overflow-wrap: anywhere;
+  font-family: var(--font-code);
+}
+
+.story-when {
+  margin: 0;
+  color: var(--starlight);
+}
+
+.story-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.story-status {
+  color: var(--beacon);
+}
+
+.story-ended {
+  margin: 0;
+  color: var(--nebula);
+}
+
 /* ---------- what she is doing right now ---------- */
 
 .activity {

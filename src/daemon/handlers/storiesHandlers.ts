@@ -26,7 +26,10 @@ export interface StoryText {
 export type StorySaveAnswer = { ok: true; id: string } | { ok: false; reason: string };
 
 export interface StoriesCalls {
-  draft(params: { offerId: string }): { draft: StoryDraftView } | { ended: true };
+  /** `readable` is whether the store can read now: false is "Unlock to save." on the card (R48). */
+  draft(params: {
+    offerId: string;
+  }): { draft: StoryDraftView; readable: boolean } | { ended: true };
   save(params: { offerId: string } & StoryText): Promise<StorySaveAnswer>;
   update(params: { id: string } & StoryText): Promise<{ ok: boolean }>;
   callbacks(params: { id: string; off: boolean }): Promise<{ ok: boolean }>;
@@ -94,7 +97,10 @@ export function createStoriesCalls(get: () => Stories | null): StoriesCalls {
       // Field by field, so nothing of the match key leaves, nor a field added to drafts later.
       const { goal, items, redForMs, failedRuns, steps, evidence } = draft;
       const when = whenWords(evidence.project, evidence.target);
-      return { draft: { goal, items, redForMs, failedRuns, steps, evidence, when } };
+      return {
+        draft: { goal, items, redForMs, failedRuns, steps, evidence, when },
+        readable: stories.store.canRead(),
+      };
     },
     save({ offerId, goal, fix }) {
       const under = saving.get(offerId);

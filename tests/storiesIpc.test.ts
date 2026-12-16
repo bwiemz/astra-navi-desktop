@@ -289,7 +289,10 @@ describe("stories calls in desktop main (C1 Task 6)", () => {
 
     // Reads are not gated: they answer while her data is locked.
     r.inProcess();
-    expect(await r.invoke("stories:draft", MAIN, offerId)).toMatchObject({ goal: PREFILL });
+    expect(await r.invoke("stories:draft", MAIN, offerId)).toMatchObject({
+      draft: { goal: PREFILL },
+      readable: true,
+    });
     expect(await r.invoke("stories:line", MAIN, id)).toEqual({
       text: expect.stringContaining("You've hit this before"),
     });
@@ -633,26 +636,40 @@ describe("stories calls in desktop main (C1 Task 6)", () => {
     }
   });
 
-  it("the window gets the draft itself, with no match key; an ended offer is ended", async () => {
+  it("the window gets the draft and whether it can be saved, with no match key; an ended offer is ended", async () => {
     const r = await rig();
     const offerId = r.offers.create(draftFor(r.root));
     const view = await r.invoke("stories:draft", MAIN, offerId);
     expect(view).toStrictEqual({
-      goal: PREFILL,
-      items: [ITEM],
-      redForMs: 5 * 60_000,
-      failedRuns: 2,
-      steps: draftFor(r.root).steps,
-      evidence: draftFor(r.root).evidence,
-      when: whenWords("Orbit", "Editor"),
+      draft: {
+        goal: PREFILL,
+        items: [ITEM],
+        redForMs: 5 * 60_000,
+        failedRuns: 2,
+        steps: draftFor(r.root).steps,
+        evidence: draftFor(r.root).evidence,
+        when: whenWords("Orbit", "Editor"),
+      },
+      readable: true,
     });
     expect(JSON.stringify(view)).not.toContain(r.root);
     expect(await r.invoke("stories:draft", MAIN, "offer-none")).toEqual({ ended: true });
 
-    // Attached: the daemon's draft, unwrapped; anything else is ended.
-    const shown = { ...(view as object) };
-    r.attachedTo(fakeRemote(() => ({ draft: shown })));
-    expect(await r.invoke("stories:draft", MAIN, offerId)).toStrictEqual(shown);
+    // Attached: the daemon's draft and its readable, by name; readable is true only when the
+    // daemon says so, and any other answer is ended.
+    const shown = { ...(view as { draft: object }).draft };
+    r.attachedTo(fakeRemote(() => ({ draft: shown, readable: true, extra: "dropped" })));
+    expect(await r.invoke("stories:draft", MAIN, offerId)).toStrictEqual({
+      draft: shown,
+      readable: true,
+    });
+    for (const readable of [false, undefined, "yes", 1]) {
+      r.attachedTo(fakeRemote(() => ({ draft: shown, readable })));
+      expect(await r.invoke("stories:draft", MAIN, offerId)).toStrictEqual({
+        draft: shown,
+        readable: false,
+      });
+    }
     for (const answer of [{ ended: true }, null, { draft: "x" }, "draft"]) {
       r.attachedTo(fakeRemote(() => answer));
       expect(await r.invoke("stories:draft", MAIN, offerId)).toEqual({ ended: true });
@@ -836,8 +853,12 @@ describe("stories calls in desktop main (C1 Task 6)", () => {
     expectTypeOf<StoryDraftView>().not.toHaveProperty("match");
     expectTypeOf<Extract<StoryView, { kind: "story" }>>().not.toHaveProperty("match");
 
+    // The draft answer says whether it can be saved now (R48), as the daemon's does.
     expectTypeOf<AichanBridge["storyDraft"]>().toEqualTypeOf<
-      (offerId: string) => Promise<StoryDraftView | { ended: true }>
+      (offerId: string) => Promise<{ draft: StoryDraftView; readable: boolean } | { ended: true }>
+    >();
+    expectTypeOf<ReturnType<StoriesCalls["draft"]>>().toExtend<
+      Awaited<ReturnType<AichanBridge["storyDraft"]>>
     >();
     expectTypeOf<AichanBridge["storySave"]>().toEqualTypeOf<
       (

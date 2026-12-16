@@ -1,13 +1,30 @@
 import type { AichanBridge, DetailItem, IdeCanOpenAnswer } from "../../shared/ipc.ts";
+import { itemWords, storyCard, type StoryCardClose } from "./storyCard.ts";
 
 /**
  * The card under her reply (8B-3b): what her tools read, word for word. Each item shows where it
  * is in code font, its exact words, Copy, and an "Open in …" button while an editor can open it.
  * Item text is tool output, so everything here is set as text, never as markup.
+ *
+ * Shared stories (C1): a fixed item is marked "Fixed", and a card whose fixed items carry an
+ * offer has one "Save what fixed it", which opens the review card under it. An item that matched
+ * a saved story shows the line main gives for it, with "Don't bring this up again".
  */
 
-/** What a card needs of the desktop app: the clipboard, and the editor jump by id. */
-export type DetailCardDeps = Pick<AichanBridge, "copyText" | "ideCanOpen" | "ideOpenLocation">;
+/**
+ * What a card needs of the desktop app: the clipboard, the editor jump by id, and the story
+ * calls for its offer and its callback lines.
+ */
+export type DetailCardDeps = Pick<
+  AichanBridge,
+  | "copyText"
+  | "ideCanOpen"
+  | "ideOpenLocation"
+  | "storyDraft"
+  | "storySave"
+  | "storyLine"
+  | "storyCallbacksOff"
+>;
 
 /** How long a refused open says why under its item. */
 export const REFUSAL_SHOWN_MS = 4_000;
@@ -20,6 +37,9 @@ const COULD_NOT_OPEN = "Her editor could not open that file.";
 
 /** Each card on the page with jumps, and how it asks main again which of them can be opened. */
 const askAgain = new WeakMap<Element, () => void>();
+
+/** Each item on the page showing a story's line, and how it asks main for that line again. */
+const askLineAgain = new WeakMap<Element, () => void>();
 
 /** The button's words for the editor a session named. */
 function openLabel(ide: string): string {
@@ -36,11 +56,12 @@ function locationOf(item: DetailItem): string | null {
   return `${item.file}:${item.line}${column}`;
 }
 
-/** What Copy puts on the clipboard: `file:line: text`, or the words alone when no file is named. */
+/** What Copy puts on the clipboard: `file:line: words`, or the words alone when no file is named. */
 function copiedText(item: DetailItem): string {
-  if (item.file === undefined) return item.text;
+  const words = itemWords(item);
+  if (item.file === undefined) return words;
   const at = item.line === undefined ? item.file : `${item.file}:${item.line}`;
-  return `${at}: ${item.text}`;
+  return `${at}: ${words}`;
 }
 
 function button(className: string, label: string): HTMLButtonElement {
@@ -62,6 +83,13 @@ function itemElement(
   if (item.severity !== undefined) row.dataset["severity"] = item.severity;
   const head = document.createElement("div");
   head.className = "detail-head";
+  if (item.resolved === true) {
+    row.dataset["resolved"] = "";
+    const fixed = document.createElement("span");
+    fixed.className = "detail-fixed";
+    fixed.textContent = "Fixed";
+    head.append(fixed);
+  }
   const where = locationOf(item);
   if (where !== null) {
     const place = document.createElement("code");
@@ -80,8 +108,9 @@ function itemElement(
 
   const words = document.createElement("pre");
   words.className = "detail-text";
-  words.textContent = item.text;
+  words.textContent = itemWords(item);
   row.append(head, words);
+  if (item.storyId !== undefined) showStoryLine(row, words, item.storyId, deps);
 
   const { jumpId } = item;
   if (jumpId !== undefined) {
@@ -113,6 +142,70 @@ function itemElement(
     head.append(open);
   }
   return row;
+}
+
+/**
+ * The line main gives for the saved story `storyId`, under the item's words, with "Don't bring
+ * this up again" under it. It is asked for now; once shown, `refreshStoryLines` asks again, and
+ * a null answer (or a call that fails) takes the line and its button away.
+ */
+function showStoryLine(
+  row: HTMLLIElement,
+  words: HTMLElement,
+  storyId: string,
+  deps: DetailCardDeps,
+): void {
+  let shown: { callback: HTMLDivElement; line: HTMLParagraphElement } | null = null;
+  // Only the newest answer counts: a re-ask may pass one still on its way.
+  let asked = 0;
+  const drop = (): void => {
+    asked += 1;
+    shown?.callback.remove();
+    shown = null;
+    askLineAgain.delete(row);
+  };
+  const show = (text: string): void => {
+    if (shown === null) {
+      const callback = document.createElement("div");
+      callback.className = "detail-callback";
+      const line = document.createElement("p");
+      line.className = "detail-callback-line";
+      const off = button("code-copy-btn detail-callback-off", "Don't bring this up again");
+      off.addEventListener("click", () => {
+        off.disabled = true;
+        deps.storyCallbacksOff(storyId).then(
+          (answer) => {
+            off.disabled = false;
+            if (!answer.ok) return;
+            drop();
+            // Her other cards showing this story's line ask again, and it goes from them too.
+            refreshStoryLines(document);
+          },
+          () => (off.disabled = false),
+        );
+      });
+      callback.append(line, off);
+      words.after(callback);
+      shown = { callback, line };
+      askLineAgain.set(row, ask);
+    }
+    shown.line.textContent = text;
+  };
+  const ask = (): void => {
+    asked += 1;
+    const ticket = asked;
+    deps.storyLine(storyId).then(
+      (answer) => {
+        if (ticket !== asked) return;
+        if (answer === null) drop();
+        else show(answer.text);
+      },
+      () => {
+        if (ticket === asked) drop();
+      },
+    );
+  };
+  ask();
 }
 
 /** Each open button as main answered: named for the editor that would open it, or hidden. */
@@ -149,6 +242,11 @@ export function detailCard(
     rest.textContent = `and ${more} more`;
     card.append(rest);
   }
+  // Every fixed item of a green-again card shares one offer: one button for the card.
+  const offerId = items.find(
+    (item) => item.resolved === true && item.offerId !== undefined,
+  )?.offerId;
+  if (offerId !== undefined) card.append(offerFoot(card, offerId, deps));
   if (opens.size > 0) {
     // Only the newest answer counts: an editor may come or go while one is on its way.
     let asked = 0;
@@ -170,7 +268,46 @@ export function detailCard(
   return card;
 }
 
+/**
+ * The card's "Save what fixed it". It opens the review card under the card, once: a press while
+ * one is open does nothing. Saved, the button becomes "Saved.".
+ */
+function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HTMLDivElement {
+  const foot = document.createElement("div");
+  foot.className = "detail-offer";
+  const save = button("code-copy-btn detail-offer-save", "Save what fixed it");
+  let review: HTMLElement | null = null;
+  save.addEventListener("click", () => {
+    if (review !== null) return;
+    const opened = storyCard(offerId, deps, (how: StoryCardClose) => {
+      opened.remove();
+      if (review === opened) review = null;
+      if (how !== "saved") return;
+      // A save that answers after Not now still saved: no other review of the offer stays open.
+      review?.remove();
+      review = null;
+      const saved = document.createElement("span");
+      saved.className = "detail-saved";
+      saved.setAttribute("role", "status");
+      saved.textContent = "Saved.";
+      save.replaceWith(saved);
+    });
+    review = opened;
+    card.append(opened);
+  });
+  foot.append(save);
+  return foot;
+}
+
 /** An editor came or went: every card in `root` asks main again which items it can open. */
 export function refreshDetailCards(root: ParentNode): void {
   for (const card of root.querySelectorAll(".detail-card")) askAgain.get(card)?.();
+}
+
+/**
+ * Her window has his attention again, or he just turned a story's callbacks off: every story
+ * line shown in `root` asks main again. A null answer takes it away; a new text replaces it.
+ */
+export function refreshStoryLines(root: ParentNode): void {
+  for (const row of root.querySelectorAll(".detail-item")) askLineAgain.get(row)?.();
 }

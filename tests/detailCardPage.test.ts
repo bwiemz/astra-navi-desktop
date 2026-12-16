@@ -1,4 +1,4 @@
-import type { Element, HTMLElement } from "happy-dom";
+import type { Document, Element, HTMLButtonElement, HTMLElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrainEvent, DetailItem, IdeCanOpenAnswer, IdeOpenAnswer } from "../src/shared/ipc.ts";
 import type { StageWorkPresence, WorkPresencePhase } from "../src/shared/workPresence.ts";
@@ -511,6 +511,281 @@ describe("her tools' exact words in a card under her reply", () => {
         expect(card.querySelector(".detail-more")?.textContent).toBe("and 2 more");
       }
       expect(companion.queryAll(".detail-more")).toHaveLength(2);
+    },
+    testLimit(30_000),
+  );
+});
+
+/** C1 shared stories: the error code, the fixed card and the callback line. */
+
+const CODED: DetailItem = {
+  source: "build",
+  file: "Source/Inv.cpp",
+  line: 142,
+  code: "C2065",
+  text: "'FInventorySlot': undeclared identifier",
+  severity: "error",
+};
+const CODED_NO_FILE: DetailItem = {
+  source: "build",
+  code: "LNK2019",
+  text: "unresolved external symbol",
+  severity: "error",
+};
+const FIXED_JUMP: DetailItem = { ...ERROR, resolved: true, offerId: "offer-1" };
+const FIXED_CODED: DetailItem = { ...CODED, resolved: true, offerId: "offer-1" };
+const FIXED_NO_OFFER: DetailItem = {
+  source: "build",
+  file: "Source/Bag.cpp",
+  line: 9,
+  text: "'Count': is not a member of 'FBag'",
+  severity: "error",
+  resolved: true,
+};
+const OFFER_NOT_FIXED: DetailItem = { ...WARNING, offerId: "offer-2" };
+const SEEN_BEFORE: DetailItem = { ...ERROR, jumpId: undefined, storyId: "story-1" };
+const LINE = `You've hit this before (Dec 15, feat/ui). What got it passing, in your words: "<b>forward-declared</b> X"`;
+const OTHER_LINE = `You've hit this before (Dec 15, main): it passed 40 minutes later. What fixed it wasn't recorded.`;
+const NEVER_AGAIN = "Don't bring this up again";
+
+/** Main's answer to `stories:line`, for each story id asked about, as it is now. */
+function storyLines(
+  companion: CompanionPage,
+  answer: (id: string) => { text: string } | null,
+): void {
+  companion.electron.invokeHandlers.set("stories:line", (_event, id: unknown) =>
+    answer(id as string),
+  );
+}
+
+function rowsOf(card: HTMLElement | undefined): HTMLElement[] {
+  return [...(card?.querySelectorAll<HTMLElement>(".detail-item") ?? [])];
+}
+
+/** Each shown callback line's words, in page order (her balloon's card, then her log's). */
+function callbackLines(companion: CompanionPage): string[] {
+  return companion.queryAll(".detail-callback-line").map((line) => line.textContent ?? "");
+}
+
+function buttonsLabelled(
+  root: Element | Document | null | undefined,
+  label: string,
+): HTMLElement[] {
+  return [...(root?.querySelectorAll<HTMLElement>("button") ?? [])].filter(
+    (button) => button.textContent === label,
+  );
+}
+
+function focusWindow(companion: CompanionPage): void {
+  companion.window.dispatchEvent(new companion.window.Event("focus"));
+}
+
+describe("the fixed card and the callback line (C1)", () => {
+  it(
+    "the error code shows before its words, and Copy copies what is shown (R44)",
+    async () => {
+      const companion = await open();
+      reply(companion, "r1", "The build failed.");
+      brain(companion, detail("r1", [CODED, CODED_NO_FILE, FAILED_TEST]));
+      await companion.settle();
+
+      const rows = rowsOf(cardsIn(companion, "#balloon")[0]);
+      expect(rows.map((row) => row.querySelector(".detail-text")?.textContent)).toEqual([
+        "C2065 'FInventorySlot': undeclared identifier",
+        "LNK2019 unresolved external symbol",
+        FAILED_TEST.text,
+      ]);
+      const copied: string[] = [];
+      for (const row of rows) {
+        const copy = row.querySelector<HTMLElement>(".detail-copy");
+        if (!copy) throw new Error("The item has no Copy button.");
+        companion.click(copy);
+        await companion.settle();
+        copied.push(companion.electron.clipboard.writes.at(-1) ?? "");
+      }
+      expect(copied).toEqual([
+        "Source/Inv.cpp:142: C2065 'FInventorySlot': undeclared identifier",
+        "LNK2019 unresolved external symbol",
+        FAILED_TEST.text,
+      ]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    'resolved items show "Fixed" and the card has one "Save what fixed it" button',
+    async () => {
+      const companion = await open();
+      canOpen(companion, () => ({ ide: "vscode" }));
+      reply(companion, "r1", "It builds again.");
+      brain(companion, detail("r1", [FIXED_JUMP, FIXED_CODED]));
+      brain(companion, IDLE);
+      await companion.settle();
+
+      const cards = companion.queryAll<HTMLElement>(".detail-card");
+      // Her balloon's card and her log entry's.
+      expect(cards).toHaveLength(2);
+      for (const card of cards) {
+        const rows = rowsOf(card);
+        expect(
+          rows.map((row) => row.querySelector(".detail-head .detail-fixed")?.textContent),
+        ).toEqual(["Fixed", "Fixed"]);
+        // One button for the whole card: every item shares the offer.
+        expect(buttonsLabelled(card, "Save what fixed it")).toHaveLength(1);
+        // A fixed item keeps its Copy and its "Open in …".
+        expect(rows.map((row) => row.querySelector(".detail-copy") !== null)).toEqual([true, true]);
+        const open = rows[0]?.querySelector<HTMLElement>(".detail-open");
+        expect(open?.hidden).toBe(false);
+        expect(open?.textContent).toBe("Open in VS Code");
+      }
+      expect(companion.button("Save what fixed it", "balloon")).toBeTruthy();
+      // Nothing is asked of main until he presses it.
+      expect(companion.calls("stories:draft")).toEqual([]);
+
+      // A fixed item with no offer is marked, and an offer on an item that isn't fixed is no
+      // offer: no button.
+      reply(companion, "r2", "Some of it.");
+      brain(companion, detail("r2", [FIXED_NO_OFFER, OFFER_NOT_FIXED]));
+      brain(companion, IDLE);
+      await companion.settle();
+      const [live] = cardsIn(companion, "#balloon");
+      expect(
+        rowsOf(live).map((row) => row.querySelector(".detail-fixed")?.textContent ?? null),
+      ).toEqual(["Fixed", null]);
+      expect(buttonsLabelled(live, "Save what fixed it")).toEqual([]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "an item with storyId shows the line main gives, set as text",
+    async () => {
+      const companion = await open();
+      storyLines(companion, (id) => {
+        if (id === "story-1") return { text: LINE };
+        if (id === "story-broken") throw new Error("The daemon link was lost.");
+        return null;
+      });
+      const gone: DetailItem = { ...FAILED_TEST, storyId: "story-gone" };
+      const broken: DetailItem = { ...CODED, storyId: "story-broken" };
+      reply(companion, "r1", "The build failed.");
+      brain(companion, detail("r1", [SEEN_BEFORE, gone, broken, WARNING]));
+      brain(companion, IDLE);
+      await companion.settle();
+
+      const [card] = cardsIn(companion, "#balloon");
+      const rows = rowsOf(card);
+      const line = rows[0]?.querySelector(".detail-callback-line");
+      // Main's words exactly, as text: nothing in them is markup.
+      expect(line?.textContent).toBe(LINE);
+      expect(line?.tagName).toBe("P");
+      expect(card?.querySelector("b")).toBeNull();
+      // Under the item's words, with its control under the line.
+      const callback = line?.closest(".detail-callback");
+      expect(callback?.previousElementSibling?.classList.contains("detail-text")).toBe(true);
+      expect(buttonsLabelled(callback, NEVER_AGAIN)).toHaveLength(1);
+      // Null, a failed call, and an item with no story: no line and no control.
+      for (const row of rows.slice(1)) {
+        expect(row.querySelector(".detail-callback")).toBeNull();
+        expect(buttonsLabelled(row, NEVER_AGAIN)).toEqual([]);
+      }
+      // Only the items with a story are asked about, by its id; once per card.
+      const asked = companion.calls("stories:line").map((call) => call.args);
+      expect(asked).toHaveLength(6);
+      expect(new Set(asked.map((args) => args[0]))).toEqual(
+        new Set(["story-1", "story-gone", "story-broken"]),
+      );
+      expect(asked.every((args) => args.length === 1)).toBe(true);
+      expect(callbackLines(companion)).toEqual([LINE, LINE]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    '"Don\'t bring this up again" calls storyCallbacksOff and the line goes',
+    async () => {
+      const companion = await open();
+      const off = new Set<string>();
+      storyLines(companion, (id) => (off.has(id) ? null : { text: `${LINE} ${id}` }));
+      let toggle: (id: string) => { ok: boolean } = (id) => {
+        off.add(id);
+        return { ok: true };
+      };
+      companion.electron.invokeHandlers.set("stories:callbacks-off", (_event, id: unknown) =>
+        toggle(id as string),
+      );
+      reply(companion, "r1", "The build failed.");
+      brain(companion, detail("r1", [SEEN_BEFORE]));
+      brain(companion, IDLE);
+      await companion.settle();
+      expect(callbackLines(companion)).toEqual([`${LINE} story-1`, `${LINE} story-1`]);
+      const askedBefore = companion.calls("stories:line").length;
+
+      companion.click(companion.button(NEVER_AGAIN, "balloon"));
+      await companion.settle();
+      expect(companion.calls("stories:callbacks-off").map((call) => call.args)).toEqual([
+        ["story-1"],
+      ]);
+      // Gone from this card at once, and from her log's card by the re-ask right after.
+      expect(companion.queryAll(".detail-callback")).toEqual([]);
+      expect(companion.calls("stories:line").length).toBe(askedBefore + 1);
+
+      // A refused or failed toggle keeps the line, and he can press again.
+      toggle = () => ({ ok: false });
+      const again: DetailItem = { ...SEEN_BEFORE, storyId: "story-2" };
+      reply(companion, "r2", "It failed again.");
+      brain(companion, detail("r2", [again]));
+      brain(companion, IDLE);
+      await companion.settle();
+      companion.click(companion.button(NEVER_AGAIN, "balloon"));
+      await companion.settle();
+      expect(
+        cardsIn(companion, "#balloon")[0]?.querySelector(".detail-callback-line")?.textContent,
+      ).toBe(`${LINE} story-2`);
+      toggle = () => {
+        throw new Error("The daemon link was lost.");
+      };
+      companion.click(companion.button(NEVER_AGAIN, "balloon"));
+      await companion.settle();
+      const button: HTMLButtonElement = companion.button(NEVER_AGAIN, "balloon");
+      expect(button.disabled).toBe(false);
+      expect(companion.calls("stories:callbacks-off")).toHaveLength(3);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "focus re-asks and removes an excluded story's line",
+    async () => {
+      const companion = await open();
+      let answer: { text: string } | null = { text: LINE };
+      storyLines(companion, () => answer);
+      reply(companion, "r1", "The build failed.");
+      brain(companion, detail("r1", [SEEN_BEFORE]));
+      brain(companion, IDLE);
+      await companion.settle();
+      expect(callbackLines(companion)).toEqual([LINE, LINE]);
+
+      // A new text replaces it.
+      answer = { text: OTHER_LINE };
+      focusWindow(companion);
+      await companion.settle();
+      expect(callbackLines(companion)).toEqual([OTHER_LINE, OTHER_LINE]);
+
+      // Excluded in settings since: main answers null, and the line and its control go.
+      answer = null;
+      focusWindow(companion);
+      await companion.settle();
+      expect(companion.queryAll(".detail-callback")).toEqual([]);
+      expect(buttonsLabelled(companion.document, NEVER_AGAIN)).toEqual([]);
+
+      // A line that went is not asked about again.
+      const asked = companion.calls("stories:line").length;
+      answer = { text: LINE };
+      focusWindow(companion);
+      await companion.settle();
+      expect(companion.calls("stories:line")).toHaveLength(asked);
+      expect(callbackLines(companion)).toEqual([]);
     },
     testLimit(30_000),
   );

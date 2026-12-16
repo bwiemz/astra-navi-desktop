@@ -11,7 +11,7 @@
 import { ipcMain } from "electron";
 import { STORY_OFFER_ENDED, STORY_SAVE_FAILED, type Stories } from "../core/storyOffers.ts";
 import type { StoriesCalls, StoryText } from "../daemon/handlers/storiesHandlers.ts";
-import type { StoryDraftView, StorySaveResult } from "../shared/ipc.ts";
+import type { StoryDraftAnswer, StoryDraftView, StorySaveResult } from "../shared/ipc.ts";
 import type { StoryView } from "../shared/settings.ts";
 
 /** The daemon's stories when it runs inside the app, and the shared calls over them (R34). */
@@ -70,7 +70,7 @@ function namedText(his: StoryText): StoryText {
 
 /** The stories calls desktop main makes, each in process or on the attached daemon. */
 export interface MainStoriesCalls {
-  draft(offerId: string): Promise<StoryDraftView | { ended: true }>;
+  draft(offerId: string): Promise<StoryDraftAnswer>;
   save(offerId: string, his: StoryText): Promise<StorySaveResult>;
   update(id: string, his: StoryText): Promise<{ ok: boolean }>;
   callbacks(id: string, off: boolean): Promise<{ ok: boolean }>;
@@ -104,11 +104,17 @@ export function mainStoriesCalls(deps: StoriesRouteDeps): MainStoriesCalls {
       const calls = here();
       if (calls) {
         const answer = calls.draft({ offerId });
-        return "draft" in answer ? answer.draft : { ended: true };
+        return "draft" in answer
+          ? { draft: answer.draft, readable: answer.readable }
+          : { ended: true };
       }
-      const draft = (await read<{ draft?: StoryDraftView }>("stories.draft", { offerId }))?.draft;
+      // By name, and readable only on the daemon's own yes: anything else can't be saved (R48).
+      const answer = await read<{ draft?: StoryDraftView; readable?: unknown }>("stories.draft", {
+        offerId,
+      });
+      const draft = answer?.draft;
       return draft !== null && typeof draft === "object" && !Array.isArray(draft)
-        ? draft
+        ? { draft, readable: answer?.readable === true }
         : { ended: true };
     },
     async save(offerId, his) {
@@ -177,13 +183,10 @@ export interface StoriesIpcDeps extends StoriesRouteDeps {
 export function registerStoriesIpc(deps: StoriesIpcDeps): void {
   const stories = mainStoriesCalls(deps);
 
-  ipcMain.handle(
-    "stories:draft",
-    async (event, offerId: unknown): Promise<StoryDraftView | { ended: true }> => {
-      if (!deps.fromMainWindow(event)) throw new Error("Not allowed from here.");
-      return isStoryId(offerId) ? stories.draft(offerId) : { ended: true };
-    },
-  );
+  ipcMain.handle("stories:draft", async (event, offerId: unknown): Promise<StoryDraftAnswer> => {
+    if (!deps.fromMainWindow(event)) throw new Error("Not allowed from here.");
+    return isStoryId(offerId) ? stories.draft(offerId) : { ended: true };
+  });
 
   ipcMain.handle(
     "stories:save",
