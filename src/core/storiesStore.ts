@@ -224,6 +224,9 @@ const RecordSchema = z
 /** A record as kept: parsed, or the exact JSON value that would not parse (D-7). */
 type Entry = { kind: "story"; record: StoryRecord } | { kind: "raw"; id: string; raw: unknown };
 
+/** How `add` ended: the new story's id, or why it was refused. */
+type AddAnswer = { ok: true; id: string } | { ok: false; reason: string };
+
 function clean(raw: string, max: number): string {
   return sanitizeVisualText(withoutSecrets(raw), max).replace(/\s+/g, " ").trim();
 }
@@ -545,12 +548,33 @@ export class StoriesStore {
     return `${JSON.stringify(document, null, 2)}\n`;
   }
 
-  /** Queues a write of the store as it is when the write runs, not as it was when asked. */
-  private persist(): Promise<void> {
-    this.writeChain = this.writeChain
+  /**
+   * Makes one change and writes it, as one step of the write chain (R67). The change is made only
+   * once every write handed over before it has landed or been undone, against the store as it is
+   * then. When its own write fails, the store is put back as it was just before it, so memory
+   * never holds what the file doesn't, and the same call asked again really writes; the failure
+   * goes to the caller. A change that answers `write: false` writes nothing.
+   */
+  private change<T>(apply: () => { answer: T; write: boolean }): Promise<T> {
+    const step = this.writeChain
       .catch(() => undefined)
-      .then(() => this.doc.write(this.serialize()));
-    return this.writeChain;
+      .then(async (): Promise<T> => {
+        const before = structuredClone(this.entries);
+        try {
+          const { answer, write } = apply();
+          if (write) await this.doc.write(this.serialize());
+          return answer;
+        } catch (error) {
+          this.entries = before;
+          throw error;
+        }
+      });
+    // The caller has the failure; the chain only waits for it.
+    this.writeChain = step.then(
+      () => undefined,
+      () => undefined,
+    );
+    return step;
   }
 
   /** Waits for every write handed over so far. */
@@ -579,13 +603,9 @@ export class StoriesStore {
    * only when, cleaned, it differs from the cleaned prefill; omitted, empty or equal, it is the
    * prefill and stays `agent_inferred`. Fix words that are empty or only space are no fix.
    */
-  async add(
-    draft: StoryDraft,
-    his: { goal?: string; fix?: string },
-  ): Promise<{ ok: true; id: string } | { ok: false; reason: string }> {
+  async add(draft: StoryDraft, his: { goal?: string; fix?: string }): Promise<AddAnswer> {
     await this.ensureLoaded();
     if (!this.canRead()) return { ok: false, reason: STORIES_LOCKED_REASON };
-    if (this.entries.length >= MAX_STORIES) return { ok: false, reason: STORIES_FULL_REASON };
     const target = draft.match.target.trim();
     const signatures = [
       ...new Set(draft.match.signatures.filter((signature) => signature.trim() !== "")),
@@ -625,17 +645,15 @@ export class StoriesStore {
         ownerApprovedAt: at,
       },
     };
-    this.entries.push({ kind: "story", record });
-    try {
-      await this.persist();
-    } catch (error) {
-      // He was told it failed: it must not be matched now, or written by the next save.
-      this.entries = this.entries.filter(
-        (entry) => entry.kind !== "story" || entry.record.id !== record.id,
-      );
-      throw error;
-    }
-    return { ok: true, id: record.id };
+    // Counted when the write's turn comes, so saves at once never pass 50 between them. A failed
+    // write takes the story back out: he was told it failed, so it is never matched or written.
+    return this.change<AddAnswer>(() => {
+      if (this.entries.length >= MAX_STORIES) {
+        return { answer: { ok: false, reason: STORIES_FULL_REASON }, write: false };
+      }
+      this.entries.push({ kind: "story", record });
+      return { answer: { ok: true, id: record.id }, write: true };
+    });
   }
 
   /**
@@ -647,41 +665,42 @@ export class StoriesStore {
   async editText(id: string, his: { goal?: string; fix?: string }): Promise<boolean> {
     await this.ensureLoaded();
     if (!this.canRead()) return false;
-    const record = this.story(id);
-    if (!record) return false;
     if ([his.goal ?? "", his.fix ?? ""].some(poisoned)) return false;
-
     const goal = his.goal === undefined ? "" : clean(his.goal, GOAL_MAX);
-    const goalChanged = goal !== "" && goal !== record.goal;
     const fix = his.fix === undefined ? undefined : clean(his.fix, FIX_MAX) || null;
-    const fixChanged = fix !== undefined && fix !== record.fix;
-    if (!goalChanged && !fixChanged) return true;
 
-    if (goalChanged) {
-      record.goal = goal;
-      record.provenance.goal = OWNER_DIRECT;
-    }
-    if (fixChanged) {
-      record.fix = fix;
-      if (fix === null) delete record.provenance.fix;
-      else record.provenance.fix = OWNER_DIRECT;
-    }
-    record.provenance.ownerCorrectedAt = this.now().toISOString();
-    await this.persist();
-    return true;
+    return this.change(() => {
+      const record = this.story(id);
+      if (!record) return { answer: false, write: false };
+      const goalChanged = goal !== "" && goal !== record.goal;
+      const fixChanged = fix !== undefined && fix !== record.fix;
+      if (!goalChanged && !fixChanged) return { answer: true, write: false };
+
+      if (goalChanged) {
+        record.goal = goal;
+        record.provenance.goal = OWNER_DIRECT;
+      }
+      if (fixChanged) {
+        record.fix = fix;
+        if (fix === null) delete record.provenance.fix;
+        else record.provenance.fix = OWNER_DIRECT;
+      }
+      record.provenance.ownerCorrectedAt = this.now().toISOString();
+      return { answer: true, write: true };
+    });
   }
 
   /** "Don't bring this up again", and back. Never his words: provenance is not touched. */
   async setCallbacksOff(id: string, off: boolean): Promise<boolean> {
     await this.ensureLoaded();
     if (!this.canRead()) return false;
-    const record = this.story(id);
-    if (!record) return false;
-    if (record.callbacksOff !== off) {
+    return this.change(() => {
+      const record = this.story(id);
+      if (!record) return { answer: false, write: false };
+      if (record.callbacksOff === off) return { answer: true, write: false };
       record.callbacksOff = off;
-      await this.persist();
-    }
-    return true;
+      return { answer: true, write: true };
+    });
   }
 
   get(id: string): StoryRecord | null {
@@ -694,13 +713,14 @@ export class StoriesStore {
   async delete(id: string): Promise<boolean> {
     await this.ensureLoaded();
     if (!this.canRead()) return false;
-    const before = this.entries.length;
-    this.entries = this.entries.filter(
-      (entry) => (entry.kind === "story" ? entry.record.id : entry.id) !== id,
-    );
-    if (this.entries.length === before) return false;
-    await this.persist();
-    return true;
+    return this.change(() => {
+      const before = this.entries.length;
+      this.entries = this.entries.filter(
+        (entry) => (entry.kind === "story" ? entry.record.id : entry.id) !== id,
+      );
+      const deleted = this.entries.length !== before;
+      return { answer: deleted, write: deleted };
+    });
   }
 
   /**
@@ -711,39 +731,41 @@ export class StoriesStore {
   async forgetSince(sinceMs: number): Promise<number> {
     await this.ensureLoaded();
     if (!this.canRead()) return 0;
-    const before = this.entries.length;
-    this.entries = this.entries.filter((entry) => {
-      const savedAt =
-        entry.kind === "story"
-          ? entry.record.savedAt
-          : isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
-            ? entry.raw["savedAt"]
-            : "";
-      const ms = Date.parse(savedAt);
-      return !(Number.isFinite(ms) && ms >= sinceMs);
-    });
-    const removed = before - this.entries.length;
-    let droppedCallbacks = 0;
-    for (const entry of this.entries) {
-      if (entry.kind !== "story") continue;
-      const kept = entry.record.callbacks.filter((callback) => {
-        const ms = Date.parse(callback.at);
+    return this.change(() => {
+      const before = this.entries.length;
+      this.entries = this.entries.filter((entry) => {
+        const savedAt =
+          entry.kind === "story"
+            ? entry.record.savedAt
+            : isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
+              ? entry.raw["savedAt"]
+              : "";
+        const ms = Date.parse(savedAt);
         return !(Number.isFinite(ms) && ms >= sinceMs);
       });
-      droppedCallbacks += entry.record.callbacks.length - kept.length;
-      entry.record.callbacks = kept;
-    }
-    if (removed > 0 || droppedCallbacks > 0) await this.persist();
-    return removed;
+      const removed = before - this.entries.length;
+      let droppedCallbacks = 0;
+      for (const entry of this.entries) {
+        if (entry.kind !== "story") continue;
+        const kept = entry.record.callbacks.filter((callback) => {
+          const ms = Date.parse(callback.at);
+          return !(Number.isFinite(ms) && ms >= sinceMs);
+        });
+        droppedCallbacks += entry.record.callbacks.length - kept.length;
+        entry.record.callbacks = kept;
+      }
+      return { answer: removed, write: removed > 0 || droppedCallbacks > 0 };
+    });
   }
 
   /** Removes every story, unreadable ones too. False while the file can't be opened. */
   async clear(): Promise<boolean> {
     await this.ensureLoaded();
     if (!this.canRead()) return false;
-    this.entries = [];
-    await this.persist();
-    return true;
+    return this.change(() => {
+      this.entries = [];
+      return { answer: true, write: true };
+    });
   }
 
   /**
@@ -788,13 +810,15 @@ export class StoriesStore {
   async noteCallback(id: string, callback: { watchId: string; run: string }): Promise<void> {
     await this.ensureLoaded();
     if (!this.canRead()) return;
-    const record = this.story(id);
-    if (!record) return;
-    record.callbacks.push(cleanCallback({ at: this.now().toISOString(), ...callback }));
-    if (record.callbacks.length > MAX_STORY_CALLBACKS) {
-      record.callbacks = record.callbacks.slice(-MAX_STORY_CALLBACKS);
-    }
-    await this.persist();
+    await this.change(() => {
+      const record = this.story(id);
+      if (!record) return { answer: undefined, write: false };
+      record.callbacks.push(cleanCallback({ at: this.now().toISOString(), ...callback }));
+      if (record.callbacks.length > MAX_STORY_CALLBACKS) {
+        record.callbacks = record.callbacks.slice(-MAX_STORY_CALLBACKS);
+      }
+      return { answer: undefined, write: true };
+    });
   }
 
   /**

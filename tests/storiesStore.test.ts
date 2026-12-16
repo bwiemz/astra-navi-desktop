@@ -950,6 +950,111 @@ describe("StoriesStore path cutting, review round 3", () => {
   });
 });
 
+/**
+ * R67: every write path puts its own change back when its write fails (a full disk, EBUSY or
+ * EPERM on the Windows rename), as `add` already did, so memory never holds what the file doesn't
+ * and the same call, asked again, really writes. Pins `StoriesStore.change` in storiesStore.ts:
+ * each change is made, written and undone inside one step of the write chain.
+ */
+describe("StoriesStore: a write that failed is not kept in memory (R67)", () => {
+  /** The store's next write fails as a full disk does; the ones after it land. */
+  function failNextWrite(rig: Rig): void {
+    vi.spyOn(rig.enc, "writeEncrypted").mockRejectedValueOnce(new Error("the disk is full"));
+  }
+
+  it("setCallbacksOff asked again after a failed write writes", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    failNextWrite(rig);
+    await expect(rig.store.setCallbacksOff(id, true)).rejects.toThrow("the disk is full");
+    expect(mustGet(rig.store, id).callbacksOff).toBe(false);
+    expect(rig.store.match({ root: rig.root, target: "Editor", signature: SIG })).toBe(id);
+
+    expect(await rig.store.setCallbacksOff(id, true)).toBe(true);
+    expect(mustGet(await rig.reopen(), id).callbacksOff).toBe(true);
+  });
+
+  it("delete asked again after a failed write deletes, and the story stays gone", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    failNextWrite(rig);
+    await expect(rig.store.delete(id)).rejects.toThrow("the disk is full");
+    expect(mustGet(rig.store, id).fix).toBe(FIX);
+
+    expect(await rig.store.delete(id)).toBe(true);
+    expect((await rig.reopen()).get(id)).toBeNull();
+  });
+
+  it("editText asked again after a failed write saves his words", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    failNextWrite(rig);
+    await expect(rig.store.editText(id, { fix: "pinned the toolchain" })).rejects.toThrow(
+      "the disk is full",
+    );
+    const kept = mustGet(rig.store, id);
+    expect(kept.fix).toBe(FIX);
+    expect(kept.provenance.ownerCorrectedAt).toBeUndefined();
+
+    expect(await rig.store.editText(id, { fix: "pinned the toolchain" })).toBe(true);
+    const reopened = mustGet(await rig.reopen(), id);
+    expect(reopened.fix).toBe("pinned the toolchain");
+    expect(reopened.provenance.ownerCorrectedAt).toBeDefined();
+  });
+
+  it("forgetSince and clear keep every story in memory when their write fails", async () => {
+    const rig = await makeRig();
+    rig.clock.now = new Date("2026-12-14T12:00:00.000Z");
+    const older = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    rig.clock.now = new Date("2026-12-15T12:00:00.000Z");
+    const today = await addOk(rig.store, draftFor(rig.root));
+    const since = Date.parse("2026-12-15T00:00:00.000Z");
+
+    failNextWrite(rig);
+    await expect(rig.store.forgetSince(since)).rejects.toThrow("the disk is full");
+    expect(rig.store.get(today)).not.toBeNull();
+    expect(await rig.store.forgetSince(since)).toBe(1);
+    const afterForget = await rig.reopen();
+    expect(afterForget.get(today)).toBeNull();
+    expect(afterForget.get(older)).not.toBeNull();
+
+    failNextWrite(rig);
+    await expect(rig.store.clear()).rejects.toThrow("the disk is full");
+    expect(rig.store.listForSettings().map((row) => row.id)).toEqual([older]);
+    expect(rig.store.match({ root: rig.root, target: "Editor", signature: SIG })).toBe(older);
+    expect(await rig.store.clear()).toBe(true);
+    expect((await rig.reopen()).listForSettings()).toEqual([]);
+  });
+
+  it("a callback whose write failed is not kept", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root));
+    failNextWrite(rig);
+    await expect(rig.store.noteCallback(id, { watchId: "watch-1", run: "run-1" })).rejects.toThrow(
+      "the disk is full",
+    );
+    expect(mustGet(rig.store, id).callbacks).toEqual([]);
+  });
+
+  it("a failed write never takes back a change asked for after it", async () => {
+    const rig = await makeRig();
+    const id = await addOk(rig.store, draftFor(rig.root), { fix: FIX });
+    failNextWrite(rig);
+    // Both asked at once: the first one's write fails, the second one's lands.
+    const off = rig.store.setCallbacksOff(id, true);
+    const edit = rig.store.editText(id, { fix: "pinned the toolchain" });
+    await expect(off).rejects.toThrow("the disk is full");
+    expect(await edit).toBe(true);
+
+    const now = mustGet(rig.store, id);
+    expect(now.callbacksOff).toBe(false);
+    expect(now.fix).toBe("pinned the toolchain");
+    const reopened = mustGet(await rig.reopen(), id);
+    expect(reopened.callbacksOff).toBe(false);
+    expect(reopened.fix).toBe("pinned the toolchain");
+  });
+});
+
 describe("isProjectExcludedNow", () => {
   async function rigFolders(): Promise<{
     base: string;
