@@ -54,7 +54,12 @@ export type SelectionRead =
       toolkit: "konsole" | "firefox" | "chrome" | "gtk" | "qt" | "other";
       app: string;
       pid: number;
+      /** The program's own character offset where the selection starts (for a selection
+       * across objects, in its first object). */
       start: number;
+      /** The program's own offset where it ends, in its own convention: for Konsole the last
+       * selected cell, inclusive (measured 2026-12-15); everywhere else one past the last
+       * selected character, exclusive. For a selection across objects, in its last object. */
       end: number;
       cut: boolean;
     }

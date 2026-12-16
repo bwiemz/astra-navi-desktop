@@ -1420,7 +1420,13 @@ def read_selection() -> dict[str, Any]:
     """What is selected in the program in front, read through the accessibility bus.
     Only reads: it never turns the switch on (the capture holds it), moves a pointer,
     presses a key or takes focus. Nothing it reads is written to any log. It always
-    answers with text or a reason, never an error."""
+    answers with text or a reason, never an error.
+
+    `start` and `end` are the program's own character offsets, in its own convention:
+    for Konsole `end` is the last selected cell, inclusive (measured, Task 14: the range
+    it reports as 118..125 is the eight cells it copies); everywhere else `end` is one
+    past the last selected character, exclusive. A selection across objects (Firefox,
+    Chrome) has `start` in its first object and `end` in its last."""
     if not HAVE_GI:
         return {"none": "not-on-bus"}
     try:
