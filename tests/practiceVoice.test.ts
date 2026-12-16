@@ -1125,7 +1125,7 @@ describe("safety phrases reach their own gates exactly as with no practice", () 
   }
 });
 
-describe("words over her spoken line", () => {
+describe("words over her spoken line naming his file", () => {
   it(
     "are never practice words or answers: they reach the brain flagged, and a stop still stops",
     async () => {
@@ -1133,7 +1133,8 @@ describe("words over her spoken line", () => {
       v.practice("did-it-work");
       v.at(T0 - 2000);
       const chunk = v.nextChunk();
-      v.controller.sayPracticeLine(PRACTICE_LINES.cannotCheck);
+      // A line naming his file is spoken as outside text, as a read-out is.
+      v.controller.sayPracticeLine(PRACTICE_LINES.stillWriting("hero.fbx", "Exports"), true);
       v.ackFromT0(await chunk);
 
       expect(await v.say("yes", INSIDE)).toEqual(toBrain("yes", true));
@@ -1160,26 +1161,29 @@ describe("words over her spoken line", () => {
 
 describe("her fixed end line", () => {
   it(
-    "is spoken once per new line, as outside text; repeated, empty, muted or locked, it is not",
+    "is spoken once per new line, as outside text only when it names his file; repeated, empty, muted or locked, it is not",
     async () => {
       let locked = false;
       const v = await rig({ deps: { isScreenLocked: () => locked } });
       const speaker = v.controller.speaker();
       if (!speaker) throw new Error("expected a speaker");
       const said = vi.spyOn(speaker, "say");
-      const speak = practiceLineSpeaker((line) => v.controller.sayPracticeLine(line));
-      const card = (sessionId: string, say?: string) => ({
+      const speak = practiceLineSpeaker((line, outsideText) =>
+        v.controller.sayPracticeLine(line, outsideText),
+      );
+      const card = (sessionId: string, say?: string, namesFile = false) => ({
         sessionId,
         practice: {
           lessonId: "lesson-1",
           name: "Export the hero",
           ...(say === undefined ? {} : { say }),
+          ...(namesFile ? { sayNamesFile: true as const } : {}),
         },
       });
       const line = PRACTICE_LINES.passed("hero.fbx", "Exports");
 
-      speak(card("s1", line));
-      speak(card("s1", line));
+      speak(card("s1", line, true));
+      speak(card("s1", line, true));
       expect(said.mock.calls).toEqual([[line, { outsideText: true }]]);
 
       speak(card("s1"));
@@ -1194,7 +1198,8 @@ describe("her fixed end line", () => {
       // The same line in a new practice session is new.
       speak(card("s2", PRACTICE_LINES.saidYes));
       expect(said).toHaveBeenCalledTimes(3);
-      expect(said.mock.calls.at(-1)).toEqual([PRACTICE_LINES.saidYes, { outsideText: true }]);
+      // A line naming no file of his is her own words, not outside text.
+      expect(said.mock.calls.at(-1)).toEqual([PRACTICE_LINES.saidYes, { outsideText: false }]);
 
       v.controller.setMuted({ voice: true });
       v.controller.sayPracticeLine(PRACTICE_LINES.saidNo);
@@ -1222,7 +1227,7 @@ describe("her fixed end line", () => {
       "return { acted: answer?.acted === true, running: answer?.running === true };",
     );
     expect(src).toContain(
-      "const speakPracticeLine = practiceLineSpeaker((line) => voice.sayPracticeLine(line));",
+      "const speakPracticeLine = practiceLineSpeaker((line, outsideText) =>\n  voice.sayPracticeLine(line, outsideText),\n);",
     );
     const embedded = src.slice(src.indexOf("onCoachStep: (payload) => {"));
     expect(embedded.slice(0, embedded.indexOf('"coach:step"'))).toContain(

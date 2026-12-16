@@ -544,14 +544,17 @@ export class PracticeRuns {
       );
     } else if (verdict.kind === "passed") {
       run.phase = "over";
-      if (!run.closedEarly) this.say(run, PRACTICE_LINES.passed(verdict.fileName, folder), false);
+      if (!run.closedEarly) {
+        this.say(run, PRACTICE_LINES.passed(verdict.fileName, folder), false, true);
+      }
       await this.store(run, { ended: "done", check: "passed", endedAt });
     } else if (verdict.kind === "failed") {
       run.phase = "over";
       if (!run.closedEarly) this.say(run, PRACTICE_LINES.failed(outcome.pattern, folder), false);
       await this.store(run, { ended: "done", check: "failed", endedAt });
     } else if (verdict.reason === "still-writing") {
-      this.hold(run, endedAt, PRACTICE_LINES.stillWriting(verdict.fileName ?? "A file", folder));
+      const line = PRACTICE_LINES.stillWriting(verdict.fileName ?? "A file", folder);
+      this.hold(run, endedAt, line, true);
     } else {
       this.hold(
         run,
@@ -584,7 +587,7 @@ export class PracticeRuns {
    * Keeps the attempt back and asks "Did it work?". It is written when answered or closed, and
    * closed unanswered (stored as none, the card taken down) once ANSWER_WINDOW_MS pass.
    */
-  private hold(run: Run, endedAt: number, line: string): void {
+  private hold(run: Run, endedAt: number, line: string, namesFile = false): void {
     run.held = { endedAt, askedAt: this.deps.now() };
     if (run.closedEarly) {
       run.phase = "asking";
@@ -592,7 +595,11 @@ export class PracticeRuns {
       return;
     }
     run.phase = "asking";
-    this.deps.coach.setPracticeNote(run.sessionId, { say: line, asking: "did-it-work" });
+    this.deps.coach.setPracticeNote(run.sessionId, {
+      say: line,
+      ...(namesFile ? { sayNamesFile: true } : {}),
+      asking: "did-it-work",
+    });
     const held = run.held;
     run.clearAnswerTimer = this.setTimer(() => {
       run.clearAnswerTimer = null;
@@ -649,10 +656,14 @@ export class PracticeRuns {
     }
   }
 
-  private say(run: Run, line: string, clearQuestion: boolean): void {
+  /** Puts a line on the card; `namesFile` when it names a file found in his folder. */
+  private say(run: Run, line: string, clearQuestion: boolean, namesFile = false): void {
     // The coach cannot clear `asking` with a value, only with a null note.
     if (clearQuestion) this.deps.coach.setPracticeNote(run.sessionId, null);
-    this.deps.coach.setPracticeNote(run.sessionId, { say: line });
+    this.deps.coach.setPracticeNote(run.sessionId, {
+      say: line,
+      ...(namesFile ? { sayNamesFile: true } : {}),
+    });
   }
 
   private async store(

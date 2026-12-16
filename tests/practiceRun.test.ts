@@ -345,6 +345,49 @@ describe("PracticeRuns", () => {
     expect(PRACTICE_LINES.passed("a.fbx", "Exports")).toMatch(/^That worked: /);
   });
 
+  it("marks only the passed line and the still-being-written line as naming his file", async () => {
+    const r = await makeRig();
+    const endLine = async (answer?: "yes" | "no") => {
+      await r.runs.start(r.lesson.id);
+      await r.runs.command("done");
+      const asked = r.last().practice;
+      if (answer) await r.runs.command(answer);
+      await r.runs.settled();
+      return answer ? r.last().practice : asked;
+    };
+    expect(await endLine()).toMatchObject({
+      say: PRACTICE_LINES.passed("hero.fbx", "Exports"),
+      sayNamesFile: true,
+    });
+    r.folder.growing = true;
+    expect(await endLine()).toMatchObject({
+      say: PRACTICE_LINES.stillWriting("hero.fbx", "Exports"),
+      sayNamesFile: true,
+    });
+    // His answer replaces the line, and the mark goes with it.
+    const yes = await endLine("yes");
+    r.folder.growing = false;
+    expect(yes?.say).toBe(PRACTICE_LINES.saidYes);
+    expect(yes).not.toHaveProperty("sayNamesFile");
+    r.folder.files.clear();
+    const failed = await endLine();
+    expect(failed?.say).toBe(PRACTICE_LINES.failed("*.fbx", "Exports"));
+    expect(failed).not.toHaveProperty("sayNamesFile");
+    r.folder.gone = true;
+    const gone = await endLine();
+    expect(gone?.say).toBe(PRACTICE_LINES.couldNotRun("Exports", "it isn't there any more"));
+    expect(gone).not.toHaveProperty("sayNamesFile");
+    const no = await endLine("no");
+    expect(no?.say).toBe(PRACTICE_LINES.saidNo);
+    expect(no).not.toHaveProperty("sayNamesFile");
+
+    const unchecked = await makeRig({ lesson: { outcome: null } });
+    await unchecked.runs.start(unchecked.lesson.id);
+    await unchecked.runs.command("done");
+    expect(unchecked.last().practice?.say).toBe(PRACTICE_LINES.cannotCheck);
+    expect(unchecked.last().practice).not.toHaveProperty("sayNamesFile");
+  });
+
   it("says the failed line and holds the step back for a failed check", async () => {
     const r = await makeRig();
     r.folder.files.clear();

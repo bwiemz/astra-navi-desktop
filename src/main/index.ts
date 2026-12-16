@@ -2155,7 +2155,9 @@ const voice = createVoiceController({
 });
 
 /** Her practice's fixed lines, each said once by the desktop's voice, embedded or attached. */
-const speakPracticeLine = practiceLineSpeaker((line) => voice.sayPracticeLine(line));
+const speakPracticeLine = practiceLineSpeaker((line, outsideText) =>
+  voice.sayPracticeLine(line, outsideText),
+);
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createReports({
   config,

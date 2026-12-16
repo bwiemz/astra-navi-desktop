@@ -76,6 +76,8 @@ export interface CoachPractice {
   lessonId: string;
   name: string;
   say?: string;
+  /** `say` names a file found in his folder: her voice speaks it as outside text. */
+  sayNamesFile?: true;
   asking?: "which-part" | "did-it-work";
   /** While "Which part?" is asked: each step's number and title, one button each on the card. */
   parts?: CoachPracticePart[];
@@ -617,6 +619,8 @@ export class GuidedCoach {
     sessionId: string,
     note: {
       say?: string;
+      /** With `say`: the line names a file found in his folder. */
+      sayNamesFile?: boolean;
       asking?: "which-part" | "did-it-work";
       parts?: readonly CoachPracticePart[];
     } | null,
@@ -625,6 +629,11 @@ export class GuidedCoach {
     if (!session || !session.active || !session.practice) return;
     const { lessonId, name, say: oldSay, asking: oldAsking, parts: oldParts } = session.practice;
     const say = note ? (note.say === undefined ? oldSay : sanitizeCoachText(note.say, 400)) : "";
+    const namesFile = note
+      ? note.say === undefined
+        ? session.practice.sayNamesFile === true
+        : note.sayNamesFile === true
+      : false;
     const asking = note ? (note.asking ?? oldAsking) : undefined;
     const parts =
       asking !== "which-part"
@@ -639,6 +648,7 @@ export class GuidedCoach {
       lessonId,
       name,
       ...(say ? { say } : {}),
+      ...(say && namesFile ? { sayNamesFile: true as const } : {}),
       ...(asking ? { asking } : {}),
       ...(parts && parts.length > 0 ? { parts } : {}),
     };

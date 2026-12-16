@@ -835,10 +835,10 @@ export function parsePracticeWord(said: string): PracticeWord | null {
  * Speaks a practice's fixed line once (made by code, never the brain). index.ts hands it every coach
  * payload, embedded and attached: the coach sends one again on every change of the card, so a line
  * already said for the same practice and session is not said again. A payload with no line, or an
- * empty one, says nothing.
+ * empty one, says nothing. A line marked as naming a file in his folder goes as outside text.
  */
 export function practiceLineSpeaker(
-  say: (line: string) => void,
+  say: (line: string, outsideText: boolean) => void,
 ): (payload: Pick<CoachOverlayPayload, "sessionId" | "practice"> | null | undefined) => void {
   let lastSaid: string | null = null;
   return (payload) => {
@@ -848,7 +848,7 @@ export function practiceLineSpeaker(
     const key = JSON.stringify([practice.lessonId, payload.sessionId, line]);
     if (key === lastSaid) return;
     lastSaid = key;
-    say(line);
+    say(line, practice.sayNamesFile === true);
   };
 }
 
@@ -1128,10 +1128,11 @@ export interface VoiceController {
   expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
   stopSpeaking(options?: { preserveActiveTurn?: boolean }): void;
   /**
-   * Speaks a practice's fixed line, made by code, never the brain. It may name his file, so it is
-   * marked as outside text; muted, locked, or set never to speak, she says nothing.
+   * Speaks a practice's fixed line, made by code, never the brain. A line naming a file found in
+   * his folder (`outsideText`) is marked as outside text; muted, locked, or set never to speak,
+   * she says nothing.
    */
-  sayPracticeLine(text: string): void;
+  sayPracticeLine(text: string, outsideText?: boolean): void;
   /**
    * Attached: the practice in the latest coach payload from her daemon, or null when none runs. It
    * tells the voice whether his practice words go to her daemon, and which question is asked.
@@ -2179,13 +2180,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   /**
-   * Speaks a practice's fixed line (phase 9 E1), the way a read-out is spoken: it may name his
-   * file, so its audio is marked as outside text, and it is said only where an answer given here
-   * may be (not muted, not locked, not set never to speak).
+   * Speaks a practice's fixed line (phase 9 E1), only where an answer given here may be (not
+   * muted, not locked, not set never to speak). A line naming a file found in his folder
+   * (`outsideText`) is marked as outside text, as a read-out is; every other line is hers.
    */
-  function sayPracticeLine(text: string): void {
+  function sayPracticeLine(text: string, outsideText = false): void {
     if (text.trim().length === 0 || !canSpeakHere(deps.isScreenLocked?.() === true)) return;
-    speaker?.say(text, { outsideText: true });
+    speaker?.say(text, { outsideText });
   }
 
   /** Practice work failed where it runs: his words were answered already, so it is only logged. */
