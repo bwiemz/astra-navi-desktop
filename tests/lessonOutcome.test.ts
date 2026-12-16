@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   checkOutcome,
@@ -224,7 +225,8 @@ describe("checkOutcome", () => {
   const folder = "/home/alice/Exports";
   const outcome = { kind: "file" as const, folder, pattern: "*.fbx" };
   const T0 = 1_000_000;
-  const f = (name: string) => `${folder}/${name}`;
+  // The check joins with the platform's separator, so the fake's keys must too.
+  const f = (name: string) => join(folder, name);
 
   it("passes a stable, fresh, non-empty file within the 2 s slack", async () => {
     const { fs, calls } = makeFs({
@@ -325,7 +327,7 @@ describe("checkOutcome", () => {
       const { fs, readdirArgs, calls } = makeFs({
         names: ["Hero.fbx"],
         links: { [folder]: elsewhere },
-        entries: { [`${elsewhere}/Hero.fbx`]: { size: 10, mtimeMs: T0 + 1 } },
+        entries: { [join(elsewhere, "Hero.fbx")]: { size: 10, mtimeMs: T0 + 1 } },
       });
       expect(await checkOutcome(outcome, T0, deps(fs))).toEqual({
         kind: "none",

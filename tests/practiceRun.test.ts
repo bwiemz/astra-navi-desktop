@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import {
@@ -53,7 +53,8 @@ function fakeDeps(folder: FakeFolder): OutcomeDeps {
       },
       readdir: async () => [...folder.files.keys()],
       lstat: async (p: string) => {
-        const name = p.slice(p.lastIndexOf("/") + 1);
+        // The check joins with the platform's separator (a backslash on Windows).
+        const name = basename(p);
         const f = folder.files.get(name);
         if (!f) throw new Error("ENOENT");
         reads += 1;
