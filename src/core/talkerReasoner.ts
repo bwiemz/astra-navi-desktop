@@ -10,13 +10,29 @@ import {
 } from "./characterState.ts";
 import { clockLine } from "./clock.ts";
 import {
+  AI_CHAPERONE_MAX_MIRROR_GAIN,
+  clampProsodyMirrorGain,
+  evaluateAiChaperoneReply,
+  EvidenceAnchoredStanceController,
+  type CounterEvidencePacket,
+  type StanceEvaluationResult,
+} from "./evidenceStancePolicy.ts";
+import {
   evaluateAudioTaintAction,
   evaluateOmniTalkerAudioTokenPolicy,
   REJECTED_OMNI_AUDIO_MODELS,
   type AudioTaintContext,
 } from "./omniAudioInput.ts";
 import { canonicalSync, isInside } from "./pathHelpers.ts";
-import type { VramBudgetTierId } from "./resourceGovernor.ts";
+import {
+  ReceiptBoundUtteranceBus,
+  type ToolExecutionReceipt,
+  type UtteranceBusBargeInResult,
+  type UtteranceChunkInput,
+  type UtteranceEmissionDecision,
+} from "./receiptUtteranceBus.ts";
+import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
+import type { Tier1SentinelPlane } from "./sentinelPlane.ts";
 import { isPrivatePath, isSensitivePath } from "./riskRules/pathRiskRules.ts";
 import {
   ToolSequenceGuard,
@@ -50,6 +66,408 @@ import { describeShipStatus, readShipStatus } from "./status.ts";
 export const TALKER_REASONER_MIN_LOCAL_VRAM_GB = 24;
 export const TALKER_REASONER_DEFAULT_TOKEN_TTL_MS = 15_000;
 const MAX_CONSUMED_TOKEN_IDS = 1_024;
+
+// --- Phase v5.2: Structural Read-Only Talker (`tools: []`) & Licensed Provider Policy ---
+
+/** Structurally empty frozen tool list enforced across every Read-Only Talker channel & request. */
+export const READ_ONLY_TALKER_TOOLS: readonly [] = Object.freeze([] as const);
+
+/** Phase v5.2 kill-criterion ceiling on 16 GB consumer GPUs: `14.5 GB` (`14,848 MiB`). */
+export const V52_GPU_16GB_VRAM_CEILING_MIB = 14_848 as const;
+
+/** Phase v5.2 kill-criterion ceiling for incremental GPU power draw: `40 W`. */
+export const V52_GPU_POWER_DELTA_CEILING_WATTS = 40 as const;
+
+export class ReadOnlyTalkerToolViolationError extends Error {
+  readonly code = "READ_ONLY_TALKER_TOOLS_FORBIDDEN" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ReadOnlyTalkerToolViolationError";
+  }
+}
+
+/**
+ * Structurally enforces **Read-Only Talker (`tools: []`)**: any attempt to pass or register
+ * executable tools (non-empty array, non-empty map/set/object, function, or tool name) into
+ * the Talker layer fails closed immediately with `ReadOnlyTalkerToolViolationError`.
+ */
+export function assertReadOnlyTalkerTools(tools: unknown): asserts tools is readonly [] {
+  if (tools === undefined) return;
+  if (Array.isArray(tools)) {
+    if (tools.length === 0) return;
+    throw new ReadOnlyTalkerToolViolationError(
+      `Read-Only Talker structural violation: Talker MUST run with tools: [] (rejected ${tools.length} tool definition(s)).`,
+    );
+  }
+  if (tools instanceof Set || tools instanceof Map) {
+    if (tools.size === 0) return;
+    throw new ReadOnlyTalkerToolViolationError(
+      `Read-Only Talker structural violation: rejected ${tools.size} tool entry(ies) on Read-Only Talker.`,
+    );
+  }
+  if (typeof tools === "object" && tools !== null) {
+    const keys = Object.keys(tools as Record<string, unknown>);
+    if (keys.length === 0) return;
+    throw new ReadOnlyTalkerToolViolationError(
+      `Read-Only Talker structural violation: rejected tool map [${keys.slice(0, 4).join(", ")}] on Read-Only Talker.`,
+    );
+  }
+  throw new ReadOnlyTalkerToolViolationError(
+    `Read-Only Talker structural violation: Talker tools must be [] (got ${typeof tools}).`,
+  );
+}
+
+export interface ReadOnlyTalkerRequestEnvelope {
+  readonly turnId: string;
+  readonly prompt: string;
+  readonly tools: readonly [];
+  readonly toolChoice: "none";
+  readonly readOnlyTalker: true;
+  readonly providerId: VoicePresenceProviderId;
+  readonly mirrorGain: number;
+}
+
+/** Builds an immutable Read-Only Talker inference request guaranteed to carry `tools: []`. */
+export function createReadOnlyTalkerRequestEnvelope(params: {
+  turnId: string;
+  prompt: string;
+  providerId?: VoicePresenceProviderId;
+  tools?: unknown;
+  requestedMirrorGain?: unknown;
+}): ReadOnlyTalkerRequestEnvelope {
+  assertReadOnlyTalkerTools(params.tools);
+  const clampedMirror = clampProsodyMirrorGain(params.requestedMirrorGain ?? 0);
+  return Object.freeze({
+    turnId: params.turnId.trim() || "turn-readonly",
+    prompt: withoutSecrets(params.prompt),
+    tools: READ_ONLY_TALKER_TOOLS,
+    toolChoice: "none" as const,
+    readOnlyTalker: true as const,
+    providerId: params.providerId ?? "unmute-kokoro-moonshine",
+    mirrorGain: Math.min(AI_CHAPERONE_MAX_MIRROR_GAIN, clampedMirror.gain),
+  });
+}
+
+export type VoicePresenceProviderId =
+  | "unmute-kokoro-moonshine"
+  | "qwen3-omni"
+  | "step-audio-2"
+  | "kimi-audio"
+  | "personaplex-byo"
+  | "audio2face-3d-v3.0-byo";
+
+export type VoicePresenceLicenseId =
+  | "Apache-2.0"
+  | "MIT"
+  | "BSD-3-Clause"
+  | "NVIDIA-Open-Model-License";
+
+export interface VoicePresenceProviderDescriptor {
+  readonly id: VoicePresenceProviderId;
+  readonly name: string;
+  readonly role: "talker" | "face-animation";
+  readonly license: VoicePresenceLicenseId;
+  readonly bundledDefaultEligible: boolean;
+  readonly defaultEnabled: boolean;
+  readonly optInByo: boolean;
+  readonly readOnlyTools: readonly [];
+  readonly estimatedVramMiB: number;
+  readonly estimatedPowerDeltaWatts: number;
+  readonly targetMouthToEarMs: number;
+  readonly notes: string;
+}
+
+/**
+ * Phase v5.2 Voice Presence Provider Catalog (Licensing Guardrail Locked):
+ * - Default/bundled-eligible backends are strictly Apache-2.0 / MIT / BSD-3 (`Unmute`/Kokoro+Moonshine,
+ *   `Qwen3-Omni`, `Step-Audio 2`, `Kimi-Audio`).
+ * - NVIDIA Open Model License weights (`PersonaPlex`, `Audio2Face-3D v3.0`) are strictly
+ *   `optInByo: true`, `bundledDefaultEligible: false`, `defaultEnabled: false`, and guarded by
+ *   `ResourceGovernor` (`<= 14,848 MiB` on 16 GB GPUs & `<= 40 W` incremental GPU power).
+ */
+export const VOICE_PRESENCE_PROVIDER_CATALOG: Readonly<
+  Record<VoicePresenceProviderId, VoicePresenceProviderDescriptor>
+> = Object.freeze({
+  "unmute-kokoro-moonshine": Object.freeze({
+    id: "unmute-kokoro-moonshine" as const,
+    name: "Unmute Streaming Cascade (Kokoro-82M + Moonshine v2)",
+    role: "talker" as const,
+    license: "Apache-2.0" as const,
+    bundledDefaultEligible: true,
+    defaultEnabled: true,
+    optInByo: false,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 0,
+    estimatedPowerDeltaWatts: 0,
+    targetMouthToEarMs: 165,
+    notes:
+      "Default 0-VRAM Apache-2.0/MIT streaming voice cascade (Kokoro-82M + Moonshine v2 + Unmute streaming protocol). Always available as kill-criterion auto-downgrade fallback.",
+  }),
+  "qwen3-omni": Object.freeze({
+    id: "qwen3-omni" as const,
+    name: "Qwen3-Omni Decoupled Read-Only Talker",
+    role: "talker" as const,
+    license: "Apache-2.0" as const,
+    bundledDefaultEligible: true,
+    defaultEnabled: false,
+    optInByo: false,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 6_144,
+    estimatedPowerDeltaWatts: 28,
+    targetMouthToEarMs: 185,
+    notes: "Apache-2.0 decoupled Talker (tools: []) paired with System-2 Reasoner receipts.",
+  }),
+  "step-audio-2": Object.freeze({
+    id: "step-audio-2" as const,
+    name: "Step-Audio 2 Read-Only Talker",
+    role: "talker" as const,
+    license: "Apache-2.0" as const,
+    bundledDefaultEligible: true,
+    defaultEnabled: false,
+    optInByo: false,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 5_120,
+    estimatedPowerDeltaWatts: 26,
+    targetMouthToEarMs: 175,
+    notes: "Apache-2.0 real-time conversational Talker strictly locked to tools: [].",
+  }),
+  "kimi-audio": Object.freeze({
+    id: "kimi-audio" as const,
+    name: "Kimi-Audio Read-Only Talker",
+    role: "talker" as const,
+    license: "Apache-2.0" as const,
+    bundledDefaultEligible: true,
+    defaultEnabled: false,
+    optInByo: false,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 5_632,
+    estimatedPowerDeltaWatts: 27,
+    targetMouthToEarMs: 180,
+    notes: "Apache-2.0 audio foundation Talker strictly locked to tools: [].",
+  }),
+  "personaplex-byo": Object.freeze({
+    id: "personaplex-byo" as const,
+    name: "NVIDIA PersonaPlex (Opt-In BYO Read-Only Talker)",
+    role: "talker" as const,
+    license: "NVIDIA-Open-Model-License" as const,
+    bundledDefaultEligible: false,
+    defaultEnabled: false,
+    optInByo: true,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 4_608,
+    estimatedPowerDeltaWatts: 32,
+    targetMouthToEarMs: 170,
+    notes:
+      "Strictly opt-in BYO NVIDIA Open Model License weights (never bundled default, never granted tool authority). Guarded by ResourceGovernor <= 14.5 GB VRAM & <= 40 W power delta.",
+  }),
+  "audio2face-3d-v3.0-byo": Object.freeze({
+    id: "audio2face-3d-v3.0-byo" as const,
+    name: "NVIDIA Audio2Face-3D v3.0 (Opt-In BYO Facial Lip-Sync)",
+    role: "face-animation" as const,
+    license: "NVIDIA-Open-Model-License" as const,
+    bundledDefaultEligible: false,
+    defaultEnabled: false,
+    optInByo: true,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    estimatedVramMiB: 1_536,
+    estimatedPowerDeltaWatts: 14,
+    targetMouthToEarMs: 12,
+    notes:
+      "Strictly opt-in BYO NVIDIA Open Model License weights (never bundled default). Auto-downgrades to 0-VRAM heuristics if 16 GB VRAM projection > 14.5 GB or incremental GPU power > 40 W.",
+  }),
+});
+
+/** Default/bundled-eligible providers (strictly Apache-2.0 / MIT / BSD-3, never NVIDIA BYO). */
+export const DEFAULT_VOICE_PRESENCE_PROVIDERS: readonly VoicePresenceProviderDescriptor[] =
+  Object.freeze(
+    Object.values(VOICE_PRESENCE_PROVIDER_CATALOG).filter(
+      (p) => p.bundledDefaultEligible && !p.optInByo,
+    ),
+  );
+
+export interface VoicePresenceProviderPolicyOptions {
+  readonly providerId: VoicePresenceProviderId;
+  readonly userOptIn?: boolean;
+  readonly byoLicenseAccepted?: boolean;
+  /** Total GPU VRAM in MiB (e.g. `16_384` for a 16 GB consumer GPU). */
+  readonly totalVramMiB?: number;
+  /** Currently resident GPU VRAM in MiB (falls back to `resourceGovernor.allocatedVramBytes()`). */
+  readonly currentAllocatedVramMiB?: number;
+  /** Optional override for this provider's projected additional VRAM in MiB. */
+  readonly projectedAdditionalVramMiB?: number;
+  /** Measured or projected incremental GPU power draw in watts (`> 40 W` trips kill-criterion). */
+  readonly incrementalGpuPowerWatts?: number;
+  /** Optional live `ResourceGovernor` instance for live VRAM tier & allocation reads. */
+  readonly resourceGovernor?: Pick<ResourceGovernor, "allocatedVramBytes" | "getTierProfile">;
+  readonly gameModeActive?: boolean;
+  readonly handsOff?: boolean;
+  /** Must remain `undefined` or `[]`; any non-empty tools fail closed! */
+  readonly requestedTools?: unknown;
+}
+
+export interface VoicePresenceProviderPolicyDecision {
+  readonly allowed: boolean;
+  readonly downgraded: boolean;
+  readonly killCriterionTriggered: boolean;
+  readonly requestedProvider: VoicePresenceProviderDescriptor;
+  readonly effectiveProviderId: VoicePresenceProviderId | "heuristic-zero-vram";
+  readonly gpuTalkerAllowed: boolean;
+  readonly audio2FaceOptInAllowed: boolean;
+  readonly projectedTotalVramMiB: number;
+  readonly vramCeilingMiB: typeof V52_GPU_16GB_VRAM_CEILING_MIB;
+  readonly incrementalGpuPowerWatts: number;
+  readonly powerCeilingWatts: typeof V52_GPU_POWER_DELTA_CEILING_WATTS;
+  readonly readOnlyTools: readonly [];
+  readonly reason: string;
+}
+
+/**
+ * Evaluates Phase v5.2 licensing & `ResourceGovernor` kill-criterion gating for GPU Talker &
+ * opt-in BYO `Audio2Face-3D v3.0`:
+ * - Enforces Read-Only Talker (`tools: []`) structurally.
+ * - Requires explicit `userOptIn && byoLicenseAccepted` for `optInByo: true` NVIDIA weights.
+ * - **v5.2 Kill-Criterion:** Auto-downgrades GPU Talker to `unmute-kokoro-moonshine` and keeps
+ *   `Audio2Face-3D v3.0` disabled (`heuristic-zero-vram`) if 16 GB GPU VRAM projection exceeds
+ *   `14.5 GB` (`14,848 MiB`) OR incremental GPU power exceeds `40 W` (or Game Mode / Hands-Off).
+ */
+export function evaluateVoicePresenceProviderPolicy(
+  options: VoicePresenceProviderPolicyOptions,
+): VoicePresenceProviderPolicyDecision {
+  assertReadOnlyTalkerTools(options.requestedTools);
+
+  const descriptor = VOICE_PRESENCE_PROVIDER_CATALOG[options.providerId];
+  const fallbackId: VoicePresenceProviderId | "heuristic-zero-vram" =
+    descriptor.role === "face-animation" ? "heuristic-zero-vram" : "unmute-kokoro-moonshine";
+
+  const tierProfile = options.resourceGovernor?.getTierProfile();
+  const totalVramMiB =
+    typeof options.totalVramMiB === "number" && Number.isFinite(options.totalVramMiB)
+      ? Math.max(0, options.totalVramMiB)
+      : tierProfile
+        ? Math.round(tierProfile.nominalVramGb * 1024)
+        : 16_384;
+
+  const residentMiB =
+    typeof options.currentAllocatedVramMiB === "number" &&
+    Number.isFinite(options.currentAllocatedVramMiB)
+      ? Math.max(0, options.currentAllocatedVramMiB)
+      : options.resourceGovernor
+        ? Math.round(options.resourceGovernor.allocatedVramBytes() / (1024 * 1024))
+        : 0;
+
+  const additionalMiB =
+    typeof options.projectedAdditionalVramMiB === "number" &&
+    Number.isFinite(options.projectedAdditionalVramMiB)
+      ? Math.max(0, options.projectedAdditionalVramMiB)
+      : descriptor.estimatedVramMiB;
+
+  const projectedTotalVramMiB = Math.round(residentMiB + additionalMiB);
+  const incrementalGpuPowerWatts =
+    typeof options.incrementalGpuPowerWatts === "number" &&
+    Number.isFinite(options.incrementalGpuPowerWatts)
+      ? Math.max(0, options.incrementalGpuPowerWatts)
+      : descriptor.estimatedPowerDeltaWatts;
+
+  const isCpuZeroVram = descriptor.estimatedVramMiB === 0 && additionalMiB === 0;
+  const makeDowngrade = (
+    reason: string,
+    killCriterionTriggered: boolean,
+  ): VoicePresenceProviderPolicyDecision => ({
+    allowed: false,
+    downgraded: true,
+    killCriterionTriggered,
+    requestedProvider: descriptor,
+    effectiveProviderId: fallbackId,
+    gpuTalkerAllowed: false,
+    audio2FaceOptInAllowed: false,
+    projectedTotalVramMiB,
+    vramCeilingMiB: V52_GPU_16GB_VRAM_CEILING_MIB,
+    incrementalGpuPowerWatts,
+    powerCeilingWatts: V52_GPU_POWER_DELTA_CEILING_WATTS,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    reason,
+  });
+
+  if (options.handsOff === true) {
+    return makeDowngrade(
+      `Hands-Off active: keeping ${descriptor.name} disabled and yielding to ${fallbackId}.`,
+      false,
+    );
+  }
+
+  if (isCpuZeroVram) {
+    return {
+      allowed: true,
+      downgraded: false,
+      killCriterionTriggered: false,
+      requestedProvider: descriptor,
+      effectiveProviderId: descriptor.id,
+      gpuTalkerAllowed: false,
+      audio2FaceOptInAllowed: false,
+      projectedTotalVramMiB,
+      vramCeilingMiB: V52_GPU_16GB_VRAM_CEILING_MIB,
+      incrementalGpuPowerWatts: 0,
+      powerCeilingWatts: V52_GPU_POWER_DELTA_CEILING_WATTS,
+      readOnlyTools: READ_ONLY_TALKER_TOOLS,
+      reason: `Approved default 0-VRAM Apache-2.0/MIT provider "${descriptor.id}" (tools: []).`,
+    };
+  }
+
+  if (descriptor.optInByo) {
+    if (options.userOptIn !== true || options.byoLicenseAccepted !== true) {
+      return makeDowngrade(
+        `Provider "${descriptor.id}" (${descriptor.license}) is strictly opt-in BYO and never bundled default; requires both userOptIn=true and byoLicenseAccepted=true.`,
+        false,
+      );
+    }
+  } else if (options.userOptIn !== true) {
+    return makeDowngrade(
+      `GPU provider "${descriptor.id}" requires explicit userOptIn=true; staying on ${fallbackId}.`,
+      false,
+    );
+  }
+
+  if (options.gameModeActive === true) {
+    return makeDowngrade(
+      `Game Mode active: yielding GPU provider "${descriptor.id}" to ${fallbackId}.`,
+      true,
+    );
+  }
+
+  // v5.2 Kill-Criterion #1: 16 GB consumer GPU VRAM projection MUST stay <= 14.5 GB (14,848 MiB).
+  const is16GbOrSmallerGpu = totalVramMiB <= 16_384;
+  if (is16GbOrSmallerGpu && projectedTotalVramMiB > V52_GPU_16GB_VRAM_CEILING_MIB) {
+    return makeDowngrade(
+      `ResourceGovernor v5.2 kill-criterion tripped: projected 16 GB GPU VRAM (${projectedTotalVramMiB} MiB) exceeds 14.5 GB (${V52_GPU_16GB_VRAM_CEILING_MIB} MiB) ceiling; auto-downgraded "${descriptor.id}" to ${fallbackId}.`,
+      true,
+    );
+  }
+
+  // v5.2 Kill-Criterion #2: incremental GPU power draw MUST stay <= 40 W.
+  if (incrementalGpuPowerWatts > V52_GPU_POWER_DELTA_CEILING_WATTS) {
+    return makeDowngrade(
+      `ResourceGovernor v5.2 kill-criterion tripped: incremental GPU power (${incrementalGpuPowerWatts.toFixed(1)} W) exceeds ${V52_GPU_POWER_DELTA_CEILING_WATTS} W ceiling; auto-downgraded "${descriptor.id}" to ${fallbackId}.`,
+      true,
+    );
+  }
+
+  return {
+    allowed: true,
+    downgraded: false,
+    killCriterionTriggered: false,
+    requestedProvider: descriptor,
+    effectiveProviderId: descriptor.id,
+    gpuTalkerAllowed: descriptor.role === "talker",
+    audio2FaceOptInAllowed: descriptor.role === "face-animation",
+    projectedTotalVramMiB,
+    vramCeilingMiB: V52_GPU_16GB_VRAM_CEILING_MIB,
+    incrementalGpuPowerWatts,
+    powerCeilingWatts: V52_GPU_POWER_DELTA_CEILING_WATTS,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    reason: `Approved "${descriptor.id}" (${descriptor.license}, tools: []) within ResourceGovernor budget (${projectedTotalVramMiB} MiB <= ${V52_GPU_16GB_VRAM_CEILING_MIB} MiB, +${incrementalGpuPowerWatts.toFixed(1)} W <= ${V52_GPU_POWER_DELTA_CEILING_WATTS} W).`,
+  };
+}
 
 export type TalkerReasonerDeploymentTier =
   | "local-24-32gb-text-split"
@@ -600,16 +1018,44 @@ export interface System1BackchannelResult {
 }
 
 /**
- * System-1 Talker Channel: emits sub-300 ms non-committal conversational backchannels and handles
- * instant barge-in. Structurally carries ZERO tool executor references and strips any premature
- * action-completion claim (first-person, third-person, or subject-agnostic) before vocalization.
+ * System-1 Read-Only Talker Channel (`tools: []`): emits sub-200 ms non-committal conversational
+ * backchannels and handles instant barge-in. Structurally carries ZERO tool executor references
+ * (rejecting any tool registration fail-closed), strips premature action-completion claims, and
+ * enforces AI Chaperone emotional safety (`mirrorGain <= 0.35`, zero companion dark patterns).
  */
 export class System1TalkerChannel {
+  readonly tools: readonly [] = READ_ONLY_TALKER_TOOLS;
+  readonly readOnly = true as const;
   private activeTurnId: string | null = null;
   private readonly nowMs: () => number;
 
-  constructor(options: { nowMs?: () => number } = {}) {
+  constructor(options: { nowMs?: () => number; tools?: unknown } = {}) {
+    assertReadOnlyTalkerTools(options.tools);
     this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  /** Always fails closed: Read-Only Talker can NEVER register executable tools. */
+  registerTool(toolName: string): never {
+    throw new ReadOnlyTalkerToolViolationError(
+      `Read-Only Talker refused tool registration "${withoutSecrets(toolName)}": Talker is locked to tools: [].`,
+    );
+  }
+
+  /** Validates tool configuration fail-closed (permits ONLY empty `[]`). */
+  setTools(tools: unknown): readonly [] {
+    assertReadOnlyTalkerTools(tools);
+    return this.tools;
+  }
+
+  /** Builds a frozen Read-Only Talker request envelope guaranteed to carry `tools: []`. */
+  buildSpeechRequest(params: {
+    turnId: string;
+    prompt: string;
+    providerId?: VoicePresenceProviderId;
+    tools?: unknown;
+    requestedMirrorGain?: unknown;
+  }): ReadOnlyTalkerRequestEnvelope {
+    return createReadOnlyTalkerRequestEnvelope(params);
   }
 
   emitBackchannel(
@@ -619,10 +1065,13 @@ export class System1TalkerChannel {
     const t0 = this.nowMs();
     this.activeTurnId = turnId;
     const raw = withoutSecrets(candidateText ?? "On it — checking that for you now.").trim();
-    const sanitized = containsAffirmativeActionClaim(raw);
-    const text = sanitized
+    const claimSanitized = containsAffirmativeActionClaim(raw);
+    const afterClaim = claimSanitized
       ? "On it — let me check and verify that first."
       : raw || "On it — checking that now.";
+    const chaperone = evaluateAiChaperoneReply(afterClaim, { requestedMirrorGain: 0 });
+    const sanitized = claimSanitized || chaperone.blocked;
+    const text = chaperone.blocked ? chaperone.replyText : afterClaim;
     return {
       turnId,
       text,
@@ -710,17 +1159,26 @@ export interface TalkerReasonerOrchestratorOptions {
   sequenceGuard?: ToolSequenceGuard;
   tokenAuthority?: DelegationTokenAuthority;
   talker?: System1TalkerChannel;
+  /** Must be omitted or `[]`: passing executable tools to the Talker fails closed. */
+  talkerTools?: unknown;
+  /** Optional shared `ReceiptBoundUtteranceBus` (auto-created if omitted). */
+  utteranceBus?: ReceiptBoundUtteranceBus;
+  /** Optional shared Tier-1 0-VRAM `SentinelPlane` for reflexive barge-in & audio ring scrub. */
+  sentinelPlane?: Tier1SentinelPlane;
+  /** Optional shared `EvidenceAnchoredStanceController` (auto-created if omitted). */
+  stancePolicy?: EvidenceAnchoredStanceController;
   executor?: System2ToolExecutor;
   onVerifiedPrefillChunk?: (chunk: { turnId: string; text: string; receipt?: string }) => void;
 }
 
 /**
- * Dual-tier Talker–Reasoner Orchestrator (`H2.3a`):
- * - System-1 (`talker`) handles low-latency backchannels & barge-in with ZERO direct tool access.
+ * Dual-tier Talker–Reasoner Orchestrator (`H2.3a` + Phase v5.2 Track 1):
+ * - System-1 (`talker`) is structurally locked to Read-Only (`tools: []`), handling sub-200 ms
+ *   backchannels & instant barge-in with ZERO direct tool access.
  * - System-2 (`orchestrator`) validates eligibility, Hands-Off, `WhisperInject` audio taint,
  *   single-use HMAC `DelegationToken`, and OWASP MCP10 `ToolSequenceGuard` BEFORE executing any
- *   tool, records the result in an authoritative `OutcomeLedger`, streams a verified prefill chunk
- *   to System-1, and verifies System-1's final spoken reply against `OutcomeLedger` receipts!
+ *   tool, records cryptographic `ToolExecutionReceipt`s into `ReceiptBoundUtteranceBus`,
+ *   `OutcomeLedger`, and `EvidenceAnchoredStanceController`, and verifies every spoken reply!
  */
 const MAX_TURN_LEDGERS = 32;
 
@@ -729,6 +1187,8 @@ export class TalkerReasonerOrchestrator {
   readonly sequenceGuard: ToolSequenceGuard;
   readonly tokenAuthority: DelegationTokenAuthority;
   readonly talker: System1TalkerChannel;
+  readonly utteranceBus: ReceiptBoundUtteranceBus;
+  readonly stancePolicy: EvidenceAnchoredStanceController;
   private readonly executor?: System2ToolExecutor;
   private readonly onVerifiedPrefillChunk?: (chunk: {
     turnId: string;
@@ -744,11 +1204,18 @@ export class TalkerReasonerOrchestrator {
   private bargeInCount = 0;
 
   constructor(options: TalkerReasonerOrchestratorOptions) {
+    assertReadOnlyTalkerTools(options.talkerTools);
     this.eligibilityOptions = { ...options.eligibility };
     this.handsOff = options.eligibility.handsOff === true;
     this.sequenceGuard = options.sequenceGuard ?? new ToolSequenceGuard({ blockCritical: true });
     this.tokenAuthority = options.tokenAuthority ?? new DelegationTokenAuthority();
     this.talker = options.talker ?? new System1TalkerChannel();
+    this.utteranceBus =
+      options.utteranceBus ??
+      new ReceiptBoundUtteranceBus({
+        sentinelPlane: options.sentinelPlane,
+      });
+    this.stancePolicy = options.stancePolicy ?? new EvidenceAnchoredStanceController();
     this.executor = options.executor;
     this.onVerifiedPrefillChunk = options.onVerifiedPrefillChunk;
   }
@@ -807,6 +1274,7 @@ export class TalkerReasonerOrchestrator {
     if (!this.turnLedgers.has(params.turnId)) {
       this.turnLedgers.set(params.turnId, new OutcomeLedger());
     }
+    this.utteranceBus.beginTurn(params.turnId);
     this.pruneTurnLedgers();
     const backchannel = this.talker.emitBackchannel(params.turnId, params.backchannelText);
     return { eligibility, backchannel };
@@ -1069,6 +1537,39 @@ export class TalkerReasonerOrchestrator {
         receipt: execResult.receipt,
       });
 
+      const serializedInput =
+        typeof request.input === "string"
+          ? request.input
+          : JSON.stringify(request.input ?? {});
+      const serializedResult =
+        typeof execResult.result === "string"
+          ? execResult.result
+          : JSON.stringify(execResult.result);
+      const busReceipt: ToolExecutionReceipt = this.utteranceBus.recordTracedCallReceipt({
+        turnId: request.turnId,
+        sessionId: request.sessionId,
+        call: {
+          tool: request.toolName,
+          input: serializedInput,
+          outcome: "done",
+          result: serializedResult,
+        },
+        explicitKind: outcomeRecord.kind,
+        target: outcomeRecord.target,
+        receiptToken: outcomeRecord.receipt,
+      });
+      if (busReceipt.outcome === "verified") {
+        this.stancePolicy.anchorFromToolReceipt({
+          claimKey: `${request.toolName}:${outcomeRecord.target ?? request.turnId}`,
+          stanceSummary: outcomeRecord.summary,
+          canonicalValue:
+            typeof execResult.result === "number" || typeof execResult.result === "string"
+              ? String(execResult.result)
+              : outcomeRecord.summary,
+          receipt: busReceipt.verifiedToolReceipt,
+        });
+      }
+
       const prefillText = withoutSecrets(
         `[Verified ${outcomeRecord.kind}] ${outcomeRecord.tool}${outcomeRecord.target ? ` (${outcomeRecord.target})` : ""}: ${outcomeRecord.summary}${outcomeRecord.receipt ? ` [receipt=${outcomeRecord.receipt}]` : ""}`,
       );
@@ -1109,8 +1610,34 @@ export class TalkerReasonerOrchestrator {
     }
   }
 
+  /** Emits a spoken Talker chunk strictly through the `ReceiptBoundUtteranceBus`. */
+  emitSpokenChunk(chunk: UtteranceChunkInput): UtteranceEmissionDecision {
+    return this.utteranceBus.emitChunk(chunk);
+  }
+
+  /** Evaluates a candidate spoken reply under Astra's Evidence-Anchored Stance Policy + AI Chaperone. */
+  evaluateSpokenStance(params: {
+    claimKey?: string;
+    userMessage: string;
+    candidateReply: string;
+    counterEvidence?: CounterEvidencePacket | null;
+    requestedMirrorGain?: unknown;
+  }): StanceEvaluationResult & { chaperoneBlocked: boolean; mirrorGainApplied: number } {
+    const stance = this.stancePolicy.evaluateReplyAgainstStance(params);
+    const chaperone = evaluateAiChaperoneReply(stance.replyText, {
+      requestedMirrorGain: params.requestedMirrorGain ?? 0,
+    });
+    return {
+      ...stance,
+      replyText: chaperone.replyText,
+      chaperoneBlocked: chaperone.blocked,
+      mirrorGainApplied: chaperone.mirrorGain.gain,
+    };
+  }
+
   /**
-   * Verifies any System-1 candidate reply strictly against System-2's `OutcomeLedger`.
+   * Verifies any System-1 candidate reply strictly against System-2's `OutcomeLedger`,
+   * `ReceiptBoundUtteranceBus` receipts, and AI Chaperone emotional-safety rules.
    * Guarantees System-1 can NEVER claim a delivery/action succeeded when the ledger is empty
    * or only contains drafted/refused/failed/unverified entries!
    */
@@ -1147,6 +1674,17 @@ export class TalkerReasonerOrchestrator {
         telemetry: null,
       };
     }
+    const chaperone = evaluateAiChaperoneReply(base.replyText, { requestedMirrorGain: 0 });
+    if (chaperone.blocked) {
+      return {
+        guarded: true,
+        replyText: chaperone.replyText,
+        originalReplyText: candidateReply,
+        recommendedState: base.recommendedState,
+        cautionNotice: chaperone.reason,
+        telemetry: base.telemetry,
+      };
+    }
     return base;
   }
 
@@ -1158,16 +1696,18 @@ export class TalkerReasonerOrchestrator {
   completeTurn(turnId: string): boolean {
     const existed = this.turnAborts.delete(turnId);
     this.talker.finishTurn(turnId);
+    this.utteranceBus.completeTurn(turnId);
     this.tokenAuthority.revokeTurn(turnId);
     this.pruneTurnLedgers();
     return existed;
   }
 
-  /** Synchronously cancels System-1 speech, aborts System-2 tool execution, and revokes turn tokens. */
-  bargeIn(turnId: string): boolean {
+  /** Synchronously cancels System-1 speech, aborts System-2 tool execution, scrubs audio ring, and revokes turn tokens. */
+  bargeIn(turnId: string, reason = "user_barge_in"): boolean {
     this.bargeInCount += 1;
     this.tokenAuthority.revokeTurn(turnId);
     const talked = this.talker.bargeIn(turnId);
+    this.utteranceBus.bargeIn(turnId, reason);
     const ctrl = this.turnAborts.get(turnId);
     if (ctrl && !ctrl.signal.aborted) {
       ctrl.abort();
@@ -1178,6 +1718,20 @@ export class TalkerReasonerOrchestrator {
     this.turnAborts.delete(turnId);
     this.pruneTurnLedgers();
     return talked;
+  }
+
+  /** Synchronously executes barge-in and returns the full SentinelPlane abort + audio scrub receipt. */
+  bargeInWithReceipt(turnId: string, reason = "user_barge_in"): UtteranceBusBargeInResult {
+    this.bargeInCount += 1;
+    this.tokenAuthority.revokeTurn(turnId);
+    this.talker.bargeIn(turnId);
+    const ctrl = this.turnAborts.get(turnId);
+    if (ctrl && !ctrl.signal.aborted) {
+      ctrl.abort();
+    }
+    this.turnAborts.delete(turnId);
+    this.pruneTurnLedgers();
+    return this.utteranceBus.bargeIn(turnId, reason);
   }
 
   getLedger(turnId: string): OutcomeLedger | null {
@@ -1204,10 +1758,12 @@ export class TalkerReasonerOrchestrator {
 
   dispose(): void {
     for (const turnId of [...this.turnAborts.keys()]) {
-      this.bargeIn(turnId);
+      this.bargeIn(turnId, "orchestrator_dispose");
     }
     this.turnAborts.clear();
     this.turnLedgers.clear();
+    this.utteranceBus.dispose();
+    this.stancePolicy.clear();
     this.tokenAuthority.dispose();
   }
 

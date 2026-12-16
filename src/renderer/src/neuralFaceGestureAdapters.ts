@@ -152,6 +152,14 @@ export interface NeuralAdapterEligibilityOptions {
   inferenceEndpointUrl?: string;
   /** Set true when a verified local ONNX neural session is feeding frames directly. */
   onnxLocalActive?: boolean;
+  /** Phase v5.2: selects opt-in BYO NVIDIA `Audio2Face-3D v3.0` vs v2.3.1 profile. */
+  modelProfile?: "audio2face-3d-regression-v2.3.1" | "audio2face-3d-v3.0-byo";
+  /** Phase v5.2: explicit user acknowledgment of NVIDIA Open Model License for BYO weights. */
+  byoNvidiaLicenseAccepted?: boolean;
+  /** Phase v5.2 `ResourceGovernor` projected total VRAM in MiB (`> 14,848 MiB` on `<= 16 GB` GPU trips auto-downgrade). */
+  projectedTotalVramMiB?: number;
+  /** Phase v5.2 `ResourceGovernor` incremental GPU power draw in watts (`> 40 W` trips auto-downgrade). */
+  incrementalGpuPowerWatts?: number;
 }
 
 export interface NeuralAdapterEligibility {
@@ -201,6 +209,138 @@ export const AUDIO2FACE_3D_PROFILE = Object.freeze({
   defaultEnabled: false,
   optInOnly: true,
 });
+
+/** Phase v5.2 `ResourceGovernor` kill-criterion ceilings for GPU Talker / BYO Audio2Face-3D v3.0. */
+export const NEURAL_AVATAR_16GB_VRAM_CEILING_MIB = 14_848 as const; // 14.5 GiB
+export const NEURAL_AVATAR_MAX_POWER_DELTA_WATTS = 40 as const;
+
+/**
+ * Strictly opt-in BYO `Audio2Face-3D v3.0` profile (`NVIDIA-Open-Model-License`, never bundled
+ * default!). Guarded by `ResourceGovernor` `<= 14.5 GB` (`14,848 MiB`) VRAM projection and
+ * `<= 40 W` incremental GPU power ceiling.
+ */
+export const AUDIO2FACE_3D_V3_BYO_PROFILE = Object.freeze({
+  id: "audio2face-3d-v3.0-byo" as const,
+  name: "NVIDIA Audio2Face-3D v3.0 (Opt-In BYO)",
+  license: "NVIDIA-Open-Model-License" as const,
+  optInByo: true as const,
+  bundledDefaultEligible: false as const,
+  defaultEnabled: false as const,
+  optInOnly: true as const,
+  minVramGb: 16,
+  minFreeVramGb: 2.0,
+  estimatedVramMiB: 1_536,
+  estimatedPowerDeltaWatts: 14,
+  maxProjectedVramMiBOn16Gb: NEURAL_AVATAR_16GB_VRAM_CEILING_MIB,
+  maxIncrementalGpuPowerWatts: NEURAL_AVATAR_MAX_POWER_DELTA_WATTS,
+});
+
+// --- Phase v5.2 AV-Sync Drift Measurement & Compensation (`|Δ_AV| <= 30 ms`) ---
+
+export const AV_SYNC_MAX_SKEW_MS = 30 as const;
+
+export interface AvSyncFrameMeasurement {
+  readonly audioClockMs: number;
+  readonly rawFrameTimestampMs: number;
+  readonly compensatedTimestampMs: number;
+  readonly rawSkewMs: number;
+  readonly residualSkewMs: number;
+  readonly within30MsBudget: boolean;
+}
+
+export interface AvSyncTelemetry {
+  readonly framesMeasured: number;
+  readonly withinBudgetCount: number;
+  readonly passRate: number;
+  readonly maxAbsResidualSkewMs: number;
+  readonly lastResidualSkewMs: number;
+  readonly lastRawSkewMs: number;
+  readonly driftCompensationOffsetMs: number;
+  readonly within30MsBudget: boolean;
+}
+
+/**
+ * Clock-locked Audio-Visual drift compensator for VRM 1.0 / MMD co-speech motion
+ * (`Audio2Face-3D` visemes + `GestureLSM` upper-body frames), maintaining `|Δ_AV| <= 30 ms`.
+ */
+export class AvSyncClockTracker {
+  private readonly maxSkewMs: number;
+  private readonly smoothingAlpha: number;
+  private estimatedOffsetMs = 0;
+  private framesMeasured = 0;
+  private withinBudgetCount = 0;
+  private maxAbsResidualSkewMs = 0;
+  private lastResidualSkewMs = 0;
+  private lastRawSkewMs = 0;
+
+  constructor(options: { maxSkewMs?: number; smoothingAlpha?: number } = {}) {
+    this.maxSkewMs = Math.max(5, Math.min(100, options.maxSkewMs ?? AV_SYNC_MAX_SKEW_MS));
+    this.smoothingAlpha = clamp(options.smoothingAlpha ?? 0.35, 0.05, 0.95);
+  }
+
+  /**
+   * Measures raw audio-vs-visual frame skew and applies bounded clock-lock drift compensation
+   * so the rendered visual frame stays within `|Δ_AV| <= 30 ms` of the audio playback clock.
+   */
+  recordFrame(audioClockMs: number, visualFrameTimestampMs: number): AvSyncFrameMeasurement {
+    const safeAudio = Number.isFinite(audioClockMs) ? audioClockMs : 0;
+    const safeVisual = Number.isFinite(visualFrameTimestampMs) ? visualFrameTimestampMs : safeAudio;
+    const rawSkewMs = safeVisual - safeAudio;
+
+    // Update running clock-offset estimate smoothly, and hard-snap when drift exceeds half-budget.
+    if (Math.abs(rawSkewMs - this.estimatedOffsetMs) > this.maxSkewMs * 0.5) {
+      this.estimatedOffsetMs = rawSkewMs;
+    } else {
+      this.estimatedOffsetMs =
+        this.estimatedOffsetMs + (rawSkewMs - this.estimatedOffsetMs) * this.smoothingAlpha;
+    }
+
+    const compensatedTimestampMs = safeVisual - this.estimatedOffsetMs;
+    const residualSkewMs = Number((compensatedTimestampMs - safeAudio).toFixed(3));
+    const absResidual = Math.abs(residualSkewMs);
+    const within30MsBudget = absResidual <= this.maxSkewMs;
+
+    this.framesMeasured += 1;
+    if (within30MsBudget) this.withinBudgetCount += 1;
+    if (absResidual > this.maxAbsResidualSkewMs) this.maxAbsResidualSkewMs = absResidual;
+    this.lastResidualSkewMs = residualSkewMs;
+    this.lastRawSkewMs = Number(rawSkewMs.toFixed(3));
+
+    return {
+      audioClockMs: safeAudio,
+      rawFrameTimestampMs: safeVisual,
+      compensatedTimestampMs: Number(compensatedTimestampMs.toFixed(3)),
+      rawSkewMs: this.lastRawSkewMs,
+      residualSkewMs,
+      within30MsBudget,
+    };
+  }
+
+  getTelemetry(): AvSyncTelemetry {
+    return {
+      framesMeasured: this.framesMeasured,
+      withinBudgetCount: this.withinBudgetCount,
+      passRate:
+        this.framesMeasured > 0
+          ? Number((this.withinBudgetCount / this.framesMeasured).toFixed(4))
+          : 1,
+      maxAbsResidualSkewMs: Number(this.maxAbsResidualSkewMs.toFixed(3)),
+      lastResidualSkewMs: this.lastResidualSkewMs,
+      lastRawSkewMs: this.lastRawSkewMs,
+      driftCompensationOffsetMs: Number(this.estimatedOffsetMs.toFixed(3)),
+      within30MsBudget: this.maxAbsResidualSkewMs <= this.maxSkewMs,
+    };
+  }
+
+  reset(): void {
+    this.estimatedOffsetMs = 0;
+    this.framesMeasured = 0;
+    this.withinBudgetCount = 0;
+    this.maxAbsResidualSkewMs = 0;
+    this.lastResidualSkewMs = 0;
+    this.lastRawSkewMs = 0;
+  }
+}
 
 export const CO_SPEECH_GESTURE_PROFILES = Object.freeze({
   diffsheg: Object.freeze({
@@ -290,6 +430,29 @@ export function evaluateNeuralAvatarAdapterEligibility(
       reason: "Reduced-motion preference active; keeping calm heuristic motion.",
     };
   }
+  if (
+    options.modelProfile === "audio2face-3d-v3.0-byo" &&
+    options.byoNvidiaLicenseAccepted !== true
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason:
+        "Audio2Face-3D v3.0 (NVIDIA Open Model License) is strictly opt-in BYO and requires explicit byoNvidiaLicenseAccepted=true; using 0-VRAM heuristics.",
+    };
+  }
+  // Phase v5.2 ResourceGovernor kill-criterion: auto-downgrade if incremental GPU power > 40 W.
+  if (
+    typeof options.incrementalGpuPowerWatts === "number" &&
+    Number.isFinite(options.incrementalGpuPowerWatts) &&
+    options.incrementalGpuPowerWatts > NEURAL_AVATAR_MAX_POWER_DELTA_WATTS
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `ResourceGovernor v5.2 kill-criterion tripped: incremental GPU power (${options.incrementalGpuPowerWatts.toFixed(1)} W) exceeds ${NEURAL_AVATAR_MAX_POWER_DELTA_WATTS} W ceiling; using 0-VRAM heuristics.`,
+    };
+  }
   if (options.lanPinnedVerified === true) {
     return {
       eligible: true,
@@ -301,6 +464,19 @@ export function evaluateNeuralAvatarAdapterEligibility(
     typeof options.totalVramGb === "number" && Number.isFinite(options.totalVramGb)
       ? options.totalVramGb
       : 0;
+  // Phase v5.2 ResourceGovernor kill-criterion: on <= 16 GB consumer GPUs, VRAM projection > 14.5 GB (14,848 MiB) auto-downgrades!
+  if (
+    totalVramGb <= 16 &&
+    typeof options.projectedTotalVramMiB === "number" &&
+    Number.isFinite(options.projectedTotalVramMiB) &&
+    options.projectedTotalVramMiB > NEURAL_AVATAR_16GB_VRAM_CEILING_MIB
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `ResourceGovernor v5.2 kill-criterion tripped: projected 16 GB GPU VRAM (${Math.round(options.projectedTotalVramMiB)} MiB) exceeds 14.5 GB (${NEURAL_AVATAR_16GB_VRAM_CEILING_MIB} MiB) ceiling; keeping ${requirements.label} disabled (0-VRAM heuristics).`,
+    };
+  }
   if (totalVramGb < requirements.minVramGb) {
     return {
       eligible: false,
@@ -727,6 +903,7 @@ export class Audio2Face3DAdapter {
   private lastTensorShape: number[] | null = null;
   private consecutiveFailures = 0;
   private framesProcessed = 0;
+  private readonly avSync = new AvSyncClockTracker();
 
   constructor(
     options: {
@@ -1041,10 +1218,23 @@ export class Audio2Face3DAdapter {
     };
   }
 
+  /** Synchronizes the latest Audio2Face-3D/heuristic frame against the audio playback clock (`|Δ_AV| <= 30 ms`). */
+  syncAudioClock(audioClockMs: number, frameTimestampMs?: number): AvSyncFrameMeasurement {
+    const visualTs =
+      frameTimestampMs ?? (this.latestFrame ? this.latestFrameAtMs : audioClockMs);
+    return this.avSync.recordFrame(audioClockMs, visualTs);
+  }
+
+  /** Returns live AV-sync drift compensation telemetry for facial animation frames. */
+  getAvSyncTelemetry(): AvSyncTelemetry {
+    return this.avSync.getTelemetry();
+  }
+
   reset(): void {
     this.latestFrame = null;
     this.latestFrameSource = "heuristic-zero-vram";
     this.latestHeuristicViseme = null;
+    this.avSync.reset();
     this.clearModelMetadata();
   }
 }
@@ -1324,6 +1514,7 @@ export class StreamingCoSpeechGestureAdapter {
   private consecutiveFailures = 0;
   private framesProcessed = 0;
   private elapsedSec = 0;
+  private readonly avSync = new AvSyncClockTracker();
 
   constructor(
     options: {
@@ -1540,11 +1731,24 @@ export class StreamingCoSpeechGestureAdapter {
     }
   }
 
+  /** Synchronizes the latest co-speech gesture frame against the audio playback clock (`|Δ_AV| <= 30 ms`). */
+  syncAudioClock(audioClockMs: number, frameTimestampMs?: number): AvSyncFrameMeasurement {
+    const visualTs =
+      frameTimestampMs ?? (this.hasNeuralFrame ? this.latestFrameAtMs : audioClockMs);
+    return this.avSync.recordFrame(audioClockMs, visualTs);
+  }
+
+  /** Returns live AV-sync drift compensation telemetry for co-speech upper-body gestures. */
+  getAvSyncTelemetry(): AvSyncTelemetry {
+    return this.avSync.getTelemetry();
+  }
+
   /** Clears neural gesture stream cleanly back to 0-VRAM heuristic rest. */
   clearStream(): void {
     this.targetBones = {};
     this.hasNeuralFrame = false;
     this.latestFrameSource = "heuristic-zero-vram";
+    this.avSync.reset();
     this.clearModelMetadata();
   }
 

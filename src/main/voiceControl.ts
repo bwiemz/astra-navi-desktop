@@ -1156,6 +1156,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       activeTalkerReasoner = new TalkerReasonerOrchestrator({
         eligibility: options,
+        sentinelPlane: resolveResourceGovernor()?.tier1Sentinel,
         executor:
           deps.talkerReasonerExecutor ??
           createProductionTalkerReasonerExecutor({

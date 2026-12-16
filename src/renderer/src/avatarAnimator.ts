@@ -18,7 +18,9 @@ import {
 } from "../../shared/vrma.ts";
 import {
   Audio2Face3DAdapter,
+  AvSyncClockTracker,
   StreamingCoSpeechGestureAdapter,
+  type AvSyncTelemetry,
   type NeuralAdapterEligibilityOptions,
   type NeuralGestureEngineId,
 } from "./neuralFaceGestureAdapters.ts";
@@ -351,6 +353,8 @@ export interface AvatarFramePose {
   idleSettled?: boolean;
   /** Recommended render rate (`60` active, `0` when settled idle). */
   recommendedRenderHz?: 0 | 60;
+  /** Optional Phase v5.2 AV-sync drift telemetry when audio playback clock sync is active. */
+  avSync?: AvSyncTelemetry;
 }
 
 export interface SpringChannel {
@@ -443,6 +447,8 @@ export class ProceduralAvatarController {
   private oculesicsController: OculesicsGazeController | null = null;
   private neuralFaceAdapter: Audio2Face3DAdapter | null = null;
   private neuralGestureAdapter: StreamingCoSpeechGestureAdapter | null = null;
+  private readonly avSyncTracker = new AvSyncClockTracker();
+  private lastAudioClockMs: number | null = null;
   private speakingLevel = 0;
 
   private seatedTarget = 0;
@@ -695,6 +701,38 @@ export class ProceduralAvatarController {
   /** Updates current vocal envelope (`[0, 1]`) for co-speech gesture amplitude scaling. */
   setSpeakingLevel(level: number): void {
     this.speakingLevel = clamp(Number.isFinite(level) ? level : 0, 0, 1);
+  }
+
+  /**
+   * Synchronizes the avatar animator (plus attached `Audio2Face3DAdapter` & `StreamingCoSpeechGestureAdapter`)
+   * against the live audio playback clock so co-speech facial/gesture motion maintains `|Δ_AV| <= 30 ms`.
+   */
+  syncAudioPlaybackClock(
+    audioClockMs: number,
+    options: { faceFrameTimestampMs?: number; gestureFrameTimestampMs?: number } = {},
+  ): AvSyncTelemetry {
+    this.lastAudioClockMs = Number.isFinite(audioClockMs) ? audioClockMs : 0;
+    const faceMeas = this.neuralFaceAdapter?.syncAudioClock(
+      this.lastAudioClockMs,
+      options.faceFrameTimestampMs,
+    );
+    const gestureMeas = this.neuralGestureAdapter?.syncAudioClock(
+      this.lastAudioClockMs,
+      options.gestureFrameTimestampMs,
+    );
+    const visualTs =
+      faceMeas?.compensatedTimestampMs ??
+      gestureMeas?.compensatedTimestampMs ??
+      options.faceFrameTimestampMs ??
+      options.gestureFrameTimestampMs ??
+      this.lastAudioClockMs;
+    this.avSyncTracker.recordFrame(this.lastAudioClockMs, visualTs);
+    return this.avSyncTracker.getTelemetry();
+  }
+
+  /** Returns live AV-sync drift compensation telemetry across face & gesture channels. */
+  getAvSyncTelemetry(): AvSyncTelemetry {
+    return this.avSyncTracker.getTelemetry();
   }
 
   step(rawDtSec: number): AvatarFramePose {
@@ -1042,6 +1080,7 @@ export class ProceduralAvatarController {
       ...(oculesicsFrame ? { oculesics: oculesicsFrame } : {}),
       ...(idleSettled !== undefined ? { idleSettled } : {}),
       ...(recommendedRenderHz !== undefined ? { recommendedRenderHz } : {}),
+      ...(this.lastAudioClockMs !== null ? { avSync: this.avSyncTracker.getTelemetry() } : {}),
     };
   }
 }

@@ -19,6 +19,12 @@ import type {
   MicDevicePreference,
   MicHotplugState,
 } from "../../shared/nativeVoiceIpc.ts";
+import {
+  SpatialHrtfAudioEngine,
+  type RoomHandoffSpatialTarget,
+  type SpatialAudioSphericalCoords,
+  type SpatialHrtfAudioStatus,
+} from "./spatialHrtfAudio.ts";
 
 export { sliceBargeInFrames };
 
@@ -129,6 +135,8 @@ export class VoiceIO {
   private micCaptureNode: AudioWorkletNode | null = null;
   private micPending16k = new Float32Array(0);
   private analyser: AnalyserNode | null = null;
+  /** Phase v5.2 Web Audio HRTF `PannerNode` spatializer (graceful headless/stereo fallback). */
+  private readonly spatialAudio = new SpatialHrtfAudioEngine();
   /** Pre-allocated reusable RMS meter buffer (eliminates 60-fps Float32Array GC allocation). */
   private meterBuffer: Float32Array<ArrayBuffer> | null = null;
   private meterBufferAllocations = 0;
@@ -202,6 +210,42 @@ export class VoiceIO {
     return this.audioContext;
   }
 
+  /** Smoothly positions Astra's voice in 3D HRTF space (`azimuthDeg`, `elevationDeg`, `distanceMeters`). */
+  setSpatialPlacement(
+    coords: Partial<SpatialAudioSphericalCoords>,
+    options?: { immediate?: boolean },
+  ): SpatialHrtfAudioStatus {
+    return this.spatialAudio.setTargetSpherical(coords, options);
+  }
+
+  /** Positions Astra's voice to match normalized desktop avatar coordinates (`normX`, `normY` in `[-1, 1]`). */
+  setDesktopAvatarPosition(
+    normX: number,
+    normY: number,
+    distanceMeters?: number,
+    options?: { immediate?: boolean },
+  ): SpatialHrtfAudioStatus {
+    return this.spatialAudio.setDesktopAvatarPlacement(normX, normY, distanceMeters, options);
+  }
+
+  /** Updates spatial HRTF localization during multi-room satellite handoffs. */
+  localizeForRoomHandoff(
+    target: RoomHandoffSpatialTarget,
+    options?: { immediate?: boolean },
+  ): SpatialHrtfAudioStatus {
+    return this.spatialAudio.localizeForRoomHandoff(target, options);
+  }
+
+  /** Advances smooth HRTF coordinate interpolation by `dtSec` seconds. */
+  stepSpatialAudio(dtSec: number): SpatialHrtfAudioStatus {
+    return this.spatialAudio.stepInterpolation(dtSec);
+  }
+
+  /** Returns live Web Audio HRTF `PannerNode` spatialization status & coordinates. */
+  getSpatialAudioStatus(): SpatialHrtfAudioStatus {
+    return this.spatialAudio.getStatus();
+  }
+
   /** Current `AudioContext.currentTime` in seconds (or wall fallback before first audio). */
   currentAudioTime(): number {
     const t = this.audioContext?.currentTime;
@@ -229,7 +273,8 @@ export class VoiceIO {
     if (!this.analyser) {
       this.analyser = context.createAnalyser();
       this.analyser.fftSize = 1024;
-      this.analyser.connect(context.destination);
+      const spatialInput = this.spatialAudio.attach(context, context.destination);
+      this.analyser.connect((spatialInput as AudioNode | null) ?? context.destination);
       this.ensureMeterBuffer(this.analyser.fftSize);
     }
     return this.analyser;
@@ -695,6 +740,7 @@ export class VoiceIO {
     }
     this.playbackWorkletState = "idle";
     this.playbackWorkletPromise = null;
+    this.spatialAudio.dispose();
     void this.audioContext?.close().catch(() => undefined);
     this.audioContext = null;
     this.analyser = null;

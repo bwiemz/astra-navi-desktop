@@ -34,6 +34,12 @@ import {
   outcomePromptDirective,
 } from "./characterState.ts";
 import {
+  EvidenceAnchoredStanceController,
+  evaluateAiChaperoneReply,
+  type AiChaperoneEvaluation,
+  type StanceEvaluationResult,
+} from "./evidenceStancePolicy.ts";
+import {
   buildToolReceiptsFromCalls,
   CpuSpanVerifier,
   type OnnxSpanVerifierAdapter,
@@ -1051,6 +1057,10 @@ export class Brain {
   private readonly shadowIfc: ShadowIfcTracker;
   /** Phase v5.1 `AgentSpec` deterministic runtime monitor (< 1 ms before tool dispatch & reply emission). */
   private readonly agentSpecMonitor = new AgentSpecMonitor();
+  /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
+  private readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
+  private lastStanceEvaluation: StanceEvaluationResult | null = null;
+  private lastChaperoneEvaluation: AiChaperoneEvaluation | null = null;
   /** Tracks whether `noteOutsideText` fired inside the currently executing tool call. */
   private noteOutsideTextInActiveCall = false;
   private readonly ownTurnHooks = new TurnHookPipeline();
@@ -1113,10 +1123,15 @@ export class Brain {
             audioTaint: this.audioTaint,
             mcpTaint: this.mcpTaint,
           });
-          const safeDelta =
+          const specSafe =
             specReply.action === "sanitize" && typeof specReply.sanitizedText === "string"
               ? specReply.sanitizedText
               : delta;
+          const chaperoneDelta = evaluateAiChaperoneReply(specSafe, { requestedMirrorGain: 0 });
+          if (chaperoneDelta.blocked) {
+            this.lastChaperoneEvaluation = chaperoneDelta;
+          }
+          const safeDelta = chaperoneDelta.blocked ? chaperoneDelta.replyText : specSafe;
           this.stillThinkingNote?.end();
           this.openReply();
           this.replyHasText = true;
@@ -1920,6 +1935,21 @@ export class Brain {
     return this.agentSpecMonitor.getStats();
   }
 
+  /** Returns Astra's Phase v5.2 Evidence-Anchored Stance Policy controller (evaluated by MUSE). */
+  getEvidenceStancePolicy(): EvidenceAnchoredStanceController {
+    return this.evidenceStancePolicy;
+  }
+
+  /** Returns the most recent Evidence-Anchored Stance Policy evaluation for this conversation. */
+  getLastStanceEvaluation(): StanceEvaluationResult | null {
+    return this.lastStanceEvaluation;
+  }
+
+  /** Returns the most recent AI Chaperone safety evaluation for this conversation. */
+  getLastChaperoneEvaluation(): AiChaperoneEvaluation | null {
+    return this.lastChaperoneEvaluation;
+  }
+
   /** Latches untrusted outside-text taint from a dropped file inspection (`O-7`). */
   noteDroppedOutsideText(): void {
     this.readOutsideText = true;
@@ -2301,6 +2331,9 @@ export class Brain {
     // over because the user started a new conversation.
     this.sequenceGuard.clear(CONVERSATION_SEQUENCE_SESSION);
     this.shadowIfc.clear();
+    this.evidenceStancePolicy.clear();
+    this.lastStanceEvaluation = null;
+    this.lastChaperoneEvaluation = null;
     if (this.deps.mcp && this.deps.mcp.sequenceGuard !== this.sequenceGuard) {
       this.deps.mcp.sequenceGuard.clear();
     }
@@ -4090,6 +4123,7 @@ export class Brain {
           : [];
       this.lastTurnReceipts = turnReceipts;
       if (!signal.aborted && turnReceipts.length > 0) {
+        this.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts);
         (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
           type: "tool-receipts",
           receipts: turnReceipts,
@@ -4215,6 +4249,23 @@ export class Brain {
               typeof specPreCommit.sanitizedText === "string"
             ) {
               candidateText = specPreCommit.sanitizedText;
+            }
+            const stanceEval = this.evidenceStancePolicy.evaluateReplyAgainstStance({
+              userMessage: this.currentTurnOwnerText || effectiveMessageText,
+              candidateReply: candidateText,
+            });
+            this.lastStanceEvaluation = stanceEval;
+            if (stanceEval.sycophanticFlipBlocked) {
+              candidateText = stanceEval.replyText;
+              verifiedMutated = true;
+            }
+            const chaperoneEval = evaluateAiChaperoneReply(candidateText, {
+              requestedMirrorGain: 0,
+            });
+            this.lastChaperoneEvaluation = chaperoneEval;
+            if (chaperoneEval.blocked) {
+              candidateText = chaperoneEval.replyText;
+              verifiedMutated = true;
             }
             this.openReply();
             this.moodStream.commitHold(

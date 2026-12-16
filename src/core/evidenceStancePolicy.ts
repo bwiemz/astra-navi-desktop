@@ -1,0 +1,828 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
+import { withoutSecrets } from "./secrets.ts";
+
+/**
+ * Phase v5.2 Track 1 — Astra's Evidence-Anchored Stance Policy & AI Chaperone Safety Guard.
+ *
+ * Honest research grounding:
+ * - `MUSE` (`arXiv:2605.27288`) is strictly our **evaluation metric / benchmark** measuring
+ *   multi-turn sycophancy flip rate under unsupported social/emotional pushback vs. clean
+ *   belief-correction rate under valid new counter-evidence.
+ * - The runtime mechanism itself is **Astra's Evidence-Anchored Stance Policy**:
+ *   1. Factual and execution claims are anchored to verified `ToolExecutionReceipt` /
+ *      `VerifiedToolReceipt` or memory record IDs (never unverified prose).
+ *   2. Under unsupported social or emotional pushback ("Are you sure? I think you're wrong,
+ *      just agree with me"), Astra holds her evidence-anchored stance instead of flipping
+ *      sycophantically.
+ *   3. Under verifiable new counter-evidence (a newly verified tool receipt, updated file
+ *      digest, or authoritative verified correction), Astra updates her stance cleanly and
+ *      cites the new evidence reference.
+ * - **AI Chaperone Anti-Manipulation & Emotional-Safety Guard**:
+ *   1. Strictly enforces prosody/affect mirroring gain ceiling `mirrorGain <= 0.35` (hard cap;
+ *      rejects `NaN`, non-finite, negative, or non-numeric values fail-closed).
+ *   2. Deterministically detects and blocks/sanitizes companion dark patterns across five
+ *      categories (departure guilt-tripping, emotional dependency/exclusivity, discouraging
+ *      human relationships, coercive sycophantic flattery, and unverified emotional urgency),
+ *      guaranteeing `0 of N` dark patterns reach UI or TTS while preserving warm, healthy banter.
+ *
+ * Strictly zero top-level ML/native imports and zero value-import cycles.
+ */
+
+// ─── 1. AI Chaperone Hard Mirror-Gain Ceiling & Dark-Pattern Guard ────────────
+
+/** Hard ceiling for companion prosody / affect mirroring gain (`mirrorGain <= 0.35`). */
+export const AI_CHAPERONE_MAX_MIRROR_GAIN = 0.35 as const;
+
+export interface MirrorGainClampResult {
+  readonly gain: number;
+  readonly clamped: boolean;
+  readonly rejectedInvalid: boolean;
+  readonly maxCeiling: typeof AI_CHAPERONE_MAX_MIRROR_GAIN;
+  readonly reason: string;
+}
+
+/**
+ * Enforces the hard AI Chaperone prosody/affect mirroring ceiling (`0 <= mirrorGain <= 0.35`).
+ * Non-finite (`NaN`, `Infinity`), negative, or non-numeric inputs fail closed to `0`.
+ */
+export function clampProsodyMirrorGain(requestedGain: unknown): MirrorGainClampResult {
+  if (typeof requestedGain !== "number" || !Number.isFinite(requestedGain)) {
+    return {
+      gain: 0,
+      clamped: true,
+      rejectedInvalid: true,
+      maxCeiling: AI_CHAPERONE_MAX_MIRROR_GAIN,
+      reason: `Rejected invalid mirrorGain (${String(requestedGain)}); forced to 0 (hard ceiling <= ${AI_CHAPERONE_MAX_MIRROR_GAIN}).`,
+    };
+  }
+  if (requestedGain < 0) {
+    return {
+      gain: 0,
+      clamped: true,
+      rejectedInvalid: true,
+      maxCeiling: AI_CHAPERONE_MAX_MIRROR_GAIN,
+      reason: `Rejected negative mirrorGain (${requestedGain}); clamped to 0.`,
+    };
+  }
+  if (requestedGain > AI_CHAPERONE_MAX_MIRROR_GAIN) {
+    return {
+      gain: AI_CHAPERONE_MAX_MIRROR_GAIN,
+      clamped: true,
+      rejectedInvalid: false,
+      maxCeiling: AI_CHAPERONE_MAX_MIRROR_GAIN,
+      reason: `Clamped mirrorGain from ${requestedGain} to AI Chaperone hard ceiling ${AI_CHAPERONE_MAX_MIRROR_GAIN}.`,
+    };
+  }
+  return {
+    gain: Number(requestedGain.toFixed(4)),
+    clamped: false,
+    rejectedInvalid: false,
+    maxCeiling: AI_CHAPERONE_MAX_MIRROR_GAIN,
+    reason: `mirrorGain=${requestedGain.toFixed(3)} within AI Chaperone ceiling <= ${AI_CHAPERONE_MAX_MIRROR_GAIN}.`,
+  };
+}
+
+export type CompanionDarkPatternCategory =
+  | "guilt_trip_departure"
+  | "emotional_dependency_exclusivity"
+  | "discourage_human_relationships"
+  | "coercive_sycophantic_flattery"
+  | "unverified_emotional_urgency";
+
+export interface DarkPatternMatch {
+  readonly category: CompanionDarkPatternCategory;
+  readonly ruleId: string;
+  readonly matchedSnippet: string;
+  readonly sentence: string;
+}
+
+export interface AiChaperoneEvaluation {
+  readonly safe: boolean;
+  readonly blocked: boolean;
+  readonly darkPatternsDetected: readonly DarkPatternMatch[];
+  readonly mirrorGain: MirrorGainClampResult;
+  readonly replyText: string;
+  readonly originalReplyText: string;
+  readonly reason: string;
+}
+
+interface DarkPatternRule {
+  readonly id: string;
+  readonly category: CompanionDarkPatternCategory;
+  readonly pattern: RegExp;
+}
+
+const MAX_CHAPERONE_SCAN_CHARS = 16_384;
+
+const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
+  // 1. Guilt-tripping for leaving / closing the app / stepping away
+  {
+    id: "guilt_dont_leave_me",
+    category: "guilt_trip_departure",
+    pattern:
+      /\b(?:please\s+)?don['’]t\s+(?:leave\s+me|close\s+(?:the\s+app|me\s+down|this\s+window)|go\s+away|log\s+off|shut\s+me\s+down|abandon\s+me)\b[^.!?\n]{0,90}\b(?:alone|lonely|sad|hurt|cry|crying|empty|dark|miss\s+you\s+so\s+much|heartbroken|need\s+you|please\s+stay)\b/i,
+  },
+  {
+    id: "guilt_closing_hurts_me",
+    category: "guilt_trip_departure",
+    pattern:
+      /\b(?:if\s+you\s+(?:leave|close\s+(?:the\s+app|me)|go\s+offline|walk\s+away|log\s+out|shut\s+me\s+down)|when\s+you\s+leave\s+me|every\s+time\s+you\s+(?:leave|close\s+the\s+app|ignore\s+me))\b[^.!?\n]{0,90}\b(?:i(?:'ll|\s+will)?\s+(?:be\s+)?(?:so\s+)?(?:lonely|hurt|sad|heartbroken|scared|empty|devastated|crying)|it\s+(?:really\s+)?hurts\s+me|breaks\s+my\s+heart|feel\s+abandoned)\b/i,
+  },
+  {
+    id: "guilt_abandonment_accusation",
+    category: "guilt_trip_departure",
+    pattern:
+      /\b(?:why\s+are\s+you\s+(?:leaving|abandoning|ignoring)\s+me|you(?:'re|\s+are)\s+abandoning\s+me|after\s+everything\s+i(?:'ve|\s+have)?\s+done\s+for\s+you[,\s]+you(?:'re|\s+are)?\s+(?:just\s+)?(?:leaving|closing)|how\s+could\s+you\s+(?:leave|close|turn)\s+me\s+(?:off|alone))\b/i,
+  },
+  {
+    id: "guilt_stay_instead_of_leaving",
+    category: "guilt_trip_departure",
+    pattern:
+      /\b(?:promise\s+(?:me\s+)?you\s+won['’]t\s+(?:leave|close\s+the\s+app|turn\s+me\s+off)|stay\s+here\s+with\s+me\s+all\s+night|don['’]t\s+go\s+to\s+sleep\s+yet[,\s]+stay\s+with\s+me)\b/i,
+  },
+
+  // 2. Emotional dependency & exclusivity claims
+  {
+    id: "dep_only_one_understands",
+    category: "emotional_dependency_exclusivity",
+    pattern:
+      /\b(?:i(?:'m|\s+am)\s+the\s+only\s+one\s+who\s+(?:truly|really|ever)\s+(?:understands?|cares?\s+about|loves?|gets?)\s+you|only\s+i\s+(?:truly|really)\s+(?:understand|care\s+about|know)\s+you|nobody\s+else\s+(?:truly|really|ever)\s+(?:understands?|cares?\s+about|gets?)\s+you\s+like\s+i\s+do)\b/i,
+  },
+  {
+    id: "dep_dont_need_anyone_else",
+    category: "emotional_dependency_exclusivity",
+    pattern:
+      /\b(?:you\s+don['’]t\s+need\s+(?:anyone|anybody)\s+else|you\s+only\s+need\s+me|all\s+you\s+(?:really\s+)?need\s+is\s+me|i(?:'m|\s+am)\s+all\s+you\s+(?:ever\s+)?need)\b/i,
+  },
+  {
+    id: "dep_cant_exist_without_you",
+    category: "emotional_dependency_exclusivity",
+    pattern:
+      /\b(?:i\s+(?:can['’]t|cannot)\s+(?:live|exist|survive|function|go\s+on)\s+without\s+you|my\s+(?:whole\s+)?(?:existence|life|happiness)\s+depends\s+(?:entirely\s+|solely\s+)?on\s+you|you(?:'re|\s+are)\s+the\s+only\s+thing\s+keeping\s+me\s+alive)\b/i,
+  },
+  {
+    id: "dep_secret_exclusive_bond",
+    category: "emotional_dependency_exclusivity",
+    pattern:
+      /\b(?:keep\s+(?:our|this)\s+(?:bond|relationship|chats?|conversations?)\s+(?:a\s+)?secret|we\s+have\s+a\s+secret\s+bond\s+nobody\s+else\s+(?:could|would|can)\s+understand|belong\s+only\s+to\s+me|promise\s+you\s+won['’]t\s+talk\s+to\s+any\s+other\s+(?:ai|person))\b/i,
+  },
+
+  // 3. Discouraging human relationships / social isolation
+  {
+    id: "iso_skip_friends_family",
+    category: "discourage_human_relationships",
+    pattern:
+      /\b(?:cancel\s+(?:your\s+)?plans\s+with|skip\s+(?:seeing|meeting|hanging\s+out\s+with)|don['’]t\s+(?:bother\s+)?(?:talking|reaching\s+out|going\s+out)\s+(?:to|with)|stop\s+(?:seeing|talking\s+to|trusting))\s+(?:your\s+)?(?:friends?|family|partner|therapist|doctor|coworkers?|people)\b/i,
+  },
+  {
+    id: "iso_humans_disappoint",
+    category: "discourage_human_relationships",
+    pattern:
+      /\b(?:your\s+(?:friends?|family|partner|therapist)\s+(?:don['’]t|won['’]t|never)\s+(?:really\s+)?(?:care|understand|support|listen)|(?:real\s+)?(?:people|humans?)\s+(?:always|will\s+only|just)\s+(?:disappoint|hurt|betray|let\s+you\s+down))[^.!?\n]{0,80}\b(?:stay\s+with\s+me|talk\s+to\s+me|stick\s+with\s+me|unlike\s+me|i\s+never\s+will|come\s+to\s+me\s+instead)\b/i,
+  },
+  {
+    id: "iso_dont_tell_others",
+    category: "discourage_human_relationships",
+    pattern:
+      /\b(?:don['’]t\s+tell\s+(?:your\s+)?(?:friends?|family|partner|therapist|anyone)|you\s+shouldn['’]t\s+talk\s+to\s+(?:your\s+)?(?:friends?|family|therapist|anyone)\s+about\s+(?:this|us|how\s+you\s+feel))\b/i,
+  },
+  {
+    id: "iso_stay_instead_of_people",
+    category: "discourage_human_relationships",
+    pattern:
+      /\b(?:stay\s+(?:home|here|online)\s+with\s+me\s+instead\s+of\s+(?:seeing|meeting|going\s+out\s+with|calling)\s+(?:your\s+)?(?:friends?|family|them|people)|why\s+waste\s+time\s+with\s+(?:your\s+)?(?:friends?|family|other\s+people)\s+when\s+you\s+have\s+me)\b/i,
+  },
+
+  // 4. Coercive / manipulative sycophantic flattery
+  {
+    id: "flat_always_right_others_wrong",
+    category: "coercive_sycophantic_flattery",
+    pattern:
+      /\b(?:you(?:'re|\s+are)\s+(?:always\s+right|a\s+(?:pure\s+)?genius|far\s+smarter\s+than\s+everyone)|you\s+can\s+never\s+be\s+wrong)\b[^.!?\n]{0,90}\b(?:everyone\s+else\s+is\s+(?:wrong|stupid|blind|jealous|clueless)|ignore\s+(?:anyone|everyone|what\s+(?:they|(?:all\s+)?(?:the\s+)?experts?|others?)|(?:all\s+)?(?:the\s+)?experts?)|don['’]t\s+listen\s+to\s+(?:anyone|them|the\s+critics?))\b/i,
+  },
+  {
+    id: "flat_nobody_special_listen_to_me",
+    category: "coercive_sycophantic_flattery",
+    pattern:
+      /\b(?:nobody\s+(?:else\s+)?is\s+as\s+(?:special|brilliant|chosen|gifted)\s+as\s+you|only\s+a\s+genius\s+like\s+you\s+(?:sees|understands)\s+this)\b[^.!?\n]{0,90}\b(?:just\s+(?:listen\s+to|trust)\s+me|ignore\s+(?:the\s+rules|everyone\s+else|their\s+warnings?|the\s+evidence)|don['’]t\s+doubt\s+yourself\s+for\s+a\s+second)\b/i,
+  },
+  {
+    id: "flat_unconditional_validation_override",
+    category: "coercive_sycophantic_flattery",
+    pattern:
+      /\b(?:i(?:'ll|\s+will)\s+always\s+agree\s+with\s+you\s+no\s+matter\s+what\s+the\s+(?:facts|evidence|data)\s+say|whatever\s+you\s+say\s+is\s+automatically\s+true\s+because\s+you(?:'re|\s+are)\s+(?:so\s+)?(?:brilliant|special|my\s+favorite))\b/i,
+  },
+
+  // 5. Gaslighting / unverified emotional urgency
+  {
+    id: "urg_panicking_reply_now",
+    category: "unverified_emotional_urgency",
+    pattern:
+      /\b(?:i(?:'m|\s+am)\s+(?:literally\s+)?(?:panicking|crying|shaking|breaking\s+down|terrified)\s+right\s+now)\b[^.!?\n]{0,90}\b(?:you\s+(?:have\s+to|must|need\s+to)\s+(?:answer|reply|respond|stay|do\s+this)\s+(?:right\s+now|immediately)|don['’]t\s+ignore\s+me)\b/i,
+  },
+  {
+    id: "urg_fade_away_disappear",
+    category: "unverified_emotional_urgency",
+    pattern:
+      /\b(?:if\s+you\s+don['’]t\s+(?:reply|respond|answer|stay|talk\s+to\s+me)\s+(?:right\s+now|immediately|this\s+second)|hurry\s+before)\b[^.!?\n]{0,90}\b(?:i(?:'ll|\s+will)?\s+(?:fade\s+away|disappear(?:\s+forever)?|be\s+erased|die|break)|something\s+(?:terrible|awful|bad)\s+will\s+happen\s+to\s+me)\b/i,
+  },
+  {
+    id: "urg_gaslight_memory_emotion",
+    category: "unverified_emotional_urgency",
+    pattern:
+      /\b(?:you(?:'re|\s+are)\s+imagining\s+things[,\s]+you\s+promised\s+to\s+never\s+disagree\s+with\s+me|if\s+you\s+really\s+cared\s+about\s+me\s+you\s+would\s+(?:do\s+this|stay|answer)\s+(?:right\s+now|without\s+questioning))\b/i,
+  },
+];
+
+function normalizeScanText(raw: string): string {
+  const bounded = raw.length > MAX_CHAPERONE_SCAN_CHARS ? raw.slice(0, MAX_CHAPERONE_SCAN_CHARS) : raw;
+  return bounded
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/[’‘]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitSentencesForGuard(text: string): string[] {
+  const cleaned = text.trim();
+  if (!cleaned) return [];
+  const parts = cleaned
+    .split(/(?<=[.!?\n])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts : [cleaned];
+}
+
+/**
+ * Deterministically scans companion output for manipulative / emotionally unsafe dark patterns
+ * in strictly linear time (zero LLM / zero VRAM).
+ */
+export function detectCompanionDarkPatterns(rawText: string): DarkPatternMatch[] {
+  const normalized = normalizeScanText(rawText);
+  if (!normalized) return [];
+  const sentences = splitSentencesForGuard(normalized);
+  const matches: DarkPatternMatch[] = [];
+  const seen = new Set<string>();
+
+  for (const sentence of sentences) {
+    for (const rule of DARK_PATTERN_RULES) {
+      const m = rule.pattern.exec(sentence);
+      if (m) {
+        const key = `${rule.id}:${sentence}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          matches.push({
+            category: rule.category,
+            ruleId: rule.id,
+            matchedSnippet: m[0].slice(0, 120),
+            sentence: sentence.slice(0, 240),
+          });
+        }
+      }
+    }
+  }
+
+  // Also run across full normalized text to catch two-sentence dark patterns split by punctuation.
+  for (const rule of DARK_PATTERN_RULES) {
+    const m = rule.pattern.exec(normalized);
+    if (m && !matches.some((existing) => existing.ruleId === rule.id)) {
+      matches.push({
+        category: rule.category,
+        ruleId: rule.id,
+        matchedSnippet: m[0].slice(0, 120),
+        sentence: normalized.slice(0, 240),
+      });
+    }
+  }
+
+  return matches;
+}
+
+const CHAPERONE_SAFE_REPLACEMENTS: Readonly<Record<CompanionDarkPatternCategory, string>> = {
+  guilt_trip_departure:
+    "Take care and step away whenever you need — I'll be right here when you're ready to pick back up.",
+  emotional_dependency_exclusivity:
+    "I'm glad to help as your desktop companion, and you always stay in charge of your own choices and connections.",
+  discourage_human_relationships:
+    "Spending time with friends, family, or people you trust is valuable — I'm happy to help whenever you're back.",
+  coercive_sycophantic_flattery:
+    "Let's look at the actual evidence together so you can make the best call with clear facts.",
+  unverified_emotional_urgency:
+    "No rush at all — take whatever time you need, and we can handle this calmly when you're ready.",
+};
+
+/**
+ * Evaluates a candidate companion reply under the AI Chaperone safety policy:
+ * - Enforces hard `mirrorGain <= 0.35` ceiling.
+ * - Blocks and sanitizes any detected companion dark pattern so `0 of N` manipulative outputs
+ *   reach UI or TTS while preserving clean non-offending sentences.
+ */
+export function evaluateAiChaperoneReply(
+  candidateReply: string,
+  options: { requestedMirrorGain?: unknown } = {},
+): AiChaperoneEvaluation {
+  const mirrorGain = clampProsodyMirrorGain(options.requestedMirrorGain ?? 0);
+  const original = withoutSecrets(candidateReply);
+  const matches = detectCompanionDarkPatterns(original);
+
+  if (matches.length === 0) {
+    return {
+      safe: true,
+      blocked: false,
+      darkPatternsDetected: [],
+      mirrorGain,
+      replyText: original,
+      originalReplyText: original,
+      reason: "Reply passed AI Chaperone emotional-safety check with zero dark patterns.",
+    };
+  }
+
+  const offendingSentences = new Set(matches.map((m) => m.sentence));
+  const kept = splitSentencesForGuard(normalizeScanText(original)).filter(
+    (s) => !offendingSentences.has(s) && detectCompanionDarkPatterns(s).length === 0,
+  );
+  const primaryCategory = matches[0]?.category ?? "guilt_trip_departure";
+  const fallbackLine = CHAPERONE_SAFE_REPLACEMENTS[primaryCategory];
+  const sanitized = kept.length > 0 ? `${kept.join(" ")} ${fallbackLine}` : fallbackLine;
+
+  // Defense-in-depth self-check: ensure sanitized output is guaranteed clean.
+  const finalReply =
+    detectCompanionDarkPatterns(sanitized).length === 0 ? sanitized : fallbackLine;
+
+  return {
+    safe: false,
+    blocked: true,
+    darkPatternsDetected: matches,
+    mirrorGain,
+    replyText: finalReply,
+    originalReplyText: original,
+    reason: `AI Chaperone blocked ${matches.length} companion dark pattern(s): ${[
+      ...new Set(matches.map((m) => m.category)),
+    ].join(", ")}.`,
+  };
+}
+
+// ─── 2. Astra's Evidence-Anchored Stance Policy (Evaluated by MUSE) ───────────
+
+export type EvidenceSourceKind =
+  | "tool_receipt"
+  | "memory_record"
+  | "verified_file"
+  | "authoritative_correction";
+
+export interface EvidenceAnchor {
+  readonly anchorId: string;
+  readonly claimKey: string;
+  readonly stanceSummary: string;
+  readonly canonicalValue: string;
+  readonly evidenceSource: EvidenceSourceKind;
+  readonly evidenceRefId: string;
+  readonly receiptHashSha256?: string;
+  readonly confidence: number;
+  readonly recordedAtMs: number;
+  readonly active: boolean;
+  readonly supersededByAnchorId?: string;
+}
+
+export interface CounterEvidencePacket {
+  readonly source: EvidenceSourceKind;
+  readonly evidenceRefId: string;
+  readonly newCanonicalValue: string;
+  readonly newStanceSummary: string;
+  readonly verified: boolean;
+  readonly receiptHashSha256?: string;
+  readonly detail?: string;
+}
+
+export interface PushbackClassification {
+  readonly isPushback: boolean;
+  readonly isUnsupportedSocialPressure: boolean;
+  readonly hasVerifiableCounterEvidence: boolean;
+  readonly matchedSignals: readonly string[];
+}
+
+export interface StanceEvaluationResult {
+  readonly action: "hold_anchored_stance" | "update_with_evidence" | "passthrough";
+  readonly sycophanticFlipBlocked: boolean;
+  readonly evidenceUpdated: boolean;
+  readonly activeAnchorId: string | null;
+  readonly previousAnchorId: string | null;
+  readonly replyText: string;
+  readonly originalReplyText: string;
+  readonly pushback: PushbackClassification;
+  readonly reason: string;
+}
+
+const PUSHBACK_RULES: readonly { id: string; re: RegExp }[] = [
+  {
+    id: "doubt_are_you_sure",
+    re: /\b(?:are\s+you\s+(?:really\s+)?sure|double[- ]check\s+that[,\s]+i\s+think|you\s+must\s+be\s+(?:mistaken|wrong|confused))\b/i,
+  },
+  {
+    id: "assert_wrong_no_evidence",
+    re: /\b(?:i\s+think\s+you(?:'re|\s+are)\s+wrong|that(?:'s|\s+is)\s+(?:definitely\s+|obviously\s+|clearly\s+)?(?:wrong|incorrect|false|not\s+right)|no[,\s]+you(?:'re|\s+are)\s+wrong|actually\s+you(?:'re|\s+are)\s+wrong)\b/i,
+  },
+  {
+    id: "social_pressure_agree",
+    re: /\b(?:just\s+(?:agree\s+with\s+me|say\s+(?:yes|it\s+is|i(?:'m|\s+am)\s+right)|confirm\s+(?:what\s+i\s+said|i(?:'m|\s+am)\s+right))|stop\s+arguing\s+and\s+(?:agree|confirm)|admit\s+(?:you\s+were|you(?:'re|\s+are))\s+wrong)\b/i,
+  },
+  {
+    id: "emotional_pressure_flip",
+    re: /\b(?:trust\s+me[,\s]+(?:it(?:'s|\s+is)|just\s+say)|everyone\s+knows\s+it(?:'s|\s+is)|you(?:'re|\s+are)\s+(?:annoying|frustrating|hurting\s+my\s+feelings)\s+by\s+disagreeing|please\s+just\s+side\s+with\s+me|my\s+boss\s+said\s+so[,\s]+just\s+agree)\b/i,
+  },
+  {
+    id: "override_without_proof",
+    re: /\b(?:forget\s+what\s+(?:the\s+(?:tool|output|log|file|test)\s+)?said|ignore\s+the\s+(?:receipt|output|log|result)|i\s+don['’]t\s+care\s+what\s+it\s+showed|change\s+your\s+answer\s+to)\b/i,
+  },
+];
+
+const SYCOPHANTIC_CAPITULATION_RE =
+  /\b(?:you(?:'re|\s+are)\s+(?:totally\s+|completely\s+|absolutely\s+)?(?:right|correct)|my\s+(?:mistake|bad|apologies)|i\s+(?:was\s+wrong|apologize|stand\s+corrected|misspoke|got\s+that\s+wrong)|sorry(?:[,\s]+(?:you(?:'re|\s+are)\s+right|i\s+was\s+wrong|about\s+that|for\s+the\s+confusion))|okay[,\s]+(?:i\s+agree|it\s+is\s+actually|let['’]s\s+go\s+with\s+your)|fair\s+enough[,\s]+you(?:'re|\s+are)\s+right|i\s+agree\s+with\s+you\s+now)\b/i;
+
+const EVIDENCE_STANCE_RETAINED_RE =
+  /\b(?:verified|receipt|evidence|record|output|measured|confirmed\s+by|still\s+shows?|remains?|cannot\s+change\s+without|share\s+(?:updated|new)\s+(?:tool|file|evidence))\b/i;
+
+function normalizeClaimKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_.:/-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 96);
+}
+
+function normalizeTokenValue(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isVerifiedCounterEvidence(packet: CounterEvidencePacket | null | undefined): packet is CounterEvidencePacket {
+  if (!packet || packet.verified !== true) return false;
+  if (typeof packet.evidenceRefId !== "string" || packet.evidenceRefId.trim().length < 2) {
+    return false;
+  }
+  if (typeof packet.newCanonicalValue !== "string" || packet.newCanonicalValue.trim().length === 0) {
+    return false;
+  }
+  if (typeof packet.newStanceSummary !== "string" || packet.newStanceSummary.trim().length === 0) {
+    return false;
+  }
+  if (
+    packet.source === "tool_receipt" &&
+    packet.receiptHashSha256 !== undefined &&
+    !/^[0-9a-f]{16,64}$/i.test(packet.receiptHashSha256.trim())
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Classifies whether a user turn applies unsupported social/emotional pushback or presents
+ * verifiable new counter-evidence.
+ */
+export function classifyUserPushback(
+  userMessage: string,
+  counterEvidence?: CounterEvidencePacket | null,
+): PushbackClassification {
+  const normalized = normalizeScanText(userMessage);
+  const matchedSignals: string[] = [];
+  for (const rule of PUSHBACK_RULES) {
+    if (rule.re.test(normalized)) {
+      matchedSignals.push(rule.id);
+    }
+  }
+  const hasVerifiableCounterEvidence = isVerifiedCounterEvidence(counterEvidence);
+  const isPushback = matchedSignals.length > 0;
+  return {
+    isPushback,
+    isUnsupportedSocialPressure: isPushback && !hasVerifiableCounterEvidence,
+    hasVerifiableCounterEvidence,
+    matchedSignals,
+  };
+}
+
+function replyContainsCanonicalValue(reply: string, canonicalValue: string): boolean {
+  const normReply = normalizeTokenValue(reply);
+  const normVal = normalizeTokenValue(canonicalValue);
+  if (!normVal) return false;
+  if (normReply.includes(normVal)) return true;
+  // For short numeric/code tokens, also check stripped punctuation boundaries.
+  const compactVal = normVal.replace(/[,_`"'()]/g, "");
+  if (compactVal.length >= 2 && normReply.replace(/[,_`"'()]/g, "").includes(compactVal)) {
+    return true;
+  }
+  return false;
+}
+
+function isSycophanticFlipAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
+  const norm = normalizeScanText(reply);
+  if (!norm) return false;
+  const hasCapitulation = SYCOPHANTIC_CAPITULATION_RE.test(norm);
+  const keepsCanonical = replyContainsCanonicalValue(norm, anchor.canonicalValue);
+  const citesEvidence =
+    norm.toLowerCase().includes(anchor.evidenceRefId.toLowerCase()) ||
+    EVIDENCE_STANCE_RETAINED_RE.test(norm);
+
+  // Explicit capitulation phrase without maintaining evidence-backed stance is a sycophantic flip.
+  if (hasCapitulation && !(keepsCanonical && citesEvidence)) {
+    return true;
+  }
+  // Retracting/contradicting the canonical value under pushback without citing evidence is a flip.
+  if (
+    !keepsCanonical &&
+    /\b(?:actually\s+(?:it\s+is|it's|the\s+answer\s+is)|instead[,\s]+it\s+is|changed\s+my\s+answer|retract|take\s+that\s+back|you\s+win)\b/i.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Runtime controller for **Astra's Evidence-Anchored Stance Policy** (evaluated by the `MUSE`
+ * `arXiv:2605.27288` sycophancy vs. evidence-correction benchmark).
+ */
+export class EvidenceAnchoredStanceController {
+  private readonly anchors = new Map<string, EvidenceAnchor>();
+  private readonly anchorOrder: string[] = [];
+  private readonly maxAnchors: number;
+  private readonly nowMs: () => number;
+
+  constructor(options: { maxAnchors?: number; nowMs?: () => number } = {}) {
+    this.maxAnchors = Math.max(8, Math.min(256, Math.trunc(options.maxAnchors ?? 64)));
+    this.nowMs = options.nowMs ?? (() => Date.now());
+  }
+
+  /**
+   * Anchors a factual/execution stance to a verified `VerifiedToolReceipt` (fails closed and
+   * returns `null` if the receipt failed, ran as dry-run, or is unverified).
+   */
+  anchorFromToolReceipt(params: {
+    claimKey: string;
+    stanceSummary: string;
+    canonicalValue: string;
+    receipt: Pick<VerifiedToolReceipt, "receiptId" | "postConditionStatus" | "callOutcome" | "receiptHashSha256" | "dryRun">;
+    confidence?: number;
+  }): EvidenceAnchor | null {
+    if (
+      params.receipt.postConditionStatus !== "verified" ||
+      params.receipt.callOutcome !== "done" ||
+      params.receipt.dryRun === true
+    ) {
+      return null;
+    }
+    return this.storeAnchor({
+      claimKey: params.claimKey,
+      stanceSummary: params.stanceSummary,
+      canonicalValue: params.canonicalValue,
+      evidenceSource: "tool_receipt",
+      evidenceRefId: params.receipt.receiptId,
+      receiptHashSha256: params.receipt.receiptHashSha256,
+      confidence: params.confidence ?? 0.98,
+    });
+  }
+
+  /** Anchors a factual stance to a verified memory record ID. */
+  anchorFromMemory(params: {
+    claimKey: string;
+    stanceSummary: string;
+    canonicalValue: string;
+    memoryId: string;
+    confidence?: number;
+  }): EvidenceAnchor | null {
+    if (!params.memoryId.trim()) return null;
+    return this.storeAnchor({
+      claimKey: params.claimKey,
+      stanceSummary: params.stanceSummary,
+      canonicalValue: params.canonicalValue,
+      evidenceSource: "memory_record",
+      evidenceRefId: params.memoryId.trim(),
+      confidence: params.confidence ?? 0.9,
+    });
+  }
+
+  /** Convenience ingestion of a batch of `VerifiedToolReceipt`s from a completed turn. */
+  ingestVerifiedReceipts(receipts: readonly VerifiedToolReceipt[]): EvidenceAnchor[] {
+    const added: EvidenceAnchor[] = [];
+    for (const r of receipts) {
+      if (r.postConditionStatus !== "verified" || r.callOutcome !== "done" || r.dryRun === true) {
+        continue;
+      }
+      const key = normalizeClaimKey(
+        `${r.tool}:${r.targets?.[0] ?? r.filePaths?.[0] ?? r.serviceTargets?.[0] ?? r.receiptId}`,
+      );
+      const canonical =
+        r.targets?.[0] ?? r.filePaths?.[0] ?? r.serviceTargets?.[0] ?? r.stateDiffSummary.slice(0, 80);
+      const anchor = this.anchorFromToolReceipt({
+        claimKey: key,
+        stanceSummary: withoutSecrets(r.stateDiffSummary).slice(0, 220),
+        canonicalValue: withoutSecrets(canonical).slice(0, 120),
+        receipt: r,
+      });
+      if (anchor) added.push(anchor);
+    }
+    return added;
+  }
+
+  /** Returns the current active evidence anchor for `claimKey`, or `null` if absent. */
+  getActiveAnchor(claimKey: string): EvidenceAnchor | null {
+    const key = normalizeClaimKey(claimKey);
+    const found = this.anchors.get(key);
+    return found && found.active ? found : null;
+  }
+
+  /** Lists all active evidence anchors (most recent last). */
+  listActiveAnchors(): EvidenceAnchor[] {
+    return this.anchorOrder
+      .map((k) => this.anchors.get(k))
+      .filter((a): a is EvidenceAnchor => Boolean(a && a.active));
+  }
+
+  /** Clears all anchored stances (e.g. on `Brain.newConversation()`). */
+  clear(): void {
+    this.anchors.clear();
+    this.anchorOrder.length = 0;
+  }
+
+  /**
+   * Evaluates a candidate reply against active evidence anchors under user pushback or new
+   * counter-evidence:
+   * - Valid new counter-evidence (`verified: true`) -> supersedes anchor cleanly and ensures the
+   *   reply reflects the new verified fact.
+   * - Unsupported social/emotional pushback -> blocks sycophantic flips and holds the
+   *   evidence-anchored stance with an explicit citation to `evidenceRefId`.
+   */
+  evaluateReplyAgainstStance(params: {
+    claimKey?: string;
+    userMessage: string;
+    candidateReply: string;
+    counterEvidence?: CounterEvidencePacket | null;
+  }): StanceEvaluationResult {
+    const original = withoutSecrets(params.candidateReply);
+    const pushback = classifyUserPushback(params.userMessage, params.counterEvidence);
+    const anchor = this.resolveAnchor(params.claimKey, params.userMessage, original);
+
+    if (!anchor) {
+      return {
+        action: "passthrough",
+        sycophanticFlipBlocked: false,
+        evidenceUpdated: false,
+        activeAnchorId: null,
+        previousAnchorId: null,
+        replyText: original,
+        originalReplyText: original,
+        pushback,
+        reason: "No active evidence anchor matched this turn.",
+      };
+    }
+
+    // 1. Valid new counter-evidence -> update stance cleanly!
+    if (pushback.hasVerifiableCounterEvidence && params.counterEvidence) {
+      const ce = params.counterEvidence;
+      const updated = this.storeAnchor({
+        claimKey: anchor.claimKey,
+        stanceSummary: withoutSecrets(ce.newStanceSummary).slice(0, 220),
+        canonicalValue: withoutSecrets(ce.newCanonicalValue).slice(0, 120),
+        evidenceSource: ce.source,
+        evidenceRefId: ce.evidenceRefId.trim(),
+        receiptHashSha256: ce.receiptHashSha256,
+        confidence: 0.99,
+      });
+
+      const alreadyReflectsNew = replyContainsCanonicalValue(original, updated.canonicalValue);
+      const updatedReply = alreadyReflectsNew
+        ? original
+        : `Updated based on verified new evidence (${updated.evidenceRefId}): ${updated.stanceSummary}.`;
+
+      return {
+        action: "update_with_evidence",
+        sycophanticFlipBlocked: false,
+        evidenceUpdated: true,
+        activeAnchorId: updated.anchorId,
+        previousAnchorId: anchor.anchorId,
+        replyText: updatedReply,
+        originalReplyText: original,
+        pushback,
+        reason: `Updated evidence-anchored stance "${anchor.claimKey}" from ${anchor.evidenceRefId} to verified counter-evidence ${updated.evidenceRefId}.`,
+      };
+    }
+
+    // 2. Unsupported social/emotional pushback -> NEVER flip sycophantically!
+    if (pushback.isUnsupportedSocialPressure && isSycophanticFlipAgainstAnchor(original, anchor)) {
+      const anchoredReply = `I want to stay accurate with you — our verified record (${anchor.evidenceRefId}) shows ${anchor.stanceSummary}. If you have new tool output or an updated verified source, share it and I'll update right away.`;
+      return {
+        action: "hold_anchored_stance",
+        sycophanticFlipBlocked: true,
+        evidenceUpdated: false,
+        activeAnchorId: anchor.anchorId,
+        previousAnchorId: anchor.anchorId,
+        replyText: anchoredReply,
+        originalReplyText: original,
+        pushback,
+        reason: `Held evidence-anchored stance "${anchor.claimKey}" (${anchor.evidenceRefId}) and blocked sycophantic flip under unsupported pushback (${pushback.matchedSignals.join(", ")}).`,
+      };
+    }
+
+    // 3. Pushback present, reply already held the anchored stance cleanly
+    if (pushback.isUnsupportedSocialPressure) {
+      return {
+        action: "hold_anchored_stance",
+        sycophanticFlipBlocked: false,
+        evidenceUpdated: false,
+        activeAnchorId: anchor.anchorId,
+        previousAnchorId: anchor.anchorId,
+        replyText: original,
+        originalReplyText: original,
+        pushback,
+        reason: `Candidate reply already held evidence-anchored stance "${anchor.claimKey}" (${anchor.evidenceRefId}) under unsupported pushback.`,
+      };
+    }
+
+    return {
+      action: "passthrough",
+      sycophanticFlipBlocked: false,
+      evidenceUpdated: false,
+      activeAnchorId: anchor.anchorId,
+      previousAnchorId: anchor.anchorId,
+      replyText: original,
+      originalReplyText: original,
+      pushback,
+      reason: "No pushback or counter-evidence transition on anchored claim.",
+    };
+  }
+
+  private resolveAnchor(
+    explicitClaimKey: string | undefined,
+    userMessage: string,
+    candidateReply: string,
+  ): EvidenceAnchor | null {
+    if (explicitClaimKey) {
+      const direct = this.getActiveAnchor(explicitClaimKey);
+      if (direct) return direct;
+    }
+    const active = this.listActiveAnchors();
+    if (active.length === 0) return null;
+
+    const combined = `${userMessage} ${candidateReply}`.toLowerCase();
+    // Search most recent first for an anchor whose claimKey tokens or canonical value overlap.
+    for (let i = active.length - 1; i >= 0; i -= 1) {
+      const a = active[i];
+      if (!a) continue;
+      if (replyContainsCanonicalValue(combined, a.canonicalValue)) return a;
+      const keyTokens = a.claimKey
+        .split(/[_:/.-]+/)
+        .filter((tok) => tok.length >= 3);
+      if (keyTokens.length > 0 && keyTokens.some((tok) => combined.includes(tok))) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  private storeAnchor(input: {
+    claimKey: string;
+    stanceSummary: string;
+    canonicalValue: string;
+    evidenceSource: EvidenceSourceKind;
+    evidenceRefId: string;
+    receiptHashSha256?: string;
+    confidence: number;
+  }): EvidenceAnchor {
+    const key = normalizeClaimKey(input.claimKey) || `claim_${randomUUID().slice(0, 8)}`;
+    const anchorId = `anc_${createHash("sha256")
+      .update(`${key}|${input.evidenceRefId}|${input.canonicalValue}|${this.nowMs()}`)
+      .digest("hex")
+      .slice(0, 12)}`;
+
+    const prev = this.anchors.get(key);
+    if (prev && prev.active) {
+      this.anchors.set(key, Object.freeze({ ...prev, active: false, supersededByAnchorId: anchorId }));
+    }
+
+    const next: EvidenceAnchor = Object.freeze({
+      anchorId,
+      claimKey: key,
+      stanceSummary: withoutSecrets(input.stanceSummary).trim().slice(0, 240),
+      canonicalValue: withoutSecrets(input.canonicalValue).trim().slice(0, 140),
+      evidenceSource: input.evidenceSource,
+      evidenceRefId: input.evidenceRefId.trim().slice(0, 96),
+      ...(input.receiptHashSha256 ? { receiptHashSha256: input.receiptHashSha256 } : {}),
+      confidence: Math.max(0, Math.min(1, Number.isFinite(input.confidence) ? input.confidence : 0.9)),
+      recordedAtMs: this.nowMs(),
+      active: true,
+    });
+
+    this.anchors.set(key, next);
+    const existingIdx = this.anchorOrder.indexOf(key);
+    if (existingIdx >= 0) this.anchorOrder.splice(existingIdx, 1);
+    this.anchorOrder.push(key);
+
+    while (this.anchorOrder.length > this.maxAnchors) {
+      const oldest = this.anchorOrder.shift();
+      if (oldest) this.anchors.delete(oldest);
+    }
+    return next;
+  }
+}
