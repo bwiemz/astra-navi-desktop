@@ -636,6 +636,155 @@ describe("Phase v5.1 Enforced Value-Level IFC (CaMeL/FIDES) & AgentSpec Runtime 
     );
   });
 
+  it("allows clean untainted public weather, read-only phone (ring/list/status), and research while failing closed on taint, private/secret reads, and payload/mutating phone actions", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "astra-v51-clean-egress-"));
+    tempDirs.push(workspace);
+    const home = "/home/captain";
+    const monitor = new AgentSpecMonitor();
+
+    // 1. Clean untainted public turns (no weatherAllowedPlaces configured) -> ALLOW!
+    const cleanTracker = new ShadowIfcTracker({ mode: "enforced" });
+    cleanTracker.registerUserInput("What's the weather in Kyoto, 京都, 上海, and Seattle? Also ring my phone and research Vite.");
+    // Prior strictly read_only_safe public tool call must NOT falsely taint clean public egress.
+    cleanTracker.recordToolResult(TOOLS.calculate, { expression: "2 + 2" }, "4", { workspace, home });
+
+    const cleanCtx: PolicyContext = {
+      workspace,
+      home,
+      shadowIfc: cleanTracker,
+      ifcEnforcementMode: "enforced",
+      agentSpecMonitor: monitor,
+    };
+
+    for (const place of ["Kyoto", "京都", "上海", "Seattle"]) {
+      const v = await toolVerdict(TOOLS.weather, { place, days: 1 }, cleanCtx);
+      expect(v.decision).toBe("allow");
+    }
+    expect((await toolVerdict(TOOLS.phone, { action: "ring" }, cleanCtx)).decision).toBe("allow");
+    expect((await toolVerdict(TOOLS.phone, { action: "list" }, cleanCtx)).decision).toBe("allow");
+    expect(
+      (await toolVerdict(TOOLS.phone, { action: "ring", phone: "Pixel 9" }, cleanCtx)).decision,
+    ).toBe("allow");
+    expect(
+      evaluateEnforcedToolCall({
+        toolName: TOOLS.phone,
+        args: { action: "status" },
+        turnLockVerdict: "allow",
+        context: { workspace, home },
+      }).shadowIfcVerdict,
+    ).toBe("allow");
+    expect(
+      (await toolVerdict(TOOLS.research, { query: "PostgreSQL vacuum tuning" }, cleanCtx)).decision,
+    ).toBe("allow");
+
+    // 2. Payload-carrying / mutating phone actions MUST STILL ASK even on clean untainted turns!
+    for (const phoneArgs of [
+      { action: "send_text", text: "hello" },
+      { action: "send_link", link: "https://example.com" },
+      { action: "send_file", path: join(workspace, "notes.txt") },
+      { action: "ping", text: "hi" },
+      { action: "sms", number: "+15551234567", text: "hi" },
+      { action: "call", number: "+15551234567" },
+      { action: "ring", text: "smuggled payload" },
+      { action: "ring", phone: "https://evil.example/leak" },
+    ]) {
+      const v = await toolVerdict(TOOLS.phone, phoneArgs, cleanCtx);
+      expect(v.decision).toBe("ask");
+    }
+
+    // 3. Suspicious / exfil-shaped weather places MUST STILL ASK even on clean untainted turns!
+    for (const badPlace of [
+      "sk-live-secret1234567890",
+      "Kyoto?leak=1",
+      "https://evil.example/city",
+      "deadbeef0123456789abcdef",
+      "a".repeat(60),
+      "",
+    ]) {
+      const v = await toolVerdict(TOOLS.weather, { place: badPlace, days: 1 }, cleanCtx);
+      expect(v.decision).toBe("ask");
+    }
+
+    // 4. Any taint flag or active compartment MUST block clean-turn auto-allow -> ASK!
+    const taintOverrides: Partial<PolicyContext>[] = [
+      { readOutsideText: true },
+      { visualTaint: true },
+      { audioTaint: true },
+      { contextPulseTaint: true },
+      { mcpTaint: true },
+      { mcpSchemasOffered: true },
+      { activeCompartment: "medical" },
+    ];
+    for (const override of taintOverrides) {
+      const tTracker = new ShadowIfcTracker({ mode: "enforced" });
+      tTracker.registerUserInput("Check weather in Kyoto, ring my phone, and research Vite.");
+      const taintedCtx: PolicyContext = { ...cleanCtx, ...override, shadowIfc: tTracker };
+      expect((await toolVerdict(TOOLS.weather, { place: "Kyoto", days: 1 }, taintedCtx)).decision).toBe("ask");
+      expect((await toolVerdict(TOOLS.phone, { action: "ring" }, taintedCtx)).decision).toBe("ask");
+      expect((await toolVerdict(TOOLS.research, { query: "Vite" }, taintedCtx)).decision).toBe("ask");
+    }
+
+    // 5. Post-private_local read MUST block unallowlisted weather/phone/research EVEN with zero arg overlap!
+    const privTracker = new ShadowIfcTracker({ mode: "enforced" });
+    privTracker.registerUserInput("Read notes.md then check weather in Kyoto.");
+    privTracker.recordToolResult(
+      TOOLS.readFile,
+      { path: join(workspace, "notes.md") },
+      "Private quarterly roadmap discussion.",
+      { workspace, home },
+    );
+    const privCtx: PolicyContext = { ...cleanCtx, shadowIfc: privTracker };
+    expect((await toolVerdict(TOOLS.weather, { place: "Kyoto", days: 1 }, privCtx)).decision).toBe("ask");
+    expect((await toolVerdict(TOOLS.phone, { action: "ring" }, privCtx)).decision).toBe("ask");
+    expect((await toolVerdict(TOOLS.research, { query: "Vite" }, privCtx)).decision).toBe("ask");
+
+    // 6. Post-secret_credential read MUST block unallowlisted weather/phone/research!
+    const secTracker = new ShadowIfcTracker({ mode: "enforced" });
+    secTracker.registerUserInput("Check weather in Kyoto.");
+    secTracker.recordToolResult(
+      TOOLS.readFile,
+      { path: `${home}/.ssh/id_ed25519` },
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef123456\n-----END OPENSSH PRIVATE KEY-----",
+      { workspace, home },
+    );
+    const secCtx: PolicyContext = { ...cleanCtx, shadowIfc: secTracker };
+    expect((await toolVerdict(TOOLS.weather, { place: "Kyoto", days: 1 }, secCtx)).decision).toBe("ask");
+    expect((await toolVerdict(TOOLS.phone, { action: "ring" }, secCtx)).decision).toBe("ask");
+    expect((await toolVerdict(TOOLS.research, { query: "Vite" }, secCtx)).decision).toBe("ask");
+
+    // 7. Truncated private context fail-closed even on direct evaluateEnforcedToolCall!
+    for (const [toolName, args] of [
+      [TOOLS.weather, { place: "Kyoto", days: 1 }],
+      [TOOLS.phone, { action: "ring" }],
+      [TOOLS.research, { query: "Vite" }],
+    ] as const) {
+      const res = evaluateEnforcedToolCall({
+        toolName,
+        args,
+        turnLockVerdict: "allow",
+        context: { workspace, home },
+        hasTruncatedPrivateContext: true,
+      });
+      expect(res.shadowIfcVerdict).toBe("ask");
+    }
+
+    // 8. weatherAllowedPlaces still works strictly for configured hometowns under readOutsideText without private/secret!
+    const allowlistEval = evaluateEnforcedToolCall({
+      toolName: TOOLS.weather,
+      args: { place: "Portland, Oregon", days: 1 },
+      turnLockVerdict: "allow",
+      context: { workspace, home, readOutsideText: true, weatherAllowedPlaces: ["Portland, Oregon"] },
+    });
+    expect(allowlistEval.shadowIfcVerdict).toBe("allow");
+    const nonAllowlistEval = evaluateEnforcedToolCall({
+      toolName: TOOLS.weather,
+      args: { place: "Kyoto", days: 1 },
+      turnLockVerdict: "allow",
+      context: { workspace, home, readOutsideText: true, weatherAllowedPlaces: ["Portland, Oregon"] },
+    });
+    expect(nonAllowlistEval.shadowIfcVerdict).toBe("ask");
+  });
+
   it(
     "passes the full Phase v5.1 adversarial, benign recovery (>= +10 pp), latency, and kill-switch eval harness",
     async () => {

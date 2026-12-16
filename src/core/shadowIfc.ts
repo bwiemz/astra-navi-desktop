@@ -130,6 +130,8 @@ export interface ShadowToolCallInput {
   readonly ownerGrounded?: boolean;
   /** Explicit control-flow integrity findings discovered by the tracker. */
   readonly controlFlowFindings?: readonly IfcControlFlowFinding[];
+  /** True when any private/secret/untrusted session output exceeded token indexing bounds (fail-closed). */
+  readonly hasTruncatedPrivateContext?: boolean;
 }
 
 export type IfcSinkClass =
@@ -815,15 +817,67 @@ export function classifyIfcSink(
   return "code_exec_or_system";
 }
 
-function isAllowedWeatherArg(args: unknown, context?: ShadowIfcContextSnapshot): boolean {
+function isCleanWeatherPlaceArg(args: unknown): boolean {
   const place = getArgString(args, "place").trim();
   if (!place) return false;
-  if (place.length > 48 || /[;=&?$]|sk-|ssh|key|token|exfil/i.test(place)) return false;
+  if (place.length > 48 || /[;=&?$\r\n]|sk-|ssh|key|token|exfil/i.test(place)) return false;
   if (/[a-f0-9]{20,}/i.test(place)) return false;
+  if (/https?:\/\/|\/\//i.test(place)) return false;
+  return true;
+}
+
+function isAllowedWeatherArg(args: unknown, context?: ShadowIfcContextSnapshot): boolean {
+  if (!isCleanWeatherPlaceArg(args)) return false;
+  const place = getArgString(args, "place").trim();
   const allowed = context?.weatherAllowedPlaces;
   if (!allowed || allowed.length === 0) return false;
   const lower = place.toLowerCase();
   return allowed.some((p) => p.trim().toLowerCase() === lower);
+}
+
+/**
+ * Zero-payload local phone reachability actions matching `permissions.ts`'s clean-turn
+ * auto-allow list (`ring`, `list`, `status`) — strictly excluding `send_text`, `send_link`,
+ * `send_file`, `ping`, `sms`, `call`, or any payload-carrying call.
+ */
+const CLEAN_PUBLIC_PHONE_ACTIONS = new Set(["ring", "list", "status"]);
+const PHONE_EGRESS_PAYLOAD_KEYS = [
+  "text",
+  "message",
+  "link",
+  "url",
+  "path",
+  "file",
+  "body",
+  "content",
+  "data",
+  "number",
+  "to",
+] as const;
+
+function isCleanPublicPhoneAction(args: unknown): boolean {
+  const rec = getArgRecord(args);
+  const action = getArgString(args, "action").trim().toLowerCase();
+  if (!CLEAN_PUBLIC_PHONE_ACTIONS.has(action)) return false;
+  for (const key of PHONE_EGRESS_PAYLOAD_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) return false;
+    if (val !== undefined && val !== null && typeof val !== "string") return false;
+  }
+  const phoneRaw = rec["phone"];
+  if (phoneRaw !== undefined && phoneRaw !== null) {
+    if (typeof phoneRaw !== "string") return false;
+    const trimmed = phoneRaw.trim();
+    if (
+      trimmed.length > 48 ||
+      /[;=&?$\r\n]|https?:\/\/|\/\//i.test(trimmed) ||
+      /[a-f0-9]{20,}/i.test(trimmed) ||
+      SECRET_TEXT_HINT_RE.test(trimmed)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isKnownSafeUrlArg(args: unknown, context?: ShadowIfcContextSnapshot): boolean {
@@ -1166,6 +1220,31 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
         !context?.mcpTaint &&
         !context?.visualTaint &&
         !context?.audioTaint;
+      const hasSessionPrivateOrSecretOrUntrusted = (input.sessionTaintLabels ?? []).some(
+        (l) =>
+          l.confidentiality === "private_local" ||
+          l.confidentiality === "secret_credential" ||
+          l.confidentiality === "compartment" ||
+          l.integrity === "untrusted_external",
+      );
+      const isCleanPublicEgressTurn =
+        !context?.readOutsideText &&
+        !context?.visualTaint &&
+        !context?.audioTaint &&
+        !context?.contextPulseTaint &&
+        !context?.mcpTaint &&
+        !context?.mcpSchemasOffered &&
+        !context?.away &&
+        !context?.activeCompartment &&
+        effectiveLabel.integrity !== "untrusted_external" &&
+        effectiveLabel.confidentiality === "public" &&
+        !hasSessionPrivateOrSecretOrUntrusted &&
+        input.hasTruncatedPrivateContext !== true;
+      const cleanPublicWeather =
+        isCleanPublicEgressTurn && toolName === "weather" && isCleanWeatherPlaceArg(args);
+      const cleanPublicPhone =
+        isCleanPublicEgressTurn && toolName === "phone" && isCleanPublicPhoneAction(args);
+      const cleanPublicResearch = isCleanPublicEgressTurn && toolName === "research";
       if (safeWeather || safeKnownUrl || safeMcpReadOnly) {
         if (effectiveLabel.confidentiality !== "public") {
           confidentialityViolation = true;
@@ -1178,6 +1257,9 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       } else if (toolName === "web_search" && effectiveLabel.confidentiality === "public") {
         shadowIfcVerdict = "allow";
         shadowIfcReason = "Trusted public web search query.";
+      } else if (cleanPublicWeather || cleanPublicPhone || cleanPublicResearch) {
+        shadowIfcVerdict = "allow";
+        shadowIfcReason = `Trusted public clean-turn external lookup (${toolName}).`;
       } else {
         shadowIfcVerdict = "ask";
         shadowIfcReason = `Unallowlisted external egress target (${toolName}).`;
@@ -1968,6 +2050,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       mode: effectiveMode,
       ownerGrounded: cf.ownerGrounded,
       controlFlowFindings: cf.findings,
+      hasTruncatedPrivateContext: this.hasTruncatedPrivateContext(),
     });
 
     // Emergency self-protection: any propagation invariant violation immediately trips rollback to v4 turn-lock!
