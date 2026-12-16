@@ -304,7 +304,11 @@ function getArgString(args: unknown, key: string): string {
 }
 
 function normalizeSlash(raw: string): string {
-  return raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  let out = raw.trim().replaceAll("\\", "/");
+  while (out.endsWith("/")) {
+    out = out.slice(0, -1);
+  }
+  return out;
 }
 
 function isWorkspaceScopedPath(pathStr: string, context?: ShadowIfcContextSnapshot): boolean {

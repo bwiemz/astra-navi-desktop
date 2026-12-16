@@ -63,13 +63,20 @@ def z3_string_set(values: list[str]) -> z3.ArrayRef:
     return s
 
 
-def z3_is_sat(expr: z3.BoolRef) -> bool:
-    solver = z3.Solver()
-    solver.add(expr)
-    return solver.check() == z3.sat
+def z3_is_sat(solver: z3.Solver, expr: z3.BoolRef) -> bool:
+    solver.push()
+    try:
+        solver.add(expr)
+        return solver.check() == z3.sat
+    finally:
+        solver.pop()
 
 
-def z3_check_confinement(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+def z3_check_confinement(
+    solver: z3.Solver,
+    parent: dict[str, Any],
+    child: dict[str, Any],
+) -> dict[str, Any]:
     """Encodes monotonic confinement in Z3 SMT (Set, String, Bool, Int theories)."""
     # 1. Capability confinement: child_caps subseteq parent_caps (Z3 Set theory)
     parent_cap_set = z3_string_set(list(parent["allowedCapabilities"]))
@@ -129,19 +136,29 @@ def z3_check_confinement(parent: dict[str, Any], child: dict[str, Any]) -> dict[
     )
 
     # Solve combined formula AND verify dual (`Not(combined)` unsat iff combined valid)
-    confined = z3_is_sat(combined)
-    dual_unsat = not z3_is_sat(z3.Not(combined))
+    confined = z3_is_sat(solver, combined)
+    dual_unsat = not z3_is_sat(solver, z3.Not(combined))
     if confined != dual_unsat:
         raise RuntimeError("Z3 ground-formula duality inconsistency detected.")
 
-    dims = {
-        "capability": not z3_is_sat(cap_formula),
-        "path": not z3_is_sat(path_formula),
-        "host": not z3_is_sat(host_formula),
-        "egress": not z3_is_sat(egress_formula),
-        "destructive": not z3_is_sat(destructive_formula),
-        "steps": not z3_is_sat(steps_formula),
-    }
+    if confined:
+        dims = {
+            "capability": False,
+            "path": False,
+            "host": False,
+            "egress": False,
+            "destructive": False,
+            "steps": False,
+        }
+    else:
+        dims = {
+            "capability": not z3_is_sat(solver, cap_formula),
+            "path": not z3_is_sat(solver, path_formula),
+            "host": not z3_is_sat(solver, host_formula),
+            "egress": not z3_is_sat(solver, egress_formula),
+            "destructive": not z3_is_sat(solver, destructive_formula),
+            "steps": not z3_is_sat(solver, steps_formula),
+        }
     return {"confined": confined, "violatedDimensions": dims}
 
 
@@ -424,8 +441,9 @@ def main() -> int:
     confined_count = 0
     unconfined_count = 0
 
+    solver = z3.Solver()
     for pair, ts_res in zip(all_pairs, ts_results):
-        z3_res = z3_check_confinement(pair["parent"], pair["child"])
+        z3_res = z3_check_confinement(solver, pair["parent"], pair["child"])
         ts_dims = classify_ts_violations(ts_res["violations"])
         z3_dims = z3_res["violatedDimensions"]
 

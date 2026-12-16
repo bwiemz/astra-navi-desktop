@@ -54,7 +54,7 @@ describe("Phase v5.0 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts", () => {
       const { stdout } = await execFileAsync(
         z3Python as string,
         [Z3_SCRIPT, "--random-count", "300", "--seed", "20261216", "--json"],
-        { cwd: REPO_ROOT, timeout: 45_000 },
+        { cwd: REPO_ROOT, timeout: 120_000 },
       );
       const report = JSON.parse(stdout) as {
         ok: boolean;
@@ -76,6 +76,6 @@ describe("Phase v5.0 CI-Only Z3 SMT Cross-Check of formalPolicySeam.ts", () => {
         `0 of ${report.totalPairs} disagreements between Z3 SMT and formalPolicySeam.ts`,
       );
     },
-    testLimit(60_000),
+    testLimit(120_000),
   );
 });

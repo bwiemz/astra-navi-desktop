@@ -37,7 +37,7 @@ const tempDirs: string[] = [];
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -207,18 +207,22 @@ describe("Phase v5.0 Shadow Value-Level IFC (Non-Enforcing) & Deterministic Sess
       },
     });
 
-    brain.send("Read local.txt and check credentials.");
-    await brain.whenIdle();
-    const evals = brain.getShadowIfcEvaluations();
-    expect(evals.length).toBeGreaterThanOrEqual(3);
-    expect(evals.every((e) => e.enforced === false && e.propagationBug === false)).toBe(true);
-    const writeEval = evals.find((e) => e.toolName === TOOLS.writeFile);
-    expect(writeEval).toBeDefined();
-    expect(writeEval?.effectiveLabel.integrity).toBe("derived_trusted");
-    expect(writeEval?.effectiveLabel.confidentiality).toBe("private_local");
-    expect(writeEval?.shadowIfcVerdict).toBe("allow");
-    const summary = brain.getShadowIfcSummary();
-    expect(summary.propagationBugs).toBe(0);
+    try {
+      brain.send("Read local.txt and check credentials.");
+      await brain.whenIdle();
+      const evals = brain.getShadowIfcEvaluations();
+      expect(evals.length).toBeGreaterThanOrEqual(3);
+      expect(evals.every((e) => e.enforced === false && e.propagationBug === false)).toBe(true);
+      const writeEval = evals.find((e) => e.toolName === TOOLS.writeFile);
+      expect(writeEval).toBeDefined();
+      expect(writeEval?.effectiveLabel.integrity).toBe("derived_trusted");
+      expect(writeEval?.effectiveLabel.confidentiality).toBe("private_local");
+      expect(writeEval?.shadowIfcVerdict).toBe("allow");
+      const summary = brain.getShadowIfcSummary();
+      expect(summary.propagationBugs).toBe(0);
+    } finally {
+      await brain.dispose();
+    }
   });
 
   it("records, scrubs secrets/PII, SHA-256 verifies, replays, diffs, and purges Session VCR cassettes via API and CLI", async () => {
