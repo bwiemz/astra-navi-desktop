@@ -61,10 +61,19 @@ export class SentinelPlane {
     estimatedRamBytes: number;
     requestedVramBytes?: number;
   }): { admitted: boolean; reason: string; spec?: SentinelWorkloadSpec } {
-    if (typeof input.requestedVramBytes === "number" && input.requestedVramBytes > 0) {
+    if (
+      input.requestedVramBytes !== undefined &&
+      (!Number.isFinite(input.requestedVramBytes) || input.requestedVramBytes !== 0)
+    ) {
       return {
         admitted: false,
-        reason: `SentinelPlane rejected "${input.id}": requested ${input.requestedVramBytes} VRAM bytes (0-VRAM hard invariant violated).`,
+        reason: `SentinelPlane rejected "${input.id}": requested ${String(input.requestedVramBytes)} VRAM bytes (0-VRAM hard invariant violated).`,
+      };
+    }
+    if (!Number.isFinite(input.estimatedRamBytes) || input.estimatedRamBytes < 0) {
+      return {
+        admitted: false,
+        reason: `SentinelPlane rejected "${input.id}": invalid estimatedRamBytes (${String(input.estimatedRamBytes)}).`,
       };
     }
     const ram = Math.max(0, Math.round(input.estimatedRamBytes));

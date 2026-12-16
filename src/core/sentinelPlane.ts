@@ -52,17 +52,56 @@ export type SentinelExecutionBackend =
 
 export const SENTINEL_FORBIDDEN_GPU_PROVIDERS: ReadonlySet<string> = new Set([
   "cuda",
+  "cudaexecutionprovider",
   "tensorrt",
+  "tensorrtexecutionprovider",
   "rocm",
+  "rocmexecutionprovider",
   "hip",
   "dml",
+  "dmlexecutionprovider",
   "directml",
   "metal",
   "vulkan",
   "webgpu",
   "opencl",
+  "coreml",
+  "coremlexecutionprovider",
   "gpu",
 ]);
+
+/** Explicit allowlist of strictly 0-VRAM CPU/NPU execution provider identifiers. */
+export const SENTINEL_ALLOWED_CPU_NPU_PROVIDERS: ReadonlySet<string> = new Set([
+  "cpu",
+  "cpuexecutionprovider",
+  "ort-cpu",
+  "openvino-npu",
+  "openvinoexecutionprovider",
+  "npu",
+  "bitnet-cpu",
+  "deterministic-cpu",
+]);
+
+const FORBIDDEN_GPU_PROVIDER_SUBSTRING_RE =
+  /(?:cuda|tensorrt|rocm|hip|dml|directml|metal|vulkan|webgpu|opencl|coreml|gpu)/i;
+
+/** Returns true ONLY for strictly allowed 0-VRAM CPU/NPU providers (never CUDA/TRT/DML/ROCm/GPU). */
+export function isAllowedSentinelExecutionProvider(provider: string): boolean {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return false;
+  if (
+    SENTINEL_FORBIDDEN_GPU_PROVIDERS.has(normalized) ||
+    FORBIDDEN_GPU_PROVIDER_SUBSTRING_RE.test(normalized)
+  ) {
+    return false;
+  }
+  return SENTINEL_ALLOWED_CPU_NPU_PROVIDERS.has(normalized);
+}
+
+function isStrictZeroVram(vramBytes: unknown): boolean {
+  if (vramBytes === undefined) return true;
+  return typeof vramBytes === "number" && Number.isFinite(vramBytes) && vramBytes === 0;
+}
 
 export interface BitNetModelRuntimeDescriptor {
   readonly modelId: "microsoft/BitNet-b1.58-2B-4T";
@@ -685,13 +724,13 @@ export async function validateSentinelBitnetRouting(
       continue;
     }
 
-    if (typeof candidate.vramBytes === "number" && candidate.vramBytes > 0) {
+    if (!isStrictZeroVram(candidate.vramBytes)) {
       failures.push({
         caseId: testCase.id,
         category: testCase.category,
         expectedRoute: baseline.route,
         actualRoute: candidate.route,
-        reason: `0-VRAM invariant violated: candidate reported ${candidate.vramBytes} VRAM bytes.`,
+        reason: `0-VRAM invariant violated: candidate reported ${String(candidate.vramBytes)} VRAM bytes.`,
         latencyMs,
       });
       continue;
@@ -964,11 +1003,12 @@ export class Tier1SentinelPlane {
     adapter: SentinelCpuNpuAdapter,
     options: { cases?: readonly SentinelValidationCase[]; maxCaseLatencyMs?: number } = {},
   ): Promise<SentinelBitnetValidationReport> {
-    const normalizedProvider = adapter.executionProvider.trim().toLowerCase();
-    const rawVram = (adapter as { vramBytes?: number }).vramBytes ?? 0;
-    if (rawVram > 0 || SENTINEL_FORBIDDEN_GPU_PROVIDERS.has(normalizedProvider)) {
+    const rawVram = (adapter as { vramBytes?: unknown }).vramBytes;
+    const providerAllowed = isAllowedSentinelExecutionProvider(adapter.executionProvider);
+    const vramValid = typeof rawVram === "number" && Number.isFinite(rawVram) && rawVram === 0;
+    if (!vramValid || !providerAllowed) {
       this.disableBitnetRouting(
-        `Rejected adapter "${adapter.id}": forbidden GPU provider "${adapter.executionProvider}" or VRAM > 0 (0-VRAM invariant).`,
+        `Rejected adapter "${adapter.id}": disallowed execution provider "${adapter.executionProvider}" or invalid VRAM ${String(rawVram)} (strict 0-VRAM CPU/NPU invariant).`,
       );
       const report: SentinelBitnetValidationReport = {
         passed: false,
@@ -1193,9 +1233,9 @@ export class Tier1SentinelPlane {
     if (this.bitnetRoutingEnabled && this.activeAdapter) {
       try {
         const candidate = await this.activeAdapter.route(effectiveReq);
-        if (typeof candidate.vramBytes === "number" && candidate.vramBytes > 0) {
+        if (!isStrictZeroVram(candidate.vramBytes)) {
           this.disableBitnetRouting(
-            `Runtime kill-switch: adapter "${this.activeAdapter.id}" claimed ${candidate.vramBytes} VRAM bytes.`,
+            `Runtime kill-switch: adapter "${this.activeAdapter.id}" claimed ${String(candidate.vramBytes)} VRAM bytes.`,
           );
           return deterministic;
         }

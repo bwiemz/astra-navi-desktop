@@ -1066,22 +1066,24 @@ export function createSyncConnectorsHandlers(
   }
 
   function getMemoryOs(): MemoryOsStore {
-    if (!memoryOsStore) {
-      const enc = deps.getEncryptedStore();
-      memoryOsStore = enc
-        ? new MemoryOsStore({ encryptedStore: enc })
-        : new MemoryOsStore({ plainFilePath: join(deps.dataPath, "memory-os.json") });
+    const enc = deps.getEncryptedStore();
+    if (!enc) {
+      throw new Error(
+        "EncryptedStore is unavailable (vault locked): refusing unencrypted memory-os.json inside dataDir.",
+      );
     }
+    memoryOsStore ??= new MemoryOsStore({ encryptedStore: enc });
     return memoryOsStore;
   }
 
   function getErasureReceiptStore(): ErasureReceiptStore {
-    if (!erasureReceiptStore) {
-      const enc = deps.getEncryptedStore();
-      erasureReceiptStore = enc
-        ? new ErasureReceiptStore({ encryptedStore: enc })
-        : new ErasureReceiptStore({ plainFilePath: join(deps.dataPath, "erasure-receipts.json") });
+    const enc = deps.getEncryptedStore();
+    if (!enc) {
+      throw new Error(
+        "EncryptedStore is unavailable (vault locked): refusing unencrypted erasure-receipts.json inside dataDir.",
+      );
     }
+    erasureReceiptStore ??= new ErasureReceiptStore({ encryptedStore: enc });
     return erasureReceiptStore;
   }
 

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -324,5 +324,117 @@ describe("Phase v5.1 Widened 7-Surface Cryptographic Erasure Cascade", () => {
     expect(apfsAudit.invalidationCommands).toEqual([
       'tmutil deletelocalsnapshots "2026-12-15-120000"',
     ]);
+  });
+
+  it("blocks signature stripping, persists plain receipts, refuses symlink eval logs, scrubs Tier-6 vault by matchTokens, and resists peer clock-skew & tombstone deletion", async () => {
+    const root = await mkdtemp(join(tmpdir(), "astra-erasure-hardening-"));
+    tempDirs.push(root);
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true });
+    const enc = new EncryptedStore({ dataDir, key: randomBytes(32) });
+    const memoryOs = new MemoryOsStore({ encryptedStore: enc });
+
+    // 1. Tier-6 vault entry matched strictly via matchTokens (without compartmentId!)
+    const VAULT_TOKEN = "CANARY_VAULT_SECRET_999";
+    await memoryOs.storeCompartmentSecret({
+      compartmentId: "active-vault-comp",
+      entryId: "vault-token-entry",
+      label: "Neutral Label",
+      payload: { secret: VAULT_TOKEN },
+    });
+
+    // 2. Plain receipt store persistence across reload + signature stripping resistance
+    const kpA = generatePeerKeypair("node-a");
+    const kpB = generatePeerKeypair("node-b");
+    const plainReceiptPath = join(root, "plain-receipts.json");
+    const receiptStore1 = new ErasureReceiptStore({ plainFilePath: plainReceiptPath });
+    const res = await executeCryptographicErasure({
+      matchTokens: [VAULT_TOKEN],
+      reason: "Hardening regression test",
+      surfaces: {
+        memoryOs,
+        dataDir,
+        receiptStore: receiptStore1,
+        signingPrivateKeyPem: kpA.privateKeyPem,
+      },
+    });
+    // Vault entry MUST be gone even without passing compartmentId!
+    expect(await memoryOs.readCompartmentSecret("active-vault-comp", "vault-token-entry")).toBeNull();
+    // Signature stripping MUST fail closed when publicKeyPem is provided
+    expect(verifyErasureCascadeReceipt(res.receipt, kpA.publicKeyPem)).toBe(true);
+    expect(
+      verifyErasureCascadeReceipt({ ...res.receipt, signatureB64: null }, kpA.publicKeyPem),
+    ).toBe(false);
+    // Plain receipt store MUST reload persisted receipts & hash chain across restart
+    const receiptStore2 = new ErasureReceiptStore({ plainFilePath: plainReceiptPath });
+    const reloadedReceipts = await receiptStore2.listReceipts();
+    expect(reloadedReceipts.length).toBe(1);
+    expect(await receiptStore2.latestReceiptHash()).toBe(res.receipt.receiptHash);
+
+    // 3. Symlink in evalLogPaths MUST be refused fail-closed without touching target
+    const targetFile = join(root, "victim.txt");
+    const linkFile = join(root, "eval-symlink.jsonl");
+    await writeFile(targetFile, `keep ${VAULT_TOKEN}\n`, "utf8");
+    await symlink(targetFile, linkFile);
+    await expect(
+      executeCryptographicErasure({
+        matchTokens: [VAULT_TOKEN],
+        reason: "Symlink refusal test",
+        surfaces: {
+          evalLogPaths: [linkFile],
+          dataDir,
+        },
+      }),
+    ).rejects.toThrow(/symlink/i);
+    expect(await readFile(targetFile, "utf8")).toContain(VAULT_TOKEN);
+
+    // 4. PeerSync clock skew (Peer B 1s behind Peer A) + forged `deleted: true` tombstone suppression
+    const sharedSecret = randomBytes(32);
+    const baseMs = Date.now();
+    const peerA = new PeerStateSyncEngine({
+      nodeId: kpA.nodeId,
+      privateKeyPem: kpA.privateKeyPem,
+      publicKeyPem: kpA.publicKeyPem,
+      sharedSecret,
+      trustedPeers: { [kpB.nodeId]: kpB.publicKeyPem },
+      now: () => baseMs,
+    });
+    const peerB = new PeerStateSyncEngine({
+      nodeId: kpB.nodeId,
+      privateKeyPem: kpB.privateKeyPem,
+      publicKeyPem: kpB.publicKeyPem,
+      sharedSecret,
+      trustedPeers: { [kpA.nodeId]: kpA.publicKeyPem },
+      now: () => baseMs - 1_000, // 1s behind Peer A!
+    });
+    peerA.put("secret-key-1", "memory", { text: "SKEWED_CANARY" }, baseMs);
+    expect(peerB.importEncryptedEnvelope(peerA.exportEncryptedEnvelope()).ok).toBe(true);
+    expect(peerB.get("memory", "secret-key-1", kpA.nodeId)).not.toBeNull();
+
+    // Even with clock 1s behind, Peer B MUST purge its local copy and clamp erasedAtMs >= record.updatedAtMs
+    const emitRes = peerB.emitErasureTombstone({ targetKeys: ["secret-key-1"] });
+    expect(emitRes.purgedLocalCount).toBe(1);
+    expect(peerB.get("memory", "secret-key-1", kpA.nodeId)).toBeNull();
+    expect(emitRes.tombstone.erasedAtMs).toBeGreaterThanOrEqual(baseMs);
+
+    // Sync tombstone B -> A; Peer A purges its copy too
+    expect(peerA.importEncryptedEnvelope(peerB.exportEncryptedEnvelope()).ok).toBe(true);
+    expect(peerA.get("memory", "secret-key-1", kpA.nodeId)).toBeNull();
+
+    // Attempt forged `deleted: true` suppression of the active tombstone on Peer A -> MUST BE REJECTED!
+    const forgedDelete = peerA.mergeRecords([
+      {
+        ...emitRes.record,
+        deleted: true,
+        value: null,
+        updatedAtMs: baseMs + 60_000,
+      },
+    ]);
+    expect(forgedDelete).toBe(0);
+    const liveTombstoneRecord = peerA
+      .allRecords(true)
+      .find((r) => r.key === emitRes.tombstone.tombstoneId);
+    expect(liveTombstoneRecord?.deleted).toBe(false);
+    expect(peerA.listErasureTombstones().length).toBe(1);
   });
 });

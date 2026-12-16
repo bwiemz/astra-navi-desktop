@@ -1,6 +1,6 @@
-import { createHash, randomUUID, sign, verify } from "node:crypto";
+import { createHash, randomUUID, sign, timingSafeEqual, verify } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
@@ -335,6 +335,13 @@ export function computeErasureReceiptHash(
     .digest("hex");
 }
 
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const ca = a.trim().toLowerCase();
+  const cb = b.trim().toLowerCase();
+  if (!SHA256_RE.test(ca) || !SHA256_RE.test(cb)) return false;
+  return timingSafeEqual(Buffer.from(ca, "hex"), Buffer.from(cb, "hex"));
+}
+
 export function verifyErasureCascadeReceipt(
   receipt: ErasureCascadeReceipt,
   publicKeyPem?: string,
@@ -343,8 +350,10 @@ export function verifyErasureCascadeReceipt(
   if (!parsed.success) return false;
   const { receiptHash, signatureB64, ...unsigned } = parsed.data;
   const expected = computeErasureReceiptHash(unsigned);
-  if (expected !== receiptHash.toLowerCase()) return false;
-  if (signatureB64 && publicKeyPem) {
+  if (!constantTimeHexEqual(expected, receiptHash)) return false;
+  if (publicKeyPem !== undefined) {
+    // Fail closed when caller requests signature verification: refuse missing/stripped signatures.
+    if (!signatureB64) return false;
     try {
       return verify(
         null,
@@ -421,6 +430,27 @@ export class ErasureReceiptStore {
           )}`,
           { cause: err },
         );
+      }
+    }
+    if (this.plainFilePath) {
+      try {
+        const text = await readFile(this.plainFilePath, "utf8");
+        const parsed = ErasureReceiptLedgerSchema.safeParse(JSON.parse(text));
+        if (!parsed.success) {
+          throw new Error(`Invalid schema in erasure receipt file: ${parsed.error.message}`);
+        }
+        this.state = parsed.data;
+        return this.state;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          this.state = {
+            schemaVersion: 1,
+            receipts: [],
+            updatedAt: new Date(this.nowMs()).toISOString(),
+          };
+          return this.state;
+        }
+        throw err;
       }
     }
     this.state = {
@@ -553,7 +583,19 @@ async function scrubEvalLogFiles(
   let scrubbedFiles = 0;
   let scrubbedLines = 0;
   for (const filePath of paths) {
-    if (!existsSync(filePath)) continue;
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refused to scrub symlink eval/telemetry log file: "${filePath}".`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refused to scrub non-regular eval/telemetry log file: "${filePath}".`);
+    }
     const raw = await readFile(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
     const kept: string[] = [];

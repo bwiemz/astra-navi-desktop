@@ -976,7 +976,6 @@ export class PeerStateSyncEngine {
     erasedAtMs?: number;
     tombstoneId?: string;
   }): { tombstone: SignedErasureTombstone; record: SyncRecord; purgedLocalCount: number } {
-    const erasedAtMs = Math.trunc(input.erasedAtMs ?? this.now());
     const targetKeyDigests = (input.targetKeys ?? [])
       .map((k) => k.trim())
       .filter((k) => k.length > 0)
@@ -985,6 +984,27 @@ export class PeerStateSyncEngine {
       input.compartmentId && input.compartmentId.trim().length > 0
         ? hashSyncErasureToken(input.compartmentId)
         : null;
+
+    // Clock-skew hardening: clamp `erasedAtMs` to at least the highest `updatedAtMs` among
+    // matching local records so local erasure always purges synced records even when local clock
+    // trails a remote peer within `DEFAULT_MAX_SKEW_MS`.
+    const targetDigestSet = new Set(targetKeyDigests);
+    let maxMatchingUpdatedAtMs = 0;
+    for (const rec of this.records.values()) {
+      if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) continue;
+      const keyMatches = targetDigestSet.has(hashSyncErasureToken(rec.key));
+      const nsMatches =
+        compartmentDigest !== null && hashSyncErasureToken(rec.namespace) === compartmentDigest;
+      const comp = this.extractRecordCompartment(rec);
+      const compMatches =
+        compartmentDigest !== null &&
+        comp !== null &&
+        hashSyncErasureToken(comp) === compartmentDigest;
+      if ((keyMatches || nsMatches || compMatches) && rec.updatedAtMs > maxMatchingUpdatedAtMs) {
+        maxMatchingUpdatedAtMs = rec.updatedAtMs;
+      }
+    }
+    const erasedAtMs = Math.max(Math.trunc(input.erasedAtMs ?? this.now()), maxMatchingUpdatedAtMs);
     const tombstoneId =
       input.tombstoneId?.trim() || `tomb-${randomBytes(8).toString("hex")}`;
 
@@ -1122,6 +1142,8 @@ export class PeerStateSyncEngine {
       }
 
       if (next.namespace === ERASURE_TOMBSTONE_NAMESPACE) {
+        // Tombstones are append-only anti-resurrection facts: never permit forged `deleted: true` suppression!
+        if (next.deleted) continue;
         if (!isValidErasureTombstone(next.value)) continue;
         if (next.value.issuerNodeId !== next.originNodeId) continue;
         const tombRes = this.applyErasureTombstone(next.value);

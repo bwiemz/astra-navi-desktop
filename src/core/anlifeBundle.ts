@@ -8,7 +8,7 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { lstat, mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
@@ -233,16 +233,17 @@ function assertNoForbiddenCredentials(persona: AnlifePersonaSoul, memoryOs: Anli
       "Refused .anlife export: detected raw private key or machine credential material inside persona/soul payload.",
     );
   }
-  const coreAndEpStr = JSON.stringify({
+  const allTiersStr = JSON.stringify({
     coreWorking: memoryOs.coreWorking,
     episodicEvents: memoryOs.episodicEvents,
     semanticNotes: memoryOs.semanticNotes,
     proceduralSkills: memoryOs.proceduralSkills,
     resourceArtifacts: memoryOs.resourceArtifacts,
+    decryptedVaultEntries: memoryOs.decryptedVaultEntries,
   });
-  if (PRIVATE_KEY_HEADER_TEST_RE.test(coreAndEpStr) || FORBIDDEN_CREDENTIAL_RE.test(coreAndEpStr)) {
+  if (PRIVATE_KEY_HEADER_TEST_RE.test(allTiersStr) || FORBIDDEN_CREDENTIAL_RE.test(allTiersStr)) {
     throw new Error(
-      "Refused .anlife export: detected raw private key or API credential inside Memory OS non-vault tiers.",
+      "Refused .anlife export: detected raw private key, recovery key, or API credential inside Memory OS tiers.",
     );
   }
 }
@@ -592,6 +593,27 @@ export async function verifyAnlifeBundle(
     );
   }
 
+  const expectedCounts: AnlifeManifestCounts = {
+    coreFacts: payload.memoryOs.coreWorking.facts.length,
+    scratchpad: payload.memoryOs.coreWorking.scratchpad.length,
+    episodicEvents: payload.memoryOs.episodicEvents.length,
+    semanticNotes: payload.memoryOs.semanticNotes.length,
+    proceduralSkills: payload.memoryOs.proceduralSkills.length,
+    resourceArtifacts: payload.memoryOs.resourceArtifacts.length,
+    activeCompartments: payload.memoryOs.activeCompartments.length,
+    vaultEntries: payload.memoryOs.decryptedVaultEntries.length,
+    ownerRules: payload.personaSoul.ownerRules.length,
+  };
+  for (const [k, expectedCount] of Object.entries(expectedCounts) as Array<
+    [keyof AnlifeManifestCounts, number]
+  >) {
+    if (manifest.counts[k] !== expectedCount) {
+      throw new Error(
+        `Refused .anlife archive: manifest count mismatch for "${k}" (manifest=${manifest.counts[k]}, actual=${expectedCount}).`,
+      );
+    }
+  }
+
   return {
     ok: true,
     schema: payload.schema,
@@ -650,21 +672,21 @@ export async function importAnlifeBundle(
   };
 }
 
-/** Convenience helper opening sealed stores for CLI `astra life export|import` against a `dataDir`. */
+/**
+ * Opens sealed Memory OS & Erasure Receipt stores for `dataDir` (strictly fail-closed against
+ * writing plaintext `memory-os.json` / `erasure-receipts.json` inside `dataDir`).
+ */
 export function openAnlifeStoresForDataDir(options: {
   dataDir: string;
-  encryptedStore?: EncryptedStore | null;
+  encryptedStore: EncryptedStore | null;
 }): { memoryOs: MemoryOsStore; receiptStore: ErasureReceiptStore } {
-  if (options.encryptedStore) {
-    return {
-      memoryOs: new MemoryOsStore({ encryptedStore: options.encryptedStore }),
-      receiptStore: new ErasureReceiptStore({ encryptedStore: options.encryptedStore }),
-    };
+  if (!options.encryptedStore) {
+    throw new Error(
+      `Refused plaintext .anlife storage inside "${options.dataDir}": an unlocked EncryptedStore is required to seal memory-os.enc and erasure-receipts.enc.`,
+    );
   }
   return {
-    memoryOs: new MemoryOsStore({ plainFilePath: join(options.dataDir, "memory-os.json") }),
-    receiptStore: new ErasureReceiptStore({
-      plainFilePath: join(options.dataDir, "erasure-receipts.json"),
-    }),
+    memoryOs: new MemoryOsStore({ encryptedStore: options.encryptedStore }),
+    receiptStore: new ErasureReceiptStore({ encryptedStore: options.encryptedStore }),
   };
 }

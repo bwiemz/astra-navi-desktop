@@ -44,19 +44,67 @@ describe("Phase v5.1 Zero-VRAM Tier-1 SentinelPlane", () => {
     expect(sentinel.snapshot().vramBytesAllocated).toBe(0);
 
     // Reject GPU execution provider (cuda) on adapter registration
-    const cudaAdapter: SentinelCpuNpuAdapter = {
-      id: "bad-cuda-adapter",
-      label: "Disallowed CUDA Adapter",
-      backend: "ort-cpu",
-      executionProvider: "cuda",
-      estimatedRamBytes: 64 * 1024 * 1024,
-      vramBytes: 0,
-      route: (req) => routeDeterministically(req),
-    };
-    const report = await sentinel.evaluateAndConfigureAdapter(cudaAdapter);
-    expect(report.passed).toBe(false);
-    expect(report.bitnetRoutingEnabled).toBe(false);
-    expect(report.fallbackMode).toBe("deterministic-cpu");
+    for (const badProvider of [
+      "cuda",
+      "CUDAExecutionProvider",
+      "TensorrtExecutionProvider",
+      "DmlExecutionProvider",
+      "ROCMExecutionProvider",
+      "CoreMLExecutionProvider",
+      "unknown-vendor-accelerator",
+    ]) {
+      const gpuAdapter: SentinelCpuNpuAdapter = {
+        id: `bad-${badProvider}`,
+        label: `Disallowed ${badProvider}`,
+        backend: "ort-cpu",
+        executionProvider: badProvider,
+        estimatedRamBytes: 64 * 1024 * 1024,
+        vramBytes: 0,
+        route: (req) => routeDeterministically(req),
+      };
+      const report = await sentinel.evaluateAndConfigureAdapter(gpuAdapter);
+      expect(report.passed, badProvider).toBe(false);
+      expect(report.bitnetRoutingEnabled, badProvider).toBe(false);
+      expect(report.fallbackMode, badProvider).toBe("deterministic-cpu");
+    }
+
+    // Reject NaN / Infinity / negative VRAM on BOTH registerWorkload and adapter validation
+    for (const badVram of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1]) {
+      const wRes = sentinel.registerWorkload({
+        id: `bad-vram-${String(badVram)}`,
+        label: "Invalid VRAM workload",
+        backend: "ort-cpu",
+        estimatedRamBytes: 8 * 1024 * 1024,
+        requestedVramBytes: badVram,
+      });
+      expect(wRes.admitted, `registerWorkload(${String(badVram)})`).toBe(false);
+
+      const badVramAdapter = {
+        id: `bad-vram-adapter-${String(badVram)}`,
+        label: "Invalid VRAM adapter",
+        backend: "ort-cpu" as const,
+        executionProvider: "CPUExecutionProvider",
+        estimatedRamBytes: 8 * 1024 * 1024,
+        vramBytes: badVram as unknown as 0,
+        route: (req: Parameters<typeof routeDeterministically>[0]) => routeDeterministically(req),
+      };
+      const aRes = await sentinel.evaluateAndConfigureAdapter(badVramAdapter);
+      expect(aRes.passed, `adapter(${String(badVram)})`).toBe(false);
+      expect(aRes.bitnetRoutingEnabled).toBe(false);
+    }
+
+    // Reject NaN VRAM returned dynamically by a candidate route()
+    const nanCandidateReport = await validateSentinelBitnetRouting((req) => {
+      const d = routeDeterministically(req);
+      return {
+        route: d.route,
+        injectionDetected: d.injectionDetected,
+        fastVoiceKind: d.fastVoiceKind,
+        vramBytes: Number.NaN,
+      };
+    });
+    expect(nanCandidateReport.passed).toBe(false);
+    expect(nanCandidateReport.killSwitchTripped).toBe(true);
     expect(sentinel.snapshot().killSwitchTripped).toBe(true);
     expect(sentinel.snapshot().vramBytesAllocated).toBe(0);
   });

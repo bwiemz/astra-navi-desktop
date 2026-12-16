@@ -198,6 +198,7 @@ export const MemoryOsStateSchema = z.object({
     erasedCompartments: z.array(ErasedCompartmentTombstoneSchema),
   }),
   erasedNodeIdDigests: z.array(z.string().regex(SHA256_HEX_RE)).default([]),
+  erasedCompartmentDigests: z.array(z.string().regex(SHA256_HEX_RE)).default([]),
   updatedAt: z.string().min(1).max(64),
 });
 export type MemoryOsState = z.infer<typeof MemoryOsStateSchema>;
@@ -432,6 +433,7 @@ export class MemoryOsStore {
         erasedCompartments: [],
       },
       erasedNodeIdDigests: [],
+      erasedCompartmentDigests: [],
       updatedAt: new Date(this.nowMs()).toISOString(),
     };
   }
@@ -1616,6 +1618,10 @@ export class MemoryOsStore {
       const purgedSet = new Set(purgedIds);
       this.pruneDanglingReferencesInternal(state, purgedSet);
       this.recordErasedDigestsInternal(state, [cleanId, ...purgedIds]);
+      const compDigest = digestErasureIdentifier(cleanId);
+      if (!state.erasedCompartmentDigests.includes(compDigest)) {
+        state.erasedCompartmentDigests.push(compDigest);
+      }
       this.rebuildIndexes(state);
       await this.persistInternal(state);
 
@@ -1788,6 +1794,29 @@ export class MemoryOsStore {
       for (const r of state.resourceArtifacts) {
         if (containsToken(`${r.title} ${r.summary} ${r.uriOrPath} ${r.tags.join(" ")}`)) {
           tokenHits.add(r.id);
+        }
+      }
+      // Also scan Tier-6 Encrypted Compartment Vault entries (metadata + decrypted payload when key is active).
+      if (loweredTokens.length > 0 && state.compartmentVault.entries.length > 0) {
+        const compMap = new Map(
+          state.compartmentVault.compartments.map((c) => [c.compartmentId, c]),
+        );
+        for (const v of state.compartmentVault.entries) {
+          if (containsToken(`${v.entryId} ${v.compartmentId} ${v.label} ${v.tags.join(" ")}`)) {
+            tokenHits.add(v.entryId);
+            continue;
+          }
+          const comp = compMap.get(v.compartmentId);
+          if (comp && comp.epoch === v.epoch) {
+            try {
+              const plain = this.decryptVaultEntryInternal<unknown>(state, comp, v);
+              if (containsToken(JSON.stringify(plain))) {
+                tokenHits.add(v.entryId);
+              }
+            } catch {
+              // Unopenable/shredded vault entry cannot be decrypted; leave to compartment shred.
+            }
+          }
         }
       }
 
@@ -2036,9 +2065,14 @@ export class MemoryOsStore {
           updatedAt: c.updatedAt,
         })),
         decryptedVaultEntries,
-        erasedCompartmentDigests: state.compartmentVault.erasedCompartments.map((e) =>
-          digestErasureIdentifier(e.compartmentId),
-        ),
+        erasedCompartmentDigests: [
+          ...new Set([
+            ...state.compartmentVault.erasedCompartments.map((e) =>
+              digestErasureIdentifier(e.compartmentId),
+            ),
+            ...state.erasedCompartmentDigests,
+          ]),
+        ].sort(),
         erasedNodeIdDigests: [...state.erasedNodeIdDigests],
       };
     });
@@ -2046,22 +2080,34 @@ export class MemoryOsStore {
 
   /**
    * Imports a verified portable `.anlife` Memory OS snapshot, generating fresh local HKDF
-   * compartment keys on the destination machine and refusing to resurrect any tombstoned IDs.
+   * compartment keys on the destination machine and refusing to resurrect any tombstoned IDs
+   * or compartments across multi-hop exports.
    */
   importPortableSnapshot(snapshot: MemoryOsPortableExportSnapshot): Promise<MemoryOsStats> {
     return this.runSerialized(async () => {
       const state = await this.ensureLoadedInternal();
+      const preservedCompartmentDigests = new Set<string>([
+        ...state.compartmentVault.erasedCompartments.map((e) =>
+          digestErasureIdentifier(e.compartmentId),
+        ),
+        ...state.erasedCompartmentDigests,
+        ...snapshot.erasedCompartmentDigests,
+      ]);
       const forbiddenDigests = new Set<string>([
         ...state.erasedNodeIdDigests,
         ...snapshot.erasedNodeIdDigests,
-        ...snapshot.erasedCompartmentDigests,
+        ...preservedCompartmentDigests,
       ]);
       const isForbidden = (id: string, compId: string): boolean =>
         forbiddenDigests.has(digestErasureIdentifier(id)) ||
         forbiddenDigests.has(digestErasureIdentifier(compId));
 
       const freshState = this.emptyState();
-      freshState.erasedNodeIdDigests = [...forbiddenDigests];
+      freshState.compartmentVault.erasedCompartments = state.compartmentVault.erasedCompartments.map(
+        (e) => ({ ...e }),
+      );
+      freshState.erasedCompartmentDigests = [...preservedCompartmentDigests].sort();
+      freshState.erasedNodeIdDigests = [...forbiddenDigests].sort();
 
       freshState.coreWorking.facts = snapshot.coreWorking.facts
         .filter((f) => !isForbidden(f.id, f.compartmentId))

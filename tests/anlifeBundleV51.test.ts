@@ -1,19 +1,24 @@
-import { randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes, scryptSync } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import {
+  ANLIFE_DEFAULT_SCRYPT_PARAMS,
+  ANLIFE_ENVELOPE_MAGIC,
   ANLIFE_SCHEMA_VERSION,
   exportAnlifeBundle,
   importAnlifeBundle,
+  openAnlifeStoresForDataDir,
   verifyAnlifeBundle,
 } from "../src/core/anlifeBundle.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ErasureReceiptStore, executeCryptographicErasure } from "../src/core/erasureCascade.ts";
-import { MemoryOsStore } from "../src/core/memoryOs.ts";
+import { MEMORY_OS_SEALED_FILE, MemoryOsStore } from "../src/core/memoryOs.ts";
 
 const tempDirs: string[] = [];
 
@@ -243,6 +248,90 @@ describe("Phase v5.1 Portable .anlife (astra.companion.v2) Companion Bundle", ()
     // Verify 0 resurrected erased canaries
     const dstAuditJson = await dstMemOs.inspectActiveTextForAudit();
     expect(dstAuditJson).not.toContain(ERASED_CANARY);
+
+    // Multi-hop .anlife export (dst -> hop2) MUST preserve erasedCompartmentDigests intact!
+    const hop2Path = join(outDir, "companion-hop2.anlife");
+    await exportAnlifeBundle({
+      outputPath: hop2Path,
+      passphrase,
+      memoryOs: dstMemOs,
+      dataDir: dstDataDir,
+    });
+    const hop2Verified = await verifyAnlifeBundle(hop2Path, passphrase);
+    expect(hop2Verified.payload.erasureAntiResurrection.erasedCompartmentDigests.length).toBeGreaterThanOrEqual(1);
+    expect(hop2Verified.payload.erasureAntiResurrection.erasedCompartmentDigests).toEqual(
+      verified.payload.erasureAntiResurrection.erasedCompartmentDigests,
+    );
+
+    // Reject PEM private key or ANRK1 recovery key inside Tier-6 vault entries fail-closed!
+    const pemVaultDir = join(root, "pem-vault-data");
+    await mkdir(pemVaultDir, { recursive: true });
+    const pemEnc = new EncryptedStore({ dataDir: pemVaultDir, key: randomBytes(32) });
+    const pemMemOs = new MemoryOsStore({ encryptedStore: pemEnc });
+    await pemMemOs.storeCompartmentSecret({
+      compartmentId: "bad-key-comp",
+      entryId: "pem-entry-1",
+      label: "Private Key Leak",
+      payload: { key: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg...\n-----END PRIVATE KEY-----" },
+    });
+    await expect(
+      exportAnlifeBundle({
+        outputPath: join(outDir, "pem-vault.anlife"),
+        passphrase,
+        memoryOs: pemMemOs,
+        dataDir: pemVaultDir,
+      }),
+    ).rejects.toThrow(/private key|credential/i);
+
+    // Reject forged manifest.counts mismatch even when payloadSha256 & AES-GCM tag are freshly re-signed
+    const forgedPayload = structuredClone(verified.payload);
+    forgedPayload.manifest.counts.episodicEvents = 999;
+    const forgedBody = {
+      schema: forgedPayload.schema,
+      bundleId: forgedPayload.bundleId,
+      exportedAt: forgedPayload.exportedAt,
+      personaSoul: forgedPayload.personaSoul,
+      memoryOs: forgedPayload.memoryOs,
+      erasureAntiResurrection: forgedPayload.erasureAntiResurrection,
+      exclusionsAudit: forgedPayload.exclusionsAudit,
+    };
+    const forgedDigest = createHash("sha256").update(JSON.stringify(forgedBody), "utf8").digest("hex");
+    forgedPayload.manifest.payloadSha256 = forgedDigest;
+    const fCompressed = gzipSync(Buffer.from(JSON.stringify(forgedPayload), "utf8"));
+    const fSalt = randomBytes(32);
+    const fIv = randomBytes(12);
+    const fKey = scryptSync(passphrase, fSalt, 32, ANLIFE_DEFAULT_SCRYPT_PARAMS);
+    const fCipher = createCipheriv("aes-256-gcm", fKey, fIv);
+    fCipher.setAAD(Buffer.from(`${ANLIFE_ENVELOPE_MAGIC}|${ANLIFE_SCHEMA_VERSION}|${forgedDigest}`, "utf8"));
+    const fCt = Buffer.concat([fCipher.update(fCompressed), fCipher.final()]);
+    const fTag = fCipher.getAuthTag();
+    const forgedBundlePath = join(outDir, "forged-counts.anlife");
+    await writeFile(
+      forgedBundlePath,
+      JSON.stringify({
+        magic: ANLIFE_ENVELOPE_MAGIC,
+        schema: ANLIFE_SCHEMA_VERSION,
+        version: 2,
+        alg: "aes-256-gcm",
+        kdf: "scrypt",
+        kdfParams: { N: ANLIFE_DEFAULT_SCRYPT_PARAMS.N, r: 8, p: 1, keyLength: 32 },
+        compression: "gzip",
+        saltB64: fSalt.toString("base64"),
+        ivB64: fIv.toString("base64"),
+        tagB64: fTag.toString("base64"),
+        manifestSha256: forgedDigest,
+        ciphertextB64: fCt.toString("base64"),
+      }),
+      "utf8",
+    );
+    await expect(verifyAnlifeBundle(forgedBundlePath, passphrase)).rejects.toThrow(
+      /manifest count mismatch/i,
+    );
+
+    // Fail closed when openAnlifeStoresForDataDir receives null EncryptedStore
+    expect(() => openAnlifeStoresForDataDir({ dataDir: dstDataDir, encryptedStore: null })).toThrow(
+      /EncryptedStore/i,
+    );
   });
 
   it("supports CLI astra life export, verify, and import end-to-end", async () => {
@@ -254,19 +343,29 @@ describe("Phase v5.1 Portable .anlife (astra.companion.v2) Companion Bundle", ()
     await mkdir(srcDir, { recursive: true });
     await mkdir(dstDir, { recursive: true });
 
-    const srcMem = new MemoryOsStore({ plainFilePath: join(srcDir, "memory-os.json") });
+    const cliPass = "cli-test-pass-99";
+    const srcEnc = new EncryptedStore({ dataDir: srcDir, passphrase: cliPass });
+    const srcMem = new MemoryOsStore({ encryptedStore: srcEnc });
     await srcMem.recordEpisodicFact({
       id: "ep-cli-1",
       entity: "owner",
       attribute: "os",
       value: "Arch Linux",
     });
+    expect(existsSync(join(srcDir, MEMORY_OS_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(srcDir, "memory-os.json"))).toBe(false);
+
+    const noKeyring = () => ({
+      available: false,
+      backendName: "none" as const,
+      probe: { platform: "linux" as const, safeStorageAvailable: false, hasSecretService: false },
+    });
 
     const out1 = captureStream();
     const err1 = captureStream();
     const code1 = await runCli(
-      ["life", "export", bundlePath, "--passphrase=cli-test-pass-99", "--data-dir", srcDir, "--json"],
-      { stdout: out1.stream, stderr: err1.stream },
+      ["life", "export", bundlePath, "--bundle-passphrase", cliPass, "--data-dir", srcDir, "--json"],
+      { stdout: out1.stream, stderr: err1.stream, osKeyring: noKeyring },
     );
     expect(code1, err1.text()).toBe(0);
     const expJson = JSON.parse(out1.text()) as { schema: string; counts: { episodicEvents: number } };
@@ -276,8 +375,8 @@ describe("Phase v5.1 Portable .anlife (astra.companion.v2) Companion Bundle", ()
     const out2 = captureStream();
     const err2 = captureStream();
     const code2 = await runCli(
-      ["life", "verify", bundlePath, "--passphrase=cli-test-pass-99", "--json"],
-      { stdout: out2.stream, stderr: err2.stream },
+      ["life", "verify", bundlePath, "--bundle-passphrase", cliPass, "--json"],
+      { stdout: out2.stream, stderr: err2.stream, osKeyring: noKeyring },
     );
     expect(code2, err2.text()).toBe(0);
     expect((JSON.parse(out2.text()) as { ok: boolean }).ok).toBe(true);
@@ -285,12 +384,16 @@ describe("Phase v5.1 Portable .anlife (astra.companion.v2) Companion Bundle", ()
     const out3 = captureStream();
     const err3 = captureStream();
     const code3 = await runCli(
-      ["life", "import", bundlePath, "--passphrase=cli-test-pass-99", "--data-dir", dstDir, "--json"],
-      { stdout: out3.stream, stderr: err3.stream },
+      ["life", "import", bundlePath, "--bundle-passphrase", cliPass, "--data-dir", dstDir, "--json"],
+      { stdout: out3.stream, stderr: err3.stream, osKeyring: noKeyring },
     );
     expect(code3, err3.text()).toBe(0);
     const impJson = JSON.parse(out3.text()) as { ok: boolean; importedStats: { episodicTotalCount: number } };
     expect(impJson.ok).toBe(true);
     expect(impJson.importedStats.episodicTotalCount).toBe(1);
+
+    // Zero-plaintext dataDir invariant: CLI import MUST seal memory-os.enc and NEVER write plaintext memory-os.json!
+    expect(existsSync(join(dstDir, MEMORY_OS_SEALED_FILE))).toBe(true);
+    expect(existsSync(join(dstDir, "memory-os.json"))).toBe(false);
   });
 });

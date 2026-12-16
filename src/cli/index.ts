@@ -3155,13 +3155,11 @@ export async function runCli(
       const targetDataDir = resolve(
         typeof flags["data-dir"] === "string" ? flags["data-dir"] : (deps.dataDir ?? dataDir()),
       );
-      const openSealedIfPresent = (): EncryptedStore | null => {
-        const keySlotsPath = resolve(targetDataDir, "key-slots.json");
-        const sealedMemOsPath = resolve(targetDataDir, "memory-os.enc");
-        if (!existsSync(keySlotsPath) && !existsSync(sealedMemOsPath)) return null;
+      const openSealedStore = (fallbackPassphrase?: string): EncryptedStore => {
         const storePassphrase =
           (typeof flags["store-passphrase"] === "string" ? flags["store-passphrase"] : undefined) ??
-          heldPass;
+          heldPass ??
+          fallbackPassphrase;
         const osProbe = deps.osKeyring ? deps.osKeyring() : createOsKeyringBackend();
         const keyring = osProbe.available && osProbe.keyring ? osProbe.keyring : null;
         return new EncryptedStore({
@@ -3176,10 +3174,10 @@ export async function runCli(
         const outputPath = positional[2];
         if (!outputPath || !passphrase) {
           throw new Error(
-            "Usage: astra life export <output.anlife> --passphrase <passphrase> [--data-dir <dir>] [--json]",
+            "Usage: astra life export <output.anlife> --bundle-passphrase <passphrase> [--store-passphrase <passphrase>] [--data-dir <dir>] [--json]",
           );
         }
-        const enc = openSealedIfPresent();
+        const enc = openSealedStore(passphrase);
         const { memoryOs, receiptStore } = openAnlifeStoresForDataDir({
           dataDir: targetDataDir,
           encryptedStore: enc,
@@ -3208,7 +3206,7 @@ export async function runCli(
         const inputPath = positional[2];
         if (!inputPath || !passphrase) {
           throw new Error(
-            "Usage: astra life verify <input.anlife> --passphrase <passphrase> [--json]",
+            "Usage: astra life verify <input.anlife> --bundle-passphrase <passphrase> [--json]",
           );
         }
         const verified = await verifyAnlifeBundle(resolve(inputPath), passphrase);
@@ -3242,10 +3240,10 @@ export async function runCli(
         const inputPath = positional[2];
         if (!inputPath || !passphrase) {
           throw new Error(
-            "Usage: astra life import <input.anlife> --passphrase <passphrase> [--data-dir <dir>] [--json]",
+            "Usage: astra life import <input.anlife> --bundle-passphrase <passphrase> [--store-passphrase <passphrase>] [--data-dir <dir>] [--json]",
           );
         }
-        const enc = openSealedIfPresent();
+        const enc = openSealedStore(passphrase);
         const { memoryOs } = openAnlifeStoresForDataDir({
           dataDir: targetDataDir,
           encryptedStore: enc,
@@ -3268,7 +3266,9 @@ export async function runCli(
         return 0;
       }
 
-      throw new Error("Usage: astra life export | verify | import ...");
+      throw new Error(
+        "Usage: astra life export | verify | import ... (--bundle-passphrase <passphrase> or ASTRA_LIFE_PASSPHRASE)",
+      );
     }
 
     throw new Error(`Unknown command: ${cmd}`);
