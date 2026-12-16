@@ -75,6 +75,10 @@ Which programs expose a selection over AT-SPI on KDE Wayland, with a stand-in `o
 | Alacritty                | never                                                | Not on the accessibility bus.                                                                                                                                                 |
 | Unreal editor Output Log | not measured; assumed no                             | Slate does not speak AT-SPI on Linux. Copy route plus the Saved/Logs match.                                                                                                   |
 | git GUIs                 | not measured                                         | gitk needs Tk, which is not installed; no other git GUI is installed.                                                                                                         |
+| Konsole (2026-12-15)     | selection end is inclusive                           | `get_selection`'s end is the last selected cell: the range it reports as 118..125 is the eight cells its own Copy gives (Task 14). The helper adds one when it reads.         |
+| Konsole (2026-12-15)     | no point lookup                                      | `get_offset_at_point` answers 0 for every point. `get_character_extents` works, from the terminal's corner, so the row width is where the boxes start a lower row.            |
+| meld (2026-12-15)        | yes, in two objects                                  | Its source map repeats the buffer, selection included: two text objects report one selection. The helper reads the focused object only (Task 14).                             |
+| Chrome (2026-12-15)      | yes, with the flag                                   | Each table cell's text is inline in the cell and repeated by a `static` child; rows embed their cells as links. The helper reads such a child once (Task 14).                 |
 
 The switch's idle cost, off → on, 20 s windows: Dolphin 100 → 102 MB, no processor change; Konsole 95 → 95 MB, no
 change; Firefox on a 4,000-line diff page 1,298 → 1,332 MB and 0.02 → 0.07 processor-seconds per 20 s, and 1,348 MB
