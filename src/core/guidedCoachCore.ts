@@ -77,7 +77,18 @@ export interface CoachPractice {
   name: string;
   say?: string;
   asking?: "which-part" | "did-it-work";
+  /** While "Which part?" is asked: each step's number and title, one button each on the card. */
+  parts?: CoachPracticePart[];
 }
+
+/** One step of a lesson as "Which part?" lists it. */
+export interface CoachPracticePart {
+  number: number;
+  title: string;
+}
+
+/** The most parts a card lists: a lesson has at most 20 steps. */
+const MAX_PRACTICE_PARTS = 20;
 
 export type GuidedCoachChange =
   | "start"
@@ -598,21 +609,38 @@ export class GuidedCoach {
     return session !== null && session.active && session.practice !== undefined;
   }
 
-  /** Sets (or, with null, clears) the run's note on a practice card, then re-emits. */
+  /**
+   * Sets (or, with null, clears) the run's note on a practice card, then re-emits. `parts` go
+   * with "Which part?" only: any other question, or none, takes them off.
+   */
   setPracticeNote(
     sessionId: string,
-    note: { say?: string; asking?: "which-part" | "did-it-work" } | null,
+    note: {
+      say?: string;
+      asking?: "which-part" | "did-it-work";
+      parts?: readonly CoachPracticePart[];
+    } | null,
   ): void {
     const session = this.findSession(sessionId);
     if (!session || !session.active || !session.practice) return;
-    const { lessonId, name, say: oldSay, asking: oldAsking } = session.practice;
+    const { lessonId, name, say: oldSay, asking: oldAsking, parts: oldParts } = session.practice;
     const say = note ? (note.say === undefined ? oldSay : sanitizeCoachText(note.say, 400)) : "";
     const asking = note ? (note.asking ?? oldAsking) : undefined;
+    const parts =
+      asking !== "which-part"
+        ? undefined
+        : note?.parts
+          ? note.parts.slice(0, MAX_PRACTICE_PARTS).map((part) => ({
+              number: Math.trunc(part.number),
+              title: sanitizeCoachText(part.title, 80),
+            }))
+          : oldParts;
     session.practice = {
       lessonId,
       name,
       ...(say ? { say } : {}),
       ...(asking ? { asking } : {}),
+      ...(parts && parts.length > 0 ? { parts } : {}),
     };
     this.emitUpdate(session);
   }

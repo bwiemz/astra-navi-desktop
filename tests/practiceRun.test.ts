@@ -269,13 +269,23 @@ describe("PracticeRuns", () => {
     expect(r.last().instruction).toBe(
       "1. Open File 2. Choose Export 3. Name it 4. Save Say its number.",
     );
+    // The card's buttons: every part by number, with its whole title (R37).
+    const parts = [
+      { number: 1, title: "Open File" },
+      { number: 2, title: "Choose Export" },
+      { number: 3, title: "Name it" },
+      { number: 4, title: "Save" },
+    ];
+    expect(r.last().practice?.parts).toEqual(parts);
     expect(await r.runs.command("pick", "zebra")).toBe(true);
     expect(r.last().label).toBe(PRACTICE_LINES.whichPartRetry);
     expect(r.runs.active()?.asking).toBe("which-part");
+    expect(r.last().practice?.parts).toEqual(parts);
     expect(await r.runs.command("pick", "2")).toBe(true);
     expect(r.last().label).toBe("Choose Export");
     expect(r.last().instruction).toBe("Choose Export, then FBX.");
     expect(r.runs.active()?.asking).toBeNull();
+    expect(r.last().practice?.parts).toBeUndefined();
     // "next" goes back to the quiet card and is not an end.
     expect(await r.runs.command("next")).toBe(true);
     expect(r.last().label).toBe("Practising Export the hero");

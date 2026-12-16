@@ -366,7 +366,10 @@ export class PracticeRuns {
     if (run.shape === "quiet") {
       run.picking = kind;
       run.lastActivityAt = this.deps.now();
-      this.deps.coach.setPracticeNote(run.sessionId, { asking: "which-part" });
+      this.deps.coach.setPracticeNote(run.sessionId, {
+        asking: "which-part",
+        parts: run.lesson.steps.map((st, i) => ({ number: i + 1, title: st.title })),
+      });
       await this.showWhichPart(run, PRACTICE_LINES.whichPart);
       return true;
     }

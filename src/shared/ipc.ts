@@ -860,7 +860,22 @@ export interface CoachOverlayStepState {
   stepIndex: number;
   totalSteps: number;
   ariaAnnouncement?: string;
+  /** Present while the card walks a practice lesson (phase 9 E1). */
+  practice?: CoachPracticeCardState;
 }
+
+/** A practice on the main window's coach card: her line, the question asked, and its parts. */
+export interface CoachPracticeCardState {
+  say?: string;
+  asking?: "which-part" | "did-it-work";
+  /** While "Which part?" is asked: one button per step, by number. */
+  parts?: { number: number; title: string }[];
+  /** Her end line is on the card and nothing more is asked: no practice buttons. */
+  over: boolean;
+}
+
+/** What a practice button on the main window's coach card sends (`coach:practice`). */
+export type CoachPracticeCardAction = "hint" | "again" | "done" | "yes" | "no" | "pick";
 
 /** The API the preload script exposes to the window as `window.aichan`. */
 export interface AichanBridge {
@@ -952,6 +967,8 @@ export interface AichanBridge {
   onCustomBrainTelemetry?(listener: (status: CustomBrainDebugTelemetry) => void): void;
   /** Sends a guided coach navigation action ("prev" | "next" | "stop") from the overlay controls. */
   coachAction(action: "prev" | "next" | "stop"): void;
+  /** Sends a practice action from the coach card's practice buttons; `pick` is a part's number. */
+  coachPractice(action: CoachPracticeCardAction, pick?: string): void;
   /** Updates the "Show Me How" coach overlay step (or clears it when null). */
   onCoachStep(listener: (step: CoachOverlayStepState | null) => void): void;
   /** The stage window's crop of the fixed page (Linux); sent when it changes. */

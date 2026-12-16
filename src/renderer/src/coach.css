@@ -181,6 +181,20 @@ body {
   display: none;
 }
 
+.coach-practice-say {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: var(--holo);
+  overflow-wrap: anywhere;
+}
+
+.coach-practice-say[hidden],
+.coach-voice-hints[hidden] {
+  display: none;
+}
+
 .coach-voice-hints {
   margin-top: 8px;
   padding-top: 6px;

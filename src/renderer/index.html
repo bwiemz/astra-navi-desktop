@@ -194,6 +194,23 @@
         <strong id="coach-step-title" class="coach-step-title"></strong>
       </div>
       <p id="coach-step-instruction" class="coach-step-instruction"></p>
+      <p id="coach-practice-say" class="coach-practice-say" role="status" hidden></p>
+      <div id="coach-practice-actions" class="coach-practice-actions" hidden>
+        <button id="coach-practice-hint" type="button" class="button">Hint</button>
+        <button id="coach-practice-again" type="button" class="button">Show me again</button>
+        <button id="coach-practice-done" type="button" class="button">Done</button>
+      </div>
+      <div id="coach-practice-answer" class="coach-practice-actions" hidden>
+        <button id="coach-practice-yes" type="button" class="button button-primary">It worked</button>
+        <button id="coach-practice-no" type="button" class="button">It didn't</button>
+      </div>
+      <div
+        id="coach-practice-parts"
+        class="coach-practice-actions coach-practice-parts"
+        role="group"
+        aria-label="Which part?"
+        hidden
+      ></div>
       <div class="coach-overlay-actions">
         <button id="coach-prev" type="button" class="button" aria-label="Previous guided step">
           Previous

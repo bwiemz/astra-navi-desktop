@@ -200,6 +200,7 @@ import { attachedRepairNotice, readRepairList } from "./missionControlIpc.ts";
 import { createModelFiles } from "./modelFiles.ts";
 import { createNotificationGuard, type NotificationGuard } from "./notificationGuard.ts";
 import { registerPluginConnectionsIpc } from "./pluginConnectionsIpc.ts";
+import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { createReports } from "./reports.ts";
 import { resolveUnifiedDesktopKeyring } from "./safeStorageKeyring.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
@@ -3653,18 +3654,8 @@ async function main(): Promise<void> {
           }
           emitCoachUnifiedTargetGaze(payload);
           speakPracticeLine(payload);
-          sendToWindow(
-            "coach:step",
-            payload && payload.active
-              ? {
-                  title: payload.title,
-                  instruction: payload.instruction,
-                  stepIndex: payload.stepIndex,
-                  totalSteps: payload.totalSteps,
-                  ariaAnnouncement: payload.ariaAnnouncement,
-                }
-              : null,
-          );
+          // The step, and a practice's line, question and buttons, whether she speaks or not.
+          sendToWindow("coach:step", mainCoachCardState(payload));
         },
         onTacticalStatusChange: (status) => {
           settings.sendTacticalStatus(status);
@@ -3869,18 +3860,7 @@ async function main(): Promise<void> {
         // The practice her daemon runs, if any: his practice words go to it while it shows.
         voice.notePracticePayload(payload?.active ? (payload.practice ?? null) : null);
         speakPracticeLine(payload);
-        sendToWindow(
-          "coach:step",
-          payload && payload.active
-            ? {
-                title: payload.title,
-                instruction: payload.instruction,
-                stepIndex: payload.stepIndex,
-                totalSteps: payload.totalSteps,
-                ariaAnnouncement: payload.ariaAnnouncement,
-              }
-            : null,
-        );
+        sendToWindow("coach:step", mainCoachCardState(payload));
       } else if (ev.event === "voice:muteChanged") {
         const p = ev.params as { mic?: unknown; voice?: unknown } | undefined;
         const next: { mic?: boolean; voice?: boolean } = {};
@@ -4356,6 +4336,13 @@ async function main(): Promise<void> {
         credentialSecrets: redaction.credentials,
       };
     },
+  });
+  // Phase 9 E1: the coach card's practice buttons drive her daemon's own practice runs, never a
+  // second set here; attached, they go to `lessons.command`.
+  registerPracticeCardIpc({
+    fromMainWindow,
+    practiceRuns: () => daemon?.getPracticeRuns() ?? null,
+    attachedClient: () => attachedClient,
   });
 
   settings.registerSettingsIpc();
