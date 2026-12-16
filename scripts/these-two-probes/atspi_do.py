@@ -2,7 +2,8 @@
 
 Makes selections, presses a menu item, pastes and reads text, all through AT-SPI, so nothing
 is typed or clicked. It answers one line of JSON. Run it only inside scripts/test-desktop.sh:
-it reaches whatever programs are on the accessibility bus it finds.
+it reaches whatever programs are on the accessibility bus it finds, so it refuses to run
+unless that desktop's NEST_LOG is set or WAYLAND_DISPLAY is its wl-aichan-test.
 
   apps                              the programs on the bus, and the one whose frame is ACTIVE
   konsole_rows <second line>        Konsole's grid: the width the helper finds (R29), the true
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import time
 from typing import TYPE_CHECKING, Any
@@ -112,7 +114,21 @@ def select(node: Any, start: int, end: int) -> bool:
     return bool(Atspi.Text.add_selection(node, start, end))
 
 
+def inside_test_desktop() -> bool:
+    """Whether this runs in scripts/test-desktop.sh's invisible desktop: it sets NEST_LOG and
+    points WAYLAND_DISPLAY at its own compositor. On his desktop, paste, select_cells and
+    press would change his real selection, text or clipboard."""
+    return bool(os.environ.get("NEST_LOG")) or (
+        os.environ.get("WAYLAND_DISPLAY") == "wl-aichan-test"
+    )
+
+
 def main() -> None:
+    if not inside_test_desktop():
+        print(
+            json.dumps({"error": "refused: run me only inside scripts/test-desktop.sh"})
+        )
+        sys.exit(2)
     hands_dir, op, *args = sys.argv[1:]
     out: dict[str, Any] = {}
     if op == "apps":
