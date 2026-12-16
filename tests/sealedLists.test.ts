@@ -329,11 +329,16 @@ describe("her lists, sealed", () => {
       const third = new MissionBoard(deps(file, enc));
       cleanups.push(() => third.dispose());
       await third.load();
-      await third.dispose();
       expect(existsSync(`${file}.bad`)).toBe(false);
-      expect((await enc.readEncrypted("missions.json.bad.enc")).toString("utf8")).toContain(
-        "CanaryUnreadableMission",
-      );
+      expect(existsSync(join(dir, "missions.json.bad.enc"))).toBe(false);
+      // The file is kept aside when the board next writes, and the copy stays sealed.
+      const damaged = readFileSync(join(dir, "missions.enc"));
+      await third.add(mission("CanaryNewMission"));
+      await third.whenSaved();
+      await third.dispose();
+      const aside = readdirSync(dir).filter((n) => n.startsWith("missions.enc.unopened-"));
+      expect(aside).toHaveLength(1);
+      expect(readFileSync(join(dir, aside[0] ?? "")).equals(damaged)).toBe(true);
       expect(holding(dir, "Canary")).toEqual([]);
     });
 

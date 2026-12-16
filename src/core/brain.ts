@@ -1164,6 +1164,15 @@ function isProvenanceEnvelope(value: unknown): value is PersistedConversationEnv
   );
 }
 
+/** The envelope version `Brain.saveHistory` writes. A saved conversation with a higher one came from a newer build. */
+const HISTORY_ENVELOPE_VERSION = 2;
+
+function isNewerHistoryEnvelope(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const version = (value as { version?: unknown }).version;
+  return typeof version === "number" && version > HISTORY_ENVELOPE_VERSION;
+}
+
 /** A conversation saved with its local-only lock on (see `Brain.saveHistory`). */
 function isLockedHistory(value: unknown): value is { localOnly: true; items: ChatHistoryItem[] } {
   return (
@@ -7728,6 +7737,14 @@ export class Brain {
         return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
       }
       const parsed: unknown = JSON.parse(text);
+      if (isNewerHistoryEnvelope(parsed)) {
+        // A newer build wrote this. It is not read as hers and the file is kept for it, but a
+        // local-only lock it carried still holds, as it would have before.
+        this.history.keepAsideOnNextWrite();
+        console.warn("[brain] the saved conversation is from a newer version; starting fresh.");
+        const locked = parsed["localOnly"] === true;
+        return { items: [], localOnly: locked, lanOwnerHandoffBlocked: locked, turnTaints: [] };
+      }
       if (isProvenanceEnvelope(parsed)) {
         return {
           items: parsed.items,
@@ -7742,8 +7759,10 @@ export class Brain {
       if (isLockedHistory(parsed)) {
         return { items: parsed.items, localOnly: true, lanOwnerHandoffBlocked: true, turnTaints: null };
       }
+      this.history.keepAsideOnNextWrite();
       console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
     } catch (error) {
+      this.history.keepAsideOnNextWrite();
       console.warn("[brain] could not read the saved conversation:", error);
     }
     return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };

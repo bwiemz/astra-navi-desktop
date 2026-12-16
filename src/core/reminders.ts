@@ -217,10 +217,22 @@ export class ReminderStore {
   async start(): Promise<void> {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
-      const parsed = text === null ? null : FileSchema.safeParse(JSON.parse(text));
-      if (parsed?.success) this.reminders = parsed.data.reminders;
-      else if (parsed)
-        console.warn("[reminders] the saved reminders are not readable; starting with none.");
+      if (text !== null) {
+        let parsed: ReturnType<typeof FileSchema.safeParse> | null;
+        try {
+          parsed = FileSchema.safeParse(JSON.parse(text));
+        } catch {
+          parsed = null;
+        }
+        if (parsed?.success) {
+          this.reminders = parsed.data.reminders;
+        } else {
+          // It opened but is not something she can read (damaged, or written by a newer
+          // version): she starts with none, and the next save keeps his copy beside the new one.
+          console.warn("[reminders] the saved reminders are not readable; starting with none.");
+          this.sealed?.keepAsideOnNextWrite();
+        }
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }

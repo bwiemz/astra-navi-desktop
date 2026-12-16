@@ -694,8 +694,20 @@ export class FastVoiceTimerManager {
         ? await this.sealed.read()
         : await readFile(this.options.file, "utf8");
       if (raw !== null) {
-        const parsed = TimerFileSchema.safeParse(JSON.parse(raw));
-        if (parsed.success) {
+        let parsed: ReturnType<typeof TimerFileSchema.safeParse> | null;
+        try {
+          parsed = TimerFileSchema.safeParse(JSON.parse(raw));
+        } catch {
+          parsed = null;
+        }
+        if (!parsed?.success) {
+          // It opened but is not a timer list she can read (damaged, or written by a newer
+          // version): she starts with none, and the next save keeps his copy beside the new one.
+          this.sealed?.keepAsideOnNextWrite();
+          console.warn(
+            "[fast-voice-timers] the saved timers could not be read; they are kept aside and she starts with none.",
+          );
+        } else {
           const now = this.nowMs();
           // Keep unexpired timers; fire timers that expired within the last 5 minutes.
           const recentCutoff = now - 5 * 60_000;
