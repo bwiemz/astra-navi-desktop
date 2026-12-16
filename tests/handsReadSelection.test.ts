@@ -454,6 +454,50 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
+      "reads a text leaf Chrome already put in its parent's text once",
+      () => {
+        // Measured on Chrome 158 (Task 14), diff.html: each cell's text is inline in the cell
+        // (no embedded link) and repeated by a "static" child; rows embed their cells.
+        const ran = python([
+          FAKE_BUS,
+          "class PNode(Node):",
+          "    parent = None",
+          "    def get_parent(self): return self.parent",
+          "def mk(role, text, children=(), links=None):",
+          "    n = PNode(role, children=list(children), ifaces=['Text', 'Hypertext'])",
+          "    n.texts, n.links = text, list(children) if links is None else links",
+          "    for c in children: c.parent = n",
+          "    return n",
+          "def cell(text): return mk('section', text, [mk('static', text, links=[])], links=[])",
+          "d, a = cell('-    int zebra = 41;'), cell('+    int ZEBRA_42 = 42;')",
+          "row2 = mk('section', '\\ufffc\\ufffc', [cell('11'), d])",
+          "row3 = mk('section', '\\ufffc\\ufffc', [cell('11'), a])",
+          "doc = mk('document web', '\\ufffc', [mk('section', '\\ufffc\\ufffc', [row2, row3])])",
+          "doc.ifaces.append('Document')",
+          "class HyperApi:",
+          "    @staticmethod",
+          "    def get_n_links(n): return len(n.links)",
+          "    @staticmethod",
+          "    def get_link(n, i): return n.links[i]",
+          "class LinkApi:",
+          "    @staticmethod",
+          "    def get_object(link, i): return link",
+          "FakeAtspi.Hypertext, FakeAtspi.Hyperlink = HyperApi, LinkApi",
+          "class Pick:",
+          "    def __init__(s, so, sf, eo, ef): s.start_object, s.start_offset, s.end_object, s.end_offset = so, sf, eo, ef",
+          "frame = Node('frame', children=[doc]); frame.active = True",
+          "bus.apps = [App('Google Chrome', frame)]",
+          "bus.picks = [Pick(d, 1, a, 22)]",
+          "print(repr(hands.read_selection()['text']))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          String.raw`'    int zebra = 41;\n11\n+    int ZEBRA_42 = 42'`,
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
       "never turns the switch on, and answers not-on-bus when the bus is not there",
       () => {
         const ran = python([

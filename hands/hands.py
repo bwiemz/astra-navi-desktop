@@ -1075,14 +1075,19 @@ def range_pieces(
     role_of: Callable[[Any], str],
     text_of: Callable[[Any, int, int], str],
     length_of: Callable[[Any], int],
+    parent_of: Callable[[Any], Any] | None = None,
+    embeds: Callable[[Any, Any], bool] | None = None,
 ) -> tuple[list[tuple[str, str]], bool]:
     """A selection that runs across several text objects, read in document order: the
     first object from its offset, the ones between whole, the last up to its offset.
-    `nodes` are the document's text objects in order. Stops at SELECTION_LIMIT characters
-    and says so."""
+    `nodes` are the document's text objects in order. A node whose parent was read and
+    does not embed it (`embeds(parent, node)`, a U+FFFC in the parent's text) is already
+    in the parent's text and is not read again: Chrome repeats each cell's text in a
+    "static" child. Stops at SELECTION_LIMIT characters and says so."""
     pieces: list[tuple[str, str]] = []
     inside = False
     size = 0
+    read: set[Any] = set()
     for node in nodes:
         if node is first or node == first:
             inside = True
@@ -1092,6 +1097,14 @@ def range_pieces(
         if not inside:
             continue
         is_last = node is last or node == last
+        if read and parent_of is not None and embeds is not None:
+            parent = parent_of(node)
+            if parent in read and not embeds(parent, node):
+                read.add(node)  # counted as read, so its own inline children are too
+                if is_last:
+                    return pieces, False
+                continue
+        read.add(node)
         high = last_offset if is_last else length_of(node)
         capped = min(high, low + SELECTION_LIMIT)
         pieces.append((role_of(node), text_of(node, low, capped)))
@@ -1209,6 +1222,29 @@ def _focused(node: Any) -> bool:
         return False
 
 
+def _parent(node: Any) -> Any:
+    try:
+        return node.get_parent()
+    except (GLib.Error, AttributeError):
+        return None
+
+
+def _embeds(parent: Any, node: Any) -> bool:
+    """Whether the parent's text shows the node as an embedded object (a U+FFFC), so its
+    text is not in the parent's own. Without the parent's links that cannot be told, and
+    the node is read, as before."""
+    try:
+        if "Hypertext" not in parent.get_interfaces():
+            return True
+        for index in range(Atspi.Hypertext.get_n_links(parent)):
+            link = Atspi.Hypertext.get_link(parent, index)
+            if link is not None and Atspi.Hyperlink.get_object(link, 0) == node:
+                return True
+    except GLib.Error:
+        return True  # unknown: read it, as before, rather than lose it
+    return False
+
+
 def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]:
     """Chrome's selection from the focused document's own record of it: (pieces, start,
     end, cut). One object is read in one bounded read; a selection across objects is read
@@ -1249,6 +1285,8 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
                             lambda item: item.get_role_name() or "",
                             Atspi.Text.get_text,
                             Atspi.Text.get_character_count,
+                            _parent,
+                            _embeds,
                         )
                         pieces.extend(more)
                         cut = cut or short
