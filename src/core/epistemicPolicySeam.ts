@@ -160,3 +160,34 @@ export function buildEpistemicDecisionRecord(input: {
     rationale: withoutSecrets(input.rationale).slice(0, 280),
   };
 }
+
+export interface EpistemicReactionFeedback {
+  epistemicDecisionId: string;
+  reaction: "engaged" | "dismissed" | "silenced" | "cancelled" | "ignored";
+  reactionLatencyMs: number | null;
+  observedNetUtility: number;
+  expectedFreeEnergy: number;
+  predictionError: number;
+}
+
+/**
+ * Computes a bounded prediction-error signal linking an `EpistemicDecisionRecord`
+ * to an observed owner interruption reaction for offline `v5.3` controller evaluation.
+ */
+export function buildEpistemicReactionFeedback(input: {
+  record: Pick<EpistemicDecisionRecord, "id" | "expectedFreeEnergy">;
+  reaction: EpistemicReactionFeedback["reaction"];
+  reactionLatencyMs: number | null;
+  observedNetUtility: number;
+}): EpistemicReactionFeedback {
+  const expectedUtility = Number((-input.record.expectedFreeEnergy).toFixed(4));
+  const predictionError = Number((input.observedNetUtility - expectedUtility).toFixed(4));
+  return {
+    epistemicDecisionId: input.record.id,
+    reaction: input.reaction,
+    reactionLatencyMs: input.reactionLatencyMs,
+    observedNetUtility: Number(input.observedNetUtility.toFixed(4)),
+    expectedFreeEnergy: input.record.expectedFreeEnergy,
+    predictionError,
+  };
+}

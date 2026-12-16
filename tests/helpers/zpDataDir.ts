@@ -770,6 +770,9 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
     "her inspectable watched projects, per-target build state, and verified alert retirement ledger",
   ],
   ["update-floor", "her monotonic TUF anti-rollback update floor"],
+  ["updater-state", "her signed updater channel, staged update, quarantine, and boot-health rollback state"],
+  ["crash-health", "her local opt-in sanitized crash ledger and session crash-free health counters"],
+  ["interruption-log", "her local PII-scrubbed owner proactive interruption and reaction telemetry log"],
   ["wasm-registry-floor", "her monotonic TUF anti-rollback WASM registry version floor"],
   [
     "wasm-capability-lockfile",

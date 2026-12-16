@@ -130,6 +130,9 @@ import {
   type UpdateInhibitorKind,
   type UpdateInhibitorLease,
 } from "./signedUpdater.ts";
+import { CrashHealthStore } from "../core/crashReport.ts";
+import { SignedUpdater } from "../core/signedUpdater.ts";
+import { registerBetaTelemetryIpc } from "./betaTelemetryIpc.ts";
 import { GuidedCoachOverlayWindow } from "./guidedCoachOverlay.ts";
 import {
   createLinuxInputRegionBackend,
@@ -310,6 +313,8 @@ let webcamStatus: WebcamPresenceStatus = {
 };
 let activeWindowDirectionTracker: ActiveWindowDirectionTracker | null = null;
 let autoUpdaterHandle: RegisteredAutoUpdaterHandle | null = null;
+let signedUpdater: SignedUpdater | null = null;
+let crashHealthStore: CrashHealthStore | null = null;
 let autoUpdaterBootHealthyTimer: NodeJS.Timeout | null = null;
 const updaterInhibitors = new Map<UpdateInhibitorKind, UpdateInhibitorLease>();
 const desiredUpdaterInhibitors = new Map<UpdateInhibitorKind, string | undefined>();
@@ -1918,6 +1923,15 @@ const voice = createVoiceController({
     syncUpdaterInhibitor("call-hushing", Boolean(state?.active), state?.appName ?? undefined);
     if (state) sendToWindow(NATIVE_VOICE_IPC_CHANNELS.callHushingState, state);
   },
+  onControlCommandReceipt: (receipt) => {
+    const telemetry = daemon?.getInterruptionTelemetry();
+    if (!telemetry) return;
+    if (receipt.command === "silence_voice") {
+      void telemetry.recordReaction({ reaction: "silenced" }).catch(() => undefined);
+    } else if (receipt.command === "cancel_task") {
+      void telemetry.recordReaction({ reaction: "cancelled" }).catch(() => undefined);
+    }
+  },
   onTtsMs: (ms) => {
     ttsThisTurn += Math.round(ms);
     if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
@@ -3003,6 +3017,12 @@ async function shutDown(): Promise<void> {
   updaterInhibitors.clear();
   autoUpdaterHandle?.dispose();
   autoUpdaterHandle = null;
+  if (crashHealthStore) {
+    const store = crashHealthStore;
+    crashHealthStore = null;
+    await store.markSessionCleanExit().catch(() => undefined);
+  }
+  signedUpdater = null;
   linuxInputRegion?.dispose();
   linuxInputRegion = null;
   activeWindowDirectionTracker?.dispose();
@@ -3816,9 +3836,26 @@ async function main(): Promise<void> {
       });
     },
   });
+  const encStore = daemon?.getEncryptedStore() ?? null;
+  if (encStore) {
+    signedUpdater = new SignedUpdater({
+      encryptedStore: encStore,
+      currentVersion: app.getVersion(),
+      currentArtifactPath: process.execPath,
+      stagingDir: join(userCacheDir(), "updates"),
+    });
+    void signedUpdater.recordBootStartup().catch(() => undefined);
+    crashHealthStore = new CrashHealthStore({ encryptedStore: encStore });
+    void crashHealthStore.recordSessionStart().catch(() => undefined);
+  } else {
+    signedUpdater = null;
+    crashHealthStore = null;
+  }
+
   replayUpdaterInhibitors();
   autoUpdaterBootHealthyTimer = setTimeout(() => {
     autoUpdaterHandle?.markBootHealthy();
+    void signedUpdater?.markBootHealthy().catch(() => undefined);
     autoUpdaterBootHealthyTimer = null;
   }, 15_000);
   autoUpdaterBootHealthyTimer.unref();
@@ -4092,6 +4129,21 @@ async function main(): Promise<void> {
     workspaceDir: () => workspaceDir(),
     fromTrustedWindow: (event) =>
       settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+  });
+  registerBetaTelemetryIpc({
+    fromTrustedWindow: (event) =>
+      settings.fromSettingsWindow(event) || event.sender === mainWindow?.webContents,
+    assertDataUnlocked: (actionLabel) => {
+      if (lockedEncryptionError) {
+        throw new Error(
+          lockedEncryptionError.message ||
+            `Her encrypted data is locked; unlock it before ${actionLabel}.`,
+        );
+      }
+    },
+    signedUpdater: () => signedUpdater,
+    crashHealthStore: () => crashHealthStore,
+    interruptionTelemetry: () => daemon?.getInterruptionTelemetry() ?? null,
   });
 
   if (linuxDesktopEnv?.isKdeWayland) {
