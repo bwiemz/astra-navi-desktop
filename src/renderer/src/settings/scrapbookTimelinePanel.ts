@@ -6,6 +6,7 @@ import type {
   SettingsView,
   StoryView,
 } from "../../../shared/settings.ts";
+import { isPlaceholderBranch } from "../../../shared/branchPlaceholder.ts";
 
 /**
  * Phase 3 Memory Control Center panel (`#scrapbook-timeline-root`):
@@ -410,14 +411,21 @@ export function mountScrapbookTimelinePanel(
     body.append(el("div", "p3-item-title", row.goal));
     body.append(el("div", undefined, row.fix ?? "What fixed it wasn't recorded"));
     const steps = el("ul", "p3-list");
+    // A branch the watch did not know ("-", "unknown") is no name to show (R68).
+    const named = (branch: string, before: string): string =>
+      isPlaceholderBranch(branch) ? "" : `${before}${branch}`;
     for (const step of row.steps) {
       steps.append(
-        el("li", "p3-item-meta", `${localTime(step.at)} ${step.outcome} ${step.branch}`),
+        el("li", "p3-item-meta", `${localTime(step.at)} ${step.outcome}${named(step.branch, " ")}`),
       );
     }
     body.append(steps);
     body.append(
-      el("div", "p3-item-meta", `Saved ${localTime(row.savedAt)} · ${row.evidence.branch}`),
+      el(
+        "div",
+        "p3-item-meta",
+        `Saved ${localTime(row.savedAt)}${named(row.evidence.branch, " · ")}`,
+      ),
     );
     body.append(el("div", "p3-item-meta", row.when));
     li.append(body);

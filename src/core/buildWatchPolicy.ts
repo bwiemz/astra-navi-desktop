@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { isPlaceholderBranch } from "../shared/branchPlaceholder.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 import type { BuildLineage } from "./attention.ts";
 import {
@@ -328,12 +329,10 @@ export function errorKey(e: BuildResult["firstError"]): string {
 
 /**
  * " on <branch>", or nothing when the project is not in a git repository ("-") or the branch is
- * unknown / historically mismatched.
+ * unknown / historically mismatched (`isPlaceholderBranch`).
  */
 export function onBranch(branch: string): string {
-  return branch === "-" || branch === "unknown" || branch === "historical_mismatch"
-    ? ""
-    : ` on ${branch}`;
+  return isPlaceholderBranch(branch) ? "" : ` on ${branch}`;
 }
 
 function splitChainKey(key: string): { branch: string; target: string } | null {

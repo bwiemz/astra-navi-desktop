@@ -2,6 +2,7 @@
  * C1 shared stories: the pure parts. The error signature that a later failure is matched by, and
  * the fixed text of the line she says when it matches. Nothing here reads a store, a brain or IPC.
  */
+import { isPlaceholderBranch } from "../shared/branchPlaceholder.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 
 const CODE_IN_TEXT = /\b[A-Z]{1,4}\d{3,5}\b/;
@@ -63,7 +64,8 @@ export interface StoryLineInput {
 /**
  * What she says when a saved story matches. The date is the story's own `savedAt`; `now` is kept so
  * the signature stays stable if a relative date is ever wanted. With no fix words she says nothing
- * about how it was fixed and lists no steps.
+ * about how it was fixed and lists no steps. A branch the watch did not know ("-", "unknown") is
+ * not named (R68).
  */
 export function storyLine(story: StoryLineInput, now: Date): string {
   void now; // the date is the story's own (R4); the parameter is part of the contract
@@ -71,7 +73,10 @@ export function storyLine(story: StoryLineInput, now: Date): string {
     month: "short",
     day: "numeric",
   });
-  const head = `You've hit this before (${date}, ${story.evidence.branch})`;
+  const { branch } = story.evidence;
+  const head = isPlaceholderBranch(branch)
+    ? `You've hit this before (${date})`
+    : `You've hit this before (${date}, ${branch})`;
   if (story.fix !== null) {
     return `${head}. What got it passing, in your words: "${story.fix}"`;
   }

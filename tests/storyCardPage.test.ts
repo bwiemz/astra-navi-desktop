@@ -654,3 +654,33 @@ describe("his words in a review card outlive the card (R64)", () => {
     testLimit(30_000),
   );
 });
+
+describe("the review card, final fix wave", () => {
+  // R68, pins stepsList in storyCard.ts: a branch the watch didn't know is no name to show.
+  it(
+    "a step on a placeholder branch shows its time and outcome only; a real branch is shown",
+    async () => {
+      const companion = await open();
+      const steps: StoryDraftView["steps"] = [
+        { at: "2026-12-15T13:02:00.000Z", outcome: "failed", branch: "-" },
+        { at: "2026-12-15T13:10:00.000Z", outcome: "failed", branch: "unknown" },
+        { at: "2026-12-15T13:20:00.000Z", outcome: "failed", branch: "historical_mismatch" },
+        { at: "2026-12-15T13:42:00.000Z", outcome: "passed", branch: "main" },
+      ];
+      drafts(companion, () => ({ draft: { ...DRAFT, steps }, readable: true }));
+      await fixedCard(companion, "r1");
+      const review = await openReview(companion);
+
+      const shown = [...review.querySelectorAll<HTMLElement>(".story-step")].map((step) =>
+        [...step.children].map((part) => part.textContent),
+      );
+      expect(shown).toEqual([
+        [localTime(steps[0]?.at ?? ""), "failed"],
+        [localTime(steps[1]?.at ?? ""), "failed"],
+        [localTime(steps[2]?.at ?? ""), "failed"],
+        [localTime(steps[3]?.at ?? ""), "passed", "main"],
+      ]);
+    },
+    testLimit(30_000),
+  );
+});

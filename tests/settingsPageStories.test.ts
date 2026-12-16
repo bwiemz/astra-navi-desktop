@@ -384,3 +384,64 @@ describe("settings page: Stories, fix round 1", () => {
     expect(editInputs(t)[0].value).toBe("Get the Windows build passing");
   });
 });
+
+/** A time as the panel shows it: his local time. */
+function localTime(at: string): string {
+  return new Date(at).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/** Each `.p3-item-meta` line of the row for story `id`, in order. */
+function metaLines(section: El, id: string): string[] {
+  const row = Array.from(section.querySelectorAll("li.story-row")).find((li) =>
+    (li.textContent ?? "").includes(`goal of ${id}`),
+  );
+  if (!row) throw new Error(`no row for ${id}`);
+  return Array.from(row.querySelectorAll(".p3-item-meta")).map((meta) => meta.textContent ?? "");
+}
+
+describe("settings page: Stories, final fix wave", () => {
+  // R68, pins storyRow in scrapbookTimelinePanel.ts: a branch the watch didn't know is no name.
+  it('a placeholder branch is not shown in the steps or after "Saved"; a real one is', async () => {
+    const FAILED_AT = "2026-12-10T10:00:00.000Z";
+    const PASSED_AT = "2026-12-10T11:30:00.000Z";
+    const SAVED_AT = "2026-12-10T12:00:00.000Z";
+    const withBranch = (id: string, branch: string): StoryRow =>
+      story({
+        id,
+        goal: `goal of ${id}`,
+        savedAt: SAVED_AT,
+        steps: [
+          { at: FAILED_AT, outcome: "failed", branch },
+          { at: PASSED_AT, outcome: "passed", branch },
+        ],
+        evidence: { ...story().evidence, branch },
+      });
+    const placeholders = ["-", "unknown", "historical_mismatch"];
+    const t = await mount(() => ({
+      stories: [
+        ...placeholders.map((branch, n) => withBranch(`p${n}`, branch)),
+        withBranch("real", "feat/beta"),
+      ],
+      readable: true,
+    }));
+    await t.handle.refresh();
+
+    for (const n of placeholders.keys()) {
+      expect(metaLines(t.section(), `p${n}`).slice(0, 3)).toEqual([
+        `${localTime(FAILED_AT)} failed`,
+        `${localTime(PASSED_AT)} passed`,
+        `Saved ${localTime(SAVED_AT)}`,
+      ]);
+    }
+    expect(metaLines(t.section(), "real").slice(0, 3)).toEqual([
+      `${localTime(FAILED_AT)} failed feat/beta`,
+      `${localTime(PASSED_AT)} passed feat/beta`,
+      `Saved ${localTime(SAVED_AT)} · feat/beta`,
+    ]);
+  });
+});

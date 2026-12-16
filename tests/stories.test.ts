@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { onBranch } from "../src/core/buildWatchPolicy.ts";
 import { errorSignature, formatDuration, storyLine, whenWords } from "../src/core/stories.ts";
+import { isPlaceholderBranch } from "../src/shared/branchPlaceholder.ts";
 
 const NOW = new Date("2026-12-16T12:00:00Z");
 
@@ -106,6 +108,41 @@ describe("the callback line", () => {
     expect(line).toContain("What fixed it wasn't recorded.");
     expect(line).toContain("it passed 40 minutes later");
     expect(line).not.toMatch(/because|fixed by|switched/);
+  });
+
+  // R68, pins storyLine in stories.ts: a branch the watch didn't know is never said as a name.
+  it("a placeholder branch is left out of the line, with fix words and without", () => {
+    for (const branch of ["-", "unknown", "historical_mismatch"]) {
+      const story = { ...base, evidence: { branch } };
+      expect(storyLine({ ...story, fix: "forward-declared X" }, NOW)).toBe(
+        `You've hit this before (Dec 15). What got it passing, in your words: "forward-declared X"`,
+      );
+      expect(storyLine({ ...story, fix: null }, NOW)).toBe(
+        "You've hit this before (Dec 15): it passed 40 minutes later. What fixed it wasn't recorded.",
+      );
+    }
+  });
+
+  it("a real branch keeps the line as it was", () => {
+    expect(storyLine({ ...base, fix: null }, NOW)).toBe(
+      "You've hit this before (Dec 15, feat/ui): it passed 40 minutes later. What fixed it wasn't recorded.",
+    );
+  });
+});
+
+describe("isPlaceholderBranch (R68)", () => {
+  it('is exactly "-", "unknown" and "historical_mismatch"', () => {
+    for (const branch of ["-", "unknown", "historical_mismatch"]) {
+      expect(isPlaceholderBranch(branch)).toBe(true);
+    }
+    for (const branch of ["main", "feat/ui", "Unknown", "--", "unknown-fix", ""]) {
+      expect(isPlaceholderBranch(branch)).toBe(false);
+    }
+  });
+
+  it("onBranch says nothing for a placeholder and names a real branch", () => {
+    for (const branch of ["-", "unknown", "historical_mismatch"]) expect(onBranch(branch)).toBe("");
+    expect(onBranch("main")).toBe(" on main");
   });
 });
 

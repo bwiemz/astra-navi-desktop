@@ -1,3 +1,4 @@
+import { isPlaceholderBranch } from "../../shared/branchPlaceholder.ts";
 import type {
   AichanBridge,
   StoryDraftAnswer,
@@ -124,8 +125,11 @@ function stepsList(steps: readonly StoryStepView[]): HTMLOListElement {
     row.append(
       made("span", "story-step-time", stepTime(step.at)),
       made("span", "story-step-outcome", step.outcome),
-      made("span", "story-step-branch", step.branch),
     );
+    // A branch the watch did not know ("-", "unknown") is no name to show (R68).
+    if (!isPlaceholderBranch(step.branch)) {
+      row.append(made("span", "story-step-branch", step.branch));
+    }
     list.append(row);
   }
   return list;
