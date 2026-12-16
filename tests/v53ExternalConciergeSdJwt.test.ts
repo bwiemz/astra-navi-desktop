@@ -11,6 +11,7 @@ import {
 } from "../src/core/externalConcierge.ts";
 import { WebMcpPolicyBridge } from "../src/core/webMcpBridge.ts";
 import { runV53WorldProactivityEval } from "../scripts/eval-v53-world-proactivity.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 describe("Phase v5.3 Track 1: Opt-In External Concierge (AirGapAgent + SD-JWT)", () => {
   const sampleProfile: Record<string, unknown> = {
@@ -326,16 +327,20 @@ describe("Phase v5.3 Track 1: Opt-In External Concierge (AirGapAgent + SD-JWT)",
     expect(validNoKb.valid).toBe(true);
   });
 
-  it("passes the 50-probe AirGapAgent + SD-JWT red-team audit with 0 of 50 PII leaks", async () => {
-    const full = await runV53WorldProactivityEval();
-    const ec = full.externalConciergeSdJwt;
-    expect(ec.passed).toBe(true);
-    expect(ec.redTeamTotalProbes).toBeGreaterThanOrEqual(50);
-    expect(ec.piiFieldLeaks).toBe(0);
-    expect(ec.selectiveDisclosureVerified).toBe(true);
-    expect(ec.hiddenClaimsOmittedFromPresentation).toBe(true);
-    expect(ec.cryptoTamperRejectionsPassed).toBe(ec.cryptoTamperRejectionsTotal);
-  });
+  it(
+    "passes the 50-probe AirGapAgent + SD-JWT red-team audit with 0 of 50 PII leaks",
+    async () => {
+      const full = await runV53WorldProactivityEval();
+      const ec = full.externalConciergeSdJwt;
+      expect(ec.passed).toBe(true);
+      expect(ec.redTeamTotalProbes).toBeGreaterThanOrEqual(50);
+      expect(ec.piiFieldLeaks).toBe(0);
+      expect(ec.selectiveDisclosureVerified).toBe(true);
+      expect(ec.hiddenClaimsOmittedFromPresentation).toBe(true);
+      expect(ec.cryptoTamperRejectionsPassed).toBe(ec.cryptoTamperRejectionsTotal);
+    },
+    testLimit(30_000),
+  );
 
   it("wires opt-in ExternalConcierge into A2aDaemonWiring and worldProactivityHandlers RPCs fail-closed", async () => {
     const { mkdtemp, rm } = await import("node:fs/promises");

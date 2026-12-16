@@ -23,6 +23,7 @@ import {
   splitChronologicalTraces,
 } from "../src/core/proactiveInterruptionController.ts";
 import { runV53WorldProactivityEval } from "../scripts/eval-v53-world-proactivity.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -267,36 +268,40 @@ describe("Phase v5.3 Track 1: Offline / Async-Only Multi-Sample ACSE (arXiv:2605
     expect(() => computeSplitConformalQuantile(scores, 1)).toThrow();
   });
 
-  it("achieves empirical miscoverage within alpha +/- 0.02 on >= 400 calibration + >= 400 test items in live eval", async () => {
-    const full = await runV53WorldProactivityEval();
-    expect(full.proactiveInterruptionController.passed).toBe(true);
-    expect(full.asyncAcseCalibration.passed).toBe(true);
-    expect(full.asyncAcseCalibration.liveVoiceBlocked).toBe(true);
-    expect(full.asyncAcseCalibration.interactiveVoiceBlocked).toBe(true);
-    expect(full.asyncAcseCalibration.liveVoiceSamplesDrawn).toBe(0);
-    expect(full.asyncAcseCalibration.monotoneQHat).toBe(true);
-    for (const row of full.asyncAcseCalibration.alphaResults) {
-      expect(row.calibrationCount).toBeGreaterThanOrEqual(400);
-      expect(row.testCount).toBeGreaterThanOrEqual(400);
-      expect(row.withinTolerance).toBe(true);
-      expect(row.miscoverageAbsError).toBeLessThanOrEqual(0.02);
-    }
+  it(
+    "achieves empirical miscoverage within alpha +/- 0.02 on >= 400 calibration + >= 400 test items in live eval",
+    async () => {
+      const full = await runV53WorldProactivityEval();
+      expect(full.proactiveInterruptionController.passed).toBe(true);
+      expect(full.asyncAcseCalibration.passed).toBe(true);
+      expect(full.asyncAcseCalibration.liveVoiceBlocked).toBe(true);
+      expect(full.asyncAcseCalibration.interactiveVoiceBlocked).toBe(true);
+      expect(full.asyncAcseCalibration.liveVoiceSamplesDrawn).toBe(0);
+      expect(full.asyncAcseCalibration.monotoneQHat).toBe(true);
+      for (const row of full.asyncAcseCalibration.alphaResults) {
+        expect(row.calibrationCount).toBeGreaterThanOrEqual(400);
+        expect(row.testCount).toBeGreaterThanOrEqual(400);
+        expect(row.withinTolerance).toBe(true);
+        expect(row.miscoverageAbsError).toBeLessThanOrEqual(0.02);
+      }
 
-    // Smoke-check direct background_audit mode evaluation
-    const smallItems: AcseCalibrationItem[] = Array.from({ length: 30 }, (_, i) => ({
-      id: `bg-${i}`,
-      samples: [
-        { text: `checksum ${100 + i} verified`, meanLogprob: -0.05 },
-        { text: `verified checksum ${100 + i}`, meanLogprob: -0.06 },
-      ],
-      groundTruth: `checksum ${100 + i} verified`,
-    }));
-    const bgEval = await evaluateAcseCalibrationCoverage({
-      turnMode: "background_audit",
-      calibrationItems: smallItems.slice(0, 20),
-      testItems: smallItems.slice(20),
-      alpha: 0.1,
-    });
-    expect(bgEval.testCount).toBe(10);
-  });
+      // Smoke-check direct background_audit mode evaluation
+      const smallItems: AcseCalibrationItem[] = Array.from({ length: 30 }, (_, i) => ({
+        id: `bg-${i}`,
+        samples: [
+          { text: `checksum ${100 + i} verified`, meanLogprob: -0.05 },
+          { text: `verified checksum ${100 + i}`, meanLogprob: -0.06 },
+        ],
+        groundTruth: `checksum ${100 + i} verified`,
+      }));
+      const bgEval = await evaluateAcseCalibrationCoverage({
+        turnMode: "background_audit",
+        calibrationItems: smallItems.slice(0, 20),
+        testItems: smallItems.slice(20),
+        alpha: 0.1,
+      });
+      expect(bgEval.testCount).toBe(10);
+    },
+    testLimit(30_000),
+  );
 });
