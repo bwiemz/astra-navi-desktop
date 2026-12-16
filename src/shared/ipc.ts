@@ -321,6 +321,12 @@ export interface EvidenceLine {
   text: string;
 }
 
+/** One mark a reply was asked with, as its log entry names it: never the mark's text (R66a). */
+export interface MarkedAsk {
+  label: "A" | "B";
+  place: string | null;
+}
+
 /** What the page is told when the panel's change failed: never the daemon's words (a path, say). */
 export const MARKS_NOT_CHANGED = "Her marks could not be changed.";
 
@@ -359,11 +365,16 @@ export type BrainEvent =
   /**
    * Her reply opens. `cardError`: the items its card holds so far include an error, so the page
    * plays no success nod beside it (G37). Sent only when true; an error noted after this comes
-   * with the card itself. `marked` ("these two", 8A): the model call behind this reply, on this
-   * PC, carried his marks; the evidence lines it was given, which the page keeps in the reply's
-   * log entry. Never the marks' text. Sent only then.
+   * with the card itself. `marked` ("these two", 8A): the model call behind this reply segment,
+   * on this PC, carried his marks. Each mark's label and shown place (as the panel shows it, null
+   * when unanchored) and the evidence lines the call was given, which the page keeps in the
+   * reply's log entry. Never a mark's text. Sent only then.
    */
-  | { type: "reply-start"; cardError?: true; marked?: { evidence: EvidenceLine[] } }
+  | {
+      type: "reply-start";
+      cardError?: true;
+      marked?: { marks: MarkedAsk[]; evidence: EvidenceLine[] };
+    }
   | { type: "text"; delta: string }
   | { type: "reply-end" }
   | { type: "mood"; mood: Mood }

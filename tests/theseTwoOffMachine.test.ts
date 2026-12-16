@@ -73,6 +73,10 @@ const HELD: MarkedTurn = {
   ),
   stub: marksStub(["A", "B"]),
   evidence: [{ tag: "for", text: `A and B share ${CANARY}` }],
+  shown: [
+    { label: "A", place: null },
+    { label: "B", place: null },
+  ],
 };
 
 const cleanups: (() => Promise<void>)[] = [];

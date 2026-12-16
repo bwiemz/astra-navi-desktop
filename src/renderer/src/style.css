@@ -377,8 +377,10 @@ body[data-mood="sad"] {
   right: 20px;
   width: 404px;
   bottom: calc(var(--stage-height) - 10px);
-  /* Everything above her head, less a margin: the reply scrolls inside this. */
-  max-height: calc(var(--window-height, 100vh) - var(--stage-height) - 4px);
+  /* Everything above her head, less a margin and his marks' panel: the reply scrolls in this. */
+  max-height: calc(
+    var(--window-height, 100vh) - var(--stage-height) - 4px - var(--marks-room, 0px)
+  );
   display: flex;
   flex-direction: column;
   background: linear-gradient(180deg, rgb(98 227 255 / 8%), transparent 42%), var(--void-glass);
@@ -849,29 +851,44 @@ body[data-mood="sad"] {
 }
 
 /*
-  His marks A and B ("these two", 8A): a card pinned above the conversation, at the head of her
-  balloon or of the conversation's list. Each row is edged in cyan, amber while stale, quiet while
-  hidden; places and text in code font; "for" in green, "against" in red. Nothing moves, so it
-  reads the same with reduced motion. A long card scrolls inside itself, never past her window.
+  His marks A and B ("these two", 8A): a card in a region of its own, pinned above her balloon and
+  the conversation, in their column, while a mark is held (R70); they start below it, by the room
+  the page sets in --marks-room. With her balloon below her (RB45) it is pinned at the window's
+  foot instead: the far end from her, as the top is otherwise. Each row is edged in cyan, amber
+  while stale, quiet while hidden; places and text in code font; "for" in green, "against" in red.
+  Nothing moves, so it reads the same with reduced motion. A long card scrolls inside itself.
 */
 .marks-panel {
-  flex: none;
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  width: 404px;
+}
+
+/* With the conversation open beside her, the panel heads its column. */
+body[data-layout="log"]:not([data-fixed="true"]) .marks-panel {
+  left: 12px;
+  right: calc(var(--stage-width) + 12px);
+  width: auto;
+}
+
+body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
+  top: auto;
+  bottom: 12px;
 }
 
 .marks-card {
-  margin: 10px 12px 0 16px;
   padding: 8px 10px;
-  max-height: calc(var(--window-height, 100vh) * 0.35);
+  /* At most half the room beside her body, so her balloon keeps the rest. */
+  max-height: max(120px, calc((var(--window-height, 100vh) - var(--stage-height)) * 0.5));
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--edge);
   border-radius: 8px;
   background: var(--void);
+  box-shadow: var(--lift);
   font-size: 0.86em;
-}
-
-.log > .marks-panel .marks-card {
-  margin: 10px 14px 0;
+  user-select: text;
 }
 
 .marks-notice {
@@ -1002,14 +1019,20 @@ body[data-mood="sad"] {
   border-top: 1px solid var(--hull-line);
 }
 
-/* In a reply's log entry, the evidence it was asked with stands as a small card of its own. */
-.log-her .marks-evidence {
+/* In a reply's log entry, what it was asked with stands as a small card of its own (R66a). */
+.log-her .marks-asked {
   margin: 8px 0 2px;
   padding: 6px 10px;
   border: 1px solid var(--hull-line);
   border-radius: 8px;
   background: var(--void);
   font-size: 0.86em;
+}
+
+.marks-asked-line {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--nebula);
 }
 
 .marks-evidence-list {
@@ -1264,7 +1287,8 @@ body[data-mood="sad"] {
 
 .log {
   position: absolute;
-  top: 12px;
+  /* Below his marks' panel while it is up (R70). */
+  top: calc(12px + var(--marks-room, 0px));
   bottom: 14px;
   left: 12px;
   right: calc(var(--stage-width) + 12px);

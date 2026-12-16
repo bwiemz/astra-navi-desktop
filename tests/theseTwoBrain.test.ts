@@ -29,6 +29,7 @@ import {
   marksStub,
   type MarkedTurn,
 } from "../src/core/theseTwo/markedPrompt.ts";
+import { placeOf } from "../src/core/theseTwo/marks.ts";
 import type { EvidenceLine, FileAnchor, LogAnchor, Mark } from "../src/core/theseTwo/types.ts";
 import {
   BUDGET_OFFER_LINE,
@@ -163,6 +164,7 @@ function holding(marks: readonly Mark[], evidence: readonly EvidenceLine[] = EVI
       block: markedPairBlock(held.marks, facts),
       stub: marksStub(held.marks.map((m) => m.label)),
       evidence: facts,
+      shown: held.marks.map((m) => ({ label: m.label, place: placeOf(m.anchor) })),
     });
   };
   return { held, marksForTurn };
@@ -517,7 +519,7 @@ describe("his turn carries the marks", () => {
     await r.brain.dispose();
   });
 
-  it("a reply whose call carried the marks opens with their evidence, and nothing else of them", async () => {
+  it("a reply whose call carried the marks opens with their labels, places and evidence, and nothing else of them", async () => {
     const { held, marksForTurn } = holding([A, B]);
     const r = await atThisPc(dir, { budgets: false, deps: { marksForTurn } });
     r.script.reply = (prompt) => prompt.say("[[thinking]] They may be linked, Captain.");
@@ -525,10 +527,22 @@ describe("his turn carries the marks", () => {
     await r.brain.whenIdle();
     expect(r.prompts[0]?.text).toContain("<marked_pair");
     const opened = r.events.filter((event) => event.type === "reply-start");
-    // The evidence lines the call was given, for the window to keep with this reply.
-    expect(opened).toEqual([{ type: "reply-start", marked: { evidence: EVIDENCE } }]);
+    // Each mark's label and the place the panel shows, and the evidence lines the call was given,
+    // for the window to keep with this reply (R66a).
+    expect(opened).toEqual([
+      {
+        type: "reply-start",
+        marked: {
+          marks: [
+            { label: "A", place: "Source/Shooter/MyActor.cpp:118-120" },
+            { label: "B", place: "ShooterGame.log:4212" },
+          ],
+          evidence: EVIDENCE,
+        },
+      },
+    ]);
     const sent = JSON.stringify(opened);
-    for (const part of [A_LINES, "UE_LOG", "marked_pair", FILE.path, FILE.shownPath, MARKS_STUB]) {
+    for (const part of [A_LINES, "UE_LOG", "marked_pair", FILE.path, LOG.path, MARKS_STUB]) {
       expect(sent).not.toContain(part);
     }
 
@@ -539,14 +553,26 @@ describe("his turn carries the marks", () => {
     expect(r.prompts[1]?.text).toContain("<marked_pair");
     expect(r.events.filter((event) => event.type === "reply-start").at(-1)).toEqual({
       type: "reply-start",
-      marked: { evidence: [] },
+      marked: {
+        marks: [{ label: "A", place: "Source/Shooter/MyActor.cpp:118-120" }],
+        evidence: [],
+      },
+    });
+
+    // An unanchored mark has no place to name.
+    held.marks = [mark("B", "a line copied from somewhere", { route: "clipboard" })];
+    r.brain.send(ASK);
+    await r.brain.whenIdle();
+    expect(r.events.filter((event) => event.type === "reply-start").at(-1)).toEqual({
+      type: "reply-start",
+      marked: { marks: [{ label: "B", place: null }], evidence: [] },
     });
 
     // The control: none held, so the next reply opens as any reply does.
     held.marks = [];
     r.brain.send(ASK);
     await r.brain.whenIdle();
-    expect(r.prompts[2]?.text).not.toContain("<marked_pair");
+    expect(r.prompts[3]?.text).not.toContain("<marked_pair");
     expect(r.events.filter((event) => event.type === "reply-start").at(-1)).toEqual({
       type: "reply-start",
     });
@@ -797,11 +823,19 @@ describe("his turn carries the marks", () => {
       block: markedPairBlock([mark("A", "LateCanary();", { anchor: FILE }), B], []),
       stub: MARKS_STUB,
       evidence: [],
+      shown: [
+        { label: "A", place: placeOf(FILE) },
+        { label: "B", place: placeOf(LOG) },
+      ],
     };
     const asHeld: MarkedTurn = {
       block: markedPairBlock([A, B], EVIDENCE),
       stub: MARKS_STUB,
       evidence: EVIDENCE,
+      shown: [
+        { label: "A", place: placeOf(FILE) },
+        { label: "B", place: placeOf(LOG) },
+      ],
     };
     let asked = 0;
     let tookHeld = 0;

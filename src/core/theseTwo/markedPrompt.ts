@@ -39,6 +39,11 @@ export interface MarkedTurn {
   block: string;
   stub: string;
   evidence: readonly EvidenceLine[];
+  /**
+   * Each mark the block carries, as the panel names it: its label and shown place (`placeOf`),
+   * null when unanchored. Never its text: the window keeps this with the reply it asked (R66a).
+   */
+  shown: readonly { label: Label; place: string | null }[];
 }
 
 const LABELS: readonly Label[] = ["A", "B"];

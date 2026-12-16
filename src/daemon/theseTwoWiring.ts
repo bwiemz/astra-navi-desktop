@@ -43,7 +43,13 @@ import {
   type ClipboardWant,
 } from "../core/theseTwo/clipboardMark.ts";
 import { markedPairBlock, marksStub, type MarkedTurn } from "../core/theseTwo/markedPrompt.ts";
-import { MarkStore, staleQuestion, type Label, type MarkOrigin } from "../core/theseTwo/marks.ts";
+import {
+  MarkStore,
+  placeOf,
+  staleQuestion,
+  type Label,
+  type MarkOrigin,
+} from "../core/theseTwo/marks.ts";
 import { pairEvidence, rolesOf, type PairEvidenceDeps } from "../core/theseTwo/pairEvidence.ts";
 import type { FileAnchor, LogAnchor, Mark } from "../core/theseTwo/types.ts";
 import { readLogLine } from "../core/theseTwo/unrealLogLine.ts";
@@ -156,12 +162,16 @@ export function selectionLines(
   return { startLine: range.startLine, endLine };
 }
 
-/** One turn's block, the stub its saved forms keep, and the facts given with it. */
+/**
+ * One turn's block, the stub its saved forms keep, the facts given with it, and each mark's label
+ * and shown place for the reply's log entry (R66a), as the panel shows them.
+ */
 function turnOf(marks: readonly Mark[], evidence: readonly EvidenceLine[]): MarkedTurn {
   return {
     block: markedPairBlock(marks, evidence),
     stub: marksStub(marks.map((mark) => mark.label)),
     evidence,
+    shown: marks.map((mark) => ({ label: mark.label, place: placeOf(mark.anchor) })),
   };
 }
 

@@ -6513,8 +6513,9 @@ export class Brain {
   /**
    * `cardError`: the segment's card holds an error so far (G37), so the window plays no success
    * nod as this reply opens. Read from the items noted before it opens; one noted later comes with
-   * the card. `marked` (8A, R66): only when the turn's call on this PC carried his marks, never
-   * when they were kept off it (R64): the evidence lines it was given, and nothing of the marks.
+   * the card. `marked` (8A, R66a): only when this segment's call on this PC carried his marks,
+   * never when they were kept off it (R64) nor on a held follow-up: each mark's label and shown
+   * place, and the evidence lines the call was given. Never a mark's text.
    */
   private openReply(cardError = cardHoldsError(this.turnDetail)): void {
     if (this.replyOpen) {
@@ -6528,7 +6529,12 @@ export class Brain {
       ...(cardError ? { cardError: true } : {}),
       ...(carried === null
         ? {}
-        : { marked: { evidence: carried.evidence.map(({ tag, text }) => ({ tag, text })) } }),
+        : {
+            marked: {
+              marks: carried.shown.map(({ label, place }) => ({ label, place })),
+              evidence: carried.evidence.map(({ tag, text }) => ({ tag, text })),
+            },
+          }),
     });
   }
 

@@ -2,14 +2,16 @@ import {
   MARKS_NOT_CHANGED,
   type AichanBridge,
   type EvidenceLine,
+  type MarkedAsk,
   type MarkView,
   type MarksView,
   type StaleReasonView,
 } from "../../shared/ipc.ts";
 
 /**
- * His marks A and B on her page ("these two", 8A, spec §8): a plain card pinned above the
- * conversation from the first mark until both are cleared, as useful with no avatar as with one.
+ * His marks A and B on her page ("these two", 8A, spec §8): a plain card in a region of its own,
+ * pinned above the conversation and her balloon from the first mark until both are cleared (R70),
+ * as useful with no avatar as with one.
  * Each row shows its label, where the mark came from (source, place, revision), when it was taken
  * and the first lines of its text; a stale mark offers its two answers (§4); a mark whose window is
  * excluded now shows one line and none of its text (G40 e). Then the evidence for and against a
@@ -138,6 +140,19 @@ function acceptText(stale: StaleReasonView): string {
   return "Look for it again";
 }
 
+/** That button's name, with its mark's label (R71): "Use line 131 for A", "Find A on main". */
+function acceptName(stale: StaleReasonView, label: MarkLabel): string {
+  if ("moved" in stale) return `Use line ${grouped(stale.moved.to)} for ${label}`;
+  if ("branch" in stale) return `Find ${label} on ${branchName(stale.branch.now)}`;
+  return `Look for ${label} again`;
+}
+
+/** A button whose name says which mark it acts on, where its words alone would not (R71). */
+function named(made: HTMLButtonElement, name: string): HTMLButtonElement {
+  made.setAttribute("aria-label", name);
+  return made;
+}
+
 function markRow(mark: MarkView, deps: MarksPanelDeps): HTMLLIElement {
   const { label } = mark;
   const row = document.createElement("li");
@@ -187,8 +202,14 @@ function markRow(mark: MarkView, deps: MarksPanelDeps): HTMLLIElement {
     const answers = document.createElement("div");
     answers.className = "marks-stale-actions";
     answers.append(
-      button("marks-reanchor", acceptText(stale), () => deps.reanchor(label, true)),
-      button("marks-keep", "Keep as taken", () => deps.reanchor(label, false)),
+      named(
+        button("marks-reanchor", acceptText(stale), () => deps.reanchor(label, true)),
+        acceptName(stale, label),
+      ),
+      named(
+        button("marks-keep", "Keep as taken", () => deps.reanchor(label, false)),
+        `Keep ${label} as taken`,
+      ),
     );
     row.append(answers);
   }
@@ -205,7 +226,7 @@ function rideAlongText(marks: readonly MarkView[]): string | null {
 
 /**
  * The evidence lines, each with its tag: on the panel, and in the log entry of a reply asked with
- * marks (R66), where they are all that is kept of the marks.
+ * marks (R66a), under the line naming the marks it was asked with.
  */
 export function marksEvidence(evidence: readonly EvidenceLine[]): HTMLElement {
   const box = document.createElement("div");
@@ -231,14 +252,36 @@ export function marksEvidence(evidence: readonly EvidenceLine[]): HTMLElement {
 }
 
 /**
- * The evidence lines a `reply-start` says its call was given (`marked`), as well formed as they
- * came over the daemon link: only each line's tag and text are kept. Null when there are none to
- * keep (no `marked`, or not a list of lines).
+ * What a reply asked with his marks keeps of them (spec §8, R66a): each mark's label and the
+ * place the panel showed for it, and the evidence lines its call was given. Never their text.
  */
-export function evidenceAskedWith(marked: unknown): EvidenceLine[] | null {
+export interface MarksAskedWith {
+  marks: MarkedAsk[];
+  evidence: EvidenceLine[];
+}
+
+/**
+ * What a `reply-start` says its call was asked with (`marked`), as well formed as it came over the
+ * daemon link: each mark's label and place, A before B and each once, and each evidence line's tag
+ * and text; nothing else it may carry is kept. Null when there is nothing to keep (no `marked`, no
+ * lists, or no mark in it).
+ */
+export function marksAskedWith(marked: unknown): MarksAskedWith | null {
   if (typeof marked !== "object" || marked === null) return null;
-  const { evidence } = marked as { evidence?: unknown };
-  if (!Array.isArray(evidence)) return null;
+  const { marks, evidence } = marked as { marks?: unknown; evidence?: unknown };
+  if (!Array.isArray(marks) || !Array.isArray(evidence)) return null;
+  const asked: MarkedAsk[] = [];
+  for (const label of LABELS) {
+    for (const item of marks as unknown[]) {
+      if (typeof item !== "object" || item === null) continue;
+      const { label: its, place } = item as { label?: unknown; place?: unknown };
+      if (its === label && (place === null || typeof place === "string")) {
+        asked.push({ label, place });
+        break;
+      }
+    }
+  }
+  if (asked.length === 0) return null;
   const kept: EvidenceLine[] = [];
   for (const item of evidence as unknown[]) {
     if (typeof item !== "object" || item === null) continue;
@@ -247,7 +290,66 @@ export function evidenceAskedWith(marked: unknown): EvidenceLine[] | null {
       kept.push({ tag, text });
     }
   }
-  return kept;
+  return { marks: asked, evidence: kept };
+}
+
+/** "Asked with A (ShooterGame.log:4212) and B (…)"; a mark with no place is its label alone. */
+function askedWithText(marks: readonly MarkedAsk[]): string {
+  const each = marks.map(({ label, place }) => (place === null ? label : `${label} (${place})`));
+  return `Asked with ${each.join(" and ")}`;
+}
+
+/**
+ * What a reply's log entry keeps of the marks it was asked with (R66a): the line naming them, then
+ * the evidence lines when there were any (a single mark has none), so a reply scrolled back to
+ * still says what it weighed.
+ */
+export function marksAskedWithElement(asked: MarksAskedWith): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "marks-asked";
+  box.append(line("marks-asked-line", askedWithText(asked.marks)));
+  if (asked.evidence.length > 0) box.append(marksEvidence(asked.evidence));
+  return box;
+}
+
+/** What the live line last said of his marks (R71): kept small, and never a mark's text. */
+export interface MarksHeard {
+  notice: string | null;
+  /** The labels held, as said: "A and B", "B", or "" with none. */
+  labels: string;
+  /** Each evidence line already said, as its tag and text. */
+  evidence: readonly string[];
+}
+
+/** Before the first view: nothing said yet. */
+export const NOTHING_HEARD: MarksHeard = { notice: null, labels: "", evidence: [] };
+
+/**
+ * What the live line says for a new view of his marks (R71), and what it has then said: her line
+ * about them when it is new, the labels held when they changed ("Marked: A and B.", "Marks
+ * cleared."), then each evidence line not said before ("For: …"). Empty when none of that
+ * changed. Never a mark's text, source or place.
+ */
+export function marksAnnouncement(
+  before: MarksHeard,
+  view: MarksView,
+): { said: string; heard: MarksHeard } {
+  const notice = view.notice !== null && view.notice.trim() !== "" ? view.notice : null;
+  const labels = LABELS.filter((label) => view.marks.some((mark) => mark.label === label)).join(
+    " and ",
+  );
+  const lines = labels === "" ? [] : view.evidence;
+  const keyOf = ({ tag, text }: EvidenceLine): string => `${tag}:${text}`;
+  const said: string[] = [];
+  if (notice !== null && notice !== before.notice) said.push(notice);
+  if (labels !== before.labels) said.push(labels === "" ? "Marks cleared" : `Marked: ${labels}`);
+  for (const evidenceLine of lines) {
+    if (before.evidence.includes(keyOf(evidenceLine))) continue;
+    said.push(`${TAG_WORDS[evidenceLine.tag]}: ${evidenceLine.text}`);
+  }
+  // Each its own sentence, so a screen reader pauses between them.
+  const sentences = said.map((part) => (/[.!?…]$/u.test(part.trim()) ? part : `${part}.`));
+  return { said: sentences.join(" "), heard: { notice, labels, evidence: lines.map(keyOf) } };
 }
 
 /**
@@ -255,7 +357,7 @@ export function evidenceAskedWith(marked: unknown): EvidenceLine[] | null {
  * no state of its own beyond its status line (`noteInMarksPanel`).
  */
 export function marksPanel(view: MarksView, deps: MarksPanelDeps): HTMLElement {
-  // A group, not a landmark: it sits inside her balloon or the conversation.
+  // A group, not a landmark, and not live: #marks-announce says what changed (R71).
   const card = document.createElement("div");
   card.className = "marks-card";
   card.setAttribute("role", "group");

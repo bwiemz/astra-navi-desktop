@@ -336,6 +336,8 @@ describe("the marks his turn carries", () => {
       block: markedPairBlock(now ? [now] : [], []),
       stub: "[asked with mark A]",
       evidence: [],
+      // Its label and shown place, as the panel shows them, for the reply's log entry (R66a).
+      shown: [{ label: "A", place: "Source/Shooter/MyActor.cpp:118-120" }],
     });
     expect(first?.block).toContain('stale="moved from line 118 to 130 since it was marked"');
 
@@ -432,6 +434,7 @@ describe("the marks his turn carries", () => {
       block: markedPairBlock(a ? [a] : [], []),
       stub: "[asked with mark A]",
       evidence: [],
+      shown: [{ label: "A", place: "Source/Shooter/MyActor.cpp:118-120" }],
     });
     expect(answered).toBe(false);
   });
