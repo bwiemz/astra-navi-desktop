@@ -459,6 +459,21 @@ export class SkillEvolutionKeyUnreadableError extends Error {
   }
 }
 
+/**
+ * Her skill evolution is asked to save or sign before it has read her key and ledger. The
+ * controller starts with a fresh key and an empty ledger that are not hers, so saving them
+ * would write over her real ones.
+ */
+export class SkillEvolutionNotLoadedError extends Error {
+  constructor() {
+    super(
+      "Her skill evolution has not finished loading, so nothing was saved or signed. " +
+        "Try again in a moment.",
+    );
+    this.name = "SkillEvolutionNotLoadedError";
+  }
+}
+
 export interface SkillEvolutionControllerOptions {
   store: CompiledSkillStore;
   ledgerPath?: string;
@@ -501,6 +516,9 @@ export class SkillEvolutionAdmissionController {
   private keyPairPersisted = false;
   /** Her key file was there but held no key (see `load`): every save and signature is refused. */
   private unreadableKey: SkillEvolutionKeyUnreadableError | null = null;
+  /** True once `load` has finished, including when it ended in the key refusal. */
+  private loaded = false;
+  private loading: Promise<void> | null = null;
   private readonly now: () => Date;
   private generations: SkillGenerationRecord[] = [];
   private events: SkillAdmissionEvent[] = [];
@@ -549,7 +567,7 @@ export class SkillEvolutionAdmissionController {
   }
 
   resumeAutoSynthesis(): void {
-    this.refuseIfKeyUnreadable();
+    this.refuseUnlessReady();
     this.autoSynthesisPaused = false;
     this.pauseReason = null;
     void this.persistLedger();
@@ -593,7 +611,21 @@ export class SkillEvolutionAdmissionController {
    * `SkillEvolutionKeyUnreadableError`, after the ledger is read (so a pause it holds still
    * holds), and from then on every save and signature is refused with it.
    */
-  async load(): Promise<void> {
+  load(): Promise<void> {
+    this.loading ??= this.loadOnce();
+    return this.loading;
+  }
+
+  private async loadOnce(): Promise<void> {
+    try {
+      await this.readFiles();
+    } finally {
+      // A refused key still counts as loaded: it blocks every save by itself.
+      this.loaded = true;
+    }
+  }
+
+  private async readFiles(): Promise<void> {
     if (!this.explicitKeyPair && this.signingKeyPath) {
       let keyText: string | null = null;
       try {
@@ -603,6 +635,11 @@ export class SkillEvolutionAdmissionController {
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
           console.warn("[skillEvolution] could not load persisted Ed25519 signing key:", err);
+          // A key that is there but cannot be read is hers all the same: never replaced.
+          this.unreadableKey = new SkillEvolutionKeyUnreadableError(
+            this.sealedSigningKey?.sealedName ?? this.signingKeyPath,
+            err,
+          );
         }
       }
       if (keyText) {
@@ -693,8 +730,14 @@ export class SkillEvolutionAdmissionController {
     }
   }
 
-  /** Throws the key refusal from `load`, if there was one, before anything is saved or signed. */
-  private refuseIfKeyUnreadable(): void {
+  /**
+   * Throws before anything is saved or signed: while her files are not read yet, or with the
+   * key refusal from `load`. A controller with no files behind it is always ready.
+   */
+  private refuseUnlessReady(): void {
+    const hasFiles =
+      this.ledgerPath !== null || (this.signingKeyPath !== null && !this.explicitKeyPair);
+    if (hasFiles && !this.loaded) throw new SkillEvolutionNotLoadedError();
     if (this.unreadableKey) throw this.unreadableKey;
   }
 
@@ -735,7 +778,7 @@ export class SkillEvolutionAdmissionController {
    * and Ed25519 check passes.
    */
   async admit(request: AdmissionRequest): Promise<AdmissionOutcome> {
-    this.refuseIfKeyUnreadable();
+    this.refuseUnlessReady();
     const localEvents: SkillAdmissionEvent[] = [];
     const baseSkill = structuredClone(request.skill);
 
@@ -1133,7 +1176,7 @@ export class SkillEvolutionAdmissionController {
    * when rolling back generation 1). Verifies the target generation's Ed25519 signature before restoring!
    */
   async rollback(skillId: string, targetGeneration?: number): Promise<RollbackOutcome> {
-    this.refuseIfKeyUnreadable();
+    this.refuseUnlessReady();
     const history = this.generations
       .filter((g) => g.skillId === skillId)
       .sort((a, b) => a.generation - b.generation);
@@ -1235,7 +1278,7 @@ export class SkillEvolutionAdmissionController {
 
   private persistLedger(): Promise<void> {
     // Thrown here, before the write is queued, so the caller sees it and nothing is written.
-    this.refuseIfKeyUnreadable();
+    this.refuseUnlessReady();
     if (!this.ledgerPath) return Promise.resolve();
     const target = this.ledgerPath;
     const keyTarget = this.signingKeyPath;
