@@ -28,7 +28,7 @@
  * the save, the callback tell and the line are done. Then she asks to read both addresses, and
  * read_web_page puts each to him as not his (site 4's rule), while the address he typed is read
  * unasked. Site 5 takes no text: a story could reach it only as her own query, and nothing she is
- * given holds the fix. No stories module imports a vouching module.
+ * given, her instructions included, holds the fix. No stories module imports a vouching module.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -108,7 +108,11 @@ interface Chain {
   calls: StoriesCalls;
   /** What her engine holds of the conversation, as `getHistory()` answers it. */
   history(): ChatHistoryItem[];
-  /** Every prompt her model was given, and the words of every other call on her engine. */
+  /**
+   * The words of every argument of every call on her engine and on the session it opens: her
+   * instructions (the session's first argument, brain.ts:4259), each prompt with its options,
+   * the history she is set, and the rest.
+   */
   given(): string;
   events: BrainEvent[];
   asked: PermissionRequest[];
@@ -168,15 +172,14 @@ async function chain(options: { errorTail?: string } = {}): Promise<Chain> {
 
   // Her brain, on an engine that keeps the conversation as the real one does.
   let history: ChatHistoryItem[] = [];
-  const engineCalls: unknown[] = [];
-  const prompts: string[] = [];
+  const given: unknown[] = [];
   const script: Chain["script"] = { reply: (prompt) => prompt.say(DESK) };
   const session = {
     prompt: async (
       text: string,
       opts: { functions: Prompted["functions"]; onTextChunk(chunk: string): void },
     ): Promise<string> => {
-      prompts.push(text);
+      given.push(text, opts);
       history.push({ type: "user", text });
       let said = "";
       await script.reply({
@@ -190,7 +193,10 @@ async function chain(options: { errorTail?: string } = {}): Promise<Chain> {
       history.push({ type: "model", response: [said] });
       return said;
     },
-    decide: () => Promise.resolve({ claimed: { value: 0 } }),
+    decide: (...args: unknown[]) => {
+      given.push(args);
+      return Promise.resolve({ claimed: { value: 0 } });
+    },
   };
   const engine = new Proxy(
     {
@@ -204,14 +210,17 @@ async function chain(options: { errorTail?: string } = {}): Promise<Chain> {
         Promise.resolve({ label: "Test brain", fileName: null, onDisk: true, loaded: true }),
     } as Record<string, unknown>,
     {
-      get: (target, key: string) =>
-        key === "then"
-          ? undefined
-          : (target[key] ??
-            ((...args: unknown[]): undefined => {
-              engineCalls.push(args);
-              return undefined;
-            })),
+      // Every call is kept with its arguments, a method the stand-in lacks doing nothing else.
+      get: (target, key: string) => {
+        if (key === "then") return undefined;
+        const found = target[key];
+        return (...args: unknown[]): unknown => {
+          given.push(args);
+          return typeof found === "function"
+            ? (found as (...a: unknown[]) => unknown)(...args)
+            : undefined;
+        };
+      },
     },
   );
   const environment: EnvironmentFacts = {
@@ -310,7 +319,7 @@ async function chain(options: { errorTail?: string } = {}): Promise<Chain> {
     store,
     calls,
     history: () => history,
-    given: () => [...prompts, ...textsIn(engineCalls)].join("\n"),
+    given: () => textsIn(given).join("\n"),
     events,
     asked,
     read,
@@ -383,6 +392,14 @@ async function toldWithStory(
   return { id: saved.id, line, callback: callback as ShipEvent };
 }
 
+/**
+ * The control for `given()`: her instructions are in it. The rig's desktop is named only there
+ * ("System: Linux, KDE Plasma"), so a capture that missed the session's opening arguments fails.
+ */
+function expectInstructionsGiven(c: Chain): void {
+  expect(c.given()).toContain("KDE Plasma");
+}
+
 /** None of the story's words, nor its id, in `text`. */
 function expectNoStory(text: string, story: { id: string; line: string }, where: string): void {
   for (const words of [FIX_WORDS, "ZEPHYR-GOAL-5520", LINE_HEAD, story.line, story.id]) {
@@ -410,6 +427,7 @@ describe("a story's words never reach her words or her history (A4)", () => {
     expectNoStory(file, story, "the saved history file");
     // Parsed too, so a line written with escaped quotes is still seen.
     expectNoStory(textsIn(JSON.parse(file)).join("\n"), story, "the saved history");
+    expectInstructionsGiven(c);
     expectNoStory(c.given(), story, "what her model was given");
   });
 
@@ -440,6 +458,7 @@ describe("a story's words never reach her words or her history (A4)", () => {
     expect(file).toContain("Is it the same one?");
     expectNoStory(textsIn(c.history()).join("\n"), story, "getHistory()");
     expectNoStory(file, story, "the saved history file");
+    expectInstructionsGiven(c);
     expectNoStory(c.given(), story, "what her model was given");
   });
 });
@@ -493,7 +512,9 @@ describe("a story vouches for no address (A7, G46 (5))", () => {
     // Nothing in this run forgets a known address or his words, so this one look covers the
     // save, the callback tell and the line alike.
     expectUnvouched("after the save, the callback tell and the line");
-    // Site 5: no query of hers can carry the fix, as nothing she has been given holds it.
+    // Site 5: no query of hers can carry the fix, as nothing she has been given holds it, her
+    // instructions included.
+    expectInstructionsGiven(c);
     expect(c.given()).not.toContain(FIX_URL);
     expect(c.given()).not.toContain(FIX_WORDS);
 
