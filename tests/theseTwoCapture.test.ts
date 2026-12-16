@@ -18,7 +18,7 @@ import {
   type ForegroundWindow,
 } from "../src/core/theseTwo/capture";
 import { ClipboardMark, type ClipboardSource } from "../src/core/theseTwo/clipboardMark";
-import { MarkStore, spokenLabel } from "../src/core/theseTwo/marks";
+import { MarkStore, revisionOf, spokenLabel } from "../src/core/theseTwo/marks";
 import { formatClock } from "../src/core/theseTwo/pairEvidence";
 import type { FileAnchor, Mark } from "../src/core/theseTwo/types";
 import { readLogLine } from "../src/core/theseTwo/unrealLogLine";
@@ -966,6 +966,49 @@ describe("what she says and logs", () => {
     },
     testLimit(20_000),
   );
+
+  it("a file outside git is never called committed: her words and the card say so (M1)", () => {
+    const outside: Mark = {
+      label: "B",
+      route: "atspi",
+      source: "Konsole",
+      text: "x",
+      takenAt: T0,
+      windowRect: null,
+      textRect: null,
+      anchor: {
+        kind: "file",
+        path: "/home/him/notes/fix.cpp",
+        shownPath: "fix.cpp",
+        startLine: 3,
+        endLine: 4,
+        linesHash: "h",
+        branch: null,
+        commit: null,
+        uncommitted: false,
+        unsaved: null,
+        documentVersion: null,
+        side: "new",
+      },
+      stale: null,
+    };
+    expect(spokenLabel(outside, false)).toBe(
+      "B: your change in fix.cpp, lines 3 to 4, not in git.",
+    );
+    expect(revisionOf(outside.anchor)).toBe("not in git");
+    // In a repository with no commit yet there is a branch but nothing committed.
+    const fresh = { ...outside, anchor: { ...outside.anchor, branch: "main" } } as Mark;
+    expect(spokenLabel(fresh, false)).toBe(
+      "B: your change in fix.cpp, lines 3 to 4, uncommitted, on main.",
+    );
+    expect(revisionOf(fresh.anchor)).toBe("main · uncommitted");
+    // With a commit it is committed, as before.
+    const kept = {
+      ...outside,
+      anchor: { ...outside.anchor, branch: "main", commit: "3f2a91c" },
+    } as Mark;
+    expect(revisionOf(kept.anchor)).toBe("main @ 3f2a91c · committed");
+  });
 
   it(
     "a warning that appears more than once: her words and the panel say how often, and which she took (R74)",

@@ -71,7 +71,11 @@ export function branchShown(branch: string | null): string | null {
 function fileState(a: FileAnchor): string {
   if (a.side === "removed") return "removed since the last commit";
   if (a.unsaved === true) return "unsaved";
-  return a.uncommitted ? "uncommitted" : "committed";
+  if (a.uncommitted) return "uncommitted";
+  // No commit to name: a file outside git has no branch either; one in a repository with no
+  // commit yet has its branch, and nothing of it is committed.
+  if (a.commit === null) return a.branch === null ? "not in git" : "uncommitted";
+  return "committed";
 }
 
 /** "Source/Shooter/MyActor.cpp:118-131" or "ShooterGame.log:4212". */
