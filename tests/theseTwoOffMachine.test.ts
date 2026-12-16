@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CostAuditEntry, CostAuditKind } from "../src/core/costAudit.ts";
+import { LocalEngine } from "../src/core/engine.ts";
 import {
   OffMachineRefusedError,
   adapterCallTarget,
@@ -448,4 +449,71 @@ describe("his marks never reach a model off this PC", () => {
       expect(bodiesWith(cloud, kind.asks).length).toBeGreaterThan(0);
     },
   );
+});
+
+describe("a side question that carries his marks stays on this PC (R76)", () => {
+  const SERVER = (baseUrl: string) => ({
+    provider: "openai-compatible" as const,
+    preset: "custom" as const,
+    baseUrl,
+    model: "server-model",
+    apiKey: "",
+  });
+
+  /** An engine with no model loaded, whose inference server (if any) answers on `fetched`. */
+  async function engineWith(baseUrl: string | null): Promise<{
+    engine: LocalEngine;
+    fetched: string[];
+  }> {
+    const dir = await mkdtemp(join(tmpdir(), "astra-side-question-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const fetched: string[] = [];
+    const engine = new LocalEngine({
+      modelsDir: join(dir, "models"),
+      choice: "small",
+      contextSize: 8192,
+      idleUnloadMs: 0,
+      onStatus: () => undefined,
+      ...(baseUrl === null ? {} : { inference: SERVER(baseUrl) }),
+      fetchImpl: async (input, init) => {
+        fetched.push(`${String(input)} ${typeof init?.body === "string" ? init.body : ""}`);
+        return new Response(JSON.stringify({ choices: [{ message: { content: "An answer." } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    cleanups.push(() => engine.dispose());
+    return { engine, fetched };
+  }
+
+  it("is not sent to a server off this PC, with or without consent, and nothing leaves", async () => {
+    for (const url of ["https://llm.example.net/v1", "http://192.168.1.20:8080/v1"]) {
+      const { engine, fetched } = await engineWith(url);
+      expect(engine.sideQuestionRoute()?.leavesMachine).toBe(true);
+      const answer = await engine.sideQuestion("Check.", `Asked with ${CANARY}`, undefined, {
+        onThisPcOnly: true,
+      });
+      expect(answer).toBeNull();
+      expect(fetched).toEqual([]);
+    }
+  });
+
+  it("goes to a server on this computer, and says where a side question goes", async () => {
+    const { engine, fetched } = await engineWith("http://127.0.0.1:11434/v1");
+    expect(engine.sideQuestionRoute()).toEqual({ scope: "local-loopback", leavesMachine: false });
+    const answer = await engine.sideQuestion("Check.", `Asked with ${CANARY}`, undefined, {
+      onThisPcOnly: true,
+    });
+    expect(answer).toBe("An answer.");
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0]).toContain(CANARY);
+
+    const own = await engineWith(null);
+    expect(own.engine.sideQuestionRoute()).toEqual({ scope: "local-gguf", leavesMachine: false });
+    expect((await engineWith("https://llm.example.net/v1")).engine.sideQuestionRoute()).toEqual({
+      scope: "remote-internet",
+      leavesMachine: true,
+    });
+  });
 });

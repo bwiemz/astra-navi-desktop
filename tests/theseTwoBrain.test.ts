@@ -10,7 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolHost, WebAccess } from "../src/core/agentTools.ts";
 import type { ConversationArchive } from "../src/core/archive.ts";
 import { EscalationRefusedError } from "../src/core/cascade.ts";
+import { ConformalCalibrationStore } from "../src/core/conformalCalibration.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
+import type { TokenLogprobEntry } from "../src/core/llamaServerBackend.ts";
 import { OffMachineRefusedError } from "../src/core/modelCallGate.ts";
 import { STEP_LIMIT_CONTINUATION_PROMPT } from "../src/core/sharedToolLoop.ts";
 import type { Brain } from "../src/core/brain.ts";
@@ -26,6 +28,7 @@ import {
   MARKS_KEPT_OFF,
   MARKS_STUB,
   markedPairBlock,
+  markedPromptPart,
   marksStub,
   type MarkedTurn,
 } from "../src/core/theseTwo/markedPrompt.ts";
@@ -1620,6 +1623,160 @@ describe("a marked message taints the conversation like a screen look (R69)", ()
       await r.brain.dispose();
     } finally {
       warn.mockRestore();
+    }
+  });
+});
+
+describe("the local samplers see the marks his turn's call carried (R76)", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "aichan-these-two-samplers-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+
+  /** Token logprobs spread enough that the span entropy asks for alternatives (KLE). */
+  const UNSURE: TokenLogprobEntry[] = ["The", " ammo", " pool", " is", " line", " 4212."].map(
+    (token) => ({
+      token,
+      logprob: -2.1,
+      topLogprobs: [
+        { token, logprob: -2.1 },
+        { token: " AB-1", logprob: -2.15 },
+        { token: " CD-2", logprob: -2.2 },
+        { token: " EF-3", logprob: -2.25 },
+        { token: " GH-4", logprob: -2.3 },
+      ],
+    }),
+  );
+  const HERE = { scope: "local-gguf", leavesMachine: false };
+  const OFF = { scope: "remote-internet", leavesMachine: true };
+  const ALTERNATIVE = "CanaryAlternative5e2d: the warning is unrelated.";
+
+  interface SideAsk {
+    instructions: string;
+    text: string;
+    options: unknown;
+  }
+
+  /**
+   * A brain at this PC whose replies come with unsure logprobs, and whose side questions are
+   * recorded. `strict`: Strict Verified Mode, whose check runs before her words are shown;
+   * otherwise the calibration turn hook runs the same check after them.
+   */
+  async function sampled(options: {
+    strict: boolean;
+    marks: readonly Mark[];
+    /** Where a side question would go; left out, the engine does not say. */
+    route?: { scope: string; leavesMachine: boolean } | null;
+    history?: boolean;
+  }): Promise<{ r: ScriptedBrain; asked: SideAsk[] }> {
+    const asked: SideAsk[] = [];
+    const { marksForTurn } = holding(options.marks);
+    const r = await atThisPc(dir, {
+      budgets: false,
+      history: options.history === true,
+      stepTelemetry: () => ({
+        step: 0,
+        estimatedInputTokens: 64,
+        contextSize: 16_384,
+        contextTrimmed: false,
+        droppedTurns: 0,
+        logprobs: UNSURE,
+      }),
+      engine: {
+        sideQuestion: (instructions: string, text: string, _signal: unknown, opts: unknown) => {
+          asked.push({ instructions, text, options: opts });
+          return Promise.resolve(ALTERNATIVE);
+        },
+        ...(options.route === undefined ? {} : { sideQuestionRoute: () => options.route }),
+      },
+      deps: {
+        marksForTurn,
+        strictVerifiedMode: () => options.strict,
+        conformalCalibrationStore: new ConformalCalibrationStore({
+          filePath: join(dir, "conformal-calibration.json"),
+        }),
+      },
+    });
+    r.script.reply = (prompt) => prompt.say("[[thinking]] The ammo pool is line 4212, Captain.");
+    return { r, asked };
+  }
+
+  for (const strict of [true, false]) {
+    const where = strict ? "Strict Verified Mode's check" : "the calibration hook";
+    it(`${where}: a marked turn's alternatives get the block the call carried, after his words`, async () => {
+      const { r, asked } = await sampled({ strict, marks: [A, B], route: HERE });
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+      expect(r.prompts[0]?.text).toContain(markedPromptPart(markedPairBlock([A, B], EVIDENCE)));
+      expect(asked.length).toBeGreaterThan(0);
+      for (const ask of asked) {
+        expect(ask.text).toBe(`${ASK}${markedPromptPart(markedPairBlock([A, B], EVIDENCE))}`);
+        expect(ask.instructions).toMatch(
+          /^Answer concisely and accurately \(independent check #\d\)\.$/,
+        );
+        // The engine checks again, at the call, that it stays here.
+        expect(ask.options).toEqual({ onThisPcOnly: true });
+      }
+      await r.brain.dispose();
+    });
+
+    it(`${where}: an unmarked turn's alternatives get his words alone, as before`, async () => {
+      const { r, asked } = await sampled({ strict, marks: [], route: HERE });
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+      expect(asked.length).toBeGreaterThan(0);
+      for (const ask of asked) {
+        expect(ask.text).toBe(ASK);
+        expect(ask.options).toBeUndefined();
+      }
+      await r.brain.dispose();
+    });
+
+    it(`${where}: with side questions going off this PC, or nobody saying where, a marked turn's samplers ask nothing`, async () => {
+      for (const route of [OFF, null, undefined]) {
+        const { r, asked } = await sampled({ strict, marks: [A, B], route });
+        r.brain.send(ASK);
+        await r.brain.whenIdle();
+        // Her call here carried them; no sampler is asked, with the block or without it.
+        expect(r.prompts[0]?.text).toContain("<marked_pair");
+        expect(asked).toEqual([]);
+        await r.brain.dispose();
+      }
+    });
+
+    it(`${where}: the same server off this PC is still asked on a turn without marks (control)`, async () => {
+      const { r, asked } = await sampled({ strict, marks: [], route: OFF });
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+      expect(asked.length).toBeGreaterThan(0);
+      for (const ask of asked) expect(ask.text).toBe(ASK);
+      await r.brain.dispose();
+    });
+  }
+
+  it("after a marked turn the alternatives fed only the numbers: no alternative or mark text is kept", async () => {
+    const canary = "CanaryMarkedLine2b9c";
+    const marks = [mark("A", `if (Ammo == 0) ${canary}();`, { anchor: FILE }), B];
+    for (const strict of [true, false]) {
+      const { r, asked } = await sampled({ strict, marks, route: HERE, history: true });
+      r.brain.send(ASK);
+      await r.brain.whenIdle();
+      expect(asked.length).toBeGreaterThan(0);
+      expect(asked.every((ask) => ask.text.includes(canary))).toBe(true);
+      const kept = JSON.stringify(r.history);
+      expect(kept).not.toContain("CanaryAlternative");
+      expect(kept).not.toContain(canary);
+      expect(JSON.stringify(r.events)).not.toContain("CanaryAlternative");
+      expect(JSON.stringify(r.traces)).not.toContain("CanaryAlternative");
+      await r.config.whenSaved();
+      await r.brain.dispose();
+      const file = await readFile(join(dir, "conversation.json"), "utf8");
+      expect(file).not.toContain("CanaryAlternative");
+      expect(file).not.toContain(canary);
+      await rm(join(dir, "conversation.json"), { force: true });
     }
   });
 });

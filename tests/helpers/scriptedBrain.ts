@@ -95,6 +95,13 @@ export async function scriptedBrain(
     history?: boolean;
     /** Where the engine says her model runs; none known by default. */
     locality?: InferenceLocalityView;
+    /**
+     * The step telemetry each prompt reports before its script runs (its token logprobs, say), as
+     * the managed llama-server does through `onStepTelemetry`; none by default.
+     */
+    stepTelemetry?: () => Record<string, unknown> | null;
+    /** More of the engine (a side question, where it would go...); stand-ins answer nothing. */
+    engine?: Record<string, unknown>;
     /** More of the brain's deps (a learner, an archive, a span verifier...). */
     deps?: Partial<Omit<BrainDeps, "config" | "memory" | "environment" | "engine" | "emit">>;
   } = {},
@@ -128,6 +135,7 @@ export async function scriptedBrain(
         signal: AbortSignal;
         stopOnAbortSignal?: boolean;
         beforeModelStep?: BeforeModelStepHook;
+        onStepTelemetry?: (telemetry: Record<string, unknown>) => void;
       },
     ): Promise<string> => {
       const functions: Prompted["functions"] = {};
@@ -157,6 +165,8 @@ export async function scriptedBrain(
           (await opts.beforeModelStep?.(ctx)) ?? undefined,
       };
       prompts.push(prompt);
+      const telemetry = options.stepTelemetry?.() ?? null;
+      if (telemetry !== null) opts.onStepTelemetry?.(telemetry);
       if (options.history) history.push({ type: "user", text });
       try {
         await script.reply(prompt, prompts.length);
@@ -189,6 +199,7 @@ export async function scriptedBrain(
       ...(options.locality
         ? { inferenceLocality: () => options.locality, effectiveLocality: () => options.locality }
         : {}),
+      ...options.engine,
     } as Record<string, unknown>,
     {
       get: (target, key: string) =>

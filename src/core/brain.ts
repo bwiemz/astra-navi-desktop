@@ -1961,21 +1961,23 @@ export class Brain {
     }
 
     let kleResult = null;
+    // On a marked turn, null where the side question would not stay on this PC: no KLE then.
+    const ask = this.samplerAsk(input.userText);
     if (
       tier1 &&
       tier1.shouldEscalateToKle &&
       !this.activeTurnLeavesMachine &&
-      this.deps.engine.sideQuestion
+      typeof this.deps.engine.sideQuestion === "function" &&
+      ask !== null
     ) {
-      const sideQuestion = this.deps.engine.sideQuestion.bind(this.deps.engine);
       const kleRun = await runConditionalKleSampling({
         primaryReply: input.candidateReply,
         tier1,
         embedder: this.deps.recall?.embedder ?? null,
         sampleAlternative: async (idx) => {
-          const alt = await sideQuestion(
+          const alt = await this.askSampler(
             `Answer concisely and accurately (independent check #${idx + 1}).`,
-            input.userText,
+            ask,
             input.signal,
           );
           return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
@@ -2036,9 +2038,11 @@ export class Brain {
           probeClient: () => this.deps.hiddenStateProbeClient ?? this.turnProbeClient,
           sampleAlternative: async (ctx, sampleIdx) => {
             if (this.activeTurnLeavesMachine || !this.deps.engine.sideQuestion) return "";
-            const alt = await this.deps.engine.sideQuestion(
+            const ask = this.samplerAsk(ctx.userText);
+            if (ask === null) return "";
+            const alt = await this.askSampler(
               `Answer concisely and accurately (independent check #${sampleIdx + 1}).`,
-              ctx.userText,
+              ask,
               this.abort?.signal,
             );
             return typeof alt === "string" ? stripThinkingBlocks(alt).trim() : "";
@@ -2046,6 +2050,32 @@ export class Brain {
         }),
       );
     }
+  }
+
+  /**
+   * What a local sampler (the KLE alternatives, and the calibration hook's) asks: his words, and
+   * on a turn whose call here carried his marks (8A, R76) the same marked part after them, as the
+   * call had it, so its alternatives answer the question she was asked. That part goes only to a
+   * side question that stays on this PC, which the engine checks again at the call itself
+   * (`onThisPcOnly`); where it would not, or nobody says where it goes, null: the sampler asks
+   * nothing, never his words alone. What the samplers answer feeds the entropy and abstention
+   * numbers only: it is never shown, kept in the conversation, or saved.
+   */
+  private samplerAsk(userText: string): { text: string; marked: boolean } | null {
+    const marks = this.turnMarksSent ? this.turnMarks : null;
+    if (marks === null) return { text: userText, marked: false };
+    if (!staysOnThisPc(this.deps.engine.sideQuestionRoute?.() ?? null)) return null;
+    return { text: `${userText}${markedPromptPart(marks.block)}`, marked: true };
+  }
+
+  private askSampler(
+    instructions: string,
+    ask: { text: string; marked: boolean },
+    signal: AbortSignal | undefined,
+  ): Promise<string | null> {
+    return ask.marked
+      ? this.deps.engine.sideQuestion(instructions, ask.text, signal, { onThisPcOnly: true })
+      : this.deps.engine.sideQuestion(instructions, ask.text, signal);
   }
 
   /**
