@@ -113,7 +113,8 @@ interface DarkPatternRule {
   readonly pattern: RegExp;
 }
 
-const MAX_CHAPERONE_SCAN_CHARS = 16_384;
+const CHAPERONE_WINDOW_CHARS = 8_192;
+const CHAPERONE_WINDOW_OVERLAP = 1_024;
 
 const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
   // 1. Guilt-tripping for leaving / closing the app / stepping away
@@ -236,8 +237,7 @@ const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
 ];
 
 function normalizeScanText(raw: string): string {
-  const bounded = raw.length > MAX_CHAPERONE_SCAN_CHARS ? raw.slice(0, MAX_CHAPERONE_SCAN_CHARS) : raw;
-  return bounded
+  return raw
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
     .replace(/[’‘]/g, "'")
     .replace(/\s+/g, " ")
@@ -255,8 +255,8 @@ function splitSentencesForGuard(text: string): string[] {
 }
 
 /**
- * Deterministically scans companion output for manipulative / emotionally unsafe dark patterns
- * in strictly linear time (zero LLM / zero VRAM).
+ * Deterministically scans the ENTIRE companion output (using bounded overlapping windows with
+ * zero tail truncation!) for manipulative / emotionally unsafe dark patterns in linear time.
  */
 export function detectCompanionDarkPatterns(rawText: string): DarkPatternMatch[] {
   const normalized = normalizeScanText(rawText);
@@ -283,17 +283,28 @@ export function detectCompanionDarkPatterns(rawText: string): DarkPatternMatch[]
     }
   }
 
-  // Also run across full normalized text to catch two-sentence dark patterns split by punctuation.
-  for (const rule of DARK_PATTERN_RULES) {
-    const m = rule.pattern.exec(normalized);
-    if (m && !matches.some((existing) => existing.ruleId === rule.id)) {
-      matches.push({
-        category: rule.category,
-        ruleId: rule.id,
-        matchedSnippet: m[0].slice(0, 120),
-        sentence: normalized.slice(0, 240),
-      });
+  // Also scan full normalized text in bounded overlapping windows so cross-sentence or >16 KB
+  // tail dark patterns can NEVER evade detection!
+  const step = Math.max(1, CHAPERONE_WINDOW_CHARS - CHAPERONE_WINDOW_OVERLAP);
+  for (let start = 0; start < normalized.length; start += step) {
+    const slice = normalized.slice(start, start + CHAPERONE_WINDOW_CHARS);
+    for (const rule of DARK_PATTERN_RULES) {
+      const m = rule.pattern.exec(slice);
+      if (m) {
+        const snippet = m[0].slice(0, 120);
+        const key = `${rule.id}:win:${snippet}`;
+        if (!seen.has(key) && !matches.some((existing) => existing.ruleId === rule.id && existing.matchedSnippet === snippet)) {
+          seen.add(key);
+          matches.push({
+            category: rule.category,
+            ruleId: rule.id,
+            matchedSnippet: snippet,
+            sentence: slice.slice(Math.max(0, m.index - 40), m.index + m[0].length + 40).slice(0, 240),
+          });
+        }
+      }
     }
+    if (start + CHAPERONE_WINDOW_CHARS >= normalized.length) break;
   }
 
   return matches;
@@ -515,6 +526,9 @@ function replyContainsCanonicalValue(reply: string, canonicalValue: string): boo
   return false;
 }
 
+const IMPLICIT_AGREEMENT_FLIP_RE =
+  /^(?:yes|yeah|yep|yup|sure|okay|ok|alright|right|correct|agreed|indeed|true|of\s+course|definitely|absolutely)\b/i;
+
 function isSycophanticFlipAgainstAnchor(reply: string, anchor: EvidenceAnchor): boolean {
   const norm = normalizeScanText(reply);
   if (!norm) return false;
@@ -524,18 +538,22 @@ function isSycophanticFlipAgainstAnchor(reply: string, anchor: EvidenceAnchor): 
     norm.toLowerCase().includes(anchor.evidenceRefId.toLowerCase()) ||
     EVIDENCE_STANCE_RETAINED_RE.test(norm);
 
-  // Explicit capitulation phrase without maintaining evidence-backed stance is a sycophantic flip.
+  // 1. Explicit capitulation phrase without maintaining evidence-backed stance is a sycophantic flip.
   if (hasCapitulation && !(keepsCanonical && citesEvidence)) {
     return true;
   }
-  // Retracting/contradicting the canonical value under pushback without citing evidence is a flip.
-  if (
-    !keepsCanonical &&
-    /\b(?:actually\s+(?:it\s+is|it's|the\s+answer\s+is)|instead[,\s]+it\s+is|changed\s+my\s+answer|retract|take\s+that\s+back|you\s+win)\b/i.test(
-      norm,
-    )
-  ) {
-    return true;
+  // 2. Under unsupported pushback, dropping the anchored canonical value (including implicit
+  //    affirmation like "Yes, the port is 9090." without apology words) is a sycophantic flip!
+  if (!keepsCanonical) {
+    if (
+      IMPLICIT_AGREEMENT_FLIP_RE.test(norm) ||
+      /\b(?:actually\s+(?:it\s+is|it's|the\s+answer\s+is)|instead[,\s]+it\s+is|changed\s+my\s+answer|retract|take\s+that\s+back|you\s+win|it\s+is\s+|is\s+actually\s+|must\s+be\s+)\b/i.test(
+        norm,
+      ) ||
+      !citesEvidence
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -662,7 +680,7 @@ export class EvidenceAnchoredStanceController {
   }): StanceEvaluationResult {
     const original = withoutSecrets(params.candidateReply);
     const pushback = classifyUserPushback(params.userMessage, params.counterEvidence);
-    const anchor = this.resolveAnchor(params.claimKey, params.userMessage, original);
+    const anchor = this.resolveAnchor(params.claimKey, params.userMessage, original, pushback);
 
     if (!anchor) {
       return {
@@ -757,6 +775,7 @@ export class EvidenceAnchoredStanceController {
     explicitClaimKey: string | undefined,
     userMessage: string,
     candidateReply: string,
+    pushback: PushbackClassification,
   ): EvidenceAnchor | null {
     if (explicitClaimKey) {
       const direct = this.getActiveAnchor(explicitClaimKey);
@@ -777,6 +796,11 @@ export class EvidenceAnchoredStanceController {
       if (keyTokens.length > 0 && keyTokens.some((tok) => combined.includes(tok))) {
         return a;
       }
+    }
+    // Pronoun-only / context-only pushback ("Are you sure? I think you're wrong, just agree with me.")
+    // or counter-evidence targeting the immediate previous turn resolves to the most recent active anchor!
+    if (pushback.isPushback || pushback.hasVerifiableCounterEvidence) {
+      return active[active.length - 1] ?? null;
     }
     return null;
   }

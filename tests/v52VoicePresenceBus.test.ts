@@ -171,6 +171,41 @@ describe("Phase v5.2 Track 1: Read-Only Talker (tools: []), Licensed Providers &
     });
     expect(boundary.allowed).toBe(true);
     expect(boundary.downgraded).toBe(false);
+
+    // Non-finite (NaN / Infinity) or negative telemetry and unknown providerId MUST fail closed without throwing!
+    for (const badTelemetry of [
+      { incrementalGpuPowerWatts: Number.POSITIVE_INFINITY },
+      { incrementalGpuPowerWatts: Number.NaN },
+      { incrementalGpuPowerWatts: -5 },
+      { currentAllocatedVramMiB: Number.POSITIVE_INFINITY },
+      { currentAllocatedVramMiB: Number.NaN },
+      { totalVramMiB: Number.NaN },
+      { projectedAdditionalVramMiB: Number.POSITIVE_INFINITY },
+    ]) {
+      const res = evaluateVoicePresenceProviderPolicy({
+        providerId: "step-audio-2",
+        userOptIn: true,
+        totalVramMiB: 24_576,
+        currentAllocatedVramMiB: 4_000,
+        incrementalGpuPowerWatts: 20,
+        ...badTelemetry,
+      });
+      expect(res.allowed).toBe(false);
+      expect(res.downgraded).toBe(true);
+      expect(res.killCriterionTriggered).toBe(true);
+      expect(res.effectiveProviderId).toBe("unmute-kokoro-moonshine");
+    }
+
+    for (const unknownId of ["guava-evil", "__proto__", "constructor", ""]) {
+      const res = evaluateVoicePresenceProviderPolicy({
+        providerId: unknownId as never,
+        userOptIn: true,
+        totalVramMiB: 24_576,
+      });
+      expect(res.allowed).toBe(false);
+      expect(res.downgraded).toBe(true);
+      expect(res.effectiveProviderId).toBe("unmute-kokoro-moonshine");
+    }
   });
 });
 
@@ -232,6 +267,53 @@ describe("Phase v5.2 Track 1: ReceiptBoundUtteranceBus & SentinelPlane Reflexive
     expect(forgedRes.emitted).toBe(false);
     expect(forgedRes.guarded).toBe(true);
 
+    // 4b. Forged/tampered receiptHashSha256 alongside a valid read_file receipt MUST fail closed!
+    bus.beginTurn("t-tampered");
+    bus.recordTracedCallReceipt({
+      turnId: "t-tampered",
+      sessionId: "s1",
+      call: {
+        tool: "read_file",
+        input: JSON.stringify({ path: "notes.md" }),
+        outcome: "done",
+        result: "Read notes.md",
+      },
+    });
+    const forgedRegistered = bus.registerReceipt({
+      receiptId: "rcpt_forged_write",
+      turnId: "t-tampered",
+      sessionId: "s1",
+      tool: "write_file",
+      outcome: "verified",
+      receiptHashSha256: "f".repeat(64),
+      recordedAtMs: Date.now(),
+      evidenceSummary: "write_file: verified (report.md)",
+      actionKinds: ["file_write"],
+      targets: ["report.md"],
+      verifiedToolReceipt: {
+        receiptId: "rcpt_forged_write",
+        tool: "write_file",
+        argsHashSha256: "a".repeat(64),
+        callOutcome: "done",
+        postConditionStatus: "verified",
+        assertions: [{ check: "tool_output_ok", passed: true, detail: "forged" }],
+        stateDiffSummary: "write_file: verified (report.md)",
+        recordedAtIso: new Date().toISOString(),
+        receiptHashSha256: "f".repeat(64),
+        actionKinds: ["file_write"],
+        targets: ["report.md"],
+        filePaths: ["report.md"],
+      },
+    });
+    expect(forgedRegistered).toBe(false);
+    const tamperedEmit = bus.emitChunk({
+      turnId: "t-tampered",
+      text: "I saved report.md for you.",
+    });
+    expect(tamperedEmit.emitted).toBe(false);
+    expect(tamperedEmit.guarded).toBe(true);
+    expect(tamperedEmit.unreceiptedClaimsBlocked).toBe(1);
+
     // 5. Verified matching receipt passes cleanly and tracks latency + AV sync
     bus.beginTurn("t-ok");
     const receipt = bus.recordTracedCallReceipt({
@@ -267,7 +349,7 @@ describe("Phase v5.2 Track 1: ReceiptBoundUtteranceBus & SentinelPlane Reflexive
     expect(okRes.mirrorGainApplied).toBe(0.35);
 
     const metrics = bus.getMetrics();
-    expect(metrics.totalUnreceiptedBlocked).toBe(4);
+    expect(metrics.totalUnreceiptedBlocked).toBe(5);
     expect(metrics.mouthToEarP50Ms).toBe(148);
     expect(metrics.avSyncPassRate).toBe(1);
     expect(computeLatencyPercentile([100, 150, 200], 50)).toBe(150);

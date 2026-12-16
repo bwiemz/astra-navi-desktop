@@ -226,6 +226,18 @@ describe("Phase v5.2 Track 1: Audio2Face-3D v3.0 BYO ResourceGovernor Gate & Co-
       }).eligible,
     ).toBe(false);
 
+    // Non-finite (NaN / Infinity) or negative telemetry MUST fail closed to 0-VRAM heuristics!
+    for (const bad of [
+      { projectedTotalVramMiB: Number.POSITIVE_INFINITY, incrementalGpuPowerWatts: 12 },
+      { projectedTotalVramMiB: Number.NaN, incrementalGpuPowerWatts: 12 },
+      { projectedTotalVramMiB: -100, incrementalGpuPowerWatts: 12 },
+      { projectedTotalVramMiB: 12_000, incrementalGpuPowerWatts: Number.NaN },
+      { projectedTotalVramMiB: 12_000, incrementalGpuPowerWatts: Number.POSITIVE_INFINITY },
+      { projectedTotalVramMiB: 12_000, incrementalGpuPowerWatts: -1 },
+    ]) {
+      expect(adapter.updateEligibility(bad).eligible).toBe(false);
+    }
+
     // Within both ceilings -> approved!
     expect(
       adapter.updateEligibility({
@@ -236,6 +248,22 @@ describe("Phase v5.2 Track 1: Audio2Face-3D v3.0 BYO ResourceGovernor Gate & Co-
   });
 
   it("maintains abs(Δ_AV) <= 30 ms across Audio2Face-3D VRM 1.0/PMX morphs, GestureLSM co-speech bones, and ProceduralAvatarController", () => {
+    // 1. Negative causal falsifiability test: catastrophic ±500 ms alternating desync MUST FAIL within30MsBudget!
+    const catTracker = new AvSyncClockTracker();
+    for (let i = 0; i < 20; i += 1) {
+      const audioMs = i * 16.667;
+      const catastrophicDelta = i % 2 === 0 ? 500 : -500;
+      const meas = catTracker.recordFrame(audioMs, audioMs + catastrophicDelta);
+      expect(meas.within30MsBudget).toBe(false);
+      expect(Math.abs(meas.residualSkewMs)).toBeGreaterThan(400);
+    }
+    const catTelemetry = catTracker.getTelemetry();
+    expect(catTelemetry.within30MsBudget).toBe(false);
+    expect(catTelemetry.withinBudgetCount).toBe(0);
+    expect(catTelemetry.passRate).toBe(0);
+    expect(catTelemetry.maxAbsResidualSkewMs).toBeGreaterThan(400);
+
+    // 2. Realistic steady hardware offset (+22 ms) + ±5 ms jitter converges causally within <= 30 ms
     const tracker = new AvSyncClockTracker();
     for (let i = 0; i < 60; i += 1) {
       const audioMs = i * 16.667;

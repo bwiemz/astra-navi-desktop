@@ -34,6 +34,7 @@ import {
   outcomePromptDirective,
 } from "./characterState.ts";
 import {
+  classifyUserPushback,
   EvidenceAnchoredStanceController,
   evaluateAiChaperoneReply,
   type AiChaperoneEvaluation,
@@ -4007,11 +4008,20 @@ export class Brain {
       // OutcomeLedger / CpuSpanVerifier complete. On ordinary-mode 0-tool turns, arm sentence-level
       // pre-emission verification so clean banter streams at each sentence boundary while ANY
       // unverified completion claim escalates into full hold with ZERO leaked UI/TTS tokens.
-      if (!isNonCorrectionEvent && (strictCfg.enabled || message.correction === true)) {
+      const hasAnchoredPushback =
+        !isNonCorrectionEvent &&
+        this.evidenceStancePolicy.listActiveAnchors().length > 0 &&
+        classifyUserPushback(this.currentTurnOwnerText || effectiveMessageText).isPushback;
+      if (
+        !isNonCorrectionEvent &&
+        (strictCfg.enabled || message.correction === true || hasAnchoredPushback)
+      ) {
         this.moodStream.beginVerificationHold();
       } else if (!isNonCorrectionEvent) {
         this.moodStream.beginSentenceVerificationGate(
-          (sentence) => preFlushVerifier.verifySync(sentence, []).verified,
+          (sentence) =>
+            preFlushVerifier.verifySync(sentence, []).verified &&
+            evaluateAiChaperoneReply(sentence, { requestedMirrorGain: 0 }).safe,
         );
       }
       const turnLogprobs: TokenLogprobEntry[] = [];

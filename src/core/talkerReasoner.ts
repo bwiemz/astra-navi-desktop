@@ -336,37 +336,85 @@ export function evaluateVoicePresenceProviderPolicy(
 ): VoicePresenceProviderPolicyDecision {
   assertReadOnlyTalkerTools(options.requestedTools);
 
+  if (
+    typeof options.providerId !== "string" ||
+    !Object.hasOwn(VOICE_PRESENCE_PROVIDER_CATALOG, options.providerId)
+  ) {
+    const safeFallback = VOICE_PRESENCE_PROVIDER_CATALOG["unmute-kokoro-moonshine"];
+    return {
+      allowed: false,
+      downgraded: true,
+      killCriterionTriggered: false,
+      requestedProvider: safeFallback,
+      effectiveProviderId: "unmute-kokoro-moonshine",
+      gpuTalkerAllowed: false,
+      audio2FaceOptInAllowed: false,
+      projectedTotalVramMiB: 0,
+      vramCeilingMiB: V52_GPU_16GB_VRAM_CEILING_MIB,
+      incrementalGpuPowerWatts: 0,
+      powerCeilingWatts: V52_GPU_POWER_DELTA_CEILING_WATTS,
+      readOnlyTools: READ_ONLY_TALKER_TOOLS,
+      reason: `Rejected unknown voice presence provider "${withoutSecrets(String(options.providerId))}"; failing closed to unmute-kokoro-moonshine.`,
+    };
+  }
+
   const descriptor = VOICE_PRESENCE_PROVIDER_CATALOG[options.providerId];
   const fallbackId: VoicePresenceProviderId | "heuristic-zero-vram" =
     descriptor.role === "face-animation" ? "heuristic-zero-vram" : "unmute-kokoro-moonshine";
 
+  const makeInvalidTelemetryDowngrade = (field: string, raw: unknown): VoicePresenceProviderPolicyDecision => ({
+    allowed: false,
+    downgraded: true,
+    killCriterionTriggered: true,
+    requestedProvider: descriptor,
+    effectiveProviderId: fallbackId,
+    gpuTalkerAllowed: false,
+    audio2FaceOptInAllowed: false,
+    projectedTotalVramMiB: V52_GPU_16GB_VRAM_CEILING_MIB + 1,
+    vramCeilingMiB: V52_GPU_16GB_VRAM_CEILING_MIB,
+    incrementalGpuPowerWatts: V52_GPU_POWER_DELTA_CEILING_WATTS + 1,
+    powerCeilingWatts: V52_GPU_POWER_DELTA_CEILING_WATTS,
+    readOnlyTools: READ_ONLY_TALKER_TOOLS,
+    reason: `ResourceGovernor v5.2 fail-closed: invalid non-finite or negative ${field} (${String(raw)}); auto-downgraded "${descriptor.id}" to ${fallbackId}.`,
+  });
+
+  // Fail closed on ANY invalid/non-finite/negative caller-supplied VRAM or GPU power telemetry!
+  const telemetryFields: Array<readonly [string, unknown]> = [
+    ["totalVramMiB", options.totalVramMiB],
+    ["currentAllocatedVramMiB", options.currentAllocatedVramMiB],
+    ["projectedAdditionalVramMiB", options.projectedAdditionalVramMiB],
+    ["incrementalGpuPowerWatts", options.incrementalGpuPowerWatts],
+  ];
+  for (const [field, val] of telemetryFields) {
+    if (val !== undefined && (typeof val !== "number" || !Number.isFinite(val) || val < 0)) {
+      return makeInvalidTelemetryDowngrade(field, val);
+    }
+  }
+
   const tierProfile = options.resourceGovernor?.getTierProfile();
   const totalVramMiB =
-    typeof options.totalVramMiB === "number" && Number.isFinite(options.totalVramMiB)
-      ? Math.max(0, options.totalVramMiB)
+    options.totalVramMiB !== undefined
+      ? options.totalVramMiB
       : tierProfile
         ? Math.round(tierProfile.nominalVramGb * 1024)
         : 16_384;
 
   const residentMiB =
-    typeof options.currentAllocatedVramMiB === "number" &&
-    Number.isFinite(options.currentAllocatedVramMiB)
-      ? Math.max(0, options.currentAllocatedVramMiB)
+    options.currentAllocatedVramMiB !== undefined
+      ? options.currentAllocatedVramMiB
       : options.resourceGovernor
         ? Math.round(options.resourceGovernor.allocatedVramBytes() / (1024 * 1024))
         : 0;
 
   const additionalMiB =
-    typeof options.projectedAdditionalVramMiB === "number" &&
-    Number.isFinite(options.projectedAdditionalVramMiB)
-      ? Math.max(0, options.projectedAdditionalVramMiB)
+    options.projectedAdditionalVramMiB !== undefined
+      ? options.projectedAdditionalVramMiB
       : descriptor.estimatedVramMiB;
 
   const projectedTotalVramMiB = Math.round(residentMiB + additionalMiB);
   const incrementalGpuPowerWatts =
-    typeof options.incrementalGpuPowerWatts === "number" &&
-    Number.isFinite(options.incrementalGpuPowerWatts)
-      ? Math.max(0, options.incrementalGpuPowerWatts)
+    options.incrementalGpuPowerWatts !== undefined
+      ? options.incrementalGpuPowerWatts
       : descriptor.estimatedPowerDeltaWatts;
 
   const isCpuZeroVram = descriptor.estimatedVramMiB === 0 && additionalMiB === 0;

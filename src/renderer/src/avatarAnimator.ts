@@ -720,13 +720,28 @@ export class ProceduralAvatarController {
       this.lastAudioClockMs,
       options.gestureFrameTimestampMs,
     );
-    const visualTs =
-      faceMeas?.compensatedTimestampMs ??
-      gestureMeas?.compensatedTimestampMs ??
-      options.faceFrameTimestampMs ??
-      options.gestureFrameTimestampMs ??
-      this.lastAudioClockMs;
-    this.avSyncTracker.recordFrame(this.lastAudioClockMs, visualTs);
+    // Track the raw worst-case visual timestamp directly (never double-compensating an already-adjusted timestamp).
+    const candidates: number[] = [];
+    if (options.faceFrameTimestampMs !== undefined) {
+      candidates.push(options.faceFrameTimestampMs);
+    } else if (faceMeas) {
+      candidates.push(faceMeas.rawFrameTimestampMs);
+    }
+    if (options.gestureFrameTimestampMs !== undefined) {
+      candidates.push(options.gestureFrameTimestampMs);
+    } else if (gestureMeas) {
+      candidates.push(gestureMeas.rawFrameTimestampMs);
+    }
+    let worstVisualTs = this.lastAudioClockMs;
+    if (candidates.length > 0) {
+      worstVisualTs = candidates[0] ?? this.lastAudioClockMs;
+      for (const ts of candidates) {
+        if (Math.abs(ts - this.lastAudioClockMs) > Math.abs(worstVisualTs - this.lastAudioClockMs)) {
+          worstVisualTs = ts;
+        }
+      }
+    }
+    this.avSyncTracker.recordFrame(this.lastAudioClockMs, worstVisualTs);
     return this.avSyncTracker.getTelemetry();
   }
 

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
   enforceOutcomeSpeechHonesty,
@@ -189,6 +189,13 @@ function hasSupplementalAffirmativeCompletionClaim(text: string): boolean {
   return false;
 }
 
+function constantTimeSha256Equals(a: string, b: string): boolean {
+  if (!/^[0-9a-f]{64}$/i.test(a) || !/^[0-9a-f]{64}$/i.test(b)) return false;
+  const bufA = Buffer.from(a.toLowerCase(), "hex");
+  const bufB = Buffer.from(b.toLowerCase(), "hex");
+  return bufA.length === 32 && bufB.length === 32 && timingSafeEqual(bufA, bufB);
+}
+
 function verifyReceiptIntegrity(receipt: ToolExecutionReceipt): boolean {
   if (!receipt || receipt.outcome !== "verified") return false;
   const v = receipt.verifiedToolReceipt;
@@ -197,7 +204,10 @@ function verifyReceiptIntegrity(receipt: ToolExecutionReceipt): boolean {
   }
   const { receiptHashSha256: recordedHash, ...base } = v;
   const expectedHash = createHash("sha256").update(JSON.stringify(base)).digest("hex");
-  return recordedHash === expectedHash && receipt.receiptHashSha256 === expectedHash;
+  return (
+    constantTimeSha256Equals(recordedHash, expectedHash) &&
+    constantTimeSha256Equals(receipt.receiptHashSha256, expectedHash)
+  );
 }
 
 const MAX_RETAINED_TURNS = 64;
@@ -361,30 +371,73 @@ export class ReceiptBoundUtteranceBus {
     return receipt;
   }
 
-  /** Directly registers an already-constructed `ToolExecutionReceipt` onto its turn. */
-  registerReceipt(receipt: ToolExecutionReceipt): void {
+  /**
+   * Directly registers an already-constructed `ToolExecutionReceipt` onto its turn.
+   * Cryptographically verifies `receiptHashSha256` before marking any entry as verified in
+   * `OutcomeLedger` or the receipt lookup maps; tampered receipts fail closed as `"failed"`.
+   */
+  registerReceipt(receipt: ToolExecutionReceipt): boolean {
     const st = this.ensureTurn(receipt.turnId);
+    const integrityOk = verifyReceiptIntegrity(receipt);
+    const claimedVerified =
+      receipt.outcome === "verified" || receipt.verifiedToolReceipt?.postConditionStatus === "verified";
+    const tampered = claimedVerified && !integrityOk;
+
+    if (tampered) {
+      const downgradedVerifiedReceipt: VerifiedToolReceipt = {
+        ...receipt.verifiedToolReceipt,
+        callOutcome: "failed",
+        postConditionStatus: "failed",
+        assertions: [
+          ...(receipt.verifiedToolReceipt?.assertions ?? []),
+          {
+            check: "receipt_sha256_integrity",
+            passed: false,
+            detail: "Tampered or mismatched receiptHashSha256 rejected fail-closed.",
+          },
+        ],
+      };
+      const downgraded: ToolExecutionReceipt = Object.freeze({
+        ...receipt,
+        outcome: "failed",
+        verifiedToolReceipt: downgradedVerifiedReceipt,
+      });
+      st.receipts.push(downgraded);
+      st.ledger.recordToolResult({
+        tool: receipt.tool,
+        result: "Tampered receipt hash rejected fail-closed.",
+        callOutcome: "failed",
+        ok: false,
+        explicitKind: "failed",
+        target: receipt.targets[0],
+        receipt: receipt.receiptId,
+      });
+      return false;
+    }
+
     st.receipts.push(receipt);
-    st.receiptById.set(receipt.receiptId, receipt);
-    st.receiptById.set(receipt.verifiedToolReceipt.receiptId, receipt);
-    st.receiptByHash.set(receipt.receiptHashSha256, receipt);
-    st.receiptByHash.set(`sha256:${receipt.receiptHashSha256.slice(0, 24)}`, receipt);
+    if (integrityOk) {
+      st.receiptById.set(receipt.receiptId, receipt);
+      st.receiptById.set(receipt.verifiedToolReceipt.receiptId, receipt);
+      st.receiptByHash.set(receipt.receiptHashSha256, receipt);
+      st.receiptByHash.set(`sha256:${receipt.receiptHashSha256.slice(0, 24)}`, receipt);
+    }
     if (!receipt.outcomeRecord) {
       st.ledger.recordToolResult({
         tool: receipt.tool,
         result: receipt.evidenceSummary,
-        callOutcome: receipt.verifiedToolReceipt.callOutcome,
-        ok: receipt.outcome === "verified",
-        explicitKind:
-          receipt.outcome === "verified"
-            ? "verified_complete"
-            : receipt.outcome === "failed"
-              ? "failed"
-              : "executed_unverified",
+        callOutcome: integrityOk ? receipt.verifiedToolReceipt.callOutcome : "failed",
+        ok: integrityOk,
+        explicitKind: integrityOk
+          ? "verified_complete"
+          : receipt.outcome === "failed"
+            ? "failed"
+            : "executed_unverified",
         target: receipt.targets[0],
         receipt: receipt.receiptId,
       });
     }
+    return integrityOk;
   }
 
   /** Queues a chunk for streaming dispatch (dropped synchronously if barge-in fires). */
@@ -453,8 +506,20 @@ export class ReceiptBoundUtteranceBus {
     }
 
     // Gather verified receipts with cryptographic integrity check.
+    // Pass ONLY integrity-verified receipts (plus explicitly non-verified failed/dry_run/unverified receipts)
+    // to CpuSpanVerifier; any receipt claiming verified without a valid SHA-256 hash is stripped/failed!
     const verifiedReceipts = st.receipts.filter(verifyReceiptIntegrity);
-    const verifiedToolReceipts = st.receipts.map((r) => r.verifiedToolReceipt);
+    const verifiedToolReceipts: VerifiedToolReceipt[] = st.receipts.map((r) => {
+      if (verifyReceiptIntegrity(r)) return r.verifiedToolReceipt;
+      if (r.verifiedToolReceipt.postConditionStatus === "verified") {
+        return {
+          ...r.verifiedToolReceipt,
+          callOutcome: "failed",
+          postConditionStatus: "failed",
+        };
+      }
+      return r.verifiedToolReceipt;
+    });
     const matchedReceiptIds = new Set<string>();
     let unreceiptedReason: string | null = null;
 

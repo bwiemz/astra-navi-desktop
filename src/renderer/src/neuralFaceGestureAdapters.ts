@@ -266,6 +266,7 @@ export interface AvSyncTelemetry {
 export class AvSyncClockTracker {
   private readonly maxSkewMs: number;
   private readonly smoothingAlpha: number;
+  private readonly maxSlewMsPerFrame: number;
   private estimatedOffsetMs = 0;
   private framesMeasured = 0;
   private withinBudgetCount = 0;
@@ -273,32 +274,33 @@ export class AvSyncClockTracker {
   private lastResidualSkewMs = 0;
   private lastRawSkewMs = 0;
 
-  constructor(options: { maxSkewMs?: number; smoothingAlpha?: number } = {}) {
+  constructor(options: { maxSkewMs?: number; smoothingAlpha?: number; maxSlewMsPerFrame?: number } = {}) {
     this.maxSkewMs = Math.max(5, Math.min(100, options.maxSkewMs ?? AV_SYNC_MAX_SKEW_MS));
     this.smoothingAlpha = clamp(options.smoothingAlpha ?? 0.35, 0.05, 0.95);
+    this.maxSlewMsPerFrame = Math.max(1, Math.min(25, options.maxSlewMsPerFrame ?? 8));
   }
 
   /**
-   * Measures raw audio-vs-visual frame skew and applies bounded clock-lock drift compensation
-   * so the rendered visual frame stays within `|Δ_AV| <= 30 ms` of the audio playback clock.
+   * Causally measures audio-vs-visual frame skew using the PRIOR clock-offset estimate FIRST,
+   * then updates the offset estimate for SUBSEQUENT frames via bounded slew-limited EMA so
+   * single-frame catastrophic desync spikes (e.g. ±500 ms) are NEVER retroactively erased!
    */
   recordFrame(audioClockMs: number, visualFrameTimestampMs: number): AvSyncFrameMeasurement {
     const safeAudio = Number.isFinite(audioClockMs) ? audioClockMs : 0;
     const safeVisual = Number.isFinite(visualFrameTimestampMs) ? visualFrameTimestampMs : safeAudio;
     const rawSkewMs = safeVisual - safeAudio;
 
-    // Update running clock-offset estimate smoothly, and hard-snap when drift exceeds half-budget.
-    if (Math.abs(rawSkewMs - this.estimatedOffsetMs) > this.maxSkewMs * 0.5) {
-      this.estimatedOffsetMs = rawSkewMs;
-    } else {
-      this.estimatedOffsetMs =
-        this.estimatedOffsetMs + (rawSkewMs - this.estimatedOffsetMs) * this.smoothingAlpha;
-    }
-
-    const compensatedTimestampMs = safeVisual - this.estimatedOffsetMs;
+    // 1. Causal compensation: apply ONLY the prior offset estimate to this frame.
+    const priorOffsetMs = this.estimatedOffsetMs;
+    const compensatedTimestampMs = safeVisual - priorOffsetMs;
     const residualSkewMs = Number((compensatedTimestampMs - safeAudio).toFixed(3));
     const absResidual = Math.abs(residualSkewMs);
     const within30MsBudget = absResidual <= this.maxSkewMs;
+
+    // 2. Bounded causal EMA + slew-rate update for SUBSEQUENT frames only.
+    const rawUpdate = (rawSkewMs - priorOffsetMs) * this.smoothingAlpha;
+    const slewedUpdate = clamp(rawUpdate, -this.maxSlewMsPerFrame, this.maxSlewMsPerFrame);
+    this.estimatedOffsetMs = priorOffsetMs + slewedUpdate;
 
     this.framesMeasured += 1;
     if (within30MsBudget) this.withinBudgetCount += 1;
@@ -441,23 +443,71 @@ export function evaluateNeuralAvatarAdapterEligibility(
         "Audio2Face-3D v3.0 (NVIDIA Open Model License) is strictly opt-in BYO and requires explicit byoNvidiaLicenseAccepted=true; using 0-VRAM heuristics.",
     };
   }
-  // Phase v5.2 ResourceGovernor kill-criterion: auto-downgrade if incremental GPU power > 40 W.
-  if (
-    typeof options.incrementalGpuPowerWatts === "number" &&
-    Number.isFinite(options.incrementalGpuPowerWatts) &&
-    options.incrementalGpuPowerWatts > NEURAL_AVATAR_MAX_POWER_DELTA_WATTS
-  ) {
-    return {
-      eligible: false,
-      mode: "heuristic-zero-vram",
-      reason: `ResourceGovernor v5.2 kill-criterion tripped: incremental GPU power (${options.incrementalGpuPowerWatts.toFixed(1)} W) exceeds ${NEURAL_AVATAR_MAX_POWER_DELTA_WATTS} W ceiling; using 0-VRAM heuristics.`,
-    };
+  // Phase v5.2 ResourceGovernor kill-criterion: fail closed on non-finite/negative or > 40 W power telemetry.
+  if (options.incrementalGpuPowerWatts !== undefined) {
+    if (
+      typeof options.incrementalGpuPowerWatts !== "number" ||
+      !Number.isFinite(options.incrementalGpuPowerWatts) ||
+      options.incrementalGpuPowerWatts < 0
+    ) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 fail-closed: invalid incrementalGpuPowerWatts (${String(options.incrementalGpuPowerWatts)}); using 0-VRAM heuristics.`,
+      };
+    }
+    if (options.incrementalGpuPowerWatts > NEURAL_AVATAR_MAX_POWER_DELTA_WATTS) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 kill-criterion tripped: incremental GPU power (${options.incrementalGpuPowerWatts.toFixed(1)} W) exceeds ${NEURAL_AVATAR_MAX_POWER_DELTA_WATTS} W ceiling; using 0-VRAM heuristics.`,
+      };
+    }
+  }
+  // Phase v5.2 ResourceGovernor fail-closed on non-finite/negative projectedTotalVramMiB regardless of tier.
+  if (options.projectedTotalVramMiB !== undefined) {
+    if (
+      typeof options.projectedTotalVramMiB !== "number" ||
+      !Number.isFinite(options.projectedTotalVramMiB) ||
+      options.projectedTotalVramMiB < 0
+    ) {
+      return {
+        eligible: false,
+        mode: "heuristic-zero-vram",
+        reason: `ResourceGovernor v5.2 fail-closed: invalid projectedTotalVramMiB (${String(options.projectedTotalVramMiB)}); using 0-VRAM heuristics.`,
+      };
+    }
   }
   if (options.lanPinnedVerified === true) {
     return {
       eligible: true,
       mode: "neural-opt-in",
       reason: `Approved ${requirements.label} over verified pinned-mTLS LAN.`,
+    };
+  }
+  if (
+    options.totalVramGb !== undefined &&
+    (typeof options.totalVramGb !== "number" ||
+      !Number.isFinite(options.totalVramGb) ||
+      options.totalVramGb < 0)
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `Invalid totalVramGb (${String(options.totalVramGb)}); using 0-VRAM heuristics.`,
+    };
+  }
+  if (
+    options.freeVramGb !== undefined &&
+    options.freeVramGb !== null &&
+    (typeof options.freeVramGb !== "number" ||
+      !Number.isFinite(options.freeVramGb) ||
+      options.freeVramGb < 0)
+  ) {
+    return {
+      eligible: false,
+      mode: "heuristic-zero-vram",
+      reason: `Invalid freeVramGb (${String(options.freeVramGb)}); using 0-VRAM heuristics.`,
     };
   }
   const totalVramGb =
@@ -467,8 +517,7 @@ export function evaluateNeuralAvatarAdapterEligibility(
   // Phase v5.2 ResourceGovernor kill-criterion: on <= 16 GB consumer GPUs, VRAM projection > 14.5 GB (14,848 MiB) auto-downgrades!
   if (
     totalVramGb <= 16 &&
-    typeof options.projectedTotalVramMiB === "number" &&
-    Number.isFinite(options.projectedTotalVramMiB) &&
+    options.projectedTotalVramMiB !== undefined &&
     options.projectedTotalVramMiB > NEURAL_AVATAR_16GB_VRAM_CEILING_MIB
   ) {
     return {
