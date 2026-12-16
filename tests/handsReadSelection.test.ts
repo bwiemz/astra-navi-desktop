@@ -288,6 +288,43 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
+      "finds Konsole's row width from its cells' boxes, since it answers 0 for every point",
+      () => {
+        // Measured on Konsole 26.08 (Task 14): get_offset_at_point answers 0 wherever it is
+        // asked, while get_character_extents puts offset 110 one row below offset 0.
+        const ran = python([
+          FAKE_BUS,
+          "print(hands.konsole_first_offset_below(lambda i: (i // 110) * 15, 3080))",
+          "print(hands.konsole_first_offset_below(lambda i: 0, 3080))",
+          "print(hands.konsole_first_offset_below(lambda i: (i // 110) * 15, 1))",
+          "W = 12",
+          "rows = ['one', '', 'two']",
+          "term = Node('terminal', ifaces=['Text'])",
+          "term.texts = ''.join(r + '\\n' * (W - len(r)) for r in rows)",
+          "class Box: pass",
+          "class KonsoleText(TextApi):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): return n.texts[i:j + 1]",
+          "    @staticmethod",
+          "    def get_character_extents(n, i, edge):",
+          "        b = Box(); b.x, b.y, b.width, b.height = (i % W) * 8, (i // W) * 15, 8, 15",
+          "        return b",
+          "    @staticmethod",
+          "    def get_offset_at_point(n, x, y, edge): return 0",
+          "class CoordType: WINDOW = 1",
+          "FakeAtspi.Text, FakeAtspi.CoordType = KonsoleText, CoordType",
+          "print(hands._konsole_row_width(term))",
+          "frame = Node('frame', children=[term]); frame.active = True",
+          "bus.apps = [App('konsole', frame)]",
+          "term.selection = (0, 2 * W + 2)",
+          "print(repr(hands.read_selection()['text']))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["110", "0", "0", "12", String.raw`'one\n\ntwo'`]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
       "sets cut whenever a read stopped early",
       () => {
         const ran = python([

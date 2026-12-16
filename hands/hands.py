@@ -994,10 +994,28 @@ def konsole_selection(
     return konsole_selection_cut(text_at, start, end, width)[0]
 
 
+def konsole_first_offset_below(top_of: Callable[[int], int], count: int) -> int:
+    """The first offset whose cell sits on a lower row than offset 0's, which is the row
+    width. `top_of(i)` answers the top of cell i's box, in any frame that is the same for
+    every cell. Cells run left to right, then down, so a binary search needs about ten
+    reads. 0 when no cell within the first 1001 is lower."""
+    top = top_of(0)
+    low, high = 1, min(count - 1, 1000)
+    if high < 1 or top_of(high) <= top:
+        return 0
+    while low < high:
+        middle = (low + high) // 2
+        if top_of(middle) > top:
+            high = middle
+        else:
+            low = middle + 1
+    return low
+
+
 def konsole_row_width(offset_below: Callable[[], int], count: int) -> int:
-    """Cells in one row of Konsole's grid. `offset_below()` answers the text offset at the
-    middle of the first cell of the second row, which is the width. 0 (unknown) when the
-    probe fails, or answers nonsense: not 1..1000, or a width the grid does not divide by."""
+    """Cells in one row of Konsole's grid. `offset_below()` answers the offset of the first
+    cell of the second row, which is the width. 0 (unknown) when the probe fails, or
+    answers nonsense: not 1..1000, or a width the grid does not divide by."""
     try:
         width = int(offset_below())
     except Exception:  # noqa: BLE001 - any failure of the probe means "unknown"
@@ -1233,16 +1251,18 @@ def _chrome_selection(root: Any) -> tuple[list[tuple[str, str]], int, int, bool]
 
 
 def _konsole_row_width(node: Any) -> int:
-    """Konsole's cells a row, from where the first cell of the second row sits."""
+    """Konsole's cells a row, from where its cells' boxes start a second row. Its
+    get_offset_at_point answers 0 for every point (measured on Konsole 26.08), and its
+    boxes are placed from the terminal's own corner, so only their tops are compared."""
+    count = Atspi.Text.get_character_count(node)
 
     def below() -> int:
         edge = Atspi.CoordType.WINDOW
-        box = Atspi.Text.get_character_extents(node, 0, edge)
-        return Atspi.Text.get_offset_at_point(
-            node, box.x + box.width // 2, box.y + box.height + box.height // 2, edge
+        return konsole_first_offset_below(
+            lambda i: Atspi.Text.get_character_extents(node, i, edge).y, count
         )
 
-    return konsole_row_width(below, Atspi.Text.get_character_count(node))
+    return konsole_row_width(below, count)
 
 
 def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | None:
