@@ -852,6 +852,24 @@ describe("the highlight", () => {
       expect(overlay.marksBlocked()).toBe("not-now");
       await overlay.setGameActive(false);
       expect(overlay.marksBlocked()).toBeNull();
+      // The anti-cheat lock may end; Wayland without KWin stays as it is.
+      const guard = { isVirtualHidLocked: () => true, onLockChange: () => () => undefined };
+      const guarded = overlayWindow({
+        antiCheatGuard: guard as unknown as GuidedCoachOverlayWindowOptions["antiCheatGuard"],
+      });
+      expect(guarded.overlay.marksBlocked()).toBe("not-now");
+      const gnome = overlayWindow({
+        linuxDesktopEnv: {
+          sessionType: "wayland",
+          desktop: "GNOME",
+          isKdeWayland: false,
+          isFlatpak: false,
+          overlayMode: "kwin-script",
+          notice: null,
+        },
+      });
+      const here = process.platform === "linux" ? "not-here" : null;
+      expect(gnome.overlay.marksBlocked()).toBe(here);
 
       expect(await overlay.showMarks(marks)).toBe(true);
       const win = windows[0];
