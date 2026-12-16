@@ -261,6 +261,33 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
     );
 
     it(
+      "takes Konsole's selection end as its last selected cell, as Konsole copies it",
+      () => {
+        // Measured on Konsole 26.08 (Task 14): get_selection reported (118, 125) for a selection
+        // Konsole itself copies as "ZEBRA_42", cells 118 to 125 inclusive.
+        const ran = python([
+          FAKE_BUS,
+          "W = 20",
+          "row = 'say ZEBRA_42 now'",
+          "term = Node('terminal', ifaces=['Text'])",
+          "term.texts = row + '\\n' * (W - len(row))",
+          "class KonsoleText(TextApi):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): return n.texts[i:j + 1]",
+          "FakeAtspi.Text = KonsoleText",
+          "frame = Node('frame', children=[term]); frame.active = True",
+          "bus.apps = [App('konsole', frame)]",
+          "term.selection = (4, 11)",
+          "print(repr(hands.read_selection()['text']))",
+          "term.selection = (4, 4)",
+          "print(repr(hands.read_selection().get('text')))",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["'ZEBRA_42'", "'Z'"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
       "sets cut whenever a read stopped early",
       () => {
         const ran = python([

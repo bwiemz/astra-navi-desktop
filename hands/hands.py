@@ -1257,10 +1257,12 @@ def _read_selected(toolkit: str, frame: Any) -> tuple[str, int, int, bool] | Non
     start, end = chosen[0][2], chosen[-1][3]
     if toolkit == "konsole":
         terminal = chosen[0][4]
+        # Konsole's selection ends at its last selected cell, not past it (measured: the
+        # range it reported as 118..125 is what it copies, eight cells), so one is added.
         text, short = konsole_selection_cut(
             lambda i, j: Atspi.Text.get_text(terminal, i, j),
             start,
-            end,
+            end + 1,
             _konsole_row_width(terminal),
         )
         return text, start, end, cut or short
