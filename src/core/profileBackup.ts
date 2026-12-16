@@ -65,6 +65,10 @@ import {
   type AnlifeImportSummary,
   type AnlifeVerifyResult,
 } from "./anlifeBundle.ts";
+import {
+  DREAMING3_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+} from "./dreaming3Compartments.ts";
 import { SDFT_ADAPTERS_DIR_NAME } from "./sdftEpochManager.ts";
 import { UPDATE_FLOOR_SEALED_FILE } from "./signedRuntimeManifest.ts";
 import { UPDATER_STATE_SEALED_FILE } from "./signedUpdater.ts";
@@ -313,6 +317,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   "sdft-epochs.enc",
   "sdft-signing-key.enc",
   SDFT_ADAPTERS_DIR_NAME,
+  DREAMING3_COMPARTMENTS_SEALED_FILE,
+  DREAMING3_ADAPTERS_DIR_NAME,
   "skill-evolution-ledger.enc",
   "skill-evolution-signing-key.enc",
   UPDATER_STATE_SEALED_FILE,

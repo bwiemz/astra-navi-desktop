@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import type { CrashHealthStore } from "./crashReport.ts";
+import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
@@ -128,6 +129,18 @@ export const ErasureCascadeReceiptSchema = z.object({
         bumpedEpoch: z.number().int().min(0),
       })
       .optional(),
+    dreaming3Adapters: z
+      .object({
+        executed: z.boolean(),
+        shreddedCompartmentCount: z.number().int().min(0),
+        shreddedAdapterFiles: z.number().int().min(0),
+        zeroizedBytes: z.number().int().min(0),
+        residualAdapterFiles: z.number().int().min(0),
+        retrainedCompartmentCount: z.number().int().min(0),
+        bumpedEpochs: z.number().int().min(0),
+        stagingManifestsCleared: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -166,6 +179,15 @@ export interface ErasureCascadeSurfaces {
   readonly signingPrivateKeyPem?: string;
   /** Optional Phase v5.3 Host-RAM KV Tier Manager zeroized immediately on compartment erasure. */
   readonly hostRamKvTier?: HostRamKvTierManager | null;
+  /** Optional Phase v5.4 Dreaming 3.0 compartment adapter manager shredded atomically on erasure (`DurableUn` Rule 3). */
+  readonly dreaming3Compartments?: Pick<
+    Dreaming3CompartmentManager,
+    "shredForErasureCascade"
+  > | null;
+  /** Optional frozen base model SHA-256 used if clean remaining records retrain after single-record cascade deletion. */
+  readonly dreaming3BaseModelSha256?: string;
+  /** Whether to retrain remaining clean records after shredding affected compartment adapters (default `false` for full wipe). */
+  readonly dreaming3RetrainRemaining?: boolean;
 }
 
 export interface ErasureCascadeRequest {
@@ -884,6 +906,43 @@ export async function executeCryptographicErasure(
     }
   }
 
+  // Optional Phase v5.4 Dreaming 3.0 compartment adapters + staging manifests atomic shredding (Exact-Deletion Rule 3)
+  let dreaming3AdaptersSurface:
+    | {
+        executed: boolean;
+        shreddedCompartmentCount: number;
+        shreddedAdapterFiles: number;
+        zeroizedBytes: number;
+        residualAdapterFiles: number;
+        retrainedCompartmentCount: number;
+        bumpedEpochs: number;
+        stagingManifestsCleared: number;
+      }
+    | undefined;
+  if (surfaces.dreaming3Compartments) {
+    const d3Res = await surfaces.dreaming3Compartments.shredForErasureCascade({
+      ...(compartmentId ? { compartmentId } : {}),
+      targetIds: [...expandedCascadeIds],
+      matchTokens: allMatchNeedles,
+      ...(surfaces.dreaming3BaseModelSha256
+        ? { baseModelSha256: surfaces.dreaming3BaseModelSha256 }
+        : {}),
+      ...(surfaces.dreaming3RetrainRemaining !== undefined
+        ? { retrainRemaining: surfaces.dreaming3RetrainRemaining }
+        : {}),
+    });
+    dreaming3AdaptersSurface = {
+      executed: d3Res.executed,
+      shreddedCompartmentCount: d3Res.shreddedCompartmentCount,
+      shreddedAdapterFiles: d3Res.shreddedAdapterFiles,
+      zeroizedBytes: d3Res.zeroizedBytes,
+      residualAdapterFiles: d3Res.residualAdapterFiles,
+      retrainedCompartmentCount: d3Res.retrainedCompartmentCount,
+      bumpedEpochs: d3Res.bumpedEpochs,
+      stagingManifestsCleared: d3Res.stagingManifestsCleared,
+    };
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -942,6 +1001,7 @@ export async function executeCryptographicErasure(
         invalidationCommands: [...cowAudit.invalidationCommands],
       },
       ...(hostRamKvTierSurface ? { hostRamKvTier: hostRamKvTierSurface } : {}),
+      ...(dreaming3AdaptersSurface ? { dreaming3Adapters: dreaming3AdaptersSurface } : {}),
     },
     prevReceiptHash,
   };

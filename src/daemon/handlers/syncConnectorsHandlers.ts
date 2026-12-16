@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Brain } from "../../core/brain.ts";
 import type { CompanionStateStore } from "../../core/companionState.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
+import type { Dreaming3CompartmentManager } from "../../core/dreaming3Compartments.ts";
 import { probeDreamingWindow } from "../../core/dreamingProbe.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
@@ -144,6 +145,7 @@ export interface SyncConnectorsHandlerDeps {
   getMemoryDreamer: () => MemoryDreamer | null;
   getOpenLoops?: () => OpenLoopTracker | null;
   getInterruptionTelemetry?: () => InterruptionTelemetryStore | null;
+  getDreaming3Compartments?: () => Dreaming3CompartmentManager | null;
   getSkillLoader: () => SkillMdLoader | null;
   getImportedSkillRecord: () => ImportedSkillRecord | null;
   getListenersStatus: () => ListenersRuntimeStatus;
@@ -1115,6 +1117,7 @@ export function createSyncConnectorsHandlers(
         peerSync: syncEngine,
         dataDir: deps.dataPath,
         receiptStore: getErasureReceiptStore(),
+        dreaming3Compartments: deps.getDreaming3Compartments?.() ?? null,
       },
     });
   }

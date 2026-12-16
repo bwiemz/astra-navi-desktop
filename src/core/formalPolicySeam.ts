@@ -1435,8 +1435,14 @@ export function validateActionGraphTaintCtl(
 
 export const PluginVerificationEnvelopeSchema = z.object({
   schemaVersion: z.literal(1).default(1),
-  /** Optional proof system identifier (e.g. `"progent-ir-v1"`, `"wasi-capability-proof-v1"`, `"zk-attestation-v1"`). */
-  proofFormat: z.enum(["progent-ir-v1", "wasi-capability-proof-v1", "zk-attestation-v1"]),
+  /** Optional proof system identifier (including additive Phase v5.4 Verus/Dafny + Quint PCC formats). */
+  proofFormat: z.enum([
+    "progent-ir-v1",
+    "wasi-capability-proof-v1",
+    "zk-attestation-v1",
+    "verus-quint-pcc-v1",
+    "dafny-quint-pcc-v1",
+  ]),
   /** Declarative Policy IR attested by the plugin author/auditor. */
   policyIr: DeclarativePolicyIrSchema,
   /** 64-hex SHA-256 commitment over the attested proof artifact or formal capability invariant set. */
@@ -1445,6 +1451,14 @@ export const PluginVerificationEnvelopeSchema = z.object({
   verifiedCtlFormulas: z.array(z.string().min(1).max(120)).max(16).default([]),
   /** Optional verifier / auditor identity string. */
   attestedBy: z.string().min(1).max(120).optional(),
+  /** Optional Phase v5.4 additive trust-tier request requiring Verus/Dafny + Quint proof verification. */
+  requestedTrustTier: z.enum(["verified-proof-carrying"]).optional(),
+  /** Optional Verus or Dafny proof artifact SHA-256 digest bound into the signed manifest envelope. */
+  proofArtifactSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+  /** Optional Quint temporal specification SHA-256 digest bound into the signed manifest envelope. */
+  quintSpecSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+  /** Optional Quint verified trace/invariant digest SHA-256 bound into the signed manifest envelope. */
+  quintTraceDigestSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
 });
 
 export type PluginVerificationEnvelope = z.infer<typeof PluginVerificationEnvelopeSchema>;

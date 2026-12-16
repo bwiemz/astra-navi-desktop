@@ -1,10 +1,15 @@
 import type { ArchivedTurn, ConversationArchive } from "./archive.ts";
+import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import {
+  DreamingJournal,
   buildMemoryTextFingerprint,
   buildTripleFingerprint,
-  DreamingJournal,
   type DreamingJournalEntry,
 } from "./dreamingJournal.ts";
+import {
+  evaluateCandidateForEvomal,
+  type ImmutableEvaluatorGate,
+} from "./immutableEvaluatorIsolation.ts";
 import { insertEpisodeRow } from "./episodeRows.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
@@ -240,6 +245,10 @@ export interface DreamingRunDeps {
   memoryOs?: MemoryOsStore;
   /** Optional strictly local-only Letta Sleep-Time LLM distiller over clean owner turns. */
   sleepTimeDistiller?: SleepTimeDistillerFn;
+  /** Optional Phase v5.4 opt-in Dreaming 3.0 compartment manager (strictly skills & style only). */
+  dreaming3?: Dreaming3CompartmentManager | null;
+  /** Optional Phase v5.4 immutable-evaluator isolation gate for procedural skill refinements. */
+  immutableEvaluatorGate?: ImmutableEvaluatorGate | null;
   dedupeThreshold?: number;
   /** Optional ACT-R activation archival threshold (default `-1.5`). */
   actrDecayThreshold?: number;
@@ -1470,19 +1479,46 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
   // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
   memory.syncToStore();
 
-  // Promote verified sleep-time procedural lessons into Memory OS Tier 4 (strictly isolated from personal facts).
-  if (deps.memoryOs && sleepTimeLessons.length > 0) {
+  // Promote verified sleep-time procedural lessons into Memory OS Tier 4 (strictly isolated from personal facts)
+  // and optionally into opt-in Dreaming 3.0 skill compartments after anti-EVOMAL & immutable-evaluator screening.
+  if (sleepTimeLessons.length > 0 && (deps.memoryOs || deps.dreaming3)) {
     for (const lesson of sleepTimeLessons) {
-      await deps.memoryOs.recordProceduralSkill({
-        id: `dream-skill-${lesson.lessonId}`,
-        name: lesson.topic,
-        description: `Verified sleep-time procedural lesson (${lesson.language})`,
-        triggerPattern: lesson.topic,
-        steps: [lesson.topic],
-        verified: true,
-        tags: ["dreaming", lesson.language],
-        provenanceParents: [lesson.memoryId, lesson.journalId],
+      const evomalCheck = evaluateCandidateForEvomal({
+        candidateId: `dream-skill-${lesson.lessonId}`,
+        rawTextPayloads: [lesson.topic],
       });
+      if (evomalCheck.blocked) continue;
+      if (deps.immutableEvaluatorGate) {
+        const gateRes = await deps.immutableEvaluatorGate.verifyBeforePromotion({
+          candidateId: `dream-skill-${lesson.lessonId}`,
+          rawTextPayloads: [lesson.topic],
+        });
+        if (!gateRes.allowed) continue;
+      }
+      if (deps.memoryOs) {
+        await deps.memoryOs.recordProceduralSkill({
+          id: `dream-skill-${lesson.lessonId}`,
+          name: lesson.topic,
+          description: `Verified sleep-time procedural lesson (${lesson.language})`,
+          triggerPattern: lesson.topic,
+          steps: [lesson.topic],
+          verified: true,
+          tags: ["dreaming", lesson.language],
+          provenanceParents: [lesson.memoryId, lesson.journalId],
+        });
+      }
+      if (deps.dreaming3?.enabled) {
+        await deps.dreaming3.admitRecord({
+          id: `dream-skill-${lesson.lessonId}`,
+          compartmentId: "skills:procedural",
+          domain: "skill",
+          title: lesson.topic,
+          prompt: `Apply verified procedural workflow for ${lesson.topic}`,
+          response: lesson.topic,
+          tags: ["dreaming", "skill", lesson.language],
+          provenanceClass: "owner_direct",
+        });
+      }
     }
   }
 
