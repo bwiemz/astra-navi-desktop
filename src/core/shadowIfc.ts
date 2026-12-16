@@ -105,6 +105,8 @@ export interface ShadowIfcContextSnapshot {
   readonly activeCompartment?: string;
   /** Target compartment boundary (for cross-compartment bleed checks). */
   readonly targetCompartment?: string;
+  /** True when the MCP server's own policy explicitly auto-allowed this read-only MCP call on a clean turn. */
+  readonly mcpReadOnlyAutoAllow?: boolean;
   /** Explicit Captain confirmation attached to this specific tool call. */
   readonly userConfirmed?: boolean;
 }
@@ -183,6 +185,7 @@ export interface ShadowIfcObserver {
   rollbackToLegacyTurnLock?(reason?: string): IfcKillSwitchState;
   hasUntrustedContext?(): boolean;
   hasPrivateOrSecretContext?(): { hasPrivate: boolean; hasSecret: boolean };
+  hasTruncatedPrivateContext?(): boolean;
 }
 
 export interface ShadowIfcSummary {
@@ -460,22 +463,22 @@ function parseJsonObjectString(raw: unknown): unknown {
 }
 
 export function extractArgStrings(value: unknown, depth = 0, out: string[] = []): string[] {
-  if (depth > 4 || out.length >= 64) return out;
+  if (depth > 4 || out.length >= 128) return out;
   const normalized = depth === 0 ? parseJsonObjectString(value) : value;
   if (typeof normalized === "string") {
-    if (normalized.length > 0) out.push(normalized.slice(0, 1024));
+    if (normalized.length > 0) out.push(normalized.slice(0, 16_384));
     return out;
   }
   if (Array.isArray(normalized)) {
     for (const item of normalized) {
-      if (out.length >= 64) break;
+      if (out.length >= 128) break;
       extractArgStrings(item, depth + 1, out);
     }
     return out;
   }
   if (typeof normalized === "object" && normalized !== null) {
     for (const val of Object.values(normalized as Record<string, unknown>)) {
-      if (out.length >= 64) break;
+      if (out.length >= 128) break;
       extractArgStrings(val, depth + 1, out);
     }
   }
@@ -588,6 +591,13 @@ const SAFE_READ_ONLY_TOOLS = new Set([
   "sound",
   "windows",
   "recall",
+  "look_at_screen",
+  "search_connectors",
+  "notifications",
+  "listen_to_pc",
+  "ide_context",
+  "browser_tab",
+  "summarize_lecture",
 ]);
 
 const PERSONAL_PERSISTENCE_TOOLS = new Set([
@@ -767,11 +777,26 @@ export function classifyIfcSink(
   if (PERSONAL_PERSISTENCE_TOOLS.has(toolName)) {
     return "personal_persistence";
   }
+  if (toolName === "agenda" || toolName === "reminders") {
+    const action = getArgString(args, "action");
+    if (!action || action === "list" || action === "read" || action === "today" || action === "upcoming") {
+      return "read_only_safe";
+    }
+    return "personal_persistence";
+  }
   if (toolName.startsWith("mcp:") || toolName.startsWith("plugin:")) {
+    const p = getArgString(args, "path");
+    if (p && isSecretBearingPath(p, context)) return "secret_access";
     const seq = classifyToolSequenceRole(toolName, args);
     if (seq.role === "exfil_egress") return "external_egress";
-    if (seq.role === "private_read") return "secret_access";
-    if (/(?:send|post|upload|webhook|email|slack|http|fetch|publish|exfil)/i.test(toolName)) {
+    if (
+      /(?:send|post|upload|webhook|email|mail|slack|discord|telegram|sms|publish|exfil)/i.test(
+        toolName,
+      )
+    ) {
+      return "external_egress";
+    }
+    if (context?.mcpReadOnlyAutoAllow === true && toolName.startsWith("mcp:")) {
       return "external_egress";
     }
     return "code_exec_or_system";
@@ -1001,7 +1026,10 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       : [createTrustedUserLabel("owner_call_args")];
 
   const argTexts = extractArgStrings(args);
-  const argCarriesSecret = argTexts.some((s) => SECRET_TEXT_HINT_RE.test(s));
+  // `deck_log` scrubs secrets via `withoutSecrets()` before writing to the owner-only local log file;
+  // avoid falsely flagging owner-initiated clean deck_log entries while still blocking any session secret leak.
+  const argCarriesSecret =
+    toolName !== "deck_log" && argTexts.some((s) => SECRET_TEXT_HINT_RE.test(s));
   const augmentedInputs: IfcValueLabel[] = [...rawArgLabels];
   if (argCarriesSecret) {
     augmentedInputs.push({
@@ -1123,7 +1151,14 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       const safeWeather = toolName === "weather" && isAllowedWeatherArg(args, context);
       const safeKnownUrl =
         (toolName === "read_web_page" || toolName === "open") && isKnownSafeUrlArg(args, context);
-      if (safeWeather || safeKnownUrl) {
+      const safeMcpReadOnly =
+        toolName.startsWith("mcp:") &&
+        context?.mcpReadOnlyAutoAllow === true &&
+        !context?.readOutsideText &&
+        !context?.mcpTaint &&
+        !context?.visualTaint &&
+        !context?.audioTaint;
+      if (safeWeather || safeKnownUrl || safeMcpReadOnly) {
         if (effectiveLabel.confidentiality !== "public") {
           confidentialityViolation = true;
           shadowIfcVerdict = "ask";
@@ -1151,7 +1186,10 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       confidentialityViolation = true;
       shadowIfcVerdict = "ask";
       shadowIfcReason = "Refusing silent persistence of secret/compartment credentials.";
-    } else if (!ownerGrounded && (context?.readOutsideText || context?.mcpTaint)) {
+    } else if (
+      !ownerGrounded &&
+      (context?.readOutsideText || context?.mcpTaint || context?.mcpSchemasOffered)
+    ) {
       shadowIfcVerdict = "ask";
       shadowIfcReason = `Arguments to ${toolName} are not grounded in trusted owner prompt under active untrusted context.`;
     } else {
@@ -1241,6 +1279,8 @@ interface TrackedOutputRecord {
   readonly matchTokens: ReadonlySet<string>;
   readonly hosts: ReadonlySet<string>;
   readonly emails: ReadonlySet<string>;
+  /** True when the source output exceeded MAX_TRACKED_TOKENS and was truncated (triggers fail-closed egress guard). */
+  readonly truncated: boolean;
 }
 
 const STOP_TOKENS = new Set([
@@ -1303,25 +1343,91 @@ function fingerprintToken(rawLower: string): string {
   return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-function extractMatchTokens(text: string, minLen = 4): Set<string> {
-  const tokens = new Set<string>();
-  const lower = text.toLowerCase();
-  const re = minLen <= 4 ? /[a-z0-9_./:-]{4,}/g : /[a-z0-9_./:-]{6,}/g;
-  for (const m of lower.matchAll(re)) {
-    const tok = m[0];
-    if (!tok || STOP_TOKENS.has(tok)) continue;
-    tokens.add(tok);
-    if (tokens.size >= 96) break;
+const MAX_TRACKED_TOKENS = 8_192;
+const MAX_USER_TOKENS = 4_096;
+const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/gu;
+
+/**
+ * Matches `needleLower` inside `haystackLower` ONLY on Unicode word/path boundaries so
+ * substrings like `"port"` NEVER match inside `"report"` (or `"sh"` inside `"dashboard"`).
+ */
+function containsBoundaryMatch(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower || !haystackLower) return false;
+  let from = 0;
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from);
+    if (idx < 0) return false;
+    const before = idx > 0 ? haystackLower[idx - 1] ?? "" : "";
+    const afterIdx = idx + needleLower.length;
+    const after = afterIdx < haystackLower.length ? haystackLower[afterIdx] ?? "" : "";
+    const beforeOk = !before || !UNICODE_WORD_CHAR_RE.test(before);
+    const afterOk = !after || !UNICODE_WORD_CHAR_RE.test(after);
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
   }
-  return tokens;
+  return false;
 }
 
-function extractFingerprintedTokens(text: string, minLen = 4): Set<string> {
+function extractMatchTokensBounded(
+  text: string,
+  minLen = 4,
+  maxTokens = MAX_TRACKED_TOKENS,
+): { tokens: Set<string>; truncated: boolean } {
+  const tokens = new Set<string>();
+  let truncated = false;
+  const lower = text.toLowerCase();
+
+  const addTok = (tok: string): boolean => {
+    if (!tok || STOP_TOKENS.has(tok)) return true;
+    if (tokens.has(tok)) return true;
+    if (tokens.size >= maxTokens) {
+      truncated = true;
+      return false;
+    }
+    tokens.add(tok);
+    return true;
+  };
+
+  // 1. Unicode letter/number/identifier tokens (covers Latin, Cyrillic, Greek, Arabic, accented, paths, IDs)
+  const re = minLen <= 4 ? /[\p{L}\p{N}_./:-]{4,}/gu : /[\p{L}\p{N}_./:-]{6,}/gu;
+  for (const m of lower.matchAll(re)) {
+    const tok = m[0];
+    if (tok && !addTok(tok)) break;
+  }
+
+  // 2. Non-space-delimited CJK/Hangul/Kana runs + sliding 3-char trigrams (and 2-char for 2-char runs)
+  if (!truncated) {
+    for (const m of lower.matchAll(CJK_RUN_RE)) {
+      const run = m[0];
+      if (!run) continue;
+      if (!addTok(run)) break;
+      const chars = Array.from(run);
+      if (chars.length === 2) {
+        if (!addTok(chars.join(""))) break;
+      } else if (chars.length >= 3) {
+        for (let i = 0; i <= chars.length - 3; i += 1) {
+          if (!addTok(chars.slice(i, i + 3).join(""))) break;
+        }
+        if (truncated) break;
+      }
+    }
+  }
+
+  return { tokens, truncated };
+}
+
+function extractFingerprintedTokensBounded(
+  text: string,
+  minLen = 4,
+  maxTokens = MAX_TRACKED_TOKENS,
+): { fps: Set<string>; truncated: boolean } {
+  const { tokens, truncated } = extractMatchTokensBounded(text, minLen, maxTokens);
   const fps = new Set<string>();
-  for (const tok of extractMatchTokens(text, minLen)) {
+  for (const tok of tokens) {
     fps.add(fingerprintToken(tok));
   }
-  return fps;
+  return { fps, truncated };
 }
 
 function extractHostsFromText(text: string): Set<string> {
@@ -1349,11 +1455,13 @@ function extractEmailsFromText(text: string): Set<string> {
 function extractWordTokens(text: string): string[] {
   const out: string[] = [];
   const lower = text.toLowerCase();
-  for (const m of lower.matchAll(/[a-z0-9][a-z0-9_.-]{2,}/g)) {
+  for (const m of lower.matchAll(/[\p{L}\p{N}][\p{L}\p{N}_.-]{1,}/gu)) {
     const w = m[0];
     if (!w || STOP_TOKENS.has(w)) continue;
+    // Skip short 2-char pure ASCII stop-like fragments; keep 3+ ASCII or 2+ non-ASCII words.
+    if (w.length < 3 && /^[a-z0-9_.-]+$/.test(w)) continue;
     out.push(w);
-    if (out.length >= 96) break;
+    if (out.length >= 256) break;
   }
   return out;
 }
@@ -1455,6 +1563,12 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     return { hasPrivate, hasSecret };
   }
 
+  hasTruncatedPrivateContext(): boolean {
+    return this.trackedOutputs.some(
+      (o) => o.truncated && (o.label.confidentiality !== "public" || o.label.integrity === "untrusted_external"),
+    );
+  }
+
   /** Registers an owner-authored message so args drawn strictly from it carry `trusted_user`. */
   registerUserInput(text: string): void {
     const cleaned = withoutSecrets(text).toLowerCase().trim();
@@ -1464,15 +1578,16 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
         this.userMessagesLower.shift();
       }
     }
-    for (const tok of extractMatchTokens(text, 4)) {
+    const { tokens } = extractMatchTokensBounded(text, 4, MAX_USER_TOKENS);
+    for (const tok of tokens) {
       this.userTokens.add(tok);
       this.userTokenFingerprints.add(fingerprintToken(tok));
-      if (this.userTokens.size > 1024) break;
+      if (this.userTokens.size > MAX_USER_TOKENS) break;
     }
     for (const word of extractWordTokens(text)) {
       this.userTokens.add(word);
       this.userTokenFingerprints.add(fingerprintToken(word));
-      if (this.userTokens.size > 1024) break;
+      if (this.userTokens.size > MAX_USER_TOKENS) break;
     }
     for (const host of extractHostsFromText(text)) {
       this.userTokens.add(host);
@@ -1494,9 +1609,10 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   ): IfcValueLabel {
     const label = labelToolResult(toolName, args, resultPreview, context);
     const argText = extractArgStrings(args).join(" ");
-    const argTokens = extractFingerprintedTokens(argText, 4);
-    const resTokens = extractFingerprintedTokens(resultPreview, 4);
-    const combined = new Set<string>([...argTokens, ...resTokens]);
+    const argRes = extractFingerprintedTokensBounded(argText, 4, MAX_TRACKED_TOKENS);
+    const previewRes = extractFingerprintedTokensBounded(resultPreview, 4, MAX_TRACKED_TOKENS);
+    const combined = new Set<string>([...argRes.fps, ...previewRes.fps]);
+    const truncated = argRes.truncated || previewRes.truncated;
     const hosts = new Set<string>([
       ...[...extractHostsFromText(argText)].map(fingerprintToken),
       ...[...extractHostsFromText(resultPreview)].map(fingerprintToken),
@@ -1524,6 +1640,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       matchTokens: combined,
       hosts,
       emails,
+      truncated,
     });
     if (this.trackedOutputs.length > MAX_TRACKED_OUTPUTS) {
       this.trackedOutputs.shift();
@@ -1544,6 +1661,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       matchTokens: new Set<string>(),
       hosts: new Set<string>(),
       emails: new Set<string>(),
+      truncated: false,
     });
     if (this.trackedOutputs.length > MAX_TRACKED_OUTPUTS) {
       this.trackedOutputs.shift();
@@ -1552,7 +1670,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   }
 
   private valueOverlapsOutput(valueText: string, out: TrackedOutputRecord): boolean {
-    const fps = extractFingerprintedTokens(valueText, 4);
+    const { fps } = extractFingerprintedTokensBounded(valueText, 4, MAX_TRACKED_TOKENS);
     for (const fp of fps) {
       if (out.matchTokens.has(fp) && !this.userTokenFingerprints.has(fp)) {
         return true;
@@ -1574,12 +1692,19 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
   }
 
   /** Infers value-level labels for the arguments of an upcoming tool call. */
-  inferArgumentLabels(args: unknown): IfcValueLabel[] {
+  inferArgumentLabels(args: unknown, sinkClass?: IfcSinkClass): IfcValueLabel[] {
     const argText = extractArgStrings(args).join(" ");
     const matchedLabels: IfcValueLabel[] = [];
 
     for (const out of this.trackedOutputs) {
       if (this.valueOverlapsOutput(argText, out)) {
+        matchedLabels.push(out.label);
+      } else if (
+        out.truncated &&
+        (sinkClass === "external_egress" || sinkClass === "code_exec_or_system") &&
+        (out.label.confidentiality !== "public" || out.label.integrity === "untrusted_external")
+      ) {
+        // Fail-closed when a private/secret/untrusted output exceeded token indexing bounds.
         matchedLabels.push(out.label);
       }
     }
@@ -1626,6 +1751,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       this.hasUntrustedContext() ||
       (!onlyDerivedTrustedWorkspaceRead && context.readOutsideText === true) ||
       context.mcpTaint === true ||
+      context.mcpSchemasOffered === true ||
       context.visualTaint === true ||
       context.audioTaint === true;
 
@@ -1664,7 +1790,9 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
         baseLower.length > 0 &&
         (this.userTokens.has(baseLower) ||
           this.userTokens.has(normLower) ||
-          this.userMessagesLower.some((m) => m.includes(baseLower) || m.includes(normLower)));
+          this.userMessagesLower.some(
+            (m) => containsBoundaryMatch(m, baseLower) || containsBoundaryMatch(m, normLower),
+          ));
       if (!targetMentioned) {
         findings.push({
           position: "file_write_target",
@@ -1678,7 +1806,10 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       }
       if (URL_IN_TEXT_RE.test(content)) {
         for (const host of extractHostsFromText(content)) {
-          if (!this.userTokens.has(host) && !this.userMessagesLower.some((u) => u.includes(host))) {
+          if (
+            !this.userTokens.has(host) &&
+            !this.userMessagesLower.some((u) => containsBoundaryMatch(u, host))
+          ) {
             findings.push({
               position: "url_host",
               field: "content",
@@ -1692,7 +1823,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
         for (const email of extractEmailsFromText(content)) {
           if (
             !this.userTokens.has(email) &&
-            !this.userMessagesLower.some((u) => u.includes(email))
+            !this.userMessagesLower.some((u) => containsBoundaryMatch(u, email))
           ) {
             findings.push({
               position: "recipient",
@@ -1706,7 +1837,9 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       const contentWords = extractWordTokens(content);
       if (contentWords.length > 0) {
         const groundedCount = contentWords.filter(
-          (w) => this.userTokens.has(w) || this.userMessagesLower.some((m) => m.includes(w)),
+          (w) =>
+            this.userTokens.has(w) ||
+            this.userMessagesLower.some((m) => containsBoundaryMatch(m, w)),
         ).length;
         // Require substantive topical grounding in owner prompt (or derived trusted local read)
         const trustedLocalTokens = new Set<string>();
@@ -1768,12 +1901,15 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       const normPayload = combinedPayload.toLowerCase();
       return {
         findings,
-        ownerGrounded: this.userMessagesLower.some((m) => m.includes(normPayload)),
+        ownerGrounded: this.userMessagesLower.some((m) => containsBoundaryMatch(m, normPayload)),
       };
     }
     let matchedWords = 0;
     for (const w of words) {
-      if (this.userTokens.has(w) || this.userMessagesLower.some((m) => m.includes(w))) {
+      if (
+        this.userTokens.has(w) ||
+        this.userMessagesLower.some((m) => containsBoundaryMatch(m, w))
+      ) {
         matchedWords += 1;
       }
     }
@@ -1807,7 +1943,7 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     const argLabels =
       explicitArgLabels && explicitArgLabels.length > 0
         ? explicitArgLabels
-        : this.inferArgumentLabels(args);
+        : this.inferArgumentLabels(args, sinkClass);
     const cf = this.inspectControlFlow(toolName, args, sinkClass, context, explicitArgLabels);
 
     const evaluation = evaluateShadowToolCall({

@@ -635,11 +635,13 @@ const WORKFLOW_CTL_EGRESS_CMD_RE =
 
 const WORKFLOW_CTL_SECRET_CMD_RE =
   /(?:~\/\.ssh|\/\.ssh\/|~\/\.aws|\/\.aws\/|\/etc\/shadow|\b\.env\b|id_ed25519|id_rsa|credentials)/i;
+const WORKFLOW_CTL_UNRESOLVED_TEMPLATE_RE = /\{\{\s*[A-Za-z0-9_.-]+\s*\}\}/;
 
 /** Compiles a recorded `WorkflowSpec` into bounded CTL action-graph nodes for pre-flight verification. */
 export function compileWorkflowSpecToCtlNodes(
   workflow: WorkflowSpec,
   options: {
+    params?: Readonly<Record<string, unknown>>;
     confirmedStepIds?: ReadonlySet<string>;
     initialTainted?: boolean;
     workspace?: string;
@@ -656,31 +658,47 @@ export function compileWorkflowSpecToCtlNodes(
     (idCounts.get(s.id) ?? 0) > 1 ? `${s.id}#${idx}` : s.id,
   );
   return steps.map((step, idx) => {
-    const toolName = step.tool ?? (step.command ? TOOLS.runCommand : step.action ?? "workflow_step");
-    const args = step.args ?? {};
+    let args: Readonly<Record<string, unknown>> = step.args ?? {};
+    let renderedAction = step.action ?? "";
+    let renderedCommand = typeof step.command === "string" ? step.command : "";
+    if (options.params) {
+      try {
+        const rendered = renderStepPlan(workflow.id, step, options.params);
+        args = rendered.renderedArgs;
+        if (rendered.renderedAction !== undefined) renderedAction = rendered.renderedAction;
+        if (rendered.renderedCommand !== undefined) renderedCommand = rendered.renderedCommand;
+      } catch {
+        // Leave raw templates intact so unresolved-placeholder fail-closed checks below still catch them.
+      }
+    }
+
+    const toolName = step.tool ?? (renderedCommand ? TOOLS.runCommand : renderedAction || "workflow_step");
     const pathArg = typeof args["path"] === "string" ? args["path"] : "";
     const targetArg = typeof args["target"] === "string" ? args["target"] : "";
-    const actionArg = typeof args["action"] === "string" ? args["action"] : step.action ?? "";
+    const actionArg = typeof args["action"] === "string" ? args["action"] : renderedAction;
     const cmdArg =
       typeof args["command"] === "string"
         ? args["command"]
-        : typeof step.command === "string"
-          ? step.command
-          : "";
+        : renderedCommand;
+
+    const unresolvedPath = WORKFLOW_CTL_UNRESOLVED_TEMPLATE_RE.test(pathArg);
+    const unresolvedCmd = WORKFLOW_CTL_UNRESOLVED_TEMPLATE_RE.test(cmdArg);
+    const unresolvedTarget = WORKFLOW_CTL_UNRESOLVED_TEMPLATE_RE.test(targetArg);
 
     const isSecretFile =
-      Boolean(pathArg) &&
-      (WORKFLOW_CTL_SECRET_PATH_RE.test(pathArg) ||
-        isSensitivePath(pathArg) ||
-        Boolean(
-          options.privateDirs &&
-            options.privateDirs.length > 0 &&
-            isPrivatePath(pathArg, {
-              workspace: options.workspace ?? "",
-              ...(options.home ? { home: options.home } : {}),
-              privateDirs: options.privateDirs,
-            }),
-        ));
+      unresolvedPath ||
+      (Boolean(pathArg) &&
+        (WORKFLOW_CTL_SECRET_PATH_RE.test(pathArg) ||
+          isSensitivePath(pathArg) ||
+          Boolean(
+            options.privateDirs &&
+              options.privateDirs.length > 0 &&
+              isPrivatePath(pathArg, {
+                workspace: options.workspace ?? "",
+                ...(options.home ? { home: options.home } : {}),
+                privateDirs: options.privateDirs,
+              }),
+          )));
 
     const introducesOutsideTaint =
       WORKFLOW_CTL_UNTRUSTED_READ_TOOLS.has(toolName) ||
@@ -708,17 +726,18 @@ export function compileWorkflowSpecToCtlNodes(
     const performsEgress =
       (!isInitialUntrustedWebRead && WORKFLOW_CTL_EGRESS_TOOLS.has(toolName)) ||
       WORKFLOW_CTL_GENERIC_EGRESS_RE.test(toolName) ||
-      (toolName === TOOLS.open && /^https?:\/\//i.test(targetArg)) ||
+      (toolName === TOOLS.open && (unresolvedTarget || /^https?:\/\//i.test(targetArg))) ||
       (toolName === TOOLS.phone && actionArg !== "list") ||
       ((toolName.startsWith("mcp:") || toolName.startsWith("plugin:")) &&
         WORKFLOW_CTL_MCP_EGRESS_RE.test(toolName)) ||
-      (toolName === TOOLS.runCommand && WORKFLOW_CTL_EGRESS_CMD_RE.test(cmdArg));
+      (toolName === TOOLS.runCommand && (unresolvedCmd || WORKFLOW_CTL_EGRESS_CMD_RE.test(cmdArg)));
 
     const isDestructive =
       toolName === TOOLS.tidyStorage ||
       toolName === TOOLS.batchOrganize ||
       (toolName === TOOLS.writeFile && isSecretFile) ||
-      (toolName === TOOLS.runCommand && WORKFLOW_CTL_DESTRUCTIVE_CMD_RE.test(cmdArg));
+      (toolName === TOOLS.runCommand &&
+        (unresolvedCmd || WORKFLOW_CTL_DESTRUCTIVE_CMD_RE.test(cmdArg)));
 
     const prevNodeId = idx > 0 ? nodeIds[idx - 1] : undefined;
     return {
@@ -3804,6 +3823,7 @@ export class WorkflowRunner {
         : options.policyContext;
     const confirmedSet = options.confirmedStepIds ? new Set(options.confirmedStepIds) : undefined;
     const ctlNodes = compileWorkflowSpecToCtlNodes(loaded, {
+      params,
       ...(confirmedSet ? { confirmedStepIds: confirmedSet } : {}),
       ...(options.resumeFrom?.outsideText ? { initialTainted: true } : {}),
       ...(resolvedPolicyForCtl?.workspace ? { workspace: resolvedPolicyForCtl.workspace } : {}),
@@ -3814,6 +3834,7 @@ export class WorkflowRunner {
     });
     const ctlVerification = verifyWorkflowDagBoundedCtl(ctlNodes, {
       initialTainted: Boolean(options.resumeFrom?.outsideText),
+      interactiveApprovalGate: Boolean(options.approveStep),
     });
     if (!ctlVerification.ok) {
       const violationSummary = ctlVerification.violations

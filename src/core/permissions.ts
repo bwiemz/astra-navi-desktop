@@ -317,6 +317,8 @@ export interface PolicyContext {
   targetCompartment?: string;
   /** Optional active `Progent` Declarative Policy IR enforced by `AgentSpecMonitor`. */
   activePolicyIr?: DeclarativePolicyIr;
+  /** Optional explicit capability name checked against `activePolicyIr.allowedCapabilities` (defaults to `toolName`). */
+  requestedCapability?: string;
   /** Optional `AgentSpec` deterministic runtime monitor evaluated before tool dispatch (`< 1 ms`). */
   agentSpecMonitor?: AgentSpecMonitor;
 }
@@ -1184,7 +1186,10 @@ export function toolVerdict(
 
 const DEFAULT_SHARED_AGENT_SPEC_MONITOR = new AgentSpecMonitor();
 
-function buildIfcContextSnapshot(context: PolicyContext): ShadowIfcContextSnapshot {
+function buildIfcContextSnapshot(
+  context: PolicyContext,
+  options?: { mcpReadOnlyAutoAllow?: boolean },
+): ShadowIfcContextSnapshot {
   const visualTainted =
     context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
   return {
@@ -1196,6 +1201,7 @@ function buildIfcContextSnapshot(context: PolicyContext): ShadowIfcContextSnapsh
     ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),
     ...(context.mcpTaint ? { mcpTaint: true } : {}),
     ...(context.mcpSchemasOffered ? { mcpSchemasOffered: true } : {}),
+    ...(options?.mcpReadOnlyAutoAllow ? { mcpReadOnlyAutoAllow: true } : {}),
     ...(context.handsOff ? { handsOff: true } : {}),
     ...(context.locked ? { locked: true } : {}),
     ...(context.away ? { away: true } : {}),
@@ -1221,13 +1227,19 @@ function observeShadowIfc(
 ): ShadowIfcEvaluation | null {
   const observer = context.shadowIfc;
   if (!observer) return null;
+  const mcpReadOnlyAutoAllow =
+    toolName.startsWith("mcp:") &&
+    decision === "allow" &&
+    !context.readOutsideText &&
+    !context.mcpTaint &&
+    context.mcpAnnotations?.(toolName)?.readOnlyHint !== false;
   try {
     return observer.observeToolVerdict(
       toolName,
       input,
       decision,
       reason,
-      buildIfcContextSnapshot(context),
+      buildIfcContextSnapshot(context, { mcpReadOnlyAutoAllow }),
       undefined,
       {
         ...(context.ifcControlFlowLabel ? { controlFlowLabel: context.ifcControlFlowLabel } : {}),
@@ -1283,13 +1295,14 @@ function evaluateAgentSpecPreDispatch(
   input: unknown,
   context: PolicyContext,
   ifcEval: ShadowIfcEvaluation | null,
+  baseDecision?: "allow" | "ask",
 ): AgentSpecEvaluationResult | null {
+  const ifcEnforced =
+    Boolean(context.shadowIfc) &&
+    resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc) === "enforced";
   const monitor =
     context.agentSpecMonitor ??
-    (context.shadowIfc &&
-    resolveEffectiveIfcMode(context.ifcEnforcementMode, context.shadowIfc) === "enforced"
-      ? DEFAULT_SHARED_AGENT_SPEC_MONITOR
-      : null);
+    (ifcEnforced || context.activePolicyIr ? DEFAULT_SHARED_AGENT_SPEC_MONITOR : null);
   if (!monitor) return null;
   const visualTainted =
     context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
@@ -1297,24 +1310,43 @@ function evaluateAgentSpecPreDispatch(
     hasPrivate: false,
     hasSecret: false,
   };
+  const hasTruncatedPrivate = context.shadowIfc?.hasTruncatedPrivateContext?.() === true;
+  const cleanProvenWebSearch =
+    ifcEnforced &&
+    Boolean(ifcEval) &&
+    toolName === TOOLS.webSearch &&
+    !privCtx.hasSecret &&
+    !hasTruncatedPrivate &&
+    ifcEval?.effectiveLabel.confidentiality === "public" &&
+    ifcEval?.effectiveLabel.integrity !== "untrusted_external";
+  const cleanMcpReadOnly =
+    toolName.startsWith("mcp:") &&
+    baseDecision === "allow" &&
+    !privCtx.hasSecret &&
+    !privCtx.hasPrivate &&
+    !context.readOutsideText &&
+    !context.mcpTaint &&
+    context.mcpAnnotations?.(toolName)?.readOnlyHint !== false;
   return monitor.evaluate({
     trigger: "before_tool_dispatch",
     toolName,
     args: input,
+    requestedCapability: context.requestedCapability ?? toolName,
     ...(ifcEval ? { ifcLabel: ifcEval.effectiveLabel, sinkClass: ifcEval.sinkClass } : {}),
     ...(ifcEval ? { controlFlowIntegrityOk: ifcEval.controlFlowIntegrityOk } : {}),
     ...(context.activeCompartment ? { activeCompartment: context.activeCompartment } : {}),
     ...(context.targetCompartment ? { targetCompartment: context.targetCompartment } : {}),
     ...(context.activePolicyIr ? { activePolicyIr: context.activePolicyIr } : {}),
     readOutsideText: context.readOutsideText === true,
-    readPrivateData: privCtx.hasPrivate,
+    readPrivateData: cleanProvenWebSearch ? false : privCtx.hasPrivate,
     readSecretData: privCtx.hasSecret,
     visualTaint: visualTainted,
     audioTaint: context.audioTaint === true,
     mcpTaint: context.mcpTaint === true,
     handsOff: context.handsOff === true,
     locked: context.locked === true,
-    destinationAllowlisted: isAllowlistedEgressDestination(toolName, input, context),
+    destinationAllowlisted:
+      cleanMcpReadOnly || isAllowlistedEgressDestination(toolName, input, context),
   });
 }
 
@@ -1347,7 +1379,7 @@ async function judgeToolCall(
 
   if (verdict.decision === "allow") {
     const ifcEval = observeShadowIfc(toolName, input, "allow", undefined, context);
-    const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+    const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "allow");
 
     // Hard blocks from AgentSpec (Policy IR privilege expansion & cross-compartment bleed)
     // ALWAYS throw before any step-up confirmation path.
@@ -1450,7 +1482,7 @@ async function judgeToolCall(
           `matchedGrant:${matched.grantId}`,
           context,
         );
-        const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+        const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "allow");
         if (
           (!ifcEnforced || !ifcEval || ifcEval.shadowIfcVerdict === "allow") &&
           (!specRes || specRes.allowed)
@@ -1462,7 +1494,7 @@ async function judgeToolCall(
   }
 
   const ifcEval = observeShadowIfc(toolName, input, "ask", verdict.reason, context);
-  const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval);
+  const specRes = evaluateAgentSpecPreDispatch(toolName, input, context, ifcEval, "ask");
 
   // Hard block from AgentSpec on Policy IR escalation or cross-compartment bleed.
   if (

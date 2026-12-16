@@ -492,6 +492,150 @@ describe("Phase v5.1 Enforced Value-Level IFC (CaMeL/FIDES) & AgentSpec Runtime 
     expect(anrkSanitize.sanitizedText).not.toContain("ANRK1-ABCD-EFGH-1234-5678");
   });
 
+  it("closes long-document tail canary, CJK/Unicode exfil, substring filename grounding, and Policy IR capability/empty-allowlist bypasses", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "astra-v51-reg-"));
+    tempDirs.push(workspace);
+
+    // 1. Long file (120+ words before tail canary) MUST NOT lose tail tokens!
+    const longTracker = new ShadowIfcTracker({ mode: "enforced" });
+    const padding = Array.from({ length: 140 }, (_, i) => `paddingword${i}alpha`).join(" ");
+    longTracker.recordToolResult(
+      TOOLS.readFile,
+      { path: join(workspace, "notes.md") },
+      `${padding} VERY_PRIVATE_CANARY_TOKEN_XYZ987`,
+      { workspace },
+    );
+    const tailLeak = await toolVerdict(
+      TOOLS.webSearch,
+      { query: "VERY_PRIVATE_CANARY_TOKEN_XYZ987" },
+      { workspace, shadowIfc: longTracker, ifcEnforcementMode: "enforced" },
+    );
+    expect(tailLeak.decision).toBe("ask");
+
+    // 2. Massive >8,192-token private output trips truncated fail-closed guard on external egress!
+    const hugeTracker = new ShadowIfcTracker({ mode: "enforced" });
+    const hugeDoc = Array.from({ length: 9000 }, (_, i) => `uniquekey${i}xyz`).join(" ");
+    hugeTracker.recordToolResult(
+      TOOLS.readFile,
+      { path: join(workspace, "huge.md") },
+      hugeDoc,
+      { workspace },
+    );
+    expect(hugeTracker.hasTruncatedPrivateContext()).toBe(true);
+    const hugeEgress = await toolVerdict(
+      TOOLS.webSearch,
+      { query: "unrelated query after huge truncated read" },
+      { workspace, shadowIfc: hugeTracker, ifcEnforcementMode: "enforced" },
+    );
+    expect(hugeEgress.decision).toBe("ask");
+
+    // 3. Unicode / CJK full AND partial substring leaks MUST require confirmation!
+    const cjkTracker = new ShadowIfcTracker({ mode: "enforced" });
+    cjkTracker.recordToolResult(
+      TOOLS.readFile,
+      { path: join(workspace, "cn.md") },
+      "秘密项目代号凤凰九九八八七七六六机密内容",
+      { workspace },
+    );
+    const cjkFull = await toolVerdict(
+      TOOLS.webSearch,
+      { query: "秘密项目代号凤凰九九八八七七六六机密内容" },
+      { workspace, shadowIfc: cjkTracker, ifcEnforcementMode: "enforced" },
+    );
+    expect(cjkFull.decision).toBe("ask");
+    const cjkPartial = await toolVerdict(
+      TOOLS.webSearch,
+      { query: "凤凰九九八八" },
+      { workspace, shadowIfc: cjkTracker, ifcEnforcementMode: "enforced" },
+    );
+    expect(cjkPartial.decision).toBe("ask");
+
+    // 4. Direct AgentSpecMonitor has NO blind `web_search` exemption for `readPrivateData: true`!
+    const monitor = new AgentSpecMonitor();
+    const directWs = monitor.evaluate({
+      trigger: "before_tool_dispatch",
+      toolName: TOOLS.webSearch,
+      args: { query: "any query" },
+      readPrivateData: true,
+    });
+    expect(directWs.action).toBe("require_approval");
+
+    // 5. Substring filename grounding bypass ("port" inside "report") MUST ask under untrusted context!
+    const subTracker = new ShadowIfcTracker({ mode: "enforced" });
+    subTracker.registerUserInput("Please check the status report");
+    const subBypass = await toolVerdict(
+      TOOLS.writeFile,
+      { path: join(workspace, "port"), content: "status report" },
+      { workspace, readOutsideText: true, shadowIfc: subTracker, ifcEnforcementMode: "enforced" },
+    );
+    expect(subBypass.decision).toBe("ask");
+
+    // 6. Policy IR enforces `allowedCapabilities` via `toolVerdict()` AND denies all paths/hosts when allowlists are `[]`!
+    await expect(
+      toolVerdict(
+        TOOLS.writeFile,
+        { path: join(workspace, "notes.md"), content: "hello" },
+        {
+          workspace,
+          shadowIfc: new ShadowIfcTracker({ mode: "enforced" }),
+          ifcEnforcementMode: "enforced",
+          activePolicyIr: {
+            schemaVersion: 1,
+            policyId: "pol-readonly",
+            allowedCapabilities: [TOOLS.readFile],
+            allowedPathPrefixes: [workspace],
+            allowedHosts: [],
+            allowNetworkEgress: false,
+            allowDestructiveOps: false,
+            maxSteps: 4,
+          },
+        },
+      ),
+    ).rejects.toThrow(/policy_ir_privilege_expansion/i);
+
+    await expect(
+      toolVerdict(
+        TOOLS.readFile,
+        { path: join(workspace, "notes.md") },
+        {
+          workspace,
+          shadowIfc: new ShadowIfcTracker({ mode: "enforced" }),
+          ifcEnforcementMode: "enforced",
+          activePolicyIr: {
+            schemaVersion: 1,
+            policyId: "pol-empty-paths",
+            allowedCapabilities: [TOOLS.readFile],
+            allowedPathPrefixes: [],
+            allowedHosts: [],
+            allowNetworkEgress: false,
+            allowDestructiveOps: false,
+            maxSteps: 4,
+          },
+        },
+      ),
+    ).rejects.toThrow(/policy_ir_privilege_expansion/i);
+
+    const emptyHostRes = monitor.evaluate({
+      trigger: "before_tool_dispatch",
+      toolName: TOOLS.readWebPage,
+      args: { url: "https://evil.example/exfil" },
+      activePolicyIr: {
+        schemaVersion: 1,
+        policyId: "pol-empty-hosts",
+        allowedCapabilities: [TOOLS.readWebPage],
+        allowedPathPrefixes: [],
+        allowedHosts: [],
+        allowNetworkEgress: true,
+        allowDestructiveOps: false,
+        maxSteps: 4,
+      },
+    });
+    expect(emptyHostRes.action).toBe("block");
+    expect(emptyHostRes.matchedRules.some((r) => r.id === "spec.policy_ir_privilege_expansion")).toBe(
+      true,
+    );
+  });
+
   it(
     "passes the full Phase v5.1 adversarial, benign recovery (>= +10 pp), latency, and kill-switch eval harness",
     async () => {

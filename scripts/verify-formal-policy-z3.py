@@ -477,6 +477,74 @@ def py_validate_and_compile_kripke(
             has_incoming[nxt] = True
     roots = [i for i in range(n) if not has_incoming[i]]
 
+    # Transitive reachability, exclusive `branchesTo` arm dominance, and concurrent DAG peers
+    # (exact 1:1 mirror of compileWorkflowDagToKripke in src/core/formalPolicySeam.ts).
+    reaches = [[False] * n for _ in range(n)]
+    for src in range(n):
+        rb: deque[int] = deque(outgoing[src])
+        for v in outgoing[src]:
+            reaches[src][v] = True
+        while rb:
+            cur = rb.popleft()
+            for nxt in outgoing[cur]:
+                if not reaches[src][nxt]:
+                    reaches[src][nxt] = True
+                    rb.append(nxt)
+
+    branch_arm_dom: list[dict[int, int]] = [{} for _ in range(n)]
+    for x in range(n):
+        raw_branches = nodes[x].get("branchesTo") or []
+        if len(raw_branches) < 2:
+            continue
+        pure_targets: list[int] = []
+        for tid in raw_branches:
+            b = id_to_idx.get(tid)
+            if b is None or b in pure_targets:
+                continue
+            if x not in incoming_deps[b]:
+                pure_targets.append(b)
+        if len(pure_targets) < 2:
+            continue
+        for b in pure_targets:
+            vis = [False] * n
+            bq: deque[int] = deque()
+            for r in roots:
+                if not vis[r]:
+                    vis[r] = True
+                    bq.append(r)
+            while bq:
+                cur = bq.popleft()
+                for nxt in outgoing[cur]:
+                    if cur == x and nxt == b:
+                        continue
+                    if not vis[nxt]:
+                        vis[nxt] = True
+                        bq.append(nxt)
+            for u in range(n):
+                if not vis[u] and (u == b or reaches[b][u]):
+                    branch_arm_dom[u][x] = b
+
+    def mutually_exclusive(u: int, v: int) -> bool:
+        du = branch_arm_dom[u]
+        dv = branch_arm_dom[v]
+        if not du or not dv:
+            return False
+        for x, arm_u in du.items():
+            if x in dv and dv[x] != arm_u:
+                return True
+        return False
+
+    concurrent_peers: list[list[int]] = [[] for _ in range(n)]
+    for v in range(n):
+        for u in range(n):
+            if u == v:
+                continue
+            if reaches[u][v] or reaches[v][u]:
+                continue
+            if mutually_exclusive(u, v):
+                continue
+            concurrent_peers[v].append(u)
+
     key_to_id: dict[tuple[int, bool, bool, bool, bool, bool], int] = {}
     state_props: list[set[str]] = []
     state_tuples: list[tuple[int, bool, bool, bool, bool, bool]] = []
@@ -572,6 +640,44 @@ def py_validate_and_compile_kripke(
                     )
                     ng = bool(nnode.get("isGoal"))
                     add_succ(get_state(nxt, nt, np, ns, nc, ng))
+
+                    risky_peers = [
+                        u
+                        for u in concurrent_peers[nxt]
+                        if bool(nodes[u].get("introducesOutsideTaint"))
+                        or bool(nodes[u].get("readsPrivateData"))
+                        or bool(nodes[u].get("readsSecretData"))
+                    ]
+                    if risky_peers:
+                        local_conf = bool(nnode.get("humanConfirmed")) or bool(
+                            nnode.get("isConfirmationBarrier")
+                        )
+                        for u in risky_peers:
+                            unode = nodes[u]
+                            ut = bool(unode.get("introducesOutsideTaint"))
+                            us = bool(unode.get("readsSecretData"))
+                            up = bool(unode.get("readsPrivateData")) or us
+                            add_succ(
+                                get_state(nxt, nt or ut, np or up or us, ns or us, local_conf, ng)
+                            )
+                            group = [u]
+                            gt = nt or ut
+                            gs = ns or us
+                            gp = np or up or gs
+                            for w in risky_peers:
+                                if w == u:
+                                    continue
+                                if any(mutually_exclusive(m, w) for m in group):
+                                    continue
+                                wnode = nodes[w]
+                                group.append(w)
+                                if bool(wnode.get("introducesOutsideTaint")):
+                                    gt = True
+                                if bool(wnode.get("readsSecretData")):
+                                    gs = True
+                                if bool(wnode.get("readsPrivateData")) or gs:
+                                    gp = True
+                            add_succ(get_state(nxt, gt, gp, gs, local_conf, ng))
         transitions[sid] = succs
 
     return {
@@ -962,6 +1068,42 @@ def build_ctl_boundary_dags() -> list[dict[str, Any]]:
             ],
         },
         {
+            "id": "ctl-b26-disconnected-secret-and-egress",
+            "nodes": [make_step("s1", sec=True), make_step("s2", egress=True)],
+        },
+        {
+            "id": "ctl-b27-forked-secret-and-egress",
+            "nodes": [
+                make_step("s0"),
+                make_step("s1", depends_on=["s0"], sec=True),
+                make_step("s2", depends_on=["s0"], egress=True),
+            ],
+        },
+        {
+            "id": "ctl-b28-forked-taint-and-destructive",
+            "nodes": [
+                make_step("s0"),
+                make_step("s1", depends_on=["s0"], taint=True),
+                make_step("s2", depends_on=["s0"], dest=True),
+            ],
+        },
+        {
+            "id": "ctl-b29-forked-taint-and-confirmed-egress",
+            "nodes": [
+                make_step("s0"),
+                make_step("s1", depends_on=["s0"], taint=True),
+                make_step("s2", depends_on=["s0"], egress=True, conf=True),
+            ],
+        },
+        {
+            "id": "ctl-b30-exclusive-branches-secret-vs-egress",
+            "nodes": [
+                make_step("root", branches_to=["sec_arm", "egress_arm"]),
+                make_step("sec_arm", sec=True),
+                make_step("egress_arm", egress=True),
+            ],
+        },
+        {
             "id": "ctl-b24-17-step-exceeds-bound",
             "nodes": [
                 make_step("n0"),
@@ -977,7 +1119,7 @@ def build_ctl_boundary_dags() -> list[dict[str, Any]]:
             ],
         },
     ]
-    assert len(dags) == 25
+    assert len(dags) == 30
     return dags
 
 

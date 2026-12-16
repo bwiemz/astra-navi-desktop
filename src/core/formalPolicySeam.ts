@@ -540,6 +540,107 @@ export function compileWorkflowDagToKripke(
     if (hasIncoming[i] === 0) rootIndices.push(i);
   }
 
+  // Compute transitive reachability `reaches[u][v]` over all edges (`dependsOn` + `branchesTo`),
+  // exact mutual exclusivity for `branchesTo` conditional arms, and unordered `concurrentPeers[v]`
+  // (mandatory parallel/forked/disconnected DAG steps that execute in the same workflow run and
+  // can interleave in either order).
+  const idToIdx = new Map<string, number>();
+  for (let i = 0; i < n; i += 1) {
+    const node = nodes[i];
+    if (node) idToIdx.set(node.id, i);
+  }
+
+  const reaches: Uint8Array[] = Array.from({ length: n }, () => new Uint8Array(n));
+  for (let src = 0; src < n; src += 1) {
+    const row = reaches[src];
+    if (!row) continue;
+    const bfs: number[] = [...(structure.outgoingEdges[src] ?? [])];
+    for (const v of bfs) row[v] = 1;
+    let bHead = 0;
+    while (bHead < bfs.length) {
+      const cur = bfs[bHead];
+      bHead += 1;
+      if (cur === undefined) continue;
+      for (const nxt of structure.outgoingEdges[cur] ?? []) {
+        if (row[nxt] === 0) {
+          row[nxt] = 1;
+          bfs.push(nxt);
+        }
+      }
+    }
+  }
+
+  // Branch arm dominance: node `u` is dominated by conditional branch edge `(x -> b)` iff `x` has
+  // >= 2 pure `branchesTo` targets, `u` is `b` or reachable from `b`, and NO path from `rootIndices`
+  // reaches `u` when edge `(x -> b)` is removed.
+  const branchArmDom: Map<number, number>[] = Array.from({ length: n }, () => new Map());
+  for (let x = 0; x < n; x += 1) {
+    const node = nodes[x];
+    if (!node || !node.branchesTo || node.branchesTo.length < 2) continue;
+    const pureBranchTargets: number[] = [];
+    for (const tid of node.branchesTo) {
+      const b = idToIdx.get(tid);
+      if (b === undefined || pureBranchTargets.includes(b)) continue;
+      const depList = structure.incomingDepends[b] ?? [];
+      if (!depList.includes(x)) {
+        pureBranchTargets.push(b);
+      }
+    }
+    if (pureBranchTargets.length < 2) continue;
+    for (const b of pureBranchTargets) {
+      const visitedWithout = new Uint8Array(n);
+      const bfs: number[] = [];
+      for (const r of rootIndices) {
+        if (visitedWithout[r] === 0) {
+          visitedWithout[r] = 1;
+          bfs.push(r);
+        }
+      }
+      let bHead = 0;
+      while (bHead < bfs.length) {
+        const cur = bfs[bHead];
+        bHead += 1;
+        if (cur === undefined) continue;
+        for (const nxt of structure.outgoingEdges[cur] ?? []) {
+          if (cur === x && nxt === b) continue;
+          if (visitedWithout[nxt] === 0) {
+            visitedWithout[nxt] = 1;
+            bfs.push(nxt);
+          }
+        }
+      }
+      const bReaches = reaches[b];
+      for (let u = 0; u < n; u += 1) {
+        if (visitedWithout[u] === 0 && (u === b || bReaches?.[u] === 1)) {
+          branchArmDom[u]?.set(x, b);
+        }
+      }
+    }
+  }
+
+  const areMutuallyExclusive = (u: number, v: number): boolean => {
+    const domU = branchArmDom[u];
+    const domV = branchArmDom[v];
+    if (!domU || !domV || domU.size === 0 || domV.size === 0) return false;
+    for (const [x, armU] of domU) {
+      const armV = domV.get(x);
+      if (armV !== undefined && armV !== armU) return true;
+    }
+    return false;
+  };
+
+  const concurrentPeers: number[][] = Array.from({ length: n }, () => []);
+  for (let v = 0; v < n; v += 1) {
+    const peers = concurrentPeers[v];
+    if (!peers) continue;
+    for (let u = 0; u < n; u += 1) {
+      if (u === v) continue;
+      if (reaches[u]?.[v] === 1 || reaches[v]?.[u] === 1) continue;
+      if (areMutuallyExclusive(u, v)) continue;
+      peers.push(u);
+    }
+  }
+
   // BFS state-space construction keyed by exact tuple `(stepIdx, tainted, privateRead, secretRead, userConfirmed, goalReached)`.
   const keyToStateId = new Map<string, number>();
   const states: KripkeState[] = [];
@@ -714,6 +815,56 @@ export function compileWorkflowDagToKripke(
             nextGoal,
           );
           addNext(targetId);
+
+          // Model unordered/parallel/forked DAG execution interleavings: any non-mutually-exclusive
+          // concurrent peer `u` introducing taint, private, or secret data can execute BEFORE
+          // `nextStepIdx` in a valid topological schedule (invalidating non-local confirmation).
+          const riskyPeers = (concurrentPeers[nextStepIdx] ?? []).filter((u) => {
+            const pNode = nodes[u];
+            return Boolean(
+              pNode &&
+                (pNode.introducesOutsideTaint === true ||
+                  pNode.readsPrivateData === true ||
+                  pNode.readsSecretData === true),
+            );
+          });
+          if (riskyPeers.length > 0) {
+            const localConfirmed =
+              nextNode.humanConfirmed === true || nextNode.isConfirmationBarrier === true;
+            for (const u of riskyPeers) {
+              const uNode = nodes[u];
+              if (!uNode) continue;
+              const uT = uNode.introducesOutsideTaint === true;
+              const uS = uNode.readsSecretData === true;
+              const uP = uNode.readsPrivateData === true || uS;
+              addNext(
+                getOrCreateState(
+                  nextStepIdx,
+                  nextTainted || uT,
+                  nextPrivate || uP || uS,
+                  nextSecret || uS,
+                  localConfirmed,
+                  nextGoal,
+                ),
+              );
+              // Also include the maximal mutually-compatible concurrent peer combination containing `u`.
+              const group: number[] = [u];
+              let gT = nextTainted || uT;
+              let gS = nextSecret || uS;
+              let gP = nextPrivate || uP || gS;
+              for (const w of riskyPeers) {
+                if (w === u) continue;
+                if (group.some((member) => areMutuallyExclusive(member, w))) continue;
+                const wNode = nodes[w];
+                if (!wNode) continue;
+                group.push(w);
+                if (wNode.introducesOutsideTaint === true) gT = true;
+                if (wNode.readsSecretData === true) gS = true;
+                if (wNode.readsPrivateData === true || gS) gP = true;
+              }
+              addNext(getOrCreateState(nextStepIdx, gT, gP, gS, localConfirmed, nextGoal));
+            }
+          }
         }
       }
     }
@@ -1078,6 +1229,12 @@ export interface VerifyWorkflowCtlOptions {
   readonly initialSecretRead?: boolean;
   /** Also enforce strict `AG(private_read -> !egress)` (even if confirmed). */
   readonly strictPrivateNoEgress?: boolean;
+  /**
+   * When true (interactive runtime approval callback like `WorkflowRunner` with `approveStep`),
+   * structural bounds (`<= 16` steps, acyclic) and unconditional `AG(secret_read -> !egress)`
+   * are enforced pre-flight before Step 1 while per-step human confirmation handles taint/private gates.
+   */
+  readonly interactiveApprovalGate?: boolean;
   /** Additional custom CTL specs to verify alongside the mandatory security specs. */
   readonly extraSpecs?: readonly BoundedCtlSpec[];
 }
@@ -1118,7 +1275,10 @@ export function verifyWorkflowDagBoundedCtl(
     ...(policy ? { policy } : {}),
   });
 
-  const specs: BoundedCtlSpec[] = [...MANDATORY_WORKFLOW_CTL_SPECS];
+  const specs: BoundedCtlSpec[] =
+    options.interactiveApprovalGate === true
+      ? MANDATORY_WORKFLOW_CTL_SPECS.filter((s) => s.id === "ctl.secret_no_egress")
+      : [...MANDATORY_WORKFLOW_CTL_SPECS];
   if (options.strictPrivateNoEgress === true) {
     specs.push(STRICT_PRIVATE_NO_EGRESS_SPEC);
   }

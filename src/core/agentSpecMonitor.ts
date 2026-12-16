@@ -476,8 +476,7 @@ export function createDefaultAgentSpecRules(): AgentSpecRule[] {
             event.visualTaint === true ||
             event.audioTaint === true ||
             event.mcpTaint === true ||
-            (event.readPrivateData === true &&
-              (!label || event.toolName !== "web_search")))
+            event.readPrivateData === true)
         ) {
           return {
             matched: true,
@@ -503,15 +502,15 @@ export function createDefaultAgentSpecRules(): AgentSpecRule[] {
         if (!policy) return { matched: false };
 
         const sink = effectiveSink(event);
-        const requestedCaps = event.requestedCapability ? [event.requestedCapability] : [];
+        const capName = event.requestedCapability?.trim() || event.toolName?.trim() || "";
+        const requestedCaps = capName ? [capName] : [];
         const rawPath =
           event.requestedPath ||
           extractStringField(event.args, "path") ||
           extractStringField(event.args, "directory");
-        const requestedPaths =
-          rawPath && policy.allowedPathPrefixes.length > 0 ? [rawPath] : [];
+        const requestedPaths = rawPath ? [rawPath] : [];
         const rawHost = event.requestedHost || extractUrlHost(event.args);
-        const requestedHosts = rawHost && policy.allowedHosts.length > 0 ? [rawHost] : [];
+        const requestedHosts = rawHost ? [rawHost] : [];
         const needsEgress = sink === "external_egress";
         const cmd =
           extractStringField(event.args, "command") || extractStringField(event.args, "cmd");
@@ -519,23 +518,55 @@ export function createDefaultAgentSpecRules(): AgentSpecRule[] {
           DESTRUCTIVE_TOOLS.has(event.toolName ?? "") ||
           (cmd.length > 0 && DESTRUCTIVE_SHELL_RE.test(cmd));
 
-        const check = checkMonotonicPolicyConfinement(policy, {
-          policyId: `dispatch:${event.toolName ?? "unknown"}`,
-          allowedCapabilities: requestedCaps,
-          allowedPathPrefixes: requestedPaths,
-          allowedHosts: requestedHosts,
-          allowNetworkEgress: needsEgress,
-          allowDestructiveOps: needsDestructive,
-          maxSteps: 1,
-        });
-        if (!check.confined) {
+        // Accept both `allowDestructiveOps` (canonical) and legacy alias `allowDestructive` fail-closed.
+        const rawPolicyObj = policy as unknown as Record<string, unknown>;
+        const normalizedPolicy: DeclarativePolicyIr = {
+          schemaVersion: 1,
+          policyId: typeof rawPolicyObj["policyId"] === "string" ? rawPolicyObj["policyId"] : "active-policy",
+          allowedCapabilities: Array.isArray(rawPolicyObj["allowedCapabilities"])
+            ? (rawPolicyObj["allowedCapabilities"] as string[])
+            : [],
+          allowedPathPrefixes: Array.isArray(rawPolicyObj["allowedPathPrefixes"])
+            ? (rawPolicyObj["allowedPathPrefixes"] as string[])
+            : [],
+          allowedHosts: Array.isArray(rawPolicyObj["allowedHosts"])
+            ? (rawPolicyObj["allowedHosts"] as string[])
+            : [],
+          allowNetworkEgress: rawPolicyObj["allowNetworkEgress"] === true,
+          allowDestructiveOps:
+            rawPolicyObj["allowDestructiveOps"] === true ||
+            rawPolicyObj["allowDestructive"] === true,
+          maxSteps:
+            typeof rawPolicyObj["maxSteps"] === "number" && Number.isFinite(rawPolicyObj["maxSteps"])
+              ? rawPolicyObj["maxSteps"]
+              : 16,
+        };
+
+        try {
+          const check = checkMonotonicPolicyConfinement(normalizedPolicy, {
+            policyId: `dispatch:${event.toolName ?? "unknown"}`,
+            allowedCapabilities: requestedCaps,
+            allowedPathPrefixes: requestedPaths,
+            allowedHosts: requestedHosts,
+            allowNetworkEgress: needsEgress,
+            allowDestructiveOps: needsDestructive,
+            maxSteps: 1,
+          });
+          if (!check.confined) {
+            return {
+              matched: true,
+              reason: `AgentSpec[policy_ir_privilege_expansion]: ${check.violations[0] ?? "privilege expansion beyond active Policy IR"}`,
+              details: { violationCount: check.violations.length, policyId: normalizedPolicy.policyId },
+            };
+          }
+          return { matched: false };
+        } catch (err) {
           return {
             matched: true,
-            reason: `AgentSpec[policy_ir_privilege_expansion]: ${check.violations[0] ?? "privilege expansion beyond active Policy IR"}`,
-            details: { violationCount: check.violations.length, policyId: policy.policyId },
+            reason: `AgentSpec[policy_ir_privilege_expansion]: invalid or unconfined Policy IR (${err instanceof Error ? err.message : "parse_error"}).`,
+            details: { policyParseError: true },
           };
         }
-        return { matched: false };
       },
     },
 
