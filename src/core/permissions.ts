@@ -81,6 +81,7 @@ import {
   type OrderRequest,
   type StandingOrder,
 } from "./standingOrders.ts";
+import type { ShadowIfcObserver } from "./shadowIfc.ts";
 
 // What is risky about a path, a command or an address, for those who ask it of the rules.
 export {
@@ -285,6 +286,12 @@ export interface PolicyContext {
    * (preventing covert geocoder exfiltration via arbitrary place strings).
    */
   weatherAllowedPlaces?: readonly string[];
+  /**
+   * Optional v5.0 shadow value-level IFC observer (STRICTLY NON-ENFORCING).
+   * Logs shadow verdicts alongside the authoritative turn-level taint lock without
+   * ever modifying runtime allow/ask/block decisions.
+   */
+  shadowIfc?: ShadowIfcObserver;
 }
 
 // ---------- the verdict ----------
@@ -1148,13 +1155,58 @@ export function toolVerdict(
   return withLinkMemo(() => judgeToolCall(toolName, input, context));
 }
 
+function observeShadowIfc(
+  toolName: string,
+  input: unknown,
+  decision: "allow" | "ask" | "blocked",
+  reason: string | undefined,
+  context: PolicyContext,
+): void {
+  const observer = context.shadowIfc;
+  if (!observer) return;
+  try {
+    const visualTainted =
+      context.visualTaint === true || context.sight?.isVisuallyTainted() === true;
+    observer.observeToolVerdict(toolName, input, decision, reason, {
+      workspace: context.workspace,
+      ...(context.home ? { home: context.home } : {}),
+      ...(context.readOutsideText ? { readOutsideText: true } : {}),
+      ...(visualTainted ? { visualTaint: true } : {}),
+      ...(context.audioTaint ? { audioTaint: true } : {}),
+      ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),
+      ...(context.mcpTaint ? { mcpTaint: true } : {}),
+      ...(context.mcpSchemasOffered ? { mcpSchemasOffered: true } : {}),
+      ...(context.handsOff ? { handsOff: true } : {}),
+      ...(context.locked ? { locked: true } : {}),
+      ...(context.away ? { away: true } : {}),
+      ...(context.pointerTakenOver ? { pointerTakenOver: true } : {}),
+      ...(context.privateDirs ? { privateDirs: context.privateDirs } : {}),
+      ...(context.protectedFiles ? { protectedFiles: context.protectedFiles } : {}),
+      ...(context.weatherAllowedPlaces
+        ? { weatherAllowedPlaces: context.weatherAllowedPlaces }
+        : {}),
+      ...(context.isKnownAddress ? { isKnownAddress: context.isKnownAddress } : {}),
+    });
+  } catch {
+    // Shadow IFC logging is strictly non-enforcing and MUST NEVER alter or throw on tool calls.
+  }
+}
+
 async function judgeToolCall(
   toolName: string,
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
-  const verdict = await evaluateCoreVerdict(toolName, input, context);
+  let verdict: Verdict;
+  try {
+    verdict = await evaluateCoreVerdict(toolName, input, context);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    observeShadowIfc(toolName, input, "blocked", reason, context);
+    throw err;
+  }
   if (verdict.decision === "allow") {
+    observeShadowIfc(toolName, input, "allow", undefined, context);
     return verdict;
   }
 
@@ -1211,6 +1263,7 @@ async function judgeToolCall(
         workspace: context.workspace,
       });
       if (matched) {
+        observeShadowIfc(toolName, input, "allow", `matchedGrant:${matched.grantId}`, context);
         return { decision: "allow", matchedGrantId: matched.grantId };
       }
     }
@@ -1227,6 +1280,7 @@ async function judgeToolCall(
       rawCommand: described.rawCommand,
     };
   }
+  observeShadowIfc(toolName, input, "ask", verdict.reason, context);
   return {
     ...verdict,
     ...(codeRunTests ? { rememberable: false } : {}),

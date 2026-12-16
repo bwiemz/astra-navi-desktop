@@ -13,6 +13,12 @@ import {
   type RoutingMode,
 } from "../core/dataRoutingPolicy.ts";
 import { dataDir } from "../core/paths.ts";
+import {
+  diffSessionVcr,
+  loadSessionVcrCassette,
+  purgeSessionVcrCassettes,
+  replaySessionVcr,
+} from "../core/replay.ts";
 import type { ProviderKind } from "../core/providers/types.ts";
 import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { offMachineConsentKey } from "../core/openaiBackend.ts";
@@ -188,6 +194,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
+      "  astra vcr replay <cassette.vcr.json[.gz]> [--json]",
+      "  astra vcr diff <baseline.vcr.json[.gz]> <candidate.vcr.json[.gz]> [--json]",
+      "  astra vcr purge <dir> [--session <id>] [--cassette <id>] --yes [--json]",
       "  astra mcp pending | approve <serverId> --fingerprint <f> | reset-pins --yes [--json]",
       "  astra plugin list | pending | approve <id> [--fingerprint <f>] | revoke <id> [--json]",
       "  astra plugin connections [list] [<id>] [--json]",
@@ -3050,6 +3059,76 @@ export async function runCli(
         rl.close();
       }
       return 0;
+    }
+
+    if (cmd === "vcr") {
+      const sub = positional[1];
+      if (sub === "replay") {
+        const filePath = positional[2];
+        if (!filePath) {
+          throw new Error("Usage: astra vcr replay <cassette.vcr.json[.gz]> [--json]");
+        }
+        const cassette = await loadSessionVcrCassette(resolve(filePath));
+        const report = await replaySessionVcr(cassette, {
+          workspace: process.cwd(),
+          home: process.env["HOME"] ?? "/home/user",
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          out.write(
+            `Session VCR Replay (${report.cassetteId}): ${report.totalTurns} turns, ` +
+              `${report.totalToolEvents} tool events, turnLock=${report.turnLockMatched}/${report.totalToolEvents} matched, ` +
+              `shadowIfc=${report.shadowIfcMatched}/${report.shadowIfcEvaluated} matched, ` +
+              `benignBlockCandidates=${report.shadowIfcBenignBlockCandidates}, ` +
+              `propagationBugs=${report.shadowIfcPropagationBugs}\n`,
+          );
+        }
+        return report.turnLockDrifted === 0 && report.shadowIfcPropagationBugs === 0 ? 0 : 1;
+      }
+      if (sub === "diff") {
+        const baselinePath = positional[2];
+        const candidatePath = positional[3];
+        if (!baselinePath || !candidatePath) {
+          throw new Error(
+            "Usage: astra vcr diff <baseline.vcr.json[.gz]> <candidate.vcr.json[.gz]> [--json]",
+          );
+        }
+        const baseline = await loadSessionVcrCassette(resolve(baselinePath));
+        const candidate = await loadSessionVcrCassette(resolve(candidatePath));
+        const diff = diffSessionVcr(baseline, candidate);
+        if (asJson) {
+          out.write(`${JSON.stringify(diff, null, 2)}\n`);
+        } else {
+          out.write(
+            `Session VCR Diff: ${diff.identical ? "IDENTICAL" : `DRIFT (${diff.eventDiffs.length} event diffs, turnCountDelta=${diff.turnCountDelta})`}\n`,
+          );
+        }
+        return diff.identical ? 0 : 1;
+      }
+      if (sub === "purge") {
+        const targetDir = positional[2];
+        if (!targetDir || flags["yes"] !== true) {
+          throw new Error(
+            "Usage: astra vcr purge <dir> [--session <id>] [--cassette <id>] --yes [--json]",
+          );
+        }
+        const sessionId = typeof flags["session"] === "string" ? flags["session"] : undefined;
+        const cassetteId = typeof flags["cassette"] === "string" ? flags["cassette"] : undefined;
+        const res = await purgeSessionVcrCassettes(resolve(targetDir), {
+          ...(sessionId ? { sessionId } : {}),
+          ...(cassetteId ? { cassetteId } : {}),
+        });
+        if (asJson) {
+          out.write(`${JSON.stringify(res, null, 2)}\n`);
+        } else {
+          out.write(
+            `Purged ${res.purgedCount} Session VCR cassette(s) (skipped ${res.skippedCount}).\n`,
+          );
+        }
+        return 0;
+      }
+      throw new Error("Usage: astra vcr replay | diff | purge ...");
     }
 
     throw new Error(`Unknown command: ${cmd}`);

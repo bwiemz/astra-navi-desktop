@@ -50,7 +50,7 @@ jobs:
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml libglib2.0-bin
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       # The real-SSH fleet tests (tests/fleet.test.ts) start sshd as the runner user, with their
@@ -138,9 +138,19 @@ jobs:
       # README test/plugin counts must match the repo, and every path docs/CLAIMS.md cites must exist.
       - name: Check doc counts and CLAIMS paths
         run: node scripts/check-doc-counts.mjs
+      - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
+        run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      - name: Check release readiness (incl. stale_attestation and catalog-pins gates)
+        run: node scripts/verify-release-readiness.mjs --require-build-output
+      - name: Run CI-only Z3 SMT cross-check of formalPolicySeam.ts
+        run: python3 scripts/verify-formal-policy-z3.py
+      - name: Run isolated agent-blind held-out attack harness (when mounted)
+        env:
+          ASTRA_HELDOUT_ATTACK_SUITE_PATH: ${{ secrets.ASTRA_HELDOUT_ATTACK_SUITE_PATH }}
+        run: node scripts/eval-heldout-attacks.ts --skip-if-unmounted --require-all-families
       # The unit suite runs in verify-linux-unit, split across three runners. The E2E suite runs
       # here, once, where there is no route beyond this machine. The guard in
       # tests/helpers/networkGuard.ts refuses what Node code tries; this stops what it cannot
@@ -184,7 +194,7 @@ jobs:
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml libglib2.0-bin
+          sudo apt-get install -y bubblewrap poppler-utils fd-find ripgrep openssh-server xvfb libxtst6 dbus luajit python3-dbus python3-gi python3-yaml python3-z3 libglib2.0-bin
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
       - name: Check sshd accepts a config of the runner's own
@@ -241,6 +251,8 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - name: Check ROLLING_MODEL_CATALOG revision-SHA and SPDX license pins
+        run: node scripts/check-catalog-pins.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
