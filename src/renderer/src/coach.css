@@ -109,11 +109,11 @@ body {
   box-shadow: none;
 }
 
+/* Placed, and given its size, by coachMarks.ts, so that no label covers another. */
 .mark-outline-label {
-  position: absolute;
-  left: 0;
-  top: -28px;
-  padding: 2px 9px;
+  position: fixed;
+  display: grid;
+  place-items: center;
   border-radius: 999px;
   background: var(--void-glass);
   border: 1px solid var(--edge-strong);
@@ -122,11 +122,6 @@ body {
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.mark-outline[data-label-inside="true"] .mark-outline-label {
-  left: 6px;
-  top: 6px;
 }
 
 .coach-step-card {

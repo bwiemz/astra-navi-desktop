@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { app, BrowserWindow, ipcMain, screen } from "electron";
 import {
   findProtectedGameTarget,
@@ -49,6 +49,9 @@ export interface CoachOverlayRenderPayload {
 export interface MarksOverlayPayload {
   marks: { label: "A" | "B"; rect: CoachBounds; verified: boolean; pulse: boolean }[];
 }
+
+/** Why marks cannot be shown: this desktop never can, or something now on (Hands-Off, a game). */
+export type MarksBlocked = "not-here" | "not-now";
 
 /** The same as the page gets it: each box in the overlay's own coordinates, cut at its edges. */
 export interface MarksOverlayRender extends MarksOverlayPayload {
@@ -553,17 +556,19 @@ export class GuidedCoachOverlayWindow {
    * Highlights his marks ("these two", 8A) in this same window, with or without a coaching step;
    * null ends them. Refused wherever a step is, and wherever the overlay cannot be put exactly
    * where the boxes are counted from: an outline in the wrong place is worse than none. One screen
-   * is covered (a step's, else the first mark's), and a mark on another is not shown.
+   * is covered (a step's, else the first mark's), and a mark on another is not shown. Asked again
+   * with the same marks while they are up, it answers true and leaves them as they are.
    */
   async showMarks(payload: MarksOverlayPayload | null): Promise<boolean> {
     if (this.disposed) return false;
     const toLogical = this.options.toLogical ?? ((rect: CoachBounds) => rect);
     const marks = (payload?.marks ?? []).map((m) => ({ ...m, rect: toLogical(m.rect) }));
     const [first] = marks;
-    if (!first || this.marksRefused()) {
+    if (!first || this.marksBlocked() !== null) {
       await this.clearMarks();
       return false;
     }
+    const before = { marks: this.shownMarks?.marks, area: this.lastWorkArea };
     const shown: MarksOverlayPayload = { marks };
     const workArea =
       this.latestPayload && this.lastWorkArea
@@ -575,14 +580,17 @@ export class GuidedCoachOverlayWindow {
       await this.clearMarks();
       return false;
     }
-    if (this.backend === "kwin-wayland" && !sameBounds(this.kwinArea, workArea)) {
+    const inPlace = this.backend !== "kwin-wayland" || sameBounds(this.kwinArea, workArea);
+    const unchanged = isDeepStrictEqual(before.marks, marks) && sameBounds(before.area, workArea);
+    if (this.hasWindow && inPlace && unchanged) return true;
+    if (!inPlace) {
       const placed = await this.placeByKwin(workArea).catch(() => false);
       // Ended or replaced while the helper was loading.
       if (this.shownMarks !== shown) {
         if (!this.shownMarks) await this.clearMarks();
         return false;
       }
-      if (!placed || this.marksRefused()) {
+      if (!placed || this.marksBlocked() !== null) {
         await this.clearMarks();
         return false;
       }
@@ -595,15 +603,12 @@ export class GuidedCoachOverlayWindow {
     return true;
   }
 
-  private marksRefused(): boolean {
-    return (
-      this.disposed ||
-      this.handsOff ||
-      this.gameActive ||
-      this.options.antiCheatGuard?.isVirtualHidLocked() === true ||
-      // Wayland without KWin: no window of hers can be put at a place of her choosing.
-      this.backend === "wayland-fallback"
-    );
+  /** Why marks cannot be shown, asked before anything is read for them; null when they can be. */
+  marksBlocked(): MarksBlocked | null {
+    // Wayland without KWin: no window of hers can be put at a place of her choosing.
+    if (this.disposed || this.backend === "wayland-fallback") return "not-here";
+    const locked = this.options.antiCheatGuard?.isVirtualHidLocked() === true;
+    return this.handsOff || this.gameActive || locked ? "not-now" : null;
   }
 
   /** The marks on the overlay's screen, from its corner, or null when there are none to show. */

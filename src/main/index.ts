@@ -360,6 +360,7 @@ const theseTwo = new TheseTwoDesktop({
   readClipboard: () => clipboard.readText(),
   window: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
   locked: () => screenLocked,
+  marksBlocked: () => ensureCoachOverlay().marksBlocked(),
   // Ending them never makes the overlay window.
   showMarks: async (payload) =>
     (await (payload ? ensureCoachOverlay() : coachOverlayWindow)?.showMarks(payload)) ?? false,

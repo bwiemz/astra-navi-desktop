@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Window } from "happy-dom";
+import { Window, type HTMLElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SelectionRead, SelectionWhere } from "../src/core/platform/adapter.ts";
 import { buildMarksRpcHandlers } from "../src/daemon/handlers/marksHandlers.ts";
@@ -316,6 +316,8 @@ interface OverlayRig {
   where: Record<string, unknown>;
   asked: string[];
   locked: { now: boolean };
+  /** What the overlay says of itself, and how it answers each payload (default: shown). */
+  overlay: { blocked: "not-here" | "not-now" | null; accepts: () => boolean };
 }
 
 /** Desktop main with the daemon's answers stood in for, and the overlay's calls recorded. */
@@ -329,6 +331,7 @@ function overlayRig(): OverlayRig {
     },
     asked: [],
     locked: { now: false },
+    overlay: { blocked: null, accepts: () => true },
   };
   rig.desktop = new TheseTwoDesktop(
     deps({
@@ -340,8 +343,9 @@ function overlayRig(): OverlayRig {
       },
       showMarks: async (payload) => {
         rig.shown.push(payload);
-        return payload !== null;
+        return payload !== null && rig.overlay.accepts();
       },
+      marksBlocked: () => rig.overlay.blocked,
       locked: () => rig.locked.now,
     }),
   );
@@ -450,6 +454,13 @@ function practiceStep(): CoachOverlayPayload {
 interface MarksPage {
   render(render: MarksOverlayRender | null): void;
   outline(label: "A" | "B"): { verified: string; label: string; style: string } | null;
+  /** How many outlines are drawn, and each label's words and place. */
+  outlines(): number;
+  labels(): { text: string; box: CoachBounds }[];
+}
+
+function overlapping(a: CoachBounds, b: CoachBounds): boolean {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
 async function marksPage(): Promise<MarksPage> {
@@ -472,16 +483,45 @@ async function marksPage(): Promise<MarksPage> {
   return {
     render: (render) => mod.renderMarksOverlay(render),
     outline: (label) => {
-      const el = win.document.querySelector(`#marks-layer [data-label="${label}"]`);
+      const el = win.document.querySelector(`#marks-layer .mark-outline[data-labels~="${label}"]`);
       if (el === null) return null;
-      const tag = el.querySelector(".mark-outline-label");
+      const tag = win.document.querySelector(
+        `#marks-layer .mark-outline-label[data-for="${label}"]`,
+      );
       return {
         verified: el.getAttribute("data-verified") ?? "",
         label: tag?.textContent ?? "",
         style: el.getAttribute("style") ?? "",
       };
     },
+    outlines: () => win.document.querySelectorAll("#marks-layer .mark-outline").length,
+    labels: () =>
+      [...win.document.querySelectorAll("#marks-layer .mark-outline-label")].map((tag) => {
+        const { style } = tag as unknown as HTMLElement;
+        const at = (value: string): number => Number.parseFloat(value);
+        const { left, top, width, height } = style;
+        return {
+          text: tag.textContent ?? "",
+          box: { x: at(left), y: at(top), width: at(width), height: at(height) },
+        };
+      }),
   };
+}
+
+/** Two labels, each wholly on the screen and neither over the other. */
+function expectClear(
+  labels: { text: string; box: CoachBounds }[],
+  viewport: { width: number; height: number },
+): void {
+  const [a, b] = labels.map(({ box }) => box);
+  if (a === undefined || b === undefined) throw new Error("two labels were expected");
+  for (const { x, y, width, height } of [a, b]) {
+    const inside = x >= 0 && y >= 0 && x + width <= viewport.width && y + height <= viewport.height;
+    if (!inside || !(width > 0 && height > 0)) {
+      throw new Error(`a label leaves the screen: ${JSON.stringify({ a, b })}`);
+    }
+  }
+  if (overlapping(a, b)) throw new Error(`one label covers the other: ${JSON.stringify({ a, b })}`);
 }
 
 describe("the highlight", () => {
@@ -689,10 +729,10 @@ describe("the highlight", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(lastShown(rig)?.marks).toMatchObject([{ rect: ON_SCREEN, verified: true }]);
 
-      // Nothing moved: asked again, and the overlay is left as it is.
+      // Nothing moved: asked again, with the same answer (the overlay leaves it as it is).
       await vi.advanceTimersByTimeAsync(2_000);
       expect(rig.asked).toEqual(["B", "B"]);
-      expect(rig.shown).toHaveLength(1);
+      expect(lastShown(rig)?.marks).toMatchObject([{ rect: ON_SCREEN, verified: true }]);
 
       // He scrolled: the frame, approximate. Then a rule covers the window: nothing.
       rig.where = { B: { rect: FRAME, verified: false } };
@@ -707,6 +747,287 @@ describe("the highlight", () => {
       const asked = rig.asked.length;
       await vi.advanceTimersByTimeAsync(10_000);
       expect(rig.asked).toHaveLength(asked);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "while the overlay can't show marks, nothing is read for them",
+    async () => {
+      vi.useFakeTimers();
+      // Not here (Wayland without KWin): over at once, for that reply.
+      const here = overlayRig();
+      here.overlay.blocked = "not-here";
+      here.desktop.onEvent(markedReply(["A", "B"]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(here.asked).toEqual([]);
+      expect(here.shown).toEqual([]);
+      here.overlay.blocked = null;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(here.asked).toEqual([]);
+
+      // Not now (Hands-Off), turned on while they show: taken down, and nothing more is read.
+      const now = overlayRig();
+      now.desktop.onEvent(markedReply(["B"]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(now.asked).toEqual(["B"]);
+      now.overlay.blocked = "not-now";
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(now.asked).toEqual(["B"]);
+      expect(lastShown(now)).toBeNull();
+      // A view that comes in the meantime reads nothing either.
+      now.desktop.onMarks(viewOf([markView("A"), markView("B")]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(now.asked).toEqual(["B"]);
+      // Hands-Off ends during the reply: they are back within a round, though no place changed.
+      now.overlay.blocked = null;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(now.asked).toEqual(["B", "B"]);
+      expect(lastShown(now)?.marks).toMatchObject([{ label: "B", rect: ON_SCREEN }]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "an overlay that refuses is asked again, and after three refusals in a row left alone",
+    async () => {
+      vi.useFakeTimers();
+      // Once (a KWin helper that did not load): shown on the next round, with the same places.
+      const once = overlayRig();
+      let refusals = 1;
+      once.overlay.accepts = () => refusals-- <= 0;
+      once.desktop.onEvent(markedReply(["B"]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(once.shown).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(once.shown).toHaveLength(2);
+      expect(once.shown[1]).toEqual(once.shown[0]);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(once.asked).toHaveLength(4);
+
+      // Always: three tries, then nothing is read or drawn for that reply.
+      const never = overlayRig();
+      never.overlay.accepts = () => false;
+      never.desktop.onEvent(markedReply(["B"]));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(never.shown.filter((p) => p !== null)).toHaveLength(3);
+      expect(never.asked).toHaveLength(3);
+      // The next reply that carries marks starts afresh.
+      never.overlay.accepts = () => true;
+      never.desktop.onEvent(markedReply(["B"]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastShown(never)?.marks).toHaveLength(1);
+
+      // Two, then shown, then two more: never three in a row, so it goes on.
+      const some = overlayRig();
+      const answers = [false, false, true, false, false, true];
+      some.overlay.accepts = () => answers.shift() ?? true;
+      some.desktop.onEvent(markedReply(["B"]));
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(some.asked).toHaveLength(8);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "the overlay says when it can't show marks, and shows them again after a step elsewhere",
+    async () => {
+      const { overlay, windows } = overlayWindow({
+        // The step's target is on the second screen, his marks on the first.
+        getTargetWorkArea: (target) =>
+          target !== null && target.x >= 1920
+            ? { x: 1920, y: 0, width: 1920, height: 1080 }
+            : { x: 0, y: 0, width: 1920, height: 1080 },
+      });
+      const marks: MarksOverlayPayload = {
+        marks: [{ label: "A", rect: ON_SCREEN, verified: true, pulse: false }],
+      };
+      expect(overlay.marksBlocked()).toBeNull();
+      await overlay.setHandsOff(true);
+      expect(overlay.marksBlocked()).toBe("not-now");
+      await overlay.setHandsOff(false);
+      await overlay.setGameActive(true);
+      expect(overlay.marksBlocked()).toBe("not-now");
+      await overlay.setGameActive(false);
+      expect(overlay.marksBlocked()).toBeNull();
+
+      expect(await overlay.showMarks(marks)).toBe(true);
+      const win = windows[0];
+      if (!win) throw new Error("no overlay window");
+      win.emitReadyToShow();
+      // The same marks in the same place: still up, with nothing sent and nothing redrawn.
+      const sent = win.sent.length;
+      const raised = win.showInactiveCalls;
+      expect(await overlay.showMarks(structuredClone(marks))).toBe(true);
+      expect(win.sent).toHaveLength(sent);
+      expect(win.showInactiveCalls).toBe(raised);
+
+      // A step on the other screen takes the window: not shown, and it says so.
+      const target = { x: 2000, y: 100, width: 50, height: 20 };
+      expect(await overlay.showStep({ ...practiceStep(), targetRect: target })).toBe(true);
+      expect(await overlay.showMarks(marks)).toBe(false);
+      // The step ends: the same payload shows them again.
+      await overlay.showStep(null);
+      expect(await overlay.showMarks(marks)).toBe(true);
+      const last = windows.at(-1);
+      expect(last?.destroyed).toBe(false);
+      last?.emitReadyToShow();
+      expect(
+        last &&
+          marksSentTo(last)
+            .at(-1)
+            ?.marks.map((m) => m.label),
+      ).toEqual(["A"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a mark replaced during the reply loses its outline, and it does not move to the new one",
+    async () => {
+      const rig = overlayRig();
+      const think: BrainEvent = {
+        type: "status",
+        state: "thinking",
+        spoken: false,
+        initiated: false,
+      };
+      const held = (a: number): MarksView =>
+        viewOf([markView("A", { takenAt: a }), markView("B", { takenAt: T0 })]);
+      rig.desktop.onMarks(held(T0));
+      rig.desktop.onEvent(think);
+      rig.desktop.onEvent(markedReply(["A", "B"]));
+      await settle();
+      expect(lastShown(rig)?.marks.map((m) => m.label)).toEqual(["A", "B"]);
+      // The same mark again (she re-anchored it): still outlined.
+      rig.desktop.onMarks(held(T0));
+      await settle();
+      expect(lastShown(rig)?.marks.map((m) => m.label)).toEqual(["A", "B"]);
+      // He marks something else as A: the reply is not about that.
+      rig.desktop.onMarks(held(T0 + 5_000));
+      expect(lastShown(rig)?.marks.map((m) => m.label)).toEqual(["B"]);
+      await settle();
+      expect(lastShown(rig)?.marks.map((m) => m.label)).toEqual(["B"]);
+
+      // Replaced while she was still thinking: the reply that opens is about the old A.
+      rig.desktop.onEvent(think);
+      rig.desktop.onMarks(held(T0 + 9_000));
+      rig.desktop.onEvent(markedReply(["A", "B"]));
+      await settle();
+      expect(lastShown(rig)?.marks.map((m) => m.label)).toEqual(["B"]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "a reply whose marks are no list still reaches her window and voice",
+    async () => {
+      const rig = overlayRig();
+      const jumps = { issue: async () => [] } as unknown as Parameters<typeof relayBrainEvent>[1];
+      for (const marked of [
+        {},
+        { marks: null },
+        { marks: "AB" },
+        { marks: [null, { label: 7 }] },
+      ]) {
+        const event = { type: "reply-start", marked } as unknown as BrainEvent;
+        const toWindow: BrainEvent[] = [];
+        expect(relayBrainEvent(event, jumps, (e) => void toWindow.push(e), rig.desktop)).toBe(
+          event,
+        );
+        expect(toWindow).toEqual([event]);
+      }
+      await settle();
+      expect(rig.shown).toEqual([]);
+      expect(rig.asked).toEqual([]);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "two marks in one window share one frame, with both labels readable on it",
+    async () => {
+      const page = await marksPage();
+      const viewport = { width: 1920, height: 1080 };
+      for (const rect of [
+        FRAME,
+        { x: 0, y: 0, width: 1920, height: 1080 }, // maximized: no room above it
+        { x: 1700, y: 900, width: 220, height: 180 }, // in the bottom right corner
+      ]) {
+        page.render({
+          marks: [
+            { label: "A", rect, verified: false, pulse: false },
+            { label: "B", rect, verified: false, pulse: false },
+          ],
+          viewport,
+        });
+        expect(page.outlines()).toBe(1);
+        expect(page.outline("A")?.verified).toBe("false");
+        expect(page.outline("B")?.verified).toBe("false");
+        const labels = page.labels();
+        expect(labels.map(({ text }) => text)).toEqual(["A (approximate)", "B (approximate)"]);
+        expectClear(labels, viewport);
+      }
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "no label covers the other, or leaves the screen",
+    async () => {
+      const page = await marksPage();
+      const viewport = { width: 1920, height: 1080 };
+      // Neighbouring lines, either way round: neither label covers the other, nor a marked line.
+      const first = { x: 300, y: 400, width: 420, height: 18 };
+      const next = { x: 300, y: 418, width: 380, height: 18 };
+      for (const [a, b] of [
+        [first, next],
+        [next, first],
+      ] as const) {
+        page.render({
+          marks: [
+            { label: "A", rect: a, verified: true, pulse: false },
+            { label: "B", rect: b, verified: true, pulse: false },
+          ],
+          viewport,
+        });
+        expect(page.outlines()).toBe(2);
+        const labels = page.labels();
+        expect(labels.map(({ text }) => text)).toEqual(["A", "B"]);
+        expectClear(labels, viewport);
+        for (const { box } of labels) {
+          expect([first, next].filter((line) => overlapping(box, line))).toEqual([]);
+        }
+      }
+
+      // Wherever the two are, in all the corners and edges, and however close.
+      const spots = [0, 3, 14, 30, 500, 1030, 1062];
+      const across = [0, 20, 110, 900, 1800, 1860];
+      const kinds = [
+        { verified: true, width: 60, height: 18 },
+        { verified: false, width: 60, height: 18 },
+        { verified: false, width: 900, height: 500 },
+      ];
+      const rects = spots.flatMap((y) =>
+        across.flatMap((x) =>
+          kinds.map(({ verified, width, height }) => ({
+            verified,
+            rect: { x, y, width: Math.min(width, 1920 - x), height: Math.min(height, 1080 - y) },
+          })),
+        ),
+      );
+      for (const a of rects) {
+        for (const b of rects) {
+          page.render({
+            marks: [
+              { label: "A", ...a, pulse: false },
+              { label: "B", ...b, pulse: false },
+            ],
+            viewport,
+          });
+          expectClear(page.labels(), viewport);
+        }
+      }
     },
     testLimit(60_000),
   );

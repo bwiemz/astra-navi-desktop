@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import type { FastVoiceMarks, MarkLabel } from "../core/fastVoiceCommands.ts";
 import { HANDED_CLIPBOARD_MAX } from "../core/theseTwo/clipboardMark.ts";
 import {
@@ -11,7 +10,7 @@ import {
   type MarksView,
 } from "../shared/ipc.ts";
 import type { DetailJumps } from "./detailJumps.ts";
-import type { MarksOverlayPayload } from "./guidedCoachOverlay.ts";
+import type { MarksBlocked, MarksOverlayPayload } from "./guidedCoachOverlay.ts";
 
 export { MARKS_NOT_CHANGED };
 
@@ -33,6 +32,8 @@ const NO_MARKS: MarksView = { marks: [], evidence: [], notice: null, awaitingCop
 const HIGHLIGHT_LINGER_MS = 8_000;
 /** How often their places are asked for again while shown: he may scroll, or move a window. */
 const HIGHLIGHT_RECHECK_MS = 2_000;
+/** After this many refusals of the overlay in a row, that reply goes without them (R84). */
+const HIGHLIGHT_REFUSALS = 3;
 
 export type MarksLink = "dropped" | "restored";
 
@@ -51,14 +52,23 @@ export interface TheseTwoDesktopDeps {
   /** Her window, or null when there is none. */
   window(): { isVisible(): boolean; showInactive(): void } | null;
   locked(): boolean;
-  /** The click-through overlay's highlights, boxes and labels only; null ends them. */
+  /**
+   * The click-through overlay's highlights, boxes and labels only; null ends them. Answers whether
+   * they are up, and leaves the same ones as they are.
+   */
   showMarks?(payload: MarksOverlayPayload | null): Promise<boolean>;
+  /** Why the overlay cannot show any, or null: asked first, so nothing is read for nothing. */
+  marksBlocked?(): MarksBlocked | null;
 }
 
-/** The highlights of one reply: its labels still held, and where each was when last asked. */
+/** The highlights of one reply. */
 interface Highlight {
-  labels: MarkLabel[];
+  /** The labels it still outlines, and when each one's mark was taken (undefined: not known). */
+  taken: Map<MarkLabel, number | undefined>;
+  /** Where each was when last asked. */
   at: Map<MarkLabel, MarkOnScreen>;
+  /** How often in a row the overlay has refused to show them. */
+  refusals: number;
 }
 
 function errorName(error: unknown): string {
@@ -112,6 +122,14 @@ function readMarkOnScreen(raw: unknown): MarkOnScreen | null {
   return box.width > 0 && box.height > 0 ? { rect: box, verified } : null;
 }
 
+/** The labels a `reply-start` says its call carried; none for a `marked` that is not well formed. */
+function markedLabels(event: BrainEvent): MarkLabel[] {
+  const marks: unknown = event.type === "reply-start" ? event.marked?.marks : undefined;
+  if (!Array.isArray(marks)) return [];
+  const labels = marks.map((mark: unknown) => (mark as { label?: unknown } | null)?.label);
+  return labels.filter(isLabel);
+}
+
 /** A mark as her window gets it: the shown fields only, never `openPath` or `root`. */
 export function shownMark(mark: MarkView): MarkView {
   return {
@@ -156,8 +174,13 @@ export class TheseTwoDesktop {
   private highlightRecheck: ReturnType<typeof setTimeout> | null = null;
   /** Each time the places are asked for, so that only the latest answers are shown. */
   private locating = 0;
-  /** What the overlay was last given to show; null for nothing. */
-  private outlined: MarksOverlayPayload | null = null;
+  /** The overlay was last given something to show, and has not refused it. */
+  private outlined = false;
+  /** Each time it is given something, so that an earlier answer counts for nothing. */
+  private drawing = 0;
+  /** When each mark of the latest view was taken, and the same as his turn began. */
+  private taken: ReadonlyMap<MarkLabel, number> = new Map();
+  private takenAtTurn: ReadonlyMap<MarkLabel, number> = new Map();
 
   /** What her voice may do with his marks (`FastVoiceCommandContext.marks`). */
   readonly voice: FastVoiceMarks = {
@@ -189,16 +212,24 @@ export class TheseTwoDesktop {
    */
   onEvent(event: BrainEvent): void {
     if (event.type === "reply-start") {
-      const labels = event.marked?.marks.map(({ label }) => label) ?? [];
+      const labels = markedLabels(event);
       if (labels.length === 0) return;
       this.endHighlightTimers();
-      this.highlight = { labels, at: new Map() };
+      const taken = new Map(
+        labels.map((label) => [label, this.takenAtTurn.get(label) ?? this.taken.get(label)]),
+      );
+      this.highlight = { taken, at: new Map(), refusals: 0 };
+      // One replaced while she was thinking is not what this reply is about.
+      for (const [label, when] of this.taken) {
+        if (taken.has(label) && taken.get(label) !== when) taken.delete(label);
+      }
       void this.locate();
     } else if (event.type === "reply-end" || (event.type === "status" && event.state === "idle")) {
       if (this.highlight === null || this.highlightEnds !== null) return;
       this.highlightEnds = setTimeout(() => this.hideHighlight(), HIGHLIGHT_LINGER_MS);
       this.highlightEnds.unref?.();
     } else if (event.type === "status" && event.state === "thinking") {
+      this.takenAtTurn = this.taken;
       if (!event.initiated && event.correction !== true) this.hideHighlight();
     }
   }
@@ -301,22 +332,24 @@ export class TheseTwoDesktop {
   }
 
   /**
-   * The marks changed while they are outlined: one forgotten or hidden now loses its outline at
-   * once, and the places of the others are asked for again.
+   * The marks changed while they are outlined: one forgotten, hidden or replaced now loses its
+   * outline at once (the reply is about the mark she was given, not the new one), and the places
+   * of the others are asked for again.
    */
   private followMarks(view: MarksView): void {
     const { highlight } = this;
     if (highlight === null) return;
-    const held = (label: MarkLabel): boolean =>
-      view.marks.some((mark) => mark.label === label && !mark.hidden);
-    const gone = highlight.labels.filter((label) => !held(label));
-    highlight.labels = highlight.labels.filter(held);
-    if (highlight.labels.length === 0) {
-      this.hideHighlight();
-      return;
+    let dropped = false;
+    for (const [label, taken] of [...highlight.taken]) {
+      const mark = view.marks.find((held) => held.label === label && !held.hidden);
+      if (mark !== undefined && (taken === undefined || taken === mark.takenAt)) {
+        highlight.taken.set(label, mark.takenAt);
+      } else {
+        highlight.taken.delete(label);
+        dropped = highlight.at.delete(label) || dropped;
+      }
     }
-    const dropped = gone.filter((label) => highlight.at.delete(label));
-    if (dropped.length > 0) this.draw(highlight);
+    if (dropped) this.draw(highlight);
     void this.locate();
   }
 
@@ -324,13 +357,28 @@ export class TheseTwoDesktop {
    * Asks the daemon where each mark is now and outlines those it answers for, and again every
    * 2 s while they are shown, so that an outline does not stay on what he scrolled or moved away.
    * No answer, or a failed one, outlines nothing: the daemon is what checks his exclusions.
+   *
+   * While the overlay cannot show any, nothing is asked, as his windows and his marked text would
+   * be read for nothing (R84): where it never can, the highlight is over, and while something
+   * stands in the way it is only looked at again.
    */
   private async locate(): Promise<void> {
     const { highlight } = this;
     if (highlight === null || this.deps.showMarks === undefined) return;
     const asked = ++this.locating;
+    const blocked = this.deps.marksBlocked?.() ?? null;
+    if (blocked === "not-here" || highlight.taken.size === 0) {
+      this.hideHighlight();
+      return;
+    }
+    if (blocked === "not-now") {
+      highlight.at.clear();
+      this.draw(highlight);
+      this.locateLater();
+      return;
+    }
     const found = await Promise.all(
-      highlight.labels.map(async (label) => {
+      [...highlight.taken.keys()].map(async (label) => {
         const raw = await this.deps.call("marks.where", { label }).catch((error: unknown) => {
           console.warn("[these-two] a mark's place could not be asked for:", errorName(error));
           return null;
@@ -342,11 +390,16 @@ export class TheseTwoDesktop {
     if (this.highlight !== highlight || this.locating !== asked || this.deps.locked()) return;
     highlight.at = new Map(found.flatMap(({ label, on }) => (on === null ? [] : [[label, on]])));
     this.draw(highlight);
+    this.locateLater();
+  }
+
+  private locateLater(): void {
     if (this.highlightRecheck !== null) clearTimeout(this.highlightRecheck);
     this.highlightRecheck = setTimeout(() => void this.locate(), HIGHLIGHT_RECHECK_MS);
     this.highlightRecheck.unref?.();
   }
 
+  /** Gives the overlay what to show, or ends it when there is nothing. */
   private draw(highlight: Highlight | null): void {
     const marks = [...(highlight?.at ?? [])].map(([label, { rect, verified }]) => ({
       label,
@@ -354,12 +407,36 @@ export class TheseTwoDesktop {
       verified,
       pulse: false,
     }));
-    const payload = marks.length > 0 ? { marks } : null;
-    if (isDeepStrictEqual(payload, this.outlined)) return;
-    this.outlined = payload;
-    this.deps.showMarks?.(payload).catch((error: unknown) => {
-      console.warn("[these-two] the marks could not be outlined:", errorName(error));
-    });
+    if (marks.length === 0 && !this.outlined) return;
+    this.outlined = marks.length > 0;
+    const drawing = ++this.drawing;
+    const answer = this.deps.showMarks?.(marks.length > 0 ? { marks } : null) ?? null;
+    void answer
+      ?.catch((error: unknown) => {
+        console.warn("[these-two] the marks could not be outlined:", errorName(error));
+        return false;
+      })
+      .then((shown) => {
+        // Only the latest drawing's answer counts, and only for the reply it was for.
+        if (highlight === null || marks.length === 0) return;
+        if (this.drawing === drawing && this.highlight === highlight) this.drawn(highlight, shown);
+      });
+  }
+
+  /**
+   * The overlay's answer. A refusal is tried again on the next round, as a KWin helper that did not
+   * load or a coaching step on another screen may be over by then; after three in a row that reply
+   * goes without. One for something that stands in the way is not counted: `locate` waits for it.
+   */
+  private drawn(highlight: Highlight, shown: boolean): void {
+    if (shown) {
+      highlight.refusals = 0;
+      return;
+    }
+    this.outlined = false;
+    if ((this.deps.marksBlocked?.() ?? null) !== null) return;
+    highlight.refusals += 1;
+    if (highlight.refusals >= HIGHLIGHT_REFUSALS) this.hideHighlight();
   }
 
   private hideHighlight(): void {
@@ -437,6 +514,7 @@ export class TheseTwoDesktop {
   }
 
   private send(view: MarksView): void {
+    this.taken = new Map(view.marks.map(({ label, takenAt }) => [label, takenAt]));
     this.sending = this.sending.then(async () => {
       this.deps.toWindow({ type: "marks", view: await this.shown(view) });
     });
