@@ -70,7 +70,8 @@ export interface WiringRig {
   settings: TheseTwoSettings;
   /** What was handed to the config's update. */
   updates: unknown[];
-  front: { window: WindowDetail | null };
+  /** The window in front, and any others the window manager lists with it. */
+  front: { window: WindowDetail | null; others?: WindowDetail[] };
   selection: { next: SelectionRead; reads: number };
   /**
    * What reading a mark's range again answers (an Error: the helper failed), and each ask;
@@ -157,7 +158,7 @@ export function wiringRig(
     },
     windowManager: {
       layout: async () => ({
-        windows: rig.front.window ? [rig.front.window] : [],
+        windows: [...(rig.front.window ? [rig.front.window] : []), ...(rig.front.others ?? [])],
         width: 2560,
         height: 1440,
       }),

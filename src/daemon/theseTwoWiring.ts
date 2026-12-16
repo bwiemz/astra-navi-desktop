@@ -190,6 +190,25 @@ function sameRect(a: Rect, b: Rect): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
+/** Her own windows, by class: she stands beside things, and her overlay covers the whole screen. */
+const OWN_APP = /^(?:astra|ai).?(?:navi|chan)/i;
+
+/** Whether another window lies over any of `rect`: what shows there is that window's, not `w`'s. */
+function coveredIn(rect: Rect, w: WindowDetail, windows: readonly WindowDetail[]): boolean {
+  return windows.some(
+    (over) =>
+      over.id !== w.id &&
+      !over.minimized &&
+      over.elsewhere !== true &&
+      !OWN_APP.test(over.app) &&
+      (over.order === undefined || w.order === undefined || over.order > w.order) &&
+      over.x < rect.x + rect.width &&
+      rect.x < over.x + over.width &&
+      over.y < rect.y + rect.height &&
+      rect.y < over.y + over.height,
+  );
+}
+
 function isGone(mark: Mark): boolean {
   return mark.stale !== null && "gone" in mark.stale;
 }
@@ -338,46 +357,50 @@ export class TheseTwoWiring {
   /**
    * Where a mark is on screen now, asked just before it is highlighted (spec §5, R77). Its window's
    * frame, unless three things hold: the window is where it was at the mark, the range reads the
-   * same, and its box could be read; then that box, `verified`. Null when there is nothing to
-   * outline: no such mark, a lock, a window gone or minimized, or one he has kept her out of since
-   * (or that shows something private now), checked before the range is read and again after.
+   * same, and its box could be read; then that box, `verified`, if no other window lies over it.
+   * Null when there is nothing to outline: no such mark, a lock, a window gone, minimized or on
+   * another desktop, or one he has kept her out of since (or that shows something private now),
+   * checked before the range is read and again after.
    * It takes no hold on the accessibility switch: off, a program that needs it is approximate.
    */
   async where(label: Label): Promise<MarkOnScreen | null> {
     const epoch = this.epoch;
     const mark = this.store.get(label);
     const place = this.store.placeFor(label);
-    const shownWindow = async (): Promise<WindowDetail | null> => {
+    const look = async (): Promise<{ w: WindowDetail; all: readonly WindowDetail[] } | null> => {
       const layout = await this.deps
         .adapter()
         ?.windowManager.layout()
         .catch(() => null);
       if (this.stopped || this.epoch !== epoch || this.deps.locked()) return null;
       if (this.store.get(label) !== mark || this.hiddenNow(label)) return null;
-      const w = layout?.windows.find((win) => win.id === place?.windowId);
-      if (!w || w.minimized || !(w.width > 0 && w.height > 0)) return null;
+      const all = layout?.windows ?? [];
+      const w = all.find((win) => win.id === place?.windowId);
+      if (!w || w.minimized || w.elsewhere === true || !(w.width > 0 && w.height > 0)) return null;
       const { app, title } = w;
-      return windowIsPrivate(app, title) || this.excluded({ app, title }) ? null : w;
+      return windowIsPrivate(app, title) || this.excluded({ app, title }) ? null : { w, all };
     };
     if (mark === null || !place || this.stopped || this.deps.locked()) return null;
-    const before = await shownWindow();
+    const before = await look();
     if (before === null) return null;
     const unmoved = (w: WindowDetail): boolean =>
       mark.windowRect !== null && sameRect(windowRectOf(w), mark.windowRect);
     const tree = this.deps.adapter()?.accessibilityTree;
     const { range } = place;
-    if (range === null || !tree?.selectionExtents || !unmoved(before)) {
-      return { rect: windowRectOf(before), verified: false };
+    if (range === null || !tree?.selectionExtents || !unmoved(before.w)) {
+      return { rect: windowRectOf(before.w), verified: false };
     }
     const now = await tree
       .selectionExtents({ pid: range.pid, spans: range.spans })
       .catch(() => null);
-    const after = await shownWindow();
+    const after = await look();
     if (after === null) return null;
-    const frame = windowRectOf(after);
+    const frame = windowRectOf(after.w);
     const reads = now !== null && "digest" in now && now.digest === range.digest ? now.box : null;
-    const rect = unmoved(after) ? boxOnScreen(reads, knownClientOrigin(after), frame) : null;
-    return rect === null ? { rect: frame, verified: false } : { rect, verified: true };
+    const rect = unmoved(after.w) ? boxOnScreen(reads, knownClientOrigin(after.w), frame) : null;
+    return rect === null || coveredIn(rect, after.w, after.all)
+      ? { rect: frame, verified: false }
+      : { rect, verified: true };
   }
 
   /**

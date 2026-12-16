@@ -1258,6 +1258,8 @@ export interface WindowDetail extends DesktopWindow {
   dialog: boolean;
   /** Its place in the pile of windows; the highest is on top. */
   order?: number;
+  /** True when it is on another virtual desktop, so nothing of it shows (KWin only says so). */
+  elsewhere?: boolean;
   /** Where it is, in the desktop's own units. */
   x: number;
   y: number;
@@ -1296,6 +1298,7 @@ const LIST_DETAIL = `
       fullScreen: !!w.fullScreen,
       dialog: !!w.dialog || !!w.transient,
       order: pile.indexOf(w),
+      elsewhere: !w.onAllDesktops && !!w.desktops && w.desktops.length > 0 && w.desktops.indexOf(workspace.currentDesktop) === -1,
       x: g.x, y: g.y, width: g.width, height: g.height,
       clientX: c ? c.x : g.x, clientY: c ? c.y : g.y
     });
