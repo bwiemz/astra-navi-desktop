@@ -32,6 +32,15 @@ describe("namedInOwnWords", () => {
     expect(namedInOwnWords("To do", "practise the to-do thing")).toBe(true);
     expect(namedInOwnWords("On it", "practise it")).toBe(false);
   });
+  it("counts a short token with a digit as significant", () => {
+    expect(namedInOwnWords("Export v2", "practise export")).toBe(false);
+    expect(namedInOwnWords("Export v2", "practise export v2")).toBe(true);
+    expect(namedInOwnWords("Export v2", "practise the v2 export")).toBe(true);
+  });
+  it("ignores punctuation and full-width letters", () => {
+    expect(namedInOwnWords("Export: hero", "practise export hero")).toBe(true);
+    expect(namedInOwnWords("ＦＢＸ export", "practise fbx export")).toBe(true);
+  });
   it("is false for empty words", () => {
     expect(namedInOwnWords(EXPORT, "")).toBe(false);
   });
@@ -110,6 +119,13 @@ describe("lesson_practice", () => {
   it("does not guess when his words fit two lessons", async () => {
     const { call, start } = rig(["Rig a hand", "Rig a foot"], "practise rig a hand and rig a foot");
     await call({ name: "rigging" });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("refuses a non-exact name when his words fit two lessons", async () => {
+    const { call, start } = rig(["Export hero", "Export hero FBX"], "practise export hero fbx");
+    const answer = await call({ name: "exporting the hero" });
+    expect(answer).toContain("Export hero, Export hero FBX");
     expect(start).not.toHaveBeenCalled();
   });
 

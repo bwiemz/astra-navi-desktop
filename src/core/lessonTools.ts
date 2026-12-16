@@ -63,7 +63,8 @@ export function namedInOwnWords(name: string, ownWords: string): boolean {
   if (padded.includes(` ${wanted} `)) return true;
   const significant = wanted
     .split(" ")
-    .filter((word) => [...word].length >= 3 && !STOP_WORDS.has(word));
+    // A token with a digit ("v2", "3d") tells lessons apart however short it is.
+    .filter((word) => /\d/.test(word) || ([...word].length >= 3 && !STOP_WORDS.has(word)));
   return significant.length > 0 && significant.every((word) => padded.includes(` ${word} `));
 }
 
