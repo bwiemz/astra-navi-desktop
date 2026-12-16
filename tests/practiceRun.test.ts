@@ -715,3 +715,59 @@ describe("PracticeRuns", () => {
     expect(r.last().practice?.asking).toBeUndefined();
   });
 });
+
+describe("PracticeRuns under a Forget (forgetOpenRunSince)", () => {
+  it("marks a run started after the cut without touching the card, and its end stores nothing", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id); // started at 10_000
+    const shown = r.payloads.length;
+    expect(r.runs.forgetOpenRunSince(9_000)).toBe(true);
+    expect(r.payloads.length).toBe(shown);
+    expect(r.runs.active()?.lessonId).toBe(r.lesson.id);
+    expect(await r.runs.command("done")).toBe(true);
+    await r.runs.settled();
+    // The practice ends as it would have, with its line, but nothing of it is kept.
+    expect(r.last().practice?.say).toBe("That worked: I can see hero.fbx in Exports.");
+    expect(r.attempts()).toEqual([]);
+  });
+
+  it("marks a run started before the cut when he asked for help after it", async () => {
+    const r = await makeRig();
+    await r.seed(1);
+    await r.runs.start(r.lesson.id); // started at 10_000, hint copy
+    r.clock.t = 13_000;
+    expect(await r.runs.command("hint")).toBe(true);
+    expect(r.runs.forgetOpenRunSince(12_000)).toBe(true);
+    await r.runs.command("done");
+    await r.runs.settled();
+    expect(r.attempts()).toHaveLength(1); // only the seeded one
+  });
+
+  it("leaves a run whose last activity is before the cut, and its end stores normally", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id); // started at 10_000
+    r.clock.t = 13_000;
+    expect(r.runs.forgetOpenRunSince(12_000)).toBe(false);
+    await r.runs.command("done");
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([
+      expect.objectContaining({ startedAt: 10_000, endedAt: 13_000, check: "passed" }),
+    ]);
+  });
+
+  it("measures a held question by its done time, and its answer then stores nothing", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    r.clock.t = 11_000;
+    await r.runs.command("done");
+    expect(r.runs.active()?.asking).toBe("did-it-work");
+    r.clock.t = 20_000;
+    expect(r.runs.forgetOpenRunSince(11_001)).toBe(false);
+    expect(r.runs.forgetOpenRunSince(11_000)).toBe(true);
+    expect(await r.runs.command("yes")).toBe(true);
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([]);
+    // Nothing is open any more, so a later Forget has nothing to mark.
+    expect(r.runs.forgetOpenRunSince(0)).toBe(false);
+  });
+});

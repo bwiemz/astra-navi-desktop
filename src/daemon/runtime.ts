@@ -706,6 +706,7 @@ export class AstraDaemon {
       getOpenLoops: () => this.openLoops,
       getDailyRituals: () => this.dailyRituals,
       getLessons: () => this.lessons,
+      getPracticeRuns: () => this.getPracticeRuns(),
       getIpcServer: () => this.ipcServer,
       forgetPastExchanges: () => this.forgetPastExchanges(),
       briefingDayEnd: this.options.briefingDayEnd,

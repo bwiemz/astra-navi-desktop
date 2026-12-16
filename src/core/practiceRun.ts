@@ -94,6 +94,10 @@ interface Run {
   /** The card closed (or he stopped it) while the check was still running. */
   closedEarly: boolean;
   held: Held | null;
+  /** Its start, his latest help ask, or its "done": what a Forget's cut is measured against. */
+  lastActivityAt: number;
+  /** A Forget reached it while open: its end writes nothing. */
+  forgotten: boolean;
 }
 
 const YES_NO_ACTIONS: ReadonlySet<PracticeAction> = new Set(["yes", "no"]);
@@ -207,6 +211,8 @@ export class PracticeRuns {
       quietShowing: false,
       closedEarly: false,
       held: null,
+      lastActivityAt: startedAt,
+      forgotten: false,
     };
     return { started: true, attemptNumber };
   }
@@ -248,6 +254,21 @@ export class PracticeRuns {
       default:
         return false;
     }
+  }
+
+  /**
+   * Forget today / the last hour, reaching a run still open: one whose last activity (its
+   * start, his latest help ask, or for a run being checked or asking "Did it work?" its
+   * "done") is at or after `cutMs` writes nothing when it ends. The practice goes on on
+   * screen as it was. Returns true when the open run is so marked.
+   */
+  forgetOpenRunSince(cutMs: number): boolean {
+    const run = this.run;
+    if (!run || run.phase === "over") return false;
+    const last = run.held ? run.held.endedAt : run.lastActivityAt;
+    if (last < cutMs) return false;
+    run.forgotten = true;
+    return true;
   }
 
   /** Ends the attempt as stopped (or closes a held question as unanswered). Writes in the background. */
@@ -329,6 +350,7 @@ export class PracticeRuns {
   private async commandHelp(run: Run, kind: "hint" | "again"): Promise<boolean> {
     if (run.shape === "quiet") {
       run.picking = kind;
+      run.lastActivityAt = this.deps.now();
       this.deps.coach.setPracticeNote(run.sessionId, { asking: "which-part" });
       await this.showWhichPart(run, PRACTICE_LINES.whichPart);
       return true;
@@ -340,6 +362,7 @@ export class PracticeRuns {
     if (shown === "full") return false;
     if (kind === "hint" && shown === "title") return false;
     addUnique(run.helpAsked, step.id);
+    run.lastActivityAt = this.deps.now();
     if (kind === "again") addUnique(run.shownAgain, step.id);
     run.shown.set(index, kind === "again" ? "full" : "title");
     await this.deps.coach.replaceStep(
@@ -361,6 +384,7 @@ export class PracticeRuns {
     const step = run.lesson.steps[index];
     if (!step) return false;
     addUnique(run.helpAsked, step.id);
+    run.lastActivityAt = this.deps.now();
     if (kind === "again") addUnique(run.shownAgain, step.id);
     run.picking = null;
     run.quietShowing = true;
@@ -417,6 +441,7 @@ export class PracticeRuns {
     run.picking = null;
     run.quietShowing = false;
     const endedAt = this.deps.now();
+    run.lastActivityAt = endedAt;
     return this.track(this.finishDone(run, endedAt, restoreCard));
   }
 
@@ -530,6 +555,8 @@ export class PracticeRuns {
     run: Run,
     end: Pick<LessonAttempt, "ended" | "check" | "endedAt">,
   ): Promise<void> {
+    // Forgotten while open: the wipe stands, so nothing of this attempt is kept.
+    if (run.forgotten) return;
     const attempt: LessonAttempt = {
       startedAt: run.startedAt,
       endedAt: Math.max(end.endedAt, run.startedAt),

@@ -38,6 +38,7 @@ import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
@@ -142,6 +143,8 @@ export interface CompanionHandlerDeps {
   getDailyRituals: () => DailyRitualsManager | null;
   /** Forget today / the last hour drop his practice attempts from that time (never the lessons). */
   getLessons: () => LessonsStore | null;
+  /** ...and keep a practice still open from writing its attempt when it ends. */
+  getPracticeRuns: () => PracticeRuns | null;
   getIpcServer: () => DaemonIpcServer | null;
   forgetPastExchanges: () => Promise<void>;
   briefingDayEnd?: (now: Date) => number;
@@ -774,6 +777,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         // graph, today's practice attempts go first, before any step that can throw (D-9).
         const now = new Date();
         const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        deps.getPracticeRuns()?.forgetOpenRunSince(midnight);
         await deps.getLessons()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph
@@ -791,6 +795,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       "episodic.forgetLastHour": async (params) => {
         // As in Forget today: the last hour's practice attempts go first, whatever else does.
         const hourAgo = Date.now() - 60 * 60_000;
+        deps.getPracticeRuns()?.forgetOpenRunSince(hourAgo);
         await deps.getLessons()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
         const episodicGraph = deps.getEpisodicGraph();
         const res = episodicGraph

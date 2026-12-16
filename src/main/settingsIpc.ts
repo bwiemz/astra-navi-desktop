@@ -41,6 +41,7 @@ import type { ManagedLlamaServerBackend } from "../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
 import type { LessonsStore } from "../core/lessons.ts";
+import type { PracticeRuns } from "../core/practiceRun.ts";
 import { ProjectWatchLedger } from "../core/projectWatchLedger.ts";
 import { type CallHushingState, type ExpressiveGpuTtsStatus, type MicDevicePreference, type MicHotplugState } from "../shared/nativeVoiceIpc.ts";
 import { benchmarkFirstLaunchHardware } from "../core/hardwareTuner.ts";
@@ -346,6 +347,7 @@ export interface SettingsIpcDeps {
   dailyRituals?(): DailyRitualsManager | null;
   openLoops?(): OpenLoopTracker | null;
   lessons?(): LessonsStore | null;
+  practice?(): PracticeRuns | null;
   projectWatchLedger?(): ProjectWatchLedger | null;
   cloudProfileCard?(): CloudProfileCardStore | null;
   communityKeyStore?(): CommunityPublisherKeyring | null;
@@ -2477,6 +2479,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       dailyRituals: deps.dailyRituals,
       openLoops: deps.openLoops,
       lessons: deps.lessons,
+      practice: deps.practice,
       isDataLocked,
       resourceGovernor: deps.resourceGovernor,
       attentionArbiter: deps.attentionArbiter,

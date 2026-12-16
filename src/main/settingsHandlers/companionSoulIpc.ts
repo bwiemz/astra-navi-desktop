@@ -23,6 +23,7 @@ import type { ModelRouter } from "../../core/modelRouter.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { dataDir, memoryFile, workspaceDir } from "../../core/paths.ts";
 import { importPersonaCardFile } from "../../core/personaCard.ts";
+import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { Recall } from "../../core/recall.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import type { ShownTrace } from "../../core/trace.ts";
@@ -56,6 +57,8 @@ export interface CompanionSoulIpcDeps {
   openLoops?: () => OpenLoopTracker | null;
   /** Embedded only: the forgets drop his practice attempts here (attached, the daemon does). */
   lessons?: () => LessonsStore | null;
+  /** Embedded only: the daemon's own practice runs, so a practice still open writes nothing. */
+  practice?: () => PracticeRuns | null;
   isDataLocked?: () => boolean;
   resourceGovernor?: () => ResourceGovernor | null;
   attentionArbiter?: () => AttentionArbiter | null;
@@ -560,6 +563,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       // says and before any step that can throw (D-9). Attached, the daemon's call does it.
       const now = new Date();
       const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      deps.practice?.()?.forgetOpenRunSince(midnight);
       await deps.lessons?.()?.forgetLessonAttemptsSince(midnight).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {
@@ -597,6 +601,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
       const includeRituals = rec["includeRituals"] === true;
       // As in Forget today: the last hour's practice attempts go first, whatever else does.
       const hourAgo = Date.now() - 60 * 60_000;
+      deps.practice?.()?.forgetOpenRunSince(hourAgo);
       await deps.lessons?.()?.forgetLessonAttemptsSince(hourAgo).catch(() => undefined);
       const graph = deps.episodicGraph?.() ?? null;
       if (graph) {

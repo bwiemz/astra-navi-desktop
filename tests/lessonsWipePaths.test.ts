@@ -6,16 +6,19 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedStore, type KeyringSecretBackend } from "../src/core/encryptedStore.ts";
 import type { EpisodicGraph } from "../src/core/episodic.ts";
+import { GuidedCoach, type GuidedCoachOptions } from "../src/core/guidedCoachCore.ts";
 import { quarantineLockedDataDir } from "../src/core/keyRecovery.ts";
 import type { OutcomeDeps } from "../src/core/lessonOutcome.ts";
 import type { LessonAttempt } from "../src/core/lessonTypes.ts";
 import { LESSONS_SEALED_FILE, LessonsStore } from "../src/core/lessons.ts";
+import { PracticeRuns } from "../src/core/practiceRun.ts";
 import {
   exportProfileBackup,
   importProfileBackup,
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
 import { storageReport } from "../src/core/selfCheck.ts";
+import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import {
   assertSupportBundleSafe,
   buildRedactedSupportBundle,
@@ -105,8 +108,14 @@ async function openStore(dir: string, enc: EncryptedStore): Promise<LessonsStore
 /**
  * A lesson with an attempt from days ago, one from two hours ago and one ending a minute
  * from now (so it is inside "today" and "the last hour" even if the test crosses midnight).
+ * Between 00:00 and 02:00 the two-hour-old one is yesterday's, so Forget today keeps it.
  */
-async function seeded(): Promise<{ store: LessonsStore; lessonId: string; now: number }> {
+async function seeded(): Promise<{
+  store: LessonsStore;
+  lessonId: string;
+  now: number;
+  seededAt: number[];
+}> {
   const dir = await tempDir("astra-lessons-wipe-");
   const store = await openStore(dir, new EncryptedStore({ dataDir: dir, key: randomBytes(32) }));
   const lesson = await store.addLesson({
@@ -115,10 +124,47 @@ async function seeded(): Promise<{ store: LessonsStore; lessonId: string; now: n
     outcome: null,
   });
   const now = Date.now();
-  for (const endedAt of [now - 3 * DAY, now - 2 * HOUR, now + 60_000]) {
+  const seededAt = [now - 3 * DAY, now - 2 * HOUR, now + 60_000];
+  for (const endedAt of seededAt) {
     expect(await store.recordAttempt(lesson.id, attempt(endedAt))).toBe(true);
   }
-  return { store, lessonId: lesson.id, now };
+  return { store, lessonId: lesson.id, now, seededAt };
+}
+
+/** What Forget today keeps: attempts that ended before local midnight, cut as the code cuts. */
+function keptByForgetToday(seededAt: number[]): number[] {
+  const now = new Date();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return seededAt.filter((t) => t < midnight);
+}
+
+function newCoach(): GuidedCoach {
+  return new GuidedCoach({
+    spatialBinder: {
+      capture: async () => ({ window: null, excluded: false }),
+    } as unknown as SpatialContextBinder,
+    platformAdapter: {
+      platform: "linux",
+      windowManager: { layout: async () => ({ windows: [] }) },
+      accessibilityTree: {
+        controls: async () => ({ window: "w", more: 0, text: [], controls: [] }),
+      },
+    } as unknown as NonNullable<GuidedCoachOptions["platformAdapter"]>,
+  });
+}
+
+/** A practice of the seeded lesson, started now and still open. */
+async function openPractice(store: LessonsStore, lessonId: string): Promise<PracticeRuns> {
+  const runs = new PracticeRuns({
+    store,
+    coach: newCoach(),
+    outcomeDeps: SAVE_DEPS,
+    layout: async () => [],
+    isOwnWindow: () => false,
+    now: () => Date.now(),
+  });
+  expect(await runs.start(lessonId)).toMatchObject({ started: true });
+  return runs;
 }
 
 function endedTimes(store: LessonsStore, lessonId: string): number[] {
@@ -136,12 +182,17 @@ function throwingGraph(): EpisodicGraph {
   } as unknown as EpisodicGraph;
 }
 
-function daemonForgets(store: LessonsStore, graph: EpisodicGraph | null) {
+function daemonForgets(
+  store: LessonsStore,
+  graph: EpisodicGraph | null,
+  runs: PracticeRuns | null = null,
+) {
   const deps = {
     getEpisodicGraph: () => graph,
     getOpenLoops: () => null,
     getDailyRituals: () => null,
     getLessons: () => store,
+    getPracticeRuns: () => runs,
   } as unknown as CompanionHandlerDeps;
   const handlers = createCompanionHandlers(deps).buildRpcHandlers();
   const ctx = { emitEvent: () => undefined };
@@ -155,17 +206,28 @@ function daemonForgets(store: LessonsStore, graph: EpisodicGraph | null) {
 
 describe("Forget today and Forget the last hour drop his practice attempts, never the lessons", () => {
   it("daemon: Forget today, with rituals off and no episodic graph", async () => {
-    const { store, lessonId, now } = await seeded();
+    const { store, lessonId, seededAt } = await seeded();
     const res = await daemonForgets(store, null).today({ includeRituals: false });
     expect(res).toMatchObject({ deletedCount: 0 });
-    expect(endedTimes(store, lessonId)).toEqual([now - 3 * DAY]);
+    expect(endedTimes(store, lessonId)).toEqual(keptByForgetToday(seededAt));
     expect(store.get(lessonId)?.name).toBe(LESSON_NAME);
   });
 
   it("daemon: Forget today drops them before a step that throws", async () => {
-    const { store, lessonId, now } = await seeded();
+    const { store, lessonId, seededAt } = await seeded();
     await expect(daemonForgets(store, throwingGraph()).today({})).rejects.toThrow(/graph broke/);
-    expect(endedTimes(store, lessonId)).toEqual([now - 3 * DAY]);
+    expect(endedTimes(store, lessonId)).toEqual(keptByForgetToday(seededAt));
+  });
+
+  it("daemon: Forget today during an open practice leaves no attempt when it ends", async () => {
+    const { store, lessonId, seededAt } = await seeded();
+    const runs = await openPractice(store, lessonId);
+    await daemonForgets(store, null, runs).today({ includeRituals: false });
+    // The practice is still on screen; he finishes it after the Forget.
+    expect(runs.active()?.lessonId).toBe(lessonId);
+    expect(await runs.command("stop")).toBe(true);
+    await runs.settled();
+    expect(endedTimes(store, lessonId)).toEqual(keptByForgetToday(seededAt));
   });
 
   it("daemon: Forget the last hour, with rituals off and no episodic graph", async () => {
@@ -217,14 +279,14 @@ describe("Forget today and Forget the last hour drop his practice attempts, neve
   }
 
   it("settings: Forget today, with rituals off, no graph, and before the step that throws", async () => {
-    const { store, lessonId, now } = await seeded();
+    const { store, lessonId, seededAt } = await seeded();
     const forgets = await settingsForgets({
       lessons: () => store,
       episodicGraph: () => null,
       attachedClient: () => null,
     });
     await expect(forgets.today({ includeRituals: false })).rejects.toThrow(/unavailable/);
-    expect(endedTimes(store, lessonId)).toEqual([now - 3 * DAY]);
+    expect(endedTimes(store, lessonId)).toEqual(keptByForgetToday(seededAt));
     expect(store.get(lessonId)?.name).toBe(LESSON_NAME);
   });
 
@@ -236,6 +298,21 @@ describe("Forget today and Forget the last hour drop his practice attempts, neve
       attachedClient: () => null,
     });
     await expect(forgets.lastHour({ includeRituals: false })).rejects.toThrow(/unavailable/);
+    expect(endedTimes(store, lessonId)).toEqual([now - 3 * DAY, now - 2 * HOUR]);
+  });
+
+  it("settings, embedded: Forget the last hour during an open practice leaves no attempt", async () => {
+    const { store, lessonId, now } = await seeded();
+    const runs = await openPractice(store, lessonId);
+    const forgets = await settingsForgets({
+      lessons: () => store,
+      practice: () => runs,
+      episodicGraph: () => null,
+      attachedClient: () => null,
+    });
+    await expect(forgets.lastHour({ includeRituals: false })).rejects.toThrow(/unavailable/);
+    expect(await runs.command("stop")).toBe(true);
+    await runs.settled();
     expect(endedTimes(store, lessonId)).toEqual([now - 3 * DAY, now - 2 * HOUR]);
   });
 

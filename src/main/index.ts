@@ -2649,6 +2649,7 @@ const settings = createSettingsController({
   dailyRituals: () => daemon?.getDailyRituals() ?? null,
   openLoops: () => daemon?.getOpenLoops() ?? null,
   lessons: () => daemon?.getLessons() ?? null,
+  practice: () => daemon?.getPracticeRuns() ?? null,
   cloudProfileCard: () => daemon?.getCloudProfileCard() ?? null,
   communityKeyStore: () => daemon?.getCommunityKeyStore() ?? null,
   costAudit: () =>
