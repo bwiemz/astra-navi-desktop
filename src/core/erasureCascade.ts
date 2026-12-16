@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { CrashHealthStore } from "./crashReport.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { MemoryStore } from "./memory.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
@@ -118,6 +119,15 @@ export const ErasureCascadeReceiptSchema = z.object({
       signed: z.boolean(),
     }),
     cowFilesystemSnapshots: CowSnapshotAuditSchema,
+    hostRamKvTier: z
+      .object({
+        executed: z.boolean(),
+        evictedPages: z.number().int().min(0),
+        zeroizedBytes: z.number().int().min(0),
+        residualNonZeroBytes: z.number().int().min(0),
+        bumpedEpoch: z.number().int().min(0),
+      })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -154,6 +164,8 @@ export interface ErasureCascadeSurfaces {
   readonly probeCowFilesystem?: CowFilesystemProbeFn;
   readonly receiptStore?: ErasureReceiptStore | null;
   readonly signingPrivateKeyPem?: string;
+  /** Optional Phase v5.3 Host-RAM KV Tier Manager zeroized immediately on compartment erasure. */
+  readonly hostRamKvTier?: HostRamKvTierManager | null;
 }
 
 export interface ErasureCascadeRequest {
@@ -840,6 +852,38 @@ export async function executeCryptographicErasure(
     ? await surfaces.probeCowFilesystem({ dataDir: surfaces.dataDir ?? process.cwd() })
     : await probeCowFilesystemSnapshots(surfaces.dataDir ?? process.cwd());
 
+  // Optional Phase v5.3 Host-RAM KV Tier immediate zeroization + epoch bump
+  let hostRamKvTierSurface:
+    | {
+        executed: boolean;
+        evictedPages: number;
+        zeroizedBytes: number;
+        residualNonZeroBytes: number;
+        bumpedEpoch: number;
+      }
+    | undefined;
+  if (surfaces.hostRamKvTier) {
+    if (compartmentId) {
+      const kvRes = surfaces.hostRamKvTier.evictCompartment(compartmentId, request.reason);
+      hostRamKvTierSurface = {
+        executed: true,
+        evictedPages: kvRes.evictedPages,
+        zeroizedBytes: kvRes.zeroizedBytes,
+        residualNonZeroBytes: kvRes.residualNonZeroBytes,
+        bumpedEpoch: kvRes.newPolicyEpoch,
+      };
+    } else {
+      const kvRes = surfaces.hostRamKvTier.evictAll(request.reason);
+      hostRamKvTierSurface = {
+        executed: true,
+        evictedPages: kvRes.evictedPages,
+        zeroizedBytes: kvRes.zeroizedBytes,
+        residualNonZeroBytes: kvRes.residualNonZeroBytes,
+        bumpedEpoch: kvRes.newGlobalMinEpoch,
+      };
+    }
+  }
+
   const prevReceiptHash = surfaces.receiptStore
     ? await surfaces.receiptStore.latestReceiptHash()
     : null;
@@ -897,6 +941,7 @@ export async function executeCryptographicErasure(
         detectedSnapshots: [...cowAudit.detectedSnapshots],
         invalidationCommands: [...cowAudit.invalidationCommands],
       },
+      ...(hostRamKvTierSurface ? { hostRamKvTier: hostRamKvTierSurface } : {}),
     },
     prevReceiptHash,
   };

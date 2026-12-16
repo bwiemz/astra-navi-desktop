@@ -27,6 +27,32 @@ import {
   type PrivacySignalBuckets,
 } from "./exclusionPolicy.ts";
 import type { GameWatch } from "./gameWatch.ts";
+import {
+  BlockDiffusionSidecarController,
+  type BlockDiffusionEditRequest,
+  type BlockDiffusionEditResult,
+  type BlockDiffusionSidecarConfig,
+  type BlockDiffusionToolExecutionResult,
+} from "./blockDiffusionSidecar.ts";
+import {
+  compileToolSchemaToDconstrainFsa,
+  enforceDconstrainSecurityPipeline,
+  type CompiledDconstrainSchema,
+  type DconstrainJsonSchema,
+  type DconstrainSecurityGateInput,
+  type DconstrainSecurityGateResult,
+} from "./dconstrainCompiler.ts";
+import {
+  probeExoTb5RdmaCapability,
+  type ExoTb5RdmaHardwareProbe,
+  type HomeClusterFabricManager,
+  type PrimaRingDispatchResult,
+  type PrimaRingStageRequest,
+} from "./homeClusterFabric.ts";
+import type {
+  HostRamKvCompartmentEvictionReceipt,
+  HostRamKvTierManager,
+} from "./hostRamKvTiering.ts";
 import { scrubTextForCloud } from "./hybridPipeline.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import type { ProvenanceClass } from "./memory.ts";
@@ -519,6 +545,12 @@ export interface ModelRouterOptions {
    * hands out unless its caller checks consent at each step itself.
    */
   modelCallGate?: ModelCallGate;
+  /** Optional Phase v5.3 Home-Cluster Fabric (`Prima.cpp` pinned-mTLS LAN / `exo 1.0` TB5 RDMA). */
+  homeClusterFabric?: HomeClusterFabricManager;
+  /** Optional Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Tier Manager with compartment isolation. */
+  hostRamKvTierManager?: HostRamKvTierManager;
+  /** Optional Phase v5.3 Opt-In Apache-2.0 Block-Diffusion Sidecar (`enabled: false` by default). */
+  blockDiffusionSidecar?: BlockDiffusionSidecarController | BlockDiffusionSidecarConfig;
 }
 
 /** Fired when a task's binding is set to something else or taken away. */
@@ -772,6 +804,9 @@ export class ModelRouter {
   private readonly userName?: string;
   private readonly fetchImpl?: typeof fetch;
   private modelCallGate?: ModelCallGate;
+  private homeClusterFabric: HomeClusterFabricManager | null = null;
+  private hostRamKvTierManager: HostRamKvTierManager | null = null;
+  private blockDiffusionSidecar: BlockDiffusionSidecarController | null = null;
   private readonly bindingListeners = new Set<BindingsChangedListener>();
 
   constructor(options: ModelRouterOptions = {}) {
@@ -818,6 +853,15 @@ export class ModelRouter {
     }
     if (options.gameModeLanFailover) {
       this.setGameModeLanFailover(options.gameModeLanFailover);
+    }
+    if (options.homeClusterFabric) {
+      this.homeClusterFabric = options.homeClusterFabric;
+    }
+    if (options.hostRamKvTierManager) {
+      this.hostRamKvTierManager = options.hostRamKvTierManager;
+    }
+    if (options.blockDiffusionSidecar) {
+      this.setBlockDiffusionSidecar(options.blockDiffusionSidecar);
     }
   }
 
@@ -907,6 +951,137 @@ export class ModelRouter {
 
   getModelCallGate(): ModelCallGate | undefined {
     return this.modelCallGate;
+  }
+
+  /** Attaches or detaches the Phase v5.3 Home-Cluster Fabric (`Prima.cpp` mTLS LAN / `exo 1.0` TB5 RDMA). */
+  setHomeClusterFabric(fabric: HomeClusterFabricManager | null): void {
+    this.homeClusterFabric = fabric;
+  }
+
+  getHomeClusterFabric(): HomeClusterFabricManager | null {
+    return this.homeClusterFabric;
+  }
+
+  /** Honestly probes local hardware for `exo 1.0` Thunderbolt 5 RDMA support. */
+  probeExoTb5Hardware(): ExoTb5RdmaHardwareProbe {
+    return this.homeClusterFabric
+      ? this.homeClusterFabric.probeExoTb5Hardware()
+      : probeExoTb5RdmaCapability();
+  }
+
+  /** Dispatches a `Prima.cpp` mTLS ring inference request with automatic clean LAN-drop fallback to local execution. */
+  async dispatchPrimaClusterInference(
+    request: PrimaRingStageRequest,
+    localFallback: (
+      req: PrimaRingStageRequest,
+      failure: { failedPeerId?: string; code: string; reason: string },
+    ) => Promise<string> | string,
+  ): Promise<PrimaRingDispatchResult> {
+    if (!this.homeClusterFabric) {
+      const content = await localFallback(request, {
+        code: "NO_HEALTHY_PEERS",
+        reason: "Home-cluster fabric not configured; executed locally.",
+      });
+      return {
+        ok: true,
+        executedOn: "local_fallback",
+        failoverTriggered: true,
+        failureCode: "NO_HEALTHY_PEERS",
+        failureReason: "Home-cluster fabric not configured; executed locally.",
+        content,
+        stages: [],
+        totalLatencyMs: 0,
+      };
+    }
+    return this.homeClusterFabric.dispatchPrimaRingInference(request, { localFallback });
+  }
+
+  /** Attaches or detaches the Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Tier Manager. */
+  setHostRamKvTierManager(manager: HostRamKvTierManager | null): void {
+    this.hostRamKvTierManager = manager;
+  }
+
+  getHostRamKvTierManager(): HostRamKvTierManager | null {
+    return this.hostRamKvTierManager;
+  }
+
+  /** Zeroizes and evicts all VRAM + Host-RAM KV pages for `compartmentId` and bumps its policy epoch. */
+  evictCompartmentKvCache(
+    compartmentId: string,
+    reason = "router_compartment_evict",
+  ): HostRamKvCompartmentEvictionReceipt | null {
+    return this.hostRamKvTierManager
+      ? this.hostRamKvTierManager.evictCompartment(compartmentId, reason)
+      : null;
+  }
+
+  /** Attaches the strictly opt-in Apache-2.0 Block-Diffusion Sidecar (`Fast-dLLM v2` / `LLaDA-2.0-mini`). */
+  setBlockDiffusionSidecar(
+    sidecar: BlockDiffusionSidecarController | BlockDiffusionSidecarConfig | null,
+  ): void {
+    if (!sidecar) {
+      this.blockDiffusionSidecar = null;
+      return;
+    }
+    this.blockDiffusionSidecar =
+      sidecar instanceof BlockDiffusionSidecarController
+        ? sidecar
+        : new BlockDiffusionSidecarController(sidecar);
+  }
+
+  getBlockDiffusionSidecar(): BlockDiffusionSidecarController | null {
+    return this.blockDiffusionSidecar;
+  }
+
+  /** Compiles a tool JSON Schema into a `DConstrain` (`arXiv:2610.30920`) deterministic FSA + block-position mask. */
+  compileToolSchemaDconstrain(
+    toolName: string,
+    schema: DconstrainJsonSchema,
+  ): CompiledDconstrainSchema {
+    return this.blockDiffusionSidecar
+      ? this.blockDiffusionSidecar.compileToolSchema(toolName, schema)
+      : compileToolSchemaToDconstrainFsa(toolName, schema);
+  }
+
+  /** Runs a tool JSON output through `DConstrain` + Value-Level IFC + `AgentSpecMonitor` + `permissions.ts`. */
+  evaluateDconstrainToolSecurity(
+    input: DconstrainSecurityGateInput,
+  ): Promise<DconstrainSecurityGateResult> {
+    return enforceDconstrainSecurityPipeline(input);
+  }
+
+  /** Executes a short reply / localized edit through the opt-in Block-Diffusion sidecar with AR baseline fallback. */
+  executeOptInBlockDiffusionEdit(
+    request: BlockDiffusionEditRequest,
+    arFallback: () => string,
+  ): BlockDiffusionEditResult {
+    if (!this.blockDiffusionSidecar || !this.blockDiffusionSidecar.isEnabled()) {
+      return {
+        modeUsed: "ar_fallback",
+        fallbackReason: "sidecar_disabled_opt_in",
+        modelId: this.blockDiffusionSidecar?.getActiveDescriptor().id ?? "ar-baseline",
+        outputText: arFallback(),
+        tokenCount: request.proposedTokens.length,
+        blockCount: 0,
+        diffusionSteps: request.proposedTokens.length,
+        arSequentialSteps: request.proposedTokens.length,
+        stepSpeedup: 1,
+        estimatedDiffusionMs: 0,
+        estimatedArMs: 0,
+        meanConfidence: 0,
+        minConfidence: 0,
+        wallClockMs: 0,
+      };
+    }
+    return this.blockDiffusionSidecar.executeEdit(request, { arFallback });
+  }
+
+  /** Executes a `DConstrain`-constrained block-diffusion tool call with 3-run AR-parity gate + full IFC/AgentSpec/permissions enforcement. */
+  async executeOptInBlockDiffusionToolCall(
+    input: Parameters<BlockDiffusionSidecarController["executeConstrainedToolCall"]>[0],
+  ): Promise<BlockDiffusionToolExecutionResult> {
+    const controller = this.blockDiffusionSidecar ?? new BlockDiffusionSidecarController({ enabled: false });
+    return controller.executeConstrainedToolCall(input);
   }
 
   /** Calls `listener` whenever a task's binding is changed or taken away; returns the unsubscribe. */
