@@ -289,12 +289,15 @@ export function detailCard(
 
 /**
  * The card's "Save what fixed it". It opens the review card under the card, once: a press while
- * one is open does nothing. Saved, the button becomes "Saved.".
+ * one is open does nothing. Saved, the button becomes "Saved.", and so does every other copy of
+ * the offer's button in her window (R71).
  */
 function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HTMLDivElement {
   const foot = document.createElement("div");
   foot.className = "detail-offer";
   const save = button("code-copy-btn detail-offer-save", "Save what fixed it");
+  // The offer's id, never his words: a save from another copy finds this button by it.
+  save.dataset["offerId"] = offerId;
   let review: HTMLElement | null = null;
   save.addEventListener("click", () => {
     if (review !== null) return;
@@ -312,6 +315,7 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
         saved.setAttribute("role", "status");
         saved.textContent = "Saved.";
         save.replaceWith(saved);
+        markOfferSaved(offerId);
       },
     });
     review = opened;
@@ -319,6 +323,18 @@ function offerFoot(card: HTMLElement, offerId: string, deps: DetailCardDeps): HT
   });
   foot.append(save);
   return foot;
+}
+
+/**
+ * The offer `offerId` was saved from one copy of its card: every other copy's button in her
+ * window, in her balloon and her log alike, becomes a disabled "Saved." (R71).
+ */
+function markOfferSaved(offerId: string): void {
+  for (const other of document.querySelectorAll<HTMLButtonElement>(".detail-offer-save")) {
+    if (other.dataset["offerId"] !== offerId) continue;
+    other.textContent = "Saved.";
+    other.disabled = true;
+  }
 }
 
 /**

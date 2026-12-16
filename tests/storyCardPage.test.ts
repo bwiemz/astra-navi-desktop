@@ -178,6 +178,12 @@ function fail(what: string): never {
   throw new Error(`The review card has no ${what} field.`);
 }
 
+/** The ended line's only control is its Close (R71). */
+function onlyClose(review: HTMLElement): boolean {
+  const controls = [...review.querySelectorAll("button, input, textarea")];
+  return controls.length === 1 && controls[0]?.textContent === "Close";
+}
+
 /** Each element's words, in order. */
 function texts(root: HTMLElement, selector: string): string[] {
   return [...root.querySelectorAll(selector)].map((element) => element.textContent ?? "");
@@ -324,11 +330,11 @@ describe("the review card (C1)", () => {
       let answer: () => StoryDraftAnswer = () => ({ ended: true });
       drafts(companion, () => answer());
 
-      // Ended: the review card is that line and nothing else.
+      // Ended: the review card is that line and Close (R71), nothing else.
       await fixedCard(companion, "r1");
       const ended = await openReview(companion);
-      expect(companion.text(ended)).toBe(STORY_OFFER_ENDED);
-      expect(ended.querySelectorAll("button, input, textarea")).toHaveLength(0);
+      expect(companion.text(ended)).toBe(`${STORY_OFFER_ENDED} Close`);
+      expect(onlyClose(ended)).toBe(true);
 
       // A call that fails is an offer that ended.
       answer = () => {
@@ -336,8 +342,8 @@ describe("the review card (C1)", () => {
       };
       await fixedCard(companion, "r2");
       const failed = await openReview(companion);
-      expect(companion.text(failed)).toBe(STORY_OFFER_ENDED);
-      expect(failed.querySelectorAll("button, input, textarea")).toHaveLength(0);
+      expect(companion.text(failed)).toBe(`${STORY_OFFER_ENDED} Close`);
+      expect(onlyClose(failed)).toBe(true);
 
       // Locked: the draft is shown, and Save is disabled with the reason beside it.
       answer = () => ({ draft: DRAFT, readable: false });
@@ -395,14 +401,14 @@ describe("the review card (C1)", () => {
       // Not saved: the offer's button stays.
       expect(companion.button(SAVE_OFFER, "balloon")).toBeTruthy();
 
-      // Ended since it opened: the whole review card becomes that line.
+      // Ended since it opened: the whole review card becomes that line and Close (R71).
       answer = () => ({ ok: false, reason: STORY_OFFER_ENDED });
       await fixedCard(companion, "r2");
       const later = await openReview(companion);
       companion.click(companion.button("Save", later));
       await companion.settle();
-      expect(companion.text(later)).toBe(STORY_OFFER_ENDED);
-      expect(later.querySelectorAll("button, input, textarea")).toHaveLength(0);
+      expect(companion.text(later)).toBe(`${STORY_OFFER_ENDED} Close`);
+      expect(onlyClose(later)).toBe(true);
       expect(companion.calls("stories:save")).toHaveLength(4);
     },
     testLimit(30_000),
@@ -607,7 +613,7 @@ describe("his words in a review card outlive the card (R64)", () => {
       typeIn(companion, afterSave, "his goal", "his fix");
       answer = () => ({ ended: true });
       await fixedCard(companion, "r3");
-      expect(companion.text(await openReview(companion))).toBe(STORY_OFFER_ENDED);
+      expect(companion.text(await openReview(companion))).toBe(`${STORY_OFFER_ENDED} Close`);
       answer = () => ({ draft: DRAFT, readable: true });
       await fixedCard(companion, "r4");
       expectFresh(await openReview(companion));
@@ -680,6 +686,112 @@ describe("the review card, final fix wave", () => {
         [localTime(steps[2]?.at ?? ""), "failed"],
         [localTime(steps[3]?.at ?? ""), "passed", "main"],
       ]);
+    },
+    testLimit(30_000),
+  );
+});
+
+/** Her log entry for reply `id`. */
+function logEntry(companion: CompanionPage, id: string): HTMLElement {
+  const entry = companion
+    .queryAll<HTMLElement>("#log-list .log-her")
+    .find((element) => element.dataset["replyId"] === id);
+  if (!entry) throw new Error(`No log entry for ${id}.`);
+  return entry;
+}
+
+/** The offer's button in a card, or in a log entry's card. */
+function offerButton(root: HTMLElement): HTMLButtonElement {
+  const found = root.querySelector<HTMLButtonElement>(".detail-offer button");
+  if (!found) throw new Error("The card has no offer button.");
+  return found;
+}
+
+describe("the ended review card and the copies of an offer (R71)", () => {
+  // Pins showEnded's Close in storyCard.ts, and offerFoot's close hook in detailCard.ts.
+  it(
+    "the ended line has a Close that puts it away, and the offer's button opens it again",
+    async () => {
+      const companion = await open();
+      let draft: () => StoryDraftAnswer = () => ({ ended: true });
+      drafts(companion, () => draft());
+      saves(companion, () => ({ ok: false, reason: STORY_OFFER_ENDED }));
+      await fixedCard(companion, "r1");
+
+      // Ended when it opened.
+      const ended = await openReview(companion);
+      expect(ended.querySelector(".story-ended")?.textContent).toBe(STORY_OFFER_ENDED);
+      const controls = [...ended.querySelectorAll("button, input, textarea")];
+      expect(controls.map((control) => control.textContent)).toEqual(["Close"]);
+      expect(controls[0]?.classList.contains("code-copy-btn")).toBe(true);
+      companion.click(companion.button("Close", ended));
+      await companion.settle();
+      expect(reviews(companion)).toEqual([]);
+      const again = await openReview(companion);
+      expect(companion.calls("stories:draft")).toHaveLength(2);
+      companion.click(companion.button("Close", again));
+      await companion.settle();
+
+      // Ended since it opened: Save answers so, and Close puts that away too.
+      draft = () => ({ draft: DRAFT, readable: true });
+      const review = await openReview(companion);
+      companion.click(companion.button("Save", review));
+      await companion.settle();
+      expect(review.querySelector(".story-ended")?.textContent).toBe(STORY_OFFER_ENDED);
+      companion.click(companion.button("Close", review));
+      await companion.settle();
+      expect(reviews(companion)).toEqual([]);
+      expect(companion.button(SAVE_OFFER, "balloon").disabled).toBe(false);
+      await openReview(companion);
+      expect(companion.calls("stories:draft")).toHaveLength(4);
+    },
+    testLimit(30_000),
+  );
+
+  // Pins markOfferSaved in detailCard.ts: found by the offer id in a data attribute.
+  it(
+    'a save from one copy makes every other copy\'s button a disabled "Saved."',
+    async () => {
+      const companion = await open();
+      drafts(companion, () => ({ draft: DRAFT, readable: true }));
+      saves(companion, () => ({ ok: true }));
+      await fixedCard(companion, "r0", offered("offer-0"));
+      await fixedCard(companion, "r1", offered("offer-1"));
+
+      // Saved from her balloon: her log's copy of the same offer says so.
+      companion.click(companion.button("Save", await openReview(companion)));
+      await companion.settle();
+      expect(liveCard(companion).querySelector(".detail-saved")?.textContent).toBe("Saved.");
+      const logged = offerButton(logEntry(companion, "r1"));
+      expect(logged.textContent).toBe("Saved.");
+      expect(logged.disabled).toBe(true);
+      // Another offer's button is untouched.
+      const other = offerButton(logEntry(companion, "r0"));
+      expect(other.textContent).toBe(SAVE_OFFER);
+      expect(other.disabled).toBe(false);
+
+      // Saved from her log (open, her balloon's card is put away): her log's other copy of the
+      // same offer, from a reply that carried it too, says so.
+      await fixedCard(companion, "r2", offered("offer-2"));
+      await fixedCard(companion, "r3", offered("offer-2"));
+      companion.click("log-toggle");
+      await companion.settle();
+      companion.click(offerButton(logEntry(companion, "r3")));
+      await companion.settle();
+      const inLog = logEntry(companion, "r3").querySelector<HTMLElement>(".story-review");
+      if (!inLog) throw new Error("Pressing it opened no review card in her log.");
+      companion.click(companion.button("Save", inLog));
+      await companion.settle();
+      expect(companion.calls("stories:save").map((call) => call.args[0])).toEqual([
+        "offer-1",
+        "offer-2",
+      ]);
+      expect(logEntry(companion, "r3").querySelector(".detail-saved")?.textContent).toBe("Saved.");
+      const earlier = offerButton(logEntry(companion, "r2"));
+      expect(earlier.textContent).toBe("Saved.");
+      expect(earlier.disabled).toBe(true);
+      expect(other.textContent).toBe(SAVE_OFFER);
+      expect(other.disabled).toBe(false);
     },
     testLimit(30_000),
   );

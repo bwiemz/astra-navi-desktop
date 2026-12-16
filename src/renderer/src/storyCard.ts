@@ -16,12 +16,12 @@ import type {
 /** What the review card needs of the desktop app. */
 export type StoryCardDeps = Pick<AichanBridge, "storyDraft" | "storySave">;
 
-/** How a review card closed: saved, or put away with Not now. */
+/** How a review card closed: saved, or put away with Not now (or Close on its ended line). */
 export type StoryCardClose = "saved" | "closed";
 
 /** What a review card tells the card it opened under. */
 export interface StoryCardHooks {
-  /** It saved, or he pressed Not now: the caller takes the review card away. */
+  /** It saved, or he pressed Not now or Close: the caller takes the review card away. */
   close(how: StoryCardClose): void;
   /** It is drawn, the draft or the ended line: the caller brings it into view (R62). */
   drawn(): void;
@@ -135,9 +135,13 @@ function stepsList(steps: readonly StoryStepView[]): HTMLOListElement {
   return list;
 }
 
-/** The whole review card becomes the one line. */
-function showEnded(review: HTMLElement): void {
-  review.replaceChildren(made("p", "story-ended", OFFER_ENDED));
+/** The whole review card becomes the one line, with Close to put it away (R71). */
+function showEnded(review: HTMLElement, close: (how: StoryCardClose) => void): void {
+  const shut = button("story-close", "Close");
+  shut.addEventListener("click", () => close("closed"));
+  const actions = made("div", "story-actions");
+  actions.append(shut);
+  review.replaceChildren(made("p", "story-ended", OFFER_ENDED), actions);
 }
 
 /** The draft, the two fields that are his, and Save and Not now; answers the goal's input. */
@@ -195,7 +199,7 @@ function drawDraft(
           return;
         }
         if (saved.reason === OFFER_ENDED) {
-          showEnded(review);
+          showEnded(review, close);
           return;
         }
         status.textContent = saved.reason;
@@ -226,9 +230,9 @@ function drawDraft(
 
 /**
  * A review card for the offer `offerId`. It asks main for the draft and draws it when it comes;
- * an ended offer, or a call that fails, shows only "This offer has ended.". Once it is drawn,
- * `hooks.drawn` brings it into view, then the goal takes his keys. `hooks.close` is called once
- * it saved or he pressed Not now.
+ * an ended offer, or a call that fails, shows only "This offer has ended." and Close. Once it is
+ * drawn, `hooks.drawn` brings it into view, then the goal takes his keys. `hooks.close` is called
+ * once it saved or he pressed Not now or Close.
  */
 export function storyCard(
   offerId: string,
@@ -239,7 +243,7 @@ export function storyCard(
   review.setAttribute("role", "group");
   review.setAttribute("aria-label", "Save what fixed it");
   const ended = (): void => {
-    showEnded(review);
+    showEnded(review, (how) => hooks.close(how));
     hooks.drawn();
   };
   deps.storyDraft(offerId).then((answer) => {
