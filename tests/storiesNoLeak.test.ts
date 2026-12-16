@@ -14,21 +14,33 @@
  * passes through the brain, a tell's text or her history. So these pins pass by construction, and
  * each names the production change that would make it fail.
  *
- * Address vouching (A7, G46 (5)). The call sites, and what the A7 test asserts on each:
+ * Address vouching (A7, G46 (5)). Each call site, and why no story field can reach it:
  *  1. src/core/brain.ts:3586-3591: his own words in a turn (`ownerWordsOf`, or `queuedWordsOf` for
- *     a queued job) are learned with `learnAddress`. An event's text (`announce`) is not.
+ *     a queued job) are learned with `learnAddress`. A tell is an event (`announce`), whose text
+ *     is not, and the line is in no turn's text: only the renderer draws it.
  *  2. src/core/brain.ts:3509-3514: the same words kept in `ownerWordsThisConversation`, which
  *     `ToolHost.ownerWords` (brain.ts:7466) hands to remember's provenance (agentTools.ts:1756).
+ *     It is filled from site 1's words, so a story reaches it no more than site 1.
  *  3. src/core/brain.ts:7285, from src/core/agentTools.ts:1541: a web search's result addresses.
+ *     It takes only the addresses a search answers, never a text she was given.
  *  4. src/core/brain.ts:7143: `isKnownAddress`, over the set 1 and 3 fill. The permission rules
  *     consult it for read_web_page (permissions.ts:2339), open (permissions.ts:2368) and a watch
- *     on an address (permissions.ts:2150).
- *  5. src/core/research.ts:292-297: a research job's own set, filled only by its own searches.
- * Site 2 is asserted through `ownerWords()`, and sites 1, 3 and 4 through `isKnownAddress`, once
- * the save, the callback tell and the line are done. Then she asks to read both addresses, and
+ *     on an address (permissions.ts:2150). It holds only what sites 1 and 3 put in it.
+ *  5. src/core/research.ts:292-297: a research job's own set, filled by its own searches
+ *     (research.ts:323) and with the links of the pages it read (research.ts:349). Both are what
+ *     the web answers for her query, and her query cannot carry the fix: nothing she is given,
+ *     her instructions included, holds it.
+ *  6. src/core/workflowRunner.ts:5311-5354: a saved task's run keeps its own set, filled only by
+ *     its searches' result addresses (agentTools.ts:1541, as site 3), and else asks the policy,
+ *     which is site 4. Its searches are a saved task's own, and no story is in a saved task.
+ *  7. src/core/workflowRunner.ts:950-953: `mergePolicyContext` joins a step's policy to the base
+ *     one, an address known only when both know it. It holds no set and takes no text.
+ * Site 2 is asserted through `ownerWords()`, and sites 1 and 4 through `isKnownAddress`, once the
+ * save, the callback tell and the line are done. Then she asks to read both addresses, and
  * read_web_page puts each to him as not his (site 4's rule), while the address he typed is read
- * unasked. Site 5 takes no text: a story could reach it only as her own query, and nothing she is
- * given, her instructions included, holds the fix. No stories module imports a vouching module.
+ * unasked. Site 3 is not exercised, as the stand-in `web.search` answers [] (line 248): it takes
+ * only search results. Sites 5-7 are not in this chain; for site 5 the test asserts the fix is in
+ * nothing she is given. No stories module imports a vouching module.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";

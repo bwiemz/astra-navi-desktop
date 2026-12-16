@@ -38,7 +38,10 @@ export interface StoriesCalls {
   list(): { stories: StoryView[]; readable: boolean };
   /** "Forget today": how many stories went. */
   forgetSince(sinceMs: number): Promise<number>;
-  /** Clear-all: false when there are no stories, or their file can't be opened. */
+  /**
+   * Clear-all: true once no story is left, for an empty store too; false while their file can't
+   * be opened, or when there is no store.
+   */
   clear(): Promise<boolean>;
 }
 
