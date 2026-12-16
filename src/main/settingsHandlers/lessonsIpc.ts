@@ -4,8 +4,8 @@ import type { LessonDraft, LessonsStore } from "../../core/lessons.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 
 /**
- * The Lessons section of settings: list, save (add or edit), delete, reset, delete all, and
- * [Practise]. Embedded, the desktop's own store takes the change; attached, the daemon's
+ * The Lessons section of settings: list, review and save (add or edit), delete, reset, delete
+ * all, and [Practise]. Embedded, the desktop's own store takes the change; attached, the daemon's
  * `lessons.*` calls do, and the desktop's store is never written. [Practise] never builds a
  * second `PracticeRuns`: two would record every attempt twice.
  */
@@ -128,6 +128,26 @@ export function registerLessonsIpc(deps: LessonsIpcDeps): void {
     assertDataUnlocked("reading lessons");
     return current();
   });
+
+  /** The lesson as a save would store it (cleaned text, real folder), writing nothing. */
+  ipcMain.handle(
+    "settings:lesson-review",
+    async (event, rawDraft: unknown, rawId?: unknown): Promise<LessonDraft> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("saving lessons");
+      const draft = parseDraft(rawDraft);
+      const id = rawId === undefined || rawId === null ? null : idOf(rawId);
+      const remote = deps.attachedClient?.();
+      if (remote) {
+        const reply = await remote.call<{ draft: unknown }>("lessons.review", {
+          ...(id ? { id } : {}),
+          ...draft,
+        });
+        return parseDraft(reply.draft);
+      }
+      return store().reviewLesson(draft, id);
+    },
+  );
 
   ipcMain.handle(
     "settings:lesson-save",

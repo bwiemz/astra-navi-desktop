@@ -74,12 +74,15 @@ async function open(
     started: true,
     attemptNumber: 1,
   },
+  fs: Partial<OutcomeDeps["fs"]> = {},
 ): Promise<Opened> {
   const practised: string[] = [];
   let store: LessonsStore | null = null;
   page = await openSettingsPage({
     deps: async ({ dataDir }) => {
-      const made = new LessonsStore(join(dataDir, "lessons.json"), { outcomeDeps: SAVE_DEPS });
+      const made = new LessonsStore(join(dataDir, "lessons.json"), {
+        outcomeDeps: { ...SAVE_DEPS, fs: { ...SAVE_DEPS.fs, ...fs } },
+      });
       await made.load();
       for (const { draft, attempts } of seed) {
         const lesson = await made.addLesson(draft);
@@ -200,11 +203,47 @@ describe("Settings: Lessons", () => {
     expect(store.list()).toEqual([]);
   });
 
+  it("the summary shows the text as it will be stored and the real folder, and that is what is saved", async () => {
+    const { settings, store } = await open([], undefined, {
+      realpath: async (p: string) => (p === "/home/owner/Link" ? "/home/owner/Exports" : p),
+    });
+    fillNewHero(settings);
+    settings.fill("lesson-name", "  Export   the <b>hero</b> ");
+    settings.fill(
+      settings.queryAll<HTMLInputElement>(".lesson-step-instruction")[0] as HTMLInputElement,
+      "Click   the <i>File</i> menu.",
+    );
+    settings.setChecked("lesson-check", true);
+    settings.fill("lesson-folder", "/home/owner/Link");
+    settings.fill("lesson-pattern", " *.fbx ");
+    settings.click("lesson-review-btn");
+    await settings.settle();
+    const review = settings.text("lesson-review");
+    expect(review).toContain("Export the hero");
+    expect(review).not.toContain("<b>");
+    expect(review).toContain("Click the File menu.");
+    expect(review).toContain("She will look in /home/owner/Exports for a new file matching *.fbx");
+    expect(review).not.toContain("/home/owner/Link");
+    expect(store.list()).toEqual([]);
+    settings.click("lesson-save-confirm");
+    await settings.settle();
+    expect(settings.calls("settings:lesson-save")[0]?.args[0]).toMatchObject({
+      name: "Export the hero",
+      outcome: { folder: "/home/owner/Exports", pattern: "*.fbx" },
+    });
+    expect(store.list()[0]).toMatchObject({
+      name: "Export the hero",
+      outcome: { folder: "/home/owner/Exports", pattern: "*.fbx" },
+    });
+    expect(store.list()[0]?.steps[0]?.instruction).toBe("Click the File menu.");
+  });
+
   it("only 'Save this lesson' stores it, and the row appears", async () => {
     const { settings, store } = await open();
     fillNewHero(settings);
     await pickFolderAndPattern(settings);
     settings.click("lesson-review-btn");
+    await settings.settle();
     settings.click("lesson-save-confirm");
     await settings.settle();
     expect(settings.calls("settings:lesson-save")).toHaveLength(1);
@@ -222,6 +261,7 @@ describe("Settings: Lessons", () => {
     const { settings } = await open();
     fillNewHero(settings);
     settings.click("lesson-review-btn");
+    await settings.settle();
     expect(settings.text("lesson-review")).toContain(
       "She won't be able to check the result, so she will ask you",
     );
@@ -231,21 +271,23 @@ describe("Settings: Lessons", () => {
     const { settings, store } = await open();
     fillNewHero(settings);
     settings.click("lesson-review-btn");
+    await settings.settle();
     settings.click("lesson-review-back");
     expect(settings.isShown("lesson-review")).toBe(false);
     expect(settings.input("lesson-name").value).toBe("Export the hero");
     expect(store.list()).toEqual([]);
   });
 
-  it("shows a refusal inline and keeps what he typed", async () => {
+  it("shows a refusal inline on Save, before any summary, and keeps what he typed", async () => {
     const { settings, store } = await open();
     fillNewHero(settings);
     settings.fill("lesson-name", "   ");
     settings.click("lesson-review-btn");
-    settings.click("lesson-save-confirm");
     await settings.settle();
-    expect(settings.text("lesson-form-note").length).toBeGreaterThan(0);
+    expect(settings.text("lesson-form-note")).toContain("Give the lesson a name.");
     expect(settings.isShown("lesson-form")).toBe(true);
+    expect(settings.isShown("lesson-review")).toBe(false);
+    expect(settings.calls("settings:lesson-save")).toHaveLength(0);
     expect(store.list()).toEqual([]);
     expect(settings.queryAll<HTMLInputElement>(".lesson-step-title")[0]?.value).toBe("Open File");
   });
@@ -257,9 +299,9 @@ describe("Settings: Lessons", () => {
     settings.fill("lesson-folder", "not/absolute");
     settings.fill("lesson-pattern", "*.fbx");
     settings.click("lesson-review-btn");
-    settings.click("lesson-save-confirm");
     await settings.settle();
     expect(settings.text("lesson-form-note")).toContain("Pick a folder that exists.");
+    expect(settings.isShown("lesson-review")).toBe(false);
   });
 
   it("edits a lesson: the form holds it, and saving sends its id", async () => {
@@ -273,6 +315,8 @@ describe("Settings: Lessons", () => {
     ]);
     settings.fill("lesson-name", "Export the hero twice");
     settings.click("lesson-review-btn");
+    await settings.settle();
+    expect(settings.calls("settings:lesson-review")[0]?.args[1]).toBe(id);
     settings.click("lesson-save-confirm");
     await settings.settle();
     expect(settings.calls("settings:lesson-save")[0]?.args[1]).toBe(id);

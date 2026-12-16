@@ -197,6 +197,7 @@ const asked = (response: number) =>
 
 const CHANNELS = [
   ["settings:lessons-list", []],
+  ["settings:lesson-review", [DRAFT]],
   ["settings:lesson-save", [DRAFT]],
   ["settings:lesson-delete", ["x"]],
   ["settings:lesson-reset", ["x"]],
@@ -231,6 +232,31 @@ describe("settings lessons calls, embedded", () => {
       call("settings:lesson-save", { ...DRAFT, outcome: { folder: "relative", pattern: "*.fbx" } }),
     ).rejects.toThrow(/folder/i);
     expect(store.list()).toEqual([]);
+  });
+
+  it("reviews a lesson as it would be stored, writing nothing, and gives a refusal as the error", async () => {
+    const { call, store } = await rig();
+    const reviewed = await call<LessonDraft>("settings:lesson-review", {
+      ...DRAFT,
+      name: "  Export  the <b>hero</b> ",
+    });
+    expect(reviewed).toEqual({ ...DRAFT, name: "Export the hero" });
+    expect(store.list()).toEqual([]);
+    await expect(
+      call("settings:lesson-review", {
+        ...DRAFT,
+        outcome: { folder: "relative", pattern: "*.fbx" },
+      }),
+    ).rejects.toThrow(/folder/i);
+    const [first] = await call<Lesson[]>("settings:lesson-save", DRAFT);
+    await expect(call("settings:lesson-review", DRAFT)).rejects.toThrow(/already exists/);
+    await expect(call("settings:lesson-review", DRAFT, first?.id)).resolves.toMatchObject({
+      name: "Export the hero",
+    });
+    await expect(call("settings:lesson-review", { name: 4, steps: [] })).rejects.toThrow(
+      /could not be understood/,
+    );
+    expect(store.list()).toHaveLength(1);
   });
 
   it("refuses a draft that is not a lesson", async () => {
@@ -346,6 +372,18 @@ describe("settings lessons calls, attached", () => {
     ]);
     expect(seen[0]?.params).toMatchObject({ name: "Export the hero", outcome: DRAFT.outcome });
     expect(seen[2]?.params).toMatchObject({ id: "abc", name: "Export the hero" });
+    expect(store.list()).toEqual([]);
+  });
+
+  it("reviews through the daemon, and takes back only a lesson's known fields", async () => {
+    const { remote, seen } = recordingRemote({
+      "lessons.review": {
+        draft: { ...DRAFT, name: "Export the hero", addedBy: "brain", extra: 1 },
+      },
+    });
+    const { call, store } = await rig({ attached: remote });
+    expect(await call("settings:lesson-review", DRAFT, "abc")).toEqual(DRAFT);
+    expect(seen).toEqual([{ method: "lessons.review", params: { id: "abc", ...DRAFT } }]);
     expect(store.list()).toEqual([]);
   });
 

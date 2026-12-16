@@ -14,7 +14,8 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 /**
  * The daemon's `lessons.*` calls (phase 9 E1). Only the settings window's lesson editor
  * reaches the writers here (attached mode; embedded mode calls the store itself), behind
- * the owner-only daemon socket. `lessons.practise` and `lessons.command` start and drive a
+ * the owner-only daemon socket; `lessons.review` runs a save's guards and writes nothing.
+ * `lessons.practise` and `lessons.command` start and drive a
  * practice, which writes only its attempt. The station and phone have no way to call any
  * of them, and no brain tool, MCP tool or config path reaches the store's writers.
  */
@@ -138,6 +139,12 @@ export function createLessonsHandlers(deps: LessonsHandlerDeps): Record<string, 
 
   return {
     "lessons.list": () => ({ lessons: store("read").list() }),
+    "lessons.review": async (params) => {
+      const lessons = store("checked");
+      const rawId = params["id"];
+      const id = rawId === undefined || rawId === null ? null : idParam(params, "lessons.review");
+      return { draft: await lessons.reviewLesson(draftFrom(params, "lessons.review"), id) };
+    },
     "lessons.add": async (params) => {
       const lessons = store("changed");
       return { lesson: await lessons.addLesson(draftFrom(params, "lessons.add")) };

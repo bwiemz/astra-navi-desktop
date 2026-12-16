@@ -4,8 +4,9 @@ import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 /**
  * The Lessons section: what he wrote, how each went, and the editor. Saving is the review:
- * "Save" only shows the lesson as she will run it, and "Save this lesson" stores it. Everything
- * he typed is set as text, never as markup.
+ * "Save" runs every check a save runs and shows the lesson as it would be stored (its text
+ * cleaned, its folder the real one), or the refusal; "Save this lesson" stores what was shown.
+ * Everything he typed is set as text, never as markup.
  */
 
 interface StepFields {
@@ -280,10 +281,26 @@ element("lesson-folder-pick").addEventListener("click", () => {
 
 element<HTMLFormElement>("lesson-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  pending = draftFromForm();
+  pending = null;
   element("lesson-form-note").textContent = "";
-  renderReview(pending);
-  showReview(true);
+  const review = element<HTMLButtonElement>("lesson-review-btn");
+  review.disabled = true;
+  bridge
+    .reviewLesson(draftFromForm(), editingId ?? undefined)
+    .then(
+      (cleaned) => {
+        pending = cleaned;
+        renderReview(cleaned);
+        showReview(true);
+      },
+      (error: unknown) => {
+        // Refused before the summary: what he typed stays, so he can mend it.
+        element("lesson-form-note").textContent = ipcErrorText(error, "That did not work.");
+      },
+    )
+    .finally(() => {
+      review.disabled = false;
+    });
 });
 
 element("lesson-review-back").addEventListener("click", () => showReview(false));

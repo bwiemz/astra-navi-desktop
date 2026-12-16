@@ -23,6 +23,7 @@ const ROOT = resolve(import.meta.dirname, "..");
 const PRACTICE_RUNNING = "A practice is running on the PC.";
 const LESSON_METHODS = [
   "lessons.list",
+  "lessons.review",
   "lessons.add",
   "lessons.edit",
   "lessons.delete",
@@ -141,7 +142,7 @@ async function addOne(call: (m: string, p?: Record<string, unknown>) => Promise<
 }
 
 describe("lessons.* daemon calls", () => {
-  it("has exactly the eight calls", async () => {
+  it("has exactly the nine calls", async () => {
     const { handlers } = await makeRig();
     expect(Object.keys(handlers).sort()).toEqual([...LESSON_METHODS].sort());
   });
@@ -208,6 +209,44 @@ describe("lessons.* daemon calls", () => {
     expect(stored?.addedBy).toBe("settings");
     expect(stored?.id).not.toBe("chosen-by-caller");
     expect(stored?.attempts).toEqual([]);
+  });
+
+  it("reviews a lesson as a save would store it, writing nothing, and refuses as a save does", async () => {
+    const { call, store } = await makeRig();
+    const reviewed = (await call("lessons.review", {
+      name: "  Export   the <b>hero</b> ",
+      steps: [{ id: "s1", title: " Open ", instruction: "Click  File.", control: null }],
+      outcome: { folder: "/home/alice/Exports", pattern: " *.fbx " },
+      addedBy: "brain",
+    })) as { draft: unknown };
+    expect(reviewed).toEqual({
+      draft: {
+        name: "Export the hero",
+        steps: [{ id: "s1", title: "Open", instruction: "Click File." }],
+        outcome: { folder: "/home/alice/Exports", pattern: "*.fbx" },
+      },
+    });
+    expect(store.list()).toEqual([]);
+    const lesson = await addOne(call);
+    await expect(
+      call("lessons.review", { name: "export the HERO", steps: STEPS, outcome: null }),
+    ).rejects.toThrow(/^A lesson with that name already exists\.$/);
+    // An edit (its id given) may keep its own name; an id that names none is refused.
+    await expect(
+      call("lessons.review", {
+        id: lesson.id,
+        name: "Export the hero",
+        steps: STEPS,
+        outcome: null,
+      }),
+    ).resolves.toMatchObject({ draft: { name: "Export the hero" } });
+    await expect(
+      call("lessons.review", { id: "gone", name: "B", steps: STEPS, outcome: null }),
+    ).rejects.toThrow(/not there any more/);
+    await expect(call("lessons.review", { id: "", name: "B", steps: STEPS })).rejects.toThrow(
+      /"id"/,
+    );
+    expect(store.list()).toHaveLength(1);
   });
 
   it("passes a store refusal on with its message unchanged", async () => {
@@ -428,7 +467,7 @@ describe("lessons.* daemon calls", () => {
 });
 
 describe("only the editor writes a lesson; only a practice writes an attempt", () => {
-  it("lists every daemon method, and the lessons calls are exactly the eight", async () => {
+  it("lists every daemon method, and the lessons calls are exactly the nine", async () => {
     const dir = await tempDir("astra-lessons-inventory-");
     const daemon = new AstraDaemon({
       dataDirOverride: join(dir, "data"),
@@ -465,6 +504,7 @@ describe("only the editor writes a lesson; only a practice writes an attempt", (
     reached.length = 0;
     const minimal: Record<string, Record<string, unknown>> = {
       "lessons.list": {},
+      "lessons.review": { name: "Another", steps: STEPS, outcome: null },
       "lessons.add": { name: "Another", steps: STEPS, outcome: null },
       "lessons.edit": { id: lesson.id, name: "Export the hero", steps: STEPS, outcome: null },
       "lessons.resetProgress": { id: lesson.id },

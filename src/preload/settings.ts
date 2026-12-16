@@ -293,6 +293,8 @@ const bridge: SettingsBridge = {
   sayVocabulary: (id: string) =>
     ipcRenderer.invoke("settings:say-word", id) as Promise<string | null>,
   listLessons: () => ipcRenderer.invoke("settings:lessons-list") as Promise<Lesson[]>,
+  reviewLesson: (draft: LessonDraft, id?: string) =>
+    ipcRenderer.invoke("settings:lesson-review", draft, id) as Promise<LessonDraft>,
   saveLesson: (draft: LessonDraft, id?: string) =>
     ipcRenderer.invoke("settings:lesson-save", draft, id) as Promise<Lesson[]>,
   deleteLesson: (id: string) =>

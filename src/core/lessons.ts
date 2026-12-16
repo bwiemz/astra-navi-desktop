@@ -259,14 +259,29 @@ export class LessonsStore {
     return found ? structuredClone(found) : null;
   }
 
+  /**
+   * The lesson as a save would store it, writing nothing: every guard a save runs (for `id`, an
+   * edit; for null, a new lesson), then the cleaned text and the real folder its check looks in.
+   * A refusal is the save's own. The editor shows this before he says "Save this lesson".
+   */
+  async reviewLesson(draft: LessonDraft, id: string | null): Promise<LessonDraft> {
+    return this.serial(async () => {
+      const { fields, outcome } = await this.checkedDraft(draft, id);
+      return {
+        name: fields.name,
+        ...(fields.app ? { app: fields.app } : {}),
+        steps: fields.steps.map((step, index) => {
+          const given = draft.steps[index]?.id;
+          return { ...(typeof given === "string" ? { id: given } : {}), ...step };
+        }),
+        outcome: outcome ? { folder: outcome.folder, pattern: outcome.pattern } : null,
+      };
+    });
+  }
+
   async addLesson(draft: LessonDraft): Promise<Lesson> {
     return this.serial(async () => {
-      const fields = this.cleanDraft(draft);
-      const outcome = await this.outcomeFor(draft);
-      if (this.lessons.length >= MAX_LESSONS) {
-        refuse(`She keeps at most ${MAX_LESSONS} lessons. Delete one first.`);
-      }
-      this.refuseDuplicateName(fields.name, null);
+      const { fields, outcome } = await this.checkedDraft(draft, null);
       const lesson: Lesson = {
         id: randomUUID(),
         name: fields.name,
@@ -284,11 +299,8 @@ export class LessonsStore {
 
   async editLesson(id: string, draft: LessonDraft): Promise<Lesson> {
     return this.serial(async () => {
-      const fields = this.cleanDraft(draft);
-      const outcome = await this.outcomeFor(draft);
-      const old = this.lessons.find((l) => l.id === id);
+      const { fields, outcome, old } = await this.checkedDraft(draft, id);
       if (!old) refuse("That lesson is not there any more.");
-      this.refuseDuplicateName(fields.name, id);
       const stamp = this.now();
       const taken = new Set<string>();
       const steps = fields.steps.map((step, index): LessonStep => {
@@ -419,6 +431,32 @@ export class LessonsStore {
   private async commit(next: Lesson[]): Promise<void> {
     await this.doc.write(JSON.stringify({ version: 1, lessons: next }));
     this.lessons = next;
+  }
+
+  /**
+   * Every guard a save runs, in its order: the text, the folder, then room for a new lesson (`id`
+   * null) or the lesson an edit names, then the name being free. Throws the save's refusal.
+   */
+  private async checkedDraft(
+    draft: LessonDraft,
+    id: string | null,
+  ): Promise<{
+    fields: ReturnType<LessonsStore["cleanDraft"]>;
+    outcome: LessonOutcome | null;
+    old: Lesson | null;
+  }> {
+    const fields = this.cleanDraft(draft);
+    const outcome = await this.outcomeFor(draft);
+    let old: Lesson | null = null;
+    if (id === null) {
+      if (this.lessons.length >= MAX_LESSONS) {
+        refuse(`She keeps at most ${MAX_LESSONS} lessons. Delete one first.`);
+      }
+    } else {
+      old = this.lessons.find((l) => l.id === id) ?? refuse("That lesson is not there any more.");
+    }
+    this.refuseDuplicateName(fields.name, id);
+    return { fields, outcome, old };
   }
 
   private refuseDuplicateName(name: string, exceptId: string | null): void {

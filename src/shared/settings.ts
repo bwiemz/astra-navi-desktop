@@ -1182,6 +1182,11 @@ export interface SettingsBridge {
   sayVocabulary(id: string): Promise<string | null>;
   /** The saved lessons, newest last. */
   listLessons(): Promise<Lesson[]>;
+  /**
+   * The lesson as saving it would store it (an edit when `id` is given): every save guard run,
+   * its text cleaned and its folder the real one. Writes nothing; refuses with the save's reason.
+   */
+  reviewLesson(draft: LessonDraft, id?: string): Promise<LessonDraft>;
   /** Stores a lesson he reviewed (an edit when `id` is given); refuses with the reason. */
   saveLesson(draft: LessonDraft, id?: string): Promise<Lesson[]>;
   /** Each asks him once, and changes nothing on a no. Return the lessons as they now stand. */

@@ -204,6 +204,100 @@ describe("LessonsStore add", () => {
   });
 });
 
+describe("LessonsStore reviewLesson (the editor's summary)", () => {
+  it("returns the lesson as a save would store it, with the real folder, and writes nothing", async () => {
+    const dir = await makeDir();
+    const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
+    const store = new LessonsStore(join(dir, "lessons.json"), {
+      encryptedStore: enc,
+      outcomeDeps: {
+        ...outcomeDeps,
+        fs: {
+          realpath: async (p: string) => (p === "/work/link" ? "/work/real" : p),
+          lstat: async () => ({ isDirectory: () => true }),
+        } as unknown as OutcomeDeps["fs"],
+      },
+    });
+    await store.load();
+    const reviewed = await store.reviewLesson(
+      draft({
+        name: "  Export   the <b>hero</b>  ",
+        app: " Blender ",
+        steps: [
+          { id: "kept", title: " Open ", instruction: " <i>Click</i>   File. ", control: "  " },
+          { title: "Save", instruction: "Press Save.", control: " Save " },
+        ],
+        outcome: { folder: "/work/link", pattern: " *.fbx " },
+      }),
+      null,
+    );
+    expect(reviewed).toEqual({
+      name: "Export the hero",
+      app: "Blender",
+      steps: [
+        { id: "kept", title: "Open", instruction: "Click File." },
+        { title: "Save", instruction: "Press Save.", control: "Save" },
+      ],
+      outcome: { folder: "/work/real", pattern: "*.fbx" },
+    });
+    expect(store.list()).toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
+    // Saving what was shown stores exactly that.
+    const saved = await store.addLesson(reviewed);
+    expect(saved).toMatchObject({
+      name: reviewed.name,
+      app: reviewed.app,
+      outcome: { kind: "file", ...reviewed.outcome },
+    });
+    expect(
+      saved.steps.map(({ title, instruction, control }) => ({ title, instruction, control })),
+    ).toEqual([
+      { title: "Open", instruction: "Click File.", control: undefined },
+      { title: "Save", instruction: "Press Save.", control: "Save" },
+    ]);
+  });
+
+  it("refuses what a save refuses, with the save's reason, and writes nothing", async () => {
+    const { store, dir } = await makeRig();
+    const first = await store.addLesson(draft());
+    const before = await readFile(join(dir, LESSONS_SEALED_FILE));
+    const cases: [Promise<unknown>, Promise<unknown>][] = [
+      [store.reviewLesson(draft({ name: "   " }), null), store.addLesson(draft({ name: "   " }))],
+      [
+        store.reviewLesson(draft({ steps: [{ title: "a\nb", instruction: "i" }] }), null),
+        store.addLesson(draft({ steps: [{ title: "a\nb", instruction: "i" }] })),
+      ],
+      [
+        store.reviewLesson(draft({ outcome: { folder: "relative", pattern: "*.fbx" } }), null),
+        store.addLesson(draft({ outcome: { folder: "relative", pattern: "*.fbx" } })),
+      ],
+      [store.reviewLesson(draft(), null), store.addLesson(draft())],
+      [store.reviewLesson(draft(), "gone"), store.editLesson("gone", draft())],
+    ];
+    for (const [review, save] of cases) {
+      const reason = await refusal(review);
+      expect(reason).toBe(await refusal(save));
+    }
+    // An edit may keep its own name.
+    await expect(store.reviewLesson(draft(), first.id)).resolves.toMatchObject({
+      name: "Export the hero",
+    });
+    expect(store.list()).toHaveLength(1);
+    expect(await readFile(join(dir, LESSONS_SEALED_FILE))).toEqual(before);
+  });
+
+  it("refuses a new lesson past the 50th, as a save does", async () => {
+    const { store } = await makeRig();
+    for (let i = 0; i < 50; i++) await store.addLesson(draft({ name: `lesson ${i}` }));
+    expect(await refusal(store.reviewLesson(draft({ name: "one too many" }), null))).toContain(
+      "at most 50",
+    );
+    // An edit of one of them still reviews.
+    const id = store.list()[0]?.id ?? "";
+    await expect(store.reviewLesson(draft({ name: "lesson 0" }), id)).resolves.toBeTruthy();
+  });
+});
+
 describe("LessonsStore edit", () => {
   it("keeps unchanged step ids and editedAt, stamps changed and new steps", async () => {
     const { store, clock } = await makeRig();
