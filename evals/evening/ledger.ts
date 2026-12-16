@@ -66,6 +66,7 @@ export class EveningLedger {
   private readonly waiters = new Set<{
     from: number;
     match: (e: LedgerEvent) => boolean;
+    label: string;
     found(e: LedgerEvent): void;
     cancel(): void;
   }>();
@@ -193,6 +194,11 @@ export class EveningLedger {
     };
   }
 
+  /** What the waits still open are waiting for, by their labels: what a cut step names. */
+  openWaits(): string[] {
+    return [...this.waiters].map((waiter) => waiter.label);
+  }
+
   /** Approval cards waiting for his answer, by key. */
   openApprovals(): string[] {
     return [...this.approvals.keys()];
@@ -210,11 +216,17 @@ export class EveningLedger {
   /**
    * The first event from `since` on that matches: one already recorded, or the next. While it
    * waits it calls `poke` (a product entry point, such as a build watch's `tick`) every
-   * `everyMs`; it never waits out a set time on its own.
+   * `everyMs`; it never waits out a set time on its own. `label` says what it waits for, for
+   * `openWaits()`.
    */
   waitFor(
     match: (e: LedgerEvent) => boolean,
-    options: { since?: number; poke?: () => Promise<unknown>; everyMs?: number } = {},
+    options: {
+      since?: number;
+      poke?: () => Promise<unknown>;
+      everyMs?: number;
+      label?: string;
+    } = {},
   ): Promise<LedgerEvent> {
     const from = options.since ?? 0;
     const already = this.list.slice(from).find(match);
@@ -225,6 +237,7 @@ export class EveningLedger {
       const waiter = {
         from,
         match,
+        label: options.label ?? "an unnamed wait",
         found: (event: LedgerEvent): void => {
           done = true;
           resolve(event);

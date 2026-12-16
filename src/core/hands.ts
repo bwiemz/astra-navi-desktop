@@ -825,7 +825,8 @@ export class Hands {
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
         if (this.switchOn && !this.options.accessibilitySwitch) restoreAccessibilitySwitch();
-        resolve();
+        // Waited for to go as well, briefly: one stuck in the kernel may not go even then.
+        setTimeout(resolve, 500).unref();
       }, 2500);
       child.once("exit", () => {
         clearTimeout(timer);
@@ -842,8 +843,9 @@ export class Hands {
     this.antiCheatGuard = null;
     this.windowListener = null;
     this.onFollowLost = null;
-    await this.rest();
+    // Put away first: nothing asked of her hands while the helper leaves starts another one.
     this.disposed = true;
+    await this.rest();
   }
 }
 

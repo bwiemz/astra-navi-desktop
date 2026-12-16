@@ -24,7 +24,7 @@ import {
   type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
-import type { FastFollowUps } from "../core/fastFollowUps.ts";
+import { isTimerEditShape, type FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
 import {
   dispatchVoiceCommand,
@@ -119,9 +119,11 @@ import {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
+import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { ReadBackMemory, readBackAsk } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
-import { echoWords, SelfEcho } from "../core/voice/selfEchoWords.ts";
+import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
+import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
 import { Speaker } from "../core/voice/speaker.ts";
 import { writtenOutLineFor } from "../core/voice/speechText.ts";
 import {
@@ -811,6 +813,11 @@ export interface VoiceControllerDeps {
       vocalToneConfidence?: number;
       /** His speech started while she read text aloud: the words may be that text heard back. */
       overReadOut?: true;
+      /**
+       * The message as it would read without the words he taught, when they changed it. Checks that
+       * act without the model read this; she never does.
+       */
+      heardRaw?: string;
       /** Spoken at the PC, whose window draws the detail card (8B-3b). */
       showsCards?: true;
     },
@@ -952,6 +959,11 @@ export interface VoiceControllerDeps {
     vocalToneConfidence?: number;
     /** His speech started while she read text aloud: the words may be that text heard back. */
     overReadOut?: true;
+    /**
+     * The message as it would read without the words he taught, when they changed it. Checks that
+     * act without the model read this; she never does.
+     */
+    heardRaw?: string;
   }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
   /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
   talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
@@ -1056,6 +1068,13 @@ export interface VoiceController {
   talkerReasoner(): TalkerReasonerOrchestrator | null;
   /** Acoustic & lexical self-echo detector guarding barge-in against Astra's own TTS playback. */
   selfEchoDetector(): SelfEchoDetector;
+  /**
+   * Makes a clip of her saying `voiceText` for Settings to play ("Listen"), as a WAV data address,
+   * and notes `shown` and `voiceText` as her own line for the clip's length. Null when no voice
+   * is loaded or it cannot speak her language. While the clip plays (and the echo tail after it),
+   * an utterance that is wholly `shown`, `voiceText` or one of `heardAs` is her echo, at any length.
+   */
+  sayWord(shown: string, voiceText: string, heardAs?: readonly string[]): Promise<string | null>;
   /**
    * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
    * hold, or when a held pause becomes a real stop.
@@ -1234,6 +1253,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   const nowMs = (): number => nowDate().getTime();
   const readBack = deps.readBack ?? new ReadBackMemory({ now: nowMs });
   const selfEcho = deps.selfEcho ?? new SelfEcho({ now: nowMs });
+  // Read at each utterance, so a word he just taught applies to the next one.
+  const vocabularyNow = (): readonly VocabularyEntry[] => deps.config.value.voice.vocabulary;
+  const languageNow = (): string => deps.config.value.language;
+  /** His words as the words he taught would write them, when that differs: for echo checks only. */
+  const correctedEchoCopy = (text: string): string | null => {
+    const fixed = correctTranscript(text, vocabularyNow(), languageNow());
+    return fixed.changed ? fixed.text : null;
+  };
   const resolveResourceGovernor = (): ResourceGovernor | null =>
     (typeof deps.resourceGovernor === "function"
       ? deps.resourceGovernor()
@@ -1882,6 +1909,51 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return true;
   }
 
+  /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
+  let listenChunkId = 0;
+
+  /** The newest Listen clip's window and the forms of its word, as echo words. One at a time. */
+  let listenWindow: { from: number; to: number; forms: Set<string> } | null = null;
+
+  /** True when his whole utterance is a form of the word she is saying, inside its window. */
+  function isListenEcho(text: string, speechStartAt: number | undefined): boolean {
+    const window = listenWindow;
+    if (window === null || speechStartAt === undefined) return false;
+    if (speechStartAt < window.from || speechStartAt > window.to) return false;
+    return window.forms.has(echoWords(text).join(" "));
+  }
+
+  async function sayWord(
+    shown: string,
+    voiceText: string,
+    heardAs: readonly string[] = [],
+  ): Promise<string | null> {
+    const backend = voiceBackend;
+    const { language } = deps.config.value;
+    if (backend === null || !backend.supports(language)) return null;
+    const { samples, sampleRate } = await backend.synthesize(voiceText, language);
+    if (samples.length === 0 || sampleRate <= 0) return null;
+    // The page plays this through the speakers the mic hears: note it as her own line, under an id
+    // her Speaker never uses, so no other line of hers is re-timed.
+    listenChunkId -= 1;
+    const chunkId = listenChunkId;
+    const durationMs = (samples.length / sampleRate) * 1000;
+    const startedAtMs = nowMs();
+    selfEchoDetector.recordSpokenText(shown, startedAtMs, chunkId, voiceText);
+    selfEchoDetector.notePlaybackStarted({ chunkId, startedAtMs, durationMs });
+    selfEcho.noteSent(chunkId, shown, durationMs, { alsoSaid: voiceText });
+    selfEcho.ack({ chunkId, startedAtMs, durationMs, phase: "started" });
+    // The same echo tail her lines get (both echo checks use 250 ms).
+    listenWindow = {
+      from: startedAtMs,
+      to: startedAtMs + durationMs + START_GRACE_MS,
+      forms: new Set(
+        [shown, voiceText, ...heardAs].map((form) => echoWords(form).join(" ")).filter(Boolean),
+      ),
+    };
+    return `data:audio/wav;base64,${wavFromPcm16le(floatToPcm16le(samples), sampleRate).toString("base64")}`;
+  }
+
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
     selfEcho.ack(ack);
     if (ack.chunkId !== undefined) {
@@ -2007,6 +2079,42 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     sendVoice({ type: "heard", text: said, noReply: true });
   }
 
+  /**
+   * A timer follow-up as the gate that acts on it would read it. In-process, her fast memory reads
+   * it against the bound timer; attached, the desktop holds no memory (her daemon reads his raw
+   * words), so the shape alone counts.
+   */
+  function followUpAsHeard(text: string): boolean {
+    const followUps = resolveFastFollowUps();
+    if (followUps === null) return isTimerEditShape(text);
+    return followUps.read(text, resolveFastVoiceTimers())?.parsed !== undefined;
+  }
+
+  /**
+   * True when his words, as heard, are something a gate in `handleUtterance` acts on without the
+   * model: her name, "stop reading", a fast command or a follow-up to one, a voice command, a
+   * stop, silence, takeover or cancel, or a read-back. Each is asked with that gate's own helper
+   * and arguments. Words opening with her name count at once; any others reach the gates whole,
+   * as `said`. No word he taught may make such words her echo (anti-goal 1): for them only the
+   * raw echo checks run, as before D1.
+   */
+  async function commandAsHeard(text: string): Promise<boolean> {
+    const { character, voice } = deps.config.value;
+    if (afterWakeName(text, voice.otherNames, character.displayName) !== null) return true;
+    const wakeNames = [character.displayName, ...voice.otherNames].filter(
+      (name) => name.trim().length > 0,
+    );
+    return (
+      isSpeechPhrase(text, herFullName(character)) ||
+      parseFastVoiceCommand(text) !== null ||
+      followUpAsHeard(text) ||
+      classifyControlCommand(text, { wakeNames }) !== null ||
+      readBackAsk(text) !== null ||
+      // Nothing is run: no handlers, and a dry run.
+      (await dispatchVoiceCommand(text, {}, { dryRun: true })).matched
+    );
+  }
+
   async function handleUtterance(
     text: string,
     sttMs?: number,
@@ -2025,10 +2133,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       return notForHer();
     }
     // Her own voice heard back through the mic is not his: dropped before anything routes it.
-    if (selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+    const droppedAsWordEcho = (): UtteranceRoute => {
       console.log(`[voice] self-echo: dropped ${echoWords(text).length} words`);
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[debug] self-echo: ${JSON.stringify(text)}`);
       return notForHer();
+    };
+    if (isListenEcho(text, speechStartAt) || selfEcho.isEcho(text, speechStartAt, speechEndAt)) {
+      return droppedAsWordEcho();
     }
     // Lexical self-echo suppression: if loudspeaker bleed causes STT to transcribe Astra's own
     // just-spoken TTS sentence (not a stop/control imperative and not explicit push-to-talk),
@@ -2039,6 +2150,21 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       selfEchoDetector.isSpokenEchoTranscript(text, nowMs(), speechStartAt).isSelfEcho
     ) {
       return notForHer();
+    }
+    // Her display text may be what the recognizer wrote as the words he taught, so her line may
+    // be his words only as corrected. That copy is for the two checks above only, asked after
+    // them, so words with nothing taught in them are judged at once as before. Words that are a
+    // command as heard are never dropped on the copy: no entry may mask a command (anti-goal 1).
+    const echoCopy = correctedEchoCopy(text);
+    if (echoCopy !== null) {
+      const copyWordEcho = selfEcho.isEcho(echoCopy, speechStartAt, speechEndAt);
+      const copyEcho =
+        copyWordEcho ||
+        (!explicitPushToTalk &&
+          selfEchoDetector.isSpokenEchoTranscript(echoCopy, nowMs(), speechStartAt).isSelfEcho);
+      if (copyEcho && !(await commandAsHeard(text))) {
+        return copyWordEcho ? droppedAsWordEcho() : notForHer();
+      }
     }
     // Speech that starts while she reads outside text aloud may be that text heard back, at any
     // length: it may only stop, quiet or read, and the brain gets it as words that may not be his.
@@ -2116,8 +2242,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Any other words to her end the pause: what she had still to say is dropped.
     if (speaker?.paused) stopSpeaking();
 
-    // Snapshot VAD-trimmed utterance PCM synchronously before any await so a subsequent
-    // utterance cannot overwrite or bleed into this turn's vocal tone classification.
+    // Snapshot VAD-trimmed utterance PCM before any await of this turn's own, so a subsequent
+    // utterance cannot overwrite or bleed into this turn's vocal tone classification. (The echo
+    // step above may await once, when only the corrected copy would drop his words: microtasks
+    // only, and the listener's audio arrives in macrotasks.)
     deps.hearing?.begin(speechEndAt !== undefined ? { speechEndAt } : {});
     deps.hearing?.mark("transcript", Date.now());
     const capturedPcm = takeUtteranceTonePcm();
@@ -2523,27 +2651,35 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     const barge = lastBargeInSnapshot;
     lastBargeInSnapshot = null;
 
-    let promptText = said;
-    if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
-      // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
-      const heard = barge.heardText.replace(/\s+/g, " ");
-      promptText = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${promptText}`;
-    }
-    // What the pointer was on goes with the words only when the words point at something
-    // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
-    // provider off this computer it would leave with the words: "what is the weather" must
-    // not carry the title of whatever happened to be under the pointer.
-    if (
-      deictic &&
-      spatial &&
-      !spatial.stale &&
-      now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
-    ) {
-      const formatted = resolveSpatialBinder().formatForPrompt(spatial);
-      if (formatted) {
-        promptText = `${promptText}\n${formatted}`;
+    // The words he taught, in place of what the recognizer wrote: for the brain and the log only.
+    // `said` stays raw, so no gate above or below reads the corrected text. Words that may be her
+    // own read-out, and a command routed to the daemon, are never corrected.
+    const fixed =
+      overReadOut || routeFastToAttachedDaemon
+        ? null
+        : correctTranscript(said, vocabularyNow(), languageNow());
+    const heardFixed = fixed?.changed === true ? fixed : null;
+    const pointerContext =
+      deictic && spatial && !spatial.stale && now - spatial.capturedAtMs <= SPATIAL_CAPTURE_FRESH_MS
+        ? resolveSpatialBinder().formatForPrompt(spatial)
+        : "";
+    // The whole message around his words: one place, so the corrected message and the one
+    // without the words he taught (`heardRaw`) cannot drift apart.
+    const messageFor = (words: string): string => {
+      let message = words;
+      if (!routeFastToAttachedDaemon && barge && now - barge.atMs <= BARGE_IN_FRESH_MS) {
+        // On one line, so taking the prefix out (`ownerWordsOf`) leaves exactly his words.
+        const heard = barge.heardText.replace(/\s+/g, " ");
+        message = `[Interrupted mid-sentence at word ${barge.spokenWordOffset}; user heard: "${heard}"]\n${message}`;
       }
-    }
+      // What the pointer was on goes with the words only when the words point at something
+      // ("this", "that", "here", "fix it"). It names a window and what is in it, and with a
+      // provider off this computer it would leave with the words: "what is the weather" must
+      // not carry the title of whatever happened to be under the pointer.
+      return pointerContext ? `${message}\n${pointerContext}` : message;
+    };
+    const promptText = messageFor(heardFixed?.text ?? said);
+    const heardRawMessage = heardFixed === null ? null : messageFor(said);
 
     // Whether she may answer his words here herself (opt-in `voice.talkerReasoner`). Then the
     // window is told of them only once she knows: as answered here when she answers them, so it
@@ -2563,7 +2699,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       !overReadOut
         ? detectDelegatableSpokenIntent(said)
         : null;
-    if (!autoIntent) sendVoice({ type: "heard", text: said });
+    const heardLine = (): VoiceEvent =>
+      heardFixed === null
+        ? { type: "heard", text: said }
+        : { type: "heard", text: heardFixed.text, raw: said };
+    if (!autoIntent) sendVoice(heardLine());
     // Consume any ready read-only speculative prefetch triggered mid-utterance (never mutating).
     if (activePrefetcher && !isHandsOff && !isLocked) {
       const preferredKind = inferSpeculativeReadOnlyKind(said) ?? undefined;
@@ -2583,6 +2723,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         ? { vocalTone: toneRes.tone, vocalToneConfidence: toneRes.confidence }
         : {}),
       ...(overReadOut ? { overReadOut: true as const } : {}),
+      ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
       // Spoken at the PC: the window draws the detail card under her reply (8B-3b).
       showsCards: true as const,
     };
@@ -2691,7 +2832,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
     // She did not answer them here (her tool failed, or the auto-answer went off meanwhile):
     // they go to the brain, which will reply.
-    if (autoIntent) sendVoice({ type: "heard", text: said });
+    if (autoIntent) sendVoice(heardLine());
 
     // Opt-in `VO-8a`/`VO-8b` live utterance routing through taint-guarded Omni Audio Ear
     // (preserves all 5 commercial-clean bans, WhisperInject audioTaint, and unconditional RAM scrubbing).
@@ -2761,6 +2902,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
                 vocalTone: spokenOpts.vocalTone,
                 vocalToneConfidence: spokenOpts.vocalToneConfidence,
                 ...(overReadOut ? { overReadOut: true as const } : {}),
+                ...(heardRawMessage === null ? {} : { heardRaw: heardRawMessage }),
               });
             }
             if (!localBrain) {
@@ -3041,6 +3183,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       getProsody: currentProsody,
       getCompanionState: deps.companionState,
       getUserVocalTone: () => lastUserVocalTone,
+      // Read at each sentence, so a word he just taught applies to the next one she says.
+      vocabulary: () => deps.config.value.voice.vocabulary,
       onAudio: (samples, sampleRate, meta) => {
         noteVoiceOk();
         // Cancel any pending activity/cold-KV filler timer & trigger 25 ms crossfade abort if a
@@ -3056,17 +3200,16 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         const durationMs = (samples.length / Math.max(1, sampleRate)) * 1000;
         selfEchoDetector.pushPlaybackReference(samples, sampleRate);
         if (meta?.text) {
-          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId);
+          // The voice may have said it another way ("N S L"): the microphone hears that form too.
+          selfEchoDetector.recordSpokenText(meta.text, nowMs(), meta.chunkId, meta.sayText);
         }
         legacyRefRing?.push(samples, sampleRate);
         if (meta?.chunkId !== undefined && meta.text) {
           // A read-out's chunk stays marked as outside text, so speech over it can be told.
-          selfEcho.noteSent(
-            meta.chunkId,
-            meta.text,
-            durationMs,
-            meta.outsideText ? { outsideText: true } : {},
-          );
+          selfEcho.noteSent(meta.chunkId, meta.text, durationMs, {
+            ...(meta.outsideText ? { outsideText: true } : {}),
+            ...(meta.sayText ? { alsoSaid: meta.sayText } : {}),
+          });
         }
         activeAec3RefRing?.push(samples, sampleRate);
         if (activeStreamingCascade) {
@@ -3963,6 +4106,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     streamingTtsTier: currentStreamingTtsTier,
     talkerReasoner: () => activeTalkerReasoner,
     selfEchoDetector: () => selfEchoDetector,
+    sayWord,
     activeReplySignal: () => activeReplyAbort?.signal ?? null,
     delegateTalkerReasonerTool,
     lastTalkerDelegation: () => (lastTalkerAutoDelegation ? { ...lastTalkerAutoDelegation } : null),

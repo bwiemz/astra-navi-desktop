@@ -36,6 +36,7 @@ import {
   withExclusiveLockFile,
   type KeyringSecretBackend,
 } from "./encryptedStore.ts";
+import { HELD_FOR_LATER_FILE } from "./heldForLaterFiles.ts";
 import {
   isRecoveryEnvelopeTarget,
   quarantineLockedDataDir,
@@ -314,6 +315,14 @@ export function keptAcrossRestore(name: string): boolean {
   );
 }
 
+/**
+ * The self-checked files a restore leaves where they are. What she holds for later is the
+ * profile's, not this computer's: it goes with the old profile like her conversations.
+ */
+const KEPT_ON_RESTORE_SELF_CHECKED: ReadonlySet<string> = new Set(
+  [...SELF_CHECKED_SEALED_FILES].filter((name) => name !== HELD_FOR_LATER_FILE),
+);
+
 const SQLITE_SIDECARS = ["her.db-wal", "her.db-shm"] as const;
 
 /**
@@ -347,7 +356,7 @@ async function staleStateFiles(
     // The MCP pins stay (see above). Her other self-checked files (`isSelfCheckedSealedFile`:
     // the segments of her reply records) are the profile's, and go like the rest: one that
     // does not open is kept as it is among the copies, unopened (see the restore).
-    if (SELF_CHECKED_SEALED_FILES.has(name)) continue;
+    if (KEPT_ON_RESTORE_SELF_CHECKED.has(name)) continue;
     const full = resolve(realTargetDir, name);
     if (!isInside(full, realTargetDir)) throw new Error(`Unsafe restore path "${name}".`);
     let st: Awaited<ReturnType<typeof lstat>>;
@@ -400,7 +409,7 @@ async function selfCheckedRestoreNotes(
   targetStore: EncryptedStore | undefined,
 ): Promise<string[]> {
   const notes: string[] = [];
-  for (const name of SELF_CHECKED_SEALED_FILES) {
+  for (const name of KEPT_ON_RESTORE_SELF_CHECKED) {
     if (decodedFiles.some((file) => file.name === name)) continue;
     let kept: Buffer | null = null;
     try {

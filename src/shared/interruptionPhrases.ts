@@ -47,7 +47,7 @@ export function herShortName(character: { displayName?: string; untrusted?: bool
 }
 
 /** Her name as he may say it: whole, or by its first word ("Kira" for "Kira Moon"), whole first. */
-function nameForms(herName: string | undefined): readonly string[] {
+export function nameForms(herName: string | undefined): readonly string[] {
   const name = herName ? normalise(herName) : "";
   if (!name) return [];
   const first = name.split(" ")[0] ?? name;

@@ -1,4 +1,4 @@
-import type { Brain } from "../../core/brain.ts";
+import type { Brain, SendOptions } from "../../core/brain.ts";
 import {
   parseFastVoiceCommand,
   type FastVoiceAudioFrame,
@@ -31,6 +31,11 @@ export interface ChatSendInput {
   vocalToneConfidence?: number;
   /** Heard while her read-out audio still played, so it may be her own echo: it may only stop, quiet or read. */
   overReadOut?: boolean;
+  /**
+   * His words as they read without the words he taught, when those changed them
+   * (`SendOptions.heardRaw`). The daemon's fast commands and the brain's own checks read this.
+   */
+  heardRaw?: string;
   /** Sent from a desktop that draws the detail card (`SendOptions.showsCards`). */
   showsCards?: boolean;
   away?: boolean;
@@ -86,6 +91,8 @@ export interface ChatHoldHandlerDeps {
 
 export interface ChatHoldController {
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+  /** What the queued path hands `brain.send` beside his words: see `turnOptions`. */
+  turnOptions(input: ChatSendInput): Pick<SendOptions, "showsCards" | "heardRaw">;
 }
 
 const HOLD_LISTENER_STATES: readonly HoldListenerState[] = ["busy", "idle", "called"];
@@ -120,6 +127,11 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
       ? Math.max(0, Math.min(1, params["vocalToneConfidence"]))
       : undefined;
   const taskId = typeof params["taskId"] === "string" ? params["taskId"].trim() : "";
+  // Checks that act without the model read it, so a value of the wrong kind is never dropped.
+  const rawHeard = params["heardRaw"];
+  if (rawHeard !== undefined && typeof rawHeard !== "string") {
+    throw new Error("chat.send heardRaw must be text.");
+  }
   return {
     ...(taskId && !isQueueTaskId(taskId) ? { taskId } : {}),
     text: typeof params["text"] === "string" ? params["text"] : "",
@@ -130,6 +142,7 @@ export function parseChatSendParams(params: Record<string, unknown>): ChatSendIn
     ...(vocalTone ? { vocalTone } : {}),
     ...(vocalToneConfidence !== undefined ? { vocalToneConfidence } : {}),
     ...(params["overReadOut"] === true ? { overReadOut: true } : {}),
+    ...(rawHeard !== undefined ? { heardRaw: rawHeard } : {}),
     showsCards: params["showsCards"] === true,
     away: params["away"] === true,
     dryRun: params["dryRun"] === true,
@@ -160,6 +173,23 @@ export function withPointerText(
         ? (binder ?? new SpatialContextBinder()).formatForPrompt(pointerContext)
         : "";
   return pointer ? `${text}\n${pointer}` : text;
+}
+
+/**
+ * What a `chat.send` hands the brain beside the words, on either path: the surface that draws
+ * the detail card, and his raw words with the pointer text added as it is to the words, so
+ * `heardRaw` stays the message as it would read without the correction.
+ */
+function turnOptions(
+  input: ChatSendInput,
+  binder: SpatialContextBinder | null,
+): Pick<SendOptions, "showsCards" | "heardRaw"> {
+  return {
+    ...(input.showsCards === true ? { showsCards: true } : {}),
+    ...(input.heardRaw !== undefined
+      ? { heardRaw: withPointerText(input.heardRaw, input.pointerContext, binder) }
+      : {}),
+  };
 }
 
 /**
@@ -208,8 +238,10 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
     if (!text.trim()) throw new Error("chat.send requires non-empty text.");
     const taskId = input.taskId ?? "default";
     const dryRun = input.dryRun === true || brain.isDryRunMode();
+    // The fast commands and the settle read his raw words when the words he taught changed them.
+    const sent = turnOptions(input, deps.getSpatialBinder());
     if (input.spoken === true) {
-      const stop = parseFastVoiceCommand(text)?.kind === "stop";
+      const stop = parseFastVoiceCommand(input.heardRaw ?? text)?.kind === "stop";
       // A stop ends the held work at once: the fast path's dry run only previews it, and would
       // leave the work to carry on once the hold's limit ran out.
       if (stop) brain.interrupt();
@@ -217,7 +249,7 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
       const fast = await answerFastVoiceFirst(
         (utterance, options) => deps.handleFastVoiceUtterance(utterance, options),
         {
-          text,
+          text: input.heardRaw ?? text,
           away: input.away === true,
           dryRun,
           ...(input.overReadOut === true ? { overReadOut: true } : {}),
@@ -246,7 +278,7 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
     // Not for words heard over her read-out: they may be her own echo, so the memory stays.
     if (!dryRun && input.overReadOut !== true) deps.clearFastFollowUps?.();
     // Asked in the same tick as the send, so it is the settle the send makes.
-    const outcome = brain.holdSettleFor(words);
+    const outcome = brain.holdSettleFor(words, sent);
     const taken = brain.send(words, {
       spoken: input.spoken === true,
       ...(input.vocalTone ? { vocalTone: input.vocalTone } : {}),
@@ -254,7 +286,7 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
         ? { vocalToneConfidence: input.vocalToneConfidence }
         : {}),
       ...(input.overReadOut === true ? { overReadOut: true } : {}),
-      ...(input.showsCards === true ? { showsCards: true } : {}),
+      ...sent,
       away: input.away === true,
       ...(dryRun ? { dryRun: true } : {}),
       ...(input.cloudConsent === true ? { cloudConsent: true } : {}),
@@ -307,5 +339,8 @@ export function createChatHoldHandlers(deps: ChatHoldHandlerDeps): ChatHoldContr
     };
   }
 
-  return { buildRpcHandlers };
+  return {
+    buildRpcHandlers,
+    turnOptions: (input) => turnOptions(input, deps.getSpatialBinder()),
+  };
 }

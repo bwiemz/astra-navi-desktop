@@ -84,6 +84,8 @@ export interface AttachedChatSendParams {
   vocalTone?: string;
   vocalToneConfidence?: number;
   overReadOut?: boolean;
+  /** His words as they read without the words he taught, when those changed them. */
+  heardRaw?: string;
   /** This desktop draws the detail card (8B-3b): sent only as true. */
   showsCards?: boolean;
   away?: boolean;
@@ -794,6 +796,7 @@ export class AttachedDaemonClient {
       payload["vocalToneConfidence"] = params.vocalToneConfidence;
     }
     if (params.overReadOut === true) payload["overReadOut"] = true;
+    if (params.heardRaw !== undefined) payload["heardRaw"] = params.heardRaw;
     if (params.showsCards === true) payload["showsCards"] = true;
     if (params.away !== undefined) payload["away"] = params.away;
     if (params.dryRun !== undefined) payload["dryRun"] = params.dryRun;

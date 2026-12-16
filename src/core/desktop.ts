@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -50,28 +50,73 @@ export function run(
   args: readonly string[],
   timeoutMs = 6000,
   stdinText?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) return Promise.reject(new Error(`Not run: "${program}" was stopped.`));
   return new Promise((resolve, reject) => {
     const child = execFile(
       program,
       args,
-      { timeout: timeoutMs, encoding: "utf8", maxBuffer: 2 * 1024 * 1024 },
+      {
+        timeout: timeoutMs,
+        encoding: "utf8",
+        maxBuffer: 2 * 1024 * 1024,
+        ...(signal ? { signal } : {}),
+      },
       (error, stdout) => {
         if (!error) return resolve(stdout);
         const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-        reject(
-          new Error(
-            missing
-              ? `This needs "${program}", which is not installed.`
-              : (error.message.split("\n")[0] ?? "failed"),
-          ),
-        );
+        const fail = (): void =>
+          reject(
+            new Error(
+              missing
+                ? `This needs "${program}", which is not installed.`
+                : (error.message.split("\n")[0] ?? "failed"),
+            ),
+          );
+        if (signal?.aborted) afterStopped(child, fail);
+        else fail();
       },
     );
     if (stdinText !== undefined && child.stdin) {
       child.stdin.end(stdinText);
     }
   });
+}
+
+/**
+ * Calls `settle` once a stopped command's process has gone, so whoever waits on the command
+ * then leaves nothing running: the stop itself is reported as soon as the kill is sent. One
+ * that never started, or has already exited, settles at once; one still there 2 s after the
+ * stop (it ignored the kill) is killed outright, and settles once gone (or 500 ms later).
+ */
+export function afterStopped(child: ChildProcess, settle: () => void): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+    settle();
+    return;
+  }
+  let settled = false;
+  const finish = (): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(outright);
+    settle();
+  };
+  const outright = setTimeout(() => {
+    child.kill("SIGKILL");
+    // Waited for briefly as well: one stuck in the kernel may not go even then.
+    setTimeout(finish, 500).unref();
+  }, 2_000);
+  outright.unref();
+  child.once("exit", finish);
+}
+
+/**
+ * The commands of this file, stopped once `signal` aborts: one still running then is ended, and
+ * one asked for after is not started. For whoever puts her away and must leave nothing running.
+ */
+export function runUntil(signal: AbortSignal): DesktopRunner {
+  return (program, args, timeoutMs, stdinText) => run(program, args, timeoutMs, stdinText, signal);
 }
 
 /**

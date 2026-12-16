@@ -2,7 +2,6 @@ import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import {
   clientOriginOf,
   clientRelativeOnWayland,
@@ -29,12 +28,15 @@ import {
   lockScreen,
   nowPlaying,
   readClipboard,
+  afterStopped,
   rehearsing,
+  runUntil,
   setMuted,
   setVolume,
   windowAt,
   writeClipboard,
   type DesktopLayout,
+  type DesktopRunner,
   type WindowAction,
   type WindowDetail,
 } from "../desktop.ts";
@@ -65,21 +67,36 @@ import {
 } from "./nativeSubstrate.ts";
 import { XdgDesktopPortalAdapter, type XdgPortalCapabilities } from "./xdgPortal.ts";
 
-const execFileAsync = promisify(execFile);
-
 export type LinuxCommandRunner = (
   program: string,
   args: readonly string[],
   timeoutMs?: number,
 ) => Promise<{ stdout: string; stderr?: string }>;
 
-const defaultRunner: LinuxCommandRunner = async (program, args, timeoutMs = 10_000) => {
-  const res = await execFileAsync(program, args, {
-    timeout: timeoutMs,
-    encoding: "utf8",
-    maxBuffer: 4 * 1024 * 1024,
+const defaultRunner = (
+  program: string,
+  args: readonly string[],
+  timeoutMs = 10_000,
+  signal?: AbortSignal,
+): Promise<{ stdout: string; stderr?: string }> => {
+  if (signal?.aborted) return Promise.reject(new Error(`Not run: "${program}" was stopped.`));
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      program,
+      args,
+      {
+        timeout: timeoutMs,
+        encoding: "utf8",
+        maxBuffer: 4 * 1024 * 1024,
+        ...(signal ? { signal } : {}),
+      },
+      (error, stdout, stderr) => {
+        if (!error) return resolve({ stdout, stderr });
+        if (signal?.aborted) afterStopped(child, () => reject(error));
+        else reject(error);
+      },
+    );
   });
-  return { stdout: res.stdout, stderr: res.stderr };
 };
 
 /** Parses `pw-dump` JSON output for active application audio streams. */
@@ -260,6 +277,15 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   private readonly ownsHands: boolean;
   private readonly portal: XdgDesktopPortalAdapter;
   private readonly runner: LinuxCommandRunner;
+  /**
+   * Aborted by dispose(): a desktop command this adapter still waits on (a window list,
+   * pw-dump) is ended then, and none is started after.
+   */
+  private readonly putAway = new AbortController();
+  /** The commands this adapter started that have not yet ended, for dispose() to wait on. */
+  private readonly running = new Set<Promise<void>>();
+  /** desktop.ts's commands, ended with the rest at dispose(). */
+  private readonly desktopRunner: DesktopRunner;
   private readonly env: NodeJS.ProcessEnv;
   private readonly antiCheatGuard: AntiCheatBoundaryGuard | null;
   private readonly accessibilitySwitch: AccessibilitySwitch | null;
@@ -282,7 +308,13 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
   constructor(options: LinuxPlatformAdapterOptions) {
     this.scriptDir = options.scriptDir;
     this.env = options.env ?? process.env;
-    this.runner = options.runner ?? defaultRunner;
+    this.runner =
+      options.runner ??
+      ((program, args, timeoutMs) =>
+        this.track(defaultRunner(program, args, timeoutMs, this.putAway.signal)));
+    const desktopCommand = runUntil(this.putAway.signal);
+    this.desktopRunner = (program, args, timeoutMs, stdinText) =>
+      this.track(desktopCommand(program, args, timeoutMs, stdinText));
     this.antiCheatGuard = options.antiCheatGuard ?? null;
     this.accessibilitySwitch = options.accessibilitySwitch ?? null;
     this.pasteSettleMs = Math.max(
@@ -327,12 +359,14 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       layout: (): Promise<DesktopLayout> =>
         options.getDesktopLayout
           ? options.getDesktopLayout()
-          : desktopLayout(this.scriptDir, { env: this.env }),
-      windowAt: (x: number, y: number) => windowAt(this.scriptDir, x, y, { env: this.env }),
+          : desktopLayout(this.scriptDir, { env: this.env, runner: this.desktopRunner }),
+      windowAt: (x: number, y: number) =>
+        windowAt(this.scriptDir, x, y, { env: this.env, runner: this.desktopRunner }),
       act: async (windowId: string, action: WindowAction) => {
         this.assertHidAllowed(`window:${action}`, windowId);
         return actOnWindow(this.scriptDir, windowId, action, {
           env: this.env,
+          runner: this.desktopRunner,
           ...(this.antiCheatGuard ? { antiCheatGuard: this.antiCheatGuard } : {}),
         });
       },
@@ -566,18 +600,34 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     }
   }
 
-  dispose(): void {
+  /**
+   * Puts her away: her hands' helper is told to go, and the desktop commands this adapter still
+   * waits on are ended. Resolves once the helper has exited and those commands have ended, so a
+   * caller that waits leaves nothing of hers running.
+   */
+  dispose(): Promise<void> {
     this.closed = true;
     this.releaseNativeHold();
-    if (this.ownsHands) {
-      void this.hands.dispose().catch(() => undefined);
-    }
+    const handsGone = this.ownsHands ? this.hands.dispose() : undefined;
+    this.putAway.abort();
     if (this.ownsA11ySubstrate) {
       this.a11ySubstrate?.dispose();
     }
     if (this.ownsSubstrate) {
       this.substrate?.dispose();
     }
+    return Promise.allSettled([handsGone, ...this.running]).then(() => undefined);
+  }
+
+  /** Notes `command` among those still running until it ends, for dispose() to wait on. */
+  private track<T>(command: Promise<T>): Promise<T> {
+    const ended = command.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.running.add(ended);
+    void ended.then(() => this.running.delete(ended));
+    return command;
   }
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {

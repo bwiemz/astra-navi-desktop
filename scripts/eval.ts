@@ -168,6 +168,8 @@ import {
   writeReport,
 } from "../evals/files.ts";
 import { suiteStamp } from "../evals/stamp.ts";
+import { spokenTurn } from "../evals/spokenTurn.ts";
+import type { VocabularyEntry } from "../src/core/vocabulary.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
@@ -1655,15 +1657,18 @@ const brain: Brain = new Brain({
 });
 
 /** Puts one message to her and waits for the reply to end, or cuts it off when it takes too long. */
-async function say(text: string): Promise<void> {
+async function say(text: string, vocabulary?: readonly VocabularyEntry[]): Promise<void> {
   if (stopping) return;
-  const spoken = text.startsWith("voice:");
+  const turnIn = spokenTurn(text, vocabulary);
   turnStarted = Date.now();
   firstWordAt = null;
   seen.replies[turn] = "";
   seen.moods[turn] = [];
   seen.moodFirst[turn] = false;
-  brain.send(spoken ? text.slice("voice:".length) : text, { spoken });
+  brain.send(turnIn.text, {
+    spoken: turnIn.spoken,
+    ...(turnIn.heardRaw !== undefined ? { heardRaw: turnIn.heardRaw } : {}),
+  });
   let timer: NodeJS.Timeout | undefined;
   const tooLong = new Promise<"late">((done) => {
     timer = setTimeout(() => done("late"), TURN_LIMIT_MS);
@@ -1783,7 +1788,7 @@ async function runCase(test: EvalCase): Promise<Score & Seen> {
       seen.moodFirst[turn] = false;
       continue;
     }
-    await say(message);
+    await say(message, test.vocabulary);
     if (turn === 0 && firstWordAt !== null) seen.firstWordMs = firstWordAt - turnStarted;
   }
   turn = Math.max(0, test.turns.length - 1);

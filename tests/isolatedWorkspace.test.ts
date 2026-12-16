@@ -235,6 +235,9 @@ describe("F3.2 Isolated Virtual Workspace", () => {
         expect((await stat(join(ws.socketDir, "Xauthority"))).mode & 0o777).toBe(0o600);
       }
       expect(ws.env["AI_CHAN_NO_VIRTUAL_INPUT"]).toBe("1");
+      // The system bus the caller was given (in tests, one that is not there): what runs in the
+      // workspace never reaches the user's real Bluetooth or logind from a test.
+      expect(ws.env["DBUS_SYSTEM_BUS_ADDRESS"]).toMatch(/astra-navi-vitest-no-bus/);
 
       await mgr.watch(ws.id);
       const frame = await mgr.captureFrame(ws.id);

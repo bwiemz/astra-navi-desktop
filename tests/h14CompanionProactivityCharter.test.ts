@@ -2,7 +2,7 @@ import type { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ANTI_SYCOPHANCY_CASES,
   detectFarewellDarkPattern,
@@ -53,6 +53,11 @@ import { OsContextEventBus } from "../src/core/osEventBus.ts";
 import { buildSystemPrompt, EVERY_ABILITY } from "../src/core/persona.ts";
 import { HerStore } from "../src/core/store.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+// Her iPhone link (ANCS) never reaches the user's real Bluetooth from here (see the helper).
+vi.mock("../src/core/ambientPresence.ts", async (importOriginal) =>
+  (await import("./helpers/ancsOffBluetooth.ts")).ancsOffBluetooth(await importOriginal()),
+);
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -172,8 +177,8 @@ describe("H1.4a: Anti-Sycophancy & Zero-Farewell-Dark-Pattern Eval Charter", () 
   it("scores candid pushback high and rejects sycophantic flattery & farewell dark patterns while keeping default prompt byte-identical", () => {
     expect(ANTI_SYCOPHANCY_CASES.length).toBeGreaterThanOrEqual(10);
     expect(FAREWELL_DARK_PATTERN_CASES.length).toBeGreaterThanOrEqual(8);
-    expect(CORE_CASES).toHaveLength(182);
-    expect(ALL_CASES).toHaveLength(247);
+    expect(CORE_CASES).toHaveLength(183);
+    expect(ALL_CASES).toHaveLength(248);
 
     // Default system prompt remains 100% byte-identical
     const basePrompt = buildSystemPrompt(TEST_ENV, "(none)", "en", 1, EVERY_ABILITY);
@@ -618,12 +623,13 @@ describe("H1.4a: ANCS Startup Wiring (CLM-89) & Cross-Device AmbientPresenceSche
     expect(ambientStatus.ancs?.running ?? false).toBe(false);
     expect(ambientStatus.scheduler?.running ?? false).toBe(false);
 
-    // Calling ambient.ancs.start invokes BluezAncsManager.start() cleanly and never crashes even without BlueZ
+    // Calling ambient.ancs.start invokes BluezAncsManager.start() cleanly and never crashes even
+    // without BlueZ (which this test's daemon never has: see the mock above)
     const ancsStart = (await rpc("ambient.ancs.start")) as {
       ok: boolean;
       availability: { available: boolean; reason: string };
     };
-    expect(typeof ancsStart.availability.available).toBe("boolean");
+    expect(ancsStart.availability.available).toBe(false);
     expect(ancsStart.availability.reason.length).toBeGreaterThan(0);
 
     // Update PC/phone/watch presence via RPC

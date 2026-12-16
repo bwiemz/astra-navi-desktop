@@ -331,11 +331,12 @@ jobs:
           mkdir -p hands/linux-hands-native/bin
           cp hands/linux-hands-native/target/release/linux-hands hands/linux-hands-native/bin/linux-hands
       - run: npm ci
+      # Before `npm run check`: tests/noUnreferencedModules.test.ts asserts `out/main` exists on Linux CI.
+      - run: npm run build
       - run: npm run check
       - run: npm run check:model-sizes
       - name: Verify storefront & distro packaging manifests
         run: node scripts/verify-packaging-manifests.mjs
-      - run: npm run build
       - run: npm run eval -- --fuzz
       - run: npm run eval -- --audit
       - name: Package Linux AppImage, .deb & .rpm (${{ matrix.arch }})

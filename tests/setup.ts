@@ -94,9 +94,12 @@ if (ownedRuntimeTempDir) {
 // (a run that did so once put window titles in the user's journal). Both point at a socket
 // that does not exist, once per test file, so a file that needs a bus starts one of its own
 // (tests/helpers/privateBus.ts) and points these at it.
+// The system bus too: through it her iPhone link (ANCS) reads the paired devices from the
+// user's real Bluetooth and advertises itself there, and logind locks the session.
 const noBus = `unix:path=${join(tmpdir(), `astra-navi-vitest-no-bus-${randomBytes(6).toString("hex")}`, "socket")}`;
 process.env["DBUS_SESSION_BUS_ADDRESS"] = noBus;
 process.env["AT_SPI_BUS_ADDRESS"] = noBus;
+process.env["DBUS_SYSTEM_BUS_ADDRESS"] = noBus;
 
 function ensureOwnedRuntimeTempDir(): string {
   if (!ownedRuntimeTempDir || !existsSync(ownedRuntimeTempDir)) {

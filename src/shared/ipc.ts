@@ -442,7 +442,8 @@ export type VoiceEvent =
   /** What the user was understood to have said. */
   /** `from` names the device, for a message sent from one of the user's other devices. */
   /** `noReply` is true for something heard that she will not answer (her name alone). */
-  | { type: "heard"; text: string; from?: string; noReply?: boolean }
+  /** `raw` is what the recognizer wrote, when the words he taught changed `text`. */
+  | { type: "heard"; text: string; from?: string; noReply?: boolean; raw?: string }
   /** A sentence/clause of her speech, ready to play, with time-aligned visemes & expressive cues. */
   | {
       type: "audio";
