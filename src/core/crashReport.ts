@@ -704,4 +704,40 @@ export class CrashHealthStore {
       };
     });
   }
+
+  /**
+   * Cryptographic erasure cascade helper: purges matching crash records from `crash-health.enc`
+   * and re-seals durably via `opQueue`.
+   */
+  purgeCrashRecords(filter: {
+    crashIds?: readonly string[];
+    matchLiterals?: readonly string[];
+    all?: boolean;
+  }): Promise<number> {
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      const before = state.crashRecords.length;
+      if (filter.all === true) {
+        state.crashRecords = [];
+      } else {
+        const idSet = new Set(filter.crashIds ?? []);
+        const lowered = (filter.matchLiterals ?? [])
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => t.length >= 3);
+        state.crashRecords = state.crashRecords.filter((rec) => {
+          if (idSet.has(rec.id)) return false;
+          if (lowered.length > 0) {
+            const hay = JSON.stringify(rec).toLowerCase();
+            if (lowered.some((tok) => hay.includes(tok))) return false;
+          }
+          return true;
+        });
+      }
+      const purged = before - state.crashRecords.length;
+      if (purged > 0) {
+        await this.save(state);
+      }
+      return purged;
+    });
+  }
 }

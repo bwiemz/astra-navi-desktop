@@ -28,6 +28,7 @@ import {
   type ReviewCode,
   type TurnSourceKind,
 } from "./memory.ts";
+import type { MemoryOsStore } from "./memoryOs.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import { mayDisagree } from "./polarity.ts";
 import type { Recall } from "./recall.ts";
@@ -235,6 +236,8 @@ export interface DreamingRunDeps {
   journal?: DreamingJournal;
   /** Optional precomputed vectors keyed by memory ID (falls back to SQLite `memory_vectors`). */
   vectors?: ReadonlyMap<string, Float32Array>;
+  /** Optional 6-Tier encrypted Memory OS (`memory-os.enc`) for procedural skill promotion. */
+  memoryOs?: MemoryOsStore;
   /** Optional strictly local-only Letta Sleep-Time LLM distiller over clean owner turns. */
   sleepTimeDistiller?: SleepTimeDistillerFn;
   dedupeThreshold?: number;
@@ -1466,6 +1469,22 @@ export async function runMemoryDreaming(deps: DreamingRunDeps): Promise<Dreaming
 
   // Synchronize any updated canonical metadata (hits/tags/invalidations) cleanly into SQLite v5.
   memory.syncToStore();
+
+  // Promote verified sleep-time procedural lessons into Memory OS Tier 4 (strictly isolated from personal facts).
+  if (deps.memoryOs && sleepTimeLessons.length > 0) {
+    for (const lesson of sleepTimeLessons) {
+      await deps.memoryOs.recordProceduralSkill({
+        id: `dream-skill-${lesson.lessonId}`,
+        name: lesson.topic,
+        description: `Verified sleep-time procedural lesson (${lesson.language})`,
+        triggerPattern: lesson.topic,
+        steps: [lesson.topic],
+        verified: true,
+        tags: ["dreaming", lesson.language],
+        provenanceParents: [lesson.memoryId, lesson.journalId],
+      });
+    }
+  }
 
   let vacuumed = false;
   if (

@@ -561,4 +561,43 @@ export class InterruptionTelemetryStore {
       .map((ev) => JSON.stringify(InterruptionEventRecordSchema.parse(ev)))
       .join("\n")}\n`;
   }
+
+  /**
+   * Cryptographic erasure cascade helper: purges matching interruption telemetry events
+   * and re-seals `interruption-log.enc` durably via `opQueue`.
+   */
+  purgeEvents(filter: {
+    eventIds?: readonly string[];
+    epistemicDecisionIds?: readonly string[];
+    matchTokens?: readonly string[];
+    all?: boolean;
+  }): Promise<number> {
+    return this.runSerialized(async () => {
+      const state = await this.loadInternal();
+      const before = state.events.length;
+      if (filter.all === true) {
+        state.events = [];
+      } else {
+        const idSet = new Set(filter.eventIds ?? []);
+        const decSet = new Set(filter.epistemicDecisionIds ?? []);
+        const tokens = (filter.matchTokens ?? [])
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => t.length >= 3);
+        state.events = state.events.filter((ev) => {
+          if (idSet.has(ev.id)) return false;
+          if (ev.epistemicDecisionId && decSet.has(ev.epistemicDecisionId)) return false;
+          if (tokens.length > 0) {
+            const hay = JSON.stringify(ev).toLowerCase();
+            if (tokens.some((tok) => hay.includes(tok))) return false;
+          }
+          return true;
+        });
+      }
+      const purged = before - state.events.length;
+      if (purged > 0) {
+        await this.persistInternal(state);
+      }
+      return purged;
+    });
+  }
 }

@@ -13,6 +13,8 @@ import type { GameWatch } from "../../core/gameWatch.ts";
 import type { MayDownloadHelper } from "../../core/helperModels.ts";
 import type { MissionInboxSource, MissionInboxStore } from "../../core/missionInbox.ts";
 import { modelsDir } from "../../core/paths.ts";
+import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
+import type { Tier1SentinelPlane } from "../../core/sentinelPlane.ts";
 import { ClipTranscriber } from "../../core/transcriber.ts";
 import type {
   DaemonVoice,
@@ -66,6 +68,7 @@ export interface VoiceAudioHandlerDeps {
   getFastVoiceTimers: () => FastVoiceTimerManager | null;
   getMissionInbox: () => MissionInboxStore | null;
   getGameWatch: () => GameWatch | null;
+  getResourceGovernor?: () => ResourceGovernor | null;
   getIpcServer: () => DaemonIpcServer | null;
   setHandsOff?: (off: boolean) => Promise<void> | void;
   isScreenLocked?: () => boolean;
@@ -147,6 +150,10 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
     return ears;
   }
 
+  function tier1Sentinel(): Tier1SentinelPlane | null {
+    return deps.getResourceGovernor?.()?.tier1Sentinel ?? null;
+  }
+
   function interruptSpeaking(): void {
     if (voice) {
       void voice.then((built) => built.interrupt()).catch(() => undefined);
@@ -159,6 +166,9 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   } {
     if (typeof patch.mic === "boolean") {
       voiceMuteState.mic = patch.mic;
+      if (patch.mic) {
+        tier1Sentinel()?.scrubAudioRingBuffer("mic_muted");
+      }
     }
     if (typeof patch.voice === "boolean") {
       voiceMuteState.voice = patch.voice;
@@ -226,6 +236,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       stopSpeaking: () => {
         deps.onVoiceStopSpeaking?.();
         interruptSpeaking();
+        tier1Sentinel()?.triggerReflexiveAbort("voice_stop", { scrubAudio: false });
       },
       interruptTurn: () => {
         deps.getBrain()?.interrupt();
@@ -248,6 +259,7 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
 
   async function hearSpeech(pcm: Buffer, format: HeardAudioFormat): Promise<{ text: string }> {
     if (voiceMuteState.mic) return { text: "" };
+    tier1Sentinel()?.ingestAudioFrame(pcm);
     const builtEars = herEars();
     if (waitingToBeHeard > MAX_WAITING_TO_BE_HEARD) {
       throw new Error(
@@ -279,6 +291,9 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
 
   function beginClose(): { voiceClosed: Promise<void>; earsClosed: Promise<void> } {
     voiceOpen = false;
+    const sentinel = tier1Sentinel();
+    sentinel?.unregisterAbortHook("voice-audio-reflex");
+    sentinel?.scrubAudioRingBuffer("daemon_close");
     const currentVoice = voice;
     voice = null;
     const voiceClosed = currentVoice
@@ -343,6 +358,31 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
           voice: spoken.voice,
         };
       },
+      "sentinel.status": () => tier1Sentinel()?.snapshot() ?? null,
+      "sentinel.reflexiveAbort": (params) => {
+        const sentinel = tier1Sentinel();
+        if (!sentinel) throw new Error("Tier-1 SentinelPlane is not initialized.");
+        const reason = typeof params["reason"] === "string" ? params["reason"] : "rpc_abort";
+        const scrubAudio = params["scrubAudio"] === true;
+        return sentinel.triggerReflexiveAbort(reason, { scrubAudio });
+      },
+      "sentinel.scrubAudio": (params) => {
+        const sentinel = tier1Sentinel();
+        if (!sentinel) throw new Error("Tier-1 SentinelPlane is not initialized.");
+        const reason = typeof params["reason"] === "string" ? params["reason"] : "rpc_audio_scrub";
+        return sentinel.scrubAudioRingBuffer(reason);
+      },
+      "sentinel.triage": async (params) => {
+        const sentinel = tier1Sentinel();
+        if (!sentinel) throw new Error("Tier-1 SentinelPlane is not initialized.");
+        const text = typeof params["text"] === "string" ? params["text"] : "";
+        return sentinel.triage({
+          text,
+          isVoiceUtterance: params["isVoiceUtterance"] === true,
+          gameModeActive: (deps.getGameWatch()?.current()?.game ?? null) !== null,
+          screenLocked: deps.isScreenLocked?.() === true,
+        });
+      },
       "voice.fastCommand": async (params, ctx) => {
         const utterance = typeof params["utterance"] === "string" ? params["utterance"] : "";
         if (!utterance.trim()) throw new Error('voice.fastCommand requires "utterance".');
@@ -378,6 +418,11 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   return {
     open: () => {
       voiceOpen = true;
+      tier1Sentinel()?.registerAbortHook("voice-audio-reflex", () => {
+        deps.onVoiceStopSpeaking?.();
+        interruptSpeaking();
+        deps.getBrain()?.interrupt();
+      });
     },
     interruptSpeaking,
     beginClose,
