@@ -10,7 +10,12 @@ import {
   SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE,
   SkillEvolutionAdmissionController,
 } from "../src/core/skillEvolution.ts";
-import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
+import {
+  DaemonIpcClient,
+  DaemonIpcServer,
+  type DaemonRpcContext,
+} from "../src/daemon/ipcServer.ts";
+import { StartGate } from "../src/daemon/startGate.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { CUSTOM_BRAIN_RPC_METHODS } from "../src/shared/customBrainIpc.ts";
 import { ipcTokenFile, makeRig, type Rig } from "./helpers/zpDataDir.ts";
@@ -232,6 +237,27 @@ describe("calls after an unlock wait for her start", { timeout: 60_000 }, () => 
       }),
     );
     const { entered, release } = holdLoad();
+    const builtCtxs: DaemonRpcContext[] = [];
+    const serverProto = DaemonIpcServer.prototype as unknown as {
+      buildRpcContext: (...args: unknown[]) => DaemonRpcContext;
+    };
+    const realBuild = serverProto.buildRpcContext;
+    vi.spyOn(serverProto, "buildRpcContext").mockImplementation(function (this: unknown, ...args) {
+      const ctx = realBuild.apply(this, args);
+      builtCtxs.push(ctx);
+      return ctx;
+    });
+    let resumeReached!: (ctx: DaemonRpcContext) => void;
+    const resumeAtGate = new Promise<DaemonRpcContext>((resolve) => (resumeReached = resolve));
+    const realPass = StartGate.prototype.pass;
+    vi.spyOn(StartGate.prototype, "pass").mockImplementation(async function (
+      this: StartGate,
+      method: string,
+    ) {
+      const ctx = builtCtxs[builtCtxs.length - 1];
+      if (method === "skill.evolution.resume" && ctx) resumeReached(ctx);
+      return realPass.call(this, method);
+    });
     await daemon.start();
     const a = await connect();
     const b = await connect();
@@ -239,11 +265,18 @@ describe("calls after an unlock wait for her start", { timeout: 60_000 }, () => 
     await entered;
 
     void b.call("skill.evolution.resume").catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    // B goes away while its call is held; give the daemon time to see the close.
+    // B's call is held once it reaches the gate; its context was built just before.
+    const heldCtx = await resumeAtGate;
+    // B goes away while its call is held; wait for the daemon to see the close.
     await b.close();
     openClients.splice(openClients.indexOf(b), 1);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const signal = heldCtx.signal;
+    if (!signal) throw new Error("the held call has no connection signal");
+    if (!signal.aborted) {
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+    }
 
     release();
     expect((await unlocking).ok).toBe(true);
