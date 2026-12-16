@@ -23,6 +23,13 @@ import type { LessonsStore } from "./lessons.ts";
  */
 export const ANSWER_WINDOW_MS = 60_000;
 
+/**
+ * The outcome check's whole limit. A folder on a slow share can hold it for longer; past this the
+ * check counts as one that could not run, and "Did it work?" is asked. A start after it, which
+ * waits for the end to be written, waits no longer than this either.
+ */
+export const CHECK_LIMIT_MS = 8_000;
+
 export const PRACTICE_LINES = {
   /** The card text by help level. */
   hintInstruction: 'Say "hint" for a hint, or "show me that part again".',
@@ -50,9 +57,12 @@ export const PRACTICE_LINES = {
   /** Why a check could not run. */
   reasons: {
     "folder-gone": "it isn't there any more",
+    "folder-changed": "it isn't the same folder any more",
     "folder-excluded": "I keep out of that folder",
+    "folder-own": "it's one of my own folders",
     "folder-too-big": "it holds too many files",
     unreadable: "I couldn't read it",
+    "too-slow": "it took too long",
   },
   /** Plain refusals from `start`. */
   noSuchLesson: "I can't find that lesson.",
@@ -68,7 +78,18 @@ export interface PracticeRunsDeps {
   layout: () => Promise<CoachWindowTarget[]>;
   isOwnWindow: (w: CoachWindowTarget) => boolean;
   now: () => number;
+  /** Sets a one-off timer and returns its clear; tests inject one. Default: an unref'd setTimeout. */
+  setTimer?: (fn: () => void, ms: number) => () => void;
 }
+
+function realTimer(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
+/** The outcome check ran past CHECK_LIMIT_MS. */
+const TOO_SLOW = Symbol("too-slow");
 
 type Phase = "running" | "ending" | "asking" | "over";
 type Shown = "full" | "title";
@@ -97,6 +118,8 @@ interface Run {
   /** The card closed (or he stopped it) while the check was still running. */
   closedEarly: boolean;
   held: Held | null;
+  /** Clears the timer that closes "Did it work?" unanswered after ANSWER_WINDOW_MS. */
+  clearAnswerTimer: (() => void) | null;
   /** Its start, his latest help ask, or its "done": what a Forget's cut is measured against. */
   lastActivityAt: number;
   /** A Forget reached it while open: its end writes nothing. */
@@ -151,9 +174,11 @@ export class PracticeRuns {
   private work: Promise<void> = Promise.resolve();
 
   private readonly deps: PracticeRunsDeps;
+  private readonly setTimer: (fn: () => void, ms: number) => () => void;
 
   constructor(deps: PracticeRunsDeps) {
     this.deps = deps;
+    this.setTimer = deps.setTimer ?? realTimer;
     deps.coach.addSessionListener((session, change) => {
       this.onCoachChange(session, change);
     });
@@ -226,6 +251,7 @@ export class PracticeRuns {
       quietShowing: false,
       closedEarly: false,
       held: null,
+      clearAnswerTimer: null,
       lastActivityAt: startedAt,
       forgotten: false,
     };
@@ -334,6 +360,7 @@ export class PracticeRuns {
     if (YES_NO_ACTIONS.has(action)) {
       const yes = action === "yes";
       run.phase = "over";
+      this.clearAnswerTimer(run);
       this.say(run, yes ? PRACTICE_LINES.saidYes : PRACTICE_LINES.saidNo, true);
       await this.track(
         this.store(run, {
@@ -480,9 +507,11 @@ export class PracticeRuns {
       return;
     }
     const folder = basename(outcome.folder) || outcome.folder;
-    let verdict: OutcomeVerdict;
+    let verdict: OutcomeVerdict | typeof TOO_SLOW;
     try {
-      verdict = await checkOutcome(outcome, run.startedAt, this.deps.outcomeDeps);
+      verdict = await this.withinCheckLimit(
+        checkOutcome(outcome, run.startedAt, this.deps.outcomeDeps),
+      );
     } catch {
       console.warn("[practice] the outcome check threw; asking instead");
       this.hold(
@@ -492,7 +521,14 @@ export class PracticeRuns {
       );
       return;
     }
-    if (verdict.kind === "passed") {
+    if (verdict === TOO_SLOW) {
+      // The check goes on in the background; whatever it finds later is not used.
+      this.hold(
+        run,
+        endedAt,
+        PRACTICE_LINES.couldNotRun(folder, PRACTICE_LINES.reasons["too-slow"]),
+      );
+    } else if (verdict.kind === "passed") {
       run.phase = "over";
       if (!run.closedEarly) this.say(run, PRACTICE_LINES.passed(verdict.fileName, folder), false);
       await this.store(run, { ended: "done", check: "passed", endedAt });
@@ -511,7 +547,29 @@ export class PracticeRuns {
     }
   }
 
-  /** Keeps the attempt back and asks "Did it work?". It is written when answered or closed. */
+  /** The check's verdict, or TOO_SLOW once CHECK_LIMIT_MS pass first. A throw passes through. */
+  private withinCheckLimit(
+    check: Promise<OutcomeVerdict>,
+  ): Promise<OutcomeVerdict | typeof TOO_SLOW> {
+    return new Promise((resolve, reject) => {
+      const clear = this.setTimer(() => resolve(TOO_SLOW), CHECK_LIMIT_MS);
+      check.then(
+        (verdict) => {
+          clear();
+          resolve(verdict);
+        },
+        (error: unknown) => {
+          clear();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  }
+
+  /**
+   * Keeps the attempt back and asks "Did it work?". It is written when answered or closed, and
+   * closed unanswered (stored as none, the card taken down) once ANSWER_WINDOW_MS pass.
+   */
   private hold(run: Run, endedAt: number, line: string): void {
     run.held = { endedAt, askedAt: this.deps.now() };
     if (run.closedEarly) {
@@ -521,12 +579,26 @@ export class PracticeRuns {
     }
     run.phase = "asking";
     this.deps.coach.setPracticeNote(run.sessionId, { say: line, asking: "did-it-work" });
+    const held = run.held;
+    run.clearAnswerTimer = this.setTimer(() => {
+      run.clearAnswerTimer = null;
+      if (run.phase !== "asking" || run.held !== held) return;
+      void this.track(
+        Promise.all([this.closeQuestion(run), this.stopCard(run)]).then(() => undefined),
+      );
+    }, ANSWER_WINDOW_MS);
+  }
+
+  private clearAnswerTimer(run: Run): void {
+    run.clearAnswerTimer?.();
+    run.clearAnswerTimer = null;
   }
 
   /** The question went unanswered: the attempt is stored with no check and nothing is said. */
   private closeQuestion(run: Run): Promise<void> {
     if (run.phase !== "asking" || !run.held) return Promise.resolve();
     run.phase = "over";
+    this.clearAnswerTimer(run);
     // Take the question off the card: the overlay's buttons are refused now, and nothing is said.
     this.deps.coach.setPracticeNote(run.sessionId, null);
     return this.track(this.store(run, { ended: "done", check: "none", endedAt: run.held.endedAt }));

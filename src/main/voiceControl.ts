@@ -2242,10 +2242,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           // during the check, a hint already shown): answered here, as embedded.
           if (acted || running) return true;
         } catch (error) {
+          // Her daemon did not answer: what the card showed is forgotten, and his words are taken
+          // here all the same. Her brain runs in that daemon, so words sent on would reach
+          // nothing, and a "done" sent on while its check may still run there could be praised.
           warnPractice(error);
+          if (attachedPractice === shown) attachedPractice = null;
+          return true;
         }
-        // No practice runs there now (it ended, or its question closed), or her daemon did not
-        // answer: what the card showed is stale, so it is forgotten, and his words go on.
+        // No practice runs there now (it ended, or its question closed): what the card showed is
+        // stale, so it is forgotten, and his words go on.
         if (attachedPractice === shown) attachedPractice = null;
         return false;
       },

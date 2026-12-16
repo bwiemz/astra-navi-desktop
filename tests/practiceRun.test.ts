@@ -14,8 +14,14 @@ import {
 import type { OutcomeDeps } from "../src/core/lessonOutcome.ts";
 import type { Lesson, LessonAttempt } from "../src/core/lessonTypes.ts";
 import { LessonsStore, type LessonDraft } from "../src/core/lessons.ts";
-import { PRACTICE_LINES, PracticeRuns } from "../src/core/practiceRun.ts";
+import {
+  ANSWER_WINDOW_MS,
+  CHECK_LIMIT_MS,
+  PRACTICE_LINES,
+  PracticeRuns,
+} from "../src/core/practiceRun.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
+import { manualTimers } from "./helpers/manualTimers.ts";
 
 const FOLDER = "/home/alice/Exports";
 const cleanups: (() => Promise<void>)[] = [];
@@ -133,6 +139,9 @@ async function makeRig(
   const lesson = await store.addLesson(draft(opts.lesson));
 
   const payloads: CoachOverlayPayload[] = [];
+  /** What the overlay shows now: the latest highlight, null once hidden. */
+  const shown: { now: CoachOverlayPayload | null } = { now: null };
+  const timers = manualTimers();
   const layoutCalls = { n: 0 };
   const newCoach = (): GuidedCoach =>
     new GuidedCoach({
@@ -147,6 +156,7 @@ async function makeRig(
         },
       } as unknown as NonNullable<GuidedCoachOptions["platformAdapter"]>,
       onHighlight: (p) => {
+        shown.now = p;
         if (p) payloads.push(p);
       },
       ...opts.coachExtra,
@@ -164,6 +174,7 @@ async function makeRig(
       },
       isOwnWindow: opts.ownWindow ?? (() => false),
       now: () => clock.t,
+      setTimer: timers.set,
     });
   const runs = makeRuns();
   const last = (): CoachOverlayPayload => {
@@ -202,6 +213,8 @@ async function makeRig(
     attempts,
     seed,
     layoutCalls,
+    shown,
+    timers,
   };
 }
 
@@ -546,6 +559,7 @@ describe("PracticeRuns", () => {
     await r.runs.start(r.lesson.id);
     expect(r.layoutCalls.n).toBe(0);
   });
+
   it("closes the question as none on any other command, so a later yes is not recorded", async () => {
     const r = await makeRig({ lesson: { outcome: null } });
     await r.runs.start(r.lesson.id);
@@ -726,6 +740,94 @@ describe("PracticeRuns", () => {
     r.clock.t += 60_001;
     await r.runs.command("yes");
     expect(r.last().practice?.asking).toBeUndefined();
+  });
+});
+
+describe("PracticeRuns time limits (injected timers)", () => {
+  it("asks, saying it took too long, when the check runs past its limit; a late result changes nothing", async () => {
+    const r = await makeRig();
+    let release: () => void = () => undefined;
+    r.folder.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await r.runs.start(r.lesson.id);
+    const done = r.runs.command("done");
+    await r.timers.armed(CHECK_LIMIT_MS);
+    expect(r.timers.fire(CHECK_LIMIT_MS)).toBe(1);
+    expect(await done).toBe(true);
+    expect(r.runs.active()?.asking).toBe("did-it-work");
+    expect(r.last().practice?.say).toBe(
+      "I couldn't look in Exports (it took too long). Did it work?",
+    );
+    expect(r.attempts()).toHaveLength(0);
+    // The check finishing late (it would have passed) neither speaks nor stores.
+    release();
+    await r.runs.settled();
+    expect(r.last().practice?.say).toBe(
+      "I couldn't look in Exports (it took too long). Did it work?",
+    );
+    expect(await r.runs.command("yes")).toBe(true);
+    await r.runs.settled();
+    expect(r.attempts().map((a) => a.check)).toEqual(["said-yes"]);
+  });
+
+  it("clears the check's limit when the check finishes in time", async () => {
+    const r = await makeRig();
+    await r.runs.start(r.lesson.id);
+    expect(await r.runs.command("done")).toBe(true);
+    expect(r.attempts().map((a) => a.check)).toEqual(["passed"]);
+    expect(r.timers.count(CHECK_LIMIT_MS)).toBe(0);
+  });
+
+  it("a start during a check that never finishes waits only for the limit, and stores the first as none", async () => {
+    const r = await makeRig();
+    r.folder.gate = new Promise<void>(() => undefined);
+    await r.runs.start(r.lesson.id);
+    const done = r.runs.command("done");
+    await r.timers.armed(CHECK_LIMIT_MS);
+    const second = r.runs.start(r.lesson.id);
+    r.timers.fire(CHECK_LIMIT_MS);
+    // The first, closed unanswered, is a done attempt with no check: it counts.
+    expect(await second).toEqual({ started: true, attemptNumber: 2 });
+    expect(await done).toBe(true);
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.runs.active()).toMatchObject({ lessonId: r.lesson.id, asking: null });
+    expect(r.coach.isPracticeActive()).toBe(true);
+  });
+
+  it("closes an unanswered did-it-work question as none after 60 s: written, card closed, no practice active", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    const s = await r.runs.start(r.lesson.id);
+    expect(s.started).toBe(true);
+    await r.runs.command("done");
+    expect(r.runs.active()?.asking).toBe("did-it-work");
+    expect(r.timers.count(ANSWER_WINDOW_MS)).toBe(1);
+    expect(r.timers.fire(ANSWER_WINDOW_MS)).toBe(1);
+    await r.runs.settled();
+    expect(r.attempts()).toEqual([expect.objectContaining({ ended: "done", check: "none" })]);
+    expect(r.runs.active()).toBeNull();
+    expect(r.coach.isPracticeActive()).toBe(false);
+    expect(r.coach.getSession(r.last().sessionId)?.active).toBe(false);
+    expect(r.shown.now).toBeNull();
+    // A late yes is not recorded.
+    expect(await r.runs.command("yes")).toBe(false);
+    expect(r.attempts()).toHaveLength(1);
+  });
+
+  it("clears the 60 s close when he answers, so it never closes a later question", async () => {
+    const r = await makeRig({ lesson: { outcome: null } });
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(await r.runs.command("yes")).toBe(true);
+    expect(r.timers.count(ANSWER_WINDOW_MS)).toBe(0);
+    await r.runs.start(r.lesson.id);
+    await r.runs.command("done");
+    expect(r.timers.count(ANSWER_WINDOW_MS)).toBe(1);
+    await r.runs.command("next");
+    expect(r.timers.count(ANSWER_WINDOW_MS)).toBe(0);
+    await r.runs.settled();
+    expect(r.attempts().map((a) => a.check)).toEqual(["said-yes", "none"]);
   });
 });
 

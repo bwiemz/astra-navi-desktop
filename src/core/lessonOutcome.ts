@@ -36,7 +36,13 @@ export type OutcomeVerdict =
   | { kind: "failed" }
   | {
       kind: "none";
-      reason: "folder-gone" | "folder-excluded" | "folder-too-big" | "still-writing";
+      reason:
+        | "folder-gone"
+        | "folder-changed"
+        | "folder-excluded"
+        | "folder-own"
+        | "folder-too-big"
+        | "still-writing";
       fileName?: string;
     };
 
@@ -145,9 +151,14 @@ export async function checkOutcome(
   } catch {
     return { kind: "none", reason: "folder-gone" };
   }
+  // The stored folder is a real path: one that now resolves elsewhere was swapped for a link (it,
+  // or a folder above it), and a link out of his folder is never followed.
+  if (real !== outcome.folder) return { kind: "none", reason: "folder-changed" };
   if (deps.exclusionPolicy()?.isExcluded({ path: real })) {
     return { kind: "none", reason: "folder-excluded" };
   }
+  const inside = deps.insideDataDir ?? isInsideDataDir;
+  if (await inside(real, deps.dataDir)) return { kind: "none", reason: "folder-own" };
   let names: string[];
   try {
     names = await deps.fs.readdir(real);

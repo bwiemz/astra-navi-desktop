@@ -23,6 +23,21 @@ export interface LessonsHandlerDeps {
   lessons: () => LessonsStore | null;
   practice: () => PracticeRuns | null;
   isDataLocked: () => boolean;
+  /** Sets a one-off timer and returns its clear; tests inject one. Default: an unref'd setTimeout. */
+  setTimer?: (fn: () => void, ms: number) => () => void;
+}
+
+/**
+ * How long `lessons.command` holds its reply. A "done" runs the outcome check (up to
+ * CHECK_LIMIT_MS); past this the reply says the word was taken and a practice still runs, and the
+ * end line reaches the desktop in the coach payload. The command still finishes here.
+ */
+export const COMMAND_REPLY_MS = 1_500;
+
+function realTimer(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
 }
 
 const PRACTICE_ACTIONS: ReadonlySet<string> = new Set<PracticeAction>([
@@ -104,6 +119,7 @@ function draftFrom(params: Record<string, unknown>, method: string): LessonDraft
 }
 
 export function createLessonsHandlers(deps: LessonsHandlerDeps): Record<string, DaemonRpcHandler> {
+  const setTimer = deps.setTimer ?? realTimer;
   /** Every call reads or writes the sealed file, so none runs while her data is locked. */
   const store = (doing: string): LessonsStore => {
     if (deps.isDataLocked()) {
@@ -160,13 +176,36 @@ export function createLessonsHandlers(deps: LessonsHandlerDeps): Record<string, 
       if (action === "pick" && (typeof pick !== "string" || pick.length > MAX_PICK)) {
         throw new Error(`lessons.command "pick" needs a "pick" string of at most ${MAX_PICK}.`);
       }
-      const acted = await runs.command(
-        action as PracticeAction,
-        action === "pick" ? (pick as string) : undefined,
-      );
       // Read after the command: a practice can run on with words that did nothing (a second
       // "done" during the check), and the desktop answers those itself rather than its brain.
-      return { acted, running: runs.active() !== null };
+      const command = runs
+        .command(action as PracticeAction, action === "pick" ? (pick as string) : undefined)
+        .then((acted) => ({ acted, running: runs.active() !== null }));
+      return new Promise<{ acted: boolean; running: boolean }>((resolve, reject) => {
+        let replied = false;
+        const clear = setTimer(() => {
+          replied = true;
+          resolve({ acted: true, running: true });
+        }, COMMAND_REPLY_MS);
+        command.then(
+          (answer) => {
+            clear();
+            resolve(answer);
+          },
+          (error: unknown) => {
+            clear();
+            if (!replied) {
+              reject(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+            // Answered already: the desktop has its reply, so a late failure is only logged.
+            console.warn(
+              "[lessons] a practice word failed after its reply:",
+              error instanceof Error ? error.message : String(error),
+            );
+          },
+        );
+      });
     },
   };
 }

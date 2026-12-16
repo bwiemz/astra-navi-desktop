@@ -286,6 +286,40 @@ describe("checkOutcome", () => {
     });
   });
 
+  it("says folder-changed, and lists nothing, when the folder now resolves elsewhere (a link swap)", async () => {
+    // The folder, or one above it, was replaced by a link since it was saved: its real path moved.
+    for (const elsewhere of ["/home/alice/Other", "/data/astra/memory"]) {
+      const { fs, readdirArgs, calls } = makeFs({
+        names: ["Hero.fbx"],
+        links: { [folder]: elsewhere },
+        entries: { [`${elsewhere}/Hero.fbx`]: { size: 10, mtimeMs: T0 + 1 } },
+      });
+      expect(await checkOutcome(outcome, T0, deps(fs))).toEqual({
+        kind: "none",
+        reason: "folder-changed",
+      });
+      expect(readdirArgs).toEqual([]);
+      expect(calls).toEqual(["realpath"]);
+    }
+  });
+
+  it("says folder-own, and lists nothing, when the folder is inside her data folder at check time", async () => {
+    const { fs, readdirArgs } = makeFs({
+      names: ["Hero.fbx"],
+      entries: { [f("Hero.fbx")]: { size: 10, mtimeMs: T0 + 1 } },
+    });
+    const asked: [string, string][] = [];
+    const d = deps(fs, {
+      insideDataDir: async (path, dataDir) => {
+        asked.push([path, dataDir]);
+        return true;
+      },
+    });
+    expect(await checkOutcome(outcome, T0, d)).toEqual({ kind: "none", reason: "folder-own" });
+    expect(asked).toEqual([[folder, "/data/astra"]]);
+    expect(readdirArgs).toEqual([]);
+  });
+
   it("only ever calls realpath, readdir and lstat", async () => {
     const { fs, calls } = makeFs({
       names: ["Hero.fbx"],

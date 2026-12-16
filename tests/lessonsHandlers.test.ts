@@ -14,9 +14,10 @@ import type { Lesson } from "../src/core/lessonTypes.ts";
 import { LessonsStore } from "../src/core/lessons.ts";
 import { PracticeRuns } from "../src/core/practiceRun.ts";
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
-import { createLessonsHandlers } from "../src/daemon/handlers/lessonsHandlers.ts";
+import { COMMAND_REPLY_MS, createLessonsHandlers } from "../src/daemon/handlers/lessonsHandlers.ts";
 import type { DaemonRpcHandler } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { manualTimers } from "./helpers/manualTimers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PRACTICE_RUNNING = "A practice is running on the PC.";
@@ -348,6 +349,65 @@ describe("lessons.* daemon calls", () => {
       acted: true,
       running: false,
     });
+  });
+
+  it("replies acted and running when a word has not settled in 1.5 s, and logs a late failure", async () => {
+    const { store } = await makeRig();
+    const timers = manualTimers();
+    let fail: (error: Error) => void = () => undefined;
+    const runs = {
+      command: vi.fn(
+        () =>
+          new Promise<boolean>((_resolve, reject) => {
+            fail = reject;
+          }),
+      ),
+      active: () => null,
+    } as unknown as PracticeRuns;
+    const handlers = createLessonsHandlers({
+      lessons: () => store,
+      practice: () => runs,
+      isDataLocked: () => false,
+      setTimer: timers.set,
+    });
+    const reply = handlers["lessons.command"]?.({ action: "done" }, { emitEvent: () => undefined });
+    await timers.armed(COMMAND_REPLY_MS);
+    expect(timers.fire(COMMAND_REPLY_MS)).toBe(1);
+    expect(await reply).toEqual({ acted: true, running: true });
+    const warned = new Promise<unknown[]>((resolve) => {
+      vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => resolve(args));
+    });
+    fail(new Error("the check broke"));
+    expect((await warned).join(" ")).toContain("the check broke");
+  });
+
+  it("replies at once with what a word did when it settles in time, and clears its limit", async () => {
+    const { store } = await makeRig();
+    const timers = manualTimers();
+    const runs = {
+      command: vi.fn(async () => true),
+      active: () => ({ lessonId: "l", name: "n", asking: null }),
+    } as unknown as PracticeRuns;
+    const handlers = createLessonsHandlers({
+      lessons: () => store,
+      practice: () => runs,
+      isDataLocked: () => false,
+      setTimer: timers.set,
+    });
+    const ctx = { emitEvent: () => undefined };
+    expect(await handlers["lessons.command"]?.({ action: "hint" }, ctx)).toEqual({
+      acted: true,
+      running: true,
+    });
+    expect(timers.count(COMMAND_REPLY_MS)).toBe(0);
+    // A word that fails before its reply still fails the call.
+    (runs.command as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      throw new Error("refused");
+    });
+    await expect(
+      Promise.resolve(handlers["lessons.command"]?.({ action: "next" }, ctx)),
+    ).rejects.toThrow("refused");
+    expect(timers.count(COMMAND_REPLY_MS)).toBe(0);
   });
 
   it("says plainly when there is no store or no coach", async () => {

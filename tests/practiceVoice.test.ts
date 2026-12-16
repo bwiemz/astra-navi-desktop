@@ -900,9 +900,8 @@ describe("attached: her daemon runs the practice", () => {
   );
 
   it(
-    "words that leave no practice running there, or get no answer, go on to the brain, and the card is forgotten",
+    "words that leave no practice running there go on to the brain, and the card is forgotten",
     async () => {
-      vi.spyOn(console, "warn").mockImplementation(() => undefined);
       const v = await rig({ mode: "attached" });
       v.practice(null);
       v.daemon.answer = () => NONE_RUNNING;
@@ -915,19 +914,46 @@ describe("attached: her daemon runs the practice", () => {
       expect(await v.say("stop")).toEqual(HERE);
       expect(v.log.ends).toBe(0);
 
-      v.practice("which-part");
-      v.daemon.answer = () => "fails";
-      expect(await v.say("2")).toEqual(toBrain("2"));
-      expect(await v.say("3")).toEqual(toBrain("3"));
-      expect(v.log.commands).toEqual([
-        ["hint", undefined],
-        ["pick", "2"],
-      ]);
-
       v.practice(null);
       v.daemon.answer = () => ACTS;
       expect(await v.say("hint")).toEqual(HERE);
-      expect(v.log.commands).toHaveLength(3);
+      expect(v.log.commands).toHaveLength(2);
+    },
+    testLimit(20_000),
+  );
+
+  it(
+    "a word her daemon does not answer is taken here, nothing goes to the brain, and the card is forgotten",
+    async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const v = await rig({ mode: "attached" });
+      v.practice(null);
+      v.daemon.answer = () => "fails";
+      // A "done" that fails is not sent on: her brain is in that daemon, and could praise it.
+      expect(await v.say("done")).toEqual(HERE);
+      expect(v.log.commands).toEqual([["done", undefined]]);
+      // Forgotten: the next words are not asked about and go on as they would.
+      expect(await v.say("next")).toEqual(toBrain("next"));
+      expect(v.log.commands).toHaveLength(1);
+
+      v.practice("did-it-work");
+      expect(await v.say("yes")).toEqual(HERE);
+      expect(await v.say("no")).toEqual(toBrain("no"));
+
+      v.practice("which-part");
+      expect(await v.say("2")).toEqual(HERE);
+      expect(await v.say("3")).toEqual(toBrain("3"));
+      expect(v.log.commands).toEqual([
+        ["done", undefined],
+        ["yes", undefined],
+        ["pick", "2"],
+      ]);
+
+      // A payload showing a practice again is driven again.
+      v.practice(null);
+      v.daemon.answer = () => ACTS;
+      expect(await v.say("hint")).toEqual(HERE);
+      expect(v.log.commands).toHaveLength(4);
     },
     testLimit(20_000),
   );
