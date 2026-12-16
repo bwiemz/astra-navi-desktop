@@ -22,8 +22,7 @@ async function settledState(promise: Promise<unknown>): Promise<"pending" | "don
     () => (state = "done"),
     () => (state = "failed"),
   );
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
   return state;
 }
 
@@ -75,7 +74,7 @@ describe("the gate in front of her calls while she starts", () => {
     const call = gate.pass("x");
     const caught = call.catch((error: unknown) => error);
     start.reject(new Error("boom"));
-    const message = `Her start did not finish (boom), so "x" did not run. Unlock her again, or restart her.`;
+    const message = `Her start did not finish (boom), so "x" did not run. Restart her to try again.`;
     expect(((await caught) as Error).message).toBe(message);
     await expect(gate.pass("x")).rejects.toThrow(message);
     gate.begin(Promise.resolve());
@@ -88,5 +87,28 @@ describe("the gate in front of her calls while she starts", () => {
     for (const method of START_GATE_EXEMPT_METHODS) {
       await expect(gate.pass(method)).resolves.toBeUndefined();
     }
+  });
+
+  it("a newer start replaces the one a call is waiting on", async () => {
+    const gate = new StartGate();
+    const p1 = deferred();
+    gate.begin(p1.promise);
+    const call = gate.pass("x");
+    const p2 = deferred();
+    gate.begin(p2.promise);
+    p1.resolve();
+    expect(await settledState(call)).toBe("pending");
+    p2.resolve();
+    await expect(call).resolves.toBeUndefined();
+
+    const q1 = deferred();
+    gate.begin(q1.promise);
+    const second = gate.pass("x");
+    const q2 = deferred();
+    gate.begin(q2.promise);
+    q1.reject(new Error("old"));
+    expect(await settledState(second)).toBe("pending");
+    q2.resolve();
+    await expect(second).resolves.toBeUndefined();
   });
 });

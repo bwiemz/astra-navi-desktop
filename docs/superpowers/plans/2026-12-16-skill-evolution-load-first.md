@@ -27,7 +27,7 @@
 - **The daemon (G49 3, Q1 "wait, bounded"):**
   - After an unlock, every method except the exempt set waits for the start that unlock began, for up to `START_GATE_WAIT_MS = 60_000`.
   - If it waits that long, it fails with exactly: `She is still starting, so "<method>" did not run. Try again in a moment.`
-  - If that start failed, every such call fails with exactly: `Her start did not finish (<the start's error message>), so "<method>" did not run. Unlock her again, or restart her.` That continues until a later start succeeds.
+  - If that start failed, every such call fails with exactly: `Her start did not finish (<the start's error message>), so "<method>" did not run. Restart her to try again.` That continues until a later start succeeds.
 - **The exempt set** is ping, health and shutdown, exported once from the helper module as `START_GATE_EXEMPT_METHODS`. runtime's `LOCKED_ALLOWED_METHODS` becomes that import. `auth.unlockStatus` and `auth.unlockWithPassphrase` are answered by the IPC server before any handler (ipcServer.ts ~1182-1240), so they are exempt by construction. A test pins all five.
 - **runtime.ts stays at most 5,500 lines** (tests/noUnreferencedModules.test.ts, `RUNTIME_MAX_LOC`; next is near it once C1 lands). The gate's logic lives in `src/daemon/startGate.ts`. runtime.ts gets only the wiring: a handful of lines.
 - No change to what skill evolution does once loaded: admission, signing, rollback and pause rules are as today.
@@ -118,7 +118,7 @@
   - `"before any start, calls pass at once"`;
   - `"a call waits for the start, then runs"`: a deferred start, `pass("x")` pending, resolve, and `pass` resolves;
   - `"a start that never ends: the call fails after 60 s with the still-starting message"`: advance 60_000 ms and check the exact message with `"x"`;
-  - `"a failed start refuses every call with its reason until a start succeeds"`: reject with `new Error("boom")`. `pass("x")` rejects with exactly `Her start did not finish (boom), so "x" did not run. Unlock her again, or restart her.` A new `begin` with a resolved promise makes `pass("x")` resolve;
+  - `"a failed start refuses every call with its reason until a start succeeds"`: reject with `new Error("boom")`. `pass("x")` rejects with exactly `Her start did not finish (boom), so "x" did not run. Restart her to try again.` A new `begin` with a resolved promise makes `pass("x")` resolve;
   - `"exempt methods pass while a start is pending"`.
 
 - [ ] **Step 2: Write the failing integration test** in `tests/lockedBootStartGate.test.ts`. Build the rig the way `tests/p0UnifiedIntegration.test.ts` ~384-445 does: a passphrase-seeded `EncryptedStore`, an `AstraDaemon` with `serveIpcWhileLocked: true` and `skipBackgroundTimers: true`, and a `DaemonIpcClient`.

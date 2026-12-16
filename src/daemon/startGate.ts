@@ -54,17 +54,20 @@ export class StartGate {
   async pass(method: string): Promise<void> {
     if (START_GATE_EXEMPT_METHODS.has(method)) return;
     if (this.state.kind === "running") {
-      const waited = this.state.done;
       let timer: NodeJS.Timeout | undefined;
       const timedOut = new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), this.waitMs);
       });
       try {
-        const winner = await Promise.race([waited.then(() => "finished" as const), timedOut]);
-        if (winner === "timeout") {
-          throw new Error(
-            `She is still starting, so "${method}" did not run. Try again in a moment.`,
-          );
+        // A newer start replaces the one waited on: wait again, inside the same bound.
+        while (this.state.kind === "running") {
+          const waited = this.state.done;
+          const winner = await Promise.race([waited.then(() => "finished" as const), timedOut]);
+          if (winner === "timeout") {
+            throw new Error(
+              `She is still starting, so "${method}" did not run. Try again in a moment.`,
+            );
+          }
         }
       } finally {
         clearTimeout(timer);
@@ -72,7 +75,7 @@ export class StartGate {
     }
     if (this.state.kind === "failed") {
       throw new Error(
-        `Her start did not finish (${this.state.reason}), so "${method}" did not run. Unlock her again, or restart her.`,
+        `Her start did not finish (${this.state.reason}), so "${method}" did not run. Restart her to try again.`,
       );
     }
   }
