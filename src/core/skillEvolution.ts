@@ -719,8 +719,13 @@ export class SkillEvolutionAdmissionController {
     }
     if (this.unreadableKey) {
       // Skill evolution really is off while her key is refused. A pause her ledger already
-      // holds keeps its own reason.
-      if (!this.autoSynthesisPaused) {
+      // holds keeps its own reason, but one that only says her ledger was unreadable gives way
+      // to the one naming the key file, since that is the one he can act on.
+      if (
+        !this.autoSynthesisPaused ||
+        this.pauseReason === LEDGER_UNREADABLE_PAUSE_REASON ||
+        this.pauseReason === LEDGER_KEPT_ASIDE_PAUSE_REASON
+      ) {
         this.autoSynthesisPaused = true;
         this.pauseReason =
           "The signing key could not be read, so skill evolution is paused until " +

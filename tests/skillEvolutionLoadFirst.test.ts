@@ -187,4 +187,20 @@ describe("skill evolution refuses a key it cannot read", () => {
       await rig.cleanup();
     }
   });
+
+  it("when her ledger can't be read either, the pause names the key file", async () => {
+    const rig = await sealedRig();
+    try {
+      const other = new EncryptedStore({ dataDir: rig.dir, key: randomBytes(32) });
+      await other.writeEncrypted(KEY_FILE, keyText);
+      await other.writeEncrypted(LEDGER_FILE, ledgerText);
+      const controller = build(rig.dir, rig.enc);
+      await expect(controller.load()).rejects.toBeInstanceOf(SkillEvolutionKeyUnreadableError);
+      const status = controller.status();
+      expect(status.autoSynthesisPaused).toBe(true);
+      expect(status.pauseReason).toContain(KEY_FILE);
+    } finally {
+      await rig.cleanup();
+    }
+  });
 });
