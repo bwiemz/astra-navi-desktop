@@ -7,7 +7,7 @@
  */
 import type { EvidenceLine, MarkView, MarksView, StaleReasonView } from "../../shared/ipc.ts";
 import type { ExclusionTarget } from "../exclusionPolicy.ts";
-import type { SelectionSpan } from "../platform/adapter.ts";
+import type { SelectionTarget } from "../platform/adapter.ts";
 import { formatClock } from "./pairEvidence.ts";
 import type { FileAnchor, LogAnchor, Mark, StaleReason } from "./types.ts";
 
@@ -24,7 +24,7 @@ export type MarkOrigin = ExclusionTarget;
  */
 export interface MarkPlace {
   windowId: string | null;
-  range: { pid: number; spans: readonly SelectionSpan[]; digest: string } | null;
+  range: (SelectionTarget & { digest: string }) | null;
 }
 
 /** Whether a mark may be shown now (its window or place excluded since it was taken). */

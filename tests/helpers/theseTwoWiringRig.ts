@@ -4,7 +4,7 @@ import type { IdeConnectedClientView, IdeCursorContext } from "../../src/core/id
 import type {
   SelectionExtents,
   SelectionRead,
-  SelectionSpan,
+  SelectionTarget,
 } from "../../src/core/platform/adapter";
 import type { AnchorDeps, Rechecked } from "../../src/core/theseTwo/anchor";
 import type { Mark } from "../../src/core/theseTwo/types";
@@ -79,7 +79,7 @@ export interface WiringRig {
    */
   extents: {
     next: SelectionExtents | Error;
-    calls: { pid: number; spans: readonly SelectionSpan[] }[];
+    calls: SelectionTarget[];
     onRead?: () => void;
   };
   holds: string[];
@@ -168,8 +168,8 @@ export function wiringRig(
         rig.selection.reads += 1;
         return rig.selection.next;
       },
-      selectionExtents: async (target: { pid: number; spans: readonly SelectionSpan[] }) => {
-        rig.extents.calls.push({ pid: target.pid, spans: target.spans });
+      selectionExtents: async (target: SelectionTarget) => {
+        rig.extents.calls.push({ ...target });
         const answer = rig.extents.next;
         rig.extents.onRead?.();
         if (answer instanceof Error) throw answer;

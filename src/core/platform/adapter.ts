@@ -83,9 +83,18 @@ export interface SelectionSpan {
  * the program's box for it could not be read or is not to be trusted.
  */
 export interface SelectionWhere {
+  /** Its window's own id on the accessibility bus: no other window of the program has it. */
+  frame: string;
   spans: SelectionSpan[];
   digest: string;
   box: SelectionBox | null;
+}
+
+/** The range to read again: nothing is read unless its path still leads into that window. */
+export interface SelectionTarget {
+  pid: number;
+  frame: string;
+  spans: readonly SelectionSpan[];
 }
 
 /** The same range read again: its digest and box now, or why it could not be read. */
@@ -123,10 +132,7 @@ export interface PlatformAdapter {
     /** What is selected in the program in front, read over the accessibility bus. Linux only. */
     readSelection?(): Promise<SelectionRead>;
     /** Reads a selection's range again by its `where`, whatever has the focus; only reads. */
-    selectionExtents?(target: {
-      pid: number;
-      spans: readonly SelectionSpan[];
-    }): Promise<SelectionExtents>;
+    selectionExtents?(target: SelectionTarget): Promise<SelectionExtents>;
   };
   readonly inputInjector: {
     pointer(

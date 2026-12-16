@@ -42,6 +42,7 @@ const CLIENT = { x: 100, y: 80 };
 const DIGEST = "a".repeat(64);
 const BOX = { x: 30, y: 200, width: 400, height: 18 };
 const WHERE: SelectionWhere = {
+  frame: "/org/a11y/atspi/accessible/7",
   spans: [{ path: [0, 2, 1], start: 4, end: 18 }],
   digest: DIGEST,
   box: BOX,
@@ -86,8 +87,9 @@ describe("where a mark is (marks.where)", () => {
       expect(mark?.textRect).toEqual(ON_SCREEN);
 
       expect(await r.wiring.where("A")).toEqual({ rect: ON_SCREEN, verified: true });
-      // Found again by the program's pid and the object's path, with the offsets the read used.
-      expect(r.extents.calls).toEqual([{ pid: 4100, spans: WHERE.spans }]);
+      // Found again by the program's pid, its window's id and the object's path, with the offsets
+      // the read used.
+      expect(r.extents.calls).toEqual([{ pid: 4100, frame: WHERE.frame, spans: WHERE.spans }]);
 
       // The range reads otherwise now (he scrolled, or the log moved on): the frame, approximate.
       const frame = { rect: FRAME, verified: false };

@@ -20,6 +20,7 @@ import type {
   SelectionExtents,
   SelectionRead,
   SelectionSpan,
+  SelectionTarget,
   SelectionWhere,
 } from "./platform/adapter.ts";
 
@@ -312,13 +313,14 @@ function spanFrom(value: unknown): SelectionSpan | null {
 /** A selection's place as the helper gave it, or null: a malformed one is never half used. */
 function whereFrom(value: unknown): SelectionWhere | null {
   if (typeof value !== "object" || value === null) return null;
-  const { spans: given, digest, box } = value as Record<string, unknown>;
+  const { frame, spans: given, digest, box } = value as Record<string, unknown>;
   if (!Array.isArray(given) || given.length === 0) return null;
+  if (typeof frame !== "string" || frame === "") return null;
   if (typeof digest !== "string" || digest === "") return null;
   const spans = given.map(spanFrom).filter((span) => span !== null);
   if (spans.length !== given.length) return null;
   const read = boxFrom(box);
-  return box !== null && read === null ? null : { spans, digest, box: read };
+  return box !== null && read === null ? null : { frame, spans, digest, box: read };
 }
 
 function selectionFrom(answer: Record<string, unknown>): SelectionRead {
@@ -774,17 +776,15 @@ export class Hands {
    * digest of what it reads and its box (null when that cannot be told), never its text. Like
    * `readSelection` it takes no hold on the switch and only reads.
    */
-  async selectionExtents(target: {
-    pid: number;
-    spans: readonly SelectionSpan[];
-  }): Promise<SelectionExtents> {
+  async selectionExtents(target: SelectionTarget): Promise<SelectionExtents> {
     if (this.options.adapter) {
       const tree = this.options.adapter.accessibilityTree;
       return tree.selectionExtents ? tree.selectionExtents(target) : { none: "not-on-bus" };
     }
     let answer: Record<string, unknown>;
     try {
-      answer = await this.ask("selection_extents", { pid: target.pid, spans: target.spans });
+      const { pid, frame, spans } = target;
+      answer = await this.ask("selection_extents", { pid, frame, spans });
     } catch (error) {
       // As in readSelection: the native helper does not know the op.
       if (this.activeBackend === "native" && error instanceof HandsRefusal) {

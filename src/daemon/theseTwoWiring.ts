@@ -391,7 +391,7 @@ export class TheseTwoWiring {
       return { rect: windowRectOf(before.w), verified: false };
     }
     const now = await tree
-      .selectionExtents({ pid: range.pid, spans: range.spans })
+      .selectionExtents({ pid: range.pid, frame: range.frame, spans: range.spans })
       .catch(() => null);
     const after = await look();
     if (after === null) return null;

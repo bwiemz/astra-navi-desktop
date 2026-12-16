@@ -421,7 +421,10 @@ export async function capture(
           cut,
           anchor: await anchorText(text, deps.anchor),
           textRect: boxOnScreen(where?.box ?? null, fg.clientOrigin, fg.rect),
-          range: where && pid > 0 ? { pid, spans: where.spans, digest: where.digest } : null,
+          range:
+            where && pid > 0
+              ? { pid, frame: where.frame, spans: where.spans, digest: where.digest }
+              : null,
         };
         if (deps.locked()) return LOCKED;
       }

@@ -94,6 +94,7 @@ describe("Hands.readSelection", () => {
 
   it("maps where the selection is, and drops a malformed place rather than guess", async () => {
     const where = {
+      frame: "/org/a11y/atspi/accessible/7",
       spans: [{ path: [0, 2, 1], start: 3, end: 13 }],
       digest: "d".repeat(64),
       box: { x: 4, y: 40, width: 80, height: 15 },
@@ -122,6 +123,7 @@ describe("Hands.readSelection", () => {
       { ...where, spans: [{ path: [-1], start: 3, end: 13 }] },
       { ...where, spans: [{ path: [0], start: 13, end: 3 }] },
       { ...where, spans: [] },
+      { ...where, frame: undefined },
       { ...where, digest: 42 },
       { ...where, box: { x: 4, y: 40, width: "wide", height: 15 } },
     ]) {
@@ -131,16 +133,20 @@ describe("Hands.readSelection", () => {
 });
 
 describe("Hands.selectionExtents", () => {
-  const spans = [{ path: [0, 2, 1], start: 3, end: 13 }];
+  const target = {
+    pid: 7,
+    frame: "/org/a11y/atspi/accessible/7",
+    spans: [{ path: [0, 2, 1], start: 3, end: 13 }],
+  };
   const digest = "d".repeat(64);
 
-  it("asks the helper for selection_extents by pid and spans, and maps its answer", async () => {
+  it("asks the helper for selection_extents by pid, window and spans, and maps its answer", async () => {
     const box = { x: 4, y: 40, width: 80, height: 15 };
     const answered = async (reply: Record<string, unknown>): Promise<unknown> => {
       const { hands, helper } = handsAnswering(reply);
       opened.push(hands);
-      const answer = await hands.selectionExtents({ pid: 7, spans });
-      expect(helper.requests[0]).toMatchObject({ op: "selection_extents", pid: 7, spans });
+      const answer = await hands.selectionExtents(target);
+      expect(helper.requests[0]).toMatchObject({ op: "selection_extents", ...target });
       return answer;
     };
     expect(await answered({ digest, box })).toEqual({ digest, box });
@@ -158,12 +164,12 @@ describe("Hands.selectionExtents", () => {
         accessibilityTree: { selectionExtents: () => Promise.resolve(answer) },
       } as unknown as PlatformAdapter,
     });
-    expect(await withRead.selectionExtents({ pid: 7, spans })).toEqual(answer);
+    expect(await withRead.selectionExtents(target)).toEqual(answer);
     const without = new Hands({
       script: "/x/hands.py",
       adapter: { accessibilityTree: {} } as unknown as PlatformAdapter,
     });
-    expect(await without.selectionExtents({ pid: 7, spans })).toEqual({ none: "not-on-bus" });
+    expect(await without.selectionExtents(target)).toEqual({ none: "not-on-bus" });
   });
 });
 
@@ -244,7 +250,8 @@ const FAKE_BUS = [
 /**
  * The fake bus's places, after FAKE_BUS: each object knows its parent and its index there
  * (`link`), a text object's range box comes from `box(i, j)`, its own box's corner from `corner`,
- * and every range-extents ask is kept in `asked`.
+ * its size from `size`, and every range-extents ask is kept in `asked`. `again(w)` asks for a
+ * place once more, as the daemon does.
  */
 const WHERE_BUS = [
   "import json",
@@ -257,7 +264,9 @@ const WHERE_BUS = [
   "Node.get_parent = lambda self: getattr(self, 'parent', None)",
   "Node.get_index_in_parent = lambda self: getattr(self, 'index', -1)",
   "Node.box = None",
-  "Node.corner = (0, 0)",
+  "Node.corner, Node.size = (0, 0), (900, 600)",
+  // Its own id on the bus, which no other object has.
+  "Node.path = property(lambda self: f'/org/a11y/atspi/accessible/{id(self)}')",
   "App.get_toolkit_version = lambda self: '6.8.1'",
   "Node.showing = True",
   "class States:",
@@ -273,8 +282,11 @@ const WHERE_BUS = [
   "        return Box(*n.box(i, j)) if n.box else Box(0, 0, 0, 0)",
   "class CompApi:",
   "    @staticmethod",
-  "    def get_extents(n, edge): return Box(n.corner[0], n.corner[1], 900, 600)",
+  "    def get_extents(n, edge): return Box(*n.corner, *n.size)",
   "FakeAtspi.Text, FakeAtspi.CoordType, FakeAtspi.Component = WhereText, CoordType, CompApi",
+  "def again(w, pid=99):",
+  "    ask = {'op': 'selection_extents', 'pid': pid, 'frame': w.get('frame'), 'spans': w['spans']}",
+  "    return hands.handle(ask)",
 ].join("\n");
 
 describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequired()))(
@@ -844,25 +856,25 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "bus.apps = [OtherApp('other', Node('frame')), app]",
           "w = hands.read_selection()['where']",
           // It only reads: the switch is never turned on (FAKE_BUS's _switch_on raises).
-          "e = hands.handle({'op': 'selection_extents', 'pid': 99, 'spans': w['spans']})",
+          "e = again(w)",
           "print(e == {'digest': w['digest'], 'box': w['box']}, 'ZEBRA' in json.dumps(e))",
           // The same offsets now hold other text: another digest.
           "right.texts = '    int ZEBRA_43 = 43;'",
-          "print(hands.selection_extents(99, w['spans'])['digest'] == w['digest'])",
+          "print(again(w)['digest'] == w['digest'])",
           "right.texts = '    int ZEBRA_42 = 42;'",
           // The object moved in its parent, the path leads nowhere, or no program has that pid.
           "pane.children = [right]; link(frame, app, 0)",
-          "print(hands.selection_extents(99, w['spans']))",
+          "print(again(w))",
           "pane.children = []",
-          "print(hands.selection_extents(99, w['spans']))",
+          "print(again(w))",
           "pane.children = [left, right]; link(frame, app, 0)",
-          "print(hands.selection_extents(7, w['spans']))",
+          "print(again(w, 7))",
           // A place that is not one is not looked for.
           "bad = [[{'path': [-1], 'start': 0, 'end': 1}], [{'path': [0], 'start': 5, 'end': 1}],",
           "       [], 'x', [{'path': [True], 'start': 0, 'end': 1}]]",
-          "print([hands.selection_extents(99, b) for b in bad] == [{'none': 'gone'}] * 5)",
+          "print([hands.selection_extents(99, w['frame'], b) for b in bad] == [{'none': 'gone'}] * 5)",
           "hands.HAVE_GI = False",
-          "print(hands.selection_extents(99, w['spans']))",
+          "print(again(w))",
         ]);
         expect(ran.lines, ran.stderr).toEqual([
           "True False",
@@ -904,7 +916,7 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "w = r['where']",
           "print(repr(r['text']), w['spans'], w['box'])",
           "print(w['digest'] == hands.spans_digest(['ZEBRA_42']), asked)",
-          "e = hands.selection_extents(99, w['spans'])",
+          "e = again(w)",
           "print(e == {'digest': w['digest'], 'box': w['box']})",
         ]);
         expect(ran.lines, ran.stderr).toEqual([
@@ -941,7 +953,7 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "print(w['spans'])",
           "print(w['box'])",
           "print(w['digest'] == hands.spans_digest(['first', 'BBBB middle', 'CCCC']))",
-          "print(hands.selection_extents(99, w['spans']) == {'digest': w['digest'], 'box': w['box']})",
+          "print(again(w) == {'digest': w['digest'], 'box': w['box']})",
           // A read cut short does not cover the selection: no place is claimed for it.
           "big = mk('paragraph', 'z' * 10000, 160)",
           "doc.children = [big, c]; link(frame, app, 0)",
@@ -956,6 +968,202 @@ describe.skipIf(process.platform !== "linux" || (PYTHON_MISSING && !hostToolRequ
           "True",
           "True",
           "True False",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "claims no box for a range scrolled behind another part of its own window",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "class Pre(Node):",
+          "    def contains(self, state): return state == 2",
+          // A long log in a browser's page. The page is drawn from y = 110, under the toolbar.
+          "pre = Pre('section', ifaces=['Text', 'Component'])",
+          "pre.texts, pre.selection = 'x' * 50 + 'WARNING: zebra' + 'y' * 50, (50, 64)",
+          "pre.size = (900, 8000)",
+          "def scroll(by):",
+          "    pre.corner = (0, 110 - by)",
+          "    pre.box = lambda i, j: (20, 400 - by, 112, 18)",
+          "doc = Node('document web', children=[pre], ifaces=['Component'])",
+          "doc.corner, doc.size = (0, 110), (900, 490)",
+          // Two that say nothing of what is on show: no Component interface, and no area.
+          "plain = Node('panel', children=[doc]); plain.size = (5, 5)",
+          "empty = Node('panel', children=[plain], ifaces=['Component']); empty.size = (0, 0)",
+          "frame = Node('frame', children=[empty], ifaces=['Component']); frame.active = True",
+          "app = App('some editor', frame); link(frame, app, 0)",
+          "bus.apps = [app]",
+          "scroll(0)",
+          "w = hands.read_selection()['where']",
+          "print(w['box'])",
+          "print(again(w)['box'] == w['box'])",
+          // Scrolled a little, still on the page: its box moved with it.
+          "scroll(200)",
+          "print(again(w)['box'])",
+          // Scrolled on: the object is still on show and holds the range, now under the toolbar.
+          "scroll(350)",
+          "e = again(w)",
+          "print(e['digest'] == w['digest'], e['box'])",
+          // Half cut by the page's top edge is cut.
+          "scroll(300)",
+          "print(again(w)['box'])",
+          // In view, but one of the objects above it cannot be asked.
+          "scroll(0)",
+          "real = CompApi.get_extents",
+          "def fails(n, edge):",
+          "    if n is doc: raise OSError('no answer')",
+          "    return real(n, edge)",
+          "CompApi.get_extents = staticmethod(fails)",
+          "e = again(w)",
+          "print(e.get('digest') == w['digest'], e.get('box'))",
+          // The window's frame counts too, as the topmost of them.
+          "CompApi.get_extents = staticmethod(real)",
+          "frame.size = (900, 405)",
+          "print(again(w)['box'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "{'x': 20, 'y': 400, 'width': 112, 'height': 18}",
+          "True",
+          "{'x': 20, 'y': 200, 'width': 112, 'height': 18}",
+          "True None",
+          "None",
+          "True None",
+          "None",
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "asks an object afresh whether it is on show, not what the bindings kept of it",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          // As libatspi may: what was read once is answered again until the object is cleared.
+          "class Kept(Node):",
+          "    kept = None",
+          "    def clear_cache_single(self): self.kept = None",
+          "    def contains(self, state): return state == 2",
+          "    def get_state_set(self):",
+          "        if self.kept is None:",
+          "            self.kept = Node.get_state_set(self); self.kept.showing = self.showing",
+          "        return self.kept",
+          "States.contains = lambda s, state: getattr(s, 'showing', s.n.showing) if state == 3 else s.n.contains(state)",
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "text = Kept('text', ifaces=['Text'])",
+          "text.texts, text.selection = 'int ZEBRA_42;', (4, 12)",
+          "text.box = lambda i, j: (40, 300, 64, 18)",
+          "frame = Node('frame', children=[text]); frame.active = True",
+          "app = App('some editor', frame); link(frame, app, 0)",
+          "bus.apps = [app]",
+          "w = hands.read_selection()['where']",
+          "print(again(w)['box'] == w['box'], w['box'] is None)",
+          // He turns to another tab: the text is there, and no longer on show.
+          "text.showing = False",
+          "print(again(w)['box'])",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual(["True False", "None"]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "keeps no place for text that changed while it was being read",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          // Right after the read that is kept, the program writes something else there.
+          "class Moving(WhereText):",
+          "    then = None",
+          "    @staticmethod",
+          "    def get_text(n, i, j):",
+          "        out = WhereText.get_text(n, i, j)",
+          "        if Moving.then: n.texts, Moving.then = Moving.then, None",
+          "        return out",
+          "FakeAtspi.Text = Moving",
+          "class Log(Node):",
+          "    def contains(self, state): return state == 2",
+          "log = Log('text', ifaces=['Text'])",
+          "log.texts, log.selection = 'WARNING: zebra', (0, 14)",
+          "log.box = lambda i, j: (40, 300, 64, 18)",
+          "frame = Node('frame', children=[log]); frame.active = True",
+          "app = App('some editor', frame); link(frame, app, 0)",
+          "bus.apps = [app]",
+          "print('where' in hands.read_selection())",
+          "Moving.then = 'another line..'",
+          "r = hands.read_selection()",
+          "print(r['text'], 'where' in r)",
+          // The same in Konsole, whose rows are put together from its grid.
+          "class KonsoleText(Moving):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): return Moving.get_text(n, i, j + 1)",
+          "FakeAtspi.Text = KonsoleText",
+          "app.name = 'konsole'",
+          "def grid(*rows): return ''.join(row + '\\n' * (20 - len(row)) for row in rows)",
+          "log.texts, log.selection = grid('one zebra', 'two'), (4, 22)",
+          "r = hands.read_selection()",
+          "print(repr(r['text']), 'where' in r)",
+          "Moving.then = grid('one zebra', 'owt')",
+          "r = hands.read_selection()",
+          "print(repr(r['text']), 'where' in r)",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "True",
+          "WARNING: zebra False",
+          String.raw`'zebra\ntwo' True`,
+          String.raw`'zebra\ntwo' False`,
+        ]);
+      },
+      testLimit(20_000),
+    );
+
+    it(
+      "reads no text from another window the path now leads into",
+      () => {
+        const ran = python([
+          FAKE_BUS,
+          WHERE_BUS,
+          "FakeAtspi.StateType.FOCUSED = 2",
+          "read = []",
+          "class Counted(WhereText):",
+          "    @staticmethod",
+          "    def get_text(n, i, j): read.append(n.name); return WhereText.get_text(n, i, j)",
+          "FakeAtspi.Text = Counted",
+          "class Pad(Node):",
+          "    def contains(self, state): return state == 2",
+          // Three windows of one program, all maximized: the same size, and built the same way.
+          "def window(name):",
+          "    pad = Pad('text', ifaces=['Text']); pad.name, pad.texts = name, 'WARNING: zebra'",
+          "    pad.box = lambda i, j: (40, 300, 64, 18)",
+          "    return Node('frame', children=[pad], ifaces=['Component'])",
+          "first, marked, other = window('first'), window('marked'), window('other')",
+          "marked.active, marked.children[0].selection = True, (0, 7)",
+          "class Many(App):",
+          "    def get_child_count(self): return len(self.frame)",
+          "    def get_child_at_index(self, i): return self.frame[i]",
+          "app = Many('some editor', [first, marked, other])",
+          "def relink(): [link(one, app, i) for i, one in enumerate(app.frame)]",
+          "relink(); bus.apps = [app]",
+          "w = hands.read_selection()['where']",
+          "print(w['spans'], again(w)['box'] == w['box'])",
+          // The first one closes: the path's first step is now the third window.
+          "app.frame = [marked, other]; relink(); read.clear()",
+          "print(again(w), read)",
+          // A request that names no window reads nothing either.
+          "app.frame = [first, marked, other]; relink()",
+          "print(again({'spans': w['spans']}), read)",
+        ]);
+        expect(ran.lines, ran.stderr).toEqual([
+          "[{'path': [1, 0], 'start': 0, 'end': 7}] True",
+          "{'none': 'gone'} []",
+          "{'none': 'gone'} []",
         ]);
       },
       testLimit(20_000),

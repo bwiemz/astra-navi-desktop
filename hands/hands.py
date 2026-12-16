@@ -1074,9 +1074,10 @@ def join_selected_pieces(pieces: list[tuple[str, str]]) -> str:
     return join_pieces_cut(pieces)[0]
 
 
-# One object's part of a selection: the object, and the program's own start and end offsets
-# in its own convention (Konsole's end is inclusive), as the read used them.
-Span = tuple[Any, int, int]
+# One object's part of a selection: the object, the program's own start and end offsets in
+# its own convention (Konsole's end is inclusive), as the read used them, and the raw text
+# that read gave.
+Span = tuple[Any, int, int, str]
 
 
 def range_pieces(
@@ -1098,7 +1099,7 @@ def range_pieces(
     does not embed it (`embeds(parent, node)`, a U+FFFC in the parent's text) is already
     in the parent's text and is not read again: Chrome repeats each cell's text in a
     "static" child. Stops at SELECTION_LIMIT characters and says so. `spans` is given each
-    object read, with the offsets used."""
+    object read, with the offsets used and the text they gave."""
     pieces: list[tuple[str, str]] = []
     inside = False
     size = 0
@@ -1122,9 +1123,10 @@ def range_pieces(
         read.add(node)
         high = last_offset if is_last else length_of(node)
         capped = min(high, low + SELECTION_LIMIT)
-        pieces.append((role_of(node), text_of(node, low, capped)))
+        text = text_of(node, low, capped)
+        pieces.append((role_of(node), text))
         if spans is not None and capped > low:
-            spans.append((node, low, capped))
+            spans.append((node, low, capped, text))
         size += capped - low
         if capped < high or size > SELECTION_LIMIT:
             return pieces, True
@@ -1355,15 +1357,10 @@ def _chrome_selection(
                                 pick.end_offset, pick.start_offset + SELECTION_LIMIT
                             )
                             cut = cut or stop < pick.end_offset
-                            pieces.append(
-                                (
-                                    pick.start_object.get_role_name() or "",
-                                    Atspi.Text.get_text(
-                                        pick.start_object, pick.start_offset, stop
-                                    ),
-                                )
-                            )
-                            spans.append((pick.start_object, pick.start_offset, stop))
+                            only, low = pick.start_object, pick.start_offset
+                            part = Atspi.Text.get_text(only, low, stop)
+                            pieces.append((only.get_role_name() or "", part))
+                            spans.append((only, low, stop, part))
                             continue
                         more, short = range_pieces(
                             _text_objects(node, state),
@@ -1412,7 +1409,7 @@ def _read_selected(
     toolkit: str, frame: Any
 ) -> tuple[str, int, int, bool, list[Span]] | None:
     """(text, start, end, cut, spans) of what is selected under the frame, or None. The
-    spans are the very objects and offsets the text was read from."""
+    spans are the very objects and offsets the text was read from, and what each gave."""
     if toolkit == "chrome":
         pieces, start, end, cut, spans = _chrome_selection(frame)
         text, short = join_pieces_cut(pieces)
@@ -1424,24 +1421,31 @@ def _read_selected(
             return None
         role, part, start, end, cut, node = picked
         text, short = join_pieces_cut([(role, part)])
-        return text, start, end, cut or short, [(node, start, end)]
+        return text, start, end, cut or short, [(node, start, end, part)]
     chosen, cut = _selected_texts(frame, toolkit != "konsole", toolkit == "konsole")
     if not chosen:
         return None
     start, end = chosen[0][2], chosen[-1][3]
     if toolkit == "konsole":
         terminal = chosen[0][4]
+        cells: list[str] = []
+
+        def text_at(i: int, j: int) -> str:
+            read = Atspi.Text.get_text(terminal, i, j)
+            cells.append(read[: j + 1 - i])
+            return read
+
         # Konsole's selection ends at its last selected cell, not past it (measured: the
         # range it reported as 118..125 is what it copies, eight cells), so one is added.
         text, short = konsole_selection_cut(
-            lambda i, j: Atspi.Text.get_text(terminal, i, j),
+            text_at,
             start,
             end + 1,
             _konsole_row_width(terminal),
         )
-        return text, start, end, cut or short, [(terminal, start, end)]
+        return text, start, end, cut or short, [(terminal, start, end, "".join(cells))]
     text, short = join_pieces_cut([(role, part) for role, part, _, _, _ in chosen])
-    spans = [(node, low, high) for _, _, low, high, node in chosen]
+    spans = [(node, low, high, part) for _, part, low, high, node in chosen]
     return text, start, end, cut or short, spans
 
 
@@ -1466,18 +1470,37 @@ def _index_path(app: Any, node: Any, known: dict[Any, list[int]]) -> list[int] |
     return path
 
 
-def _node_at(app: Any, path: list[int], known: dict[tuple[int, ...], Any]) -> Any:
-    """The object at that index path under the application, or None; `known` keeps the
-    objects already found."""
+def _forget_kept(node: Any) -> None:
+    """Drops what the bindings may keep of the object (its state, parent and children), so
+    that it is asked as it is now: he may have turned to another tab since."""
+    with contextlib.suppress(AttributeError, GLib.Error):
+        node.clear_cache_single()
+
+
+def _line_to(app: Any, path: list[int], known: dict[tuple[int, ...], Any]) -> list[Any]:
+    """The objects down that index path, from the window's frame to the one it ends at, each
+    asked afresh; empty when the path leads nowhere. `known` keeps those already found."""
+    line: list[Any] = []
     node = app
+    if not known:
+        _forget_kept(app)
     for depth, index in enumerate(path, start=1):
         step = tuple(path[:depth])
         if step not in known:
             known[step] = node.get_child_at_index(index)
+            if known[step] is not None:
+                _forget_kept(known[step])
         node = known[step]
         if node is None:
-            return None
-    return node
+            return []
+        line.append(node)
+    return line
+
+
+def _window_id(frame: Any) -> str:
+    """The window's own id on the accessibility bus, which no other window of its program
+    has, whatever their order; "" when it has none."""
+    return str(getattr(frame, "path", None) or "")
 
 
 def spans_digest(texts: Iterable[str]) -> str:
@@ -1503,54 +1526,99 @@ def _span_text(node: Any, start: int, end: int, konsole: bool) -> str:
     return "".join(parts)
 
 
+# (left, top, right, bottom) in the window's own coordinates.
 Box = tuple[int, int, int, int]
 
 
-def _range_box(node: Any, start: int, end: int, konsole: bool) -> Box | None:
-    """Where the range is drawn, as (left, top, right, bottom) in the window's own
-    coordinates, or None when that cannot be told. The program is given its own offsets,
-    in its own end convention. Konsole places its cells from the terminal's own corner
-    (measured, Task 14), so the terminal's place in the window is added. A range scrolled
-    out of view still has a box, over whatever is there instead: so the object must be on
-    show, and the box inside the object's own."""
+def _area_of(node: Any) -> Box | None:
+    """The object's own box, or None when it has no area."""
+    own = Atspi.Component.get_extents(node, Atspi.CoordType.WINDOW)
+    if own.width <= 0 or own.height <= 0:
+        return None
+    return own.x, own.y, own.x + own.width, own.y + own.height
+
+
+def _holds(area: Box, box: Box) -> bool:
+    return (
+        box[0] >= area[0] - BOX_SLACK
+        and box[1] >= area[1] - BOX_SLACK
+        and box[2] <= area[2] + BOX_SLACK
+        and box[3] <= area[3] + BOX_SLACK
+    )
+
+
+def _uncut(
+    box: Box, above: list[Any], areas: dict[Any, Box | None], until: float
+) -> bool:
+    """Whether every object above the range's own, up to the window's frame, holds the whole
+    box. One with no Component interface, or no area, says nothing of what is on show and is
+    passed over. One that cannot be asked, or no time left to ask, counts as cutting it.
+    `areas` keeps the answers, as the spans of one selection share most of these objects."""
+    for node in reversed(above):
+        if time.monotonic() > until:
+            return False
+        if node not in areas:
+            try:
+                placed = "Component" in node.get_interfaces()
+                areas[node] = _area_of(node) if placed else None
+            except Exception:  # noqa: BLE001 - not known to be on show, so not claimed
+                return False
+        area = areas[node]
+        if area is not None and not _holds(area, box):
+            return False
+    return True
+
+
+# One object's part of a place, as its path found it: the object, the start and end offsets,
+# and the objects above it, from the window's frame down.
+Placed = tuple[Any, int, int, list[Any]]
+
+
+def _range_box(
+    placed: Placed, konsole: bool, areas: dict[Any, Box | None], until: float
+) -> Box | None:
+    """Where the range is drawn, or None when that cannot be told. The program is given its
+    own offsets, in its own end convention. Konsole places its cells from the terminal's own
+    corner (measured, Task 14), so the terminal's place in the window is added.
+
+    A range scrolled out of view still has a box, over whatever is there instead. So its
+    object must be on show, and its box inside the object's own and inside that of every
+    object above it: a long log still holds a line of its own that has gone under the
+    toolbar, and only the page it is in is cut there (R82)."""
+    node, start, end, above = placed
     if not node.get_state_set().contains(Atspi.StateType.SHOWING):
         return None
-    frame = Atspi.CoordType.WINDOW
-    box = Atspi.Text.get_range_extents(node, start, end, frame)
-    own = Atspi.Component.get_extents(node, frame)
-    if box.width <= 0 or box.height <= 0 or own.width <= 0 or own.height <= 0:
+    drawn = Atspi.Text.get_range_extents(node, start, end, Atspi.CoordType.WINDOW)
+    own = _area_of(node)
+    if drawn.width <= 0 or drawn.height <= 0 or own is None:
         return None
-    left, top = box.x, box.y
+    left, top = drawn.x, drawn.y
     if konsole:
-        left, top = left + own.x, top + own.y
-    right, bottom = left + box.width, top + box.height
-    inside = (
-        left >= own.x - BOX_SLACK
-        and top >= own.y - BOX_SLACK
-        and right <= own.x + own.width + BOX_SLACK
-        and bottom <= own.y + own.height + BOX_SLACK
-    )
-    return (left, top, right, bottom) if inside else None
+        left, top = left + own[0], top + own[1]
+    box = (left, top, left + drawn.width, top + drawn.height)
+    return box if _holds(own, box) and _uncut(box, above, areas, until) else None
 
 
 def _read_spans(
-    spans: list[Span], konsole: bool, boxes: bool, until: float
+    spans: list[Placed], konsole: bool, boxes: bool, until: float
 ) -> tuple[str, dict[str, int] | None] | None:
     """What the spans read now, as a digest, and the box around them, or no box when any
     one of them has none. None when they are too long to read, or it takes too long."""
-    if sum(end - start for _, start, end in spans) > GRID_REACH:
+    if sum(end - start for _, start, end, _ in spans) > GRID_REACH:
         return None
     texts: list[str] = []
     found: list[Box] = []
-    for node, start, end in spans:
+    areas: dict[Any, Box | None] = {}
+    for placed in spans:
         if time.monotonic() > until:
             return None
+        node, start, end, _ = placed
         text = _span_text(node, start, end, konsole)
         texts.append(text)
         # An object that only embeds others shows no text of its own; theirs are read too.
         if not boxes or not text.strip(OBJECT_REPLACEMENT + " \t\n"):
             continue
-        box = _range_box(node, start, end, konsole)
+        box = _range_box(placed, konsole, areas, until)
         if box is None:
             boxes = False
         else:
@@ -1575,33 +1643,41 @@ def _boxes_trusted(app: Any, toolkit: str) -> bool:
     return major.isdigit() and int(major) < 4
 
 
-def _place_of(app: Any, toolkit: str, spans: list[Span]) -> dict[str, Any] | None:
-    """Where a selection just read is, from the same objects and offsets: each object's
-    index path from the application, a digest of what the range reads, and its box. None
-    when it could not be found again by that, so that nothing is claimed for it."""
-    if not 1 <= len(spans) <= PLACE_SPANS:
+def _place_of(
+    app: Any, frame: Any, toolkit: str, spans: list[Span]
+) -> dict[str, Any] | None:
+    """Where a selection just read is, from the same objects and offsets: its window's own
+    id, each object's index path from the application, a digest of what the range reads, and
+    its box. None when it could not be found again by that, so that nothing is claimed for
+    it; and none when the range no longer reads as it did when its text was kept."""
+    window = _window_id(frame)
+    if not window or not 1 <= len(spans) <= PLACE_SPANS:
         return None
     until = time.monotonic() + PLACE_SECONDS
     up: dict[Any, list[int]] = {}
     down: dict[tuple[int, ...], Any] = {}
     places: list[dict[str, Any]] = []
+    found: list[Placed] = []
     try:
-        for node, start, end in spans:
+        for node, start, end, _ in spans:
             if time.monotonic() > until:
                 return None
             path = _index_path(app, node, up)
-            # The path must lead back to this very object: meld's source map reads the same.
-            if path is None or _node_at(app, path, down) != node:
+            line = [] if path is None else _line_to(app, path, down)
+            # The path must lead through the window in front, back to this very object:
+            # meld's source map reads the same.
+            if not line or line[0] != frame or line[-1] != node:
                 return None
             places.append({"path": path, "start": start, "end": end})
+            found.append((node, start, end, line[:-1]))
         read = _read_spans(
-            spans, toolkit == "konsole", _boxes_trusted(app, toolkit), until
+            found, toolkit == "konsole", _boxes_trusted(app, toolkit), until
         )
     except Exception:  # noqa: BLE001 - the text is read; only its place is not known
         return None
-    return (
-        None if read is None else {"spans": places, "digest": read[0], "box": read[1]}
-    )
+    if read is None or read[0] != spans_digest(kept for *_, kept in spans):
+        return None
+    return {"frame": window, "spans": places, "digest": read[0], "box": read[1]}
 
 
 def _on_bus() -> bool:
@@ -1658,7 +1734,7 @@ def read_selection() -> dict[str, Any]:
     text, start, end, cut, spans = read
     cut = cut or len(text) >= SELECTION_LIMIT
     # A read cut short does not cover what he selected, so no place is claimed for it.
-    where = None if cut else _place_of(app, toolkit, spans)
+    where = None if cut else _place_of(app, frame, toolkit, spans)
     return {
         "text": text[: SELECTION_LIMIT - 1],
         "toolkit": toolkit,
@@ -1702,16 +1778,18 @@ def _app_with_pid(pid: int) -> Any:
     return None
 
 
-def selection_extents(pid: int, raw: Any) -> dict[str, Any]:
-    """The range a selection was read from, read again: found by its program's pid and each
-    object's index path (`where` of `read_selection`), whatever has the focus now. Answers
-    the digest of what the range reads and its box in the window's own coordinates (None
-    when that cannot be told), or that it is gone. Only reads, as `read_selection` does, and
-    neither answers nor logs the text. Always answers."""
+def selection_extents(pid: int, window: Any, raw: Any) -> dict[str, Any]:
+    """The range a selection was read from, read again: found by its program's pid, its
+    window's own id and each object's index path (`where` of `read_selection`), whatever has
+    the focus now. Answers the digest of what the range reads and its box in the window's own
+    coordinates (None when that cannot be told), or that it is gone: also when the path now
+    leads into another window, which may be one she is kept out of, so nothing is read there.
+    Only reads, as `read_selection` does, and neither answers nor logs the text. Always
+    answers."""
     if not HAVE_GI:
         return {"none": "not-on-bus"}
     asked = _spans_asked(raw)
-    if asked is None:
+    if asked is None or not isinstance(window, str) or not window:
         return {"none": "gone"}
     until = time.monotonic() + PLACE_SECONDS
     try:
@@ -1720,14 +1798,18 @@ def selection_extents(pid: int, raw: Any) -> dict[str, Any]:
         app = _app_with_pid(pid)
         if app is None:
             return {"none": "gone"}
-        _, toolkit = _app_facts(app)
         down: dict[tuple[int, ...], Any] = {}
-        spans: list[Span] = []
-        for path, start, end in asked:
-            node = _node_at(app, path, down)
-            if node is None or time.monotonic() > until:
+        for first in {path[0] for path, _, _ in asked}:
+            frames = _line_to(app, [first], down)
+            if not frames or _window_id(frames[0]) != window:
                 return {"none": "gone"}
-            spans.append((node, start, end))
+        _, toolkit = _app_facts(app)
+        spans: list[Placed] = []
+        for path, start, end in asked:
+            line = _line_to(app, path, down)
+            if not line or time.monotonic() > until:
+                return {"none": "gone"}
+            spans.append((line[-1], start, end, line[:-1]))
         read = _read_spans(
             spans, toolkit == "konsole", _boxes_trusted(app, toolkit), until
         )
@@ -1778,7 +1860,7 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
     if op == "read_selection":
         return read_selection()
     if op == "selection_extents":
-        return selection_extents(pid, request.get("spans"))
+        return selection_extents(pid, request.get("frame"), request.get("spans"))
     if op == "pointer":
         x, y = float(request.get("x", -1)), float(request.get("y", -1))
         if not (0 <= x <= 1 and 0 <= y <= 1):
