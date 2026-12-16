@@ -64,6 +64,19 @@ import {
   type ConformalAbstentionDecision,
   type ConformalModelTier,
 } from "./conformalCalibration.ts";
+import {
+  ACSE_LIVE_VOICE_FORBIDDEN,
+  AsyncAcseCalibrator,
+  isAcseTurnModeAllowed,
+  type AcseSampleInput,
+  type AcseTurnMode,
+  type AcseVerificationOutcome,
+} from "./asyncAcseCalibration.ts";
+import {
+  TwoTierCounterfactualSimulator,
+  type Tier2PredictionRequest,
+  type TwoTierCounterfactualVerdict,
+} from "./counterfactualWorldModel.ts";
 import type { EpistemicDecisionRecord } from "./epistemicPolicySeam.ts";
 import {
   isLoopbackProbeUrl,
@@ -1060,6 +1073,10 @@ export class Brain {
   private readonly agentSpecMonitor = new AgentSpecMonitor();
   /** Phase v5.2 Evidence-Anchored Stance Policy (evaluated by MUSE) & AI Chaperone guard. */
   private readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
+  /** Phase v5.3 Track 1: 2-Tier Counterfactual World Model (Tier-1 CoW authoritative + Tier-2 DOM/A11y/MCP predictor). */
+  private readonly counterfactualSimulator = new TwoTierCounterfactualSimulator();
+  /** Phase v5.3 Track 1: Offline / Async-Only Multi-Sample ACSE Calibrator (hard-blocked on live voice). */
+  private readonly asyncAcseCalibrator: AsyncAcseCalibrator;
   private lastStanceEvaluation: StanceEvaluationResult | null = null;
   private lastChaperoneEvaluation: AiChaperoneEvaluation | null = null;
   /** Tracks whether `noteOutsideText` fired inside the currently executing tool call. */
@@ -1113,6 +1130,9 @@ export class Brain {
       null;
     this.offlineCoordinator = deps.offlineCoordinator ?? null;
     this.conformalCalibrationStore = deps.conformalCalibrationStore ?? null;
+    this.asyncAcseCalibrator = new AsyncAcseCalibrator({
+      embedder: deps.recall?.embedder ?? null,
+    });
     this.moodStream = new MoodStream(
       {
         text: (delta) => {
@@ -1239,6 +1259,77 @@ export class Brain {
   /** Returns the latest H2.2 Conformal Abstention / Conditional KLE decision (or `null`). */
   getLastConformalDecision(): ConformalAbstentionDecision | null {
     return this.lastConformalDecision;
+  }
+
+  /** Returns the Phase v5.3 2-Tier Counterfactual Simulator (Tier-1 CoW authoritative + Tier-2 structured predictor). */
+  getCounterfactualSimulator(): TwoTierCounterfactualSimulator {
+    return this.counterfactualSimulator;
+  }
+
+  /** Evaluates an action through the 2-Tier Counterfactual Simulator (delegating local mutations to Tier-1 CoW `dryRunner`). */
+  async evaluateCounterfactualAction(
+    request: Tier2PredictionRequest,
+  ): Promise<TwoTierCounterfactualVerdict> {
+    if (this.dryRunner && (request.actionDomain === "shell" || request.actionDomain === "git")) {
+      const res = await this.dryRunner.evaluateTwoTierCounterfactual({
+        request,
+        simulator: this.counterfactualSimulator,
+      });
+      return res.verdict;
+    }
+    return this.counterfactualSimulator.evaluate(request);
+  }
+
+  /** Returns the Phase v5.3 Offline/Async-Only Multi-Sample ACSE Calibrator. */
+  getAsyncAcseCalibrator(): AsyncAcseCalibrator {
+    return this.asyncAcseCalibrator;
+  }
+
+  /**
+   * Runs offline / background / async high-stakes multi-sample ACSE verification (`arXiv:2605.04295`).
+   * HARD LATENCY GUARDRAIL: immediately fails closed with `ACSE_LIVE_VOICE_FORBIDDEN` if called with
+   * `turnMode: "live_voice"` or `"interactive_voice"` (zero samples drawn).
+   */
+  async runAsyncAcseVerification(input: {
+    turnMode: AcseTurnMode;
+    prompt: string;
+    primaryReply?: string;
+    sampleCount?: number;
+    alpha?: number;
+    prebuiltSamples?: readonly (string | AcseSampleInput)[];
+    sampleCandidate?: (sampleIndex: number) => Promise<string | AcseSampleInput>;
+    signal?: AbortSignal;
+  }): Promise<AcseVerificationOutcome> {
+    if (!isAcseTurnModeAllowed(input.turnMode)) {
+      return {
+        ok: false,
+        blocked: true,
+        errorCode: ACSE_LIVE_VOICE_FORBIDDEN,
+        turnMode: String(input.turnMode),
+        samplesDrawn: 0,
+        reason: `${ACSE_LIVE_VOICE_FORBIDDEN}: Brain refused multi-sample ACSE on forbidden turnMode.`,
+      };
+    }
+    const sideQuestion = this.deps.engine.sideQuestion?.bind(this.deps.engine);
+    return this.asyncAcseCalibrator.verify({
+      turnMode: input.turnMode,
+      primaryReply: input.primaryReply,
+      sampleCount: input.sampleCount,
+      alpha: input.alpha,
+      prebuiltSamples: input.prebuiltSamples,
+      sampleCandidate:
+        input.sampleCandidate ??
+        (sideQuestion
+          ? async (idx) => {
+              const raw = await sideQuestion(
+                `Provide a concise, factually grounded independent answer (#${idx + 1}).`,
+                input.prompt,
+                input.signal,
+              );
+              return typeof raw === "string" ? stripThinkingBlocks(raw).trim() : "";
+            }
+          : undefined),
+    });
   }
 
   /** Returns the latest H2.2 hidden-state / Lookback Lens probe evaluation (including stock 404 fallback). */
@@ -5849,6 +5940,7 @@ export class Brain {
         shadowIfc: this.shadowIfc,
         ifcEnforcementMode: this.getIfcEnforcementMode(),
         agentSpecMonitor: this.agentSpecMonitor,
+        counterfactualPredictor: this.counterfactualSimulator.tier2Predictor,
         ...(deps.pluginAction ? { pluginAction: deps.pluginAction } : {}),
         ...(mcp
           ? {

@@ -2,6 +2,11 @@ import { join } from "node:path";
 import type { Agenda } from "./agenda.ts";
 import { A2aPolicyEngine } from "./a2aPolicyEngine.ts";
 import {
+  DEFAULT_EXTERNAL_CONCIERGE_ENABLED,
+  ExternalConcierge,
+  type ExternalConciergeDispatchResult,
+} from "./externalConcierge.ts";
+import {
   A2aTransport,
   LEGACY_NONCES_FILE,
   type A2aTransportIncomingContext,
@@ -36,6 +41,8 @@ export interface A2aDaemonWiringOptions {
   agenda: () => Agenda | null;
   /** A policy engine supplied by the caller (tests); enrolled peers are added to it too. */
   policyEngine?: A2aPolicyEngine;
+  /** Phase v5.3 Opt-In External A2A/WebMCP Concierge (`false` by default — zero external contact unless Captain opts in). */
+  externalConciergeEnabled?: boolean;
   home?: string;
   workspace?: string;
 }
@@ -59,6 +66,7 @@ function parseInstant(raw: unknown): Date | null {
 export class A2aDaemonWiring {
   readonly trust: A2aTrustStore;
   readonly policy: A2aPolicyEngine;
+  readonly externalConcierge: ExternalConcierge;
   private readonly options: A2aDaemonWiringOptions;
   private transport: A2aTransport | null = null;
 
@@ -75,7 +83,33 @@ export class A2aDaemonWiring {
         ...(options.home ? { home: options.home } : {}),
         ...(options.workspace ? { workspace: options.workspace } : {}),
       });
+    this.externalConcierge = new ExternalConcierge({
+      externalConciergeEnabled: options.externalConciergeEnabled ?? DEFAULT_EXTERNAL_CONCIERGE_ENABLED,
+      policyEngine: this.policy,
+      policyContext: options.policyContext,
+    });
     for (const peer of this.trust.listPeers()) this.applyPeerToPolicy(peer);
+  }
+
+  /** Enables or disables the opt-in External A2A/WebMCP Concierge (`captainOptIn: true` required to enable). */
+  setExternalConciergeEnabled(enabled: boolean, options: { captainOptIn?: boolean } = {}): boolean {
+    return this.externalConcierge.setEnabled(enabled, options);
+  }
+
+  /** Prepares a privacy-minimized (`AirGapAgent`) + selective-disclosure (`SD-JWT`) payload for an external A2A peer. */
+  prepareConciergeDisclosure(input: {
+    audience: string;
+    purpose: string;
+    taskDescription: string;
+    userProfile: Readonly<Record<string, unknown>>;
+    requestedFields?: readonly string[];
+    revealFields?: readonly string[];
+    nonce?: string;
+  }): ExternalConciergeDispatchResult {
+    return this.externalConcierge.prepareExternalPresentation({
+      ...input,
+      policyContext: this.options.policyContext(),
+    });
   }
 
   /** Builds the listener transport from the sealed identity and the enrolled peers. */

@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { AgentSpecMonitor } from "./agentSpecMonitor.ts";
+import {
+  DEFAULT_EXTERNAL_CONCIERGE_ENABLED,
+  ExternalConcierge,
+  type ExternalConciergeDispatchResult,
+} from "./externalConcierge.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { DeclarativePolicyIr } from "./formalPolicySeam.ts";
 import {
@@ -1126,5 +1131,87 @@ export class WebMcpPolicyBridge {
       ifcLabel: resultLabel,
       killSwitchTripped: this.mutationsDisabled,
     };
+  }
+
+  /**
+   * Phase v5.3 Opt-In External Concierge (`AirGapAgent` + `SD-JWT`) adapter for WebMCP origins:
+   * Strictly disabled unless the provided (or opt-in) `ExternalConcierge` is enabled by Captain,
+   * validates the target origin via `validateOriginPolicy()`, strips all non-purpose PII BEFORE
+   * leaving the local boundary, and binds the SD-JWT presentation strictly to `exactOrigin`.
+   */
+  prepareConciergeArgsForOrigin(input: {
+    exactOrigin: string;
+    purpose: string;
+    taskDescription: string;
+    userProfile: Readonly<Record<string, unknown>>;
+    requestedFields?: readonly string[];
+    revealFields?: readonly string[];
+    nonce?: string;
+    concierge?: ExternalConcierge;
+  }): ExternalConciergeDispatchResult {
+    const exactOrigin = canonicalizeExactOrigin(input.exactOrigin);
+    if (!exactOrigin) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: `Malformed or forbidden WebMCP origin "${input.exactOrigin}".`,
+        purpose: input.purpose,
+        audience: input.exactOrigin,
+      };
+    }
+    const originCheck = this.validateOriginPolicy(exactOrigin);
+    if (!originCheck.ok) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: originCheck.reason,
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
+    if (this.isHandsOff()) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: "Hands-off mode blocks WebMCP external concierge disclosure.",
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
+    if (this.shadowIfc?.hasPrivateOrSecretContext?.().hasSecret) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: "Active secret read in ShadowIfcTracker blocks WebMCP external concierge disclosure.",
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
+    if (this.mutationsDisabled) {
+      return {
+        ok: false,
+        errorCode: "EXTERNAL_CONCIERGE_POLICY_BLOCKED",
+        reason: `WebMCP kill-switch is active (${this.disabledReason ?? "mutations_disabled"}); refusing concierge disclosure.`,
+        purpose: input.purpose,
+        audience: exactOrigin,
+      };
+    }
+    const concierge =
+      input.concierge ??
+      new ExternalConcierge({ externalConciergeEnabled: DEFAULT_EXTERNAL_CONCIERGE_ENABLED });
+    return concierge.prepareExternalPresentation({
+      audience: exactOrigin,
+      purpose: input.purpose,
+      taskDescription: input.taskDescription,
+      userProfile: input.userProfile,
+      requestedFields: input.requestedFields,
+      revealFields: input.revealFields,
+      nonce: input.nonce,
+      policyContext: {
+        workspace: "",
+        handsOff: this.isHandsOff(),
+        ...(this.shadowIfc?.hasUntrustedContext?.() ? { readOutsideText: true } : {}),
+      },
+    });
   }
 }

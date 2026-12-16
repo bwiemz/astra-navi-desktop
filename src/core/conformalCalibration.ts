@@ -306,6 +306,15 @@ function sparseCosineSimilarity(a: Map<string, number>, b: Map<string, number>):
   return denom > 0 ? Math.max(0, Math.min(1, dot / denom)) : 0;
 }
 
+/**
+ * Computes deterministic lexical + character-trigram cosine similarity in `[0, 1]`
+ * shared by Tier-2 KLE and offline/async ACSE semantic clustering (`arXiv:2605.04295`).
+ */
+export function computeLexicalSemanticSimilarity(a: string, b: string): number {
+  if (a.trim() === b.trim()) return 1;
+  return sparseCosineSimilarity(lexicalFeatureMap(a), lexicalFeatureMap(b));
+}
+
 function denseCosineSimilarity(a: Float32Array, b: Float32Array): number {
   const len = Math.min(a.length, b.length);
   if (len === 0) return 0;
