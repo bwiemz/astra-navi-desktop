@@ -185,6 +185,39 @@ describe("matchesPattern", () => {
     expect(matchesPattern("aab.fbx", "a+b.fbx", "linux")).toBe(false);
     expect(matchesPattern("axfbx", "a.fbx", "linux")).toBe(false);
   });
+  it("matches * as any run (empty too), ? as exactly one character, and runs of * as one", () => {
+    const cases: [string, string, boolean][] = [
+      ["hero.fbx", "hero*.fbx", true],
+      ["hero_final.fbx", "hero*.fbx", true],
+      ["hero.fbx", "*hero*", true],
+      ["hero.fbx", "h***o.fbx", true],
+      ["hero.fbx", "**.fbx", true],
+      ["hero.fbx", "?ero.fbx", true],
+      ["ero.fbx", "?ero.fbx", false],
+      ["hhero.fbx", "?ero.fbx", false],
+      ["abc", "a*b*c", true],
+      ["acb", "a*b*c", false],
+      ["aXbYc", "a*b?c", true],
+      ["ab", "a*?b", false],
+      ["axb", "a*?b", true],
+      ["mississippi", "*sip*", true],
+      ["mississippi", "m*iss*ppi", true],
+      ["mississippi", "m*iss*ppx", false],
+      ["", "*", true],
+      ["x", "", false],
+    ];
+    for (const [name, pattern, want] of cases) {
+      expect(matchesPattern(name, pattern, "linux"), `${pattern} ~ ${name}`).toBe(want);
+    }
+    expect(matchesPattern("HERO.Fbx", "h*o.?BX", "darwin")).toBe(true);
+    expect(matchesPattern("HERO.Fbx", "h*o.?BX", "linux")).toBe(false);
+  });
+  it("finishes a many-star pattern against a long name that does not match", () => {
+    const name = `${"a".repeat(5000)}b`;
+    expect(matchesPattern(name, `${"*a".repeat(30)}c`, "linux")).toBe(false);
+    expect(matchesPattern(name, `${"*a".repeat(30)}b`, "linux")).toBe(true);
+    expect(matchesPattern(name, `*${"?".repeat(5000)}*b`, "linux")).toBe(true);
+  });
 });
 
 describe("checkOutcome", () => {

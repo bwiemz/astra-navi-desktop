@@ -98,13 +98,44 @@ export async function validateOutcomeAtSave(
   return { kind: "file", folder: real, pattern };
 }
 
-/** Whole-name glob: `*` any run, `?` one character, every other character literal. */
+/**
+ * Whole-name glob: `*` any run (empty too), `?` one character, every other character literal.
+ * Matched without a regex, by characters (code points), with runs of `*` taken as one and a
+ * single step back to the last `*` on a mismatch, so no name and pattern can make it backtrack
+ * without end: at most name length × pattern length steps.
+ */
 export function matchesPattern(name: string, pattern: string, platform: NodeJS.Platform): boolean {
-  const source = [...pattern]
-    .map((ch) => (ch === "*" ? ".*" : ch === "?" ? "." : ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
-    .join("");
   const insensitive = platform === "win32" || platform === "darwin";
-  return new RegExp(`^${source}$`, insensitive ? "isu" : "su").test(name);
+  const same = (a: string, b: string): boolean =>
+    a === b ||
+    (insensitive && (a.toLowerCase() === b.toLowerCase() || a.toUpperCase() === b.toUpperCase()));
+  const glob = [...pattern].filter((ch, i, all) => ch !== "*" || all[i - 1] !== "*");
+  const chars = [...name];
+  let at = 0;
+  let next = 0;
+  let star = -1;
+  let starAt = 0;
+  while (at < chars.length) {
+    const want = glob[next];
+    const have = chars[at] ?? "";
+    if (want !== undefined && want !== "*" && (want === "?" || same(want, have))) {
+      at += 1;
+      next += 1;
+    } else if (want === "*") {
+      star = next;
+      starAt = at;
+      next += 1;
+    } else if (star >= 0) {
+      // Let the last `*` take one more character, and try the rest again from there.
+      starAt += 1;
+      at = starAt;
+      next = star + 1;
+    } else {
+      return false;
+    }
+  }
+  while (glob[next] === "*") next += 1;
+  return next === glob.length;
 }
 
 interface Look {
