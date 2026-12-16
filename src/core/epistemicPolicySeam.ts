@@ -15,6 +15,36 @@ import { withoutSecrets } from "./secrets.ts";
 
 export type EpistemicDomain = "follow_through" | "cascade" | "attention_arbiter";
 
+/**
+ * Phase v5.3 Proactive Interruption Policy Mode.
+ *
+ * Honest research grounding: Astra's proactive interruption controller is Astra's own
+ * interpretable contextual engineering design calibrated strictly on owner telemetry logs
+ * (`interruption-log.enc`), defaulting to `"v4_heuristic_fallback"` unless the learned
+ * controller strictly outperforms the v4 heuristic on BOTH held-out net utility AND
+ * false-interruption rate.
+ */
+export type InterruptionPolicyMode = "v4_heuristic_fallback" | "calibrated_contextual_v53";
+
+export interface ContextualInterruptionPolicyEvaluator {
+  readonly policyMode: InterruptionPolicyMode;
+  evaluateForAttentionArbiter(input: {
+    triggerCategory: string;
+    foregroundAppCategory: string;
+    attentionState: "deep_focus" | "gaming" | "conversational" | "idle_at_desk" | "away_from_desk";
+    gameModeActive: boolean;
+    timeSinceLastInterruptionMs: number;
+    urgencyScore: number;
+  }): {
+    policyMode: InterruptionPolicyMode;
+    shouldDefer: boolean;
+    predictedNetUtility: number;
+    predictedFalseInterruptionProb: number;
+    hardBoundActive: boolean;
+    rationale: string;
+  };
+}
+
 export interface PolicyCandidate {
   id: string;
   action: string;

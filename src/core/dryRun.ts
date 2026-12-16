@@ -39,14 +39,32 @@ import {
   type ActionAstSummary,
   type ActionTrajectoryRecord,
   type PredictiveWorldModelAdapter,
+  type Tier1CoWAuthorityVerdict,
   type WorldModelPrediction,
 } from "./worldModelSeam.ts";
+import {
+  buildTier1CoWVerdictFromDryRun,
+  mergeTier1AndTier2Verdicts,
+  StructuredSideEffectPredictor,
+  TwoTierCounterfactualSimulator,
+  type Tier2CounterfactualPrediction,
+  type Tier2PredictionRequest,
+  type TwoTierCounterfactualVerdict,
+} from "./counterfactualWorldModel.ts";
 
 export {
   ActionTrajectoryLogStore,
+  buildTier1CoWVerdictFromDryRun,
   DeterministicCoWWorldModelAdapter,
+  mergeTier1AndTier2Verdicts,
+  StructuredSideEffectPredictor,
+  TwoTierCounterfactualSimulator,
   type ActionTrajectoryRecord,
   type PredictiveWorldModelAdapter,
+  type Tier1CoWAuthorityVerdict,
+  type Tier2CounterfactualPrediction,
+  type Tier2PredictionRequest,
+  type TwoTierCounterfactualVerdict,
   type WorldModelPrediction,
 };
 
@@ -2932,6 +2950,45 @@ export class CausalDryRunner {
       steps: [{ title, command }],
       isolatedOnly: options.isolatedOnly ?? true,
     });
+  }
+
+  /**
+   * Phase v5.3 Track 1: 2-Tier Counterfactual Simulator entry point on `CausalDryRunner`.
+   *
+   * LOCKED KILL-CRITERION INVARIANT:
+   * - For local mutations (`shell`, `file`, `git`), ALWAYS executes Tier-1 deterministic CoW
+   *   dry-run first and keeps Tier-1 authoritative; Tier-2 can NEVER downgrade a Tier-1 unsafe
+   *   or destructive verdict to safe.
+   * - For external/UI/DOM/MCP actions (`dom_action`, `a11y_action`, `mcp_tool`, `webmcp_tool`,
+   *   `external_api`), augments with Tier-2 structured DOM/A11y/MCP side-effect prediction.
+   */
+  async evaluateTwoTierCounterfactual(input: {
+    request: Tier2PredictionRequest;
+    localShellRun?: ShellDryRunRequest;
+    simulator?: TwoTierCounterfactualSimulator;
+  }): Promise<{
+    verdict: TwoTierCounterfactualVerdict;
+    tier1DryRunResult: CausalDryRunResult | null;
+  }> {
+    const simulator =
+      input.simulator ??
+      (this.worldModelAdapter instanceof TwoTierCounterfactualSimulator
+        ? this.worldModelAdapter
+        : new TwoTierCounterfactualSimulator());
+
+    let tier1DryRunResult: CausalDryRunResult | null = null;
+    let tier1Verdict: Tier1CoWAuthorityVerdict | null = input.request.tier1Verdict ?? null;
+
+    if (input.localShellRun) {
+      tier1DryRunResult = await this.dryRunShellPipeline(input.localShellRun);
+      tier1Verdict = buildTier1CoWVerdictFromDryRun(tier1DryRunResult);
+    }
+
+    const verdict = await simulator.evaluate({
+      ...input.request,
+      tier1Verdict,
+    });
+    return { verdict, tier1DryRunResult };
   }
 }
 

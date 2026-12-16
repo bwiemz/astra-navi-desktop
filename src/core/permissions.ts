@@ -85,6 +85,11 @@ import {
   AgentSpecMonitor,
   type AgentSpecEvaluationResult,
 } from "./agentSpecMonitor.ts";
+import {
+  DEFAULT_TIER2_PREDICTOR,
+  type StructuredDomA11yContext,
+  type StructuredSideEffectPredictor,
+} from "./counterfactualWorldModel.ts";
 import type { DeclarativePolicyIr } from "./formalPolicySeam.ts";
 import {
   resolveEffectiveIfcMode,
@@ -321,6 +326,15 @@ export interface PolicyContext {
   requestedCapability?: string;
   /** Optional `AgentSpec` deterministic runtime monitor evaluated before tool dispatch (`< 1 ms`). */
   agentSpecMonitor?: AgentSpecMonitor;
+  /**
+   * Optional Phase v5.3 Tier-2 structured DOM/A11y/MCP side-effect predictor (`< 400 ms` p95).
+   * Strictly monotonic: can ONLY escalate external/UI/DOM/MCP `"allow"` decisions to `"ask"`
+   * when irreversible side effects or hidden-field traps are detected; can NEVER downgrade any
+   * Tier-1 CoW or core policy refusal.
+   */
+  counterfactualPredictor?: StructuredSideEffectPredictor;
+  /** Optional structured DOM/A11y tree context accompanying an `operate` or `webmcp:` action. */
+  counterfactualDomContext?: StructuredDomA11yContext;
 }
 
 // ---------- the verdict ----------
@@ -1426,6 +1440,54 @@ async function judgeToolCall(
       };
       const actionPreview = buildActionPreview(toolName, input, specVerdict, context);
       return { ...specVerdict, actionPreview };
+    }
+    // Phase v5.3 Tier-2 Counterfactual World Model monotonic escalation for external/UI/DOM/MCP actions:
+    // NEVER downgrades an existing "ask"/block; ONLY escalates an "allow" when irreversible DOM/A11y/MCP
+    // side effects or hidden-field traps are predicted.
+    const isTier2Augmentable =
+      toolName === TOOLS.operate ||
+      toolName.startsWith("mcp:") ||
+      toolName.startsWith("webmcp:") ||
+      Boolean(context.counterfactualDomContext);
+    if (isTier2Augmentable && (context.counterfactualPredictor || context.counterfactualDomContext)) {
+      const predictor = context.counterfactualPredictor ?? DEFAULT_TIER2_PREDICTOR;
+      const inputObj =
+        input && typeof input === "object" && !Array.isArray(input)
+          ? (input as Record<string, unknown>)
+          : {};
+      const mcpAnn = toolName.startsWith("mcp:") ? context.mcpAnnotations?.(toolName) : undefined;
+      const tier2 = predictor.predict({
+        actionDomain: toolName.startsWith("webmcp:")
+          ? "webmcp_tool"
+          : toolName.startsWith("mcp:")
+            ? "mcp_tool"
+            : context.counterfactualDomContext
+              ? "dom_action"
+              : "a11y_action",
+        operation: stringField(input, "action") ?? toolName,
+        target: stringField(input, "target") ?? stringField(input, "window") ?? toolName,
+        ...(context.counterfactualDomContext ? { domContext: context.counterfactualDomContext } : {}),
+        ...(toolName.startsWith("mcp:") || toolName.startsWith("webmcp:")
+          ? {
+              mcpContext: {
+                toolName,
+                ...(mcpAnn ? { annotations: mcpAnn } : {}),
+                args: inputObj,
+              },
+            }
+          : {}),
+        args: inputObj,
+      });
+      if (tier2.predictedDestructive || tier2.hiddenTrapDetected || tier2.recommendedGate !== "allow") {
+        const cfVerdict: Verdict = {
+          decision: "ask",
+          sensitive: true,
+          rememberable: false,
+          reason: `[Counterfactual Tier-2] ${tier2.rationale}`,
+        };
+        const actionPreview = buildActionPreview(toolName, input, cfVerdict, context);
+        return { ...cfVerdict, actionPreview };
+      }
     }
     return verdict;
   }

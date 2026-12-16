@@ -287,6 +287,10 @@ import {
   createRoomProtocolsHandlers,
   type RoomProtocolsController,
 } from "./handlers/roomProtocolsHandlers.ts";
+import {
+  createWorldProactivityHandlers,
+  type WorldProactivityController,
+} from "./handlers/worldProactivityHandlers.ts";
 
 import { settledWithin, unlessAborted } from "./abortableWaits.ts";
 import { PointerTakeover } from "./pointerTakeover.ts";
@@ -520,6 +524,7 @@ export class AstraDaemon {
   private readonly companion: CompanionController;
   private readonly voiceAudio: VoiceAudioController;
   private readonly roomProtocols: RoomProtocolsController;
+  private readonly worldProactivity: WorldProactivityController;
   private readonly configRecovery: ConfigRecoveryController;
   private readonly ambientContinuity: AmbientContinuityController;
   private readonly buildWatch: BuildWatchHandlers;
@@ -729,6 +734,15 @@ export class AstraDaemon {
       getMcpHub: () => this.mcpHub,
       getSequenceGuard: () => this.getSequenceGuard(),
       getExclusionPolicy: () => this.memoryStore?.getExclusionPolicy() ?? undefined,
+    });
+    this.worldProactivity = createWorldProactivityHandlers({
+      config: this.config,
+      getBrain: () => this.brain,
+      getDryRunner: () => this.safetyHandle?.dryRunner ?? this.brain?.getSafetyServices().dryRunner ?? null,
+      getAttentionArbiter: () => this.attentionArbiter,
+      getInterruptionTelemetry: () => this.interruptionTelemetry,
+      getWorkspaceDir: () => this.getWorkspaceDir(),
+      isLocked: () => this.isLocked() || this.screenLocked,
     });
     this.configRecovery = createConfigRecoveryHandlers({
       config: this.config,
@@ -1356,6 +1370,9 @@ export class AstraDaemon {
   }
   getRoomProtocols(): RoomProtocolsController {
     return this.roomProtocols;
+  }
+  getWorldProactivity(): WorldProactivityController {
+    return this.worldProactivity;
   }
 
   /** Waits up to `timeoutMs` for the background boot hardware probe (if active) so VRAM cards hydrate cleanly. */
@@ -5098,6 +5115,7 @@ export class AstraDaemon {
       ...this.pluginLifecycle.buildRpcHandlers(),
       ...this.voiceAudio.buildRpcHandlers(),
       ...this.roomProtocols.buildRpcHandlers(),
+      ...this.worldProactivity.buildRpcHandlers(),
       ...this.syncConnectors.buildRpcHandlers(),
       ...this.configRecovery.buildRpcHandlers(),
       ...this.evolutionSdft.buildRpcHandlers(),
